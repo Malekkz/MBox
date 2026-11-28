@@ -231,6 +231,16 @@ struct RetainFile {
 [[nodiscard]] Result<RetainFile> decode_retain_file(
     std::span<const std::byte> bytes, std::string& detail);
 
+// Reads the file `name` in the directory open as `dir_fd` with the checks
+// of a retain file (section 12): opened without following a symbolic link
+// and without blocking, a regular file with one name, owned by `tagd_uid`,
+// at most `max_bytes`, read, not mapped. NOT_FOUND if there is no such
+// file, PERMISSION_DENIED for another owner, DATA_CORRUPT for a file that
+// is not regular, has another name or is too large, IO_ERROR otherwise.
+[[nodiscard]] Result<std::vector<std::byte>> read_owned_file(
+    int dir_fd, std::string_view name, std::uint32_t tagd_uid,
+    std::size_t max_bytes, std::string& detail);
+
 // Reads and parses the retain file `name` in the directory open as `dir_fd`
 // (section 12): opened without following a symbolic link, a regular file
 // owned by `tagd_uid`, at most MAX_RETAIN_FILE_BYTES. NOT_FOUND if there is
@@ -286,6 +296,10 @@ public:
     // unlinkat(2).
     [[nodiscard]] virtual int unlink(int dir_fd,
                                      const std::string& name) noexcept = 0;
+    // The clocks of a stamp (decision D-59): `retain_clock_now()`. scada-tagd
+    // stamps the alive file with it (contract 1.2, section 12). Tests
+    // replace it so that ages at a bound are exact.
+    [[nodiscard]] virtual RetainClockSample clock_now() noexcept;
     // CLOCK_MONOTONIC in ns, read by the writer when it takes a file and
     // when the file is on disk, so that the time a write took can be
     // measured (decision D-62). Tests replace it to model slow storage.
@@ -311,8 +325,22 @@ public:
     int dir_fd, std::string_view owner, const RetainFile& file,
     std::string& detail, RetainFileOps& ops = system_retain_file_ops());
 
-// Removes the temporary files of `write_retain_file` that the calling user
-// owns from the directory open as `dir_fd` (section 12: stale temporary
+// Writes `bytes` as the file `name` of the directory open as `dir_fd`
+// through the temporary file `temporary`, in the order and with the
+// guarantees of `write_retain_file`, which uses it; so does the alive file
+// (contract 1.2, section 12). Mode 0640.
+[[nodiscard]] Status write_file_atomically(
+    int dir_fd, const std::string& name, const std::string& temporary,
+    std::span<const std::byte> bytes, std::string& detail,
+    RetainFileOps& ops = system_retain_file_ops());
+
+// The name of the temporary of the alive file, without ".tmp." and the
+// process id: its temporary is ".tmp.alive.<pid>".
+inline constexpr std::string_view ALIVE_TEMPORARY_STEM = "alive";
+
+// Removes the temporary files of `write_retain_file` and of the alive file
+// that the calling user owns from the directory open as `dir_fd` (section
+// 12: stale temporary
 // files are removed at start). Only scada-tagd writes there, one instance
 // at a time. Returns how many were removed.
 std::size_t remove_retain_temporaries(int dir_fd) noexcept;

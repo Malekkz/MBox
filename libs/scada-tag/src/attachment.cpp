@@ -1,5 +1,6 @@
 #include "attachment.h"
 
+#include "alive_file.h"
 #include "header_view.h"
 #include "layout.h"
 #include "own_region.h"
@@ -40,6 +41,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -661,7 +663,8 @@ void Attachment::apply_retained(std::span<std::byte> tags,
                                 const std::vector<bool>& wait_expired) {
     const std::int64_t now_real = realtime_ns();
     const std::int64_t now_mono = monotonic_ns();
-    const RetainClockSample clock = retain_clock_now();
+    const RetainClockSample clock =
+        retain_clock_ ? retain_clock_() : retain_clock_now();
     // One entry per handle: a second restore of this owner replaces its own.
     std::erase_if(retain_infos_, [owner_index](const RetainInfo& info) {
         const std::optional<HandleParts> parts = unpack_handle(info.handle);
@@ -692,18 +695,20 @@ void Attachment::apply_retained(std::span<std::byte> tags,
                                   (!source.own && !source.final);
         info.written_time_ns = source.stamp.written_time_ns;
         info.age_ns = retained_age_ns(source.stamp, clock);
+        std::tie(info.judged_by, info.judged_age_ns) =
+            judged_age(*value, source, info.age_ns, clock);
         info.stored_quality = value->quality;
         retain_infos_.push_back(info);
         if (!info.age_ns.has_value()) {
             ++ages_unknown_;
         }
-        // Section 12 (1.1, #89): a value older than its bound, or of
+        // Section 12 (1.1, 1.2, #89): a value older than its bound, or of
         // unknown age, is restored BAD so that no reader acts on it; the
         // value stays, and scada-tagd keeps it on file.
         const auto bound = retain_bounds_.find(wanted[i].name);
-        const bool beyond_bound =
-            bound != retain_bounds_.end() &&
-            (!info.age_ns.has_value() || *info.age_ns > bound->second);
+        const bool beyond_bound = bound != retain_bounds_.end() &&
+                                  (!info.judged_age_ns.has_value() ||
+                                   *info.judged_age_ns > bound->second);
         // Not shared yet: the file has no name others look for.
         auto& record = shared_at<TagRecord>(tags, record_offset(slots[i]));
         record.value = value->value;
@@ -720,6 +725,76 @@ void Attachment::apply_retained(std::span<std::byte> tags,
         ++values_restored_;
     }
     std::ranges::sort(retain_infos_, {}, &RetainInfo::handle);
+}
+
+void Attachment::read_alive_entry() {
+    const HeaderContents& contents = header_.contents();
+    bool retains = false;
+    for (std::size_t i = 0; i < contents.owners.size() && !retains; ++i) {
+        if (contents.owners[i].process_index != process_index_) {
+            continue;
+        }
+        for (std::uint32_t slot = 0; slot < contents.owners[i].tag_count;
+             ++slot) {
+            const std::optional<TagEntry> entry = header_.slot_entry(i, slot);
+            if (entry.has_value() &&
+                (entry->flags & to_raw(TagFlag::RETAIN)) != 0) {
+                retains = true;
+                break;
+            }
+        }
+    }
+    if (!retains) {
+        return;
+    }
+    std::string ignored;
+    const Result<Fd> opened =
+        open_retain_directory(retain_dir_, tagd_uid_, base_.get(), ignored);
+    if (!opened.ok()) {
+        return;  // nothing is restored; counted by the restore
+    }
+    // Every case without an entry is the age of the retain file, counted at
+    // the restore of each value it applies to (alive_unusable).
+    const Result<AliveFile> file =
+        read_alive_file(opened.value().get(), tagd_uid_, ignored);
+    if (!file.ok()) {
+        return;
+    }
+    const AliveEntry* entry =
+        find_alive(file.value(), contents.processes.at(process_index_).name);
+    if (entry != nullptr) {
+        alive_entry_ = *entry;
+    }
+}
+
+std::pair<JudgedBy, std::optional<std::int64_t>> Attachment::judged_age(
+    const RetainedValue& value, const RetainSource& source,
+    std::optional<std::int64_t> file_age, const RetainClockSample& clock) {
+    // A value that came from another owner's file, now or through
+    // scada-tagd (ADOPTED), is judged on the age of its source: the alive
+    // stamp of this process says nothing about it.
+    if (!source.own || value.adopted) {
+        return {JudgedBy::FILE, file_age};
+    }
+    if (!alive_entry_.has_value()) {
+        ++alive_unusable_;
+        return {JudgedBy::FILE, file_age};
+    }
+    // TRIPPED: a value of this process was judged too old; a restart must
+    // not make it usable, so the age of the file decides.
+    if (alive_entry_->tripped) {
+        return {JudgedBy::FILE, file_age};
+    }
+    const RetainStamp& stamp = alive_entry_->stamp;
+    const bool same_boot =
+        stamp.boot_id != BootId{} && stamp.boot_id == clock.boot_id;
+    if (same_boot && stamp.written_boottime_ns > clock.boottime_ns) {
+        ++alive_unusable_;  // a boot time that cannot be
+        return {JudgedBy::FILE, file_age};
+    }
+    // Never the smaller of the two ages: a FINAL file, or one written at a
+    // stop, is stamped after its owner died.
+    return {JudgedBy::ALIVE, retained_age_ns(stamp, clock)};
 }
 
 void Attachment::settle_retain_bounds() {
@@ -915,9 +990,14 @@ Result<std::unique_ptr<Attachment>> Attachment::attach(
                                       ? std::string(DEFAULT_RETAIN_DIR)
                                       : options.retain_dir;
         attachment->retain_bounds_ = options.retain_bounds;
+        attachment->retain_clock_ = options.retain_clock;
         if (Status read = attachment->read_directory(detail); !read.ok()) {
             return read;
         }
+        // Contract 1.2, section 12: before the `proc` region of this life
+        // can be seen alive, so that scada-tagd cannot stamp this process
+        // with a time after its old life before the restore read the file.
+        attachment->read_alive_entry();
         if (Status attached = attachment->attach_regions(detail);
             !attached.ok()) {
             // The lock of a `proc` region in a RETIRING generation may be
@@ -1084,6 +1164,9 @@ int Attachment::retain_info(std::uint32_t handle,
     out.age_ns = found->age_ns.value_or(0);
     out.stored_quality = to_raw(found->stored_quality);
     out.final_wait_expired = found->final_wait_expired ? 1 : 0;
+    out.judged_by = to_raw(found->judged_by);
+    out.judged_age_known = found->judged_age_ns.has_value() ? 1 : 0;
+    out.judged_age_ns = found->judged_age_ns.value_or(0);
     return SCADA_OK;
 }
 
@@ -1106,6 +1189,7 @@ AttachmentStatus Attachment::status() {
     status.values_restored = values_restored_;
     status.ages_unknown = ages_unknown_;
     status.bounds_unused = bounds_unused_;
+    status.alive_unusable = alive_unusable_;
     status.final_waits_expired = final_waits_expired_;
     status.files_rejected = files_rejected_;
     status.directory_unusable = directory_unusable_;

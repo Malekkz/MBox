@@ -10,6 +10,7 @@
 // GenerationHost from the main loop of scada-tagd; only the writer thread
 // runs beside it. Private to libscada-tag.
 
+#include "alive_file.h"
 #include "header_view.h"
 #include "peer_regions.h"
 #include "proc_region.h"
@@ -33,6 +34,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -94,6 +96,8 @@ public:
         // From the submit of the file to the end of its write, by the clock
         // of RetainFileOps (decision D-62).
         std::int64_t took_ns = 0;
+        // The alive file instead of a retain file (decision D-150).
+        bool alive = false;
     };
 
     // `dir_fd` and `ops` are borrowed and stay valid while this object
@@ -110,6 +114,10 @@ public:
 
     // Queues `file` for `owner`, replacing a file of `owner` still waiting.
     void submit(const std::string& owner, RetainFile file, std::uint64_t token);
+    // Queues `file` as the alive file, replacing one still waiting. It is
+    // written only when no retain file waits (decision D-150): a retain
+    // file never waits behind it for more than the one being written.
+    void submit_alive(AliveFile file);
     // Queues the removal of the files `names` of the retain directory, then
     // an fsync of the directory.
     void submit_removal(std::vector<std::string> names);
@@ -141,6 +149,7 @@ private:
     std::map<std::string, Job, std::less<>> waiting_;  // guarded by mutex_
     std::vector<Done> done_;                           // guarded by mutex_
     std::vector<std::string> removals_;                // guarded by mutex_
+    std::optional<AliveFile> alive_;                   // guarded by mutex_
     std::uint64_t lost_ = 0;                           // guarded by mutex_
     bool busy_ = false;                                // guarded by mutex_
     std::string in_flight_;                            // guarded by mutex_
@@ -160,10 +169,15 @@ public:
     // an error.
     // `ops`, borrowed for the life of the keeper, are the file system calls
     // of its writer.
+    // The alive file found in the directory is loaded (decision D-150); one
+    // that cannot be read starts an empty table and is reported at the
+    // first `check`. `alive_period_ns` is the period of the alive file
+    // (ALIVE_PERIOD_NS; tests use less).
     [[nodiscard]] static Result<std::unique_ptr<RetainKeeper>> open(
         const std::string& retain_dir, std::uint32_t tagd_uid, int base_fd,
         std::uint32_t interval_ms, const ConfigHash& config_hash,
-        std::string& detail, RetainFileOps& ops = system_retain_file_ops());
+        std::string& detail, RetainFileOps& ops = system_retain_file_ops(),
+        std::int64_t alive_period_ns = ALIVE_PERIOD_NS);
 
 private:
     // Only `open` can name it, so only `open` can construct.
@@ -175,7 +189,7 @@ public:
     // For `open` alone.
     RetainKeeper(Key key, Fd directory, std::uint32_t tagd_uid,
                  std::int64_t interval_ns, const ConfigHash& config_hash,
-                 RetainFileOps& ops);
+                 RetainFileOps& ops, std::int64_t alive_period_ns);
 
     RetainKeeper(const RetainKeeper&) = delete;
     RetainKeeper& operator=(const RetainKeeper&) = delete;
@@ -217,11 +231,40 @@ public:
     void load();
 
     // One round of section 12 and 11.3, step 3, as GenerationHost::check
-    // describes it. `base_fd` is the base directory.
-    void check(int base_fd, std::int64_t now_mono_ns, CheckReport& report);
+    // describes it. `base_fd` is the base directory. `alive` are the
+    // processes of the current generation that this check found alive
+    // (contract 10.1), and `sample` the clocks taken at its start
+    // (`RetainFileOps::clock_now`): each such process whose owners with
+    // RETAIN tags all have a ready `tags` region, and each process alive in
+    // a retired generation, is stamped in the alive file (decision D-150).
+    void check(int base_fd, std::int64_t now_mono_ns, CheckReport& report,
+               const RetainClockSample& sample = {},
+               std::span<const std::string> alive = {});
+
+    // Decision D-150: before scada-tagd switches `current` away from the
+    // generation `generation` of the base directory `base_fd`, every
+    // process alive there is stamped now, and the alive file is written,
+    // waiting at most RETAIN_WAIT_LIMIT. The processes that restore in the
+    // new generation then read stamps of this moment.
+    void stamp_before_switch(int base_fd, std::uint64_t generation,
+                             CheckReport& report);
+
+    // True if the alive file found at start was written in the boot
+    // `boot`, not all zero (decision D-150: scada-tagd ran in this boot).
+    [[nodiscard]] bool alive_file_of_boot(const BootId& boot) const noexcept {
+        return boot != BootId{} && alive_loaded_boot_ == boot;
+    }
+
+    // The alive table (tests).
+    [[nodiscard]] const AliveTable& alive_table() const noexcept {
+        return alive_;
+    }
 
     // Reads the current generation and writes every owner whose values
-    // changed, now, and waits until the files are on disk.
+    // changed, now, and waits until the files are on disk; then stamps the
+    // processes the last check found alive with the clocks now and writes
+    // the alive file (decision D-150: at a clean stop, after the owner
+    // files).
     void flush(CheckReport& report);
 
     // The period of the checks, `period_ns` > 0 (a value not positive is
@@ -311,6 +354,11 @@ private:
         std::uint64_t token = 0;       // of the last file submitted
         std::uint64_t done_token = 0;  // of the last file the writer finished
         bool failing = false;          // the last write failed and was reported
+        // At the last read: the `tags` region of the owner in the current
+        // generation was mapped, and it held a value restored BAD under an
+        // age bound that this keeper keeps on file (decision D-150).
+        bool region_ready = false;
+        bool tripped = false;
         // The values the owner has not written since they were loaded or
         // restored, with the stamp of the file they came from (decision
         // D-59); a write of the owner removes the entry.
@@ -340,7 +388,7 @@ private:
     // The stamp a file of `state` is written with: the one place that
     // decides what the age of a restored value measures (contract 1.1,
     // section 12, "What this age measures"; decision D-59, B2).
-    [[nodiscard]] static RetainStamp file_stamp(const OwnerState& state);
+    [[nodiscard]] RetainStamp file_stamp(const OwnerState& state);
     // What `read_owner` learns from `copy`, a record of `tag` that holds a
     // value or is BAD with RESTORED (contract 1.1, section 12): a change of
     // value, quality or flags makes the owner dirty; a write of the owner,
@@ -358,6 +406,15 @@ private:
                        std::span<const RetainedTag> tags,
                        std::span<const RecordCopy> copies);
     void read_current();
+
+    // Decision D-150: stamps the processes of `alive` and of the retired
+    // generations, and hands the alive file to the writer when it is due.
+    void keep_alive(std::int64_t now_mono_ns, const RetainClockSample& sample,
+                    std::span<const std::string> alive);
+    // Hands the alive file, stamped with the clocks now, to the writer.
+    void submit_alive(std::int64_t now_mono_ns);
+    // What the writer did with the alive file `done`.
+    void note_alive_done(const RetainWriter::Done& done, CheckReport& report);
 
     // True if the current generation has a ready `tags` region of the
     // owner `name` (decision D-45: then no file is written for it from an
@@ -426,6 +483,15 @@ private:
     void remove_files_of_gone_owners();
 
     Fd directory_;  // the retain directory; invalid if none
+    RetainFileOps& ops_;
+    // Decision D-150.
+    AliveTable alive_;
+    BootId alive_loaded_boot_{};  // of the alive file found at start
+    bool alive_pending_ = false;  // handed to the writer, no result yet
+    bool alive_failing_ = false;  // the last write failed and was reported
+    std::uint64_t alive_failures_ = 0;
+    // The processes the last check stamped, for the stamp at a stop.
+    std::vector<std::string> alive_last_check_;
     std::uint32_t tagd_uid_ = 0;
     std::int64_t interval_ns_ = 0;
     std::int64_t checks_between_writes_ =

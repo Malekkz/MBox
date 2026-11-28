@@ -17,6 +17,7 @@
 
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
@@ -228,6 +229,12 @@ inline bool attached(std::string_view out) {
     std::vector<std::string> arguments{
         "--tag-set", tag_set_path,   "--base-dir",
         base_dir,    "--retain-dir", retain_dir_for(base_dir)};
+    // Decision D-150: no wait for the clock at start, whatever the clock of
+    // the machine the tests run on, unless the test asks for one.
+    if (std::ranges::find(extra, std::string("--clock-wait-ms")) ==
+        extra.end()) {
+        arguments.insert(arguments.end(), {"--clock-wait-ms", "0"});
+    }
     arguments.insert(arguments.end(), extra.begin(), extra.end());
     const std::vector<std::string> tagd =
         command_from(command_variable, arguments);

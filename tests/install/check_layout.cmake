@@ -84,6 +84,17 @@ if(EXISTS "${STAGE}/${UNITDIR}/scada-tagd.service.d/stop.conf")
   endif()
 endif()
 
+# The start of scada-tagd may wait for the clock, and systemd waits for it
+# (decision D-150).
+expect_file("${UNITDIR}/scada-tagd.service.d/start.conf")
+if(EXISTS "${STAGE}/${UNITDIR}/scada-tagd.service.d/start.conf")
+  file(STRINGS "${STAGE}/${UNITDIR}/scada-tagd.service.d/start.conf"
+    start_lines REGEX "^TimeoutStartSec=")
+  if(NOT start_lines STREQUAL "TimeoutStartSec=90s")
+    message(SEND_ERROR "the start drop-in of scada-tagd is not TimeoutStartSec=90s: ${start_lines}")
+  endif()
+endif()
+
 # scada-tagd needs no capability beyond its own user and the scada group
 # (issue P1-04).
 if(EXISTS "${STAGE}/${UNITDIR}/scada-tagd.service")

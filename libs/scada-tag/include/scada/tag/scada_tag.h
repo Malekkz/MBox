@@ -262,7 +262,7 @@ int scada_tag_notify(scada_ctx* ctx);
 int scada_tag_status(scada_ctx* ctx, scada_status* out);
 
 /* What attach did with retained values (section 12), counted since attach.
- * 24 bytes. All 0 for an observer. */
+ * 32 bytes (contract 1.2). All 0 for an observer. */
 /* NOLINTNEXTLINE(modernize-use-using): C interface */
 typedef struct {
     uint32_t values_restored;     /* retained values loaded into new `tags`
@@ -280,6 +280,14 @@ typedef struct {
     uint32_t bounds_unused;       /* age bounds of scada_tag_attach_retain
                                      that named no RETAIN tag of the caller
                                      (contract 1.1, section 13) */
+    uint32_t alive_unusable;      /* values from the owner's own file judged
+                                     on the age of that file because the
+                                     alive file gave no usable entry for the
+                                     process: no file, a file that failed
+                                     its checks, no entry, or a boot time
+                                     later than now (contract 1.2,
+                                     section 12) */
+    uint32_t reserved;            /* 0 */
 } scada_retain_status_t; /* NOLINT(readability-identifier-naming): the name is fixed by the contract, section 13 */
 
 /*
@@ -299,7 +307,18 @@ enum {
     SCADA_RETAIN_OTHER_OWNER = 3   /* another owner's file: a moved tag */
 };
 
-/* What the restore of this attach did for one tag (section 12). 24 bytes. */
+/* `scada_tag_retain_info_t.judged_by`: the stamp that gave the age an age
+ * bound judges (contract 1.2, section 12). */
+/* NOLINTNEXTLINE(performance-enum-size): a C enumeration; C gives it the type int */
+enum {
+    SCADA_RETAIN_JUDGED_NONE = 0,  /* not restored at this attach */
+    SCADA_RETAIN_JUDGED_FILE = 1,  /* the stamp of the retain file (age_ns) */
+    SCADA_RETAIN_JUDGED_ALIVE = 2  /* the last time scada-tagd saw the
+                                      process alive (the alive file) */
+};
+
+/* What the restore of this attach did for one tag (section 12). 32 bytes
+ * (contract 1.2). */
 /* NOLINTNEXTLINE(modernize-use-using): C interface */
 typedef struct {
     int64_t written_time_ns;    /* CLOCK_REALTIME of the write of the file the
@@ -313,7 +332,13 @@ typedef struct {
                                    value is UNCERTAIN whatever it holds. */
     uint8_t final_wait_expired; /* 1 if the wait for a FINAL file this tag
                                    needed ran out */
-    uint8_t reserved[4];        /* 0 */
+    uint8_t judged_by;          /* SCADA_RETAIN_JUDGED_* */
+    uint8_t judged_age_known;   /* 1 if judged_age_ns holds the age */
+    uint8_t reserved[2];        /* 0 */
+    int64_t judged_age_ns;      /* the age an age bound judges (contract 1.2,
+                                   section 12) if judged_age_known is 1,
+                                   otherwise 0; with judged_by FILE it is
+                                   age_ns */
 } scada_tag_retain_info_t; /* NOLINT(readability-identifier-naming): the name is fixed by the contract, section 13 */
 
 /*

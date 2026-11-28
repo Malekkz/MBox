@@ -212,6 +212,10 @@ void log_retain_problem(scada::Logger& logger,
             message = "retain_now change reached the disk late";
             message_id = MESSAGE_ID_RETAIN_NOW_LATE;
             break;
+        case RetainProblemKind::ALIVE_WRITE_FAILED:
+            message = "alive file not written";
+            message_id = MESSAGE_ID_ALIVE_WRITE_FAILED;
+            break;
     }
     if (problem.kind == RetainProblemKind::UNSAVED_AT_EXIT) {
         // KEPT_WRITTEN_TIME_NS: the file of SUBJECT that survives the write
@@ -233,6 +237,24 @@ void log_retain_problem(scada::Logger& logger,
                {{"SUBJECT", problem.subject},
                 {"DETAIL", problem.detail},
                 {"MESSAGE_ID", message_id}});
+}
+
+void log_clock_wait(scada::Logger& logger,
+                    const scada::tag::ClockWait& wait) {
+    if (!wait.waited) {
+        return;
+    }
+    const std::string waited = std::to_string(wait.waited_ms);
+    if (wait.synced) {
+        logger.log(LogLevel::NOTICE, "clock synchronised",
+                   {{"WAITED_MS", waited}});
+        return;
+    }
+    logger.log(LogLevel::WARNING, "clock not synchronised at start",
+               {{"WAITED_MS", waited},
+                {"DETAIL",
+                 "values with an age bound from another boot restore BAD"},
+                {"MESSAGE_ID", MESSAGE_ID_CLOCK_NOT_SYNCHRONISED}});
 }
 
 void log_still_attached(scada::Logger& logger,

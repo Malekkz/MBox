@@ -61,6 +61,10 @@ inline constexpr std::string_view MESSAGE_ID_MOVED_VALUES_INCOMPLETE =
     "624f9b58ba224d5eadd528279c0f8e7d";
 inline constexpr std::string_view MESSAGE_ID_RETAIN_NOW_LATE =
     "51a87b54784a4a21bd45dfb59069996d";
+inline constexpr std::string_view MESSAGE_ID_ALIVE_WRITE_FAILED =
+    "b406f73171184aa6891491ba8e1be9dc";
+inline constexpr std::string_view MESSAGE_ID_CLOCK_NOT_SYNCHRONISED =
+    "06d76e7575f84222a2addbc95ee1fae9";
 
 // Logs records of late heartbeats: `heartbeat late` at WARNING, or, for a
 // baseline, `heartbeat late before this check` at INFO.
@@ -81,6 +85,14 @@ void log_unconsumed(scada::Logger& logger,
 // with SUBJECT and DETAIL.
 void log_retain_problem(scada::Logger& logger,
                         const scada::tag::RetainProblem& problem);
+
+// Logs what the start did about the clock (contract 1.2, section 3.4;
+// decision D-150): nothing if it did not wait; NOTICE `clock synchronised`
+// with WAITED_MS; otherwise WARNING `clock not synchronised at start`, with
+// WAITED_MS and MESSAGE_ID: values with an age bound from another boot are
+// then restored BAD.
+void log_clock_wait(scada::Logger& logger,
+                    const scada::tag::ClockWait& wait);
 
 // Logs, for a retired generation removed after its timeout, each process
 // still attached to it: WARNING, `process still attached to a retired

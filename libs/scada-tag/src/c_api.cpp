@@ -71,8 +71,8 @@ constexpr std::size_t OWNER_INFO = 48;
 constexpr std::size_t PROC_STATUS = 88;
 constexpr std::size_t PROC_STATUS_RESERVED = 82;
 constexpr std::size_t QUEUE_STATS = 80;    // decision D-40
-constexpr std::size_t RETAIN_STATUS = 24;  // decisions D-45, D-59
-constexpr std::size_t RETAIN_INFO = 24;    // decision D-59
+constexpr std::size_t RETAIN_STATUS = 32;  // decisions D-45, D-59, D-150
+constexpr std::size_t RETAIN_INFO = 32;    // decisions D-59, D-150
 }  // namespace sizes
 static_assert(sizeof(scada_status) == sizes::STATUS);
 static_assert(sizeof(scada_retain_status_t) == sizes::RETAIN_STATUS);
@@ -397,6 +397,7 @@ int scada_tag_retain_status(scada_ctx* ctx, scada_retain_status_t* out) {
         out->directory_unusable = status.directory_unusable;
         out->ages_unknown = status.ages_unknown;
         out->bounds_unused = status.bounds_unused;
+        out->alive_unusable = status.alive_unusable;
         return SCADA_OK;
     });
 }

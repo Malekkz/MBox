@@ -51,6 +51,7 @@ using scada::tag::TagSet;
 constexpr std::string_view USAGE =
     "Usage: scada-tagd [--tag-set <file>] [--base-dir <directory>]\n"
     "                  [--retain-dir <directory>] [--retain-interval-ms <ms>]\n"
+    "                  [--clock-wait-ms <ms>]\n"
     "       scada-tagd --help\n"
     "\n"
     "Creates the shared-memory tag database from the tag-set file and watches\n"
@@ -70,6 +71,15 @@ constexpr std::string_view USAGE =
     "the retain directory when they changed, at most once per retain\n"
     "interval; a tag marked retain_now within 1 s of its change; all of them\n"
     "on a clean stop. A file that fails its checks is ignored and logged.\n"
+    "Every 60 s, and on a clean stop, it writes .alive in the retain\n"
+    "directory: when it last saw each process alive, so that a bound on\n"
+    "the age of a restored value judges how long its process was down.\n"
+    "\n"
+    "Clock: at its first start in a boot, with the clock not synchronised,\n"
+    "it waits for the clock before it creates the generation, at most\n"
+    "--clock-wait-ms. If the clock is still not synchronised, it logs a\n"
+    "warning and goes on: a value with an age bound from another boot is\n"
+    "then restored BAD, and stays on file.\n"
     "\n"
     "Generation change: the generation that was current is set to\n"
     "RETIRING. Once the process of an owner has left it, that owner's\n"
@@ -93,6 +103,9 @@ constexpr std::string_view USAGE =
     "                          Shortest time between two writes of the\n"
     "                          retained values of one owner, 100 to\n"
     "                          3600000. Default: 5000\n"
+    "  --clock-wait-ms <ms>    Longest wait for the clock to be synchronised\n"
+    "                          at the first start in a boot, 0 to 600000;\n"
+    "                          0: no wait. Default: 30000\n"
     "  --help                  Show this text and exit.\n"
     "\n"
     "Signals:\n"
@@ -139,6 +152,7 @@ struct Options {
     std::string base_dir{scada::tag::DEFAULT_BASE_DIR};
     std::string retain_dir{scada::tag::DEFAULT_RETAIN_DIR_PATH};
     std::uint32_t retain_interval_ms = scada::tag::DEFAULT_RETAIN_INTERVAL_MS;
+    std::uint32_t clock_wait_ms = scada::tag::DEFAULT_CLOCK_WAIT_MS;
     bool help = false;
 };
 
@@ -155,6 +169,18 @@ std::optional<std::uint32_t> parse_interval(std::string_view text) noexcept {
     return value;
 }
 
+// A whole number of milliseconds from 0 to MAX_CLOCK_WAIT_MS, or nothing.
+std::optional<std::uint32_t> parse_clock_wait(std::string_view text) noexcept {
+    std::uint32_t value = 0;
+    const char* const end = text.data() + text.size();
+    const auto [last, error] = std::from_chars(text.data(), end, value);
+    if (error != std::errc() || last != end ||
+        value > scada::tag::MAX_CLOCK_WAIT_MS) {
+        return std::nullopt;
+    }
+    return value;
+}
+
 // Parses the command line. Nothing if it is not valid.
 std::optional<Options> parse_options(std::span<const std::string_view> args) {
     Options options;
@@ -162,6 +188,7 @@ std::optional<Options> parse_options(std::span<const std::string_view> args) {
     bool base_dir_given = false;
     bool retain_dir_given = false;
     bool interval_given = false;
+    bool clock_wait_given = false;
     if (args.size() == 1 && args.front() == "--help") {
         options.help = true;
         return options;
@@ -193,6 +220,13 @@ std::optional<Options> parse_options(std::span<const std::string_view> args) {
             }
             options.retain_interval_ms = *interval;
             interval_given = true;
+        } else if (arg == "--clock-wait-ms" && !clock_wait_given) {
+            const std::optional<std::uint32_t> wait = parse_clock_wait(value);
+            if (!wait.has_value()) {
+                return std::nullopt;
+            }
+            options.clock_wait_ms = *wait;
+            clock_wait_given = true;
         } else {
             return std::nullopt;
         }
@@ -494,7 +528,8 @@ int start(const Options& options, std::ostream& err, const RunHooks& hooks) {
                                .tagd_uid = ::geteuid(),
                                .retain_dir = options.retain_dir,
                                .retain_interval_ms = options.retain_interval_ms,
-                               .retain_file_ops = hooks.retain_file_ops},
+                               .retain_file_ops = hooks.retain_file_ops,
+                               .clock_wait_ms = options.clock_wait_ms},
                               detail, failure);
     if (!host.ok()) {
         if (failure == scada::tag::HostStartFailure::RETAIN_DIRECTORY) {
@@ -523,6 +558,7 @@ int start(const Options& options, std::ostream& err, const RunHooks& hooks) {
     for (const std::string& note : host.value().notes()) {
         logger.value().log(LogLevel::NOTICE, note);
     }
+    log_clock_wait(logger.value(), host.value().clock_wait());
     const std::string generation = std::to_string(host.value().generation());
     logger.value().log(
         LogLevel::NOTICE,

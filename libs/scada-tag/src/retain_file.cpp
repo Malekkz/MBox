@@ -1,5 +1,6 @@
 #include "retain_file.h"
 
+#include "byte_codec.h"
 #include "crc32.h"
 #include "region_file.h"
 
@@ -37,9 +38,12 @@ namespace scada::tag {
 
 namespace {
 
-constexpr std::size_t BITS_PER_BYTE = 8;
+using codec::put;
+using codec::put_text;
+using codec::put_zeros;
+using codec::Reader;
+
 constexpr std::size_t RECORD_ALIGNMENT = 8;
-constexpr std::uint64_t LOW_BYTE = 0xFFU;
 constexpr mode_t RETAIN_FILE_MODE = 0640;
 constexpr mode_t CREATION_MODE = 0600;
 constexpr std::size_t READ_CHUNK = std::size_t{64} * 1024;
@@ -67,79 +71,6 @@ constexpr std::size_t BOOT_ID_TEXT = 36;  // 32 hexadecimal digits, 4 dashes
 constexpr unsigned HEX_BASE = 16;
 constexpr unsigned HEX_LETTER = 10;
 
-// Appends `value` to `out`, little-endian.
-template <typename Unsigned>
-void put(std::vector<std::byte>& out, Unsigned value) {
-    for (std::size_t i = 0; i < sizeof(Unsigned); ++i) {
-        out.push_back(static_cast<std::byte>(
-            (static_cast<std::uint64_t>(value) >> (i * BITS_PER_BYTE)) &
-            LOW_BYTE));
-    }
-}
-
-void put_text(std::vector<std::byte>& out, std::string_view text) {
-    for (const char character : text) {
-        out.push_back(static_cast<std::byte>(character));
-    }
-}
-
-void put_zeros(std::vector<std::byte>& out, std::size_t count) {
-    out.insert(out.end(), count, std::byte{0});
-}
-
-// Reads integers little-endian; every read is checked against what is left.
-class Reader {
-public:
-    explicit Reader(std::span<const std::byte> bytes) noexcept
-        : bytes_(bytes) {}
-
-    template <typename Unsigned>
-    [[nodiscard]] bool get(Unsigned& value) noexcept {
-        if (bytes_.size() - position_ < sizeof(Unsigned)) {
-            return false;
-        }
-        std::uint64_t result = 0;
-        for (std::size_t i = 0; i < sizeof(Unsigned); ++i) {
-            result |= std::to_integer<std::uint64_t>(bytes_[position_ + i])
-                      << (i * BITS_PER_BYTE);
-        }
-        position_ += sizeof(Unsigned);
-        // In range: built from sizeof(Unsigned) bytes.
-        value = static_cast<Unsigned>(result);
-        return true;
-    }
-
-    [[nodiscard]] bool get_text(std::size_t length, std::string& text) {
-        if (bytes_.size() - position_ < length) {
-            return false;
-        }
-        text.clear();
-        for (const std::byte byte : bytes_.subspan(position_, length)) {
-            text.push_back(
-                static_cast<char>(std::to_integer<unsigned char>(byte)));
-        }
-        position_ += length;
-        return true;
-    }
-
-    // True if the next `count` bytes are there and all zero.
-    [[nodiscard]] bool skip_zeros(std::size_t count) noexcept {
-        if (bytes_.size() - position_ < count) {
-            return false;
-        }
-        const auto part = bytes_.subspan(position_, count);
-        position_ += count;
-        return std::ranges::all_of(
-            part, [](std::byte byte) { return byte == std::byte{0}; });
-    }
-
-    [[nodiscard]] std::size_t position() const noexcept { return position_; }
-
-private:
-    std::span<const std::byte> bytes_;
-    std::size_t position_ = 0;
-};
-
 bool retainable(TagType type) noexcept {
     return type == TagType::BOOL || type == TagType::INT64 ||
            type == TagType::UINT64 || type == TagType::FLOAT64;
@@ -150,8 +81,12 @@ Status corrupt(std::string& detail, std::string what) {
     return {StatusCode::DATA_CORRUPT, "the retain file is not valid"};
 }
 
-// True if `entry` is ".tmp.<owner>.bin.<digits>" for some owner name.
+// True if `entry` is ".tmp.<owner>.bin.<digits>" for some owner name, or
+// ".tmp.alive.<digits>", the temporary of the alive file.
 bool is_retain_temporary(std::string_view entry) noexcept {
+    if (is_temporary_name_of(entry, ALIVE_TEMPORARY_STEM)) {
+        return true;
+    }
     if (!entry.starts_with(TEMPORARY_PREFIX)) {
         return false;
     }
@@ -490,9 +425,11 @@ Result<RetainFile> decode_retain_file(std::span<const std::byte> bytes,
     return file;
 }
 
-Result<RetainFile> read_retain_file(int dir_fd, std::string_view name,
-                                    std::uint32_t tagd_uid,
-                                    std::string& detail) {
+Result<std::vector<std::byte>> read_owned_file(int dir_fd,
+                                               std::string_view name,
+                                               std::uint32_t tagd_uid,
+                                               std::size_t max_bytes,
+                                               std::string& detail) {
     const std::string file_name(name);
     const Fd file = open_at(dir_fd, file_name,
                             O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
@@ -500,23 +437,23 @@ Result<RetainFile> read_retain_file(int dir_fd, std::string_view name,
         const int error = errno;
         detail = "cannot open " + file_name + ": " + errno_text(error);
         if (error == ENOENT) {
-            return Status(StatusCode::NOT_FOUND, "there is no retain file");
+            return Status(StatusCode::NOT_FOUND, "there is no such file");
         }
         if (error == ELOOP) {
             return corrupt(detail, file_name + " is a symbolic link");
         }
-        return Status(StatusCode::IO_ERROR, "cannot open the retain file");
+        return Status(StatusCode::IO_ERROR, "cannot open the file");
     }
     struct stat info {};
     if (::fstat(file.get(), &info) != 0) {
         detail = "cannot examine " + file_name + ": " + errno_text(errno);
-        return Status(StatusCode::IO_ERROR, "cannot examine the retain file");
+        return Status(StatusCode::IO_ERROR, "cannot examine the file");
     }
     if (!S_ISREG(info.st_mode) || info.st_size < 0 ||
-        static_cast<std::uint64_t>(info.st_size) > MAX_RETAIN_FILE_BYTES) {
+        static_cast<std::uint64_t>(info.st_size) > max_bytes) {
         return corrupt(detail,
                        file_name + " is not a regular file of at most " +
-                           std::to_string(MAX_RETAIN_FILE_BYTES) + " bytes");
+                           std::to_string(max_bytes) + " bytes");
     }
     // A second name is a hard link someone made; the file may then change
     // under another name (decision D-45).
@@ -527,10 +464,10 @@ Result<RetainFile> read_retain_file(int dir_fd, std::string_view name,
         detail =
             file_name + " is not owned by user " + std::to_string(tagd_uid);
         return Status(StatusCode::PERMISSION_DENIED,
-                      "the retain file has the wrong owner");
+                      "the file has the wrong owner");
     }
     std::vector<std::byte> bytes;
-    // In range: at most MAX_RETAIN_FILE_BYTES, checked above.
+    // In range: at most `max_bytes`, checked above.
     bytes.reserve(static_cast<std::size_t>(info.st_size));
     std::vector<std::byte> chunk(READ_CHUNK);
     for (;;) {
@@ -540,7 +477,7 @@ Result<RetainFile> read_retain_file(int dir_fd, std::string_view name,
         }
         if (got < 0) {
             detail = "cannot read " + file_name + ": " + errno_text(errno);
-            return Status(StatusCode::IO_ERROR, "cannot read the retain file");
+            return Status(StatusCode::IO_ERROR, "cannot read the file");
         }
         if (got == 0) {
             break;
@@ -550,13 +487,24 @@ Result<RetainFile> read_retain_file(int dir_fd, std::string_view name,
             static_cast<std::size_t>(got));
         bytes.insert(bytes.end(), part.begin(), part.end());
         // The file may have grown since fstat.
-        if (bytes.size() > MAX_RETAIN_FILE_BYTES) {
+        if (bytes.size() > max_bytes) {
             return corrupt(detail, file_name + " is too large");
         }
     }
-    Result<RetainFile> decoded = decode_retain_file(bytes, detail);
+    return bytes;
+}
+
+Result<RetainFile> read_retain_file(int dir_fd, std::string_view name,
+                                    std::uint32_t tagd_uid,
+                                    std::string& detail) {
+    const Result<std::vector<std::byte>> bytes = read_owned_file(
+        dir_fd, name, tagd_uid, MAX_RETAIN_FILE_BYTES, detail);
+    if (!bytes.ok()) {
+        return bytes.status();
+    }
+    Result<RetainFile> decoded = decode_retain_file(bytes.value(), detail);
     if (!decoded.ok()) {
-        detail = file_name + ": " + detail;
+        detail = std::string(name) + ": " + detail;
     }
     return decoded;
 }
@@ -623,6 +571,10 @@ public:
 
 }  // namespace
 
+RetainClockSample RetainFileOps::clock_now() noexcept {
+    return retain_clock_now();
+}
+
 RetainFileOps& system_retain_file_ops() noexcept {
     // One stateless object for the process; it holds nothing that changes.
     static SystemFileOps
@@ -638,7 +590,14 @@ Status write_retain_file(int dir_fd, std::string_view owner,
         return bytes.status();
     }
     const std::string name = retain_file_name(owner);
-    const std::string temporary = temporary_name(name, ::getpid());
+    return write_file_atomically(dir_fd, name, temporary_name(name, ::getpid()),
+                                 bytes.value(), detail, ops);
+}
+
+Status write_file_atomically(int dir_fd, const std::string& name,
+                             const std::string& temporary,
+                             std::span<const std::byte> bytes,
+                             std::string& detail, RetainFileOps& ops) {
     // A temporary file of this process id is one this process left.
     static_cast<void>(ops.unlink(dir_fd, temporary));
     std::unique_ptr<RetainWriteFile> out;
@@ -660,7 +619,7 @@ Status write_retain_file(int dir_fd, std::string_view owner,
     if (const int error = out->set_mode(RETAIN_FILE_MODE); error != 0) {
         return fail("cannot set the mode of", error);
     }
-    std::span<const std::byte> left(bytes.value());
+    std::span<const std::byte> left(bytes);
     while (!left.empty()) {
         std::size_t written = 0;
         const int error = out->write(left, written);

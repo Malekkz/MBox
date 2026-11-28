@@ -37,6 +37,9 @@ using scada::tag::RetainWriteFile;
 // exit; only a broken stop ever reaches it.
 constexpr std::chrono::seconds HANG_LIMIT{120};
 
+// The start of the temporary of the alive file, ".tmp.alive.<pid>".
+constexpr std::string_view ALIVE_TEMPORARY = ".tmp.alive.";
+
 // A retain file whose fsync hangs.
 class HangingFile final : public RetainWriteFile {
 public:
@@ -66,14 +69,17 @@ private:
     std::condition_variable never_;
 };
 
-// The system's calls, with a HangingFile around every file created.
+// The system's calls, with a HangingFile around every retain file created.
+// The alive file (decision D-150) is written as usual: it is no retain file.
 class HangingOps final : public RetainFileOps {
 public:
     int create(int dir_fd, const std::string& name,
                std::unique_ptr<RetainWriteFile>& out) override {
         std::unique_ptr<RetainWriteFile> file;
         const int error = system().create(dir_fd, name, file);
-        if (error == 0) {
+        if (error == 0 && name.starts_with(ALIVE_TEMPORARY)) {
+            out = std::move(file);
+        } else if (error == 0) {
             out = std::make_unique<HangingFile>(std::move(file));
         }
         return error;

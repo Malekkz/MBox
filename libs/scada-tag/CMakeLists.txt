@@ -1,5 +1,6 @@
 scada_add_library(scada-tag
   SOURCES
+    src/alive_file.cpp
     src/attachment.cpp
     src/c_api.cpp
     src/change_ring.cpp

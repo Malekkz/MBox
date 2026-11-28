@@ -25,6 +25,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
+#include <time.h>  // NOLINT(modernize-deprecated-headers): clock_nanosleep is declared here, not in <ctime>
 #include <unistd.h>
 
 #include <algorithm>
@@ -578,6 +579,9 @@ public:
     [[nodiscard]] std::uint32_t heartbeat_check_ms() const noexcept {
         return heartbeat_check_ms_;
     }
+    [[nodiscard]] const ClockWait& clock_wait() const noexcept {
+        return clock_wait_;
+    }
     [[nodiscard]] std::uint32_t heartbeat_timeout_ms() const noexcept {
         return heartbeat_timeout_ms_;
     }
@@ -615,6 +619,11 @@ private:
     // header of the generation.
     void describe(const TagSet& tag_set, const ResolvedTagSet& resolved,
                   std::span<const std::byte> image);
+
+    // Contract 1.2, section 3.4 (decision D-150): at the first start in a
+    // boot with the clock not synchronised, waits at most
+    // `options.clock_wait_ms` for it.
+    void wait_for_clock(const HostOptions& options);
 
     // Attaches `proc.tagd`, sets it RUNNING and writes the first heartbeat.
     [[nodiscard]] Status attach_own_region(std::string& detail);
@@ -670,6 +679,9 @@ private:
     std::unique_ptr<RetainKeeper> keeper_;
     // What `start` did to retained values, reported by the first check.
     CheckReport start_report_;
+    // The file system calls and clocks of the retain writer; borrowed.
+    RetainFileOps* ops_ = nullptr;
+    ClockWait clock_wait_;
 };
 
 void GenerationHost::Impl::describe(const TagSet& tag_set,
@@ -838,6 +850,12 @@ Status GenerationHost::Impl::open_generation(
     if (!room.ok()) {
         return room;
     }
+    // Decision D-150: the processes alive in the generation `current` names
+    // now are stamped before it is switched, for their restores in the new
+    // one.
+    if (current.has_value()) {
+        keeper_->stamp_before_switch(base_.get(), *current, start_report_);
+    }
     Result<OpenGeneration> created = create_generation(
         base_.get(), highest.value() + 1, tag_set, resolved, tagd_uid_, detail);
     if (!created.ok()) {
@@ -848,6 +866,33 @@ Status GenerationHost::Impl::open_generation(
         retire(base_.get(), *current, tagd_uid_, notes_);
     }
     return {};
+}
+
+void GenerationHost::Impl::wait_for_clock(const HostOptions& options) {
+    if (options.clock_wait_ms == 0 || !keeper_->persists()) {
+        return;
+    }
+    RetainClockSample clock = ops_->clock_now();
+    // A start after the first in this boot does not wait: the clock it
+    // found then is the one the processes restore with.
+    if (clock.clock_synced || keeper_->alive_file_of_boot(clock.boot_id)) {
+        return;
+    }
+    clock_wait_.waited = true;
+    const std::int64_t started = ops_->now_mono_ns();
+    const std::int64_t limit =
+        std::int64_t{std::min(options.clock_wait_ms, MAX_CLOCK_WAIT_MS)} *
+        NANOSECONDS_PER_MS;
+    while (!clock.clock_synced && ops_->now_mono_ns() - started < limit) {
+        timespec pause{};
+        pause.tv_nsec = CLOCK_WAIT_POLL_NS;
+        static_cast<void>(
+            ::clock_nanosleep(CLOCK_MONOTONIC, 0, &pause, nullptr));
+        clock = ops_->clock_now();
+    }
+    clock_wait_.synced = clock.clock_synced;
+    clock_wait_.waited_ms =
+        (ops_->now_mono_ns() - started) / NANOSECONDS_PER_MS;
 }
 
 Status GenerationHost::Impl::attach_own_region(std::string& detail) {
@@ -910,16 +955,19 @@ Result<std::unique_ptr<GenerationHost::Impl>> GenerationHost::Impl::start(
     if (!hash.ok()) {
         return hash.status();
     }
+    impl->ops_ = options.retain_file_ops != nullptr ? options.retain_file_ops
+                                                    : &system_retain_file_ops();
     Result<std::unique_ptr<RetainKeeper>> keeper = RetainKeeper::open(
         options.retain_dir, options.tagd_uid, impl->base_.get(),
-        options.retain_interval_ms, hash.value(), detail,
-        options.retain_file_ops != nullptr ? *options.retain_file_ops
-                                           : system_retain_file_ops());
+        options.retain_interval_ms, hash.value(), detail, *impl->ops_,
+        options.alive_period_ns > 0 ? options.alive_period_ns
+                                    : ALIVE_PERIOD_NS);
     if (!keeper.ok()) {
         failure = HostStartFailure::RETAIN_DIRECTORY;
         return keeper.status();
     }
     impl->keeper_ = std::move(keeper).value();
+    impl->wait_for_clock(options);
     // Until scada-tagd says its loop period, the check interval of the set
     // bounds it (decision D-62).
     impl->keeper_->set_check_period(std::int64_t{tag_set.heartbeat_check_ms} *
@@ -978,6 +1026,10 @@ Status GenerationHost::Impl::watch_generations(std::string& detail) {
 
 CheckReport GenerationHost::Impl::check(std::int64_t now_mono_ns) {
     CheckReport report;
+    // Decision D-150: the clocks at the start of the check, so that a stamp
+    // is never later than the moment its process was seen alive.
+    const RetainClockSample sample = ops_->clock_now();
+    std::vector<std::string> alive;
     // A new generation starts with these flags at 1 (D-38): a process that
     // has not attached is no change and needs its own record.
     const bool list_missing = !checked_ && !reused_;
@@ -990,6 +1042,9 @@ CheckReport GenerationHost::Impl::check(std::int64_t now_mono_ns) {
                                      peer.heartbeat_timeout_ms, now_mono_ns);
         const bool down = reason != DownReason::NONE;
         peer.down = down;
+        if (!down) {
+            alive.push_back(peer.region.process);
+        }
         std::uint32_t& flag = down_flag(peer);
         // Relaxed load: this process is the only writer of the flag.
         const bool changed =
@@ -1011,7 +1066,7 @@ CheckReport GenerationHost::Impl::check(std::int64_t now_mono_ns) {
         judge_queue(queue, report);
     }
     sweep(report);
-    keeper_->check(base_.get(), now_mono_ns, report);
+    keeper_->check(base_.get(), now_mono_ns, report, sample, alive);
     if (!start_report_.retain_written.empty() ||
         !start_report_.retain_problems.empty()) {
         report.retain_written.insert(report.retain_written.begin(),
@@ -1269,6 +1324,10 @@ bool GenerationHost::reused() const noexcept {
 
 const std::vector<std::string>& GenerationHost::notes() const noexcept {
     return impl_->notes();
+}
+
+const ClockWait& GenerationHost::clock_wait() const noexcept {
+    return impl_->clock_wait();
 }
 
 std::uint32_t GenerationHost::heartbeat_check_ms() const noexcept {

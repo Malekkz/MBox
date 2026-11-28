@@ -167,6 +167,14 @@ void RetainWriter::submit(const std::string& owner, RetainFile file,
     changed_.notify_all();
 }
 
+void RetainWriter::submit_alive(AliveFile file) {
+    {
+        const std::scoped_lock lock(mutex_);
+        alive_ = std::move(file);
+    }
+    changed_.notify_all();
+}
+
 void RetainWriter::submit_removal(std::vector<std::string> names) {
     {
         const std::scoped_lock lock(mutex_);
@@ -195,7 +203,8 @@ std::uint64_t RetainWriter::lost() const {
 bool RetainWriter::wait_idle(std::chrono::milliseconds limit) {
     std::unique_lock lock(mutex_);
     return changed_.wait_for(lock, limit, [this] {
-        return waiting_.empty() && removals_.empty() && !busy_;
+        return waiting_.empty() && removals_.empty() && !alive_.has_value() &&
+               !busy_;
     });
 }
 
@@ -220,7 +229,8 @@ void RetainWriter::run(const std::stop_token& stop) {
     std::unique_lock lock(mutex_);
     for (;;) {
         const bool ready = changed_.wait(lock, stop, [this] {
-            return !waiting_.empty() || !removals_.empty();
+            return !waiting_.empty() || !removals_.empty() ||
+                   alive_.has_value();
         });
         if (!ready || stop.stop_requested()) {
             return;
@@ -228,8 +238,13 @@ void RetainWriter::run(const std::stop_token& stop) {
         const std::vector<std::string> removals = std::move(removals_);
         removals_.clear();
         std::optional<decltype(waiting_)::node_type> job;
-        if (removals.empty()) {
+        // Decision D-150: the alive file only when no retain file waits.
+        std::optional<AliveFile> alive;
+        if (removals.empty() && !waiting_.empty()) {
             job = waiting_.extract(waiting_.begin());
+        } else if (removals.empty()) {
+            alive = std::move(alive_);
+            alive_.reset();
         }
         busy_ = true;
         try {
@@ -253,6 +268,13 @@ void RetainWriter::run(const std::stop_token& stop) {
                                       done.detail, ops_)
                         .ok();
                 done.took_ns = ops_.now_mono_ns() - job->mapped().submitted_ns;
+            } else if (alive.has_value()) {
+                done.alive = true;
+                done.written_time_ns = alive->written.written_time_ns;
+                const std::int64_t started = ops_.now_mono_ns();
+                done.written =
+                    write_alive_file(dir_fd_, *alive, done.detail, ops_).ok();
+                done.took_ns = ops_.now_mono_ns() - started;
             } else {
                 done = remove_files(removals);
             }
@@ -279,13 +301,33 @@ void RetainWriter::run(const std::stop_token& stop) {
 
 RetainKeeper::RetainKeeper(Key /*key*/, Fd directory, std::uint32_t tagd_uid,
                            std::int64_t interval_ns,
-                           const ConfigHash& config_hash, RetainFileOps& ops)
+                           const ConfigHash& config_hash, RetainFileOps& ops,
+                           std::int64_t alive_period_ns)
     : directory_(std::move(directory)),
+      ops_(ops),
+      alive_(alive_period_ns),
       tagd_uid_(tagd_uid),
       interval_ns_(interval_ns),
       config_hash_(config_hash) {
     if (directory_.valid()) {
         writer_ = std::make_unique<RetainWriter>(directory_.get(), ops);
+        // Decision D-150: the stamps of the previous run are carried until
+        // their processes are seen alive. A file that cannot be read starts
+        // an empty table; the processes then fall back to the age of their
+        // retain files.
+        std::string detail;
+        const Result<AliveFile> found =
+            read_alive_file(directory_.get(), tagd_uid_, detail);
+        if (found.ok()) {
+            alive_.load(found.value());
+            alive_loaded_boot_ = found.value().written.boot_id;
+        } else if (found.status().code() != StatusCode::NOT_FOUND) {
+            pending_problems_.push_back({std::string(ALIVE_FILE_NAME),
+                                         "ignored: " + detail,
+                                         RetainProblemKind::FILE_REJECTED,
+                                         {},
+                                         {}});
+        }
     }
 }
 
@@ -294,7 +336,7 @@ RetainKeeper::~RetainKeeper() = default;
 Result<std::unique_ptr<RetainKeeper>> RetainKeeper::open(
     const std::string& retain_dir, std::uint32_t tagd_uid, int base_fd,
     std::uint32_t interval_ms, const ConfigHash& config_hash,
-    std::string& detail, RetainFileOps& ops) {
+    std::string& detail, RetainFileOps& ops, std::int64_t alive_period_ns) {
     Fd directory;
     if (!retain_dir.empty()) {
         Result<Fd> opened =
@@ -307,7 +349,7 @@ Result<std::unique_ptr<RetainKeeper>> RetainKeeper::open(
     }
     return std::make_unique<RetainKeeper>(Key{}, std::move(directory), tagd_uid,
                                           std::int64_t{interval_ms} * NS_PER_MS,
-                                          config_hash, ops);
+                                          config_hash, ops, alive_period_ns);
 }
 
 void RetainKeeper::describe(Watched& watched, bool retired,
@@ -504,13 +546,19 @@ bool RetainKeeper::read_owner(const Watched& watched,
     }
     const std::span<std::byte> tags =
         watched.peers->bytes(watched.peers->tags_slot(owner.index));
+    const bool current = &watched == current_.get();
     if (tags.empty()) {
+        if (current) {
+            states_[owner.name].region_ready = false;
+        }
         return false;
     }
     OwnerState& state = states_[owner.name];
     // Restored values this keeper does not have as they are on file.
     std::vector<RetainedTag> restored_tags;
     std::vector<RecordCopy> restored_copies;
+    // Decision D-150: the tags whose record is BAD with RESTORED.
+    std::vector<std::string_view> restored_bad;
     for (const RetainedTag& tag : owner.tags) {
         const std::size_t offset =
             sizeof(RegionHeader) + (std::size_t{tag.slot} * sizeof(TagRecord));
@@ -533,6 +581,9 @@ bool RetainKeeper::read_owner(const Watched& watched,
             forget(state, tag);
             continue;
         }
+        if (bound_restore(copy, tag.type)) {
+            restored_bad.push_back(tag.name);
+        }
         if (!holds_value(copy, tag.type) && !bound_restore(copy, tag.type)) {
             // NOT_INIT: the owner has not written the tag in this life, for
             // example because its restore failed; nothing learned, the
@@ -546,6 +597,13 @@ bool RetainKeeper::read_owner(const Watched& watched,
     }
     if (!restored_tags.empty()) {
         note_restores(owner.name, restored_tags, restored_copies);
+    }
+    if (current) {
+        // Kept: what is still on file after the records were judged.
+        state.region_ready = true;
+        state.tripped = std::ranges::any_of(
+            restored_bad,
+            [&state](std::string_view name) { return state.values.contains(name); });
     }
     return true;
 }
@@ -723,7 +781,7 @@ RetainStamp RetainKeeper::file_stamp(const OwnerState& state) {
     if (!kept.empty()) {
         return oldest_stamp(kept);
     }
-    const RetainClockSample clock = retain_clock_now();
+    const RetainClockSample clock = ops_.clock_now();
     return {.written_time_ns = clock.realtime_ns,
             .written_boottime_ns = clock.boottime_ns,
             .boot_id = clock.boot_id,
@@ -808,6 +866,10 @@ void RetainKeeper::collect(std::int64_t now_mono_ns, CheckReport& report) {
         // A result the writer could not record: every file waited for is
         // taken as failed and written again.
         writer_lost_ = lost;
+        if (alive_pending_) {
+            alive_pending_ = false;
+            alive_.failed();
+        }
         for (auto& [name, state] : states_) {
             if (state.done_token != state.token) {
                 state.done_token = state.token;
@@ -816,6 +878,10 @@ void RetainKeeper::collect(std::int64_t now_mono_ns, CheckReport& report) {
         }
     }
     for (const RetainWriter::Done& done : writer_->take_done()) {
+        if (done.alive) {
+            note_alive_done(done, report);
+            continue;
+        }
         if (done.removal) {
             report.retain_files_removed.insert(
                 report.retain_files_removed.end(), done.removed.begin(),
@@ -1236,7 +1302,8 @@ void RetainKeeper::finish_now(int base_fd, std::uint64_t generation,
 }
 
 void RetainKeeper::check(int base_fd, std::int64_t now_mono_ns,
-                         CheckReport& report) {
+                         CheckReport& report, const RetainClockSample& sample,
+                         std::span<const std::string> alive) {
     report.retain_problems.insert(report.retain_problems.end(),
                                   pending_problems_.begin(),
                                   pending_problems_.end());
@@ -1301,6 +1368,140 @@ void RetainKeeper::check(int base_fd, std::int64_t now_mono_ns,
     last_check_mono_ns_ = now_mono_ns;
     remove_done(base_fd, now_mono_ns, report);
     remove_files_of_gone_owners();
+    if (persists()) {
+        keep_alive(now_mono_ns, sample, alive);
+    }
+}
+
+void RetainKeeper::keep_alive(std::int64_t now_mono_ns,
+                              const RetainClockSample& sample,
+                              std::span<const std::string> alive) {
+    alive_last_check_.clear();
+    // Decision D-150: a process is stamped only once every `tags` region of
+    // its owners with RETAIN tags is ready, so that the stamp of a process
+    // that is restoring cannot come before its restore read the file.
+    const auto ready = [this](std::string_view process, bool& tripped) {
+        tripped = false;
+        if (current_ == nullptr) {
+            return true;
+        }
+        const HeaderContents& contents = current_->header->contents();
+        for (const WatchedOwner& owner : current_->owners) {
+            if (owner.process_index >= contents.processes.size() ||
+                contents.processes[owner.process_index].name != process) {
+                continue;
+            }
+            const auto state = states_.find(owner.name);
+            if (state == states_.end() || !state->second.region_ready) {
+                return false;
+            }
+            tripped = tripped || state->second.tripped;
+        }
+        return true;
+    };
+    for (const std::string& process : alive) {
+        bool tripped = false;
+        if (ready(process, tripped)) {
+            alive_.see(process, sample, tripped);
+            alive_last_check_.push_back(process);
+        }
+    }
+    // A process still alive in a retired generation is alive (decision
+    // D-150); what its owners hold there is not judged, so TRIPPED stays.
+    for (const std::unique_ptr<Watched>& watched : retired_) {
+        for (WatchedProcess& process : watched->processes) {
+            if (std::ranges::find(alive, process.region.process) !=
+                    alive.end() ||
+                process.probe.observe(watched->dir_fd, process.region,
+                                      process.heartbeat_timeout_ms,
+                                      now_mono_ns) != DownReason::NONE) {
+                continue;
+            }
+            const AliveEntry* known = alive_.find(process.region.process);
+            alive_.see(process.region.process, sample,
+                       known != nullptr && known->tripped);
+            alive_last_check_.push_back(process.region.process);
+        }
+    }
+    if (!alive_pending_ && alive_.due(now_mono_ns)) {
+        submit_alive(now_mono_ns);
+    }
+}
+
+void RetainKeeper::submit_alive(std::int64_t now_mono_ns) {
+    // Decision D-150: a process that is in no watched generation is
+    // dropped; the others are kept, also those not yet seen alive.
+    alive_.keep_only([this](std::string_view process) {
+        const auto listed = [process](const Watched& watched) {
+            if (watched.header == nullptr) {
+                return false;
+            }
+            return std::ranges::any_of(
+                watched.header->contents().processes,
+                [process](const ProcessInfo& info) {
+                    return info.name == process;
+                });
+        };
+        return (current_ != nullptr && listed(*current_)) ||
+               std::ranges::any_of(retired_,
+                                   [&listed](const auto& watched) {
+                                       return listed(*watched);
+                                   });
+    });
+    writer_->submit_alive(alive_.file(ops_.clock_now()));
+    alive_.submitted(now_mono_ns);
+    alive_pending_ = true;
+}
+
+void RetainKeeper::note_alive_done(const RetainWriter::Done& done,
+                                   CheckReport& report) {
+    alive_pending_ = false;
+    if (done.written) {
+        alive_failing_ = false;
+        return;
+    }
+    // Decision D-150: never fatal; tried again a period after the last
+    // hand-over, and reported once until a write succeeds.
+    alive_.failed();
+    ++alive_failures_;
+    if (!alive_failing_) {
+        alive_failing_ = true;
+        report.retain_problems.push_back(
+            {std::string(ALIVE_FILE_NAME),
+             "cannot write: " + done.detail + " (failures since start: " +
+                 std::to_string(alive_failures_) + ")",
+             RetainProblemKind::ALIVE_WRITE_FAILED,
+             {},
+             {}});
+    }
+}
+
+void RetainKeeper::stamp_before_switch(int base_fd, std::uint64_t generation,
+                                       CheckReport& report) {
+    if (!persists()) {
+        return;
+    }
+    const RetainClockSample sample = ops_.clock_now();
+    const std::int64_t now = ops_.now_mono_ns();
+    static_cast<void>(watch_retired(base_fd, generation, now));
+    const std::unique_ptr<Watched> watched = std::move(retired_.back());
+    retired_.pop_back();
+    for (WatchedProcess& process : watched->processes) {
+        if (process.probe.observe(watched->dir_fd, process.region,
+                                  process.heartbeat_timeout_ms,
+                                  now) == DownReason::NONE) {
+            const AliveEntry* known = alive_.find(process.region.process);
+            alive_.see(process.region.process, sample,
+                       known != nullptr && known->tripped);
+        }
+    }
+    // Not `submit_alive`: no generation is watched yet, and every entry is
+    // kept until the first check.
+    writer_->submit_alive(alive_.file(ops_.clock_now()));
+    alive_.submitted(now);
+    alive_pending_ = true;
+    wait_bounded(report);
+    collect(now, report);
 }
 
 void RetainKeeper::flush(CheckReport& report) {
@@ -1318,6 +1519,18 @@ void RetainKeeper::flush(CheckReport& report) {
     }
     wait_bounded(report);
     collect(now, report);
+    // Decision D-150: after the owner files, the processes the last check
+    // found alive are stamped with the clocks of the stop.
+    if (!report.retain_writer_bound_reached) {
+        const RetainClockSample sample = ops_.clock_now();
+        for (const std::string& process : alive_last_check_) {
+            const AliveEntry* known = alive_.find(process);
+            alive_.see(process, sample, known != nullptr && known->tripped);
+        }
+        submit_alive(now);
+        wait_bounded(report);
+        collect(now, report);
+    }
     // Review E2 of #93: the names that fit one log value, and the count.
     std::string unsaved;
     std::size_t count = 0;

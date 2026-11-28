@@ -6,6 +6,7 @@
 // interface of scada/tag/scada_tag.h is a thin layer over this class.
 // Private to libscada-tag.
 
+#include "alive_file.h"
 #include "header_view.h"
 #include "layout.h"
 #include "own_region.h"
@@ -34,6 +35,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace scada::tag {
@@ -59,6 +61,10 @@ struct AttachOptions {
     // is not used.
     // NOLINTNEXTLINE(readability-redundant-member-init): without it, GCC's -Wmissing-field-initializers flags every designated initializer that omits the field
     std::map<std::string, std::int64_t, std::less<>> retain_bounds = {};
+    // Tests only: the clocks the restore judges ages with. Empty:
+    // `retain_clock_now`.
+    // NOLINTNEXTLINE(readability-redundant-member-init): as above
+    std::function<RetainClockSample()> retain_clock = {};
 };
 
 // The process index of an observer, which is no process (section 11.4).
@@ -109,6 +115,9 @@ struct AttachmentStatus {
     // Age bounds of the attach that named no RETAIN tag of the process
     // (contract 1.1, section 13).
     std::uint32_t bounds_unused = 0;
+    // Values judged on the age of their retain file for want of a usable
+    // entry of the alive file (contract 1.2, section 12).
+    std::uint32_t alive_unusable = 0;
     // Retain files that failed their checks and were ignored.
     std::uint32_t files_rejected = 0;
     // Owners whose retained values were not restored because the retain
@@ -130,11 +139,21 @@ enum class RetainOrigin : std::uint8_t {
 };
 
 // What the restore did for one RETAIN tag (`Attachment::retain_info`).
+// The stamp that gave the age an age bound judges (contract 1.2, section
+// 12); the values of `scada_tag_retain_info_t.judged_by`.
+enum class JudgedBy : std::uint8_t {
+    NONE = 0,   // not restored
+    FILE = 1,   // the stamp of the retain file the value came from (D-59)
+    ALIVE = 2,  // the entry of the process in the alive file
+};
+
 struct RetainInfo {
     std::uint32_t handle = INVALID_HANDLE;
     RetainOrigin origin = RetainOrigin::NONE;
     std::int64_t written_time_ns = 0;       // of the file; 0 if not restored
     std::optional<std::int64_t> age_ns;     // nothing: unknown
+    JudgedBy judged_by = JudgedBy::NONE;
+    std::optional<std::int64_t> judged_age_ns;  // nothing: unknown
     Quality stored_quality = Quality::BAD;  // as on file; BAD if not restored
     bool final_wait_expired = false;
 };
@@ -717,6 +736,17 @@ private:
     // time of the restore as update time. Nothing is restored when the
     // retain directory or the file cannot be read.
     void restore_retained(std::span<std::byte> tags, std::size_t owner_index);
+    // Contract 1.2, section 12: reads the entry of this process in the alive
+    // file, before the `proc` region of this life can be seen alive, for
+    // the restores of this attach. Only if an owner of the process has a
+    // RETAIN tag.
+    void read_alive_entry();
+    // The age an age bound judges for a value restored from `source`
+    // (contract 1.2, section 12), and which stamp gave it.
+    [[nodiscard]] std::pair<JudgedBy, std::optional<std::int64_t>> judged_age(
+        const RetainedValue& value, const RetainSource& source,
+        std::optional<std::int64_t> file_age,
+        const RetainClockSample& clock);
     // The wait of `restore_retained` for FINAL files, `retain_fd` the
     // retain directory: for each tag of `wanted`, true if the wait ran out
     // before a FINAL file it needed came.
@@ -814,6 +844,11 @@ private:
     void settle_retain_bounds();
     std::uint32_t values_restored_ = 0;
     std::uint32_t ages_unknown_ = 0;
+    // Contract 1.2, section 12: the entry of this process in the alive file,
+    // read once at attach; nothing if there is no usable one.
+    std::optional<AliveEntry> alive_entry_;
+    std::uint32_t alive_unusable_ = 0;
+    std::function<RetainClockSample()> retain_clock_;
     std::uint32_t final_waits_expired_ = 0;
     // What the restore did for each RETAIN tag of a `tags` region this
     // attach created (decision D-59), sorted by handle.
