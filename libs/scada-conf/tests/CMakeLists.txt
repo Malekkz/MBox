@@ -50,6 +50,9 @@ scada_add_test(scada-conf-schema-limits-test KIND unit
 scada_add_test(scada-conf-limits-test KIND unit
   SOURCES limits_test.cpp
   DEPENDS scada::conf scada::test-support)
+scada_add_test(scada-conf-limits-past-test KIND unit
+  SOURCES limits_past_test.cpp
+  DEPENDS scada::conf scada::test-support)
 scada_add_test(scada-conf-checked-values-limits-test KIND unit
   SOURCES checked_values_limits_test.cpp
   DEPENDS scada::conf scada::test-support)
