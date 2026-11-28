@@ -14,6 +14,8 @@
 #include "scada/driver/identity.h"
 #include "scada/driver/plan.h"
 #include "scada/driver/point_rules.h"
+#include "scada/driver/raw_value.h"
+#include "scada/driver/tag_value.h"
 #include "scada/driver/timing.h"
 
 #include <cstdint>
@@ -57,6 +59,14 @@ struct CompiledPollGroup {
 // Point access (CS 4.7): a `wo` point is never read.
 enum class Access : std::uint8_t { RO = 1, RW, WO };
 
+// `write_limits` of a writable point (CS 7.2; DI 8.9): writes beyond them
+// are refused whatever their source; a write counts when its first byte is
+// sent. 0: no limit.
+struct WriteLimits {
+    std::int64_t min_interval_ns = 0;
+    std::uint64_t max_per_day = 0;  // a uint64 in CS (D-108)
+};
+
 struct CompiledPoint {
     std::string name;
     Access access = Access::RO;
@@ -64,7 +74,82 @@ struct CompiledPoint {
     // polled (`access: wo`, a report-only point).
     std::optional<std::uint32_t> poll_group;
     PointRules rules;
+    WriteLimits write_limits{};
     std::unique_ptr<ProtocolData> protocol;
+};
+
+// What a command on an output means (CS 7.2 `kind`; DI 8.3). `latch` is
+// reserved and compiled as SINGLE.
+enum class OutputKind : std::uint8_t {
+    SINGLE = 1,
+    DOUBLE,
+    SETPOINT,
+    STEP,
+    PULSE,
+    TRIGGER,
+};
+
+// The control model of an output (CS 7.2 `sbo`; DI 8.2 check 3).
+enum class ControlModel : std::uint8_t { DIRECT = 1, SBO };
+
+// One interval of an output's `limits.ranges`, both ends included, in
+// engineering units and in the target's tag type (PR 193 M1: a bound is
+// never rounded to a double).
+struct ValueRange {
+    TagValue lo{};
+    TagValue hi{};
+};
+
+// `limits` of an output (CS 7.2), in engineering units: a value must be
+// within `min` and `max`, and in one of `ranges` when there are any. Each
+// bound is in the target's tag type and compared exactly; a NaN bound
+// refuses every value (fail closed). `rate`, the most change per second,
+// is checked by the driver for AUTO and REMOTE requests, which do not pass
+// through `scada-cmd` (the lead's interim ruling, D-150); `release` is the
+// fail-safe slice's.
+struct OutputLimits {
+    // NOLINTBEGIN(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs them where a designated initializer leaves the member out
+    std::optional<TagValue> min{};
+    std::optional<TagValue> max{};
+    std::vector<ValueRange> ranges{};
+    std::optional<double> rate{};
+    // NOLINTEND(readability-redundant-member-init)
+};
+
+// The raw type of a write when the point gives one (CS 4.7 `write.type`):
+// both the kind and the width of the write come from it, not from the read
+// type (PR 193 S5).
+struct WriteType {
+    RawKind kind = RawKind::UNSIGNED;
+    std::uint8_t width = 0;
+};
+
+// The most writes per day a point may allow (PR 193 S2; on #136): the
+// limiter keeps one time per write it allows in a day.
+inline constexpr std::uint32_t MAX_WRITES_PER_DAY = 100'000;
+
+// An output of a device (CS 7.2; DI 8): the configured controllable point
+// that write requests name by its target's tag. Filled by the compile step
+// (slice 8), and until then by `scada-drv-test --output` (D-150).
+struct CompiledOutput {
+    std::string name;  // the output's name: its mode tag is `<name>.mode`
+    std::uint32_t point = 0;  // the target, an index into the device's points
+    OutputKind kind = OutputKind::SETPOINT;
+    bool on_only = false;  // "off" is refused (CS 7.2)
+    ControlModel model = ControlModel::DIRECT;
+    OutputLimits limits{};
+    // The raw width of the target's read type, for the conversion of 8.4
+    // when the point gives no `write.type`.
+    std::uint8_t raw_width = 0;
+    // NOLINTBEGIN(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs them where a designated initializer leaves the member out
+    std::optional<WriteType> write_type{};
+    // `authority.local_blocks_auto` of the output's area, its
+    // `local_panel.input` tag, and the value that input reads when the
+    // panel is in local (`local_panel.active`; CS 7.1; DI 8.2 check 6).
+    bool local_blocks_auto = false;
+    std::string panel_input{};
+    bool panel_active = true;
+    // NOLINTEND(readability-redundant-member-init)
 };
 
 // Pacing of a channel or a device (6.4); 0 means none.
@@ -98,6 +183,8 @@ struct CompiledDevice {
     std::vector<RestartRule> restart_indication{};
     // NOLINTEND(readability-redundant-member-init)
     std::vector<CompiledPoint> points;
+    // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
+    std::vector<CompiledOutput> outputs{};
     ReadPlan plan;
     std::unique_ptr<ProtocolData> protocol;
 };
