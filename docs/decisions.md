@@ -3171,7 +3171,7 @@ Decision: `check_output_rules` (`src/output_rules.cpp`) runs after the channel r
 - **CW-701** for an area no `area` key of the tree names: an output's, a tag's, a point's (expanded) or an alarm's. A tag of any kind that names an area uses it.
 - **Not at stage 5.** CF-704 and CF-716 need the device's select window, which its protocol declares at `configure`: stage 7, #104 (Q1; the stage table of 1.4 is on #136).
 
-**Interim rules**, fail-safe, pending the product owner; each is on #136, with the code used:
+**Rules (a) to (k)**, fail-safe. They were interim, pending the product owner, and are now owner-decided, as the lead reported for slice 7f of #100. Each is on #136 with the code used; a code or text section 10 does not have goes to the contract revision there:
 - (a) `native_select` on a target whose protocol has no device select (Modbus, `io`): CF-714, whose text takes a reason.
 - (b) feedback on a `step` output: CF-715, until the contract defines step feedback.
 - (c) `at_start: safe` on the target's `io` line with `safe_state: hold`: CF-722, on every output, a `pulse`, a `trigger` and a dangerous one included (M2 of the review of #185). A dangerous `io` output therefore needs a line with `at_start: hold`.
@@ -3303,3 +3303,26 @@ Consequences:
 - Tests of the delta check: a sent write counted with its reservation released or with none, a reservation ending at its request's expiry (in the limiter and through check 9), and a release that ends its own request's reservation only. Each mutant of these rules fails a test, but for the guard above.
 - Tests of the PR 193 review: bounds at 2^53 ± 1, INT64_MIN and INT64_MAX, UINT64_MAX, and NaN bounds; both panel polarities; the rate within and above, from an accepted value, with no time elapsed, a first write with a GOOD, BAD, uncertain, flagged, failed and absent current value, exact integer steps, and AUTO and REMOTE against the operator; reserve then release and commit, out-of-order commits, the cap; no limiter; an unknown operation; READ_NOW on a `wo` point; `on_only` on a `double`; `write.type`. Each mutant of the new code fails a test.
 - 6a-2 adds checks 10 and the command thread; slice 7 replaces check 7's interim rules with the selections of 8.6.
+
+## D-127: The closing checks of stage 5, under interim decisions (slice 7f)
+Date: 2026-11-28
+Phase / issue: 2, #100 (P2-03), slice 7f
+Status: proposed. Interim: each code below is the nearest existing one, by the lead's ruling for 7f. The schema text, the new codes and the version bump go to the contract revision on #136, as one change with its migration note. This decision changes no contract. **Review by a person**: two rules concern writes and restart behaviour (`CLAUDE.md`).
+
+Context: the lead's list for slice 7f, the last of #100, adds five checks the contract does not state, or states without a code of their own. Building the corpus for CF-208 also showed that one rule the contract does state had no check.
+Options: new codes and schema text in 7f, with a contract bump; or the nearest existing code under an interim decision, with the revision on #136. The lead chose the second.
+Decision:
+- **CF-208 for a read gap** (A.4: "With `illegal`, `max_gap` must be 0"). It is checked in `src/modbus_rules.cpp` on the device's merged `read`: a `max_gap` above 0 with `gap_policy` `illegal`, given or the default. The text is `max_gap needs gap_policy reads_zero or reads_sentinel`, at the `max_gap` value. D-108 lists it as "checked later"; no stage had checked it. It takes the contract's own code, so this rule is not interim.
+- **`retain_max_age` below 5 min** (#89, the owner's decision): CF-204, `retain_max_age must be between 5m and 3650d`, at the value (`src/tag_rules.cpp`). Five minutes is five times the 60 s alive period of tag database contract 1.2, so that an owner that restarts within its alive period does not restore its values BAD. The schema keeps its range of `1s` to `3650d`. Code for the revision: the schema's `x-scada-min` of `5m`, which gives the same CF-204 at stage 3.
+- **`retain_max_age` on a unit without a time source** (`time.sync.mode: none`): CW-510, with a second clause on the warning it already gives: `retain_max_age has no effect until the tag database supports it (#89); on a unit without a time source (time.sync.mode: none) the age is unknown after a restart and the value is restored BAD` (5.2). One warning with both causes, because two warnings of one code at one place are grouped into one in the expanded tree. Code for the revision: a warning of its own beside CW-510, CW-511 if free.
+- **`limits.rate` on a target that is not a number** (a BOOL target, or one with an enumeration; the review of #193): CF-713, `output {name}: limits.rate does not fit the target's type`, at the `rate` (`src/output_rules.cpp`). The driver already refuses every automatic write of such an output, which fails closed; the configuration says so first. It is not interim in substance: CF-713's row covers a limit outside the target's type.
+- **`on_mismatch: warn` on a device that an output writes**: CF-714, `output {name}: the device {device} of its target has on_mismatch: warn; a device that writes needs on_mismatch: refuse`, at the output's `target` (`src/output_rules.cpp`). With `warn`, a device that fails its identity check runs on (4.8), so a template applied to the wrong variant would be written at the wrong registers. Refused at the output, once per output, because the output is what makes the device written. Code for the revision: a CF-7xx of its own, or a row of section 4.8.
+- **`write_limits.max_per_day` above 100,000**, the lead's interim cap (on #136): CF-204, `write_limits.max_per_day must be between 0 and 100000`, at the value (`src/point_rules.cpp`). Code for the revision: the schema's `maximum` of 100,000, which gives CF-204 at stage 3.
+
+Reason: each check refuses at configuration time what would otherwise fail at run time or restore the wrong value. The nearest existing code keeps 7f free of contract changes, as the lead ruled.
+Consequences: unit tests `ModbusRules.AGapNeedsADeviceThatAnswersIt`, `TagRules.AnAgeBoundOfFiveMinutesAtLeast`, `TagRules.AnAgeBoundHasNoEffectYet`, `OutputRules.ARateOnlyOfANumber`, `OutputRules.ADeviceThatIsWrittenRefusesAMismatch` and `PointRules.AtMostAHundredThousandWritesADay`.
+- New corpus cases, with `tree_fuzz` seeds: `s5-read-gap-refused` (CF-208), `s5-retain-age-floor` (CF-204) and `s5-rate-mismatch-and-write-cap` (CF-204, CF-713, CF-714).
+- Corpus case `s5-retain-age-warning` keeps its CW-510, whose text now names the missing time source.
+- No existing fixture had a read gap, a short bound, a rate on a non-number, a written device with `warn` or a cap above 100,000; no check was weakened.
+- The same slice adds the corpus trees of stage 4: `s4-template-and-instance-refusals` (CF-401, CF-411, CF-412, CF-415, CF-416, CF-417, CF-419, CF-420, CF-421, CF-422) and `s4-points-past-the-limit` (CF-414).
+- D-124's rules (a) to (k) are now owner-decided.

@@ -1,0 +1,6 @@
+# Conformance test 3, typing (the audit of slice 7f of #100). Invented. An
+# int64 point with no scale and one with an integer gain are valid (CF-517
+# refuses a decimal gain, divide_by and exponent_from on an integer type);
+# gain 10.0 on a point without value_type is a decimal. 0123, which no
+# integer type takes, is valid text in a text key. A valid tree with no
+# warning; its expanded points are in `expanded`.

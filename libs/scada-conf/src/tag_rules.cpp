@@ -39,11 +39,16 @@ using detail::Reader;
 using detail::Reporter;
 
 constexpr std::uint16_t CF_PERCENTAGE_WITHOUT_RANGE = 505;
+constexpr std::uint16_t CF_RANGE = 204;
 constexpr std::uint16_t CF_NEEDS_RETAIN = 506;
 constexpr std::uint16_t CF_STRING_RETAINED = 507;
 constexpr std::uint16_t CF_AGE_NOT_ALLOWED = 508;
 constexpr std::uint16_t CF_RETAIN_NOW_NOT_ALLOWED = 509;
 constexpr std::uint16_t CW_AGE_NO_EFFECT = 510;
+// The least `retain_max_age` (#89, the owner's decision): five times the
+// 60 s alive period of tag database contract 1.2, so that an owner that
+// restarts within its alive period does not restore its values BAD (D-127).
+constexpr std::uint64_t MIN_RETAIN_AGE_MS = 5ULL * 60'000;
 constexpr std::uint16_t CF_BAD_TIER = 801;
 constexpr std::uint16_t CF_LOGGING_INCOMPLETE = 802;
 constexpr std::uint16_t CF_STRING_LOGGING = 803;
@@ -134,6 +139,23 @@ struct Policy {
     NodeId settings = 0;
 };
 
+// True if system.yaml sets `time.sync.mode: none`: the unit has no time
+// source, so it cannot tell the age of a retained value after a restart.
+[[nodiscard]] bool has_no_time_source(std::span<const CheckedFile> files) {
+    for (const CheckedFile& file : files) {
+        if (file.source->path_class.type != FileType::SYSTEM) {
+            continue;
+        }
+        const Reader reader(*file.document);
+        const std::optional<NodeId> time =
+            reader.child(reader.document().root(), "time");
+        const std::optional<NodeId> sync =
+            time ? reader.child(*time, "sync") : std::nullopt;
+        return sync && reader.text_of(*sync, "mode") == "none";
+    }
+    return false;
+}
+
 class Checker {
 public:
     Checker(const TagNames& tags, const ExpandedTree& tree,
@@ -142,7 +164,8 @@ public:
           tree_(&tree),
           files_(files),
           expanded_(tree.document),
-          reporter_(tree, diagnostics) {}
+          reporter_(tree, diagnostics),
+          no_time_source_(has_no_time_source(files)) {}
 
     // A Source points into `expanded_`: not copied, not moved.
     Checker(const Checker&) = delete;
@@ -530,9 +553,23 @@ private:
                 error(site.source, *age, CF_AGE_NOT_ALLOWED,
                       "retain_max_age is not allowed on counter tags");
             }
+            const std::optional<std::uint64_t> bound =
+                parse_duration_ms(reader.document().text(*age));
+            if (bound && *bound < MIN_RETAIN_AGE_MS) {
+                error(site.source, *age, CF_RANGE,
+                      "retain_max_age must be between 5m and 3650d");
+            }
+            // Without a time source, the age of a restored value is
+            // unknown after every restart, and the value restores BAD
+            // (5.2). One warning with both causes, at one place (D-127).
             warning(site.source, *age, CW_AGE_NO_EFFECT,
-                    "retain_max_age has no effect until the tag database "
-                    "supports it (#89)");
+                    std::string("retain_max_age has no effect until the tag "
+                                "database supports it (#89)") +
+                        (no_time_source_
+                             ? "; on a unit without a time source "
+                               "(time.sync.mode: none) the age is unknown "
+                               "after a restart and the value is restored BAD"
+                             : ""));
         }
         if (retain && type == "string") {
             // At `retain`, or at what makes a manual tag retained.
@@ -1033,6 +1070,8 @@ private:
     std::vector<AlarmRef> alarms_;
     // The first alarms file of each of ALARM_LISTS: views into the paths
     // of `files_`.
+    // True if the unit has no time source (time.sync.mode: none).
+    bool no_time_source_ = false;
     std::array<std::string_view, ALARM_LISTS.size()> list_files_{};
 };
 

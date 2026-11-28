@@ -27,7 +27,7 @@ TEST(OutputValues, NumbersCompareByValue) {
     EXPECT_EQ(compare_numbers("x", "1"), std::nullopt);
 }
 
-// Q8: exactly by value, no casts; interim rule (f) for FLOAT64.
+// Q8: exactly by value, no casts; rule (f) for FLOAT64.
 TEST(OutputValues, ValueTypes) {
     EXPECT_TRUE(fits_value_type("9223372036854775807", "int64"));
     EXPECT_FALSE(fits_value_type("9223372036854775808", "int64"));

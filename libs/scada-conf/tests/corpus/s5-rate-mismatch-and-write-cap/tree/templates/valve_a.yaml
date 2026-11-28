@@ -1,0 +1,8 @@
+template: valve_a
+protocol: modbus
+points:
+  - { name: level, address: { table: holding, register: 1, type: uint16 } }
+  - { name: opening, access: rw, storage: volatile, address: { table: holding, register: 2, type: uint16 } }
+  - { name: mode, access: rw, storage: volatile, enum: { 0: stop, 1: run }, address: { table: holding, register: 3, type: uint16 } }
+  - { name: run, access: rw, storage: volatile, address: { table: coil, register: 10 } }
+  - { name: trim, access: rw, storage: nvm, write_limits: { max_per_day: 200000 }, address: { table: holding, register: 4, type: uint16 } }

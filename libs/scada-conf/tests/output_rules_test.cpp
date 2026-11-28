@@ -466,7 +466,7 @@ TEST(OutputRules, ShapesTheProtocolCannotWrite) {
                "protocol cannot write an input line"}));
 }
 
-// CF-702 (interim rule (g)): the kind fits the target's type.
+// CF-702 (rule (g)): the kind fits the target's type.
 // A STRING target is no target, even with a write encoding that would
 // fit a switching kind.
 TEST(OutputRules, AStringTargetWithAMask) {
@@ -528,7 +528,7 @@ TEST(OutputRules, OnOnlyOutputs) {
                "on-only"}));
 }
 
-// CF-715 (ruling Q5, interim rules (b) and (i)): the feedback of each
+// CF-715 (ruling Q5, rules (b) and (i)): the feedback of each
 // kind.
 TEST(OutputRules, FeedbackOfEachKind) {
     EXPECT_EQ(
@@ -566,7 +566,7 @@ TEST(OutputRules, FeedbackOfEachKind) {
             "feedback must be { on, off } of two BOOL tags"}));
 }
 
-// CF-713 (ruling Q8, interim rules (d), (e) and (f)): the values an
+// CF-713 (ruling Q8, rules (d), (e) and (f)): the values an
 // output writes fit its target, by mathematical value.
 TEST(OutputRules, ValuesFitTheTarget) {
     EXPECT_EQ(
@@ -646,7 +646,7 @@ TEST(OutputRules, SafeStateFormsPerKind) {
                "pulse output has no safe action; use hold"}));
 }
 
-// Interim rule (c) on every output (M2 of the review of #185): a pulse, a
+// Rule (c) on every output (M2 of the review of #185): a pulse, a
 // trigger and a dangerous output that hold cannot target a line that starts
 // safe; a dangerous one without safe_state is CF-710 alone (M3).
 TEST(OutputRules, HoldOnALineThatStartsSafe) {
@@ -674,7 +674,7 @@ TEST(OutputRules, HoldOnALineThatStartsSafe) {
                "safe_state"}));
 }
 
-// Interim rule (j) (S1 of the review of #185): a written safe action on
+// Rule (j) (S1 of the review of #185): a written safe action on
 // control loss says when; S3: a setpoint on a BOOL line is CF-702 alone.
 TEST(OutputRules, ControlLossSafeNeedsAfter) {
     EXPECT_EQ(
@@ -713,6 +713,51 @@ TEST(OutputRules, TheRangesOfTheLimits) {
                "limits.ranges[0] does not fit the target's type",
                "outputs/ps1.yaml:5:107: error CF-713: output \"ps1.b\": "
                "safe_state.value does not fit the target's type"}));
+}
+
+// D-127 (the review of #193): `limits.rate`, a change per second, only on
+// a number; a BOOL target and one with an enumeration are CF-713.
+TEST(OutputRules, ARateOnlyOfANumber) {
+    EXPECT_EQ(
+        errors_with_interlock(
+            "  - { name: ps1.a, area: ps1, kind: setpoint, target: ps1.m1.sp, "
+            "no_feedback: true, safe_state: hold, limits: { rate: 2 } }\n"
+            "  - { name: ps1.b, area: ps1, kind: setpoint, target: "
+            "ps1.m1.mode, no_feedback: true, safe_state: hold, limits: { "
+            "rate: 1 } }\n"
+            "  - { name: ps1.c, area: ps1, kind: single, target: ps1.m1.c1, "
+            "no_feedback: true, interlocks: [], safe_state: off, limits: { "
+            "rate: 1 } }\n"),
+        (Lines{"outputs/ps1.yaml:5:121: error CF-713: output \"ps1.b\": "
+               "limits.rate does not fit the target's type",
+               "outputs/ps1.yaml:6:132: error CF-713: output \"ps1.c\": "
+               "limits.rate does not fit the target's type"}));
+}
+
+// D-127: an output may not write a device that runs on after a failed
+// identity check (`on_mismatch: warn`, 4.8), CF-714 at the target. A
+// device with `warn` that no output writes is valid, and so is `refuse`.
+TEST(OutputRules, ADeviceThatIsWrittenRefusesAMismatch) {
+    const std::string outputs =
+        "  - { name: ps1.a, area: ps1, kind: setpoint, target: ps1.m1.sp, "
+        "no_feedback: true, safe_state: hold }\n";
+    const auto with = [&outputs](std::string_view policy) {
+        return errors_with_interlock(
+            outputs,
+            {{"drivers/modbus/line1.yaml",
+              channel("  - name: ps1.m1\n    template: meter_a\n"
+                      "    unit_id: 1\n"
+                      "    on_mismatch: " +
+                      std::string(policy) +
+                      "\n"
+                      "  - { name: ps1.m2, template: meter_a, unit_id: 2, "
+                      "on_mismatch: warn }\n")}});
+    };
+    EXPECT_EQ(with("warn"),
+              (Lines{"outputs/ps1.yaml:4:55: error CF-714: output \"ps1.a\": "
+                     "the device \"ps1.m1\" of its target has on_mismatch: "
+                     "warn; a device that writes needs on_mismatch: refuse"}));
+    EXPECT_EQ(with("refuse"), Lines{});
 }
 
 // M4 to M6 of the review of #185: a value is compared with the raw type
@@ -881,7 +926,7 @@ TEST(OutputRules, ValuesOfANamedEnumeration) {
         Lines{});
 }
 
-// CF-714 (interim rule (a)): no protocol of phase 2 has a select on the
+// CF-714 (rule (a)): no protocol of phase 2 has a select on the
 // device.
 TEST(OutputRules, NativeSelectWithoutADeviceSelect) {
     EXPECT_EQ(

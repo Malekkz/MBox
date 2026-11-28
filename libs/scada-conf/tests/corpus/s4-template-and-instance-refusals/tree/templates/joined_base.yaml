@@ -1,0 +1,4 @@
+template: joined_base
+repeat:
+  - for: { n: "1..2" }
+    points: [ { name: "pv{n}", unit: V } ]

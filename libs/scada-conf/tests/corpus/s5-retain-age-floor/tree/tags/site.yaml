@@ -1,0 +1,3 @@
+tags:
+  - { name: site.short, type: manual, value_type: float64, area: site, retain_max_age: 4m }
+  - { name: site.least, type: manual, value_type: float64, area: site, retain_max_age: 5m }

@@ -1,0 +1,3 @@
+template: base_only
+points:
+  - { name: flow, unit: l }

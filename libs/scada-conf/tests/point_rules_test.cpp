@@ -91,6 +91,24 @@ TEST(PointRules, OneCauseAtManyInstancesIsOneError) {
                "  from template templates/meter_a.yaml:4:24 (point a)"}));
 }
 
+// --- CF-204: the cap of write_limits (D-127) ------------------------------
+
+// `write_limits.max_per_day` at most 100,000, the lead's interim cap
+// pending the contract revision on #136; 100,000 itself is valid.
+TEST(PointRules, AtMostAHundredThousandWritesADay) {
+    EXPECT_EQ(
+        errors_of(meter(
+            "  - { name: a, access: rw, storage: nvm, write_limits: { "
+            "max_per_day: 100001 }, address: { table: holding, register: 1, "
+            "type: uint16 } }\n"
+            "  - { name: b, access: rw, storage: nvm, write_limits: { "
+            "max_per_day: 100000, min_interval: 1s }, address: { table: "
+            "holding, register: 2, type: uint16 } }\n")),
+        (Lines{"drivers/modbus/line1.yaml:7:11: error CF-204: "
+               "write_limits.max_per_day must be between 0 and 100000\n"
+               "  from template templates/meter_a.yaml:4:71 (point a)"}));
+}
+
 // --- CF-614: a write-only point is not read --------------------------------
 
 TEST(PointRules, AWriteOnlyPointIsNotRead) {

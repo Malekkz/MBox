@@ -1,0 +1,4 @@
+# One template expands to 65,538 points, two more than the limit of 65,536
+# (contract 1.3, CF-414; D-114). Invented. The tree at the limit itself is
+# the unit test scada-conf-limits-test.
+drivers/modbus/line1.yaml:7:13: CF-414

@@ -35,6 +35,10 @@ using detail::Reader;
 using detail::Reporter;
 
 constexpr std::uint16_t CF_SIZE_LIMIT = 113;
+constexpr std::uint16_t CF_RANGE = 204;
+// The most writes a day `write_limits` allows: the lead's interim cap,
+// pending the contract revision on #136 (D-127).
+constexpr std::uint64_t MAX_WRITES_PER_DAY = 100'000;
 constexpr std::uint16_t CF_MAX_AGE_BELOW_UPDATE = 611;
 constexpr std::uint16_t CF_COMPANION_GROUP = 612;
 constexpr std::uint16_t CF_NO_STATES = 613;
@@ -234,6 +238,25 @@ private:
         // by its write encoding (A.5).
         if (read && protocol_ == "modbus") {
             check_states(point);
+        }
+        check_write_limits(point);
+    }
+
+    // D-127: `write_limits.max_per_day` at most MAX_WRITES_PER_DAY, the
+    // interim cap; a value the schema refused is its CF-204 already.
+    void check_write_limits(NodeId point) {
+        const std::optional<NodeId> limits =
+            expanded_.child(point, "write_limits");
+        const std::optional<NodeId> per_day =
+            limits ? expanded_.scalar(*limits, "max_per_day") : std::nullopt;
+        if (!per_day) {
+            return;
+        }
+        const std::optional<Integer> value = parse_integer(text(*per_day));
+        if (value && !value->negative &&
+            value->magnitude > MAX_WRITES_PER_DAY) {
+            error(*per_day, CF_RANGE,
+                  "write_limits.max_per_day must be between 0 and 100000");
         }
     }
 

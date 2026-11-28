@@ -1,0 +1,6 @@
+# A block read that bridges unrequested registers (A.4; D-127). Invented.
+# meter_g reads with max_gap 4. ps1.m1 keeps the default gap_policy,
+# illegal: CF-208. ps1.m2 says its device reads the gap as zeros: valid.
+# ps1.m3 merges max_gap 2 with gap_policy illegal: CF-208.
+drivers/modbus/line1.yaml:7:13: CF-208
+drivers/modbus/line1.yaml:9:69: CF-208

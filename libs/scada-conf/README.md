@@ -230,7 +230,7 @@ fit the target or survive its scaling (`src/output_values.cpp`), CF-715 for
 feedback, CF-719, CF-720, CF-722 and CF-723 for safe states and fail-safe
 keys, written or by default; CF-718 and warning CW-701 for areas; warning
 CW-721 for a switching output that holds on control loss. D-124 lists the
-interim rules (a) to (k), fail-safe, pending the product owner.
+rules (a) to (k), fail-safe and owner-decided.
 
 Then stage 5 checks the control tasks (`src/task_rules.cpp`, D-125):
 CF-901 and CF-902 for a program's task; CF-906 for a priority not below
@@ -265,11 +265,11 @@ that other parts name are listed too. Kept current by each slice of #100.
 | CF-201 | `src/rules.cpp`, `src/schema.cpp` |
 | CF-202 | `src/expand.cpp`, `src/merged_points.cpp`, `src/rules.cpp`, `src/schema.cpp`, `src/validate.cpp` |
 | CF-203 | `src/rules.cpp`, `src/schema.cpp` |
-| CF-204 | `src/merged_points.cpp`, `src/rules.cpp`, `src/schema.cpp` |
+| CF-204 | `src/merged_points.cpp`, `src/rules.cpp`, `src/schema.cpp`; `retain_max_age` below 5m in `src/tag_rules.cpp` and `write_limits.max_per_day` above 100,000 in `src/point_rules.cpp` (D-127) |
 | CF-205 | `src/rules.cpp`, `src/schema.cpp` |
 | CF-206 | `src/schema.cpp` |
 | CF-207 | `src/schema.cpp` |
-| CF-208 | `src/schema.cpp` |
+| CF-208 | `src/schema.cpp`; `max_gap` with `gap_policy: illegal` in `src/modbus_rules.cpp` (D-127) |
 | CF-210 | `src/schema.cpp` |
 | CF-211 | `src/validate.cpp` |
 | CF-212 | `src/expand.cpp`, `src/rules.cpp`, `src/schema.cpp` |
@@ -302,7 +302,7 @@ that other parts name are listed too. Kept current by each slice of #100.
 | CF-507 | `src/tag_rules.cpp` |
 | CF-508 | `src/tag_rules.cpp` |
 | CF-509 | `src/tag_rules.cpp` |
-| CW-510 | `src/tag_rules.cpp` |
+| CW-510 | `src/tag_rules.cpp`; names a unit without a time source too (D-127) |
 | CF-520 | `src/expression.cpp`, `src/schema.cpp` |
 | CF-521 | `src/expression_types.cpp` |
 | CF-522 | `src/expression_types.cpp` |
@@ -348,8 +348,8 @@ that other parts name are listed too. Kept current by each slice of #100.
 | CF-709 | `src/output_rules.cpp` |
 | CF-710 | `src/output_rules.cpp` |
 | CF-711 | `src/output_rules.cpp` |
-| CF-713 | `src/output_rules.cpp` |
-| CF-714 | `src/output_rules.cpp` |
+| CF-713 | `src/output_rules.cpp`; `limits.rate` on a target that is not a number too (D-127) |
+| CF-714 | `src/output_rules.cpp`; a written device with `on_mismatch: warn` too (D-127) |
 | CF-715 | `src/output_rules.cpp` |
 | CF-716 | #104 (the Modbus `configure`, stage 7: the device's select window; D-124) |
 | CF-717 | not in phase 2 (needs the programs, phase 6; D-124) |

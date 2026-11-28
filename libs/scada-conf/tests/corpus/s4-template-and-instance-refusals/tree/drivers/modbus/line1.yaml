@@ -1,0 +1,22 @@
+channel:
+  name: line1
+  type: rtu
+  device: /dev/serial/by-path/platform-serial1
+  baud: 9600
+devices:
+  - { name: ps1.d1, template: loop_a, unit_id: 1 }
+  - { name: ps1.d2, template: counted, unit_id: 2 }
+  - { name: ps1.d3, template: counted, unit_id: 3, params: { inputs: 40 } }
+  - { name: ps1.d4, template: typed, unit_id: 4 }
+  - { name: ps1.d5, template: twice, unit_id: 5 }
+  - name: ps1.d6
+    template: counted
+    unit_id: 6
+    params: { inputs: 2 }
+    points:
+      - { name: count, address: { table: holding, register: 9, type: uint16 } }
+  - { name: ps1.d7, template: no_address, unit_id: 7 }
+  - { name: ps1.d8, template: when_default, unit_id: 8 }
+  - { name: ps1.d9, template: line_io, unit_id: 9 }
+  - { name: ps1.d10, template: base_only, unit_id: 10 }
+  - { name: ps1.d11, template: joined, unit_id: 11 }
