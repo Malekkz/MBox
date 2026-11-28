@@ -6,6 +6,8 @@
 #include "scada/common/status.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/identity.h"
+#include "scada/driver/tag_value.h"
+#include "scada/tag/types.h"
 
 #include "scada/driver/driver.h"
 
@@ -169,6 +171,130 @@ TEST(DrvTestArgs, TheRefusingSinkWritesAndRefuses) {
     EXPECT_FALSE(sink->write(record).ok());
     EXPECT_FALSE(sink->write(record).ok());
     EXPECT_EQ(count, 2);
+}
+
+// The output of AnOutputOnTheLastPoint, its limits and its target.
+void expect_pump_limits(const OutputLimits& limits) {
+    // An INT64 target's bounds are INT64 values (D-150).
+    const TagValue none = string_value("none");
+    EXPECT_EQ(limits.min.value_or(none).type, tag::TagType::INT64);
+    EXPECT_EQ(limits.min.value_or(none).i, 0);
+    EXPECT_EQ(limits.max.value_or(none).i, 100);
+    EXPECT_EQ(limits.rate, std::optional<double>{5.0});
+}
+
+void expect_pump_panel(const CompiledOutput& output) {
+    EXPECT_TRUE(output.local_blocks_auto);
+    EXPECT_EQ(output.panel_input, "area.panel");
+    EXPECT_FALSE(output.panel_active);
+}
+
+void expect_pump_speed(const CompiledDevice& device) {
+    ASSERT_EQ(device.outputs.size(), 1U);
+    const CompiledOutput& output = device.outputs[0];
+    EXPECT_EQ(output.name, "pump.speed");
+    EXPECT_EQ(output.point, 1U);
+    EXPECT_EQ(output.kind, OutputKind::SETPOINT);
+    EXPECT_EQ(output.model, ControlModel::SBO);
+    expect_pump_limits(output.limits);
+    expect_pump_panel(output);
+    EXPECT_EQ(output.raw_width, 16U);
+}
+
+void expect_pump_target(const CompiledDevice& device) {
+    ASSERT_GE(device.points.size(), 2U);
+    EXPECT_EQ(device.points[1].access, Access::RW);
+    EXPECT_EQ(device.points[1].write_limits.min_interval_ns, 500'000'000);
+    EXPECT_EQ(device.points[1].write_limits.max_per_day, 10U);
+}
+
+TEST(DrvTestArgs, AnOutputOnTheLastPoint) {
+    std::string err;
+    const auto options = parse({"--base-dir",
+                                "/b",
+                                "--channel",
+                                "c",
+                                "tcp",
+                                "h",
+                                "1",
+                                "--device",
+                                "d1",
+                                "1",
+                                "--point",
+                                "v",
+                                "0",
+                                "0",
+                                "--point",
+                                "set",
+                                "1",
+                                "0",
+                                "--output",
+                                "pump.speed",
+                                "setpoint",
+                                "--sbo",
+                                "--min",
+                                "0",
+                                "--max",
+                                "100",
+                                "--rate",
+                                "5",
+                                "--local-panel",
+                                "area.panel",
+                                "--panel-active",
+                                "0",
+                                "--write-min-interval-ms",
+                                "500",
+                                "--write-max-per-day",
+                                "10"},
+                               err);
+    if (!options.has_value()) {
+        FAIL() << err;
+    }
+    const CompiledDevice& device = options->config.channels.at(0).devices.at(0);
+    expect_pump_speed(device);
+    expect_pump_target(device);
+}
+
+TEST(DrvTestArgs, OutputKinds) {
+    std::string err;
+    // A trigger and a pulse are on_only, and a panel is active at 1 by
+    // default; an unknown kind is refused.
+    const auto trigger = parse(
+        {"--base-dir", "/b", "--channel", "c", "tcp", "h", "1", "--device",
+         "d1", "1", "--point", "r", "0", "0", "--output", "reset", "trigger"},
+        err);
+    if (!trigger.has_value()) {
+        FAIL() << err;
+    }
+    const CompiledOutput& reset =
+        trigger->config.channels.at(0).devices.at(0).outputs.at(0);
+    EXPECT_TRUE(reset.on_only);
+    EXPECT_TRUE(reset.panel_active);
+    EXPECT_FALSE(parse({"--base-dir", "/b", "--channel", "c", "tcp", "h", "1",
+                        "--device", "d1", "1", "--point", "r", "0", "0",
+                        "--output", "x", "latch"},
+                       err)
+                     .has_value());
+}
+
+TEST(DrvTestArgs, RefusedOutputOptions) {
+    std::string err;
+    // An output needs a point.
+    EXPECT_FALSE(parse({"--base-dir", "/b", "--channel", "c", "tcp", "h", "1",
+                        "--device", "d1", "1", "--output", "x", "setpoint"},
+                       err)
+                     .has_value());
+    // max_per_day above the cap (S2) and a panel value other than 0 or 1.
+    const auto with = [&](const char* option, const char* value) {
+        return parse({"--base-dir", "/b", "--channel", "c", "tcp", "h", "1",
+                      "--device", "d1", "1", "--point", "r", "0", "0",
+                      "--output", "x", "setpoint", option, value},
+                     err)
+            .has_value();
+    };
+    EXPECT_TRUE(with("--write-max-per-day", "100000"));
+    EXPECT_FALSE(with("--write-max-per-day", "100001"));
+    EXPECT_FALSE(with("--panel-active", "2"));
 }
 
 TEST(DrvTestArgs, TheWorkerLogQueueSize) {
