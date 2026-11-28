@@ -77,7 +77,7 @@ TEST(TagdUsage, HelpDocumentsEveryOptionAndExitCode) {
     for (const std::string_view word :
          {"--tag-set", "--base-dir", "--help", "SIGTERM", "NOTIFY_SOCKET",
           "WATCHDOG_USEC", "/etc/scada/tag-set.json", "/dev/shm/scada",
-          "Exit codes"}) {
+          "--clock-wait-ms", ".alive", "Exit codes"}) {
         EXPECT_NE(result.out.find(word), std::string::npos) << word;
     }
 }
@@ -92,6 +92,10 @@ TEST(TagdUsage, RejectsUnknownRepeatedAndIncompleteArguments) {
           {"--base-dir"},
           {"--tag-set", "a", "--tag-set", "b"},
           {"--base-dir", "a", "--base-dir", "b"},
+          {"--clock-wait-ms", "600001"},
+          {"--clock-wait-ms", "-1"},
+          {"--clock-wait-ms", "30s"},
+          {"--clock-wait-ms", "0", "--clock-wait-ms", "0"},
           {"file.json"}}) {
         const RunResult result = run_with(args);
         EXPECT_EQ(result.exit_code, EXIT_USAGE);

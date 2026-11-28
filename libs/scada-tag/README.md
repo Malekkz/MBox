@@ -55,7 +55,8 @@ and write with the sequence lock; change rings; and reliable queues.
 
 ## Interfaces
 
-- Contract: `docs/contracts/tag-database.md`, version 1.1, layout version 1; its retain part (section 12, #89) is
+- Contract: `docs/contracts/tag-database.md`, version 1.2, layout version 1;
+  the retain part of 1.1 and the alive file of 1.2 (section 12, #89) are
   implemented here.
 - Public headers in `include/scada/tag/`, namespace `scada::tag`:
 
@@ -354,6 +355,20 @@ a name that is no tag name (at most 128 bytes are read), a bound not above
 0, two bounds for one name or more than 1,000,000 bounds are
 `SCADA_E_INVALID`. The file format is version 2; files of version 1 are
 still read, as UNCERTAIN without flags. String tags cannot be retained.
+
+The age a bound judges (contract 1.2, section 12; D-150) is how long the
+owner's process was down: attach reads the entry of its process in the
+alive file `.alive` of the retain directory, which `scada-tagd` writes,
+before its `proc` region can look alive, and judges each value of the
+owner's own file on it by the age rule above. A value from another owner's
+file, or ADOPTED, a process whose entry is TRIPPED, and a missing or
+refused file, a missing entry or an entry with a boot time later than now
+are judged on the age of the retain file instead, never on the smaller of
+the two; the last cases are counted in
+`scada_retain_status_t.alive_unusable`. `scada_tag_retain_info` gives the
+judged age in `judged_age_ns` and its stamp in `judged_by`, beside the age
+of the file in `age_ns`. The format of the alive file is in
+`src/alive_file.h`; the fuzz target `alive_file_fuzz` checks its parser.
 
 ## Tag read and write
 

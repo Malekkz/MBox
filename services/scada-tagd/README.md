@@ -34,6 +34,7 @@ build/dev/services/scada-tagd/scada-tagd --help
 | `--base-dir <directory>` | `/dev/shm/scada` | The directory of the tag database. It must exist, be owned by the user `scada-tagd` runs as, and have mode `2750`. |
 | `--retain-dir <directory>` | `/var/lib/scada/retain` | The directory of the retained values. It must exist, be owned by the user `scada-tagd` runs as, and have mode `2750`; `scada-tagd` does not create it. |
 | `--retain-interval-ms <ms>` | `5000` | The shortest time between two writes of the retain file of one owner, 100 to 3,600,000 ms. A change of a `retain_now` tag is written at the next liveness check. |
+| `--clock-wait-ms <ms>` | `30000` | At the first start in a boot, with the clock not synchronised, the longest wait for it before the generation is opened, 0 to 600,000 ms; 0: no wait (tag database contract 1.2, section 3.4). |
 
 Installed, it runs as `scada-tagd.service`: a notify service under the user
 `scada-tagd`, member of the group `scada`, with a watchdog interval of 10 s
@@ -41,6 +42,8 @@ and no capability. `/dev/shm/scada` is created at boot from
 `usr/lib/tmpfiles.d/scada-tagd.conf`, which also gives
 `/var/lib/scada/retain` its owner and mode; the drop-in
 `scada-tagd.service.d/retain.conf` lets the service write that directory.
+The drop-in `scada-tagd.service.d/start.conf` sets `TimeoutStartSec=90s`,
+room for the wait for the clock at the first start in a boot.
 The drop-in `scada-tagd.service.d/stop.conf` sets `TimeoutStopSec=15s` and
 `KillMode=mixed`: at a stop `scada-tagd` waits at most 5 s for the retain
 file being written, then exits with code 3 if it is still not on disk

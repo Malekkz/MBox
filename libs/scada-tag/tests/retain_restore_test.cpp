@@ -5,6 +5,7 @@
 // for the FINAL file of the generation the owner left.
 
 #include "attach_fixture.h"
+#include "alive_file.h"
 #include "attachment.h"
 #include "header_view.h"
 #include "layout.h"
@@ -997,6 +998,393 @@ TEST_F(RestoreWithBoundThroughC, BoundsAreAppliedCountedAndNotKept) {
     EXPECT_EQ(kept.quality, SCADA_QUALITY_BAD);
     EXPECT_EQ(kept.quality_flags, SCADA_FLAG_RESTORED);
     EXPECT_EQ(unused_of(ctx), 0U);
+    scada_tag_detach(ctx);
+}
+
+// The alive file (contract 1.2, section 12; decision D-150): the age a bound
+// judges for a value of the owner's own file is the time since scada-tagd
+// last saw its process alive, from the entry of that process; the age of
+// the retain file decides when there is no usable entry, for a value that
+// came from another owner, and for a TRIPPED process. The clocks are fixed,
+// so that every age is exact.
+class RestoreWithAlive : public Restore {
+protected:
+    static constexpr std::int64_t NOW_REAL = 1'800'000'000'000'000'000;
+    static constexpr std::int64_t NOW_BOOT = 240 * AN_HOUR;  // 10 days up
+    static constexpr std::int64_t TEN_SECONDS = 10'000'000'000;
+    static constexpr std::uint8_t THIS_BOOT_BYTE = 0x5A;
+
+    [[nodiscard]] static BootId this_boot() {
+        BootId boot{};
+        boot.fill(THIS_BOOT_BYTE);
+        return boot;
+    }
+    [[nodiscard]] static BootId other_boot() {
+        BootId boot{};
+        boot.fill(OTHER_BOOT_BYTE);
+        return boot;
+    }
+
+    // The clocks of the restore.
+    [[nodiscard]] static RetainClockSample now() {
+        return {.realtime_ns = NOW_REAL,
+                .boottime_ns = NOW_BOOT,
+                .boot_id = this_boot(),
+                .clock_synced = true};
+    }
+
+    // A stamp `ago` before now in this boot, synchronised.
+    [[nodiscard]] static RetainStamp ago_in_this_boot(std::int64_t ago) {
+        return {.written_time_ns = NOW_REAL - ago,
+                .written_boottime_ns = NOW_BOOT - ago,
+                .boot_id = this_boot(),
+                .clock_synced = true};
+    }
+
+    // The values of `values_file()` stamped `stamp`.
+    void write_values(const RetainStamp& stamp) const {
+        RetainFile file = values_file();
+        file.written_time_ns = stamp.written_time_ns;
+        file.written_boottime_ns = stamp.written_boottime_ns;
+        file.boot_id = stamp.boot_id;
+        file.clock_synced = stamp.clock_synced;
+        write_file("io", file);
+    }
+
+    // An alive file with the one entry of `io`, unless `entry` is null.
+    void write_alive(const RetainStamp& entry_stamp, bool tripped = false,
+                     std::string_view process = "io") const {
+        AliveFile file;
+        file.written = ago_in_this_boot(0);
+        file.entries = {{std::string(process), entry_stamp, tripped}};
+        const Fd directory = scada::tag::testing::open_directory(retain());
+        std::string detail;
+        ASSERT_TRUE(write_alive_file(directory.get(), file, detail).ok())
+            << detail;
+    }
+
+    // `io` attached at `now()` with a bound of `bound` on plant.level.
+    [[nodiscard]] Attached attached_now(std::int64_t bound) {
+        std::string detail;
+        Result<Attached> result = Attachment::attach(
+            "io",
+            {.base_dir = base().string(),
+             .retain_dir = retain().string(),
+             .tagd_uid = uid(),
+             .retain_bounds = {{"plant.level", bound}},
+             .retain_clock = [] { return now(); }},
+            detail);
+        EXPECT_TRUE(result.ok()) << result.status().message() << ": " << detail;
+        return result.ok() ? std::move(result).value() : nullptr;
+    }
+
+    // The quality plant.level was restored with.
+    [[nodiscard]] static std::uint8_t level_quality(Attachment& feeder) {
+        return read(feeder, "plant.level").quality;
+    }
+};
+
+// Owner decision on #89: a quiet owner over a 10 s restart, with a bound of
+// one hour, restores UNCERTAIN although its file is two hours old.
+TEST_F(RestoreWithAlive, AQuietOwnerOverAShortRestartIsUncertain) {
+    write_values(ago_in_this_boot(2 * AN_HOUR));
+    write_alive(ago_in_this_boot(TEN_SECONDS));
+    start_host(retained_set());
+    const Attached feeder = attached_now(AN_HOUR);
+    ASSERT_NE(feeder, nullptr);
+    EXPECT_EQ(level_quality(*feeder), SCADA_QUALITY_UNCERTAIN);
+    const scada_tag_retain_info_t info = info_of(*feeder, "plant.level");
+    // D-59's age stays what it was; the judged age is the downtime.
+    EXPECT_EQ(info.age_known, 1);
+    EXPECT_EQ(info.age_ns, 2 * AN_HOUR);
+    EXPECT_EQ(info.judged_by, SCADA_RETAIN_JUDGED_ALIVE);
+    EXPECT_EQ(info.judged_age_known, 1);
+    EXPECT_EQ(info.judged_age_ns, TEN_SECONDS);
+    EXPECT_EQ(feeder->status().alive_unusable, 0U);
+}
+
+// The same owner down for longer than the bound restores BAD, even with a
+// file written just before it went down.
+TEST_F(RestoreWithAlive, AnOwnerDownForLongerThanTheBoundIsBad) {
+    write_values(ago_in_this_boot(2 * AN_HOUR));
+    write_alive(ago_in_this_boot(2 * AN_HOUR));
+    start_host(retained_set());
+    const Attached feeder = attached_now(AN_HOUR);
+    ASSERT_NE(feeder, nullptr);
+    EXPECT_EQ(level_quality(*feeder), SCADA_QUALITY_BAD);
+    EXPECT_EQ(read(*feeder, "plant.level").value, LEVEL_BITS);
+}
+
+// Never the smaller of the two ages: a file written at a stop, or a FINAL
+// one, is stamped after its owner was last seen alive.
+TEST_F(RestoreWithAlive, AFreshFileDoesNotShortenTheDowntime) {
+    write_values(ago_in_this_boot(TEN_SECONDS));
+    write_alive(ago_in_this_boot(2 * AN_HOUR));
+    start_host(retained_set());
+    const Attached feeder = attached_now(AN_HOUR);
+    ASSERT_NE(feeder, nullptr);
+    EXPECT_EQ(level_quality(*feeder), SCADA_QUALITY_BAD);
+    const scada_tag_retain_info_t info = info_of(*feeder, "plant.level");
+    EXPECT_EQ(info.age_ns, TEN_SECONDS);
+    EXPECT_EQ(info.judged_age_ns, 2 * AN_HOUR);
+}
+
+TEST_F(RestoreWithAlive, AnAgeEqualToTheBoundIsUncertain) {
+    write_values(ago_in_this_boot(2 * AN_HOUR));
+    write_alive(ago_in_this_boot(AN_HOUR));
+    start_host(retained_set());
+    const Attached feeder = attached_now(AN_HOUR);
+    ASSERT_NE(feeder, nullptr);
+    EXPECT_EQ(level_quality(*feeder), SCADA_QUALITY_UNCERTAIN);
+}
+
+TEST_F(RestoreWithAlive, OneNanosecondMoreThanTheBoundIsBad) {
+    write_values(ago_in_this_boot(2 * AN_HOUR));
+    write_alive(ago_in_this_boot(AN_HOUR + 1));
+    start_host(retained_set());
+    const Attached feeder = attached_now(AN_HOUR);
+    ASSERT_NE(feeder, nullptr);
+    EXPECT_EQ(level_quality(*feeder), SCADA_QUALITY_BAD);
+    EXPECT_EQ(info_of(*feeder, "plant.level").judged_age_ns, AN_HOUR + 1);
+}
+
+// Within one boot the age is CLOCK_BOOTTIME: a step of the wall clock
+// changes nothing.
+TEST_F(RestoreWithAlive, AClockStepWithinOneBootDoesNotChangeTheAge) {
+    write_values(ago_in_this_boot(2 * AN_HOUR));
+    RetainStamp stamp = ago_in_this_boot(TEN_SECONDS);
+    stamp.written_time_ns = NOW_REAL + (24 * AN_HOUR);  // the clock stepped back
+    stamp.clock_synced = false;
+    write_alive(stamp);
+    start_host(retained_set());
+    const Attached feeder = attached_now(AN_HOUR);
+    ASSERT_NE(feeder, nullptr);
+    EXPECT_EQ(level_quality(*feeder), SCADA_QUALITY_UNCERTAIN);
+    EXPECT_EQ(info_of(*feeder, "plant.level").judged_age_ns, TEN_SECONDS);
+}
+
+// Across a boot the wall clock decides, and only if it was synchronised
+// when the process was seen alive and is now.
+TEST_F(RestoreWithAlive, AnotherBootWithASynchronisedClockAtBothEndsHasAnAge) {
+    write_values(ago_in_this_boot(2 * AN_HOUR));
+    write_alive({.written_time_ns = NOW_REAL - TEN_SECONDS,
+                 .written_boottime_ns = NOW_BOOT,  // not comparable
+                 .boot_id = other_boot(),
+                 .clock_synced = true});
+    start_host(retained_set());
+    const Attached feeder = attached_now(AN_HOUR);
+    ASSERT_NE(feeder, nullptr);
+    EXPECT_EQ(level_quality(*feeder), SCADA_QUALITY_UNCERTAIN);
+    EXPECT_EQ(info_of(*feeder, "plant.level").judged_age_ns, TEN_SECONDS);
+}
+
+TEST_F(RestoreWithAlive, AnotherBootWithoutSynchronisationAtTheStampIsBad) {
+    write_values(ago_in_this_boot(2 * AN_HOUR));
+    write_alive({.written_time_ns = NOW_REAL - TEN_SECONDS,
+                 .written_boottime_ns = 1,
+                 .boot_id = other_boot(),
+                 .clock_synced = false});
+    start_host(retained_set());
+    const Attached feeder = attached_now(AN_HOUR);
+    ASSERT_NE(feeder, nullptr);
+    EXPECT_EQ(level_quality(*feeder), SCADA_QUALITY_BAD);
+    const scada_tag_retain_info_t info = info_of(*feeder, "plant.level");
+    EXPECT_EQ(info.judged_by, SCADA_RETAIN_JUDGED_ALIVE);
+    EXPECT_EQ(info.judged_age_known, 0);
+}
+
+// The clock wait of section 3.4 ran out: the clock is not synchronised at
+// the restore, and a value of another boot restores BAD and stays on file.
+TEST_F(RestoreWithAlive, AnotherBootWithoutSynchronisationNowIsBad) {
+    write_values(ago_in_this_boot(2 * AN_HOUR));
+    write_alive({.written_time_ns = NOW_REAL - TEN_SECONDS,
+                 .written_boottime_ns = 1,
+                 .boot_id = other_boot(),
+                 .clock_synced = true});
+    start_host(retained_set());
+    std::string detail;
+    Result<Attached> result = Attachment::attach(
+        "io",
+        {.base_dir = base().string(),
+         .retain_dir = retain().string(),
+         .tagd_uid = uid(),
+         .retain_bounds = {{"plant.level", AN_HOUR}},
+         .retain_clock =
+             [] {
+                 RetainClockSample sample = now();
+                 sample.clock_synced = false;
+                 return sample;
+             }},
+        detail);
+    ASSERT_TRUE(result.ok()) << detail;
+    EXPECT_EQ(level_quality(*result.value()), SCADA_QUALITY_BAD);
+    EXPECT_EQ(read(*result.value(), "plant.level").value, LEVEL_BITS);
+}
+
+TEST_F(RestoreWithAlive, ANegativeDifferenceAcrossABootIsUnknown) {
+    write_values(ago_in_this_boot(2 * AN_HOUR));
+    write_alive({.written_time_ns = NOW_REAL + TEN_SECONDS,
+                 .written_boottime_ns = 1,
+                 .boot_id = other_boot(),
+                 .clock_synced = true});
+    start_host(retained_set());
+    const Attached feeder = attached_now(AN_HOUR);
+    ASSERT_NE(feeder, nullptr);
+    EXPECT_EQ(level_quality(*feeder), SCADA_QUALITY_BAD);
+    EXPECT_EQ(info_of(*feeder, "plant.level").judged_age_known, 0);
+}
+
+// Every case without a usable entry gives the result of decision D-59: the
+// file is two hours old and the bound one hour, so BAD, and it is counted.
+TEST_F(RestoreWithAlive, WithoutAnAliveFileTheAgeOfTheFileDecides) {
+    write_values(ago_in_this_boot(2 * AN_HOUR));
+    start_host(retained_set());
+    const Attached feeder = attached_now(AN_HOUR);
+    ASSERT_NE(feeder, nullptr);
+    EXPECT_EQ(level_quality(*feeder), SCADA_QUALITY_BAD);
+    const scada_tag_retain_info_t info = info_of(*feeder, "plant.level");
+    EXPECT_EQ(info.judged_by, SCADA_RETAIN_JUDGED_FILE);
+    EXPECT_EQ(info.judged_age_ns, 2 * AN_HOUR);
+    // Both restored values of io.
+    EXPECT_EQ(feeder->status().alive_unusable, 2U);
+}
+
+TEST_F(RestoreWithAlive, AnAliveFileThatFailsItsChecksIsNotUsed) {
+    write_values(ago_in_this_boot(2 * AN_HOUR));
+    write_alive(ago_in_this_boot(TEN_SECONDS));
+    {
+        // One bit of the entry's time changed: the check sum no longer
+        // matches.
+        std::fstream file(retain() / ".alive",
+                          std::ios::in | std::ios::out | std::ios::binary);
+        constexpr std::streamoff ENTRY_TIME = 56 + 8;
+        file.seekg(ENTRY_TIME);
+        char byte = 0;
+        file.get(byte);
+        file.seekp(ENTRY_TIME);
+        file.put(static_cast<char>(byte ^ 1));
+    }
+    start_host(retained_set());
+    const Attached feeder = attached_now(AN_HOUR);
+    ASSERT_NE(feeder, nullptr);
+    EXPECT_EQ(level_quality(*feeder), SCADA_QUALITY_BAD);
+    EXPECT_EQ(info_of(*feeder, "plant.level").judged_by,
+              SCADA_RETAIN_JUDGED_FILE);
+    EXPECT_EQ(feeder->status().alive_unusable, 2U);
+}
+
+TEST_F(RestoreWithAlive, AnAliveFileWithoutAnEntryOfTheProcessIsNotUsed) {
+    write_values(ago_in_this_boot(2 * AN_HOUR));
+    write_alive(ago_in_this_boot(TEN_SECONDS), false, "web");
+    start_host(retained_set());
+    const Attached feeder = attached_now(AN_HOUR);
+    ASSERT_NE(feeder, nullptr);
+    EXPECT_EQ(level_quality(*feeder), SCADA_QUALITY_BAD);
+    EXPECT_EQ(feeder->status().alive_unusable, 2U);
+}
+
+TEST_F(RestoreWithAlive, ABootTimeLaterThanNowIsNotUsed) {
+    write_values(ago_in_this_boot(2 * AN_HOUR));
+    RetainStamp stamp = ago_in_this_boot(TEN_SECONDS);
+    stamp.written_boottime_ns = NOW_BOOT + 1;
+    write_alive(stamp);
+    start_host(retained_set());
+    const Attached feeder = attached_now(AN_HOUR);
+    ASSERT_NE(feeder, nullptr);
+    EXPECT_EQ(level_quality(*feeder), SCADA_QUALITY_BAD);
+    const scada_tag_retain_info_t info = info_of(*feeder, "plant.level");
+    EXPECT_EQ(info.judged_by, SCADA_RETAIN_JUDGED_FILE);
+    EXPECT_EQ(info.judged_age_ns, 2 * AN_HOUR);
+    EXPECT_EQ(feeder->status().alive_unusable, 2U);
+}
+
+// TRIPPED: a value of the process was judged too old; a restart does not
+// make it usable, however short.
+TEST_F(RestoreWithAlive, ATrippedProcessIsJudgedOnTheAgeOfItsFile) {
+    write_values(ago_in_this_boot(2 * AN_HOUR));
+    write_alive(ago_in_this_boot(TEN_SECONDS), true);
+    start_host(retained_set());
+    const Attached feeder = attached_now(AN_HOUR);
+    ASSERT_NE(feeder, nullptr);
+    EXPECT_EQ(level_quality(*feeder), SCADA_QUALITY_BAD);
+    EXPECT_EQ(info_of(*feeder, "plant.level").judged_by,
+              SCADA_RETAIN_JUDGED_FILE);
+    // Not a bad case of the alive file: not counted.
+    EXPECT_EQ(feeder->status().alive_unusable, 0U);
+}
+
+// A value scada-tagd took into io's file from another owner (ADOPTED) is
+// judged on the stamp of that file, never on io's alive stamp.
+TEST_F(RestoreWithAlive, AnAdoptedValueIsJudgedOnTheAgeOfItsFile) {
+    RetainFile file = values_file();
+    for (RetainedValue& value : file.values) {
+        value.adopted = value.name == "plant.level";
+    }
+    const RetainStamp stamp = ago_in_this_boot(2 * AN_HOUR);
+    file.written_time_ns = stamp.written_time_ns;
+    file.written_boottime_ns = stamp.written_boottime_ns;
+    file.boot_id = stamp.boot_id;
+    file.clock_synced = true;
+    write_file("io", file);
+    write_alive(ago_in_this_boot(TEN_SECONDS));
+    start_host(retained_set());
+    const Attached feeder = attached_now(AN_HOUR);
+    ASSERT_NE(feeder, nullptr);
+    EXPECT_EQ(level_quality(*feeder), SCADA_QUALITY_BAD);
+    EXPECT_EQ(info_of(*feeder, "plant.level").judged_by,
+              SCADA_RETAIN_JUDGED_FILE);
+    // plant.mode, of io's own, is judged on the entry.
+    EXPECT_EQ(info_of(*feeder, "plant.mode").judged_by,
+              SCADA_RETAIN_JUDGED_ALIVE);
+}
+
+// A tag that moved: its value comes from another owner's file now and is
+// judged on that file's stamp.
+TEST_F(RestoreWithAlive, AMovedValueIsJudgedOnTheAgeOfTheFileItCameFrom) {
+    RetainFile file;
+    file.values = {{"plant.level", TagType::FLOAT64, LEVEL_BITS, SOURCE_TIME}};
+    const RetainStamp stamp = ago_in_this_boot(2 * AN_HOUR);
+    file.written_time_ns = stamp.written_time_ns;
+    file.written_boottime_ns = stamp.written_boottime_ns;
+    file.boot_id = stamp.boot_id;
+    file.clock_synced = true;
+    write_file("old.owner", file);
+    write_alive(ago_in_this_boot(TEN_SECONDS));
+    start_host(retained_set());
+    const Attached feeder = attached_now(AN_HOUR);
+    ASSERT_NE(feeder, nullptr);
+    EXPECT_EQ(level_quality(*feeder), SCADA_QUALITY_BAD);
+    const scada_tag_retain_info_t info = info_of(*feeder, "plant.level");
+    EXPECT_EQ(info.origin, SCADA_RETAIN_OTHER_OWNER);
+    EXPECT_EQ(info.judged_by, SCADA_RETAIN_JUDGED_FILE);
+}
+
+// The C interface gives the judged age and the new counter.
+TEST_F(RestoreWithAlive, TheCInterfaceGivesTheJudgedAgeAndTheCounter) {
+    write_values(ago_in_this_boot(2 * AN_HOUR));
+    start_host(retained_set());
+    const std::string base_dir = base().string();
+    const std::string retain_dir = retain().string();
+    scada_attach_opts opts{};
+    opts.base_dir = base_dir.c_str();
+    opts.retain_dir = retain_dir.c_str();
+    opts.tagd_uid = uid();
+    scada_ctx* ctx = nullptr;
+    ASSERT_EQ(scada_tag_attach_opts("io", &opts, &ctx), SCADA_OK);
+    scada_retain_status_t status{};
+    status.reserved = NOT_CLEARED;
+    ASSERT_EQ(scada_tag_retain_status(ctx, &status), SCADA_OK);
+    EXPECT_EQ(status.alive_unusable, 2U);
+    EXPECT_EQ(status.reserved, 0U);
+    std::uint32_t handle = SCADA_INVALID_HANDLE;
+    ASSERT_EQ(scada_tag_resolve(ctx, "plant.level", &handle), SCADA_OK);
+    scada_tag_retain_info_t info{};
+    ASSERT_EQ(scada_tag_retain_info(ctx, handle, &info), SCADA_OK);
+    EXPECT_EQ(info.judged_by, SCADA_RETAIN_JUDGED_FILE);
+    EXPECT_EQ(info.judged_age_known, info.age_known);
+    EXPECT_EQ(info.judged_age_ns, info.age_ns);
+    EXPECT_EQ(info.reserved[0], 0);
+    EXPECT_EQ(info.reserved[1], 0);
     scada_tag_detach(ctx);
 }
 
