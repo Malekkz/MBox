@@ -548,7 +548,8 @@ ctest --preset dev -R 'scada-conf|_fuzz-corpus'
   directory, for what git cannot hold (links, FIFOs, sockets, large files,
   20,000 entries).
 - `tests/corpus/`: the conformance corpus of contract section 14, run by
-  `corpus_test.cpp`; its README gives the format.
+  `corpus_test.cpp` in an executable of its own (`scada-conf-corpus-test`),
+  with its own time limit; its README gives the format.
 - `tests/yaml_test.cpp`: every construct of the subset, accepted and refused,
   with its code, line and column, and each parsing limit.
   `tests/yaml_limits_test.cpp` holds the default limits at N and N + 1 (a
