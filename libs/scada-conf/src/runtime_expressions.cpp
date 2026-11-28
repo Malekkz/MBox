@@ -174,6 +174,17 @@ struct PatternInputs {
     InputClass slowest_class;
     std::string driver_tag;
     std::string driver;
+    // What the first virtual tag it matches, in name order, reaches
+    // through the virtual tags it reads; found in the same walk (N1 of the
+    // delta check of #189).
+    std::string reach_tag;
+    std::string reach_driver;
+};
+
+// The driver-owned tag a vertex reaches and its driver; empty for none.
+struct Reach {
+    std::string tag;
+    std::string driver;
 };
 
 // A distinct name pattern that a virtual tag or an interlock reads: a
@@ -331,7 +342,26 @@ private:
 
     [[nodiscard]] static std::size_t bytes_of(const PatternInputs& inputs) {
         return inputs.slowest.size() + inputs.driver_tag.size() +
-               inputs.driver.size() + inputs.slowest_class.poll_text.size();
+               inputs.driver.size() + inputs.slowest_class.poll_text.size() +
+               inputs.reach_tag.size() + inputs.reach_driver.size();
+    }
+
+    // Notes what matched tag `name` reaches, if it is the first virtual
+    // tag that reaches one. `cursor` walks `names_` beside the tags, which
+    // are walked in the same name order.
+    void note_reach(PatternInputs& inputs, std::string_view name,
+                    std::size_t& cursor) const {
+        if (task_inputs_ == nullptr || !inputs.reach_tag.empty()) {
+            return;
+        }
+        while (cursor < names_.size() && names_[cursor].first < name) {
+            ++cursor;
+        }
+        if (cursor < names_.size() && names_[cursor].first == name) {
+            const Reach& reach = reach_[names_[cursor].second];
+            inputs.reach_tag = reach.tag;
+            inputs.reach_driver = reach.driver;
+        }
     }
 
     // Adds what `pattern` matches to `inputs`: from the summary kept, else
@@ -355,6 +385,9 @@ private:
             inputs.driver_tag = matched->driver_tag;
             inputs.driver = matched->driver;
         }
+        pattern_reach_.insert_or_assign(
+            std::string(pattern),
+            Reach{.tag = matched->reach_tag, .driver = matched->reach_driver});
     }
 
     // Adds tag `name` to `inputs`, if it is one.
@@ -384,104 +417,80 @@ private:
         }
     }
 
-    // What each virtual tag and interlock reads (ruling T1 of D-125).
+    // What each virtual tag and interlock reads (ruling T1 of D-125), in
+    // the order they are defined: a virtual tag's as it is typed (below),
+    // an interlock's here.
     void export_inputs() {
         if (task_inputs_ == nullptr) {
             return;
         }
-        for (const Named& vertex : named_) {
-            if (!vertex.tree) {
-                continue;
-            }
+        for (std::size_t index = 0; index < named_.size(); ++index) {
             if (over_budget_) {
                 break;
             }
-            // A pattern walked again is charged to the budget, and a CF-113
-            // is placed at the expression it is read for.
-            place_at(*vertex.site.document, vertex.site.scalar);
-            PatternInputs inputs;
-            for (const ExprNode& node : vertex.tree->nodes) {
-                add_node(inputs, node);
+            std::optional<ExpressionInputs>& exported = exported_[index];
+            const std::optional<Expression>& tree = named_[index].tree;
+            if (!exported.has_value() && tree.has_value()) {
+                exported = export_vertex(index, *tree);
             }
-            task_inputs_->expressions.push_back(ExpressionInputs{
-                .name = vertex.name,
-                .is_virtual = vertex.is_virtual,
-                .task = std::string(vertex.task),
-                .document = vertex.site.document,
-                .at = vertex.site.scalar,
-                .slowest = std::move(inputs.slowest),
-                .slowest_class = std::move(inputs.slowest_class),
-                .driver_tag = std::move(inputs.driver_tag),
-                .driver = std::move(inputs.driver)});
-            exported_[static_cast<std::size_t>(&vertex - named_.data())] =
-                task_inputs_->expressions.size() - 1;
+            if (exported.has_value()) {
+                task_inputs_->expressions.push_back(std::move(*exported));
+            }
         }
         task_inputs_->whole = !over_budget_;
-        if (task_inputs_->whole) {
-            reach_drivers();
-        }
     }
 
-    // The driver-owned tag each virtual tag and interlock reaches through
-    // the virtual tags it reads (ruling T2 of D-125), in the order of the
-    // components of the graph: every input before what reads it. A pattern
-    // reaches what the first virtual tag it matched reaches; a cycle
-    // (CF-525) reaches nothing more.
-    void reach_drivers() {
-        std::vector<const ExpressionInputs*> reach(named_.size() +
-                                                   patterns_.size());
-        for (const std::vector<std::size_t>& component : order_) {
-            if (component.size() != 1) {
-                continue;  // a cycle
-            }
-            const std::size_t vertex = component.front();
-            reach[vertex] = vertex >= named_.size()
-                                ? pattern_reach(vertex, reach)
-                                : named_reach(vertex, reach);
+    // What vertex `index` reads, and the first driver-owned tag it reaches
+    // (ruling T2 of D-125): its own first driver-owned input, else what the
+    // first virtual tag or pattern it reads reaches, in the order of its
+    // inputs. Every input is exported before what reads it, in the order
+    // of the components of the graph. A vertex of a cycle (CF-525) follows
+    // nothing, and no reader follows it; nor does any reader follow an
+    // interlock.
+    ExpressionInputs export_vertex(std::size_t index, const Expression& tree) {
+        const Named& vertex = named_[index];
+        // A pattern walked again is charged to the budget, and a CF-113 is
+        // placed at the expression it is read for.
+        place_at(*vertex.site.document, vertex.site.scalar);
+        pattern_reach_.clear();
+        PatternInputs inputs;
+        for (const ExprNode& node : tree.nodes) {
+            add_node(inputs, node);
         }
-    }
-
-    // What a pattern vertex reaches: that of the first virtual tag it
-    // matched that reaches one.
-    [[nodiscard]] const ExpressionInputs* pattern_reach(
-        std::size_t vertex,
-        const std::vector<const ExpressionInputs*>& reach) const {
-        for (const std::size_t input :
-             pattern_virtuals_[vertex - named_.size()]) {
-            if (reach[input] != nullptr) {
-                return reach[input];
-            }
-        }
-        return nullptr;
-    }
-
-    // What a virtual tag or interlock reaches: its own first driver-owned
-    // input, else that of the first virtual tag or pattern it reads that
-    // reaches one; nothing for one that reads itself (CF-525). An
-    // interlock's is its own, and no reader follows it.
-    const ExpressionInputs* named_reach(
-        std::size_t vertex, const std::vector<const ExpressionInputs*>& reach) {
-        const auto found = exported_.find(vertex);
-        if (found == exported_.end() ||
-            std::ranges::binary_search(named_[vertex].inputs, vertex)) {
-            return nullptr;
-        }
-        ExpressionInputs& inputs = task_inputs_->expressions[found->second];
-        for (const std::size_t input : named_[vertex].inputs) {
-            if (!inputs.driver_tag.empty()) {
+        const bool follows = !in_cycle_[index];
+        for (const std::size_t input : vertex.inputs) {
+            if (!follows || !inputs.driver_tag.empty()) {
                 break;
             }
-            // An interlock reaches nothing (below): only virtual tags and
-            // patterns lead on.
-            if (reach[input] != nullptr) {
-                inputs.driver_tag = reach[input]->driver_tag;
-                inputs.driver = reach[input]->driver;
+            Reach reach;
+            if (input < named_.size()) {
+                reach = reach_[input];
+            } else if (!in_cycle_[input]) {
+                const auto found =
+                    pattern_reach_.find(patterns_[input - named_.size()].text);
+                if (found != pattern_reach_.end()) {
+                    reach = found->second;
+                }
+            }
+            if (!reach.tag.empty()) {
+                inputs.driver_tag = std::move(reach.tag);
+                inputs.driver = std::move(reach.driver);
             }
         }
-        if (inputs.driver_tag.empty() || !named_[vertex].is_virtual) {
-            return nullptr;
+        if (follows && vertex.is_virtual) {
+            reach_[index] =
+                Reach{.tag = inputs.driver_tag, .driver = inputs.driver};
         }
-        return &inputs;
+        return ExpressionInputs{
+            .name = vertex.name,
+            .is_virtual = vertex.is_virtual,
+            .task = std::string(vertex.task),
+            .document = vertex.site.document,
+            .at = vertex.site.scalar,
+            .slowest = std::move(inputs.slowest),
+            .slowest_class = std::move(inputs.slowest_class),
+            .driver_tag = std::move(inputs.driver_tag),
+            .driver = std::move(inputs.driver)};
     }
 
     // --- Tasks --------------------------------------------------------------
@@ -552,10 +561,15 @@ private:
             return reads;  // not read: what checks it reports nothing
         }
         last_inputs_ = PatternInputs{};
+        const std::string_view prefix = pattern.substr(0, prefix_of(pattern));
+        std::size_t cursor = static_cast<std::size_t>(
+            std::ranges::lower_bound(
+                names_, prefix, {},
+                &std::pair<std::string_view, std::size_t>::first) -
+            names_.begin());
         tags_->each_with_prefix(
-            pattern.substr(0, prefix_of(pattern)),
-            [this, &reads, pattern](std::string_view name,
-                                    const TagInfo& info) {
+            prefix, [this, &reads, &cursor, pattern](std::string_view name,
+                                                     const TagInfo& info) {
                 ++counts_.comparisons;
                 std::uint64_t steps = 0;
                 const bool matched = matches_name_pattern(pattern, name, steps);
@@ -565,6 +579,7 @@ private:
                 if (matched) {
                     add_read(reads, name, read_of(info.value_type));
                     note_input(last_inputs_, name, info);
+                    note_reach(last_inputs_, name, cursor);
                 }
                 return true;
             });
@@ -825,11 +840,6 @@ private:
             const bool matched =
                 matches_name_pattern(pattern.text, name, steps);
             if (spend(RUN_TIME_NAME_WORK + steps) && matched) {
-                // What a pattern reaches is that of the virtual tags it
-                // matches (D-125): kept from this walk, the one it has.
-                if (task_inputs_ != nullptr && named_[index].is_virtual) {
-                    pattern_virtuals_[vertex - named_.size()].push_back(index);
-                }
                 return index;
             }
         }
@@ -848,9 +858,10 @@ private:
     }
 
     void type_virtuals() {
-        pattern_virtuals_.assign(patterns_.size(), {});
-        order_ = components();
-        for (const std::vector<std::size_t>& component : order_) {
+        exported_.resize(named_.size());
+        reach_.resize(named_.size());
+        in_cycle_.assign(named_.size() + patterns_.size(), false);
+        for (const std::vector<std::size_t>& component : components()) {
             // Past the budget the graph is not whole: no cycle and no type
             // is told from it.
             if (over_budget_) {
@@ -867,11 +878,21 @@ private:
             const bool reads_itself =
                 std::ranges::binary_search(first.inputs, members.front());
             if (component.size() > 1 || reads_itself) {
+                for (const std::size_t member : component) {
+                    in_cycle_[member] = true;
+                }
                 report_cycle(members);
                 continue;
             }
             if (first.is_virtual) {
                 type_virtual(first);
+                // Exported now, so that the patterns its readers match
+                // find what it reaches in their first walk.
+                if (task_inputs_ != nullptr && first.tree.has_value() &&
+                    !over_budget_) {
+                    exported_[members.front()] =
+                        export_vertex(members.front(), *first.tree);
+                }
             }
         }
     }
@@ -1134,12 +1155,14 @@ private:
     // The inputs of each pattern kept, and of the last walked (D-125).
     std::map<std::string, PatternInputs, std::less<>> pattern_inputs_;
     PatternInputs last_inputs_;
-    // The components of the graph in the order walked (type_virtuals), the
-    // virtual tags each pattern vertex matched, and the exported inputs of
-    // each named vertex by its index (D-125).
-    std::vector<std::vector<std::size_t>> order_;
-    std::vector<std::vector<std::size_t>> pattern_virtuals_;
-    std::map<std::size_t, std::size_t> exported_;
+    // By the index of a named vertex: its exported inputs until they are
+    // handed over, and the driver-owned tag it reaches for its readers;
+    // by vertex, whether it is in a cycle (D-125).
+    std::vector<std::optional<ExpressionInputs>> exported_;
+    std::vector<Reach> reach_;
+    std::vector<bool> in_cycle_;
+    // What each pattern read by the vertex being exported reaches.
+    std::map<std::string, Reach, std::less<>> pattern_reach_;
     GroupedErrors grouped_;
     std::map<std::string, std::int64_t, std::less<>> periods_;
     std::set<std::string, std::less<>> task_names_;

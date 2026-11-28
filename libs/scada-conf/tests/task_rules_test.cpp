@@ -326,6 +326,55 @@ TEST(TaskRules, WhatCf904NamesAndFollows) {
                "v.x, v.y"}));
 }
 
+// N2 of the delta check of #189. A pattern reaches what the first virtual
+// tag it matches reaches, in name order (`v.a` before `v.b`, though `v.b`
+// is defined first), not the last; `v.0` reaches none. An interlock
+// reaches nothing for what reads it (`il.b`). A tag that reads itself (CF-525)
+// is not followed, though it reads a driver tag of its own, by a virtual tag or
+// an interlock; nor is a pattern in a cycle (`c.?`, which `c.a` reads), though
+// `c.b` matches it.
+TEST(TaskRules, APatternAndATagThatReadsItself) {
+    EXPECT_EQ(
+        errors_of(inputs_tree(
+            {{"tags/site.yaml",
+              tags("  - { name: v.0, type: virtual, task: slow, expr: "
+                   "\"1\" }\n"
+                   "  - { name: v.b, type: virtual, task: slow, expr: "
+                   "\"ps1.m1.flow + 1\" }\n"
+                   "  - { name: v.a, type: virtual, task: slow, expr: "
+                   "\"ps1.m1.fast_flow + 1\" }\n"
+                   "  - { name: w.pat, type: virtual, task: fast, expr: "
+                   "\"sum(\\\"v.?\\\")\" }\n"
+                   "  - { name: w.self, type: virtual, task: slow, expr: "
+                   "\"w.self + ps1.m1.flow\" }\n"
+                   "  - { name: w.reader, type: virtual, task: fast, expr: "
+                   "\"w.self + 1\" }\n"
+                   "  - { name: w.loop, type: virtual, task: fast, expr: "
+                   "\"w.loop + v.b\" }\n"
+                   "  - { name: c.a, type: virtual, task: slow, expr: "
+                   "\"sum(\\\"c.?\\\")\" }\n"
+                   "  - { name: c.b, type: virtual, task: slow, expr: "
+                   "\"ps1.m1.fast_flow + 1\" }\n"
+                   "  - { name: w.cyc, type: virtual, task: fast, expr: "
+                   "\"sum(\\\"c.?\\\")\" }\n")},
+             {"outputs/ps1.yaml",
+              "interlocks:\n"
+              "  - { name: il.self, task: fast, condition: \"w.self > 1\", "
+              "message: m }\n"
+              "  - { name: il.a, task: slow, condition: \"ps1.m1.flow > 1\", "
+              "message: m }\n"
+              "  - { name: il.b, task: fast, condition: \"il.a\", message: m "
+              "}\n"}})),
+        (Lines{"tags/site.yaml:5:53: error CF-904: task \"fast\" is "
+               "rt_required and reads \"ps1.m1.fast_flow\" from drv-modbus",
+               "tags/site.yaml:6:13: error CF-525: virtual tags form a cycle: "
+               "w.self",
+               "tags/site.yaml:8:13: error CF-525: virtual tags form a cycle: "
+               "w.loop",
+               "tags/site.yaml:9:13: error CF-525: virtual tags form a cycle: "
+               "c.a"}));
+}
+
 // Past the pattern budget (CF-113) the inputs are not whole: no CW-903 and
 // no CF-904 is told from them (the review of #189). The tree of the
 // budget's tests: a pattern and a tag of an rt_required task, both reading

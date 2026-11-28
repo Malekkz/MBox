@@ -6,13 +6,12 @@
 // test, with release flags. Invented examples only.
 
 #include "expand_cases.h"
+#include "peak_memory.h"
 #include "scada/common/result.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/validate.h"
 
 #include <gtest/gtest.h>
-
-#include <sys/resource.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -25,15 +24,6 @@ namespace {
 // (858 MB) and far below the 3.1 GB of the first form (D-125 gives the
 // measured peak).
 constexpr std::int64_t MAX_PEAK_KIB = std::int64_t{256} * 1024;
-
-std::int64_t peak_kib() {
-    rusage usage{};
-    if (::getrusage(RUSAGE_SELF, &usage) != 0) {
-        return -1;
-    }
-    // KiB on Linux. glibc declares the field in a union of the C ABI.
-    return usage.ru_maxrss;  // NOLINT(cppcoreguidelines-pro-type-union-access)
-}
 
 TEST(TaskRulesMemory, ManyReadersOfAPatternOfVirtualTags) {
     constexpr std::size_t TAGS = 10000;
