@@ -26,6 +26,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -41,6 +42,27 @@ constexpr std::int64_t BOOT_TIME = 3'600'000'000'000;
 constexpr std::uint8_t THIS_BOOT_BYTE = 0x11;
 constexpr std::uint8_t OTHER_BOOT_BYTE = 0x22;
 constexpr std::int64_t PERIOD = 60;
+// The boot time of the entry of io, of another boot.
+constexpr std::int64_t OTHER_BOOT_TIME = 7;
+constexpr unsigned BITS_PER_BYTE = 8;
+// The offsets of the version, the entry count and the written time of the
+// header.
+constexpr std::size_t VERSION_OFFSET = 8;
+constexpr std::size_t COUNT_OFFSET = 12;
+constexpr std::size_t HEADER_TIME = 32;
+// The last byte of a time, which holds its sign bit.
+constexpr std::size_t TIME_HIGH_BYTE = 7;
+constexpr std::byte SIGN_BIT{0x80};
+// The first entry flag that is no flag.
+constexpr std::byte UNKNOWN_ENTRY_FLAG{8};
+constexpr std::size_t ENTRY_RESERVED_BYTES = 6;
+// "drv-1" has 5 bytes: its padding starts there.
+constexpr std::size_t FIRST_NAME_BYTES = 5;
+// Times of the table tests.
+constexpr std::int64_t EARLY = 10;
+constexpr std::int64_t LATE = 20;
+constexpr std::int64_t LATEST = 30;
+constexpr std::int64_t LATER = 5;
 
 BootId boot_of(std::uint8_t byte) {
     BootId boot{};
@@ -65,7 +87,7 @@ AliveFile sample_file() {
          false},
         {"io",
          {.written_time_ns = TIME - 2,
-          .written_boottime_ns = 7,
+          .written_boottime_ns = OTHER_BOOT_TIME,
           .boot_id = boot_of(OTHER_BOOT_BYTE),
           .clock_synced = true},
          false},
@@ -149,7 +171,7 @@ TEST(AliveFormat, TheHeaderAndEntriesAreAtTheirOffsets) {
 }
 
 TEST(AliveFormat, AnEmptyFileIsValid) {
-    AliveFile file;
+    const AliveFile file;
     const Bytes bytes = encoded(file);
     EXPECT_EQ(bytes.size(), ALIVE_HEADER_BYTES + 4);
     std::string detail;
@@ -165,7 +187,7 @@ TEST(AliveFormat, EveryTruncationAndEveryChangedBitIsRefused) {
             << size;
     }
     for (std::size_t i = 0; i < bytes.size(); ++i) {
-        for (unsigned bit = 0; bit < 8; ++bit) {
+        for (unsigned bit = 0; bit < BITS_PER_BYTE; ++bit) {
             Bytes changed = bytes;
             changed[i] ^= std::byte{static_cast<unsigned char>(1U << bit)};
             std::string detail;
@@ -180,18 +202,19 @@ TEST(AliveFormat, AWrongMagicOrVersionIsRefused) {
     bytes[0] = std::byte{'X'};
     EXPECT_TRUE(refused(resealed(bytes), "magic"));
     bytes = encoded(sample_file());
-    bytes[8] = std::byte{2};
+    bytes[VERSION_OFFSET] = std::byte{2};
     EXPECT_TRUE(refused(resealed(bytes), "version"));
 }
 
 TEST(AliveFormat, ACountThatDoesNotFitIsRefused) {
     Bytes bytes = encoded(sample_file());
-    bytes[12] = std::byte{4};
+    bytes[COUNT_OFFSET] = std::byte{4};
     EXPECT_TRUE(refused(resealed(bytes), "count"));
-    AliveFile file;
+    const AliveFile file;
     Bytes empty = encoded(file);
-    empty[12] = std::byte{0x01};
-    empty[13] = std::byte{0x04};  // 1025
+    // 1025, little-endian.
+    empty[COUNT_OFFSET] = std::byte{0x01};
+    empty[COUNT_OFFSET + 1] = std::byte{0x04};
     EXPECT_TRUE(refused(resealed(empty), "count"));
 }
 
@@ -204,15 +227,15 @@ TEST(AliveFormat, ReservedPaddingAndUnknownFlagsAreRefused) {
     bytes[HEADER_RESERVED] = std::byte{1};
     EXPECT_TRUE(refused(resealed(bytes), "reserved"));
     bytes = good;
-    bytes[FIRST_ENTRY + ENTRY_FLAGS] |= std::byte{8};
+    bytes[FIRST_ENTRY + ENTRY_FLAGS] |= UNKNOWN_ENTRY_FLAG;
     EXPECT_TRUE(refused(resealed(bytes), "unknown flag"));
-    for (std::size_t i = 0; i < 6; ++i) {
+    for (std::size_t i = 0; i < ENTRY_RESERVED_BYTES; ++i) {
         bytes = good;
         bytes[FIRST_ENTRY + ENTRY_RESERVED + i] = std::byte{1};
         EXPECT_TRUE(refused(resealed(bytes), "reserved")) << i;
     }
     bytes = good;
-    bytes[FIRST_ENTRY + ENTRY_NAME + 5] = std::byte{1};  // padding of drv-1
+    bytes[FIRST_ENTRY + ENTRY_NAME + FIRST_NAME_BYTES] = std::byte{1};
     EXPECT_TRUE(refused(resealed(bytes), "padding"));
 }
 
@@ -243,10 +266,10 @@ TEST(AliveFormat, NamesThatAreNoProcessNamesOrOutOfOrderAreRefused) {
 TEST(AliveFormat, ANegativeTimeIsRefused) {
     const Bytes good = encoded(sample_file());
     Bytes bytes = good;
-    bytes[FIRST_ENTRY + ENTRY_TIME + 7] = std::byte{0x80};
+    bytes[FIRST_ENTRY + ENTRY_TIME + TIME_HIGH_BYTE] = SIGN_BIT;
     EXPECT_TRUE(refused(resealed(bytes), "below 0"));
     bytes = good;
-    bytes[32 + 7] = std::byte{0x80};  // written_time_ns of the header
+    bytes[HEADER_TIME + TIME_HIGH_BYTE] = SIGN_BIT;
     EXPECT_TRUE(refused(resealed(bytes), "below 0"));
     AliveFile file = sample_file();
     file.entries[0].stamp.written_boottime_ns = -1;
@@ -289,8 +312,11 @@ TEST(AliveFormat, BytesAfterTheLastEntryAreRefused) {
 
 TEST(AliveFormat, MoreThanTheLimitOfEntriesCannotBeWritten) {
     AliveFile file;
+    // Names of one length, in order: "p" and five digits.
+    constexpr std::size_t FIRST_NAME = 10000;
     for (std::size_t i = 0; i <= MAX_ALIVE_ENTRIES; ++i) {
-        file.entries.push_back({"p" + std::to_string(10000 + i), {}, false});
+        file.entries.push_back(
+            {"p" + std::to_string(FIRST_NAME + i), {}, false});
     }
     std::string detail;
     EXPECT_EQ(encode_alive_file(file, detail).status().code(),
@@ -413,28 +439,28 @@ TEST(AliveTableTest, EntriesFoundAtStartAreCarriedUntilTheirProcessIsSeen) {
     EXPECT_EQ(first.entries, sample_file().entries);
     EXPECT_EQ(first.written.written_time_ns, TIME);
     // io is seen alive: its entry moves, the others stay.
-    table.see("io", sample_at(TIME + 5), false);
+    table.see("io", sample_at(TIME + LATER), false);
     const AliveFile second = table.file(sample_at(TIME + 6));
-    EXPECT_EQ(find_alive(second, "io")->stamp.written_time_ns, TIME + 5);
+    EXPECT_EQ(find_alive(second, "io")->stamp.written_time_ns, TIME + LATER);
     EXPECT_EQ(*find_alive(second, "drv-1"), sample_file().entries[0]);
     EXPECT_EQ(*find_alive(second, "web"), sample_file().entries[2]);
 }
 
 TEST(AliveTableTest, AnEntryThatIsNotSeenAgainKeepsItsLastStamp) {
     AliveTable table(PERIOD);
-    table.see("io", sample_at(10), false);
-    table.see("web", sample_at(10), false);
-    table.see("io", sample_at(20), false);  // web died after 10
-    const AliveFile file = table.file(sample_at(30));
-    EXPECT_EQ(find_alive(file, "io")->stamp.written_time_ns, 20);
-    EXPECT_EQ(find_alive(file, "web")->stamp.written_time_ns, 10);
+    table.see("io", sample_at(EARLY), false);
+    table.see("web", sample_at(EARLY), false);
+    table.see("io", sample_at(LATE), false);  // web died after EARLY
+    const AliveFile file = table.file(sample_at(LATEST));
+    EXPECT_EQ(find_alive(file, "io")->stamp.written_time_ns, LATE);
+    EXPECT_EQ(find_alive(file, "web")->stamp.written_time_ns, EARLY);
 }
 
 TEST(AliveTableTest, TrippedIsTakenAtEverySight) {
     AliveTable table(PERIOD);
-    table.see("io", sample_at(10), true);
+    table.see("io", sample_at(EARLY), true);
     EXPECT_TRUE(table.find("io")->tripped);
-    table.see("io", sample_at(20), false);
+    table.see("io", sample_at(LATE), false);
     EXPECT_FALSE(table.find("io")->tripped);
 }
 

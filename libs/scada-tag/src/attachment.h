@@ -150,8 +150,8 @@ enum class JudgedBy : std::uint8_t {
 struct RetainInfo {
     std::uint32_t handle = INVALID_HANDLE;
     RetainOrigin origin = RetainOrigin::NONE;
-    std::int64_t written_time_ns = 0;       // of the file; 0 if not restored
-    std::optional<std::int64_t> age_ns;     // nothing: unknown
+    std::int64_t written_time_ns = 0;    // of the file; 0 if not restored
+    std::optional<std::int64_t> age_ns;  // nothing: unknown
     JudgedBy judged_by = JudgedBy::NONE;
     std::optional<std::int64_t> judged_age_ns;  // nothing: unknown
     Quality stored_quality = Quality::BAD;  // as on file; BAD if not restored
@@ -745,8 +745,7 @@ private:
     // (contract 1.2, section 12), and which stamp gave it.
     [[nodiscard]] std::pair<JudgedBy, std::optional<std::int64_t>> judged_age(
         const RetainedValue& value, const RetainSource& source,
-        std::optional<std::int64_t> file_age,
-        const RetainClockSample& clock);
+        std::optional<std::int64_t> file_age, const RetainClockSample& clock);
     // The wait of `restore_retained` for FINAL files, `retain_fd` the
     // retain directory: for each tag of `wanted`, true if the wait ran out
     // before a FINAL file it needed came.

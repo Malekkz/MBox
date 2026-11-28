@@ -4,8 +4,8 @@
 // ignored, and an attach after a generation change waits, with a bound,
 // for the FINAL file of the generation the owner left.
 
-#include "attach_fixture.h"
 #include "alive_file.h"
+#include "attach_fixture.h"
 #include "attachment.h"
 #include "header_view.h"
 #include "layout.h"
@@ -1012,6 +1012,7 @@ protected:
     static constexpr std::int64_t NOW_REAL = 1'800'000'000'000'000'000;
     static constexpr std::int64_t NOW_BOOT = 240 * AN_HOUR;  // 10 days up
     static constexpr std::int64_t TEN_SECONDS = 10'000'000'000;
+    static constexpr std::int64_t A_DAY = 24 * AN_HOUR;
     static constexpr std::uint8_t THIS_BOOT_BYTE = 0x5A;
 
     [[nodiscard]] static BootId this_boot() {
@@ -1066,14 +1067,14 @@ protected:
     // `io` attached at `now()` with a bound of `bound` on plant.level.
     [[nodiscard]] Attached attached_now(std::int64_t bound) {
         std::string detail;
-        Result<Attached> result = Attachment::attach(
-            "io",
-            {.base_dir = base().string(),
-             .retain_dir = retain().string(),
-             .tagd_uid = uid(),
-             .retain_bounds = {{"plant.level", bound}},
-             .retain_clock = [] { return now(); }},
-            detail);
+        Result<Attached> result =
+            Attachment::attach("io",
+                               {.base_dir = base().string(),
+                                .retain_dir = retain().string(),
+                                .tagd_uid = uid(),
+                                .retain_bounds = {{"plant.level", bound}},
+                                .retain_clock = [] { return now(); }},
+                               detail);
         EXPECT_TRUE(result.ok()) << result.status().message() << ": " << detail;
         return result.ok() ? std::move(result).value() : nullptr;
     }
@@ -1153,7 +1154,7 @@ TEST_F(RestoreWithAlive, OneNanosecondMoreThanTheBoundIsBad) {
 TEST_F(RestoreWithAlive, AClockStepWithinOneBootDoesNotChangeTheAge) {
     write_values(ago_in_this_boot(2 * AN_HOUR));
     RetainStamp stamp = ago_in_this_boot(TEN_SECONDS);
-    stamp.written_time_ns = NOW_REAL + (24 * AN_HOUR);  // the clock stepped back
+    stamp.written_time_ns = NOW_REAL + A_DAY;  // the clock stepped back
     stamp.clock_synced = false;
     write_alive(stamp);
     start_host(retained_set());
@@ -1203,19 +1204,19 @@ TEST_F(RestoreWithAlive, AnotherBootWithoutSynchronisationNowIsBad) {
                  .clock_synced = true});
     start_host(retained_set());
     std::string detail;
-    Result<Attached> result = Attachment::attach(
-        "io",
-        {.base_dir = base().string(),
-         .retain_dir = retain().string(),
-         .tagd_uid = uid(),
-         .retain_bounds = {{"plant.level", AN_HOUR}},
-         .retain_clock =
-             [] {
-                 RetainClockSample sample = now();
-                 sample.clock_synced = false;
-                 return sample;
-             }},
-        detail);
+    Result<Attached> result =
+        Attachment::attach("io",
+                           {.base_dir = base().string(),
+                            .retain_dir = retain().string(),
+                            .tagd_uid = uid(),
+                            .retain_bounds = {{"plant.level", AN_HOUR}},
+                            .retain_clock =
+                                [] {
+                                    RetainClockSample sample = now();
+                                    sample.clock_synced = false;
+                                    return sample;
+                                }},
+                           detail);
     ASSERT_TRUE(result.ok()) << detail;
     EXPECT_EQ(level_quality(*result.value()), SCADA_QUALITY_BAD);
     EXPECT_EQ(read(*result.value(), "plant.level").value, LEVEL_BITS);

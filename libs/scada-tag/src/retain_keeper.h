@@ -411,6 +411,15 @@ private:
     // generations, and hands the alive file to the writer when it is due.
     void keep_alive(std::int64_t now_mono_ns, const RetainClockSample& sample,
                     std::span<const std::string> alive);
+    // The processes alive in a retired generation and not in `alive`,
+    // stamped with `sample` (decision D-150).
+    void stamp_retired(std::int64_t now_mono_ns,
+                       const RetainClockSample& sample,
+                       std::span<const std::string> alive);
+    // At a stop: the processes the last check found alive stamped with the
+    // clocks now, and the alive file written (decision D-150); nothing if
+    // `report` says the writer did not finish within its bound.
+    void stamp_at_stop(std::int64_t now_mono_ns, CheckReport& report);
     // Hands the alive file, stamped with the clocks now, to the writer.
     void submit_alive(std::int64_t now_mono_ns);
     // What the writer did with the alive file `done`.

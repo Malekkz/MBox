@@ -11,7 +11,6 @@
 
 #include <unistd.h>
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -84,9 +83,9 @@ bool get_time(Reader& input, std::int64_t& time) noexcept {
 
 Status check_entries(const AliveFile& file, std::string& detail) {
     if (file.entries.size() > MAX_ALIVE_ENTRIES) {
-        return invalid(detail, "more than " +
-                                   std::to_string(MAX_ALIVE_ENTRIES) +
-                                   " entries");
+        return invalid(
+            detail,
+            "more than " + std::to_string(MAX_ALIVE_ENTRIES) + " entries");
     }
     if (file.written.written_time_ns < 0 ||
         file.written.written_boottime_ns < 0) {
@@ -98,8 +97,8 @@ Status check_entries(const AliveFile& file, std::string& detail) {
             return invalid(detail, "an entry has no process name");
         }
         if (previous != nullptr && !(previous->process < entry.process)) {
-            return invalid(detail, "entry " + entry.process +
-                                       " is out of order or twice");
+            return invalid(
+                detail, "entry " + entry.process + " is out of order or twice");
         }
         if (entry.stamp.written_time_ns < 0 ||
             entry.stamp.written_boottime_ns < 0) {
@@ -223,8 +222,7 @@ Status decode_entry(Reader& input, const AliveFile& file, std::uint32_t index,
         }
         boot = file.written.boot_id;
     } else if (boot != BootId{} && boot == file.written.boot_id) {
-        return corrupt(detail,
-                       where + " spells out the boot_id of the header");
+        return corrupt(detail, where + " spells out the boot_id of the header");
     }
     entry.stamp.boot_id = boot;
     entry.stamp.clock_synced = (flags & ALIVE_ENTRY_CLOCK_SYNCED) != 0;
@@ -310,9 +308,10 @@ Status write_alive_file(int dir_fd, const AliveFile& file, std::string& detail,
     if (!bytes.ok()) {
         return bytes.status();
     }
-    return write_file_atomically(dir_fd, std::string(ALIVE_FILE_NAME),
-                                 temporary_name(ALIVE_TEMPORARY_STEM, ::getpid()),
-                                 bytes.value(), detail, ops);
+    return write_file_atomically(
+        dir_fd, std::string(ALIVE_FILE_NAME),
+        temporary_name(ALIVE_TEMPORARY_STEM, ::getpid()), bytes.value(), detail,
+        ops);
 }
 
 const AliveEntry* find_alive(const AliveFile& file,

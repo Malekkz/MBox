@@ -76,8 +76,8 @@ bool attach(const scada_attach_opts& opts, const std::string& process,
     const scada_retain_bound bounds{.tag_name = tag.c_str(),
                                     .max_age_ns = bound};
     if (const int code =
-            bound > 0 ? scada_tag_attach_retain(process.c_str(), &opts,
-                                                &bounds, 1, &ctx)
+            bound > 0 ? scada_tag_attach_retain(process.c_str(), &opts, &bounds,
+                                                1, &ctx)
                       : scada_tag_attach_opts(process.c_str(), &opts, &ctx);
         code != SCADA_OK) {
         std::cerr << "scada-tag-test-retainer: attach failed: " << code << '\n';

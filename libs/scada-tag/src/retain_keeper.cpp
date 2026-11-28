@@ -1,5 +1,6 @@
 #include "retain_keeper.h"
 
+#include "alive_file.h"
 #include "header_view.h"
 #include "layout.h"
 #include "peer_regions.h"
@@ -601,9 +602,10 @@ bool RetainKeeper::read_owner(const Watched& watched,
     if (current) {
         // Kept: what is still on file after the records were judged.
         state.region_ready = true;
-        state.tripped = std::ranges::any_of(
-            restored_bad,
-            [&state](std::string_view name) { return state.values.contains(name); });
+        state.tripped =
+            std::ranges::any_of(restored_bad, [&state](std::string_view name) {
+                return state.values.contains(name);
+            });
     }
     return true;
 }
@@ -1406,6 +1408,31 @@ void RetainKeeper::keep_alive(std::int64_t now_mono_ns,
             alive_last_check_.push_back(process);
         }
     }
+    stamp_retired(now_mono_ns, sample, alive);
+    if (!alive_pending_ && alive_.due(now_mono_ns)) {
+        submit_alive(now_mono_ns);
+    }
+}
+
+void RetainKeeper::stamp_at_stop(std::int64_t now_mono_ns,
+                                 CheckReport& report) {
+    // A writer that did not finish the owner files gets nothing more.
+    if (report.retain_writer_bound_reached) {
+        return;
+    }
+    const RetainClockSample sample = ops_.clock_now();
+    for (const std::string& process : alive_last_check_) {
+        const AliveEntry* known = alive_.find(process);
+        alive_.see(process, sample, known != nullptr && known->tripped);
+    }
+    submit_alive(now_mono_ns);
+    wait_bounded(report);
+    collect(now_mono_ns, report);
+}
+
+void RetainKeeper::stamp_retired(std::int64_t now_mono_ns,
+                                 const RetainClockSample& sample,
+                                 std::span<const std::string> alive) {
     // A process still alive in a retired generation is alive (decision
     // D-150); what its owners hold there is not judged, so TRIPPED stays.
     for (const std::unique_ptr<Watched>& watched : retired_) {
@@ -1423,9 +1450,6 @@ void RetainKeeper::keep_alive(std::int64_t now_mono_ns,
             alive_last_check_.push_back(process.region.process);
         }
     }
-    if (!alive_pending_ && alive_.due(now_mono_ns)) {
-        submit_alive(now_mono_ns);
-    }
 }
 
 void RetainKeeper::submit_alive(std::int64_t now_mono_ns) {
@@ -1436,17 +1460,15 @@ void RetainKeeper::submit_alive(std::int64_t now_mono_ns) {
             if (watched.header == nullptr) {
                 return false;
             }
-            return std::ranges::any_of(
-                watched.header->contents().processes,
-                [process](const ProcessInfo& info) {
-                    return info.name == process;
-                });
+            return std::ranges::any_of(watched.header->contents().processes,
+                                       [process](const ProcessInfo& info) {
+                                           return info.name == process;
+                                       });
         };
         return (current_ != nullptr && listed(*current_)) ||
-               std::ranges::any_of(retired_,
-                                   [&listed](const auto& watched) {
-                                       return listed(*watched);
-                                   });
+               std::ranges::any_of(retired_, [&listed](const auto& watched) {
+                   return listed(*watched);
+               });
     });
     writer_->submit_alive(alive_.file(ops_.clock_now()));
     alive_.submitted(now_mono_ns);
@@ -1519,18 +1541,8 @@ void RetainKeeper::flush(CheckReport& report) {
     }
     wait_bounded(report);
     collect(now, report);
-    // Decision D-150: after the owner files, the processes the last check
-    // found alive are stamped with the clocks of the stop.
-    if (!report.retain_writer_bound_reached) {
-        const RetainClockSample sample = ops_.clock_now();
-        for (const std::string& process : alive_last_check_) {
-            const AliveEntry* known = alive_.find(process);
-            alive_.see(process, sample, known != nullptr && known->tripped);
-        }
-        submit_alive(now);
-        wait_bounded(report);
-        collect(now, report);
-    }
+    // Decision D-150: after the owner files.
+    stamp_at_stop(now, report);
     // Review E2 of #93: the names that fit one log value, and the count.
     std::string unsaved;
     std::size_t count = 0;
@@ -1569,11 +1581,11 @@ void RetainKeeper::flush(CheckReport& report) {
             // Review D4 of #93: from memory, never from the storage that
             // just failed to finish a write.
             const auto state = states_.find(writing);
+            const std::optional<std::int64_t> kept =
+                state != states_.end() ? state->second.written_time_on_disk
+                                       : std::nullopt;
             problem.kept_written_time_ns =
-                state != states_.end() &&
-                        state->second.written_time_on_disk.has_value()
-                    ? std::to_string(*state->second.written_time_on_disk)
-                    : std::string("none");
+                kept.has_value() ? std::to_string(*kept) : std::string("none");
         }
     }
     report.retain_problems.push_back(std::move(problem));

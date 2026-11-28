@@ -239,8 +239,7 @@ void log_retain_problem(scada::Logger& logger,
                 {"MESSAGE_ID", message_id}});
 }
 
-void log_clock_wait(scada::Logger& logger,
-                    const scada::tag::ClockWait& wait) {
+void log_clock_wait(scada::Logger& logger, const scada::tag::ClockWait& wait) {
     if (!wait.waited) {
         return;
     }
@@ -250,11 +249,11 @@ void log_clock_wait(scada::Logger& logger,
                    {{"WAITED_MS", waited}});
         return;
     }
-    logger.log(LogLevel::WARNING, "clock not synchronised at start",
-               {{"WAITED_MS", waited},
-                {"DETAIL",
-                 "values with an age bound from another boot restore BAD"},
-                {"MESSAGE_ID", MESSAGE_ID_CLOCK_NOT_SYNCHRONISED}});
+    logger.log(
+        LogLevel::WARNING, "clock not synchronised at start",
+        {{"WAITED_MS", waited},
+         {"DETAIL", "values with an age bound from another boot restore BAD"},
+         {"MESSAGE_ID", MESSAGE_ID_CLOCK_NOT_SYNCHRONISED}});
 }
 
 void log_still_attached(scada::Logger& logger,

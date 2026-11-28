@@ -579,17 +579,20 @@ TEST_F(ReportLog, AFailedWriteOfTheAliveFileIsAWarningWithItsMessageId) {
 // Contract 1.2, section 3.4: nothing without a wait, a notice when the
 // clock came, a warning with its ID when the wait ran out.
 TEST_F(ReportLog, TheWaitForTheClockIsLoggedOnlyWhenItHappened) {
+    constexpr std::int64_t CAME_AFTER_MS = 1200;
+    constexpr std::int64_t RAN_OUT_AFTER_MS = 30000;
     scada::tagd::log_clock_wait(logger(), {});
     EXPECT_TRUE(delivered().empty());
     scada::tagd::log_clock_wait(
-        logger(), {.waited = true, .synced = true, .waited_ms = 1200});
+        logger(), {.waited = true, .synced = true, .waited_ms = CAME_AFTER_MS});
     std::vector<std::string> records = delivered();
     ASSERT_EQ(records.size(), 1U);
     EXPECT_TRUE(has(records[0], "MESSAGE=clock synchronised"));
     EXPECT_TRUE(has(records[0], "PRIORITY=5"));
     EXPECT_TRUE(has(records[0], "WAITED_MS=1200"));
     scada::tagd::log_clock_wait(
-        logger(), {.waited = true, .synced = false, .waited_ms = 30000});
+        logger(),
+        {.waited = true, .synced = false, .waited_ms = RAN_OUT_AFTER_MS});
     records = delivered();  // the records since the last look
     ASSERT_EQ(records.size(), 1U);
     EXPECT_TRUE(has(records[0], "MESSAGE=clock not synchronised at start"));

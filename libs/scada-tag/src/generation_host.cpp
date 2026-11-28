@@ -1,5 +1,6 @@
 #include "scada/tag/generation_host.h"
 
+#include "alive_file.h"
 #include "layout.h"
 #include "proc_region.h"
 #include "queue_region.h"

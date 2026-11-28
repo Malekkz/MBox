@@ -802,9 +802,8 @@ protected:
         }
         const scada::tag::AliveEntry* entry =
             scada::tag::find_alive(file.value(), "io");
-        return entry != nullptr
-                   ? std::optional<scada::tag::AliveEntry>(*entry)
-                   : std::nullopt;
+        return entry != nullptr ? std::optional<scada::tag::AliveEntry>(*entry)
+                                : std::nullopt;
     }
 
     // Waits until the alive file has an entry of io stamped later than
@@ -813,8 +812,7 @@ protected:
         const auto deadline = std::chrono::steady_clock::now() + WAIT_LIMIT;
         while (std::chrono::steady_clock::now() < deadline) {
             const std::optional<scada::tag::AliveEntry> entry = io_entry();
-            if (entry.has_value() &&
-                entry->stamp.written_boottime_ns > after) {
+            if (entry.has_value() && entry->stamp.written_boottime_ns > after) {
                 return true;
             }
             std::this_thread::yield();
@@ -878,7 +876,9 @@ protected:
 TEST_F(AliveRestart, Conformance30AKilledOwnerWithinTheBoundIsUncertain) {
     std::optional<RunningTagd> first = tagd();
     std::optional<ChildProcess> feeder = retainer(SLOW_PERIOD_MS);
-    ASSERT_TRUE(first.has_value() && feeder.has_value());
+    if (!first.has_value() || !feeder.has_value()) {
+        return;  // the failure is recorded
+    }
     ASSERT_TRUE(io_on_file_and_alive(*first));
     static_cast<void>(kill(*feeder));
     const std::string out = restored_after_boot(AN_HOUR_NS);
@@ -891,7 +891,9 @@ TEST_F(AliveRestart, Conformance30AKilledOwnerWithinTheBoundIsUncertain) {
 TEST_F(AliveRestart, Conformance30AnEntryOlderThanTheBoundIsBad) {
     std::optional<RunningTagd> first = tagd();
     std::optional<ChildProcess> feeder = retainer(SLOW_PERIOD_MS);
-    ASSERT_TRUE(first.has_value() && feeder.has_value());
+    if (!first.has_value() || !feeder.has_value()) {
+        return;  // the failure is recorded
+    }
     ASSERT_TRUE(io_on_file_and_alive(*first));
     const std::int64_t last = on_file().value_or(-1);
     static_cast<void>(kill(*feeder));
@@ -906,11 +908,16 @@ TEST_F(AliveRestart, Conformance30AnEntryOlderThanTheBoundIsBad) {
 TEST_F(AliveRestart, Conformance30AKilledTagdLeavesItsLastWrite) {
     std::optional<RunningTagd> first = tagd();
     std::optional<ChildProcess> feeder = retainer(SLOW_PERIOD_MS);
-    ASSERT_TRUE(first.has_value() && feeder.has_value());
+    if (!first.has_value() || !feeder.has_value()) {
+        return;  // the failure is recorded
+    }
     ASSERT_TRUE(io_on_file_and_alive(*first));
-    const std::int64_t at_stop = io_entry()->stamp.written_boottime_ns;
+    const std::int64_t at_stop =
+        io_entry().value_or(scada::tag::AliveEntry{}).stamp.written_boottime_ns;
     std::optional<RunningTagd> second = tagd();
-    ASSERT_TRUE(second.has_value());
+    if (!second.has_value()) {
+        return;  // the failure is recorded
+    }
     ASSERT_TRUE(io_stamped_after(at_stop));
     const std::optional<scada::tag::AliveEntry> written = io_entry();
     static_cast<void>(kill(second->child));
@@ -926,7 +933,9 @@ TEST_F(AliveRestart, Conformance30AKilledTagdLeavesItsLastWrite) {
 TEST_F(AliveRestart, Conformance30WithoutAnAliveFileTheRetainFileDecides) {
     std::optional<RunningTagd> first = tagd();
     std::optional<ChildProcess> feeder = retainer(SLOW_PERIOD_MS);
-    ASSERT_TRUE(first.has_value() && feeder.has_value());
+    if (!first.has_value() || !feeder.has_value()) {
+        return;  // the failure is recorded
+    }
     ASSERT_TRUE(io_on_file_and_alive(*first));
     static_cast<void>(kill(*feeder));
     std::filesystem::remove(std::filesystem::path(retain()) / ".alive");
@@ -944,7 +953,9 @@ TEST_F(AliveRestart, Conformance30AStaleFileGivesAnOlderAgeNeverAYoungerOne) {
     ASSERT_GT(now.boottime_ns, 2 * A_SECOND_NS) << "booted too recently";
     std::optional<RunningTagd> first = tagd();
     std::optional<ChildProcess> feeder = retainer(SLOW_PERIOD_MS);
-    ASSERT_TRUE(first.has_value() && feeder.has_value());
+    if (!first.has_value() || !feeder.has_value()) {
+        return;  // the failure is recorded
+    }
     ASSERT_TRUE(io_on_file_and_alive(*first));
     static_cast<void>(kill(*feeder));
     scada::tag::AliveFile stale;

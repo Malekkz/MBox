@@ -10,8 +10,10 @@
 #include "attach_fixture.h"
 #include "attachment.h"
 #include "layout.h"
+#include "region_file.h"
 #include "retain_file.h"
 #include "shared_memory.h"
+#include "temp_database.h"
 
 #include "scada/common/clock.h"
 #include "scada/common/fd.h"
@@ -27,10 +29,14 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -54,7 +60,10 @@ constexpr std::int64_t A_SECOND = 1'000'000'000;
 // on the clock of the checks: short, so that no heartbeat goes stale.
 constexpr std::int64_t PERIOD = 60 * A_SECOND;
 constexpr std::int64_t MONO_PERIOD = 1'000'000;
-constexpr std::int64_t T0 = 1'800'000'000'000'000'000;
+constexpr std::int64_t REAL_START = 1'800'000'000'000'000'000;
+// The clocks of a check, and later those of the write it hands over.
+constexpr std::int64_t CHECK_AT = 5;
+constexpr std::int64_t WRITE_AT = 9;
 constexpr std::int64_t BOOT0 = 100 * AN_HOUR;
 constexpr std::uint8_t THIS_BOOT_BYTE = 0x31;
 constexpr std::uint64_t LEVEL = 42;
@@ -65,9 +74,9 @@ BootId this_boot() {
     return boot;
 }
 
-// The clocks `later` after T0 in this boot.
+// The clocks `later` after REAL_START in this boot.
 RetainClockSample at(std::int64_t later, bool synced = true) {
-    return {.realtime_ns = T0 + later,
+    return {.realtime_ns = REAL_START + later,
             .boottime_ns = BOOT0 + later,
             .boot_id = this_boot(),
             .clock_synced = synced};
@@ -126,9 +135,7 @@ public:
     }
 
 private:
-    static RetainFileOps& system() noexcept {
-        return system_retain_file_ops();
-    }
+    static RetainFileOps& system() noexcept { return system_retain_file_ops(); }
     std::mutex mutex_;
     RetainClockSample clock_ = at(0);
     std::vector<RetainClockSample> clocks_;
@@ -193,14 +200,14 @@ protected:
         std::map<std::string, std::int64_t, std::less<>> bounds = {},
         const RetainClockSample& clock = at(0)) const {
         std::string detail;
-        Result<Attached> result = Attachment::attach(
-            process,
-            {.base_dir = base().string(),
-             .retain_dir = retain_.string(),
-             .tagd_uid = uid(),
-             .retain_bounds = std::move(bounds),
-             .retain_clock = [clock] { return clock; }},
-            detail);
+        Result<Attached> result =
+            Attachment::attach(process,
+                               {.base_dir = base().string(),
+                                .retain_dir = retain_.string(),
+                                .tagd_uid = uid(),
+                                .retain_bounds = std::move(bounds),
+                                .retain_clock = [clock] { return clock; }},
+                               detail);
         EXPECT_TRUE(result.ok()) << result.status().message() << ": " << detail;
         return result.ok() ? std::move(result).value() : nullptr;
     }
@@ -217,6 +224,14 @@ protected:
         return std::move(file).value();
     }
 
+    // The alive file on disk; an empty one, with a failed expectation, if
+    // there is no valid one.
+    [[nodiscard]] AliveFile on_disk() const {
+        const std::optional<AliveFile> file = alive_file();
+        EXPECT_TRUE(file.has_value()) << "no valid alive file";
+        return file.value_or(AliveFile{});
+    }
+
     // The stamp of `process` in the alive file, or nothing.
     [[nodiscard]] std::optional<RetainStamp> stamp_of(
         std::string_view process) const {
@@ -224,7 +239,8 @@ protected:
         if (!file.has_value()) {
             return std::nullopt;
         }
-        const AliveEntry* entry = find_alive(*file, process);
+        const AliveEntry* entry =
+            find_alive(file.value_or(AliveFile{}), process);
         return entry != nullptr ? std::optional<RetainStamp>(entry->stamp)
                                 : std::nullopt;
     }
@@ -254,7 +270,7 @@ protected:
     // a moment ago leaves it: RUNNING, with a heartbeat at `now`.
     void leave_as_killed(std::string_view process, std::int64_t now) const {
         const MappedRegion proc = map_file(proc_region_name(process));
-        ProcHeader& header =
+        auto& header =
             shared_at<ProcHeader>(proc.bytes(), sizeof(RegionHeader));
         store_shared(header.state, to_raw(ProcessState::RUNNING),
                      std::memory_order_release);
@@ -293,16 +309,15 @@ TEST_F(AliveKeeper, TheFirstCheckStampsTheProcessesAliveAtItsStart) {
     const std::int64_t now = scada::monotonic_ns();
     // The check takes its clocks first: the stamp is that sample, not the
     // time of the write.
-    ops().queue_clocks({at(5)});
-    ops().set_clock(at(9));
+    ops().queue_clocks({at(CHECK_AT)});
+    ops().set_clock(at(WRITE_AT));
     static_cast<void>(host().check(now));
     static_cast<void>(host().wait_retained_written());
-    EXPECT_EQ(stamp_of("io"), stamp_at(5));
-    EXPECT_EQ(stamp_of("tagd"), stamp_at(5));
+    EXPECT_EQ(stamp_of("io"), stamp_at(CHECK_AT));
+    EXPECT_EQ(stamp_of("tagd"), stamp_at(CHECK_AT));
     // web has not attached: no entry.
     EXPECT_EQ(stamp_of("web"), std::nullopt);
-    ASSERT_TRUE(alive_file().has_value());
-    EXPECT_EQ(alive_file()->written.written_time_ns, T0 + 9);
+    EXPECT_EQ(on_disk().written.written_time_ns, REAL_START + WRITE_AT);
 }
 
 TEST_F(AliveKeeper, AnEntryFoundAtStartIsCarriedUntilItsProcessIsSeen) {
@@ -319,14 +334,13 @@ TEST_F(AliveKeeper, AnEntryFoundAtStartIsCarriedUntilItsProcessIsSeen) {
     // io is down: carried as found. web is seen: stamped, TRIPPED gone with
     // its regions, which hold nothing restored BAD. `gone` is in no
     // generation: dropped.
-    const std::optional<AliveFile> file = alive_file();
-    ASSERT_TRUE(file.has_value());
-    ASSERT_NE(find_alive(*file, "io"), nullptr);
-    ASSERT_NE(find_alive(*file, "web"), nullptr);
-    EXPECT_EQ(*find_alive(*file, "io"), found.entries[1]);
-    EXPECT_EQ(find_alive(*file, "web")->stamp, stamp_at(AN_HOUR));
-    EXPECT_FALSE(find_alive(*file, "web")->tripped);
-    EXPECT_EQ(find_alive(*file, "gone"), nullptr);
+    const AliveFile file = on_disk();
+    ASSERT_NE(find_alive(file, "io"), nullptr);
+    ASSERT_NE(find_alive(file, "web"), nullptr);
+    EXPECT_EQ(*find_alive(file, "io"), found.entries[1]);
+    EXPECT_EQ(find_alive(file, "web")->stamp, stamp_at(AN_HOUR));
+    EXPECT_FALSE(find_alive(file, "web")->tripped);
+    EXPECT_EQ(find_alive(file, "gone"), nullptr);
 }
 
 TEST_F(AliveKeeper, AProcessThatStopsKeepsItsLastStamp) {
@@ -394,9 +408,9 @@ TEST_F(AliveKeeper, TrippedIsSetWhileARegionHoldsAKeptBadRestore) {
     ASSERT_EQ(quality_of(*feeder, "plant.level"), SCADA_QUALITY_BAD);
     const std::int64_t now = scada::monotonic_ns();
     static_cast<void>(round(now, at(2 * AN_HOUR)));
-    std::optional<AliveFile> file = alive_file();
-    ASSERT_TRUE(file.has_value());
-    EXPECT_TRUE(find_alive(*file, "io")->tripped);
+    AliveFile file = on_disk();
+    ASSERT_NE(find_alive(file, "io"), nullptr);
+    EXPECT_TRUE(find_alive(file, "io")->tripped);
     // The owner writes the tag: no longer tripped once the period passed.
     std::uint32_t handle = SCADA_INVALID_HANDLE;
     ASSERT_EQ(feeder->resolve("plant.level", handle), SCADA_OK);
@@ -407,9 +421,9 @@ TEST_F(AliveKeeper, TrippedIsSetWhileARegionHoldsAKeptBadRestore) {
     ASSERT_EQ(feeder->write(handle, value), SCADA_OK);
     ASSERT_EQ(feeder->heartbeat(), SCADA_OK);
     static_cast<void>(round(now + MONO_PERIOD, at(2 * AN_HOUR + PERIOD)));
-    file = alive_file();
-    ASSERT_TRUE(file.has_value());
-    EXPECT_FALSE(find_alive(*file, "io")->tripped);
+    file = on_disk();
+    ASSERT_NE(find_alive(file, "io"), nullptr);
+    EXPECT_FALSE(find_alive(file, "io")->tripped);
 }
 
 // TRIPPED, then a short restart: the value judged too old stays BAD.
@@ -423,8 +437,8 @@ TEST_F(AliveKeeper, ATrippedValueStaysBadOverAShortRestart) {
         static_cast<void>(round(scada::monotonic_ns(), at(2 * AN_HOUR)));
     }
     std::filesystem::remove(generation_dir() / tags_region_name("io"));
-    const Attached next = attached("io", {{"plant.level", AN_HOUR}},
-                                   at(2 * AN_HOUR + A_SECOND));
+    const Attached next =
+        attached("io", {{"plant.level", AN_HOUR}}, at(2 * AN_HOUR + A_SECOND));
     ASSERT_NE(next, nullptr);
     EXPECT_EQ(quality_of(*next, "plant.level"), SCADA_QUALITY_BAD);
 }

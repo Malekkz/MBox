@@ -451,9 +451,9 @@ Result<std::vector<std::byte>> read_owned_file(int dir_fd,
     }
     if (!S_ISREG(info.st_mode) || info.st_size < 0 ||
         static_cast<std::uint64_t>(info.st_size) > max_bytes) {
-        return corrupt(detail,
-                       file_name + " is not a regular file of at most " +
-                           std::to_string(max_bytes) + " bytes");
+        return corrupt(detail, file_name +
+                                   " is not a regular file of at most " +
+                                   std::to_string(max_bytes) + " bytes");
     }
     // A second name is a hard link someone made; the file may then change
     // under another name (decision D-45).
@@ -497,8 +497,8 @@ Result<std::vector<std::byte>> read_owned_file(int dir_fd,
 Result<RetainFile> read_retain_file(int dir_fd, std::string_view name,
                                     std::uint32_t tagd_uid,
                                     std::string& detail) {
-    const Result<std::vector<std::byte>> bytes = read_owned_file(
-        dir_fd, name, tagd_uid, MAX_RETAIN_FILE_BYTES, detail);
+    const Result<std::vector<std::byte>> bytes =
+        read_owned_file(dir_fd, name, tagd_uid, MAX_RETAIN_FILE_BYTES, detail);
     if (!bytes.ok()) {
         return bytes.status();
     }

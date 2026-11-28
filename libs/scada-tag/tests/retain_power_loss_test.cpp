@@ -544,7 +544,8 @@ TEST_F(AlivePowerLoss, ALossAtAnyStepLeavesTheOldOrTheNewFile) {
     PowerLossModel count;
     count.put(".alive", encoded_alive(alive_at(OLD_TIME)));
     std::string detail;
-    ASSERT_TRUE(write_alive_file(dir(), alive_at(NEW_TIME), detail, count).ok());
+    ASSERT_TRUE(
+        write_alive_file(dir(), alive_at(NEW_TIME), detail, count).ok());
     const std::size_t steps = count.disk().calls.size();
     for (std::size_t crash = 0; crash <= steps; ++crash) {
         PowerLossModel model;

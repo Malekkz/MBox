@@ -311,10 +311,10 @@ enum {
  * bound judges (contract 1.2, section 12). */
 /* NOLINTNEXTLINE(performance-enum-size): a C enumeration; C gives it the type int */
 enum {
-    SCADA_RETAIN_JUDGED_NONE = 0,  /* not restored at this attach */
-    SCADA_RETAIN_JUDGED_FILE = 1,  /* the stamp of the retain file (age_ns) */
-    SCADA_RETAIN_JUDGED_ALIVE = 2  /* the last time scada-tagd saw the
-                                      process alive (the alive file) */
+    SCADA_RETAIN_JUDGED_NONE = 0, /* not restored at this attach */
+    SCADA_RETAIN_JUDGED_FILE = 1, /* the stamp of the retain file (age_ns) */
+    SCADA_RETAIN_JUDGED_ALIVE = 2 /* the last time scada-tagd saw the
+                                     process alive (the alive file) */
 };
 
 /* What the restore of this attach did for one tag (section 12). 32 bytes

@@ -6,6 +6,7 @@
 // must give the same entries back.
 
 #include "alive_file.h"
+#include "retain_file.h"
 
 #include "scada/common/panic.h"
 #include "scada/common/result.h"

@@ -91,8 +91,7 @@ void log_retain_problem(scada::Logger& logger,
 // with WAITED_MS; otherwise WARNING `clock not synchronised at start`, with
 // WAITED_MS and MESSAGE_ID: values with an age bound from another boot are
 // then restored BAD.
-void log_clock_wait(scada::Logger& logger,
-                    const scada::tag::ClockWait& wait);
+void log_clock_wait(scada::Logger& logger, const scada::tag::ClockWait& wait);
 
 // Logs, for a retired generation removed after its timeout, each process
 // still attached to it: WARNING, `process still attached to a retired
