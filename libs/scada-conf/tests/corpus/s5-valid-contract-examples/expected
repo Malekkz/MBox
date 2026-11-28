@@ -1,0 +1,10 @@
+# Conformance test 1, its validity: the examples of the contract, as the
+# SCADA reviewer of #198 assembled them into one tree, with glue files
+# (drivers/modbus/glue.yaml, templates/glue_dev.yaml, tags/glue.yaml,
+# outputs/glue.yaml) for the tags the examples name but do not define.
+# Invented. It is valid. Its three warnings: the program ps1_level and the
+# two interlocks run every 100ms and read points polled every 1s (CW-903,
+# D-125). The tag set and config_hash it gives are pinned by #101 and #102.
+control/ps1_level.yaml:6:16: CW-903
+outputs/glue.yaml:3:16: CW-903
+outputs/ps1.yaml:3:16: CW-903

@@ -1,5 +1,5 @@
 ps1.c1: {unit_id: 1}
 ps1.c1.count: {value_type: int64, address: {table: holding, register: 1, type: int32}}
 ps1.c1.tenfold: {value_type: int64, scale: {gain: 10}, address: {table: holding, register: 3, type: int16}}
-ps1.c1.tenth: {scale: {gain: 10.0}, address: {table: holding, register: 4, type: int16}}
-ps1.c1.code: {description: 0123, address: {table: holding, register: 5, type: uint16}}
+ps1.c1.divided: {value_type: int64, scale: {divide_by: 1}, address: {table: holding, register: 4, type: int16}}
+ps1.c1.code: {label: 0123, address: {table: holding, register: 5, type: uint16}}

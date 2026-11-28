@@ -3,5 +3,5 @@ protocol: modbus
 points:
   - { name: count, value_type: int64, address: { table: holding, register: 1, type: int32 } }
   - { name: tenfold, value_type: int64, scale: { gain: 10 }, address: { table: holding, register: 3, type: int16 } }
-  - { name: tenth, scale: { gain: 10.0 }, address: { table: holding, register: 4, type: int16 } }
-  - { name: code, description: 0123, address: { table: holding, register: 5, type: uint16 } }
+  - { name: divided, value_type: int64, scale: { divide_by: 1 }, address: { table: holding, register: 4, type: int16 } }
+  - { name: code, label: 0123, address: { table: holding, register: 5, type: uint16 } }

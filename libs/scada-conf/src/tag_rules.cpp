@@ -139,23 +139,6 @@ struct Policy {
     NodeId settings = 0;
 };
 
-// True if system.yaml sets `time.sync.mode: none`: the unit has no time
-// source, so it cannot tell the age of a retained value after a restart.
-[[nodiscard]] bool has_no_time_source(std::span<const CheckedFile> files) {
-    for (const CheckedFile& file : files) {
-        if (file.source->path_class.type != FileType::SYSTEM) {
-            continue;
-        }
-        const Reader reader(*file.document);
-        const std::optional<NodeId> time =
-            reader.child(reader.document().root(), "time");
-        const std::optional<NodeId> sync =
-            time ? reader.child(*time, "sync") : std::nullopt;
-        return sync && reader.text_of(*sync, "mode") == "none";
-    }
-    return false;
-}
-
 class Checker {
 public:
     Checker(const TagNames& tags, const ExpandedTree& tree,
@@ -164,8 +147,7 @@ public:
           tree_(&tree),
           files_(files),
           expanded_(tree.document),
-          reporter_(tree, diagnostics),
-          no_time_source_(has_no_time_source(files)) {}
+          reporter_(tree, diagnostics) {}
 
     // A Source points into `expanded_`: not copied, not moved.
     Checker(const Checker&) = delete;
@@ -559,17 +541,9 @@ private:
                 error(site.source, *age, CF_RANGE,
                       "retain_max_age must be between 5m and 3650d");
             }
-            // Without a time source, the age of a restored value is
-            // unknown after every restart, and the value restores BAD
-            // (5.2). One warning with both causes, at one place (D-127).
             warning(site.source, *age, CW_AGE_NO_EFFECT,
-                    std::string("retain_max_age has no effect until the tag "
-                                "database supports it (#89)") +
-                        (no_time_source_
-                             ? "; on a unit without a time source "
-                               "(time.sync.mode: none) the age is unknown "
-                               "after a restart and the value is restored BAD"
-                             : ""));
+                    "retain_max_age has no effect until the tag database "
+                    "supports it (#89)");
         }
         if (retain && type == "string") {
             // At `retain`, or at what makes a manual tag retained.
@@ -1070,8 +1044,6 @@ private:
     std::vector<AlarmRef> alarms_;
     // The first alarms file of each of ALARM_LISTS: views into the paths
     // of `files_`.
-    // True if the unit has no time source (time.sync.mode: none).
-    bool no_time_source_ = false;
     std::array<std::string_view, ALARM_LISTS.size()> list_files_{};
 };
 

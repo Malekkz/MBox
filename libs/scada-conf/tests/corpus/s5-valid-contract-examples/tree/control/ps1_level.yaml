@@ -1,0 +1,13 @@
+program: ps1_level
+task: normal
+blocks:
+  - id: level_pid
+    type: pid
+    in:  { pv: ps1.tank.level, sp: ps1.tank.level_sp }
+    params: { kp: 2.0, ti: 60s, td: 0s, out_min: 0, out_max: 100 }
+    tunable: [kp, ti]
+    on_bad_input: { action: hold, then_safe_after: 30s, safe_value: 0 }
+  - id: speed_out
+    type: analog_output
+    in:  { value: level_pid.out, interlock: ps1.pump2.permissive }
+    output: ps1.pump2.speed_cmd

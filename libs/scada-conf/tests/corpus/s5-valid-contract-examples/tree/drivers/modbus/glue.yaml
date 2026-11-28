@@ -1,0 +1,11 @@
+channel:
+  name: glue
+  type: tcp
+  host: 192.0.2.20
+devices:
+  - { name: ps1.vfd2, template: glue_dev, unit_id: 1 }
+  - { name: ps1.relay1, template: glue_dev, unit_id: 2 }
+  - { name: ps1.inv1, template: glue_dev, unit_id: 3 }
+  - { name: ps1.tank, template: glue_dev, unit_id: 4 }
+  - { name: ps1.pump2, template: glue_dev, unit_id: 5 }
+  - { name: ps1.panel, template: glue_dev, unit_id: 6 }

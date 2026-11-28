@@ -1,0 +1,13 @@
+template: glue_dev
+protocol: modbus
+points:
+  - { name: speed_set, access: rw, storage: volatile, address: { table: holding, register: 1, type: float32 } }
+  - { name: speed, address: { table: holding, register: 3, type: float32 } }
+  - { name: cb_ctrl, kind: double_point, access: rw, storage: volatile, states: { 1: 1, 2: 2 }, address: { table: holding, register: 5, type: uint16, write: { values: { 1: 1, 2: 2 } } } }
+  - { name: cb_pos, kind: double_point, states: { 0: 0, 1: 1, 2: 2, 3: 3 }, address: { table: holding, register: 6, type: uint16 } }
+  - { name: power, address: { table: holding, register: 7, type: float32 } }
+  - { name: level, address: { table: holding, register: 9, type: float32 } }
+  - { name: running, address: { table: coil, register: 1 } }
+  - { name: trip, address: { table: coil, register: 2 } }
+  - { name: flow, address: { table: holding, register: 11, type: float32 } }
+  - { name: local, address: { table: coil, register: 3 } }

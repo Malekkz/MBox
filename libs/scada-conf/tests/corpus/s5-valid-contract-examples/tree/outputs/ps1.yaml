@@ -1,0 +1,26 @@
+interlocks:
+  - name: ps1.pump2.permissive
+    condition: ps1.tank.level > 0.5 AND NOT ps1.pump2.trip
+    message: "tank level low or pump tripped"
+outputs:
+  - name: ps1.pump2.speed_cmd
+    area: ps1
+    kind: setpoint
+    target: ps1.vfd2.speed_set
+    feedback: { tag: ps1.vfd2.speed, within: 2.0, settle: 5s }
+    limits: { min: 0, max: 100, rate: 10 }
+    interlocks: [ps1.pump2.permissive]
+    safe_state: { value: 0 }
+    on_shutdown: hold
+    on_control_loss: { action: safe, after: 2s }
+  - name: ps1.cb1.cmd
+    area: ps1
+    kind: double
+    target: ps1.relay1.cb_ctrl
+    feedback: ps1.relay1.cb_pos
+    sbo: true
+    reason_required: true
+    interlocks: { on: [ps1.cb1.close_permissive], off: [] }
+    safe_state: hold
+    on_shutdown: hold
+    on_control_loss: { action: hold }

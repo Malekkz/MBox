@@ -302,7 +302,7 @@ that other parts name are listed too. Kept current by each slice of #100.
 | CF-507 | `src/tag_rules.cpp` |
 | CF-508 | `src/tag_rules.cpp` |
 | CF-509 | `src/tag_rules.cpp` |
-| CW-510 | `src/tag_rules.cpp`; names a unit without a time source too (D-127) |
+| CW-510 | `src/tag_rules.cpp` |
 | CF-520 | `src/expression.cpp`, `src/schema.cpp` |
 | CF-521 | `src/expression_types.cpp` |
 | CF-522 | `src/expression_types.cpp` |

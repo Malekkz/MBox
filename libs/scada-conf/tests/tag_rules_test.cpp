@@ -164,13 +164,11 @@ TEST(TagRules, TheRetainKeys) {
 
 // Every `retain_max_age` is CW-510 until #89; a template's is one warning
 // for all its instances.
-// CW-510 of a bound: until #89 is merged, and, on a unit without a time
-// source as SYSTEM is (`time.sync.mode: none`), why it would restore BAD
-// (D-127).
+// CW-510 of a bound until #89 is merged. Its text is section 10's, as
+// CF-507's is: a unit without a time source adds nothing to it (D-127).
 constexpr std::string_view AGE_NO_EFFECT =
     "warning CW-510: retain_max_age has no effect until the tag database "
-    "supports it (#89); on a unit without a time source (time.sync.mode: "
-    "none) the age is unknown after a restart and the value is restored BAD";
+    "supports it (#89)";
 
 TEST(TagRules, AnAgeBoundHasNoEffectYet) {
     EXPECT_EQ(warnings_of(tags("  - { name: a, type: manual, value_type: "
@@ -190,7 +188,7 @@ TEST(TagRules, AnAgeBoundHasNoEffectYet) {
 
 // 7f of #100, D-127, the owner's decision on #89: a bound below 5 min, five
 // times the 60 s alive period of tag database contract 1.2, is CF-204; 5m
-// itself is valid. On a unit with a time source, CW-510 names #89 only.
+// itself is valid.
 TEST(TagRules, AnAgeBoundOfFiveMinutesAtLeast) {
     const Files files = tags(
         "  - { name: a, type: manual, value_type: int64, area: ps1, "
@@ -204,16 +202,6 @@ TEST(TagRules, AnAgeBoundOfFiveMinutesAtLeast) {
                      "be between 5m and 3650d",
                      "tags/site.yaml:3:76: error CF-204: retain_max_age must "
                      "be between 5m and 3650d"}));
-    Files synced = tags(
-        "  - { name: c, type: manual, value_type: int64, area: ps1, "
-        "retain_max_age: 5m }\n");
-    synced.emplace("system.yaml",
-                   "unit: { id: site-0042, name: Test unit }\n"
-                   "time: { timezone: Etc/UTC, sync: { mode: ntp, servers: "
-                   "[time.example.net] } }\n");
-    EXPECT_EQ(warnings_of(synced),
-              Lines{"tags/site.yaml:2:76: warning CW-510: retain_max_age has "
-                    "no effect until the tag database supports it (#89)"});
 }
 
 // Past `limits.max_tags` the tags are not whole: the rules that read a
