@@ -587,7 +587,10 @@ ctest --preset dev -R 'scada-conf|_fuzz-corpus'
   (`scada-conf-limits-test`, `scada-conf-checked-values-limits-test` for
   the bound of the checked values of D-115, `scada-conf-tree-limits-test`,
   `scada-conf-expression-limits-test`) with its own time limit; the cases
-  they share are in `tests/expand_cases.h`.
+  they share are in `tests/expand_cases.h`. The point limit at N + 1 is
+  `tests/limits_past_test.cpp` (`scada-conf-limits-past-test`), apart
+  from the one at N, so that each has its own time limit (#190); both
+  build their tree with `tests/point_limit_tree.h`.
 - `tests/config_eval_test.cpp`: the values of configuration expressions and
   the failures that are CF-410.
 - `tests/references_test.cpp`: each check of stage 5 on a whole tree.
