@@ -3229,6 +3229,17 @@ Consequences:
   - `log_limit_test.cpp`: a given-back count in the next summary and at the stop, a given-back summary waiting for its new period, `holds`, no wrap. `event_log_test.cpp`: a refused record's count in the next summary, a due summary waiting for room, the stop's flush waiting for room and its last call dropping what does not fit. `driver_test.cpp`: the queue sizes.
   - Process tests: 200 devices restarting in one step into a queue of 64 records, whose counts add up to `restarts` once the 10 s period has passed; 100 devices restarting twice in a period, whose counts add up to `restarts` after a stop that waits for room; with a slow journal that refuses every record (`scada-drv-test --refuse-log MS`), the last `log_dropped` equal to the records written, with the drain done and with the drain timed out. Each fails with its fix taken out.
 
+## D-126: The performance gate runs in jobs of its own
+Date: 2026-11-28
+Phase / issue: 2, #191
+Status: proposed
+
+Context: the `build and test` job ran the `dev`, `release` and `perf` builds with their tests on one runner, under `timeout-minutes: 30`. On main at 67a64ab the x86-64 job took 23 min 2 s. On a slow runner, at 5de366b of #185, it was cancelled one minute into the perf gate, with every earlier step passed; its re-run took 25 min 42 s. The step times are in #191.
+Options: raise the job's limit; or move the perf build and the gate into a job of their own, with the same limit.
+Decision: the lead's choice, the second. A job `perf (x86-64)` and `perf (ARM64)` (`.github/workflows/pipeline.yml`), on the same runners as `build and test`, builds the `perf` preset and runs `ctest --preset perf --verbose --no-tests=error`, under `timeout-minutes: 30`. It keeps the architecture check and `SCADA_REQUIRE_SEPARATE_CORES` (D-57). `build and test` keeps every other step. No limit is raised and no test is moved out of the gate.
+Reason: each job gets its own budget, and a slow runner on one no longer cuts off the other; a raised limit would also hide a slower build.
+Consequences: the pipeline has two more checks, nine meant to be required (`README.md`, "The pipeline"); a run has 15 jobs with `events` and the five `check` jobs. A required check of branch protection, if one is set later, must name the two `perf` jobs. Conformance test 27 runs in the `perf` jobs (`tests/conformance.md`).
+
 ## D-149: The log records of the failure rules and the connection (slice 5c)
 Date: 2026-11-28
 Phase / issue: 2, #104

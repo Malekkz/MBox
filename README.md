@@ -149,8 +149,10 @@ else:
 
 | Check | Runs | Machine |
 | --- | --- | --- |
-| `build and test (x86-64)` | `dev` and `release`: build, tests, staged install tree; the `root` tests of `dev` with sudo, conformance test 26 of `release` with sudo; `perf`: the performance gate | x86-64 |
+| `build and test (x86-64)` | `dev` and `release`: build, tests, staged install tree; the `root` tests of `dev` with sudo, conformance test 26 of `release` with sudo | x86-64 |
 | `build and test (ARM64)` | The same, built and run natively | ARM64 |
+| `perf (x86-64)` | `perf`: build and the performance gate | x86-64 |
+| `perf (ARM64)` | The same, built and run natively | ARM64 |
 | `check` | Passes only if `check (format, banned, rt)` and every `check (tidy K of 4)` passed and the four shares together linted every selected translation unit exactly once; prints the totals | x86-64 |
 | `sanitizers (asan-ubsan)` | Build and tests of the `asan-ubsan` preset | x86-64 |
 | `sanitizers (tsan)` | Build and tests of the `tsan` preset | x86-64 |
@@ -159,7 +161,7 @@ else:
 
 A first job, `events`, decides whether the run tests anything; every other
 job needs it. `events` must not be a required check, because it succeeds in
-a run that tests nothing. The checks meant to be required are the seven of
+a run that tests nothing. The checks meant to be required are the nine of
 the table.
 
 The `check` target runs in five further jobs, which `check` sums up
