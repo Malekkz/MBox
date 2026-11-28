@@ -118,19 +118,6 @@ jobs:
           -R '^scada-tag-false-trip-root-test$' --verbose
           --no-tests=error
 
-      # The performance gate (issue P1-12, decision D-57): every test with
-      # the label `perf` on the `perf` build. It fails on a target of
-      # reference 15.2 or contract 16 (simulator rate, wake-up latency, the
-      # scan of 5,000 tags, memory, database size) on both architectures,
-      # and on a median more than 2.0 times its baseline in
-      # tests/perf/baseline/. Verbose, so that the log holds the figures.
-      - name: Build (perf)
-        run: |
-          cmake --preset perf
-          cmake --build --preset perf
-      - name: Perf gate (perf)
-        run: ctest --preset perf --verbose --no-tests=error
-
       - name: Staged install tree
         run: cmake --install build/release --prefix stage
       - uses: actions/upload-artifact@v6
@@ -154,6 +141,51 @@ jobs:
           path: build/release/reports/
           if-no-files-found: error
           retention-days: 14
+
+  # The performance gate (issue P1-12, decision D-57), in a job of its own
+  # on each architecture so that each has its own time limit (#191, D-126):
+  # every test with the label `perf` on the `perf` build. It fails on a
+  # target of reference 15.2 or contract 16 (simulator rate, wake-up
+  # latency, the scan of 5,000 tags, memory, database size) on both
+  # architectures, and on a median more than 2.0 times its baseline in
+  # tests/perf/baseline/. Verbose, so that the log holds the figures.
+  perf:
+    name: ${{ needs.events.outputs.prefix }}perf (${{ matrix.arch }})
+    needs: events
+    if: needs.events.outputs.run == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    # As in `build-test`: the latency tests put the writer and the readers
+    # on separate processors (decision D-57).
+    env:
+      SCADA_REQUIRE_SEPARATE_CORES: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86-64
+            runner: ubuntu-24.04
+            machine: x86_64
+          - arch: ARM64
+            runner: ubuntu-24.04-arm
+            machine: aarch64
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build-machine
+
+      # A runner label that resolved to the wrong architecture must not
+      # produce a green ARM64 check.
+      - name: Check the architecture
+        run: test "$(uname -m)" = "${{ matrix.machine }}"
+
+      - name: Build (perf)
+        run: |
+          cmake --preset perf
+          cmake --build --preset perf
+      - name: Perf gate (perf)
+        run: ctest --preset perf --verbose --no-tests=error
 
   # Conformance test 4 (issue #39, decision D-37): herd7 checks the
   # sequence lock and the change ring against the Armv8 memory model, as
