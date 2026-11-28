@@ -443,6 +443,9 @@ TEST_F(AliveKeeper, AGenerationChangeStampsTheLiveProcessesBeforeTheSwitch) {
     ASSERT_EQ(host().generation(), 2U);
     // On disk before any check of the new generation.
     EXPECT_EQ(stamp_of("io"), stamp_at(AN_HOUR));
+    // The first check of the new scada-tagd still writes the file.
+    static_cast<void>(round(scada::monotonic_ns(), at(AN_HOUR + 1)));
+    EXPECT_EQ(stamp_of("tagd"), stamp_at(AN_HOUR + 1));
 }
 
 TEST_F(AliveKeeper, ACleanStopStampsTheLiveProcessesAfterTheOwnerFiles) {

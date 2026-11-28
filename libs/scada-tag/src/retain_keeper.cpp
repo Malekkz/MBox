@@ -1496,9 +1496,9 @@ void RetainKeeper::stamp_before_switch(int base_fd, std::uint64_t generation,
         }
     }
     // Not `submit_alive`: no generation is watched yet, and every entry is
-    // kept until the first check.
+    // kept until the first check. Not counted as a hand-over either: the
+    // first check writes the file again, as after every start.
     writer_->submit_alive(alive_.file(ops_.clock_now()));
-    alive_.submitted(now);
     alive_pending_ = true;
     wait_bounded(report);
     collect(now, report);
