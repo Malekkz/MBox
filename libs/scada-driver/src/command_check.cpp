@@ -85,13 +85,13 @@ bool within_limits(const TagValue& value, const OutputLimits& limits) noexcept {
 }
 
 // A tag value as read, as a value of `type`; nothing when it is of another
-// type or not GOOD with no flags.
+// type or not GOOD with no flag but LOCAL_TIME (#197).
 std::optional<TagValue> good_value(const TagReading& reading,
                                    tag::TagType type) noexcept {
     if (reading.code != SCADA_OK ||
         reading.value.type != static_cast<std::uint8_t>(type) ||
         reading.value.quality != SCADA_QUALITY_GOOD ||
-        reading.value.quality_flags != 0) {
+        value_flags(reading.value.quality_flags) != 0) {
         return std::nullopt;
     }
     switch (type) {
@@ -264,14 +264,15 @@ bool allowed_operation(const scada_write_request& request,
 
 // Check 5 (D-92; ruling O-2): the mode tag read at the check. Any read that
 // is not SCADA_OK, a value that is not 1, 2 or 3, NOT_INIT, or any other
-// flag fails it for every source (fail closed).
+// flag fails it for every source (fail closed). LOCAL_TIME is no flag of
+// the value and is ignored, in O-2's case too (#197).
 bool mode_allows(std::uint8_t source, const TagReading& mode) noexcept {
     if (mode.code != SCADA_OK || mode.value.type != SCADA_TYPE_INT64) {
         return false;
     }
     const auto stored = std::bit_cast<std::int64_t>(mode.value.value);
-    const bool good = mode.value.quality == SCADA_QUALITY_GOOD &&
-                      mode.value.quality_flags == 0;
+    const std::uint16_t flags = value_flags(mode.value.quality_flags);
+    const bool good = mode.value.quality == SCADA_QUALITY_GOOD && flags == 0;
     switch (source) {
         case SCADA_SOURCE_OPERATOR:
             return good &&
@@ -282,9 +283,8 @@ bool mode_allows(std::uint8_t source, const TagReading& mode) noexcept {
         case SCADA_SOURCE_AUTO: {
             // While `scada-cmd` is down its stored mode cannot change: BAD
             // with OWNER_DOWN as the only flag and a stored AUTO is AUTO.
-            const bool owner_down =
-                mode.value.quality == SCADA_QUALITY_BAD &&
-                mode.value.quality_flags == SCADA_FLAG_OWNER_DOWN;
+            const bool owner_down = mode.value.quality == SCADA_QUALITY_BAD &&
+                                    flags == SCADA_FLAG_OWNER_DOWN;
             return (good || owner_down) &&
                    stored == static_cast<std::int64_t>(OutputMode::AUTO);
         }
@@ -293,12 +293,13 @@ bool mode_allows(std::uint8_t source, const TagReading& mode) noexcept {
     }
 }
 
-// Check 6 (ruling R-16): the panel input GOOD and not `active` (the value
-// it reads in local, CS 7.1 `local_panel.active`); anything else blocks
-// AUTO.
+// Check 6 (ruling R-16): the panel input GOOD with no flag but LOCAL_TIME
+// (#197) and not `active` (the value it reads in local, CS 7.1
+// `local_panel.active`); anything else blocks AUTO.
 bool panel_allows(const TagReading& panel, bool active) noexcept {
     return panel.code == SCADA_OK && panel.value.type == SCADA_TYPE_BOOL &&
            panel.value.quality == SCADA_QUALITY_GOOD &&
+           value_flags(panel.value.quality_flags) == 0 &&
            (panel.value.value != 0) != active;
 }
 

@@ -77,6 +77,18 @@ struct Answer {
     friend bool operator==(const Answer&, const Answer&) = default;
 };
 
+// The flags of a read that say something of its value: every flag but
+// LOCAL_TIME, which says only that the owner, not a device, gave the time.
+// TD 6 has every owner's write without a device time set it, so a mode tag
+// written by `scada-cmd` always carries it. Checks 5 and 6 and the rate's
+// first-write reference look at these flags only (the lead's interim
+// ruling on #197; TIME_UNCERTAIN still fails, pending #136).
+[[nodiscard]] constexpr std::uint16_t value_flags(
+    std::uint16_t flags) noexcept {
+    return static_cast<std::uint16_t>(
+        flags & ~static_cast<unsigned>(SCADA_FLAG_LOCAL_TIME));
+}
+
 // The modes of an output's mode tag (DI 8.2, check 5; coding agreed with CS).
 enum class OutputMode : std::uint8_t { AUTO = 1, MANUAL = 2, REMOTE = 3 };
 
