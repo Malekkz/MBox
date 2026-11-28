@@ -14,6 +14,8 @@
 #include "scada/driver/identity.h"
 #include "scada/driver/plan.h"
 #include "scada/driver/point_rules.h"
+#include "scada/driver/raw_value.h"
+#include "scada/driver/tag_value.h"
 #include "scada/driver/timing.h"
 
 #include <cstdint>
@@ -62,7 +64,7 @@ enum class Access : std::uint8_t { RO = 1, RW, WO };
 // sent. 0: no limit.
 struct WriteLimits {
     std::int64_t min_interval_ns = 0;
-    std::uint32_t max_per_day = 0;
+    std::uint64_t max_per_day = 0;  // a uint64 in CS (D-108)
 };
 
 struct CompiledPoint {
@@ -90,21 +92,41 @@ enum class OutputKind : std::uint8_t {
 // The control model of an output (CS 7.2 `sbo`; DI 8.2 check 3).
 enum class ControlModel : std::uint8_t { DIRECT = 1, SBO };
 
-// One interval of an output's `limits.ranges`, in engineering units.
+// One interval of an output's `limits.ranges`, both ends included, in
+// engineering units and in the target's tag type (PR 193 M1: a bound is
+// never rounded to a double).
 struct ValueRange {
-    double lo = 0.0;
-    double hi = 0.0;
+    TagValue lo{};
+    TagValue hi{};
 };
 
 // `limits` of an output (CS 7.2), in engineering units: a value must be
-// within `min` and `max`, and in one of `ranges` when there are any.
-// `rate` and `release` are `scada-cmd`'s and the fail-safe slice's.
+// within `min` and `max`, and in one of `ranges` when there are any. Each
+// bound is in the target's tag type and compared exactly; a NaN bound
+// refuses every value (fail closed). `rate`, the most change per second,
+// is checked by the driver for AUTO and REMOTE requests, which do not pass
+// through `scada-cmd` (the lead's interim ruling, D-150); `release` is the
+// fail-safe slice's.
 struct OutputLimits {
-    std::optional<double> min;
-    std::optional<double> max;
-    // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
+    // NOLINTBEGIN(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs them where a designated initializer leaves the member out
+    std::optional<TagValue> min{};
+    std::optional<TagValue> max{};
     std::vector<ValueRange> ranges{};
+    std::optional<double> rate{};
+    // NOLINTEND(readability-redundant-member-init)
 };
+
+// The raw type of a write when the point gives one (CS 4.7 `write.type`):
+// both the kind and the width of the write come from it, not from the read
+// type (PR 193 S5).
+struct WriteType {
+    RawKind kind = RawKind::UNSIGNED;
+    std::uint8_t width = 0;
+};
+
+// The most writes per day a point may allow (PR 193 S2; on #136): the
+// limiter keeps one time per write it allows in a day.
+inline constexpr std::uint32_t MAX_WRITES_PER_DAY = 100'000;
 
 // An output of a device (CS 7.2; DI 8): the configured controllable point
 // that write requests name by its target's tag. Filled by the compile step
@@ -116,13 +138,18 @@ struct CompiledOutput {
     bool on_only = false;  // "off" is refused (CS 7.2)
     ControlModel model = ControlModel::DIRECT;
     OutputLimits limits{};
-    // The raw width of the target's raw type, for the conversion of 8.4.
+    // The raw width of the target's read type, for the conversion of 8.4
+    // when the point gives no `write.type`.
     std::uint8_t raw_width = 0;
-    // `authority.local_blocks_auto` of the output's area, and its
-    // `local_panel.input` tag (CS 7.1; DI 8.2 check 6).
+    // NOLINTBEGIN(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs them where a designated initializer leaves the member out
+    std::optional<WriteType> write_type{};
+    // `authority.local_blocks_auto` of the output's area, its
+    // `local_panel.input` tag, and the value that input reads when the
+    // panel is in local (`local_panel.active`; CS 7.1; DI 8.2 check 6).
     bool local_blocks_auto = false;
-    // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
     std::string panel_input{};
+    bool panel_active = true;
+    // NOLINTEND(readability-redundant-member-init)
 };
 
 // Pacing of a channel or a device (6.4); 0 means none.

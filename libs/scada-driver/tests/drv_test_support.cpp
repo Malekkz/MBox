@@ -91,7 +91,6 @@ constexpr std::uint64_t MAX_RAW = 0xFFFFU;
 constexpr std::int64_t MAX_SUBSTITUTE = 1'000'000'000;
 // A test point's raw width: one 16-bit unit (test_protocol.h).
 constexpr std::uint8_t TEST_RAW_WIDTH = 16;
-constexpr std::uint32_t MAX_WRITES_PER_DAY = 1'000'000;
 constexpr std::uint32_t MAX_PORT = 65'535;
 constexpr std::uint32_t MAX_BAUD = 4'000'000;
 // The CS 4.6 default poll groups, in ms.
@@ -114,8 +113,9 @@ constexpr std::string_view USAGE =
     "             [--identify-equals POINT VALUE]... [--on-mismatch-warn]\n"
     "             [--restart-decreases POINT]...\n"
     "             [--output NAME KIND [--sbo] [--on-only] [--min N] [--max N]\n"
-    "                [--local-panel TAG] [--write-min-interval-ms N]\n"
-    "                [--write-max-per-day N]]... )... )...\n"
+    "                [--rate N] [--local-panel TAG] [--panel-active 0|1]\n"
+    "                [--write-min-interval-ms N] [--write-max-per-day N]]...\n"
+    "           )... )...\n"
     "       scada-drv-test --help\n"
     "\n"
     "A driver of the test protocol. A point reads one unit of space 0 into\n"
@@ -137,9 +137,11 @@ constexpr std::string_view USAGE =
     "restart of the device (`restart_indication: { decreases: ... }`).\n"
     "--output makes the device's last point the target of an output NAME of\n"
     "KIND (single, double, setpoint, step, pulse or trigger), its mode tag\n"
-    "NAME.mode; --sbo, --on-only, --min, --max and --local-panel (the panel\n"
-    "input of local_blocks_auto) set its keys, and the --write-* options its\n"
-    "target's write_limits.\n"
+    "NAME.mode; --sbo, --on-only, --min, --max, --rate (per second),\n"
+    "--local-panel (the panel input of local_blocks_auto) and\n"
+    "--panel-active (the value that input reads in local, by default 1)\n"
+    "set its keys, and the --write-* options its target's write_limits\n"
+    "(--write-max-per-day at most 100000).\n"
     "Every number is unsigned.\n"
     "Exit status: 0 stopped, 1 failed, 2 usage, 3 thread check, 4 stall.\n";
 
@@ -497,8 +499,16 @@ private:
             if (!take(number, MAX_SUBSTITUTE)) {
                 return false;
             }
+            // The target is an INT64 tag: the bound is an INT64 too (M1).
             (arg == "--min" ? last.limits.min : last.limits.max) =
-                static_cast<double>(number);
+                int64_value(number);
+            return true;
+        }
+        if (arg == "--rate") {
+            if (!take(number, MAX_SUBSTITUTE)) {
+                return false;
+            }
+            last.limits.rate = static_cast<double>(number);
             return true;
         }
         if (arg == "--local-panel") {
@@ -506,11 +516,21 @@ private:
             last.panel_input = next();
             return !last.panel_input.empty();
         }
+        if (arg == "--panel-active") {
+            std::uint32_t active = 0;
+            if (!take(active, std::uint32_t{1})) {
+                return false;
+            }
+            last.panel_active = active == 1;
+            return true;
+        }
         if (arg == "--write-min-interval-ms") {
             return millis(target.write_limits.min_interval_ns);
         }
         if (arg == "--write-max-per-day") {
-            return take(target.write_limits.max_per_day, MAX_WRITES_PER_DAY);
+            // Above the cap is refused, as the compile step will (S2).
+            return take(target.write_limits.max_per_day,
+                        std::uint64_t{MAX_WRITES_PER_DAY});
         }
         return false;
     }

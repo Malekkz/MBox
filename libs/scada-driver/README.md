@@ -83,10 +83,26 @@ and its target: the target, the operation against the control model, the
 value against the kind, the limits and the raw type, the source against the
 output's mode tag `<output>.mode`, the local panel for AUTO, selections,
 the device's state and the write limits (D-150). It sends and posts
-nothing. Selections come with slice 7: until then a SELECT is refused
-NOT_SUPPORTED and an OPERATE NOT_SELECTED. The command thread that takes
-requests from the tag database and posts their results comes with 6a-2,
-the execution of an order with 6b.
+nothing.
+
+- Limits are compared exactly in the target's type; a NaN bound refuses
+  every value.
+- For AUTO and REMOTE, `limits.rate` refuses a step larger than the rate
+  times the time since the last accepted value; for a first write, since a
+  GOOD current value 1 s back, and with no GOOD value the request is
+  refused. The operator's rate is `scada-cmd`'s.
+- The local panel is in local when its input reads `local_panel.active`.
+- Write limits are kept in memory per point. An order reserves its write
+  at check 9; the reservation is given back if nothing is sent and counted
+  when the first byte is. A restart starts a new count, so a driver in a
+  crash loop may make `max_per_day` writes in each life (8.9). `max_per_day`
+  is at most 100,000.
+- A READ_NOW takes checks 2 and 8 only.
+
+Selections come with slice 7: until then operators see NOT_SUPPORTED on
+every SELECT to an sbo output, and an OPERATE is NOT_SELECTED. The command
+thread that takes requests from the tag database and posts their results
+comes with 6a-2, the execution of an order with 6b.
 
 ## Identity checks and restarts
 
@@ -102,8 +118,8 @@ again up to `retries` times. A keep-alive of a device in its check proves
 the link only: verdicts come from its identity cycles alone. A cycle that
 nothing answered is read again a
 period of the device's fastest group later, so a dead device is demoted as a
-polled one is. Until the owner rules, only a RUNNING device takes writes,
-fail-safe writes included (`accepts_writes`, D-147). The log has `driver-identity-mismatch` (REASON
+polled one is. Only a RUNNING device takes writes, fail-safe writes
+included (`accepts_writes`; the owner's decision, D-147). The log has `driver-identity-mismatch` (REASON
 `value`, `absent` or `unreadable`, CHECK, VALUE), `driver-identity-matched`
 when a device leaves MISMATCH, and `driver-device-restart`, each with the
 COUNT since its last record: the first at once, then at most one summary

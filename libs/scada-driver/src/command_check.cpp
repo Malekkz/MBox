@@ -2,6 +2,7 @@
 
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
+#include "scada/driver/identity.h"
 #include "scada/driver/tag_value.h"
 #include "scada/driver/write_conversion.h"
 #include "scada/tag/scada_tag.h"
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 
@@ -20,9 +22,7 @@ namespace {
 constexpr std::uint32_t RAW_MAX = 0xFFFF;
 constexpr int REASON_SHIFT = 16;
 constexpr std::int64_t DAY_NS = 86'400'000'000'000;
-// 2^63 and 2^64 as doubles: the first values outside INT64 and UINT64.
-constexpr double TWO_63 = 9223372036854775808.0;
-constexpr double TWO_64 = 18446744073709551616.0;
+constexpr double NS_PER_S = 1e9;
 
 constexpr Answer rejected(Reason reason) noexcept {
     return Answer{.status = SCADA_RESULT_REJECTED, .reason = reason};
@@ -54,62 +54,18 @@ std::optional<TagValue> request_value(const scada_write_request& request,
     return std::nullopt;
 }
 
-// `value` >= `bound` and `value` <= `bound`, exactly, for every type: an
-// INT64 or UINT64 value is never rounded to a double to be compared.
-bool at_least(const TagValue& value, double bound) noexcept {
-    switch (value.type) {
-        case tag::TagType::INT64:
-            if (bound <= -TWO_63) {
-                return true;
-            }
-            if (bound >= TWO_63) {
-                return false;
-            }
-            return value.i >= static_cast<std::int64_t>(std::ceil(bound));
-        case tag::TagType::UINT64:
-            if (bound <= 0.0) {
-                return true;
-            }
-            if (bound >= TWO_64) {
-                return false;
-            }
-            return value.u >= static_cast<std::uint64_t>(std::ceil(bound));
-        case tag::TagType::FLOAT64:
-            return value.f >= bound;
-        case tag::TagType::BOOL:
-            return (value.b ? 1.0 : 0.0) >= bound;
-        case tag::TagType::STRING:
-            break;
-    }
-    return false;
+// `value` >= `bound` and `value` <= `bound`, exactly (compare_values): an
+// INT64 or UINT64 value or bound is never rounded to a double. A NaN bound,
+// or a bound of another kind (a BOOL against a number), orders with nothing
+// and refuses the value (fail closed).
+bool at_least(const TagValue& value, const TagValue& bound) noexcept {
+    const ValueOrder order = compare_values(value, bound);
+    return order == ValueOrder::GREATER || order == ValueOrder::EQUAL;
 }
 
-bool at_most(const TagValue& value, double bound) noexcept {
-    switch (value.type) {
-        case tag::TagType::INT64:
-            if (bound >= TWO_63) {
-                return true;
-            }
-            if (bound < -TWO_63) {
-                return false;
-            }
-            return value.i <= static_cast<std::int64_t>(std::floor(bound));
-        case tag::TagType::UINT64:
-            if (bound >= TWO_64) {
-                return true;
-            }
-            if (bound < 0.0) {
-                return false;
-            }
-            return value.u <= static_cast<std::uint64_t>(std::floor(bound));
-        case tag::TagType::FLOAT64:
-            return value.f <= bound;
-        case tag::TagType::BOOL:
-            return (value.b ? 1.0 : 0.0) <= bound;
-        case tag::TagType::STRING:
-            break;
-    }
-    return false;
+bool at_most(const TagValue& value, const TagValue& bound) noexcept {
+    const ValueOrder order = compare_values(value, bound);
+    return order == ValueOrder::LESS || order == ValueOrder::EQUAL;
 }
 
 bool within_limits(const TagValue& value, const OutputLimits& limits) noexcept {
@@ -125,6 +81,92 @@ bool within_limits(const TagValue& value, const OutputLimits& limits) noexcept {
                            return at_least(value, range.lo) &&
                                   at_most(value, range.hi);
                        });
+}
+
+// A tag value as read, as a value of `type`; nothing when it is of another
+// type or not GOOD with no flags.
+std::optional<TagValue> good_value(const TagReading& reading,
+                                   tag::TagType type) noexcept {
+    if (reading.code != SCADA_OK ||
+        reading.value.type != static_cast<std::uint8_t>(type) ||
+        reading.value.quality != SCADA_QUALITY_GOOD ||
+        reading.value.quality_flags != 0) {
+        return std::nullopt;
+    }
+    switch (type) {
+        case tag::TagType::INT64:
+            return int64_value(
+                std::bit_cast<std::int64_t>(reading.value.value));
+        case tag::TagType::UINT64:
+            return uint64_value(reading.value.value);
+        case tag::TagType::FLOAT64:
+            return float64_value(std::bit_cast<double>(reading.value.value));
+        case tag::TagType::BOOL:
+        case tag::TagType::STRING:
+            break;
+    }
+    return std::nullopt;
+}
+
+// |`to` - `from`| of two numbers of one type: exact for integers (the
+// difference of two INT64 or two UINT64 always fits a UINT64), a double
+// for FLOAT64. Nothing for any other pair.
+std::optional<TagValue> step_size(const TagValue& before,
+                                  const TagValue& after) noexcept {
+    if (before.type != after.type) {
+        return std::nullopt;
+    }
+    switch (after.type) {
+        case tag::TagType::INT64: {
+            const auto high =
+                static_cast<std::uint64_t>(std::max(before.i, after.i));
+            const auto low =
+                static_cast<std::uint64_t>(std::min(before.i, after.i));
+            return uint64_value(high - low);  // modulo 2^64: exact
+        }
+        case tag::TagType::UINT64:
+            return uint64_value(std::max(before.u, after.u) -
+                                std::min(before.u, after.u));
+        case tag::TagType::FLOAT64:
+            return float64_value(std::fabs(after.f - before.f));
+        case tag::TagType::BOOL:
+        case tag::TagType::STRING:
+            break;
+    }
+    return std::nullopt;
+}
+
+// `limits.rate` for AUTO and REMOTE (the lead's interim ruling, D-150):
+// |new - reference| <= rate * max(elapsed, 0). The reference is the last
+// value accepted since the start; with none, the target tag's value if
+// GOOD, with 1 s elapsed, and otherwise the request is refused. A step
+// too large is refused, never spread out.
+bool rate_allows(const TagValue& value, double rate, const CheckTarget& target,
+                 CommandReads& reads, std::int64_t now_ns) noexcept {
+    const CompiledOutput& output = *target.output;
+    TagValue reference{};
+    double elapsed_s = 1.0;
+    if (target.accepted != nullptr) {
+        reference = target.accepted->value;
+        const std::int64_t elapsed_ns = now_ns > target.accepted->at_ns
+                                            ? now_ns - target.accepted->at_ns
+                                            : 0;
+        elapsed_s = static_cast<double>(elapsed_ns) / NS_PER_S;
+    } else {
+        const std::optional<TagValue> current =
+            good_value(reads.target(output), target.point->rules.tag_type);
+        if (!current) {
+            return false;
+        }
+        reference = *current;
+    }
+    const std::optional<TagValue> step = step_size(reference, value);
+    if (!step) {
+        return false;
+    }
+    // NaN, a negative rate or an infinite step order with nothing or above:
+    // refused.
+    return at_most(*step, float64_value(rate * elapsed_s));
 }
 
 // One of the kind's values (8.3), "off" refused for `on_only`.
@@ -153,8 +195,10 @@ WriteRules write_rules(const CompiledPoint& point,
                        const CompiledOutput& output) noexcept {
     return WriteRules{
         .tag_type = point.rules.tag_type,
-        .raw_kind = point.rules.raw_kind,
-        .raw_width = output.raw_width,
+        .raw_kind =
+            output.write_type ? output.write_type->kind : point.rules.raw_kind,
+        .raw_width =
+            output.write_type ? output.write_type->width : output.raw_width,
         .invert = point.rules.invert,
         .scale = point.rules.scale ? &*point.rules.scale : nullptr,
         .enum_codes = point.rules.enum_codes,
@@ -163,10 +207,13 @@ WriteRules write_rules(const CompiledPoint& point,
 }
 
 // Check 4: of the tag's type, finite, one of the kind's values, within the
-// limits, convertible to raw (a setpoint; the other kinds are sent by their
-// encodings, 8.3, 8.5).
-bool valid_value(const scada_write_request& request, const CompiledPoint& point,
-                 const CompiledOutput& output, WriteValue& converted) noexcept {
+// limits and, for AUTO and REMOTE, the rate, convertible to raw (a
+// setpoint; the other kinds are sent by their encodings, 8.3, 8.5).
+bool valid_value(const scada_write_request& request, const CheckTarget& target,
+                 CommandReads& reads, std::int64_t now_ns,
+                 CheckOutcome& outcome) noexcept {
+    const CompiledPoint& point = *target.point;
+    const CompiledOutput& output = *target.output;
     const std::optional<TagValue> value =
         request_value(request, point.rules.tag_type);
     if (!value) {
@@ -178,6 +225,14 @@ bool valid_value(const scada_write_request& request, const CompiledPoint& point,
     if (!kind_allows(*value, output) || !within_limits(*value, output.limits)) {
         return false;
     }
+    const bool rated = request.source == SCADA_SOURCE_AUTO ||
+                       request.source == SCADA_SOURCE_REMOTE;
+    if (rated && output.limits.rate.has_value() &&
+        !rate_allows(*value, output.limits.rate.value_or(0.0), target, reads,
+                     now_ns)) {
+        return false;
+    }
+    outcome.requested = *value;
     if (output.kind != OutputKind::SETPOINT) {
         return true;
     }
@@ -186,7 +241,7 @@ bool valid_value(const scada_write_request& request, const CompiledPoint& point,
     if (!raw) {
         return false;
     }
-    converted = *raw;
+    outcome.value = *raw;
     return true;
 }
 
@@ -237,16 +292,19 @@ bool mode_allows(std::uint8_t source, const TagReading& mode) noexcept {
     }
 }
 
-// Check 6 (ruling R-16): the panel input GOOD and not active; anything else
-// blocks AUTO.
-bool panel_allows(const TagReading& panel) noexcept {
+// Check 6 (ruling R-16): the panel input GOOD and not `active` (the value
+// it reads in local, CS 7.1 `local_panel.active`); anything else blocks
+// AUTO.
+bool panel_allows(const TagReading& panel, bool active) noexcept {
     return panel.code == SCADA_OK && panel.value.type == SCADA_TYPE_BOOL &&
-           panel.value.quality == SCADA_QUALITY_GOOD && panel.value.value == 0;
+           panel.value.quality == SCADA_QUALITY_GOOD &&
+           (panel.value.value != 0) != active;
 }
 
-// Check 8 (3.5; R-12): the device's state. Until the owner answers the open
-// questions of D-147, INITIALISING refuses every write (the strict interim).
-// CONNECTING passes: the worker answers it at check 11.
+// Check 8 (3.5; R-12): the device's state. A device in INITIALISING or
+// MISMATCH takes no write, fail-safe writes included, until its identity
+// check passes (the owner's decision, D-147). CONNECTING passes: the worker
+// answers it at check 11.
 std::optional<Answer> refused_by_state(DeviceStatus state,
                                        bool read_now) noexcept {
     switch (state) {
@@ -290,27 +348,71 @@ std::int32_t protocol_error(Reason reason, std::uint32_t raw) noexcept {
 }
 
 WriteLimiter::WriteLimiter(WriteLimits limits)
-    : limits_(limits), times_(limits.max_per_day) {}
+    : limits_(limits),
+      refuse_all_(limits.max_per_day > MAX_WRITES_PER_DAY),
+      times_(refuse_all_ ? 0 : static_cast<std::size_t>(limits.max_per_day)) {}
 
-bool WriteLimiter::allows(std::int64_t now_ns) const noexcept {
-    if (any_ && limits_.min_interval_ns > 0 &&
-        now_ns - last_ns_ < limits_.min_interval_ns) {
-        return false;
+std::size_t WriteLimiter::in_day(std::int64_t now_ns) const noexcept {
+    // The ring holds `counted_` times in the order they were counted, the
+    // oldest at `first`; the first within 24 h of `now_ns` ends the old.
+    const std::size_t size = times_.size();
+    const std::size_t first = (next_ + size - counted_) % size;
+    std::size_t low = 0;
+    std::size_t high = counted_;
+    while (low < high) {
+        const std::size_t middle = low + ((high - low) / 2);
+        if (now_ns - times_[(first + middle) % size] >= DAY_NS) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
     }
-    if (limits_.max_per_day == 0 || counted_ < times_.size()) {
-        return true;
-    }
-    // Full: the oldest of the last `max_per_day` writes must be a day old.
-    return now_ns - times_[next_] >= DAY_NS;
+    return counted_ - low;
 }
 
-void WriteLimiter::count(std::int64_t now_ns) noexcept {
+bool WriteLimiter::allows(std::int64_t now_ns) const noexcept {
+    if (refuse_all_) {
+        return false;
+    }
+    if (limits_.min_interval_ns > 0 &&
+        (reserved_ > 0 ||
+         (any_ && now_ns - last_ns_ < limits_.min_interval_ns))) {
+        return false;
+    }
+    if (limits_.max_per_day == 0) {
+        return true;
+    }
+    return in_day(now_ns) + reserved_ < times_.size();
+}
+
+bool WriteLimiter::reserve(std::int64_t now_ns) noexcept {
+    if (!allows(now_ns)) {
+        return false;
+    }
+    ++reserved_;
+    return true;
+}
+
+void WriteLimiter::release() noexcept {
+    if (reserved_ > 0) {
+        --reserved_;
+    }
+}
+
+void WriteLimiter::commit(std::int64_t sent_ns) noexcept {
+    if (reserved_ == 0) {
+        return;  // nothing was reserved: nothing to count
+    }
+    --reserved_;
+    // Kept in order, so that the window's search holds.
+    const std::int64_t counted_at =
+        any_ ? std::max(sent_ns, last_ns_) : sent_ns;
     any_ = true;
-    last_ns_ = now_ns;
+    last_ns_ = counted_at;
     if (times_.empty()) {
         return;
     }
-    times_[next_] = now_ns;
+    times_[next_] = counted_at;
     next_ = (next_ + 1) % times_.size();
     counted_ = std::min(counted_ + 1, times_.size());
 }
@@ -332,9 +434,9 @@ CheckOutcome check_request(const scada_write_request& request,
         return answer(rejected(Reason::WRONG_CONTROL_MODEL));
     }
     // 4: the value (a CANCEL carries none).
-    WriteValue converted{};
+    CheckOutcome order{.order = true};
     if (request.operation != SCADA_OP_CANCEL &&
-        !valid_value(request, *target.point, output, converted)) {
+        !valid_value(request, target, reads, now_ns, order)) {
         return answer(rejected(Reason::INVALID_VALUE));
     }
     // 5: source against mode.
@@ -343,7 +445,7 @@ CheckOutcome check_request(const scada_write_request& request,
     }
     // 6: AUTO against the area's local panel.
     if (request.source == SCADA_SOURCE_AUTO && output.local_blocks_auto &&
-        !panel_allows(reads.panel(output))) {
+        !panel_allows(reads.panel(output), output.panel_active)) {
         return answer(Answer{.status = SCADA_RESULT_NOT_AUTHORISED,
                              .reason = Reason::LOCAL_AUTHORITY});
     }
@@ -365,11 +467,15 @@ CheckOutcome check_request(const scada_write_request& request,
             refused_by_state(target.state, false)) {
         return answer(*refused);
     }
-    // 9: the point's write limits.
-    if (target.limiter != nullptr && !target.limiter->allows(now_ns)) {
+    // 9: the point's write limits. The order reserves its write; a point
+    // with limits and no limiter refuses (fail closed).
+    const WriteLimits& limits = target.point->write_limits;
+    const bool limited = limits.min_interval_ns > 0 || limits.max_per_day > 0;
+    if (target.limiter == nullptr ? limited
+                                  : !target.limiter->reserve(now_ns)) {
         return answer(rejected(Reason::RATE_LIMITED));
     }
-    return CheckOutcome{.order = true, .value = converted};
+    return order;
 }
 
 }  // namespace scada::driver

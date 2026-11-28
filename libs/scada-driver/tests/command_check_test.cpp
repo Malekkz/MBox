@@ -8,6 +8,7 @@
 #include "scada/driver/failure.h"
 #include "scada/driver/point_rules.h"
 #include "scada/driver/raw_value.h"
+#include "scada/driver/tag_value.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
 
@@ -34,12 +35,21 @@ public:
     TagReading mode_reading =
         good_int(static_cast<std::int64_t>(OutputMode::MANUAL));
     TagReading panel_reading = good_bool(false);
+    TagReading target_reading{};  // not found
     int mode_reads = 0;
     int panel_reads = 0;
+    int target_reads = 0;
 
     static TagReading good_int(std::int64_t value) {
         TagReading reading{.code = SCADA_OK};
         reading.value.type = SCADA_TYPE_INT64;
+        reading.value.value = std::bit_cast<std::uint64_t>(value);
+        reading.value.quality = SCADA_QUALITY_GOOD;
+        return reading;
+    }
+    static TagReading good_float(double value) {
+        TagReading reading{.code = SCADA_OK};
+        reading.value.type = SCADA_TYPE_FLOAT64;
         reading.value.value = std::bit_cast<std::uint64_t>(value);
         reading.value.quality = SCADA_QUALITY_GOOD;
         return reading;
@@ -59,6 +69,10 @@ public:
     TagReading panel(const CompiledOutput& /*output*/) noexcept override {
         ++panel_reads;
         return panel_reading;
+    }
+    TagReading target(const CompiledOutput& /*output*/) noexcept override {
+        ++target_reads;
+        return target_reading;
     }
 };
 
@@ -94,7 +108,8 @@ struct Rig {
             CompiledOutput{.name = "pump.speed_cmd",
                            .point = 0,
                            .kind = OutputKind::SETPOINT,
-                           .limits = OutputLimits{.min = 0.0, .max = 100.0},
+                           .limits = OutputLimits{.min = float64_value(0.0),
+                                                  .max = float64_value(100.0)},
                            .raw_width = 16};
         single = CompiledOutput{.name = "pump.run_cmd",
                                 .point = 1,
@@ -109,12 +124,13 @@ struct Rig {
 
     [[nodiscard]] CheckTarget target(
         const CompiledOutput& output,
-        DeviceStatus state = DeviceStatus::RUNNING) const {
+        DeviceStatus state = DeviceStatus::RUNNING) {
         return CheckTarget{.device = &device,
                            .point = &device.points[output.point],
                            .output = &output,
                            .state = state,
-                           .limiter = &limiter};
+                           .limiter = &limiter,
+                           .accepted = accepted ? &*accepted : nullptr};
     }
 
     CompiledDevice device;
@@ -122,8 +138,15 @@ struct Rig {
     CompiledOutput single;
     CompiledOutput breaker_cmd;
     WriteLimiter limiter{WriteLimits{}};
+    std::optional<AcceptedValue> accepted;
     Reads reads;
 };
+
+// A write reserved and sent at `at_ns`.
+void count_write(WriteLimiter& limiter, std::int64_t at_ns) {
+    ASSERT_TRUE(limiter.reserve(at_ns));
+    limiter.commit(at_ns);
+}
 
 scada_write_request direct_float(double value,
                                  std::uint8_t source = SCADA_SOURCE_OPERATOR) {
@@ -268,8 +291,9 @@ TEST(CommandCheck, Check4TheLimitsAndTheirRanges) {
     EXPECT_TRUE(check(100.0).order);
     EXPECT_EQ(check(-0.1).answer, rejected(Reason::INVALID_VALUE));
     EXPECT_EQ(check(100.1).answer, rejected(Reason::INVALID_VALUE));
-    rig.setpoint.limits.ranges = {ValueRange{.lo = 0.0, .hi = 10.0},
-                                  ValueRange{.lo = 50.0, .hi = 60.0}};
+    rig.setpoint.limits.ranges = {
+        ValueRange{.lo = float64_value(0.0), .hi = float64_value(10.0)},
+        ValueRange{.lo = float64_value(50.0), .hi = float64_value(60.0)}};
     EXPECT_TRUE(check(55.0).order);
     EXPECT_EQ(check(20.0).answer, rejected(Reason::INVALID_VALUE));
 }
@@ -284,7 +308,8 @@ TEST(CommandCheck, Check4AnIntegerLimitIsComparedExactly) {
         .name = "count.cmd",
         .point = 2,
         .kind = OutputKind::SETPOINT,
-        .limits = OutputLimits{.min = std::nullopt, .max = 9007199254740992.0},
+        .limits = OutputLimits{.min = std::nullopt,
+                               .max = uint64_value(9007199254740992U)},
         .raw_width = 64};
     const std::uint64_t two_53 = 9007199254740992U;
     EXPECT_TRUE(check_request(with(SCADA_OP_DIRECT, SCADA_TYPE_UINT64, two_53),
@@ -542,7 +567,7 @@ TEST(CommandCheck, Check8AReadNowOnADemotedDeviceIsAProbe) {
 TEST(CommandCheck, Check9AWriteBeyondItsLimitsIsRateLimited) {
     Rig rig;
     rig.limiter = WriteLimiter(WriteLimits{.min_interval_ns = SECOND});
-    rig.limiter.count(NOW);
+    count_write(rig.limiter, NOW);
     EXPECT_EQ(check_request(direct_float(1.0), rig.target(rig.setpoint),
                             rig.reads, NOW + SECOND - 1)
                   .answer,
@@ -554,31 +579,485 @@ TEST(CommandCheck, Check9AWriteBeyondItsLimitsIsRateLimited) {
 
 TEST(WriteLimiter, NoLimitAllowsEveryWrite) {
     WriteLimiter limiter(WriteLimits{});
-    limiter.count(NOW);
+    count_write(limiter, NOW);
     EXPECT_TRUE(limiter.allows(NOW));
 }
 
 TEST(WriteLimiter, TheMinimumIntervalCountsFromTheLastWrite) {
     WriteLimiter limiter(WriteLimits{.min_interval_ns = SECOND});
     EXPECT_TRUE(limiter.allows(NOW));  // nothing counted yet
-    limiter.count(NOW);
+    count_write(limiter, NOW);
     EXPECT_FALSE(limiter.allows(NOW + SECOND - 1));
     EXPECT_TRUE(limiter.allows(NOW + SECOND));
 }
 
 TEST(WriteLimiter, AtMostMaxPerDayInAnyDay) {
     WriteLimiter limiter(WriteLimits{.max_per_day = 3});
-    limiter.count(NOW);
-    limiter.count(NOW + SECOND);
+    count_write(limiter, NOW);
+    count_write(limiter, NOW + SECOND);
     EXPECT_TRUE(limiter.allows(NOW + 2 * SECOND));
-    limiter.count(NOW + 2 * SECOND);
+    count_write(limiter, NOW + 2 * SECOND);
     EXPECT_FALSE(limiter.allows(NOW + 3 * SECOND));
     // A day after the oldest of the three, one more is allowed, not two.
     EXPECT_FALSE(limiter.allows(NOW + DAY - 1));
     EXPECT_TRUE(limiter.allows(NOW + DAY));
-    limiter.count(NOW + DAY);
+    count_write(limiter, NOW + DAY);
     EXPECT_FALSE(limiter.allows(NOW + DAY + SECOND - 1));
     EXPECT_TRUE(limiter.allows(NOW + DAY + SECOND));
+}
+
+TEST(WriteLimiter, LongAfterTheWholeDayIsFreeAgain) {
+    WriteLimiter limiter(WriteLimits{.max_per_day = 3});
+    count_write(limiter, NOW);
+    count_write(limiter, NOW + 1);
+    for (int write = 0; write < 3; ++write) {
+        count_write(limiter, NOW + (3 * DAY) + write);
+    }
+    EXPECT_FALSE(limiter.allows(NOW + (3 * DAY) + 3));
+}
+
+TEST(WriteLimiter, AReservationHoldsItsPlaceUntilReleasedOrSent) {
+    // S1: queued orders never pass the limits together.
+    WriteLimiter day(WriteLimits{.max_per_day = 2});
+    EXPECT_TRUE(day.reserve(NOW));
+    EXPECT_TRUE(day.reserve(NOW));
+    EXPECT_FALSE(day.reserve(NOW));  // two queued fill the day
+    day.release();                   // nothing of one was sent
+    EXPECT_TRUE(day.allows(NOW));
+    day.commit(NOW + 1);  // the other's first byte
+    EXPECT_TRUE(day.reserve(NOW + 2));
+    day.commit(NOW + 2);
+    EXPECT_FALSE(day.allows(NOW + 3));
+    EXPECT_TRUE(day.allows(NOW + 1 + DAY));
+
+    WriteLimiter interval(WriteLimits{.min_interval_ns = SECOND});
+    EXPECT_TRUE(interval.reserve(NOW));
+    EXPECT_FALSE(interval.allows(NOW + (10 * SECOND)));  // one is queued
+    interval.release();
+    EXPECT_TRUE(interval.allows(NOW));  // nothing was sent
+    EXPECT_TRUE(interval.reserve(NOW));
+    interval.commit(NOW + SECOND);  // counted when sent, not when reserved
+    EXPECT_FALSE(interval.allows(NOW + (2 * SECOND) - 1));
+    EXPECT_TRUE(interval.allows(NOW + (2 * SECOND)));
+}
+
+TEST(WriteLimiter, ACommitOrReleaseWithNoReservationChangesNothing) {
+    WriteLimiter limiter(WriteLimits{.max_per_day = 1});
+    limiter.release();
+    limiter.commit(NOW);
+    EXPECT_TRUE(limiter.allows(NOW));
+    EXPECT_TRUE(limiter.reserve(NOW));
+    limiter.release();
+    limiter.release();  // one reservation, given back once
+    EXPECT_TRUE(limiter.reserve(NOW));
+    EXPECT_FALSE(limiter.reserve(NOW));
+}
+
+TEST(WriteLimiter, AWriteSentBeforeAnEarlierOneCountsAtTheLater) {
+    // Two reservations sent out of order: the times stay in order, so the
+    // window still sees both writes.
+    WriteLimiter limiter(WriteLimits{.max_per_day = 3});
+    EXPECT_TRUE(limiter.reserve(NOW));
+    EXPECT_TRUE(limiter.reserve(NOW));
+    limiter.commit(NOW + 10);
+    limiter.commit(NOW + 5);
+    EXPECT_TRUE(limiter.reserve(NOW + DAY + 7));
+    EXPECT_FALSE(limiter.reserve(NOW + DAY + 7));
+}
+
+TEST(WriteLimiter, LimitsAboveTheCapRefuseEveryWrite) {
+    // S2: a max_per_day above MAX_WRITES_PER_DAY is never allocated.
+    const WriteLimiter at_cap(WriteLimits{.max_per_day = MAX_WRITES_PER_DAY});
+    EXPECT_TRUE(at_cap.allows(NOW));
+    const WriteLimiter above(
+        WriteLimits{.max_per_day = MAX_WRITES_PER_DAY + 1});
+    EXPECT_FALSE(above.allows(NOW));
+    WriteLimiter huge(
+        WriteLimits{.max_per_day = std::numeric_limits<std::uint64_t>::max()});
+    EXPECT_FALSE(huge.reserve(NOW));
+}
+
+TEST(CommandCheck, Check9AnOrderReservesItsWrite) {
+    Rig rig;
+    rig.device.points[0].write_limits = WriteLimits{.max_per_day = 1};
+    rig.limiter = WriteLimiter(rig.device.points[0].write_limits);
+    EXPECT_TRUE(check_request(direct_float(1.0), rig.target(rig.setpoint),
+                              rig.reads, NOW)
+                    .order);
+    // The first is queued, not sent: the second is refused.
+    EXPECT_EQ(check_request(direct_float(1.0), rig.target(rig.setpoint),
+                            rig.reads, NOW)
+                  .answer,
+              rejected(Reason::RATE_LIMITED));
+    rig.limiter.release();
+    EXPECT_TRUE(check_request(direct_float(1.0), rig.target(rig.setpoint),
+                              rig.reads, NOW)
+                    .order);
+}
+
+TEST(CommandCheck, Check9WriteLimitsWithNoLimiterRefuse) {
+    // S3: fail closed.
+    Rig rig;
+    rig.device.points[0].write_limits = WriteLimits{.max_per_day = 10};
+    CheckTarget target = rig.target(rig.setpoint);
+    target.limiter = nullptr;
+    EXPECT_EQ(check_request(direct_float(1.0), target, rig.reads, NOW).answer,
+              rejected(Reason::RATE_LIMITED));
+    rig.device.points[0].write_limits = WriteLimits{.min_interval_ns = 1};
+    EXPECT_EQ(check_request(direct_float(1.0), target, rig.reads, NOW).answer,
+              rejected(Reason::RATE_LIMITED));
+    rig.device.points[0].write_limits = WriteLimits{};
+    EXPECT_TRUE(check_request(direct_float(1.0), target, rig.reads, NOW).order);
+}
+
+// --- Check 4: exact limits (PR 193 M1) --------------------------------------
+
+// An INT64 (or UINT64) setpoint on the double point's register, raw 64 bit,
+// with `limits`.
+CompiledOutput integer_setpoint(Rig& rig, tag::TagType type,
+                                OutputLimits limits) {
+    CompiledPoint& point = rig.device.points[2];
+    point.rules.tag_type = type;
+    point.rules.raw_kind =
+        type == tag::TagType::INT64 ? RawKind::SIGNED : RawKind::UNSIGNED;
+    return CompiledOutput{.name = "count.cmd",
+                          .point = 2,
+                          .kind = OutputKind::SETPOINT,
+                          .limits = std::move(limits),
+                          .raw_width = 64};
+}
+
+bool accepts_int(Rig& rig, const CompiledOutput& output, std::int64_t value) {
+    return check_request(with(SCADA_OP_DIRECT, SCADA_TYPE_INT64,
+                              std::bit_cast<std::uint64_t>(value)),
+                         rig.target(output), rig.reads, NOW)
+        .order;
+}
+
+bool accepts_uint(Rig& rig, const CompiledOutput& output, std::uint64_t value) {
+    return check_request(with(SCADA_OP_DIRECT, SCADA_TYPE_UINT64, value),
+                         rig.target(output), rig.reads, NOW)
+        .order;
+}
+
+constexpr std::int64_t TWO_53 = std::int64_t{1} << 53;
+
+TEST(CommandCheck, Check4Int64BoundsAround2To53AreExact) {
+    // The probe of M1: a minimum of 2^53 + 1 refuses 2^53.
+    Rig rig;
+    const CompiledOutput above =
+        integer_setpoint(rig, tag::TagType::INT64,
+                         OutputLimits{.min = int64_value(TWO_53 + 1),
+                                      .max = int64_value(TWO_53 + 1)});
+    EXPECT_FALSE(accepts_int(rig, above, TWO_53));
+    EXPECT_TRUE(accepts_int(rig, above, TWO_53 + 1));
+    EXPECT_FALSE(accepts_int(rig, above, TWO_53 + 2));
+    const CompiledOutput below =
+        integer_setpoint(rig, tag::TagType::INT64,
+                         OutputLimits{.min = int64_value(-TWO_53 - 1),
+                                      .max = int64_value(TWO_53 - 1)});
+    EXPECT_TRUE(accepts_int(rig, below, TWO_53 - 1));
+    EXPECT_FALSE(accepts_int(rig, below, TWO_53));
+    EXPECT_TRUE(accepts_int(rig, below, -TWO_53 - 1));
+    EXPECT_FALSE(accepts_int(rig, below, -TWO_53 - 2));
+    // A range compares the same way.
+    const CompiledOutput range = integer_setpoint(
+        rig, tag::TagType::INT64,
+        OutputLimits{.ranges = {ValueRange{.lo = int64_value(TWO_53 + 1),
+                                           .hi = int64_value(TWO_53 + 3)}}});
+    EXPECT_FALSE(accepts_int(rig, range, TWO_53));
+    EXPECT_TRUE(accepts_int(rig, range, TWO_53 + 3));
+    EXPECT_FALSE(accepts_int(rig, range, TWO_53 + 4));
+}
+
+TEST(CommandCheck, Check4TheEndsOfInt64AndUint64AreExact) {
+    Rig rig;
+    constexpr std::int64_t LOWEST = std::numeric_limits<std::int64_t>::min();
+    constexpr std::int64_t HIGHEST = std::numeric_limits<std::int64_t>::max();
+    constexpr std::uint64_t TOP = std::numeric_limits<std::uint64_t>::max();
+    const CompiledOutput ends = integer_setpoint(
+        rig, tag::TagType::INT64,
+        OutputLimits{.min = int64_value(LOWEST), .max = int64_value(HIGHEST)});
+    EXPECT_TRUE(accepts_int(rig, ends, LOWEST));
+    EXPECT_TRUE(accepts_int(rig, ends, HIGHEST));
+    const CompiledOutput inside =
+        integer_setpoint(rig, tag::TagType::INT64,
+                         OutputLimits{.min = int64_value(LOWEST + 1),
+                                      .max = int64_value(HIGHEST - 1)});
+    EXPECT_FALSE(accepts_int(rig, inside, LOWEST));
+    EXPECT_FALSE(accepts_int(rig, inside, HIGHEST));
+    const CompiledOutput top = integer_setpoint(
+        rig, tag::TagType::UINT64, OutputLimits{.max = uint64_value(TOP)});
+    EXPECT_TRUE(accepts_uint(rig, top, TOP));
+    const CompiledOutput under = integer_setpoint(
+        rig, tag::TagType::UINT64, OutputLimits{.max = uint64_value(TOP - 1)});
+    EXPECT_FALSE(accepts_uint(rig, under, TOP));
+    EXPECT_TRUE(accepts_uint(rig, under, TOP - 1));
+}
+
+TEST(CommandCheck, Check4ANaNBoundRefusesEveryValue) {
+    // Fail closed: the compile step refuses it, and the check if reached.
+    Rig rig;
+    const TagValue nan =
+        float64_value(std::numeric_limits<double>::quiet_NaN());
+    const auto check = [&](double value) {
+        return check_request(direct_float(value), rig.target(rig.setpoint),
+                             rig.reads, NOW)
+            .answer;
+    };
+    rig.setpoint.limits = OutputLimits{.min = nan};
+    EXPECT_EQ(check(1.0), rejected(Reason::INVALID_VALUE));
+    rig.setpoint.limits = OutputLimits{.max = nan};
+    EXPECT_EQ(check(1.0), rejected(Reason::INVALID_VALUE));
+    rig.setpoint.limits = OutputLimits{
+        .ranges = {ValueRange{.lo = float64_value(0.0), .hi = nan}}};
+    EXPECT_EQ(check(1.0), rejected(Reason::INVALID_VALUE));
+    // An integer target against a NaN bound too.
+    const CompiledOutput integer =
+        integer_setpoint(rig, tag::TagType::INT64, OutputLimits{.min = nan});
+    EXPECT_FALSE(accepts_int(rig, integer, 0));
+}
+
+// --- Check 4: more of the kinds (PR 193 S4, S5) -----------------------------
+
+TEST(CommandCheck, Check4OnOnlyOnADoubleRefusesOpen) {
+    Rig rig;
+    rig.breaker_cmd.on_only = true;
+    EXPECT_EQ(auto_direct(rig, rig.breaker_cmd, SCADA_TYPE_INT64, 1).answer,
+              rejected(Reason::INVALID_VALUE));
+    EXPECT_TRUE(auto_direct(rig, rig.breaker_cmd, SCADA_TYPE_INT64, 2).order);
+}
+
+TEST(CommandCheck, Check4AWriteTypeGivesBothTheKindAndTheWidth) {
+    // S5: the read type is int16 with gain 0.1; a `write.type` of uint8
+    // makes the write's raw value an unsigned 8-bit one.
+    Rig rig;
+    rig.setpoint.write_type = WriteType{.kind = RawKind::UNSIGNED, .width = 8};
+    const CheckOutcome outcome = check_request(
+        direct_float(25.5), rig.target(rig.setpoint), rig.reads, NOW);
+    ASSERT_TRUE(outcome.order);
+    EXPECT_EQ(outcome.value.raw.kind, RawKind::UNSIGNED);
+    EXPECT_EQ(outcome.value.raw.width, 8U);
+    EXPECT_EQ(outcome.value.raw.pattern, 255U);
+    // 25.6 is 256: inside int16, outside uint8.
+    EXPECT_EQ(check_request(direct_float(25.6), rig.target(rig.setpoint),
+                            rig.reads, NOW)
+                  .answer,
+              rejected(Reason::INVALID_VALUE));
+    // A negative value is outside the unsigned write type.
+    EXPECT_EQ(check_request(direct_float(-1.0), rig.target(rig.setpoint),
+                            rig.reads, NOW)
+                  .answer,
+              rejected(Reason::INVALID_VALUE));
+}
+
+TEST(CommandCheck, AnOrderCarriesTheValueRequested) {
+    Rig rig;
+    const CheckOutcome outcome = check_request(
+        direct_float(12.5), rig.target(rig.setpoint), rig.reads, NOW);
+    ASSERT_TRUE(outcome.order);
+    EXPECT_EQ(outcome.requested.type, tag::TagType::FLOAT64);
+    EXPECT_EQ(outcome.requested.f, 12.5);
+}
+
+TEST(CommandCheck, Check3AnUnknownOperationIsRefused) {
+    Rig rig;
+    for (const std::uint8_t operation :
+         {std::uint8_t{0}, std::uint8_t{6}, std::uint8_t{255}}) {
+        scada_write_request request = direct_float(1.0);
+        request.operation = operation;
+        EXPECT_EQ(
+            check_request(request, rig.target(rig.setpoint), rig.reads, NOW)
+                .answer,
+            rejected(Reason::WRONG_CONTROL_MODEL))
+            << int{operation};
+    }
+}
+
+TEST(CommandCheck, Check2AReadNowOfAWriteOnlyPointIsRefused) {
+    Rig rig;
+    CompiledPoint& level = rig.device.points[3];
+    level.access = Access::WO;  // polled, but not readable
+    CheckTarget target = rig.target(rig.setpoint);
+    target.output = nullptr;
+    target.point = &level;
+    EXPECT_EQ(
+        check_request(with(SCADA_OP_READ_NOW, 0, 0), target, rig.reads, NOW)
+            .answer,
+        rejected(Reason::UNKNOWN_TARGET));
+}
+
+// --- Check 4: the rate for AUTO and REMOTE (PR 193 M3) ----------------------
+
+// The setpoint at 10 per second, the mode AUTO.
+Rig& rated(Rig& rig) {
+    rig.setpoint.limits.rate = 10.0;
+    rig.reads.mode_reading = Reads::good_int(1);
+    return rig;
+}
+
+Answer auto_to(Rig& rig, double value, std::int64_t now = NOW) {
+    return check_request(direct_float(value, SCADA_SOURCE_AUTO),
+                         rig.target(rig.setpoint), rig.reads, now)
+        .answer;
+}
+
+constexpr Answer PASSED{};  // an order: no answer yet
+
+TEST(CommandCheck, Check4AStepWithinTheRateFromTheLastAcceptedPasses) {
+    Rig rig;
+    rated(rig).accepted =
+        AcceptedValue{.value = float64_value(50.0), .at_ns = NOW - SECOND};
+    EXPECT_EQ(auto_to(rig, 60.0), PASSED);
+    EXPECT_EQ(auto_to(rig, 40.0), PASSED);
+    EXPECT_EQ(auto_to(rig, 60.5), rejected(Reason::INVALID_VALUE));
+    EXPECT_EQ(auto_to(rig, 39.5), rejected(Reason::INVALID_VALUE));
+    // Two seconds allow 20.
+    EXPECT_EQ(auto_to(rig, 70.0, NOW + SECOND), PASSED);
+    EXPECT_EQ(auto_to(rig, 70.5, NOW + SECOND),
+              rejected(Reason::INVALID_VALUE));
+    EXPECT_EQ(rig.reads.target_reads, 0);  // the reference was in hand
+}
+
+TEST(CommandCheck, Check4WithNoTimeElapsedOnlyTheSameValuePasses) {
+    Rig rig;
+    rated(rig).accepted =
+        AcceptedValue{.value = float64_value(50.0), .at_ns = NOW};
+    EXPECT_EQ(auto_to(rig, 50.0), PASSED);
+    EXPECT_EQ(auto_to(rig, 50.1), rejected(Reason::INVALID_VALUE));
+    // A reference later than now counts as no time elapsed.
+    rig.accepted =
+        AcceptedValue{.value = float64_value(50.0), .at_ns = NOW + SECOND};
+    EXPECT_EQ(auto_to(rig, 50.0), PASSED);
+    EXPECT_EQ(auto_to(rig, 50.1), rejected(Reason::INVALID_VALUE));
+}
+
+TEST(CommandCheck, Check4TheFirstWriteStepsFromAGoodCurrentValue) {
+    Rig rig;
+    rated(rig).reads.target_reading = Reads::good_float(50.0);
+    EXPECT_EQ(auto_to(rig, 60.0), PASSED);  // 1 s elapsed
+    EXPECT_EQ(auto_to(rig, 60.5), rejected(Reason::INVALID_VALUE));
+    EXPECT_EQ(rig.reads.target_reads, 2);
+}
+
+TEST(CommandCheck, Check4TheFirstWriteWithNoGoodCurrentValueIsRefused) {
+    Rig rig;
+    rated(rig);
+    // Absent (not found).
+    EXPECT_EQ(auto_to(rig, 50.0), rejected(Reason::INVALID_VALUE));
+    TagReading bad = Reads::good_float(50.0);
+    bad.value.quality = SCADA_QUALITY_BAD;
+    rig.reads.target_reading = bad;
+    EXPECT_EQ(auto_to(rig, 50.0), rejected(Reason::INVALID_VALUE));
+    TagReading uncertain = Reads::good_float(50.0);
+    uncertain.value.quality = SCADA_QUALITY_UNCERTAIN;
+    rig.reads.target_reading = uncertain;
+    EXPECT_EQ(auto_to(rig, 50.0), rejected(Reason::INVALID_VALUE));
+    TagReading flagged = Reads::good_float(50.0);
+    flagged.value.quality_flags = SCADA_FLAG_OWNER_DOWN;
+    rig.reads.target_reading = flagged;
+    EXPECT_EQ(auto_to(rig, 50.0), rejected(Reason::INVALID_VALUE));
+    // Of another type: an INT64 0 has the bits of 0.0.
+    rig.reads.target_reading = Reads::good_int(0);
+    EXPECT_EQ(auto_to(rig, 0.0), rejected(Reason::INVALID_VALUE));
+    // A failed read, whatever its value holds.
+    TagReading failed = Reads::good_float(50.0);
+    failed.code = SCADA_E_NOT_FOUND;
+    rig.reads.target_reading = failed;
+    EXPECT_EQ(auto_to(rig, 50.0), rejected(Reason::INVALID_VALUE));
+}
+
+TEST(CommandCheck, Check4TheRateServesAutoAndRemoteNotTheOperator) {
+    Rig rig;
+    rig.setpoint.limits.rate = 10.0;
+    rig.accepted = AcceptedValue{.value = float64_value(0.0), .at_ns = NOW};
+    // The operator's rate is scada-cmd's (D-150).
+    EXPECT_TRUE(check_request(direct_float(90.0), rig.target(rig.setpoint),
+                              rig.reads, NOW)
+                    .order);
+    rig.reads.mode_reading =
+        Reads::good_int(static_cast<std::int64_t>(OutputMode::REMOTE));
+    EXPECT_EQ(check_request(direct_float(90.0, SCADA_SOURCE_REMOTE),
+                            rig.target(rig.setpoint), rig.reads, NOW)
+                  .answer,
+              rejected(Reason::INVALID_VALUE));
+    EXPECT_TRUE(check_request(direct_float(0.0, SCADA_SOURCE_REMOTE),
+                              rig.target(rig.setpoint), rig.reads, NOW)
+                    .order);
+}
+
+TEST(CommandCheck, Check4AnIntegerStepIsExact) {
+    // |INT64_MAX - INT64_MIN| does not overflow, and a step above 2^53 is
+    // not rounded.
+    Rig rig;
+    const CompiledOutput output =
+        integer_setpoint(rig, tag::TagType::INT64, OutputLimits{.rate = 1.0});
+    rig.reads.mode_reading = Reads::good_int(1);
+    const auto auto_int = [&](std::int64_t value) {
+        return check_request(
+                   with(SCADA_OP_DIRECT, SCADA_TYPE_INT64,
+                        std::bit_cast<std::uint64_t>(value), SCADA_SOURCE_AUTO),
+                   rig.target(output), rig.reads, NOW)
+            .order;
+    };
+    rig.accepted = AcceptedValue{
+        .value = int64_value(std::numeric_limits<std::int64_t>::min()),
+        .at_ns = NOW - SECOND};
+    EXPECT_FALSE(auto_int(std::numeric_limits<std::int64_t>::max()));
+    rig.accepted->value = int64_value(TWO_53);
+    EXPECT_TRUE(auto_int(TWO_53 + 1));
+    EXPECT_FALSE(auto_int(TWO_53 + 2));
+    EXPECT_TRUE(auto_int(TWO_53 - 1));
+    // 2^53 + 1 is no double: rounded, the step to 2^53 + 2 would be 2.
+    rig.accepted->value = int64_value(TWO_53 + 1);
+    EXPECT_TRUE(auto_int(TWO_53 + 2));
+}
+
+TEST(CommandCheck, Check4AUint64StepDownIsItsSize) {
+    Rig rig;
+    const CompiledOutput output =
+        integer_setpoint(rig, tag::TagType::UINT64, OutputLimits{.rate = 1.0});
+    rig.reads.mode_reading = Reads::good_int(1);
+    rig.accepted =
+        AcceptedValue{.value = uint64_value(10), .at_ns = NOW - SECOND};
+    const auto auto_uint = [&](std::uint64_t value) {
+        return check_request(with(SCADA_OP_DIRECT, SCADA_TYPE_UINT64, value,
+                                  SCADA_SOURCE_AUTO),
+                             rig.target(output), rig.reads, NOW)
+            .order;
+    };
+    EXPECT_TRUE(auto_uint(9));
+    EXPECT_FALSE(auto_uint(8));
+    EXPECT_TRUE(auto_uint(11));
+}
+
+TEST(CommandCheck, Check4ANaNRateRefuses) {
+    Rig rig;
+    rated(rig).setpoint.limits.rate = std::numeric_limits<double>::quiet_NaN();
+    rig.accepted = AcceptedValue{.value = float64_value(50.0), .at_ns = NOW};
+    EXPECT_EQ(auto_to(rig, 50.0), rejected(Reason::INVALID_VALUE));
+}
+
+// --- Check 6: the panel's polarity (PR 193 M2) ------------------------------
+
+TEST(CommandCheck, Check6APanelActiveAtFalseIsLocalWhenItReadsFalse) {
+    Rig rig;
+    rig.setpoint.local_blocks_auto = true;
+    rig.reads.mode_reading = Reads::good_int(1);
+    const Answer local{.status = SCADA_RESULT_NOT_AUTHORISED,
+                       .reason = Reason::LOCAL_AUTHORITY};
+    const auto auto_with = [&](bool panel) {
+        rig.reads.panel_reading = Reads::good_bool(panel);
+        return check_request(direct_float(1.0, SCADA_SOURCE_AUTO),
+                             rig.target(rig.setpoint), rig.reads, NOW)
+            .answer;
+    };
+    ASSERT_TRUE(rig.setpoint.panel_active);  // the default
+    EXPECT_EQ(auto_with(true), local);
+    EXPECT_EQ(auto_with(false), PASSED);
+    rig.setpoint.panel_active = false;
+    EXPECT_EQ(auto_with(false), local);
+    EXPECT_EQ(auto_with(true), PASSED);
 }
 
 // --- The order of the checks ------------------------------------------------
@@ -588,7 +1067,7 @@ TEST(CommandCheck, TheFirstFailingCheckAnswers) {
     Rig rig;
     rig.reads.mode_reading = Reads::good_int(1);  // AUTO, not MANUAL
     rig.limiter = WriteLimiter(WriteLimits{.min_interval_ns = SECOND});
-    rig.limiter.count(NOW);
+    count_write(rig.limiter, NOW);
     scada_write_request request = direct_float(200.0);  // over the limit
     request.operation = SCADA_OP_SELECT;  // not on a direct output
     const auto now = [&] {

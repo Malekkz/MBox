@@ -103,30 +103,64 @@ public:
         const CompiledOutput& output) noexcept = 0;
     [[nodiscard]] virtual TagReading panel(
         const CompiledOutput& output) noexcept = 0;
+    // The output's target tag, for the rate of a first write (D-150).
+    [[nodiscard]] virtual TagReading target(
+        const CompiledOutput& output) noexcept = 0;
 };
 
 // The write limits of one point (DI 8.9; CS `write_limits`): at least
-// `min_interval` between counted writes, at most `max_per_day` in any 24 h.
-// Counted in memory only: a restart starts a new count (8.9). The 24 h are
-// a sliding window of the last `max_per_day` counted writes (D-150).
+// `min_interval` between writes, at most `max_per_day` in any 24 h, a
+// write counted when its first byte is sent. Counted in memory only: a
+// restart starts a new count, so a driver in a crash loop may make
+// `max_per_day` writes in each life (8.9 allows it). The 24 h are a
+// sliding window over the times of the last `max_per_day` writes (D-150).
+//
+// Check 9 reserves a write: an order queued, not yet sent, holds its place,
+// so that queued orders never pass the limits together (the lead's ruling
+// on PR 193, S1). The reservation is given back when nothing is sent, and
+// becomes a counted write at the first byte. One thread owns a limiter: the
+// command thread, which the worker's outcome tells what was sent (D-150).
 class WriteLimiter {
 public:
-    // Allocates the window once. May throw std::bad_alloc.
+    // Allocates the window once, `max_per_day` times at most
+    // MAX_WRITES_PER_DAY. Limits above that cap refuse every write (fail
+    // closed). May throw std::bad_alloc.
     explicit WriteLimiter(WriteLimits limits);
 
-    // True when a write at `now_ns` (monotonic) is within the limits.
+    // True when the limits have no write, counted or reserved, against a
+    // write at `now_ns` (monotonic).
     [[nodiscard]] bool allows(std::int64_t now_ns) const noexcept;
 
-    // Counts a write whose first byte was sent at `now_ns` (8.9).
-    void count(std::int64_t now_ns) noexcept;
+    // Reserves a write at `now_ns`; false, and nothing reserved, when the
+    // limits refuse it.
+    [[nodiscard]] bool reserve(std::int64_t now_ns) noexcept;
+
+    // Gives a reservation back: nothing of its write was sent.
+    void release() noexcept;
+
+    // Turns a reservation into a write counted at `sent_ns`, when its first
+    // byte was sent.
+    void commit(std::int64_t sent_ns) noexcept;
 
 private:
+    // The counted writes of the 24 h before `now_ns`.
+    [[nodiscard]] std::size_t in_day(std::int64_t now_ns) const noexcept;
+
     WriteLimits limits_;
+    bool refuse_all_ = false;          // limits above the cap
     std::vector<std::int64_t> times_;  // the last `max_per_day` writes, a ring
     std::size_t next_ = 0;             // where the next one goes
     std::size_t counted_ = 0;          // how many of `times_` are used
+    std::size_t reserved_ = 0;         // orders not yet sent
     bool any_ = false;                 // a write was counted
     std::int64_t last_ns_ = 0;         // the last counted one
+};
+
+// The last value the driver accepted for an output (an order handed to the
+// worker) and when, the reference of `limits.rate` (D-150).
+struct AcceptedValue {
+    TagValue value{};
+    std::int64_t at_ns = 0;  // monotonic
 };
 
 // The target of a request, resolved by its tag handle (check 2). Null
@@ -137,24 +171,31 @@ struct CheckTarget {
     const CompiledPoint* point = nullptr;
     const CompiledOutput* output = nullptr;       // null for a READ_NOW
     DeviceStatus state = DeviceStatus::DISABLED;  // the device's, now
-    const WriteLimiter* limiter = nullptr;        // the point's
+    // The point's; check 9 reserves the write in it. A point with
+    // `write_limits` and no limiter refuses every write (fail closed).
+    WriteLimiter* limiter = nullptr;
+    // For `limits.rate`: none since the start, or the last accepted value.
+    const AcceptedValue* accepted = nullptr;
 };
 
 // What the checks decided: an answer the command thread posts at once, or
-// an order for the worker (`order` true, `answer` unused), with the raw
-// value of a setpoint.
+// an order for the worker (`order` true, `answer` unused), with the value
+// requested and, for a setpoint, its raw value. An order of a point with a
+// limiter holds a reservation in it.
 struct CheckOutcome {
     bool order = false;
     Answer answer{};
+    TagValue requested{};
     WriteValue value{};
 };
 
 // Runs checks 2 to 9 of DI 8.2, in that order, on `request` and its
-// `target` at `now_ns` (monotonic). Reads the mode tag for check 5, and the
+// `target` at `now_ns` (monotonic). Reads the target tag for the rate of a
+// first AUTO or REMOTE write at check 4, the mode tag for check 5, and the
 // panel input for check 6 when the request is AUTO and the output's area
-// has `local_blocks_auto`. Until slice 7 no selection is ever live: a SELECT
-// is answered NOT_SUPPORTED, an OPERATE NOT_SELECTED, a CANCEL OK with
-// NOTHING_TO_CANCEL (8.6, rules 2 and 6; D-150).
+// has `local_blocks_auto`. A READ_NOW takes checks 2 and 8 only. Until slice 7
+// no selection is ever live: a SELECT is answered NOT_SUPPORTED, an OPERATE
+// NOT_SELECTED, a CANCEL OK with NOTHING_TO_CANCEL (8.6, rules 2 and 6; D-150).
 [[nodiscard]] CheckOutcome check_request(const scada_write_request& request,
                                          const CheckTarget& target,
                                          CommandReads& reads,
