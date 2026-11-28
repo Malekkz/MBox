@@ -142,10 +142,13 @@ struct Rig {
     Reads reads;
 };
 
+// The expiry of the tests' requests: long after anything they check.
+constexpr std::int64_t LATER = 1'000 * DAY;
+
 // A write reserved and sent at `at_ns`.
 void count_write(WriteLimiter& limiter, std::int64_t at_ns) {
-    ASSERT_TRUE(limiter.reserve(at_ns));
-    limiter.commit(at_ns);
+    ASSERT_TRUE(limiter.reserve(at_ns, LATER));
+    limiter.commit(at_ns, LATER);
 }
 
 scada_write_request direct_float(double value,
@@ -157,6 +160,7 @@ scada_write_request direct_float(double value,
     request.value_type = SCADA_TYPE_FLOAT64;
     request.value = std::bit_cast<std::uint64_t>(value);
     request.user_id = source == SCADA_SOURCE_OPERATOR ? 1 : 0;
+    request.expiry_mono_ns = LATER;
     return request;
 }
 
@@ -619,50 +623,92 @@ TEST(WriteLimiter, LongAfterTheWholeDayIsFreeAgain) {
 TEST(WriteLimiter, AReservationHoldsItsPlaceUntilReleasedOrSent) {
     // S1: queued orders never pass the limits together.
     WriteLimiter day(WriteLimits{.max_per_day = 2});
-    EXPECT_TRUE(day.reserve(NOW));
-    EXPECT_TRUE(day.reserve(NOW));
-    EXPECT_FALSE(day.reserve(NOW));  // two queued fill the day
-    day.release();                   // nothing of one was sent
+    EXPECT_TRUE(day.reserve(NOW, LATER));
+    EXPECT_TRUE(day.reserve(NOW, LATER + 1));
+    EXPECT_FALSE(day.reserve(NOW, LATER + 2));  // two queued fill the day
+    day.release(LATER);                         // nothing of one was sent
     EXPECT_TRUE(day.allows(NOW));
-    day.commit(NOW + 1);  // the other's first byte
-    EXPECT_TRUE(day.reserve(NOW + 2));
-    day.commit(NOW + 2);
+    day.commit(NOW + 1, LATER + 1);  // the other's first byte
+    EXPECT_TRUE(day.reserve(NOW + 2, LATER));
+    day.commit(NOW + 2, LATER);
     EXPECT_FALSE(day.allows(NOW + 3));
     EXPECT_TRUE(day.allows(NOW + 1 + DAY));
 
     WriteLimiter interval(WriteLimits{.min_interval_ns = SECOND});
-    EXPECT_TRUE(interval.reserve(NOW));
+    EXPECT_TRUE(interval.reserve(NOW, LATER));
     EXPECT_FALSE(interval.allows(NOW + (10 * SECOND)));  // one is queued
-    interval.release();
+    interval.release(LATER);
     EXPECT_TRUE(interval.allows(NOW));  // nothing was sent
-    EXPECT_TRUE(interval.reserve(NOW));
-    interval.commit(NOW + SECOND);  // counted when sent, not when reserved
+    EXPECT_TRUE(interval.reserve(NOW, LATER));
+    interval.commit(NOW + SECOND, LATER);  // counted when sent
     EXPECT_FALSE(interval.allows(NOW + (2 * SECOND) - 1));
     EXPECT_TRUE(interval.allows(NOW + (2 * SECOND)));
 }
 
-TEST(WriteLimiter, ACommitOrReleaseWithNoReservationChangesNothing) {
+TEST(WriteLimiter, AReleaseWithNoReservationChangesNothing) {
     WriteLimiter limiter(WriteLimits{.max_per_day = 1});
-    limiter.release();
-    limiter.commit(NOW);
+    limiter.release(LATER);
     EXPECT_TRUE(limiter.allows(NOW));
-    EXPECT_TRUE(limiter.reserve(NOW));
-    limiter.release();
-    limiter.release();  // one reservation, given back once
-    EXPECT_TRUE(limiter.reserve(NOW));
-    EXPECT_FALSE(limiter.reserve(NOW));
+    EXPECT_TRUE(limiter.reserve(NOW, LATER));
+    limiter.release(LATER);
+    limiter.release(LATER);  // one reservation, given back once
+    EXPECT_TRUE(limiter.reserve(NOW, LATER));
+    EXPECT_FALSE(limiter.reserve(NOW, LATER));
+}
+
+TEST(WriteLimiter, AReleaseEndsItsOwnRequestsReservation) {
+    // Released by its expiry: the other reservation stays, and still ends
+    // at its own.
+    WriteLimiter limiter(WriteLimits{.max_per_day = 2});
+    EXPECT_TRUE(limiter.reserve(NOW, NOW + SECOND));
+    EXPECT_TRUE(limiter.reserve(NOW, LATER));
+    limiter.release(LATER);
+    EXPECT_TRUE(limiter.reserve(NOW + SECOND, LATER));
+    EXPECT_TRUE(limiter.reserve(NOW + SECOND, LATER + 1));
+}
+
+TEST(WriteLimiter, ASentWriteIsCountedReservedOrNot) {
+    // F2: a reservation released by mistake and then committed still
+    // counts the write, so `max_per_day: 1` lets no second one through.
+    WriteLimiter limiter(WriteLimits{.max_per_day = 1});
+    EXPECT_TRUE(limiter.reserve(NOW, LATER));
+    limiter.release(LATER);
+    limiter.commit(NOW, LATER);
+    EXPECT_FALSE(limiter.reserve(NOW + 1, LATER));
+    // A commit with no reservation at all counts too, for the interval.
+    WriteLimiter interval(WriteLimits{.min_interval_ns = SECOND});
+    interval.commit(NOW, LATER);
+    EXPECT_FALSE(interval.allows(NOW + SECOND - 1));
+    EXPECT_TRUE(interval.allows(NOW + SECOND));
+}
+
+TEST(WriteLimiter, AReservationEndsAtItsRequestsExpiry) {
+    // F1: a reservation whose outcome never came refuses no write after
+    // its request expired (nothing may be sent after expiry, DI 8.7).
+    WriteLimiter day(WriteLimits{.max_per_day = 1});
+    EXPECT_TRUE(day.reserve(NOW, NOW + SECOND));
+    EXPECT_FALSE(day.allows(NOW + SECOND - 1));
+    EXPECT_FALSE(day.reserve(NOW + SECOND - 1, LATER));
+    EXPECT_TRUE(day.allows(NOW + SECOND));
+    EXPECT_TRUE(day.reserve(NOW + SECOND, LATER));
+    EXPECT_FALSE(day.reserve(NOW + SECOND, LATER));  // the new one holds
+
+    WriteLimiter interval(WriteLimits{.min_interval_ns = SECOND});
+    EXPECT_TRUE(interval.reserve(NOW, NOW + 5));
+    EXPECT_FALSE(interval.allows(NOW + 4));
+    EXPECT_TRUE(interval.reserve(NOW + 5, LATER));
 }
 
 TEST(WriteLimiter, AWriteSentBeforeAnEarlierOneCountsAtTheLater) {
     // Two reservations sent out of order: the times stay in order, so the
     // window still sees both writes.
     WriteLimiter limiter(WriteLimits{.max_per_day = 3});
-    EXPECT_TRUE(limiter.reserve(NOW));
-    EXPECT_TRUE(limiter.reserve(NOW));
-    limiter.commit(NOW + 10);
-    limiter.commit(NOW + 5);
-    EXPECT_TRUE(limiter.reserve(NOW + DAY + 7));
-    EXPECT_FALSE(limiter.reserve(NOW + DAY + 7));
+    EXPECT_TRUE(limiter.reserve(NOW, LATER));
+    EXPECT_TRUE(limiter.reserve(NOW, LATER + 1));
+    limiter.commit(NOW + 10, LATER);
+    limiter.commit(NOW + 5, LATER + 1);
+    EXPECT_TRUE(limiter.reserve(NOW + DAY + 7, LATER));
+    EXPECT_FALSE(limiter.reserve(NOW + DAY + 7, LATER));
 }
 
 TEST(WriteLimiter, LimitsAboveTheCapRefuseEveryWrite) {
@@ -674,7 +720,7 @@ TEST(WriteLimiter, LimitsAboveTheCapRefuseEveryWrite) {
     EXPECT_FALSE(above.allows(NOW));
     WriteLimiter huge(
         WriteLimits{.max_per_day = std::numeric_limits<std::uint64_t>::max()});
-    EXPECT_FALSE(huge.reserve(NOW));
+    EXPECT_FALSE(huge.reserve(NOW, LATER));
 }
 
 TEST(CommandCheck, Check9AnOrderReservesItsWrite) {
@@ -689,9 +735,26 @@ TEST(CommandCheck, Check9AnOrderReservesItsWrite) {
                             rig.reads, NOW)
                   .answer,
               rejected(Reason::RATE_LIMITED));
-    rig.limiter.release();
+    rig.limiter.release(LATER);
     EXPECT_TRUE(check_request(direct_float(1.0), rig.target(rig.setpoint),
                               rig.reads, NOW)
+                    .order);
+}
+
+TEST(CommandCheck, Check9TheReservationEndsAtTheRequestsExpiry) {
+    Rig rig;
+    rig.device.points[0].write_limits = WriteLimits{.max_per_day = 1};
+    rig.limiter = WriteLimiter(rig.device.points[0].write_limits);
+    scada_write_request first = direct_float(1.0);
+    first.expiry_mono_ns = NOW + SECOND;
+    EXPECT_TRUE(
+        check_request(first, rig.target(rig.setpoint), rig.reads, NOW).order);
+    EXPECT_EQ(check_request(direct_float(1.0), rig.target(rig.setpoint),
+                            rig.reads, NOW + SECOND - 1)
+                  .answer,
+              rejected(Reason::RATE_LIMITED));
+    EXPECT_TRUE(check_request(direct_float(1.0), rig.target(rig.setpoint),
+                              rig.reads, NOW + SECOND)
                     .order);
 }
 

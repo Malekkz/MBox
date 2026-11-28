@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 namespace scada::driver {
 
@@ -350,7 +351,28 @@ std::int32_t protocol_error(Reason reason, std::uint32_t raw) noexcept {
 WriteLimiter::WriteLimiter(WriteLimits limits)
     : limits_(limits),
       refuse_all_(limits.max_per_day > MAX_WRITES_PER_DAY),
-      times_(refuse_all_ ? 0 : static_cast<std::size_t>(limits.max_per_day)) {}
+      times_(refuse_all_ ? 0 : static_cast<std::size_t>(limits.max_per_day)) {
+    // At most `max_per_day` reservations, or one under `min_interval`
+    // alone; none without limits.
+    if (!refuse_all_ &&
+        (limits.min_interval_ns > 0 || limits.max_per_day > 0)) {
+        reserved_.reserve(std::max<std::size_t>(times_.size(), 1));
+    }
+}
+
+std::size_t WriteLimiter::live(std::int64_t now_ns) const noexcept {
+    return static_cast<std::size_t>(
+        std::count_if(reserved_.begin(), reserved_.end(),
+                      [&](std::int64_t expiry) { return expiry > now_ns; }));
+}
+
+void WriteLimiter::drop(std::int64_t expiry_ns) noexcept {
+    const auto found = std::find(reserved_.begin(), reserved_.end(), expiry_ns);
+    if (found != reserved_.end()) {
+        *found = reserved_.back();
+        reserved_.pop_back();
+    }
+}
 
 std::size_t WriteLimiter::in_day(std::int64_t now_ns) const noexcept {
     // The ring holds `counted_` times in the order they were counted, the
@@ -374,36 +396,46 @@ bool WriteLimiter::allows(std::int64_t now_ns) const noexcept {
     if (refuse_all_) {
         return false;
     }
+    const std::size_t reserved = live(now_ns);
     if (limits_.min_interval_ns > 0 &&
-        (reserved_ > 0 ||
+        (reserved > 0 ||
          (any_ && now_ns - last_ns_ < limits_.min_interval_ns))) {
         return false;
     }
     if (limits_.max_per_day == 0) {
         return true;
     }
-    return in_day(now_ns) + reserved_ < times_.size();
+    return in_day(now_ns) + reserved < times_.size();
 }
 
-bool WriteLimiter::reserve(std::int64_t now_ns) noexcept {
+bool WriteLimiter::reserve(std::int64_t now_ns,
+                           std::int64_t expiry_ns) noexcept {
+    // Expired reservations end here (F1): their writes may not be sent.
+    std::erase_if(reserved_,
+                  [&](std::int64_t expiry) { return expiry <= now_ns; });
     if (!allows(now_ns)) {
         return false;
     }
-    ++reserved_;
+    if (reserved_.capacity() == 0) {
+        return true;  // no limits: nothing to hold
+    }
+    if (reserved_.size() == reserved_.capacity()) {
+        // A guard: the limits above keep it below its capacity, so no test
+        // reaches it; it keeps push_back from ever allocating.
+        return false;
+    }
+    reserved_.push_back(expiry_ns);
     return true;
 }
 
-void WriteLimiter::release() noexcept {
-    if (reserved_ > 0) {
-        --reserved_;
-    }
+void WriteLimiter::release(std::int64_t expiry_ns) noexcept {
+    drop(expiry_ns);
 }
 
-void WriteLimiter::commit(std::int64_t sent_ns) noexcept {
-    if (reserved_ == 0) {
-        return;  // nothing was reserved: nothing to count
-    }
-    --reserved_;
+void WriteLimiter::commit(std::int64_t sent_ns,
+                          std::int64_t expiry_ns) noexcept {
+    // A write that was sent is a fact: it is counted, reserved or not (F2).
+    drop(expiry_ns);
     // Kept in order, so that the window's search holds.
     const std::int64_t counted_at =
         any_ ? std::max(sent_ns, last_ns_) : sent_ns;
@@ -471,8 +503,9 @@ CheckOutcome check_request(const scada_write_request& request,
     // with limits and no limiter refuses (fail closed).
     const WriteLimits& limits = target.point->write_limits;
     const bool limited = limits.min_interval_ns > 0 || limits.max_per_day > 0;
-    if (target.limiter == nullptr ? limited
-                                  : !target.limiter->reserve(now_ns)) {
+    if (target.limiter == nullptr
+            ? limited
+            : !target.limiter->reserve(now_ns, request.expiry_mono_ns)) {
         return answer(rejected(Reason::RATE_LIMITED));
     }
     return order;

@@ -117,43 +117,58 @@ public:
 //
 // Check 9 reserves a write: an order queued, not yet sent, holds its place,
 // so that queued orders never pass the limits together (the lead's ruling
-// on PR 193, S1). The reservation is given back when nothing is sent, and
-// becomes a counted write at the first byte. One thread owns a limiter: the
-// command thread, which the worker's outcome tells what was sent (D-150).
+// on PR 193, S1). Every accepted order ends in exactly one `release` (nothing
+// of it was sent: BUSY, EXPIRED, COMM_FAIL before the first byte, a dropped
+// order, a reconnect, a reload, the stop) or one `commit` (its first byte
+// was sent). A reservation also ends at its request's expiry, after which
+// nothing of it may be sent (DI 8.7), so a lost outcome cannot hold a place
+// for ever (F1). A write that was sent is always counted, reserved or not
+// (F2). One thread owns a limiter: the command thread, which the worker's
+// outcome tells what was sent (D-150).
 class WriteLimiter {
 public:
-    // Allocates the window once, `max_per_day` times at most
-    // MAX_WRITES_PER_DAY. Limits above that cap refuse every write (fail
-    // closed). May throw std::bad_alloc.
+    // Allocates the window and the reservations once, `max_per_day` times
+    // at most MAX_WRITES_PER_DAY. Limits above that cap refuse every write
+    // (fail closed). May throw std::bad_alloc.
     explicit WriteLimiter(WriteLimits limits);
 
-    // True when the limits have no write, counted or reserved, against a
-    // write at `now_ns` (monotonic).
+    // True when the limits have no write, counted or reserved and not
+    // expired, against a write at `now_ns` (monotonic).
     [[nodiscard]] bool allows(std::int64_t now_ns) const noexcept;
 
-    // Reserves a write at `now_ns`; false, and nothing reserved, when the
-    // limits refuse it.
-    [[nodiscard]] bool reserve(std::int64_t now_ns) noexcept;
+    // Reserves a write at `now_ns` for a request that expires at
+    // `expiry_ns` (monotonic); false, and nothing reserved, when the limits
+    // refuse it. A point with no limits keeps no reservation.
+    [[nodiscard]] bool reserve(std::int64_t now_ns,
+                               std::int64_t expiry_ns) noexcept;
 
-    // Gives a reservation back: nothing of its write was sent.
-    void release() noexcept;
+    // Gives back the reservation of the request that expires at
+    // `expiry_ns`: nothing of its write was sent. Nothing when it has none
+    // (already expired, or never reserved).
+    void release(std::int64_t expiry_ns) noexcept;
 
-    // Turns a reservation into a write counted at `sent_ns`, when its first
-    // byte was sent.
-    void commit(std::int64_t sent_ns) noexcept;
+    // Counts a write whose first byte was sent at `sent_ns`, and ends the
+    // reservation of its request (expiring at `expiry_ns`) if it holds one.
+    // The write is counted whether or not a reservation was held.
+    void commit(std::int64_t sent_ns, std::int64_t expiry_ns) noexcept;
 
 private:
     // The counted writes of the 24 h before `now_ns`.
     [[nodiscard]] std::size_t in_day(std::int64_t now_ns) const noexcept;
+    // The reservations not expired at `now_ns`.
+    [[nodiscard]] std::size_t live(std::int64_t now_ns) const noexcept;
+    // Ends one reservation of `expiry_ns`, if there is one.
+    void drop(std::int64_t expiry_ns) noexcept;
 
     WriteLimits limits_;
     bool refuse_all_ = false;          // limits above the cap
     std::vector<std::int64_t> times_;  // the last `max_per_day` writes, a ring
     std::size_t next_ = 0;             // where the next one goes
     std::size_t counted_ = 0;          // how many of `times_` are used
-    std::size_t reserved_ = 0;         // orders not yet sent
-    bool any_ = false;                 // a write was counted
-    std::int64_t last_ns_ = 0;         // the last counted one
+    // The expiries of orders not yet sent; never past its capacity.
+    std::vector<std::int64_t> reserved_;
+    bool any_ = false;          // a write was counted
+    std::int64_t last_ns_ = 0;  // the last counted one
 };
 
 // The last value the driver accepted for an output (an order handed to the

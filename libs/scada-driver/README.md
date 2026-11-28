@@ -93,8 +93,9 @@ nothing.
   refused. The operator's rate is `scada-cmd`'s.
 - The local panel is in local when its input reads `local_panel.active`.
 - Write limits are kept in memory per point. An order reserves its write
-  at check 9; the reservation is given back if nothing is sent and counted
-  when the first byte is. A restart starts a new count, so a driver in a
+  at check 9; the reservation is given back if nothing is sent, ends at the
+  request's expiry, and is counted when the first byte is. A write that was
+  sent is always counted. A restart starts a new count, so a driver in a
   crash loop may make `max_per_day` writes in each life (8.9). `max_per_day`
   is at most 100,000.
 - A READ_NOW takes checks 2 and 8 only.
