@@ -240,6 +240,20 @@ for a virtual tag); CF-904 for an `rt_required` task that reads a tag a protocol
 driver owns, directly or through virtual tags; CF-905 for an internal tag
 written by two tasks or by a task other than its own.
 
+Stage 6 builds the tag set of a tree that stages 1 to 5 accept
+(`src/tag_set_builder.cpp`, contract section 12, D-152; slice 101a of
+#101): the processes of 12.2 with their service users' uids, the owners and
+queues of 12.3 with the short names C() and T() (`src/short_names.cpp`),
+and the tags of the tree of 12.4 with their owners, types and flags. The
+generated tags of 12.5 come with slice 101b. It gives CF-1002 to CF-1010
+and CF-1014 at the line of 10.10, then CF-1011 for a refusal of
+`scada::tag::validate`, and `config_hash` from `scada::tag::config_hash`.
+The uids come from a `Users` the caller chooses: a unit's
+(`SystemUidLookup`, or `FixedUidLookup` in tests), or none
+(`Users::offline()`), which gives placeholder uids and no hash. A failed
+lookup of the user database fails the validation; a user that is not there
+is CF-1005.
+
 Not in phase 2: structured text is not parsed, and the block library
 declares no block type until phase 6, so a tree with control programs does
 not validate before phase 6.
@@ -388,21 +402,21 @@ that other parts name are listed too. Kept current by each slice of #100.
 | CF-921 | not in phase 2 (block library and structured text) |
 | CF-922 | not in phase 2 (block library and structured text) |
 | CF-1001 | `src/expand.cpp` (point and bit tags); `src/tag_names.cpp` (all tags) |
-| CF-1002 | #101 and #102 (stages 6 and 7) |
-| CF-1003 | #101 and #102 (stages 6 and 7) |
-| CF-1004 | #101 and #102 (stages 6 and 7) |
-| CF-1006 | #101 and #102 (stages 6 and 7) |
-| CF-1007 | #101 and #102 (stages 6 and 7) |
-| CF-1008 | #101 and #102 (stages 6 and 7) |
-| CF-1009 | #101 and #102 (stages 6 and 7) |
-| CF-1005 | #101 and #102 (stages 6 and 7) |
-| CF-1010 | #101 and #102 (stages 6 and 7) |
-| CF-1011 | #101 and #102 (stages 6 and 7) |
+| CF-1002 | `src/tag_set_builder.cpp` (stage 6) |
+| CF-1003 | `src/tag_set_builder.cpp` (stage 6) |
+| CF-1004 | `src/tag_set_builder.cpp` (stage 6) |
+| CF-1006 | `src/tag_set_builder.cpp` (stage 6) |
+| CF-1007 | `src/tag_set_builder.cpp` (stage 6) |
+| CF-1008 | `src/tag_set_builder.cpp` (stage 6) |
+| CF-1009 | `src/tag_set_builder.cpp` (stage 6) |
+| CF-1005 | `src/tag_set_builder.cpp` (stage 6) |
+| CF-1010 | `src/tag_set_builder.cpp` (stage 6) |
+| CF-1011 | `src/tag_set_builder.cpp` (stage 6: a refusal of `scada::tag::validate`, and an internal tag of a task that does not exist) |
 | CF-1012 | #104 and #102 (protocol refusals of section 13.1) |
-| CF-1016 | #101 and #102 (stages 6 and 7) |
-| CF-1014 | #101 and #102 (stages 6 and 7) |
-| CW-1013 | #101 and #102 (stages 6 and 7: a protocol whose driver is not installed) |
-| CW-1015 | #101 and #102 (stages 6 and 7: the limits of the installed units, #105) |
+| CF-1016 | #102 (the expanded files of section 13.3) |
+| CF-1014 | `src/tag_set_builder.cpp` (stage 6) |
+| CW-1013 | #102 (stage 7: a protocol whose driver is not installed) |
+| CW-1015 | #105 (the limits of the installed units) |
 | CF-651 | #104 (the Modbus `configure`; stage 5 gives CF-615, D-120) |
 | CF-652 | #104 (the Modbus `configure`, stage 7; D-122) |
 | CF-653 | #104 (the Modbus `configure`, stage 7; D-122) |
@@ -519,15 +533,19 @@ code, and the project keywords `x-scada-*` are listed in contract Annex C;
 to another JSON Schema validator the `x-scada-*` keywords are annotations,
 so it checks structure only. A schema file this validator cannot compile is
 a defect of the software, found by `BuiltinSchemas.AllCompile`.
-- `include/scada/conf/validate.h`: `validate_tree`, the entry point that runs
-  the stages.
+- `include/scada/conf/tag_set.h`: `UidLookup`, `SystemUidLookup`,
+  `FixedUidLookup`, `Users` and `BuiltTagSet`, the inputs and the result of
+  stage 6.
+- `include/scada/conf/validate.h`: `validate_tree` and
+  `validate_and_expand`, the entry points that run the stages.
 - Namespace `scada::conf`; CMake target `scada::conf`.
 
 ```cpp
 #include "scada/conf/validate.h"
 
-const scada::Result<scada::conf::Report> report =
-    scada::conf::validate_tree("/var/lib/scada/conf/staging");
+const scada::conf::SystemUidLookup lookup;
+const scada::Result<scada::conf::Report> report = scada::conf::validate_tree(
+    "/var/lib/scada/conf/staging", scada::conf::Users::on_unit(lookup));
 if (report.ok()) {
     for (const scada::conf::Diagnostic& d : report.value().errors) {
         std::cout << scada::conf::format(d) << '\n';
@@ -535,8 +553,8 @@ if (report.ok()) {
 }
 ```
 
-`validate_tree` fails only when the tree cannot be read at all; a wrong tree
-gives a report with errors.
+`validate_tree` fails only when the tree cannot be read at all or the
+user database cannot be read; a wrong tree gives a report with errors.
 
 ## How to test it
 
@@ -595,6 +613,15 @@ ctest --preset dev -R 'scada-conf|_fuzz-corpus'
 - `tests/config_eval_test.cpp`: the values of configuration expressions and
   the failures that are CF-410.
 - `tests/references_test.cpp`: each check of stage 5 on a whole tree.
+- `tests/short_names_test.cpp`: C() and T() of short and long names, the
+  digits computed apart from the code.
+- `tests/tag_set_builder_test.cpp`: stage 6 against the tables of 12.2 to
+  12.4, each code of 10.10 with its line, offline mode, the uid lookup's
+  errors, and conformance tests 13 (what changes `config_hash`, ring sizes)
+  and 14 (short names that depend on their own name only, CF-1006 by a test
+  hook); the trees and the text form of a tag set are in
+  `tests/tag_set_cases.h`. The corpus test checks that every tag set the
+  corpus builds passes `scada::tag::validate`.
 - `tests/tag_names_test.cpp`: the tags of the expanded tree (point, bit and
   generated tags and their types, CF-301, CF-302, CF-403, CF-1001), the
   references to them outside expressions (CF-310, CF-311, CF-312, CF-604),

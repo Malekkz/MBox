@@ -7,7 +7,9 @@
 #include "scada/common/result.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
+#include "scada/conf/tag_set.h"
 #include "scada/conf/validate.h"
+#include "scada/tag/tag_set.h"
 
 #include <gtest/gtest.h>
 
@@ -83,6 +85,15 @@ Outcome outcome_of(const fs::path& tree) {
     if (const std::optional<ExpandedTree>& expanded =
             validation.value().expanded) {
         got.points = points_of(*expanded, true);
+    }
+    // Conformance test 13: every tag set the corpus builds passes the
+    // library's own check; a valid tree always has one.
+    const std::optional<BuiltTagSet>& built = validation.value().tag_set;
+    EXPECT_EQ(built.has_value(), passed(report));
+    if (built) {
+        std::string detail;
+        EXPECT_TRUE(scada::tag::validate(built->tag_set, detail).ok())
+            << detail;
     }
     return got;
 }
