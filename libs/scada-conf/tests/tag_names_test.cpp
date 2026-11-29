@@ -10,7 +10,6 @@
 #include <cstddef>
 #include <string>
 #include <string_view>
-#include <tuple>
 #include <vector>
 
 namespace scada::conf {
@@ -672,6 +671,57 @@ TEST(TagNames, LocalOutputsAndTheIoProcess) {
                "\"sys.dev.ps1.m1.refresh_failures\" does not exist"}));
 }
 
+// One row of the fail-safe table of #203.
+struct FailSafeRow {
+    std::string_view kind;
+    std::string_view protocol;
+    bool dangerous;
+    std::string_view safe_state;  // as written in the output
+    bool has_tag;
+};
+
+// Whether `fail_safe_defaults` gives `row` an action other than `hold`.
+bool defaults_act(const FailSafeRow& row) {
+    const std::string_view state_text =
+        row.safe_state.front() == '{' ? std::string_view{} : row.safe_state;
+    const FailSafeDefaults defaults =
+        fail_safe_defaults(row.kind, row.protocol, row.dangerous, state_text);
+    const auto acts = [](std::string_view action) {
+        return action == "safe" || action == "release";
+    };
+    return acts(defaults.on_shutdown) || acts(defaults.on_control_loss) ||
+           acts(defaults.on_generation_change);
+}
+
+// Adds output `i` of `row`, an alarm whose setpoint is its `.failsafe` tag,
+// and the CF-310 that alarm gives when the tag is not made.
+void add_fail_safe_row(const FailSafeRow& row, std::size_t i,
+                       std::string& outputs, std::string& alarms,
+                       Lines& expected) {
+    const std::string name = "ps1.o" + std::to_string(i);
+    outputs.append("  - { name: ")
+        .append(name)
+        .append(", area: ps1, kind: ")
+        .append(row.kind)
+        .append(", target: ")
+        .append(row.protocol == "io" ? "ps1.io." : "ps1.m1.")
+        .append(row.dangerous ? "danger" : "plain")
+        .append(", no_feedback: true, interlocks: [], safe_state: ")
+        .append(row.safe_state)
+        .append(" }\n");
+    alarms
+        .append("  - { tag: ps1.m1.flow, type: deviation, limit: 1, setpoint: ")
+        .append(name)
+        .append(".failsafe, priority: high, area: ps1, id: d")
+        .append(std::to_string(i))
+        .append(" }\n");
+    if (!row.has_tag) {
+        expected.push_back("alarms/site.yaml:" + std::to_string(i + 2) +
+                           ":62: error CF-310: tag \"" + name +
+                           ".failsafe\" does not exist");
+    }
+}
+
 // #203: the `<output>.failsafe` tag follows `fail_safe_defaults` (D-124,
 // ruling Q7) for every kind, protocol, dangerous flag and safe state when
 // no fail-safe key is written. A dangerous output and a `step`, `pulse` or
@@ -683,14 +733,7 @@ TEST(TagNames, LocalOutputsAndTheIoProcess) {
 // CF-310 (CF-702, CF-703, CF-705, CF-722 and others on these deliberately
 // odd outputs) are not what this test is about.
 TEST(TagNames, TheFailSafeTagFollowsTheDefaults) {
-    struct Row {
-        std::string_view kind;
-        std::string_view protocol;
-        bool dangerous;
-        std::string_view safe_state;  // as written in the output
-        bool has_tag;
-    };
-    const std::vector<Row> rows = {
+    const std::vector<FailSafeRow> rows = {
         {"single", "io", false, "off", true},
         {"single", "io", false, "on", true},
         {"single", "io", false, "hold", true},
@@ -725,39 +768,9 @@ TEST(TagNames, TheFailSafeTagFollowsTheDefaults) {
     std::string alarms = "alarms:\n";
     Lines expected;
     for (std::size_t i = 0; i < rows.size(); ++i) {
-        const Row& row = rows[i];
         // The table agrees with the one function of the defaults.
-        const std::string_view state_text =
-            row.safe_state.front() == '{' ? std::string_view{} : row.safe_state;
-        const FailSafeDefaults defaults = fail_safe_defaults(
-            row.kind, row.protocol, row.dangerous, state_text);
-        const auto acts = [](std::string_view action) {
-            return action == "safe" || action == "release";
-        };
-        EXPECT_EQ(acts(defaults.on_shutdown) ||
-                      acts(defaults.on_control_loss) ||
-                      acts(defaults.on_generation_change),
-                  row.has_tag)
-            << i;
-        const std::string name = "ps1.o" + std::to_string(i);
-        const std::string target =
-            std::string(row.protocol == "io" ? "ps1.io." : "ps1.m1.") +
-            (row.dangerous ? "danger" : "plain");
-        outputs += "  - { name: " + name +
-                   ", area: ps1, kind: " + std::string(row.kind) +
-                   ", target: " + target +
-                   ", no_feedback: true, interlocks: [], safe_state: " +
-                   std::string(row.safe_state) + " }\n";
-        alarms +=
-            "  - { tag: ps1.m1.flow, type: deviation, limit: 1, "
-            "setpoint: " +
-            name + ".failsafe, priority: high, area: ps1, id: d" +
-            std::to_string(i) + " }\n";
-        if (!row.has_tag) {
-            expected.push_back("alarms/site.yaml:" + std::to_string(i + 2) +
-                               ":62: error CF-310: tag \"" + name +
-                               ".failsafe\" does not exist");
-        }
+        EXPECT_EQ(defaults_act(rows[i]), rows[i].has_tag) << i;
+        add_fail_safe_row(rows[i], i, outputs, alarms, expected);
     }
     const Lines lines = errors(expand(
         {{"areas.yaml", std::string(AREAS)},
