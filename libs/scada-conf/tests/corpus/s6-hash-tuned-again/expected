@@ -1,4 +1,7 @@
-# Conformance test 13: s6-hash-tuned with another alarm limit, poll group,
-# scale and logging interval: the same config_hash (same-hash-as).
+# Conformance test 13: s6-hash-tuned with another alarm limit, scale and
+# logging interval, and the period of the slow poll group, which holds the
+# meter's flow, at 20 s instead of 10 s: the same config_hash
+# (same-hash-as). The logging interval is finer than that period (CW-805).
 # Invented.
+drivers/modbus/line1.yaml:11:13: CW-805
 outputs/ps1.yaml:2:103: CW-712
