@@ -145,7 +145,7 @@ TEST(Driver, TheStallLimitCountsTheWriteTimeOutsPerValuePart) {
     CompiledChannel channel = with_list(2, 50);
     channel.devices[1].failure.write_timeout_per_value_ns = 20 * MILLISECOND;
     EXPECT_EQ(stall_limit_ns(channel, protocol),
-              3 * (SECOND + 50 * 20 * MILLISECOND + MIN_MARGIN_NS));
+              3 * (SECOND + (50 * (20 * MILLISECOND)) + MIN_MARGIN_NS));
 }
 
 TEST(Driver, AListLongerThanARequestsLifetimeIsBoundedByIt) {

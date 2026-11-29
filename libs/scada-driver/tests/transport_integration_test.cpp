@@ -608,15 +608,15 @@ TEST(TcpTransport, AWritesSpanMakesEveryCloseAReset) {
     TcpTransport transport(loopback(listener.port), clock);
     ASSERT_EQ(transport.connect(deadline_in(clock, SECOND)), IoStatus::OK);
     const Fd peer = listener.accept();
+    // Unread, -1 in both: never what either step expects.
+    const linger unread{.l_onoff = -1, .l_linger = -1};
     transport.abort_on_close(true);
-    std::optional<linger> now = linger_of(transport.poll_fd());
-    ASSERT_TRUE(now.has_value());
-    EXPECT_NE(now->l_onoff, 0);
-    EXPECT_EQ(now->l_linger, 0);
+    const linger during = linger_of(transport.poll_fd()).value_or(unread);
+    EXPECT_GT(during.l_onoff, 0);
+    EXPECT_EQ(during.l_linger, 0);
     transport.abort_on_close(false);
-    now = linger_of(transport.poll_fd());
-    ASSERT_TRUE(now.has_value());
-    EXPECT_EQ(now->l_onoff, 0);
+    const linger after = linger_of(transport.poll_fd()).value_or(unread);
+    EXPECT_EQ(after.l_onoff, 0);
     // On again, an orderly close is a reset all the same.
     transport.abort_on_close(true);
     transport.close(false);

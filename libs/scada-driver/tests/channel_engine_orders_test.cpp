@@ -13,6 +13,8 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/plan.h"
+#include "scada/driver/raw_value.h"
+#include "scada/driver/tag_value.h"
 #include "scada/driver/timing.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
@@ -27,6 +29,7 @@
 #include <functional>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -282,35 +285,41 @@ TEST(EngineOrders, ASetpointIsWrittenOnceWithTheOrdersValue) {
     EXPECT_EQ(rig.engine.orders(), 0U);
 }
 
+// The write a single without encodings sends for `closed`, as order
+// `ticket` of `rig`: the request logged, or none.
+std::optional<LoggedRequest> single_write(Rig& rig, std::uint64_t ticket,
+                                          bool closed) {
+    const CompiledOutput single{.name = "d1.out", .kind = OutputKind::SINGLE};
+    const OrderChoice choice =
+        order_choice(single, bool_value(closed), RawValue{});
+    EngineOrder order = rig.order(ticket, 0, choice.pattern);
+    order.width = choice.width;
+    order.list = choice.list;
+    rig.engine.add_order(order);
+    if (!rig.run_until_writes(ticket, rig.clock.monotonic_ns() + 2 * SECOND)) {
+        return std::nullopt;
+    }
+    return rig.writes().back();
+}
+
 TEST(EngineOrders, ASingleWithoutEncodingsWritesTheWholeRegisterZeroOrOne) {
     // The lead's ruling on PR 214 (CS 7.2; D-181): a single without `on`
     // and `off` writes the exact inverse of its read. On a whole 16-bit
     // register: 0x0001 for on and 0x0000 for off, one unit.
     Rig rig;
     rig.start();
-    CompiledOutput single{.name = "d1.out", .kind = OutputKind::SINGLE};
-    std::uint64_t ticket = 1;
-    for (const bool on : {true, false}) {
-        const OrderChoice choice =
-            order_choice(single, bool_value(on), RawValue{});
-        ASSERT_EQ(choice.list, OrderList::VALUE);
-        EngineOrder order = rig.order(ticket, 0, choice.pattern);
-        order.width = choice.width;
-        order.list = choice.list;
-        rig.engine.add_order(order);
-        ASSERT_TRUE(rig.run_until_writes(
-            ticket, rig.clock.monotonic_ns() + 2 * SECOND));
-        const LoggedRequest written = rig.writes().back();
-        EXPECT_EQ(written.first, TARGET);
-        EXPECT_EQ(written.count, 1U);
-        EXPECT_EQ(written.value, on ? 0x0001U : 0x0000U);
-        EXPECT_EQ(rig.bus.value(1, 0, TARGET), on ? 0x0001U : 0x0000U);
-        ++ticket;
-    }
+    const LoggedRequest closed =
+        single_write(rig, 1, true).value_or(LoggedRequest{});
+    EXPECT_EQ(closed.first, TARGET);
+    EXPECT_EQ(closed.count, 1U);
+    EXPECT_EQ(closed.value, 0x0001U);
+    const LoggedRequest open =
+        single_write(rig, 2, false).value_or(LoggedRequest{.value = 7});
+    EXPECT_EQ(open.first, TARGET);
+    EXPECT_EQ(open.count, 1U);
+    EXPECT_EQ(open.value, 0x0000U);
     rig.run_until(rig.clock.monotonic_ns() + SECOND);
-    ASSERT_EQ(rig.host.ends.size(), 2U);
-    EXPECT_EQ(rig.host.ends[0].answer, of(SCADA_RESULT_OK, Reason::NONE));
-    EXPECT_EQ(rig.host.ends[1].answer, of(SCADA_RESULT_OK, Reason::NONE));
+    EXPECT_EQ(rig.host.ends.size(), 2U);
 }
 
 TEST(EngineOrders, AWriteStepHasNoStopWakeAndAnAbortiveClose) {

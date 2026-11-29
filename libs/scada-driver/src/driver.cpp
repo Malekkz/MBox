@@ -212,7 +212,7 @@ Status check_writable_outputs(const CompiledConfig& config,
 std::int64_t stop_budget_ns(const CompiledChannel& channel,
                             const FrameProtocol& protocol) noexcept {
     constexpr std::int64_t LIFETIME_NS =
-        std::int64_t{SCADA_REQUEST_LIFETIME_MAX_MS} * (NS_PER_S / 1000);
+        std::int64_t{SCADA_REQUEST_LIFETIME_MAX_MS} * NS_PER_MS;
     std::int64_t longest = 0;
     for (const CompiledDevice& device : channel.devices) {
         if (!device.enabled) {
@@ -1450,8 +1450,7 @@ RunEnd Driver::Impl::run(Status& failure) noexcept {
     log(LogLevel::INFO, "driver running",
         {{"MESSAGE_ID", "driver-running"},
          {"CHANNELS", std::to_string(workers_.size())},
-         {"STOP_BUDGET_MS",
-          std::to_string(stop_budget_ns_ / (NS_PER_S / 1000))}});
+         {"STOP_BUDGET_MS", std::to_string(stop_budget_ns_ / NS_PER_MS)}});
     std::int64_t next_beat = scada::monotonic_ns();
     for (;;) {
         if (signalled(next_beat)) {

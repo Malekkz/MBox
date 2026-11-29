@@ -2,7 +2,10 @@
 
 #include "scada/common/fd.h"
 #include "scada/common/status.h"
+#include "scada/driver/channel_engine.h"
+#include "scada/driver/command_check.h"
 #include "scada/driver/failure.h"
+#include "scada/tag/scada_tag.h"
 
 #include <algorithm>
 #include <atomic>
