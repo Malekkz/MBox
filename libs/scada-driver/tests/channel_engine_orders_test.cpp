@@ -44,8 +44,8 @@ using WriteAnswer = SimBus::WriteAnswer;
 
 // The worker's side, recorded: every claim and end in order, the epochs it
 // gives, and whether a claim succeeds. A ticket is claimed once at most, as
-// the claim word of 6b-2 allows: a second claim fails (the review of PR
-// 210). `on_end` runs at each end, before it is recorded.
+// the link's claim cell allows (D-181): a second claim fails (the review of
+// PR 210). `on_end` runs at each end, before it is recorded.
 class Host final : public OrderHost {
 public:
     std::map<std::uint32_t, std::uint64_t> epochs;
@@ -280,6 +280,45 @@ TEST(EngineOrders, ASetpointIsWrittenOnceWithTheOrdersValue) {
     EXPECT_EQ(rig.writes()[0].value, 0x1234U);
     EXPECT_EQ(rig.bus.value(1, 0, TARGET), 0x1234U);
     EXPECT_EQ(rig.engine.orders(), 0U);
+}
+
+TEST(EngineOrders, AWriteStepHasNoStopWakeAndAnAbortiveClose) {
+    // D-181 (DI 10; the committee's MUST 2 and 6): from the first byte to
+    // the answer the stop cannot abandon the step, and a close is a reset;
+    // both are restored after it. Reads keep the wake.
+    constexpr int STOP_WAKE = 42;
+    Rig rig;
+    rig.transport.set_wake(STOP_WAKE);
+    rig.start();
+    rig.engine.add_order(rig.order(7));
+    rig.run_until(2 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.transport.aborts(), (std::vector<bool>{true, false}));
+    EXPECT_EQ(rig.transport.wake(), STOP_WAKE);
+    // Each send's wake: none for the one write, the stop's for every read.
+    const auto& sends = rig.transport.sends();
+    const auto writes = std::count_if(
+        sends.begin(), sends.end(),
+        [](const std::pair<int, bool>& send) { return send.second; });
+    const auto right = std::count_if(
+        sends.begin(), sends.end(), [](const std::pair<int, bool>& send) {
+            return send.first == (send.second ? -1 : STOP_WAKE);
+        });
+    EXPECT_EQ(writes, 1);
+    EXPECT_EQ(static_cast<std::size_t>(right), sends.size());
+}
+
+TEST(EngineOrders, AListBetweenItsStepsIsInProgress) {
+    // D-181: what the worker steps on for at the stop.
+    Rig rig(2, 1, TransportKind::TCP, 100 * MILLISECOND);
+    rig.start();
+    rig.engine.add_order(rig.order(1));
+    EXPECT_FALSE(rig.engine.order_in_progress());  // queued, not started
+    ASSERT_TRUE(rig.run_until_writes(1, 2 * SECOND));
+    EXPECT_TRUE(rig.engine.order_in_progress());
+    rig.run_until(3 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_FALSE(rig.engine.order_in_progress());
 }
 
 TEST(EngineOrders, AListIsSentInOrderWithNothingBetweenItsWrites) {

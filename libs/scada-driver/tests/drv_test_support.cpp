@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -117,7 +118,8 @@ constexpr std::string_view USAGE =
     "                 [--substitute RAW VALUE] )...\n"
     "             [--identify-equals POINT VALUE]... [--on-mismatch-warn]\n"
     "             [--restart-decreases POINT]...\n"
-    "             [--output NAME KIND [--sbo] [--on-only] [--min N] [--max N]\n"
+    "             [--output NAME KIND [--write-list N] [--sbo] [--on-only]\n"
+    "                [--min N] [--max N]\n"
     "                [--rate N] [--local-panel TAG] [--panel-active 0|1]\n"
     "                [--write-min-interval-ms N] [--write-max-per-day N]]...\n"
     "           )... )...\n"
@@ -135,10 +137,11 @@ constexpr std::string_view USAGE =
     "refused, as a slow journal that refuses it would, so that\n"
     "log_dropped counts it.\n"
     "--source takes write requests from cmd.test.S and answers them in\n"
-    "result.test.S (a source of CS 12.3: cmd, or a task's short name);\n"
-    "until slice 6b every request that passes the checks is answered\n"
-    "REJECTED NOT_SUPPORTED and nothing is sent. --max-pending-writes sets\n"
-    "the orders a channel holds (1 to 256, by default 16).\n"
+    "result.test.S (a source of CS 12.3: cmd, or a task's short name); a\n"
+    "request that passes the checks is executed and its result answered;\n"
+    "a READ_NOW is answered REJECTED NOT_SUPPORTED until slice 6b-3.\n"
+    "--max-pending-writes sets the orders a channel holds (1 to 256, by\n"
+    "default 16).\n"
     "--substitute writes VALUE, UNCERTAIN with SUBSTITUTED, when the point\n"
     "reads RAW (`on_invalid: { substitute: VALUE }` of that pattern).\n"
     "--identify-equals checks that the device's POINT (its index among\n"
@@ -148,7 +151,10 @@ constexpr std::string_view USAGE =
     "restart of the device (`restart_indication: { decreases: ... }`).\n"
     "--output makes the device's last point the target of an output NAME of\n"
     "KIND (single, double, setpoint, step, pulse or trigger), its mode tag\n"
-    "NAME.mode; --sbo, --on-only, --min, --max, --rate (per second),\n"
+    "NAME.mode, written at the point's register: the value for a setpoint\n"
+    "and a single, 1 for on and 0 for off for the other kinds;\n"
+    "--write-list N (1 to 4) adds the writes of 1 to N-1 to the registers\n"
+    "after it, one list; --sbo, --on-only, --min, --max, --rate (per second),\n"
     "--local-panel (the panel input of local_blocks_auto) and\n"
     "--panel-active (the value that input reads in local, by default 1)\n"
     "set its keys, and the --write-* options its target's write_limits\n"
@@ -513,8 +519,36 @@ private:
         made.point = static_cast<std::uint32_t>(device.points.size() - 1);
         made.raw_width = TEST_RAW_WIDTH;
         device.points.back().access = Access::RW;
+        // The lists of writes `configure` would compile (D-180, D-181): one
+        // write of the target's register, the value for a setpoint and a
+        // single, 1 for on and 0 for off for the other kinds.
+        const auto* target =
+            dynamic_cast<const TestPoint*>(device.points.back().protocol.get());
+        if (target == nullptr) {
+            return false;
+        }
+        const WriteStep step{.unit_id = static_cast<std::uint8_t>(device.unit),
+                             .first = target->first};
+        made.value = one_step(step);
+        if (made.kind != OutputKind::SETPOINT &&
+            made.kind != OutputKind::SINGLE) {
+            WriteStep fixed = step;
+            fixed.carries = WriteStep::Carries::FIXED;
+            fixed.width = TEST_RAW_WIDTH;
+            fixed.pattern = 1;
+            made.on = one_step(fixed);
+            fixed.pattern = 0;
+            made.off = one_step(fixed);
+        }
         device.outputs.push_back(std::move(made));
         return true;
+    }
+
+    static WriteList one_step(const WriteStep& step) {
+        WriteList list;
+        list.steps[0] = step;
+        list.size = 1;
+        return list;
     }
 
     // The keys of the device's last output, and the write limits of its
@@ -529,6 +563,26 @@ private:
         }
         if (arg == "--on-only") {
             last.on_only = true;
+            return true;
+        }
+        if (arg == "--write-list") {
+            // N steps: the value at the target's register, then fixed writes
+            // of each step's index to the registers after it (6.6).
+            std::uint8_t steps = 0;
+            if (!take(steps, static_cast<std::uint8_t>(WRITE_STEPS_MAX)) ||
+                steps == 0) {
+                return false;
+            }
+            const WriteStep first = last.value.steps[0];
+            for (std::uint8_t index = 1; index < steps; ++index) {
+                WriteStep fixed = first;
+                fixed.first = first.first + index;
+                fixed.carries = WriteStep::Carries::FIXED;
+                fixed.width = TEST_RAW_WIDTH;
+                fixed.pattern = index;
+                *std::next(last.value.steps.begin(), index) = fixed;
+            }
+            last.value.size = steps;
             return true;
         }
         if (arg == "--min" || arg == "--max") {

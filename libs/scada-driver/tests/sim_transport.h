@@ -126,6 +126,19 @@ public:
         return closed;
     }
     IoStatus send(std::span<const std::byte> frame) noexcept override;
+    // Every abort_on_close call, and the wake descriptor at each send
+    // (D-181: a write step is sent with none, and abortive).
+    void abort_on_close(bool abortive) noexcept override {
+        aborts_.push_back(abortive);
+        abortive_ = abortive;
+    }
+    [[nodiscard]] const std::vector<bool>& aborts() const noexcept {
+        return aborts_;
+    }
+    [[nodiscard]] const std::vector<std::pair<int, bool>>& sends()
+        const noexcept {
+        return sends_;
+    }
     IoStatus receive(std::span<std::byte> into, std::int64_t deadline_ns,
                      std::size_t& received) noexcept override;
     // Drops what has arrived by now; later bytes still arrive.
@@ -142,6 +155,9 @@ public:
     }
 
 private:
+    std::vector<bool> aborts_;
+    std::vector<std::pair<int, bool>> sends_;  // wake, abortive
+    bool abortive_ = false;
     struct Delivery {
         std::int64_t arrival_ns = 0;
         std::vector<std::byte> bytes;

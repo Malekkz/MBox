@@ -12,6 +12,12 @@
 //   scada-driver-test-sim (--tcp | --pty)
 //       [--map UNIT SPACE FIRST LAST] [--set UNIT SPACE ADDRESS VALUE]
 //       [--silent UNIT] [--silent-for UNIT REQUESTS] [--close-after ANSWERS]
+//       [--hold-writes UNIT]
+//
+// `--hold-writes` (TCP): a write to UNIT is executed at once but its answer
+// is held, with a `held N` line, N counted from the start; each SIGUSR1
+// writes the oldest held answer
+// (D-181: the test decides when a write's answer comes, without a sleep).
 //
 // Output lines: `tcp PORT` or `pty PATH` once ready; `request TIME UNIT
 // FIRST` when a request's last byte was read; `answer TIME` just before its
@@ -47,6 +53,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -114,6 +121,10 @@ struct Options {
     std::optional<std::size_t> close_after;
     std::vector<LaterSet> later;
     std::vector<SilentFor> silent_for;
+    std::optional<std::uint8_t> hold_writes;
+    // The answers held, oldest first, and how many were held in all.
+    std::vector<std::vector<std::byte>> held;
+    std::size_t held_count = 0;
 };
 
 // The `count` numbers after `args[index]`; empty when they are not there.
@@ -177,6 +188,8 @@ bool apply(std::span<char*> args, std::size_t& index, SimBus& bus,
             SilentFor{.unit = unit, .left = values[1]});
     } else if (arg == "--close-after") {
         options.close_after = values[0];
+    } else if (arg == "--hold-writes") {
+        options.hold_writes = unit;
     } else {
         return false;
     }
@@ -251,11 +264,26 @@ std::vector<std::byte> answer_counted(SimBus& bus,
     return answer;
 }
 
-// Takes the whole requests out of `pending` and answers each on `fd`.
-// Returns the answers written.
+// Writes `answer` on `descriptor` with its `answer TIME` line; false when
+// the connection failed.
+bool write_answer(int descriptor, std::span<const std::byte> answer) {
+    // Stamped before the write: the driver cannot have read a byte of the
+    // answer before this time.
+    const std::int64_t written = scada::monotonic_ns();
+    if (!write_all(descriptor, answer)) {
+        return false;
+    }
+    say("answer " + std::to_string(written));
+    return true;
+}
+
+// Takes the whole requests out of `pending` and answers each on `fd`, but
+// holds the answer to a write to `options.hold_writes`. Returns the answers
+// written.
 std::size_t serve(std::vector<std::byte>& pending, SimBus& bus, int descriptor,
-                  std::vector<LaterSet>& later,
-                  std::vector<SilentFor>& silent_for) {
+                  Options& options) {
+    std::vector<LaterSet>& later = options.later;
+    std::vector<SilentFor>& silent_for = options.silent_for;
     std::size_t answered = 0;
     while (pending.size() >= REQUEST_BYTES &&
            pending.size() >= request_length(pending)) {
@@ -287,13 +315,16 @@ std::size_t serve(std::vector<std::byte>& pending, SimBus& bus, int descriptor,
         if (answer.empty()) {
             continue;  // a silent unit
         }
-        // Stamped before the write: the driver cannot have read a byte of
-        // the answer before this time.
-        const std::int64_t written = scada::monotonic_ns();
-        if (!write_all(descriptor, answer)) {
+        if (options.hold_writes && *options.hold_writes == unit &&
+            request[3] == scada::driver::test::WRITE_KIND) {
+            options.held.push_back(answer);
+            ++options.held_count;
+            say("held " + std::to_string(options.held_count));
+            continue;
+        }
+        if (!write_answer(descriptor, answer)) {
             return answered;
         }
-        say("answer " + std::to_string(written));
         ++answered;
     }
     return answered;
@@ -320,6 +351,51 @@ Input take_input(int descriptor, std::vector<std::byte>& pending) {
     return Input::MORE;
 }
 
+// Writes the oldest held answer, after a SIGUSR1 on `release`; false when
+// the connection failed.
+bool release_one(int client, int release, Options& options) {
+    signalfd_siginfo info{};
+    if (::read(release, &info, sizeof(info)) < 0) {
+        return true;  // EAGAIN: no signal after all
+    }
+    if (options.held.empty()) {
+        return true;
+    }
+    const std::vector<std::byte> answer = options.held.front();
+    options.held.erase(options.held.begin());
+    return write_answer(client, answer);
+}
+
+// Serves one connection until it ends: MORE when `--close-after` closed
+// it, END or RESET when the peer did.
+Input serve_client(int client, int release, SimBus& bus, Options& options) {
+    std::vector<std::byte> pending;
+    std::size_t answered = 0;
+    std::array<pollfd, 2> waits{
+        pollfd{.fd = client, .events = POLLIN, .revents = 0},
+        pollfd{.fd = release, .events = POLLIN, .revents = 0}};
+    for (;;) {
+        if (::poll(waits.data(), waits.size(), -1) < 0) {
+            continue;  // EINTR: wait again
+        }
+        if ((waits[1].revents & POLLIN) != 0 &&
+            !release_one(client, release, options)) {
+            return Input::RESET;
+        }
+        if (waits[0].revents == 0) {
+            continue;
+        }
+        const Input input = take_input(client, pending);
+        if (input != Input::MORE) {
+            return input;
+        }
+        answered += serve(pending, bus, client, options);
+        if (options.close_after && answered >= *options.close_after) {
+            return Input::MORE;
+        }
+    }
+}
+
 int run_tcp(SimBus& bus, Options& options) {
     const scada::Fd listener(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
     if (!listener.valid()) {
@@ -337,6 +413,15 @@ int run_tcp(SimBus& bus, Options& options) {
         ::getsockname(listener.get(), generic, &length) != 0) {
         return 1;
     }
+    // SIGUSR1, blocked in main, releases a held answer (`--hold-writes`).
+    sigset_t released{};
+    (void)::sigemptyset(&released);
+    (void)::sigaddset(&released, SIGUSR1);
+    const scada::Fd release_fd(::signalfd(-1, &released, SFD_CLOEXEC));
+    if (!release_fd.valid()) {
+        return 1;
+    }
+    const int release = release_fd.get();
     say("tcp " + std::to_string(ntohs(address.sin_port)));
     for (;;) {
         scada::Fd client(
@@ -347,17 +432,9 @@ int run_tcp(SimBus& bus, Options& options) {
             }
             return 1;
         }
-        std::vector<std::byte> pending;
-        std::size_t answered = 0;
-        Input input = Input::MORE;
-        while ((input = take_input(client.get(), pending)) == Input::MORE) {
-            answered += serve(pending, bus, client.get(), options.later,
-                              options.silent_for);
-            if (options.close_after && answered >= *options.close_after) {
-                break;
-            }
-        }
-        client.reset();  // closed before it says so
+        const Input input = serve_client(client.get(), release, bus, options);
+        options.held.clear();  // a held answer goes with its connection
+        client.reset();        // closed before it says so
         if (input == Input::END) {
             say("peer closed");
         } else if (input == Input::RESET) {
@@ -387,8 +464,7 @@ int run_pty(SimBus& bus, Options& options) {
     say(std::string("pty ") + path.data());
     std::vector<std::byte> pending;
     while (take_input(master.get(), pending) == Input::MORE) {
-        (void)serve(pending, bus, master.get(), options.later,
-                    options.silent_for);
+        (void)serve(pending, bus, master.get(), options);
     }
     return 1;
 }
@@ -400,8 +476,10 @@ int main(int argc, char** argv) {
     // (DI 10): the write of an answer then fails with EPIPE, and the
     // simulator goes on to the next connection. Blocked, as the driver
     // blocks it (D-142): the simulator has one thread.
+    // SIGUSR1 too, taken through a signalfd (`--hold-writes`).
     sigset_t pipe{};
     if (::sigemptyset(&pipe) != 0 || ::sigaddset(&pipe, SIGPIPE) != 0 ||
+        ::sigaddset(&pipe, SIGUSR1) != 0 ||
         ::pthread_sigmask(SIG_BLOCK, &pipe, nullptr) != 0) {
         return 1;
     }
@@ -412,7 +490,7 @@ int main(int argc, char** argv) {
         say("usage: scada-driver-test-sim (--tcp | --pty) [--map U S F L] "
             "[--set U S A V] [--set-after U S A V N] [--silent U] "
             "[--silent-for U N] "
-            "[--close-after N]");
+            "[--close-after N] [--hold-writes U]");
         return EXIT_USAGE;
     }
     return options.tcp ? run_tcp(bus, options) : run_pty(bus, options);

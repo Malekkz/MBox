@@ -36,6 +36,7 @@ namespace {
 
 constexpr std::int64_t NOW = 1'000'000'000'000;
 constexpr std::int64_t SECOND = 1'000'000'000;
+constexpr std::int64_t MILLISECOND = 1'000'000;
 constexpr std::int64_t WALL = 1'700'000'000'000'000'000;
 constexpr std::uint32_t SPEED = 100;  // the setpoint's target tag
 constexpr std::uint32_t LEVEL = 101;  // a read-only, polled point
@@ -163,17 +164,21 @@ struct Rig {
     // The worker's side: takes an order and answers it.
     bool answer_next(bool sent = false,
                      std::uint8_t status = SCADA_RESULT_REJECTED,
-                     Reason reason = Reason::NOT_SUPPORTED) {
+                     Reason reason = Reason::NOT_SUPPORTED,
+                     std::int64_t last_sent_ns = NOW) {
         Order order{};
         if (!link.take_order(order)) {
             return false;
         }
         last_order = order;
-        return link.answer(Outcome{.slot = order.slot,
+        return link.answer(Outcome{.ticket = order.ticket,
+                                   .slot = order.slot,
+                                   .cell = order.cell,
                                    .status = status,
                                    .sent = sent,
                                    .reason = static_cast<std::uint16_t>(reason),
-                                   .sent_ns = NOW});
+                                   .sent_ns = NOW,
+                                   .last_sent_ns = last_sent_ns});
     }
 
     // In this order: `core` borrows everything before it.
@@ -970,6 +975,127 @@ Rig& stopped_with_two_orders(Rig& rig) {
            << result.protocol_error;
 }
 
+// --- Slice 6b-2 (D-181) ---------------------------------------------------
+
+TEST(CommandCore, AnOrderCarriesItsTicketEpochListAndValue) {
+    // The epoch of the state check 8 read, the list a setpoint sends, and
+    // its raw value: 12.3 at gain 0.1 is 123 in 16 bits.
+    Rig rig(2);
+    rig.link.device(0).publish(DeviceStatus::RUNNING, 9);
+    rig.core.take(0, direct(12.3), NOW, WALL);
+    Order order{};
+    ASSERT_TRUE(rig.link.take_order(order));
+    EXPECT_NE(order.ticket, 0U);
+    EXPECT_EQ(order.epoch, 9U);
+    EXPECT_EQ(order.list, OrderList::VALUE);
+    EXPECT_EQ(order.value.pattern, 123U);
+    EXPECT_EQ(order.value.width, 16U);
+}
+
+TEST(CommandCore, EveryDispatchHasATicketOfItsOwn) {
+    // MUST 8: the same slot, used again, gets a new ticket.
+    Rig rig(1);
+    rig.core.take(0, direct(1.0), NOW, WALL);
+    ASSERT_TRUE(rig.answer_next());
+    const std::uint64_t first = rig.last_order.ticket;
+    rig.core.collect(NOW, WALL);
+    rig.core.take(0, direct(2.0), NOW, WALL);
+    ASSERT_TRUE(rig.answer_next());
+    EXPECT_EQ(rig.last_order.slot, 0U);
+    EXPECT_NE(rig.last_order.ticket, first);
+}
+
+TEST(CommandCore, AnOutcomeOfAnotherTicketEndsNothing) {
+    // MUST 8: an outcome is matched by its dispatch's ticket, not by its
+    // slot or its request's id.
+    Rig rig(2);
+    rig.core.take(0, direct(1.0), NOW, WALL);
+    Order order{};
+    ASSERT_TRUE(rig.link.take_order(order));
+    ASSERT_TRUE(rig.link.answer(Outcome{.ticket = order.ticket + 1,
+                                        .slot = order.slot,
+                                        .cell = order.cell,
+                                        .status = SCADA_RESULT_OK}));
+    rig.core.collect(NOW, WALL);
+    EXPECT_TRUE(rig.results.posted.empty());
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+}
+
+TEST(CommandCore, AnOrderTheWorkerClaimedIsAnsweredWithItsOutcomeAtTheStop) {
+    // DI 10 step 3 (the lead's ruling on 6b-2; D-181): the worker claimed
+    // the first at its first byte; the stop's first part answers only the
+    // second, which it claims before any byte. The first's outcome, posted
+    // after, is its answer: OK.
+    Rig rig(2);
+    scada_write_request first = direct(1.0);
+    first.request_id = 1;
+    scada_write_request second = direct(2.0);
+    second.request_id = 2;
+    rig.core.take(0, first, NOW, WALL);
+    rig.core.take(0, second, NOW, WALL);
+    Order claimed{};
+    ASSERT_TRUE(rig.link.take_order(claimed));
+    ASSERT_TRUE(rig.link.claim(claimed.cell, claimed.sequence));
+    rig.core.stop_taking(NOW, WALL + 1);
+    ASSERT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.results.posted[0].second.request_id, 2U);
+    EXPECT_TRUE(aborted(rig.results.posted[0].second));
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+    Order queued{};
+    ASSERT_TRUE(rig.link.take_order(queued));
+    EXPECT_FALSE(rig.link.claim(queued.cell, queued.sequence));  // stopped
+    ASSERT_TRUE(rig.link.answer(Outcome{.ticket = claimed.ticket,
+                                        .slot = claimed.slot,
+                                        .cell = claimed.cell,
+                                        .status = SCADA_RESULT_OK,
+                                        .sent = true,
+                                        .sent_ns = NOW,
+                                        .last_sent_ns = NOW}));
+    rig.core.collect(NOW, WALL + 2);
+    ASSERT_EQ(rig.results.posted.size(), 2U);
+    EXPECT_EQ(rig.results.posted[1].second.request_id, 1U);
+    EXPECT_EQ(rig.results.posted[1].second.status, SCADA_RESULT_OK);
+    rig.core.abandon(NOW, WALL + 3);
+    EXPECT_EQ(rig.results.posted.size(), 2U);
+    EXPECT_EQ(rig.core.unanswered(), 0U);
+}
+
+TEST(CommandCore, AnOrderWhoseOutcomeDoesNotComeByTheEndStaysUnanswered) {
+    // 9.3 (D-181): the worker claimed it and posted nothing before the end
+    // of the stop (stuck past the budget): no answer, its reservation
+    // counted as a write that may have been sent.
+    Rig rig(2, WriteLimits{.max_per_day = 1});
+    rig.core.take(0, direct(1.0), NOW, WALL);
+    Order claimed{};
+    ASSERT_TRUE(rig.link.take_order(claimed));
+    ASSERT_TRUE(rig.link.claim(claimed.cell, claimed.sequence));
+    rig.core.stop_taking(NOW, WALL + 1);
+    rig.core.abandon(NOW, WALL + 1);
+    EXPECT_TRUE(rig.results.posted.empty());
+    EXPECT_EQ(rig.core.unanswered(), 1U);
+    EXPECT_EQ(rig.core.in_flight(), 0U);
+}
+
+TEST(CommandCore, AReadbackIsFreshAfterTheLastStepWasSent) {
+    // Q4, D-181: the write's last step left at +5 ms, its outcome was read
+    // at +10 ms; the target read 40 at +7 ms. That reading came after the
+    // write: a change from outside, which resets the reference, so 55.05
+    // is a first write from 40 and refused. Read at +3 ms, before the
+    // write left, it is no readback, and 55.05 is a step from 55.
+    for (const std::int64_t read_at : {3 * MILLISECOND, 7 * MILLISECOND}) {
+        Rig rig(2);
+        rated(rig);
+        rig.core.take(0, automatic(55.0), NOW, WALL);
+        ASSERT_TRUE(rig.answer_next(true, SCADA_RESULT_OK, Reason::NONE,
+                                    NOW + (5 * MILLISECOND)));
+        rig.core.collect(NOW + (10 * MILLISECOND), WALL);
+        rig.reads.target_reading = updated_at(good_float(40.0), NOW + read_at);
+        rig.core.take(0, automatic(55.05), NOW + (20 * MILLISECOND), WALL);
+        EXPECT_EQ(rig.core.in_flight(), read_at < 5 * MILLISECOND ? 1U : 0U)
+            << read_at;
+    }
+}
+
 TEST(CommandCore, TheStopAnswersEveryOrderInFlightAborted) {
     Rig rig(2);
     stopped_with_two_orders(rig);
@@ -1019,14 +1145,15 @@ TEST(CommandCore, TheStopReleasesTheReservations) {
 }
 
 TEST(CommandCore, TheStopPostsOnceAndWaitsForNothing) {
-    // A FULL refusal at the stop is counted, not held; a result held from
-    // before gets one last post.
+    // The ABORTED answer refused FULL is held, as any result before the
+    // end of the stop (D-181); at the end every result held gets one last
+    // post, and one refused then is counted.
     Rig rig;
     rig.results.codes = {SCADA_E_FULL};
     rig.core.take(0, direct(1.0, NOTHING), NOW, WALL);  // held
     rig.core.take(0, direct(2.0), NOW, WALL);           // in flight
     ASSERT_EQ(rig.core.held(), 1U);
-    rig.results.codes = {SCADA_E_FULL, SCADA_OK};
+    rig.results.codes = {SCADA_E_FULL, SCADA_OK, SCADA_E_FULL};
     rig.core.abandon(NOW, WALL);
     EXPECT_EQ(rig.core.held(), 0U);
     EXPECT_EQ(rig.core.in_flight(), 0U);
@@ -1041,7 +1168,8 @@ TEST(CommandCore, AnOrdersOutcomeEndsItOnce) {
     rig.core.take(0, direct(1.0), NOW, WALL);
     Order order{};
     ASSERT_TRUE(rig.link.take_order(order));
-    const Outcome outcome{.slot = order.slot};
+    const Outcome outcome{
+        .ticket = order.ticket, .slot = order.slot, .cell = order.cell};
     ASSERT_TRUE(rig.link.answer(outcome));
     ASSERT_TRUE(rig.link.answer(outcome));  // a broken worker's second
     rig.core.collect(NOW, WALL);
@@ -1058,7 +1186,9 @@ TEST(CommandCore, AnOutcomeAfterTheStopIsIgnored) {
     ASSERT_TRUE(rig.link.take_order(order));
     rig.core.abandon(NOW, WALL + 1);
     ASSERT_EQ(rig.results.posted.size(), 1U);
-    ASSERT_TRUE(rig.link.answer(Outcome{.slot = order.slot,
+    ASSERT_TRUE(rig.link.answer(Outcome{.ticket = order.ticket,
+                                        .slot = order.slot,
+                                        .cell = order.cell,
                                         .status = SCADA_RESULT_OK,
                                         .sent = true,
                                         .sent_ns = NOW}));
@@ -1099,7 +1229,9 @@ struct TwoChannels {
         for (OrderLink* link : links) {
             Order order{};
             if (!link->take_order(order) ||
-                !link->answer(Outcome{.slot = order.slot})) {
+                !link->answer(Outcome{.ticket = order.ticket,
+                                      .slot = order.slot,
+                                      .cell = order.cell})) {
                 return false;
             }
         }

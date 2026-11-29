@@ -53,6 +53,29 @@ TEST(Failure, ADeviceIsDemotedAfterDemoteAfterFailedRequests) {
     EXPECT_FALSE(tracked.polled(FIRST));
 }
 
+TEST(Failure, TheEpochMovesAtEveryChangeOfStateAndAtNothingElse) {
+    // D-181: what check 8 reads with the state and an order is checked
+    // against at execution. Failures that demote nothing, and a reconnect
+    // within `connect_timeout` (resumed), keep it.
+    FailureTracker tracked = tracker(
+        {{.unit_id = 1, .rules = rules()}, {.unit_id = 2, .rules = rules()}});
+    const std::uint64_t start = tracked.epoch(FIRST);
+    EXPECT_EQ(start, 1U);  // CONNECTING, then INITIALISING at the connect
+    fail(tracked, FIRST, 2, SECOND);
+    EXPECT_EQ(tracked.epoch(FIRST), start);
+    fail(tracked, FIRST, 1, SECOND);  // demoted
+    EXPECT_EQ(tracked.epoch(FIRST), start + 1);
+    EXPECT_EQ(tracked.epoch(SECOND_DEVICE), 1U);  // its own
+    tracked.resumed();
+    EXPECT_EQ(tracked.epoch(FIRST), start + 1);
+    tracked.lost();  // CONNECTING
+    EXPECT_EQ(tracked.epoch(FIRST), start + 2);
+    EXPECT_EQ(tracked.epoch(SECOND_DEVICE), 2U);
+    tracked.connected(2 * SECOND);  // DEMOTED again, kept across the loss
+    EXPECT_EQ(tracked.epoch(FIRST), start + 3);
+    EXPECT_EQ(tracked.epoch(99), 0U);  // no such device
+}
+
 TEST(Failure, AnAnswerEmptiesTheCountAndBusyCountsNeitherWay) {
     FailureTracker tracked = tracker({{.unit_id = 1, .rules = rules()}});
     fail(tracked, FIRST, 2, SECOND);
