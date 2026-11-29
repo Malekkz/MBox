@@ -139,7 +139,7 @@ public:
     // A clock that moves only as the test moves it: the wait for the clock
     // is bounded on it.
     std::int64_t now_mono_ns() noexcept override { return mono_.load(); }
-    void advance_mono(std::int64_t by) { mono_.fetch_add(by); }
+    void advance_mono(std::int64_t step_ns) { mono_.fetch_add(step_ns); }
 
     void set_clock(const RetainClockSample& clock) {
         const std::scoped_lock lock(mutex_);
@@ -1052,14 +1052,14 @@ TEST_F(AliveKeeper, AStopStampsAProcessOfARetiredGenerationOnlyWhileReady) {
     EXPECT_EQ(stamp_of("io"), stamp_at(AN_HOUR + 2));
     // Started again on the same set: generation 2 again, 1 still retired.
     stop_host();
-    ops().set_clock(at(AN_HOUR + 3));
+    ops().set_clock(at(AN_HOUR + A_SECOND));
     ASSERT_TRUE(started_on_a_changed_set());
-    static_cast<void>(round(scada::monotonic_ns(), at(AN_HOUR + 4)));
-    ASSERT_EQ(stamp_of("io"), stamp_at(AN_HOUR + 4));
+    static_cast<void>(round(scada::monotonic_ns(), at(AN_HOUR + A_SECOND + 1)));
+    ASSERT_EQ(stamp_of("io"), stamp_at(AN_HOUR + A_SECOND + 1));
     std::filesystem::remove(generation_dir(1) / tags_region_name("io"));
-    ops().set_clock(at(AN_HOUR + 5));
+    ops().set_clock(at(AN_HOUR + 2 * A_SECOND));
     static_cast<void>(host().flush_retained());
-    EXPECT_EQ(stamp_of("io"), stamp_at(AN_HOUR + 4));
+    EXPECT_EQ(stamp_of("io"), stamp_at(AN_HOUR + A_SECOND + 1));
 }
 
 // Contract 1.2, section 3.4: the wait for the clock at the first start in
