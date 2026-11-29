@@ -8,7 +8,9 @@
 // `root` keeps it out of the presets that run unprivileged, and the
 // pipeline runs it with sudo (`ctest --preset root`). scada-test-as-user
 // starts each; CTest gives scada-tagd's command, with TAGD_UID and its
-// group, in SCADA_TAGD_AS_USER_COMMAND.
+// group, in SCADA_TAGD_AS_USER_COMMAND. The two users may not be able to
+// reach the build tree (a runner's home directory is private), so the test
+// runs copies of the executables in its own directory.
 
 #include "conf_tagd_fixture.h"
 #include "tagd_fixture.h"
@@ -36,8 +38,10 @@ using namespace scada::test::conf_tagd;
 namespace tagd = scada::test::tagd;
 
 // The users of the test; neither needs to exist in the user database.
-// TAGD_UID and DB_GID are also in SCADA_TAGD_AS_USER_COMMAND
-// (tests/integration/CMakeLists.txt).
+// 65534 is often `nobody` (and its group `nogroup`). The test only needs
+// two uids no other process of the test uses, so that is harmless here; it
+// is no uid for a real service user. TAGD_UID and DB_GID are also in
+// SCADA_TAGD_AS_USER_COMMAND (tests/integration/CMakeLists.txt).
 constexpr uid_t TAGD_UID = 65534;
 constexpr gid_t DB_GID = 65534;  // the group of the database
 constexpr uid_t CLIENT_UID = 65533;
@@ -63,6 +67,30 @@ uid_t owner_of(const std::filesystem::path& path) {
     return ::testing::AssertionSuccess();
 }
 
+// `command` with each element that is an absolute path to a regular file
+// replaced by a copy in `bin`, mode 0755, which any user can run; nothing
+// if a copy fails.
+std::optional<std::vector<std::string>> with_copies_in(
+    const std::filesystem::path& bin, std::vector<std::string> command) {
+    for (std::string& element : command) {
+        const std::filesystem::path original(element);
+        std::error_code error;
+        if (!original.is_absolute() ||
+            !std::filesystem::is_regular_file(original, error)) {
+            continue;
+        }
+        const std::filesystem::path copy = bin / original.filename();
+        std::filesystem::copy_file(
+            original, copy, std::filesystem::copy_options::overwrite_existing,
+            error);
+        if (error || ::chmod(copy.c_str(), TRAVERSABLE) != 0) {
+            return std::nullopt;
+        }
+        element = copy.string();
+    }
+    return command;
+}
+
 class ConfTagdUsers : public RestartFromConfiguration {
 protected:
     void SetUp() override {
@@ -77,6 +105,8 @@ protected:
         ASSERT_EQ(::chmod(root_.c_str(), TRAVERSABLE), 0);
         ASSERT_TRUE(make_tagd_directory(base()));
         ASSERT_TRUE(make_tagd_directory(root_ / "retain"));
+        ASSERT_TRUE(copy_commands(root_ / "bin"))
+            << "cannot copy the executables to " << root_ / "bin";
     }
 
     void TearDown() override {
@@ -94,25 +124,50 @@ protected:
 
     [[nodiscard]] std::optional<tagd::RunningTagd> tagd(
         std::chrono::milliseconds watchdog) const override {
-        return tagd::ready_tagd(tag_set_path().string(), base().string(),
-                                watchdog, {}, "SCADA_TAGD_AS_USER_COMMAND");
+        return tagd::ready_tagd_with(tagd_command_, tag_set_path().string(),
+                                     base().string(), watchdog);
     }
 
     // The client as CLIENT_UID in group DB_GID, with the uid of scada-tagd.
     [[nodiscard]] std::vector<std::string> client_command() const override {
-        std::vector<std::string> command = tagd::command_from(
-            "SCADA_TEST_AS_USER_COMMAND",
-            {std::to_string(CLIENT_UID), std::to_string(DB_GID)});
-        const std::vector<std::string> peer = tagd::command_from(
-            "SCADA_TAG_PEER_COMMAND", {base().string(), std::string(CLIENT),
+        std::vector<std::string> command = as_user_command_;
+        command.insert(command.end(),
+                       {std::to_string(CLIENT_UID), std::to_string(DB_GID)});
+        command.insert(command.end(), peer_command_.begin(),
+                       peer_command_.end());
+        command.insert(command.end(), {base().string(), std::string(CLIENT),
                                        std::to_string(CLIENT_PERIOD_MS),
                                        "tagd-uid=" + std::to_string(TAGD_UID)});
-        command.insert(command.end(), peer.begin(), peer.end());
         return command;
     }
 
 private:
+    // The commands of scada-tagd, scada-test-as-user and the peer, with
+    // copies of their executables in `bin`; false if a copy failed.
+    bool copy_commands(const std::filesystem::path& bin) {
+        if (::mkdir(bin.c_str(), TRAVERSABLE) != 0) {
+            return false;
+        }
+        const std::optional<std::vector<std::string>> tagd = with_copies_in(
+            bin, tagd::command_from("SCADA_TAGD_AS_USER_COMMAND", {}));
+        const std::optional<std::vector<std::string>> as_user = with_copies_in(
+            bin, tagd::command_from("SCADA_TEST_AS_USER_COMMAND", {}));
+        const std::optional<std::vector<std::string>> peer = with_copies_in(
+            bin, tagd::command_from("SCADA_TAG_PEER_COMMAND", {}));
+        if (!tagd || !as_user || !peer) {
+            return false;
+        }
+        tagd_command_ = *tagd;
+        as_user_command_ = *as_user;
+        peer_command_ = *peer;
+        return true;
+    }
+
     std::filesystem::path root_;
+    // The commands, with copies of the executables under root_.
+    std::vector<std::string> tagd_command_;
+    std::vector<std::string> as_user_command_;
+    std::vector<std::string> peer_command_;
 };
 
 TEST_F(ConfTagdUsers, Conformance20TwoUsersAndAnUnchangedTagSetReuseIt) {
