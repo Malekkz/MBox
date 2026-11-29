@@ -5,6 +5,7 @@
 
 #include "scada/common/result.h"
 #include "scada/conf/diagnostic.h"
+#include "scada/conf/tag_set.h"
 #include "scada/conf/validate.h"
 #include "scada/test/temp_directory.h"
 

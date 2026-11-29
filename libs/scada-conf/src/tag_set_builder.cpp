@@ -1,5 +1,5 @@
 // Stage 6, slice 101a: processes (12.2), owners and queues (12.3) and the
-// tags of the tree (12.4). Decision D-152.
+// tags of the tree (12.4). Decision D-161.
 
 #include "tag_set_builder.h"
 
@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <optional>
 #include <set>
@@ -157,14 +158,14 @@ class Builder {
 public:
     Builder(const TagNames& tags, const ExpandedTree& tree,
             std::span<const CheckedFile> files, const Users& users,
-            Diagnostics& diagnostics, const ShortNamers& namers)
+            Diagnostics& diagnostics, ShortNamers namers)
         : names_(tags),
           files_(files),
           users_(users),
           expanded_(tree.document),
           reporter_(tree, diagnostics),
           diagnostics_(&diagnostics),
-          namers_(namers) {
+          namers_(std::move(namers)) {
         if (!namers_.channel) {
             namers_.channel = channel_short_name;
         }
@@ -396,7 +397,7 @@ private:
             Channel channel = read_channel(node);
             devices += channel.devices;
             if (channel.protocol != IO_PROTOCOL) {
-                std::string short_name = namers_.channel(channel.name);
+                const std::string short_name = namers_.channel(channel.name);
                 const auto [entry, added] = by_short.try_emplace(
                     std::pair(channel.protocol, short_name), channel.name);
                 if (!added && entry->second != channel.name) {
@@ -498,14 +499,16 @@ private:
                 if (!uid.ok()) {
                     return uid.status();
                 }
-                if (!check_uid(name, uid.value(), by_uid)) {
+                const std::optional<std::uint32_t> found = uid.value();
+                if (!check_uid(name, found, by_uid)) {
                     continue;
                 }
-                process.uid = *uid.value();
+                // check_uid accepts a uid only when there is one.
+                process.uid = found.value_or(0);
             }
             set_.processes.push_back(std::move(process));
         }
-        return Status();
+        return {};
     }
 
     // CF-1005 for the user of `process`; true if its uid is usable.
@@ -901,8 +904,8 @@ private:
 
 }  // namespace
 
-bool has_process_owner(std::string_view process) noexcept {
-    return process != "tagd";
+bool has_process_owner(std::string_view /*process*/) noexcept {
+    return true;
 }
 
 Result<std::optional<BuiltTagSet>> build_tag_set(

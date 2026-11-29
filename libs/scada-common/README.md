@@ -73,14 +73,14 @@ No exception leaves the library. Functions that can fail return `Status` or
   `static_string.h`, `realtime.h`, `cpu_relax.h`, `sha256.h`.
 - `sha256.h` holds SHA-256 (FIPS 180-4), checked against the vectors of
   the standard. It identifies a tag set and makes configuration's short
-  names; it protects no secret (decision D-151).
+  names; it protects no secret (decision D-160).
 - `cpu_relax.h` holds `cpu_relax()`, the pause for a short retry loop in
   real-time code: `pause` on x86-64, `isb` on ARM64 (decision D-31; the
   build option `SCADA_ARM64_PAUSE=yield` selects `yield` for measurement).
   It is the one place outside the I/O HAL that names a processor
   instruction (decision D-29).
 - Uses the journal socket `/run/systemd/journal/socket`.
-- No contract; decisions D-9, D-14, D-15, D-29, D-31 and D-151 in
+- No contract; decisions D-9, D-14, D-15, D-29, D-31 and D-160 in
   `docs/decisions.md`.
 
 ## How to use it

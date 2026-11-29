@@ -241,7 +241,7 @@ driver owns, directly or through virtual tags; CF-905 for an internal tag
 written by two tasks or by a task other than its own.
 
 Stage 6 builds the tag set of a tree that stages 1 to 5 accept
-(`src/tag_set_builder.cpp`, contract section 12, D-152; slice 101a of
+(`src/tag_set_builder.cpp`, contract section 12, D-161; slice 101a of
 #101): the processes of 12.2 with their service users' uids, the owners and
 queues of 12.3 with the short names C() and T() (`src/short_names.cpp`),
 and the tags of the tree of 12.4 with their owners, types and flags. The

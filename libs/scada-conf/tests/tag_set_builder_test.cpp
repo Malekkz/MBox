@@ -5,6 +5,7 @@
 #include "tag_set_builder.h"
 #include "expand_cases.h"
 #include "scada/common/result.h"
+#include "scada/common/status.h"
 #include "scada/conf/tag_set.h"
 #include "scada/conf/validate.h"
 #include "scada/tag/tag_set.h"
@@ -13,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -22,6 +24,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace scada::conf {
 namespace {
@@ -138,14 +141,15 @@ std::optional<scada::tag::ConfigHash> hash_of(
     const Result<Validation> validation =
         validated_with(files, Users::on_unit(lookup));
     EXPECT_TRUE(validation.ok());
-    if (!validation.ok() || !validation.value().tag_set) {
+    if (!validation.ok()) {
         return std::nullopt;
     }
-    return validation.value().tag_set->config_hash;
+    const std::optional<BuiltTagSet>& built = validation.value().tag_set;
+    return built ? built->config_hash : std::nullopt;
 }
 
 // Sections 12.2 to 12.4 on one tree: every process of the table, the owner
-// of each process but `tagd` and of each writing thread, the queues, and
+// of each process and of each writing thread, the queues, and
 // the tags of the tree with their owners, types and flags. An internal tag
 // that names no task has the task of the program that writes it.
 TEST(TagSetBuilder, TheTablesOfTheContract) {
@@ -162,6 +166,7 @@ TEST(TagSetBuilder, TheTablesOfTheContract) {
                      "owner hist of hist ring 1024",
                      "owner io of io ring 1024",
                      "owner io.scan of io ring 1024",
+                     "owner tagd of tagd ring 1024",
                      "process alarm uid 903 timeout 3000",
                      "process api uid 905 timeout 3000",
                      "process audit uid 906 timeout 3000",
@@ -207,19 +212,19 @@ TEST(TagSetBuilder, ATreeWithoutChannels) {
               (Lines{"queue events.alarm alarm -> audit 1024",
                      "queue events.cmd cmd -> audit 1024"}));
     EXPECT_TRUE(starting_with(lines, "tag ").empty());
-    EXPECT_EQ(starting_with(lines, "owner ").size(), 6U);
+    EXPECT_EQ(starting_with(lines, "owner ").size(), 7U);
 }
 
-// The owner of `sys.proc.tagd.*` is open with the product owner: one
-// function answers it, and today it gives `tagd` no owner (12.3).
-TEST(TagSetBuilder, EveryProcessButTagdHasAnOwner) {
-    EXPECT_FALSE(has_process_owner("tagd"));
+// Every process has an owner of its own name, `tagd` included
+// (configuration schemas 0.8, 12.3); one function answers it.
+TEST(TagSetBuilder, EveryProcessHasAnOwner) {
     for (const std::string_view process :
-         {"control", "cmd", "alarm", "hist", "api", "audit", "io",
+         {"tagd", "control", "cmd", "alarm", "hist", "api", "audit", "io",
           "drv-modbus"}) {
         EXPECT_TRUE(has_process_owner(process)) << process;
     }
-    EXPECT_TRUE(starting_with(built_lines({}), "owner tagd").empty());
+    EXPECT_EQ(starting_with(built_lines({}), "owner tagd"),
+              Lines{"owner tagd of tagd ring 1024"});
 }
 
 // The phase-5 event queues of the drivers are not built (ruling Q3), not
@@ -267,6 +272,18 @@ TEST(TagSetBuilder, TheDataPlaneSettings) {
               Lines{"queue result.io.cmd io -> cmd 4096"});
 }
 
+// The uids of `set`, each checked to be a usable placeholder: not 0 and
+// not the "no user" value.
+std::set<std::uint32_t> placeholder_uids(const scada::tag::TagSet& set) {
+    std::set<std::uint32_t> uids;
+    for (const scada::tag::ProcessDefinition& process : set.processes) {
+        EXPECT_NE(process.uid, 0U) << process.name;
+        EXPECT_LE(process.uid, scada::tag::MAX_UID) << process.name;
+        uids.insert(process.uid);
+    }
+    return uids;
+}
+
 // Offline (12.2): no lookup, no hash, and placeholder uids that are
 // distinct, never 0 and never the "no user" value.
 TEST(TagSetBuilder, OfflineThereIsNoHash) {
@@ -278,14 +295,8 @@ TEST(TagSetBuilder, OfflineThereIsNoHash) {
     ASSERT_TRUE(built.has_value());
     // NOLINTBEGIN(bugprone-unchecked-optional-access): asserted above
     EXPECT_FALSE(built->config_hash.has_value());
-    std::set<std::uint32_t> uids;
-    for (const scada::tag::ProcessDefinition& process :
-         built->tag_set.processes) {
-        EXPECT_NE(process.uid, 0U);
-        EXPECT_LE(process.uid, scada::tag::MAX_UID);
-        uids.insert(process.uid);
-    }
-    EXPECT_EQ(uids.size(), built->tag_set.processes.size());
+    EXPECT_EQ(placeholder_uids(built->tag_set).size(),
+              built->tag_set.processes.size());
     // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
@@ -373,8 +384,9 @@ TEST(TagSetBuilder, WhatChangesTheHash) {
     ASSERT_TRUE(more_hash.has_value());
     EXPECT_NE(more_hash, base);
 
+    constexpr std::uint32_t OTHER_UID = 990;
     auto users = unit_users();
-    users["scada-hist"] = 990;
+    users["scada-hist"] = OTHER_UID;
     const std::optional<scada::tag::ConfigHash> other_unit =
         hash_of(base_tree(), users);
     ASSERT_TRUE(other_unit.has_value());
@@ -453,7 +465,7 @@ TEST(TagSetBuilder, ServiceUsersAreCF1005) {
     auto users = unit_users();
     users.erase("scada-hist");
     users["scada-api"] = 0;
-    users["scada-audit"] = 902;
+    users["scada-audit"] = users.at("scada-cmd");
     Files files;
     files["system.yaml"] = std::string(SYSTEM) +
                            "data_plane:\n  processes:\n"
@@ -532,7 +544,7 @@ TEST(TagSetBuilder, ATaskNamedCmdIsCF1014) {
 // A task that control/tasks.yaml does not define never gets an owner: stage
 // 5 refuses a virtual tag's default `normal` (CF-310), and stage 6 an
 // internal tag that names no task and that no program writes, whose task
-// is then `normal` (D-152).
+// is then `normal` (D-161).
 TEST(TagSetBuilder, TheDefaultTaskMustExist) {
     Files files = base_tree();
     files["control/tasks.yaml"] =
@@ -567,19 +579,30 @@ Files driving_tasks(std::size_t tasks) {
     std::string list = "tasks:\n";
     Files files{{"areas.yaml", std::string(AREAS)}};
     for (std::size_t i = 0; i < tasks; ++i) {
-        const std::string n = std::to_string(i);
-        meter += "  - { name: c" + n + ", address: { table: coil, register: " +
-                 std::to_string(i + 1) +
-                 " }, access: rw, storage: volatile }\n";
-        outputs += "  - { name: ps1.o" + n +
-                   ", area: ps1, kind: single, target: ps1.m1.c" + n +
-                   ", no_feedback: true, interlocks: [], safe_state: off }\n";
-        list += "  t" + n + ": { period: 100ms, programs: [p" + n + "] }\n";
-        files["control/p" + n + ".yaml"] =
-            "program: p" + n +
-            "\nblocks:\n  - { id: run, type: digital_output, in: { value: "
-            "true }, output: ps1.o" +
-            n + " }\n";
+        const std::string number = std::to_string(i);
+        meter.append("  - { name: c")
+            .append(number)
+            .append(", address: { table: coil, register: ")
+            .append(std::to_string(i + 1))
+            .append(" }, access: rw, storage: volatile }\n");
+        outputs.append("  - { name: ps1.o")
+            .append(number)
+            .append(", area: ps1, kind: single, target: ps1.m1.c")
+            .append(number)
+            .append(", no_feedback: true, interlocks: [], safe_state: off }\n");
+        list.append("  t")
+            .append(number)
+            .append(": { period: 100ms, programs: [p")
+            .append(number)
+            .append("] }\n");
+        std::string program = "program: p";
+        program.append(number)
+            .append(
+                "\nblocks:\n  - { id: run, type: digital_output, in: { "
+                "value: true }, output: ps1.o")
+            .append(number)
+            .append(" }\n");
+        files["control/p" + number + ".yaml"] = std::move(program);
     }
     files["templates/meter_c.yaml"] = meter;
     files["outputs/ps1.yaml"] = outputs;
@@ -606,20 +629,23 @@ Files owning_tasks(std::size_t tasks) {
     std::string list = "tasks:\n";
     std::string tags = "tags:\n";
     for (std::size_t i = 0; i < tasks; ++i) {
-        const std::string n = std::to_string(i);
-        list += "  t" + n + ": { period: 1s }\n";
-        tags += "  - { name: v.i" + n + ", type: internal, value_type: bool, " +
-                "task: t" + n + " }\n";
+        const std::string number = std::to_string(i);
+        list.append("  t").append(number).append(": { period: 1s }\n");
+        tags.append("  - { name: v.i")
+            .append(number)
+            .append(", type: internal, value_type: bool, task: t")
+            .append(number)
+            .append(" }\n");
     }
     return {{"control/tasks.yaml", list}, {"tags/site.yaml", tags}};
 }
 
-// CF-1008: six process owners and 1,017 task owners are 1,023 owners; one
-// task more is refused, at system.yaml.
+// CF-1008: seven process owners and 1,016 task owners are 1,023 owners;
+// one task more is refused, at system.yaml.
 TEST(TagSetBuilder, MoreThan1023OwnersIsCF1008) {
-    EXPECT_EQ(starting_with(built_lines(owning_tasks(1017)), "owner ").size(),
+    EXPECT_EQ(starting_with(built_lines(owning_tasks(1016)), "owner ").size(),
               1023U);
-    EXPECT_EQ(errors_on(owning_tasks(1018)),
+    EXPECT_EQ(errors_on(owning_tasks(1017)),
               Lines{"system.yaml:1:1: error CF-1008: 1024 owners, the limit "
                     "is 1023"});
 }
@@ -627,11 +653,15 @@ TEST(TagSetBuilder, MoreThan1023OwnersIsCF1008) {
 // CF-1004: an owner or queue name over 31 bytes, which C() and T() never
 // make; a test hook makes them. `cmd.modbus.` and 20 bytes is 31, allowed.
 TEST(TagSetBuilder, ANameOver31BytesIsCF1004) {
+    // 11 + 21 bytes of an owner; 11 + 20 of a command queue, the limit.
+    constexpr std::size_t CHANNEL_BYTES = 21;
+    constexpr std::size_t TASK_BYTES = 20;
     const ShortNamers long_names{
-        .channel = [](std::string_view) { return std::string(21, 'c'); },
+        .channel =
+            [](std::string_view) { return std::string(CHANNEL_BYTES, 'c'); },
         .task =
             [](std::string_view name) {
-                return name == "normal" ? std::string(20, 't')
+                return name == "normal" ? std::string(TASK_BYTES, 't')
                                         : std::string(name);
             }};
     EXPECT_EQ(
@@ -727,20 +757,32 @@ TEST(TagSetBuilder, AShortNameDependsOnItsOwnNameOnly) {
     EXPECT_EQ(owner_and_queue_names(renamed), expected);
 }
 
-// The errors of `getpwnam_r` (D-152).
+// The errors of `getpwnam_r` (D-161).
 TEST(UidLookup, TheErrorsOfTheUserDatabase) {
-    EXPECT_EQ(lookup_answer(ENOENT), LookupAnswer::NO_SUCH_USER);
-    EXPECT_EQ(lookup_answer(ESRCH), LookupAnswer::NO_SUCH_USER);
-    EXPECT_EQ(lookup_answer(EBADF), LookupAnswer::NO_SUCH_USER);
-    EXPECT_EQ(lookup_answer(EPERM), LookupAnswer::NO_SUCH_USER);
-    EXPECT_EQ(lookup_answer(ERANGE), LookupAnswer::GROW);
-    for (const int error : {EIO, EMFILE, ENFILE, ENOMEM, EINTR}) {
-        EXPECT_EQ(lookup_answer(error), LookupAnswer::FAILED) << error;
+    const std::array<std::pair<int, LookupAnswer>, 10> answers = {{
+        {ENOENT, LookupAnswer::NO_SUCH_USER},
+        {ESRCH, LookupAnswer::NO_SUCH_USER},
+        {EBADF, LookupAnswer::NO_SUCH_USER},
+        {EPERM, LookupAnswer::NO_SUCH_USER},
+        {ERANGE, LookupAnswer::GROW},
+        {EIO, LookupAnswer::FAILED},
+        {EMFILE, LookupAnswer::FAILED},
+        {ENFILE, LookupAnswer::FAILED},
+        {ENOMEM, LookupAnswer::FAILED},
+        {EINTR, LookupAnswer::FAILED},
+    }};
+    for (const auto& [error, answer] : answers) {
+        EXPECT_EQ(lookup_answer(error), answer) << error;
     }
-    EXPECT_EQ(lookup_failure(ENOMEM).code(), StatusCode::RESOURCE_EXHAUSTED);
-    EXPECT_EQ(lookup_failure(EMFILE).code(), StatusCode::RESOURCE_EXHAUSTED);
-    EXPECT_EQ(lookup_failure(ENFILE).code(), StatusCode::RESOURCE_EXHAUSTED);
-    EXPECT_EQ(lookup_failure(EIO).code(), StatusCode::IO_ERROR);
+    const std::array<std::pair<int, StatusCode>, 4> failures = {{
+        {ENOMEM, StatusCode::RESOURCE_EXHAUSTED},
+        {EMFILE, StatusCode::RESOURCE_EXHAUSTED},
+        {ENFILE, StatusCode::RESOURCE_EXHAUSTED},
+        {EIO, StatusCode::IO_ERROR},
+    }};
+    for (const auto& [error, code] : failures) {
+        EXPECT_EQ(lookup_failure(error).code(), code) << error;
+    }
 }
 
 // The users of this machine: root is uid 0 on every Linux system, and a

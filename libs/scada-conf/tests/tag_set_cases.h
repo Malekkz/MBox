@@ -34,14 +34,20 @@
 
 namespace scada::conf {
 
+// The uid of the first service user of the test unit.
+inline constexpr std::uint32_t FIRST_UID = 900;
+
 // The service users of a unit: `scada-<process>` with uid 900 and up, in the
 // order of contract 12.2.
 inline std::map<std::string, std::uint32_t, std::less<>> unit_users() {
-    return {{"scada-tagd", 900},      {"scada-control", 901},
-            {"scada-cmd", 902},       {"scada-alarm", 903},
-            {"scada-hist", 904},      {"scada-api", 905},
-            {"scada-audit", 906},     {"scada-io", 907},
-            {"scada-drv-modbus", 908}};
+    std::map<std::string, std::uint32_t, std::less<>> users;
+    std::uint32_t uid = FIRST_UID;
+    for (const std::string_view process :
+         {"tagd", "control", "cmd", "alarm", "hist", "api", "audit", "io",
+          "drv-modbus"}) {
+        users.emplace("scada-" + std::string(process), uid++);
+    }
+    return users;
 }
 
 // Validates the tree of `files`, with a system.yaml unless it holds one.

@@ -11,6 +11,7 @@
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/node.h"
 #include "scada/conf/schema.h"
+#include "scada/conf/tag_set.h"
 #include "scada/conf/types.h"
 #include "scada/conf/validate.h"
 #include "scada/conf/yaml.h"

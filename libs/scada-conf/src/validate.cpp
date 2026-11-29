@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -210,6 +211,27 @@ void check_schema(ParsedFile& file, Diagnostics& diagnostics) {
 
 }  // namespace
 
+namespace {
+
+// Stage 6 on the tags of stage 5: the tag set into `validation`, and its
+// errors into its report.
+Status run_stage6(const TagNames& tags, std::span<const CheckedFile> checked,
+                  const Users& users, const ShortNamers& namers,
+                  Validation& validation) {
+    Diagnostics stage6;
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): the caller's
+    Result<std::optional<BuiltTagSet>> built = build_tag_set(
+        tags, *validation.expanded, checked, users, stage6, namers);
+    if (!built.ok()) {
+        return built.status();
+    }
+    validation.tag_set = std::move(built).value();
+    stage6.move_into(validation.report);
+    return {};
+}
+
+}  // namespace
+
 Result<Report> validate_tree(const std::filesystem::path& root,
                              const Users& users, const ScanLimits& limits) {
     Result<Validation> validation = validate_and_expand(root, users, limits);
@@ -342,15 +364,11 @@ Result<Validation> validate_and_expand_with(const std::filesystem::path& root,
                                  task_inputs, stage5);
                 // Stage 6: the tag set (#101), on the tags stage 5 checked.
                 if (stage5.error_count() == 0 && tags.complete()) {
-                    Diagnostics stage6;
-                    Result<std::optional<BuiltTagSet>> built =
-                        build_tag_set(tags, *validation.expanded, checked,
-                                      users, stage6, namers);
-                    if (!built.ok()) {
-                        return built.status();
+                    const Status stage6 =
+                        run_stage6(tags, checked, users, namers, validation);
+                    if (!stage6.ok()) {
+                        return stage6;
                     }
-                    validation.tag_set = std::move(built).value();
-                    stage6.move_into(report);
                 }
             }
             stage5.move_into(report);
