@@ -8,9 +8,10 @@
 //
 // - Tree A: one Modbus meter with a scaled point, its poll group, its
 //   logging and a high alarm, and one manual tag.
-// - Tree A2: A with another alarm limit, poll group, scale and logging
-//   interval. None of them is part of the tag set (contract 12.7), so the
-//   tag set and its hash are A's.
+// - Tree A2: A with another period of the channel's poll group `slow`,
+//   alarm limit, scale and logging interval, and the point in another poll
+//   group. None of them is part of the tag set (contract 12.7), so the tag
+//   set and its hash are A's.
 // - Tree B: A with one more manual tag, which changes the tag set.
 //
 // Invented names, users and uids only.
@@ -117,7 +118,13 @@ inline Files files_of(Tree tree) {
         {"drivers/modbus/line1.yaml",
          "channel:\n  name: line1\n  type: rtu\n"
          "  device: /dev/serial/by-path/platform-serial1\n  baud: 9600\n"
-         "devices:\n  - { name: ps1.m1, template: meter_t, unit_id: 1 }\n"},
+         "  poll_groups:\n"
+         "    fast: { period: 200ms, priority: 1 }\n"
+         "    slow: { period: " +
+             std::string(tree == Tree::A2 ? "20s" : "10s") +
+             ", priority: 3 }\n"
+             "devices:\n  - { name: ps1.m1, template: meter_t, unit_id: 1 "
+             "}\n"},
         {"tags/site.yaml", tags},
     };
 }
@@ -288,8 +295,8 @@ protected:
         return client;
     }
 
-    // scada-tagd on `built` with the client attached, then scada-tagd
-    // stopped; the client keeps running.
+    // scada-tagd on `built` with the client attached and seen up by a
+    // check, then scada-tagd stopped; the client keeps running.
     [[nodiscard]] FirstRun first_run(
         const scada::conf::BuiltTagSet& built) const {
         write(built);
@@ -299,16 +306,21 @@ protected:
             return {};
         }
         EXPECT_TRUE(tagd::logs(*first, R"(generation created GENERATION="1")"));
+        // The review of #212 (M2): the client is up before the first stop,
+        // so a restart that marked it down would have to log it.
+        EXPECT_TRUE(tagd::logs(*first, client_log("process up")));
         FirstRun run{.client = std::move(client),
                      .header = inode_of(generation(1) / "header"),
                      .region = inode_of(client_region())};
+        EXPECT_NE(run.header, 0U);
+        EXPECT_NE(run.region, 0U);
         tagd::stop(*first);
         return run;
     }
 
     // scada-tagd restarted on `next` reuses the generation of `run`, and
-    // the client is not reported down for longer than its heartbeat
-    // timeout.
+    // the client, up before the restart, is neither reported down nor up
+    // again in a run longer than its heartbeat timeout.
     void restart_reuses(const scada::conf::BuiltTagSet& next,
                         const FirstRun& run) const {
         write(next);
@@ -326,10 +338,7 @@ protected:
             (client_timeout_ms(next) / FEED_PERIOD_MS) + EXTRA_FEEDS;
         EXPECT_TRUE(tagd::feeds_watchdog(*second, static_cast<int>(feeds)));
         tagd::stop(*second);
-        const std::string down =
-            R"(process down PROCESS=")" + std::string(CLIENT) + "\"";
-        EXPECT_EQ(second->child.err().find(down), std::string::npos)
-            << second->child.err();
+        EXPECT_TRUE(logged_no_change(*second));
     }
 
     // scada-tagd restarted on `next`, a changed tag set, creates the next
@@ -353,6 +362,27 @@ private:
     static constexpr std::uint32_t FEED_PERIOD_MS = 50;
     // Feeds beyond the heartbeat timeout of the client.
     static constexpr std::uint32_t EXTRA_FEEDS = 10;
+
+    // True if `tagd` logged the client neither up nor down.
+    static ::testing::AssertionResult logged_no_change(
+        tagd::RunningTagd& tagd) {
+        for (const std::string_view change : {"process down", "process up"}) {
+            if (tagd.child.err().find(client_log(change)) !=
+                std::string::npos) {
+                return ::testing::AssertionFailure()
+                       << "'" << client_log(change) << "' in the log:\n"
+                       << tagd.child.err();
+            }
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // `change` ("process up" or "process down") of the client, as
+    // scada-tagd logs it.
+    static std::string client_log(std::string_view change) {
+        return std::string(change) + R"( PROCESS=")" + std::string(CLIENT) +
+               "\"";
+    }
 
     static ino_t inode_of(const std::filesystem::path& path) {
         struct stat info {};

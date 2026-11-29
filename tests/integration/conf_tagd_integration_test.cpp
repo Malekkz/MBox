@@ -124,10 +124,10 @@ private:
     std::filesystem::path base_;
 };
 
-// Tree A2 changes an alarm limit, a poll group, a scale and a logging
-// interval of A. Its tag set is A's, before the rewrite and after it, and
-// so is the hash of its file; a restart of scada-tagd on it reuses the
-// generation, and the client stays up.
+// Tree A2 changes a poll period, an alarm limit, a scale and a logging
+// interval of A, and moves the point to another poll group. Its tag set is A's,
+// before the rewrite and after it, and so is the hash of its file; a restart of
+// scada-tagd on it reuses the generation, and the client stays up.
 TEST_F(ConfTagd, Conformance20AnUnchangedTagSetFromConfigurationIsReused) {
     const BuiltTagSet plain_a = built_tag_set(Tree::A, unit_users());
     const BuiltTagSet plain_a2 = built_tag_set(Tree::A2, unit_users());
