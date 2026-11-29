@@ -39,9 +39,10 @@ struct TagSetOptions {
 
 // `tag_set` in the tag-set file format that scada-tagd reads, written by
 // `scada::tag::write_tag_set_json` (`scada/tag/tag_set_json.h`): every field,
-// each list in name order. Precondition: `tag_set` passed
-// `scada::tag::validate`; otherwise the text is empty.
-[[nodiscard]] std::string tag_set_json(const scada::tag::TagSet& tag_set);
+// each list in name order. A tag set that `scada::tag::validate` refuses is
+// refused with its status, and `detail` says why.
+[[nodiscard]] Result<std::string> tag_set_json(
+    const scada::tag::TagSet& tag_set, std::string& detail);
 
 }  // namespace scada::sim
 

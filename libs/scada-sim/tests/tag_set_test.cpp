@@ -161,13 +161,29 @@ TEST(SimTagSet, RefusesAnInvalidLayout) {
               StatusCode::INVALID_ARGUMENT);
 }
 
+// The review of #212: a tag set that `validate` refuses is not written as
+// an empty file; the refusal says why.
+TEST(SimTagSet, AnInvalidTagSetIsNotWritten) {
+    TagSet tag_set;
+    tag_set.processes.push_back({.name = "Not-A-Name", .uid = 1});
+    std::string detail;
+    const Result<std::string> text = tag_set_json(tag_set, detail);
+    ASSERT_FALSE(text.ok());
+    EXPECT_FALSE(detail.empty());
+}
+
 // `options` as a file, read back; nothing with a failed expectation.
 std::optional<TagSet> read_back(const TagSet& tag_set) {
     std::string detail;
-    const std::string text = tag_set_json(tag_set);
-    Result<TagSet> parsed = scada::tag::parse_tag_set_json(text, detail);
+    const Result<std::string> text = tag_set_json(tag_set, detail);
+    if (!text.ok()) {
+        ADD_FAILURE() << "not written: " << detail;
+        return std::nullopt;
+    }
+    Result<TagSet> parsed =
+        scada::tag::parse_tag_set_json(text.value(), detail);
     if (!parsed.ok()) {
-        ADD_FAILURE() << detail << "\n" << text;
+        ADD_FAILURE() << detail << "\n" << text.value();
         return std::nullopt;
     }
     return std::move(parsed).value();

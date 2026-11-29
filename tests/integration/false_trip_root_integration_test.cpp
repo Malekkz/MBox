@@ -157,8 +157,11 @@ protected:
             }
         }
         EXPECT_TRUE(found);
+        const scada::Result<std::string> text =
+            scada::sim::tag_set_json(set, detail);
+        ASSERT_TRUE(text.ok()) << detail;
         std::ofstream file(tag_set_path());
-        file << scada::sim::tag_set_json(set);
+        file << text.value();
     }
 
     // Starts scada-tag-rt-reader on the reference load, for at most

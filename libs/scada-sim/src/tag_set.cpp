@@ -11,7 +11,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
-#include <utility>
 
 namespace scada::sim {
 
@@ -92,12 +91,9 @@ Result<TagSet> make_tag_set(const TagSetOptions& options, std::string& detail) {
     return tag_set;
 }
 
-std::string tag_set_json(const TagSet& tag_set) {
-    std::string detail;
-    Result<std::string> text = scada::tag::write_tag_set_json(tag_set, detail);
-    // The precondition: `tag_set` passed `validate`. A tag set that the
-    // simulator can make fits the size limit.
-    return text.ok() ? std::move(text).value() : std::string();
+Result<std::string> tag_set_json(const TagSet& tag_set, std::string& detail) {
+    // The review of #212: a refusal is an error, never an empty file.
+    return scada::tag::write_tag_set_json(tag_set, detail);
 }
 
 }  // namespace scada::sim

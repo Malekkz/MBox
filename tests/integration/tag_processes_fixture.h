@@ -235,8 +235,14 @@ protected:
             ADD_FAILURE() << "no tag set: " << detail;
             return;
         }
+        const scada::Result<std::string> text =
+            scada::sim::tag_set_json(tag_set.value(), detail);
+        if (!text.ok()) {
+            ADD_FAILURE() << "not written: " << detail;
+            return;
+        }
         std::ofstream file(tag_set_path());
-        file << scada::sim::tag_set_json(tag_set.value());
+        file << text.value();
     }
 
     // The large tag set: the simulation `load_layout()`, with the heartbeat
