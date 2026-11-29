@@ -1,0 +1,3 @@
+tasks:
+  normal: { period: 100ms, programs: [ps1_pump] }
+  cmd: { period: 1s }

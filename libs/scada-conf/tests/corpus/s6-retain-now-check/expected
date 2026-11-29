@@ -1,0 +1,3 @@
+# Stage 6: heartbeat_check_ms 401 in a tag set with a retain_now tag
+# (CF-1010, D-62), at the setting. Invented.
+system.yaml:4:23: CF-1010

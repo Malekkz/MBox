@@ -1,0 +1,4 @@
+# Stage 6: 1,017 tasks that each own an internal tag and the seven process
+# owners are 1,024 owners, one more than tag database contract 14 allows
+# (CF-1008), at system.yaml. Invented.
+system.yaml:1:1: CF-1008

@@ -1,0 +1,2 @@
+outputs:
+  - { name: ps1.pump, area: ps1, kind: single, target: ps1.m1.run_cmd, no_feedback: true, interlocks: [], safe_state: off, task: slow }

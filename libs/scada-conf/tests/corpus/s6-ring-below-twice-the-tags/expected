@@ -1,0 +1,4 @@
+# Stage 6: a channel's change_ring_capacity of 1024 for its 625 tags,
+# 600 points and the 25 of its device and itself (12.3, 12.5), is less
+# than twice its tags (CF-1003), at the capacity. Invented.
+drivers/modbus/line1.yaml:6:25: CF-1003

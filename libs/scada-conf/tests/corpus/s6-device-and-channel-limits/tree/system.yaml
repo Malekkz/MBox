@@ -1,0 +1,5 @@
+unit: { id: site-0042, name: Test unit }
+time: { timezone: Etc/UTC, sync: { mode: none } }
+limits:
+  max_devices: 1
+  max_channels: 1
