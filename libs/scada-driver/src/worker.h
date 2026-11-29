@@ -7,7 +7,10 @@
 #include "event_log.h"
 #include "scada/common/fd.h"
 #include "scada/common/log.h"
+#include "scada/common/realtime.h"
 #include "scada/common/status.h"
+#include "scada/driver/channel_engine.h"
+#include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/transport.h"
@@ -24,7 +27,10 @@
 
 namespace scada::driver::detail {
 
-class Worker {
+// The worker is its engine's order host (D-180, D-181): it gives the
+// engine each device's epoch, claims an order's cell in the link at its
+// first byte, and posts its outcome.
+class Worker final : private OrderHost {
 public:
     // Where the thread is. Each phase is stored with release and read with
     // acquire, so that what the thread wrote before (the failure, the
@@ -49,7 +55,7 @@ public:
     // Asks the thread to stop and joins it only if it has returned: a
     // worker still running is never joined here, so a destructor never
     // waits without a bound (the Driver ends the process instead).
-    ~Worker();
+    ~Worker() override;
     Worker(const Worker&) = delete;
     Worker& operator=(const Worker&) = delete;
     Worker(Worker&&) = delete;
@@ -76,8 +82,9 @@ public:
     void begin(PointHandles handles, SystemTagHandles system) noexcept;
 
     // Asks the thread to stop at its next transaction boundary; a read in
-    // flight and a connect are given up (DI 10). Safe from any thread, any
-    // number of times.
+    // flight and a connect are given up, a write step never is, and an
+    // order whose first step was sent completes its list first (DI 10;
+    // D-181). Safe from any thread, any number of times.
     void request_stop() noexcept;
 
     // Moved at every transaction boundary and every wake of a wait (2.6).
@@ -119,9 +126,11 @@ private:
     // Builds the engine and runs it until the stop.
     void serve(TagWriter& writer) noexcept;
     // Waits until `next_ns`, at most a third of the stall limit, for the
-    // stop eventfd, `extra` (another eventfd, or -1) or, on a stream, for
-    // the peer's close (transport.h).
-    void wait_until(std::int64_t next_ns, int extra) noexcept;
+    // stop eventfd (unless `stop_wakes` is false: the stop was seen, and a
+    // started order is completed), `extra` (another eventfd, or -1) or, on a
+    // stream, for the peer's close (transport.h).
+    void wait_until(std::int64_t next_ns, int extra,
+                    bool stop_wakes = true) noexcept;
     [[nodiscard]] bool stopping() const noexcept {
         return stop_.load(std::memory_order_acquire);
     }
@@ -133,8 +142,31 @@ private:
     void flush_events() noexcept;
     // Publishes each device's state to the command thread (check 8).
     void publish_states(const ChannelEngine& engine) noexcept;
-    // Every order waiting: each gets its one outcome.
-    void answer_orders() noexcept;
+    // Every order waiting: each goes to the engine, which ends it once
+    // (D-181), or, without an engine or for a READ_NOW (slice 6b-3), is
+    // claimed and answered REJECTED NOT_SUPPORTED with nothing sent.
+    void answer_orders(ChannelEngine* engine) noexcept;
+
+    // OrderHost (D-180, D-181), on the worker's thread.
+    SCADA_RT [[nodiscard]] std::uint64_t epoch(
+        std::uint32_t device) const noexcept override;
+    SCADA_RT [[nodiscard]] bool claim(std::uint64_t ticket) noexcept override;
+    SCADA_RT void ended(const OrderEnd& end) noexcept override;
+
+    // An order the engine holds: its link cell, and where its outcome goes.
+    struct Held {
+        std::uint64_t ticket = 0;
+        std::uint64_t sequence = 0;
+        std::uint32_t cell = 0;
+        std::uint32_t slot = 0;
+        std::uint32_t generation = 0;
+    };
+    // The index of `ticket` in `held_`, or held_.size().
+    [[nodiscard]] std::size_t find_held(std::uint64_t ticket) const noexcept;
+    void drop_held(std::size_t index) noexcept;
+    // Claims `order`'s cell and posts its end with nothing sent; nothing
+    // when the stop claimed it first.
+    void refuse(const Order& order, Reason reason) noexcept;
     // The eventfd of the orders, or -1 without a link.
     [[nodiscard]] int order_wake() const noexcept {
         return link_ == nullptr ? -1 : link_->order_wake();
@@ -166,6 +198,10 @@ private:
     // devices' events, made by `start` before the thread runs (D-148).
     std::shared_ptr<LogQueue> log_queue_;
     OrderLink* link_ = nullptr;
+    // The engine while it runs, for the host's epochs (worker thread).
+    const ChannelEngine* engine_ = nullptr;
+    // The orders the engine holds, reserved to the link's capacity.
+    std::vector<Held> held_;
     std::optional<EventLog> events_;
     std::atomic<Phase> phase_{Phase::STARTING};
     Status failure_;  // written before the phase becomes FAILED

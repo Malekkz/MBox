@@ -2,12 +2,14 @@
 #define SCADA_DRIVER_SRC_COMMAND_LINK_H
 
 // What the command thread and one channel's worker share (driver interface
-// contract 2.4; decision D-151): the orders to the worker and its outcomes
-// back, two single-producer, single-consumer rings of the channel's
-// `max_pending_writes` each; the eventfd that wakes the worker for an order
-// and the one that wakes the command thread for an outcome; and, per
-// device, its state and an epoch in atomics, which the worker publishes and
-// check 8 reads (2.4, D-40). Review by a person: command handling.
+// contract 2.4; decisions D-151, D-181): the orders to the worker and its
+// outcomes back, two single-producer, single-consumer rings of the
+// channel's `max_pending_writes` each; one claim cell per order in flight,
+// which the worker and the stop race for; the eventfd that wakes the worker
+// for an order and the one that wakes the command thread for an outcome;
+// and, per device, its state and epoch in one atomic word, which the worker
+// publishes and check 8 reads (2.4, D-40). Review by a person: command
+// handling.
 //
 // The command thread admits an order only while the orders it admitted,
 // minus the outcomes it has read, are below the capacity (check 10, 2.4),
@@ -15,7 +17,9 @@
 // waits on it.
 
 #include "scada/common/fd.h"
+#include "scada/common/realtime.h"
 #include "scada/common/status.h"
+#include "scada/driver/channel_engine.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/raw_value.h"
 #include "scada/tag/scada_tag.h"
@@ -44,56 +48,93 @@ struct OrderValue {
 
 // An order (8.1): the request, the generation it was taken in (0 until the
 // generation change, slice 9), the command thread's slot that waits for
-// its outcome, and the target, by index into the channel's devices, the
-// device's points and its outputs.
+// its outcome and its dispatch ticket, unique for the life of the process
+// (D-181); its claim cell and the cell's sequence when it was admitted
+// (set by `admit`); the target, by index into the channel's devices, the
+// device's points and its outputs; the device's epoch check 8 read; the
+// list of writes it sends and its raw value (8.3, 8.4).
 struct Order {
     scada_write_request request{};
+    std::uint64_t ticket = 0;
+    std::uint64_t sequence = 0;
+    std::uint64_t epoch = 0;
     std::uint32_t generation = 0;
     std::uint32_t slot = 0;
+    std::uint32_t cell = 0;
     std::uint32_t device = 0;
     std::uint32_t point = 0;
     std::uint32_t output = NO_OUTPUT;
+    OrderList list = OrderList::VALUE;
     OrderValue value{};
 };
 
-// The one outcome of an order (2.4): its slot and generation, the status
-// (SCADA_RESULT_*), reason and raw code of its result, and whether a first
-// byte of it was sent, and when (monotonic), for the write limits (8.9).
+// The one outcome of an order (2.4): its ticket, slot, claim cell and
+// generation; the status (SCADA_RESULT_*), reason and raw code of its
+// result; whether a first byte of it was sent, and when, for the write
+// limits (8.9), and when its last step was sent, the freshness reference
+// of its readback (D-180, D-181); both monotonic.
 struct Outcome {
+    std::uint64_t ticket = 0;
     std::uint32_t generation = 0;
     std::uint32_t slot = 0;
+    std::uint32_t cell = 0;
     std::uint8_t status = SCADA_RESULT_REJECTED;
     bool sent = false;
     std::uint16_t reason = 0;
     std::uint32_t raw = 0;
     std::int64_t sent_ns = 0;
+    std::int64_t last_sent_ns = 0;
 };
 
-// A device's state as its worker last published it, and its epoch, moved
-// at every change of the state: a restart (INITIALISING), a lost connection
-// (CONNECTING) and any other change all move it (D-151, the rate
-// reference's reset).
+// A device's state as its worker last published it and its epoch, in one
+// word, so that a reader never sees the state of one publication with the
+// epoch of another (D-181). The epoch moves at every change of the state:
+// a restart (INITIALISING), a lost connection (CONNECTING) and any other
+// change all move it (D-151, the rate reference's reset; D-180 check at
+// execution).
 class DeviceView {
 public:
-    // Worker: the state now; moves the epoch if it changed.
+    // The state and epoch of one publication.
+    struct Seen {
+        DeviceStatus state = DeviceStatus::CONNECTING;
+        std::uint64_t epoch = 0;
+    };
+
+    // Worker: the state now and its epoch, FailureTracker::epoch, below
+    // 2^56.
+    void publish(DeviceStatus state, std::uint64_t epoch) noexcept;
+    // Worker, for a channel without an engine (a disabled one) and the
+    // tests: the state now; moves the epoch by one if it changed.
     void publish(DeviceStatus state) noexcept;
 
-    // Any thread: the state and the epoch last published.
-    [[nodiscard]] DeviceStatus state() const noexcept {
-        return static_cast<DeviceStatus>(
-            state_.load(std::memory_order_acquire));
+    // Any thread: the state and the epoch of the last publication, read
+    // together.
+    [[nodiscard]] Seen seen() const noexcept {
+        const std::uint64_t word = word_.load(std::memory_order_acquire);
+        return Seen{.state = static_cast<DeviceStatus>(word & STATE_MASK),
+                    .epoch = word >> STATE_BITS};
     }
-    [[nodiscard]] std::uint64_t epoch() const noexcept {
-        return epoch_.load(std::memory_order_acquire);
-    }
+    [[nodiscard]] DeviceStatus state() const noexcept { return seen().state; }
+    [[nodiscard]] std::uint64_t epoch() const noexcept { return seen().epoch; }
 
 private:
-    // CONNECTING until the worker's first publication: a device that has
-    // not run yet takes no write (check 8 passes it to check 11, where the
-    // worker answers it).
-    std::atomic<std::uint8_t> state_{
-        static_cast<std::uint8_t>(DeviceStatus::CONNECTING)};
-    std::atomic<std::uint64_t> epoch_{0};
+    static constexpr unsigned STATE_BITS = 8;
+    static constexpr std::uint64_t STATE_MASK = 0xFFU;
+    static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+
+    // CONNECTING with epoch 0 until the worker's first publication, as the
+    // tracker starts: a device that has not run yet takes no write (check 8
+    // passes it to check 11, where the worker answers it).
+    std::atomic<std::uint64_t> word_{
+        static_cast<std::uint64_t>(DeviceStatus::CONNECTING)};
+};
+
+// Who holds an order's claim cell (D-181; the committee's Q3).
+enum class Claim : std::uint8_t {
+    FREE = 0,  // no order: the command thread may admit one in it
+    QUEUED,    // admitted; nobody has claimed it yet
+    WORKER,    // the worker claimed it at its first byte: it is executed
+    STOPPED,   // the stop claimed it first: it is never sent
 };
 
 class OrderLink {
@@ -112,12 +153,18 @@ public:
 
     // --- The command thread ------------------------------------------------
 
-    // Check 10: true and the order queued, the worker woken, when the
-    // orders admitted minus the outcomes read are below the capacity;
-    // false (BUSY) otherwise, and nothing queued.
-    [[nodiscard]] bool admit(const Order& order) noexcept;
-    // The next outcome; false when none waits.
+    // Check 10: true and the order queued in a free claim cell, QUEUED,
+    // its `cell` and `sequence` set, the worker woken, when the orders
+    // admitted minus the outcomes read are below the capacity; false (BUSY)
+    // otherwise, and nothing queued.
+    [[nodiscard]] bool admit(Order& order) noexcept;
+    // The next outcome, its claim cell freed; false when none waits.
     [[nodiscard]] bool take_outcome(Outcome& out) noexcept;
+    // The stop's claim (9.2, 10): true when the order of `cell` admitted
+    // with `sequence` was still QUEUED and is now STOPPED, so that it is
+    // never sent; false when the worker claimed it first.
+    [[nodiscard]] bool stop_claim(std::uint32_t cell,
+                                  std::uint64_t sequence) noexcept;
     // Orders admitted whose outcome was not read yet.
     [[nodiscard]] std::size_t in_flight() const noexcept {
         return static_cast<std::size_t>(admitted_ - read_);
@@ -132,9 +179,16 @@ public:
     // first, so that an order queued after this call wakes the worker
     // again.
     [[nodiscard]] bool take_order(Order& out) noexcept;
-    // Posts the outcome of an order and wakes the command thread. Never
-    // full while the command thread keeps to check 10; false if it is
-    // (a broken invariant), and the outcome is lost.
+    // The worker's claim at an order's first byte, or before it posts an
+    // outcome of which nothing was sent: true when the order of `cell`
+    // admitted with `sequence` was QUEUED and is now WORKER's; false when
+    // the stop claimed it first, or the cell holds another order. Never
+    // waits (SCADA_RT).
+    SCADA_RT [[nodiscard]] bool claim(std::uint32_t cell,
+                                      std::uint64_t sequence) noexcept;
+    // Posts the outcome of an order the worker claimed and wakes the
+    // command thread. Never full while the command thread keeps to check
+    // 10; false if it is (a broken invariant), and the outcome is lost.
     bool answer(const Outcome& outcome) noexcept;
 
     // --- Either ------------------------------------------------------------
@@ -149,10 +203,28 @@ public:
     [[nodiscard]] std::size_t capacity() const noexcept {
         return orders_.capacity();
     }
+    // Who holds the cell now, and its sequence (tests).
+    [[nodiscard]] Claim holder(std::uint32_t cell) const noexcept;
 
 private:
+    static constexpr unsigned CLAIM_BITS = 2;
+    static constexpr std::uint64_t CLAIM_MASK = 0x3U;
+    [[nodiscard]] static constexpr std::uint64_t word(std::uint64_t sequence,
+                                                      Claim claim) noexcept {
+        return (sequence << CLAIM_BITS) | static_cast<std::uint64_t>(claim);
+    }
+    // One CAS from `from` to `into` of the cell's word for `sequence`.
+    bool move(std::uint32_t cell, std::uint64_t sequence, Claim from,
+              Claim into) noexcept;
+
     SpscRing<Order> orders_;
     SpscRing<Outcome> outcomes_;
+    // One per order in flight, sized once (atomics never move). The word is
+    // the cell's sequence, moved at each admit, above its Claim: an order
+    // of a cell's earlier use never claims a later one (D-181).
+    std::vector<std::atomic<std::uint64_t>> cells_;
+    // The command thread's free cells, reserved to their count.
+    std::vector<std::uint32_t> free_cells_;
     // Sized once: a DeviceView holds atomics and never moves.
     std::vector<DeviceView> views_;
     Fd order_fd_;

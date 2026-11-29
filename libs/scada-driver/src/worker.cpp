@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <new>
@@ -99,8 +100,10 @@ void Worker::set_log(std::shared_ptr<LogQueue> queue) noexcept {
 
 Status Worker::start() noexcept {
     try {
-        // Its limit's table is allocated here, before the thread runs.
+        // Its limit's table is allocated here, before the thread runs, and
+        // the table of the orders the engine holds.
         events_.emplace(*channel_, log_queue_);
+        held_.reserve(link_ == nullptr ? 0 : link_->capacity());
     } catch (const std::bad_alloc&) {
         return {StatusCode::RESOURCE_EXHAUSTED, "no memory for a worker's log"};
     }
@@ -163,7 +166,8 @@ void Worker::fail(Status status) noexcept {
     phase_.store(Phase::FAILED, std::memory_order_release);
 }
 
-void Worker::wait_until(std::int64_t next_ns, int extra) noexcept {
+void Worker::wait_until(std::int64_t next_ns, int extra,
+                        bool stop_wakes) noexcept {
     const std::int64_t now = clock_->monotonic_ns();
     // Every wait at most a third of the stall limit (2.6), so that an idle
     // channel moves its counter too.
@@ -173,7 +177,9 @@ void Worker::wait_until(std::int64_t next_ns, int extra) noexcept {
         return;
     }
     std::array<pollfd, 3> entries{
-        pollfd{.fd = stop_fd_.get(), .events = POLLIN, .revents = 0},
+        pollfd{.fd = stop_wakes ? stop_fd_.get() : -1,
+               .events = POLLIN,
+               .revents = 0},
         pollfd{.fd = extra, .events = POLLIN, .revents = 0},
         pollfd{.fd = -1, .events = 0, .revents = 0}};
     // On a stream only, POLLRDHUP alone: never POLLIN (transport.h).
@@ -215,25 +221,35 @@ void Worker::serve(TagWriter& writer) noexcept {
     // the walk of the owner wrote them NOT_INIT (D-146).
     writer.publish_system(*engine, *channel_, clock_->monotonic_ns(), true);
     writer.notify();
-    // A stop gives up a read in flight and a connect (DI 10, R-14).
+    // A stop gives up a read in flight and a connect (DI 10, R-14); never a
+    // write step, during which the engine sets the wake aside (D-181).
     transport_->set_wake(stop_fd_.get());
+    engine_ = &*engine;
+    engine->set_order_host(*this);
     publish_states(*engine);
     phase_.store(Phase::RUNNING, std::memory_order_release);
-    while (!stopping()) {
+    // At the stop, an order whose first step was sent completes its list
+    // (DI 10; the committee's MUST 2): the worker steps on until none is in
+    // progress. Every order not started was claimed by the stop, which the
+    // command thread made first: the engine sends nothing of it.
+    while (!stopping() || engine->order_in_progress()) {
         const std::int64_t next = engine->step();
         moved();
         publish_states(*engine);
-        answer_orders();
+        answer_orders(&*engine);
         writer.publish_system(*engine, *channel_, clock_->monotonic_ns(),
                               false);
         writer.notify();
         refused_.store(writer.refused(), std::memory_order_relaxed);
         hand_events(*engine);
         // After a stop the stop eventfd is readable: this wait returns at
-        // once, and the loop ends at its check.
-        wait_until(std::min(next, writer.system_due_ns()), order_wake());
+        // once, and the loop ends at its check, or, with an order still in
+        // progress, waits for its next step without it.
+        wait_until(std::min(next, writer.system_due_ns()), order_wake(),
+                   !stopping());
         moved();
     }
+    engine_ = nullptr;
     // Stopped at a boundary: nothing more is read. The close is orderly (a
     // FIN), but on a stream with unread bytes, an abandoned read's answer,
     // the kernel sends a reset instead.
@@ -259,30 +275,110 @@ void Worker::publish_states(const ChannelEngine& engine) noexcept {
     const std::size_t devices =
         std::min(link_->devices(), channel_->devices.size());
     for (std::size_t device = 0; device < devices; ++device) {
-        link_->device(device).publish(
-            engine.failures().state(static_cast<std::uint32_t>(device)));
+        const auto index = static_cast<std::uint32_t>(device);
+        // The tracker's epoch with its state (D-181): the one the engine
+        // compares an order's with at execution.
+        link_->device(device).publish(engine.failures().state(index),
+                                      engine.failures().epoch(index));
     }
 }
 
-void Worker::answer_orders() noexcept {
+void Worker::answer_orders(ChannelEngine* engine) noexcept {
     if (link_ == nullptr) {
         return;
     }
     Order order{};
     while (link_->take_order(order)) {
-        // PLACEHOLDER until slice 6b (the lead's ruling on 6a; D-150,
-        // D-151): an order is taken and answered REJECTED NOT_SUPPORTED.
-        // Nothing is encoded and nothing is sent, so no byte of it ever
-        // reaches the device. 6b replaces this with the execution of 8.3
-        // to 8.7 and the read of 8.14.
-        (void)link_->answer(Outcome{
-            .generation = order.generation,
-            .slot = order.slot,
-            .status = SCADA_RESULT_REJECTED,
-            .sent = false,
-            .reason = static_cast<std::uint16_t>(Reason::NOT_SUPPORTED)});
         moved();
+        // A READ_NOW (8.14) is slice 6b-3's; a channel without an engine (a
+        // disabled one, whose devices check 8 refuses) executes nothing.
+        if (engine == nullptr || order.output == NO_OUTPUT ||
+            held_.size() >= held_.capacity()) {
+            refuse(order, Reason::NOT_SUPPORTED);
+            continue;
+        }
+        held_.push_back(Held{.ticket = order.ticket,
+                             .sequence = order.sequence,
+                             .cell = order.cell,
+                             .slot = order.slot,
+                             .generation = order.generation});
+        // The engine ends it once, through `claim` and `ended` (D-180); a
+        // refusal at once, before this returns.
+        engine->add_order(EngineOrder{.ticket = order.ticket,
+                                      .expiry_ns = order.request.expiry_mono_ns,
+                                      .epoch = order.epoch,
+                                      .pattern = order.value.pattern,
+                                      .device = order.device,
+                                      .output = order.output,
+                                      .list = order.list,
+                                      .width = order.value.width});
     }
+}
+
+void Worker::refuse(const Order& order, Reason reason) noexcept {
+    if (!link_->claim(order.cell, order.sequence)) {
+        return;  // the stop claimed it, and answered it
+    }
+    (void)link_->answer(Outcome{.ticket = order.ticket,
+                                .generation = order.generation,
+                                .slot = order.slot,
+                                .cell = order.cell,
+                                .status = SCADA_RESULT_REJECTED,
+                                .sent = false,
+                                .reason = static_cast<std::uint16_t>(reason)});
+}
+
+std::size_t Worker::find_held(std::uint64_t ticket) const noexcept {
+    const auto found = std::find_if(
+        held_.begin(), held_.end(),
+        [ticket](const Held& held) { return held.ticket == ticket; });
+    return static_cast<std::size_t>(std::distance(held_.begin(), found));
+}
+
+void Worker::drop_held(std::size_t index) noexcept {
+    // Order does not matter: swap with the last, without allocation.
+    held_[index] = held_.back();
+    held_.pop_back();
+}
+
+std::uint64_t Worker::epoch(std::uint32_t device) const noexcept {
+    return engine_ == nullptr ? 0 : engine_->failures().epoch(device);
+}
+
+bool Worker::claim(std::uint64_t ticket) noexcept {
+    const std::size_t index = find_held(ticket);
+    if (index >= held_.size()) {
+        return false;  // not one of ours: nothing is sent
+    }
+    const Held& held = held_[index];
+    if (link_->claim(held.cell, held.sequence)) {
+        return true;
+    }
+    // The stop took it first (D-181): it is never sent and never ended;
+    // the command thread answered it.
+    drop_held(index);
+    return false;
+}
+
+void Worker::ended(const OrderEnd& end) noexcept {
+    const std::size_t index = find_held(end.ticket);
+    if (index >= held_.size()) {
+        return;
+    }
+    const Held held = held_[index];
+    drop_held(index);
+    (void)link_->answer(
+        Outcome{.ticket = held.ticket,
+                .generation = held.generation,
+                .slot = held.slot,
+                .cell = held.cell,
+                .status = end.answer.status,
+                .sent = end.sent,
+                .reason = static_cast<std::uint16_t>(end.answer.reason),
+                .raw = end.answer.raw,
+                .sent_ns = end.first_sent_ns,
+                .last_sent_ns = end.last_sent_ns});
+    moved();
 }
 
 void Worker::flush_events() noexcept {
@@ -363,7 +459,7 @@ void Worker::run() noexcept {
         while (!stopping()) {
             // Check 8 refuses every order to a disabled device; one that
             // came before the state was published still gets its outcome.
-            answer_orders();
+            answer_orders(nullptr);
             wait_until(NEVER, order_wake());
             moved();
         }

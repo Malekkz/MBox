@@ -10,6 +10,7 @@
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/failure.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/timing.h"
 #include "scada/driver/transport.h"
@@ -141,8 +142,23 @@ std::int64_t stall_limit_ns(const CompiledChannel& channel,
             continue;
         }
         const std::size_t frame = protocol.device_caps(device).max_frame_bytes;
-        const std::int64_t wait = std::max(device.failure.timeout_ns,
-                                           device.failure.write_timeout_ns);
+        // A write step's whole wait, `write_timeout_per_value` included,
+        // for the largest step of any of its lists (the committee's MUST 3;
+        // D-181): the worker does not leave a write for the stop.
+        std::uint64_t units = 0;
+        for (const CompiledOutput& output : device.outputs) {
+            for (const WriteList* list :
+                 {&output.value, &output.on, &output.off}) {
+                const std::size_t steps =
+                    std::min<std::size_t>(list->size, list->steps.size());
+                for (const WriteStep& step :
+                     std::span(list->steps).first(steps)) {
+                    units = std::max(units, step.count);
+                }
+            }
+        }
+        const std::int64_t wait = std::max(
+            device.failure.timeout_ns, write_timeout_ns(device.failure, units));
         const std::int64_t first =
             first_byte_deadline_ns(channel.line, 0, frame, wait);
         longest =
@@ -342,6 +358,11 @@ private:
     RunEnd after_stall(Worker& stalled) noexcept;
     // The bounded stop of every end but a stall (DI 10, review M1).
     RunEnd finish(RunEnd end) noexcept;
+    // True when every worker has stopped and the command thread holds no
+    // order and no result for a retry, or `until` has passed (D-181).
+    bool stopped_and_answered(std::int64_t until) noexcept;
+    // A worker that did not stop within the stop's budget (D-181).
+    RunEnd overrun(Worker& stuck, RunEnd end) noexcept;
     // Waits for a signal up to `until`; true when a stop signal came.
     bool signalled(std::int64_t until) noexcept;
     void stop_all() noexcept;
@@ -1075,16 +1096,45 @@ RunEnd Driver::Impl::after_stall(Worker& stalled) noexcept {
     }
 }
 
-RunEnd Driver::Impl::finish(RunEnd end) noexcept {
-    // The command thread before the workers (DI 10): it posts what it
-    // holds and takes no new request.
+bool Driver::Impl::stopped_and_answered(std::int64_t until) noexcept {
+    // Every worker stopped, and each outcome it posted answered (or the
+    // budget spent retrying a full result queue; D-181).
+    return all_joined() && (!command_ || command_->held_by_workers() == 0 ||
+                            scada::monotonic_ns() >= until);
+}
+
+RunEnd Driver::Impl::overrun(Worker& stuck, RunEnd end) noexcept {
     if (command_) {
+        // What the workers answered is posted; an order the stuck worker
+        // holds stays unanswered (9.3; D-181).
         command_->stop();
+    }
+    log(LogLevel::ERROR, "channel did not stop",
+        {{"MESSAGE_ID", "driver-stop-overrun"},
+         {"CHANNEL", stuck.channel().name}});
+    if (logger_ != nullptr) {
+        // A flush that times out loses only records.
+        (void)logger_->flush(LOG_FLUSH_LIMIT);
+    }
+    joined_ = false;
+    return end == RunEnd::STOPPED ? RunEnd::STALLED : end;
+}
+
+RunEnd Driver::Impl::finish(RunEnd end) noexcept {
+    // DI 10 (D-181): the command thread first takes no new request and
+    // answers every order not started ABORTED; the workers then complete
+    // the orders they hold, each bounded by its deadline, while the command
+    // thread answers their outcomes; then it stops, before the detach.
+    if (command_) {
+        (void)command_->begin_stop();
     }
     stop_all();
     const std::int64_t until = add(scada::monotonic_ns(), STOP_BUDGET_NS);
     for (;;) {
-        if (all_joined()) {
+        if (stopped_and_answered(until)) {
+            if (command_) {
+                command_->stop();
+            }
             process_stopped();
             drain_logs();
             return end;
@@ -1102,15 +1152,7 @@ RunEnd Driver::Impl::finish(RunEnd end) noexcept {
             }
         }
         if (stuck != nullptr) {
-            log(LogLevel::ERROR, "channel did not stop",
-                {{"MESSAGE_ID", "driver-stop-overrun"},
-                 {"CHANNEL", stuck->channel().name}});
-            if (logger_ != nullptr) {
-                // A flush that times out loses only records.
-                (void)logger_->flush(LOG_FLUSH_LIMIT);
-            }
-            joined_ = false;
-            return end == RunEnd::STOPPED ? RunEnd::STALLED : end;
+            return overrun(*stuck, end);
         }
         if (ctx_ != nullptr) {
             // The heartbeat goes on until the workers are stopped; what it

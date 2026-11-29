@@ -37,6 +37,29 @@ namespace scada::driver {
 
 namespace {
 
+// The span of one write step (D-181): the transport's stop wake is off and
+// a close is abortive, from before its first byte until the step's end.
+class WriteSpan {
+public:
+    explicit WriteSpan(Transport& transport) noexcept
+        : transport_(&transport), wake_(transport.wake()) {
+        transport_->set_wake(-1);
+        transport_->abort_on_close(true);
+    }
+    ~WriteSpan() {
+        transport_->abort_on_close(false);
+        transport_->set_wake(wake_);
+    }
+    WriteSpan(const WriteSpan&) = delete;
+    WriteSpan& operator=(const WriteSpan&) = delete;
+    WriteSpan(WriteSpan&&) = delete;
+    WriteSpan& operator=(WriteSpan&&) = delete;
+
+private:
+    Transport* transport_;
+    int wake_;
+};
+
 constexpr std::size_t NOT_FOUND = std::numeric_limits<std::size_t>::max();
 constexpr std::int64_t NEVER_NS = std::numeric_limits<std::int64_t>::max();
 
@@ -57,19 +80,6 @@ Framing framing_for(TransportKind transport) noexcept {
             break;
     }
     return Framing::SERIAL;
-}
-
-// `base` plus `per_unit` times `units`, saturated.
-std::int64_t write_timeout(const FailureRules& rules,
-                           std::uint64_t units) noexcept {
-    constexpr std::int64_t MAX = std::numeric_limits<std::int64_t>::max();
-    const std::int64_t per =
-        std::max<std::int64_t>(rules.write_timeout_per_value_ns, 0);
-    const std::int64_t base = std::max<std::int64_t>(rules.write_timeout_ns, 0);
-    if (per > 0 && units > static_cast<std::uint64_t>((MAX - base) / per)) {
-        return MAX;
-    }
-    return base + (per * static_cast<std::int64_t>(units));
 }
 
 }  // namespace
@@ -388,6 +398,10 @@ StepEnd ChannelEngine::send_step(PendingOrder& pending, std::uint32_t step,
         order.expiry_ns) {
         return StepEnd::EXPIRED;
     }
+    // From the first byte to the answer or the deadline: no stop wake
+    // abandons the step, and a close in between is abortive (DI 10; the
+    // committee's MUST 2 and 6; D-181).
+    const WriteSpan span(*transport_);
     const IoStatus status =
         transport_->send(std::span(tx_).first(encoded.length));
     ++counts_.requests;
@@ -412,7 +426,7 @@ StepEnd ChannelEngine::send_step(PendingOrder& pending, std::uint32_t step,
     std::size_t frame_bytes = 0;
     const End end =
         wait_answer(request, sent, encoded.length, encoded.expected_max,
-                    write_timeout(device.failure, request.count), have,
+                    write_timeout_ns(device.failure, request.count), have,
                     frame_bytes, order.expiry_ns);
     switch (end) {
         case End::ANSWER:
@@ -454,6 +468,12 @@ StepEnd ChannelEngine::send_step(PendingOrder& pending, std::uint32_t step,
         return StepEnd::BROKEN;
     }
     return StepEnd::ANSWERED;
+}
+
+bool ChannelEngine::order_in_progress() const noexcept {
+    return std::any_of(
+        orders_.begin(), orders_.end(),
+        [](const PendingOrder& pending) { return pending.sent; });
 }
 
 void ChannelEngine::end_in_progress() noexcept {

@@ -37,6 +37,15 @@ Answer rejected(Reason reason) noexcept {
     return Answer{.status = SCADA_RESULT_REJECTED, .reason = reason};
 }
 
+// PENDING THE OWNER (D-181): the result of a write that a gateway answers
+// it cannot reach the unit (annex A, Modbus exception 0x0B, "gateway target
+// device failed to respond"). As the contract says now: REJECTED COMM_FAIL,
+// a result the contract marks "may retry". The owner decides before the
+// first slice that sends merges; this is the one place that changes.
+Answer unreachable_write() noexcept {
+    return rejected(Reason::COMM_FAIL);
+}
+
 Answer partial(std::uint32_t raw) noexcept {
     return Answer{.status = SCADA_RESULT_DEVICE_ERROR,
                   .reason = Reason::PARTIAL,
@@ -54,8 +63,7 @@ StepVerdict answered(std::uint32_t step, std::uint32_t steps,
         case Kind::BUSY:
             return StepVerdict{.answer = rejected(Reason::BUSY)};
         case Kind::UNREACHABLE:
-            // A gateway that cannot reach the unit: nothing reached it.
-            return StepVerdict{.answer = rejected(Reason::COMM_FAIL)};
+            return StepVerdict{.answer = unreachable_write()};
         case Kind::REFUSED:
             if (device_reason(decoded.reason)) {
                 return StepVerdict{

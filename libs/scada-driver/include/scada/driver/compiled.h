@@ -153,6 +153,9 @@ struct WriteList {
     std::uint8_t size = 0;
 };
 
+// Which of an output's lists an order sends (8.3; CompiledOutput).
+enum class OrderList : std::uint8_t { VALUE = 1, ON, OFF };
+
 // The most writes per day a point may allow (PR 193 S2; on #136): the
 // limiter keeps one time per write it allows in a day.
 inline constexpr std::uint32_t MAX_WRITES_PER_DAY = 100'000;
