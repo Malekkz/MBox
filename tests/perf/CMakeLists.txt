@@ -103,7 +103,7 @@ add_dependencies(scada-tag-huge-pages-root-test scada-tagd scada-sim)
 # set once the host has started.
 scada_add_test(scada-tagd-memory-perf-test KIND perf
   SOURCES tagd_memory_perf_test.cpp
-  DEPENDS scada::tag scada::tagd scada::service scada::test-support
+  DEPENDS scada::tag scada::tagd scada::sim scada::service scada::test-support
   ENVIRONMENT
     "SCADA_TAGD_COMMAND=${tagd_command}")
 target_include_directories(scada-tagd-memory-perf-test
