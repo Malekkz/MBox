@@ -12,8 +12,26 @@ namespace scada::driver {
 
 namespace {
 
-constexpr std::uint16_t REJECTED_FIRST = 10;  // UNKNOWN_TARGET (8.8)
-constexpr std::uint16_t REJECTED_LAST = 28;   // SELECTED (8.8)
+// The reasons of 8.8 a device can give for a refusal; every other one is
+// the framework's own (a check, a selection, the connection) and never
+// passes through from a protocol (the review of PR 210; D-180).
+bool device_reason(std::uint16_t reason) noexcept {
+    switch (static_cast<Reason>(reason)) {
+        case Reason::WRONG_CONTROL_MODEL:
+        case Reason::INVALID_VALUE:
+        case Reason::SELECT_FAILED:
+        case Reason::BUSY:
+        case Reason::REJECTED_INTERLOCK:
+        case Reason::REJECTED_SYNCHROCHECK:
+        case Reason::REJECTED_LOCAL:
+        case Reason::REJECTED_MODE:
+        case Reason::NOT_SUPPORTED:
+        case Reason::SELECT_EXPIRED:
+            return true;
+        default:
+            return false;
+    }
+}
 
 Answer rejected(Reason reason) noexcept {
     return Answer{.status = SCADA_RESULT_REJECTED, .reason = reason};
@@ -39,8 +57,7 @@ StepVerdict answered(std::uint32_t step, std::uint32_t steps,
             // A gateway that cannot reach the unit: nothing reached it.
             return StepVerdict{.answer = rejected(Reason::COMM_FAIL)};
         case Kind::REFUSED:
-            if (decoded.reason >= REJECTED_FIRST &&
-                decoded.reason <= REJECTED_LAST) {
+            if (device_reason(decoded.reason)) {
                 return StepVerdict{
                     .answer =
                         Answer{.status = SCADA_RESULT_REJECTED,

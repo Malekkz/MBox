@@ -58,8 +58,10 @@ struct StepVerdict {
 // The verdict of step `step` (from 0) of an order of `steps` that ended as
 // `end`, with `decoded` its answer's decode for ANSWERED (8.5, 8.7, 8.8):
 // - the first step: an answer as decoded (WRITE_OK, REJECTED BUSY,
-//   REFUSED with the protocol's reason and raw code, a reason outside
-//   REJECTED being DEVICE_ERROR, UNREACHABLE as COMM_FAIL); TIMEOUT
+//   REFUSED with the protocol's reason and raw code when it is a reason a
+//   device can give, DEVICE_ERROR DEVICE_FAULT for any other (a reason of
+//   the framework's own never passes through), UNREACHABLE as COMM_FAIL);
+//   TIMEOUT
 //   NO_RESPONSE when the write may have arrived (no answer, a partial send,
 //   a close after the send, a broken answer); COMM_FAIL when nothing left
 //   (a failed send, a reconnect); EXPIRED EXPIRED_BEFORE_SEND; NOT_SUPPORTED

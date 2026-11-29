@@ -62,8 +62,11 @@ EncodeResult encode_write(const TestDevice& unit, ChannelState& channel,
                           const Request& request, Attempt& attempt,
                           TxBuffer& out) noexcept {
     const std::size_t length = REQUEST_BYTES + (2 * request.count);
+    // A value wider than the step's units cannot be written whole (the
+    // review of PR 210): the unit's size is the protocol's to know.
     if (request.count == 0 || request.count > MAX_POINT_UNITS ||
-        out.bytes.size() < length) {
+        out.bytes.size() < length ||
+        attempt.write_width > UNIT_BITS * request.count) {
         return EncodeResult{};
     }
     attempt.transaction_id = channel.take_transaction_id() & TID_MASK;

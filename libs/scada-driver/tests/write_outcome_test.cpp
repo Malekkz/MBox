@@ -86,6 +86,37 @@ TEST(WriteOutcome, AFirstStepRefusedKeepsTheDevicesReasonAndCode) {
               of(SCADA_RESULT_DEVICE_ERROR, Reason::DEVICE_FAULT, 4));
 }
 
+TEST(WriteOutcome, OnlyAReasonADeviceCanGivePassesThrough) {
+    // The review of PR 210: a reason of the framework's own (a check, a
+    // selection, the connection) from a protocol is a device fault.
+    using Kind = DecodeResult::Kind;
+    for (const Reason reason :
+         {Reason::WRONG_CONTROL_MODEL, Reason::INVALID_VALUE,
+          Reason::SELECT_FAILED, Reason::BUSY, Reason::REJECTED_INTERLOCK,
+          Reason::REJECTED_SYNCHROCHECK, Reason::REJECTED_LOCAL,
+          Reason::REJECTED_MODE, Reason::NOT_SUPPORTED,
+          Reason::SELECT_EXPIRED}) {
+        const auto code = static_cast<std::uint16_t>(reason);
+        EXPECT_EQ(
+            judge_step(0, 1, StepEnd::ANSWERED, decoded(Kind::REFUSED, code, 3))
+                .answer,
+            of(SCADA_RESULT_REJECTED, reason, 3))
+            << code;
+    }
+    for (const Reason reason :
+         {Reason::UNKNOWN_TARGET, Reason::NOT_SELECTED,
+          Reason::ALREADY_SELECTED, Reason::SELECTION_MISMATCH,
+          Reason::CONFIG_MISMATCH, Reason::RATE_LIMITED, Reason::COMM_FAIL,
+          Reason::DEVICE_UNAVAILABLE, Reason::SELECTED}) {
+        const auto code = static_cast<std::uint16_t>(reason);
+        EXPECT_EQ(
+            judge_step(0, 1, StepEnd::ANSWERED, decoded(Kind::REFUSED, code, 3))
+                .answer,
+            of(SCADA_RESULT_DEVICE_ERROR, Reason::DEVICE_FAULT, 3))
+            << code;
+    }
+}
+
 TEST(WriteOutcome, AFirstStepDecodedAsNoWriteAnswerIsNoResponse) {
     using Kind = DecodeResult::Kind;
     // A decode a write never has: executed or not is unknown.
