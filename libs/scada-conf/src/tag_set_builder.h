@@ -2,9 +2,9 @@
 #define SCADA_CONF_SRC_TAG_SET_BUILDER_H
 
 // Stage 6: the tag set of a tree (configuration schemas contract 12, 10.10;
-// issue #101). Slice 101a builds the processes, owners and queues of 12.2
-// and 12.3 and the tags of 12.4; the generated tags of 12.5 are slice
-// 101b's.
+// issue #101): the processes, owners and queues of 12.2 and 12.3, the tags
+// of the tree of 12.4 and the generated tags of 12.5, and the map of
+// generated names.
 
 #include "scada/common/result.h"
 #include "scada/conf/diagnostic.h"

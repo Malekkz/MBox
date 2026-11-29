@@ -8,6 +8,8 @@ directory is one case:
 | `<case>/tree/` | The configuration tree, as it would be committed. |
 | `<case>/expected` | The diagnostics the tree must give, one per line, in the order of contract section 1.4: `<file>:<line>:<column>: <code>`. Lines that start with `#` are comments. A case whose list is empty is a valid tree with no warning. |
 | `<case>/expanded` | Optional, for a valid tree: its expanded devices and points (contract 14, test 6), one per line in the order of expansion: `<device>: {<keys>}`, then `<device>.<point>: {<keys>}`, values in flow style as their text. |
+| `<case>/tag-set` | Optional, for a valid tree: its tag set (contract 12; tests 1 and 13) on the corpus's fixed uid table, `scada-<process>` from uid 900 in the order of 12.2 (`../tag_set_cases.h`), one line per part, sorted: `heartbeat_check_ms`, then `process`, `owner`, `queue` and `tag` lines in the form of `tag_set_lines`. |
+| `<case>/config-hash` | Optional, for a valid tree: the `config_hash` of that tag set, 64 lower-case hexadecimal digits. |
 
 Errors are listed when the tree has any; otherwise its warnings. Messages are
 not pinned here; the unit tests check them.

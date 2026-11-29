@@ -132,6 +132,19 @@ inline Lines tag_set_lines(const scada::tag::TagSet& set) {
     return lines;
 }
 
+// `hash` in lower-case hexadecimal.
+inline std::string hex_of(const scada::tag::ConfigHash& hash) {
+    constexpr std::string_view DIGITS = "0123456789abcdef";
+    constexpr unsigned NIBBLE_BITS = 4;
+    constexpr unsigned NIBBLE_MASK = 0xF;
+    std::string text;
+    for (const std::uint8_t byte : hash) {
+        text.push_back(DIGITS.at(byte >> NIBBLE_BITS));
+        text.push_back(DIGITS.at(byte & NIBBLE_MASK));
+    }
+    return text;
+}
+
 // The lines of `lines` that start with `prefix`.
 inline Lines starting_with(const Lines& lines, std::string_view prefix) {
     Lines found;
