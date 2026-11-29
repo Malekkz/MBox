@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -105,6 +106,10 @@ public:
         if (name.starts_with(".tmp.alive.") && fail_alive_.load()) {
             return EIO;
         }
+        if (name.starts_with(".tmp.io.bin.")) {
+            std::unique_lock lock(mutex_);
+            released_.wait(lock, [this] { return !hang_retain_; });
+        }
         return system().create(dir_fd, name, out);
     }
     int rename(int dir_fd, const std::string& from,
@@ -142,6 +147,14 @@ public:
         clocks_ = std::move(clocks);
     }
     void fail_alive(bool fail) { fail_alive_.store(fail); }
+    // While set, a write of io's retain file waits in its create.
+    void hang_retain(bool hang) {
+        {
+            const std::scoped_lock lock(mutex_);
+            hang_retain_ = hang;
+        }
+        released_.notify_all();
+    }
     [[nodiscard]] std::vector<std::string> renamed() {
         const std::scoped_lock lock(mutex_);
         return renamed_;
@@ -154,6 +167,8 @@ private:
     std::vector<RetainClockSample> clocks_;
     std::vector<std::string> renamed_;
     std::atomic<bool> fail_alive_{false};
+    bool hang_retain_ = false;
+    std::condition_variable released_;
 };
 
 class AliveKeeper : public scada::tag::testing::AttachFixture {
@@ -673,6 +688,120 @@ TEST_F(AliveKeeper, AFailedWriteIsReportedOnceAndTriedAgainAPeriodLater) {
     report = round(now + (2 * MONO_PERIOD), at(2 * PERIOD));
     EXPECT_EQ(alive_failures(report), 0);
     EXPECT_EQ(stamp_of("tagd"), stamp_at(2 * PERIOD));
+}
+
+// Review of PR 209, item 8: the rules that had no test.
+
+// A stop at which the writer did not finish the owner files within its
+// bound does not stamp anything nor write the alive file.
+TEST_F(AliveKeeper, NoAliveWriteAtAStopWhoseOwnerFilesReachedTheBound) {
+    start(retained_set());
+    const Attached feeder = attached("io");
+    ASSERT_NE(feeder, nullptr);
+    static_cast<void>(round(scada::monotonic_ns(), at(1)));
+    std::uint32_t handle = SCADA_INVALID_HANDLE;
+    ASSERT_EQ(feeder->resolve("plant.level", handle), SCADA_OK);
+    scada_value value{};
+    value.type = SCADA_TYPE_UINT64;
+    value.quality = SCADA_QUALITY_GOOD;
+    value.value = LEVEL;
+    ASSERT_EQ(feeder->write(handle, value), SCADA_OK);
+    const std::size_t before = ops().renamed().size();
+    ops().hang_retain(true);
+    ops().set_clock(at(3));
+    const CheckReport report = host().flush_retained();
+    EXPECT_TRUE(report.retain_writer_bound_reached);
+    ops().hang_retain(false);
+    static_cast<void>(host().wait_retained_written());
+    const std::vector<std::string> renamed = ops().renamed();
+    // io.bin, once released; no alive file after it.
+    EXPECT_EQ(std::vector<std::string>(
+                  renamed.begin() + static_cast<std::ptrdiff_t>(before),
+                  renamed.end()),
+              std::vector<std::string>{"io.bin"});
+    EXPECT_EQ(stamp_of("io"), stamp_at(1));
+}
+
+// A refused alive file is reported at the first check, and the table
+// starts empty.
+TEST_F(AliveKeeper, ARefusedAliveFileIsReportedAtTheFirstCheck) {
+    {
+        std::ofstream damaged(retain_dir() / ".alive",
+                              std::ios::binary | std::ios::trunc);
+        damaged << "not an alive file";
+    }
+    start(retained_set());
+    const CheckReport report = round(scada::monotonic_ns(), at(1));
+    EXPECT_EQ(std::ranges::count_if(
+                  report.retain_problems,
+                  [](const RetainProblem& problem) {
+                      return problem.kind == RetainProblemKind::FILE_REJECTED &&
+                             problem.subject == ".alive";
+                  }),
+              1);
+    EXPECT_EQ(stamp_of("io"), std::nullopt);
+    EXPECT_EQ(stamp_of("tagd"), stamp_at(1));
+}
+
+// A `tags` region that was ready and then disappears, while the `proc`
+// region still reads alive: the process is no longer stamped.
+TEST_F(AliveKeeper, AReadyRegionThatDisappearsStopsTheStamps) {
+    write_values(stamp_at(0));
+    start(retained_set());
+    {
+        const Attached feeder = attached("io");
+        ASSERT_NE(feeder, nullptr);
+        static_cast<void>(round(scada::monotonic_ns(), at(1)));
+    }
+    ASSERT_EQ(stamp_of("io"), stamp_at(1));
+    const std::int64_t now = scada::monotonic_ns();
+    leave_as_killed("io", now);
+    std::filesystem::remove(generation_dir() / tags_region_name("io"));
+    static_cast<void>(round(now, at(AN_HOUR)));
+    EXPECT_EQ(stamp_of("io"), stamp_at(1));
+    EXPECT_EQ(stamp_of("tagd"), stamp_at(AN_HOUR));
+}
+
+// A process alive in a retired generation, its region ready there and
+// nothing restored BAD, is stamped with the clocks of the check.
+TEST_F(AliveKeeper, AProcessAliveInARetiredGenerationIsStamped) {
+    start(retained_set());
+    const Attached feeder = attached("io");
+    ASSERT_NE(feeder, nullptr);
+    static_cast<void>(round(scada::monotonic_ns(), at(1)));
+    stop_host();
+    TagSet changed = retained_set();
+    changed.tags.push_back(
+        {.name = "plant.extra", .owner = "io", .type = TagType::BOOL});
+    ops().set_clock(at(AN_HOUR));
+    start(changed);
+    ASSERT_EQ(host().generation(), 2U);
+    static_cast<void>(round(scada::monotonic_ns(), at(AN_HOUR + 1)));
+    const AliveFile file = on_disk();
+    ASSERT_NE(find_alive(file, "io"), nullptr);
+    EXPECT_EQ(find_alive(file, "io")->stamp, stamp_at(AN_HOUR + 1));
+    EXPECT_FALSE(find_alive(file, "io")->tripped);
+}
+
+// A process in a retired generation only is kept while that generation
+// is watched; it is dropped once no watched generation lists it.
+TEST_F(AliveKeeper, AProcessOnlyInARetiredGenerationIsKept) {
+    start(retained_set());
+    const Attached reader = attached("web");
+    ASSERT_NE(reader, nullptr);
+    static_cast<void>(round(scada::monotonic_ns(), at(1)));
+    ASSERT_EQ(stamp_of("web"), stamp_at(1));
+    stop_host();
+    TagSet changed = retained_set();
+    std::erase_if(changed.processes, [](const ProcessDefinition& process) {
+        return process.name == "web";
+    });
+    changed.queues.clear();  // each of them names web
+    start(changed);
+    ASSERT_EQ(host().generation(), 2U);
+    static_cast<void>(round(scada::monotonic_ns(), at(2)));
+    // web is still alive in generation 1: stamped there.
+    EXPECT_EQ(stamp_of("web"), stamp_at(2));
 }
 
 // Contract 1.2, section 3.4: the wait for the clock at the first start in
