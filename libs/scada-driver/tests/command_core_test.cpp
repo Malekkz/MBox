@@ -13,6 +13,7 @@
 #include "scada/driver/point_rules.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/tag_value.h"
+#include "scada/driver/write_conversion.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
 
@@ -23,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -95,11 +97,14 @@ public:
 };
 
 // One channel of `capacity` orders, one device: a FLOAT64 setpoint (raw
-// int16, gain 0.1), its output direct, and a read-only, polled point.
+// int16, gain 0.1), its output direct, and a read-only point, both polled
+// each second; the device's time-out is the default 1 s.
 CompiledConfig make_config(std::size_t capacity, WriteLimits limits) {
     CompiledChannel channel;
     channel.name = "c";
     channel.max_pending_writes = capacity;
+    channel.poll_groups.push_back(
+        CompiledPollGroup{.name = "fast", .period_ns = SECOND});
     CompiledDevice device;
     device.name = "pump";
     CompiledPoint speed;
@@ -509,6 +514,126 @@ TEST(CommandCore, AWriteNotExecutedKeepsTheReferenceOfAnotherInFlight) {
               code_of(Reason::INVALID_VALUE));
 }
 
+// Review NB1: the mark of an executed write is bounded. Here the bound is
+// the target's poll period (1 s) plus the device's time-out (1 s) after
+// the outcome is read. After it, the next GOOD readback is fresh.
+
+// The probes' first write: AUTO `value` from the GOOD 50 (1 s at 10/s),
+// executed, its outcome read at NOW.
+void executed(Rig& rig, double value) {
+    rated(rig);
+    rig.core.take(0, automatic(value), NOW, WALL);
+    ASSERT_TRUE(rig.answer_next(true, SCADA_RESULT_OK, Reason::NONE));
+    rig.core.collect(NOW, WALL);
+}
+
+void expect_refused_as_invalid(const Rig& rig, std::size_t posted) {
+    ASSERT_EQ(rig.results.posted.size(), posted);
+    EXPECT_EQ(rig.results.posted.back().second.protocol_error,
+              code_of(Reason::INVALID_VALUE));
+}
+
+TEST(CommandCore, AnOutsideChangeAfterAShownWriteResetsTheReference) {
+    // 55 executed and read back, no request between; then the device is
+    // set to 20 locally. An hour later 100 is a step of 80 from 20.
+    Rig rig(2);
+    executed(rig, 55.0);
+    rig.reads.target_reading = good_float(55.0);
+    rig.reads.target_reading = good_float(20.0);
+    rig.core.take(0, automatic(100.0), NOW + (3600 * SECOND), WALL);
+    expect_refused_as_invalid(rig, 2);
+    EXPECT_EQ(rig.core.in_flight(), 0U);
+}
+
+TEST(CommandCore, AnOutsideChangeAfterAWriteReadBackRoundedResetsTheReference) {
+    // 55.05 executed, read back as its raw step rounds it; 100 s later the
+    // device is set to 0 from outside: 55 is a step of 55 from 0.
+    Rig rig(2);
+    executed(rig, 55.05);
+    rig.reads.target_reading = good_float(55.1);
+    rig.reads.target_reading = good_float(0.0);
+    rig.core.take(0, automatic(55.0), NOW + (100 * SECOND), WALL);
+    expect_refused_as_invalid(rig, 2);
+}
+
+TEST(CommandCore, AWriteTheDeviceNeverShowsEndsAtItsBound) {
+    // 60 executed; the device clamps it to 58 and never shows 60. 100 s
+    // later 75 is a step of 17 from the 58, not of 15 from the 60.
+    Rig rig(2);
+    executed(rig, 60.0);
+    rig.reads.target_reading = good_float(58.0);
+    rig.core.take(0, automatic(75.0), NOW + (100 * SECOND), WALL);
+    expect_refused_as_invalid(rig, 2);
+}
+
+TEST(CommandCore, AReadbackBehindWithinTheBoundKeepsTheReference) {
+    // 55 executed; 1.5 s later, within the 2 s bound, the target still
+    // reads 50. 64 is a step of 9 from the 55 in 1.5 s (15 allowed), not
+    // of 14 from the 50 (10).
+    Rig rig(2);
+    executed(rig, 55.0);
+    rig.core.take(0, automatic(64.0), NOW + (3 * SECOND / 2), WALL);
+    EXPECT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+}
+
+// What 55.06 reads back as once the device holds it: the raw 551 through
+// the gain 0.1, 55.1, not the 55.06 asked for.
+double held_55_06() {
+    const ScaleRule scale{.gain = 0.1};
+    const std::optional<WriteValue> held =
+        to_raw_value(WriteRules{.tag_type = tag::TagType::FLOAT64,
+                                .raw_kind = RawKind::SIGNED,
+                                .raw_width = 16,
+                                .scale = &scale},
+                     float64_value(55.06));
+    EXPECT_TRUE(held.has_value());
+    return held ? held->written.f : 0.0;
+}
+
+TEST(CommandCore, AWriteReadBackAsTheDeviceHoldsItConfirmsTheReference) {
+    // The readback of 55.06 at 55.1 confirms it, and 100 s later 80 is a
+    // step from the reference (1000 allowed), not of 24.9 from the 55.1
+    // by the first-write rule (10).
+    Rig rig(2);
+    executed(rig, 55.06);
+    ASSERT_NE(held_55_06(), 55.06);
+    rig.reads.target_reading = good_float(held_55_06());
+    rig.core.take(0, automatic(80.0), NOW + (100 * SECOND), WALL);
+    EXPECT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+}
+
+TEST(CommandCore, AChangeAfterAConfirmedRoundedWriteIsAnOutsideChange) {
+    // 55.06 confirmed by its readback at 55.1, within the bound; then the
+    // target reads 40: a change from outside, so 45 is from 40 (1 s).
+    Rig rig(2);
+    executed(rig, 55.06);
+    rig.reads.target_reading = good_float(held_55_06());
+    rig.core.take(0, automatic(70.0), NOW + (SECOND / 100), WALL);
+    expect_refused_as_invalid(rig, 2);  // the rate; the readback seen
+    rig.reads.target_reading = good_float(40.0);
+    rig.core.take(0, automatic(45.0), NOW + (2 * SECOND / 100), WALL);
+    EXPECT_EQ(rig.results.posted.size(), 2U);
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+}
+
+TEST(CommandCore, AWriteNotExecutedAfterTheBoundResetsTheReference) {
+    // 55 executed; the target reads BAD, so nothing confirms or resets.
+    // 3 s later, past the bound, 60 is admitted and not executed: nothing
+    // holds the reference, and with the target BAD the first-write rule
+    // refuses 60.05.
+    Rig rig(2);
+    executed(rig, 55.0);
+    rig.reads.target_reading.value.quality = SCADA_QUALITY_BAD;
+    rig.core.take(0, automatic(60.0), NOW + (3 * SECOND), WALL);
+    ASSERT_TRUE(rig.answer_next(false));
+    rig.core.collect(NOW + (3 * SECOND), WALL);
+    rig.core.take(0, automatic(60.05), NOW + (3 * SECOND) + (SECOND / 100),
+                  WALL);
+    expect_refused_as_invalid(rig, 3);
+}
+
 // Review M2: a READ_NOW writes nothing, so its outcome leaves the output's
 // reference alone.
 TEST(CommandCore, AReadNowLeavesTheOutputsReference) {
@@ -586,6 +711,7 @@ bool holds(std::uint64_t epoch, const TagReading& mode,
            const TagReading& target, bool settling = false) {
     const RateReference reference{
         .accepted = {.value = float64_value(50.0), .at_ns = NOW},
+        .expected = float64_value(50.0),
         .epoch = 4,
         .mode_bits = 1};
     return reference_holds(reference, epoch, mode, target,

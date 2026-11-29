@@ -12,6 +12,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <utility>
@@ -46,13 +47,23 @@ std::optional<TagValue> good_value(const TagReading& reading,
     return std::nullopt;
 }
 
-// True when `target` reads GOOD with the reference's value: the readback
-// of its write has caught up (review M3).
+// True when `target` reads GOOD with the value the device holds after the
+// reference's write: its readback has caught up (reviews M3, NB1).
 bool shows(const RateReference& reference, const TagReading& target,
            tag::TagType type) noexcept {
     const std::optional<TagValue> now = good_value(target, type);
-    return now &&
-           compare_values(*now, reference.accepted.value) == ValueOrder::EQUAL;
+    return now && compare_values(*now, reference.expected) == ValueOrder::EQUAL;
+}
+
+std::int64_t saturated_sum(std::int64_t left, std::int64_t right) noexcept {
+    constexpr std::int64_t MAX = std::numeric_limits<std::int64_t>::max();
+    if (left < 0) {
+        left = 0;
+    }
+    if (right < 0) {
+        right = 0;
+    }
+    return left > MAX - right ? MAX : left + right;
 }
 
 std::size_t total_capacity(std::span<OrderLink* const> links) noexcept {
@@ -76,7 +87,7 @@ bool reference_holds(const RateReference& reference, std::uint64_t epoch,
     }
     const std::optional<TagValue> now = good_value(target, type);
     return !now || settling ||
-           compare_values(*now, reference.accepted.value) == ValueOrder::EQUAL;
+           compare_values(*now, reference.expected) == ValueOrder::EQUAL;
 }
 
 CommandCore::CommandCore(const CompiledConfig& config,
@@ -128,7 +139,20 @@ std::size_t CommandCore::output_index(const TargetRef& target) const noexcept {
     return first_output_[target.channel][target.device] + target.output;
 }
 
-CommandCore::Resolved CommandCore::resolve(const TargetRef& target) noexcept {
+std::int64_t CommandCore::readback_bound(
+    const TargetRef& target) const noexcept {
+    const CompiledChannel& channel = config_->channels[target.channel];
+    const CompiledDevice& device = channel.devices[target.device];
+    const CompiledPoint& point = device.points[target.point];
+    std::int64_t period_ns = 0;
+    if (point.poll_group && *point.poll_group < channel.poll_groups.size()) {
+        period_ns = channel.poll_groups[*point.poll_group].period_ns;
+    }
+    return saturated_sum(period_ns, device.failure.timeout_ns);
+}
+
+CommandCore::Resolved CommandCore::resolve(const TargetRef& target,
+                                           std::int64_t now_ns) noexcept {
     Resolved found{};
     if (target.channel >= config_->channels.size() ||
         target.channel >= links_.size()) {
@@ -166,8 +190,10 @@ CommandCore::Resolved CommandCore::resolve(const TargetRef& target) noexcept {
     }
     const tag::TagType type = found.check.point->rules.tag_type;
     const TagReading readback = once_.target(output);
+    const bool settling =
+        pending_[index] > 0 || awaiting_readback(*reference, now_ns);
     if (!reference_holds(*reference, found.epoch, once_.mode(output), readback,
-                         type, pending_[index] > 0 || reference->unconfirmed)) {
+                         type, settling)) {
         reference.reset();  // the first-write rule applies (D-150)
         return found;
     }
@@ -186,7 +212,7 @@ void CommandCore::take(std::size_t source, const scada_write_request& request,
     const auto found = targets_.find(request.target_handle);
     if (found != targets_.end()) {
         target = found->second;
-        resolved = resolve(target);
+        resolved = resolve(target, now_ns);
     }
     const CheckOutcome outcome =
         check_request(request, resolved.check, once_, now_ns);
@@ -213,14 +239,20 @@ void CommandCore::take(std::size_t source, const scada_write_request& request,
         // What the checks saw, read once (S5).
         // An executed write not shown yet stays unshown under the new
         // value: the device may still be on its way to it (M3).
+        // Its bound stays too (NB1).
         const std::size_t index = output_index(target);
         std::optional<RateReference>& reference = references_[index];
         const bool unconfirmed = reference && reference->unconfirmed;
+        const std::int64_t until =
+            reference ? reference->unconfirmed_until_ns : 0;
+        const bool converted = resolved.output->kind == OutputKind::SETPOINT;
         reference = RateReference{
             .accepted = {.value = outcome.requested, .at_ns = now_ns},
+            .expected = converted ? outcome.value.written : outcome.requested,
             .epoch = resolved.epoch,
             .mode_bits = once_.mode(*resolved.output).value.value,
-            .unconfirmed = unconfirmed};
+            .unconfirmed = unconfirmed,
+            .unconfirmed_until_ns = until};
         ++pending_[index];
     }
 }
@@ -261,17 +293,17 @@ bool CommandCore::dispatch(std::size_t source,
     return true;
 }
 
-void CommandCore::collect(std::int64_t /*now_ns*/,
-                          std::int64_t wall_ns) noexcept {
+void CommandCore::collect(std::int64_t now_ns, std::int64_t wall_ns) noexcept {
     Outcome outcome{};
     for (OrderLink* link : links_) {
         while (link->take_outcome(outcome)) {
-            end(outcome, wall_ns);
+            end(outcome, now_ns, wall_ns);
         }
     }
 }
 
-void CommandCore::end(const Outcome& outcome, std::int64_t wall_ns) noexcept {
+void CommandCore::end(const Outcome& outcome, std::int64_t now_ns,
+                      std::int64_t wall_ns) noexcept {
     if (outcome.slot >= slots_.size()) {
         return;  // no slot of ours: a broken worker; nothing to answer
     }
@@ -289,7 +321,7 @@ void CommandCore::end(const Outcome& outcome, std::int64_t wall_ns) noexcept {
             slot.limiter->release(slot.expiry_ns);
         }
     }
-    settle(slot, outcome.sent && outcome.status == SCADA_RESULT_OK);
+    settle(slot, outcome.sent && outcome.status == SCADA_RESULT_OK, now_ns);
     answer(slot.source, slot.request_id, slot.expiry_ns,
            Answer{.status = outcome.status,
                   .reason = static_cast<Reason>(outcome.reason),
@@ -297,7 +329,8 @@ void CommandCore::end(const Outcome& outcome, std::int64_t wall_ns) noexcept {
            wall_ns);
 }
 
-void CommandCore::settle(const Slot& slot, bool executed) noexcept {
+void CommandCore::settle(const Slot& slot, bool executed,
+                         std::int64_t now_ns) noexcept {
     if (slot.output == NO_OUTPUT) {
         return;  // a READ_NOW: no output, no reference (review M2)
     }
@@ -312,14 +345,18 @@ void CommandCore::settle(const Slot& slot, bool executed) noexcept {
         return;
     }
     if (executed) {
-        // The device has it, or soon will: the readback may lag (M3).
+        // The device has it, or soon will: the readback may lag (M3), by
+        // one poll and one exchange at most (NB1). Read here, the outcome
+        // is no earlier than this.
         reference->unconfirmed = true;
+        reference->unconfirmed_until_ns =
+            saturated_sum(now_ns, readback_bound(written));
         return;
     }
     // A write not executed leaves the reference at what the device had:
     // the first-write rule again (D-150), unless another order of the
     // output may still execute, or an executed write is not shown yet.
-    if (pending_[index] == 0 && !reference->unconfirmed) {
+    if (pending_[index] == 0 && !awaiting_readback(*reference, now_ns)) {
         reference.reset();
     }
 }
@@ -342,7 +379,7 @@ void CommandCore::abandon(std::int64_t now_ns, std::int64_t wall_ns) noexcept {
         if (slot.limiter != nullptr) {
             slot.limiter->release(slot.expiry_ns);  // nothing was sent
         }
-        settle(slot, false);
+        settle(slot, false, now_ns);
         answer(slot.source, slot.request_id, slot.expiry_ns,
                Answer{.status = SCADA_RESULT_ABORTED,
                       .reason = Reason::NOT_STARTED},

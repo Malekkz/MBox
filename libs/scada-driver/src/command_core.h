@@ -71,21 +71,39 @@ inline constexpr std::size_t RETRY_CAPACITY = 4096;
 // value written from outside, resets it to the first-write rule.
 struct RateReference {
     AcceptedValue accepted{};
+    // What the target reads when the device holds the write: the raw value
+    // sent, read back through the point's scaling (`WriteValue::written`;
+    // the request itself for a kind written by its encoding). The readback
+    // is compared with it, not with the request (review NB1).
+    TagValue expected{};
     std::uint64_t epoch = 0;      // the device's (DeviceView)
     std::uint64_t mode_bits = 0;  // the mode tag's value
     // A write of it was executed (sent, answered OK) and the target has
-    // not read GOOD with its value since (review M3).
+    // not read GOOD with `expected` since (review M3), until
+    // `unconfirmed_until_ns` (monotonic) at most: the outcome's time, plus
+    // the target's poll period, plus the device's time-out (review NB1).
+    // After it the next GOOD readback is fresh: equal confirms, another
+    // value is a change from outside.
     bool unconfirmed = false;
+    std::int64_t unconfirmed_until_ns = 0;
 };
+
+// True while an executed write of `reference` may still be on its way to
+// the target at `now_ns` (review NB1): marked, and the mark not past.
+[[nodiscard]] inline bool awaiting_readback(const RateReference& reference,
+                                            std::int64_t now_ns) noexcept {
+    return reference.unconfirmed && now_ns <= reference.unconfirmed_until_ns;
+}
 
 // True while `reference` still holds (D-151; the 6a-2 requirement of the
 // PR 193 delta check): the device's epoch has not moved (no restart, no
 // lost connection, no other change of its state), the mode tag reads the
-// value it read then, and the target does not read GOOD with another value.
-// A target that is not GOOD says nothing of a change and keeps it. While
-// `settling` (an order of the output in flight, or an executed write the
-// target has not shown yet), another GOOD value is a readback that has not
-// caught up, not a change from outside, and keeps it too (review M3).
+// value it read then, and the target does not read GOOD with a value other
+// than `reference.expected`. A target that is not GOOD says nothing of a
+// change and keeps it. While `settling` (an order of the output in flight,
+// or an executed write the target has not shown yet, within its bound),
+// another GOOD value is a readback that has not caught up, not a change
+// from outside, and keeps it too (reviews M3, NB1).
 [[nodiscard]] bool reference_holds(const RateReference& reference,
                                    std::uint64_t epoch, const TagReading& mode,
                                    const TagReading& target, tag::TagType type,
@@ -153,7 +171,8 @@ public:
     void take(std::size_t source, const scada_write_request& request,
               std::int64_t now_ns, std::int64_t wall_ns) noexcept;
 
-    // Every outcome the workers posted: each ends its order.
+    // Every outcome the workers posted: each ends its order, `now_ns` its
+    // time (monotonic) for the bound of an executed write's readback.
     void collect(std::int64_t now_ns, std::int64_t wall_ns) noexcept;
 
     // Posts again the results held for a retry; drops and counts those
@@ -221,9 +240,15 @@ private:
         const TargetRef& target) const noexcept;
     [[nodiscard]] std::size_t output_index(
         const TargetRef& target) const noexcept;
-    // The resolved target of a request, with its reference checked; reads
-    // through `once_`.
-    [[nodiscard]] Resolved resolve(const TargetRef& target) noexcept;
+    // The resolved target of a request at `now_ns`, with its reference
+    // checked; reads through `once_`.
+    [[nodiscard]] Resolved resolve(const TargetRef& target,
+                                   std::int64_t now_ns) noexcept;
+    // How long after its outcome an executed write of `target` may take to
+    // read back (review NB1): the target's poll period (0 for a point never
+    // polled) and the device's time-out, saturated.
+    [[nodiscard]] std::int64_t readback_bound(
+        const TargetRef& target) const noexcept;
     void answer(std::size_t source, std::uint64_t request_id,
                 std::int64_t expiry_ns, const Answer& given,
                 std::int64_t wall_ns) noexcept;
@@ -240,11 +265,13 @@ private:
                                 const TargetRef& target, std::uint32_t output,
                                 const CheckOutcome& outcome,
                                 WriteLimiter* limiter) noexcept;
-    void end(const Outcome& outcome, std::int64_t wall_ns) noexcept;
-    // The order of `slot` is over: one fewer in flight for its output,
-    // and its reference reset when `executed` is false and nothing else
-    // holds it (D-151, review M3).
-    void settle(const Slot& slot, bool executed) noexcept;
+    void end(const Outcome& outcome, std::int64_t now_ns,
+             std::int64_t wall_ns) noexcept;
+    // The order of `slot` is over at `now_ns`: one fewer in flight for its
+    // output; an executed write marks the reference until its readback's
+    // bound, and one not executed resets it when nothing else holds it
+    // (D-151, reviews M3, NB1).
+    void settle(const Slot& slot, bool executed, std::int64_t now_ns) noexcept;
 
     const CompiledConfig* config_;
     std::vector<OrderLink*> links_;
