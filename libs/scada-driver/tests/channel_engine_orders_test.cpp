@@ -15,6 +15,7 @@
 #include "scada/driver/plan.h"
 #include "scada/driver/timing.h"
 #include "scada/tag/scada_tag.h"
+#include "scada/tag/types.h"
 #include "sim_transport.h"
 #include "test_protocol.h"
 
@@ -573,6 +574,181 @@ TEST(EngineOrders,
     EXPECT_EQ(tags.point(0, 0).value, 2);  // read after the write
 }
 
+// True when, from `from` on, unit `unit` has read its chain's first
+// request (register 0) and not yet its second (register 100).
+bool chain_started(const SimBus& bus, std::size_t from, std::uint8_t unit) {
+    bool open = false;
+    for (const LoggedRequest& request : std::span(bus.log()).subspan(from)) {
+        if (!request.write && request.unit_id == unit) {
+            open = request.first == 0 || (open && request.first != 100);
+        }
+    }
+    return open;
+}
+
+bool is_write(const LoggedRequest& request) {
+    return request.write;
+}
+
+// The first read of `unit` at register `first` in `log`.
+std::span<const LoggedRequest>::iterator find_read(
+    std::span<const LoggedRequest> log, std::uint8_t unit,
+    std::uint32_t first) {
+    return std::find_if(log.begin(), log.end(),
+                        [unit, first](const LoggedRequest& request) {
+                            return !request.write && request.unit_id == unit &&
+                                   request.first == first;
+                        });
+}
+
+// Devices 0 (unit 1) and 2 (unit 3) each read a point and its companion
+// in two chained requests, 50 ms apart by their units' pacing; device 1
+// (unit 2) has an output whose feedback is on device 0.
+CompiledChannel two_paced_chains() {
+    const Pacing paced{.min_request_interval_ns = 50 * MILLISECOND};
+    const std::vector<PointSpec> chained{{.first = 0, .companions = {1}},
+                                         {.first = 100}};
+    CompiledChannel channel = make_channel(
+        {{.name = "a", .unit_id = 1, .points = chained, .pacing = paced},
+         {.name = "b", .unit_id = 2, .points = adjacent(0, 1, 2)},
+         {.name = "c", .unit_id = 3, .points = chained, .pacing = paced}},
+        ReadRules{.max_units = 4});
+    channel.devices[1].outputs.push_back(
+        CompiledOutput{.name = "b.out",
+                       .point = 0,
+                       .value = list_of_writes(2, 1),
+                       .feedback_device = 0});
+    return channel;
+}
+
+// True when `log` has a write before a read of `unit` at `first`.
+bool write_before_read(std::span<const LoggedRequest> log, std::uint8_t unit,
+                       std::uint32_t first) {
+    const auto write = std::find_if(log.begin(), log.end(), is_write);
+    const auto read = find_read(log, unit, first);
+    return write != log.end() && read != log.end() && write < read;
+}
+
+TEST(EngineOrders, AChainOfAnotherUnitIsPublishedWhole) {
+    // The delta check of PR 210, B1 (5.5, P9): devices 0 (unit 1) and 2
+    // (unit 3) each read a point and its companion in two chained requests,
+    // 50 ms apart by their units' pacing, so that both chains are in
+    // progress at once. An order to device 1 (unit 2), whose output's
+    // feedback is on device 0, goes between: it drops the chain on unit 1
+    // and not the one on unit 3, which is published whole, the point with
+    // its companion, never the companion alone.
+    const CompiledChannel channel = two_paced_chains();
+    SimBus bus = bus_of(3);
+    SimClock clock;
+    SimTransport transport(bus, clock, LATENCY);
+    RecordingTags tags;
+    const TestProtocol protocol;
+    Host host;
+    ChannelEngine engine(channel, protocol, transport, clock, tags);
+    engine.set_order_host(host);
+    (void)run_engine(engine, clock, SECOND);
+    ASSERT_EQ(engine.failures().state(1), DeviceStatus::RUNNING);
+    // Step until both chains have read their first request (register 0)
+    // and neither its second (register 100).
+    const std::size_t seen = bus.log().size();
+    ASSERT_TRUE(step_until(engine, clock, 3 * SECOND, [&] {
+        return chain_started(bus, seen, 1) && chain_started(bus, seen, 3);
+    }));
+    const int point = tags.point(2, 0).writes;
+    const int companion = tags.point(2, 1).writes;
+    const std::size_t at_order = bus.log().size();
+    engine.add_order(
+        EngineOrder{.ticket = 1,
+                    .expiry_ns = clock.monotonic_ns() + (10 * SECOND),
+                    .device = 1,
+                    .width = 16});
+    // Unit 3's second request, and its chain's publication.
+    (void)step_until(engine, clock, 5 * SECOND, [&] {
+        return tags.point(2, 1).writes != companion ||
+               tags.point(2, 0).writes != point;
+    });
+    ASSERT_EQ(host.ends.size(), 1U);
+    const auto log = std::span(bus.log()).subspan(at_order);
+    // The order went between unit 3's two requests.
+    EXPECT_TRUE(write_before_read(log, 3, 100));
+    EXPECT_EQ(tags.point(2, 1).writes, companion + 1);
+    EXPECT_EQ(tags.point(2, 0).writes, point + 1);  // with its companion
+    host.expect_once_each();
+}
+
+TEST(EngineOrders, ADroppedChainWhoseRestartFailsPublishesNothingOld) {
+    // The delta check of PR 210, B1: the worker drops what it held of a
+    // chain the order dropped. Device 0 (unit 1) reads a point (register
+    // 0) and its companion (register 100) in two chained requests; after
+    // the first, an order to device 1 (unit 2), whose output's feedback is
+    // on device 0, goes between, and register 0 no longer answers. The
+    // chain read again fails at its first request: the value read before
+    // the write is never published after it.
+    CompiledChannel channel = make_channel(
+        {{.name = "a",
+          .unit_id = 1,
+          .points = {{.first = 0, .companions = {1}}, {.first = 100}}},
+         {.name = "b", .unit_id = 2, .points = adjacent(0, 1, 2)}},
+        ReadRules{.max_units = 4});
+    channel.devices[1].outputs.push_back(
+        CompiledOutput{.name = "b.out",
+                       .point = 0,
+                       .value = list_of_writes(2, 1),
+                       .feedback_device = 0});
+    SimBus bus = bus_of(2);
+    bus.set(1, 0, 0, 1);
+    SimClock clock;
+    SimTransport transport(bus, clock, LATENCY);
+    RecordingTags tags;
+    const TestProtocol protocol;
+    Host host;
+    ChannelEngine engine(channel, protocol, transport, clock, tags);
+    engine.set_order_host(host);
+    (void)run_engine(engine, clock, SECOND);
+    ASSERT_EQ(engine.failures().state(1), DeviceStatus::RUNNING);
+    // Step until the chain's first request (unit 1, register 0) is read.
+    const std::size_t seen = bus.log().size();
+    ASSERT_TRUE(step_until(engine, clock, 3 * SECOND, [&] {
+        const auto log = std::span(bus.log()).subspan(seen);
+        return std::any_of(log.begin(), log.end(),
+                           [](const LoggedRequest& request) {
+                               return !request.write && request.unit_id == 1 &&
+                                      request.first == 0;
+                           });
+    }));
+    bus.set(1, 0, 0, 2);
+    bus.silent_from(1, 0, 0);
+    const int before = tags.point(0, 0).writes;
+    const std::size_t at_order = bus.log().size();
+    const std::size_t written = tags.history().size();
+    engine.add_order(
+        EngineOrder{.ticket = 1,
+                    .expiry_ns = clock.monotonic_ns() + (10 * SECOND),
+                    .device = 1,
+                    .width = 16});
+    // The chain read again: its companion's request after the write.
+    ASSERT_TRUE(step_until(engine, clock, 5 * SECOND, [&] {
+        const auto log = std::span(bus.log()).subspan(at_order);
+        return std::any_of(log.begin(), log.end(),
+                           [](const LoggedRequest& request) {
+                               return !request.write && request.unit_id == 1 &&
+                                      request.first == 100;
+                           });
+    }));
+    (void)run_engine(engine, clock, clock.monotonic_ns() + MILLISECOND);
+    ASSERT_EQ(host.ends.size(), 1U);
+    EXPECT_GT(tags.point(0, 0).writes, before);
+    const auto after = std::span(tags.history()).subspan(written);
+    EXPECT_TRUE(std::none_of(after.begin(), after.end(),
+                             [](const RecordingTags::Logged& logged) {
+                                 return logged.device == 0 &&
+                                        logged.point == 0 &&
+                                        logged.written.quality ==
+                                            tag::Quality::GOOD;
+                             }))
+        << "the value read before the write was published after it";
+}
+
 // --- The review of PR 210 --------------------------------------------------
 
 TEST(EngineOrders, AListInProgressAtACloseEndsOncePartial) {
@@ -735,6 +911,50 @@ TEST(EngineOrders, AWritesAnswerIsAValidAnswer) {
     // Third connect: right after the third write's close.
     EXPECT_LT(connects[2] - rig.host.ends[2].last_sent_ns,
               rig.channel.connection.reconnect_min_ns);
+}
+
+TEST(EngineOrders, AWritesAnswerEmptiesTheRunOfTimeOuts) {
+    // The delta check of PR 210, S1 (7.3): on `tcp`, the reads of unit 1
+    // stop being answered and add to the run of consecutive time-outs; the
+    // answer to a write on unit 2 (polled every 10 s) is a valid answer and
+    // empties the run.
+    CompiledChannel channel =
+        make_channel({{.name = "a", .unit_id = 1, .points = adjacent(0, 1, 0)},
+                      {.name = "b", .unit_id = 2, .points = adjacent(0, 1, 2)}},
+                     ReadRules{.max_units = 4});
+    channel.transport = TransportKind::TCP;
+    channel.devices[0].failure.timeout_ns = 100 * MILLISECOND;
+    channel.devices[1].outputs.push_back(CompiledOutput{
+        .name = "b.out", .point = 0, .value = list_of_writes(2, 1)});
+    SimBus bus = bus_of(2);
+    SimClock clock;
+    SimTransport transport(bus, clock, LATENCY);
+    RecordingTags tags;
+    const TestProtocol protocol;
+    Host host;
+    ChannelEngine engine(channel, protocol, transport, clock, tags);
+    engine.set_order_host(host);
+    (void)run_engine(engine, clock, SECOND);
+    ASSERT_EQ(engine.failures().state(1), DeviceStatus::RUNNING);
+    bus.silent_from(1, 0, 0);
+    ASSERT_TRUE(
+        step_until(engine, clock, clock.monotonic_ns() + (5 * SECOND),
+                   [&] { return engine.failures().timeout_run() >= 1; }));
+    std::uint32_t run = UINT32_MAX;
+    host.on_end = [&](const OrderEnd& /*end*/) {
+        run = engine.failures().timeout_run();
+    };
+    engine.add_order(
+        EngineOrder{.ticket = 1,
+                    .expiry_ns = clock.monotonic_ns() + (10 * SECOND),
+                    .device = 1,
+                    .width = 16});
+    (void)step_until(engine, clock, clock.monotonic_ns() + (5 * SECOND),
+                     [&] { return !host.ends.empty(); });
+    ASSERT_EQ(host.ends.size(), 1U);
+    EXPECT_EQ(host.ends[0].answer, of(SCADA_RESULT_OK, Reason::NONE));
+    EXPECT_EQ(run, 0U);
+    host.expect_once_each();
 }
 
 TEST(EngineOrders, SteadyWritesStarveNoChainOfAnotherUnit) {

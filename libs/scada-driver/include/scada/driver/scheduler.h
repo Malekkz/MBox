@@ -97,9 +97,13 @@ struct Choice {
     // write is published after it as the readback of its target or its
     // feedback (#104, the 6b precondition). Chains on other units go on, so
     // that steady writes starve no other unit. `chain_device` is the first
-    // device whose chain was dropped.
+    // device whose chain was dropped; `feedback_device` the order's
+    // feedback device, which with `device` says which units
+    // (Scheduler::chain_dropped_on).
     bool chain_dropped = false;
     std::uint32_t chain_device = 0;
+    // NOLINTNEXTLINE(readability-redundant-member-init): designated initializers may omit it (-Wmissing-field-initializers)
+    std::optional<std::uint32_t> feedback_device{};
     // A PROBE that opens one whole normal poll cycle of its device, for a
     // device whose plan has no probe request (the lead's ruling R8): its
     // samples are published as a poll's; the cycle goes on only if the
@@ -158,6 +162,13 @@ public:
     // (R7). `now_ns` is the monotonic clock: never negative, never going
     // back. Never allocates.
     SCADA_RT Choice take(std::int64_t now_ns) noexcept;
+
+    // True when the order step `choice`, one with `chain_dropped`, dropped
+    // the chain of device `other` if it had one: `other` is on the order's
+    // unit or its feedback's. The worker drops what it holds of exactly
+    // these devices' chains (D-180).
+    SCADA_RT [[nodiscard]] bool chain_dropped_on(
+        const Choice& choice, std::uint32_t other) const noexcept;
 
     // The last choice of `take` was not sent (an order step expired, an
     // encode failed): the pacing is as before it. A poll or keep-alive is

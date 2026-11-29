@@ -566,6 +566,20 @@ void ChannelEngine::cut_chain(std::uint32_t device, bool more) noexcept {
     drop_chain(run);
 }
 
+void ChannelEngine::drop_order_chains(const Choice& choice) noexcept {
+    // Exactly the chains the scheduler dropped (D-180): each publishes
+    // nothing. A chain on another unit goes on, and what it holds is kept,
+    // so that it is published whole or not at all (5.5).
+    if (!choice.chain_dropped) {
+        return;
+    }
+    for (std::uint32_t device = 0; device < devices_.size(); ++device) {
+        if (scheduler_.chain_dropped_on(choice, device)) {
+            drop_chain(devices_[device]);
+        }
+    }
+}
+
 void ChannelEngine::drop_chain(DeviceRun& run) noexcept {
     run.chain.clear();
     run.chain_overflow = false;
@@ -858,13 +872,7 @@ ChannelEngine::Scan ChannelEngine::scan(const Request& request,
 }
 
 void ChannelEngine::exchange(const Choice& choice) noexcept {
-    if (choice.chain_dropped) {
-        // The scheduler dropped every chain of the channel (D-180): each
-        // publishes nothing.
-        for (DeviceRun& run : devices_) {
-            drop_chain(run);
-        }
-    }
+    drop_order_chains(choice);
     DecodeResult decoded;
     const End end = attempt(choice, decoded);
     const std::int64_t now = clock_->monotonic_ns();

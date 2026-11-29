@@ -540,6 +540,13 @@ bool Scheduler::on_order_units(
             unit == devices_[*feedback].unit);
 }
 
+bool Scheduler::chain_dropped_on(const Choice& choice,
+                                 std::uint32_t other) const noexcept {
+    return choice.chain_dropped && other < devices_.size() &&
+           choice.device < devices_.size() &&
+           on_order_units(other, choice.device, choice.feedback_device);
+}
+
 bool Scheduler::drop_chains(std::uint32_t device,
                             std::optional<std::uint32_t> feedback,
                             std::uint32_t& chain_device) noexcept {
@@ -562,7 +569,8 @@ Choice Scheduler::take_order_step(std::uint32_t device,
     Choice choice{.kind = Choice::Kind::ORDER,
                   .device = device,
                   .order = run.order.id,
-                  .step = run.order_step};
+                  .step = run.order_step,
+                  .feedback_device = run.order.feedback_device};
     // D2: no order step between the requests of a chain, an identity
     // cycle's included (D-147), on its unit or its feedback's (D-180).
     const std::optional<std::uint32_t> feedback = run.order.feedback_device;

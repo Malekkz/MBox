@@ -789,6 +789,34 @@ TEST(Scheduling, AnOrderLeavesAChainOnAnUnrelatedUnit) {
     EXPECT_EQ(next_read_of(scheduler, channel, 0, 2 * MILLISECOND), 100U);
 }
 
+TEST(Scheduling, AnOrderSaysWhichDevicesChainsItDropped) {
+    // D-180 (the delta check of PR 210, B1): an order to device 1 (unit 8)
+    // whose feedback is on device 0 (unit 7) drops unit 7's chain; it
+    // names devices 0 and 1, and not device 2 (unit 9), whose chain the
+    // worker keeps.
+    const CompiledChannel channel = make_channel(
+        {{.name = "a",
+          .unit_id = 7,
+          .points = {{.first = 0, .companions = {1}}, {.first = 100}}},
+         {.name = "b", .unit_id = 8, .points = adjacent(50, 1, SLOW)},
+         {.name = "c", .unit_id = 9, .points = adjacent(0, 1, SLOW)}},
+        ReadRules{.max_units = 4});
+    Scheduler scheduler(channel, 4, 0);
+    ASSERT_EQ(scheduler.take(0).device, 0U);
+    ASSERT_TRUE(scheduler.add_order(
+        OrderTicket{.id = 1, .device = 1, .feedback_device = 0}));
+    const Choice order = scheduler.take(MILLISECOND);
+    ASSERT_EQ(order.kind, Choice::Kind::ORDER);
+    ASSERT_TRUE(order.chain_dropped);
+    EXPECT_TRUE(scheduler.chain_dropped_on(order, 0));
+    EXPECT_TRUE(scheduler.chain_dropped_on(order, 1));
+    EXPECT_FALSE(scheduler.chain_dropped_on(order, 2));
+    EXPECT_FALSE(scheduler.chain_dropped_on(order, 3));  // no such device
+    Choice none = order;
+    none.chain_dropped = false;
+    EXPECT_FALSE(scheduler.chain_dropped_on(none, 0));
+}
+
 TEST(Scheduling, DevicesWithoutAUnitKeyAreUnitsOfTheirOwn) {
     // E3: two devices built without a unit key do not share pacing.
     CompiledChannel channel =

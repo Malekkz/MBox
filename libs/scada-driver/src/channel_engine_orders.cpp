@@ -282,12 +282,7 @@ void ChannelEngine::after_write(StepEnd end, bool lost,
 }
 
 void ChannelEngine::run_order(const Choice& choice) noexcept {
-    if (choice.chain_dropped) {
-        // The chains the scheduler dropped (D-180): each publishes nothing.
-        for (DeviceRun& run : devices_) {
-            drop_chain(run);
-        }
-    }
+    drop_order_chains(choice);
     const std::size_t index = find_order(choice.order);
     if (index == NOT_FOUND || host_ == nullptr) {
         (void)scheduler_.not_sent();  // not ours: nothing to send
