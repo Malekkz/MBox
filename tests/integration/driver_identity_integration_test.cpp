@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -414,9 +415,25 @@ TEST_F(UnitRestarts, ABurstLargerThanTheQueueLosesNoCount) {
     const std::uint64_t sum = restarts(DEVICES, 1);
     ASSERT_EQ(sum, DEVICES) << driver.err();
     EXPECT_TRUE(logs(driver, R"(log records dropped: the queue was full)"));
+    // The summaries go one limit period after the first record (D-148),
+    // and the records beyond the queue in batches of a queue, one batch at
+    // each wake of the worker, at most a third of the channel's stall limit
+    // apart: 3 s here (1 s connect time-out, DI 2.6), so 1 s (#194). That
+    // is 13 s from the burst; the fixture's limit covers a slow runner on
+    // top of it. A record the log sink refused never comes (D-148), so
+    // the child's pipes are grown (child_process.h): a pipe of one page
+    // that the test does not read while it reads the tags held the sink
+    // up past its 100 ms and lost counts.
+    constexpr std::chrono::milliseconds LIMIT_PERIOD{10'000};
+    constexpr std::chrono::milliseconds WORKER_WAKE{1'000};
+    constexpr std::size_t BATCHES = (DEVICES - QUEUE + QUEUE - 1) / QUEUE;
+    constexpr std::chrono::milliseconds DUE =
+        LIMIT_PERIOD + (static_cast<long>(BATCHES) * WORKER_WAKE);
     EXPECT_TRUE(driver.wait_for_error(
         [&](std::string_view err) { return restart_counts(err) >= sum; },
-        WAIT_LIMIT))
+        DUE + WAIT_LIMIT))
+        << "counts " << restart_counts(driver.err()) << " of " << sum
+        << " (a count short is a record the log sink refused, D-148)\n"
         << driver.err();
     EXPECT_TRUE(stops_cleanly(driver));
     EXPECT_EQ(restart_counts(driver.err()), sum);
