@@ -44,6 +44,9 @@ struct FailureRules {
     // `write_timeout`: the compile step gives it `timeout`'s value when it
     // is not set (CS 4.11).
     std::int64_t write_timeout_ns = DEFAULT_TIMEOUT_NS;
+    // `write_timeout_per_value` (CS 4.11): added to `write_timeout` for
+    // each protocol unit a write carries; 0 by default.
+    std::int64_t write_timeout_per_value_ns = 0;
     std::uint8_t retries = 2;
     std::uint8_t busy_retries = 3;
     std::uint8_t demote_after = 3;

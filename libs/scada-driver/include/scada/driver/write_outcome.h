@@ -45,6 +45,7 @@ enum class StepEnd : std::uint8_t {
     EXPIRED,       // the request expired before this step (8.7, check 11)
     NOT_ENCODED,   // the protocol cannot encode this step
     RECONNECT,     // the order was ended by a new connection (8.6 rule 3)
+    CLAIM_LOST,    // the stop took the order first: nothing sent, no end
 };
 
 // What a step's end means for its order. `next`: the order goes on to its

@@ -263,6 +263,11 @@ ChannelEngine::ChannelEngine(const CompiledChannel& channel,
     sink_storage_.resize(std::max(request_points, device_points));
     batch_.reserve(device_points);
     companions_.reserve(companions);
+    // The order path builds nothing: its Requests, its queue and the list
+    // of orders a reconnect ends are made here (D-180).
+    build_writes();
+    orders_.reserve(channel.max_pending_writes);
+    ended_.resize(channel.devices.size());
 }
 
 void ChannelEngine::seed_point(std::uint32_t device, std::uint32_t point,
@@ -290,7 +295,8 @@ std::int64_t ChannelEngine::step() noexcept {
         apply_loss(CloseReason::NOT_RESUMED);
     }
     if (!connected_) {
-        std::int64_t next = std::min(try_connect(now), stale_due);
+        std::int64_t next =
+            std::min({try_connect(now), stale_due, expire_unconnected(now)});
         if (own_close_) {
             next = std::min(next, later(own_deadline, 1));
         }
@@ -314,9 +320,9 @@ std::int64_t ChannelEngine::step() noexcept {
         case Choice::Kind::WAIT:
             return std::min(choice.wake_ns, stale_due);
         case Choice::Kind::ORDER:
-            // Orders come with the command slices; none is added yet.
-            (void)scheduler_.not_sent();
-            return now;
+            run_order(choice);
+            publish_states();
+            return clock_->monotonic_ns();
         case Choice::Kind::IDENTITY:
         case Choice::Kind::POLL:
         case Choice::Kind::KEEPALIVE:
@@ -406,7 +412,7 @@ std::int64_t ChannelEngine::try_connect(std::int64_t now_ns) noexcept {
             std::fill(run.rests.begin(), run.rests.end(), RequestRest{});
             run.any_resting = false;
         }
-        scheduler_.reconnect();
+        end_reconnected(scheduler_.reconnect(ended_));
         sync_scheduler();
         publish_states();
         return now;
@@ -449,7 +455,7 @@ void ChannelEngine::apply_loss(CloseReason reason) noexcept {
     ++counts_.losses;
     note_channel_event(ChannelEvent::LOST, reason);
     failures_.lost();
-    scheduler_.reconnect();
+    end_reconnected(scheduler_.reconnect(ended_));
     for (DeviceRun& run : devices_) {
         drop_chain(run);
         run.attempts = 0;

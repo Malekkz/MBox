@@ -10,10 +10,13 @@
 // into tag writes through the processing of contract 5 (process_sample),
 // with STALE checked at every transaction boundary (7.5).
 //
-// Orders (writes, select and operate, READ_NOW) come with the command
-// slices; this engine sends none yet. Identity checks and device restarts
-// (7.6) come with slice 5b-2. The counts behind the system tags (11.1) are
-// kept here and published by the worker (D-146).
+// Orders: the engine executes writes (8.3 to 8.7; D-180) that the worker
+// adds, each an output's list of writes run as an exclusive sequence, and
+// ends each through the worker's OrderHost; select and operate (slice 7)
+// and READ_NOW (6b-3) are still to come. Identity checks and device
+// restarts (7.6) are here (D-147). The counts behind the system tags (11.1)
+// are kept here and published by the worker (D-146). Review by a person:
+// the order path is command handling.
 
 #include "scada/common/realtime.h"
 #include "scada/common/status.h"
@@ -28,6 +31,7 @@
 #include "scada/driver/scheduler.h"
 #include "scada/driver/tag_value.h"
 #include "scada/driver/transport.h"
+#include "scada/driver/write_outcome.h"
 
 #include <array>
 #include <cstddef>
@@ -64,6 +68,58 @@ public:
     // connect blocks wakes its readers here. Called only from the exchange,
     // which is not real-time (DI 2.5). A sink without the tag ignores it.
     virtual void channel_link(ChannelLink /*link*/) noexcept {}
+};
+
+// Which of an output's lists an order sends (8.3; CompiledOutput).
+enum class OrderList : std::uint8_t { VALUE = 1, ON, OFF };
+
+// An order the worker hands the engine (8.1; D-180): its target output, the
+// list it sends and the raw value its VALUE steps carry (8.4), the
+// request's expiry, and the device's epoch that check 8 read.
+struct EngineOrder {
+    std::uint64_t ticket = 0;    // unique among the orders of the channel
+    std::int64_t expiry_ns = 0;  // monotonic
+    std::uint64_t epoch = 0;
+    std::uint64_t pattern = 0;  // `width` bits
+    std::uint32_t device = 0;
+    std::uint32_t output = 0;  // an index into the device's outputs
+    OrderList list = OrderList::VALUE;
+    std::uint8_t width = 0;
+};
+
+// How an order ended: its result, whether a first byte of it was sent and
+// when, and when its last step was sent (monotonic): the write limits
+// count at the first byte (8.9), a readback is fresh after the last (#104;
+// D-180).
+struct OrderEnd {
+    std::uint64_t ticket = 0;
+    Answer answer{};
+    std::int64_t first_sent_ns = 0;
+    std::int64_t last_sent_ns = 0;
+    bool sent = false;
+};
+
+// The worker's side of the orders (D-180). Called on the worker's thread
+// only, never waiting.
+class OrderHost {
+public:
+    OrderHost() = default;
+    virtual ~OrderHost() = default;
+    OrderHost(const OrderHost&) = delete;
+    OrderHost& operator=(const OrderHost&) = delete;
+    OrderHost(OrderHost&&) = delete;
+    OrderHost& operator=(OrderHost&&) = delete;
+
+    // The epoch of `device` as the worker publishes it (DeviceView).
+    SCADA_RT [[nodiscard]] virtual std::uint64_t epoch(
+        std::uint32_t device) const noexcept = 0;
+    // Claims order `ticket` right before its first byte, or before its end
+    // when nothing of it is sent. False when the stop took it first: then
+    // nothing of it is sent, and it is not ended.
+    SCADA_RT [[nodiscard]] virtual bool claim(
+        std::uint64_t ticket) noexcept = 0;
+    // The end of a claimed order, once.
+    SCADA_RT virtual void ended(const OrderEnd& end) noexcept = 0;
 };
 
 // Counts of the engine, for the diagnostics of 11.1 and for the tests.
@@ -183,6 +239,18 @@ public:
 
     [[nodiscard]] Status status() const noexcept { return status_; }
 
+    // Where orders end; before the first `add_order`. Borrowed.
+    void set_order_host(OrderHost& host) noexcept { host_ = &host; }
+
+    // Queues an order to run in its turn (6.2). One that cannot run is
+    // ended at once through the host, nothing sent: an output or device
+    // out of range or a list that is empty, REJECTED NOT_SUPPORTED;
+    // `max_pending_writes` already queued, REJECTED BUSY (2.4). Never
+    // allocates. Needs the host.
+    SCADA_RT void add_order(const EngineOrder& order) noexcept;
+    // Orders queued or in progress.
+    [[nodiscard]] std::size_t orders() const noexcept { return orders_.size(); }
+
     // One transaction boundary: checks staleness, applies the rules of a
     // lost connection when a close's `connect_timeout` has passed, connects
     // when due, learns of a peer's close, or takes the next choice and runs
@@ -255,6 +323,40 @@ private:
 
     // What the bytes received so far are.
     enum class Scan : std::uint8_t { MORE = 1, COMPLETE, BROKEN };
+
+    // An order queued or in progress (D-180): what it asked, and what of it
+    // was sent and when.
+    struct PendingOrder {
+        EngineOrder order{};
+        std::int64_t first_sent_ns = 0;
+        std::int64_t last_sent_ns = 0;
+        std::uint32_t steps = 0;
+        bool sent = false;
+    };
+    // The WRITE Requests of an output's lists (OrderList order), built at
+    // start from its WriteSteps: the order path builds none (D-180).
+    struct OutputWrites {
+        std::array<std::vector<Request>, 3> lists;
+    };
+
+    // The order path (channel_engine_orders.cpp; D-180).
+    void build_writes() noexcept;
+    [[nodiscard]] const WriteList* list_of(
+        const EngineOrder& order) const noexcept;
+    void run_order(const Choice& choice) noexcept;
+    // Sends step `step` of `pending` and waits for its answer; how it ended.
+    StepEnd send_step(PendingOrder& pending, std::uint32_t step,
+                      DecodeResult& decoded) noexcept;
+    // Ends orders_[index] with `answer` through the host, and forgets it.
+    void finish_order(std::size_t index, const Answer& answer) noexcept;
+    // An order ended before its first byte: claimed, then ended unsent.
+    void refuse_order(std::size_t index, const Answer& answer) noexcept;
+    [[nodiscard]] std::size_t find_order(std::uint64_t ticket) const noexcept;
+    // The orders a new connection ended in progress (8.6 rule 3).
+    void end_reconnected(std::size_t count) noexcept;
+    // Orders that expire while there is no connection: COMM_FAIL, nothing
+    // sent (conformance test 41). The next expiry, or NEVER.
+    std::int64_t expire_unconnected(std::int64_t now_ns) noexcept;
 
     struct PointRun {
         PointState state;
@@ -452,6 +554,10 @@ private:
     std::vector<std::byte> tx_;
     std::vector<std::byte> rx_;
     std::vector<DeliveredSample> sink_storage_;
+    std::vector<std::vector<OutputWrites>> writes_;  // per device, output
+    std::vector<PendingOrder> orders_;  // reserved to max_pending_writes
+    std::vector<std::uint64_t> ended_;  // reserved to the device count
+    OrderHost* host_ = nullptr;
     std::size_t sink_count_ = 0;          // samples of the last decoded answer
     std::vector<DeliveredSample> batch_;  // samples processed together
     std::vector<CompanionInput> companions_;

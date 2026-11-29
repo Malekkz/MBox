@@ -116,6 +116,7 @@ StepVerdict judge_step(std::uint32_t step, std::uint32_t steps, StepEnd end,
                                                 .reason = Reason::NO_RESPONSE}};
         case StepEnd::SEND_FAILED:
         case StepEnd::RECONNECT:
+        case StepEnd::CLAIM_LOST:  // never posted: the stop answers it
             return StepVerdict{.answer = rejected(Reason::COMM_FAIL)};
         case StepEnd::EXPIRED:
             return StepVerdict{
