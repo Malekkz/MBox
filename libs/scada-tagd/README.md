@@ -84,7 +84,7 @@ process. The executable in `services/scada-tagd` only calls it.
   more (`<owner>.bin` for an owner no `tag-set.json` lists); a damaged file
   that is logged as `retain file ignored` blocks it too and is removed the
   same way.
-- The alive file (contract 1.2, section 12; decision D-150): `.alive` in
+- The alive file (contract 1.2, section 12; decision D-171): `.alive` in
   the retain directory holds, for each process, the clocks at the start of
   the last check that found it alive with its `tags` regions ready, and
   TRIPPED while a region of one of its owners holds a value restored BAD
@@ -142,7 +142,7 @@ the standard error stream.
 | `the retain directory is not usable` | CRITICAL, at the start, which then fails | `DIRECTORY`, `STATUS`, `DETAIL` |
 | `retain files not all read for moved tags` | ERROR, once per start: the retain directory could not be listed, or holds more than 1,023 other owners' files, so the values of tags that moved to an owner that has not attached cannot all be found. Files of owners that are gone are kept, and it is tried again at every check | `SUBJECT`, `DETAIL` |
 | `retain_now change reached the disk late` | WARNING, once per owner until a later change is on disk within 1 s: from the check before the one that saw a `retain_now` change to the end of the write that carried it took more than 1,000 ms. Causes: a slow write (with the writes queued before it, more than the 200 ms budget), or a check that came late or ran long. At risk: a power loss in that time restores the mode or control authority from before the change. A write that hangs in `fsync` is reported only when it ends (D-62) | `SUBJECT` (owner), `DETAIL` (the time) |
-| `alive file not written` | WARNING, once until a write succeeds: the alive file could not be written; tried again 60 s later (D-150) | `SUBJECT` (`.alive`), `DETAIL` (with the failures since start) |
+| `alive file not written` | WARNING, once until a write succeeds: the alive file could not be written; tried again 60 s later (D-171) | `SUBJECT` (`.alive`), `DETAIL` (with the failures since start) |
 | `clock synchronised` | NOTICE, at the start: the clock came within the wait (contract 3.4) | `WAITED_MS` |
 | `clock not synchronised at start` | WARNING, at the start: the wait for the clock ran out; values with an age bound from another boot restore BAD (contract 3.4) | `WAITED_MS`, `DETAIL` |
 | `removed the retain file of an owner that is gone` | NOTICE | `FILE` |
@@ -156,7 +156,7 @@ the standard error stream.
 ### Message IDs
 
 The liveness and retain records carry a fixed journald `MESSAGE_ID` as their
-last field (decisions D-47, D-59, D-150), so that they can be found without matching
+last field (decisions D-47, D-59, D-171), so that they can be found without matching
 the text:
 
 | Message | `MESSAGE_ID` |
@@ -207,7 +207,7 @@ before the first check. A reused generation keeps what the previous
 
 - Contract: `docs/contracts/tag-database.md`, version 1.2, sections 3, 3.4,
   5, 9.2, 9.5, 10, 11.1, 11.3 and 12; decisions D-27, D-36, D-38, D-46,
-  D-47, D-49, D-51, D-53, D-54, D-59 and D-150 in
+  D-47, D-49, D-51, D-53, D-54, D-59 and D-171 in
   `docs/decisions.md`.
 - Public header: `include/scada/tagd/tagd.h`, namespace `scada::tagd`:
   `run(args, out, err)` is the whole command.

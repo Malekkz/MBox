@@ -239,7 +239,7 @@ void RetainWriter::run(const std::stop_token& stop) {
         const std::vector<std::string> removals = std::move(removals_);
         removals_.clear();
         std::optional<decltype(waiting_)::node_type> job;
-        // Decision D-150: the alive file only when no retain file waits.
+        // Decision D-171: the alive file only when no retain file waits.
         std::optional<AliveFile> alive;
         if (removals.empty() && !waiting_.empty()) {
             job = waiting_.extract(waiting_.begin());
@@ -312,7 +312,7 @@ RetainKeeper::RetainKeeper(Key /*key*/, Fd directory, std::uint32_t tagd_uid,
       config_hash_(config_hash) {
     if (directory_.valid()) {
         writer_ = std::make_unique<RetainWriter>(directory_.get(), ops);
-        // Decision D-150: the stamps of the previous run are carried until
+        // Decision D-171: the stamps of the previous run are carried until
         // their processes are seen alive. A file that cannot be read starts
         // an empty table; the processes then fall back to the age of their
         // retain files.
@@ -558,7 +558,7 @@ bool RetainKeeper::read_owner(const Watched& watched,
     // Restored values this keeper does not have as they are on file.
     std::vector<RetainedTag> restored_tags;
     std::vector<RecordCopy> restored_copies;
-    // Decision D-150: the tags whose record is BAD with RESTORED.
+    // Decision D-171: the tags whose record is BAD with RESTORED.
     std::vector<std::string_view> restored_bad;
     for (const RetainedTag& tag : owner.tags) {
         const std::size_t offset =
@@ -1379,7 +1379,7 @@ void RetainKeeper::keep_alive(std::int64_t now_mono_ns,
                               const RetainClockSample& sample,
                               std::span<const std::string> alive) {
     alive_last_check_.clear();
-    // Decision D-150: a process is stamped only once every `tags` region of
+    // Decision D-171: a process is stamped only once every `tags` region of
     // its owners with RETAIN tags is ready, so that the stamp of a process
     // that is restoring cannot come before its restore read the file.
     const auto ready = [this](std::string_view process, bool& tripped) {
@@ -1434,7 +1434,7 @@ void RetainKeeper::stamp_retired(std::int64_t now_mono_ns,
                                  const RetainClockSample& sample,
                                  std::span<const std::string> alive) {
     // A process still alive in a retired generation is alive (decision
-    // D-150); what its owners hold there is not judged, so TRIPPED stays.
+    // D-171); what its owners hold there is not judged, so TRIPPED stays.
     for (const std::unique_ptr<Watched>& watched : retired_) {
         for (WatchedProcess& process : watched->processes) {
             if (std::ranges::find(alive, process.region.process) !=
@@ -1453,7 +1453,7 @@ void RetainKeeper::stamp_retired(std::int64_t now_mono_ns,
 }
 
 void RetainKeeper::submit_alive(std::int64_t now_mono_ns) {
-    // Decision D-150: a process that is in no watched generation is
+    // Decision D-171: a process that is in no watched generation is
     // dropped; the others are kept, also those not yet seen alive.
     alive_.keep_only([this](std::string_view process) {
         const auto listed = [process](const Watched& watched) {
@@ -1482,7 +1482,7 @@ void RetainKeeper::note_alive_done(const RetainWriter::Done& done,
         alive_failing_ = false;
         return;
     }
-    // Decision D-150: never fatal; tried again a period after the last
+    // Decision D-171: never fatal; tried again a period after the last
     // hand-over, and reported once until a write succeeds.
     alive_.failed();
     ++alive_failures_;
@@ -1541,7 +1541,7 @@ void RetainKeeper::flush(CheckReport& report) {
     }
     wait_bounded(report);
     collect(now, report);
-    // Decision D-150: after the owner files.
+    // Decision D-171: after the owner files.
     stamp_at_stop(now, report);
     // Review E2 of #93: the names that fit one log value, and the count.
     std::string unsaved;

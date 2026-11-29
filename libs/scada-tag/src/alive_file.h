@@ -2,7 +2,7 @@
 #define SCADA_TAG_ALIVE_FILE_H
 
 // The alive file `<retain_dir>/.alive` (docs/contracts/tag-database.md,
-// contract 1.2, section 12; decision D-150): for each process, when
+// contract 1.2, section 12; decision D-171): for each process, when
 // scada-tagd last saw it alive, so that the age a retain age bound judges
 // is the time the process was not running. scada-tagd writes it; the
 // library reads it at attach. It is outside input to everyone who reads it.
@@ -136,7 +136,7 @@ struct AliveFile {
 // is at most one period older than the truth.
 inline constexpr std::int64_t ALIVE_PERIOD_NS = 60'000'000'000;
 
-// What scada-tagd knows of the alive file it writes (decision D-150): the
+// What scada-tagd knows of the alive file it writes (decision D-171): the
 // entries it carried from the file it found at start and those of the
 // processes it has seen alive since. Not thread-safe; used from the main
 // loop of scada-tagd.

@@ -1,0 +1,6 @@
+template: counted
+protocol: modbus
+params:
+  inputs: { type: int, min: 1, max: 32 }
+points:
+  - { name: count, address: { table: holding, register: inputs, type: uint16 } }

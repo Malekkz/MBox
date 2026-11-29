@@ -1,0 +1,3 @@
+template: loop_b
+extends: loop_a
+protocol: modbus

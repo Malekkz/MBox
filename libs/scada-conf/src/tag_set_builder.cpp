@@ -1,0 +1,923 @@
+// Stage 6, slice 101a: processes (12.2), owners and queues (12.3) and the
+// tags of the tree (12.4). Decision D-161.
+
+#include "tag_set_builder.h"
+
+#include "scada/common/result.h"
+#include "scada/common/status.h"
+#include "scada/conf/diagnostic.h"
+#include "scada/conf/expand.h"
+#include "scada/conf/node.h"
+#include "scada/conf/references.h"
+#include "scada/conf/scalar.h"
+#include "scada/conf/tag_set.h"
+#include "scada/conf/tree.h"
+#include "scada/tag/handle.h"
+#include "scada/tag/tag_set.h"
+#include "scada/tag/types.h"
+#include "short_names.h"
+#include "tag_names.h"
+#include "tree_reader.h"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <initializer_list>
+#include <map>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace scada::conf {
+
+namespace {
+
+using detail::Reader;
+using detail::Reporter;
+using scada::tag::TagType;
+
+constexpr std::uint16_t CF_TOO_MANY_DEVICES = 1002;
+constexpr std::uint16_t CF_OWNER_RING = 1003;
+constexpr std::uint16_t CF_NAME_TOO_LONG = 1004;
+constexpr std::uint16_t CF_SERVICE_USER = 1005;
+constexpr std::uint16_t CF_SHORT_NAME_TWICE = 1006;
+constexpr std::uint16_t CF_TOO_MANY_QUEUES = 1007;
+constexpr std::uint16_t CF_TOO_MANY_OWNERS = 1008;
+constexpr std::uint16_t CF_TOO_MANY_COMMAND_QUEUES = 1009;
+constexpr std::uint16_t CF_RETAIN_NOW_CHECK = 1010;
+constexpr std::uint16_t CF_TAG_SET = 1011;
+constexpr std::uint16_t CF_RESERVED_TASK = 1014;
+
+// 12.2: the processes always in the tag set, in the order of the table.
+constexpr std::array<std::string_view, 7> ALWAYS = {
+    "tagd", "control", "cmd", "alarm", "hist", "api", "audit"};
+// The processes that are REALTIME in phase 2 (12.2).
+constexpr std::array<std::string_view, 2> REALTIME = {"control", "io"};
+constexpr std::string_view IO_PROTOCOL = "io";
+constexpr std::string_view IO_SCAN_OWNER = "io.scan";
+constexpr std::string_view SERVICE_PREFIX = "scada-";
+
+// 9.1: the tasks without control/tasks.yaml; `normal`, the default task.
+constexpr std::array<std::string_view, 3> DEFAULT_TASKS = {"fast", "normal",
+                                                           "slow"};
+constexpr std::string_view DEFAULT_TASK = "normal";
+// 12.3: the task name whose queues would be those of `scada-cmd`.
+constexpr std::string_view CMD = "cmd";
+
+// Section 3: the defaults of `limits` and `data_plane`.
+constexpr std::int64_t DEFAULT_MAX_DEVICES = 1000;
+constexpr std::int64_t DEFAULT_MAX_CHANNELS = 300;
+constexpr std::uint32_t DEFAULT_QUEUE_CAPACITY = 1024;
+
+// 12.3: a ring of at least four times its owner's tags.
+constexpr std::size_t RING_PER_TAG = 4;
+constexpr std::size_t MIN_RING_PER_TAG = 2;
+// Tag database contract 14: the tags of one owner, half the largest ring.
+constexpr std::size_t MAX_OWNER_TAGS =
+    scada::tag::MAX_CHANGE_RING_CAPACITY / MIN_RING_PER_TAG;
+// Tag database contract 8.4: one wait set of 127 sources, one of which is
+// not a command queue.
+constexpr std::size_t MAX_COMMAND_QUEUES = 126;
+
+// A node of a Document, where an error is placed.
+struct Place {
+    const Document* document = nullptr;
+    NodeId node = 0;
+};
+
+// A channel of the expanded tree, in its order.
+struct Channel {
+    std::string_view name;
+    std::string_view protocol;
+    Place place;  // its `name`
+    std::string owner;
+    std::size_t devices = 0;
+    bool has_point = false;
+    std::optional<std::uint32_t> ring;  // its `change_ring_capacity`
+    Place ring_place;
+};
+
+// An owner and what decides its ring.
+struct Owner {
+    std::string process;
+    // A process owner, made without tags (12.3).
+    bool always = false;
+    std::size_t tags = 0;
+    std::optional<std::uint32_t> ring;  // a channel's override
+    Place place;                        // its channel's name, or nothing
+    Place ring_place;
+};
+
+// `name` as written to a tag set: an owner, queue or process.
+[[nodiscard]] std::string process_of(std::string_view protocol) {
+    return protocol == IO_PROTOCOL ? std::string(IO_PROTOCOL)
+                                   : "drv-" + std::string(protocol);
+}
+
+[[nodiscard]] std::optional<TagType> tag_type_of(std::string_view type) {
+    static constexpr std::array<std::pair<std::string_view, TagType>, 5> TYPES =
+        {{{"bool", TagType::BOOL},
+          {"int64", TagType::INT64},
+          {"uint64", TagType::UINT64},
+          {"float64", TagType::FLOAT64},
+          {"string", TagType::STRING}}};
+    for (const auto& [text, type_of] : TYPES) {
+        if (text == type) {
+            return type_of;
+        }
+    }
+    return std::nullopt;
+}
+
+// The integer text of a scalar the schema checked, or nothing.
+[[nodiscard]] std::optional<std::int64_t> integer_of(std::string_view text) {
+    const std::optional<Integer> value = parse_integer(text);
+    return value ? as_int64(*value) : std::nullopt;
+}
+
+// 12.3: the next power of two of at least four times `tags`, at least
+// 1,024 and at most 1,048,576.
+[[nodiscard]] std::uint32_t computed_ring(std::size_t tags) {
+    const std::uint64_t wanted =
+        std::max<std::uint64_t>(std::uint64_t{tags} * RING_PER_TAG,
+                                scada::tag::MIN_CHANGE_RING_CAPACITY);
+    if (wanted >= scada::tag::MAX_CHANGE_RING_CAPACITY) {
+        return scada::tag::MAX_CHANGE_RING_CAPACITY;
+    }
+    return static_cast<std::uint32_t>(std::bit_ceil(wanted));
+}
+
+class Builder {
+public:
+    Builder(const TagNames& tags, const ExpandedTree& tree,
+            std::span<const CheckedFile> files, const Users& users,
+            Diagnostics& diagnostics, ShortNamers namers)
+        : names_(tags),
+          files_(files),
+          users_(users),
+          expanded_(tree.document),
+          reporter_(tree, diagnostics),
+          diagnostics_(&diagnostics),
+          namers_(std::move(namers)) {
+        if (!namers_.channel) {
+            namers_.channel = channel_short_name;
+        }
+        if (!namers_.task) {
+            namers_.task = task_short_name;
+        }
+    }
+
+    // The Builder points into the tree and the files: not copied, not moved.
+    Builder(const Builder&) = delete;
+    Builder& operator=(const Builder&) = delete;
+    Builder(Builder&&) = delete;
+    Builder& operator=(Builder&&) = delete;
+    ~Builder() = default;
+
+    Result<std::optional<BuiltTagSet>> run() {
+        const std::size_t errors_before = diagnostics_->error_count();
+        find_system();
+        read_data_plane();
+        read_tasks();
+        read_programs();
+        read_channels();
+        const Status processes = make_processes();
+        if (!processes.ok()) {
+            return processes;
+        }
+        make_process_owners();
+        make_point_tags();
+        make_file_tags();
+        make_owners();
+        make_queues();
+        check_counts();
+        check_retain_now();
+        reporter_.flush();
+        if (diagnostics_->error_count() > errors_before) {
+            return std::optional<BuiltTagSet>();
+        }
+        std::string detail;
+        const Status valid = scada::tag::validate(set_, detail);
+        if (!valid.ok()) {
+            error_at_system({}, CF_TAG_SET, "tag set: " + detail);
+            return std::optional<BuiltTagSet>();
+        }
+        BuiltTagSet built{.tag_set = std::move(set_), .config_hash = {}};
+        if (!users_.is_offline()) {
+            Result<scada::tag::ConfigHash> hash =
+                scada::tag::config_hash(built.tag_set, detail);
+            if (!hash.ok()) {
+                // validate accepted the same set: a defect of this software.
+                return Status(StatusCode::INTERNAL,
+                              "config_hash refused a valid tag set");
+            }
+            built.config_hash = hash.value();
+        }
+        return std::optional<BuiltTagSet>(std::move(built));
+    }
+
+private:
+    // --- system.yaml (section 3) -------------------------------------------
+
+    void find_system() {
+        for (const CheckedFile& file : files_) {
+            if (file.source->path_class.type == FileType::SYSTEM) {
+                system_ = file.document;
+                return;
+            }
+        }
+    }
+
+    // The node at `path` of system.yaml, or its root, or nothing.
+    [[nodiscard]] Place system_place(
+        std::initializer_list<std::string_view> path) const {
+        if (system_ == nullptr) {
+            return {};
+        }
+        const Reader reader(*system_);
+        NodeId node = system_->root();
+        for (const std::string_view key : path) {
+            const std::optional<NodeId> next = reader.child(node, key);
+            if (!next) {
+                return Place{.document = system_, .node = system_->root()};
+            }
+            node = *next;
+        }
+        return Place{.document = system_, .node = node};
+    }
+
+    // The integer at `path` of system.yaml, or nothing.
+    [[nodiscard]] std::optional<std::int64_t> system_integer(
+        std::initializer_list<std::string_view> path) const {
+        if (system_ == nullptr) {
+            return std::nullopt;
+        }
+        const Reader reader(*system_);
+        NodeId node = system_->root();
+        for (const std::string_view key : path) {
+            const std::optional<NodeId> next = reader.child(node, key);
+            if (!next) {
+                return std::nullopt;
+            }
+            node = *next;
+        }
+        if (system_->kind(node) != NodeKind::SCALAR) {
+            return std::nullopt;
+        }
+        return integer_of(system_->text(node));
+    }
+
+    void read_data_plane() {
+        set_.heartbeat_check_ms = static_cast<std::uint32_t>(
+            system_integer({"data_plane", "heartbeat_check_ms"})
+                .value_or(scada::tag::DEFAULT_HEARTBEAT_CHECK_MS));
+        event_capacity_ = static_cast<std::uint32_t>(
+            system_integer({"data_plane", "event_queue_capacity"})
+                .value_or(DEFAULT_QUEUE_CAPACITY));
+        command_capacity_ = static_cast<std::uint32_t>(
+            system_integer({"data_plane", "command_queue_capacity"})
+                .value_or(DEFAULT_QUEUE_CAPACITY));
+    }
+
+    // --- Tasks and programs (9.1, 9.2) -------------------------------------
+
+    void read_tasks() {
+        const CheckedFile* tasks_file = nullptr;
+        for (const CheckedFile& file : files_) {
+            if (file.source->path_class.type == FileType::TASKS) {
+                tasks_file = &file;
+            }
+        }
+        if (tasks_file == nullptr) {
+            for (const std::string_view task : DEFAULT_TASKS) {
+                add_task(task, {});
+            }
+            return;
+        }
+        const Reader reader(*tasks_file->document);
+        for (const Entry& entry :
+             reader.entries(tasks_file->document->root(), "tasks")) {
+            const std::string_view task = tasks_file->document->text(entry.key);
+            const Place place{.document = tasks_file->document,
+                              .node = entry.key};
+            if (task == CMD) {
+                error_place(place, CF_RESERVED_TASK,
+                            "task name cmd is reserved");
+            }
+            add_task(task, place);
+            for (const NodeId program : reader.items(entry.value, "programs")) {
+                program_task_.try_emplace(
+                    std::string(tasks_file->document->text(program)), task);
+            }
+        }
+    }
+
+    // A task and its short name, CF-1006 when another task has it.
+    void add_task(std::string_view task, const Place& place) {
+        std::string short_name = namers_.task(task);
+        const auto [entry, added] =
+            task_by_short_.try_emplace(short_name, task);
+        if (!added && entry->second != task) {
+            error_place(place, CF_SHORT_NAME_TWICE,
+                        "tasks " + std::string(entry->second) + " and " +
+                            std::string(task) + " have the same short name " +
+                            short_name + "; rename one");
+        }
+        task_owner_.try_emplace(task, "control." + std::move(short_name));
+    }
+
+    // The outputs a program drives, and the internal tags its `out` writes,
+    // with the task that lists it (CF-901 makes it one).
+    void read_programs() {
+        std::map<std::string_view, std::string_view, std::less<>> targets;
+        for (const CheckedFile& file : files_) {
+            if (file.source->path_class.type != FileType::OUTPUTS) {
+                continue;
+            }
+            const Reader reader(*file.document);
+            for (const NodeId output :
+                 reader.items(file.document->root(), "outputs")) {
+                const std::string_view target =
+                    reader.text_of(output, "target");
+                targets.try_emplace(reader.text_of(output, "name"), target);
+                command_targets_.insert(target);
+            }
+        }
+        for (const CheckedFile& file : files_) {
+            if (file.source->path_class.type != FileType::PROGRAM) {
+                continue;
+            }
+            read_program(file, targets);
+        }
+    }
+
+    void read_program(const CheckedFile& file,
+                      const std::map<std::string_view, std::string_view,
+                                     std::less<>>& targets) {
+        const Reader reader(*file.document);
+        const NodeId root = file.document->root();
+        const auto task = program_task_.find(reader.text_of(root, "program"));
+        if (task == program_task_.end()) {
+            return;  // CF-901 already
+        }
+        for (const NodeId block : reader.items(root, "blocks")) {
+            for (const Entry& out : reader.entries(block, "out")) {
+                if (file.document->kind(out.value) == NodeKind::SCALAR) {
+                    internal_writer_.try_emplace(file.document->text(out.value),
+                                                 task->second);
+                }
+            }
+            const auto output = targets.find(reader.text_of(block, "output"));
+            if (output == targets.end()) {
+                continue;
+            }
+            driving_tasks_.insert(task->second);
+            const std::optional<TagInfo> target = names_.find(output->second);
+            if (target && !target->protocol.empty()) {
+                driven_.emplace(task->second, target->protocol);
+            }
+        }
+    }
+
+    // --- Channels (12.3) ---------------------------------------------------
+
+    void read_channels() {
+        std::map<std::pair<std::string_view, std::string>, std::string_view>
+            by_short;
+        std::size_t devices = 0;
+        for (const NodeId node :
+             expanded_.items(expanded_.document().root(), "channels")) {
+            Channel channel = read_channel(node);
+            devices += channel.devices;
+            if (channel.protocol != IO_PROTOCOL) {
+                const std::string short_name = namers_.channel(channel.name);
+                const auto [entry, added] = by_short.try_emplace(
+                    std::pair(channel.protocol, short_name), channel.name);
+                if (!added && entry->second != channel.name) {
+                    error_place(channel.place, CF_SHORT_NAME_TWICE,
+                                "channels " + std::string(entry->second) +
+                                    " and " + std::string(channel.name) +
+                                    " have the same short name " + short_name +
+                                    "; rename one");
+                }
+                channel.owner = process_of(channel.protocol) + "." + short_name;
+            } else {
+                channel.owner = IO_SCAN_OWNER;
+            }
+            channels_.push_back(std::move(channel));
+        }
+        check_limit(devices, {"limits", "max_devices"}, DEFAULT_MAX_DEVICES,
+                    "devices");
+        check_limit(channels_.size(), {"limits", "max_channels"},
+                    DEFAULT_MAX_CHANNELS, "channels");
+    }
+
+    [[nodiscard]] Channel read_channel(NodeId node) const {
+        Channel channel{.name = {},
+                        .protocol = expanded_.text_of(node, "protocol"),
+                        .place = {},
+                        .owner = {},
+                        .devices = expanded_.items(node, "devices").size(),
+                        .has_point = false,
+                        .ring = std::nullopt,
+                        .ring_place = {}};
+        if (const std::optional<NodeId> keys =
+                expanded_.child(node, "channel")) {
+            if (const std::optional<NodeId> name =
+                    expanded_.scalar(*keys, "name")) {
+                channel.name = expanded_.document().text(*name);
+                channel.place =
+                    Place{.document = &expanded_.document(), .node = *name};
+            }
+            if (const std::optional<NodeId> ring =
+                    expanded_.scalar(*keys, "change_ring_capacity")) {
+                const std::optional<std::int64_t> value =
+                    integer_of(expanded_.document().text(*ring));
+                if (value && *value > 0) {
+                    channel.ring = static_cast<std::uint32_t>(*value);
+                    channel.ring_place =
+                        Place{.document = &expanded_.document(), .node = *ring};
+                }
+            }
+        }
+        for (const NodeId device : expanded_.items(node, "devices")) {
+            if (!expanded_.items(device, "points").empty()) {
+                channel.has_point = true;
+            }
+        }
+        return channel;
+    }
+
+    // CF-1002: `count` against `limits.<key>` of system.yaml.
+    void check_limit(std::size_t count,
+                     std::initializer_list<std::string_view> path,
+                     std::int64_t fallback, std::string_view what) {
+        const std::int64_t limit = system_integer(path).value_or(fallback);
+        if (std::cmp_less_equal(count, limit)) {
+            return;
+        }
+        error_at_system(path, CF_TOO_MANY_DEVICES,
+                        std::to_string(count) + " " + std::string(what) +
+                            ", the limit is " + std::to_string(limit));
+    }
+
+    // --- Processes (12.2) --------------------------------------------------
+
+    Status make_processes() {
+        std::set<std::string> names(ALWAYS.begin(), ALWAYS.end());
+        for (const Channel& channel : channels_) {
+            if (!channel.protocol.empty()) {
+                names.insert(process_of(channel.protocol));
+            }
+        }
+        std::map<std::uint32_t, std::string> by_uid;
+        std::uint32_t placeholder = scada::tag::MAX_UID;
+        for (const std::string& name : names) {
+            const bool realtime =
+                std::ranges::find(REALTIME, name) != REALTIME.end();
+            const std::uint32_t fallback =
+                realtime ? scada::tag::DEFAULT_REALTIME_HEARTBEAT_TIMEOUT_MS
+                         : scada::tag::DEFAULT_HEARTBEAT_TIMEOUT_MS;
+            scada::tag::ProcessDefinition process{
+                .name = name,
+                .uid = placeholder--,
+                .heartbeat_timeout_ms = static_cast<std::uint32_t>(
+                    system_integer({"data_plane", "processes", name,
+                                    "heartbeat_timeout_ms"})
+                        .value_or(fallback)),
+                .realtime = realtime};
+            if (const UidLookup* lookup = users_.lookup()) {
+                Result<std::optional<std::uint32_t>> uid =
+                    lookup->uid_of(std::string(SERVICE_PREFIX) + name);
+                if (!uid.ok()) {
+                    return uid.status();
+                }
+                const std::optional<std::uint32_t> found = uid.value();
+                if (!check_uid(name, found, by_uid)) {
+                    continue;
+                }
+                // check_uid accepts a uid only when there is one.
+                process.uid = found.value_or(0);
+            }
+            set_.processes.push_back(std::move(process));
+        }
+        return {};
+    }
+
+    // CF-1005 for the user of `process`; true if its uid is usable.
+    bool check_uid(const std::string& process,
+                   const std::optional<std::uint32_t>& uid,
+                   std::map<std::uint32_t, std::string>& by_uid) {
+        const std::string user = std::string(SERVICE_PREFIX) + process;
+        const Place place = system_place({"data_plane", "processes", process});
+        std::string reason;
+        if (!uid) {
+            reason = "the user " + user + " does not exist";
+        } else if (*uid == 0) {
+            reason = "the user " + user + " has uid 0";
+        } else if (*uid > scada::tag::MAX_UID) {
+            reason = "the user " + user + " has uid " + std::to_string(*uid);
+        } else if (const auto [entry, added] =
+                       by_uid.try_emplace(*uid, process);
+                   !added) {
+            reason = "the user " + user + " has uid " + std::to_string(*uid) +
+                     ", as the user scada-" + entry->second + " has";
+        }
+        if (reason.empty()) {
+            return true;
+        }
+        error_place(place, CF_SERVICE_USER,
+                    "process " + process + ": " + reason);
+        return false;
+    }
+
+    // --- Tags (12.4) and owners (12.3) -------------------------------------
+
+    void make_process_owners() {
+        for (const scada::tag::ProcessDefinition& process : set_.processes) {
+            if (has_process_owner(process.name)) {
+                owners_.try_emplace(process.name, Owner{.process = process.name,
+                                                        .always = true,
+                                                        .tags = 0,
+                                                        .ring = std::nullopt,
+                                                        .place = {},
+                                                        .ring_place = {}});
+            }
+        }
+    }
+
+    // The owner of a tag, made when its first tag comes.
+    Owner& owner(const std::string& name, std::string_view process) {
+        return owners_
+            .try_emplace(name, Owner{.process = std::string(process),
+                                     .always = false,
+                                     .tags = 0,
+                                     .ring = std::nullopt,
+                                     .place = {},
+                                     .ring_place = {}})
+            .first->second;
+    }
+
+    void add_tag(std::string name, const std::string& owner_name,
+                 std::string_view process, TagType type, bool retain,
+                 bool retain_now) {
+        ++owner(owner_name, process).tags;
+        const bool writable = command_targets_.contains(name);
+        if (retain_now) {
+            has_retain_now_ = true;
+        }
+        set_.tags.push_back(
+            scada::tag::TagDefinition{.name = std::move(name),
+                                      .owner = owner_name,
+                                      .type = type,
+                                      .retain = retain,
+                                      .writable_by_command = writable,
+                                      .retain_now = retain_now});
+    }
+
+    // The type of tag `name` that stage 5 found; CF-1011 at `place` if it
+    // has none (a defect: stage 5 types every tag).
+    [[nodiscard]] std::optional<TagType> type_of(const std::string& name,
+                                                 const Place& place) {
+        const std::optional<TagInfo> info = names_.find(name);
+        const std::optional<TagType> type =
+            info ? tag_type_of(info->value_type) : std::nullopt;
+        if (!type) {
+            error_place(place, CF_TAG_SET,
+                        "tag set: tag " + name + " has no type");
+        }
+        return type;
+    }
+
+    void make_point_tags() {
+        const NodeId root = expanded_.document().root();
+        std::size_t index = 0;
+        for (const NodeId node : expanded_.items(root, "channels")) {
+            Channel& channel = channels_.at(index++);
+            const std::string process = process_of(channel.protocol);
+            Owner& channel_owner = owner(channel.owner, process);
+            if (channel_owner.place.document == nullptr) {
+                channel_owner.place = channel.place;
+            }
+            if (channel.ring &&
+                (!channel_owner.ring || *channel.ring > *channel_owner.ring)) {
+                channel_owner.ring = channel.ring;
+                channel_owner.ring_place = channel.ring_place;
+            }
+            for (const NodeId device : expanded_.items(node, "devices")) {
+                make_device_tags(device, channel, process);
+            }
+        }
+    }
+
+    void make_device_tags(NodeId device, const Channel& channel,
+                          const std::string& process) {
+        const std::string_view device_name = expanded_.text_of(device, "name");
+        for (const NodeId point : expanded_.items(device, "points")) {
+            const std::optional<NodeId> name = expanded_.scalar(point, "name");
+            if (!name) {
+                continue;
+            }
+            const Place place{.document = &expanded_.document(), .node = *name};
+            if (expanded_.text_of(point, "tag") != "false") {
+                std::string tag = std::string(device_name) + "." +
+                                  std::string(expanded_.document().text(*name));
+                if (const std::optional<TagType> type = type_of(tag, place)) {
+                    add_tag(std::move(tag), channel.owner, process, *type,
+                            expanded_.text_of(point, "retain") == "true",
+                            false);
+                }
+            }
+            for (const Entry& entry : expanded_.entries(point, "bits")) {
+                make_bit_tag(entry.value, device_name, channel, process);
+            }
+        }
+    }
+
+    void make_bit_tag(NodeId bit, std::string_view device,
+                      const Channel& channel, const std::string& process) {
+        const bool scalar = expanded_.document().kind(bit) == NodeKind::SCALAR;
+        const NodeId name =
+            scalar ? bit : expanded_.scalar(bit, "name").value_or(0);
+        if (name == 0) {
+            return;
+        }
+        std::string tag = std::string(device) + "." +
+                          std::string(expanded_.document().text(name));
+        const bool retain =
+            !scalar && expanded_.text_of(bit, "retain") == "true";
+        add_tag(std::move(tag), channel.owner, process, TagType::BOOL, retain,
+                false);
+    }
+
+    void make_file_tags() {
+        for (const CheckedFile& file : files_) {
+            if (file.source->path_class.type != FileType::TAGS) {
+                continue;
+            }
+            const Reader reader(*file.document);
+            for (const NodeId item :
+                 reader.items(file.document->root(), "tags")) {
+                make_file_tag(reader, item);
+            }
+        }
+    }
+
+    void make_file_tag(const Reader& reader, NodeId item) {
+        const std::optional<NodeId> name_node = reader.scalar(item, "name");
+        if (!name_node) {
+            return;
+        }
+        const Place place{.document = &reader.document(), .node = *name_node};
+        std::string name(reader.document().text(*name_node));
+        const std::string_view kind = reader.text_of(item, "type");
+        const std::optional<TagType> type = type_of(name, place);
+        if (!type) {
+            return;
+        }
+        const std::string_view retain_text = reader.text_of(item, "retain");
+        const bool retain =
+            retain_text.empty() ? kind == "manual" : retain_text == "true";
+        const bool retain_now = reader.text_of(item, "retain_now") == "true";
+        if (kind == "manual") {
+            add_tag(std::move(name), std::string(CMD), CMD, *type, retain,
+                    retain_now);
+            return;
+        }
+        std::string_view task = reader.text_of(item, "task");
+        if (task.empty() && kind == "internal") {
+            const auto writer = internal_writer_.find(name);
+            task = writer == internal_writer_.end() ? DEFAULT_TASK
+                                                    : writer->second;
+        } else if (task.empty()) {
+            task = DEFAULT_TASK;
+        }
+        const auto owner_name = task_owner_.find(task);
+        if (owner_name == task_owner_.end()) {
+            error_place(place, CF_TAG_SET,
+                        "tag set: " + std::string(kind) + " tag " + name +
+                            " has the task " + std::string(task) +
+                            ", which control/tasks.yaml does not define");
+            return;
+        }
+        add_tag(std::move(name), owner_name->second, "control", *type, retain,
+                kind == "internal" && retain_now);
+    }
+
+    void make_owners() {
+        for (auto& [name, record] : owners_) {
+            if (record.tags == 0 && !record.always) {
+                continue;  // an owner without tags is not created (12.3)
+            }
+            std::uint32_t ring = computed_ring(record.tags);
+            Place place = record.place;
+            if (record.ring) {
+                ring = *record.ring;
+                place = record.ring_place;
+            }
+            if (place.document == nullptr) {
+                // An owner of no channel: `cmd`, a task's, a process's.
+                place = system_place({});
+            }
+            check_owner(name, record, ring, place);
+            set_.owners.push_back(
+                scada::tag::OwnerDefinition{.name = name,
+                                            .process = record.process,
+                                            .change_ring_capacity = ring});
+        }
+    }
+
+    // CF-1003 and CF-1004 for one owner.
+    void check_owner(const std::string& name, const Owner& record,
+                     std::uint32_t ring, const Place& place) {
+        if (name.size() > scada::tag::MAX_SHORT_NAME_LENGTH) {
+            error_place(place, CF_NAME_TOO_LONG,
+                        "name " + name + " is longer than 31 bytes");
+        }
+        if (record.tags > MAX_OWNER_TAGS) {
+            error_place(place, CF_OWNER_RING,
+                        "owner " + name + ": " + std::to_string(record.tags) +
+                            " tags, the limit is " +
+                            std::to_string(MAX_OWNER_TAGS));
+        } else if (std::uint64_t{ring} <
+                   std::uint64_t{record.tags} * MIN_RING_PER_TAG) {
+            error_place(place, CF_OWNER_RING,
+                        "owner " + name + ": a ring of " +
+                            std::to_string(ring) +
+                            " entries is less than twice its " +
+                            std::to_string(record.tags) + " tags");
+        }
+    }
+
+    // --- Queues (12.3) -----------------------------------------------------
+
+    void add_queue(std::string name, std::string producer, std::string consumer,
+                   std::uint32_t capacity) {
+        set_.queues.push_back(
+            scada::tag::QueueDefinition{.name = std::move(name),
+                                        .producer = std::move(producer),
+                                        .consumer = std::move(consumer),
+                                        .capacity = capacity});
+    }
+
+    // `cmd.<protocol>.<source>` and its `result.` queue.
+    void add_command_pair(std::string_view protocol, std::string_view source,
+                          std::string_view producer) {
+        const std::string driver = process_of(protocol);
+        const std::string suffix =
+            std::string(protocol) + "." + std::string(source);
+        add_queue("cmd." + suffix, std::string(producer), driver,
+                  command_capacity_);
+        add_queue("result." + suffix, driver, std::string(producer),
+                  command_capacity_);
+        ++command_queues_[driver];
+    }
+
+    void make_queues() {
+        add_queue("events.cmd", "cmd", "audit", event_capacity_);
+        add_queue("events.alarm", "alarm", "audit", event_capacity_);
+        std::set<std::string_view> with_point;
+        for (const Channel& channel : channels_) {
+            if (channel.has_point && !channel.protocol.empty()) {
+                with_point.insert(channel.protocol);
+            }
+        }
+        for (const std::string_view protocol : with_point) {
+            add_command_pair(protocol, CMD, CMD);
+        }
+        for (const std::string_view task : driving_tasks_) {
+            const auto owner_name = task_owner_.find(task);
+            if (owner_name == task_owner_.end()) {
+                continue;  // CF-901 already
+            }
+            const std::string short_name =
+                owner_name->second.substr(std::string_view("control.").size());
+            add_queue("events.control." + short_name, "control", "audit",
+                      event_capacity_);
+        }
+        for (const auto& [task, protocol] : driven_) {
+            const auto owner_name = task_owner_.find(task);
+            if (owner_name == task_owner_.end()) {
+                continue;
+            }
+            add_command_pair(
+                protocol,
+                owner_name->second.substr(std::string_view("control.").size()),
+                "control");
+        }
+    }
+
+    // --- Counts (12.6) -----------------------------------------------------
+
+    void check_counts() {
+        for (const scada::tag::QueueDefinition& queue : set_.queues) {
+            if (queue.name.size() > scada::tag::MAX_SHORT_NAME_LENGTH) {
+                error_at_system(
+                    {}, CF_NAME_TOO_LONG,
+                    "name " + queue.name + " is longer than 31 bytes");
+            }
+        }
+        if (set_.queues.size() > scada::tag::MAX_QUEUES) {
+            error_at_system({}, CF_TOO_MANY_QUEUES,
+                            std::to_string(set_.queues.size()) +
+                                " queues, the limit is 4096");
+        }
+        if (set_.owners.size() > scada::tag::MAX_OWNERS) {
+            error_at_system({}, CF_TOO_MANY_OWNERS,
+                            std::to_string(set_.owners.size()) +
+                                " owners, the limit is 1023");
+        }
+        for (const auto& [driver, count] : command_queues_) {
+            if (count > MAX_COMMAND_QUEUES) {
+                error_place(driver_place(driver), CF_TOO_MANY_COMMAND_QUEUES,
+                            "driver " + driver + " consumes " +
+                                std::to_string(count) +
+                                " command queues, the limit is 126");
+            }
+        }
+    }
+
+    // The first channel of driver process `driver`.
+    [[nodiscard]] Place driver_place(const std::string& driver) const {
+        for (const Channel& channel : channels_) {
+            if (process_of(channel.protocol) == driver) {
+                return channel.place;
+            }
+        }
+        return system_place({});
+    }
+
+    void check_retain_now() {
+        if (has_retain_now_ &&
+            set_.heartbeat_check_ms > scada::tag::MAX_RETAIN_NOW_CHECK_MS) {
+            error_at_system({"data_plane", "heartbeat_check_ms"},
+                            CF_RETAIN_NOW_CHECK,
+                            "heartbeat_check_ms must be at most 400 in a tag "
+                            "set with a retain_now tag");
+        }
+    }
+
+    // --- Errors ------------------------------------------------------------
+
+    void error_place(const Place& place, std::uint16_t code,
+                     std::string message) {
+        if (place.document == nullptr) {
+            reporter_.error_at({}, code, std::move(message));
+            return;
+        }
+        reporter_.error(*place.document, place.node, code, std::move(message));
+    }
+
+    void error_at_system(std::initializer_list<std::string_view> path,
+                         std::uint16_t code, std::string message) {
+        error_place(system_place(path), code, std::move(message));
+    }
+
+    const TagNames& names_;
+    std::span<const CheckedFile> files_;
+    const Users& users_;
+    Reader expanded_;
+    Reporter reporter_;
+    Diagnostics* diagnostics_;
+    ShortNamers namers_;
+    const Document* system_ = nullptr;
+
+    scada::tag::TagSet set_;
+    std::uint32_t event_capacity_ = DEFAULT_QUEUE_CAPACITY;
+    std::uint32_t command_capacity_ = DEFAULT_QUEUE_CAPACITY;
+    bool has_retain_now_ = false;
+
+    std::vector<Channel> channels_;
+    std::map<std::string, std::string_view, std::less<>> task_by_short_;
+    std::map<std::string_view, std::string, std::less<>> task_owner_;
+    std::map<std::string, std::string_view, std::less<>> program_task_;
+    std::map<std::string_view, std::string_view, std::less<>> internal_writer_;
+    std::set<std::string_view, std::less<>> command_targets_;
+    std::set<std::string_view> driving_tasks_;
+    std::set<std::pair<std::string_view, std::string_view>> driven_;
+    std::map<std::string, Owner, std::less<>> owners_;
+    std::map<std::string, std::size_t, std::less<>> command_queues_;
+};
+
+}  // namespace
+
+bool has_process_owner(std::string_view /*process*/) noexcept {
+    return true;
+}
+
+Result<std::optional<BuiltTagSet>> build_tag_set(
+    const TagNames& tags, const ExpandedTree& tree,
+    std::span<const CheckedFile> files, const Users& users,
+    Diagnostics& diagnostics, const ShortNamers& namers) {
+    Builder builder(tags, tree, files, users, diagnostics, namers);
+    return builder.run();
+}
+
+}  // namespace scada::conf

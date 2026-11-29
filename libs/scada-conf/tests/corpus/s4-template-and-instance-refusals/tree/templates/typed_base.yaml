@@ -1,0 +1,3 @@
+template: typed_base
+params:
+  inputs: { type: int, default: 4 }

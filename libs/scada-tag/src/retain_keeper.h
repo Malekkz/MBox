@@ -96,7 +96,7 @@ public:
         // From the submit of the file to the end of its write, by the clock
         // of RetainFileOps (decision D-62).
         std::int64_t took_ns = 0;
-        // The alive file instead of a retain file (decision D-150).
+        // The alive file instead of a retain file (decision D-171).
         bool alive = false;
     };
 
@@ -115,7 +115,7 @@ public:
     // Queues `file` for `owner`, replacing a file of `owner` still waiting.
     void submit(const std::string& owner, RetainFile file, std::uint64_t token);
     // Queues `file` as the alive file, replacing one still waiting. It is
-    // written only when no retain file waits (decision D-150): a retain
+    // written only when no retain file waits (decision D-171): a retain
     // file never waits behind it for more than the one being written.
     void submit_alive(AliveFile file);
     // Queues the removal of the files `names` of the retain directory, then
@@ -169,7 +169,7 @@ public:
     // an error.
     // `ops`, borrowed for the life of the keeper, are the file system calls
     // of its writer.
-    // The alive file found in the directory is loaded (decision D-150); one
+    // The alive file found in the directory is loaded (decision D-171); one
     // that cannot be read starts an empty table and is reported at the
     // first `check`. `alive_period_ns` is the period of the alive file
     // (ALIVE_PERIOD_NS; tests use less).
@@ -236,12 +236,12 @@ public:
     // (contract 10.1), and `sample` the clocks taken at its start
     // (`RetainFileOps::clock_now`): each such process whose owners with
     // RETAIN tags all have a ready `tags` region, and each process alive in
-    // a retired generation, is stamped in the alive file (decision D-150).
+    // a retired generation, is stamped in the alive file (decision D-171).
     void check(int base_fd, std::int64_t now_mono_ns, CheckReport& report,
                const RetainClockSample& sample = {},
                std::span<const std::string> alive = {});
 
-    // Decision D-150: before scada-tagd switches `current` away from the
+    // Decision D-171: before scada-tagd switches `current` away from the
     // generation `generation` of the base directory `base_fd`, every
     // process alive there is stamped now, and the alive file is written,
     // waiting at most RETAIN_WAIT_LIMIT. The processes that restore in the
@@ -250,7 +250,7 @@ public:
                              CheckReport& report);
 
     // True if the alive file found at start was written in the boot
-    // `boot`, not all zero (decision D-150: scada-tagd ran in this boot).
+    // `boot`, not all zero (decision D-171: scada-tagd ran in this boot).
     [[nodiscard]] bool alive_file_of_boot(const BootId& boot) const noexcept {
         return boot != BootId{} && alive_loaded_boot_ == boot;
     }
@@ -263,7 +263,7 @@ public:
     // Reads the current generation and writes every owner whose values
     // changed, now, and waits until the files are on disk; then stamps the
     // processes the last check found alive with the clocks now and writes
-    // the alive file (decision D-150: at a clean stop, after the owner
+    // the alive file (decision D-171: at a clean stop, after the owner
     // files).
     void flush(CheckReport& report);
 
@@ -356,7 +356,7 @@ private:
         bool failing = false;          // the last write failed and was reported
         // At the last read: the `tags` region of the owner in the current
         // generation was mapped, and it held a value restored BAD under an
-        // age bound that this keeper keeps on file (decision D-150).
+        // age bound that this keeper keeps on file (decision D-171).
         bool region_ready = false;
         bool tripped = false;
         // The values the owner has not written since they were loaded or
@@ -407,17 +407,17 @@ private:
                        std::span<const RecordCopy> copies);
     void read_current();
 
-    // Decision D-150: stamps the processes of `alive` and of the retired
+    // Decision D-171: stamps the processes of `alive` and of the retired
     // generations, and hands the alive file to the writer when it is due.
     void keep_alive(std::int64_t now_mono_ns, const RetainClockSample& sample,
                     std::span<const std::string> alive);
     // The processes alive in a retired generation and not in `alive`,
-    // stamped with `sample` (decision D-150).
+    // stamped with `sample` (decision D-171).
     void stamp_retired(std::int64_t now_mono_ns,
                        const RetainClockSample& sample,
                        std::span<const std::string> alive);
     // At a stop: the processes the last check found alive stamped with the
-    // clocks now, and the alive file written (decision D-150); nothing if
+    // clocks now, and the alive file written (decision D-171); nothing if
     // `report` says the writer did not finish within its bound.
     void stamp_at_stop(std::int64_t now_mono_ns, CheckReport& report);
     // Hands the alive file, stamped with the clocks now, to the writer.
@@ -493,7 +493,7 @@ private:
 
     Fd directory_;  // the retain directory; invalid if none
     RetainFileOps& ops_;
-    // Decision D-150.
+    // Decision D-171.
     AliveTable alive_;
     BootId alive_loaded_boot_{};  // of the alive file found at start
     bool alive_pending_ = false;  // handed to the writer, no result yet

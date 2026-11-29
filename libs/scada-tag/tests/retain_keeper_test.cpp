@@ -808,7 +808,7 @@ TEST_F(Keeper, FilesOfOwnersThatAreGoneAreRemovedOnceEveryOwnerHasOne) {
     report = round(now + 1);
     EXPECT_EQ(report.retain_files_removed,
               std::vector<std::string>{"old.owner.bin"});
-    // The alive file of decision D-150 is written at the first check and is
+    // The alive file of decision D-171 is written at the first check and is
     // no retain file of an owner.
     EXPECT_EQ(scada::tag::testing::names_in(retain()),
               (std::vector<std::string>{".alive", "io.bin"}));

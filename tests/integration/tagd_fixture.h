@@ -229,7 +229,7 @@ inline bool attached(std::string_view out) {
     std::vector<std::string> arguments{
         "--tag-set", tag_set_path,   "--base-dir",
         base_dir,    "--retain-dir", retain_dir_for(base_dir)};
-    // Decision D-150: no wait for the clock at start, whatever the clock of
+    // Decision D-171: no wait for the clock at start, whatever the clock of
     // the machine the tests run on, unless the test asks for one.
     if (std::ranges::find(extra, std::string("--clock-wait-ms")) ==
         extra.end()) {

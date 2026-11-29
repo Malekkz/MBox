@@ -1,0 +1,4 @@
+interlocks:
+  - name: ps1.cb1.close_permissive
+    condition: NOT ps1.pump2.trip
+    message: "glue"

@@ -1,7 +1,6 @@
 scada_add_test(scada-conf-unit-test KIND unit
   SOURCES
     config_eval_test.cpp
-    corpus_test.cpp
     diagnostic_test.cpp
     expand_test.cpp
     merged_points_test.cpp
@@ -9,6 +8,7 @@ scada_add_test(scada-conf-unit-test KIND unit
     channel_rules_test.cpp
     output_rules_test.cpp
     output_values_test.cpp
+    task_rules_test.cpp
     modbus_rules_test.cpp
     expression_test.cpp
     expression_types_test.cpp
@@ -22,14 +22,21 @@ scada_add_test(scada-conf-unit-test KIND unit
     runtime_expressions_test.cpp
     tag_names_test.cpp
     tag_rules_test.cpp
+    tag_set_builder_test.cpp
     tag_names_prefix_test.cpp
     schema_examples_test.cpp
     schema_test.cpp
+    short_names_test.cpp
     tree_scan_test.cpp
     yaml_test.cpp
   DEPENDS scada::conf scada::test-support)
-# The conformance corpus of contract section 14, read in place.
-target_compile_definitions(scada-conf-unit-test PRIVATE
+# The conformance corpus of contract section 14, read in place: every case
+# validated in full, a tree of 65,538 points among them, so it is an
+# executable of its own with its own time limit (#198).
+scada_add_test(scada-conf-corpus-test KIND unit
+  SOURCES corpus_test.cpp
+  DEPENDS scada::conf scada::test-support)
+target_compile_definitions(scada-conf-corpus-test PRIVATE
   "SCADA_CONF_CORPUS_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/corpus\"")
 # expression_types.h: the type checker, not part of the public interface.
 target_include_directories(scada-conf-unit-test
@@ -49,6 +56,9 @@ scada_add_test(scada-conf-schema-limits-test KIND unit
 # a time limit of its own, apart from the unit tests above.
 scada_add_test(scada-conf-limits-test KIND unit
   SOURCES limits_test.cpp
+  DEPENDS scada::conf scada::test-support)
+scada_add_test(scada-conf-limits-past-test KIND unit
+  SOURCES limits_past_test.cpp
   DEPENDS scada::conf scada::test-support)
 scada_add_test(scada-conf-checked-values-limits-test KIND unit
   SOURCES checked_values_limits_test.cpp
@@ -84,4 +94,13 @@ scada_add_test(scada-conf-point-limits-perf-test KIND perf
 # The Modbus address checks of stage 5 on a large tree, timed (D-122).
 scada_add_test(scada-conf-modbus-rules-perf-test KIND perf
   SOURCES modbus_rules_perf_test.cpp
+  DEPENDS scada::conf scada::test-support)
+scada_add_test(scada-conf-task-rules-perf-test KIND perf
+  SOURCES task_rules_perf_test.cpp
+  DEPENDS scada::conf scada::test-support)
+scada_add_test(scada-conf-task-rules-memory-perf-test KIND perf
+  SOURCES task_rules_memory_perf_test.cpp
+  DEPENDS scada::conf scada::test-support)
+scada_add_test(scada-conf-task-rules-patterns-memory-perf-test KIND perf
+  SOURCES task_rules_patterns_memory_perf_test.cpp
   DEPENDS scada::conf scada::test-support)

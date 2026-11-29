@@ -22,7 +22,6 @@ scada_add_library(scada-tag
     src/retain_file.cpp
     src/retain_keeper.cpp
     src/ring_access.cpp
-    src/sha256.cpp
     src/subscription.cpp
     src/tag_access.cpp
     src/tag_record.cpp

@@ -21,7 +21,7 @@ struct Scaling {
 // True if the number written as `value` (an integer, hex included, or a
 // decimal) is a value of `value_type` (`int64`, `uint64`, `float64`):
 // an integer of the type's range, exactly; for `float64` any decimal, and
-// an integer that binary64 holds exactly (interim rule (f) of D-124). A
+// an integer that binary64 holds exactly (rule (f) of D-124). A
 // `bool` type takes `true` or `false`, which no other type takes.
 [[nodiscard]] bool fits_value_type(std::string_view value,
                                    std::string_view value_type);

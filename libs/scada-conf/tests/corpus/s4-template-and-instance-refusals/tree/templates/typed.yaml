@@ -1,0 +1,5 @@
+template: typed
+extends: typed_base
+protocol: modbus
+params:
+  inputs: { type: number, default: 6 }

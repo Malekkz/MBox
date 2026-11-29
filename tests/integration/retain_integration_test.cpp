@@ -769,7 +769,7 @@ TEST_F(MovedTag,
     stop(*second);
 }
 
-// Conformance test 30 (contract 1.2, section 12; decision D-150): the age a
+// Conformance test 30 (contract 1.2, section 12; decision D-171): the age a
 // bound judges, with real processes. A boot is modelled by clearing the
 // base directory, as the platform does with /dev/shm, so that the owner
 // restores into a `tags` region of its own; the retain directory stays.

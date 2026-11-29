@@ -1,4 +1,4 @@
-// Unit tests for the alive file (contract 1.2, section 12; decision D-150):
+// Unit tests for the alive file (contract 1.2, section 12; decision D-171):
 // its format and every check of it, the checks of the read, and the table
 // scada-tagd keeps: when it is due, what it carries and what stops moving.
 

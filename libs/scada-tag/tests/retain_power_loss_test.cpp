@@ -465,7 +465,7 @@ TEST_F(PowerLoss, AFileWithASecondNameIsRefused) {
               StatusCode::DATA_CORRUPT);
 }
 
-// Decision D-150: the alive file is written by the same sequence, so a loss
+// Decision D-171: the alive file is written by the same sequence, so a loss
 // at any step leaves the old file or the new one, never a part of one.
 AliveFile alive_at(std::int64_t time) {
     AliveFile file;

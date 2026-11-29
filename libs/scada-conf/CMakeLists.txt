@@ -61,14 +61,18 @@ scada_add_library(scada-conf
     src/runtime_expressions.cpp
     src/scalar.cpp
     src/schema.cpp
+    src/short_names.cpp
     src/tag_names.cpp
     src/tag_rules.cpp
+    src/tag_set_builder.cpp
+    src/task_rules.cpp
     src/tree_scan.cpp
+    src/uid_lookup.cpp
     src/utf8.cpp
     src/validate.cpp
     src/yaml_parser.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/builtin_schemas.cpp"
-  DEPENDS scada::common)
+  DEPENDS scada::common scada::tag)
 
 if(BUILD_TESTING)
   add_subdirectory(tests)

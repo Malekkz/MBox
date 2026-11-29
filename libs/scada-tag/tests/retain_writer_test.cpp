@@ -176,7 +176,7 @@ TEST(RetainWriter, ALaterFileOfAnOwnerReplacesTheOneStillWaiting) {
     EXPECT_EQ(ops.renamed(), (std::vector<std::string>{"io.bin", "web.bin"}));
 }
 
-// Decision D-150: the alive file waits while any retain file waits, so that
+// Decision D-171: the alive file waits while any retain file waits, so that
 // a retain file never waits behind it for more than the file in flight.
 TEST(RetainWriter, TheAliveFileIsWrittenOnlyWhenNoRetainFileWaits) {
     BlockingOps ops;

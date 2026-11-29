@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Writes the seed corpus of alive_file_fuzz (contract 1.2, section 12;
-decision D-150): valid files of the format, and files that each fail one
+decision D-171): valid files of the format, and files that each fail one
 check. Run from the repository root:
 
     python3 libs/scada-tag/fuzz/alive_file_seeds.py

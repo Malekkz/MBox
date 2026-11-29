@@ -1,0 +1,5 @@
+# Conformance test 3: gain: 10 gives int64 and gain: 10.0 gives float64
+# (sections 1.2 and 4.7). Invented. Each point has no value_type, so its
+# type is derived; an int64 virtual tag reads each. v.whole is valid, so
+# whole is int64; v.real is CF-527, since real is float64.
+tags/site.yaml:3:48: CF-527

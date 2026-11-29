@@ -1002,7 +1002,7 @@ TEST_F(RestoreWithBoundThroughC, BoundsAreAppliedCountedAndNotKept) {
     scada_tag_detach(ctx);
 }
 
-// The alive file (contract 1.2, section 12; decision D-150): the age a bound
+// The alive file (contract 1.2, section 12; decision D-171): the age a bound
 // judges for a value of the owner's own file is the time since scada-tagd
 // last saw its process alive, from the entry of that process; the age of
 // the retain file decides when there is no usable entry, for a value that

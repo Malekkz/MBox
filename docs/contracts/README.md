@@ -23,8 +23,8 @@ boundary.
 
 | Contract | File | Needed by | Status |
 | --- | --- | --- | --- |
-| Tag database | `tag-database.md` | Phase 1 | 1.2 (#89, D-150: the alive file and the clock at start; with it the retain part of 1.1, #151, D-143); 1.0 accepted at the close of phase 1 (D-66) |
-| Configuration schemas | `config-schemas.md` | Phase 2 | 0.8, accepted for phase 2 implementation; 1.0 when phase 2 passes its acceptance tests (#98; rulings of 2026-11-23); the outline below is kept for reference |
+| Tag database | `tag-database.md` | Phase 1 | 1.2 (#89, D-171: the alive file and the clock at start; with it the retain part of 1.1, #151, D-143); 1.0 accepted at the close of phase 1 (D-66) |
+| Configuration schemas | `config-schemas.md` | Phase 2 | 0.9, accepted for phase 2 implementation; 1.0 when phase 2 passes its acceptance tests (#98; rulings of 2026-11-23); the outline below is kept for reference |
 | Driver interface | `driver-interface.md` | Phase 2 | 0.7, accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (rulings of 2026-11-23, D-103) |
 | Historian file format and upload | `historian-format.md` | Phase 3 | Outline below |
 | REST and WebSocket API | `rest-api.md` | Phase 4 | Outline below |

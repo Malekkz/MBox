@@ -1,4 +1,4 @@
-#include "sha256.h"
+#include "scada/common/sha256.h"
 
 #include <algorithm>
 #include <array>
@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <span>
 
-namespace scada::tag {
+namespace scada {
 
 namespace {
 
@@ -189,4 +189,4 @@ Sha256Digest sha256(std::span<const std::uint8_t> data) noexcept {
     return hash.finish();
 }
 
-}  // namespace scada::tag
+}  // namespace scada

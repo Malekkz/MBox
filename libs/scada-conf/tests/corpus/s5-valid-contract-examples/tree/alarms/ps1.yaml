@@ -1,0 +1,14 @@
+priorities: [critical, high, medium, low]
+max_shelve: { critical: 1h, high: 8h, medium: 24h, low: 7d }
+classes: [process, equipment, system]
+alarms:
+  - { id: level_hh, tag: ps1.tank.level, type: high_high, limit: 4.8, deadband: 0.1,
+      priority: critical, area: ps1, message: "tank level very high", guidance: "stop pumps P1 and P2" }
+  - id: dry_run
+    name: ps1.pump2.dry_run
+    type: expression
+    expr: ps1.pump2.running AND ps1.pump2.flow < 1.0
+    on_delay: 30s
+    priority: high
+    area: ps1
+    suppress_when: ps1.station.maintenance

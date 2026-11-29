@@ -59,7 +59,7 @@ struct HostOptions {
     // Tests only: the file system calls of the retain writer, borrowed for
     // the life of the host. Null: the operating system's.
     RetainFileOps* retain_file_ops = nullptr;
-    // Contract 1.2, section 3.4 (decision D-150): at its first start in a
+    // Contract 1.2, section 3.4 (decision D-171): at its first start in a
     // boot (no alive file of this boot in the retain directory), with the
     // clock not synchronised, `start` waits at most this long, in ms, for
     // the clock to be synchronised before it reuses or creates a
@@ -149,7 +149,7 @@ enum class RetainProblemKind : std::uint8_t {
     // (decision D-62): the writes took longer than their budget of 200 ms.
     // Once per owner until a later one is within the bound.
     RETAIN_NOW_LATE,
-    // The alive file could not be written (decision D-150): tried again a
+    // The alive file could not be written (decision D-171): tried again a
     // period later, never fatal. Once until a write succeeds.
     ALIVE_WRITE_FAILED,
 };

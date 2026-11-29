@@ -1,5 +1,5 @@
 // Unit tests for the alive file on the side of scada-tagd (contract 1.2,
-// section 12; decision D-150), through GenerationHost: which processes are
+// section 12; decision D-171), through GenerationHost: which processes are
 // stamped and with which clocks, what is carried from the file found at
 // start, when the file is written, TRIPPED, the stamp before a generation
 // switch, the stop, a failed write, and the wait for the clock at start.
@@ -370,7 +370,7 @@ TEST_F(AliveKeeper, TheFileIsWrittenAgainOnceAPeriodPassed) {
     EXPECT_EQ(stamp_of("io"), stamp_at(PERIOD));
 }
 
-// The race of decision D-150: the `proc` region of a process killed a
+// The race of decision D-171: the `proc` region of a process killed a
 // moment ago still reads alive while its next life restores into a `tags`
 // region of its own. scada-tagd must not stamp it then.
 TEST_F(AliveKeeper, AProcessIsNotStampedWhileATagsRegionOfItsOwnersIsMissing) {

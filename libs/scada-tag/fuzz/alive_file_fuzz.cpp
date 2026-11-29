@@ -1,5 +1,5 @@
 // Fuzz target for the alive file parser (contract 1.2, section 12; decision
-// D-150). The alive file is outside input to every process that restores
+// D-171). The alive file is outside input to every process that restores
 // retained values. A file that parses must encode back to the same bytes,
 // so that what the parser accepts is exactly what the format allows; every
 // entry must be found by its name, and the table scada-tagd loads it into

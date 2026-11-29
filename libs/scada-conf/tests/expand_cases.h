@@ -59,7 +59,7 @@ inline Result<Validation> validated(const Files& files) {
         std::ofstream out(full, std::ios::binary);
         out << content;
     }
-    return validate_and_expand(temp->path(), {}, {});
+    return validate_and_expand(temp->path(), Users::offline(), {}, {});
 }
 
 // Validates and expands the tree of `files` with a system.yaml, under
@@ -86,7 +86,7 @@ inline Expanded expand_limited(const Files& files, const ExpandLimits& limits,
         EXPECT_TRUE(out.good());
     }
     const Result<Validation> validation =
-        validate_and_expand(temp->path(), {}, limits);
+        validate_and_expand(temp->path(), Users::offline(), {}, limits);
     EXPECT_TRUE(validation.ok());
     if (!validation.ok()) {
         return {.lines = {"not validated"},

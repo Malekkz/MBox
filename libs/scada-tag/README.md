@@ -25,7 +25,8 @@ and write with the sequence lock; change rings; and reliable queues.
   of its entries.
 - Builds the complete image of the `header` region in memory (contract,
   section 5): tables, sorted directory, slot tables, name pool.
-- Reads the temporary tag-set file of phase 1 (JSON).
+- Reads the tag-set file (JSON), the format of `tag-set.json`
+  (configuration schemas contract 13.2).
 - For `scada-tagd` (`GenerationHost`): creates or reuses a generation, owns
   `header` and `proc.tagd`, sets and clears the `down` flag of every process,
   and removes what does not belong in the generation directory. See
@@ -66,13 +67,13 @@ and write with the sequence lock; change rings; and reliable queues.
   | `handle.h` | Tag handles |
   | `tag_set.h` | `TagSet`, the limits of the contract, `validate`, `config_hash` |
   | `header_builder.h` | `build_header`: a `TagSet` to the bytes of the `header` region |
-  | `tag_set_json.h` | `parse_tag_set_json`: the temporary file format to a `TagSet` |
+  | `tag_set_json.h` | `parse_tag_set_json`: the tag-set file format to a `TagSet` |
   | `generation_host.h` | `GenerationHost`: the side of `scada-tagd`. Only `scada-tagd` uses it |
   | `liveness.h` | `DownReason`: why a process counts as down |
   | `scada_tag.h` | The C interface: return codes, attach, detach, heartbeat, notify, status, the tag functions with `scada_value`, subscriptions with `scada_change`, and wait sets. Usable from C and C++ |
 
 - Private headers in `src/`: `layout.h` (the structures, their checks and the
-  enumerations only the layout uses), `name_hash.h`, `sha256.h`,
+  enumerations only the layout uses), `name_hash.h`,
   `resolved_tag_set.h`, `shared_memory.h` (the reviewed helpers that place
   the structures on mapped memory), `region_file.h` (files, directories and
   their checks), `proc_region.h` (the `proc` region), `own_region.h` (a
@@ -90,8 +91,10 @@ and write with the sequence lock; change rings; and reliable queues.
   `docs/decisions.md`).
 
 `TagSet` is the one interface between configuration and the data plane. The
-JSON file is temporary: phase 2 replaces `tag_set_json.h` with the real
-configuration, which fills the same `TagSet`.
+JSON file of phase 1 is the permanent format of `tag-set.json`, which
+`scada-conf` writes for each committed version (configuration schemas
+contract 13.2, ruled by the product owner on #136; decision D-162). Files
+written by hand are for tests only.
 
 ## Tag-set rules
 
@@ -140,7 +143,7 @@ tags:      text name, text owner, u8 type, u8 flags (as in DirectoryEntry)
 
 Generation and creation time are in the header but not in the hash.
 
-## Temporary tag-set file
+## Tag-set file
 
 One JSON document. Lists and entries may be in any order.
 
@@ -341,7 +344,7 @@ The age is CLOCK_BOOTTIME since the write in the same boot; in another boot
 CLOCK_REALTIME since the write, only if the clock was synchronised at the
 write and is now (`adjtimex`); otherwise unknown. Attach never refuses a
 value on its age. `scada_tag_attach_retain` takes a bound on the age for
-some tags (contract 1.1, section 12; D-149): a value whose age is greater
+some tags (contract 1.1, section 12; D-170): a value whose age is greater
 than its tag's bound, or unknown, is restored with quality BAD instead of
 UNCERTAIN, with RESTORED, the carried flags, the value and the source time
 as above. `scada-tagd` takes that record as no change and keeps the value
@@ -356,7 +359,7 @@ a name that is no tag name (at most 128 bytes are read), a bound not above
 `SCADA_E_INVALID`. The file format is version 2; files of version 1 are
 still read, as UNCERTAIN without flags. String tags cannot be retained.
 
-The age a bound judges (contract 1.2, section 12; D-150) is how long the
+The age a bound judges (contract 1.2, section 12; D-171) is how long the
 owner's process was down: attach reads the entry of its process in the
 alive file `.alive` of the retain directory, which `scada-tagd` writes,
 before its `proc` region can look alive, and judges each value of the

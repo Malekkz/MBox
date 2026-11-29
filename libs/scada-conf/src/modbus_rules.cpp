@@ -32,6 +32,7 @@ namespace {
 using detail::Reader;
 using detail::Reporter;
 
+constexpr std::uint16_t CF_NEEDS = 208;
 constexpr std::uint16_t CF_DEVICES_OVERLAP = 601;
 constexpr std::uint16_t CF_POINTS_OVERLAP = 602;
 constexpr std::uint16_t CF_BAD_ADDRESS = 603;
@@ -569,6 +570,7 @@ private:
         check_points();
         check_functions(device, points);
         check_ranges(device);
+        check_gap(device);
         check_idle(device);
         const auto device_index =
             static_cast<std::uint32_t>(channel_devices_.size());
@@ -1052,6 +1054,29 @@ private:
             need(use.last == use.first ? FN_WRITE_REGISTER : FN_WRITE_REGISTERS,
                  use.site);
         }
+    }
+
+    // --- CF-208 (A.4) -------------------------------------------------------
+
+    // A block read that bridges unrequested registers needs a device that
+    // answers them: with `gap_policy: illegal`, given or the default, a
+    // `max_gap` above 0 is CF-208, on the merged read rules (D-127).
+    void check_gap(NodeId device) {
+        const std::optional<NodeId> read = expanded_.child(device, "read");
+        if (!read) {
+            return;
+        }
+        const std::optional<NodeId> gap = expanded_.scalar(*read, "max_gap");
+        const std::optional<std::uint64_t> registers = number(gap);
+        if (!gap || !registers || *registers == 0) {
+            return;
+        }
+        const std::string_view policy = expanded_.text_of(*read, "gap_policy");
+        if (!policy.empty() && policy != "illegal") {
+            return;
+        }
+        error(*gap, CF_NEEDS,
+              "max_gap needs gap_policy reads_zero or reads_sentinel", "read");
     }
 
     // --- CF-610 ------------------------------------------------------------

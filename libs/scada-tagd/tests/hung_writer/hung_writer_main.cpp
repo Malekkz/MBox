@@ -70,7 +70,7 @@ private:
 };
 
 // The system's calls, with a HangingFile around every retain file created.
-// The alive file (decision D-150) is written as usual: it is no retain file.
+// The alive file (decision D-171) is written as usual: it is no retain file.
 class HangingOps final : public RetainFileOps {
 public:
     int create(int dir_fd, const std::string& name,

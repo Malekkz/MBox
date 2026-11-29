@@ -1,0 +1,3 @@
+tags:
+  - { name: ps1.station.maintenance, type: manual, value_type: bool, area: ps1 }
+  - { name: site.load.power, type: internal, value_type: float64 }

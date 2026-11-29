@@ -621,7 +621,7 @@ private:
     void describe(const TagSet& tag_set, const ResolvedTagSet& resolved,
                   std::span<const std::byte> image);
 
-    // Contract 1.2, section 3.4 (decision D-150): at the first start in a
+    // Contract 1.2, section 3.4 (decision D-171): at the first start in a
     // boot with the clock not synchronised, waits at most
     // `options.clock_wait_ms` for it.
     void wait_for_clock(const HostOptions& options);
@@ -851,7 +851,7 @@ Status GenerationHost::Impl::open_generation(
     if (!room.ok()) {
         return room;
     }
-    // Decision D-150: the processes alive in the generation `current` names
+    // Decision D-171: the processes alive in the generation `current` names
     // now are stamped before it is switched, for their restores in the new
     // one.
     if (current.has_value()) {
@@ -1027,7 +1027,7 @@ Status GenerationHost::Impl::watch_generations(std::string& detail) {
 
 CheckReport GenerationHost::Impl::check(std::int64_t now_mono_ns) {
     CheckReport report;
-    // Decision D-150: the clocks at the start of the check, so that a stamp
+    // Decision D-171: the clocks at the start of the check, so that a stamp
     // is never later than the moment its process was seen alive.
     const RetainClockSample sample = ops_->clock_now();
     std::vector<std::string> alive;

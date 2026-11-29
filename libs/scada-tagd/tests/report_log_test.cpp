@@ -559,7 +559,7 @@ TEST_F(ReportLog, ALateRetainNowWriteIsAWarningWithItsMessageId) {
     EXPECT_TRUE(has(records[0], "MESSAGE_ID=51a87b54784a4a21bd45dfb59069996d"));
 }
 
-// Decision D-150.
+// Decision D-171.
 TEST_F(ReportLog, AFailedWriteOfTheAliveFileIsAWarningWithItsMessageId) {
     scada::tagd::log_retain_problem(
         logger(),

@@ -87,7 +87,7 @@ void log_retain_problem(scada::Logger& logger,
                         const scada::tag::RetainProblem& problem);
 
 // Logs what the start did about the clock (contract 1.2, section 3.4;
-// decision D-150): nothing if it did not wait; NOTICE `clock synchronised`
+// decision D-171): nothing if it did not wait; NOTICE `clock synchronised`
 // with WAITED_MS; otherwise WARNING `clock not synchronised at start`, with
 // WAITED_MS and MESSAGE_ID: values with an age bound from another boot are
 // then restored BAD.

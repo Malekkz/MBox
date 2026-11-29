@@ -164,11 +164,16 @@ TEST(TagRules, TheRetainKeys) {
 
 // Every `retain_max_age` is CW-510 until #89; a template's is one warning
 // for all its instances.
+// CW-510 of a bound until #89 is merged. Its text is section 10's, as
+// CF-507's is: a unit without a time source adds nothing to it (D-127).
+constexpr std::string_view AGE_NO_EFFECT =
+    "warning CW-510: retain_max_age has no effect until the tag database "
+    "supports it (#89)";
+
 TEST(TagRules, AnAgeBoundHasNoEffectYet) {
     EXPECT_EQ(warnings_of(tags("  - { name: a, type: manual, value_type: "
                                "int64, area: ps1, retain_max_age: 1h }\n")),
-              Lines{"tags/site.yaml:2:76: warning CW-510: retain_max_age has "
-                    "no effect until the tag database supports it (#89)"});
+              Lines{"tags/site.yaml:2:76: " + std::string(AGE_NO_EFFECT)});
     const std::string meter =
         std::string(METER) +
         "  - { name: total, retain: true, retain_max_age: 1d, address: { "
@@ -177,9 +182,26 @@ TEST(TagRules, AnAgeBoundHasNoEffectYet) {
         warnings_of({}, meter,
                     "  - { name: ps1.m1, template: meter_a, unit_id: 1 }\n"
                     "  - { name: ps1.m2, template: meter_a, unit_id: 2 }\n"),
-        Lines{"drivers/modbus/line1.yaml:7:13: warning CW-510: retain_max_age "
-              "has no effect until the tag database supports it (#89)\n  "
-              "from template templates/meter_a.yaml:7:50 (point total)"});
+        Lines{"drivers/modbus/line1.yaml:7:13: " + std::string(AGE_NO_EFFECT) +
+              "\n  from template templates/meter_a.yaml:7:50 (point total)"});
+}
+
+// 7f of #100, D-127, the owner's decision on #89: a bound below 5 min, five
+// times the 60 s alive period of tag database contract 1.2, is CF-204; 5m
+// itself is valid.
+TEST(TagRules, AnAgeBoundOfFiveMinutesAtLeast) {
+    const Files files = tags(
+        "  - { name: a, type: manual, value_type: int64, area: ps1, "
+        "retain_max_age: 4m }\n"
+        "  - { name: b, type: manual, value_type: int64, area: ps1, "
+        "retain_max_age: 299s }\n"
+        "  - { name: c, type: manual, value_type: int64, area: ps1, "
+        "retain_max_age: 5m }\n");
+    EXPECT_EQ(errors_of(files),
+              (Lines{"tags/site.yaml:2:76: error CF-204: retain_max_age must "
+                     "be between 5m and 3650d",
+                     "tags/site.yaml:3:76: error CF-204: retain_max_age must "
+                     "be between 5m and 3650d"}));
 }
 
 // Past `limits.max_tags` the tags are not whole: the rules that read a
@@ -445,6 +467,63 @@ TEST(TagRules, ATasksFileReplacesTheDefaults) {
                     "500ms is finer than the tag's refresh 1s"});
 }
 
+// CW-804 (6): more than 32 retention classes, one per distinct raw
+// retention and set of tiers, compared by value; at the first tag of the
+// 33rd class.
+TEST(TagRules, RetentionClasses) {
+    const auto with_classes = [](int count) {
+        std::string text;
+        for (int i = 1; i <= count; ++i) {
+            text += "  - { name: t" + std::to_string(i) +
+                    ", type: internal, value_type: int64, logging: { mode: "
+                    "on_change, raw_retention: " +
+                    std::to_string(i) + "d } }\n";
+        }
+        // The same class as t1, written otherwise.
+        text +=
+            "  - { name: same, type: internal, value_type: int64, logging: { "
+            "mode: on_change, raw_retention: 24h } }\n";
+        Files files = tags(text);
+        files.emplace("logging.yaml",
+                      "aggregate_tiers:\n"
+                      "  - { name: 1m, interval: 1m }\n"
+                      "  - { name: 1h, interval: 1h }\n");
+        return warnings_of(files);
+    };
+    EXPECT_EQ(with_classes(32), Lines{});
+    EXPECT_EQ(with_classes(33),
+              Lines{"tags/site.yaml:34:62: warning CW-804: 33 retention "
+                    "classes; more than 32 increases the number of open "
+                    "files"});
+}
+
+// Tiers are a set of (tier, retention) pairs: their order and the units of
+// equal durations do not make a class.
+TEST(TagRules, TiersCompareAsASet) {
+    constexpr int MOST_CLASSES = 32;  // the classes CW-804 allows (6)
+    std::string text;
+    for (int i = 1; i <= MOST_CLASSES; ++i) {
+        text += "  - { name: t" + std::to_string(i) +
+                ", type: internal, value_type: int64, logging: { mode: "
+                "on_change, raw_retention: " +
+                std::to_string(i) + "d } }\n";
+    }
+    text +=
+        "  - { name: a, type: internal, value_type: int64, logging: { mode: "
+        "on_change, raw_retention: 1d, tiers: { 1m: 1y, 1h: 2y } } }\n"
+        "  - { name: b, type: internal, value_type: int64, logging: { mode: "
+        "on_change, raw_retention: 24h, tiers: { 1h: 730d, 1m: 365d } } }\n";
+    Files files = tags(text);
+    files.emplace("logging.yaml",
+                  "aggregate_tiers:\n"
+                  "  - { name: 1m, interval: 1m }\n"
+                  "  - { name: 1h, interval: 1h }\n");
+    EXPECT_EQ(warnings_of(files),
+              Lines{"tags/site.yaml:34:60: warning CW-804: 33 retention "
+                    "classes; more than 32 increases the number of open "
+                    "files"});
+}
+
 // A `wo` point is not refreshed: the `logging` a `defaults` map gives it
 // (no CF-614, D-120) gives no CW-805. The read point after it does, once
 // for the template's line (D-119).
@@ -466,6 +545,25 @@ TEST(TagRules, AWriteOnlyPointHasNoRefresh) {
               "\"ps1.m1.flow\": interval 50ms is finer than the tag's "
               "refresh 1s\n  from template templates/meter_a.yaml:3:22 "
               "(point flow)"});
+}
+
+// An `io` line is read every scan cycle and has no poll group (the lead's
+// interim ruling, D-125): a fine interval on it gives no CW-805.
+TEST(TagRules, AnIoLineHasNoPollPeriod) {
+    Files files;
+    files.emplace("logging.yaml",
+                  std::string(LOGGING) +
+                      "  fast: { mode: periodic, interval: 50ms, "
+                      "raw_retention: 1d }\n");
+    files.emplace("templates/io_a.yaml",
+                  "template: io_a\nprotocol: io\ndefaults: { logging: fast "
+                  "}\npoints:\n"
+                  "  - { name: button, address: { line: 3, direction: input "
+                  "} }\n");
+    files.emplace("drivers/io/local.yaml",
+                  "channel: { name: local, backend: gpio, chip: gpiochip0 }\n"
+                  "devices:\n  - { name: ps1.io, template: io_a }\n");
+    EXPECT_EQ(warnings_of(files), Lines{});
 }
 
 // --- Alarms (8) --------------------------------------------------------

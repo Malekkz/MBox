@@ -85,7 +85,7 @@ if(EXISTS "${STAGE}/${UNITDIR}/scada-tagd.service.d/stop.conf")
 endif()
 
 # The start of scada-tagd may wait for the clock, and systemd waits for it
-# (decision D-150).
+# (decision D-171).
 expect_file("${UNITDIR}/scada-tagd.service.d/start.conf")
 if(EXISTS "${STAGE}/${UNITDIR}/scada-tagd.service.d/start.conf")
   file(STRINGS "${STAGE}/${UNITDIR}/scada-tagd.service.d/start.conf"
