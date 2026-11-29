@@ -244,8 +244,10 @@ Stage 6 builds the tag set of a tree that stages 1 to 5 accept
 (`src/tag_set_builder.cpp`, contract section 12, D-161; slice 101a of
 #101): the processes of 12.2 with their service users' uids, the owners and
 queues of 12.3 with the short names C() and T() (`src/short_names.cpp`),
-and the tags of the tree of 12.4 with their owners, types and flags. The
-generated tags of 12.5 come with slice 101b. It gives CF-1002 to CF-1010
+the tags of the tree of 12.4 and the generated tags of 12.5 (D-163), each
+with its owner, type and flags, and the map of generated names of 12.3
+(`BuiltTagSet::names`). Every tag stage 5 collected is in the tag set, or
+validation fails with INTERNAL, a defect. It gives CF-1002 to CF-1010
 and CF-1014 at the line of 10.10, then CF-1011 for a refusal of
 `scada::tag::validate`, and `config_hash` from `scada::tag::config_hash`.
 The uids come from a `Users` the caller chooses: a unit's
@@ -621,7 +623,8 @@ ctest --preset dev -R 'scada-conf|_fuzz-corpus'
   and 14 (short names that depend on their own name only, CF-1006 by a test
   hook); the trees and the text form of a tag set are in
   `tests/tag_set_cases.h`. The corpus test checks that every tag set the
-  corpus builds passes `scada::tag::validate`.
+  corpus builds passes `scada::tag::validate`, and pins the tag set and
+  `config_hash` of `s5-valid-contract-examples` (conformance test 1).
 - `tests/tag_names_test.cpp`: the tags of the expanded tree (point, bit and
   generated tags and their types, CF-301, CF-302, CF-403, CF-1001), the
   references to them outside expressions (CF-310, CF-311, CF-312, CF-604),

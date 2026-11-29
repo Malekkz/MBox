@@ -104,6 +104,28 @@ struct Channel {
     Place ring_place;
 };
 
+// An output of an outputs file: its target, its `task` as written, and its
+// name.
+struct Output {
+    std::string_view target;
+    std::string_view task;
+    Place place;
+};
+
+// The suffixes of the tags of an output (12.5).
+constexpr std::string_view MODE = "mode";
+constexpr std::string_view STATUS = "status";
+constexpr std::string_view REQ_MANUAL = "req_manual";
+constexpr std::string_view REQ_AUTO = "req_auto";
+constexpr std::string_view REFRESH = "refresh";
+constexpr std::string_view FAILSAFE = "failsafe";
+constexpr std::string_view DEVICE_SELECTED = "device_selected";
+constexpr std::string_view PROCESS_PREFIX = "sys.proc.";
+constexpr std::string_view AREA_PREFIX = "sys.area.";
+constexpr std::string_view ALARM_INFIX = ".alarm.";
+constexpr std::string_view ALARM = "alarm";
+constexpr std::string_view CONTROL_PREFIX = "control.";
+
 // An owner and what decides its ring.
 struct Owner {
     std::string process;
@@ -195,6 +217,7 @@ public:
         make_process_owners();
         make_point_tags();
         make_file_tags();
+        make_generated_tags();
         make_owners();
         make_queues();
         check_counts();
@@ -203,13 +226,20 @@ public:
         if (diagnostics_->error_count() > errors_before) {
             return std::optional<BuiltTagSet>();
         }
+        if (set_.tags.size() != names_.size()) {
+            // Every tag stage 5 collected has its place in 12.4 or 12.5.
+            return Status(StatusCode::INTERNAL,
+                          "the tag set does not hold every tag of the tree");
+        }
         std::string detail;
         const Status valid = scada::tag::validate(set_, detail);
         if (!valid.ok()) {
             error_at_system({}, CF_TAG_SET, "tag set: " + detail);
             return std::optional<BuiltTagSet>();
         }
-        BuiltTagSet built{.tag_set = std::move(set_), .config_hash = {}};
+        BuiltTagSet built{
+            .tag_set = std::move(set_), .config_hash = {}, .names = {}};
+        built.names = generated_names(built.tag_set);
         if (!users_.is_offline()) {
             Result<scada::tag::ConfigHash> hash =
                 scada::tag::config_hash(built.tag_set, detail);
@@ -330,6 +360,8 @@ private:
                             std::string(task) + " have the same short name " +
                             short_name + "; rename one");
         }
+        task_source_.try_emplace(
+            short_name, GeneratedName{.kind = "task", .of = std::string(task)});
         task_owner_.try_emplace(task, "control." + std::move(short_name));
     }
 
@@ -346,8 +378,22 @@ private:
                  reader.items(file.document->root(), "outputs")) {
                 const std::string_view target =
                     reader.text_of(output, "target");
-                targets.try_emplace(reader.text_of(output, "name"), target);
+                const std::string_view name = reader.text_of(output, "name");
+                targets.try_emplace(name, target);
                 command_targets_.insert(target);
+                const std::optional<NodeId> name_node =
+                    reader.scalar(output, "name");
+                outputs_.try_emplace(
+                    name, Output{.target = target,
+                                 .task = reader.text_of(output, "task"),
+                                 .place = Place{.document = file.document,
+                                                .node = name_node.value_or(
+                                                    file.document->root())}});
+            }
+            for (const NodeId interlock :
+                 reader.items(file.document->root(), "interlocks")) {
+                interlock_task_.try_emplace(reader.text_of(interlock, "name"),
+                                            reader.text_of(interlock, "task"));
             }
         }
         for (const CheckedFile& file : files_) {
@@ -379,6 +425,7 @@ private:
                 continue;
             }
             driving_tasks_.insert(task->second);
+            output_driver_.try_emplace(output->first, task->second);
             const std::optional<TagInfo> target = names_.find(output->second);
             if (target && !target->protocol.empty()) {
                 driven_.emplace(task->second, target->protocol);
@@ -408,15 +455,37 @@ private:
                                     "; rename one");
                 }
                 channel.owner = process_of(channel.protocol) + "." + short_name;
+                channel_source_.try_emplace(
+                    channel.owner,
+                    GeneratedName{.kind = "channel",
+                                  .of = std::string(channel.name)});
             } else {
                 channel.owner = IO_SCAN_OWNER;
             }
+            index_channel(node, channel);
             channels_.push_back(std::move(channel));
         }
         check_limit(devices, {"limits", "max_devices"}, DEFAULT_MAX_DEVICES,
                     "devices");
         check_limit(channels_.size(), {"limits", "max_channels"},
                     DEFAULT_MAX_CHANNELS, "channels");
+    }
+
+    // Remembers which channel the name nodes of `node` and of its devices,
+    // and its devices' names, belong to: the next of `channels_`.
+    void index_channel(NodeId node, const Channel& channel) {
+        const std::size_t index = channels_.size();
+        if (channel.place.document != nullptr) {
+            node_channel_.try_emplace(channel.place.node, index);
+        }
+        for (const NodeId device : expanded_.items(node, "devices")) {
+            if (const std::optional<NodeId> name =
+                    expanded_.scalar(device, "name")) {
+                node_channel_.try_emplace(*name, index);
+                device_channel_.try_emplace(expanded_.document().text(*name),
+                                            index);
+            }
+        }
     }
 
     [[nodiscard]] Channel read_channel(NodeId node) const {
@@ -711,6 +780,209 @@ private:
                 kind == "internal" && retain_now);
     }
 
+    // --- Generated tags (12.5) ---------------------------------------------
+
+    // Every tag of `names_` that is not a tag of the tree: each with the
+    // owner of the table of 12.5.
+    void make_generated_tags() {
+        names_.each_with_prefix(
+            "", [this](std::string_view name, const TagInfo& info) {
+                make_generated_tag(name, info);
+                return true;
+            });
+    }
+
+    void make_generated_tag(std::string_view name, const TagInfo& info) {
+        switch (info.origin) {
+            case TagOrigin::POINT:
+            case TagOrigin::BIT:
+            case TagOrigin::TAG_FILE:
+                return;  // 12.4, made above
+            case TagOrigin::INTERLOCK: {
+                const auto task = interlock_task_.find(name);
+                make_task_tag(name, info,
+                              task == interlock_task_.end() ? std::string_view{}
+                                                            : task->second,
+                              "interlock");
+                return;
+            }
+            case TagOrigin::ALARM_STATE:
+                add_generated(name, info, std::string(ALARM), ALARM, true,
+                              false);
+                return;
+            case TagOrigin::GENERATED:
+                break;
+        }
+        if (info.document == &expanded_.document()) {
+            // `sys.dev.<device>.*` and `sys.drv.<channel>.*`, at the name.
+            if (const auto channel = node_channel_.find(info.node);
+                channel != node_channel_.end()) {
+                const Channel& owner = channels_.at(channel->second);
+                add_generated(name, info, owner.owner,
+                              process_of(owner.protocol), false, false);
+                return;
+            }
+        }
+        if (name.starts_with(PROCESS_PREFIX)) {
+            const std::string_view rest = name.substr(PROCESS_PREFIX.size());
+            const std::string process(rest.substr(0, rest.find('.')));
+            add_generated(name, info, process, process, false, false);
+            return;
+        }
+        if (name.starts_with(AREA_PREFIX)) {
+            add_generated(name, info, std::string(CMD), CMD, true, true);
+            return;
+        }
+        if (make_output_tag(name, info)) {
+            return;
+        }
+        if (name.find(ALARM_INFIX) != std::string_view::npos) {
+            // The state tags of an expression alarm, on no tag.
+            add_generated(name, info, std::string(ALARM), ALARM, true, false);
+        }
+        // Anything else is not placed: the count check of `run` fails.
+    }
+
+    // A tag of `output`'s suffix; false for a name that is none.
+    bool make_output_tag(std::string_view name, const TagInfo& info) {
+        const std::size_t dot = name.rfind('.');
+        if (dot == std::string_view::npos) {
+            return false;
+        }
+        const auto output = outputs_.find(name.substr(0, dot));
+        if (output == outputs_.end()) {
+            return false;
+        }
+        const std::string_view suffix = name.substr(dot + 1);
+        if (suffix == MODE || suffix == STATUS || suffix == REQ_MANUAL) {
+            add_generated(name, info, std::string(CMD), CMD, suffix != STATUS,
+                          suffix == MODE);
+            return true;
+        }
+        if (suffix == REQ_AUTO) {
+            std::string_view task = output->second.task;
+            if (task.empty()) {
+                const auto driver = output_driver_.find(output->first);
+                task = driver == output_driver_.end() ? DEFAULT_TASK
+                                                      : driver->second;
+            }
+            make_task_tag(name, info, task, "output");
+            return true;
+        }
+        if (suffix == REFRESH || suffix == FAILSAFE ||
+            suffix == DEVICE_SELECTED) {
+            // The thread that writes the target (12.5).
+            const std::optional<TagInfo> target =
+                names_.find(output->second.target);
+            const auto channel = target ? device_channel_.find(target->device)
+                                        : device_channel_.end();
+            if (channel == device_channel_.end()) {
+                return false;
+            }
+            const Channel& owner = channels_.at(channel->second);
+            add_generated(name, info, owner.owner, process_of(owner.protocol),
+                          false, false);
+            return true;
+        }
+        return false;
+    }
+
+    // A tag of a task's thread: `task`, or `normal` when it is empty; one of
+    // no task is CF-1011, as for an internal tag.
+    void make_task_tag(std::string_view name, const TagInfo& info,
+                       std::string_view task, std::string_view what) {
+        if (task.empty()) {
+            task = DEFAULT_TASK;
+        }
+        const auto owner_name = task_owner_.find(task);
+        if (owner_name == task_owner_.end()) {
+            error_place(place_of(info), CF_TAG_SET,
+                        "tag set: " + std::string(what) + " tag " +
+                            std::string(name) + " has the task " +
+                            std::string(task) +
+                            ", which control/tasks.yaml does not define");
+            return;
+        }
+        add_generated(name, info, owner_name->second, "control", false, false);
+    }
+
+    [[nodiscard]] Place place_of(const TagInfo& info) const {
+        return info.document == nullptr
+                   ? system_place({})
+                   : Place{.document = info.document, .node = info.node};
+    }
+
+    void add_generated(std::string_view name, const TagInfo& info,
+                       const std::string& owner_name, std::string_view process,
+                       bool retain, bool retain_now) {
+        const std::optional<TagType> type = tag_type_of(info.value_type);
+        if (!type) {
+            error_place(place_of(info), CF_TAG_SET,
+                        "tag set: tag " + std::string(name) + " has no type");
+            return;
+        }
+        add_tag(std::string(name), owner_name, process, *type, retain,
+                retain_now);
+    }
+
+    // --- The map of generated names (12.3) ---------------------------------
+
+    [[nodiscard]] std::map<std::string, GeneratedName, std::less<>>
+    generated_names(const scada::tag::TagSet& set) const {
+        std::map<std::string, GeneratedName, std::less<>> names;
+        for (const scada::tag::OwnerDefinition& owner : set.owners) {
+            names.try_emplace(owner.name, owner_source(owner));
+        }
+        for (const scada::tag::QueueDefinition& queue : set.queues) {
+            names.try_emplace(queue.name, queue_source(queue.name));
+        }
+        return names;
+    }
+
+    [[nodiscard]] GeneratedName owner_source(
+        const scada::tag::OwnerDefinition& owner) const {
+        if (owner.name == owner.process) {
+            return {.kind = "process", .of = owner.process};
+        }
+        if (owner.name == IO_SCAN_OWNER) {
+            return {.kind = "scan", .of = std::string(IO_PROTOCOL)};
+        }
+        if (owner.name.starts_with(CONTROL_PREFIX)) {
+            return task_source(owner.name.substr(CONTROL_PREFIX.size()));
+        }
+        const auto channel = channel_source_.find(owner.name);
+        return channel == channel_source_.end()
+                   ? GeneratedName{.kind = "process", .of = owner.process}
+                   : channel->second;
+    }
+
+    // `events.<process>`, `events.control.<T>`, and `cmd.<protocol>.<S>`
+    // and `result.<protocol>.<S>` with `<S>` `cmd` or `T(task)`.
+    [[nodiscard]] GeneratedName queue_source(std::string_view queue) const {
+        constexpr std::string_view EVENTS_CONTROL = "events.control.";
+        constexpr std::string_view EVENTS = "events.";
+        if (queue.starts_with(EVENTS_CONTROL)) {
+            return task_source(queue.substr(EVENTS_CONTROL.size()));
+        }
+        if (queue.starts_with(EVENTS)) {
+            return {.kind = "process",
+                    .of = std::string(queue.substr(EVENTS.size()))};
+        }
+        const std::string_view source = queue.substr(queue.rfind('.') + 1);
+        if (source == CMD) {
+            return {.kind = "process", .of = std::string(CMD)};
+        }
+        return task_source(source);
+    }
+
+    [[nodiscard]] GeneratedName task_source(std::string_view short_name) const {
+        const auto task = task_source_.find(short_name);
+        return task == task_source_.end()
+                   ? GeneratedName{.kind = "task",
+                                   .of = std::string(short_name)}
+                   : task->second;
+    }
+
     void make_owners() {
         for (auto& [name, record] : owners_) {
             if (record.tags == 0 && !record.always) {
@@ -899,6 +1171,13 @@ private:
     std::set<std::string_view> driving_tasks_;
     std::set<std::pair<std::string_view, std::string_view>> driven_;
     std::map<std::string, Owner, std::less<>> owners_;
+    std::map<std::string_view, Output, std::less<>> outputs_;
+    std::map<std::string_view, std::string_view, std::less<>> output_driver_;
+    std::map<std::string_view, std::string_view, std::less<>> interlock_task_;
+    std::map<NodeId, std::size_t> node_channel_;
+    std::map<std::string_view, std::size_t, std::less<>> device_channel_;
+    std::map<std::string, GeneratedName, std::less<>> task_source_;
+    std::map<std::string, GeneratedName, std::less<>> channel_source_;
     std::map<std::string, std::size_t, std::less<>> command_queues_;
 };
 

@@ -42,8 +42,8 @@ namespace scada::conf {
 //   (CF-310, CF-311, CF-521 to CF-525, CF-527; D-117).
 // - stage 6, when stage 5 found no error and the tags are complete: the
 //   tag set and its `config_hash` (tag_set.h; CF-1002 to CF-1011, CF-1014;
-//   D-161). Slice 101a of #101: the tags of the tree (12.4); the generated
-//   tags of 12.5 come with slice 101b.
+//   D-161, D-163): the tags of the tree (12.4) and the generated tags
+//   (12.5), and the map of generated names (12.3).
 // `users` gives the uids of the service users, or none offline (12.2).
 //
 // Fails when the tree cannot be read (see `scan_tree`), when a uid lookup of
