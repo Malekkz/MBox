@@ -332,6 +332,7 @@ private:
         std::int64_t last_sent_ns = 0;
         std::uint32_t steps = 0;
         bool sent = false;
+        bool claimed = false;  // the host's claim was taken
     };
     // The WRITE Requests of an output's lists (OrderList order), built at
     // start from its WriteSteps: the order path builds none (D-180).
@@ -349,6 +350,21 @@ private:
                       DecodeResult& decoded) noexcept;
     // Ends orders_[index] with `answer` through the host, and forgets it.
     void finish_order(std::size_t index, const Answer& answer) noexcept;
+    // Takes orders_[index] out of the queue; its end, to post with `post`.
+    [[nodiscard]] OrderEnd take_order(std::size_t index,
+                                      const Answer& answer) noexcept;
+    // What a write step's end tells the failure counts and the connection
+    // (7.3, 7.4): an answer is a valid answer; a time-out, a broken answer
+    // and a gateway's "cannot reach" count toward demotion. True when the
+    // run of time-outs found the connection lost.
+    bool count_write_end(std::uint32_t device, StepEnd end,
+                         const DecodeResult& decoded,
+                         std::int64_t now_ns) noexcept;
+    // The connection after a write step (7.2, 7.3).
+    void after_write(StepEnd end, bool lost, std::int64_t now_ns) noexcept;
+    // Orders in progress when the connection closes: each ends PARTIAL,
+    // its first step having been sent (8.5).
+    void end_in_progress() noexcept;
     // An order ended before its first byte: claimed, then ended unsent.
     void refuse_order(std::size_t index, const Answer& answer) noexcept;
     [[nodiscard]] std::size_t find_order(std::uint64_t ticket) const noexcept;
@@ -430,10 +446,12 @@ private:
     void close_own(std::int64_t now_ns, bool lost, CloseReason reason) noexcept;
     void next_connect_after_backoff(std::int64_t now_ns) noexcept;
     End attempt(const Choice& choice, DecodeResult& decoded) noexcept;
+    // `cap_ns`: no deadline of the wait is later (a write's expiry, 8.7).
     End wait_answer(const Request& request, const Attempt& sent,
                     std::size_t request_bytes, std::size_t expected_max,
                     std::int64_t timeout_ns, std::size_t& have,
-                    std::size_t& frame_bytes) noexcept;
+                    std::size_t& frame_bytes,
+                    std::int64_t cap_ns = NEVER) noexcept;
     void exchange(const Choice& choice) noexcept;
     void answered(const Choice& choice, const DecodeResult& decoded) noexcept;
     void failed(const Choice& choice, End end) noexcept;

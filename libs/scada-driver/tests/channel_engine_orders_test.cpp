@@ -13,6 +13,7 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/plan.h"
+#include "scada/driver/timing.h"
 #include "scada/tag/scada_tag.h"
 #include "sim_transport.h"
 #include "test_protocol.h"
@@ -22,6 +23,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <span>
@@ -39,14 +41,42 @@ constexpr std::uint32_t TARGET = 50;  // the output's register
 
 using WriteAnswer = SimBus::WriteAnswer;
 
-// The worker's side, recorded: every claim and end, the epochs it gives,
-// and whether a claim succeeds.
+// The worker's side, recorded: every claim and end in order, the epochs it
+// gives, and whether a claim succeeds. A ticket is claimed once at most, as
+// the claim word of 6b-2 allows: a second claim fails (the review of PR
+// 210). `on_end` runs at each end, before it is recorded.
 class Host final : public OrderHost {
 public:
     std::map<std::uint32_t, std::uint64_t> epochs;
     std::vector<std::uint64_t> claims;
     std::vector<OrderEnd> ends;
+    // Every claim (true) and end (false), with its ticket, in order.
+    std::vector<std::pair<bool, std::uint64_t>> events;
+    std::function<void(const OrderEnd&)> on_end;
     bool grant = true;
+
+    // Every ticket claimed at most once, ended at most once, and claimed
+    // before it was ended.
+    void expect_once_each() const {
+        std::map<std::uint64_t, int> claimed;
+        std::map<std::uint64_t, int> ended;
+        for (const auto& [claim, ticket] : events) {
+            if (claim) {
+                ++claimed[ticket];
+            } else {
+                EXPECT_EQ(claimed[ticket], 1) << "ended unclaimed " << ticket;
+                ++ended[ticket];
+            }
+        }
+        expect_once(claimed, "claimed again ");
+        expect_once(ended, "ended again ");
+    }
+    static void expect_once(const std::map<std::uint64_t, int>& counts,
+                            const char* what) {
+        for (const auto& [ticket, count] : counts) {
+            EXPECT_EQ(count, 1) << what << ticket;
+        }
+    }
 
     SCADA_RT [[nodiscard]] std::uint64_t epoch(
         std::uint32_t device) const noexcept override {
@@ -54,10 +84,17 @@ public:
         return found == epochs.end() ? 0 : found->second;
     }
     SCADA_RT bool claim(std::uint64_t ticket) noexcept override {
+        const bool again =
+            std::find(claims.begin(), claims.end(), ticket) != claims.end();
         claims.push_back(ticket);
-        return grant;
+        events.emplace_back(true, ticket);
+        return grant && !again;
     }
     SCADA_RT void ended(const OrderEnd& end) noexcept override {
+        if (on_end) {
+            on_end(end);
+        }
+        events.emplace_back(false, end.ticket);
         ends.push_back(end);
     }
 };
@@ -85,12 +122,13 @@ WriteList list_of_writes(std::uint8_t unit, std::uint8_t steps) {
 // with one setpoint output whose value list has `steps` writes.
 CompiledChannel channel_with_outputs(std::uint8_t units, std::uint8_t steps,
                                      TransportKind transport,
-                                     std::int64_t write_interval_ns) {
+                                     std::int64_t write_interval_ns,
+                                     std::uint32_t group) {
     std::vector<DeviceSpec> specs;
     for (std::uint8_t unit = 1; unit <= units; ++unit) {
         specs.push_back({.name = "d" + std::to_string(unit),
                          .unit_id = unit,
-                         .points = adjacent(0, 1, 0)});
+                         .points = adjacent(0, 1, group)});
     }
     CompiledChannel channel = make_channel(specs, ReadRules{.max_units = 64});
     channel.transport = transport;
@@ -125,13 +163,19 @@ SimBus bus_of(std::uint8_t units) {
 struct Rig {
     explicit Rig(std::uint8_t steps = 1, std::uint8_t units = 1,
                  TransportKind kind = TransportKind::TCP,
-                 std::int64_t write_interval_ns = 0)
-        : channel(channel_with_outputs(units, steps, kind, write_interval_ns)),
+                 std::int64_t write_interval_ns = 0, std::uint32_t group = 0)
+        : channel(channel_with_outputs(units, steps, kind, write_interval_ns,
+                                       group)),
           bus(bus_of(units)),
           transport(bus, clock, LATENCY),
           engine(channel, protocol, transport, clock, tags) {
         engine.set_order_host(host);
     }
+    ~Rig() { host.expect_once_each(); }
+    Rig(const Rig&) = delete;
+    Rig& operator=(const Rig&) = delete;
+    Rig(Rig&&) = delete;
+    Rig& operator=(Rig&&) = delete;
 
     // Runs until every device is RUNNING (its first poll answered).
     void start() {
@@ -475,20 +519,25 @@ TEST(EngineOrders, AListInProgressWhenTheConnectionIsLostIsPartial) {
     EXPECT_EQ(rig.engine.orders(), 0U);
 }
 
-TEST(EngineOrders, AChainOnAnotherUnitInterruptedByAnOrderPublishesNothing) {
+TEST(EngineOrders,
+     AChainOfTheFeedbacksUnitInterruptedByAnOrderPublishesNothing) {
     // #104, the 6b precondition; D-180: device 0 (unit 1) reads a point and
-    // its companion in two chained requests; an order to device 1 (unit 2)
-    // goes between them. Nothing read before the write is published after
-    // it: the chain is read again, and its next publication has the value
-    // the device holds after the write.
+    // its companion in two chained requests; an order to device 1 (unit 2),
+    // whose output's feedback is on device 0, goes between them. Nothing
+    // read before the write is published after it: the chain is read
+    // again, and its next publication has the value the device holds after
+    // the write.
     CompiledChannel channel = make_channel(
         {{.name = "a",
           .unit_id = 1,
           .points = {{.first = 0, .companions = {1}}, {.first = 100}}},
          {.name = "b", .unit_id = 2, .points = adjacent(0, 1, 0)}},
         ReadRules{.max_units = 4});
-    channel.devices[1].outputs.push_back(CompiledOutput{
-        .name = "b.out", .point = 0, .value = list_of_writes(2, 1)});
+    channel.devices[1].outputs.push_back(
+        CompiledOutput{.name = "b.out",
+                       .point = 0,
+                       .value = list_of_writes(2, 1),
+                       .feedback_device = 0});
     SimBus bus = bus_of(2);
     bus.set(1, 0, 0, 1);
     SimClock clock;
@@ -522,6 +571,293 @@ TEST(EngineOrders, AChainOnAnotherUnitInterruptedByAnOrderPublishesNothing) {
     ASSERT_EQ(host.ends.size(), 1U);
     EXPECT_EQ(tags.point(0, 0).writes, before + 1);
     EXPECT_EQ(tags.point(0, 0).value, 2);  // read after the write
+}
+
+// --- The review of PR 210 --------------------------------------------------
+
+TEST(EngineOrders, AListInProgressAtACloseEndsOncePartial) {
+    // MUST 1: a list on unit 1 has sent its first write (a write interval
+    // of 100 ms holds the rest); a write on unit 2 times out and closes the
+    // connection, which does not come back before the list's expiry. The
+    // list ends once, PARTIAL, and is not claimed again.
+    Rig rig(3, 2, TransportKind::TCP, 100 * MILLISECOND);
+    rig.start();
+    rig.bus.script_writes(2, {{WriteAnswer::SILENT, 0}});
+    rig.engine.add_order(rig.order(1, 0, 0x11, 500 * MILLISECOND));
+    ASSERT_TRUE(rig.run_until_writes(1, 2 * SECOND));
+    rig.transport.refuse_connects(100, MILLISECOND);
+    rig.engine.add_order(rig.order(2, 1));
+    rig.run_until(4 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 2U);
+    const auto list =
+        std::find_if(rig.host.ends.begin(), rig.host.ends.end(),
+                     [](const OrderEnd& end) { return end.ticket == 1; });
+    ASSERT_NE(list, rig.host.ends.end());
+    EXPECT_EQ(list->answer, of(SCADA_RESULT_DEVICE_ERROR, Reason::PARTIAL));
+    EXPECT_TRUE(list->sent);
+}
+
+TEST(EngineOrders, TheConnectionIsClosedBeforeTheResult) {
+    // MUST 2 (7.3): when the result of a write that timed out is posted,
+    // its connection is closed already.
+    Rig rig;
+    rig.start();
+    rig.bus.script_writes(1, {{WriteAnswer::SILENT, 0}});
+    int closes_at_end = -1;
+    rig.host.on_end = [&](const OrderEnd& /*end*/) {
+        closes_at_end = rig.transport.abortive_closes();
+    };
+    rig.engine.add_order(rig.order(1));
+    rig.run_until(3 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(closes_at_end, 1);
+}
+
+TEST(EngineOrders, ALateAnswerOnASerialLineIsNotTheNextWritesAnswer) {
+    // MUST 3 (7.2): at 9,600 bit/s the first write gets no answer by its
+    // deadline, and bytes of a late answer arrive 100 us after it. The
+    // second write waits for the quiet time, the late bytes are discarded,
+    // and it takes its own answer: OK.
+    Rig rig(1, 1, TransportKind::SERIAL);
+    rig.channel.line.bit_rate = 9600;
+    rig.start();
+    rig.bus.script_writes(1, {{WriteAnswer::SILENT, 0}});
+    rig.engine.add_order(rig.order(1));
+    ASSERT_TRUE(rig.run_until_writes(1, 2 * SECOND));
+    const std::int64_t sent = rig.writes().front().time_ns;
+    const std::int64_t deadline =
+        sent + frame_time_ns(rig.channel.line, REQUEST_BYTES + 2) +
+        rig.channel.devices[0].failure.write_timeout_ns;
+    // A frame no answer has: taken as the next write's, it breaks it.
+    rig.transport.inject(
+        {std::byte{0}, std::byte{0}, std::byte{1}, std::byte{0xEE},
+         std::byte{0}, std::byte{1}, std::byte{0}, std::byte{0}},
+        deadline + (MILLISECOND / 10));
+    rig.engine.add_order(rig.order(2));
+    rig.run_until(4 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 2U);
+    EXPECT_EQ(rig.host.ends[0].answer,
+              of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE));
+    EXPECT_EQ(rig.host.ends[1].answer, of(SCADA_RESULT_OK, Reason::NONE));
+}
+
+TEST(EngineOrders, TheWholeWaitEndsByTheExpiry) {
+    // MUST 4 (8.7): at 1,200 bit/s the frame times exceed the time left; a
+    // write sent with 600 ms left, and a time-out of 1 s, ends by its
+    // expiry, not after the frame times and the margin.
+    Rig rig(1, 1, TransportKind::SERIAL);
+    rig.channel.line.bit_rate = 1200;
+    rig.channel.devices[0].failure.timeout_ns = SECOND;
+    rig.start();
+    rig.bus.script_writes(1, {{WriteAnswer::SILENT, 0}});
+    std::int64_t ended_ns = 0;
+    rig.host.on_end = [&](const OrderEnd& /*end*/) {
+        ended_ns = rig.clock.monotonic_ns();
+    };
+    const EngineOrder order = rig.order(1, 0, 0, 600 * MILLISECOND);
+    rig.engine.add_order(order);
+    rig.run_until(6 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    ASSERT_TRUE(rig.end().sent);
+    EXPECT_LE(ended_ns, order.expiry_ns);
+}
+
+TEST(EngineOrders, AWriteWhoseLastByteWouldLeaveAfterTheExpiryIsNotStarted) {
+    // MUST 4: 13 bytes at 1,200 bit/s take about 108 ms; with 50 ms left
+    // nothing is sent.
+    Rig rig(1, 1, TransportKind::SERIAL);
+    rig.channel.line.bit_rate = 1200;
+    rig.channel.devices[0].failure.timeout_ns = SECOND;
+    rig.start();
+    rig.engine.add_order(rig.order(1, 0, 0, 50 * MILLISECOND));
+    rig.run_until(6 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer,
+              of(SCADA_RESULT_EXPIRED, Reason::EXPIRED_BEFORE_SEND));
+    EXPECT_FALSE(rig.end().sent);
+    EXPECT_TRUE(rig.writes().empty());
+}
+
+TEST(EngineOrders, AnOrderAtItsExpiryInstantIsExpired) {
+    // MUST 5: the expiry is the first instant at which it is expired, as
+    // the tag library has it.
+    Rig rig;
+    rig.start();
+    rig.engine.add_order(rig.order(1, 0, 0, 0));
+    rig.run_until(2 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer,
+              of(SCADA_RESULT_EXPIRED, Reason::EXPIRED_BEFORE_SEND));
+    EXPECT_TRUE(rig.writes().empty());
+}
+
+TEST(EngineOrders, WriteTimeOutsCountTowardDemotion) {
+    // MUST 6 (7.4): a device polled every 10 s; three writes that time out
+    // (demote_after 3) demote it, as three reads would.
+    Rig rig(1, 1, TransportKind::SERIAL, 0, 2);
+    rig.start();
+    rig.bus.script_writes(1, {{WriteAnswer::SILENT, 0},
+                              {WriteAnswer::SILENT, 0},
+                              {WriteAnswer::SILENT, 0}});
+    // Its state when the third write ends: a probe recovers it later, as
+    // the device answers reads.
+    DeviceStatus at_third = DeviceStatus::RUNNING;
+    rig.host.on_end = [&](const OrderEnd& end) {
+        if (end.ticket == 3) {
+            at_third = rig.engine.failures().state(0);
+        }
+    };
+    for (std::uint64_t ticket = 1; ticket <= 3; ++ticket) {
+        rig.engine.add_order(rig.order(ticket));
+    }
+    rig.run_until(3 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 3U);
+    EXPECT_EQ(at_third, DeviceStatus::DEMOTED);
+}
+
+TEST(EngineOrders, AWritesAnswerIsAValidAnswer) {
+    // MUST 7 (7.3): after a write's time-out closes the connection, the
+    // next valid answer is a write's; a second close then reconnects at
+    // once, as after any valid answer, not after the back-off.
+    Rig rig(1, 1, TransportKind::TCP, 0, 2);
+    rig.start();
+    rig.bus.script_writes(1, {{WriteAnswer::SILENT, 0},
+                              {WriteAnswer::OK, 0},
+                              {WriteAnswer::SILENT, 0}});
+    for (std::uint64_t ticket = 1; ticket <= 3; ++ticket) {
+        rig.engine.add_order(rig.order(ticket));
+    }
+    rig.run_until(4 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 3U);
+    EXPECT_EQ(rig.host.ends[1].answer, of(SCADA_RESULT_OK, Reason::NONE));
+    const auto& connects = rig.transport.connect_times();
+    ASSERT_GE(connects.size(), 3U);
+    // Third connect: right after the third write's close.
+    EXPECT_LT(connects[2] - rig.host.ends[2].last_sent_ns,
+              rig.channel.connection.reconnect_min_ns);
+}
+
+TEST(EngineOrders, SteadyWritesStarveNoChainOfAnotherUnit) {
+    // MUST 8: an order to unit 2 every 250 ms for 20 s; unit 1 reads a
+    // point and its companion in two chained requests every 200 ms. Its
+    // chain is still published about every period.
+    CompiledChannel channel = make_channel(
+        {{.name = "a",
+          .unit_id = 1,
+          .points = {{.first = 0, .companions = {1}}, {.first = 100}}},
+         {.name = "b", .unit_id = 2, .points = adjacent(0, 1, 2)}},
+        ReadRules{.max_units = 4});
+    channel.devices[1].outputs.push_back(CompiledOutput{
+        .name = "b.out", .point = 0, .value = list_of_writes(2, 1)});
+    SimBus bus = bus_of(2);
+    SimClock clock;
+    SimTransport transport(bus, clock, LATENCY);
+    RecordingTags tags;
+    const TestProtocol protocol;
+    Host host;
+    ChannelEngine engine(channel, protocol, transport, clock, tags);
+    engine.set_order_host(host);
+    (void)run_engine(engine, clock, SECOND);
+    const int before = tags.point(0, 0).writes;
+    for (std::uint64_t ticket = 1; ticket <= 80; ++ticket) {
+        engine.add_order(EngineOrder{.ticket = ticket,
+                                     .expiry_ns = clock.monotonic_ns() + SECOND,
+                                     .device = 1,
+                                     .width = 16});
+        (void)run_engine(engine, clock,
+                         clock.monotonic_ns() + 250 * MILLISECOND);
+    }
+    EXPECT_EQ(host.ends.size(), 80U);
+    // 20 s at 200 ms: about 100 publications; a starved chain had 0.
+    EXPECT_GE(tags.point(0, 0).writes - before, 80);
+    host.expect_once_each();
+}
+
+TEST(EngineOrders, AListStepAfterTheExpiryIsNotSent) {
+    // MUST 9 (E4b): a write interval of 100 ms, an expiry 50 ms after the
+    // first write: the second is not sent, PARTIAL.
+    Rig rig(3, 1, TransportKind::TCP, 100 * MILLISECOND);
+    rig.start();
+    rig.engine.add_order(rig.order(1, 0, 0, 50 * MILLISECOND));
+    rig.run_until(3 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_DEVICE_ERROR, Reason::PARTIAL));
+    EXPECT_EQ(rig.writes().size(), 1U);
+}
+
+TEST(EngineOrders, AListHoldsItsUnitAgainstDuePolls) {
+    // MUST 9 (E34): a list of three at a write interval of 150 ms spans
+    // two periods of the unit's 200 ms poll; no read of the unit between
+    // its first and last write.
+    Rig rig(3, 1, TransportKind::TCP, 150 * MILLISECOND);
+    rig.start();
+    const std::size_t before = rig.bus.log().size();
+    rig.engine.add_order(rig.order(1));
+    rig.run_until(3 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(three_from_first_write(rig.bus, before),
+              (std::vector<std::uint32_t>{TARGET, TARGET + 1, TARGET + 2}));
+}
+
+TEST(EngineOrders, ABrokenWriteAnswerOnTcpClosesTheConnection) {
+    // MUST 9 (E9b, E23): 7.3.
+    Rig rig;
+    rig.start();
+    rig.bus.script_writes(1, {{WriteAnswer::GARBAGE, 0}});
+    rig.engine.add_order(rig.order(1));
+    rig.run_until(3 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.transport.abortive_closes(), 1);
+}
+
+TEST(EngineOrders, AWriteTimeOutOnRtuOverTcpClosesTheConnection) {
+    // MUST 9 (E8b, M7): the stream behind a gateway is closed like tcp.
+    Rig rig(1, 1, TransportKind::RTU_OVER_TCP);
+    rig.start();
+    rig.bus.script_writes(1, {{WriteAnswer::SILENT, 0}});
+    rig.engine.add_order(rig.order(1));
+    rig.run_until(3 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE));
+    EXPECT_EQ(rig.transport.abortive_closes(), 1);
+}
+
+TEST(EngineOrders, ALaterStepThatTimesOutClosesTheConnection) {
+    // MUST 9: PARTIAL, and the connection closed before the result.
+    Rig rig(2);
+    rig.start();
+    rig.bus.script_writes(1, {{WriteAnswer::OK, 0}, {WriteAnswer::SILENT, 0}});
+    rig.engine.add_order(rig.order(1));
+    rig.run_until(3 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_DEVICE_ERROR, Reason::PARTIAL));
+    EXPECT_EQ(rig.transport.abortive_closes(), 1);
+}
+
+TEST(EngineOrders, ADisabledDeviceIsConfigMismatch) {
+    // SHOULD 10 (8.8).
+    Rig rig;
+    rig.start();
+    rig.channel.devices[0].enabled = false;
+    rig.engine.add_order(rig.order(1));
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer,
+              of(SCADA_RESULT_REJECTED, Reason::CONFIG_MISMATCH));
+    EXPECT_TRUE(rig.writes().empty());
+}
+
+TEST(EngineOrders, AValueWiderThanItsStepIsNotSent) {
+    // SHOULD 12: 32 bits for one 16-bit unit.
+    Rig rig;
+    rig.start();
+    EngineOrder order = rig.order(1, 0, 0x1234'5678);
+    order.width = 32;
+    rig.engine.add_order(order);
+    rig.run_until(2 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer,
+              of(SCADA_RESULT_REJECTED, Reason::NOT_SUPPORTED));
+    EXPECT_TRUE(rig.writes().empty());
 }
 
 // --- Orders across a reconnect (conformance test 41) ---------------------

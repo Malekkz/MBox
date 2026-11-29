@@ -468,6 +468,7 @@ void ChannelEngine::apply_loss(CloseReason reason) noexcept {
 
 void ChannelEngine::lose(std::int64_t now_ns) noexcept {
     transport_->close(false);
+    end_in_progress();  // after the close, before anything else (7.3)
     connected_ = false;
     set_link(ChannelLink::DISCONNECTED);
     carry_ = 0;
@@ -478,6 +479,7 @@ void ChannelEngine::lose(std::int64_t now_ns) noexcept {
 void ChannelEngine::close_own(std::int64_t now_ns, bool lost,
                               CloseReason reason) noexcept {
     transport_->close(true);
+    end_in_progress();  // after the close, before anything else (7.3)
     connected_ = false;
     set_link(ChannelLink::DISCONNECTED);
     carry_ = 0;
@@ -764,14 +766,17 @@ ChannelEngine::End ChannelEngine::attempt(const Choice& choice,
 ChannelEngine::End ChannelEngine::wait_answer(
     const Request& request, const Attempt& sent, std::size_t request_bytes,
     std::size_t expected_max, std::int64_t timeout_ns, std::size_t& have,
-    std::size_t& frame_bytes) noexcept {
+    std::size_t& frame_bytes, std::int64_t cap_ns) noexcept {
     const LineTiming& line = channel_->line;
-    const std::int64_t first_deadline = first_byte_deadline_ns(
-        line, clock_->monotonic_ns(), request_bytes, timeout_ns);
+    const std::int64_t first_deadline =
+        std::min(first_byte_deadline_ns(line, clock_->monotonic_ns(),
+                                        request_bytes, timeout_ns),
+                 cap_ns);
     // The latest the answer may end: begun at the last instant of the first
-    // stage. A stale frame never moves the wait past it (P3).
-    const std::int64_t latest =
-        answer_deadline_ns(line, first_deadline, expected_max);
+    // stage. A stale frame never moves the wait past it (P3), nor does
+    // anything move it past `cap_ns` (8.7).
+    const std::int64_t latest = std::min(
+        answer_deadline_ns(line, first_deadline, expected_max), cap_ns);
     std::int64_t deadline = first_deadline;
     bool started = false;  // bytes that may start this request's answer
     have = carry_;  // bytes a stream delivered after the last frame (Q12)

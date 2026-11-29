@@ -150,9 +150,12 @@ void ChannelEngine::add_order(const EngineOrder& order) noexcept {
                     Answer{.status = SCADA_RESULT_REJECTED, .reason = reason}});
         }
     };
-    if (list == nullptr || list->size == 0 || list->size > WRITE_STEPS_MAX ||
-        !channel_->devices[order.device].enabled) {
+    if (list == nullptr || list->size == 0 || list->size > WRITE_STEPS_MAX) {
         refuse(Reason::NOT_SUPPORTED);
+        return;
+    }
+    if (!channel_->devices[order.device].enabled) {
+        refuse(Reason::CONFIG_MISMATCH);  // a disabled device (8.8)
         return;
     }
     const OrderTicket ticket{
@@ -160,7 +163,10 @@ void ChannelEngine::add_order(const EngineOrder& order) noexcept {
         .device = order.device,
         .kind = list->size > 1 ? OrderKind::WRITE_LIST : OrderKind::WRITE,
         .steps = list->size,
-        .exclusive = list->size > 1};
+        .exclusive = list->size > 1,
+        .feedback_device = channel_->devices[order.device]
+                               .outputs[order.output]
+                               .feedback_device};
     // 2.4: the command thread admits no more than the queue holds; a full
     // one is its rule broken, answered BUSY.
     if (orders_.size() >= orders_.capacity() || !scheduler_.add_order(ticket)) {
@@ -170,15 +176,20 @@ void ChannelEngine::add_order(const EngineOrder& order) noexcept {
     orders_.push_back(PendingOrder{.order = order, .steps = list->size});
 }
 
-void ChannelEngine::finish_order(std::size_t index,
-                                 const Answer& answer) noexcept {
+OrderEnd ChannelEngine::take_order(std::size_t index,
+                                   const Answer& answer) noexcept {
     const PendingOrder pending = orders_[index];
     orders_.erase(orders_.begin() + static_cast<std::ptrdiff_t>(index));
-    host_->ended(OrderEnd{.ticket = pending.order.ticket,
-                          .answer = answer,
-                          .first_sent_ns = pending.first_sent_ns,
-                          .last_sent_ns = pending.last_sent_ns,
-                          .sent = pending.sent});
+    return OrderEnd{.ticket = pending.order.ticket,
+                    .answer = answer,
+                    .first_sent_ns = pending.first_sent_ns,
+                    .last_sent_ns = pending.last_sent_ns,
+                    .sent = pending.sent};
+}
+
+void ChannelEngine::finish_order(std::size_t index,
+                                 const Answer& answer) noexcept {
+    host_->ended(take_order(index, answer));
 }
 
 void ChannelEngine::refuse_order(std::size_t index,
@@ -193,9 +204,86 @@ void ChannelEngine::refuse_order(std::size_t index,
     orders_.erase(orders_.begin() + static_cast<std::ptrdiff_t>(index));
 }
 
+bool ChannelEngine::count_write_end(std::uint32_t device, StepEnd end,
+                                    const DecodeResult& decoded,
+                                    std::int64_t now_ns) noexcept {
+    switch (end) {
+        case StepEnd::ANSWERED: {
+            // A valid answer (7.3): it proves the connection, empties the
+            // run of time-outs and resets the back-off. A gateway's "cannot
+            // reach" and a broken content count toward demotion (7.4).
+            count_answer(devices_[device], decoded);
+            answered_since_connect_ = true;
+            backoff_ns_ = channel_->connection.reconnect_min_ns;
+            failures_.answer_seen();
+            RequestEnd counted = RequestEnd::ANSWERED;
+            if (decoded.kind == DecodeResult::Kind::BUSY) {
+                counted = RequestEnd::NOT_COUNTED;
+            } else if (decoded.kind == DecodeResult::Kind::UNREACHABLE) {
+                counted = RequestEnd::FAILED;
+            }
+            (void)failures_.request_ended(device, counted, now_ns);
+            return false;
+        }
+        case StepEnd::BROKEN:
+            (void)failures_.request_ended(device, RequestEnd::FAILED, now_ns);
+            return false;
+        case StepEnd::NO_ANSWER:
+        case StepEnd::SEND_PARTIAL:
+            // A time-out counts toward demotion and adds to the run (7.3,
+            // 7.4), as a read's does.
+            return failures_.read_timed_out(device, now_ns).lost;
+        case StepEnd::SEND_FAILED:
+        case StepEnd::CLOSED:
+        case StepEnd::EXPIRED:
+        case StepEnd::NOT_ENCODED:
+        case StepEnd::RECONNECT:
+        case StepEnd::CLAIM_LOST:
+            return false;
+    }
+    return false;
+}
+
+void ChannelEngine::after_write(StepEnd end, bool lost,
+                                std::int64_t now_ns) noexcept {
+    switch (end) {
+        case StepEnd::SEND_FAILED:
+        case StepEnd::CLOSED:
+            lose(now_ns);
+            return;
+        case StepEnd::NO_ANSWER:
+        case StepEnd::SEND_PARTIAL:
+        case StepEnd::BROKEN:
+            if (channel_->transport == TransportKind::SERIAL) {
+                // The read rule (7.2): discard input and keep the quiet
+                // time, so that a late answer is not the next one's.
+                (void)transport_->discard_input();
+                discard_before_send_ = true;
+                quiet_until_ns_ = later(now_ns, quiet_time_ns(channel_->line));
+                return;
+            }
+            // A write that may still arrive is never left on a stream,
+            // `tcp` and `rtu_over_tcp` alike (7.3).
+            if (lost) {
+                close_own(now_ns, true, CloseReason::TIMEOUTS);
+            } else {
+                close_own(now_ns, false,
+                          end == StepEnd::BROKEN ? CloseReason::BROKEN
+                                                 : CloseReason::PARTIAL);
+            }
+            return;
+        case StepEnd::ANSWERED:
+        case StepEnd::EXPIRED:
+        case StepEnd::NOT_ENCODED:
+        case StepEnd::RECONNECT:
+        case StepEnd::CLAIM_LOST:
+            return;
+    }
+}
+
 void ChannelEngine::run_order(const Choice& choice) noexcept {
     if (choice.chain_dropped) {
-        // Every chain of the channel (D-180): each publishes nothing.
+        // The chains the scheduler dropped (D-180): each publishes nothing.
         for (DeviceRun& run : devices_) {
             drop_chain(run);
         }
@@ -216,60 +304,54 @@ void ChannelEngine::run_order(const Choice& choice) noexcept {
             return;
         }
         if (transport_->closed_by_peer()) {
-            // Checked before a write (7.3): nothing of it leaves.
-            refuse_order(index, judge_step(0, pending.steps,
-                                           StepEnd::SEND_FAILED, DecodeResult{})
-                                    .answer);
-            lose(clock_->monotonic_ns());
+            // Checked before a write (7.3): nothing of it leaves. The close
+            // comes before the result.
+            (void)scheduler_.not_sent();
+            if (host_->claim(pending.order.ticket)) {
+                const OrderEnd ended = take_order(
+                    index, judge_step(0, pending.steps, StepEnd::SEND_FAILED,
+                                      DecodeResult{})
+                               .answer);
+                lose(clock_->monotonic_ns());
+                host_->ended(ended);
+            } else {
+                orders_.erase(orders_.begin() +
+                              static_cast<std::ptrdiff_t>(index));
+                lose(clock_->monotonic_ns());
+            }
             return;
         }
     }
     DecodeResult decoded;
     const StepEnd end = send_step(pending, step, decoded);
-    const StepVerdict verdict = judge_step(step, pending.steps, end, decoded);
-    const std::int64_t now = clock_->monotonic_ns();
-    const bool unsent = end == StepEnd::EXPIRED || end == StepEnd::NOT_ENCODED;
-    if (step == 0 && unsent) {
-        refuse_order(index, verdict.answer);
-        return;
-    }
     if (end == StepEnd::CLAIM_LOST) {
         // The stop took it at its claim: not sent, not ended.
         (void)scheduler_.not_sent();
         orders_.erase(orders_.begin() + static_cast<std::ptrdiff_t>(index));
         return;
     }
-    if (!verdict.next) {
-        if (unsent) {
-            (void)scheduler_.not_sent();  // this step: not one byte
-        } else if (step + 1 < pending.steps) {
-            scheduler_.abort_order(device);  // the rest is not sent (8.5)
-        }
-        finish_order(index, verdict.answer);
+    const StepVerdict verdict = judge_step(step, pending.steps, end, decoded);
+    const std::int64_t now = clock_->monotonic_ns();
+    const bool unsent = end == StepEnd::EXPIRED || end == StepEnd::NOT_ENCODED;
+    if (unsent && !pending.sent && !pending.claimed) {
+        refuse_order(index, verdict.answer);  // claimed, then ended
+        return;
     }
-    // The connection after the step (7.3): a write that may still arrive
-    // is never left on a stream, and a failed one is lost.
-    switch (end) {
-        case StepEnd::SEND_FAILED:
-        case StepEnd::CLOSED:
-            lose(now);
-            return;
-        case StepEnd::NO_ANSWER:
-        case StepEnd::SEND_PARTIAL:
-        case StepEnd::BROKEN:
-            if (channel_->transport != TransportKind::SERIAL) {
-                close_own(now, false,
-                          end == StepEnd::BROKEN ? CloseReason::BROKEN
-                                                 : CloseReason::PARTIAL);
-            }
-            return;
-        case StepEnd::ANSWERED:
-        case StepEnd::EXPIRED:
-        case StepEnd::NOT_ENCODED:
-        case StepEnd::RECONNECT:
-        case StepEnd::CLAIM_LOST:
-            return;
+    const bool lost = count_write_end(device, end, decoded, now);
+    if (verdict.next) {
+        after_write(end, lost, now);
+        return;
     }
+    if (unsent) {
+        (void)scheduler_.not_sent();  // this step: not one byte
+    } else if (step + 1 < pending.steps) {
+        scheduler_.abort_order(device);  // the rest is not sent (8.5)
+    }
+    // The connection first, then the result (7.3): a requester that reads
+    // the result finds the write's connection already closed.
+    const OrderEnd ended = take_order(index, verdict.answer);
+    after_write(end, lost, now);
+    host_->ended(ended);
 }
 
 StepEnd ChannelEngine::send_step(PendingOrder& pending, std::uint32_t step,
@@ -282,7 +364,7 @@ StepEnd ChannelEngine::send_step(PendingOrder& pending, std::uint32_t step,
     const auto& lists = writes_[order.device][order.output].lists;
     const Request& request = (*std::next(
         lists.begin(), static_cast<std::ptrdiff_t>(order.list) - 1))[step];
-    if (clock_->monotonic_ns() > order.expiry_ns) {
+    if (clock_->monotonic_ns() >= order.expiry_ns) {
         return StepEnd::EXPIRED;  // check 11, and before each later step
     }
     const bool fixed = write.carries == WriteStep::Carries::FIXED;
@@ -297,10 +379,20 @@ StepEnd ChannelEngine::send_step(PendingOrder& pending, std::uint32_t step,
         return StepEnd::NOT_ENCODED;
     }
     discard_before_send_ = false;
-    if (step == 0 && !host_->claim(order.ticket)) {
-        return StepEnd::CLAIM_LOST;  // the stop took it first
+    if (step == 0) {
+        if (!host_->claim(order.ticket)) {
+            return StepEnd::CLAIM_LOST;  // the stop took it first
+        }
+        pending.claimed = true;
     }
+    // One clock reading for the expiry and the send (8.7, the committee's
+    // ruling): a step whose last byte would leave at or after the expiry is
+    // not started.
     const std::int64_t sent_ns = clock_->monotonic_ns();
+    if (later(sent_ns, frame_time_ns(channel_->line, encoded.length)) >=
+        order.expiry_ns) {
+        return StepEnd::EXPIRED;
+    }
     const IoStatus status =
         transport_->send(std::span(tx_).first(encoded.length));
     ++counts_.requests;
@@ -319,17 +411,14 @@ StepEnd ChannelEngine::send_step(PendingOrder& pending, std::uint32_t step,
     if (status != IoStatus::OK) {
         return StepEnd::SEND_FAILED;
     }
-    // The deadline: `write_timeout` plus its per-unit part, and never past
-    // the expiry (8.7).
-    const std::int64_t left =
-        std::max<std::int64_t>(order.expiry_ns - sent_ns, 0);
-    const std::int64_t timeout =
-        std::min(write_timeout(device.failure, request.count), left);
+    // The deadline: `write_timeout` plus its per-unit part, the frame times
+    // and the margin, and as a whole never past the expiry (8.7).
     std::size_t have = 0;
     std::size_t frame_bytes = 0;
     const End end =
         wait_answer(request, sent, encoded.length, encoded.expected_max,
-                    timeout, have, frame_bytes);
+                    write_timeout(device.failure, request.count), have,
+                    frame_bytes, order.expiry_ns);
     switch (end) {
         case End::ANSWER:
             break;
@@ -372,16 +461,32 @@ StepEnd ChannelEngine::send_step(PendingOrder& pending, std::uint32_t step,
     return StepEnd::ANSWERED;
 }
 
+void ChannelEngine::end_in_progress() noexcept {
+    if (host_ == nullptr) {
+        return;
+    }
+    for (std::size_t index = 0; index < orders_.size();) {
+        const PendingOrder& pending = orders_[index];
+        if (!pending.sent) {
+            ++index;  // queued: it waits for the next connection (test 41)
+            continue;
+        }
+        // In progress: its first step was sent, the rest is not (8.5).
+        scheduler_.abort_order(pending.order.device);
+        finish_order(index, judge_step(1, pending.steps, StepEnd::RECONNECT,
+                                       DecodeResult{})
+                                .answer);
+    }
+}
+
 void ChannelEngine::end_reconnected(std::size_t count) noexcept {
     const std::size_t ended = std::min(count, ended_.size());
     for (std::size_t slot = 0; slot < ended; ++slot) {
         const std::size_t index = find_order(ended_[slot]);
-        if (index == NOT_FOUND || host_ == nullptr) {
-            continue;
+        if (index == NOT_FOUND || host_ == nullptr || !orders_[index].sent) {
+            continue;  // ended at the close, or never started
         }
-        // In progress, so its first step was sent: the rest is not (8.5).
-        const PendingOrder& pending = orders_[index];
-        finish_order(index, judge_step(pending.sent ? 1 : 0, pending.steps,
+        finish_order(index, judge_step(1, orders_[index].steps,
                                        StepEnd::RECONNECT, DecodeResult{})
                                 .answer);
     }
@@ -394,8 +499,11 @@ std::int64_t ChannelEngine::expire_unconnected(std::int64_t now_ns) noexcept {
     }
     for (std::size_t index = 0; index < orders_.size();) {
         const PendingOrder& pending = orders_[index];
-        if (now_ns <= pending.order.expiry_ns) {
-            next = std::min(next, later(pending.order.expiry_ns, 1));
+        if (pending.sent || now_ns < pending.order.expiry_ns) {
+            // In progress orders end at the close (end_in_progress).
+            if (!pending.sent) {
+                next = std::min(next, pending.order.expiry_ns);
+            }
             ++index;
             continue;
         }
