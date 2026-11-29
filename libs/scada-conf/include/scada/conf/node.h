@@ -157,7 +157,8 @@ private:
     std::string text_;
     std::vector<Entry> entries_;
     // For each map's entries, the indexes of its entries (from 0 within the
-    // map) in byte order of their keys.
+    // map) in byte order of their keys; for a map of 8 entries or fewer,
+    // which find scans instead, in entry order (D-128). Only find reads it.
     std::vector<std::uint32_t> sorted_;
     std::vector<NodeId> items_;
     // One bit per node: `verbatim`.

@@ -3353,3 +3353,21 @@ Consequences: unit tests `ModbusRules.AGapNeedsADeviceThatAnswersIt`, `TagRules.
 - The items of conformance test 3 that no case held: `Yaml.TheRestOfConformanceTestThree`, corpus case `s3-valid-plain-scalar-typing` (an int64 point with no scale, an integer gain and `divide_by: 1`; `label: 0123` as text) and corpus case `s5-derived-value-types` (`gain: 10` derives int64 and `gain: 10.0` float64, pinned through CF-527).
 - Conformance test 1, its validity: corpus case `s5-valid-contract-examples`, the examples of the contract that the SCADA reviewer of #198 assembled into one tree with glue files. It is valid with three CW-903. The tag set and `config_hash` it gives are #101's and #102's.
 - D-124's rules (a) to (k) are now owner-decided.
+
+## D-128: A key lookup scans a small map (#192)
+Date: 2026-11-29
+Phase / issue: 2, #192
+Status: accepted (the lead, on #192)
+
+Context: validating a tree with many points spent most of its time looking up keys. `Expand.ThePointLimit` (65,536 points) took 7.77 s on the dev build and 0.94 s on the release build, and 42 s to 51 s of its 60 s limit under tsan (#190). A callgrind profile of it on the dev build counted 69.6 G instructions. 36% of them were in `Document::find`: 8.0 M calls, about 122 per point, most for keys a point does not have, at about 3,100 instructions each. The dev, asan and tsan builds are Debug, unoptimised, with `_GLIBCXX_ASSERTIONS`. So most of that cost was the search's own machinery (the sorted index, a lambda, a checked `std::ranges::lower_bound`), not its depth. The builder's sort of every map's index was a further 11.6%.
+Options:
+1. `find` scans a small map in place, and the builder sorts the index only of a larger one.
+2. As the issue proposed, each check reads a point's keys once, from a view built per point.
+Decision: the first. A map of 8 entries or fewer, as most points are, is scanned: its keys are compared in entry order. Its index is left unsorted. A larger map keeps its sorted index and the binary search.
+- Same answers: the builder refuses a key text given twice, so no map holds two entries that one key could match, and both ways give the same entry. Keys that type alike (`16`, `0x10`) are two texts.
+- Only `find` reads the index. Iteration, the order of diagnostics and the expander's output all go by entry order and do not change.
+- The second option was dropped. After the first, `find` was 18.8% of a total of 54.7 G instructions, still 8.0 M calls, spread over at least six checkers (the expander, the tag collection, the point, Modbus and merged-point rules, the point types).
+  - A view built per point would cost about what the scan now costs. The saving would come only from slots filled in one pass.
+  - In the merged-point and Modbus rules, the places the issue names, that is at most 6% to 8% of the total, and about 150 call sites, with the order and places of their diagnostics at risk.
+Reason: the most time for the least change, with no check touched.
+Consequences: the 65,536-point test, median of three runs on x86-64: dev 7.77 s → 6.19 s, release 0.94 s → 0.86 s. Its tsan time is in the pull request. Tests `Node.FindGivesTheSameOnEitherSideOfTheScan` (maps of 1, 2, 6, 8, 9 and 16 keys) and `Node.KeysThatTypeAlikeAreTwoTexts`. Every test and corpus case gives the same output as before. The narrower view, in the merged-point and Modbus rules only, stays open on #192 if the tsan time does not leave clear headroom.
