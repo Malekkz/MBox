@@ -18,6 +18,7 @@
 #include "scada/driver/tag_value.h"
 #include "scada/driver/timing.h"
 
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -124,6 +125,34 @@ struct WriteType {
     std::uint8_t width = 0;
 };
 
+// The most writes in one output's list (8.5): a protocol's `configure`
+// refuses a longer one (D-180).
+inline constexpr std::size_t WRITE_STEPS_MAX = 4;
+
+// One write of an output's list (DI 8.5), compiled by the protocol's
+// `configure` from the target point's `address` (CS A.5) as data: where it
+// goes and what it carries. The framework builds one WRITE Request from it
+// at start, and the Attempt of each execution carries its value (D-180).
+struct WriteStep {
+    std::uint32_t space = 0;
+    std::uint32_t unit_id = 0;
+    std::uint64_t first = 0;
+    std::uint64_t count = 1;  // protocol units
+    // VALUE: the order's raw value (8.4); FIXED: `pattern`, `width` bits
+    // (an `on` or `off` encoding, a fixed value of a list).
+    enum class Carries : std::uint8_t { VALUE = 1, FIXED };
+    Carries carries = Carries::VALUE;
+    std::uint64_t pattern = 0;
+    std::uint8_t width = 0;
+};
+
+// An ordered list of writes, sent in order as an exclusive sequence (6.6).
+// Empty: the output has no such list.
+struct WriteList {
+    std::array<WriteStep, WRITE_STEPS_MAX> steps{};
+    std::uint8_t size = 0;
+};
+
 // The most writes per day a point may allow (PR 193 S2; on #136): the
 // limiter keeps one time per write it allows in a day.
 inline constexpr std::uint32_t MAX_WRITES_PER_DAY = 100'000;
@@ -143,6 +172,14 @@ struct CompiledOutput {
     std::uint8_t raw_width = 0;
     // NOLINTBEGIN(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs them where a designated initializer leaves the member out
     std::optional<WriteType> write_type{};
+    // The output's lists of writes (8.3, 8.5), by what a request asks:
+    // `value` for a setpoint, and for a single without `on` and `off`
+    // encodings; `on` for a single's or a double's on (closed), a step's
+    // raise, a pulse and a trigger; `off` for a single's or a double's off
+    // (open) and a step's lower (D-180).
+    WriteList value{};
+    WriteList on{};
+    WriteList off{};
     // `authority.local_blocks_auto` of the output's area, its
     // `local_panel.input` tag, and the value that input reads when the
     // panel is in local (`local_panel.active`; CS 7.1; DI 8.2 check 6).

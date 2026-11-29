@@ -1150,23 +1150,29 @@ TEST(Scheduling, AChannelTheSchedulerCannotRunIsRefusedOnce) {
 }
 
 TEST(Scheduling, AWriteReachesEncodeAsARequestOfKindWrite) {
-    // F4: a write is a Request of kind WRITE with its raw payload; the
-    // attempt carries the framing and a protocol area. The test protocol
-    // reads only, so it refuses the write and leaves the attempt as given.
+    // F4 and D-180: a write is a Request of kind WRITE; the value it writes
+    // is the attempt's, which also carries the framing and a protocol area.
+    // The test protocol sends it as a 'W' frame, high unit first.
     const CompiledChannel channel = make_channel(
         {{.name = "d1", .points = adjacent(0, 1)}}, ReadRules{.max_units = 4});
     const TestProtocol protocol;
     ChannelState state;
-    const std::array<std::byte, 2> value{std::byte{0x12}, std::byte{0x34}};
-    Request write{.kind = Request::Kind::WRITE, .first = 0, .count = 1};
+    Request write{.kind = Request::Kind::WRITE, .first = 7, .count = 2};
     write.points = {0};
-    write.payload = value;
     std::array<std::byte, 64> bytes{};
     TxBuffer out{.bytes = bytes};
-    Attempt attempt{.framing = Framing::SERIAL};
+    Attempt attempt{.framing = Framing::SERIAL,
+                    .write_pattern = 0x1234'5678,
+                    .write_width = 32};
     const EncodeResult result =
         protocol.encode(channel.devices[0], state, write, attempt, out);
-    EXPECT_EQ(result.kind, EncodeResult::Kind::REFUSED);
+    ASSERT_EQ(result.kind, EncodeResult::Kind::OK);
+    EXPECT_EQ(result.length, REQUEST_BYTES + 4);
+    EXPECT_EQ(request_length(std::span(bytes).first(REQUEST_BYTES)),
+              REQUEST_BYTES + 4);
+    EXPECT_EQ(bytes[3], WRITE_KIND);
+    EXPECT_EQ(bytes[REQUEST_BYTES], std::byte{0x12});
+    EXPECT_EQ(bytes[REQUEST_BYTES + 3], std::byte{0x78});
     EXPECT_EQ(attempt.framing, Framing::SERIAL);
     EXPECT_EQ(attempt.protocol.size(), ATTEMPT_PROTOCOL_BYTES);
     // E9: what encode records for the answer is copied in and out as bytes.

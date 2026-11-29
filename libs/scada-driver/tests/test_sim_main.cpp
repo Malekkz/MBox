@@ -54,6 +54,7 @@
 namespace {
 
 using scada::driver::test::REQUEST_BYTES;
+using scada::driver::test::request_length;
 using scada::driver::test::SimBus;
 
 constexpr int EXIT_USAGE = 2;
@@ -214,17 +215,10 @@ bool write_all(int descriptor, std::span<const std::byte> bytes) {
     return true;
 }
 
-// Prints the request's line, and a `write N` line for a frame that is not a
-// read: the test protocol reads only, so any other frame is a write,
-// counted so that a process test sees none reach a device until slice 6b
-// (D-151; the lead's ruling on 6a).
-void note_request(std::span<const std::byte> request, std::int64_t now,
-                  unsigned unit, std::uint32_t first, SimBus& bus) {
+// Prints the request's line.
+void note_request(std::int64_t now, unsigned unit, std::uint32_t first) {
     say("request " + std::to_string(now) + " " + std::to_string(unit) + " " +
         std::to_string(first));
-    if (request[3] != std::byte{'R'}) {
-        say("write " + std::to_string(bus.note_write()));
-    }
 }
 
 // Takes the whole requests out of `pending` and answers each on `fd`.
@@ -233,16 +227,18 @@ std::size_t serve(std::vector<std::byte>& pending, SimBus& bus, int descriptor,
                   std::vector<LaterSet>& later,
                   std::vector<SilentFor>& silent_for) {
     std::size_t answered = 0;
-    while (pending.size() >= REQUEST_BYTES) {
+    while (pending.size() >= REQUEST_BYTES &&
+           pending.size() >= request_length(pending)) {
+        const std::size_t length = request_length(pending);
         const std::span<const std::byte> request =
-            std::span(pending).first(REQUEST_BYTES);
+            std::span(pending).first(length);
         const std::int64_t now = scada::monotonic_ns();
         const auto unit = std::to_integer<unsigned>(request[2]);
         const auto first = (std::to_integer<std::uint32_t>(request[5]) << 24U) |
                            (std::to_integer<std::uint32_t>(request[6]) << 16U) |
                            (std::to_integer<std::uint32_t>(request[7]) << 8U) |
                            std::to_integer<std::uint32_t>(request[8]);
-        note_request(request, now, unit, first, bus);
+        note_request(now, unit, first);
         // A change due after this many requests to its unit, before the
         // answer: the answer to request `after` + 1 has the new value.
         for (LaterSet& change : later) {
@@ -257,7 +253,14 @@ std::size_t serve(std::vector<std::byte>& pending, SimBus& bus, int descriptor,
                 --change.after;
             }
         }
+        const std::uint64_t writes = bus.writes();
         const std::vector<std::byte> answer = bus.answer(request, now);
+        // A `write N` line for every write frame, counted from the start,
+        // so that a process test counts the writes that reach the device
+        // exactly (D-180).
+        if (bus.writes() != writes) {
+            say("write " + std::to_string(bus.writes()));
+        }
         // The last silent request of a `--silent-for` unit: it answers from
         // the next one on.
         for (SilentFor& silent : silent_for) {
@@ -269,9 +272,8 @@ std::size_t serve(std::vector<std::byte>& pending, SimBus& bus, int descriptor,
                 bus.fault(silent.unit, SimBus::Fault::NONE);
             }
         }
-        pending.erase(
-            pending.begin(),
-            pending.begin() + static_cast<std::ptrdiff_t>(REQUEST_BYTES));
+        pending.erase(pending.begin(),
+                      pending.begin() + static_cast<std::ptrdiff_t>(length));
         if (answer.empty()) {
             continue;  // a silent unit
         }

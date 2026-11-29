@@ -6,11 +6,16 @@
 // invented for the tests; every number is big-endian.
 //
 //   read request:  tid(2) unit(1) 'R' space(1) first(4) count(2)
+//   write request: tid(2) unit(1) 'W' space(1) first(4) count(2)
+//                  data(2 * count)
 //   answer:        tid(2) unit(1) status(1) count(2) data(2 * count)
 //
 // A unit is a 16-bit register. A point reads 1 to 4 adjacent units of one
-// space as one unsigned raw value. `status` is one of AnswerStatus; any
-// status but OK carries no data.
+// space as one unsigned raw value; a write sets 1 to 4 adjacent units to
+// the value's low `16 * count` bits, high unit first. `status` is one of
+// AnswerStatus; any status but OK carries no data. The answer to a write
+// is OK with the count written and no data; REFUSED gives the device's
+// code in `count` (D-180).
 
 #include "scada/common/status.h"
 #include "scada/driver/compiled.h"
@@ -28,6 +33,13 @@ inline constexpr std::size_t REQUEST_BYTES = 11;
 inline constexpr std::size_t ANSWER_HEADER_BYTES = 6;
 inline constexpr std::uint64_t MAX_UNITS = 64;
 inline constexpr std::uint64_t MAX_POINT_UNITS = 4;
+inline constexpr std::byte READ_KIND{'R'};
+inline constexpr std::byte WRITE_KIND{'W'};
+
+// The length of the request that starts with `header` (REQUEST_BYTES of
+// it): a write carries its data after the header.
+[[nodiscard]] std::size_t request_length(
+    std::span<const std::byte> header) noexcept;
 
 enum class AnswerStatus : std::uint8_t {
     OK = 0,
@@ -36,6 +48,10 @@ enum class AnswerStatus : std::uint8_t {
     DEVICE_INVALID = 3,
     ABSENT = 4,
     UNREACHABLE = 5,
+    // A write refused: `count` is the device's code. The test protocol
+    // gives it as the reason of 8.8 when it is one of REJECTED (10 to 28),
+    // and as DEVICE_FAULT otherwise (D-180).
+    REFUSED = 6,
 };
 
 // The binding of a device: its unit id.
