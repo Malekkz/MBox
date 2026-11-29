@@ -248,6 +248,7 @@ protected:
     // One check at `now` (CLOCK_MONOTONIC) with the clocks `clock`, then
     // what the writer finished.
     CheckReport round(std::int64_t now, const RetainClockSample& clock) {
+        last_check_ = now;
         ops_.set_clock(clock);
         CheckReport report = host_->check(now);
         const CheckReport written = host_->wait_retained_written();
@@ -255,6 +256,13 @@ protected:
                                       written.retain_problems.begin(),
                                       written.retain_problems.end());
         return report;
+    }
+
+    // A time for the next check on CLOCK_MONOTONIC: now, but at least the
+    // alive file's period after the last check, so that a fast machine
+    // cannot make the next write not due yet.
+    [[nodiscard]] std::int64_t next_check() const {
+        return std::max(scada::monotonic_ns(), last_check_ + MONO_PERIOD);
     }
 
     [[nodiscard]] Attached attached(
@@ -424,6 +432,7 @@ private:
     std::vector<std::int64_t> pauses_;
     std::size_t stop_at_ = 0;
     std::int64_t pause_takes_ns_ = 0;
+    std::int64_t last_check_ = 0;
 };
 
 [[nodiscard]] RetainStamp stamp_at(std::int64_t later) {
@@ -865,7 +874,7 @@ TEST_F(AliveKeeper, AReadyRegionThatDisappearsStopsTheStamps) {
         static_cast<void>(round(scada::monotonic_ns(), at(1)));
     }
     ASSERT_EQ(stamp_of("io"), stamp_at(1));
-    const std::int64_t now = scada::monotonic_ns();
+    const std::int64_t now = next_check();
     leave_as_killed("io", now);
     std::filesystem::remove(generation_dir() / tags_region_name("io"));
     static_cast<void>(round(now, at(AN_HOUR)));
@@ -976,7 +985,7 @@ TEST_F(AliveKeeper, ATagMarkedBadEarlierDoesNotHideALaterBadRestore) {
     const Attached next =
         attached("io", {{"plant.level", AN_HOUR}}, at(2 * AN_HOUR));
     ASSERT_TRUE(restored_bad(next.get()));
-    static_cast<void>(round(scada::monotonic_ns(), at(2 * AN_HOUR)));
+    static_cast<void>(round(next_check(), at(2 * AN_HOUR)));
     EXPECT_TRUE(io_frozen_at(stamp_at(1)));
 }
 
