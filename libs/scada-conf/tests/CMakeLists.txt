@@ -22,9 +22,11 @@ scada_add_test(scada-conf-unit-test KIND unit
     runtime_expressions_test.cpp
     tag_names_test.cpp
     tag_rules_test.cpp
+    tag_set_builder_test.cpp
     tag_names_prefix_test.cpp
     schema_examples_test.cpp
     schema_test.cpp
+    short_names_test.cpp
     tree_scan_test.cpp
     yaml_test.cpp
   DEPENDS scada::conf scada::test-support)

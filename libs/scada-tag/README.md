@@ -71,7 +71,7 @@ and write with the sequence lock; change rings; and reliable queues.
   | `scada_tag.h` | The C interface: return codes, attach, detach, heartbeat, notify, status, the tag functions with `scada_value`, subscriptions with `scada_change`, and wait sets. Usable from C and C++ |
 
 - Private headers in `src/`: `layout.h` (the structures, their checks and the
-  enumerations only the layout uses), `name_hash.h`, `sha256.h`,
+  enumerations only the layout uses), `name_hash.h`,
   `resolved_tag_set.h`, `shared_memory.h` (the reviewed helpers that place
   the structures on mapped memory), `region_file.h` (files, directories and
   their checks), `proc_region.h` (the `proc` region), `own_region.h` (a

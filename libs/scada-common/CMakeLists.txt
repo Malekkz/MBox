@@ -9,6 +9,7 @@ scada_add_library(scada-common
     src/logger.cpp
     src/mapped_region.cpp
     src/panic.cpp
+    src/sha256.cpp
     src/status.cpp
   DEPENDS Threads::Threads)
 
