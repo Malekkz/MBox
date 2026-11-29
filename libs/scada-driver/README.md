@@ -343,7 +343,8 @@ scada-drv-test --help
 
 `scada-drv-test` stops on SIGTERM or SIGINT with status 0 within the stop
 budget (a read in flight is given up; a write sent, and the rest of its
-list, completes): 2 s plus the longest write list's whole wait, logged as
+list, completes): 2 s plus, per channel, the longest write list of each
+unit summed, each list's whole wait, logged as
 `STOP_BUDGET_MS` in `driver-running` (D-181). It ends with 4 on a stall (2.6)
 or a worker that did not stop within the budget, 1 when it cannot start or
 the generation retires (the reason on standard error), 2 on a bad command
