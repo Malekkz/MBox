@@ -162,13 +162,13 @@ TEST(TagRules, TheRetainKeys) {
                "templates/meter_a.yaml:7:52 (point energy)"}));
 }
 
-// Every `retain_max_age` is CW-510 until #89; a template's is one warning
-// for all its instances.
-// CW-510 of a bound until #89 is merged. Its text is section 10's, as
-// CF-507's is: a unit without a time source adds nothing to it (D-127).
+// Every `retain_max_age` is CW-510 until its owning service passes its
+// bounds (#101); a template's is one warning for all its instances. Its
+// text is section 10's, as CF-507's is: a unit without a time source adds
+// nothing to it (D-127).
 constexpr std::string_view AGE_NO_EFFECT =
-    "warning CW-510: retain_max_age has no effect until the tag database "
-    "supports it (#89)";
+    "warning CW-510: retain_max_age has no effect until the service that "
+    "owns the tag supports it";
 
 TEST(TagRules, AnAgeBoundHasNoEffectYet) {
     EXPECT_EQ(warnings_of(tags("  - { name: a, type: manual, value_type: "

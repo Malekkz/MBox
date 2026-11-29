@@ -1060,17 +1060,20 @@ Keys of one kind only:
   12). A STRING tag cannot be retained (CF-507). `retain_now` adds
   RETAIN_NOW and needs `retain` (CF-506).
 - `retain_max_age` (#89) is an optional bound on the age of a restored value,
-  a duration from `1s` to `3650d`, unset by default. It needs `retain`
+  a duration from `5m` to `3650d`, unset by default; a smaller or larger one
+  is CF-204. It needs `retain`
   (CF-506). A restored value older than the bound, or whose age is unknown
   (tag database contract 12: another boot without a synchronised clock),
   is restored as BAD with RESTORED, the value kept, so that a reader sees
   it and does not act on it. Within the bound the restore is as today,
   UNCERTAIN with RESTORED. The age is the downtime of the owner's
-  process: the time since `scada-tagd` last saw it alive, at most 60 s
-  older than the truth; for a value that moved to another owner, the age of
-  the file it came from (tag database contract 1.2, section 12, "What a
-  bound judges"). A bound below 5 minutes is not useful (the same section,
-  "Limits of the alive stamp"); its refusal is a check of #100.
+  process: the time since `scada-tagd` last saw it alive, at most the alive
+  period P = 60 s plus one check older than the truth, and up to the
+  process's heartbeat timeout (3 s by default) younger; for a value that
+  moved to another owner, the age of the file it came from (tag database
+  contract 1.2, section 12, "What a bound judges" and "Limits of the alive
+  stamp"). The floor of 5 minutes is 5 P, below which that error is a large
+  part of the bound.
 - The bound is refused (CF-508) on the tags whose restore must never be lost
   to a clock: output mode tags, area authority tags, alarm state and
   shelving tags (all generated, section 12.5), and any tag of
@@ -1978,7 +1981,7 @@ runtime diagnostics only.
 | CF-507 | A STRING tag retained | `string tags cannot be retained` |
 | CF-508 | `retain_max_age` on a mode, authority, alarm state or counter tag (#89) | `retain_max_age is not allowed on {kind} tags` |
 | CF-509 | `retain_now` on a point tag or virtual tag | `retain_now is allowed on internal and manual tags only` |
-| CW-510 | `retain_max_age` before the service that owns the tag passes its bounds at attach (#101) | `retain_max_age has no effect until the tag database supports it (#89)` |
+| CW-510 | `retain_max_age` before the service that owns the tag passes its bounds at attach (#101) | `retain_max_age has no effect until the service that owns the tag supports it` |
 | CF-520 | Expression syntax | `expression: {reason} at column {col}` |
 | CF-521 | An ambiguous `.quality` or `.age` | `{ref} is both a tag and an attribute; use quality() or age()` |
 | CF-522 | A STRING tag in an expression | `string tag {name} cannot be used in an expression` |
@@ -3112,7 +3115,7 @@ the reference finds it.
 | 0.6 | 2026-11-23 | Corrections found while P2-03 (#100) implements the contract, agreed with the lead: CF-102 arises in stage 3 at the line of the name key, not in stage 1 (a file name can only be compared with its name key once parsed); CF-111 for keys equal only once typed arises in stage 3, which types them; a `value_type` of `int64` or `uint64` needs an integer scaling (CF-517, 4.7, 10.5), so the exact-integer write of 7.2 covers no `scale` and integer `gain` and `offset` only, and read and write of an integer point are exact inverses (the gap was found by #104); `divide_by: 1` and an absent `divide_by` are integer scalings (4.7); the keywords of the schema files, the project keywords `x-scada-*` and their types, with the types of the protocol, template and point files and the two expression forms (Annex C), and the expression syntax codes in stage 3; the YAML subset in detail (1.1, D-106): one stage 2 error per file, columns in characters, `Null` and `NULL`, the `\0` and surrogate escapes, `[a: b]`, tabs, U+FFFE and U+FFFF, and a flow collection's closing bracket; structured text is not available in this version, and every `.st` file is CF-920 at 1:1 (9.3); the corpus cases of these (test 3); `libscada-conf` for `libscada-config` (13.3). Migration: none (no tree of format 1 is deployed yet) |
 | 0.7 | 2026-11-26 | Tag database contract 1.1 (#151, D-143): the header, 12.3 and 12.6 cite 1.1, whose owner-name rule does not depend on the number of owners of a process; an owner keeps its name when its process gains or loses other owners (12.3, 12.6); 4.7 and difference 16 of section 16 cite the wider SUBSTITUTED of 1.1, section 6; 5.2 and CW-510 tie the effect of `retain_max_age` to the library part of the bound (#89), not to the version, and 5.2 says what age the bound is judged on. Migration: none. No owner, queue or tag name of this contract changes, and so no `config_hash`; the owner names of 12.3, `<process>` beside `<process>.<writer>` owners, were refused by tag database contract 1.0 and are accepted by 1.1, so `scada-conf` and `scada-tagd` are built to 1.1 before a tag set uses them. |
 | 0.8 | 2026-11-29 | Rulings of the product owner on #136 (#101, D-162): `tagd` has its process owner, for `sys.proc.tagd.*`, as every process has (12.3); `tag-set.json` is in the tag-set file format of `libs/scada-tag/README.md`, the JSON format of phase 1 made permanent (13.2). Migration: `config_hash` changes for every tree, because the tag set gains the owner `tagd`. No unit runs a tag set of 0.7, so no generation is reused across the change. |
-| 0.9 | 2026-11-29 | Tag database contract 1.2 (#89, D-171): the header cites 1.2; 5.2 says that the age `retain_max_age` judges is the downtime of the owner's process, and, with the CW-510 row, ties the effect of the key to the service that passes the bounds (#101), since the library part is implemented. Migration: none. No key, default, check or code changes; the refusal of a bound below 5 minutes is to be added by #100. |
+| 0.9 | 2026-11-29 | Tag database contract 1.2 (#89, D-171): the header cites 1.2; 5.2 says that the age `retain_max_age` judges is the downtime of the owner's process, and, with the CW-510 row, ties the effect of the key to the service that passes the bounds (#101), since the library part is implemented. Review of PR 209: 5.2 gives the range `5m` to `3650d` with CF-204, as `scada-conf` has refused a bound below 5 minutes since slice 7f of #100, and the error bound of the age as tag database contract 12 states it; the message of CW-510 names the owning service, not #89. Migration: none. No key or default changes; the message of CW-510 changes. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with

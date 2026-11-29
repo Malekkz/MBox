@@ -86,20 +86,27 @@ process. The executable in `services/scada-tagd` only calls it.
   same way.
 - The alive file (contract 1.2, section 12; decision D-171): `.alive` in
   the retain directory holds, for each process, the clocks at the start of
-  the last check that found it alive with its `tags` regions ready, and
+  the last check that found it alive with its `tags` regions ready (in
+  the current generation, or in a retired one it is still in), and
   TRIPPED while a region of one of its owners holds a value restored BAD
-  under an age bound. It is written at the first check, every 60 s while
-  an entry moved, at a clean stop after the owner files, and before the
-  switch to a new generation; the writer thread takes it only when no
-  retain file waits. The entries found at start are carried until their
+  under an age bound; a TRIPPED entry keeps its stamp. It is written at the
+  first check, every 60 s while an entry moved, and at a clean stop after
+  the owner files; nothing is stamped at the switch to a new generation.
+  The writer thread takes it only when no retain file waits; a write still
+  hung when a stop reaches its 5 s bound is logged as `alive file unsaved
+  at exit`. The entries found at start are carried until their
   process is seen. A failed write is logged once and tried again 60 s
   later; it is never fatal.
 - The clock at start (contract 1.2, section 3.4): at the first start in a
   boot, with the clock not synchronised, `scada-tagd` waits for it before
-  it opens a generation, at most `--clock-wait-ms` (30,000 ms), looking
-  every 100 ms; then it goes on (a value with an age bound from another
-  boot is restored BAD and stays on file). The drop-in `start.conf` gives
-  the unit `TimeoutStartSec=90s`.
+  it opens a generation, at most `--clock-wait-ms` (30,000 ms by default,
+  at most 60,000), looking every 100 ms; then it goes on (a value with an
+  age bound from another boot is restored BAD and stays on file). A start
+  that finds a generation in the base directory does not wait. SIGTERM or
+  SIGINT ends the wait, and it exits with 0. The clock counts as
+  synchronised when `adjtimex` clears STA_UNSYNC, which the time client
+  does only with `rtcsync`. The drop-in `start.conf` gives the unit
+  `TimeoutStartSec=90s`.
 - The age of a retained value across a reboot needs `adjtimex(2)` (the
   `@clock` system-call set of systemd). A unit with `ProtectClock=yes` or
   `SystemCallFilter=~@clock` would make every such age unknown, or end the
