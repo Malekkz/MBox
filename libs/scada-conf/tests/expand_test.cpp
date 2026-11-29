@@ -669,7 +669,8 @@ std::optional<ExpandedTree> expanded_tree_of(const Files& files) {
         fs::create_directories(full.parent_path());
         std::ofstream(full, std::ios::binary) << content;
     }
-    Result<Validation> validation = validate_and_expand(temp->path());
+    Result<Validation> validation =
+        validate_and_expand(temp->path(), Users::offline());
     if (!validation.ok()) {
         return std::nullopt;
     }
@@ -719,10 +720,11 @@ TEST(MergedPoints, AnInternalFailureOfStageFiveFailsTheValidation) {
                               R"( "template": {"type": "object"}}})"}},
         problem);
     ASSERT_TRUE(bare.ok()) << problem;
-    const Result<Validation> failed =
-        validate_and_expand_with(temp->path(), {}, {}, bare.value());
+    const Result<Validation> failed = validate_and_expand_with(
+        temp->path(), Users::offline(), {}, {}, bare.value());
     EXPECT_EQ(failed.status().code(), StatusCode::INTERNAL);
-    const Result<Validation> passed = validate_and_expand(temp->path());
+    const Result<Validation> passed =
+        validate_and_expand(temp->path(), Users::offline());
     ASSERT_TRUE(passed.ok());
     EXPECT_EQ(passed.value().report.error_count, 0U);
 }

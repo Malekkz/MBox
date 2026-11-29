@@ -49,7 +49,7 @@ Lines validate(const Files& files) {
         out << content;
         EXPECT_TRUE(out.good());
     }
-    const Result<Report> report = validate_tree(temp->path());
+    const Result<Report> report = validate_tree(temp->path(), Users::offline());
     EXPECT_TRUE(report.ok());
     if (!report.ok()) {
         return {"not validated"};

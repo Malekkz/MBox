@@ -64,7 +64,8 @@ struct Outcome {
 };
 
 Outcome outcome_of(const fs::path& tree) {
-    const Result<Validation> validation = validate_and_expand(tree);
+    const Result<Validation> validation =
+        validate_and_expand(tree, Users::offline());
     EXPECT_TRUE(validation.ok()) << validation.status().message();
     Outcome got;
     if (!validation.ok()) {

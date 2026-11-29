@@ -7,6 +7,7 @@
 #include "scada/common/result.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
+#include "scada/conf/tag_set.h"
 #include "scada/conf/tree.h"
 
 #include <cstddef>
@@ -39,17 +40,23 @@ namespace scada::conf {
 //   a device or a poll group (CF-301, CF-302, CF-310, CF-312, CF-604; D-116);
 //   every run-time expression against those tags, virtual tags typed first
 //   (CF-310, CF-311, CF-521 to CF-525, CF-527; D-117).
-// The rest of stage 5 comes with slices 7c to 7e of #100.
+// - stage 6, when stage 5 found no error and the tags are complete: the
+//   tag set and its `config_hash` (tag_set.h; CF-1002 to CF-1011, CF-1014;
+//   D-152). Slice 101a of #101: the tags of the tree (12.4); the generated
+//   tags of 12.5 come with slice 101b.
+// `users` gives the uids of the service users, or none offline (12.2).
 //
-// Fails when the tree cannot be read (see `scan_tree`), and with INTERNAL
+// Fails when the tree cannot be read (see `scan_tree`), when a uid lookup of
+// `users` fails, and with INTERNAL
 // when a computed value's key has no rule in its schema, or a `oneOf` gives
 // it different rules, a defect of this software that the built-in schemas
 // do not have; a tree that is wrong is a report with errors, not a failure.
 [[nodiscard]] Result<Report> validate_tree(const std::filesystem::path& root,
+                                           const Users& users,
                                            const ScanLimits& limits = {});
 
 // What `validate_and_expand` gives: the report, and the expanded tree of
-// stage 4 when the report has no error.
+// stage 4 and the tag set of stage 6 when the report has no error.
 // The work of stage 5 on run-time expressions (D-117), for tests of its
 // bound: a pattern compared with a name, in the graph of virtual tags and
 // interlocks and when a pattern is resolved; the patterns whose summary is
@@ -72,6 +79,8 @@ struct Validation {
     ExpandCounts expansion;
     // The work of stage 5 on run-time expressions.
     RunTimeCounts run_time;
+    // The tag set of stage 6, when the report has no error.
+    std::optional<BuiltTagSet> tag_set;
 };
 
 // As `validate_tree`, and keeps the expanded tree, which the expanded files
@@ -79,8 +88,8 @@ struct Validation {
 // `expand_limits` are the limits of the expanded tree, the contract's unless
 // a test gives others.
 [[nodiscard]] Result<Validation> validate_and_expand(
-    const std::filesystem::path& root, const ScanLimits& limits = {},
-    const ExpandLimits& expand_limits = {});
+    const std::filesystem::path& root, const Users& users,
+    const ScanLimits& limits = {}, const ExpandLimits& expand_limits = {});
 
 }  // namespace scada::conf
 
