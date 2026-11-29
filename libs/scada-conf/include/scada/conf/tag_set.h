@@ -95,12 +95,22 @@ private:
     const UidLookup* lookup_;
 };
 
-// What a generated owner or queue name stands for (12.3): `kind` is
-// `process`, `channel`, `task` or `scan` (the scan thread of `scada-io`),
-// and `of` the name of that process, channel or task as written.
+// What a generated owner or queue name stands for (12.3).
+enum class GeneratedKind : std::uint8_t {
+    PROCESS,
+    CHANNEL,
+    TASK,
+    SCAN,  // the scan thread of `scada-io`
+};
+
+// A generated owner or queue name: what it stands for, `of` the name of
+// that process, channel or task as written (`io` for the scan), and the
+// protocol of a channel's owner and of a `cmd.` or `result.` queue, empty
+// for any other name.
 struct GeneratedName {
-    std::string kind;
+    GeneratedKind kind = GeneratedKind::PROCESS;
     std::string of;
+    std::string protocol;
 };
 
 // What stage 6 gives for a tree it accepts.

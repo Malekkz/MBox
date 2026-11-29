@@ -413,7 +413,7 @@ that other parts name are listed too. Kept current by each slice of #100.
 | CF-1009 | `src/tag_set_builder.cpp` (stage 6) |
 | CF-1005 | `src/tag_set_builder.cpp` (stage 6) |
 | CF-1010 | `src/tag_set_builder.cpp` (stage 6) |
-| CF-1011 | `src/tag_set_builder.cpp` (stage 6: a refusal of `scada::tag::validate`, and an internal tag of a task that does not exist) |
+| CF-1011 | `src/tag_set_builder.cpp` (stage 6: a refusal of `scada::tag::validate`; an internal tag, an interlock or an output's `req_auto` of a task that does not exist; an output whose `task` is not the task of the program that drives it, until #136) |
 | CF-1012 | #104 and #102 (protocol refusals of section 13.1) |
 | CF-1016 | #102 (the expanded files of section 13.3) |
 | CF-1014 | `src/tag_set_builder.cpp` (stage 6) |

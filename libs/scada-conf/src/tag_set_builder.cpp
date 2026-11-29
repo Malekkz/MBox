@@ -105,11 +105,12 @@ struct Channel {
 };
 
 // An output of an outputs file: its target, its `task` as written, and its
-// name.
+// name, where stage 5 made each of its tags (`TagNames`, 12.5).
 struct Output {
     std::string_view target;
     std::string_view task;
     Place place;
+    Place task_place;  // its `task`, when it has one
 };
 
 // The suffixes of the tags of an output (12.5).
@@ -227,7 +228,10 @@ public:
             return std::optional<BuiltTagSet>();
         }
         if (set_.tags.size() != names_.size()) {
-            // Every tag stage 5 collected has its place in 12.4 or 12.5.
+            // Every tag stage 5 collected has its place in 12.4 or 12.5. A
+            // guard against a family this builder misses, with no test: no
+            // valid tree reaches it, and a test hook that drops a tag would
+            // test the hook, not the builder (D-163).
             return Status(StatusCode::INTERNAL,
                           "the tag set does not hold every tag of the tree");
         }
@@ -360,8 +364,10 @@ private:
                             std::string(task) + " have the same short name " +
                             short_name + "; rename one");
         }
-        task_source_.try_emplace(
-            short_name, GeneratedName{.kind = "task", .of = std::string(task)});
+        task_source_.try_emplace(short_name,
+                                 GeneratedName{.kind = GeneratedKind::TASK,
+                                               .of = std::string(task),
+                                               .protocol = {}});
         task_owner_.try_emplace(task, "control." + std::move(short_name));
     }
 
@@ -383,12 +389,18 @@ private:
                 command_targets_.insert(target);
                 const std::optional<NodeId> name_node =
                     reader.scalar(output, "name");
+                const std::optional<NodeId> task_node =
+                    reader.scalar(output, "task");
                 outputs_.try_emplace(
-                    name, Output{.target = target,
-                                 .task = reader.text_of(output, "task"),
-                                 .place = Place{.document = file.document,
-                                                .node = name_node.value_or(
-                                                    file.document->root())}});
+                    name,
+                    Output{.target = target,
+                           .task = reader.text_of(output, "task"),
+                           .place = Place{.document = file.document,
+                                          .node = name_node.value_or(
+                                              file.document->root())},
+                           .task_place = Place{.document = file.document,
+                                               .node = task_node.value_or(
+                                                   file.document->root())}});
             }
             for (const NodeId interlock :
                  reader.items(file.document->root(), "interlocks")) {
@@ -401,6 +413,26 @@ private:
                 continue;
             }
             read_program(file, targets);
+        }
+        check_output_tasks();
+    }
+
+    // Control schema 9.2: an output is driven only from the task that owns
+    // its AUTO request. Until a code of its own (#136), a written `task`
+    // other than the task of the program that drives it is CF-1011 at that
+    // `task` (the review of #208, M2; D-163).
+    void check_output_tasks() {
+        for (const auto& [name, output] : outputs_) {
+            const auto driver = output_driver_.find(name);
+            if (output.task.empty() || driver == output_driver_.end() ||
+                driver->second == output.task) {
+                continue;
+            }
+            error_place(output.task_place, CF_TAG_SET,
+                        "tag set: output " + std::string(name) +
+                            " has the task " + std::string(output.task) +
+                            " but is driven from the task " +
+                            std::string(driver->second));
         }
     }
 
@@ -457,8 +489,9 @@ private:
                 channel.owner = process_of(channel.protocol) + "." + short_name;
                 channel_source_.try_emplace(
                     channel.owner,
-                    GeneratedName{.kind = "channel",
-                                  .of = std::string(channel.name)});
+                    GeneratedName{.kind = GeneratedKind::CHANNEL,
+                                  .of = std::string(channel.name),
+                                  .protocol = std::string(channel.protocol)});
             } else {
                 channel.owner = IO_SCAN_OWNER;
             }
@@ -837,20 +870,31 @@ private:
             return;
         }
         if (name.find(ALARM_INFIX) != std::string_view::npos) {
-            // The state tags of an expression alarm, on no tag.
+            // What reaches this point: the state tags of an expression
+            // alarm, which is on no tag, and nothing else. The tags of an
+            // output were placed above by where stage 5 made them, whatever
+            // their names (the review of #208, M1); a process's, an
+            // area's, a device's and a channel's tags have prefixes or
+            // places of their own.
             add_generated(name, info, std::string(ALARM), ALARM, true, false);
         }
         // Anything else is not placed: the count check of `run` fails.
     }
 
-    // A tag of `output`'s suffix; false for a name that is none.
+    // A tag of an output's suffix; false for a name that is none. A tag is
+    // an output's only when stage 5 made it at that output's `name`: a name
+    // alone can also be an expression alarm's state tag, such as
+    // `<o>.alarm.refresh` beside an output `<o>.alarm` (the review of
+    // #208, M1).
     bool make_output_tag(std::string_view name, const TagInfo& info) {
         const std::size_t dot = name.rfind('.');
         if (dot == std::string_view::npos) {
             return false;
         }
         const auto output = outputs_.find(name.substr(0, dot));
-        if (output == outputs_.end()) {
+        if (output == outputs_.end() ||
+            info.document != output->second.place.document ||
+            info.node != output->second.place.node) {
             return false;
         }
         const std::string_view suffix = name.substr(dot + 1);
@@ -942,17 +986,23 @@ private:
     [[nodiscard]] GeneratedName owner_source(
         const scada::tag::OwnerDefinition& owner) const {
         if (owner.name == owner.process) {
-            return {.kind = "process", .of = owner.process};
+            return {.kind = GeneratedKind::PROCESS,
+                    .of = owner.process,
+                    .protocol = {}};
         }
         if (owner.name == IO_SCAN_OWNER) {
-            return {.kind = "scan", .of = std::string(IO_PROTOCOL)};
+            return {.kind = GeneratedKind::SCAN,
+                    .of = std::string(IO_PROTOCOL),
+                    .protocol = {}};
         }
         if (owner.name.starts_with(CONTROL_PREFIX)) {
             return task_source(owner.name.substr(CONTROL_PREFIX.size()));
         }
         const auto channel = channel_source_.find(owner.name);
         return channel == channel_source_.end()
-                   ? GeneratedName{.kind = "process", .of = owner.process}
+                   ? GeneratedName{.kind = GeneratedKind::PROCESS,
+                                   .of = owner.process,
+                                   .protocol = {}}
                    : channel->second;
     }
 
@@ -965,21 +1015,31 @@ private:
             return task_source(queue.substr(EVENTS_CONTROL.size()));
         }
         if (queue.starts_with(EVENTS)) {
-            return {.kind = "process",
-                    .of = std::string(queue.substr(EVENTS.size()))};
+            return {.kind = GeneratedKind::PROCESS,
+                    .of = std::string(queue.substr(EVENTS.size())),
+                    .protocol = {}};
         }
-        const std::string_view source = queue.substr(queue.rfind('.') + 1);
-        if (source == CMD) {
-            return {.kind = "process", .of = std::string(CMD)};
-        }
-        return task_source(source);
+        // `cmd.<protocol>.<S>` or `result.<protocol>.<S>`: a protocol
+        // has no dot (driver interface 11.1).
+        const std::size_t first = queue.find('.');
+        const std::size_t last = queue.rfind('.');
+        std::string protocol(queue.substr(first + 1, last - first - 1));
+        const std::string_view source = queue.substr(last + 1);
+        GeneratedName name = source == CMD
+                                 ? GeneratedName{.kind = GeneratedKind::PROCESS,
+                                                 .of = std::string(CMD),
+                                                 .protocol = {}}
+                                 : task_source(source);
+        name.protocol = std::move(protocol);
+        return name;
     }
 
     [[nodiscard]] GeneratedName task_source(std::string_view short_name) const {
         const auto task = task_source_.find(short_name);
         return task == task_source_.end()
-                   ? GeneratedName{.kind = "task",
-                                   .of = std::string(short_name)}
+                   ? GeneratedName{.kind = GeneratedKind::TASK,
+                                   .of = std::string(short_name),
+                                   .protocol = {}}
                    : task->second;
     }
 

@@ -22,11 +22,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -276,6 +278,32 @@ TEST(TagSetBuilder, AlarmStateTags) {
                      "retain"}));
 }
 
+// The review of #208 (M1): a tag's family comes from where stage 5 made
+// it, not from its name. An output `ps1.lx.alarm` and an expression alarm
+// `ps1.lx` of id `device_selected` or `refresh` give a state tag whose name
+// ends like an output's tag; it is still an alarm state.
+TEST(TagSetBuilder, AnAlarmStateNamedLikeAnOutputsTag) {
+    for (const std::string_view alarm_id : {"device_selected", "refresh"}) {
+        Files files = base_tree();
+        files["outputs/ps1.yaml"] =
+            std::string(OUTPUTS) +
+            "  - { name: ps1.lx.alarm, area: ps1, kind: single, target: "
+            "ps1.io.lamp, no_feedback: true, interlocks: [], safe_state: off "
+            "}\n";
+        files["alarms/site.yaml"] =
+            "alarms:\n"
+            "  - { name: ps1.lx, type: expression, expr: \"ps1.m1.run\", "
+            "priority: high, area: ps1, id: " +
+            std::string(alarm_id) + " }\n";
+        const Lines lines = built_lines(files);
+        const std::string state = "tag ps1.lx.alarm." + std::string(alarm_id);
+        EXPECT_EQ(starting_with(lines, state),
+                  (Lines{state + " alarm int64 retain",
+                         state + ".shelved_until alarm int64 retain"}))
+            << alarm_id;
+    }
+}
+
 // An interlock is a BOOL of its task's thread (12.5), `normal` when it
 // names none.
 TEST(TagSetBuilder, InterlockTags) {
@@ -313,6 +341,74 @@ TEST(TagSetBuilder, TheOwnersOfAnOutputsTags) {
                      "tag ps1.lamp.status cmd int64"}));
     EXPECT_EQ(starting_with(lines, "tag ps1.pump.req_auto"),
               Lines{"tag ps1.pump.req_auto control.normal bool"});
+}
+
+// The review of #208 (S3): a refreshed setpoint's `.refresh`, and its
+// device's `refresh_failures`, are of the target's channel owner, with no
+// flag (12.5).
+TEST(TagSetBuilder, TheTagsOfARefreshedSetpoint) {
+    Files files = base_tree();
+    files["templates/meter_t.yaml"] =
+        std::string(METER) +
+        "  - { name: sp, access: rw, storage: volatile, address: { table: "
+        "holding, register: 4, type: uint16 } }\n";
+    files["outputs/ps1.yaml"] =
+        std::string(OUTPUTS) +
+        "  - { name: ps1.spo, area: ps1, kind: setpoint, target: ps1.m1.sp, "
+        "no_feedback: true, interlocks: [], safe_state: { value: 0 }, "
+        "refresh: 10s }\n";
+    const Lines lines = built_lines(files);
+    EXPECT_EQ(starting_with(lines, "tag ps1.spo.refresh"),
+              Lines{"tag ps1.spo.refresh drv-modbus.line1 int64"});
+    EXPECT_EQ(starting_with(lines, "tag sys.dev.ps1.m1.refresh_failures"),
+              Lines{"tag sys.dev.ps1.m1.refresh_failures drv-modbus.line1 "
+                    "uint64"});
+    // Without `refresh`, neither tag.
+    EXPECT_TRUE(
+        starting_with(built_lines(base_tree()), "tag sys.dev.ps1.m1.refresh")
+            .empty());
+}
+
+// The tree of base_tree() with the program that drives ps1.pump in the
+// task `driver`, and ps1.pump's `task` written as `task` unless empty.
+Files driven_from(std::string_view driver, std::string_view task) {
+    Files files = base_tree();
+    files["control/tasks.yaml"] =
+        driver == "slow" ? "tasks:\n"
+                           "  normal: { period: 100ms }\n"
+                           "  slow: { period: 1s, programs: [ps1_pump] }\n"
+                         : std::string(TASKS);
+    std::string output =
+        "outputs:\n"
+        "  - { name: ps1.pump, area: ps1, kind: single, target: "
+        "ps1.m1.run_cmd, no_feedback: true, interlocks: [], safe_state: off";
+    if (!task.empty()) {
+        output += ", task: " + std::string(task);
+    }
+    files["outputs/ps1.yaml"] = output + " }\n";
+    return files;
+}
+
+// The review of #208 (M2): an output is driven only from the task that
+// owns its AUTO request (control schema 9.2). A written `task` other than
+// the driving program's is CF-1011 at that `task`, in either order; when
+// the two agree, or only one is given, that task owns `req_auto`.
+TEST(TagSetBuilder, AnOutputsTaskAndTheTaskThatDrivesIt) {
+    EXPECT_EQ(built_lines(driven_from("normal", "slow")),
+              Lines{"outputs/ps1.yaml:2:130: error CF-1011: tag set: output "
+                    "ps1.pump has the task slow but is driven from the task "
+                    "normal"});
+    EXPECT_EQ(built_lines(driven_from("slow", "normal")),
+              Lines{"outputs/ps1.yaml:2:130: error CF-1011: tag set: output "
+                    "ps1.pump has the task normal but is driven from the task "
+                    "slow"});
+    const Lines agree = built_lines(driven_from("slow", "slow"));
+    EXPECT_EQ(starting_with(agree, "tag ps1.pump.req_auto"),
+              Lines{"tag ps1.pump.req_auto control.slow bool"});
+    const Lines driver_only = built_lines(driven_from("slow", ""));
+    EXPECT_EQ(starting_with(driver_only, "tag ps1.pump.req_auto"),
+              Lines{"tag ps1.pump.req_auto control.slow bool"});
+    // Only the written task: TheOwnersOfAnOutputsTags, ps1.lamp.
 }
 
 // The smallest tree: the processes always there, their owners, the two
@@ -600,17 +696,144 @@ TEST(TagSetBuilder, EverySettingOf12_7ChangesTheHash) {
     }
 }
 
-// 12.7: a device moved to another channel has another owner.
+// A Modbus channel `name` on its own serial line, with `devices`.
+std::string modbus_channel(std::string_view name, std::string_view line,
+                           std::string_view devices) {
+    return "channel:\n  name: " + std::string(name) +
+           "\n  type: rtu\n  device: /dev/serial/by-path/platform-serial" +
+           std::string(line) +
+           "\n  baud: 9600\ndevices:" + std::string(devices);
+}
+
+// 12.7: a device moved to another channel has another owner. Both trees
+// have both channels; only the device's channel changes (the review of
+// #208, S4).
 TEST(TagSetBuilder, ADeviceMovedChangesTheHash) {
-    Files moved = base_tree();
-    moved.erase("drivers/modbus/line1.yaml");
-    moved["drivers/modbus/line2.yaml"] =
-        "channel:\n  name: line2\n  type: rtu\n"
-        "  device: /dev/serial/by-path/platform-serial1\n  baud: 9600\n"
-        "devices:\n  - { name: ps1.m1, template: meter_t, unit_id: 1 }\n";
+    const std::string device =
+        "\n  - { name: ps1.m1, template: meter_t, unit_id: 1 }\n";
+    Files before = base_tree();
+    before["drivers/modbus/line1.yaml"] = modbus_channel("line1", "1", device);
+    before["drivers/modbus/line2.yaml"] = modbus_channel("line2", "2", " []\n");
+    Files moved = before;
+    moved["drivers/modbus/line1.yaml"] = modbus_channel("line1", "1", " []\n");
+    moved["drivers/modbus/line2.yaml"] = modbus_channel("line2", "2", device);
+    const std::optional<scada::tag::ConfigHash> before_hash = hash_of(before);
     const std::optional<scada::tag::ConfigHash> moved_hash = hash_of(moved);
-    ASSERT_TRUE(moved_hash.has_value());
-    EXPECT_NE(moved_hash, hash_of(base_tree()));
+    ASSERT_TRUE(before_hash.has_value() && moved_hash.has_value());
+    EXPECT_NE(moved_hash, before_hash);
+}
+
+// The tree of base_tree() with an output ps1.lamp on the io channel, its
+// `task` written as `task` unless empty, and with `interlock_task` the task
+// of an interlock ps1.permit unless empty.
+Files with_lamp(std::string_view task, std::string_view interlock_task = "") {
+    std::string outputs =
+        std::string(OUTPUTS) +
+        "  - { name: ps1.lamp, area: ps1, kind: single, target: ps1.io.lamp, "
+        "no_feedback: true, interlocks: [], safe_state: off";
+    if (!task.empty()) {
+        outputs += ", task: " + std::string(task);
+    }
+    outputs +=
+        " }\ninterlocks:\n  - { name: ps1.permit, condition: NOT "
+        "ps1.m1.trip, message: \"tripped\"";
+    if (!interlock_task.empty()) {
+        outputs += ", task: " + std::string(interlock_task);
+    }
+    return with_file("outputs/ps1.yaml", outputs + " }\n");
+}
+
+// `text` with its first `from` replaced by `replacement`; a failed expectation
+// if it has none.
+std::string replaced(std::string text, std::string_view from,
+                     std::string_view replacement) {
+    const std::size_t found = text.find(from);
+    EXPECT_NE(found, std::string::npos) << from;
+    return found == std::string::npos
+               ? text
+               : text.replace(found, from.size(), replacement);
+}
+
+// The lines of `before` and `after` that differ, each with its tree.
+Lines differing(const Lines& before, const Lines& after) {
+    Lines only;
+    std::ranges::set_difference(before, after, std::back_inserter(only));
+    for (std::string& line : only) {
+        line.insert(0, "before: ");
+    }
+    Lines added;
+    std::ranges::set_difference(after, before, std::back_inserter(added));
+    for (const std::string& line : added) {
+        only.push_back("after: " + line);
+    }
+    return only;
+}
+
+// The review of #208 (S4): more of 12.7, each against a tree that differs
+// in that change only. A queue on its own: a second program that drives
+// ps1.lamp, already in the tree, adds the io queues of `normal` and no tag.
+TEST(TagSetBuilder, MoreSettingsOf12_7ChangeTheHash) {
+    const std::string renamed =
+        replaced(std::string(TAGS), "ps1.sp,", "ps1.sp2,");
+    std::string removed(TAGS);
+    const std::size_t sp_line = removed.find("  - { name: ps1.sp,");
+    removed.erase(sp_line, removed.find('\n', sp_line) + 1 - sp_line);
+    Files driven = with_lamp("");
+    driven["control/tasks.yaml"] =
+        "tasks:\n"
+        "  normal: { period: 100ms, programs: [ps1_pump, ps1_lamp] }\n"
+        "  slow: { period: 1s }\n";
+    driven["control/ps1_lamp.yaml"] =
+        "program: ps1_lamp\nblocks:\n  - id: run\n    type: digital_output\n"
+        "    in: { value: true }\n    output: ps1.lamp\n";
+    const std::vector<std::tuple<std::string, Files, Files>> changes = {
+        {"a renamed tag", base_tree(), with_file("tags/site.yaml", renamed)},
+        {"a removed tag", base_tree(), with_file("tags/site.yaml", removed)},
+        {"a new area", base_tree(),
+         with_file("areas.yaml",
+                   std::string(AREAS) + "  ps2: { description: Other }\n")},
+        {"a channel's ring", base_tree(),
+         with_file("drivers/modbus/line1.yaml",
+                   "channel:\n  name: line1\n  type: rtu\n"
+                   "  device: /dev/serial/by-path/platform-serial1\n"
+                   "  baud: 9600\n  change_ring_capacity: 8192\n"
+                   "devices:\n  - { name: ps1.m1, template: meter_t, "
+                   "unit_id: 1 }\n")},
+        {"a queue on its own", with_lamp(""), driven},
+        {"an output's task", with_lamp(""), with_lamp("slow")},
+        {"an interlock's task", with_lamp(""), with_lamp("", "slow")}};
+    for (const auto& [what, before, after] : changes) {
+        const std::optional<scada::tag::ConfigHash> before_hash =
+            hash_of(before);
+        const std::optional<scada::tag::ConfigHash> after_hash = hash_of(after);
+        EXPECT_TRUE(before_hash.has_value() && after_hash.has_value() &&
+                    before_hash != after_hash)
+            << what;
+    }
+    EXPECT_EQ(differing(built_lines(with_lamp("")), built_lines(driven)),
+              (Lines{"after: queue cmd.io.normal control -> io 1024",
+                     "after: queue result.io.normal io -> control 1024"}));
+}
+
+// The review of #208 (S5): an output that no program drives and that
+// names no task has its `req_auto` in `normal`; without a task `normal`
+// that is CF-1011, at the output's name (until a stage-5 code, #136).
+TEST(TagSetBuilder, AnUndrivenOutputWithoutATaskNormal) {
+    Files files = base_tree();
+    files["outputs/ps1.yaml"] =
+        std::string(OUTPUTS) +
+        "  - { name: ps1.lamp, area: ps1, kind: single, target: ps1.io.lamp, "
+        "no_feedback: true, interlocks: [], safe_state: off }\n";
+    files["control/tasks.yaml"] =
+        "tasks:\n  fast: { period: 100ms, programs: [ps1_pump] }\n";
+    files["tags/site.yaml"] = replaced(
+        replaced(replaced(std::string(TAGS), "task: normal", "task: fast"),
+                 "value_type: bool }", "value_type: bool, task: fast }"),
+        "* 2\" }", "* 2\", task: fast }");
+    EXPECT_EQ(built_lines(files),
+              Lines{"outputs/ps1.yaml:3:13: error CF-1011: tag set: output tag "
+                    "ps1.lamp.req_auto has the task normal, which "
+                    "control/tasks.yaml does not define"});
 }
 
 // A meter template of `points` read points, for the ring sizes.
@@ -1135,8 +1358,23 @@ TEST(TagSetBuilder, ThePinnedHash) {
         "02690b4ee209e5202cc17abeb890387a1e191f3aab954c1da69fe64aecf73bf5");
 }
 
+std::string_view kind_name(GeneratedKind kind) {
+    switch (kind) {
+        case GeneratedKind::PROCESS:
+            return "process";
+        case GeneratedKind::CHANNEL:
+            return "channel";
+        case GeneratedKind::TASK:
+            return "task";
+        case GeneratedKind::SCAN:
+            return "scan";
+    }
+    return "?";
+}
+
 // The map of generated names of `files` on the unit, one line per name:
-// `<name> <kind> <of>`; and whether it lists exactly the owners and queues.
+// `<name> <kind> <of>`, then ` on <protocol>` when it has one; and whether
+// it lists exactly the owners and queues.
 std::pair<Lines, bool> name_lines(const Files& files) {
     const FixedUidLookup lookup(unit_users());
     const Result<Validation> validation =
@@ -1148,7 +1386,10 @@ std::pair<Lines, bool> name_lines(const Files& files) {
     Lines names;
     std::set<std::string> listed;
     for (const auto& [name, source] : built.names) {
-        names.push_back(name + " " + source.kind + " " + source.of);
+        names.push_back(name + " " + std::string(kind_name(source.kind)) + " " +
+                        source.of +
+                        (source.protocol.empty() ? std::string()
+                                                 : " on " + source.protocol));
         listed.insert(name);
     }
     std::set<std::string> generated;
@@ -1172,10 +1413,10 @@ TEST(TagSetBuilder, TheMapOfGeneratedNames) {
     EXPECT_EQ(starting_with(names, "drv-modbus"),
               (Lines{"drv-modbus process drv-modbus",
                      "drv-modbus.field_-f68d1b62 channel "
-                     "field_inverters_north",
-                     "drv-modbus.line1 channel line1"}));
+                     "field_inverters_north on modbus",
+                     "drv-modbus.line1 channel line1 on modbus"}));
     EXPECT_EQ(starting_with(names, "cmd.modbus.cmd"),
-              Lines{"cmd.modbus.cmd process cmd"});
+              Lines{"cmd.modbus.cmd process cmd on modbus"});
     EXPECT_EQ(starting_with(names, "events."),
               (Lines{"events.alarm process alarm", "events.cmd process cmd"}));
 }
@@ -1187,11 +1428,11 @@ TEST(TagSetBuilder, TheMapNamesTasksAndTheScan) {
     EXPECT_EQ(starting_with(names, "io"),
               (Lines{"io process io", "io.scan scan io"}));
     EXPECT_EQ(starting_with(names, "cmd.modbus.normal"),
-              Lines{"cmd.modbus.normal task normal"});
+              Lines{"cmd.modbus.normal task normal on modbus"});
     EXPECT_EQ(starting_with(names, "events.control."),
               Lines{"events.control.normal task normal"});
     EXPECT_EQ(starting_with(names, "result.io."),
-              Lines{"result.io.cmd process cmd"});
+              Lines{"result.io.cmd process cmd on io"});
 }
 
 // The errors of `getpwnam_r` (D-161).
