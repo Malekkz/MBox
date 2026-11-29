@@ -6,8 +6,10 @@
 
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
+#include "scada/conf/node.h"
 #include "scada/conf/references.h"
 #include "tag_names.h"
+#include "tree_reader.h"
 
 #include <span>
 #include <string_view>
@@ -63,12 +65,39 @@ struct FailSafeDefaults {
 // orderly stop and at once on control lost; a remote switching output (a
 // `single` or `double` on a protocol driver with `safe_state` `off` or `on`)
 // holds on a stop and goes safe 30 s after control lost; any other holds.
-// Every check reads the defaults from here; the expanded outputs of #101
+// Every check reads the defaults from here; the expanded outputs of #102
 // write them, and `scada-io` derives none itself.
 [[nodiscard]] FailSafeDefaults fail_safe_defaults(std::string_view kind,
                                                   std::string_view protocol,
                                                   bool dangerous,
                                                   std::string_view safe_state);
+
+// The fail-safe actions of an output, each as written or its default (7.2,
+// 7.4; ruling Q7 of D-124): what the writer of the target does on an
+// orderly stop, on control lost and on a generation change.
+struct FailSafe {
+    std::string_view on_shutdown;
+    bool shutdown_given = false;
+    std::string_view on_control_loss;
+    bool loss_given = false;
+    std::string_view on_generation_change;
+    bool generation_given = false;
+};
+
+// The fail-safe actions of the output at `output` of `reader`'s document,
+// whose target is on a channel of `protocol` (empty when it names no tag)
+// and is `dangerous` or not: each key as written, else its default from
+// `fail_safe_defaults`. The views point into that document or are constant
+// texts. The one place that resolves them: the checks of 7.4 and the
+// `<output>.failsafe` tag of 12.5 both read them from here (#203).
+[[nodiscard]] FailSafe fail_safe_actions(const detail::Reader& reader,
+                                         NodeId output,
+                                         std::string_view protocol,
+                                         bool dangerous);
+
+// True if an action of `fail_safe` is `safe` or `release`: the output then
+// has a `<output>.failsafe` tag (12.5).
+[[nodiscard]] bool has_failsafe_action(const FailSafe& fail_safe);
 
 }  // namespace scada::conf
 

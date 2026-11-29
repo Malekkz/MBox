@@ -3,12 +3,15 @@
 // decision D-116; slice 7a of #100).
 
 #include "expand_cases.h"
+#include "output_rules.h"
 
 #include <gtest/gtest.h>
 
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <tuple>
+#include <vector>
 
 namespace scada::conf {
 namespace {
@@ -667,6 +670,127 @@ TEST(TagNames, LocalOutputsAndTheIoProcess) {
                "\"ps1.step.failsafe\" does not exist",
                "alarms/site.yaml:9:62: error CF-310: tag "
                "\"sys.dev.ps1.m1.refresh_failures\" does not exist"}));
+}
+
+// #203: the `<output>.failsafe` tag follows `fail_safe_defaults` (D-124,
+// ruling Q7) for every kind, protocol, dangerous flag and safe state when
+// no fail-safe key is written. A dangerous output and a `step`, `pulse` or
+// `trigger` hold everywhere, `io` included, so they have no tag; an `io`
+// output goes safe on a stop; a remote `single` or `double` with
+// `safe_state` `off` or `on` goes safe on control lost. The first row that
+// is not a `step`, `pulse` or `trigger` with `dangerous` on `io` is the case
+// of the issue: a tag was made there before the fix. Errors other than
+// CF-310 (CF-702, CF-703, CF-705, CF-722 and others on these deliberately
+// odd outputs) are not what this test is about.
+TEST(TagNames, TheFailSafeTagFollowsTheDefaults) {
+    struct Row {
+        std::string_view kind;
+        std::string_view protocol;
+        bool dangerous;
+        std::string_view safe_state;  // as written in the output
+        bool has_tag;
+    };
+    const std::vector<Row> rows = {
+        {"single", "io", false, "off", true},
+        {"single", "io", false, "on", true},
+        {"single", "io", false, "hold", true},
+        {"double", "io", false, "off", true},
+        {"double", "io", false, "hold", true},
+        {"setpoint", "io", false, "{ value: 0 }", true},
+        {"setpoint", "io", false, "hold", true},
+        {"pulse", "io", false, "hold", false},
+        {"step", "io", false, "hold", false},
+        {"trigger", "io", false, "hold", false},
+        {"single", "io", true, "hold", false},
+        {"double", "io", true, "hold", false},
+        {"setpoint", "io", true, "hold", false},
+        {"pulse", "io", true, "hold", false},
+        {"single", "modbus", false, "off", true},
+        {"single", "modbus", false, "on", true},
+        {"single", "modbus", false, "hold", false},
+        {"double", "modbus", false, "off", true},
+        {"double", "modbus", false, "on", true},
+        {"double", "modbus", false, "hold", false},
+        {"setpoint", "modbus", false, "{ value: 0 }", false},
+        {"setpoint", "modbus", false, "hold", false},
+        {"pulse", "modbus", false, "hold", false},
+        {"step", "modbus", false, "hold", false},
+        {"trigger", "modbus", false, "hold", false},
+        {"single", "modbus", true, "off", false},
+        {"single", "modbus", true, "hold", false},
+        {"double", "modbus", true, "hold", false},
+        {"setpoint", "modbus", true, "hold", false},
+        {"trigger", "modbus", true, "hold", false}};
+    std::string outputs = "outputs:\n";
+    std::string alarms = "alarms:\n";
+    Lines expected;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const Row& row = rows[i];
+        // The table agrees with the one function of the defaults.
+        const std::string_view state_text =
+            row.safe_state.front() == '{' ? std::string_view{} : row.safe_state;
+        const FailSafeDefaults defaults = fail_safe_defaults(
+            row.kind, row.protocol, row.dangerous, state_text);
+        const auto acts = [](std::string_view action) {
+            return action == "safe" || action == "release";
+        };
+        EXPECT_EQ(acts(defaults.on_shutdown) ||
+                      acts(defaults.on_control_loss) ||
+                      acts(defaults.on_generation_change),
+                  row.has_tag)
+            << i;
+        const std::string name = "ps1.o" + std::to_string(i);
+        const std::string target =
+            std::string(row.protocol == "io" ? "ps1.io." : "ps1.m1.") +
+            (row.dangerous ? "danger" : "plain");
+        outputs += "  - { name: " + name +
+                   ", area: ps1, kind: " + std::string(row.kind) +
+                   ", target: " + target +
+                   ", no_feedback: true, interlocks: [], safe_state: " +
+                   std::string(row.safe_state) + " }\n";
+        alarms +=
+            "  - { tag: ps1.m1.flow, type: deviation, limit: 1, "
+            "setpoint: " +
+            name + ".failsafe, priority: high, area: ps1, id: d" +
+            std::to_string(i) + " }\n";
+        if (!row.has_tag) {
+            expected.push_back("alarms/site.yaml:" + std::to_string(i + 2) +
+                               ":62: error CF-310: tag \"" + name +
+                               ".failsafe\" does not exist");
+        }
+    }
+    const Lines lines = errors(expand(
+        {{"areas.yaml", std::string(AREAS)},
+         {"templates/meter_f.yaml",
+          "template: meter_f\nprotocol: modbus\npoints:\n"
+          "  - { name: flow, address: { table: holding, register: 1, type: "
+          "uint16 } }\n"
+          "  - { name: plain, address: { table: coil, register: 2 }, access: "
+          "rw, storage: volatile }\n"
+          "  - { name: danger, dangerous: true, address: { table: coil, "
+          "register: 3 }, access: rw, storage: volatile }\n"},
+         {"drivers/modbus/line1.yaml",
+          channel("  - { name: ps1.m1, template: meter_f, unit_id: 1 }\n")},
+         {"templates/io_f.yaml",
+          "template: io_f\nprotocol: io\npoints:\n"
+          "  - { name: plain, address: { line: 1, direction: output }, "
+          "access: rw, storage: volatile }\n"
+          "  - { name: danger, dangerous: true, address: { line: 2, "
+          "direction: output }, access: rw, storage: volatile }\n"},
+         {"drivers/io/local.yaml",
+          "channel: { name: local, backend: gpio, chip: gpiochip0 }\n"
+          "devices:\n  - { name: ps1.io, template: io_f }\n"},
+         {"outputs/ps1.yaml", outputs},
+         {"alarms/site.yaml", alarms}}));
+    Lines missing;
+    for (const std::string& line : lines) {
+        if (line.find(".failsafe\" does not exist") != std::string::npos) {
+            missing.push_back(line);
+        }
+    }
+    EXPECT_EQ(missing, expected);
+    // Stage 5 ran: the tags were collected and the references checked.
+    EXPECT_FALSE(lines.empty());
 }
 
 // Item 1 of the delta review: a `wo` point is never read (4.7) and has no

@@ -5,6 +5,7 @@
 
 #include "grouped_errors.h"
 #include "name_pattern.h"
+#include "output_rules.h"
 #include "point_types.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
@@ -914,53 +915,22 @@ private:
         }
     }
 
-    // True if a fail-safe key of `output`, given or by its default (7.2,
-    // 7.4), is `safe` or `release` (12.5). A local output (`io`) shuts down
-    // to its safe state by default; a `step`, `pulse` or `trigger` never
-    // has a fail-safe tag (D-116).
+    // True if a fail-safe action of `output`, written or by its default,
+    // is `safe` or `release` (12.5). The actions come from
+    // `fail_safe_actions`, which the checks of 7.4 read too, so that the tag
+    // and the defaults cannot disagree (#203). A target is dangerous as
+    // stage 5 reads it: a point's own tag with `dangerous: true`.
     [[nodiscard]] bool has_failsafe_action(
         const Reader& reader, NodeId output,
         const std::optional<TagInfo>& target) const {
-        const auto acts = [](std::string_view action) {
-            return action == "safe" || action == "release";
-        };
-        // A `step`, `pulse` or `trigger` has no safe action (7.2, CF-719).
-        if (const std::string_view kind = reader.text_of(output, "kind");
-            kind == "step" || kind == "pulse" || kind == "trigger") {
-            return false;
-        }
-        const bool local = target && target->protocol == "io";
-        if (const std::optional<NodeId> given =
-                reader.scalar(output, "on_shutdown")) {
-            if (acts(reader.document().text(*given))) {
-                return true;
-            }
-        } else if (local) {
-            return true;
-        }
-        if (acts(reader.text_of(output, "on_generation_change"))) {
-            return true;
-        }
-        if (const std::optional<NodeId> loss =
-                reader.child(output, "on_control_loss")) {
-            return acts(reader.text_of(*loss, "action"));
-        }
-        return local || remote_switching(reader, output, target);
-    }
-
-    // A remote switching output (7.2): `single` or `double` on a protocol
-    // driver, not `dangerous`, with `safe_state` `off` or `on`.
-    [[nodiscard]] bool remote_switching(
-        const Reader& reader, NodeId output,
-        const std::optional<TagInfo>& target) const {
-        if (!target || target->protocol == "io" || target->point == 0) {
-            return false;
-        }
-        const std::string_view kind = reader.text_of(output, "kind");
-        const std::string_view safe = reader.text_of(output, "safe_state");
-        return (kind == "single" || kind == "double") &&
-               (safe == "off" || safe == "on") &&
-               expanded_.text_of(target->point, "dangerous") != "true";
+        const bool own_point =
+            target && target->origin == TagOrigin::POINT && target->point != 0;
+        const bool dangerous =
+            own_point &&
+            expanded_.text_of(target->point, "dangerous") == "true";
+        return scada::conf::has_failsafe_action(fail_safe_actions(
+            reader, output, target ? target->protocol : std::string_view{},
+            dangerous));
     }
 
     const ExpandedTree* tree_;

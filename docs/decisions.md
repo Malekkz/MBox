@@ -3191,6 +3191,8 @@ Decision: `check_output_rules` (`src/output_rules.cpp`) runs after the channel r
 
 Consequences: fixtures whose outputs targeted read-only points, shared one target, or broke a ruling now follow the rules; no check was weakened. Fixtures of the `tag_names` tests put their pulse and trigger on lines with `at_start: hold` (rule (c)); a dangerous output in the output tests names its `safe_state` (M3). Corpus case `s5-output-rules` adds a `single` with `safe_state: { value: true }` (CF-713, M1). Corpus case `s5-output-encodings` holds the reviewer's probes P46, P47, P53, P55, P60 and P61 of rule (k). Corpus case `s5-tag-references` gives its output a writable target, since `speed` has `exponent_from` (CF-708), and a `{ tag, within, settle }` feedback. Each check is linear in the outputs and areas, with a tag look-up per reference.
 
+Revision (#203, 2026-11-29): the `<output>.failsafe` tag of stage 5 (`collect_tags`, `src/tag_names.cpp`) decided its fail-safe actions with rules of its own, which gave a dangerous `io` output with no fail-safe key a tag although every one of its defaults is `hold`. The tag now reads the actions from `fail_safe_actions` (`src/output_rules.h`), the same function the checks of 7.4 read, which takes each key as written and otherwise its default from `fail_safe_defaults`; there is one source of the resolved actions. `TagNames.TheFailSafeTagFollowsTheDefaults` checks the tag against the default table for each kind, protocol, dangerous flag and safe state, and fails without the fix. No contract changed. **Review by a person** (fail-safe output behaviour).
+
 ## D-148: The threads' log queues and the rate limit of log records (slice 5b-3)
 Date: 2026-11-28
 Phase / issue: 2, #104
