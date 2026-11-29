@@ -743,11 +743,12 @@ std::uint64_t next_read_of(Scheduler& scheduler, const CompiledChannel& channel,
     return NOT_A_READ;
 }
 
-TEST(Scheduling, AnOrderDropsAChainOnAnotherUnitToo) {
+TEST(Scheduling, AnOrderDropsAChainOnItsFeedbacksUnit) {
     // D-180 (#104, the 6b precondition): device 0's chain on unit 7 is
-    // open when an order to device 1, on unit 8, goes. The chain is dropped
-    // too, so that nothing it read before the write is published after it,
-    // and it is read again from its first request.
+    // open when an order to device 1, on unit 8, goes, its output's
+    // feedback on device 0. The chain is dropped too, so that nothing it
+    // read before the write is published after it, and it is read again
+    // from its first request.
     const CompiledChannel channel = make_channel(
         {{.name = "a",
           .unit_id = 7,
@@ -758,7 +759,8 @@ TEST(Scheduling, AnOrderDropsAChainOnAnotherUnitToo) {
     const Choice first = scheduler.take(0);
     ASSERT_EQ(first.device, 0U);
     ASSERT_EQ(channel.devices[0].plan.requests[first.request].first, 0U);
-    ASSERT_TRUE(scheduler.add_order(OrderTicket{.id = 1, .device = 1}));
+    ASSERT_TRUE(scheduler.add_order(
+        OrderTicket{.id = 1, .device = 1, .feedback_device = 0}));
     const Choice order = scheduler.take(MILLISECOND);
     ASSERT_EQ(order.kind, Choice::Kind::ORDER);
     EXPECT_EQ(order.device, 1U);
@@ -766,6 +768,25 @@ TEST(Scheduling, AnOrderDropsAChainOnAnotherUnitToo) {
     EXPECT_EQ(order.chain_device, 0U);
     // Device 0's next read starts its chain again.
     EXPECT_EQ(next_read_of(scheduler, channel, 0, 2 * MILLISECOND), 0U);
+}
+
+TEST(Scheduling, AnOrderLeavesAChainOnAnUnrelatedUnit) {
+    // D-180 (the review of PR 210): the same chain, an order to device 1
+    // whose feedback is not on unit 7. The chain goes on with its second
+    // request, so that steady writes to one unit starve no other.
+    const CompiledChannel channel = make_channel(
+        {{.name = "a",
+          .unit_id = 7,
+          .points = {{.first = 0, .companions = {1}}, {.first = 100}}},
+         {.name = "b", .unit_id = 8, .points = adjacent(50, 1, SLOW)}},
+        ReadRules{.max_units = 4});
+    Scheduler scheduler(channel, 4, 0);
+    ASSERT_EQ(scheduler.take(0).device, 0U);
+    ASSERT_TRUE(scheduler.add_order(OrderTicket{.id = 1, .device = 1}));
+    const Choice order = scheduler.take(MILLISECOND);
+    ASSERT_EQ(order.kind, Choice::Kind::ORDER);
+    EXPECT_FALSE(order.chain_dropped);
+    EXPECT_EQ(next_read_of(scheduler, channel, 0, 2 * MILLISECOND), 100U);
 }
 
 TEST(Scheduling, DevicesWithoutAUnitKeyAreUnitsOfTheirOwn) {

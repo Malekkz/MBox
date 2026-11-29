@@ -180,6 +180,11 @@ struct CompiledOutput {
     WriteList value{};
     WriteList on{};
     WriteList off{};
+    // The device of this channel whose points hold the output's feedback
+    // (CS 7.2 `feedback`), when it is on this channel and not the target's
+    // own device; set by the compile step (slice 8). An order drops the
+    // chains on its own unit and on this device's (D-180).
+    std::optional<std::uint32_t> feedback_device{};
     // `authority.local_blocks_auto` of the output's area, its
     // `local_panel.input` tag, and the value that input reads when the
     // panel is in local (`local_panel.active`; CS 7.1; DI 8.2 check 6).

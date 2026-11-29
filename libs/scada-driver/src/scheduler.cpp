@@ -531,10 +531,21 @@ void Scheduler::start_due(std::int64_t now_ns) noexcept {
     }
 }
 
-bool Scheduler::drop_chains(std::uint32_t& chain_device) noexcept {
+bool Scheduler::on_order_units(
+    std::uint32_t other, std::uint32_t device,
+    std::optional<std::uint32_t> feedback) const noexcept {
+    const std::uint32_t unit = devices_[other].unit;
+    return unit == devices_[device].unit ||
+           (feedback && *feedback < devices_.size() &&
+            unit == devices_[*feedback].unit);
+}
+
+bool Scheduler::drop_chains(std::uint32_t device,
+                            std::optional<std::uint32_t> feedback,
+                            std::uint32_t& chain_device) noexcept {
     bool found = false;
     for (std::uint32_t other = 0; other < devices_.size(); ++other) {
-        if (devices_[other].chain) {
+        if (devices_[other].chain && on_order_units(other, device, feedback)) {
             drop_chain(other);
             if (!found) {
                 chain_device = other;
@@ -553,10 +564,12 @@ Choice Scheduler::take_order_step(std::uint32_t device,
                   .order = run.order.id,
                   .step = run.order_step};
     // D2: no order step between the requests of a chain, an identity
-    // cycle's included (D-147), on any unit of the channel (D-180).
-    const bool polled = drop_chains(choice.chain_device);
+    // cycle's included (D-147), on its unit or its feedback's (D-180).
+    const std::optional<std::uint32_t> feedback = run.order.feedback_device;
+    const bool polled = drop_chains(device, feedback, choice.chain_device);
     choice.chain_dropped =
-        drop_identity_chains(polled, choice.chain_device) || polled;
+        drop_identity_chains(device, feedback, polled, choice.chain_device) ||
+        polled;
     update_holder(units_[run.unit].holder, device, run.order.exclusive);
     save_undo(choice, 0);
     record(device, run.order.kind != OrderKind::READ_NOW, now_ns);
@@ -962,12 +975,14 @@ void Scheduler::advance_identity(std::uint32_t device, std::size_t index,
                   run.identity_cycle && plan.requests[sent].chained);
 }
 
-bool Scheduler::drop_identity_chains(bool found,
+bool Scheduler::drop_identity_chains(std::uint32_t device,
+                                     std::optional<std::uint32_t> feedback,
+                                     bool found,
                                      std::uint32_t& chain_device) noexcept {
     bool dropped = false;
     for (UnitRun& unit : units_) {
         const std::uint32_t holder = unit.holder;
-        if (holder == NOBODY) {
+        if (holder == NOBODY || !on_order_units(holder, device, feedback)) {
             continue;
         }
         DeviceRun& run = devices_[holder];
