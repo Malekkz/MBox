@@ -3391,3 +3391,13 @@ Decision:
 - The tag database contract (1.1) and the driver interface contract (0.7) need no change: neither says that `tagd` has no owner. Tag database section 6, "`scada-tagd` never writes a tag record of another owner", holds as before.
 Reason: the owner's rulings, as recommended on #136.
 Consequences: `has_process_owner` of stage 6 (#101, slice 101a) gives `tagd` its owner. `libs/scada-tag/README.md` no longer calls the file temporary; files written by hand stay as test input.
+## D-151: SHA-256 is public in `libscada-common`
+Date: 2026-11-29
+Phase / issue: 2, #101
+Status: accepted (the lead, on #101, ruling Q4)
+
+Context: stage 6 of `scada-conf` (#101) needs SHA-256 twice: for `config_hash` and for the short names S(kind, name, n) of configuration schemas contract 12.1. D-25 and D-26 made it private to `libscada-tag` (`src/sha256.h`). `scada-tagd` must never link `libscada-conf`, and `libscada-conf` must not include a private header of `libscada-tag`.
+Options: keep it private and copy it into `libscada-conf`; make it a public header of `libscada-tag`; move it to `libscada-common`.
+Decision: the third. `scada/common/sha256.h`, namespace `scada`, implemented in `libs/scada-common/src/sha256.cpp`. A pure move: the code and its test vectors (`sha256_test.cpp`, now in `scada-common-unit-test`) are unchanged but for the namespace and the include. This amends D-25 (the list of private headers of `libscada-tag` no longer holds `sha256.h`) and D-26 (where SHA-256 is implemented). It still identifies a tag set and makes names; it protects no secret.
+Reason: one implementation and one set of vectors for both users; a copy could drift and change a hash. `libscada-common` is already linked by both, so no new link edge is made.
+Consequences: `libscada-tag` calls `scada::sha256`; `config_hash` is unchanged, byte for byte, and so is every existing test of it. If a third-party cryptography library is added later for signing, this file is replaced by it, as D-26 says.

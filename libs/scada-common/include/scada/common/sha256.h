@@ -1,16 +1,17 @@
-#ifndef SCADA_TAG_SHA256_H
-#define SCADA_TAG_SHA256_H
+#ifndef SCADA_COMMON_SHA256_H
+#define SCADA_COMMON_SHA256_H
 
-// SHA-256 (FIPS 180-4), for `GlobalHeader.config_hash`. It identifies a
-// tag-set definition; it is not used to protect a secret or to authenticate
-// anything.
+// SHA-256 (FIPS 180-4). It identifies a tag-set definition
+// (`GlobalHeader.config_hash`) and makes the short names of configuration
+// (configuration schemas contract 12.1); it is not used to protect a secret
+// or to authenticate anything.
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
 
-namespace scada::tag {
+namespace scada {
 
 inline constexpr std::size_t SHA256_DIGEST_BYTES = 32;
 inline constexpr std::size_t SHA256_BLOCK_BYTES = 64;
@@ -44,6 +45,6 @@ private:
 // Returns the SHA-256 digest of `data`.
 [[nodiscard]] Sha256Digest sha256(std::span<const std::uint8_t> data) noexcept;
 
-}  // namespace scada::tag
+}  // namespace scada
 
-#endif  // SCADA_TAG_SHA256_H
+#endif  // SCADA_COMMON_SHA256_H
