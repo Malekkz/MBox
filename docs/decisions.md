@@ -2362,6 +2362,8 @@ Decision: the first step of `setup-build-machine` moves every file of `/etc/apt/
 Reason: apt then reads only what the pipeline installs from, so a source the project does not use cannot stop it. Moving the files is visible in the log and is the same on both architectures. Ignoring a failed `update` would also hide a failure of the Ubuntu archive.
 Consequences: the herd7 cache key hashes `action.yml`, so the model check builds herd7 again once (version 7.58, checked against its commit). Tool versions still come with the runner image: LLVM 18 is preinstalled there and apt finds it the newest version; CMake (3.31.6), GCC (13.3.0) and Python (3.12.3) are the image's own. Pinning them is #141, not this decision.
 
+Revision (#203, 2026-11-29): "so a local output has one by default" is narrowed. `<output>.failsafe` follows `fail_safe_defaults` of D-124 (ruling Q7), so a dangerous local output and a local `step`, `pulse` or `trigger` have none by default; and, as before, only an output whose target is a point's own tag, and that is not a `step`, `pulse` or `trigger`, has one, whatever its keys (the review of #205). See the revision of D-124.
+
 ## D-117: Run-time expressions checked against the tags (stage 5)
 Date: 2026-11-27
 Phase / issue: 2, #100 (P2-03), slice 7b
@@ -3191,6 +3193,8 @@ Decision: `check_output_rules` (`src/output_rules.cpp`) runs after the channel r
 
 Consequences: fixtures whose outputs targeted read-only points, shared one target, or broke a ruling now follow the rules; no check was weakened. Fixtures of the `tag_names` tests put their pulse and trigger on lines with `at_start: hold` (rule (c)); a dangerous output in the output tests names its `safe_state` (M3). Corpus case `s5-output-rules` adds a `single` with `safe_state: { value: true }` (CF-713, M1). Corpus case `s5-output-encodings` holds the reviewer's probes P46, P47, P53, P55, P60 and P61 of rule (k). Corpus case `s5-tag-references` gives its output a writable target, since `speed` has `exponent_from` (CF-708), and a `{ tag, within, settle }` feedback. Each check is linear in the outputs and areas, with a tag look-up per reference.
 
+Revision (#203, 2026-11-29): the `<output>.failsafe` tag of stage 5 (`collect_tags`, `src/tag_names.cpp`) decided its fail-safe actions with rules of its own, which gave a dangerous `io` output with no fail-safe key a tag although every one of its defaults is `hold`. The tag now reads the actions from `fail_safe_actions` (`src/output_rules.h`), the same function the checks of 7.4 read, which takes each key as written and otherwise its default from `fail_safe_defaults`; there is one source of the resolved actions. `TagNames.TheFailSafeTagFollowsTheDefaults` checks the tag against the default table for each kind, protocol, dangerous flag and safe state, and fails without the fix. The review of #205 restored the guards of the first rule: no tag for a target that is not a point's own tag (a tag of a tag file, none, a bit) or for a `step`, `pulse` or `trigger`, whatever is written, and added `TagNames.TheFailSafeTagFollowsWrittenKeysAndNeedsAPoint`, with written `hold`, `safe` and `release` keys. `FailSafe` also carries the resolved `on_control_loss.after`, for the expanded outputs. Correction: "The expanded outputs that #101 writes" above names the wrong issue; the expanded files are #102's (contract 13.3). No contract changed. **Review by a person** (fail-safe output behaviour).
+
 ## D-148: The threads' log queues and the rate limit of log records (slice 5b-3)
 Date: 2026-11-28
 Phase / issue: 2, #104
@@ -3417,3 +3421,17 @@ Consequences:
 - Review tests (PR 202): `command_core_test.cpp` has the reference kept with an order in flight, after an executed write not shown, across a later write not executed and beside another order in flight; a READ_NOW leaving it; one read of each tag per request; the bound of NB1 (a device moved locally after a write it showed, a write read back rounded then moved from outside, a value the device clamps, each reset after the bound; a readback behind within the bound keeping it; a rounded readback confirming it, and a change after that resetting it; a write not executed after the bound resetting it); TIME_UNCERTAIN keeping it; the stop posting an outcome not yet collected; an outcome after the stop ignored; two channels' outcomes; the result beyond the 4,096 held. `command_link_test.cpp` has a worker that outlives the command thread raising no other descriptor.
 - Process tests (`driver_command_integration_test.cpp`, through `scada-tagd`'s queues, a requester process `cmd` of the fixture): NOT_SUPPORTED with no write reaching the simulator; each refusing check's answer; BUSY; `answers_dropped`; the stop and the stall each answering every order in flight ABORTED NOT_STARTED once, before the record of the worker that did not stop or of the stall, and nothing after. A channel that hangs after its first exchanges (`scada-drv-test --hang-after N`) holds the orders, its device read RUNNING.
 - 6b replaces the worker's placeholder; slice 7 adds selections; slice 9 the generation change, `stale_outcomes` and the RETIRING duties of 9.2.
+
+## D-162: Configuration schemas 0.8: the `tagd` owner and the tag-set file format
+Date: 2026-11-29
+Phase / issue: 2, #101 (rulings on #136)
+Status: accepted (the product owner, on #136, 2026-11-29)
+
+Context: configuration schemas 0.7, 12.3, gave a process owner to "every process but `tagd`", yet 12.5 makes `sys.proc.tagd.config_id` and `sys.proc.tagd.config_state`, which `scada-conf` reads in the apply (13.5, G2), so no owner wrote them. Section 13.2 named `tag-set.json` but not its format, and D-26 called the JSON tag-set file of phase 1 temporary. Both points went to the product owner from #101.
+Decision:
+- `tagd` has its process owner, `tagd`, for `sys.proc.tagd.*`, as every process has; `scada-tagd` writes those tags and no other (12.3).
+- `tag-set.json` is in the tag-set file format of `libs/scada-tag/README.md`, the JSON format of phase 1 made permanent (13.2). This supersedes D-26's "temporary" and "phase 2 replaces it". The file `scada-tagd` reads by default, D-27's path, changes with slice 101c of #101.
+- Configuration schemas 0.7 becomes 0.8, with this migration note: `config_hash` changes for every tree, because the tag set gains the owner `tagd`; no unit runs a tag set of 0.7, so no generation is reused across the change.
+- The tag database contract (1.1) and the driver interface contract (0.7) need no change: neither says that `tagd` has no owner. Tag database section 6, "`scada-tagd` never writes a tag record of another owner", holds as before.
+Reason: the owner's rulings, as recommended on #136.
+Consequences: `has_process_owner` of stage 6 (#101, slice 101a) gives `tagd` its owner. `libs/scada-tag/README.md` no longer calls the file temporary; files written by hand stay as test input.

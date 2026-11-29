@@ -25,7 +25,8 @@ and write with the sequence lock; change rings; and reliable queues.
   of its entries.
 - Builds the complete image of the `header` region in memory (contract,
   section 5): tables, sorted directory, slot tables, name pool.
-- Reads the temporary tag-set file of phase 1 (JSON).
+- Reads the tag-set file (JSON), the format of `tag-set.json`
+  (configuration schemas contract 13.2).
 - For `scada-tagd` (`GenerationHost`): creates or reuses a generation, owns
   `header` and `proc.tagd`, sets and clears the `down` flag of every process,
   and removes what does not belong in the generation directory. See
@@ -64,7 +65,7 @@ and write with the sequence lock; change rings; and reliable queues.
   | `handle.h` | Tag handles |
   | `tag_set.h` | `TagSet`, the limits of the contract, `validate`, `config_hash` |
   | `header_builder.h` | `build_header`: a `TagSet` to the bytes of the `header` region |
-  | `tag_set_json.h` | `parse_tag_set_json`: the temporary file format to a `TagSet` |
+  | `tag_set_json.h` | `parse_tag_set_json`: the tag-set file format to a `TagSet` |
   | `generation_host.h` | `GenerationHost`: the side of `scada-tagd`. Only `scada-tagd` uses it |
   | `liveness.h` | `DownReason`: why a process counts as down |
   | `scada_tag.h` | The C interface: return codes, attach, detach, heartbeat, notify, status, the tag functions with `scada_value`, subscriptions with `scada_change`, and wait sets. Usable from C and C++ |
@@ -88,8 +89,10 @@ and write with the sequence lock; change rings; and reliable queues.
   `docs/decisions.md`).
 
 `TagSet` is the one interface between configuration and the data plane. The
-JSON file is temporary: phase 2 replaces `tag_set_json.h` with the real
-configuration, which fills the same `TagSet`.
+JSON file of phase 1 is the permanent format of `tag-set.json`, which
+`scada-conf` writes for each committed version (configuration schemas
+contract 13.2, ruled by the product owner on #136; decision D-162). Files
+written by hand are for tests only.
 
 ## Tag-set rules
 
@@ -138,7 +141,7 @@ tags:      text name, text owner, u8 type, u8 flags (as in DirectoryEntry)
 
 Generation and creation time are in the header but not in the hash.
 
-## Temporary tag-set file
+## Tag-set file
 
 One JSON document. Lists and entries may be in any order.
 
