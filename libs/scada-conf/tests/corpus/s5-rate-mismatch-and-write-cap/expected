@@ -1,0 +1,10 @@
+# Stage 5 checks of 7f, each under an interim decision with the nearest
+# existing code (D-127). Invented. The point trim allows 200,000 writes a
+# day, above the cap of 100,000: CF-204, once for both valves. limits.rate
+# on a target with an enumeration (mode) and on a BOOL target (run):
+# CF-713; on a number (opening): valid. ps1.v2 has on_mismatch: warn and
+# an output writes it: CF-714.
+drivers/modbus/line1.yaml:7:13: CF-204
+outputs/ps1.yaml:3:130: CF-713
+outputs/ps1.yaml:4:142: CF-713
+outputs/ps1.yaml:5:67: CF-714

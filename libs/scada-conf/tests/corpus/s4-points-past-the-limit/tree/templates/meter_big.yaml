@@ -1,0 +1,7 @@
+template: meter_big
+protocol: modbus
+repeat:
+  - for: { n: "1..32769" }
+    points:
+      - { name: "a{n}", address: { table: holding, register: "n - 1", type: uint16 } }
+      - { name: "b{n}", address: { table: holding, register: "n + 32767", type: uint16 } }

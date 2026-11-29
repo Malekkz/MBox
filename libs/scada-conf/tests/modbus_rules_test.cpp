@@ -485,6 +485,40 @@ TEST(ModbusRules, FunctionsTheDeviceSupports) {
                "  from template templates/meter_a.yaml:5:81 (point e)"}));
 }
 
+// --- CF-208: a block read over a gap (A.4) -------------------------------
+
+// `max_gap` above 0 needs a device that answers the registers it bridges:
+// with `gap_policy: illegal`, given or the default, it is CF-208, also
+// where the instance merges it into the template's read rules (D-127).
+TEST(ModbusRules, AGapNeedsADeviceThatAnswersIt) {
+    const std::string point =
+        "points:\n"
+        "  - { name: a, address: { table: holding, register: 1, type: uint16 "
+        "} }\n";
+    EXPECT_EQ(errors_of("read: { max_gap: 4 }\n" + point),
+              (Lines{"drivers/modbus/line1.yaml:7:11: error CF-208: max_gap "
+                     "needs gap_policy reads_zero or reads_sentinel\n"
+                     "  from template templates/meter_a.yaml:3:18 (read)"}));
+    EXPECT_EQ(
+        errors_of("read: { max_gap: 4, gap_policy: illegal }\n" + point).size(),
+        1U);
+    EXPECT_EQ(errors_of("read: { max_gap: 1 }\n" + point).size(), 1U);
+    EXPECT_EQ(errors_of("read: { max_gap: 0 }\n" + point), Lines{});
+    EXPECT_EQ(
+        errors_of("read: { max_gap: 4, gap_policy: reads_zero }\n" + point),
+        Lines{});
+    EXPECT_EQ(
+        errors_of("read: { max_gap: 4, gap_policy: reads_sentinel }\n" + point),
+        Lines{});
+    // The instance's read rules merge over the template's.
+    EXPECT_EQ(errors_of("read: { gap_policy: reads_zero }\n" + point,
+                        "  - name: ps1.m1\n    template: meter_a\n"
+                        "    unit_id: 1\n"
+                        "    read: { max_gap: 2, gap_policy: illegal }\n")
+                  .size(),
+              1U);
+}
+
 // --- CW-607: idle time-outs ----------------------------------------------
 
 TEST(ModbusRules, AnIdleTimeoutShorterThanThePolls) {

@@ -358,6 +358,19 @@ TEST(Yaml, TabsOutsideCommentsAndStrings) {
               "{a: 'x\\ty', b: |\"\\tz\\n\"}");
 }
 
+// Section 14, test 3: the items of its list that no other case held (the
+// audit of slice 7f of #100).
+TEST(Yaml, TheRestOfConformanceTestThree) {
+    EXPECT_EQ(code_at("a: NULL\n"), "error 1:4 CF-112");
+    // A surrogate pair written as two escapes is two lone surrogates.
+    EXPECT_EQ(code_at("a: \"\\ud83d\\ude00\"\n"), "error 1:5 CF-110");
+    // A tab on a line that is otherwise blank.
+    EXPECT_EQ(code_at("a: 1\n\t\nb: 2\n"), "error 2:1 CF-114");
+    // A file with two errors gives the first only: parse() refuses a
+    // result of more than one error.
+    EXPECT_EQ(parse("a: null\nb: ~\n"), "error 1:4 CF-112: \"a\" has no value");
+}
+
 TEST(Yaml, ReservedIndicatorsAndStrayCharacters) {
     EXPECT_EQ(code_at("a: @x\n"), "error 1:4 CF-110");
     EXPECT_EQ(code_at("a: `x\n"), "error 1:4 CF-110");

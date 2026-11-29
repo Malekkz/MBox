@@ -39,11 +39,16 @@ using detail::Reader;
 using detail::Reporter;
 
 constexpr std::uint16_t CF_PERCENTAGE_WITHOUT_RANGE = 505;
+constexpr std::uint16_t CF_RANGE = 204;
 constexpr std::uint16_t CF_NEEDS_RETAIN = 506;
 constexpr std::uint16_t CF_STRING_RETAINED = 507;
 constexpr std::uint16_t CF_AGE_NOT_ALLOWED = 508;
 constexpr std::uint16_t CF_RETAIN_NOW_NOT_ALLOWED = 509;
 constexpr std::uint16_t CW_AGE_NO_EFFECT = 510;
+// The least `retain_max_age` (#89, the owner's decision): five times the
+// 60 s alive period of tag database contract 1.2, so that an owner that
+// restarts within its alive period does not restore its values BAD (D-127).
+constexpr std::uint64_t MIN_RETAIN_AGE_MS = 5ULL * 60'000;
 constexpr std::uint16_t CF_BAD_TIER = 801;
 constexpr std::uint16_t CF_LOGGING_INCOMPLETE = 802;
 constexpr std::uint16_t CF_STRING_LOGGING = 803;
@@ -529,6 +534,12 @@ private:
             if (reader.text_of(site.keys, "kind") == "counter") {
                 error(site.source, *age, CF_AGE_NOT_ALLOWED,
                       "retain_max_age is not allowed on counter tags");
+            }
+            const std::optional<std::uint64_t> bound =
+                parse_duration_ms(reader.document().text(*age));
+            if (bound && *bound < MIN_RETAIN_AGE_MS) {
+                error(site.source, *age, CF_RANGE,
+                      "retain_max_age must be between 5m and 3650d");
             }
             warning(site.source, *age, CW_AGE_NO_EFFECT,
                     "retain_max_age has no effect until the tag database "

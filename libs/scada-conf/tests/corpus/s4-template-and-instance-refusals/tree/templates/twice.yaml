@@ -1,0 +1,5 @@
+template: twice
+protocol: modbus
+points:
+  - { name: flow, address: { table: holding, register: 1, type: uint16 } }
+  - { name: flow, address: { table: holding, register: 2, type: uint16 } }

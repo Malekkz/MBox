@@ -1,0 +1,5 @@
+outputs:
+  - { name: ps1.v1.opening_sp, area: ps1, kind: setpoint, target: ps1.v1.opening, no_feedback: true, safe_state: hold, limits: { rate: 2 } }
+  - { name: ps1.v1.mode_sp, area: ps1, kind: setpoint, target: ps1.v1.mode, no_feedback: true, safe_state: hold, limits: { rate: 1 } }
+  - { name: ps1.v1.run_cmd, area: ps1, kind: single, target: ps1.v1.run, no_feedback: true, interlocks: [], safe_state: off, limits: { rate: 1 } }
+  - { name: ps1.v2.opening_sp, area: ps1, kind: setpoint, target: ps1.v2.opening, no_feedback: true, safe_state: hold }

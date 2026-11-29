@@ -1,0 +1,6 @@
+template: meter_g
+protocol: modbus
+read: { max_gap: 4 }
+points:
+  - { name: flow, address: { table: holding, register: 1, type: uint16 } }
+  - { name: level, address: { table: holding, register: 6, type: uint16 } }

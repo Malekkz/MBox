@@ -1,0 +1,21 @@
+# Stage 4 refusals of templates and instances (section 4), one device per
+# rule. Invented. ps1.d1: an extends cycle (CF-401, at each template).
+# ps1.d2: a parameter without value (CF-411). ps1.d3: a value above its max
+# (CF-412). ps1.d4: a child changes a parameter's type (CF-415). ps1.d5:
+# two points of one name in a template, and ps1.d6: an instance point that
+# exists (CF-416). ps1.d7: a point without address (CF-417). ps1.d8: when
+# in defaults (CF-419). ps1.d9: an io template on a Modbus channel
+# (CF-420). ps1.d10: a base template on a device (CF-421). ps1.d11: a
+# repeat variable bound to two values (CF-422).
+drivers/modbus/line1.yaml:8:13: CF-411
+drivers/modbus/line1.yaml:9:70: CF-412
+drivers/modbus/line1.yaml:17:17: CF-416
+drivers/modbus/line1.yaml:18:13: CF-417
+drivers/modbus/line1.yaml:20:31: CF-420
+drivers/modbus/line1.yaml:21:32: CF-421
+drivers/modbus/line1.yaml:22:13: CF-422
+templates/loop_a.yaml:2:10: CF-401
+templates/loop_b.yaml:2:10: CF-401
+templates/twice.yaml:5:13: CF-416
+templates/typed.yaml:5:19: CF-415
+templates/when_default.yaml:3:19: CF-419

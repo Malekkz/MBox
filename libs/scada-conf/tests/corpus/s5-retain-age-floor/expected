@@ -1,0 +1,4 @@
+# retain_max_age below 5 min, five times the 60 s alive period of tag
+# database contract 1.2 (#89, the owner's decision), is refused at stage 5
+# with CF-204, the nearest code (D-127). 5m itself is valid. Invented.
+tags/site.yaml:2:88: CF-204

@@ -1,7 +1,6 @@
 scada_add_test(scada-conf-unit-test KIND unit
   SOURCES
     config_eval_test.cpp
-    corpus_test.cpp
     diagnostic_test.cpp
     expand_test.cpp
     merged_points_test.cpp
@@ -29,8 +28,13 @@ scada_add_test(scada-conf-unit-test KIND unit
     tree_scan_test.cpp
     yaml_test.cpp
   DEPENDS scada::conf scada::test-support)
-# The conformance corpus of contract section 14, read in place.
-target_compile_definitions(scada-conf-unit-test PRIVATE
+# The conformance corpus of contract section 14, read in place: every case
+# validated in full, a tree of 65,538 points among them, so it is an
+# executable of its own with its own time limit (#198).
+scada_add_test(scada-conf-corpus-test KIND unit
+  SOURCES corpus_test.cpp
+  DEPENDS scada::conf scada::test-support)
+target_compile_definitions(scada-conf-corpus-test PRIVATE
   "SCADA_CONF_CORPUS_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/corpus\"")
 # expression_types.h: the type checker, not part of the public interface.
 target_include_directories(scada-conf-unit-test

@@ -164,11 +164,16 @@ TEST(TagRules, TheRetainKeys) {
 
 // Every `retain_max_age` is CW-510 until #89; a template's is one warning
 // for all its instances.
+// CW-510 of a bound until #89 is merged. Its text is section 10's, as
+// CF-507's is: a unit without a time source adds nothing to it (D-127).
+constexpr std::string_view AGE_NO_EFFECT =
+    "warning CW-510: retain_max_age has no effect until the tag database "
+    "supports it (#89)";
+
 TEST(TagRules, AnAgeBoundHasNoEffectYet) {
     EXPECT_EQ(warnings_of(tags("  - { name: a, type: manual, value_type: "
                                "int64, area: ps1, retain_max_age: 1h }\n")),
-              Lines{"tags/site.yaml:2:76: warning CW-510: retain_max_age has "
-                    "no effect until the tag database supports it (#89)"});
+              Lines{"tags/site.yaml:2:76: " + std::string(AGE_NO_EFFECT)});
     const std::string meter =
         std::string(METER) +
         "  - { name: total, retain: true, retain_max_age: 1d, address: { "
@@ -177,9 +182,26 @@ TEST(TagRules, AnAgeBoundHasNoEffectYet) {
         warnings_of({}, meter,
                     "  - { name: ps1.m1, template: meter_a, unit_id: 1 }\n"
                     "  - { name: ps1.m2, template: meter_a, unit_id: 2 }\n"),
-        Lines{"drivers/modbus/line1.yaml:7:13: warning CW-510: retain_max_age "
-              "has no effect until the tag database supports it (#89)\n  "
-              "from template templates/meter_a.yaml:7:50 (point total)"});
+        Lines{"drivers/modbus/line1.yaml:7:13: " + std::string(AGE_NO_EFFECT) +
+              "\n  from template templates/meter_a.yaml:7:50 (point total)"});
+}
+
+// 7f of #100, D-127, the owner's decision on #89: a bound below 5 min, five
+// times the 60 s alive period of tag database contract 1.2, is CF-204; 5m
+// itself is valid.
+TEST(TagRules, AnAgeBoundOfFiveMinutesAtLeast) {
+    const Files files = tags(
+        "  - { name: a, type: manual, value_type: int64, area: ps1, "
+        "retain_max_age: 4m }\n"
+        "  - { name: b, type: manual, value_type: int64, area: ps1, "
+        "retain_max_age: 299s }\n"
+        "  - { name: c, type: manual, value_type: int64, area: ps1, "
+        "retain_max_age: 5m }\n");
+    EXPECT_EQ(errors_of(files),
+              (Lines{"tags/site.yaml:2:76: error CF-204: retain_max_age must "
+                     "be between 5m and 3650d",
+                     "tags/site.yaml:3:76: error CF-204: retain_max_age must "
+                     "be between 5m and 3650d"}));
 }
 
 // Past `limits.max_tags` the tags are not whole: the rules that read a

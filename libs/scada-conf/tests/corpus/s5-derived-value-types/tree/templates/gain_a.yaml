@@ -1,0 +1,5 @@
+template: gain_a
+protocol: modbus
+points:
+  - { name: whole, scale: { gain: 10 }, address: { table: holding, register: 1, type: int16 } }
+  - { name: real, scale: { gain: 10.0 }, address: { table: holding, register: 2, type: int16 } }

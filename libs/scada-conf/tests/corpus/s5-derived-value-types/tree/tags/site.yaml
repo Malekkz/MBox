@@ -1,0 +1,3 @@
+tags:
+  - { name: v.whole, type: virtual, value_type: int64, expr: "ps1.c1.whole" }
+  - { name: v.real, type: virtual, value_type: int64, expr: "ps1.c1.real" }

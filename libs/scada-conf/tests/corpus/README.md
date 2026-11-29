@@ -20,4 +20,5 @@ Cases that git cannot hold (a symbolic link, a FIFO, a socket, a file of
 8 MiB, a tree of 20,000 files) are unit tests in `../tree_scan_test.cpp`,
 which build the tree in a temporary directory.
 
-`scada-conf-unit-test` runs every case: `ctest --preset dev -R scada-conf`.
+`scada-conf-corpus-test` runs every case, in an executable of its own with
+its own time limit: `ctest --preset dev -R scada-conf-corpus`.

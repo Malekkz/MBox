@@ -1,0 +1,4 @@
+template: no_address
+protocol: modbus
+points:
+  - { name: flow, unit: l }
