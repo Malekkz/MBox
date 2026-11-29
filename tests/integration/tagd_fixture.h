@@ -216,21 +216,23 @@ inline bool attached(std::string_view out) {
 
 // Starts scada-tagd on the tag set file `tag_set_path` and the base
 // directory `base_dir`, with the retain directory of `retain_dir_for`, the
-// watchdog interval `watchdog` and the arguments `extra` added, through the
-// command in the environment variable `command_variable`. Nothing, with a
-// failed expectation, if it could not be started.
-[[nodiscard]] inline std::optional<RunningTagd> start_tagd(
-    const std::string& tag_set_path, const std::string& base_dir,
+// watchdog interval `watchdog` and the arguments `extra` added, as the
+// command `program` (the executable and any arguments before scada-tagd's
+// own). Nothing, with a failed expectation, if it could not be started.
+[[nodiscard]] inline std::optional<RunningTagd> start_tagd_with(
+    const std::vector<std::string>& program, const std::string& tag_set_path,
+    const std::string& base_dir,
     std::chrono::milliseconds watchdog = QUIET_WATCHDOG,
-    const std::vector<std::string>& extra = {},
-    const char* command_variable = "SCADA_TAGD_COMMAND") {
+    const std::vector<std::string>& extra = {}) {
     scada::Result<NotifyListener> listener = NotifyListener::create();
     std::vector<std::string> arguments{
         "--tag-set", tag_set_path,   "--base-dir",
         base_dir,    "--retain-dir", retain_dir_for(base_dir)};
     arguments.insert(arguments.end(), extra.begin(), extra.end());
-    const std::vector<std::string> tagd =
-        command_from(command_variable, arguments);
+    std::vector<std::string> tagd = program;
+    if (!tagd.empty()) {
+        tagd.insert(tagd.end(), arguments.begin(), arguments.end());
+    }
     if (!listener.ok() || tagd.empty()) {
         ADD_FAILURE() << "no listener or no command for scada-tagd";
         return std::nullopt;
@@ -255,6 +257,31 @@ inline bool attached(std::string_view out) {
         return std::nullopt;
     }
     return RunningTagd{std::move(listener).value(), std::move(*child)};
+}
+
+// As `start_tagd_with`, with the command in the environment variable
+// `command_variable`.
+[[nodiscard]] inline std::optional<RunningTagd> start_tagd(
+    const std::string& tag_set_path, const std::string& base_dir,
+    std::chrono::milliseconds watchdog = QUIET_WATCHDOG,
+    const std::vector<std::string>& extra = {},
+    const char* command_variable = "SCADA_TAGD_COMMAND") {
+    return start_tagd_with(command_from(command_variable, {}), tag_set_path,
+                           base_dir, watchdog, extra);
+}
+
+// Starts scada-tagd as the command `program` and waits until it has
+// reported readiness.
+[[nodiscard]] inline std::optional<RunningTagd> ready_tagd_with(
+    const std::vector<std::string>& program, const std::string& tag_set_path,
+    const std::string& base_dir,
+    std::chrono::milliseconds watchdog = QUIET_WATCHDOG) {
+    std::optional<RunningTagd> tagd =
+        start_tagd_with(program, tag_set_path, base_dir, watchdog);
+    if (tagd.has_value()) {
+        EXPECT_TRUE(receives(tagd->listener, "READY=1")) << tagd->child.err();
+    }
+    return tagd;
 }
 
 // Starts scada-tagd and waits until it has reported readiness.

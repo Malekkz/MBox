@@ -125,6 +125,14 @@ struct BuiltTagSet {
     std::map<std::string, GeneratedName, std::less<>> names;
 };
 
+// The text of `tag-set.json` (configuration schemas contract 13.2) for
+// `built`: `scada::tag::write_tag_set_json` of its tag set. Fails with
+// FAILED_PRECONDITION for a tag set built offline, which has placeholder
+// uids and no `config_hash`, so that no such file reaches the data plane;
+// and as the writer does, with `detail` filled.
+[[nodiscard]] Result<std::string> tag_set_file(const BuiltTagSet& built,
+                                               std::string& detail);
+
 }  // namespace scada::conf
 
 #endif  // SCADA_CONF_TAG_SET_H

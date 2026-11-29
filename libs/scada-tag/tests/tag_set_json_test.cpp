@@ -320,7 +320,7 @@ TEST(TagSetJson, RejectsADocumentBeyondTheSizeLimit) {
     // Only the size is looked at, so the content can be anything.
     const std::string document(MAX_TAG_SET_JSON_BYTES + 1, ' ');
     expect_rejected(document, StatusCode::OUT_OF_RANGE,
-                    "the document is larger than 268435456 bytes");
+                    "the document is larger than 335544320 bytes");
 }
 
 // The parser checks the shape only; the contract rules are `validate`'s.

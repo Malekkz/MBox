@@ -1,0 +1,8 @@
+{"format": 1,
+ "heartbeat_check_ms": 250,
+ "processes": [
+  {"name": "p", "uid": 1000, "heartbeat_timeout_ms": 3000, "realtime": false}],
+ "owners": [
+  {"name": "p", "process": "p", "change_ring_capacity": 65536}],
+ "queues": [],
+ "tags": []}

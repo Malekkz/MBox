@@ -217,10 +217,10 @@ namespace {
 // errors into its report.
 Status run_stage6(const TagNames& tags, const ExpandedTree& expanded,
                   std::span<const CheckedFile> checked, const Users& users,
-                  const ShortNamers& namers, Validation& validation) {
+                  const StageSixHooks& hooks, Validation& validation) {
     Diagnostics stage6;
     Result<std::optional<BuiltTagSet>> built =
-        build_tag_set(tags, expanded, checked, users, stage6, namers);
+        build_tag_set(tags, expanded, checked, users, stage6, hooks);
     if (!built.ok()) {
         return built.status();
     }
@@ -235,7 +235,7 @@ Status check_expanded(const ExpandedTree& expanded,
                       std::span<const CheckedFile> checked,
                       const ExpandLimits& expand_limits,
                       const SchemaSet& stage5_schemas, const Users& users,
-                      const ShortNamers& namers, Diagnostics& stage5,
+                      const StageSixHooks& hooks, Diagnostics& stage5,
                       Validation& validation) {
     const Status merged =
         check_merged_points(expanded, checked, stage5, stage5_schemas);
@@ -273,7 +273,7 @@ Status check_expanded(const ExpandedTree& expanded,
     // Stage 6: the tag set (#101), on the tags stage 5 checked.
     if (stage5.error_count() == 0 && tags.complete()) {
         const Status stage6 =
-            run_stage6(tags, expanded, checked, users, namers, validation);
+            run_stage6(tags, expanded, checked, users, hooks, validation);
         if (!stage6.ok()) {
             return stage6;
         }
@@ -305,7 +305,7 @@ Result<Validation> validate_and_expand_with(const std::filesystem::path& root,
                                             const ScanLimits& limits,
                                             const ExpandLimits& expand_limits,
                                             const SchemaSet& stage5_schemas,
-                                            const ShortNamers& namers) {
+                                            const StageSixHooks& hooks) {
     Validation validation;
     Report& report = validation.report;
     Diagnostics stage1;
@@ -378,7 +378,7 @@ Result<Validation> validate_and_expand_with(const std::filesystem::path& root,
             if (validation.expanded) {
                 const Status expanded = check_expanded(
                     *validation.expanded, checked, expand_limits,
-                    stage5_schemas, users, namers, stage5, validation);
+                    stage5_schemas, users, hooks, stage5, validation);
                 if (!expanded.ok()) {
                     return expanded;
                 }

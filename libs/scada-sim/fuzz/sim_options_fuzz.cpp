@@ -37,9 +37,14 @@ void make_and_read_back(const scada::sim::Options& options) {
         // Refusing a layout is correct behaviour.
         return;
     }
-    const std::string text = scada::sim::tag_set_json(tag_set.value());
+    // A tag set the simulator made is valid, so it is always written.
+    const scada::Result<std::string> text =
+        scada::sim::tag_set_json(tag_set.value(), detail);
+    if (!text.ok()) {
+        std::abort();
+    }
     const scada::Result<scada::tag::TagSet> back =
-        scada::tag::parse_tag_set_json(text, detail);
+        scada::tag::parse_tag_set_json(text.value(), detail);
     if (!back.ok()) {
         std::abort();
     }

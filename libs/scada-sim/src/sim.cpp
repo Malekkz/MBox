@@ -446,13 +446,18 @@ int write_tag_set(const Options& options, std::ostream& out,
             << "\n";
         return EXIT_ERROR;
     }
-    const std::string text = tag_set_json(tag_set.value());
+    const Result<std::string> text = tag_set_json(tag_set.value(), detail);
+    if (!text.ok()) {
+        err << "scada-sim: " << text.status().message() << ": " << detail
+            << "\n";
+        return EXIT_ERROR;
+    }
     if (options.output.empty()) {
-        out << text << std::flush;
+        out << text.value() << std::flush;
         return out.good() ? EXIT_OK : EXIT_ERROR;
     }
     std::ofstream file(options.output, std::ios::binary | std::ios::trunc);
-    file << text;
+    file << text.value();
     file.close();
     if (!file.good()) {
         err << "scada-sim: cannot write " << options.output << "\n";

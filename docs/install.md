@@ -206,17 +206,33 @@ upper bounds: a queue file is replaced only after damage or removal.
 
 ### Start it
 
-`scada-tagd` creates the shared-memory tag database from a tag-set file. In
-phase 1 that file is written by hand and names users by number
-(`libs/scada-tag/README.md`). The smallest one holds only `scada-tagd`
-itself:
+`scada-tagd` creates the shared-memory tag database from a tag-set file
+(the format is in `libs/scada-tag/README.md`). By default it reads the file
+of the active configuration version, `/var/lib/scada/conf/active/tag-set.json`
+(configuration schemas contract 13.2), which only `scada-conf` writes, when
+a version is committed (#102). Until `scada-conf` is installed there is no
+active version, so give `scada-tagd` an interim file outside the version
+store, named with `--tag-set` in a drop-in of its unit; #102 removes this
+step. The file names users by number. The smallest one holds only
+`scada-tagd` itself, with its process owner:
 
 ```
-cat > /etc/scada/tag-set.json <<END
+install -d -m 2750 -o root -g scada /var/lib/scada/interim
+cat > /var/lib/scada/interim/tag-set.json <<END
 {"format": 1,
  "processes": [{"name": "tagd", "uid": $(id -u scada-tagd)}],
- "owners": [], "queues": [], "tags": []}
+ "owners": [{"name": "tagd", "process": "tagd", "change_ring_capacity": 1024}],
+ "queues": [], "tags": []}
 END
+chown root:scada /var/lib/scada/interim/tag-set.json
+chmod 0640 /var/lib/scada/interim/tag-set.json
+mkdir -p /etc/systemd/system/scada-tagd.service.d
+cat > /etc/systemd/system/scada-tagd.service.d/interim-tag-set.conf <<END
+[Service]
+ExecStart=
+ExecStart=/usr/bin/scada-tagd --tag-set /var/lib/scada/interim/tag-set.json
+END
+systemctl daemon-reload
 systemctl start scada-tagd.service
 systemctl status scada-tagd.service
 ls -ln /dev/shm/scada /dev/shm/scada/current/
@@ -274,6 +290,7 @@ accounts to `scada` that are trusted that far (decision D-42).
 
 ```
 systemctl stop scada-hello.service scada-tagd.service
+rm -f /etc/systemd/system/scada-tagd.service.d/interim-tag-set.conf
 rm -rf /dev/shm/scada
 tar -tf scada-stage.tar | grep -v '/$' | sed 's|^\./|/|' | xargs rm -f
 rm -rf /etc/scada /var/lib/scada /usr/lib/scada /usr/share/scada
