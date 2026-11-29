@@ -95,6 +95,24 @@ private:
     const UidLookup* lookup_;
 };
 
+// What a generated owner or queue name stands for (12.3).
+enum class GeneratedKind : std::uint8_t {
+    PROCESS,
+    CHANNEL,
+    TASK,
+    SCAN,  // the scan thread of `scada-io`
+};
+
+// A generated owner or queue name: what it stands for, `of` the name of
+// that process, channel or task as written (`io` for the scan), and the
+// protocol of a channel's owner and of a `cmd.` or `result.` queue, empty
+// for any other name.
+struct GeneratedName {
+    GeneratedKind kind = GeneratedKind::PROCESS;
+    std::string of;
+    std::string protocol;
+};
+
 // What stage 6 gives for a tree it accepts.
 struct BuiltTagSet {
     scada::tag::TagSet tag_set;
@@ -102,6 +120,9 @@ struct BuiltTagSet {
     // where the uids are placeholders. A tag set without one is never
     // written for the data plane.
     std::optional<scada::tag::ConfigHash> config_hash;
+    // The map of generated names (12.3): every owner and queue name of
+    // `tag_set`, sorted, with what it stands for. It owns its strings.
+    std::map<std::string, GeneratedName, std::less<>> names;
 };
 
 }  // namespace scada::conf

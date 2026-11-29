@@ -1,0 +1,310 @@
+#ifndef SCADA_DRIVER_SRC_COMMAND_CORE_H
+#define SCADA_DRIVER_SRC_COMMAND_CORE_H
+
+// The command thread's logic (driver interface contract 2.4, 8.1, 8.2, 8.8,
+// 8.9; decisions D-150, D-151), apart from its queues and its wait, so that
+// a unit test drives it with fakes. Review by a person: command handling.
+//
+// A request taken from a `cmd` queue is resolved by its tag handle and runs
+// the checks 2 to 9 (`check_request`) and 10 (room in the channel's order
+// ring). A request that fails one is answered at once; one that passes is
+// an order to the channel's worker. The worker's outcome ends it: the write
+// limits' reservation is released when nothing was sent and counted when a
+// first byte was, the rate's reference is kept or reset, and the result is
+// posted. Every order ends in exactly one release or commit (D-150).
+//
+// A result its queue refuses as full is posted again at each wake until its
+// request's expiry, then counted in `answers_dropped` (8.8); any other
+// refusal is counted at once.
+//
+// One thread uses a CommandCore, the command thread; `answers_dropped` may
+// be read from any.
+
+#include "command_link.h"
+#include "scada/driver/command_check.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/tag_value.h"
+#include "scada/tag/scada_tag.h"
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <unordered_map>
+#include <vector>
+
+namespace scada::driver::detail {
+
+// What a tag handle names: a point of a device of a channel, by index, and
+// the output that has it as its target, if any.
+struct TargetRef {
+    std::uint32_t channel = 0;
+    std::uint32_t device = 0;
+    std::uint32_t point = 0;
+    std::uint32_t output = NO_OUTPUT;
+};
+
+// Where results go: the `result` queue of a source.
+class ResultPort {
+public:
+    ResultPort() = default;
+    virtual ~ResultPort() = default;
+    ResultPort(const ResultPort&) = delete;
+    ResultPort& operator=(const ResultPort&) = delete;
+    ResultPort(ResultPort&&) = delete;
+    ResultPort& operator=(ResultPort&&) = delete;
+
+    // Posts `result` to the result queue of `source` (an index into the
+    // sources); the library's return code (`scada_queue_post`).
+    [[nodiscard]] virtual int post(
+        std::size_t source, const scada_write_result& result) noexcept = 0;
+};
+
+// The results held for a retry at once, at most (D-151): 32 B each and
+// their source and expiry. More full queues than this at once lose the
+// rest, counted in `answers_dropped`.
+inline constexpr std::size_t RETRY_CAPACITY = 4096;
+
+// The rate's reference of an output (D-150): the value last accepted, and
+// what was seen with it, so that a change of the device or the mode, or a
+// value written from outside, resets it to the first-write rule.
+struct RateReference {
+    AcceptedValue accepted{};
+    // What the target reads when the device holds the write: the raw value
+    // sent, read back through the point's scaling (`WriteValue::written`;
+    // the request itself for a kind written by its encoding). The readback
+    // is compared with it, not with the request (review NB1).
+    TagValue expected{};
+    std::uint64_t epoch = 0;      // the device's (DeviceView)
+    std::uint64_t mode_bits = 0;  // the mode tag's value
+    // A write of it was executed (sent, answered OK) at `outcome_ns`
+    // (monotonic, when the command thread read the outcome) and no fresh
+    // readback has come since (reviews M3, NB1, NB2). A readback is fresh
+    // when the target was updated after `outcome_ns`: equal to `expected`
+    // confirms, any other value is a change from outside. With none, the
+    // mark ends at `unconfirmed_until_ns`, the fallback: the target's
+    // `max_age` after the outcome, or with none its poll period plus
+    // (retries + 1) time-outs of its device.
+    bool unconfirmed = false;
+    std::int64_t outcome_ns = 0;
+    std::int64_t unconfirmed_until_ns = 0;
+};
+
+// True while an executed write of `reference` still waits for its
+// readback at `now_ns`: marked, and the fallback not past. The fallback's
+// own instant still waits (review NB2).
+[[nodiscard]] inline bool awaiting_readback(const RateReference& reference,
+                                            std::int64_t now_ns) noexcept {
+    return reference.unconfirmed && now_ns <= reference.unconfirmed_until_ns;
+}
+
+// True when `target` was updated after the outcome of `reference`'s
+// executed write (`update_mono_ns`, the tag library's CLOCK_MONOTONIC):
+// a readback that can show the write (review NB2).
+[[nodiscard]] inline bool fresh_readback(const RateReference& reference,
+                                         const TagReading& target) noexcept {
+    return target.value.update_mono_ns > reference.outcome_ns;
+}
+
+// True while `reference` still holds (D-151; the 6a-2 requirement of the
+// PR 193 delta check): the device's epoch has not moved (no restart, no
+// lost connection, no other change of its state), the mode tag reads the
+// value it read then, and the target does not read GOOD with a value other
+// than `reference.expected`. A target that is not GOOD says nothing of a
+// change and keeps it. While `settling` (an order of the output in flight,
+// or an executed write the target has not shown yet, within its bound),
+// another GOOD value is a readback that has not caught up, not a change
+// from outside, and keeps it too (reviews M3, NB1).
+[[nodiscard]] bool reference_holds(const RateReference& reference,
+                                   std::uint64_t epoch, const TagReading& mode,
+                                   const TagReading& target, tag::TagType type,
+                                   bool settling) noexcept;
+
+// The tags one request's checks read (8.2), each read once and kept for
+// the rest of the request: the checks, the reference's test and the
+// reference stored all see the same reading (review S5).
+class ReadOnce final : public CommandReads {
+public:
+    explicit ReadOnce(CommandReads& reads) noexcept : reads_(&reads) {}
+    // A new request: nothing read yet.
+    void forget() noexcept {
+        mode_.read = false;
+        panel_.read = false;
+        target_.read = false;
+    }
+    TagReading mode(const CompiledOutput& output) noexcept override {
+        return once(mode_, output, &CommandReads::mode);
+    }
+    TagReading panel(const CompiledOutput& output) noexcept override {
+        return once(panel_, output, &CommandReads::panel);
+    }
+    TagReading target(const CompiledOutput& output) noexcept override {
+        return once(target_, output, &CommandReads::target);
+    }
+
+private:
+    struct Kept {
+        bool read = false;
+        TagReading reading{};
+    };
+    TagReading once(Kept& kept, const CompiledOutput& output,
+                    TagReading (CommandReads::*read)(
+                        const CompiledOutput&) noexcept) noexcept {
+        if (!kept.read) {
+            kept.reading = (reads_->*read)(output);
+            kept.read = true;
+        }
+        return kept.reading;
+    }
+
+    CommandReads* reads_;
+    Kept mode_;
+    Kept panel_;
+    Kept target_;
+};
+
+class CommandCore {
+public:
+    // `config` and every link are borrowed; one link per channel, in the
+    // order of `config.channels`, each with one view per device. Makes one
+    // write limiter per point with `write_limits`, and the slots of the
+    // orders in flight, the channels' capacities in all. May throw
+    // std::bad_alloc.
+    CommandCore(const CompiledConfig& config, std::span<OrderLink* const> links,
+                CommandReads& reads, ResultPort& results);
+
+    // Names the target of `handle`. Before the first `take`; allocates.
+    void add_target(std::uint32_t handle, TargetRef target);
+
+    // A request taken from the `cmd` queue of `source` at `now_ns`
+    // (monotonic; `wall_ns` the realtime clock, for the result's time):
+    // answered at once, or an order to its channel's worker.
+    void take(std::size_t source, const scada_write_request& request,
+              std::int64_t now_ns, std::int64_t wall_ns) noexcept;
+
+    // Every outcome the workers posted: each ends its order, `now_ns` its
+    // time (monotonic) for the bound of an executed write's readback.
+    void collect(std::int64_t now_ns, std::int64_t wall_ns) noexcept;
+
+    // Posts again the results held for a retry; drops and counts those
+    // whose request expired before `now_ns`.
+    void retry(std::int64_t now_ns) noexcept;
+
+    // The stop (D-151): the outcomes the workers posted already end their
+    // orders as `collect` does; every order still in flight, none of
+    // which was sent before slice 6b, is answered ABORTED NOT_STARTED
+    // (8.8; the request was taken and not started, 9.2 step 2), its
+    // reservation released; then each result held for a retry is posted
+    // once. Every post is made once: a refusal, FULL included, is counted
+    // in `answers_dropped`. Nothing waits. An outcome after it is ignored,
+    // and no order is taken after it. From 6b an order whose first byte
+    // may be on the wire stays unanswered, as 9.3 allows.
+    void abandon(std::int64_t now_ns, std::int64_t wall_ns) noexcept;
+
+    // Results posted since the last call (for `scada_tag_notify`); clears.
+    [[nodiscard]] bool take_posted() noexcept {
+        const bool posted = posted_;
+        posted_ = false;
+        return posted;
+    }
+
+    // Results lost (8.8). Any thread.
+    [[nodiscard]] std::uint64_t answers_dropped() const noexcept {
+        // Relaxed: a count for a tag, ordering nothing.
+        return dropped_.load(std::memory_order_relaxed);
+    }
+    // Results held for a retry, and orders waiting for their outcome.
+    [[nodiscard]] std::size_t held() const noexcept { return retries_.size(); }
+    [[nodiscard]] std::size_t in_flight() const noexcept {
+        return slots_.size() - free_.size();
+    }
+
+private:
+    // An order in flight: where its result goes, what it reserved, and
+    // the output it writes: NO_OUTPUT for a READ_NOW, which writes none
+    // and leaves the output's reference alone (review M2).
+    struct Slot {
+        bool used = false;
+        std::size_t source = 0;
+        std::uint64_t request_id = 0;
+        std::int64_t expiry_ns = 0;
+        TargetRef target{};
+        std::uint32_t output = NO_OUTPUT;
+        WriteLimiter* limiter = nullptr;  // the reservation's, if any
+    };
+    // A request's target as resolved: what the checks take, its output
+    // (null for none), and the device's epoch read with its state.
+    struct Resolved {
+        CheckTarget check{};
+        const CompiledOutput* output = nullptr;
+        std::uint64_t epoch = 0;
+    };
+    struct Retry {
+        std::size_t source = 0;
+        std::int64_t expiry_ns = 0;
+        scada_write_result result{};
+    };
+
+    // The index of a point among all points, and of an output among all
+    // outputs, in the order of the channels and devices.
+    [[nodiscard]] std::size_t point_index(
+        const TargetRef& target) const noexcept;
+    [[nodiscard]] std::size_t output_index(
+        const TargetRef& target) const noexcept;
+    // The resolved target of a request at `now_ns`, with its reference
+    // checked; reads through `once_`.
+    [[nodiscard]] Resolved resolve(const TargetRef& target,
+                                   std::int64_t now_ns) noexcept;
+    // How long after its outcome an executed write of `target` waits for
+    // a fresh readback at most (review NB2): the target's `max_age`, or
+    // with none its poll period (0 for a point never polled) plus
+    // (retries + 1) time-outs of its device, saturated.
+    [[nodiscard]] std::int64_t readback_bound(
+        const TargetRef& target) const noexcept;
+    void answer(std::size_t source, std::uint64_t request_id,
+                std::int64_t expiry_ns, const Answer& given,
+                std::int64_t wall_ns) noexcept;
+    void post(std::size_t source, std::int64_t expiry_ns,
+              const scada_write_result& result) noexcept;
+    void dropped() noexcept {
+        dropped_.fetch_add(1, std::memory_order_relaxed);
+    }
+    // Hands the order of a request that passed checks 2 to 9 to its
+    // worker (check 10); false when its ring is full.
+    // `output`: the one the order writes, NO_OUTPUT for none.
+    [[nodiscard]] bool dispatch(std::size_t source,
+                                const scada_write_request& request,
+                                const TargetRef& target, std::uint32_t output,
+                                const CheckOutcome& outcome,
+                                WriteLimiter* limiter) noexcept;
+    void end(const Outcome& outcome, std::int64_t now_ns,
+             std::int64_t wall_ns) noexcept;
+    // The order of `slot` is over at `now_ns`: one fewer in flight for its
+    // output; an executed write marks the reference until a fresh readback
+    // or its fallback, and one not executed resets it when nothing else
+    // holds it (D-151, reviews M3, NB1, NB2).
+    void settle(const Slot& slot, bool executed, std::int64_t now_ns) noexcept;
+
+    const CompiledConfig* config_;
+    std::vector<OrderLink*> links_;
+    ReadOnce once_;  // over the reads given
+    ResultPort* results_;
+    std::unordered_map<std::uint32_t, TargetRef> targets_;
+    // Per channel, per device: where its points and outputs start.
+    std::vector<std::vector<std::size_t>> first_point_;
+    std::vector<std::vector<std::size_t>> first_output_;
+    std::vector<std::optional<WriteLimiter>> limiters_;     // per point
+    std::vector<std::optional<RateReference>> references_;  // per output
+    std::vector<std::uint32_t> pending_;  // per output: its orders in flight
+    std::vector<Slot> slots_;
+    std::vector<std::uint32_t> free_;  // free slots; reserved to their count
+    std::vector<Retry> retries_;       // reserved to RETRY_CAPACITY
+    std::atomic<std::uint64_t> dropped_{0};
+    bool posted_ = false;
+    bool abandoning_ = false;  // the stop: no result is held any more
+};
+
+}  // namespace scada::driver::detail
+
+#endif  // SCADA_DRIVER_SRC_COMMAND_CORE_H

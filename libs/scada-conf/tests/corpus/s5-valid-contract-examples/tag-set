@@ -1,0 +1,292 @@
+# Conformance test 1: the tag set of the contract's examples (contract 12),
+# on the fixed uid table of the corpus: scada-<process> from uid 900 in the
+# order of 12.2 (tests/tag_set_cases.h). One line per part, sorted. #101.
+heartbeat_check_ms 250
+owner alarm of alarm ring 1024
+owner api of api ring 1024
+owner audit of audit ring 1024
+owner cmd of cmd ring 1024
+owner control of control ring 1024
+owner control.normal of control ring 1024
+owner drv-modbus of drv-modbus ring 1024
+owner drv-modbus.glue of drv-modbus ring 1024
+owner drv-modbus.line1 of drv-modbus ring 1024
+owner hist of hist ring 1024
+owner tagd of tagd ring 1024
+process alarm uid 903 timeout 3000
+process api uid 905 timeout 3000
+process audit uid 906 timeout 3000
+process cmd uid 902 timeout 3000
+process control uid 901 timeout 500 realtime
+process drv-modbus uid 908 timeout 3000
+process hist uid 904 timeout 3000
+process tagd uid 900 timeout 3000
+queue cmd.modbus.cmd cmd -> drv-modbus 1024
+queue cmd.modbus.normal control -> drv-modbus 1024
+queue events.alarm alarm -> audit 1024
+queue events.cmd cmd -> audit 1024
+queue events.control.normal control -> audit 1024
+queue result.modbus.cmd drv-modbus -> cmd 1024
+queue result.modbus.normal drv-modbus -> control 1024
+tag ps1.cb1.close_permissive control.normal bool
+tag ps1.cb1.cmd.mode cmd int64 retain retain_now
+tag ps1.cb1.cmd.req_auto control.normal int64
+tag ps1.cb1.cmd.req_manual cmd int64 retain
+tag ps1.cb1.cmd.status cmd int64
+tag ps1.fm1.flow drv-modbus.line1 float64
+tag ps1.fm1.flow.alarm.high alarm int64 retain
+tag ps1.fm1.flow.alarm.high.shelved_until alarm int64 retain
+tag ps1.fm1.total drv-modbus.line1 int64
+tag ps1.fm2.flow drv-modbus.line1 float64
+tag ps1.fm2.flow.alarm.high alarm int64 retain
+tag ps1.fm2.flow.alarm.high.shelved_until alarm int64 retain
+tag ps1.fm2.total drv-modbus.line1 int64
+tag ps1.inv1.cb_ctrl drv-modbus.glue int64
+tag ps1.inv1.cb_pos drv-modbus.glue int64
+tag ps1.inv1.flow drv-modbus.glue float64
+tag ps1.inv1.level drv-modbus.glue float64
+tag ps1.inv1.local drv-modbus.glue bool
+tag ps1.inv1.power drv-modbus.glue float64
+tag ps1.inv1.running drv-modbus.glue bool
+tag ps1.inv1.speed drv-modbus.glue float64
+tag ps1.inv1.speed_set drv-modbus.glue float64
+tag ps1.inv1.trip drv-modbus.glue bool
+tag ps1.panel.cb_ctrl drv-modbus.glue int64
+tag ps1.panel.cb_pos drv-modbus.glue int64
+tag ps1.panel.flow drv-modbus.glue float64
+tag ps1.panel.level drv-modbus.glue float64
+tag ps1.panel.local drv-modbus.glue bool
+tag ps1.panel.power drv-modbus.glue float64
+tag ps1.panel.running drv-modbus.glue bool
+tag ps1.panel.speed drv-modbus.glue float64
+tag ps1.panel.speed_set drv-modbus.glue float64
+tag ps1.panel.trip drv-modbus.glue bool
+tag ps1.pump2.cb_ctrl drv-modbus.glue int64
+tag ps1.pump2.cb_pos drv-modbus.glue int64
+tag ps1.pump2.dry_run.alarm.dry_run alarm int64 retain
+tag ps1.pump2.dry_run.alarm.dry_run.shelved_until alarm int64 retain
+tag ps1.pump2.flow drv-modbus.glue float64
+tag ps1.pump2.level drv-modbus.glue float64
+tag ps1.pump2.local drv-modbus.glue bool
+tag ps1.pump2.permissive control.normal bool
+tag ps1.pump2.power drv-modbus.glue float64
+tag ps1.pump2.running drv-modbus.glue bool
+tag ps1.pump2.speed drv-modbus.glue float64
+tag ps1.pump2.speed_cmd.failsafe drv-modbus.glue int64
+tag ps1.pump2.speed_cmd.mode cmd int64 retain retain_now
+tag ps1.pump2.speed_cmd.req_auto control.normal float64
+tag ps1.pump2.speed_cmd.req_manual cmd float64 retain
+tag ps1.pump2.speed_cmd.status cmd int64
+tag ps1.pump2.speed_set drv-modbus.glue float64
+tag ps1.pump2.trip drv-modbus.glue bool
+tag ps1.relay1.cb_ctrl drv-modbus.glue int64 writable
+tag ps1.relay1.cb_pos drv-modbus.glue int64
+tag ps1.relay1.flow drv-modbus.glue float64
+tag ps1.relay1.level drv-modbus.glue float64
+tag ps1.relay1.local drv-modbus.glue bool
+tag ps1.relay1.power drv-modbus.glue float64
+tag ps1.relay1.running drv-modbus.glue bool
+tag ps1.relay1.speed drv-modbus.glue float64
+tag ps1.relay1.speed_set drv-modbus.glue float64
+tag ps1.relay1.trip drv-modbus.glue bool
+tag ps1.station.maintenance cmd bool retain
+tag ps1.tank.cb_ctrl drv-modbus.glue int64
+tag ps1.tank.cb_pos drv-modbus.glue int64
+tag ps1.tank.flow drv-modbus.glue float64
+tag ps1.tank.level drv-modbus.glue float64
+tag ps1.tank.level.alarm.level_hh alarm int64 retain
+tag ps1.tank.level.alarm.level_hh.shelved_until alarm int64 retain
+tag ps1.tank.level_sp cmd float64 retain
+tag ps1.tank.local drv-modbus.glue bool
+tag ps1.tank.power drv-modbus.glue float64
+tag ps1.tank.running drv-modbus.glue bool
+tag ps1.tank.speed drv-modbus.glue float64
+tag ps1.tank.speed_set drv-modbus.glue float64
+tag ps1.tank.trip drv-modbus.glue bool
+tag ps1.vfd2.cb_ctrl drv-modbus.glue int64
+tag ps1.vfd2.cb_pos drv-modbus.glue int64
+tag ps1.vfd2.flow drv-modbus.glue float64
+tag ps1.vfd2.level drv-modbus.glue float64
+tag ps1.vfd2.local drv-modbus.glue bool
+tag ps1.vfd2.power drv-modbus.glue float64
+tag ps1.vfd2.running drv-modbus.glue bool
+tag ps1.vfd2.speed drv-modbus.glue float64
+tag ps1.vfd2.speed_set drv-modbus.glue float64 writable
+tag ps1.vfd2.trip drv-modbus.glue bool
+tag site.load.power control.normal float64
+tag site.net_power control.normal float64
+tag site.pv.total_power control.normal float64
+tag sys.area.ps1.authority cmd int64 retain retain_now
+tag sys.dev.ps1.fm1.errors drv-modbus.line1 uint64
+tag sys.dev.ps1.fm1.exceptions drv-modbus.line1 uint64
+tag sys.dev.ps1.fm1.invalid drv-modbus.line1 uint64
+tag sys.dev.ps1.fm1.last_command_stage drv-modbus.line1 int64
+tag sys.dev.ps1.fm1.last_ok_time drv-modbus.line1 int64
+tag sys.dev.ps1.fm1.last_status drv-modbus.line1 int64
+tag sys.dev.ps1.fm1.pacing_limited drv-modbus.line1 bool
+tag sys.dev.ps1.fm1.points_absent drv-modbus.line1 uint64
+tag sys.dev.ps1.fm1.refusals drv-modbus.line1 uint64
+tag sys.dev.ps1.fm1.requests drv-modbus.line1 uint64
+tag sys.dev.ps1.fm1.requests_per_scan drv-modbus.line1 uint64
+tag sys.dev.ps1.fm1.response_ms drv-modbus.line1 float64
+tag sys.dev.ps1.fm1.restarts drv-modbus.line1 uint64
+tag sys.dev.ps1.fm1.selections_lost drv-modbus.line1 uint64
+tag sys.dev.ps1.fm1.sentinels drv-modbus.line1 uint64
+tag sys.dev.ps1.fm1.state drv-modbus.line1 int64
+tag sys.dev.ps1.fm1.timeouts drv-modbus.line1 uint64
+tag sys.dev.ps1.fm2.errors drv-modbus.line1 uint64
+tag sys.dev.ps1.fm2.exceptions drv-modbus.line1 uint64
+tag sys.dev.ps1.fm2.invalid drv-modbus.line1 uint64
+tag sys.dev.ps1.fm2.last_command_stage drv-modbus.line1 int64
+tag sys.dev.ps1.fm2.last_ok_time drv-modbus.line1 int64
+tag sys.dev.ps1.fm2.last_status drv-modbus.line1 int64
+tag sys.dev.ps1.fm2.pacing_limited drv-modbus.line1 bool
+tag sys.dev.ps1.fm2.points_absent drv-modbus.line1 uint64
+tag sys.dev.ps1.fm2.refusals drv-modbus.line1 uint64
+tag sys.dev.ps1.fm2.requests drv-modbus.line1 uint64
+tag sys.dev.ps1.fm2.requests_per_scan drv-modbus.line1 uint64
+tag sys.dev.ps1.fm2.response_ms drv-modbus.line1 float64
+tag sys.dev.ps1.fm2.restarts drv-modbus.line1 uint64
+tag sys.dev.ps1.fm2.selections_lost drv-modbus.line1 uint64
+tag sys.dev.ps1.fm2.sentinels drv-modbus.line1 uint64
+tag sys.dev.ps1.fm2.state drv-modbus.line1 int64
+tag sys.dev.ps1.fm2.timeouts drv-modbus.line1 uint64
+tag sys.dev.ps1.inv1.errors drv-modbus.glue uint64
+tag sys.dev.ps1.inv1.exceptions drv-modbus.glue uint64
+tag sys.dev.ps1.inv1.invalid drv-modbus.glue uint64
+tag sys.dev.ps1.inv1.last_command_stage drv-modbus.glue int64
+tag sys.dev.ps1.inv1.last_ok_time drv-modbus.glue int64
+tag sys.dev.ps1.inv1.last_status drv-modbus.glue int64
+tag sys.dev.ps1.inv1.pacing_limited drv-modbus.glue bool
+tag sys.dev.ps1.inv1.points_absent drv-modbus.glue uint64
+tag sys.dev.ps1.inv1.refusals drv-modbus.glue uint64
+tag sys.dev.ps1.inv1.requests drv-modbus.glue uint64
+tag sys.dev.ps1.inv1.requests_per_scan drv-modbus.glue uint64
+tag sys.dev.ps1.inv1.response_ms drv-modbus.glue float64
+tag sys.dev.ps1.inv1.restarts drv-modbus.glue uint64
+tag sys.dev.ps1.inv1.selections_lost drv-modbus.glue uint64
+tag sys.dev.ps1.inv1.sentinels drv-modbus.glue uint64
+tag sys.dev.ps1.inv1.state drv-modbus.glue int64
+tag sys.dev.ps1.inv1.timeouts drv-modbus.glue uint64
+tag sys.dev.ps1.panel.errors drv-modbus.glue uint64
+tag sys.dev.ps1.panel.exceptions drv-modbus.glue uint64
+tag sys.dev.ps1.panel.invalid drv-modbus.glue uint64
+tag sys.dev.ps1.panel.last_command_stage drv-modbus.glue int64
+tag sys.dev.ps1.panel.last_ok_time drv-modbus.glue int64
+tag sys.dev.ps1.panel.last_status drv-modbus.glue int64
+tag sys.dev.ps1.panel.pacing_limited drv-modbus.glue bool
+tag sys.dev.ps1.panel.points_absent drv-modbus.glue uint64
+tag sys.dev.ps1.panel.refusals drv-modbus.glue uint64
+tag sys.dev.ps1.panel.requests drv-modbus.glue uint64
+tag sys.dev.ps1.panel.requests_per_scan drv-modbus.glue uint64
+tag sys.dev.ps1.panel.response_ms drv-modbus.glue float64
+tag sys.dev.ps1.panel.restarts drv-modbus.glue uint64
+tag sys.dev.ps1.panel.selections_lost drv-modbus.glue uint64
+tag sys.dev.ps1.panel.sentinels drv-modbus.glue uint64
+tag sys.dev.ps1.panel.state drv-modbus.glue int64
+tag sys.dev.ps1.panel.timeouts drv-modbus.glue uint64
+tag sys.dev.ps1.pump2.errors drv-modbus.glue uint64
+tag sys.dev.ps1.pump2.exceptions drv-modbus.glue uint64
+tag sys.dev.ps1.pump2.invalid drv-modbus.glue uint64
+tag sys.dev.ps1.pump2.last_command_stage drv-modbus.glue int64
+tag sys.dev.ps1.pump2.last_ok_time drv-modbus.glue int64
+tag sys.dev.ps1.pump2.last_status drv-modbus.glue int64
+tag sys.dev.ps1.pump2.pacing_limited drv-modbus.glue bool
+tag sys.dev.ps1.pump2.points_absent drv-modbus.glue uint64
+tag sys.dev.ps1.pump2.refusals drv-modbus.glue uint64
+tag sys.dev.ps1.pump2.requests drv-modbus.glue uint64
+tag sys.dev.ps1.pump2.requests_per_scan drv-modbus.glue uint64
+tag sys.dev.ps1.pump2.response_ms drv-modbus.glue float64
+tag sys.dev.ps1.pump2.restarts drv-modbus.glue uint64
+tag sys.dev.ps1.pump2.selections_lost drv-modbus.glue uint64
+tag sys.dev.ps1.pump2.sentinels drv-modbus.glue uint64
+tag sys.dev.ps1.pump2.state drv-modbus.glue int64
+tag sys.dev.ps1.pump2.timeouts drv-modbus.glue uint64
+tag sys.dev.ps1.relay1.errors drv-modbus.glue uint64
+tag sys.dev.ps1.relay1.exceptions drv-modbus.glue uint64
+tag sys.dev.ps1.relay1.invalid drv-modbus.glue uint64
+tag sys.dev.ps1.relay1.last_command_stage drv-modbus.glue int64
+tag sys.dev.ps1.relay1.last_ok_time drv-modbus.glue int64
+tag sys.dev.ps1.relay1.last_status drv-modbus.glue int64
+tag sys.dev.ps1.relay1.pacing_limited drv-modbus.glue bool
+tag sys.dev.ps1.relay1.points_absent drv-modbus.glue uint64
+tag sys.dev.ps1.relay1.refusals drv-modbus.glue uint64
+tag sys.dev.ps1.relay1.requests drv-modbus.glue uint64
+tag sys.dev.ps1.relay1.requests_per_scan drv-modbus.glue uint64
+tag sys.dev.ps1.relay1.response_ms drv-modbus.glue float64
+tag sys.dev.ps1.relay1.restarts drv-modbus.glue uint64
+tag sys.dev.ps1.relay1.selections_lost drv-modbus.glue uint64
+tag sys.dev.ps1.relay1.sentinels drv-modbus.glue uint64
+tag sys.dev.ps1.relay1.state drv-modbus.glue int64
+tag sys.dev.ps1.relay1.timeouts drv-modbus.glue uint64
+tag sys.dev.ps1.tank.errors drv-modbus.glue uint64
+tag sys.dev.ps1.tank.exceptions drv-modbus.glue uint64
+tag sys.dev.ps1.tank.invalid drv-modbus.glue uint64
+tag sys.dev.ps1.tank.last_command_stage drv-modbus.glue int64
+tag sys.dev.ps1.tank.last_ok_time drv-modbus.glue int64
+tag sys.dev.ps1.tank.last_status drv-modbus.glue int64
+tag sys.dev.ps1.tank.pacing_limited drv-modbus.glue bool
+tag sys.dev.ps1.tank.points_absent drv-modbus.glue uint64
+tag sys.dev.ps1.tank.refusals drv-modbus.glue uint64
+tag sys.dev.ps1.tank.requests drv-modbus.glue uint64
+tag sys.dev.ps1.tank.requests_per_scan drv-modbus.glue uint64
+tag sys.dev.ps1.tank.response_ms drv-modbus.glue float64
+tag sys.dev.ps1.tank.restarts drv-modbus.glue uint64
+tag sys.dev.ps1.tank.selections_lost drv-modbus.glue uint64
+tag sys.dev.ps1.tank.sentinels drv-modbus.glue uint64
+tag sys.dev.ps1.tank.state drv-modbus.glue int64
+tag sys.dev.ps1.tank.timeouts drv-modbus.glue uint64
+tag sys.dev.ps1.vfd2.errors drv-modbus.glue uint64
+tag sys.dev.ps1.vfd2.exceptions drv-modbus.glue uint64
+tag sys.dev.ps1.vfd2.invalid drv-modbus.glue uint64
+tag sys.dev.ps1.vfd2.last_command_stage drv-modbus.glue int64
+tag sys.dev.ps1.vfd2.last_ok_time drv-modbus.glue int64
+tag sys.dev.ps1.vfd2.last_status drv-modbus.glue int64
+tag sys.dev.ps1.vfd2.pacing_limited drv-modbus.glue bool
+tag sys.dev.ps1.vfd2.points_absent drv-modbus.glue uint64
+tag sys.dev.ps1.vfd2.refusals drv-modbus.glue uint64
+tag sys.dev.ps1.vfd2.requests drv-modbus.glue uint64
+tag sys.dev.ps1.vfd2.requests_per_scan drv-modbus.glue uint64
+tag sys.dev.ps1.vfd2.response_ms drv-modbus.glue float64
+tag sys.dev.ps1.vfd2.restarts drv-modbus.glue uint64
+tag sys.dev.ps1.vfd2.selections_lost drv-modbus.glue uint64
+tag sys.dev.ps1.vfd2.sentinels drv-modbus.glue uint64
+tag sys.dev.ps1.vfd2.state drv-modbus.glue int64
+tag sys.dev.ps1.vfd2.timeouts drv-modbus.glue uint64
+tag sys.drv.glue.connects drv-modbus.glue uint64
+tag sys.drv.glue.period.fast drv-modbus.glue float64
+tag sys.drv.glue.period.normal drv-modbus.glue float64
+tag sys.drv.glue.period.slow drv-modbus.glue float64
+tag sys.drv.glue.refused_connects drv-modbus.glue uint64
+tag sys.drv.glue.requests_per_s drv-modbus.glue float64
+tag sys.drv.glue.secured drv-modbus.glue bool
+tag sys.drv.glue.state drv-modbus.glue int64
+tag sys.drv.line1.connects drv-modbus.line1 uint64
+tag sys.drv.line1.period.fast drv-modbus.line1 float64
+tag sys.drv.line1.period.normal drv-modbus.line1 float64
+tag sys.drv.line1.period.slow drv-modbus.line1 float64
+tag sys.drv.line1.refused_connects drv-modbus.line1 uint64
+tag sys.drv.line1.requests_per_s drv-modbus.line1 float64
+tag sys.drv.line1.secured drv-modbus.line1 bool
+tag sys.drv.line1.state drv-modbus.line1 int64
+tag sys.proc.alarm.config_id alarm uint64
+tag sys.proc.alarm.config_state alarm int64
+tag sys.proc.api.config_id api uint64
+tag sys.proc.api.config_state api int64
+tag sys.proc.audit.config_id audit uint64
+tag sys.proc.audit.config_state audit int64
+tag sys.proc.cmd.config_id cmd uint64
+tag sys.proc.cmd.config_state cmd int64
+tag sys.proc.control.config_id control uint64
+tag sys.proc.control.config_state control int64
+tag sys.proc.drv-modbus.answers_dropped drv-modbus uint64
+tag sys.proc.drv-modbus.config_id drv-modbus uint64
+tag sys.proc.drv-modbus.config_state drv-modbus int64
+tag sys.proc.drv-modbus.log_dropped drv-modbus uint64
+tag sys.proc.drv-modbus.realtime drv-modbus bool
+tag sys.proc.drv-modbus.safe_unjournalled drv-modbus uint64
+tag sys.proc.drv-modbus.stale_outcomes drv-modbus uint64
+tag sys.proc.hist.config_id hist uint64
+tag sys.proc.hist.config_state hist int64
+tag sys.proc.tagd.config_id tagd uint64
+tag sys.proc.tagd.config_state tagd int64
