@@ -29,6 +29,8 @@ struct LoggedRequest {
     std::uint8_t space = 0;
     std::uint32_t first = 0;
     std::uint16_t count = 0;
+    bool write = false;
+    std::uint64_t value = 0;  // a write's units, high first
 };
 
 // The devices on one simulated line, by unit id. A register that is not
@@ -68,10 +70,26 @@ public:
         busy_at_[unit_id] = first;
     }
 
-    // Counts a frame that is not a read (the test protocol has no write,
-    // so every one is a write that should not have come); the count since
-    // the start.
+    // How the next writes to a unit are answered, in turn; once the script
+    // is used up, OK (D-180). A unit-wide Fault applies first.
+    enum class WriteAnswer : std::uint8_t {
+        OK = 0,       // the registers are set
+        REFUSED,      // refused with the code given
+        BUSY,         // busy, not executed
+        SILENT,       // no answer
+        UNREACHABLE,  // a gateway's answer that it cannot reach the unit
+        GARBAGE,      // a frame no answer has
+    };
+    void script_writes(
+        std::uint8_t unit_id,
+        std::vector<std::pair<WriteAnswer, std::uint16_t>> answers) {
+        write_script_[unit_id] = std::move(answers);
+    }
+    // Counts a write frame; the count since the start.
     std::uint64_t note_write() noexcept { return ++writes_; }
+    [[nodiscard]] std::uint64_t writes() const noexcept { return writes_; }
+    [[nodiscard]] std::uint16_t value(std::uint8_t unit_id, std::uint8_t space,
+                                      std::uint32_t address) const;
 
     // The answer to one request frame at `now_ns`; logs it.
     std::vector<std::byte> answer(std::span<const std::byte> request,
@@ -94,6 +112,10 @@ private:
     std::map<std::uint8_t, std::pair<std::uint32_t, std::uint32_t>>
         silent_from_;
     std::map<std::uint8_t, std::uint32_t> busy_at_;
+    std::map<std::uint8_t, std::vector<std::pair<WriteAnswer, std::uint16_t>>>
+        write_script_;
+    std::vector<std::byte> answer_write(std::span<const std::byte> request,
+                                        std::uint8_t unit_id, Fault fault);
     std::vector<LoggedRequest> log_;
     std::size_t side_effect_reads_ = 0;
     std::uint64_t writes_ = 0;

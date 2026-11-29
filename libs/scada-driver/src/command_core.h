@@ -281,10 +281,11 @@ private:
     void end(const Outcome& outcome, std::int64_t now_ns,
              std::int64_t wall_ns) noexcept;
     // The order of `slot` is over at `now_ns`: one fewer in flight for its
-    // output; an executed write marks the reference until a fresh readback
-    // or its fallback, and one not executed resets it when nothing else
-    // holds it (D-151, reviews M3, NB1, NB2).
-    void settle(const Slot& slot, bool executed, std::int64_t now_ns) noexcept;
+    // output. A write of which something was `sent`, whatever its status,
+    // may have executed: it marks the reference until a fresh readback or
+    // its fallback; one of which nothing was sent resets it when nothing
+    // else holds it (D-151, reviews M3, NB1, NB2; D-180).
+    void settle(const Slot& slot, bool sent, std::int64_t now_ns) noexcept;
 
     const CompiledConfig* config_;
     std::vector<OrderLink*> links_;

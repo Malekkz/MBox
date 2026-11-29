@@ -730,6 +730,93 @@ TEST(Scheduling, AnOrderToASiblingNamesTheChainItDrops) {
     EXPECT_EQ(order.chain_device, 0U);
 }
 
+// The first register of `device`'s next read from `from_ns` on, a
+// millisecond a choice; NOT_A_READ when there is none within 100 choices.
+std::uint64_t next_read_of(Scheduler& scheduler, const CompiledChannel& channel,
+                           std::uint32_t device, std::int64_t from_ns) {
+    for (std::int64_t step = 0; step < 100; ++step) {
+        const Choice choice = scheduler.take(from_ns + (step * MILLISECOND));
+        if (choice.kind == Choice::Kind::POLL && choice.device == device) {
+            return channel.devices[device].plan.requests[choice.request].first;
+        }
+    }
+    return NOT_A_READ;
+}
+
+TEST(Scheduling, AnOrderDropsAChainOnItsFeedbacksUnit) {
+    // D-180 (#104, the 6b precondition): device 0's chain on unit 7 is
+    // open when an order to device 1, on unit 8, goes, its output's
+    // feedback on device 0. The chain is dropped too, so that nothing it
+    // read before the write is published after it, and it is read again
+    // from its first request.
+    const CompiledChannel channel = make_channel(
+        {{.name = "a",
+          .unit_id = 7,
+          .points = {{.first = 0, .companions = {1}}, {.first = 100}}},
+         {.name = "b", .unit_id = 8, .points = adjacent(50, 1, SLOW)}},
+        ReadRules{.max_units = 4});
+    Scheduler scheduler(channel, 4, 0);
+    const Choice first = scheduler.take(0);
+    ASSERT_EQ(first.device, 0U);
+    ASSERT_EQ(channel.devices[0].plan.requests[first.request].first, 0U);
+    ASSERT_TRUE(scheduler.add_order(
+        OrderTicket{.id = 1, .device = 1, .feedback_device = 0}));
+    const Choice order = scheduler.take(MILLISECOND);
+    ASSERT_EQ(order.kind, Choice::Kind::ORDER);
+    EXPECT_EQ(order.device, 1U);
+    EXPECT_TRUE(order.chain_dropped);
+    EXPECT_EQ(order.chain_device, 0U);
+    // Device 0's next read starts its chain again.
+    EXPECT_EQ(next_read_of(scheduler, channel, 0, 2 * MILLISECOND), 0U);
+}
+
+TEST(Scheduling, AnOrderLeavesAChainOnAnUnrelatedUnit) {
+    // D-180 (the review of PR 210): the same chain, an order to device 1
+    // whose feedback is not on unit 7. The chain goes on with its second
+    // request, so that steady writes to one unit starve no other.
+    const CompiledChannel channel = make_channel(
+        {{.name = "a",
+          .unit_id = 7,
+          .points = {{.first = 0, .companions = {1}}, {.first = 100}}},
+         {.name = "b", .unit_id = 8, .points = adjacent(50, 1, SLOW)}},
+        ReadRules{.max_units = 4});
+    Scheduler scheduler(channel, 4, 0);
+    ASSERT_EQ(scheduler.take(0).device, 0U);
+    ASSERT_TRUE(scheduler.add_order(OrderTicket{.id = 1, .device = 1}));
+    const Choice order = scheduler.take(MILLISECOND);
+    ASSERT_EQ(order.kind, Choice::Kind::ORDER);
+    EXPECT_FALSE(order.chain_dropped);
+    EXPECT_EQ(next_read_of(scheduler, channel, 0, 2 * MILLISECOND), 100U);
+}
+
+TEST(Scheduling, AnOrderSaysWhichDevicesChainsItDropped) {
+    // D-180 (the delta check of PR 210, B1): an order to device 1 (unit 8)
+    // whose feedback is on device 0 (unit 7) drops unit 7's chain; it
+    // names devices 0 and 1, and not device 2 (unit 9), whose chain the
+    // worker keeps.
+    const CompiledChannel channel = make_channel(
+        {{.name = "a",
+          .unit_id = 7,
+          .points = {{.first = 0, .companions = {1}}, {.first = 100}}},
+         {.name = "b", .unit_id = 8, .points = adjacent(50, 1, SLOW)},
+         {.name = "c", .unit_id = 9, .points = adjacent(0, 1, SLOW)}},
+        ReadRules{.max_units = 4});
+    Scheduler scheduler(channel, 4, 0);
+    ASSERT_EQ(scheduler.take(0).device, 0U);
+    ASSERT_TRUE(scheduler.add_order(
+        OrderTicket{.id = 1, .device = 1, .feedback_device = 0}));
+    const Choice order = scheduler.take(MILLISECOND);
+    ASSERT_EQ(order.kind, Choice::Kind::ORDER);
+    ASSERT_TRUE(order.chain_dropped);
+    EXPECT_TRUE(scheduler.chain_dropped_on(order, 0));
+    EXPECT_TRUE(scheduler.chain_dropped_on(order, 1));
+    EXPECT_FALSE(scheduler.chain_dropped_on(order, 2));
+    EXPECT_FALSE(scheduler.chain_dropped_on(order, 3));  // no such device
+    Choice none = order;
+    none.chain_dropped = false;
+    EXPECT_FALSE(scheduler.chain_dropped_on(none, 0));
+}
+
 TEST(Scheduling, DevicesWithoutAUnitKeyAreUnitsOfTheirOwn) {
     // E3: two devices built without a unit key do not share pacing.
     CompiledChannel channel =
@@ -1121,23 +1208,29 @@ TEST(Scheduling, AChannelTheSchedulerCannotRunIsRefusedOnce) {
 }
 
 TEST(Scheduling, AWriteReachesEncodeAsARequestOfKindWrite) {
-    // F4: a write is a Request of kind WRITE with its raw payload; the
-    // attempt carries the framing and a protocol area. The test protocol
-    // reads only, so it refuses the write and leaves the attempt as given.
+    // F4 and D-180: a write is a Request of kind WRITE; the value it writes
+    // is the attempt's, which also carries the framing and a protocol area.
+    // The test protocol sends it as a 'W' frame, high unit first.
     const CompiledChannel channel = make_channel(
         {{.name = "d1", .points = adjacent(0, 1)}}, ReadRules{.max_units = 4});
     const TestProtocol protocol;
     ChannelState state;
-    const std::array<std::byte, 2> value{std::byte{0x12}, std::byte{0x34}};
-    Request write{.kind = Request::Kind::WRITE, .first = 0, .count = 1};
+    Request write{.kind = Request::Kind::WRITE, .first = 7, .count = 2};
     write.points = {0};
-    write.payload = value;
     std::array<std::byte, 64> bytes{};
     TxBuffer out{.bytes = bytes};
-    Attempt attempt{.framing = Framing::SERIAL};
+    Attempt attempt{.framing = Framing::SERIAL,
+                    .write_pattern = 0x1234'5678,
+                    .write_width = 32};
     const EncodeResult result =
         protocol.encode(channel.devices[0], state, write, attempt, out);
-    EXPECT_EQ(result.kind, EncodeResult::Kind::REFUSED);
+    ASSERT_EQ(result.kind, EncodeResult::Kind::OK);
+    EXPECT_EQ(result.length, REQUEST_BYTES + 4);
+    EXPECT_EQ(request_length(std::span(bytes).first(REQUEST_BYTES)),
+              REQUEST_BYTES + 4);
+    EXPECT_EQ(bytes[3], WRITE_KIND);
+    EXPECT_EQ(bytes[REQUEST_BYTES], std::byte{0x12});
+    EXPECT_EQ(bytes[REQUEST_BYTES + 3], std::byte{0x78});
     EXPECT_EQ(attempt.framing, Framing::SERIAL);
     EXPECT_EQ(attempt.protocol.size(), ATTEMPT_PROTOCOL_BYTES);
     // E9: what encode records for the answer is copied in and out as bytes.

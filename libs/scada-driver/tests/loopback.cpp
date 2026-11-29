@@ -23,6 +23,7 @@ constexpr std::uint8_t GARBAGE_STATUS = 0xEE;
 
 constexpr unsigned BYTE_BITS = 8;
 constexpr std::uint64_t BYTE_MASK = 0xFFU;
+constexpr unsigned UNIT_BITS = 16;  // a register of the test protocol
 constexpr std::size_t TX_BYTES = 256;
 constexpr std::size_t SINK_SAMPLES = 256;
 
@@ -76,14 +77,28 @@ std::vector<std::byte> SimBus::answer(std::span<const std::byte> request,
     const auto space = static_cast<std::uint8_t>(get(request, 4, 1));
     const auto first = static_cast<std::uint32_t>(get(request, 5, 4));
     const auto count = static_cast<std::uint16_t>(get(request, 9, 2));
+    const bool write = request[3] == WRITE_KIND;
+    std::uint64_t value = 0;
+    for (std::size_t index = 0;
+         write && index < count &&
+         REQUEST_BYTES + (2 * index) + 2 <= request.size();
+         ++index) {
+        value =
+            (value << UNIT_BITS) | get(request, REQUEST_BYTES + (2 * index), 2);
+    }
     log_.push_back(LoggedRequest{.time_ns = now_ns,
                                  .unit_id = unit_id,
                                  .space = space,
                                  .first = first,
-                                 .count = count});
+                                 .count = count,
+                                 .write = write,
+                                 .value = value});
     std::vector<std::byte> out;
     const auto fault = faults_.find(unit_id);
     Fault now_fault = fault == faults_.end() ? Fault::NONE : fault->second;
+    if (write) {
+        return answer_write(request, unit_id, now_fault);
+    }
     const auto busy = busy_at_.find(unit_id);
     if (busy != busy_at_.end() && busy->second == first) {
         now_fault = Fault::BUSY;
@@ -140,6 +155,87 @@ std::vector<std::byte> SimBus::answer(std::span<const std::byte> request,
             registers_[key] = 0;
         }
     }
+    return out;
+}
+
+std::uint16_t SimBus::value(std::uint8_t unit_id, std::uint8_t space,
+                            std::uint32_t address) const {
+    const auto found = registers_.find(Key{key_of(unit_id, space), address});
+    return found == registers_.end() ? 0 : found->second;
+}
+
+std::vector<std::byte> SimBus::answer_write(std::span<const std::byte> request,
+                                            std::uint8_t unit_id, Fault fault) {
+    note_write();
+    const auto tid = get(request, 0, 2);
+    const auto space = static_cast<std::uint8_t>(get(request, 4, 1));
+    const auto first = static_cast<std::uint32_t>(get(request, 5, 4));
+    const auto count = static_cast<std::uint16_t>(get(request, 9, 2));
+    WriteAnswer how = WriteAnswer::OK;
+    std::uint16_t code = 0;
+    auto& script = write_script_[unit_id];
+    if (!script.empty()) {
+        how = script.front().first;
+        code = script.front().second;
+        script.erase(script.begin());
+    }
+    switch (fault) {
+        case Fault::SILENT:
+            how = WriteAnswer::SILENT;
+            break;
+        case Fault::BUSY:
+            how = WriteAnswer::BUSY;
+            break;
+        case Fault::UNREACHABLE:
+            how = WriteAnswer::UNREACHABLE;
+            break;
+        case Fault::GARBAGE:
+            how = WriteAnswer::GARBAGE;
+            break;
+        case Fault::NONE:
+        case Fault::ABSENT:
+            break;
+    }
+    std::vector<std::byte> out;
+    if (how == WriteAnswer::SILENT) {
+        return out;
+    }
+    append(out, tid, 2);
+    append(out, unit_id, 1);
+    AnswerStatus status = AnswerStatus::OK;
+    std::uint16_t field = count;
+    switch (how) {
+        case WriteAnswer::OK:
+            for (std::uint32_t index = 0; index < count; ++index) {
+                registers_[Key{key_of(unit_id, space), first + index}] =
+                    static_cast<std::uint16_t>(get(
+                        request,
+                        REQUEST_BYTES + (2 * static_cast<std::size_t>(index)),
+                        2));
+            }
+            break;
+        case WriteAnswer::REFUSED:
+            status = AnswerStatus::REFUSED;
+            field = code;
+            break;
+        case WriteAnswer::BUSY:
+            status = AnswerStatus::BUSY;
+            field = 0;
+            break;
+        case WriteAnswer::UNREACHABLE:
+            status = AnswerStatus::UNREACHABLE;
+            field = 0;
+            break;
+        case WriteAnswer::GARBAGE:
+            append(out, GARBAGE_STATUS, 1);
+            append(out, 1, 2);
+            append(out, 0, 2);
+            return out;
+        case WriteAnswer::SILENT:
+            break;
+    }
+    append(out, static_cast<std::uint8_t>(status), 1);
+    append(out, field, 2);
     return out;
 }
 
