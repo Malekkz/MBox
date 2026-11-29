@@ -65,6 +65,10 @@ struct AttachOptions {
     // `retain_clock_now`.
     // NOLINTNEXTLINE(readability-redundant-member-init): as above
     std::function<RetainClockSample()> retain_clock = {};
+    // Tests only: the longest wait for FINAL retain files, in ns; 0:
+    // RETAIN_FINAL_WAIT_NS. A test that runs no liveness check while it
+    // attaches gets no FINAL file, and need not wait the whole bound for it.
+    std::int64_t retain_final_wait_ns = 0;
 };
 
 // The process index of an observer, which is no process (section 11.4).
@@ -848,6 +852,7 @@ private:
     std::optional<AliveEntry> alive_entry_;
     std::uint32_t alive_unusable_ = 0;
     std::function<RetainClockSample()> retain_clock_;
+    std::int64_t final_wait_ns_ = RETAIN_FINAL_WAIT_NS;
     std::uint32_t final_waits_expired_ = 0;
     // What the restore did for each RETAIN tag of a `tags` region this
     // attach created (decision D-59), sorted by handle.

@@ -601,7 +601,7 @@ std::vector<bool> Attachment::wait_for_finals(
     std::vector<FinalWanted> waiting = finals_wanted(wanted);
     // One deadline for the whole attach, not one per owner.
     if (!final_deadline_.has_value()) {
-        final_deadline_ = monotonic_ns() + RETAIN_FINAL_WAIT_NS;
+        final_deadline_ = monotonic_ns() + final_wait_ns_;
     }
     const std::int64_t deadline = *final_deadline_;
     const auto arrived = [&](const FinalWanted& final) {
@@ -989,6 +989,9 @@ Result<std::unique_ptr<Attachment>> Attachment::attach(
                                       : options.retain_dir;
         attachment->retain_bounds_ = options.retain_bounds;
         attachment->retain_clock_ = options.retain_clock;
+        if (options.retain_final_wait_ns > 0) {
+            attachment->final_wait_ns_ = options.retain_final_wait_ns;
+        }
         if (Status read = attachment->read_directory(detail); !read.ok()) {
             return read;
         }

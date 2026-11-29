@@ -70,6 +70,10 @@ constexpr std::int64_t WRITE_AT = 9;
 constexpr std::int64_t BOOT0 = 100 * AN_HOUR;
 constexpr std::uint8_t THIS_BOOT_BYTE = 0x31;
 constexpr std::uint64_t LEVEL = 42;
+// The wait of an attach for FINAL files: no test here runs a liveness check
+// while it attaches, so none can arrive, and the attach need not wait the
+// whole RETAIN_FINAL_WAIT_NS for them.
+constexpr std::int64_t FINAL_WAIT = 50'000'000;
 
 BootId this_boot() {
     BootId boot{};
@@ -264,7 +268,8 @@ protected:
                                 .retain_dir = retain_.string(),
                                 .tagd_uid = uid(),
                                 .retain_bounds = std::move(bounds),
-                                .retain_clock = [clock] { return clock; }},
+                                .retain_clock = [clock] { return clock; },
+                                .retain_final_wait_ns = FINAL_WAIT},
                                detail);
         EXPECT_TRUE(result.ok()) << result.status().message() << ": " << detail;
         return result.ok() ? std::move(result).value() : nullptr;
