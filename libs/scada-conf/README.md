@@ -626,7 +626,12 @@ ctest --preset dev -R 'scada-conf|_fuzz-corpus'
   hook); the trees and the text form of a tag set are in
   `tests/tag_set_cases.h`. The corpus test checks that every tag set the
   corpus builds passes `scada::tag::validate`, and pins the tag set and
-  `config_hash` of `s5-valid-contract-examples` (conformance test 1).
+  `config_hash` of `s5-valid-contract-examples` (conformance test 1). Its
+  `s6-` cases are conformance tests 2, 13 and 14 for stage 6 (D-165): a tree
+  per code a committed tree can give, hashes equal or not between cases
+  (`same-hash-as`, `other-hash-than`), the rings of 1,024 and 4,096 entries,
+  and maps of generated names that change only in one channel or task
+  (`names`, `same-names-as`).
 - `tests/tag_names_test.cpp`: the tags of the expanded tree (point, bit and
   generated tags and their types, CF-301, CF-302, CF-403, CF-1001), the
   references to them outside expressions (CF-310, CF-311, CF-312, CF-604),

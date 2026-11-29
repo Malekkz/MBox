@@ -3514,6 +3514,21 @@ Decision:
 Reason: one serializer beside the one parser keeps the format in one library; writing every field in name order makes the file a function of the tag set alone.
 Consequences: files written by hand stay as test input only (D-162). The text `scada-sim` writes is now in name order; its tests parse it and do not compare text.
 
+## D-165: Slice 101d: conformance tests 2, 13 and 14 of stage 6 in the corpus
+Date: 2026-11-29
+Phase / issue: 2, #101
+Status: proposed (the lead, on #101)
+
+Context: configuration schemas 14 accepts the schemas against a corpus of trees. Stage 6 had conformance tests 2 (one tree per rule of 10.10), 13 (what changes `config_hash`, ring sizes) and 14 (short names, the map of generated names) as unit tests only (the note on #101 from the review of #207). Tests 13 and 14 compare trees with each other, which the corpus's files could not say.
+Decision:
+- **Test 2.** One `s6-` case per code of 10.10 that a committed tree can give: CF-1002, CF-1003, CF-1008, CF-1009, CF-1010, CF-1011 (twice: an output's task against its program's, an undriven output with no task `normal`) and CF-1014. Each is the tree of the unit test that pins the code's message.
+- **Unit tests only:** CF-1005, because the corpus validates offline and the code needs the unit's user database; CF-1004 and CF-1006, which only a test hook can give, as test 14 itself says for CF-1006 (C() and T() never make a name over 31 bytes); and CF-1007. Each driving task adds three queues to the four of a tree with a Modbus point, so 1,365 tasks are the first to pass 4,096 queues, and by then the tree has passed the 1,023 owners and the 126 command queues of one driver: CF-1007 never comes alone. `TagSetBuilder.MoreThan4096QueuesIsCF1007` checks both edges, 1,364 and 1,365 tasks; a tree of 1,365 programs is no case for git. CF-1016 and CW-1015 are not given yet; they belong to the expanded files and the unit limits (#102, #105).
+- **Relations between cases.** A case may name another in `same-hash-as` or `other-hash-than` (test 13), or in `same-names-as` followed by the names it changes (test 14). The runner computes both sides, so a re-pin cannot break a relation unseen. A case may pin its map of generated names in `names`, and the runner checks that each map lists exactly the owners and queues. The format is in the corpus README; it is test data, not an interface.
+- **Test 13:** `s6-hash-base`, with its tag set pinned; `s6-hash-reordered` (files renamed, entries and keys reordered), the same hash; `s6-hash-tuned` and `s6-hash-tuned-again` (an alarm limit, a poll group, a scale, a logging interval), the same hash, compared with each other because adding the alarm adds a tag; `s6-hash-one-more-tag`, another hash; `s6-ring-sizes`, rings of 1,024 and 4,096 entries for channels of 100 and 1,000 tags. Channel, template and program files are named after what they hold, so they keep their names, and the order of channels changes only with a name.
+- **Test 14:** `s6-names-base` pins C() and T() of a short and a long channel and task through its tag set, and its map. Six cases add, remove and rename one channel, and add, remove and rename and reorder one task.
+Reason: the contract names the corpus as the acceptance of the schemas; a relation the runner checks is stronger than two equal pins.
+Consequences: the unit tests stay. `tag_set_cases.h` holds the text form of the map, which both tests use. #101's acceptance: the pinned hashes of `ThePinnedHash` and `s5-valid-contract-examples` run on x86-64 and ARM64 (1); test 20 (D-164) and the test-13 cases (2); the corpus test's `scada::tag::validate` of every tag set, and the limit cases with their file and line (3).
+
 ## D-180: The worker executes writes (slice 6b-1: the engine's order path)
 Date: 2026-11-29
 Phase / issue: 2, #104
@@ -3569,4 +3584,3 @@ Decision:
 Reason: the owner's ruling, and the simplest form of it: one more decode kind, which the framework already switches on, and no new field.
 
 Consequences: no protocol of the project decodes a gateway answer yet (the Modbus drivers are #105 and #106). `libscada-driver` implements the ruling in slice 6b-2 (PR 214): the write's result of `TARGET_SILENT` in `unreachable_write`, the read side as `UNREACHABLE`, and the test protocol able to answer both, with unit tests of each and a process test of `TARGET_SILENT` on a write (TIMEOUT `NO_RESPONSE`, exactly one write, no retry).
-
