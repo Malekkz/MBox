@@ -807,7 +807,8 @@ TEST_F(RestoreWithBound, AValueWithinTheBoundIsRestoredUncertain) {
     write_file_of_age(age());
     start_host(retained_set());
     const Attached feeder = attached_with_bounds(
-        "io", {{"plant.level", age() + AN_HOUR}, {"plant.mode", AN_HOUR}});
+        "io",
+        {{"plant.level", age() + AN_HOUR}, {"plant.mode", age() + AN_HOUR}});
     ASSERT_NE(feeder, nullptr);
     for (const std::string_view name : {"plant.level", "plant.mode"}) {
         const scada_value value = read(*feeder, name);
