@@ -70,9 +70,6 @@ public:
     virtual void channel_link(ChannelLink /*link*/) noexcept {}
 };
 
-// Which of an output's lists an order sends (8.3; CompiledOutput).
-enum class OrderList : std::uint8_t { VALUE = 1, ON, OFF };
-
 // An order the worker hands the engine (8.1; D-180): its target output, the
 // list it sends and the raw value its VALUE steps carry (8.4), the
 // request's expiry, and the device's epoch that check 8 read.
@@ -250,6 +247,15 @@ public:
     SCADA_RT void add_order(const EngineOrder& order) noexcept;
     // Orders queued or in progress.
     [[nodiscard]] std::size_t orders() const noexcept { return orders_.size(); }
+    // True while an order whose first step was sent has a step still to
+    // run: a list between its steps. The worker steps on at the stop until
+    // none is, so that a started order completes (DI 10; D-181).
+    [[nodiscard]] bool order_in_progress() const noexcept;
+    // The stop (DI 10; the committee's MUST 5 on PR 214, D-181): from now
+    // on `step` sends only the next steps of the orders in progress, none
+    // of another order, no read and no keep-alive, while a list waits
+    // between its steps. Never undone.
+    void finish_started() noexcept { finishing_ = true; }
 
     // One transaction boundary: checks staleness, applies the rules of a
     // lost connection when a close's `connect_timeout` has passed, connects
@@ -590,6 +596,8 @@ private:
     // `response_ms`); set by `wait_answer`.
     std::int64_t first_byte_ns_ = 0;
     bool connected_ = false;
+    // `finish_started` was called: the stop.
+    bool finishing_ = false;
     // A close the driver made itself, and when (7.3, R-17): the rules of a
     // lost connection apply when `connect_timeout` passes without the
     // reconnect, whatever the connect does after.

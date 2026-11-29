@@ -163,6 +163,12 @@ public:
     // back. Never allocates.
     SCADA_RT Choice take(std::int64_t now_ns) noexcept;
 
+    // `take` at the stop (DI 10; D-181): only the next step of an order in
+    // progress, once its pacing allows it; WAIT until then, IDLE when none
+    // is in progress. No poll, keep-alive, probe or new order is chosen.
+    // Never allocates.
+    SCADA_RT Choice take_started(std::int64_t now_ns) noexcept;
+
     // True when the order step `choice`, one with `chain_dropped`, dropped
     // the chain of device `other` if it had one: `other` is on the order's
     // unit or its feedback's. The worker drops what it holds of exactly

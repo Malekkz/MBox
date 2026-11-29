@@ -313,7 +313,8 @@ std::int64_t ChannelEngine::step() noexcept {
     if (discard_before_send_ && !settle(now)) {
         return quiet_until_ns_;  // bytes came during the quiet time (G3)
     }
-    const Choice choice = scheduler_.take(now);
+    const Choice choice =
+        finishing_ ? scheduler_.take_started(now) : scheduler_.take(now);
     switch (choice.kind) {
         case Choice::Kind::IDLE:
             return stale_due;
@@ -773,8 +774,12 @@ ChannelEngine::End ChannelEngine::attempt(const Choice& choice,
     if (decoded.kind == DecodeResult::Kind::BROKEN) {
         return End::BROKEN;
     }
-    return decoded.kind == DecodeResult::Kind::UNREACHABLE ? End::UNREACHABLE
-                                                           : End::ANSWER;
+    // Either gateway answer is an unreachable unit for the reads (7.4);
+    // a write tells them apart (write_outcome.h; R-19).
+    return decoded.kind == DecodeResult::Kind::UNREACHABLE ||
+                   decoded.kind == DecodeResult::Kind::TARGET_SILENT
+               ? End::UNREACHABLE
+               : End::ANSWER;
 }
 
 ChannelEngine::End ChannelEngine::wait_answer(
@@ -1375,6 +1380,7 @@ void ChannelEngine::count_answer(DeviceRun& run,
             return;
         case DecodeResult::Kind::BUSY:
         case DecodeResult::Kind::UNREACHABLE:
+        case DecodeResult::Kind::TARGET_SILENT:
             ++run.diag.refusals;
             break;
         case DecodeResult::Kind::SPLIT:

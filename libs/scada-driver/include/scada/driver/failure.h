@@ -55,6 +55,12 @@ struct FailureRules {
     std::int64_t startup_grace_ns = 0;
 };
 
+// The time a write step of `units` protocol units waits for its answer
+// (CS 4.11; D-180): `write_timeout` plus `write_timeout_per_value` per
+// unit, saturated; a negative key counts as 0.
+SCADA_RT [[nodiscard]] std::int64_t write_timeout_ns(
+    const FailureRules& rules, std::uint64_t units) noexcept;
+
 // How one request ended, after its retries (7.4).
 enum class RequestEnd : std::uint8_t {
     ANSWERED = 1,  // any valid answer: samples, an exception, ABSENT, ...
@@ -198,6 +204,13 @@ public:
         std::uint32_t device) const noexcept;
 
     [[nodiscard]] DeviceStatus state(std::uint32_t device) const noexcept;
+    // The device's epoch: moved by every change of its state, a restart
+    // (INITIALISING), a lost connection (CONNECTING) and every other, and
+    // by nothing else; a close followed by a reconnect within
+    // `connect_timeout` keeps it (7.3, test 41). The worker publishes it
+    // with the state for check 8, and an order is refused at execution
+    // when it moved since (D-180, D-181). 0 for an unknown device.
+    [[nodiscard]] std::uint64_t epoch(std::uint32_t device) const noexcept;
     // When a demoted device's next probe is due, or a MISMATCH device's
     // next identity check.
     [[nodiscard]] std::int64_t probe_due_ns(
@@ -223,7 +236,12 @@ private:
         std::int64_t identity_since_ns = 0;
         // When its unit last restarted; NO_RESTART before the first.
         std::int64_t last_restart_ns = NO_RESTART;
+        // Every change of `state` since the start: the device's epoch.
+        std::uint64_t changes = 0;
     };
+
+    // Sets `run`'s state, moving its epoch when the state changes.
+    static void enter(Run& run, DeviceStatus state) noexcept;
 
     static constexpr std::int64_t NO_RESTART =
         std::numeric_limits<std::int64_t>::min();

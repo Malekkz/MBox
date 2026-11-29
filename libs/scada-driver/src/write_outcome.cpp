@@ -37,6 +37,18 @@ Answer rejected(Reason reason) noexcept {
     return Answer{.status = SCADA_RESULT_REJECTED, .reason = reason};
 }
 
+// The result of a write a gateway answered for its unit (annex A; ruling
+// R-19 of the product owner, D-182): one it did not forward (Modbus 0x0A)
+// reached nothing, REJECTED COMM_FAIL, which may be retried; one it
+// forwarded and the unit did not answer (0x0B) may have been carried out,
+// TIMEOUT NO_RESPONSE, as a write sent and not answered. Neither closes the
+// connection: the stream is intact.
+Answer unreachable_write(bool forwarded) noexcept {
+    return forwarded ? Answer{.status = SCADA_RESULT_TIMEOUT,
+                              .reason = Reason::NO_RESPONSE}
+                     : rejected(Reason::COMM_FAIL);
+}
+
 Answer partial(std::uint32_t raw) noexcept {
     return Answer{.status = SCADA_RESULT_DEVICE_ERROR,
                   .reason = Reason::PARTIAL,
@@ -54,8 +66,9 @@ StepVerdict answered(std::uint32_t step, std::uint32_t steps,
         case Kind::BUSY:
             return StepVerdict{.answer = rejected(Reason::BUSY)};
         case Kind::UNREACHABLE:
-            // A gateway that cannot reach the unit: nothing reached it.
-            return StepVerdict{.answer = rejected(Reason::COMM_FAIL)};
+            return StepVerdict{.answer = unreachable_write(false)};
+        case Kind::TARGET_SILENT:
+            return StepVerdict{.answer = unreachable_write(true)};
         case Kind::REFUSED:
             if (device_reason(decoded.reason)) {
                 return StepVerdict{

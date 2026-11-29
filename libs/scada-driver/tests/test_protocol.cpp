@@ -101,6 +101,8 @@ DecodeResult decode_write(std::span<const std::byte> frame) noexcept {
             return DecodeResult{.kind = Kind::BUSY};
         case AnswerStatus::UNREACHABLE:
             return DecodeResult{.kind = Kind::UNREACHABLE};
+        case AnswerStatus::TARGET_SILENT:
+            return DecodeResult{.kind = Kind::TARGET_SILENT};
         case AnswerStatus::REFUSED:
             return DecodeResult{
                 .kind = Kind::REFUSED,
@@ -135,9 +137,9 @@ DeviceCaps TestProtocol::device_caps(
                       .max_frame_bytes = ANSWER_HEADER_BYTES + (2 * MAX_UNITS)};
 }
 
-PointCaps TestProtocol::point_caps(
-    const CompiledPoint& /*point*/) const noexcept {
-    return PointCaps{};
+PointCaps TestProtocol::point_caps(const CompiledPoint& point) const noexcept {
+    const auto* binding = dynamic_cast<const TestPoint*>(point.protocol.get());
+    return PointCaps{.writable_shape = binding != nullptr && !binding->bit};
 }
 
 Status TestProtocol::plan(const CompiledDevice& device,
@@ -282,6 +284,8 @@ DecodeResult TestProtocol::decode(const CompiledDevice& device,
             return DecodeResult{.kind = Kind::ABSENT};
         case AnswerStatus::UNREACHABLE:
             return DecodeResult{.kind = Kind::UNREACHABLE};
+        case AnswerStatus::TARGET_SILENT:
+            return DecodeResult{.kind = Kind::TARGET_SILENT};
         case AnswerStatus::REFUSED:
         default:
             return DecodeResult{.kind = Kind::BROKEN};

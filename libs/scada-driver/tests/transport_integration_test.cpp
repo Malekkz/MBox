@@ -589,6 +589,43 @@ TEST(TcpTransport, AnAbortiveCloseResetsAndAnOrderlyOneEnds) {
     EXPECT_EQ(::recv(second.get(), into.data(), into.size(), 0), 0);
 }
 
+// The socket's SO_LINGER, or none if it cannot be read.
+std::optional<linger> linger_of(int descriptor) {
+    linger value{};
+    socklen_t length = sizeof(value);
+    if (::getsockopt(descriptor, SOCKET_LEVEL, LINGER, &value, &length) != 0) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+TEST(TcpTransport, AWritesSpanMakesEveryCloseAReset) {
+    // D-181, the committee's MUST 6 on 6b and SHOULD 10 on PR 214: during
+    // a write step SO_LINGER is on with 0 s, so that any close, an orderly
+    // one or the process's end, resets the connection; after it, off again.
+    const Listener listener = Listener::open(1);
+    const SystemClock clock;
+    TcpTransport transport(loopback(listener.port), clock);
+    ASSERT_EQ(transport.connect(deadline_in(clock, SECOND)), IoStatus::OK);
+    const Fd peer = listener.accept();
+    // Unread, -1 in both: never what either step expects.
+    const linger unread{.l_onoff = -1, .l_linger = -1};
+    transport.abort_on_close(true);
+    const linger during = linger_of(transport.poll_fd()).value_or(unread);
+    EXPECT_GT(during.l_onoff, 0);
+    EXPECT_EQ(during.l_linger, 0);
+    transport.abort_on_close(false);
+    const linger after = linger_of(transport.poll_fd()).value_or(unread);
+    EXPECT_EQ(after.l_onoff, 0);
+    // On again, an orderly close is a reset all the same.
+    transport.abort_on_close(true);
+    transport.close(false);
+    std::array<std::byte, 8> into{};
+    ASSERT_TRUE(wait_ready(peer.get(), POLLIN, milliseconds{5'000}));
+    EXPECT_EQ(::recv(peer.get(), into.data(), into.size(), 0), -1);
+    EXPECT_EQ(errno, ECONNRESET);
+}
+
 // A socket of the test connected to `port` on 127.0.0.1.
 Fd connect_to(std::uint16_t port) {
     Fd out(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));

@@ -225,6 +225,18 @@ void TcpTransport::close(bool abortive) noexcept {
     fd_.reset();
 }
 
+void TcpTransport::abort_on_close(bool abortive) noexcept {
+    if (!fd_.valid()) {
+        return;
+    }
+    // A write's span (D-181): a close then, the process's end included,
+    // is a reset, so that nothing of the write is delivered late. A
+    // setsockopt on a socket we own cannot fail but for a closed one.
+    const linger chosen{.l_onoff = abortive ? 1 : 0, .l_linger = 0};
+    (void)::setsockopt(fd_.get(), SOCKET_LEVEL, LINGER, &chosen,
+                       sizeof(chosen));
+}
+
 bool TcpTransport::closed_by_peer() noexcept {
     return !fd_.valid() || detail::hung_up(fd_.get(), true);
 }

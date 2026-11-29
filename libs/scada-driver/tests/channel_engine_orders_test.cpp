@@ -13,6 +13,8 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/plan.h"
+#include "scada/driver/raw_value.h"
+#include "scada/driver/tag_value.h"
 #include "scada/driver/timing.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
@@ -27,6 +29,7 @@
 #include <functional>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -44,8 +47,8 @@ using WriteAnswer = SimBus::WriteAnswer;
 
 // The worker's side, recorded: every claim and end in order, the epochs it
 // gives, and whether a claim succeeds. A ticket is claimed once at most, as
-// the claim word of 6b-2 allows: a second claim fails (the review of PR
-// 210). `on_end` runs at each end, before it is recorded.
+// the link's claim cell allows (D-181): a second claim fails (the review of
+// PR 210). `on_end` runs at each end, before it is recorded.
 class Host final : public OrderHost {
 public:
     std::map<std::uint32_t, std::uint64_t> epochs;
@@ -282,6 +285,106 @@ TEST(EngineOrders, ASetpointIsWrittenOnceWithTheOrdersValue) {
     EXPECT_EQ(rig.engine.orders(), 0U);
 }
 
+// The write a single without encodings sends for `closed`, as order
+// `ticket` of `rig`: the request logged, or none.
+std::optional<LoggedRequest> single_write(Rig& rig, std::uint64_t ticket,
+                                          bool closed) {
+    const CompiledOutput single{.name = "d1.out", .kind = OutputKind::SINGLE};
+    const OrderChoice choice =
+        order_choice(single, bool_value(closed), RawValue{});
+    EngineOrder order = rig.order(ticket, 0, choice.pattern);
+    order.width = choice.width;
+    order.list = choice.list;
+    rig.engine.add_order(order);
+    if (!rig.run_until_writes(ticket, rig.clock.monotonic_ns() + 2 * SECOND)) {
+        return std::nullopt;
+    }
+    return rig.writes().back();
+}
+
+TEST(EngineOrders, ASingleWithoutEncodingsWritesTheWholeRegisterZeroOrOne) {
+    // The lead's ruling on PR 214 (CS 7.2; D-181): a single without `on`
+    // and `off` writes the exact inverse of its read. On a whole 16-bit
+    // register: 0x0001 for on and 0x0000 for off, one unit.
+    Rig rig;
+    rig.start();
+    const LoggedRequest closed =
+        single_write(rig, 1, true).value_or(LoggedRequest{});
+    EXPECT_EQ(closed.first, TARGET);
+    EXPECT_EQ(closed.count, 1U);
+    EXPECT_EQ(closed.value, 0x0001U);
+    const LoggedRequest open =
+        single_write(rig, 2, false).value_or(LoggedRequest{.value = 7});
+    EXPECT_EQ(open.first, TARGET);
+    EXPECT_EQ(open.count, 1U);
+    EXPECT_EQ(open.value, 0x0000U);
+    rig.run_until(rig.clock.monotonic_ns() + SECOND);
+    EXPECT_EQ(rig.host.ends.size(), 2U);
+}
+
+TEST(EngineOrders, AWriteStepHasNoStopWakeAndAnAbortiveClose) {
+    // D-181 (DI 10; the committee's MUST 2 and 6): from the first byte to
+    // the answer the stop cannot abandon the step, and a close is a reset;
+    // both are restored after it. Reads keep the wake.
+    constexpr int STOP_WAKE = 42;
+    Rig rig;
+    rig.transport.set_wake(STOP_WAKE);
+    rig.start();
+    rig.engine.add_order(rig.order(7));
+    rig.run_until(2 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.transport.aborts(), (std::vector<bool>{true, false}));
+    EXPECT_EQ(rig.transport.wake(), STOP_WAKE);
+    // Each send's wake: none for the one write, the stop's for every read.
+    const auto& sends = rig.transport.sends();
+    const auto writes = std::count_if(
+        sends.begin(), sends.end(),
+        [](const std::pair<int, bool>& send) { return send.second; });
+    const auto right = std::count_if(
+        sends.begin(), sends.end(), [](const std::pair<int, bool>& send) {
+            return send.first == (send.second ? -1 : STOP_WAKE);
+        });
+    EXPECT_EQ(writes, 1);
+    EXPECT_EQ(static_cast<std::size_t>(right), sends.size());
+}
+
+TEST(EngineOrders, AListBetweenItsStepsIsInProgress) {
+    // D-181: what the worker steps on for at the stop.
+    Rig rig(2, 1, TransportKind::TCP, 100 * MILLISECOND);
+    rig.start();
+    rig.engine.add_order(rig.order(1));
+    EXPECT_FALSE(rig.engine.order_in_progress());  // queued, not started
+    ASSERT_TRUE(rig.run_until_writes(1, 2 * SECOND));
+    EXPECT_TRUE(rig.engine.order_in_progress());
+    rig.run_until(3 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_FALSE(rig.engine.order_in_progress());
+}
+
+TEST(EngineOrders, AtTheStopOnlyTheStepsOfAListInProgressAreSent) {
+    // DI 10, the committee's MUST 5 on PR 214 (D-181): a list of two
+    // writes to unit 1, 1 s apart (its write interval), and unit 2 polled
+    // every 200 ms. The stop comes after the first write: the second is
+    // sent in its time, and nothing else, then nothing at all; an order
+    // queued and not started is not sent either.
+    Rig rig(2, 2, TransportKind::TCP, SECOND);
+    rig.start();
+    rig.engine.add_order(rig.order(1));
+    ASSERT_TRUE(rig.run_until_writes(1, 3 * SECOND));
+    rig.engine.add_order(rig.order(2, 1));
+    rig.engine.finish_started();
+    const std::size_t from = rig.bus.log().size();
+    rig.run_until(rig.clock.monotonic_ns() + 3 * SECOND);
+    const auto after = std::span(rig.bus.log()).subspan(from);
+    ASSERT_EQ(after.size(), 1U);
+    EXPECT_TRUE(after[0].write);
+    EXPECT_EQ(after[0].unit_id, 1U);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().ticket, 1U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_OK, Reason::NONE));
+    EXPECT_FALSE(rig.engine.order_in_progress());
+}
+
 TEST(EngineOrders, AListIsSentInOrderWithNothingBetweenItsWrites) {
     // 6.6, 8.5: three writes to one unit, no read of it between them; the
     // last send's time is the freshness reference (#104; D-180).
@@ -322,6 +425,8 @@ TEST(EngineOrders, AWriteIsNeverRetriedWhateverItsEnd) {
         {WriteAnswer::GARBAGE, of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE)},
         {WriteAnswer::UNREACHABLE,
          of(SCADA_RESULT_REJECTED, Reason::COMM_FAIL)},
+        {WriteAnswer::TARGET_SILENT,
+         of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE)},
     };
     for (const auto& [how, expected] : cases) {
         Rig rig;
@@ -334,6 +439,25 @@ TEST(EngineOrders, AWriteIsNeverRetriedWhateverItsEnd) {
         EXPECT_TRUE(rig.end().sent);
         EXPECT_EQ(rig.writes().size(), 1U) << static_cast<int>(how);
     }
+}
+
+TEST(EngineOrders, AWriteAGatewayForwardedKeepsItsConnection) {
+    // R-19 (D-182): TIMEOUT NO_RESPONSE, sent once, and the stream intact:
+    // no close, no reconnect. The device executed it, as a forwarded write
+    // may have been.
+    Rig rig;
+    rig.start();
+    const std::size_t connects = rig.transport.connect_times().size();
+    rig.bus.script_writes(1, {{WriteAnswer::TARGET_SILENT, 0}});
+    rig.engine.add_order(rig.order(1, 0, 0x55));
+    rig.run_until(3 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE));
+    EXPECT_TRUE(rig.end().sent);
+    EXPECT_EQ(rig.writes().size(), 1U);
+    EXPECT_EQ(rig.engine.counts().own_closes, 0U);
+    EXPECT_EQ(rig.transport.connect_times().size(), connects);
+    EXPECT_EQ(rig.bus.value(1, 0, TARGET), 0x55U);
 }
 
 // --- The refusal at execution (D-180) ------------------------------------

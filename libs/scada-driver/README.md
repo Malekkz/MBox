@@ -116,25 +116,33 @@ The command thread (D-151) runs when the configuration names sources
 - A request that fails a check is answered at once.
 - One that passes is an order to its channel's worker, at most
   `max_pending_writes` per channel; beyond that it is answered BUSY.
-- Until slice 6b-2 the worker answers every order REJECTED NOT_SUPPORTED,
-  and nothing is sent to the device. The channel engine can already
-  execute an order (D-180): it sends the output's list of writes in order,
-  each once, with nothing to the unit in between, after checking that the
-  device is RUNNING with the epoch check 8 read and that the request has
-  not expired. A write that may still arrive closes a TCP connection
-  before its result is posted; on a serial line the late bytes are
-  discarded and the line's quiet time kept. A write's answer counts as a
-  valid answer, and its time-out toward the device's demotion, as a
-  read's do.
+- The worker executes the order (D-180, D-181): it sends the output's list
+  of writes in order, each once, with nothing to the unit in between,
+  after checking that the device is RUNNING with the epoch check 8 read
+  and that the request has not expired, and posts its result. A READ_NOW
+  is answered REJECTED NOT_SUPPORTED until slice 6b-3. A write that may
+  still arrive closes a TCP connection before its result is posted; on a
+  serial line the late bytes are discarded and the line's quiet time
+  kept. A write's answer counts as a valid answer, and its time-out
+  toward the device's demotion, as a read's do.
+- From a write's first byte to its answer or deadline, the stop does not
+  abandon it and a close of the connection is a reset (SO_LINGER 0). At
+  the stop, an order not started is answered ABORTED NOT_STARTED and never
+  sent; an order being executed completes, a list's later writes
+  included, and its result is answered before the process detaches (DI
+  10). Only an order whose outcome cannot be posted within the stop's
+  budget (2 s) stays unanswered (9.3); the budget must cover the longest
+  write deadline (#105).
 - A write that was sent, whatever its result, may have executed: the rate's
-  reference waits for its readback and is not reset.
+  reference waits for its readback and is not reset. A readback is fresh
+  when the target was updated after the write's last step was sent.
 - A result its queue refuses as full is posted again until its request
   expires, then counted in `sys.proc.<process>.answers_dropped`.
 - The rate's reference of an output is kept while one of its orders is in
   flight, and after an executed write until the target reads the value the
   device holds (the raw value sent, through the point's scaling): a
   readback that has not caught up is not a change from outside. Only a
-  readback updated after the write's outcome decides: its value confirms
+  readback updated after the write's last step decides: its value confirms
   the reference, any other resets it. Without one, the wait ends after the
   target's `max_age`, or its poll period plus (retries + 1) time-outs; then
   any readback decides. A READ_NOW leaves it alone.
@@ -334,7 +342,10 @@ scada-drv-test --help
 ```
 
 `scada-drv-test` stops on SIGTERM or SIGINT with status 0 within the stop
-budget of 2 s (a read in flight is given up), ends with 4 on a stall (2.6)
+budget (a read in flight is given up; a write sent, and the rest of its
+list, completes): 2 s plus, per channel, the longest write list of each
+unit summed, each list's whole wait, logged as
+`STOP_BUDGET_MS` in `driver-running` (D-181). It ends with 4 on a stall (2.6)
 or a worker that did not stop within the budget, 1 when it cannot start or
 the generation retires (the reason on standard error), 2 on a bad command
 line, 3 when a protocol call ran on the wrong thread. SIGHUP is ignored

@@ -78,10 +78,11 @@ struct RateReference {
     TagValue expected{};
     std::uint64_t epoch = 0;      // the device's (DeviceView)
     std::uint64_t mode_bits = 0;  // the mode tag's value
-    // A write of it was executed (sent, answered OK) at `outcome_ns`
-    // (monotonic, when the command thread read the outcome) and no fresh
-    // readback has come since (reviews M3, NB1, NB2). A readback is fresh
-    // when the target was updated after `outcome_ns`: equal to `expected`
+    // A write of it may have executed (something of it was sent), its last
+    // step sent at `outcome_ns` (CLOCK_MONOTONIC; the committee's Q4,
+    // D-181), and no fresh readback has come since (reviews M3, NB1, NB2).
+    // A readback is fresh when the target was updated after `outcome_ns`,
+    // strictly: equal to `expected`
     // confirms, any other value is a change from outside. With none, the
     // mark ends at `unconfirmed_until_ns`, the fallback: the target's
     // `max_age` after the outcome, or with none its poll period plus
@@ -191,16 +192,30 @@ public:
     // whose request expired before `now_ns`.
     void retry(std::int64_t now_ns) noexcept;
 
-    // The stop (D-151): the outcomes the workers posted already end their
-    // orders as `collect` does; every order still in flight, none of
-    // which was sent before slice 6b, is answered ABORTED NOT_STARTED
-    // (8.8; the request was taken and not started, 9.2 step 2), its
-    // reservation released; then each result held for a retry is posted
-    // once. Every post is made once: a refusal, FULL included, is counted
-    // in `answers_dropped`. Nothing waits. An outcome after it is ignored,
-    // and no order is taken after it. From 6b an order whose first byte
-    // may be on the wire stays unanswered, as 9.3 allows.
+    // The stop's first part (DI 10 steps 2 and 3; D-151, D-181): the
+    // outcomes the workers posted already end their orders as `collect`
+    // does; every order still queued is claimed for the stop, never sent,
+    // and answered ABORTED NOT_STARTED (8.8; the request was taken and not
+    // started, 9.2 step 2), its reservation released. An order a worker
+    // claimed first is being executed: it stays in flight, and `collect`
+    // answers its outcome, a full result queue retried until its expiry.
+    // The command thread takes no request after it. Nothing waits.
+    void stop_taking(std::int64_t now_ns, std::int64_t wall_ns) noexcept;
+
+    // The end of the stop, once the workers are stopped (or the stop's
+    // budget is spent): `stop_taking`, then an order still in flight, whose
+    // worker could not post its outcome in time, stays unanswered, as 9.3
+    // allows, its reservation counted; then each result held for a retry
+    // is posted once. Every post is made once: a refusal, FULL included,
+    // is counted in `answers_dropped`. Nothing waits. An outcome after it
+    // is ignored.
     void abandon(std::int64_t now_ns, std::int64_t wall_ns) noexcept;
+
+    // Orders the stop left unanswered: their worker did not post them in
+    // time.
+    [[nodiscard]] std::size_t unanswered() const noexcept {
+        return unanswered_;
+    }
 
     // Results posted since the last call (for `scada_tag_notify`); clears.
     [[nodiscard]] bool take_posted() noexcept {
@@ -228,9 +243,13 @@ private:
         bool used = false;
         std::size_t source = 0;
         std::uint64_t request_id = 0;
+        std::uint64_t ticket = 0;  // its dispatch's (D-181)
         std::int64_t expiry_ns = 0;
         TargetRef target{};
         std::uint32_t output = NO_OUTPUT;
+        // Its claim cell in its channel's link, and the cell's sequence.
+        std::uint32_t cell = 0;
+        std::uint64_t sequence = 0;
         WriteLimiter* limiter = nullptr;  // the reservation's, if any
     };
     // A request's target as resolved: what the checks take, its output
@@ -271,21 +290,25 @@ private:
         dropped_.fetch_add(1, std::memory_order_relaxed);
     }
     // Hands the order of a request that passed checks 2 to 9 to its
-    // worker (check 10); false when its ring is full.
+    // worker (check 10), with a new dispatch ticket and the device's
+    // `epoch` that check 8 read; false when its ring is full.
     // `output`: the one the order writes, NO_OUTPUT for none.
     [[nodiscard]] bool dispatch(std::size_t source,
                                 const scada_write_request& request,
                                 const TargetRef& target, std::uint32_t output,
+                                std::uint64_t epoch,
                                 const CheckOutcome& outcome,
                                 WriteLimiter* limiter) noexcept;
     void end(const Outcome& outcome, std::int64_t now_ns,
              std::int64_t wall_ns) noexcept;
     // The order of `slot` is over at `now_ns`: one fewer in flight for its
     // output. A write of which something was `sent`, whatever its status,
-    // may have executed: it marks the reference until a fresh readback or
-    // its fallback; one of which nothing was sent resets it when nothing
-    // else holds it (D-151, reviews M3, NB1, NB2; D-180).
-    void settle(const Slot& slot, bool sent, std::int64_t now_ns) noexcept;
+    // may have executed: it marks the reference until a readback updated
+    // after `last_sent_ns` or its fallback; one of which nothing was sent
+    // resets it when nothing else holds it (D-151, reviews M3, NB1, NB2;
+    // D-180, D-181).
+    void settle(const Slot& slot, bool sent, std::int64_t last_sent_ns,
+                std::int64_t now_ns) noexcept;
 
     const CompiledConfig* config_;
     std::vector<OrderLink*> links_;
@@ -302,6 +325,8 @@ private:
     std::vector<std::uint32_t> free_;  // free slots; reserved to their count
     std::vector<Retry> retries_;       // reserved to RETRY_CAPACITY
     std::atomic<std::uint64_t> dropped_{0};
+    std::uint64_t last_ticket_ = 0;  // the last dispatch's (D-181)
+    std::size_t unanswered_ = 0;
     bool posted_ = false;
     bool abandoning_ = false;  // the stop: no result is held any more
 };

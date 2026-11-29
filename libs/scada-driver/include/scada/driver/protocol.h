@@ -62,8 +62,13 @@ struct DecodeResult {
         DEVICE_INVALID,  // read: the device cannot serve the values now (5.2,
                          // 4)
         BUSY,            // read or write: busy, not executed
-        UNREACHABLE,     // read or write: a gateway cannot reach this unit;
-                         // counts toward that unit's demotion only (7.4)
+        UNREACHABLE,     // read or write: a gateway cannot reach this unit
+                         // and did not forward the request; counts toward
+                         // that unit's demotion only (7.4)
+        TARGET_SILENT,   // read or write: a gateway forwarded the request
+                         // and this unit did not answer (Modbus 0x0B); on
+                         // a read as UNREACHABLE; a write may have been
+                         // carried out (8.8, R-19; D-182)
         WRITE_OK,        // write: accepted
         REFUSED,         // write: refused; `reason` of 8.8 and `raw`
         BROKEN           // a complete frame whose content is not valid; samples

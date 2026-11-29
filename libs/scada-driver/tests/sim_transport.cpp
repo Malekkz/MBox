@@ -53,6 +53,7 @@ void SimTransport::close(bool abortive) noexcept {
 }
 
 IoStatus SimTransport::send(std::span<const std::byte> frame) noexcept {
+    sends_.emplace_back(wake(), abortive_);
     if (!open_ || peer_closed_) {
         return IoStatus::CLOSED;
     }

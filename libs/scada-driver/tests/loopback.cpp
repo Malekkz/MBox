@@ -119,12 +119,14 @@ std::vector<std::byte> SimBus::answer(std::span<const std::byte> request,
         return out;
     }
     if (now_fault == Fault::BUSY || now_fault == Fault::UNREACHABLE ||
-        now_fault == Fault::ABSENT) {
+        now_fault == Fault::ABSENT || now_fault == Fault::TARGET_SILENT) {
         AnswerStatus status = AnswerStatus::ABSENT;
         if (now_fault == Fault::BUSY) {
             status = AnswerStatus::BUSY;
         } else if (now_fault == Fault::UNREACHABLE) {
             status = AnswerStatus::UNREACHABLE;
+        } else if (now_fault == Fault::TARGET_SILENT) {
+            status = AnswerStatus::TARGET_SILENT;
         }
         append(out, static_cast<std::uint8_t>(status), 1);
         append(out, 0, 2);
@@ -192,6 +194,9 @@ std::vector<std::byte> SimBus::answer_write(std::span<const std::byte> request,
         case Fault::GARBAGE:
             how = WriteAnswer::GARBAGE;
             break;
+        case Fault::TARGET_SILENT:
+            how = WriteAnswer::TARGET_SILENT;
+            break;
         case Fault::NONE:
         case Fault::ABSENT:
             break;
@@ -204,8 +209,13 @@ std::vector<std::byte> SimBus::answer_write(std::span<const std::byte> request,
     append(out, unit_id, 1);
     AnswerStatus status = AnswerStatus::OK;
     std::uint16_t field = count;
+    if (how == WriteAnswer::TARGET_SILENT) {
+        status = AnswerStatus::TARGET_SILENT;
+        field = 0;
+    }
     switch (how) {
         case WriteAnswer::OK:
+        case WriteAnswer::TARGET_SILENT:
             for (std::uint32_t index = 0; index < count; ++index) {
                 registers_[Key{key_of(unit_id, space), first + index}] =
                     static_cast<std::uint16_t>(get(

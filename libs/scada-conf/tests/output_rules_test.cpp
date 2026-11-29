@@ -59,6 +59,8 @@ constexpr std::string_view METER =
     "holding, register: 72, bit: 3 } }\n"
     "  - { name: din, access: rw, storage: volatile, address: { table: "
     "discrete, register: 73 } }\n"
+    "  - { name: fld, access: rw, storage: volatile, address: { table: "
+    "holding, register: 74, type: uint16, field: [4, 4] } }\n"
     "  - { name: label, access: wo, storage: volatile, address: { table: "
     "holding, register: 80, type: string, length: 2, write: { mask: 0x0001 "
     "} } }\n"
@@ -444,7 +446,8 @@ TEST(OutputRules, AreasAndTheirPanels) {
 // --- The rulings of D-124 -----------------------------------------------
 
 // CF-708 (ruling Q3): the shapes no write carries; a bit with
-// `write.mask` is written.
+// `write.mask` is written. A single on a bit or field without an encoding
+// is never configured (the lead's ruling on PR 214; D-181).
 TEST(OutputRules, ShapesTheProtocolCannotWrite) {
     EXPECT_EQ(
         errors_with_interlock(
@@ -454,7 +457,8 @@ TEST(OutputRules, ShapesTheProtocolCannotWrite) {
             "  - { name: ps1.d, area: ps1, kind: single, target: "
             "ps1.io.button, "
             "no_feedback: true, interlocks: [ps1.ok], safe_state: off }\n" +
-            output("ps1.e", "single", "ps1.m1.reset")),
+            output("ps1.e", "single", "ps1.m1.reset") +
+            output("ps1.f", "single", "ps1.m1.fld")),
         (Lines{"outputs/ps1.yaml:4:55: error CF-708: output \"ps1.a\": the "
                "protocol cannot write raw type mod10k",
                "outputs/ps1.yaml:5:53: error CF-708: output \"ps1.b\": the "
@@ -463,7 +467,11 @@ TEST(OutputRules, ShapesTheProtocolCannotWrite) {
                "protocol cannot write table discrete without write.on or "
                "write.off",
                "outputs/ps1.yaml:7:53: error CF-708: output \"ps1.d\": the "
-               "protocol cannot write an input line"}));
+               "protocol cannot write an input line",
+               // A field reads as a number: a single on it is refused by
+               // the kind (the lead's ruling on PR 214, D-181).
+               "outputs/ps1.yaml:9:53: error CF-702: output \"ps1.f\": "
+               "target \"ps1.m1.fld\" is not a writable point"}));
 }
 
 // CF-702 (rule (g)): the kind fits the target's type.

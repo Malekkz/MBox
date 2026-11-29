@@ -101,6 +101,9 @@ public:
     [[nodiscard]] int poll_fd() const noexcept override { return fd_.get(); }
     [[nodiscard]] bool closed_by_peer() noexcept override;
     IoStatus send(std::span<const std::byte> frame) noexcept override;
+    // SO_LINGER 0 while `abortive` (a reset at any close), cleared after
+    // (D-181).
+    void abort_on_close(bool abortive) noexcept override;
     IoStatus receive(std::span<std::byte> into, std::int64_t deadline_ns,
                      std::size_t& received) noexcept override;
     bool discard_input() noexcept override;

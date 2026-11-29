@@ -1284,6 +1284,21 @@ Choice Scheduler::take(std::int64_t now_ns) noexcept {
     return Choice{.kind = Choice::Kind::WAIT, .wake_ns = wake};
 }
 
+Choice Scheduler::take_started(std::int64_t now_ns) noexcept {
+    undo_.valid = false;
+    std::int64_t wake = NEVER;
+    Choice out;
+    // An order of several steps is exclusive (`choose_order`): those are
+    // the orders in progress.
+    if (choose_exclusive_step(now_ns, out, wake)) {
+        return out;
+    }
+    if (wake == NEVER) {
+        return Choice{.kind = Choice::Kind::IDLE};
+    }
+    return Choice{.kind = Choice::Kind::WAIT, .wake_ns = wake};
+}
+
 std::optional<std::uint64_t> Scheduler::not_sent() noexcept {
     if (!undo_.valid) {
         return std::nullopt;

@@ -228,6 +228,24 @@ struct CheckOutcome {
                                          CommandReads& reads,
                                          std::int64_t now_ns) noexcept;
 
+// What an order of `output` sends for a request that passed check 4 with
+// `requested` (and, for a setpoint, its conversion `converted`; DI 8.3,
+// 8.4; D-180, D-181): the list, and the raw value its VALUE steps carry.
+// A setpoint: `value`, with the converted raw value. A single: `on` for
+// true and `off` for false when the output has either list, otherwise
+// `value` carrying 1 or 0 in one bit. A double: `on` for 2 (closed), `off`
+// for 1 (open). A step: `on` to raise (+1), `off` to lower (-1). A pulse
+// and a trigger: `on`. Their lists carry fixed patterns; a list the output
+// does not have is refused NOT_SUPPORTED when the worker takes the order.
+struct OrderChoice {
+    OrderList list = OrderList::VALUE;
+    std::uint64_t pattern = 0;
+    std::uint8_t width = 0;
+};
+[[nodiscard]] OrderChoice order_choice(const CompiledOutput& output,
+                                       const TagValue& requested,
+                                       const RawValue& converted) noexcept;
+
 }  // namespace scada::driver
 
 #endif  // SCADA_DRIVER_COMMAND_CHECK_H
