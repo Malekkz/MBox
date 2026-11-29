@@ -405,15 +405,28 @@ TEST(CommandCore, AReferenceThatNoLongerHoldsIsDroppedForGood) {
     EXPECT_EQ(rig.core.in_flight(), 1U);
 }
 
-TEST(CommandCore, AWriteRefusedByTheDeviceResetsTheReference) {
-    Rig rig(2);
-    rated(rig);
-    rig.core.take(0, automatic(50.0), NOW, WALL);
-    ASSERT_TRUE(
-        rig.answer_next(true, SCADA_RESULT_REJECTED, Reason::DEVICE_FAULT));
-    rig.core.collect(NOW, WALL);
-    rig.core.take(0, automatic(50.5), NOW + (SECOND / 100), WALL);
-    EXPECT_EQ(rig.core.in_flight(), 1U);
+TEST(CommandCore, AWriteSentAndNotAcceptedMayHaveExecuted) {
+    // D-180 (the committee on 6b, MUST 5): an outcome of which something
+    // was sent, refused, timed out or PARTIAL, may have executed. It waits
+    // for its readback as an OK does and never resets the reference to the
+    // value before: 50.5 10 ms after 50 is a step of 0.5 from the 50 (0.1
+    // allowed), not from the GOOD 50 by the first-write rule (10).
+    const std::array<std::pair<std::uint8_t, Reason>, 3> ends{{
+        {SCADA_RESULT_DEVICE_ERROR, Reason::DEVICE_FAULT},
+        {SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE},
+        {SCADA_RESULT_DEVICE_ERROR, Reason::PARTIAL},
+    }};
+    for (const auto& [status, reason] : ends) {
+        Rig rig(2);
+        rated(rig);
+        rig.core.take(0, automatic(50.0), NOW, WALL);
+        ASSERT_TRUE(rig.answer_next(true, status, reason));
+        rig.core.collect(NOW, WALL);
+        rig.core.take(0, automatic(50.5), NOW + (SECOND / 100), WALL);
+        EXPECT_EQ(rig.core.in_flight(), 0U) << static_cast<int>(reason);
+        EXPECT_EQ(rig.results.posted.back().second.protocol_error,
+                  code_of(Reason::INVALID_VALUE));
+    }
 }
 
 TEST(CommandCore, AnExecutedWriteKeepsTheReference) {

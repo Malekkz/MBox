@@ -23,7 +23,12 @@ namespace {
 constexpr unsigned BYTE_BITS = 8;
 constexpr std::uint64_t BYTE_MASK = 0xFFU;
 constexpr unsigned UNIT_BITS = 16;
+constexpr std::uint64_t UNIT_MASK = 0xFFFFU;
 constexpr std::uint8_t READ = 'R';
+constexpr std::uint8_t WRITE = 'W';
+constexpr std::uint16_t REJECTED_FIRST = 10;  // UNKNOWN_TARGET (8.8)
+constexpr std::uint16_t REJECTED_LAST = 28;   // SELECTED (8.8)
+constexpr std::uint16_t DEVICE_FAULT = 31;    // 8.8
 constexpr std::uint32_t TID_MASK = 0xFFFFU;
 constexpr std::size_t TID_AT = 0;
 constexpr std::size_t UNIT_AT = 2;
@@ -52,7 +57,70 @@ std::uint64_t get(std::span<const std::byte> bytes, std::size_t offset,
     return value;
 }
 
+// A write: the request and the units of its value, high unit first.
+EncodeResult encode_write(const TestDevice& unit, ChannelState& channel,
+                          const Request& request, Attempt& attempt,
+                          TxBuffer& out) noexcept {
+    const std::size_t length = REQUEST_BYTES + (2 * request.count);
+    // A value wider than the step's units cannot be written whole (the
+    // review of PR 210): the unit's size is the protocol's to know.
+    if (request.count == 0 || request.count > MAX_POINT_UNITS ||
+        out.bytes.size() < length ||
+        attempt.write_width > UNIT_BITS * request.count) {
+        return EncodeResult{};
+    }
+    attempt.transaction_id = channel.take_transaction_id() & TID_MASK;
+    put(out.bytes, TID_AT, attempt.transaction_id, 2);
+    put(out.bytes, UNIT_AT, unit.unit_id, 1);
+    put(out.bytes, KIND_AT, WRITE, 1);
+    put(out.bytes, SPACE_AT, request.space, 1);
+    put(out.bytes, FIRST_AT, request.first, 4);
+    put(out.bytes, COUNT_AT, request.count, 2);
+    for (std::uint64_t index = 0; index < request.count; ++index) {
+        const std::uint64_t shift = UNIT_BITS * (request.count - 1 - index);
+        put(out.bytes, REQUEST_BYTES + (2 * index),
+            (attempt.write_pattern >> shift) & UNIT_MASK, 2);
+    }
+    return EncodeResult{.kind = EncodeResult::Kind::OK,
+                        .length = length,
+                        .expected_max = ANSWER_HEADER_BYTES};
+}
+
+// The outcome of a write from its answer.
+DecodeResult decode_write(std::span<const std::byte> frame) noexcept {
+    using Kind = DecodeResult::Kind;
+    if (frame.size() != ANSWER_HEADER_BYTES) {
+        return DecodeResult{.kind = Kind::BROKEN};
+    }
+    const auto code =
+        static_cast<std::uint16_t>(get(frame, ANSWER_COUNT_AT, 2));
+    switch (static_cast<AnswerStatus>(get(frame, STATUS_AT, 1))) {
+        case AnswerStatus::OK:
+            return DecodeResult{.kind = Kind::WRITE_OK};
+        case AnswerStatus::BUSY:
+            return DecodeResult{.kind = Kind::BUSY};
+        case AnswerStatus::UNREACHABLE:
+            return DecodeResult{.kind = Kind::UNREACHABLE};
+        case AnswerStatus::REFUSED:
+            return DecodeResult{
+                .kind = Kind::REFUSED,
+                .reason = code >= REJECTED_FIRST && code <= REJECTED_LAST
+                              ? code
+                              : DEVICE_FAULT,
+                .raw = code};
+        default:
+            return DecodeResult{.kind = Kind::BROKEN};
+    }
+}
+
 }  // namespace
+
+std::size_t request_length(std::span<const std::byte> header) noexcept {
+    if (header.size() < REQUEST_BYTES || header[KIND_AT] != WRITE_KIND) {
+        return REQUEST_BYTES;
+    }
+    return REQUEST_BYTES + (2 * get(header, COUNT_AT, 2));
+}
 
 Status TestProtocol::configure(const DriverConfig& /*config*/,
                                CompiledConfig& /*out*/,
@@ -127,13 +195,14 @@ EncodeResult TestProtocol::encode(const CompiledDevice& device,
                                   ChannelState& channel, const Request& request,
                                   Attempt& attempt,
                                   TxBuffer& out) const noexcept {
-    // The test protocol reads only: a write cannot be encoded.
-    if (request.kind != Request::Kind::READ ||
-        out.bytes.size() < REQUEST_BYTES || request.count == 0 ||
+    const auto& unit = protocol_data<TestDevice>(*device.protocol);
+    if (request.kind == Request::Kind::WRITE) {
+        return encode_write(unit, channel, request, attempt, out);
+    }
+    if (out.bytes.size() < REQUEST_BYTES || request.count == 0 ||
         request.count > MAX_UNITS) {
         return EncodeResult{};
     }
-    const auto& unit = protocol_data<TestDevice>(*device.protocol);
     attempt.transaction_id = channel.take_transaction_id() & TID_MASK;
     put(out.bytes, TID_AT, attempt.transaction_id, 2);
     put(out.bytes, UNIT_AT, unit.unit_id, 1);
@@ -157,17 +226,24 @@ FrameState TestProtocol::frame_state(
     const std::uint64_t status = get(received, STATUS_AT, 1);
     const std::uint64_t count = get(received, ANSWER_COUNT_AT, 2);
     const bool answered = status == static_cast<std::uint8_t>(AnswerStatus::OK);
-    if (count > MAX_UNITS) {
+    const bool write = request.kind == Request::Kind::WRITE;
+    const bool refused =
+        status == static_cast<std::uint8_t>(AnswerStatus::REFUSED);
+    if (count > MAX_UNITS && !(write && refused)) {
         return FrameState{.kind = FrameState::Kind::BROKEN};
     }
-    const std::size_t length = ANSWER_HEADER_BYTES + (2 * count);
+    // A write's answer carries no data; a refusal's count is its code.
+    const std::size_t length = write || refused
+                                   ? ANSWER_HEADER_BYTES
+                                   : ANSWER_HEADER_BYTES + (2 * count);
     // Another unit's frame, or an earlier request's: stale, dropped, and the
     // request waits on (the lead's ruling on D-12).
     const bool other =
         get(received, UNIT_AT, 1) != request.unit_id ||
         get(received, TID_AT, 2) != (attempt.transaction_id & TID_MASK);
-    if (!other &&
-        ((answered && count != request.count) || (!answered && count != 0))) {
+    if (!other && (refused ? !write
+                           : (answered && count != request.count) ||
+                                 (!answered && count != 0))) {
         return FrameState{.kind = FrameState::Kind::BROKEN};
     }
     if (received.size() < length) {
@@ -190,6 +266,9 @@ DecodeResult TestProtocol::decode(const CompiledDevice& device,
     if (frame.size() < ANSWER_HEADER_BYTES) {
         return DecodeResult{.kind = Kind::BROKEN};
     }
+    if (request.kind == Request::Kind::WRITE) {
+        return decode_write(frame);
+    }
     switch (static_cast<AnswerStatus>(get(frame, STATUS_AT, 1))) {
         case AnswerStatus::OK:
             break;
@@ -203,6 +282,7 @@ DecodeResult TestProtocol::decode(const CompiledDevice& device,
             return DecodeResult{.kind = Kind::ABSENT};
         case AnswerStatus::UNREACHABLE:
             return DecodeResult{.kind = Kind::UNREACHABLE};
+        case AnswerStatus::REFUSED:
         default:
             return DecodeResult{.kind = Kind::BROKEN};
     }
