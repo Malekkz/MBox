@@ -2,7 +2,7 @@
 
 #include "layout.h"
 #include "resolved_tag_set.h"
-#include "sha256.h"
+#include "scada/common/sha256.h"
 
 #include "scada/common/result.h"
 #include "scada/common/status.h"

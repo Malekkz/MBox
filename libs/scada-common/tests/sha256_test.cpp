@@ -1,7 +1,7 @@
 // Unit tests for SHA-256, against the test vectors of the standard
 // (FIPS 180-4 and the NIST example values).
 
-#include "sha256.h"
+#include "scada/common/sha256.h"
 
 #include <gtest/gtest.h>
 
@@ -15,7 +15,7 @@
 
 namespace {
 
-using namespace scada::tag;
+using namespace scada;
 
 std::vector<std::uint8_t> bytes_of(std::string_view text) {
     std::vector<std::uint8_t> bytes;

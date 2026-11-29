@@ -9,6 +9,7 @@ scada_add_test(scada-common-unit-test KIND unit
     mapped_region_test.cpp
     realtime_test.cpp
     result_test.cpp
+    sha256_test.cpp
     status_test.cpp
   DEPENDS scada::common)
 # log_internal.h: helpers that are not part of the public interface.
