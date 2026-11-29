@@ -121,7 +121,11 @@ The command thread (D-151) runs when the configuration names sources
   execute an order (D-180): it sends the output's list of writes in order,
   each once, with nothing to the unit in between, after checking that the
   device is RUNNING with the epoch check 8 read and that the request has
-  not expired. A write that may still arrive closes a TCP connection.
+  not expired. A write that may still arrive closes a TCP connection
+  before its result is posted; on a serial line the late bytes are
+  discarded and the line's quiet time kept. A write's answer counts as a
+  valid answer, and its time-out toward the device's demotion, as a
+  read's do.
 - A write that was sent, whatever its result, may have executed: the rate's
   reference waits for its readback and is not reset.
 - A result its queue refuses as full is posted again until its request
