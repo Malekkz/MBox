@@ -19,14 +19,14 @@
 
 namespace scada::conf {
 
-// Finds the uid of a user.
+// Finds the uid of a user. Not copied: a `Users` refers to one.
 class UidLookup {
 public:
     UidLookup() = default;
-    UidLookup(const UidLookup&) = default;
-    UidLookup& operator=(const UidLookup&) = default;
-    UidLookup(UidLookup&&) = default;
-    UidLookup& operator=(UidLookup&&) = default;
+    UidLookup(const UidLookup&) = delete;
+    UidLookup& operator=(const UidLookup&) = delete;
+    UidLookup(UidLookup&&) = delete;
+    UidLookup& operator=(UidLookup&&) = delete;
     virtual ~UidLookup() = default;
 
     // The uid of `user`; nothing when there is no such user (CF-1005); an
@@ -74,6 +74,8 @@ public:
     [[nodiscard]] static Users on_unit(const UidLookup& lookup) noexcept {
         return Users(&lookup);
     }
+    // A temporary lookup would be gone before the validation used it.
+    static Users on_unit(const UidLookup&& lookup) = delete;
 
     // No unit: every check of stage 6 runs but the uid lookup (CF-1005). The
     // processes get placeholder uids, distinct, never 0 and at most

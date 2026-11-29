@@ -3,7 +3,7 @@
 
 // SHA-256 (FIPS 180-4). It identifies a tag-set definition
 // (`GlobalHeader.config_hash`) and makes the short names of configuration
-// (configuration schemas contract 12.1); it is not used to protect a secret
+// (configuration schemas contract 12.3); it is not used to protect a secret
 // or to authenticate anything.
 
 #include <array>

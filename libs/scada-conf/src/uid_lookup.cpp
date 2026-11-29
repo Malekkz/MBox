@@ -10,6 +10,7 @@
 #include <pwd.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -19,25 +20,6 @@
 #include <vector>
 
 namespace scada::conf {
-
-namespace {
-
-// The buffer of `getpwnam_r` when the C library gives no size, and the most
-// it grows to on ERANGE.
-constexpr std::size_t DEFAULT_BUFFER_BYTES = std::size_t{16} * 1024;
-constexpr std::size_t MAX_BUFFER_BYTES = std::size_t{1024} * 1024;
-
-[[nodiscard]] std::size_t first_buffer_size() {
-    const long size = ::sysconf(_SC_GETPW_R_SIZE_MAX);
-    if (size <= 0) {
-        return DEFAULT_BUFFER_BYTES;
-    }
-    const auto bytes = static_cast<unsigned long>(size);
-    return bytes > MAX_BUFFER_BYTES ? MAX_BUFFER_BYTES
-                                    : static_cast<std::size_t>(bytes);
-}
-
-}  // namespace
 
 LookupAnswer lookup_answer(int error) noexcept {
     // The errors `getpwnam_r` may give for a name it does not know (its
@@ -56,15 +38,34 @@ Status lookup_failure(int error) {
     return {StatusCode::IO_ERROR, "cannot read the user database"};
 }
 
-Result<std::optional<std::uint32_t>> SystemUidLookup::uid_of(
-    std::string_view user) const {
+UserDatabase system_user_database() {
+    return UserDatabase{
+        .get_by_name =
+            [](const char* name, passwd* entry, char* buffer, std::size_t size,
+               passwd** found) {
+                return ::getpwnam_r(name, entry, buffer, size, found);
+            },
+        .buffer_size = [] { return ::sysconf(_SC_GETPW_R_SIZE_MAX); }};
+}
+
+std::size_t first_buffer_size(long size) noexcept {
+    if (size <= 0) {
+        return DEFAULT_BUFFER_BYTES;
+    }
+    const auto bytes = static_cast<unsigned long>(size);
+    return bytes > MAX_BUFFER_BYTES ? MAX_BUFFER_BYTES
+                                    : static_cast<std::size_t>(bytes);
+}
+
+Result<std::optional<std::uint32_t>> look_up_uid(const UserDatabase& database,
+                                                 std::string_view user) {
     const std::string name(user);
-    std::vector<char> buffer(first_buffer_size());
+    std::vector<char> buffer(first_buffer_size(database.buffer_size()));
     for (;;) {
         passwd entry{};
         passwd* found = nullptr;
-        const int error = ::getpwnam_r(name.c_str(), &entry, buffer.data(),
-                                       buffer.size(), &found);
+        const int error = database.get_by_name(
+            name.c_str(), &entry, buffer.data(), buffer.size(), &found);
         if (error != 0) {
             switch (lookup_answer(error)) {
                 case LookupAnswer::NO_SUCH_USER:
@@ -74,7 +75,8 @@ Result<std::optional<std::uint32_t>> SystemUidLookup::uid_of(
                         return Status(StatusCode::RESOURCE_EXHAUSTED,
                                       "a user's entry is larger than 1 MiB");
                     }
-                    buffer.resize(buffer.size() * 2);
+                    buffer.resize(
+                        std::min(buffer.size() * 2, MAX_BUFFER_BYTES));
                     continue;
                 case LookupAnswer::FAILED:
                     break;
@@ -87,6 +89,11 @@ Result<std::optional<std::uint32_t>> SystemUidLookup::uid_of(
         return std::optional<std::uint32_t>(
             static_cast<std::uint32_t>(entry.pw_uid));
     }
+}
+
+Result<std::optional<std::uint32_t>> SystemUidLookup::uid_of(
+    std::string_view user) const {
+    return look_up_uid(system_user_database(), user);
 }
 
 Result<std::optional<std::uint32_t>> FixedUidLookup::uid_of(

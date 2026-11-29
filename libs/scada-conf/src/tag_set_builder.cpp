@@ -722,6 +722,10 @@ private:
                 ring = *record.ring;
                 place = record.ring_place;
             }
+            if (place.document == nullptr) {
+                // An owner of no channel: `cmd`, a task's, a process's.
+                place = system_place({});
+            }
             check_owner(name, record, ring, place);
             set_.owners.push_back(
                 scada::tag::OwnerDefinition{.name = name,

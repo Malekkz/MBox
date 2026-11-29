@@ -12,8 +12,11 @@
 #include "tag_set_cases.h"
 #include "uid_lookup.h"
 
+#include <pwd.h>
+
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -25,6 +28,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace scada::conf {
 namespace {
@@ -393,6 +397,35 @@ TEST(TagSetBuilder, WhatChangesTheHash) {
     EXPECT_NE(other_unit, base);
 }
 
+// The review of #207 (note): the order of tasks in control/tasks.yaml and
+// of devices in a channel does not change the hash. (The order of
+// channels is that of their files, whose names are the channels'.)
+TEST(TagSetBuilder, TheOrderOfTasksAndDevices) {
+    const auto tree = [](bool reversed) {
+        const std::string first =
+            "  - { name: ps1.m1, template: meter_t, unit_id: 1 }\n";
+        const std::string second =
+            "  - { name: ps1.m2, template: meter_t, unit_id: 2 }\n";
+        const std::string normal = "  normal: { period: 100ms }\n";
+        const std::string slow = "  slow: { period: 1s }\n";
+        return Files{
+            {"templates/meter_t.yaml", std::string(METER)},
+            {"drivers/modbus/line1.yaml",
+             channel(reversed ? second + first : first + second)},
+            {"control/tasks.yaml",
+             "tasks:\n" + (reversed ? slow + normal : normal + slow)},
+            {"tags/site.yaml",
+             "tags:\n"
+             "  - { name: v.a, type: internal, value_type: bool, task: normal "
+             "}\n"
+             "  - { name: v.b, type: internal, value_type: bool, task: slow "
+             "}\n"}};
+    };
+    const std::optional<scada::tag::ConfigHash> written = hash_of(tree(false));
+    ASSERT_TRUE(written.has_value());
+    EXPECT_EQ(hash_of(tree(true)), written);
+}
+
 // A meter template of `points` read points, for the ring sizes.
 std::string meter_of(std::size_t points) {
     std::string text = "template: meter_n\nprotocol: modbus\npoints:\n";
@@ -570,6 +603,126 @@ TEST(TagSetBuilder, TheDefaultTaskMustExist) {
         "tags:\n  - { name: ps1.written, type: internal, value_type: bool }\n";
     EXPECT_EQ(starting_with(built_lines(files), "tag ps1.written"),
               Lines{"tag ps1.written control.main bool"});
+}
+
+// M2 of the review of #207: `io.scan` owns every `scada-io` channel, and
+// takes the largest ring any of them gives, in either order.
+TEST(TagSetBuilder, TheRingOfTheIoScanIsTheLargest) {
+    const auto io_ring = [](std::string_view first, std::string_view second) {
+        Files files{{"templates/io_t.yaml", std::string(IO_TEMPLATE)}};
+        files["drivers/io/local_a.yaml"] =
+            "channel: { name: local_a, backend: gpio, chip: gpiochip0, "
+            "change_ring_capacity: " +
+            std::string(first) +
+            " }\ndevices:\n  - { name: ps1.ioa, template: io_t }\n";
+        files["drivers/io/local_b.yaml"] =
+            "channel: { name: local_b, backend: gpio, chip: gpiochip1, "
+            "change_ring_capacity: " +
+            std::string(second) +
+            " }\ndevices:\n  - { name: ps1.iob, template: io_t }\n";
+        return starting_with(built_lines(files), "owner io.scan");
+    };
+    EXPECT_EQ(io_ring("2048", "4096"), Lines{"owner io.scan of io ring 4096"});
+    EXPECT_EQ(io_ring("4096", "2048"), Lines{"owner io.scan of io ring 4096"});
+}
+
+// M3 of the review of #207: an owner of no channel (a task's here) is
+// refused at system.yaml, never at no place.
+TEST(TagSetBuilder, AnOwnerOfNoChannelIsRefusedAtSystemYaml) {
+    constexpr std::size_t TASK_BYTES = 24;  // "control." and 24: 32 bytes
+    const ShortNamers long_task{
+        .channel = {}, .task = [](std::string_view name) {
+            return name == "normal" ? std::string(TASK_BYTES, 't')
+                                    : std::string(name);
+        }};
+    const Lines errors = errors_on(base_tree(), unit_users(), long_task);
+    const std::string owner = "control." + std::string(TASK_BYTES, 't');
+    EXPECT_EQ(std::ranges::count(errors,
+                                 "system.yaml:1:1: error CF-1004: "
+                                 "name " +
+                                     owner + " is longer than 31 bytes"),
+              1);
+    for (const std::string& line : errors) {
+        EXPECT_TRUE(line.starts_with("system.yaml:")) << line;
+    }
+}
+
+// S5 of the review of #207: a uid above `MAX_UID` is CF-1005 with its
+// reason, not a refusal of the library.
+TEST(TagSetBuilder, AUidAboveTheLargestIsCF1005) {
+    auto users = unit_users();
+    users["scada-api"] = scada::tag::MAX_UID + 1;
+    EXPECT_EQ(errors_on({}, users),
+              Lines{"system.yaml:1:1: error CF-1005: process api: the user "
+                    "scada-api has uid 4294967295"});
+}
+
+// S6: a manual tag's RETAIN_NOW is in the hash and brings CF-1010.
+TEST(TagSetBuilder, AManualTagsRetainNow) {
+    const auto tree = [](std::string_view retain_now, std::string_view check) {
+        Files files = base_tree();
+        files["tags/site.yaml"] =
+            "tags:\n"
+            "  - { name: ps1.sp, type: manual, value_type: float64, area: "
+            "ps1" +
+            std::string(retain_now) +
+            " }\n"
+            "  - { name: ps1.written, type: internal, value_type: bool }\n";
+        files["system.yaml"] = std::string(SYSTEM) + std::string(check);
+        return files;
+    };
+    const std::optional<scada::tag::ConfigHash> plain = hash_of(tree("", ""));
+    const std::optional<scada::tag::ConfigHash> now =
+        hash_of(tree(", retain_now: true", ""));
+    ASSERT_TRUE(plain.has_value());
+    ASSERT_TRUE(now.has_value());
+    EXPECT_NE(plain, now);
+    EXPECT_EQ(starting_with(built_lines(tree(", retain_now: true", "")),
+                            "tag ps1.sp"),
+              Lines{"tag ps1.sp cmd float64 retain retain_now"});
+    EXPECT_EQ(errors_on(tree(", retain_now: true",
+                             "data_plane: { heartbeat_check_ms: 401 }\n")),
+              Lines{"system.yaml:3:35: error CF-1010: heartbeat_check_ms must "
+                    "be at most 400 in a tag set with a retain_now tag"});
+    EXPECT_FALSE(
+        starting_with(built_lines(tree("",
+                                       "data_plane: { heartbeat_check_ms: "
+                                       "401 }\n")),
+                      "tag ps1.sp")
+            .empty());
+}
+
+// S7, S8: a channel without a device has no point, so no command queue of
+// its protocol, and no tag, so no owner; its process still has its own.
+TEST(TagSetBuilder, AChannelWithoutDevices) {
+    const Lines lines = built_lines(
+        {{"drivers/modbus/line1.yaml",
+          "channel:\n  name: line1\n  type: rtu\n"
+          "  device: /dev/serial/by-path/platform-serial1\n  baud: 9600\n"
+          "devices: []\n"}});
+    EXPECT_EQ(starting_with(lines, "owner drv-modbus"),
+              Lines{"owner drv-modbus of drv-modbus ring 1024"});
+    EXPECT_TRUE(starting_with(lines, "queue cmd.").empty());
+    EXPECT_TRUE(starting_with(lines, "queue result.").empty());
+    EXPECT_FALSE(starting_with(built_lines(base_tree()), "queue cmd.modbus.cmd")
+                     .empty());
+}
+
+// S9: each value type reaches the tag set as its tag type.
+TEST(TagSetBuilder, EveryValueType) {
+    Files files = base_tree();
+    files["tags/types.yaml"] =
+        "tags:\n"
+        "  - { name: t.b, type: manual, value_type: bool, area: ps1 }\n"
+        "  - { name: t.i, type: manual, value_type: int64, area: ps1 }\n"
+        "  - { name: t.u, type: manual, value_type: uint64, area: ps1 }\n"
+        "  - { name: t.f, type: manual, value_type: float64, area: ps1 }\n"
+        "  - { name: t.s, type: manual, value_type: string, area: ps1, "
+        "retain: false }\n";
+    EXPECT_EQ(starting_with(built_lines(files), "tag t."),
+              (Lines{"tag t.b cmd bool retain", "tag t.f cmd float64 retain",
+                     "tag t.i cmd int64 retain", "tag t.s cmd string",
+                     "tag t.u cmd uint64 retain"}));
 }
 
 // A tree of `tasks` tasks whose programs each drive an output on Modbus.
@@ -819,6 +972,173 @@ TEST(UidLookup, TheErrorsOfTheUserDatabase) {
     for (const auto& [error, code] : failures) {
         EXPECT_EQ(lookup_failure(error).code(), code) << error;
     }
+}
+
+// A user database for the tests of the lookup (M1 of the review of #207):
+// it answers `answers` in turn, then the entry of `uid`, or no entry when
+// `none`; and keeps the buffer sizes it is given.
+struct FakeDatabase {
+    std::vector<int> answers;
+    long size = -1;
+    bool none = false;
+    std::uint32_t uid = FAKE_UID;
+    std::vector<std::size_t> sizes;
+    std::size_t next = 0;
+
+    static constexpr std::uint32_t FAKE_UID = 1234;
+};
+
+// The calls of `fake`.
+[[nodiscard]] UserDatabase database_of(FakeDatabase& fake) {
+    return UserDatabase{
+        .get_by_name =
+            [&fake](const char* /*name*/, passwd* entry, char* /*buffer*/,
+                    std::size_t buffer_size, passwd** found) {
+                fake.sizes.push_back(buffer_size);
+                if (fake.next < fake.answers.size()) {
+                    return fake.answers.at(fake.next++);
+                }
+                if (fake.none) {
+                    *found = nullptr;
+                    return 0;
+                }
+                entry->pw_uid = fake.uid;
+                *found = entry;
+                return 0;
+            },
+        .buffer_size = [&fake] { return fake.size; }};
+}
+
+// Without a size from the C library the buffer is 16 KiB; a size is used,
+// up to 1 MiB.
+TEST(UidLookup, TheFirstBuffer) {
+    constexpr long GIVEN = 4096;
+    constexpr long HUGE_SIZE = 4L * 1024 * 1024;
+    for (const auto& [size, first] :
+         std::array<std::pair<long, std::size_t>, 4>{
+             {{-1, DEFAULT_BUFFER_BYTES},
+              {0, DEFAULT_BUFFER_BYTES},
+              {GIVEN, std::size_t{GIVEN}},
+              {HUGE_SIZE, MAX_BUFFER_BYTES}}}) {
+        FakeDatabase fake;
+        fake.size = size;
+        const Result<std::optional<std::uint32_t>> uid =
+            look_up_uid(database_of(fake), "scada-cmd");
+        ASSERT_TRUE(uid.ok());
+        EXPECT_EQ(uid.value(),
+                  std::optional<std::uint32_t>(FakeDatabase::FAKE_UID));
+        EXPECT_EQ(fake.sizes, std::vector<std::size_t>{first}) << size;
+    }
+}
+
+// ERANGE doubles the buffer and asks again.
+TEST(UidLookup, ERangeGrowsTheBuffer) {
+    FakeDatabase fake;
+    fake.answers = {ERANGE, ERANGE};
+    const Result<std::optional<std::uint32_t>> uid =
+        look_up_uid(database_of(fake), "scada-cmd");
+    ASSERT_TRUE(uid.ok());
+    EXPECT_EQ(uid.value(),
+              std::optional<std::uint32_t>(FakeDatabase::FAKE_UID));
+    EXPECT_EQ(fake.sizes, (std::vector<std::size_t>{DEFAULT_BUFFER_BYTES,
+                                                    2 * DEFAULT_BUFFER_BYTES,
+                                                    4 * DEFAULT_BUFFER_BYTES}));
+}
+
+// The buffer never passes 1 MiB, from a size that is no power of two too;
+// an entry that does not fit 1 MiB fails the lookup.
+TEST(UidLookup, TheBufferStopsAt1MiB) {
+    constexpr long ODD_SIZE = 1000;
+    constexpr std::size_t ENOUGH = 64;
+    FakeDatabase fake;
+    fake.size = ODD_SIZE;
+    fake.answers.assign(ENOUGH, ERANGE);
+    const Result<std::optional<std::uint32_t>> uid =
+        look_up_uid(database_of(fake), "scada-cmd");
+    ASSERT_FALSE(uid.ok());
+    EXPECT_EQ(uid.status().code(), StatusCode::RESOURCE_EXHAUSTED);
+    ASSERT_FALSE(fake.sizes.empty());
+    EXPECT_EQ(fake.sizes.back(), MAX_BUFFER_BYTES);
+    EXPECT_EQ(std::ranges::count(fake.sizes, MAX_BUFFER_BYTES), 1);
+    EXPECT_LE(std::ranges::max(fake.sizes), MAX_BUFFER_BYTES);
+    // 1,000 bytes doubled ten times, then the cap.
+    EXPECT_EQ(fake.sizes.size(), 12U);
+}
+
+// EIO, EMFILE, ENFILE and ENOMEM fail the lookup.
+TEST(UidLookup, TheErrorsThatFailTheLookup) {
+    for (const auto& [error, code] : std::array<std::pair<int, StatusCode>, 4>{
+             {{EIO, StatusCode::IO_ERROR},
+              {EMFILE, StatusCode::RESOURCE_EXHAUSTED},
+              {ENFILE, StatusCode::RESOURCE_EXHAUSTED},
+              {ENOMEM, StatusCode::RESOURCE_EXHAUSTED}}}) {
+        FakeDatabase fake;
+        fake.answers = {error};
+        const Result<std::optional<std::uint32_t>> uid =
+            look_up_uid(database_of(fake), "scada-cmd");
+        ASSERT_FALSE(uid.ok()) << error;
+        EXPECT_EQ(uid.status().code(), code) << error;
+    }
+}
+
+// No entry, ENOENT, ESRCH, EBADF and EPERM are no such user (CF-1005).
+TEST(UidLookup, TheAnswersOfNoSuchUser) {
+    for (const int error : {ENOENT, ESRCH, EBADF, EPERM}) {
+        FakeDatabase fake;
+        fake.answers = {error};
+        const Result<std::optional<std::uint32_t>> uid =
+            look_up_uid(database_of(fake), "scada-cmd");
+        ASSERT_TRUE(uid.ok()) << error;
+        EXPECT_FALSE(uid.value().has_value()) << error;
+    }
+    FakeDatabase none;
+    none.none = true;
+    const Result<std::optional<std::uint32_t>> uid =
+        look_up_uid(database_of(none), "scada-cmd");
+    ASSERT_TRUE(uid.ok());
+    EXPECT_FALSE(uid.value().has_value());
+}
+
+// The users of `unit_users`, through `look_up_uid`, but for `user`, whose
+// lookup answers `error`.
+class AnsweringLookup final : public UidLookup {
+public:
+    AnsweringLookup(std::string user, int error)
+        : user_(std::move(user)), error_(error) {}
+
+    [[nodiscard]] Result<std::optional<std::uint32_t>> uid_of(
+        std::string_view user) const override {
+        const auto users = unit_users();
+        FakeDatabase fake;
+        if (user == user_) {
+            fake.answers = {error_};
+        } else if (const auto found = users.find(user); found != users.end()) {
+            fake.uid = found->second;
+        } else {
+            fake.none = true;
+        }
+        return look_up_uid(database_of(fake), user);
+    }
+
+private:
+    std::string user_;
+    int error_;
+};
+
+// Through validation: EIO fails it; ENOENT is CF-1005.
+TEST(UidLookup, ThroughValidation) {
+    const AnsweringLookup failing("scada-hist", EIO);
+    const Result<Validation> failed =
+        validated_with({}, Users::on_unit(failing));
+    ASSERT_FALSE(failed.ok());
+    EXPECT_EQ(failed.status().code(), StatusCode::IO_ERROR);
+    const AnsweringLookup missing("scada-hist", ENOENT);
+    const Result<Validation> refused =
+        validated_with({}, Users::on_unit(missing));
+    ASSERT_TRUE(refused.ok());
+    EXPECT_EQ(error_lines(refused.value()),
+              Lines{"system.yaml:1:1: error CF-1005: process hist: the user "
+                    "scada-hist does not exist"});
 }
 
 // The users of this machine: root is uid 0 on every Linux system, and a
