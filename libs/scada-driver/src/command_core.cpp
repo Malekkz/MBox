@@ -336,7 +336,11 @@ void CommandCore::end(const Outcome& outcome, std::int64_t now_ns,
             slot.limiter->release(slot.expiry_ns);
         }
     }
-    settle(slot, outcome.sent && outcome.status == SCADA_RESULT_OK, now_ns);
+    // Sent, whatever its status, it may have executed: an OK, a time-out
+    // after the first byte, a PARTIAL, a refusal after a send. Only a write
+    // of which nothing left resets the reference (the committee on 6b,
+    // MUST 5; D-180).
+    settle(slot, outcome.sent, now_ns);
     answer(slot.source, slot.request_id, slot.expiry_ns,
            Answer{.status = outcome.status,
                   .reason = static_cast<Reason>(outcome.reason),
@@ -344,7 +348,7 @@ void CommandCore::end(const Outcome& outcome, std::int64_t now_ns,
            wall_ns);
 }
 
-void CommandCore::settle(const Slot& slot, bool executed,
+void CommandCore::settle(const Slot& slot, bool sent,
                          std::int64_t now_ns) noexcept {
     if (slot.output == NO_OUTPUT) {
         return;  // a READ_NOW: no output, no reference (review M2)
@@ -359,7 +363,7 @@ void CommandCore::settle(const Slot& slot, bool executed,
     if (!reference) {
         return;
     }
-    if (executed) {
+    if (sent) {
         // The device has it, or soon will: the readback may lag (M3), by
         // a poll, its retries and a busy channel (NB2). Read here, the
         // outcome is no later than this, so a target updated after it was

@@ -58,6 +58,11 @@ struct Attempt {
     std::uint32_t transaction_id = 0;
     Framing framing = Framing::STREAM;
     std::array<std::byte, ATTEMPT_PROTOCOL_BYTES> protocol{};
+    // For a WRITE Request: the raw value this attempt writes, `width` bits
+    // of `pattern` (a step's fixed pattern, or the order's value converted
+    // by 8.4). The framework sets it; 0 bits for a read (D-180).
+    std::uint64_t write_pattern = 0;
+    std::uint8_t write_width = 0;
 };
 
 // A device's mutable protocol state, owned by the framework's Device and

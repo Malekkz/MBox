@@ -55,6 +55,10 @@ struct OrderTicket {
     OrderKind kind = OrderKind::WRITE;
     std::uint32_t steps = 1;  // >= 1
     bool exclusive = false;
+    // A second device whose unit's chains the order drops too: the one that
+    // holds its output's feedback (D-180).
+    // NOLINTNEXTLINE(readability-redundant-member-init): designated initializers may omit it (-Wmissing-field-initializers)
+    std::optional<std::uint32_t> feedback_device{};
 };
 
 // What a device is read for (3.5, 3.6; D-147): nothing (DISABLED,
@@ -85,12 +89,21 @@ struct Choice {
     std::uint64_t order = 0;
     std::uint32_t step = 0;
     std::int64_t wake_ns = std::numeric_limits<std::int64_t>::max();
-    // An ORDER that interrupted a chain of companions (5.5) on its physical
-    // unit: the worker drops what it holds of the chain of `chain_device`,
-    // which publishes nothing and is read again from its first request
-    // (rulings R2, D2).
+    // An ORDER that interrupted chains of companions (5.5), an identity
+    // cycle's included: the chains in progress on its own unit and on the
+    // unit of its output's feedback are dropped (rulings R2, D2; D-180). The
+    // worker drops what it holds of each; none publishes anything, and each
+    // is read again from its first request, so that no value read before a
+    // write is published after it as the readback of its target or its
+    // feedback (#104, the 6b precondition). Chains on other units go on, so
+    // that steady writes starve no other unit. `chain_device` is the first
+    // device whose chain was dropped; `feedback_device` the order's
+    // feedback device, which with `device` says which units
+    // (Scheduler::chain_dropped_on).
     bool chain_dropped = false;
     std::uint32_t chain_device = 0;
+    // NOLINTNEXTLINE(readability-redundant-member-init): designated initializers may omit it (-Wmissing-field-initializers)
+    std::optional<std::uint32_t> feedback_device{};
     // A PROBE that opens one whole normal poll cycle of its device, for a
     // device whose plan has no probe request (the lead's ruling R8): its
     // samples are published as a poll's; the cycle goes on only if the
@@ -137,8 +150,8 @@ public:
     // Chooses the next request at `now_ns` and records it as sent then
     // (6.2): the next step of an exclusive order in progress first, then
     // the steps of other orders and new orders in arrival order (any order
-    // step interrupts a chain of companions open on its unit, which may be
-    // a sibling device's: `Choice::chain_device`; R2), then the next
+    // step interrupts the chains of companions open on its unit and on its
+    // feedback's: `Choice::chain_dropped`; R2, D-180), then the next
     // request of a due poll group, a chain in progress first, then by
     // priority, due time and device order, then a keep-alive (6.5). Nothing
     // is chosen that the pacing of its unit or of the channel does not
@@ -149,6 +162,13 @@ public:
     // (R7). `now_ns` is the monotonic clock: never negative, never going
     // back. Never allocates.
     SCADA_RT Choice take(std::int64_t now_ns) noexcept;
+
+    // True when the order step `choice`, one with `chain_dropped`, dropped
+    // the chain of device `other` if it had one: `other` is on the order's
+    // unit or its feedback's. The worker drops what it holds of exactly
+    // these devices' chains (D-180).
+    SCADA_RT [[nodiscard]] bool chain_dropped_on(
+        const Choice& choice, std::uint32_t other) const noexcept;
 
     // The last choice of `take` was not sent (an order step expired, an
     // encode failed): the pacing is as before it. A poll or keep-alive is
@@ -478,10 +498,16 @@ private:
     void end_order(std::uint32_t device) noexcept;
     static void complete_cycle(GroupState& state, std::int64_t period_ns,
                                std::int64_t now_ns) noexcept;
-    // Drops a chain open on `device`'s unit before an order step; true when
-    // there was one, whose device is `chain_device`.
-    bool drop_unit_chain(std::uint32_t device,
-                         std::uint32_t& chain_device) noexcept;
+    // Drops the chains open on the units of `device` and of `feedback`
+    // before an order step (D-180); true when there was one, the first
+    // one's device in `chain_device`.
+    bool drop_chains(std::uint32_t device,
+                     std::optional<std::uint32_t> feedback,
+                     std::uint32_t& chain_device) noexcept;
+    // True when `other` is on the unit of `device` or of `feedback`.
+    [[nodiscard]] bool on_order_units(
+        std::uint32_t other, std::uint32_t device,
+        std::optional<std::uint32_t> feedback) const noexcept;
     [[nodiscard]] bool polls_allowed(std::uint32_t device) const noexcept;
 
     Choice take_order_step(std::uint32_t device, std::int64_t now_ns) noexcept;
@@ -543,11 +569,12 @@ private:
     void advance_identity(std::uint32_t device, std::size_t index,
                           std::size_t part, bool in_split,
                           std::uint32_t sent) noexcept;
-    // Restarts an identity cycle on `device`'s unit that a chain of it holds,
-    // for an order step (D2): true when one was, its device in
-    // `chain_device`.
-    bool drop_unit_identity(std::uint32_t device,
-                            std::uint32_t& chain_device) noexcept;
+    // Restarts the identity cycles a chain of them holds on the units of
+    // `device` and `feedback`, for an order step (D2, D-180): true when one
+    // was, the first one's device in `chain_device` unless `found`.
+    bool drop_identity_chains(std::uint32_t device,
+                              std::optional<std::uint32_t> feedback, bool found,
+                              std::uint32_t& chain_device) noexcept;
     bool choose_poll(std::int64_t now_ns, Choice& out,
                      std::int64_t& wake) noexcept;
     bool choose_keepalive(std::int64_t now_ns, Choice& out,
