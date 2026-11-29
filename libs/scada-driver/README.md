@@ -95,6 +95,9 @@ nothing.
   GOOD current value 1 s back, and with no GOOD value the request is
   refused. The operator's rate is `scada-cmd`'s.
 - The local panel is in local when its input reads `local_panel.active`.
+- The mode tag, the panel input and a first write's current value must be
+  GOOD with no flag but LOCAL_TIME, which every owner's write without a
+  device time carries (#197).
 - Write limits are kept in memory per point. An order reserves its write
   at check 9; the reservation is given back if nothing is sent, ends at the
   request's expiry, and is counted when the first byte is. A write that was
