@@ -275,6 +275,42 @@ TEST(OrderLink, ARefusalPostsNothingForAnOrderTheStopClaimed) {
     EXPECT_FALSE(link.take_outcome(outcome));
 }
 
+TEST(HeldOrders, AClaimTheStopWonSendsNothingAndPostsNothing) {
+    // D-181, the committee's K8 on PR 214: the worker's claim at the first
+    // byte of an order the stop claimed first fails, the order is dropped,
+    // and its end posts nothing; another order is claimed and answered.
+    OrderLink link(2, 1);
+    ASSERT_TRUE(link.open(-1).ok());
+    Order stopped{.ticket = 1};
+    Order executed{.ticket = 2};
+    ASSERT_TRUE(link.admit(stopped));
+    ASSERT_TRUE(link.admit(executed));
+    HeldOrders held;
+    held.reserve(2);
+    ASSERT_TRUE(held.hold(stopped));
+    ASSERT_TRUE(held.hold(executed));
+    ASSERT_TRUE(link.stop_claim(stopped.cell, stopped.sequence));
+    EXPECT_FALSE(held.claim(link, 1));
+    EXPECT_EQ(held.size(), 1U);
+    EXPECT_FALSE(held.end(link, OrderEnd{.ticket = 1, .sent = true}));
+    EXPECT_TRUE(held.claim(link, 2));
+    EXPECT_TRUE(held.end(link, OrderEnd{.ticket = 2, .sent = true}));
+    Outcome outcome{};
+    ASSERT_TRUE(link.take_outcome(outcome));
+    EXPECT_EQ(outcome.ticket, 2U);
+    EXPECT_FALSE(link.take_outcome(outcome));  // nothing for the stopped one
+    EXPECT_FALSE(held.claim(link, 3));         // not held: nothing is sent
+    EXPECT_EQ(held.size(), 0U);
+}
+
+TEST(HeldOrders, AFullTableHoldsNoMore) {
+    HeldOrders held;
+    held.reserve(1);
+    EXPECT_TRUE(held.hold(Order{.ticket = 1}));
+    EXPECT_FALSE(held.hold(Order{.ticket = 2}));
+    EXPECT_EQ(held.size(), 1U);
+}
+
 TEST(OrderLink, AnOrdersCellGoesToTheWorkerOrToTheStopNeverBoth) {
     // D-181 (the committee's Q3): the first claim wins; the other fails.
     OrderLink link(2, 1);

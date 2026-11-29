@@ -59,12 +59,19 @@ private:
     bool second_channel_ = false;
     std::vector<std::string> second_sim_;
     std::string second_timeout_ms_ = "500";
+    std::vector<std::string> second_extra_;  // after d2's output
     // The driver's command line of the last `run`.
     std::vector<std::string> last_args_;
 
 protected:
-    // The next `run` has d2 too, on line1.
-    void with_second_device() { second_device_ = true; }
+    // The next `run` has d2 too, on line1, with `extra` after its output
+    // and its time-out `timeout_ms`.
+    void with_second_device(std::vector<std::string> extra = {},
+                            std::string timeout_ms = "500") {
+        second_device_ = true;
+        second_extra_ = std::move(extra);
+        second_timeout_ms_ = std::move(timeout_ms);
+    }
     // The next `run` has d2 on line2, its simulator started with `sim`,
     // its time-out `timeout_ms`.
     void with_second_channel(std::vector<std::string> sim,
@@ -102,10 +109,10 @@ protected:
             points.emplace_back("d2.v");
             sim_args = joined(sim_args, std::vector<std::string>{
                                             "--set", "2", "0", "0", "5"});
-            second =
-                joined(device("d2", 2, "0", second_timeout_ms_),
-                       std::vector<std::string>{"--output", "out2", "setpoint",
-                                                "--max", "100"});
+            second = joined(device("d2", 2, "0", second_timeout_ms_),
+                            std::vector<std::string>{
+                                "--output", "out2", "setpoint", "--max", "100"},
+                            second_extra_);
         }
         with_requester({.sources = {"cmd"},
                         .tags = own,
@@ -560,6 +567,27 @@ protected:
         return ::testing::AssertionSuccess();
     }
 
+    // SIGTERM; the `count` queued orders are answered ABORTED NOT_STARTED,
+    // and nothing else, while the first write is still held; then its
+    // answer is released.
+    static ::testing::AssertionResult aborted_while_held(Running& running,
+                                                         std::size_t count) {
+        if (const ::testing::AssertionResult told =
+                told_to_stop(running.driver);
+            !told) {
+            return told;
+        }
+        if (const ::testing::AssertionResult aborted =
+                answers(*running.requester, count, 0, count);
+            !aborted) {
+            return aborted;
+        }
+        if (!running.sim.send_signal(SIGUSR1)) {
+            return ::testing::AssertionFailure() << "no SIGUSR1 sent";
+        }
+        return ::testing::AssertionSuccess();
+    }
+
     // Two results, a TIMEOUT NO_RESPONSE and an OK, whichever first.
     static ::testing::AssertionResult timed_out_then_ok(Requester& requester) {
         const std::vector<scada_write_result> taken = results(requester, 2);
@@ -803,6 +831,38 @@ TEST_F(Commands, TheStopBudgetHoldsAWriteLongerThanItsFixedPart) {
     EXPECT_TRUE(only_ok(*running->requester));
 }
 
+TEST_F(Commands, TheStopBudgetHoldsTheListsOfTwoUnitsInTurn) {
+    // The committee's re-check of PR 214 (D-181): two lists of three
+    // writes, on d1 (unit 1) and d2 (unit 2), write time-out 2 s, writes of
+    // a unit 100 ms apart. d1 answers its first write at once, then every
+    // write 1.9 s after it; d2 every write 1.9 s after it. d2's list starts
+    // while d1's waits for its pacing, and from then on the worker
+    // completes the two in turn, about 9.5 s after the stop that comes now.
+    // The budget is 2 s plus both lists' worst, 2 x 3 x (2 s + 20 ms margin
+    // + 100 ms): 14720 ms. The longest list alone (8360 ms) would leave the
+    // second unanswered.
+    with_second_device({"--write-list", "3", "--write-interval-ms", "100"},
+                       "2000");
+    std::optional<Running> running =
+        run({"--write-list", "3"}, {}, RESULTS, "1000",
+            {"--delay-writes-from", "1", "1900", "2", "--delay-writes", "2",
+             "1900"},
+            {"--timeout-ms", "2000", "--write-interval-ms", "100"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    EXPECT_TRUE(logs(running->driver, R"(STOP_BUDGET_MS="14720")"));
+    Requester& requester = *running->requester;
+    ASSERT_EQ(requester.post_all(0, {direct(requester.handle("d1.v"), 50),
+                                     direct(requester.handle("d2.v"), 60)}),
+              SCADA_OK);
+    // d1's first write answered, d2's first held: both lists in progress.
+    ASSERT_TRUE(says(running->sim, "delayed 1") && stopping(running->driver));
+    EXPECT_TRUE(ended_cleanly(running->driver));
+    EXPECT_TRUE(answers(requester, 2, 2, 0));
+    EXPECT_TRUE(wrote(running->sim, 6));
+}
+
 TEST_F(Commands, TheStopSendsNoOrderQueuedBehindAWriteInProgress) {
     // DI 10 steps 2 and 3, the committee's MUST 1 on PR 214 (D-181): A is
     // sent and its answer held; B and C are queued behind it, and a
@@ -821,9 +881,11 @@ TEST_F(Commands, TheStopSendsNoOrderQueuedBehindAWriteInProgress) {
     ASSERT_TRUE(held_write(*running, target));
     ASSERT_TRUE(
         admitted(requester, {direct(target, 51), direct(target, 52)}, target));
-    ASSERT_TRUE(stop_then_release(*running));
+    // B and C are answered by the stop's first part, while A is still held
+    // (the committee's T2 on PR 214); then A's answer.
+    ASSERT_TRUE(aborted_while_held(*running, 2));
     EXPECT_TRUE(ends_with(running->driver, 0));
-    EXPECT_TRUE(answers(requester, 3, 1, 2));
+    EXPECT_TRUE(answers(requester, 1, 1, 0));
     EXPECT_TRUE(wrote(running->sim, 1));
 }
 

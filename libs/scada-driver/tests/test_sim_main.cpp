@@ -14,6 +14,7 @@
 //       [--silent UNIT] [--silent-for UNIT REQUESTS] [--close-after ANSWERS]
 //       [--hold-writes UNIT] [--target-silent-write UNIT]
 //       [--unreachable-write UNIT] [--delay-writes UNIT MS]
+//       [--delay-writes-from UNIT MS N]
 //       [--refuse-write UNIT CODE] [--busy-write UNIT]
 //
 // `--target-silent-write` and `--unreachable-write`: the next write to UNIT
@@ -28,7 +29,9 @@
 // (D-181: the test decides when a write's answer comes, without a sleep).
 //
 // `--delay-writes` (TCP): a write to UNIT is executed at once and answered
-// MS ms later, with a `delayed N` line: a slow device (the stop budget,
+// MS ms later, with a `delayed N` line, N counted over every unit;
+// `--delay-writes-from` from the unit's Nth write on, the earlier ones at
+// once. Each may be given for several units: a slow device (the stop budget,
 // D-181).
 //
 // Output lines: `tcp PORT` or `pty PATH` once ready; `request TIME UNIT
@@ -138,8 +141,15 @@ struct Options {
     // The answers held, oldest first, and how many were held in all.
     std::vector<std::vector<std::byte>> held;
     std::size_t held_count = 0;
-    std::optional<std::uint8_t> delay_writes;
-    std::int64_t delay_ns = 0;
+    // The units whose writes are answered late, how late, and from which
+    // of their writes on (1: every one); `seen` counts their writes.
+    struct Delay {
+        std::uint8_t unit = 0;
+        std::int64_t ns = 0;
+        std::uint32_t from = 1;
+        std::uint32_t seen = 0;
+    };
+    std::vector<Delay> delays;
     // The answers delayed, oldest first, each with its time.
     std::vector<std::pair<std::int64_t, std::vector<std::byte>>> delayed;
     std::size_t delayed_count = 0;
@@ -176,6 +186,8 @@ bool apply(std::span<char*> args, std::size_t& index, SimBus& bus,
         count = REGISTER_NUMBERS;
     } else if (arg == "--set-after") {
         count = LATER_NUMBERS;
+    } else if (arg == "--delay-writes-from") {
+        count = 3;
     } else if (arg == "--silent-for" || arg == "--delay-writes" ||
                arg == "--refuse-write") {
         count = 2;
@@ -209,10 +221,12 @@ bool apply(std::span<char*> args, std::size_t& index, SimBus& bus,
         options.close_after = values[0];
     } else if (arg == "--hold-writes") {
         options.hold_writes = unit;
-    } else if (arg == "--delay-writes") {
+    } else if (arg == "--delay-writes" || arg == "--delay-writes-from") {
         constexpr std::int64_t MS_NS = 1'000'000;
-        options.delay_writes = unit;
-        options.delay_ns = std::int64_t{values[1]} * MS_NS;
+        options.delays.push_back(
+            Options::Delay{.unit = unit,
+                           .ns = std::int64_t{values[1]} * MS_NS,
+                           .from = arg == "--delay-writes" ? 1U : values[2]});
     } else if (arg == "--target-silent-write") {
         bus.script_writes(unit, {{SimBus::WriteAnswer::TARGET_SILENT, 0}});
     } else if (arg == "--unreachable-write") {
@@ -309,6 +323,20 @@ bool write_answer(int descriptor, std::span<const std::byte> answer) {
     return true;
 }
 
+// How late a write to `unit` is answered, counting it; none: at once.
+std::optional<std::int64_t> delay_of(Options& options, unsigned unit) {
+    for (Options::Delay& delay : options.delays) {
+        if (delay.unit == unit) {
+            ++delay.seen;
+            if (delay.seen >= delay.from) {
+                return delay.ns;
+            }
+            return std::nullopt;
+        }
+    }
+    return std::nullopt;
+}
+
 // Takes the whole requests out of `pending` and answers each on `fd`, but
 // holds the answer to a write to `options.hold_writes`. Returns the answers
 // written.
@@ -354,8 +382,10 @@ std::size_t serve(std::vector<std::byte>& pending, SimBus& bus, int descriptor,
             say("held " + std::to_string(options.held_count));
             continue;
         }
-        if (write && options.delay_writes && *options.delay_writes == unit) {
-            options.delayed.emplace_back(now + options.delay_ns, answer);
+        const std::optional<std::int64_t> late =
+            write ? delay_of(options, unit) : std::nullopt;
+        if (late.has_value()) {
+            options.delayed.emplace_back(now + *late, answer);
             ++options.delayed_count;
             say("delayed " + std::to_string(options.delayed_count));
             continue;
@@ -557,6 +587,7 @@ int main(int argc, char** argv) {
             "[--silent-for U N] "
             "[--close-after N] [--hold-writes U] [--target-silent-write U] "
             "[--unreachable-write U] [--delay-writes U MS] "
+            "[--delay-writes-from U MS N] "
             "[--refuse-write U CODE] [--busy-write U]");
         return EXIT_USAGE;
     }

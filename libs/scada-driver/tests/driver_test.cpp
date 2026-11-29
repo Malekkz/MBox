@@ -148,6 +148,32 @@ TEST(Driver, TheStallLimitCountsTheWriteTimeOutsPerValuePart) {
               3 * (SECOND + (50 * (20 * MILLISECOND)) + MIN_MARGIN_NS));
 }
 
+TEST(Driver, TheStopBudgetSumsTheLongestListOfEachUnit) {
+    // The committee's re-check of PR 214 (D-181): one worker completes the
+    // lists in progress on two units in turn, so the budget holds both; two
+    // devices of one unit have one list in progress at most.
+    const TestProtocol protocol;
+    CompiledChannel only_b = with_list(3, 1);
+    only_b.devices[1].failure.write_timeout_ns = 2 * SECOND;
+    CompiledChannel both = with_list(3, 1);
+    both.devices[1].failure.write_timeout_ns = 2 * SECOND;
+    both.devices[0].outputs = both.devices[1].outputs;
+    both.devices[0].outputs[0].name = "a.out";
+    both.devices[0].failure.write_timeout_ns = 2 * SECOND;
+    const std::int64_t list = stop_budget_ns(only_b, protocol) - STOP_BUDGET_NS;
+    EXPECT_EQ(list, 3 * (2 * SECOND + MIN_MARGIN_NS));
+    EXPECT_EQ(stop_budget_ns(both, protocol), STOP_BUDGET_NS + (2 * list));
+    // One unit (3.4): the longer of the two lists, once.
+    both.devices[0].unit = 7;
+    both.devices[1].unit = 7;
+    EXPECT_EQ(stop_budget_ns(both, protocol), STOP_BUDGET_NS + list);
+    // A disabled device's lists count nothing.
+    both.devices[0].unit = CompiledDevice::OWN_UNIT;
+    both.devices[1].unit = CompiledDevice::OWN_UNIT;
+    both.devices[0].enabled = false;
+    EXPECT_EQ(stop_budget_ns(both, protocol), STOP_BUDGET_NS + list);
+}
+
 TEST(Driver, AListLongerThanARequestsLifetimeIsBoundedByIt) {
     // No step waits past its order's expiry (8.7), and no request lives
     // longer than 60 s; a time-out without end saturates first.
@@ -206,6 +232,10 @@ TEST(Driver, AnOutputWrittenByValueNeedsATargetItsProtocolCanWrite) {
                   with_output(OutputKind::SETPOINT, true, false), protocol)
                   .code(),
               StatusCode::INVALID_ARGUMENT);
+    const CompiledConfig refused = with_output(OutputKind::SINGLE, true, false);
+    const CompiledOutput* named = nullptr;
+    EXPECT_FALSE(check_writable_outputs(refused, protocol, &named).ok());
+    EXPECT_EQ(named, refused.channels[0].devices[0].outputs.data());
     CompiledConfig outside = with_output(OutputKind::SINGLE, false, false);
     outside.channels[0].devices[0].outputs[0].point = 1;
     EXPECT_EQ(check_writable_outputs(outside, protocol).code(),
