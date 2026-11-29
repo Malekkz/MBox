@@ -5,11 +5,14 @@
 // heartbeat. Test code; not installed.
 //
 // Usage: scada-tag-test-retainer <base directory> <retain directory>
-//            <process> <tag> <period in ms>
+//            <process> <tag> <period in ms> [<age bound in ns>]
 //
-// The uid of scada-tagd is taken to be the user of the caller. At attach it
-// prints "attached value=<v> quality=<q> flags=<f>", what the tag held after
-// attach, and goes on counting from <v> + 1. When its heartbeat reports
+// The uid of scada-tagd is taken to be the user of the caller. With an age
+// bound it attaches with scada_tag_attach_retain and that bound on <tag>
+// (contract 1.2, section 12). At attach it prints "attached value=<v>
+// quality=<q> flags=<f> judged=<j> judged_known=<k>", what the tag held
+// after attach and the `judged_by` and `judged_age_known` of its retain
+// information, and goes on counting from <v> + 1. When its heartbeat reports
 // RETIRING it stops writing, prints "leaving last=<v>" with the last value
 // it wrote, detaches, attaches again to `current` (section 11.3, step 2),
 // resolves the tag again and prints the "attached" line anew.
@@ -38,12 +41,14 @@ namespace {
 constexpr int EXIT_FAILED = 1;
 constexpr int EXIT_USAGE = 2;
 constexpr std::size_t ARGUMENTS = 6;
+constexpr std::size_t ARGUMENTS_WITH_BOUND = 7;
 // Positions of the arguments after the program name.
 constexpr std::size_t ARG_BASE = 1;
 constexpr std::size_t ARG_RETAIN = 2;
 constexpr std::size_t ARG_PROCESS = 3;
 constexpr std::size_t ARG_TAG = 4;
 constexpr std::size_t ARG_PERIOD = 5;
+constexpr std::size_t ARG_BOUND = 6;
 constexpr std::uint64_t MAX_PERIOD_MS = 60'000;
 constexpr long NANOSECONDS_PER_MILLISECOND = 1'000'000;
 constexpr long MILLISECONDS_PER_SECOND = 1000;
@@ -56,11 +61,24 @@ bool parse_period(std::string_view text, std::uint64_t& value) {
            value <= MAX_PERIOD_MS;
 }
 
-// Attaches, resolves the tag and prints what it holds. False on an error.
+bool parse_bound(std::string_view text, std::int64_t& value) {
+    const std::from_chars_result parsed =
+        std::from_chars(text.data(), text.data() + text.size(), value);
+    return parsed.ec == std::errc{} &&
+           parsed.ptr == text.data() + text.size() && value > 0;
+}
+
+// Attaches, with `bound` on `tag` if it is above 0, resolves the tag and
+// prints what it holds. False on an error.
 bool attach(const scada_attach_opts& opts, const std::string& process,
-            const std::string& tag, scada_ctx*& ctx, std::uint32_t& handle,
-            std::int64_t& value) {
-    if (const int code = scada_tag_attach_opts(process.c_str(), &opts, &ctx);
+            const std::string& tag, std::int64_t bound, scada_ctx*& ctx,
+            std::uint32_t& handle, std::int64_t& value) {
+    const scada_retain_bound bounds{.tag_name = tag.c_str(),
+                                    .max_age_ns = bound};
+    if (const int code =
+            bound > 0 ? scada_tag_attach_retain(process.c_str(), &opts, &bounds,
+                                                1, &ctx)
+                      : scada_tag_attach_opts(process.c_str(), &opts, &ctx);
         code != SCADA_OK) {
         std::cerr << "scada-tag-test-retainer: attach failed: " << code << '\n';
         return false;
@@ -72,16 +90,23 @@ bool attach(const scada_attach_opts& opts, const std::string& process,
         return false;
     }
     value = static_cast<std::int64_t>(read.value);
+    scada_tag_retain_info_t info{};
+    static_cast<void>(scada_tag_retain_info(ctx, handle, &info));
     std::cout << "attached value=" << value
               << " quality=" << unsigned{read.quality}
-              << " flags=" << read.quality_flags << '\n'
+              << " flags=" << read.quality_flags
+              << " judged=" << unsigned{info.judged_by}
+              << " judged_known=" << unsigned{info.judged_age_known} << '\n'
               << std::flush;
     return true;
 }
 
 int run(std::span<const std::string_view> args) {
     std::uint64_t period = 0;
-    if (!parse_period(args[ARG_PERIOD], period)) {
+    std::int64_t bound = 0;
+    if (!parse_period(args[ARG_PERIOD], period) ||
+        (args.size() == ARGUMENTS_WITH_BOUND &&
+         !parse_bound(args[ARG_BOUND], bound))) {
         std::cerr << "scada-tag-test-retainer: bad argument\n";
         return EXIT_USAGE;
     }
@@ -100,7 +125,7 @@ int run(std::span<const std::string_view> args) {
     scada_ctx* ctx = nullptr;
     std::uint32_t handle = SCADA_INVALID_HANDLE;
     std::int64_t value = 0;
-    if (!attach(opts, process, tag, ctx, handle, value)) {
+    if (!attach(opts, process, tag, bound, ctx, handle, value)) {
         return EXIT_FAILED;
     }
     timespec wait{};
@@ -111,7 +136,7 @@ int run(std::span<const std::string_view> args) {
         if (scada_tag_heartbeat(ctx) == SCADA_E_RETIRING) {
             std::cout << "leaving last=" << value << '\n' << std::flush;
             scada_tag_detach(ctx);
-            if (!attach(opts, process, tag, ctx, handle, value)) {
+            if (!attach(opts, process, tag, bound, ctx, handle, value)) {
                 return EXIT_FAILED;
             }
         } else {
@@ -144,9 +169,10 @@ int main(int argc, char* argv[]) {
     const std::span<char*> raw_args(
         argv, argc > 0 ? static_cast<std::size_t>(argc) : 0);
     const std::vector<std::string_view> args(raw_args.begin(), raw_args.end());
-    if (args.size() != ARGUMENTS) {
+    if (args.size() != ARGUMENTS && args.size() != ARGUMENTS_WITH_BOUND) {
         std::cerr << "usage: scada-tag-test-retainer <base directory> "
-                     "<retain directory> <process> <tag> <period in ms>\n";
+                     "<retain directory> <process> <tag> <period in ms> "
+                     "[<age bound in ns>]\n";
         return EXIT_USAGE;
     }
     return run(args);

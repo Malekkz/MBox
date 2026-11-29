@@ -59,6 +59,13 @@ typedef struct {
     int64_t tagd_uid;       /* -1: look up the user scada-tagd */
 } scada_attach_opts; /* NOLINT(readability-identifier-naming): the name is fixed by the contract, section 13 */
 
+/* One age bound of scada_tag_attach_retain (section 12, contract 1.1). */
+/* NOLINTNEXTLINE(modernize-use-using): C interface */
+typedef struct {
+    const char* tag_name; /* NUL-terminated */
+    int64_t max_age_ns;   /* above 0 */
+} scada_retain_bound; /* NOLINT(readability-identifier-naming): the name is fixed by the contract, section 13 */
+
 /* Values of scada_status.generation_state. */
 /* NOLINTNEXTLINE(performance-enum-size): a C enumeration; C gives it the type int */
 enum {
@@ -121,6 +128,30 @@ int scada_tag_attach(const char* process_name, scada_ctx** out);
  * replaced (section 3: for tests). */
 int scada_tag_attach_opts(const char* process_name,
                           const scada_attach_opts* opts, scada_ctx** out);
+
+/*
+ * As scada_tag_attach_opts (`opts` may be NULL), with `n` age bounds for the
+ * retained values of the caller's tags (section 12, contract 1.1). A value
+ * restored into a `tags` region this attach creates, whose age is greater
+ * than its tag's bound or unknown, is restored BAD with RESTORED, its value
+ * and source time kept; otherwise UNCERTAIN with RESTORED. A bound is
+ * judged once, at that restore. A bound whose name is no RETAIN tag of the
+ * caller is not used and is counted in scada_retain_status_t.bounds_unused.
+ * With `n` 0 this is scada_tag_attach_opts. The library keeps neither the
+ * bounds nor the names after the call; every attach passes them again.
+ *
+ * SCADA_E_INVALID, before anything is opened: `bounds` NULL with `n` above
+ * 0, `n` above 1,000,000, a NULL `tag_name`, a `tag_name` that is no tag
+ * name (1 to 127 bytes of [a-z0-9_.-]; at most 128 bytes are read, and a
+ * name without a NUL in them is not valid), a `max_age_ns` not above 0,
+ * two bounds for one name; otherwise as scada_tag_attach.
+ *
+ * Not real-time.
+ */
+int scada_tag_attach_retain(const char* process_name,
+                            const scada_attach_opts* opts,
+                            const scada_retain_bound* bounds, size_t n,
+                            scada_ctx** out);
 
 /*
  * Opens an observer context on the current generation and stores it in
@@ -231,7 +262,7 @@ int scada_tag_notify(scada_ctx* ctx);
 int scada_tag_status(scada_ctx* ctx, scada_status* out);
 
 /* What attach did with retained values (section 12), counted since attach.
- * 24 bytes. All 0 for an observer. */
+ * 32 bytes (contract 1.2). All 0 for an observer. */
 /* NOLINTNEXTLINE(modernize-use-using): C interface */
 typedef struct {
     uint32_t values_restored;     /* retained values loaded into new `tags`
@@ -246,6 +277,16 @@ typedef struct {
                                      owner, mode or group */
     uint32_t ages_unknown;        /* values restored whose age is unknown
                                      (scada_tag_retain_info) */
+    uint32_t bounds_unused;       /* age bounds of scada_tag_attach_retain
+                                     that named no RETAIN tag of the caller
+                                     (contract 1.1, section 13) */
+    uint32_t alive_unusable;      /* values from the owner's own file judged
+                                     on the age of that file because the
+                                     alive file gave no usable entry for the
+                                     process: no file, a file that failed
+                                     its checks, no entry, or a boot time
+                                     later than now (contract 1.2,
+                                     section 12) */
     uint32_t reserved;            /* 0 */
 } scada_retain_status_t; /* NOLINT(readability-identifier-naming): the name is fixed by the contract, section 13 */
 
@@ -266,7 +307,18 @@ enum {
     SCADA_RETAIN_OTHER_OWNER = 3   /* another owner's file: a moved tag */
 };
 
-/* What the restore of this attach did for one tag (section 12). 24 bytes. */
+/* `scada_tag_retain_info_t.judged_by`: the stamp that gave the age an age
+ * bound judges (contract 1.2, section 12). */
+/* NOLINTNEXTLINE(performance-enum-size): a C enumeration; C gives it the type int */
+enum {
+    SCADA_RETAIN_JUDGED_NONE = 0, /* not restored at this attach */
+    SCADA_RETAIN_JUDGED_FILE = 1, /* the stamp of the retain file (age_ns) */
+    SCADA_RETAIN_JUDGED_ALIVE = 2 /* the last time scada-tagd saw the
+                                     process alive (the alive file) */
+};
+
+/* What the restore of this attach did for one tag (section 12). 32 bytes
+ * (contract 1.2). */
 /* NOLINTNEXTLINE(modernize-use-using): C interface */
 typedef struct {
     int64_t written_time_ns;    /* CLOCK_REALTIME of the write of the file the
@@ -280,7 +332,13 @@ typedef struct {
                                    value is UNCERTAIN whatever it holds. */
     uint8_t final_wait_expired; /* 1 if the wait for a FINAL file this tag
                                    needed ran out */
-    uint8_t reserved[4];        /* 0 */
+    uint8_t judged_by;          /* SCADA_RETAIN_JUDGED_* */
+    uint8_t judged_age_known;   /* 1 if judged_age_ns holds the age */
+    uint8_t reserved[2];        /* 0 */
+    int64_t judged_age_ns;      /* the age an age bound judges (contract 1.2,
+                                   section 12) if judged_age_known is 1,
+                                   otherwise 0; with judged_by FILE it is
+                                   age_ns */
 } scada_tag_retain_info_t; /* NOLINT(readability-identifier-naming): the name is fixed by the contract, section 13 */
 
 /*

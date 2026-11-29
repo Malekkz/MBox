@@ -8,6 +8,7 @@
 // written data was not synced: nothing of it, a prefix, damaged bytes, or
 // all of it. Each such state is written to a real directory and loaded.
 
+#include "alive_file.h"
 #include "retain_file.h"
 #include "temp_database.h"
 
@@ -462,6 +463,121 @@ TEST_F(PowerLoss, AFileWithASecondNameIsRefused) {
     std::string detail;
     EXPECT_EQ(read_retain_file(dir(), "io.bin", uid(), detail).status().code(),
               StatusCode::DATA_CORRUPT);
+}
+
+// Decision D-171: the alive file is written by the same sequence, so a loss
+// at any step leaves the old file or the new one, never a part of one.
+AliveFile alive_at(std::int64_t time) {
+    AliveFile file;
+    file.written.written_time_ns = time;
+    file.entries = {{"io", {.written_time_ns = time}, false},
+                    {"web", {.written_time_ns = time + 1}, true}};
+    return file;
+}
+
+class AlivePowerLoss : public PowerLoss {
+protected:
+    // Writes `bytes` as ".alive" in the real directory, or removes it, and
+    // reads it as attach would. The time of io's entry, or nothing.
+    [[nodiscard]] std::optional<std::int64_t> load_alive(
+        const std::optional<Bytes>& bytes) {
+        std::filesystem::remove(base() / ".alive");
+        if (bytes.has_value()) {
+            std::ofstream out(base() / ".alive", std::ios::binary);
+            out.write(std::bit_cast<const char*>(bytes->data()),
+                      static_cast<std::streamsize>(bytes->size()));
+        }
+        std::string detail;
+        const Result<AliveFile> file = read_alive_file(dir(), uid(), detail);
+        if (!file.ok()) {
+            return std::nullopt;
+        }
+        return find_alive(file.value(), "io")->stamp.written_time_ns;
+    }
+
+    [[nodiscard]] static std::vector<std::optional<Bytes>> alive_states(
+        const PowerLossModel& model) {
+        std::vector<std::optional<Bytes>> result;
+        for (const auto* names :
+             {&model.disk().synced_entries, &model.disk().entries}) {
+            const auto found = names->find(".alive");
+            for (const Loss loss : LOSSES) {
+                if (found == names->end()) {
+                    result.emplace_back(std::nullopt);
+                } else {
+                    result.emplace_back(after_loss(
+                        model.disk().inodes.at(found->second), loss));
+                }
+            }
+        }
+        return result;
+    }
+};
+
+constexpr std::int64_t OLD_TIME = 1000;
+constexpr std::int64_t NEW_TIME = 2000;
+
+[[nodiscard]] Bytes encoded_alive(const AliveFile& file) {
+    std::string detail;
+    return encode_alive_file(file, detail).value();
+}
+
+TEST_F(AlivePowerLoss, TheCallsComeInTheOrderOfTheContract) {
+    PowerLossModel model;
+    model.put(".alive", encoded_alive(alive_at(OLD_TIME)));
+    std::string detail;
+    ASSERT_TRUE(write_alive_file(dir(), alive_at(NEW_TIME), detail, model).ok())
+        << detail;
+    const std::vector<std::string>& calls = model.disk().calls;
+    constexpr std::size_t FIXED_CALLS = 6;
+    ASSERT_GT(calls.size(), FIXED_CALLS);
+    std::vector<std::string> expected{"unlink", "create", "set_mode"};
+    expected.insert(expected.end(), calls.size() - FIXED_CALLS, "write");
+    expected.insert(expected.end(), {"sync", "rename", "sync_directory"});
+    EXPECT_EQ(calls, expected);
+    // The temporary has the name the start of scada-tagd removes.
+    EXPECT_EQ(model.disk().entries.size(), 1U);
+    EXPECT_TRUE(model.disk().entries.contains(".alive"));
+}
+
+TEST_F(AlivePowerLoss, ALossAtAnyStepLeavesTheOldOrTheNewFile) {
+    PowerLossModel count;
+    count.put(".alive", encoded_alive(alive_at(OLD_TIME)));
+    std::string detail;
+    ASSERT_TRUE(
+        write_alive_file(dir(), alive_at(NEW_TIME), detail, count).ok());
+    const std::size_t steps = count.disk().calls.size();
+    for (std::size_t crash = 0; crash <= steps; ++crash) {
+        PowerLossModel model;
+        model.put(".alive", encoded_alive(alive_at(OLD_TIME)));
+        model.faults().crash_after = crash;
+        static_cast<void>(
+            write_alive_file(dir(), alive_at(NEW_TIME), detail, model));
+        for (const std::optional<Bytes>& state : alive_states(model)) {
+            const std::optional<std::int64_t> time = load_alive(state);
+            ASSERT_TRUE(time == OLD_TIME || time == NEW_TIME)
+                << "crash after step " << crash;
+        }
+    }
+}
+
+TEST_F(AlivePowerLoss, AnErrorAtAnyCallKeepsTheOldFile) {
+    for (const std::string call :
+         {"create", "set_mode", "write", "sync", "rename"}) {
+        PowerLossModel model;
+        model.put(".alive", encoded_alive(alive_at(OLD_TIME)));
+        model.faults().fail_on = call;
+        model.faults().fail_errno = EIO;
+        std::string detail;
+        EXPECT_FALSE(
+            write_alive_file(dir(), alive_at(NEW_TIME), detail, model).ok())
+            << call;
+        const PowerLossModel::Disk& disk = model.disk();
+        ASSERT_EQ(disk.entries.size(), 1U) << call;
+        EXPECT_EQ(load_alive(disk.inodes.at(disk.entries.at(".alive")).written),
+                  OLD_TIME)
+            << call;
+    }
 }
 
 }  // namespace

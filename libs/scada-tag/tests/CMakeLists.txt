@@ -1,5 +1,7 @@
 scada_add_test(scada-tag-unit-test KIND unit
   SOURCES
+    alive_file_test.cpp
+    alive_keeper_test.cpp
     attachment_test.cpp
     c_api_test.cpp
     change_ring_test.cpp

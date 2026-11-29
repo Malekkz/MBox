@@ -4,6 +4,7 @@
 // being written, and a stop ends after the file in flight without writing
 // what still waits.
 
+#include "alive_file.h"
 #include "retain_file.h"
 #include "retain_keeper.h"
 
@@ -173,6 +174,27 @@ TEST(RetainWriter, ALaterFileOfAnOwnerReplacesTheOneStillWaiting) {
     EXPECT_EQ(done.at(1).token, 3U);
     EXPECT_TRUE(done.at(1).written);
     EXPECT_EQ(ops.renamed(), (std::vector<std::string>{"io.bin", "web.bin"}));
+}
+
+// Decision D-171: the alive file waits while any retain file waits, so that
+// a retain file never waits behind it for more than the file in flight.
+TEST(RetainWriter, TheAliveFileIsWrittenOnlyWhenNoRetainFileWaits) {
+    BlockingOps ops;
+    RetainWriter writer(NO_DIRECTORY, ops);
+    writer.submit("io", one_value(1), 1);
+    ASSERT_TRUE(ops.wait_syncing());
+    AliveFile alive;
+    alive.entries = {{"io", {}, false}};
+    writer.submit_alive(alive);
+    writer.submit("web", one_value(2), 2);
+    ops.release();
+    ASSERT_TRUE(writer.wait_idle(LIMIT));
+    EXPECT_EQ(ops.renamed(),
+              (std::vector<std::string>{"io.bin", "web.bin", ".alive"}));
+    const std::vector<RetainWriter::Done> done = writer.take_done();
+    ASSERT_EQ(done.size(), 3U);
+    EXPECT_TRUE(done.at(2).alive);
+    EXPECT_TRUE(done.at(2).written);
 }
 
 TEST(RetainWriter, AStopEndsAfterTheFileInFlightAndWritesNothingElse) {

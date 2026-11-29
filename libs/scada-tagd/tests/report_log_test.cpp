@@ -559,6 +559,67 @@ TEST_F(ReportLog, ALateRetainNowWriteIsAWarningWithItsMessageId) {
     EXPECT_TRUE(has(records[0], "MESSAGE_ID=51a87b54784a4a21bd45dfb59069996d"));
 }
 
+// Decision D-171.
+TEST_F(ReportLog, AFailedWriteOfTheAliveFileIsAWarningWithItsMessageId) {
+    scada::tagd::log_retain_problem(
+        logger(),
+        RetainProblem{".alive",
+                      "cannot write: no room (failures since start: 1)",
+                      RetainProblemKind::ALIVE_WRITE_FAILED,
+                      {},
+                      {}});
+    const std::vector<std::string> records = delivered();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_TRUE(has(records[0], "MESSAGE=alive file not written"));
+    EXPECT_TRUE(has(records[0], "PRIORITY=4"));
+    EXPECT_TRUE(has(records[0], "SUBJECT=.alive"));
+    EXPECT_TRUE(has(records[0], "MESSAGE_ID=b406f73171184aa6891491ba8e1be9dc"));
+}
+
+// Notes of the review of PR 209: a hung write of the alive file at a stop
+// has a record of its own, not that of unsaved values.
+TEST_F(ReportLog, AnAliveFileUnsavedAtExitIsAnErrorWithItsMessageId) {
+    scada::tagd::log_retain_problem(
+        logger(), RetainProblem{".alive",
+                                "the alive file was still being written at "
+                                "the stop; the one before it stays, with "
+                                "older stamps",
+                                RetainProblemKind::ALIVE_UNSAVED_AT_EXIT,
+                                {},
+                                {}});
+    const std::vector<std::string> records = delivered();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_TRUE(has(records[0], "MESSAGE=alive file unsaved at exit"));
+    EXPECT_TRUE(has(records[0], "PRIORITY=3"));
+    EXPECT_TRUE(has(records[0], "SUBJECT=.alive"));
+    EXPECT_TRUE(has(records[0], "MESSAGE_ID=fcf967a2b58d48e0a0b13081e9dc43a8"));
+}
+
+// Contract 1.2, section 3.4: nothing without a wait, a notice when the
+// clock came, a warning with its ID when the wait ran out.
+TEST_F(ReportLog, TheWaitForTheClockIsLoggedOnlyWhenItHappened) {
+    constexpr std::int64_t CAME_AFTER_MS = 1200;
+    constexpr std::int64_t RAN_OUT_AFTER_MS = 30000;
+    scada::tagd::log_clock_wait(logger(), {});
+    EXPECT_TRUE(delivered().empty());
+    scada::tagd::log_clock_wait(
+        logger(), {.waited = true, .synced = true, .waited_ms = CAME_AFTER_MS});
+    std::vector<std::string> records = delivered();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_TRUE(has(records[0], "MESSAGE=clock synchronised"));
+    EXPECT_TRUE(has(records[0], "PRIORITY=5"));
+    EXPECT_TRUE(has(records[0], "WAITED_MS=1200"));
+    scada::tagd::log_clock_wait(
+        logger(),
+        {.waited = true, .synced = false, .waited_ms = RAN_OUT_AFTER_MS});
+    records = delivered();  // the records since the last look
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_TRUE(has(records[0], "MESSAGE=clock not synchronised at start"));
+    EXPECT_TRUE(has(records[0], "PRIORITY=4"));
+    EXPECT_TRUE(has(records[0], "WAITED_MS=30000"));
+    EXPECT_TRUE(has(records[0], "MESSAGE_ID=06d76e7575f84222a2addbc95ee1fae9"));
+}
+
 TEST_F(ReportLog, AProcessStillAttachedAtTheTimeoutHasItsMessageId) {
     scada::tag::RetiredGeneration retired;
     retired.generation = 3;
@@ -606,7 +667,9 @@ TEST(ReportLogIds, EveryMessageIdIsDistinct) {
                                          MESSAGE_ID_RETAIN_WRITER_BOUND,
                                          MESSAGE_ID_VALUES_UNSAVED_AT_EXIT,
                                          MESSAGE_ID_MOVED_VALUES_INCOMPLETE,
-                                         MESSAGE_ID_RETAIN_NOW_LATE};
+                                         MESSAGE_ID_RETAIN_NOW_LATE,
+                                         MESSAGE_ID_ALIVE_WRITE_FAILED,
+                                         MESSAGE_ID_CLOCK_NOT_SYNCHRONISED};
     std::ranges::sort(ids);
     EXPECT_EQ(std::ranges::adjacent_find(ids), ids.end());
 }

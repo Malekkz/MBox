@@ -77,7 +77,7 @@ TEST(TagdUsage, HelpDocumentsEveryOptionAndExitCode) {
     for (const std::string_view word :
          {"--tag-set", "--base-dir", "--help", "SIGTERM", "NOTIFY_SOCKET",
           "WATCHDOG_USEC", "/var/lib/scada/conf/active/tag-set.json",
-          "/dev/shm/scada", "Exit codes"}) {
+          "/dev/shm/scada", "--clock-wait-ms", ".alive", "Exit codes"}) {
         EXPECT_NE(result.out.find(word), std::string::npos) << word;
     }
 }
@@ -92,6 +92,10 @@ TEST(TagdUsage, RejectsUnknownRepeatedAndIncompleteArguments) {
           {"--base-dir"},
           {"--tag-set", "a", "--tag-set", "b"},
           {"--base-dir", "a", "--base-dir", "b"},
+          {"--clock-wait-ms", "60001"},
+          {"--clock-wait-ms", "-1"},
+          {"--clock-wait-ms", "30s"},
+          {"--clock-wait-ms", "0", "--clock-wait-ms", "0"},
           {"file.json"}}) {
         const RunResult result = run_with(args);
         EXPECT_EQ(result.exit_code, EXIT_USAGE);
@@ -100,6 +104,17 @@ TEST(TagdUsage, RejectsUnknownRepeatedAndIncompleteArguments) {
             result.err.starts_with("scada-tagd: unexpected arguments\n"))
             << result.err;
     }
+}
+
+// Review of PR 209, item 5: 60,000 ms is the largest wait; the option is
+// taken, and the start goes on to the tag set.
+TEST_F(TagdCommand, TheLargestClockWaitIsTaken) {
+    const std::string path = (directory() / "none.json").string();
+    const RunResult result =
+        run_with({"--clock-wait-ms", "60000", "--tag-set", path});
+    EXPECT_EQ(result.exit_code, EXIT_ERROR);
+    EXPECT_NE(result.err.find("cannot read the tag set"), std::string::npos)
+        << result.err;
 }
 
 TEST_F(TagdCommand, MissingTagSetFileIsAnError) {

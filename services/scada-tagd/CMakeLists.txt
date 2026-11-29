@@ -17,3 +17,8 @@ install(FILES "${PROJECT_SOURCE_DIR}/deploy/systemd/scada-tagd.service.d/retain.
 # writer, then an exit at once); systemd waits 15 s for it.
 install(FILES "${PROJECT_SOURCE_DIR}/deploy/systemd/scada-tagd.service.d/stop.conf"
   DESTINATION "${SCADA_INSTALL_SYSTEMD_UNITDIR}/scada-tagd.service.d")
+
+# Decision D-171: the start of scada-tagd may wait 30 s for the clock; systemd
+# waits 90 s for it.
+install(FILES "${PROJECT_SOURCE_DIR}/deploy/systemd/scada-tagd.service.d/start.conf"
+  DESTINATION "${SCADA_INSTALL_SYSTEMD_UNITDIR}/scada-tagd.service.d")

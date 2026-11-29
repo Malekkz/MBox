@@ -13,3 +13,12 @@ target_link_libraries(scada-tagd-test-hung-writer PRIVATE scada::tagd scada::tag
 target_include_directories(scada-tagd-test-hung-writer
   PRIVATE "${PROJECT_SOURCE_DIR}/libs/scada-tag/src")
 scada_target_defaults(scada-tagd-test-hung-writer)
+
+# scada-tagd whose clock reads not synchronised at start, for the
+# integration tests of the wait for the clock (decision D-171). Test code;
+# not installed.
+add_executable(scada-tagd-test-clock-wait clock_wait/clock_wait_main.cpp)
+target_link_libraries(scada-tagd-test-clock-wait PRIVATE scada::tagd scada::tag)
+target_include_directories(scada-tagd-test-clock-wait
+  PRIVATE "${PROJECT_SOURCE_DIR}/libs/scada-tag/src")
+scada_target_defaults(scada-tagd-test-clock-wait)

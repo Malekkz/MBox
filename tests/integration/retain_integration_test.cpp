@@ -16,6 +16,7 @@
 //   this shows the atomic rename, not durability; the power-loss model of
 //   the unit tests (retain_power_loss_test.cpp) covers the fsync order.
 
+#include "alive_file.h"
 #include "retain_file.h"
 #include "tagd_fixture.h"
 
@@ -241,6 +242,7 @@ protected:
     }
 
     [[nodiscard]] const std::filesystem::path& base() const { return base_; }
+    [[nodiscard]] const std::filesystem::path& root() const { return root_; }
     [[nodiscard]] const std::string& retain() const { return retain_; }
 
     [[nodiscard]] ::testing::AssertionResult restored_after_change(
@@ -579,6 +581,40 @@ protected:
     [[nodiscard]] ::testing::AssertionResult next_start_removes(
         const std::string& name) const;
 
+    // Waits until the alive file is there, within WAIT_LIMIT.
+    [[nodiscard]] bool alive_written() const {
+        const std::filesystem::path alive =
+            std::filesystem::path(retain()) / ".alive";
+        const auto deadline = std::chrono::steady_clock::now() + WAIT_LIMIT;
+        while (!std::filesystem::exists(alive) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        return std::filesystem::exists(alive);
+    }
+
+    // Stops `tagd`, which must exit with EXIT_UNSAVED within
+    // UNSAVED_EXIT_LIMIT and log `alive file unsaved at exit` with its ID,
+    // and no unsaved values.
+    [[nodiscard]] static ::testing::AssertionResult ends_with_alive_unsaved(
+        RunningTagd& tagd) {
+        const auto sent = std::chrono::steady_clock::now();
+        if (!tagd.child.send_signal(SIGTERM)) {
+            return ::testing::AssertionFailure() << "no signal";
+        }
+        const std::optional<int> code = tagd.child.wait_for_exit(WAIT_LIMIT);
+        const auto took = std::chrono::steady_clock::now() - sent;
+        const std::string& err = tagd.child.err();
+        if (code != scada::tagd::EXIT_UNSAVED || took >= UNSAVED_EXIT_LIMIT ||
+            !has(err, "alive file unsaved at exit") ||
+            !has(err, "fcf967a2b58d48e0a0b13081e9dc43a8") ||
+            has(err, "values unsaved at exit")) {
+            return ::testing::AssertionFailure()
+                   << "exit " << code.value_or(-1) << ": " << err;
+        }
+        return ::testing::AssertionSuccess();
+    }
+
     // io.bin still holds OLD_VALUE and `temporary` is the one temporary
     // file: the hung write changed nothing under the real name.
     [[nodiscard]] ::testing::AssertionResult left_as_it_was(
@@ -633,6 +669,20 @@ TEST_F(HungWrite, AtTheStopTagdEndsWithCode3AndTheOldFileStays) {
         ".tmp.io.bin." + std::to_string(hung->child.pid());
     EXPECT_TRUE(left_as_it_was(temporary));
     EXPECT_TRUE(stops_cleanly(*feeder) && next_start_removes(temporary));
+}
+
+// Notes of the review of PR 209: a write of the alive file that hangs at
+// the stop, the owner files being on disk, ends with code 3 and a record of
+// its own; no values are unsaved.
+TEST_F(HungWrite, AHungAliveWriteAtTheStopHasItsOwnExitRecord) {
+    std::optional<RunningTagd> hung =
+        ready_tagd((root() / "tag-set.json").string(), base().string(),
+                   QUIET_WATCHDOG, {}, "SCADA_TAGD_HUNG_ALIVE_COMMAND");
+    if (!hung.has_value()) {
+        return;
+    }
+    ASSERT_TRUE(alive_written()) << hung->child.err();
+    EXPECT_TRUE(ends_with_alive_unsaved(*hung));
 }
 
 // Decision D-59, point 4: plant.count moves from io to web, and web
@@ -766,6 +816,273 @@ TEST_F(MovedTag,
               std::chrono::seconds{2});
     static_cast<void>(kill(*feeder));
     stop(*second);
+}
+
+// Conformance test 30 (contract 1.2, section 12; decision D-171): the age a
+// bound judges, with real processes. A boot is modelled by clearing the
+// base directory, as the platform does with /dev/shm, so that the owner
+// restores into a `tags` region of its own; the retain directory stays.
+class AliveRestart : public Retained {
+protected:
+    static constexpr std::int64_t AN_HOUR_NS = 3'600'000'000'000;
+    static constexpr std::int64_t A_SECOND_NS = 1'000'000'000;
+
+    // The retainer as io with an age bound of `bound_ns` on plant.count.
+    [[nodiscard]] std::optional<ChildProcess> bounded_retainer(
+        std::int64_t bound_ns) const {
+        std::optional<ChildProcess> child = ChildProcess::start(command_from(
+            "SCADA_TAG_RETAINER_COMMAND",
+            {base().string(), retain(), "io", "plant.count",
+             std::to_string(SLOW_PERIOD_MS), std::to_string(bound_ns)}));
+        EXPECT_TRUE(child.has_value());
+        return child;
+    }
+
+    // The entry of io in the alive file, if the file is there and valid.
+    [[nodiscard]] std::optional<scada::tag::AliveEntry> io_entry() const {
+        const scada::Fd directory(
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+            ::open(retain().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        std::string detail;
+        const scada::Result<scada::tag::AliveFile> file =
+            scada::tag::read_alive_file(directory.get(), ::geteuid(), detail);
+        if (!file.ok()) {
+            return std::nullopt;
+        }
+        const scada::tag::AliveEntry* entry =
+            scada::tag::find_alive(file.value(), "io");
+        return entry != nullptr ? std::optional<scada::tag::AliveEntry>(*entry)
+                                : std::nullopt;
+    }
+
+    // Waits until the alive file has an entry of io stamped later than
+    // `after` (CLOCK_BOOTTIME), within WAIT_LIMIT.
+    [[nodiscard]] bool io_stamped_after(std::int64_t after) const {
+        const auto deadline = std::chrono::steady_clock::now() + WAIT_LIMIT;
+        while (std::chrono::steady_clock::now() < deadline) {
+            const std::optional<scada::tag::AliveEntry> entry = io_entry();
+            if (entry.has_value() && entry->stamp.written_boottime_ns > after) {
+                return true;
+            }
+            std::this_thread::yield();
+        }
+        return false;
+    }
+
+    // Everything in the base directory removed, as at a boot.
+    void clear_base() const {
+        for (const auto& entry : std::filesystem::directory_iterator(base())) {
+            std::filesystem::remove_all(entry.path());
+        }
+    }
+
+    // With io running under `first`: io on file, and its entry in the alive
+    // file once `first` stopped cleanly while io lived, which stamps it with
+    // the clocks of the stop. io keeps running.
+    [[nodiscard]] ::testing::AssertionResult io_on_file_and_alive(
+        RunningTagd& first) {
+        if (!file_reaches(1, WAIT_LIMIT)) {
+            return ::testing::AssertionFailure() << "io.bin not written";
+        }
+        const std::int64_t before = scada::tag::retain_clock_now().boottime_ns;
+        stop(first);
+        const std::int64_t after = scada::tag::retain_clock_now().boottime_ns;
+        const std::optional<scada::tag::AliveEntry> entry = io_entry();
+        if (!entry.has_value()) {
+            return ::testing::AssertionFailure() << "no entry of io";
+        }
+        // The clocks of the stop: after SIGTERM was sent, before the exit.
+        if (entry->stamp.written_boottime_ns < before ||
+            entry->stamp.written_boottime_ns > after) {
+            return ::testing::AssertionFailure()
+                   << "stamp " << entry->stamp.written_boottime_ns
+                   << " not within [" << before << ", " << after << "]";
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // After a modelled boot, io attached with `bound_ns`: what it printed.
+    [[nodiscard]] std::string restored_after_boot(std::int64_t bound_ns) {
+        clear_base();
+        std::optional<RunningTagd> next = tagd();
+        std::optional<ChildProcess> restored = bounded_retainer(bound_ns);
+        if (!next.has_value() || !restored.has_value()) {
+            ADD_FAILURE() << "no processes";
+            return {};
+        }
+        EXPECT_TRUE(prints(*restored, "judged_known="));
+        const std::string out = restored->out();
+        EXPECT_TRUE(stops_cleanly(*restored));
+        stop(*next);
+        return out;
+    }
+};
+
+// A clean stop of scada-tagd stamps the processes alive with the clocks of
+// the stop (checked by io_on_file_and_alive), and an owner killed with
+// SIGKILL and started again within its bound restores UNCERTAIN, judged on
+// its alive entry.
+TEST_F(AliveRestart, Conformance30AKilledOwnerWithinTheBoundIsUncertain) {
+    std::optional<RunningTagd> first = tagd();
+    std::optional<ChildProcess> feeder = retainer(SLOW_PERIOD_MS);
+    if (!first.has_value() || !feeder.has_value()) {
+        return;  // the failure is recorded
+    }
+    ASSERT_TRUE(io_on_file_and_alive(*first));
+    static_cast<void>(kill(*feeder));
+    const std::string out = restored_after_boot(AN_HOUR_NS);
+    EXPECT_TRUE(has(out, "quality=1 ")) << out;
+    EXPECT_TRUE(has(out, "judged=2 judged_known=1")) << out;
+}
+
+// The same owner whose entry is older than the bound restores BAD, its
+// value kept. 1 ns: no restart is that short.
+TEST_F(AliveRestart, Conformance30AnEntryOlderThanTheBoundIsBad) {
+    std::optional<RunningTagd> first = tagd();
+    std::optional<ChildProcess> feeder = retainer(SLOW_PERIOD_MS);
+    if (!first.has_value() || !feeder.has_value()) {
+        return;  // the failure is recorded
+    }
+    ASSERT_TRUE(io_on_file_and_alive(*first));
+    const std::int64_t last = on_file().value_or(-1);
+    static_cast<void>(kill(*feeder));
+    const std::string out = restored_after_boot(1);
+    EXPECT_TRUE(has(out, "quality=2 ")) << out;
+    EXPECT_TRUE(has(out, "judged=2 judged_known=1")) << out;
+    EXPECT_EQ(last_number(out, "attached value="), last);
+}
+
+// scada-tagd killed with SIGKILL leaves the file of its last write: here the
+// first check of a restarted scada-tagd, which stamped io.
+TEST_F(AliveRestart, Conformance30AKilledTagdLeavesItsLastWrite) {
+    std::optional<RunningTagd> first = tagd();
+    std::optional<ChildProcess> feeder = retainer(SLOW_PERIOD_MS);
+    if (!first.has_value() || !feeder.has_value()) {
+        return;  // the failure is recorded
+    }
+    ASSERT_TRUE(io_on_file_and_alive(*first));
+    const std::int64_t at_stop =
+        io_entry().value_or(scada::tag::AliveEntry{}).stamp.written_boottime_ns;
+    std::optional<RunningTagd> second = tagd();
+    if (!second.has_value()) {
+        return;  // the failure is recorded
+    }
+    ASSERT_TRUE(io_stamped_after(at_stop));
+    const std::optional<scada::tag::AliveEntry> written = io_entry();
+    static_cast<void>(kill(second->child));
+    static_cast<void>(kill(*feeder));
+    EXPECT_EQ(io_entry(), written);
+    const std::string out = restored_after_boot(AN_HOUR_NS);
+    EXPECT_TRUE(has(out, "quality=1 ")) << out;
+    EXPECT_TRUE(has(out, "judged=2 judged_known=1")) << out;
+}
+
+// Without an alive file the age of the retain file decides: io.bin was
+// written seconds ago, within an hour.
+TEST_F(AliveRestart, Conformance30WithoutAnAliveFileTheRetainFileDecides) {
+    std::optional<RunningTagd> first = tagd();
+    std::optional<ChildProcess> feeder = retainer(SLOW_PERIOD_MS);
+    if (!first.has_value() || !feeder.has_value()) {
+        return;  // the failure is recorded
+    }
+    ASSERT_TRUE(io_on_file_and_alive(*first));
+    static_cast<void>(kill(*feeder));
+    std::filesystem::remove(std::filesystem::path(retain()) / ".alive");
+    const std::string out = restored_after_boot(AN_HOUR_NS);
+    EXPECT_TRUE(has(out, "quality=1 ")) << out;
+    EXPECT_TRUE(has(out, "judged=1 judged_known=1")) << out;
+}
+
+// A stale file, as a scada-tagd that no longer writes it leaves it: the
+// entry of io dates from the start of the boot. scada-tagd carries it until
+// it sees io, so the restore reads it, and the age is older, never younger:
+// BAD under one second, although io.bin is fresh.
+TEST_F(AliveRestart, Conformance30AStaleFileGivesAnOlderAgeNeverAYoungerOne) {
+    const scada::tag::RetainClockSample now = scada::tag::retain_clock_now();
+    ASSERT_GT(now.boottime_ns, 2 * A_SECOND_NS) << "booted too recently";
+    std::optional<RunningTagd> first = tagd();
+    std::optional<ChildProcess> feeder = retainer(SLOW_PERIOD_MS);
+    if (!first.has_value() || !feeder.has_value()) {
+        return;  // the failure is recorded
+    }
+    ASSERT_TRUE(io_on_file_and_alive(*first));
+    static_cast<void>(kill(*feeder));
+    scada::tag::AliveFile stale;
+    stale.written = {.written_time_ns = now.realtime_ns,
+                     .written_boottime_ns = now.boottime_ns,
+                     .boot_id = now.boot_id,
+                     .clock_synced = now.clock_synced};
+    stale.entries = {{"io",
+                      {.written_time_ns = 0,
+                       .written_boottime_ns = 0,
+                       .boot_id = now.boot_id,
+                       .clock_synced = false},
+                      false}};
+    {
+        const scada::Fd directory(
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+            ::open(retain().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        std::string detail;
+        ASSERT_TRUE(
+            scada::tag::write_alive_file(directory.get(), stale, detail).ok())
+            << detail;
+    }
+    const std::string out = restored_after_boot(A_SECOND_NS);
+    EXPECT_TRUE(has(out, "quality=2 ")) << out;
+    EXPECT_TRUE(has(out, "judged=2 judged_known=1")) << out;
+}
+
+// The wait for the clock at the first start in a boot (contract 1.2,
+// section 3.4; decision D-171), on the real path of scada-tagd with a clock
+// that reads not synchronised and pauses that take no real time.
+class ClockWaitStart : public Retained {
+protected:
+    [[nodiscard]] std::optional<RunningTagd> started(const char* command) {
+        return start_tagd((root() / "tag-set.json").string(), base().string(),
+                          QUIET_WATCHDOG, {"--clock-wait-ms", "60000"},
+                          command);
+    }
+};
+
+TEST_F(ClockWaitStart, Conformance30TheWaitEndsWhenTheClockIsSynchronised) {
+    std::optional<RunningTagd> tagd = started("SCADA_TAGD_CLOCK_SYNCS_COMMAND");
+    if (!tagd.has_value()) {
+        return;  // the failure is recorded
+    }
+    EXPECT_TRUE(receives(tagd->listener, "READY=1")) << tagd->child.err();
+    EXPECT_TRUE(logs(*tagd, "clock synchronised"));
+    EXPECT_TRUE(logs(*tagd, R"(WAITED_MS="300")"));
+    stop(*tagd);
+}
+
+TEST_F(ClockWaitStart, Conformance30AWaitThatRunsOutIsWarnedAndGoesOn) {
+    std::optional<RunningTagd> tagd = started("SCADA_TAGD_CLOCK_NEVER_COMMAND");
+    if (!tagd.has_value()) {
+        return;  // the failure is recorded
+    }
+    EXPECT_TRUE(receives(tagd->listener, "READY=1")) << tagd->child.err();
+    EXPECT_TRUE(logs(*tagd, "clock not synchronised at start"));
+    EXPECT_TRUE(logs(*tagd, R"(WAITED_MS="60000")"));
+    EXPECT_TRUE(logs(*tagd, "06d76e7575f84222a2addbc95ee1fae9"));
+    stop(*tagd);
+}
+
+// Review of PR 209, item 6: SIGTERM during the wait ends it at once, and
+// scada-tagd exits with 0 before it creates a generation.
+TEST_F(ClockWaitStart, AStopDuringTheWaitEndsIt) {
+    std::optional<RunningTagd> tagd =
+        started("SCADA_TAGD_CLOCK_SIGNAL_COMMAND");
+    if (!tagd.has_value()) {
+        return;  // the failure is recorded
+    }
+    ASSERT_TRUE(logs(*tagd, "clock wait began"));
+    ASSERT_TRUE(tagd->child.send_signal(SIGTERM));
+    EXPECT_EQ(tagd->child.wait_for_exit(WAIT_LIMIT), scada::tagd::EXIT_OK)
+        << tagd->child.err();
+    EXPECT_TRUE(has(tagd->child.err(),
+                    "stopped on request while waiting for the clock"))
+        << tagd->child.err();
+    EXPECT_FALSE(std::filesystem::exists(base() / "current"));
 }
 
 }  // namespace

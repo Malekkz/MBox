@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -38,6 +39,12 @@ inline constexpr std::uint32_t DEFAULT_RETAIN_INTERVAL_MS = 5000;
 inline constexpr std::string_view DEFAULT_RETAIN_DIR_PATH =
     "/var/lib/scada/retain";
 
+// The default of HostOptions::clock_wait_ms, and its largest value, in ms.
+inline constexpr std::uint32_t DEFAULT_CLOCK_WAIT_MS = 30'000;
+// The largest value: the service unit gives a start 90 s (TimeoutStartSec
+// of scada-tagd's drop-in), and the rest of a start must fit after it.
+inline constexpr std::uint32_t MAX_CLOCK_WAIT_MS = 60'000;
+
 struct HostOptions {
     // The database directory. It must exist, created by the platform
     // (section 3.1).
@@ -55,12 +62,44 @@ struct HostOptions {
     // Tests only: the file system calls of the retain writer, borrowed for
     // the life of the host. Null: the operating system's.
     RetainFileOps* retain_file_ops = nullptr;
+    // Contract 1.2, section 3.4 (decision D-171): at its first start in a
+    // boot (no alive file of this boot in the retain directory), with the
+    // clock not synchronised, `start` waits at most this long, in ms, for
+    // the clock to be synchronised before it reuses or creates a
+    // generation, so that no process restores before the age of its values
+    // can be told. 0: no wait. Without a retain directory it never waits.
+    // scada-tagd passes its --clock-wait-ms, DEFAULT_CLOCK_WAIT_MS unless
+    // given; a value above MAX_CLOCK_WAIT_MS is taken as it. A generation
+    // already in the base directory says scada-tagd ran in this boot, which
+    // `/dev/shm` does not outlive: no wait then either.
+    std::uint32_t clock_wait_ms = 0;
+    // Waits at most `timeout_ns` (> 0) between two looks at the clock while
+    // `start` waits for it; true if scada-tagd was asked to stop, which ends
+    // the wait and `start` (HostStartFailure::STOPPED). Unset: a plain
+    // sleep that nothing ends. scada-tagd waits on its stop signals.
+    std::function<bool(std::int64_t timeout_ns)> clock_wait_pause = nullptr;
+    // Tests only: the period of the alive file in ns; 0: ALIVE_PERIOD_NS.
+    std::int64_t alive_period_ns = 0;
+};
+
+// How often `start` looks at the clock while it waits, in ns.
+inline constexpr std::int64_t CLOCK_WAIT_POLL_NS = 100'000'000;
+
+// What `start` did about the clock (HostOptions::clock_wait_ms).
+struct ClockWait {
+    bool waited = false;   // it waited: first start in a boot, not synchronised
+    bool synced = false;   // the clock was synchronised when the wait ended
+    bool stopped = false;  // a stop ended the wait
+    // The time waited, in ms, on CLOCK_MONOTONIC (RetainFileOps::now_mono_ns),
+    // at most the bound.
+    std::int64_t waited_ms = 0;
 };
 
 // Why `GenerationHost::start` failed.
 enum class HostStartFailure : std::uint8_t {
     NONE,
     RETAIN_DIRECTORY,  // the retain directory is missing or not usable
+    STOPPED,  // asked to stop while it waited for the clock; nothing created
     OTHER,
 };
 
@@ -124,6 +163,13 @@ enum class RetainProblemKind : std::uint8_t {
     // (decision D-62): the writes took longer than their budget of 200 ms.
     // Once per owner until a later one is within the bound.
     RETAIN_NOW_LATE,
+    // The alive file could not be written (decision D-171): tried again a
+    // period later, never fatal. Once until a write succeeds.
+    ALIVE_WRITE_FAILED,
+    // The alive file was still being written when a stop reached
+    // RETAIN_WAIT_LIMIT, the owner files being on disk: the alive file
+    // before it stays, with older stamps (decision D-171).
+    ALIVE_UNSAVED_AT_EXIT,
 };
 
 // A retain file that was ignored because it failed its checks, or one that
@@ -345,6 +391,9 @@ public:
     // why a generation was not reused, which directories were removed or
     // could not be removed.
     [[nodiscard]] const std::vector<std::string>& notes() const noexcept;
+
+    // What `start` did about the clock before it opened a generation.
+    [[nodiscard]] const ClockWait& clock_wait() const noexcept;
 
     // How often to call `check`, in ms (GlobalHeader.heartbeat_check_ms).
     [[nodiscard]] std::uint32_t heartbeat_check_ms() const noexcept;

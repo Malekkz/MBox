@@ -2,9 +2,9 @@
 
 | | |
 | --- | --- |
-| Contract version | 1.1 |
+| Contract version | 1.2 |
 | Layout version | 1 |
-| Status | Accepted as 1.0 at the close of phase 1 (issue #21, P1-13, D-66). 1.1 approved by the product owner on 2026-11-26 (issue #151, D-143); its retain part (sections 12 and 13: the age bound, `scada_tag_attach_retain`, `bounds_unused` and the kept record) is implemented by the pull request of #89, and until then no owner passes bounds. Layout version 1 is frozen. |
+| Status | Accepted as 1.0 at the close of phase 1 (issue #21, P1-13, D-66). 1.1 approved by the product owner on 2026-11-26 (issue #151, D-143). 1.2 approved by the product owner on 2026-11-28 (issue #89, D-171): the alive file, the age a bound judges and the wait for the clock at start; with it the retain part of 1.1 is implemented. Layout version 1 is frozen. |
 | Implements | Reference architecture 1.1, section 5 |
 | Owners of this contract | `scada-tagd`, `libscada-tag` |
 
@@ -12,7 +12,7 @@ This contract defines the shared-memory data plane exactly enough that two
 independent implementations would interoperate. All access goes through
 `libscada-tag`; no other code may depend on the binary layout.
 
-This is version 1.1, and layout version 1 is frozen. A later change is one
+This is version 1.2, and layout version 1 is frozen. A later change is one
 of three levels (product owner, 2026-11-22, D-66):
 
 1. Layout version (now 1). `libscada-tag` refuses to attach to a region
@@ -45,7 +45,8 @@ of three levels (product owner, 2026-11-22, D-66):
    of meaning. Migration: none.
 
 Every level gets a row in the change log (section 18). The retain file has
-its own format version (now 2, section 12).
+its own format version (now 2, section 12), and so has the alive file (now
+1, section 12).
 
 ## 1. Conventions
 
@@ -276,6 +277,39 @@ accepted for layout version 1:
   `CLOCK_MONOTONIC`, the time spent suspended since boot, is above 0 at
   start or grows. A virtual machine that is paused stops both clocks and
   is seen by neither check.
+- The clock at boot (1.2, #89, D-171). At its first start in a boot (the
+  retain directory holds no alive file of this boot, section 12), with the
+  clock not synchronised (`adjtimex` reports TIME_ERROR or STA_UNSYNC),
+  `scada-tagd` waits for the clock before it reuses or creates a
+  generation, so that no process attaches and restores before the age of
+  its values can be told. It looks every 100 ms, at most `--clock-wait-ms`
+  (30,000 ms by default, 0 to 60,000; 0: no wait), measured on
+  `CLOCK_MONOTONIC`, so a pause that ends early does not end the wait. A later start in the
+  same boot does not wait: one that finds an alive file of this boot, or a
+  generation in the base directory, which no boot outlives (section 11.3).
+  SIGTERM or SIGINT during the wait ends it, and `scada-tagd` exits with 0
+  before it reuses or creates a generation. It logs `clock synchronised` (NOTICE, with
+  WAITED_MS) when the clock came in time, and `clock not synchronised at
+  start` (WARNING, WAITED_MS, MESSAGE_ID `06d76e7575f84222a2addbc95ee1fae9`)
+  when the wait ran out, and then goes on: the fail-safe side (D-171). A
+  value with an age bound whose age needs the wall clock (it was last seen
+  alive in another boot) is then restored BAD, and stays on file, so that a
+  later boot with a synchronised clock judges it again, on the stamp frozen
+  before (section 12, TRIPPED). The unit allows the start 90 s
+  (`TimeoutStartSec=90s`, drop-in `start.conf`): the wait of at most 60 s,
+  the 5 s for the files of a retired generation, and the rest of the start.
+- What counts as synchronised (1.2, D-171): `adjtimex` with modes 0
+  reports neither TIME_ERROR nor STA_UNSYNC. The kernel clears STA_UNSYNC
+  only when a time client tells it the clock is in step. The time client of
+  the reference clears it only with its `rtcsync` directive, so the
+  rendered time-client configuration must set `rtcsync`. Without it the
+  clock never counts as synchronised: every first start in a boot waits the
+  whole `--clock-wait-ms`, and every value with an age bound whose age needs
+  the wall clock restores BAD.
+- With no time source, or after about 9 h without one (the kernel sets
+  STA_UNSYNC once its estimated error passes 16 s, at 500 ppm), every value
+  with an age bound restores BAD after a power cut. A restart of a service
+  within one boot needs no wall clock: its age is CLOCK_BOOTTIME.
 
 ## 4. Region header
 
@@ -1574,9 +1608,10 @@ know they are there, and any number may run.
   loop, `fsync`, `renameat` over `<owner>.bin`, `fsync` of the directory. On
   any error the temporary file is unlinked and a later write starts with a
   fresh one; an `fsync` is never tried again on the same descriptor. Stale
-  temporary files are removed at start. An owner file `<owner>.bin` ends in
+  temporary files are removed at start, those of the alive file
+  (`.tmp.alive.<pid>`) included. An owner file `<owner>.bin` ends in
   `.bin`, a temporary file in digits, and an owner name cannot start with
-  `.`: neither is taken for the other. The removal of files of owners that
+  `.`: neither is taken for the other, nor for the alive file `.alive`. The removal of files of owners that
   are gone, and its directory `fsync`, also run on that thread: the thread
   of the liveness checks never calls `fsync`. It waits for the writer at
   most 5 s (at the stop and in `flush`) and logs when that bound is hit;
@@ -1689,7 +1724,7 @@ know they are there, and any number may run.
   wait runs out, attach takes the files as they are and counts it.
 - A restored value has quality UNCERTAIN and flag RESTORED until the owner
   writes the tag, never GOOD; it is BAD instead only when its tag has an
-  age bound and the value's age, as defined below, is greater than the
+  age bound and the value's judged age, as defined below, is greater than the
   bound or unknown (the age bound, below). There is no time limit, so
   RESTORED lasts as long as the owner does not write. It keeps the stored flags that describe
   the value itself: SUBSTITUTED, BLOCKED, TEST, OUT_OF_RANGE, OVERFLOW,
@@ -1709,19 +1744,46 @@ know they are there, and any number may run.
   reliably across a reboot without time synchronisation. Attach never
   refuses a value on its age: refusing would lose the last decision on
   modes and authority. An owner may bound the age (the next item).
-- What this age measures. The times are those of the file's stamp, not of
-  the value: the stamp of the file's oldest value the owner has not
-  written since it was loaded or restored, or the time of the write when
-  the owner has written them all (above; D-59, B2). With a bound this age
-  decides the quality, so: a file is written only on a change, and an
-  owner whose values do not change restores BAD after a short power cut
-  once its file is older than the bound; one restored tag the owner never
-  writes pins the stamp of its file, and every value of that file then
-  has the age of that tag; a value that has not changed for a long time,
-  in a file rewritten for another tag, reads as fresh. **To be decided by
-  the owner in #89:** whether a file of a quiet owner is stamped again
-  while the owner lives, or at a clean stop. Until that is decided the
-  age is the one defined here.
+- What a bound judges (1.2, #89, D-171): the time the owner's process was
+  not running, its downtime. The age a bound judges for a value from the
+  owner's own file is the age, by the rule above, of the entry of the
+  owner's process in the alive file (below): the clocks of the last check
+  of `scada-tagd` that found the process alive. In the same boot that is
+  CLOCK_BOOTTIME now minus the entry's; in another boot CLOCK_REALTIME now
+  minus the entry's, only with CLOCK_SYNCED in the entry and now and a
+  difference not below 0; otherwise unknown, which restores BAD under a
+  bound. A short power cut does not trip a bound; a long outage does.
+- The age of the retain file's stamp (D-59 above: the stamp of the file's
+  oldest value the owner has not written since it was loaded or restored)
+  decides instead, and only then:
+  - for a value from another owner's file, taken by this attach or by
+    `scada-tagd` (ADOPTED): it is judged on the stamp of that file, never
+    on the alive stamp of the new owner's process;
+  - when there is no usable entry: no alive file, a file that fails its
+    checks, no entry for the process, or an entry of this boot whose
+    CLOCK_BOOTTIME is later than now. Each value so judged is counted in
+    `scada_retain_status_t.alive_unusable`; none of these is an attach
+    error.
+  The library never takes the smaller of the two ages: a FINAL file, or a
+  file written at a stop, is stamped after its owner was last alive.
+- `scada_tag_retain_info` keeps the age of D-59 in `age_ns`, the time since
+  the file the value came from was stamped, and gives the age a bound
+  judges in `judged_age_ns` with the stamp that gave it in `judged_by`
+  (`SCADA_RETAIN_JUDGED_FILE` or `_ALIVE`). The two are separate quantities
+  and neither bounds the other: the file of a quiet owner is older than its
+  downtime; a FINAL file written after its owner died is younger.
+- Limits of the alive stamp. "Alive" is the process under 10.1, not an
+  owner thread: a stalled owner thread in a live process is stamped. A
+  killed process reads alive for up to its heartbeat timeout (3 s by
+  default) after its death, an error toward a younger age. The stamp is the
+  clocks taken at the start of the check, so never later than the moment
+  the process was seen alive; the file is written at most every P = 60 s,
+  so the age a bound judges is at most P plus one check older than the
+  downtime, and after a clean stop of `scada-tagd` exact to one check. A
+  value in a reused region is not restored, so never judged. The smallest
+  useful bound is 5 P = 5 min; the configuration refuses a smaller
+  `retain_max_age` (configuration schemas contract 5.2, CF-204), and the
+  library accepts any bound above 0.
 - The age bound (1.1, #89). The process passes the bounds of its owners'
   tags to its library at attach (`scada_tag_attach_retain`, section 13):
   at most one bound for a RETAIN tag, a duration above 0. The bounds come
@@ -1732,19 +1794,75 @@ know they are there, and any number may run.
   schemas contract 5.2, CF-508); the library does not check which tags
   have a bound. The library applies them while it restores into a new
   `tags` region, before it sets the region `ready`, so that no reader sees
-  such a value as UNCERTAIN first. A value whose age is known and greater
-  than its bound, or whose age is unknown, is restored with quality BAD and
-  flag RESTORED, and otherwise as every restore: the carried flags, the
-  value and the source time on file. A value whose age is at most its
-  bound, and every value of a tag without a bound, is restored UNCERTAIN.
+  such a value as UNCERTAIN first. A value whose judged age (above) is
+  known and greater than its bound, or unknown, is restored with quality
+  BAD and flag RESTORED, and otherwise as every restore: the carried flags,
+  the value and the source time on file. A value whose judged age is at
+  most its bound, and every value of a tag without a bound, is restored
+  UNCERTAIN.
   `scada_tag_retain_info` reports it as every restore. A reused region
   restores nothing, so a changed bound applies at the next restore. The
   record such a restore writes keeps the value in the file (above).
-  **Implementation:** the retain part of 1.1 (the bound in the library,
-  with `scada_tag_attach_retain` and `bounds_unused` of section 13, and
-  the kept record in `scada-tagd`) is implemented by the pull request that
-  closes #89. Until it is merged, no owner passes bounds, and `scada-tagd`
-  and every owner come from one build of the install tree.
+  The retain part of 1.1 and the alive file of 1.2 are implemented (#89);
+  `scada-tagd` and every owner come from one build of the install tree
+  (section 18, migration). No service passes bounds yet: each does when its
+  configuration gives it `retain_max_age` (#101).
+- The alive file `<retain_dir>/.alive` (1.2, #89, D-171): for each process,
+  when `scada-tagd` last saw it alive. Mode `0640`, owner `scada-tagd`, at
+  most 1 MiB and 1,024 entries. It is written by the sequence of a retain
+  file above, through `.tmp.alive.<pid>`, on the writer thread, which takes
+  it only when no retain file waits, so that a retain file waits for it at
+  most while one is being written, within W. The library reads it with the
+  checks of a retain file. Its name starts with `.`, so a library or a
+  `scada-tagd` before 1.2 takes it for no owner's file and leaves it.
+  - An entry holds the clocks taken at the start of the last check that
+    found the process alive (10.1): CLOCK_REALTIME, CLOCK_BOOTTIME, the
+    `boot_id` of that boot and CLOCK_SYNCED; and TRIPPED. A process is
+    stamped only once this run of `scada-tagd` has found every `tags`
+    region of its owners with RETAIN tags ready, in `current` or, for a
+    process alive in a watched RETIRING generation, in that generation.
+    TRIPPED is set while such a region holds a BAD + RESTORED record that
+    the owner has not marked bad: in `current` one `scada-tagd` keeps on
+    file or cannot place yet (a look that could not read every file); in a
+    RETIRING generation every such record. A sight with TRIPPED keeps the
+    entry's stamp and sets TRIPPED; a process with no entry gets none, and
+    its values are judged on the age of their file. So a stamp is frozen at
+    the last sight without TRIPPED, and the age a later restore judges,
+    also in a later boot with a synchronised clock, is never younger than
+    the time since then; the library judges a TRIPPED entry like any other.
+    The first sight without TRIPPED stamps the entry again and clears it.
+    An entry of a process that is not seen again keeps its last stamp.
+  - The file is written at the first check after start, then every
+    P = 60 s while an entry moved, and at a clean stop after the owner
+    files, with the processes the last check stamped, judged again on what
+    the stop read, stamped with the clocks of the stop; nothing at a stop
+    whose owner files reached the bound W. When `scada-tagd` switches
+    `current` to a new generation at its start, nothing is stamped: the
+    entries it found stay as they are, older stamps being the safe side,
+    and a process that is still alive in the retired generation is stamped
+    there under the rule above. A process that attaches to the new
+    generation before the first write after the switch judges on the stamp
+    it finds: after `scada-tagd` was down for longer than a bound, its
+    value restores BAD and stays on file, although the process ran all
+    along. This errs on the safe side and is accepted. A write still in progress when a stop
+    reaches W is logged as `alive file unsaved at exit` (ERROR, MESSAGE_ID
+    `fcf967a2b58d48e0a0b13081e9dc43a8`), and the file before it stays. A
+    failed write is logged once until a write succeeds (`alive file not
+    written`, WARNING, MESSAGE_ID `b406f73171184aa6891491ba8e1be9dc`, with
+    the count of failures since start in DETAIL), tried again a period
+    later, and never fatal.
+  - At start `scada-tagd` loads the file and carries each entry untouched
+    until it sees that process alive: its first write must not erase the
+    stamps the processes that are restoring are about to read. A file that
+    cannot be read starts an empty table and is reported (`retain file
+    ignored`, test 25). An entry of a process in no watched generation is
+    dropped at the next write.
+  - The library reads the entry of its process at attach, after it read
+    the header and before it attaches its `proc` region, and uses that copy
+    at every restore of the attach. With the rule that `scada-tagd` stamps
+    a process only once its `tags` regions are ready, no stamp of the new
+    life reaches a restore of the old life's values; the region of a life
+    that was killed reads alive at most its heartbeat timeout (above).
 - Attach records for every RETAIN tag of a `tags` region it creates where
   the value came from (none, the owner's own FINAL file, its own periodic
   file, another owner's file), the `written_time_ns` of that file, the age
@@ -1818,6 +1936,45 @@ hold at least a version 1 header and the CRC, the CRC must match, the
 record count must fit the bytes there, and no byte may follow the last
 record. A file the decoder accepts encodes back to exactly its bytes in the
 version it was read in; the fuzz target `retain_file_fuzz` checks this.
+
+Layout of the alive file, version 1 (`libs/scada-tag/src/alive_file.h`).
+All integers are little-endian.
+
+| Offset | Width | Field |
+| --- | --- | --- |
+| 0 | 8 | Magic "SCADAALV" (0x564C414144414353) |
+| 8 | 4 | Format version, 1 |
+| 12 | 4 | Entry count, 0 to 1,024 |
+| 16 | 16 | `boot_id` of the writing boot; all zero if not known |
+| 32 | 8 | `written_time_ns`, CLOCK_REALTIME, not below 0 |
+| 40 | 8 | `written_boottime_ns`, CLOCK_BOOTTIME, not below 0 |
+| 48 | 4 | Flags: bit 0 CLOCK_SYNCED |
+| 52 | 4 | Reserved, 0 |
+| 56 | | Entries, sorted by process name, byte-wise, each name once |
+| end - 4 | 4 | CRC-32 (IEEE, as zlib) of every byte before it |
+
+Each entry:
+
+| Offset | Width | Field |
+| --- | --- | --- |
+| 0 | 1 | Name length, 1 to 31 |
+| 1 | 1 | Flags: bit 0 CLOCK_SYNCED, bit 1 TRIPPED, bit 2 THIS_BOOT |
+| 2 | 6 | Reserved, 0 |
+| 8 | 8 | `alive_time_ns`, CLOCK_REALTIME, not below 0 |
+| 16 | 8 | `alive_boottime_ns`, CLOCK_BOOTTIME, not below 0 |
+| 24 | 16 | `boot_id` of the boot the process was seen alive in; all zero with THIS_BOOT |
+| 40 | name length | Process name, then zero bytes to the next multiple of 8 |
+
+THIS_BOOT stands for the `boot_id` of the header and needs one that is not
+all zero; an entry of the boot of the header is always written with it, and
+the header's `boot_id` spelled out in an entry is refused, so that a file
+the decoder accepts encodes back to exactly its bytes. The decoder checks
+the exact length and refuses the whole file for a wrong magic, version or
+CRC, a reserved or padding byte that is not 0, an unknown flag, a name that
+is no process name, names out of order or twice, a time below 0, and
+THIS_BOOT without a `boot_id` in the header or beside one in the entry. The
+fuzz target `alive_file_fuzz` checks that what it accepts encodes back to
+its bytes.
 
 ## 13. Library interface
 
@@ -1927,10 +2084,11 @@ void scada_waitset_destroy(scada_waitset *ws);
     reuses the region keeps what is in it, a value restored BAD by an
     earlier attach included; one that creates the region restores the
     value scada-tagd kept on file (section 12) as UNCERTAIN.
-  - Structures: `scada_retain_bound` is new; `scada_retain_status_t` keeps
-    its 24 bytes, its `reserved` word becomes `bounds_unused`;
-    `scada_tag_retain_info_t` does not change. Not implemented until the pull
-  request that closes #89 (section 12).
+  - Structures: `scada_retain_bound` is new; in 1.1 `scada_retain_status_t`
+    kept its 24 bytes, its `reserved` word became `bounds_unused`. 1.2
+    appends `alive_unusable` and a reserved word to it (32 bytes), and
+    `judged_by`, `judged_age_known` and `judged_age_ns` to
+    `scada_tag_retain_info_t` (32 bytes, section 12).
 - `scada_tag_write` uses `type`, `value`, `quality`, `quality_flags` and
   `source_time_ns` of its argument; the library sets the update times.
 - `read_many` and `write_many` read the clocks once for the whole call.
@@ -2051,7 +2209,9 @@ typedef struct {                 /* section 12; since attach; all 0 for an obser
   uint32_t directory_unusable;   /* restores not done: the retain directory failed its checks */
   uint32_t ages_unknown;         /* values restored whose age is unknown */
   uint32_t bounds_unused;        /* 1.1: age bounds of the attach that named no RETAIN tag of the caller */
-} scada_retain_status_t;         /* 24 bytes */
+  uint32_t alive_unusable;       /* 1.2: own values judged on the retain file's stamp for want of a usable alive entry */
+  uint32_t reserved;             /* 0 */
+} scada_retain_status_t;         /* 32 bytes */
 
 enum { SCADA_RETAIN_NONE = 0, SCADA_RETAIN_OWN_FINAL = 1,
        SCADA_RETAIN_OWN_PERIODIC = 2, SCADA_RETAIN_OTHER_OWNER = 3 };
@@ -2063,8 +2223,14 @@ typedef struct {                 /* section 12; what the restore of this attach 
   uint8_t  age_known;
   uint8_t  stored_quality;       /* on file, for diagnosis; BAD if not restored */
   uint8_t  final_wait_expired;   /* the wait for a FINAL file this tag needed ran out */
-  uint8_t  reserved[4];
-} scada_tag_retain_info_t;       /* 24 bytes */
+  uint8_t  judged_by;            /* 1.2: SCADA_RETAIN_JUDGED_*: the stamp that gave judged_age_ns */
+  uint8_t  judged_age_known;     /* 1.2 */
+  uint8_t  reserved[2];
+  int64_t  judged_age_ns;        /* 1.2: the age a bound judges, if judged_age_known, otherwise 0 */
+} scada_tag_retain_info_t;       /* 32 bytes */
+
+enum { SCADA_RETAIN_JUDGED_NONE = 0, SCADA_RETAIN_JUDGED_FILE = 1,
+       SCADA_RETAIN_JUDGED_ALIVE = 2 };
 
 typedef struct {
   char     name[32];             /* NUL-terminated */
@@ -2257,6 +2423,7 @@ version; the first use of a refused one is a layout version.
 | An unknown quality, quality flag bit (above bit 11) or type in a tag record or change entry; OWNER_DOWN stored | Refused: the read or `scada_sub_next` returns `SCADA_E_LAYOUT` | `tag_access.cpp:94`, `storable`, and `:102`, `record_valid`; `tag_access.cpp:363`, `Attachment::read_at`; `tag_access.cpp:262`, `Attachment::change_valid`; `subscription.cpp:202`, `Subscription::poll` |
 | `ProcHeader.state` other than RUNNING, unknown values included | The process is down (section 10.1) | `proc_region.cpp:266`, `proc_liveness` |
 | The reserved bytes of the retain file header and records; an unknown file flag | Refused: the file is not valid, and no value is taken from it | `retain_file.cpp:338` and `:341`, `decode_header`; `retain_file.cpp:383`, `decode_quality`; `retain_file.cpp:402`, `decode_record` |
+| The reserved bytes and padding of the alive file header and entries; an unknown file or entry flag (1.2) | Refused: the file is not used, and every value is judged on the stamp of its retain file (section 12) | `alive_file.cpp`: `decode_header`, `decode_entry` |
 
 Closed at the freeze: a change to any of these is a layout version, not a
 minor version. The product owner accepted them on 2026-11-22 (D-66).
@@ -2286,6 +2453,10 @@ change by a minor version.
 - W = 200 ms, K and the 400 ms limit on `heartbeat_check_ms` for a tag set
   with a RETAIN_NOW tag (section 12): constants of `scada-tagd` and of its
   tag-set builder.
+- The period P = 60 s of the alive file, its limits of 1 MiB and 1,024
+  entries, and the wait for the clock at start (30 s by default, a look
+  every 100 ms; section 3.4): constants and a setting of `scada-tagd`
+  (1.2). P has an option for tests only and is not a site setting.
 - The minimum kernel (section 1): a deployment requirement.
 
 The 60 s limit on a write request's lifetime (section 14) is a limit that
@@ -2392,6 +2563,14 @@ ARM64:
     new file without a base, with a base below the old `write_seq` or one
     not valid, for a file changed in size in place (also when then
     replaced), and at the 17th file under the name.
+30. The alive file (1.2, section 12): with real processes and a bound, an
+    owner killed with SIGKILL and started again within the bound restores
+    UNCERTAIN, judged on its alive entry; one whose entry is older than the
+    bound restores BAD; a `scada-tagd` killed with SIGKILL leaves the file
+    of its last write, and a clean stop writes it with the clocks of the
+    stop; without an alive file the age of the retain file decides; a
+    stale file left by a `scada-tagd` that no longer writes it gives an
+    older age, never a younger one.
 
 ## 16. Points settled in phase 1
 
@@ -2561,6 +2740,30 @@ Smaller points where this contract adds to or narrows the reference:
 | 0.26 | 2026-11-16 | Issue #112 (D-65). Section 13: the order of the checks of `scada_tag_write_string`; `SCADA_E_NOT_OWNER` comes before any check of the text, its length included, as D-29 says for every write. |
 | 1.0 | 2026-11-16 | Issue #21 (P1-13, D-66). Section 16: every point settled: the gap half of the default ring capacity (0 gaps in 30,000,000 changes at the reference load, 600 s, run 43905525505), huge pages not used, the read retry limit of 64 confirmed by a second 600 s run, suspend handled by option A (report only; option B in phase 5, #109); commands after lost audit records deferred by the owner, does not block 1.0. Layout version 1 frozen. Rulings of the product owner, 2026-11-22 (D-66): later changes are of three levels, layout version, minor version with a migration note, or editorial revision, each with a change-log row (introduction); what 1.0 freezes, the reserved fields and unknown values with their place in the code, the choices that close at the freeze (the 10/22 handle split, 4 free quality-flag bits, no spare bytes in `ChangeEntry`, `scada_value` and `scada_status`), and the constants that are not frozen (14.1); a worse figure on the target board changes no layout (16). Section 17: reference 1.1 section 5 matches this contract, and reference 1.1 corrects the lines of 3.1, 4.2, 6.1, 14.4 and 17.4 that refer to it (17.4: REMOTE writes need their event record, as in 9.3; ruling of 2026-11-22, D-66); 9.3 and 16: one event record per request or per change of state for AUTO and REMOTE, deferred to phase 5 (#83); reference 10.4 remains a gap for phase 7 (#75). Issue #41 stays open as the hardware acceptance before the first release on the target board. 1.0 is cut on top of 0.24 (#96, PR #111), the last phase 1 change. Committee review of PR #115, wording to match the code: the memory orders of 6.1, 9.1 and 9.2; kept records after an owner restart (6.3, #99); per-process liveness and `SCADA_E_BUSY` (6.2, 10, 10.1, #116); `scada-tagd` and tag records of other owners (6); queue names (3); accepted risks and deployment requirements (3.3, 3.4, #117); `ProcHeader.pid` marked A (10, #118); `scada_queue_next` not RT-safe (9.5, 13, #116); tags per owner (14); what the figures of 16 settle; the differences that remain (17); a missing code fence in 13. |
 | 1.1 | 2026-11-26 | Issue #151 (P2-14, D-143), approved by the product owner on 2026-11-26. Section 2: an owner is named `<process>` or `<process>.<writer>` with a writer that is not empty, whatever the number of owners of its process (committee recommendation on #136). Section 6: SUBSTITUTED also marks a value substituted by configuration and a value the device reports as forced; a consumer tells an entry by a person by its journal record (#89, second comment). Section 12: the age bound: the owner passes the bounds to its library at attach, which restores a value older than its bound, or of unknown age, as BAD with RESTORED before the region is `ready`; `scada-tagd` takes that record as no change and keeps the value on file (#89, first comment). Section 13: `scada_retain_bound`, `scada_tag_attach_retain`, `scada_retain_status_t.bounds_unused` in place of `reserved`. Section 17: the difference from reference 5.6. The retain part (the bound in the library and the kept record in `scada-tagd`) is implemented by the pull request that closes #89; until it is merged no owner passes bounds. |
+| 1.2 | 2026-11-28 | Issue #89 (P2-14b, D-170, D-171), approved by the product owner on 2026-11-28; the committee's corrections to option C. Section 12: the age a bound judges is the downtime of the owner's process, from the alive file `.alive` that `scada-tagd` writes (its format 1, its checks, when it is written, what it carries, TRIPPED, which freezes the stamp, no stamp at a generation switch, the stamp at a stop, a failed write and one unsaved at exit); the age of the retain file decides for a moved or adopted value and when there is no usable entry; the limits of the stamp; the retain part of 1.1 is implemented. Section 3.4: at its first start in a boot `scada-tagd` waits for the clock, at most `--clock-wait-ms` (30 s, at most 60 s), and a stop ends the wait; when the wait runs out the bounded values of another boot restore BAD and stay on file; what counts as synchronised, with the `rtcsync` requirement on the time client; the deployment note on a missing time source. Section 13: `alive_unusable` and a reserved word in `scada_retain_status_t`, the judged age in `scada_tag_retain_info_t`, both 32 bytes. Section 14.1: the alive file in the table, P and the wait among the constants not frozen. Section 15: test 30. |
+
+Migration, 1.1 to 1.2. None is for data: the layout version stays 1, no
+structure in shared memory, owner, mode or retain file format changes, and
+no tag set or `config_hash` changes.
+
+- The alive file is a new file of the retain directory. A library or a
+  `scada-tagd` of 1.1 ignores it: it is no `<owner>.bin` and no temporary
+  of one, and an owner name cannot start with `.`. No build implemented
+  the bounds of 1.1, so no process judged an age before 1.2.
+- Mixed builds fall back to the age of D-59, never to a younger one: an
+  owner of 1.2 under a `scada-tagd` of 1.1 finds no alive file, or a stale
+  one that no longer moves, and judges on the retain file or on a stamp
+  that only grows older. A `scada-tagd` of 1.2 with owners of 1.1 writes
+  the file, which they do not read. `scada-tagd` and the owners are still
+  shipped from one build of the install tree.
+- `scada_retain_status_t` and `scada_tag_retain_info_t` grow from 24 to 32
+  bytes (appended fields). The library is static, so each service is
+  built against its own header; a caller compiled against 1.1 is rebuilt.
+- `scada-tagd` has the option `--clock-wait-ms` and the drop-in
+  `start.conf` (`TimeoutStartSec=90s`). A first start in a boot without a
+  synchronised clock now takes up to 30 s longer (at most 60 s);
+  `--clock-wait-ms 0` restores the start of 1.1. The time client must set
+  `rtcsync` (section 3.4), or every such start waits the whole bound.
 
 Migration, 1.0 to 1.1, in three parts. None is for data: the layout
 version stays 1, no structure in shared memory, file name, owner, mode or
@@ -2594,11 +2797,11 @@ under 1.1 with the same `config_hash`.
   any owner, keeps the value on file, where 1.0 removed it (D-45), and the
   next restart restores it UNCERTAIN unless a bound applies. The retain
   part of 1.1 (the bound in the library and the kept record in
-  `scada-tagd`) is implemented by the pull request that closes #89. Until
-  it is merged, `libscada-tag` has no `scada_tag_attach_retain`, no owner
-  passes bounds, `retain_max_age` has no effect (configuration schemas
-  contract 5.2, CW-510), and `scada-tagd` and every owner come from one
-  build of the install tree.
+  `scada-tagd`) was implemented with 1.2 (#89). Until then `libscada-tag`
+  had no `scada_tag_attach_retain` and no owner passed bounds;
+  `retain_max_age` still has no effect until a service passes it
+  (configuration schemas contract 5.2, CW-510), and `scada-tagd` and every
+  owner come from one build of the install tree.
 
 Migration, 0.26 to 1.0: none for data. The layout version stays 1, and no
 structure or behaviour changed: section 16 records settled points, section
