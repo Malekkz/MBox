@@ -52,6 +52,17 @@ namespace scada::tag {
 namespace {
 
 constexpr std::int64_t NANOSECONDS_PER_MS = 1'000'000;
+constexpr std::int64_t NANOSECONDS_PER_SECOND = 1'000'000'000;
+
+// Sleeps `ns` (>= 0) on CLOCK_MONOTONIC; never asked to stop: false.
+bool sleep_for(std::int64_t ns) noexcept {
+    timespec pause{};
+    pause.tv_sec = static_cast<std::time_t>(ns / NANOSECONDS_PER_SECOND);
+    // Below one second, which fits every `long`.
+    pause.tv_nsec = static_cast<long>(ns % NANOSECONDS_PER_SECOND);
+    static_cast<void>(::clock_nanosleep(CLOCK_MONOTONIC, 0, &pause, nullptr));
+    return false;
+}
 
 // Mode of a generation directory between mkdir and the explicit chmod.
 constexpr mode_t DIRECTORY_CREATION_MODE = 0700;
@@ -623,8 +634,9 @@ private:
 
     // Contract 1.2, section 3.4 (decision D-171): at the first start in a
     // boot with the clock not synchronised, waits at most
-    // `options.clock_wait_ms` for it.
-    void wait_for_clock(const HostOptions& options);
+    // `options.clock_wait_ms` for it; `generation_found`: the base
+    // directory holds a generation, so this is no first start.
+    void wait_for_clock(const HostOptions& options, bool generation_found);
 
     // Attaches `proc.tagd`, sets it RUNNING and writes the first heartbeat.
     [[nodiscard]] Status attach_own_region(std::string& detail);
@@ -863,8 +875,10 @@ Status GenerationHost::Impl::open_generation(
     return {};
 }
 
-void GenerationHost::Impl::wait_for_clock(const HostOptions& options) {
-    if (options.clock_wait_ms == 0 || !keeper_->persists()) {
+void GenerationHost::Impl::wait_for_clock(const HostOptions& options,
+                                          bool generation_found) {
+    if (options.clock_wait_ms == 0 || !keeper_->persists() ||
+        generation_found) {
         return;
     }
     RetainClockSample clock = ops_->clock_now();
@@ -874,20 +888,27 @@ void GenerationHost::Impl::wait_for_clock(const HostOptions& options) {
         return;
     }
     clock_wait_.waited = true;
-    const std::int64_t started = ops_->now_mono_ns();
-    const std::int64_t limit =
+    // Counted in the pauses asked for, not on a clock: a test pause that
+    // returns at once then waits no real time.
+    std::int64_t left =
         std::int64_t{std::min(options.clock_wait_ms, MAX_CLOCK_WAIT_MS)} *
         NANOSECONDS_PER_MS;
-    while (!clock.clock_synced && ops_->now_mono_ns() - started < limit) {
-        timespec pause{};
-        pause.tv_nsec = CLOCK_WAIT_POLL_NS;
-        static_cast<void>(
-            ::clock_nanosleep(CLOCK_MONOTONIC, 0, &pause, nullptr));
+    std::int64_t waited_ns = 0;
+    while (!clock.clock_synced && left > 0) {
+        const std::int64_t pause = std::min(left, CLOCK_WAIT_POLL_NS);
+        const bool stop = options.clock_wait_pause
+                              ? options.clock_wait_pause(pause)
+                              : sleep_for(pause);
+        left -= pause;
+        waited_ns += pause;
+        if (stop) {
+            clock_wait_.stopped = true;
+            break;
+        }
         clock = ops_->clock_now();
     }
     clock_wait_.synced = clock.clock_synced;
-    clock_wait_.waited_ms =
-        (ops_->now_mono_ns() - started) / NANOSECONDS_PER_MS;
+    clock_wait_.waited_ms = waited_ns / NANOSECONDS_PER_MS;
 }
 
 Status GenerationHost::Impl::attach_own_region(std::string& detail) {
@@ -962,7 +983,12 @@ Result<std::unique_ptr<GenerationHost::Impl>> GenerationHost::Impl::start(
         return keeper.status();
     }
     impl->keeper_ = std::move(keeper).value();
-    impl->wait_for_clock(options);
+    impl->wait_for_clock(options, current.value().has_value());
+    if (impl->clock_wait_.stopped) {
+        failure = HostStartFailure::STOPPED;
+        detail = "asked to stop while waiting for the clock";
+        return Status(StatusCode::UNAVAILABLE, "stopped before it started");
+    }
     // Until scada-tagd says its loop period, the check interval of the set
     // bounds it (decision D-62).
     impl->keeper_->set_check_period(std::int64_t{tag_set.heartbeat_check_ms} *

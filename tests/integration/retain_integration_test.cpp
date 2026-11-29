@@ -242,6 +242,7 @@ protected:
     }
 
     [[nodiscard]] const std::filesystem::path& base() const { return base_; }
+    [[nodiscard]] const std::filesystem::path& root() const { return root_; }
     [[nodiscard]] const std::string& retain() const { return retain_; }
 
     [[nodiscard]] ::testing::AssertionResult restored_after_change(
@@ -981,6 +982,59 @@ TEST_F(AliveRestart, Conformance30AStaleFileGivesAnOlderAgeNeverAYoungerOne) {
     const std::string out = restored_after_boot(A_SECOND_NS);
     EXPECT_TRUE(has(out, "quality=2 ")) << out;
     EXPECT_TRUE(has(out, "judged=2 judged_known=1")) << out;
+}
+
+// The wait for the clock at the first start in a boot (contract 1.2,
+// section 3.4; decision D-171), on the real path of scada-tagd with a clock
+// that reads not synchronised and pauses that take no real time.
+class ClockWaitStart : public Retained {
+protected:
+    [[nodiscard]] std::optional<RunningTagd> started(const char* command) {
+        return start_tagd((root() / "tag-set.json").string(), base().string(),
+                          QUIET_WATCHDOG, {"--clock-wait-ms", "60000"},
+                          command);
+    }
+};
+
+TEST_F(ClockWaitStart, Conformance30TheWaitEndsWhenTheClockIsSynchronised) {
+    std::optional<RunningTagd> tagd = started("SCADA_TAGD_CLOCK_SYNCS_COMMAND");
+    if (!tagd.has_value()) {
+        return;  // the failure is recorded
+    }
+    EXPECT_TRUE(receives(tagd->listener, "READY=1")) << tagd->child.err();
+    EXPECT_TRUE(logs(*tagd, "clock synchronised"));
+    EXPECT_TRUE(logs(*tagd, R"(WAITED_MS="300")"));
+    stop(*tagd);
+}
+
+TEST_F(ClockWaitStart, Conformance30AWaitThatRunsOutIsWarnedAndGoesOn) {
+    std::optional<RunningTagd> tagd = started("SCADA_TAGD_CLOCK_NEVER_COMMAND");
+    if (!tagd.has_value()) {
+        return;  // the failure is recorded
+    }
+    EXPECT_TRUE(receives(tagd->listener, "READY=1")) << tagd->child.err();
+    EXPECT_TRUE(logs(*tagd, "clock not synchronised at start"));
+    EXPECT_TRUE(logs(*tagd, R"(WAITED_MS="60000")"));
+    EXPECT_TRUE(logs(*tagd, "06d76e7575f84222a2addbc95ee1fae9"));
+    stop(*tagd);
+}
+
+// Review of PR 209, item 6: SIGTERM during the wait ends it at once, and
+// scada-tagd exits with 0 before it creates a generation.
+TEST_F(ClockWaitStart, AStopDuringTheWaitEndsIt) {
+    std::optional<RunningTagd> tagd =
+        started("SCADA_TAGD_CLOCK_SIGNAL_COMMAND");
+    if (!tagd.has_value()) {
+        return;  // the failure is recorded
+    }
+    ASSERT_TRUE(logs(*tagd, "clock wait began"));
+    ASSERT_TRUE(tagd->child.send_signal(SIGTERM));
+    EXPECT_EQ(tagd->child.wait_for_exit(WAIT_LIMIT), scada::tagd::EXIT_OK)
+        << tagd->child.err();
+    EXPECT_TRUE(has(tagd->child.err(),
+                    "stopped on request while waiting for the clock"))
+        << tagd->child.err();
+    EXPECT_FALSE(std::filesystem::exists(base() / "current"));
 }
 
 }  // namespace

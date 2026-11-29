@@ -5,6 +5,7 @@
 // definition and watches the liveness of every process (reference section 5;
 // docs/contracts/tag-database.md, sections 3, 10 and 11.1).
 
+#include <cstdint>
 #include <iosfwd>
 #include <span>
 #include <string_view>
@@ -36,6 +37,10 @@ struct RunHooks {
     // Tests only: the file system calls of the retain writer, borrowed for
     // the call. Null: the operating system's.
     scada::tag::RetainFileOps* retain_file_ops = nullptr;
+    // Tests only: replaces the pause between two looks at the clock while
+    // the start waits for it (HostOptions::clock_wait_pause); true ends the
+    // start as a stop would. Null: the wait on SIGTERM and SIGINT.
+    bool (*clock_wait_pause)(std::int64_t timeout_ns) = nullptr;
 };
 
 // Where the tag-set file is read from unless `--tag-set` names another.

@@ -177,9 +177,22 @@ protected:
 
     // scada-tagd on `set`, with the test's clocks and a period of
     // MONO_PERIOD.
+    // The pauses of the wait for the clock return at once, counted, and
+    // the one numbered `stop_at` (from 1) says stop.
     void start(const TagSet& set, std::uint32_t clock_wait_ms = 0) {
+        HostStartFailure failure = HostStartFailure::NONE;
         std::string detail;
-        Result<GenerationHost> started = GenerationHost::start(
+        Result<GenerationHost> started =
+            try_start(set, clock_wait_ms, failure, detail);
+        ASSERT_TRUE(started.ok())
+            << started.status().message() << ": " << detail;
+        host_ = std::make_unique<GenerationHost>(std::move(started).value());
+    }
+    Result<GenerationHost> try_start(const TagSet& set,
+                                     std::uint32_t clock_wait_ms,
+                                     HostStartFailure& failure,
+                                     std::string& detail) {
+        return GenerationHost::start(
             set,
             {.base_dir = base().string(),
              .tagd_uid = uid(),
@@ -187,12 +200,18 @@ protected:
              .retain_interval_ms = DEFAULT_RETAIN_INTERVAL_MS,
              .retain_file_ops = &ops_,
              .clock_wait_ms = clock_wait_ms,
+             .clock_wait_pause =
+                 [this](std::int64_t timeout_ns) {
+                     pauses_.push_back(timeout_ns);
+                     return stop_at_ != 0 && pauses_.size() == stop_at_;
+                 },
              .alive_period_ns = MONO_PERIOD},
-            detail);
-        ASSERT_TRUE(started.ok())
-            << started.status().message() << ": " << detail;
-        host_ = std::make_unique<GenerationHost>(std::move(started).value());
+            detail, failure);
     }
+    [[nodiscard]] const std::vector<std::int64_t>& pauses() const {
+        return pauses_;
+    }
+    void stop_at_pause(std::size_t number) { stop_at_ = number; }
     void stop_host() { host_.reset(); }
     [[nodiscard]] GenerationHost& host() { return *host_; }
 
@@ -321,11 +340,16 @@ protected:
     }
 
     TestOps& ops() { return ops_; }
+    [[nodiscard]] const std::filesystem::path& retain_dir() const {
+        return retain_;
+    }
 
 private:
     std::filesystem::path retain_;
     TestOps ops_;
     std::unique_ptr<GenerationHost> host_;
+    std::vector<std::int64_t> pauses_;
+    std::size_t stop_at_ = 0;
 };
 
 [[nodiscard]] RetainStamp stamp_at(std::int64_t later) {
@@ -652,15 +676,27 @@ TEST_F(AliveKeeper, AFailedWriteIsReportedOnceAndTriedAgainAPeriodLater) {
 }
 
 // Contract 1.2, section 3.4: the wait for the clock at the first start in
-// a boot.
+// a boot. The pauses take no real time; the wait counts them.
 TEST_F(AliveKeeper, AFirstStartWithoutASynchronisedClockWaitsAtMostTheBound) {
-    constexpr std::uint32_t WAIT_MS = 300;
     ops().set_clock(at(0, false));
-    start(retained_set(), WAIT_MS);
+    start(retained_set(), DEFAULT_CLOCK_WAIT_MS);
     const ClockWait& wait = host().clock_wait();
     EXPECT_TRUE(wait.waited);
     EXPECT_FALSE(wait.synced);
-    EXPECT_GE(wait.waited_ms, WAIT_MS);
+    EXPECT_FALSE(wait.stopped);
+    EXPECT_EQ(wait.waited_ms, std::int64_t{DEFAULT_CLOCK_WAIT_MS});
+    EXPECT_EQ(pauses().size(), DEFAULT_CLOCK_WAIT_MS / 100);
+    EXPECT_TRUE(std::ranges::all_of(pauses(), [](std::int64_t pause) {
+        return pause == CLOCK_WAIT_POLL_NS;
+    }));
+}
+
+// Review of PR 209, item 5: the unit allows a start 90 s.
+TEST_F(AliveKeeper, AWaitLongerThanTheLargestIsTakenAsTheLargest) {
+    ops().set_clock(at(0, false));
+    start(retained_set(), 10 * MAX_CLOCK_WAIT_MS);
+    EXPECT_EQ(host().clock_wait().waited_ms, std::int64_t{MAX_CLOCK_WAIT_MS});
+    EXPECT_EQ(MAX_CLOCK_WAIT_MS, 60'000U);
 }
 
 TEST_F(AliveKeeper, TheWaitEndsWhenTheClockIsSynchronised) {
@@ -670,7 +706,24 @@ TEST_F(AliveKeeper, TheWaitEndsWhenTheClockIsSynchronised) {
     const ClockWait& wait = host().clock_wait();
     EXPECT_TRUE(wait.waited);
     EXPECT_TRUE(wait.synced);
-    EXPECT_LT(wait.waited_ms, std::int64_t{DEFAULT_CLOCK_WAIT_MS});
+    // Two looks without it, the first before any pause: two pauses.
+    EXPECT_EQ(pauses().size(), 2U);
+    EXPECT_EQ(wait.waited_ms, 2 * CLOCK_WAIT_POLL_NS / 1'000'000);
+}
+
+// Review of PR 209, item 6: a stop ends the wait and the start; nothing is
+// created.
+TEST_F(AliveKeeper, AStopEndsTheWaitAndTheStart) {
+    ops().set_clock(at(0, false));
+    stop_at_pause(3);
+    HostStartFailure failure = HostStartFailure::NONE;
+    std::string detail;
+    const Result<GenerationHost> started =
+        try_start(retained_set(), DEFAULT_CLOCK_WAIT_MS, failure, detail);
+    EXPECT_FALSE(started.ok());
+    EXPECT_EQ(failure, HostStartFailure::STOPPED);
+    EXPECT_EQ(pauses().size(), 3U);
+    EXPECT_FALSE(std::filesystem::exists(base() / "current"));
 }
 
 TEST_F(AliveKeeper, NoWaitWithASynchronisedClockOrALaterStartInTheBoot) {
@@ -682,6 +735,25 @@ TEST_F(AliveKeeper, NoWaitWithASynchronisedClockOrALaterStartInTheBoot) {
     ops().set_clock(at(2, false));
     start(retained_set(), DEFAULT_CLOCK_WAIT_MS);
     EXPECT_FALSE(host().clock_wait().waited);
+}
+
+// Notes of the review of PR 209: an alive file that is refused does not
+// make a later start in the same boot wait again; the generation in the
+// base directory, which no boot outlives, says scada-tagd ran.
+TEST_F(AliveKeeper, NoWaitAgainInTheBootAfterARefusedAliveFile) {
+    ops().set_clock(at(0, false));
+    start(retained_set(), DEFAULT_CLOCK_WAIT_MS);
+    ASSERT_TRUE(host().clock_wait().waited);
+    stop_host();
+    {
+        std::ofstream damaged(retain_dir() / ".alive",
+                              std::ios::binary | std::ios::trunc);
+        damaged << "not an alive file";
+    }
+    const std::size_t before = pauses().size();
+    start(retained_set(), DEFAULT_CLOCK_WAIT_MS);
+    EXPECT_FALSE(host().clock_wait().waited);
+    EXPECT_EQ(pauses().size(), before);
 }
 
 }  // namespace

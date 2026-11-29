@@ -79,7 +79,8 @@ constexpr std::string_view USAGE =
     "it waits for the clock before it creates the generation, at most\n"
     "--clock-wait-ms. If the clock is still not synchronised, it logs a\n"
     "warning and goes on: a value with an age bound from another boot is\n"
-    "then restored BAD, and stays on file.\n"
+    "then restored BAD, and stays on file. SIGTERM or SIGINT during the\n"
+    "wait ends it, and the program exits with 0.\n"
     "\n"
     "Generation change: the generation that was current is set to\n"
     "RETIRING. Once the process of an owner has left it, that owner's\n"
@@ -104,7 +105,7 @@ constexpr std::string_view USAGE =
     "                          retained values of one owner, 100 to\n"
     "                          3600000. Default: 5000\n"
     "  --clock-wait-ms <ms>    Longest wait for the clock to be synchronised\n"
-    "                          at the first start in a boot, 0 to 600000;\n"
+    "                          at the first start in a boot, 0 to 60000;\n"
     "                          0: no wait. Default: 30000\n"
     "  --help                  Show this text and exit.\n"
     "\n"
@@ -521,6 +522,15 @@ int start(const Options& options, std::ostream& err, const RunHooks& hooks) {
         return EXIT_ERROR;
     }
 
+    // Review of PR 209, item 6: a stop during the wait for the clock ends
+    // the wait at once, not when the service manager gives up.
+    const auto pause = [&signals, &hooks](std::int64_t timeout_ns) {
+        if (hooks.clock_wait_pause != nullptr) {
+            return hooks.clock_wait_pause(timeout_ns);
+        }
+        return wait_until(signals, scada::monotonic_ns() + timeout_ns) ==
+               Wake::STOP;
+    };
     scada::tag::HostStartFailure failure = scada::tag::HostStartFailure::NONE;
     Result<GenerationHost> host =
         GenerationHost::start(tag_set.value(),
@@ -529,8 +539,14 @@ int start(const Options& options, std::ostream& err, const RunHooks& hooks) {
                                .retain_dir = options.retain_dir,
                                .retain_interval_ms = options.retain_interval_ms,
                                .retain_file_ops = hooks.retain_file_ops,
-                               .clock_wait_ms = options.clock_wait_ms},
+                               .clock_wait_ms = options.clock_wait_ms,
+                               .clock_wait_pause = pause},
                               detail, failure);
+    if (!host.ok() && failure == scada::tag::HostStartFailure::STOPPED) {
+        logger.value().log(LogLevel::NOTICE,
+                           "stopped on request while waiting for the clock");
+        return EXIT_OK;
+    }
     if (!host.ok()) {
         if (failure == scada::tag::HostStartFailure::RETAIN_DIRECTORY) {
             log_retain_directory_unusable(logger.value(), options.retain_dir,
