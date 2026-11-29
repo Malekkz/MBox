@@ -9,6 +9,7 @@
 #include "scada/driver/channel_engine.h"
 
 #include "channel_builder.h"
+#include "scada/common/realtime.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/transport.h"
@@ -38,7 +39,7 @@ void* counted(std::size_t size) {
     if (armed.load(std::memory_order_relaxed)) {
         allocations.fetch_add(1, std::memory_order_relaxed);
     }
-    // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,hicpp-no-malloc): the replaced global allocator itself
+    // NOLINTNEXTLINE(scada-banned,cppcoreguidelines-no-malloc,hicpp-no-malloc): the replaced global allocator itself
     void* memory = std::malloc(size == 0 ? 1 : size);
     if (memory == nullptr) {
         throw std::bad_alloc();
@@ -56,16 +57,16 @@ void* operator new[](std::size_t size) {
     return counted(size);
 }
 void operator delete(void* memory) noexcept {
-    std::free(memory);
+    std::free(memory);  // NOLINT(scada-banned): the replaced allocator
 }
 void operator delete[](void* memory) noexcept {
-    std::free(memory);
+    std::free(memory);  // NOLINT(scada-banned): the replaced allocator
 }
 void operator delete(void* memory, std::size_t /*size*/) noexcept {
-    std::free(memory);
+    std::free(memory);  // NOLINT(scada-banned): the replaced allocator
 }
 void operator delete[](void* memory, std::size_t /*size*/) noexcept {
-    std::free(memory);
+    std::free(memory);  // NOLINT(scada-banned): the replaced allocator
 }
 // NOLINTEND(cppcoreguidelines-no-malloc,hicpp-no-malloc,misc-new-delete-overloads,readability-inconsistent-declaration-parameter-name)
 
@@ -76,8 +77,10 @@ namespace {
 
 class StepClock final : public Clock {
 public:
-    std::int64_t monotonic_ns() const noexcept override { return now_ns; }
-    std::int64_t realtime_ns() const noexcept override {
+    SCADA_RT std::int64_t monotonic_ns() const noexcept override {
+        return now_ns;
+    }
+    SCADA_RT std::int64_t realtime_ns() const noexcept override {
         return now_ns + 1'000'000'000'000'000;
     }
     std::int64_t now_ns = 0;
@@ -171,19 +174,23 @@ private:
 
 class NullTags final : public TagSink {
 public:
-    void write_point(std::uint32_t /*device*/, std::uint32_t /*point*/,
-                     const ProcessedSample& /*sample*/) noexcept override {}
-    void device_state(std::uint32_t /*device*/,
-                      DeviceStatus /*state*/) noexcept override {}
+    SCADA_RT void write_point(
+        std::uint32_t /*device*/, std::uint32_t /*point*/,
+        const ProcessedSample& /*sample*/) noexcept override {}
+    SCADA_RT void device_state(std::uint32_t /*device*/,
+                               DeviceStatus /*state*/) noexcept override {}
 };
 
 class CountingHost final : public OrderHost {
 public:
-    std::uint64_t epoch(std::uint32_t /*device*/) const noexcept override {
+    SCADA_RT std::uint64_t epoch(
+        std::uint32_t /*device*/) const noexcept override {
         return 0;
     }
-    bool claim(std::uint64_t /*ticket*/) noexcept override { return true; }
-    void ended(const OrderEnd& /*end*/) noexcept override { ++ends; }
+    SCADA_RT bool claim(std::uint64_t /*ticket*/) noexcept override {
+        return true;
+    }
+    SCADA_RT void ended(const OrderEnd& /*end*/) noexcept override { ++ends; }
     std::uint64_t ends = 0;
 };
 

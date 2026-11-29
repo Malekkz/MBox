@@ -8,6 +8,7 @@
 
 #include "channel_builder.h"
 #include "loopback.h"
+#include "scada/common/realtime.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
@@ -45,15 +46,17 @@ public:
     std::vector<OrderEnd> ends;
     bool grant = true;
 
-    std::uint64_t epoch(std::uint32_t device) const noexcept override {
+    SCADA_RT std::uint64_t epoch(std::uint32_t device) const noexcept override {
         const auto found = epochs.find(device);
         return found == epochs.end() ? 0 : found->second;
     }
-    bool claim(std::uint64_t ticket) noexcept override {
+    SCADA_RT bool claim(std::uint64_t ticket) noexcept override {
         claims.push_back(ticket);
         return grant;
     }
-    void ended(const OrderEnd& end) noexcept override { ends.push_back(end); }
+    SCADA_RT void ended(const OrderEnd& end) noexcept override {
+        ends.push_back(end);
+    }
 };
 
 // A list of `steps` writes from register TARGET of unit `unit`, the first
