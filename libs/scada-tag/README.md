@@ -65,7 +65,7 @@ and write with the sequence lock; change rings; and reliable queues.
   | `handle.h` | Tag handles |
   | `tag_set.h` | `TagSet`, the limits of the contract, `validate`, `config_hash` |
   | `header_builder.h` | `build_header`: a `TagSet` to the bytes of the `header` region |
-  | `tag_set_json.h` | `parse_tag_set_json`: the tag-set file format to a `TagSet` |
+  | `tag_set_json.h` | `parse_tag_set_json`, the tag-set file format to a `TagSet`, and `write_tag_set_json`, a `TagSet` to it |
   | `generation_host.h` | `GenerationHost`: the side of `scada-tagd`. Only `scada-tagd` uses it |
   | `liveness.h` | `DownReason`: why a process counts as down |
   | `scada_tag.h` | The C interface: return codes, attach, detach, heartbeat, notify, status, the tag functions with `scada_value`, subscriptions with `scada_change`, and wait sets. Usable from C and C++ |
@@ -192,6 +192,16 @@ The parser accepts a subset of JSON, enough for this format:
   errors. An error is reported as `line <l>, column <c>: <what>`.
 - A document is at most 256 MiB; a list is at most as long as the contract
   allows.
+
+`write_tag_set_json` writes a `TagSet` in this format (decision D-164): it
+checks the tag set with `validate`, writes every field, defaults included,
+and sorts each list by name as bytes, so the text depends on the tag set
+alone, not on the order of its entries. It refuses a document over 256 MiB,
+so the parser can always read what it writes; `tag_set_json_size` gives
+the size without writing it. A document it writes parses back to a tag set
+with the same `config_hash`, which the unit tests and the fuzz target
+check. It is a pure serializer: it does no I/O. `scada-conf` writes
+`tag-set.json` with it, and `scada-sim` its tag sets.
 
 ## The side of scada-tagd
 
@@ -872,7 +882,9 @@ ctest --preset perf -R scada-tag-wake-perf-test
   written another way, checks the round trip through each structure, and
   the expiry check on any pair of times. Its seed corpus runs as
   `queue_record_fuzz-corpus`.
-- `tag_set_json_fuzz` (in `fuzz/`) feeds the parser, and the builder behind
+- `tag_set_json_fuzz` (in `fuzz/`) feeds the parser, sends a valid tag set
+  round the writer (parse, write, parse: the same hash and the same text),
+  and feeds the builder behind
   it, with arbitrary bytes. Its seed corpus runs as the unit test
   `tag_set_json_fuzz-corpus` in every build.
 - `scada-tag-header-perf-test` (in `tests/perf/`) fails if the header of

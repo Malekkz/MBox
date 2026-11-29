@@ -206,17 +206,26 @@ upper bounds: a queue file is replaced only after damage or removal.
 
 ### Start it
 
-`scada-tagd` creates the shared-memory tag database from a tag-set file. In
-phase 1 that file is written by hand and names users by number
-(`libs/scada-tag/README.md`). The smallest one holds only `scada-tagd`
-itself:
+`scada-tagd` creates the shared-memory tag database from the tag-set file of
+the active configuration version, `/var/lib/scada/conf/active/tag-set.json`
+(configuration schemas contract 13.2; the format is in
+`libs/scada-tag/README.md`). `scada-conf` writes that file when a version is
+committed (#102). Until `scada-conf` is installed, write a first version by
+hand, owned by root and readable by the group `scada` (`scada-conf` takes
+the store over when it is installed); it names users by number. The
+smallest one holds only `scada-tagd` itself, with its process owner:
 
 ```
-cat > /etc/scada/tag-set.json <<END
+install -d -m 2750 -o root -g scada /var/lib/scada/conf /var/lib/scada/conf/versions/1
+cat > /var/lib/scada/conf/versions/1/tag-set.json <<END
 {"format": 1,
  "processes": [{"name": "tagd", "uid": $(id -u scada-tagd)}],
- "owners": [], "queues": [], "tags": []}
+ "owners": [{"name": "tagd", "process": "tagd", "change_ring_capacity": 1024}],
+ "queues": [], "tags": []}
 END
+chown root:scada /var/lib/scada/conf/versions/1/tag-set.json
+chmod 0640 /var/lib/scada/conf/versions/1/tag-set.json
+ln -sfn versions/1 /var/lib/scada/conf/active
 systemctl start scada-tagd.service
 systemctl status scada-tagd.service
 ls -ln /dev/shm/scada /dev/shm/scada/current/
