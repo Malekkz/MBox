@@ -25,6 +25,7 @@ scada_add_test(scada-conf-unit-test KIND unit
     tag_names_prefix_test.cpp
     schema_examples_test.cpp
     schema_test.cpp
+    short_names_test.cpp
     tree_scan_test.cpp
     yaml_test.cpp
   DEPENDS scada::conf scada::test-support)
