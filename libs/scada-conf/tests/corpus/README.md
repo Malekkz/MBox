@@ -12,9 +12,11 @@ directory is one case:
 | `<case>/config-hash` | Optional, for a valid tree: the `config_hash` of that tag set, 64 lower-case hexadecimal digits. |
 | `<case>/names` | Optional, for a valid tree: its map of generated names (contract 12.3; test 14) on the same unit, one line per owner or queue name in name order, `<name> <kind> <of>`, then ` on <protocol>` when it has one; `<kind>` is `process`, `channel`, `task` or `scan`. The runner also checks that the map lists exactly the tag set's owners and queues. |
 | `<case>/same-hash-as`, `<case>/other-hash-than` | Optional, for a valid tree (test 13): the name of another case whose `config_hash` on the unit is equal to this one's, or differs from it. The runner computes both hashes, so the relation holds whatever is pinned. |
-| `<case>/same-names-as` | Optional, for a valid tree (test 14): the name of another case, then the owner and queue names this case adds, removes or renames, one per line. Every other line of the two maps of generated names is the same. |
+| `<case>/same-names-as` | Optional, for a valid tree (test 14): the name of another case, then the owner and queue names this case adds, removes or renames, one per line. Every other line of the two maps of generated names is the same, and every listed name does change: it is in one map only, or its line differs. |
 
 Lines that start with `#` are comments in each of these files.
+
+The runner's own checks are tested: `../corpus_broken/` holds a case for each way a relation or a pin can be wrong, which `Corpus.ABrokenRelationOrPinFailsTheRun` expects to fail. This corpus run does not read it.
 
 Errors are listed when the tree has any; otherwise its warnings. Messages are
 not pinned here; the unit tests check them.
