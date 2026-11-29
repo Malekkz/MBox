@@ -136,6 +136,10 @@ public:
         }
         return clock_;
     }
+    // A clock that moves only as the test moves it: the wait for the clock
+    // is bounded on it.
+    std::int64_t now_mono_ns() noexcept override { return mono_.load(); }
+    void advance_mono(std::int64_t by) { mono_.fetch_add(by); }
 
     void set_clock(const RetainClockSample& clock) {
         const std::scoped_lock lock(mutex_);
@@ -167,6 +171,7 @@ private:
     std::vector<RetainClockSample> clocks_;
     std::vector<std::string> renamed_;
     std::atomic<bool> fail_alive_{false};
+    std::atomic<std::int64_t> mono_{1};
     bool hang_retain_ = false;
     std::condition_variable released_;
 };
@@ -218,6 +223,10 @@ protected:
              .clock_wait_pause =
                  [this](std::int64_t timeout_ns) {
                      pauses_.push_back(timeout_ns);
+                     // A pause takes its whole timeout, unless the test
+                     // makes it end early.
+                     ops_.advance_mono(pause_takes_ns_ > 0 ? pause_takes_ns_
+                                                           : timeout_ns);
                      return stop_at_ != 0 && pauses_.size() == stop_at_;
                  },
              .alive_period_ns = MONO_PERIOD},
@@ -227,6 +236,8 @@ protected:
         return pauses_;
     }
     void stop_at_pause(std::size_t number) { stop_at_ = number; }
+    // Every pause ends after `took_ns` (> 0), whatever it was asked.
+    void pauses_take(std::int64_t took_ns) { pause_takes_ns_ = took_ns; }
     void stop_host() { host_.reset(); }
     [[nodiscard]] GenerationHost& host() { return *host_; }
 
@@ -407,6 +418,7 @@ private:
     std::unique_ptr<GenerationHost> host_;
     std::vector<std::int64_t> pauses_;
     std::size_t stop_at_ = 0;
+    std::int64_t pause_takes_ns_ = 0;
 };
 
 [[nodiscard]] RetainStamp stamp_at(std::int64_t later) {
@@ -898,8 +910,161 @@ TEST_F(AliveKeeper, AProcessOnlyInARetiredGenerationIsKept) {
     EXPECT_EQ(stamp_of("web"), stamp_at(2));
 }
 
+// Re-check of PR 209, item 1, kept on the safe side (decision D-171, tag
+// database contract 12): scada-tagd is down 10 minutes, starts on a changed
+// tag set, and io attaches to the new generation before scada-tagd's first
+// alive write. io judges on its last stamp, 10 minutes old against a bound
+// of 5 minutes: BAD, with the value kept on file. No stamp at the switch
+// would make it younger.
+TEST_F(AliveKeeper,
+       AnAttachBeforeTheFirstAliveWriteAfterASwitchJudgesTheOldStamp) {
+    constexpr std::int64_t FIVE_MINUTES = 300 * A_SECOND;
+    constexpr std::int64_t TEN_MINUTES = 2 * FIVE_MINUTES;
+    write_values(stamp_at(0));
+    start(retained_set());
+    Attached feeder = attached("io");
+    ASSERT_NE(feeder, nullptr);
+    static_cast<void>(round(scada::monotonic_ns(), at(1)));
+    ASSERT_EQ(stamp_of("io"), stamp_at(1));
+    stop_host();  // scada-tagd is down; io runs on
+    ops().set_clock(at(TEN_MINUTES));
+    ASSERT_TRUE(started_on_a_changed_set());
+    ASSERT_EQ(stamp_of("io"), stamp_at(1));  // no write yet
+    feeder.reset();
+    const Attached moved =
+        attached("io", {{"plant.level", FIVE_MINUTES}}, at(TEN_MINUTES + 1));
+    ASSERT_NE(moved, nullptr);
+    EXPECT_EQ(quality_of(*moved, "plant.level"), SCADA_QUALITY_BAD);
+    ASSERT_EQ(moved->heartbeat(), SCADA_OK);
+    static_cast<void>(round(scada::monotonic_ns(), at(TEN_MINUTES + 2)));
+    const Fd directory = scada::tag::testing::open_directory(retain_dir());
+    std::string detail;
+    const Result<RetainFile> kept =
+        read_retain_file(directory.get(), "io.bin", uid(), detail);
+    ASSERT_TRUE(kept.ok()) << detail;
+    ASSERT_EQ(kept.value().values.size(), 1U);
+    EXPECT_EQ(kept.value().values.front().value, LEVEL);
+}
+
+// Mutant K04m of the re-check: what the owner marked bad in one read is
+// forgotten for that read only. A later restore of the same tag BAD, from a
+// file that holds it again, makes the process TRIPPED.
+TEST_F(AliveKeeper, ATagMarkedBadEarlierDoesNotHideALaterBadRestore) {
+    write_values(stamp_at(0));
+    start(retained_set());
+    {
+        const Attached feeder = attached("io");
+        ASSERT_NE(feeder, nullptr);
+        std::uint32_t handle = SCADA_INVALID_HANDLE;
+        ASSERT_EQ(feeder->resolve("plant.level", handle), SCADA_OK);
+        scada_value value{};
+        value.type = SCADA_TYPE_UINT64;
+        value.quality = SCADA_QUALITY_BAD;
+        value.value = LEVEL;
+        ASSERT_EQ(feeder->write(handle, value), SCADA_OK);
+        ASSERT_EQ(feeder->heartbeat(), SCADA_OK);
+        static_cast<void>(round(scada::monotonic_ns(), at(1)));
+    }
+    ASSERT_EQ(stamp_of("io"), stamp_at(1));
+    std::filesystem::remove(generation_dir() / tags_region_name("io"));
+    write_values(stamp_at(0));  // a file holds the value again
+    const Attached next =
+        attached("io", {{"plant.level", AN_HOUR}}, at(2 * AN_HOUR));
+    ASSERT_TRUE(restored_bad(next.get()));
+    static_cast<void>(round(scada::monotonic_ns(), at(2 * AN_HOUR)));
+    EXPECT_TRUE(io_frozen_at(stamp_at(1)));
+}
+
+// Mutant K14m of the re-check: a process alive in a retired generation
+// whose `tags` region is not there is not stamped.
+TEST_F(AliveKeeper, AProcessInARetiredGenerationWithoutItsRegionIsNotStamped) {
+    start(retained_set());
+    const Attached feeder = attached("io");
+    ASSERT_NE(feeder, nullptr);
+    static_cast<void>(round(scada::monotonic_ns(), at(1)));
+    stop_host();
+    ops().set_clock(at(AN_HOUR));
+    ASSERT_TRUE(started_on_a_changed_set());
+    std::filesystem::remove(generation_dir(1) / tags_region_name("io"));
+    static_cast<void>(round(scada::monotonic_ns(), at(AN_HOUR + 1)));
+    EXPECT_EQ(stamp_of("io"), stamp_at(1));
+    EXPECT_EQ(stamp_of("tagd"), stamp_at(AN_HOUR + 1));
+}
+
+// Mutant K14r of the re-check: in a retired generation a process is judged
+// on its own owners only. io restored BAD there; web, alive beside it, is
+// stamped without TRIPPED.
+TEST_F(AliveKeeper, InARetiredGenerationOnlyTheOwnersOfTheProcessCount) {
+    write_values(stamp_at(0));
+    write_alive_entry("io", stamp_at(0));
+    start(retained_set());
+    stop_host();
+    const Attached feeder =
+        attached("io", {{"plant.level", AN_HOUR}}, at(2 * AN_HOUR));
+    ASSERT_TRUE(restored_bad(feeder.get()));
+    const Attached reader = attached("web");
+    ASSERT_NE(reader, nullptr);
+    ops().set_clock(at(2 * AN_HOUR));
+    ASSERT_TRUE(started_on_a_changed_set());
+    static_cast<void>(round(scada::monotonic_ns(), at(2 * AN_HOUR + 1)));
+    EXPECT_TRUE(io_frozen_at(stamp_at(0)));
+    const AliveFile file = on_disk();
+    const AliveEntry* web = find_alive(file, "web");
+    ASSERT_NE(web, nullptr);
+    EXPECT_EQ(web->stamp, stamp_at(2 * AN_HOUR + 1));
+    EXPECT_FALSE(web->tripped);
+}
+
+// Mutant K29c of the re-check: the stop judges the readiness again. io was
+// stamped at the last check; its `tags` region is gone at the stop, so the
+// stop does not stamp it.
+TEST_F(AliveKeeper, AStopDoesNotStampAProcessWhoseRegionIsGone) {
+    write_values(stamp_at(0));
+    start(retained_set());
+    {
+        const Attached feeder = attached("io");
+        ASSERT_NE(feeder, nullptr);
+        static_cast<void>(round(scada::monotonic_ns(), at(1)));
+    }
+    ASSERT_EQ(stamp_of("io"), stamp_at(1));
+    leave_as_killed("io", scada::monotonic_ns());
+    std::filesystem::remove(generation_dir() / tags_region_name("io"));
+    ops().set_clock(at(AN_HOUR));
+    static_cast<void>(host().flush_retained());
+    EXPECT_EQ(stamp_of("io"), stamp_at(1));
+}
+
+// Mutant K42 of the re-check: a process the last check stamped in a
+// retired generation is stamped again at the stop while it is ready there,
+// and not once its region there is gone.
+TEST_F(AliveKeeper, AStopStampsAProcessOfARetiredGenerationOnlyWhileReady) {
+    start(retained_set());
+    const Attached feeder = attached("io");
+    ASSERT_NE(feeder, nullptr);
+    static_cast<void>(round(scada::monotonic_ns(), at(1)));
+    stop_host();
+    ops().set_clock(at(AN_HOUR));
+    ASSERT_TRUE(started_on_a_changed_set());
+    static_cast<void>(round(scada::monotonic_ns(), at(AN_HOUR + 1)));
+    ASSERT_EQ(stamp_of("io"), stamp_at(AN_HOUR + 1));
+    ops().set_clock(at(AN_HOUR + 2));
+    static_cast<void>(host().flush_retained());
+    EXPECT_EQ(stamp_of("io"), stamp_at(AN_HOUR + 2));
+    // Started again on the same set: generation 2 again, 1 still retired.
+    stop_host();
+    ops().set_clock(at(AN_HOUR + 3));
+    ASSERT_TRUE(started_on_a_changed_set());
+    static_cast<void>(round(scada::monotonic_ns(), at(AN_HOUR + 4)));
+    ASSERT_EQ(stamp_of("io"), stamp_at(AN_HOUR + 4));
+    std::filesystem::remove(generation_dir(1) / tags_region_name("io"));
+    ops().set_clock(at(AN_HOUR + 5));
+    static_cast<void>(host().flush_retained());
+    EXPECT_EQ(stamp_of("io"), stamp_at(AN_HOUR + 4));
+}
+
 // Contract 1.2, section 3.4: the wait for the clock at the first start in
-// a boot. The pauses take no real time; the wait counts them.
+// a boot. The pauses take no real time; the wait is bounded on the test's
+// monotonic clock, which each pause moves by its timeout.
 TEST_F(AliveKeeper, AFirstStartWithoutASynchronisedClockWaitsAtMostTheBound) {
     ops().set_clock(at(0, false));
     start(retained_set(), DEFAULT_CLOCK_WAIT_MS);
@@ -948,6 +1113,23 @@ TEST_F(AliveKeeper, AStopEndsTheWaitAndTheStart) {
     EXPECT_EQ(failure, HostStartFailure::STOPPED);
     EXPECT_EQ(pauses().size(), 3U);
     EXPECT_FALSE(std::filesystem::exists(base() / "current"));
+}
+
+// Re-check of PR 209, item 3: a pause that ends at once, as a sigtimedwait
+// that keeps failing, does not end the wait early; the bound is on the
+// monotonic clock.
+TEST_F(AliveKeeper, APauseThatEndsAtOnceDoesNotShortenTheWait) {
+    ops().set_clock(at(0, false));
+    constexpr std::int64_t A_MILLISECOND = 1'000'000;
+    pauses_take(A_MILLISECOND);
+    const std::int64_t began = ops().now_mono_ns();
+    start(retained_set(), DEFAULT_CLOCK_WAIT_MS);
+    const ClockWait& wait = host().clock_wait();
+    EXPECT_FALSE(wait.synced);
+    EXPECT_EQ(wait.waited_ms, std::int64_t{DEFAULT_CLOCK_WAIT_MS});
+    EXPECT_EQ(ops().now_mono_ns() - began,
+              std::int64_t{DEFAULT_CLOCK_WAIT_MS} * A_MILLISECOND);
+    EXPECT_EQ(pauses().size(), std::size_t{DEFAULT_CLOCK_WAIT_MS});
 }
 
 TEST_F(AliveKeeper, NoWaitWithASynchronisedClockOrALaterStartInTheBoot) {

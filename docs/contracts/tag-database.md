@@ -283,7 +283,8 @@ accepted for layout version 1:
   `scada-tagd` waits for the clock before it reuses or creates a
   generation, so that no process attaches and restores before the age of
   its values can be told. It looks every 100 ms, at most `--clock-wait-ms`
-  (30,000 ms by default, 0 to 60,000; 0: no wait). A later start in the
+  (30,000 ms by default, 0 to 60,000; 0: no wait), measured on
+  `CLOCK_MONOTONIC`, so a pause that ends early does not end the wait. A later start in the
   same boot does not wait: one that finds an alive file of this boot, or a
   generation in the base directory, which no boot outlives (section 11.3).
   SIGTERM or SIGINT during the wait ends it, and `scada-tagd` exits with 0
@@ -1839,7 +1840,11 @@ know they are there, and any number may run.
     `current` to a new generation at its start, nothing is stamped: the
     entries it found stay as they are, older stamps being the safe side,
     and a process that is still alive in the retired generation is stamped
-    there under the rule above. A write still in progress when a stop
+    there under the rule above. A process that attaches to the new
+    generation before the first write after the switch judges on the stamp
+    it finds: after `scada-tagd` was down for longer than a bound, its
+    value restores BAD and stays on file, although the process ran all
+    along. This errs on the safe side and is accepted. A write still in progress when a stop
     reaches W is logged as `alive file unsaved at exit` (ERROR, MESSAGE_ID
     `fcf967a2b58d48e0a0b13081e9dc43a8`), and the file before it stays. A
     failed write is logged once until a write succeeds (`alive file not
