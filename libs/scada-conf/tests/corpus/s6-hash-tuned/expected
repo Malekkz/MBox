@@ -1,0 +1,6 @@
+# Conformance test 13: s6-hash-base with a logging policy, and on the
+# meter's flow a scale, a poll group, a logging setting and a high alarm.
+# The alarm adds a state tag, so it is the base of s6-hash-tuned-again.
+# Invented.
+drivers/modbus/line1.yaml:7:13: CW-805
+outputs/ps1.yaml:2:103: CW-712

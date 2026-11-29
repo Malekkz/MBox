@@ -1,0 +1,3 @@
+# Conformance test 13: s6-hash-base with one manual tag more: another
+# config_hash (other-hash-than). Invented.
+outputs/ps1.yaml:2:103: CW-712

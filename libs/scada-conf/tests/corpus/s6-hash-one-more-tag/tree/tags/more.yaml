@@ -1,0 +1,2 @@
+tags:
+  - { name: ps1.extra, type: manual, value_type: bool, area: ps1 }

@@ -19,6 +19,7 @@
 #include <fstream>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace scada::conf {
@@ -143,6 +144,53 @@ void check_tag_set_pins(const fs::path& dir) {
     }
 }
 
+// The other case that `dir`'s `relation` file names, or nothing if `dir`
+// has no such file. The file holds one case name; lines that start with
+// `#` are comments.
+std::optional<fs::path> related_case(const fs::path& dir,
+                                     std::string_view relation) {
+    const fs::path file = dir / relation;
+    if (!fs::is_regular_file(file)) {
+        return std::nullopt;
+    }
+    const std::vector<std::string> lines = expected_lines(file);
+    EXPECT_EQ(lines.size(), 1U) << file << " must name one case";
+    if (lines.size() != 1) {
+        return std::nullopt;
+    }
+    fs::path other = dir.parent_path() / lines.front();
+    EXPECT_TRUE(fs::is_directory(other / "tree")) << "no case " << other;
+    return other;
+}
+
+// Conformance test 13: a case may say that its `config_hash` on the
+// corpus's unit equals another case's (`same-hash-as`) or differs from it
+// (`other-hash-than`). Both hashes are computed, so the relation holds even
+// if a pin is changed.
+void check_hash_relation(const fs::path& dir, std::string_view relation,
+                         bool same) {
+    const std::optional<fs::path> other = related_case(dir, relation);
+    if (!other) {
+        return;
+    }
+    const std::vector<std::string> mine =
+        unit_outcome_of(dir / "tree").config_hash;
+    const std::vector<std::string> theirs =
+        unit_outcome_of(*other / "tree").config_hash;
+    EXPECT_EQ(mine.size(), 1U) << "no config_hash";
+    EXPECT_EQ(theirs.size(), 1U) << "no config_hash of " << *other;
+    if (same) {
+        EXPECT_EQ(mine, theirs) << "a hash other than " << *other << "'s";
+    } else {
+        EXPECT_NE(mine, theirs) << "the hash of " << *other;
+    }
+}
+
+void check_hash_relations(const fs::path& dir) {
+    check_hash_relation(dir, "same-hash-as", true);
+    check_hash_relation(dir, "other-hash-than", false);
+}
+
 void check_case(const fs::path& dir) {
     const Outcome got = outcome_of(dir / "tree");
     EXPECT_EQ(got.diagnostics, expected_lines(dir / "expected"));
@@ -151,6 +199,7 @@ void check_case(const fs::path& dir) {
         EXPECT_EQ(got.points, expected_lines(dir / "expanded"));
     }
     check_tag_set_pins(dir);
+    check_hash_relations(dir);
 }
 
 TEST(Corpus, EveryCaseGivesItsExpectedDiagnostics) {

@@ -1,0 +1,4 @@
+# Conformance test 13 and contract 12.3: a channel of 100 tags gets a ring
+# of 1,024 entries, one of 1,000 tags 4,096. A channel's tags are its
+# points' and the 25 of its device and itself (12.5): 75 and 975 points.
+# Its tag set pins the rings. Invented.

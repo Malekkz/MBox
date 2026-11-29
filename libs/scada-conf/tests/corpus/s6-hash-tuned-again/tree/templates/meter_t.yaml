@@ -1,0 +1,10 @@
+template: meter_t
+protocol: modbus
+bit_order: lsb0
+points:
+  - { name: flow, address: { table: holding, register: 1, type: uint16 }, scale: { gain: 3, offset: 1 }, poll_group: fast, logging: { policy: process_default, interval: 1s }, alarms: [{ type: high, limit: 45, priority: high, area: ps1 }] }
+  - { name: run_cmd, address: { table: coil, register: 2 }, access: rw, storage: volatile, retain: true }
+  - name: status
+    address: { table: holding, register: 3, type: uint16 }
+    tag: false
+    bits: { 0: run, 1: { name: trip, retain: true } }

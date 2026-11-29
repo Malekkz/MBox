@@ -1,0 +1,2 @@
+policies:
+  process_default: { mode: on_change, deadband: 0.5%, max_interval: 5m, raw_retention: 90d }

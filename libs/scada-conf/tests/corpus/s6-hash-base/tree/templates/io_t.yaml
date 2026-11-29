@@ -1,0 +1,4 @@
+template: io_t
+protocol: io
+points:
+  - { name: lamp, address: { line: 1, direction: output, at_start: safe }, access: rw, storage: volatile }

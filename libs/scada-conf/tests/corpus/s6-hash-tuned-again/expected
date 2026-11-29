@@ -1,0 +1,4 @@
+# Conformance test 13: s6-hash-tuned with another alarm limit, poll group,
+# scale and logging interval: the same config_hash (same-hash-as).
+# Invented.
+outputs/ps1.yaml:2:103: CW-712
