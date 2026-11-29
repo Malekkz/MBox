@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.7 |
+| Contract version | 0.8 |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests. Ruled by the product owner on 2026-11-23 (section 18; issue #99, P2-02) |
 | Implements | Reference architecture 1.2, sections 6, 8.1 and 14.4; tag database contract 1.1, sections 6, 6.3, 9 and 9.5 |
 | Owners of this contract | `libscada-driver`; every `scada-drv-<protocol>` and `scada-io` |
@@ -128,7 +128,12 @@ struct DecodeResult {
                   // values now (5.2, 4)
     BUSY,         // read or write: the device is busy and did not execute
     UNREACHABLE,  // read or write: a gateway answered that it cannot reach
-                  // this unit; counts toward that unit's demotion only (7.4)
+                  // this unit and did not forward the request; counts
+                  // toward that unit's demotion only (7.4)
+    TARGET_SILENT, // read or write: a gateway answered that it forwarded
+                  // the request and this unit did not answer; on a read as
+                  // UNREACHABLE; on a write the write may have been carried
+                  // out (8.8); counts toward that unit's demotion only (7.4)
     WRITE_OK,     // write: accepted
     REFUSED,      // write: refused; `reason` of 8.8 and `raw`
     BROKEN        // a complete frame whose content is not valid; samples
@@ -1061,7 +1066,7 @@ were ruled by the product owner on 2026-11-23 (R-15, R-17).
   (CS), counted across poll groups. A request is one failure after its
   retries, not one per attempt.
 - What counts: a timeout, a broken answer, a gateway that cannot reach its
-  device (annex A). What does not: busy, `NO_VALUE`, `ABSENT`, and any
+  device or whose device did not answer (annex A). What does not: busy, `NO_VALUE`, `ABSENT`, and any
   failure within `startup_grace` after connect or a detected restart.
 - Devices that share a unit id (3.4) share one failure count: a dead unit
   costs `demote_after` requests once, not once per slice.
@@ -1397,7 +1402,7 @@ protocol_error = (reason << 16) | raw        // reason 0 .. 32767, raw 0 .. 6553
 | `REJECTED_LOCAL` | 22 | REJECTED | The device is in local control | No |
 | `REJECTED_MODE` | 23 | REJECTED | A permanent state refusal of the device | No |
 | `NOT_SUPPORTED` | 24 | REJECTED | The device does not have the function | No |
-| `COMM_FAIL` | 25 | REJECTED | Not connected; nothing was sent | Yes |
+| `COMM_FAIL` | 25 | REJECTED | Not connected, or a gateway did not forward it; nothing reached the device | Yes |
 | `SELECT_EXPIRED` | 26 | REJECTED | The device window passed before the operate (8.6); cancel sent | Give it again |
 | `DEVICE_UNAVAILABLE` | 27 | REJECTED | Device demoted or refusing (check 8) | Later |
 | `SELECTED` | 28 | REJECTED | DIRECT on an output with a live selection | No |
@@ -1413,6 +1418,16 @@ protocol_error = (reason << 16) | raw        // reason 0 .. 32767, raw 0 .. 6553
 
 - "Requester may retry" is guidance for `scada-cmd` and `scada-control`;
   the driver never retries a write (8.9).
+- **A gateway's answer to a write** (ruling R-19). `UNREACHABLE`: the
+  gateway did not forward the request; REJECTED `COMM_FAIL`, which may be
+  retried. `TARGET_SILENT`: the gateway forwarded the request and its
+  device did not answer, so the write may have been carried out; TIMEOUT
+  `NO_RESPONSE`, as a write sent and not answered. It is not retried,
+  awaits its readback as any outcome of which something was sent (8.9),
+  and counts toward demotion (7.4). The connection is not closed for it:
+  the stream is intact, and the abortive close of 7.3 is for a frame the
+  kernel may still deliver. On a later step of a list it is DEVICE_ERROR
+  `PARTIAL` (8.5), as any failure of a later step.
 - The mapping from protocol codes to reasons is the protocol's, overridable
   per device type in configuration (CS).
 - **Two-phase writes** (room). A protocol whose write is confirmed and
@@ -2380,6 +2395,10 @@ Lost connections and fail-safe
     is written `off` 30 s after `scada-control` is killed in AUTO (not
     before), and is not written at an orderly stop of the driver; one with
     `safe_state: hold`, and a `setpoint`, are not written in either case.
+46. **A gateway's answer to a write** (8.8, R-19): the test protocol's
+    `TARGET_SILENT` to a write is TIMEOUT `NO_RESPONSE`, the write sent
+    exactly once, not retried, and the connection kept; its `UNREACHABLE`
+    is REJECTED `COMM_FAIL`, sent once.
 
 Tests of room parts are added with the phase that implements them.
 
@@ -2495,6 +2514,12 @@ CS; this list cites them. The last column keeps the options not taken.
 | O-2 | 8.2 | AUTO writes while `scada-cmd` is down | Allowed on the stored mode AUTO when the mode tag's only defect is OWNER_DOWN: an exception to the rule of 5.2, written as such; TD 6.2 returns the stored value with the overlay | Automatic control does not depend on `scada-cmd` (reference 14.4) | Refused (fail closed, 0.1) |
 | O-3 | 2.6 | A stalled channel restarts every channel of its protocol | Accepted for phase 2; separate processes per channel group reserved | Only the stalled thread may write its tags | Per-owner liveness first (#116) |
 
+A later ruling, on 2026-11-29 (#104, D-182):
+
+| Id | Section | Question | Ruling | Reason | Not taken |
+| --- | --- | --- | --- | --- | --- |
+| R-19 | 8.8, annex A | A gateway's 0x0B ("gateway target device failed to respond") on a write | TIMEOUT `NO_RESPONSE`: outcome unknown, not retried, awaits its readback, counts toward demotion, no close; 0x0A stays REJECTED `COMM_FAIL`; reads unchanged | The gateway forwarded the request: the write may have been carried out, and a retry can operate the output twice | REJECTED `COMM_FAIL` ("may retry") for both |
+
 Shared with CS and recorded there: O-1 (a fail-safe action does not wait
 for its audit record, 8.13.5), O-4 (the real-time tier in phase 2 and the
 reading of the real-time rules for an I/O scan, 2.5), O-7 (literal
@@ -2561,6 +2586,7 @@ match, so these are no longer differences from the reference in force.
 | 0.5 | 2026-11-23 | Rulings of the product owner (section 18, D-103): every open point as drafted, with three changes. A refused new request no longer ends a running refresh; a request with an unknown outcome does, and `<output>.refresh` 3 shows a refresh on an older value (8.12, X-5). Remote `single` and `double` outputs with a `safe_state` of `off` or `on` default to `safe` after 30 s on control loss, and every remote output to `hold` at an orderly stop (8.13.1, O-12). `<output>.failsafe` 3 for FAILED (8.13.3). Tests 37, 44 and 45. Markers of open rulings removed; status accepted for phase 2 implementation; reference 1.2. Migration: none (no implementation yet). |
 | 0.6 | 2026-11-23 | With configuration schemas 0.6 (#100): an integer target takes no `divide_by` above 1, no decimal `gain` or `offset`, and no `exponent_from` (CS 4.7, CF-517; `divide_by: 1` is integer), so the integer path of 8.4 covers no `scale` and integer `gain` and `offset` only. Migration: none (no implementation yet). |
 | 0.7 | 2026-11-26 | Issue #154 (P2-15, D-145), with tag database contract 1.1 (#151): the header and TD cite 1.1; 5.2 and R-6 no longer wait for 1.1: a driver writes a configured substitute UNCERTAIN with SUBSTITUTED, the flag stays on every write that keeps that value and does not pass to a dependent point through a companion, and row 4 no longer lists SUBSTITUTED; 2.5 no longer names TD 1.1 for the wake-only form of #116. Migration: a consumer that took SUBSTITUTED from a driver as "entered by a person" uses the journal record (TD 1.1 migration note); nothing read the flag from a driver before. A value forced at the device is room only, not built: no protocol carries a value with a mark yet (#136). |
+| 0.8 | 2026-11-29 | Ruling R-19 of the product owner (#104, D-182): a gateway's 0x0B on a write is TIMEOUT `NO_RESPONSE`, not REJECTED `COMM_FAIL`; 0x0A on a write and every gateway answer to a read are unchanged. 2.2 adds the decode kind `TARGET_SILENT` (forwarded, no answer) beside `UNREACHABLE` (not forwarded); 7.4, 8.8 and annex A say so; test 46. Migration: a protocol maps 0x0B (or its own "forwarded, no answer") to `TARGET_SILENT` instead of `UNREACHABLE`; a requester that retried a REJECTED `COMM_FAIL` after a 0x0B now gets TIMEOUT `NO_RESPONSE` and reads the feedback first. No protocol of the project decodes a gateway answer yet (the Modbus drivers are #105 and #106); `libscada-driver` and the test protocol follow in the same slice (#104, PR 214). |
 | 0.4 | 2026-11-23 | Third pass of the committee on 0.3. The fail-safe state machine (8.13.1 to 8.13.5): the definition of control lost with its grace (`control_attach_grace`), what ends a condition (a mode change, an accepted request, control back), states and `<output>.failsafe`, a writer restart, which checks of 8.2 a fail-safe write passes, repeats with back-off, refusals and budgets (`failsafe_max_refusals`), the journal; removed outputs and slow writers at a generation change (O-18); tests 37 and 38 row by row. The run of consecutive timeouts as one determinate rule (7.3); a reconnect within `connect_timeout`; `TCP_USER_TIMEOUT` from the loss rule; a broken frame on `tcp` closes; a wrong unit id on `rtu_over_tcp` is dropped. `DecodeResult` with read-side kinds; the transaction id in a per-attempt record; run-time objects in the object table. Check 8 refuses a device before its identity check. Inverse scaling cites CS 7.2. Rulings R-18, O-18 to O-20; consequences of R-11, R-16, R-17. Tests 40 to 43. Migration: none |
 | 0.3 | 2026-11-23 | Delta check of 0.2 by the committee. Consecutive timeouts close a connection only when they span every live unit; a close the driver makes itself keeps tags and states; `rtu_over_tcp` read timeouts do not close; a side-effect read timeout closes (7.3, R-15). Two-stage timeout with a margin of 3.5 characters or 20 ms (7.1). Transaction ids per connection; `EncodeResult`, `FrameState`, `DecodeResult` defined; IEC 104 and DNP3 stated as room (2.2). Outcome-queue admission rule (2.4). Stall rule: waits capped, connect counted (2.6). Run-time state kept across a reload (3.2, 12). Non-finite values BAD with OUT_OF_RANGE; `keep_last` UNCERTAIN and STALE then BAD; health point as CS (5). Command kinds with target types and safe actions; master-timed pulses refused (8.3, O-16). Exact integer conversion (8.4). Local-panel input for `local_blocks_auto` (8.2, R-16). Fail-safe actions repeated until confirmed, `<output>.failsafe`; warning for remote switching outputs left at `hold` (8.13, R-11, O-12). `READ_NOW` as a probe on a demoted device (8.14, R-12). Apply as CS 13; a driver without a channel idles (10). A logger thread writes the journal (11.3). Local I/O: helper channels by bus, AO reserved, `hold` keeps direction, the stop step's scope and what it promises (13). Tests 35 to 39; the #108 composition is CS's. One ruling id across both contracts (18). Migration: none; no code depends on 0.2 |
 | 0.2 | 2026-11-22 | Committee review of 0.1 (C++, SCADA and Linux reviewers). The protocol interface is one request per call, the framework owns the exchange (2.2, D-93). Keys, defaults and codes are CS's; this contract cites them. Real-time tier in phase 2 is `scada-io` only; the `SCADA_RT` check stated as it is; allocation and system-call tests (2.5). Request queues per process and source, as reference 5.1. Watchdog ends the process (2.6). Reload builds aside and swaps (3.2). Raw pattern after byte and word order; non-finite values; exponent and integer arithmetic; counters (5). Side effects on register ranges (6.6). Timeout defined, frame time, serial lines, TCP rules: abortive close on a write timeout, consecutive timeouts, idle close, back-off, literal addresses (7). Command kinds, value conversion, selection on mode change, DIRECT on a selected output, `local_blocks_auto`, demoted devices refused, results retried, rate count at the first byte, refresh setpoint only and visible, one fail-safe table, fail-safe without waiting for audit (8). Process start and stop (10). Logging (11.3). Local I/O (13). Simulators and conformance tests extended; a composition for #108 (14, 15). Replayed events deferred (5.9). Decisions D-82 to D-99. Migration: none; no code depends on 0.1 |
@@ -2610,14 +2636,16 @@ tables, even where a device mirrors one table in another.
 | 03 illegal value | `ABSENT` (a read that splits an aligned value) | REJECTED, `INVALID_VALUE` | No |
 | 04 server failure | `DEVICE_INVALID`, BAD; if every request of a full poll period after `startup_grace` gets it, the device is `REFUSING` | REJECTED, `REJECTED_MODE` | No |
 | 06 busy | No sample; the next poll reads again | REJECTED, `BUSY` | No |
-| 0A, 0B gateway | `COMM_FAIL` for that unit only | REJECTED, `COMM_FAIL` | Yes, that unit |
+| 0A gateway path unavailable | `COMM_FAIL` for that unit only | REJECTED, `COMM_FAIL` (not forwarded) | Yes, that unit |
+| 0B gateway target failed to respond | `COMM_FAIL` for that unit only | TIMEOUT, `NO_RESPONSE` (forwarded: executed or not is unknown; no close; R-19) | Yes, that unit |
 | Other codes | `DEVICE_INVALID`, BAD; counted | DEVICE_ERROR, `DEVICE_FAULT` | No |
 | Timeout, broken frame | `COMM_FAIL` | TIMEOUT, `NO_RESPONSE` (after send; 7.3) | Yes |
 
 The decode result of each answer on a read (2.2): 01 and 03 `ABSENT`; 02
-`SPLIT`; 04 `DEVICE_INVALID`; 06 `BUSY`; 0A and 0B `UNREACHABLE`; other
-codes `DEVICE_INVALID`; on a write, `REFUSED` with the reason of the table,
-or `BUSY` and `UNREACHABLE`.
+`SPLIT`; 04 `DEVICE_INVALID`; 06 `BUSY`; 0A `UNREACHABLE`; 0B
+`TARGET_SILENT`; other codes `DEVICE_INVALID`; on a write, `REFUSED` with
+the reason of the table, or `BUSY`, `UNREACHABLE` (0A) and `TARGET_SILENT`
+(0B).
 
 **Transport.** As 7.2 and 7.3. RTU framing over TCP (`rtu_over_tcp`) has no
 transaction id: the rules of 7.2 for late answers apply (discard input,

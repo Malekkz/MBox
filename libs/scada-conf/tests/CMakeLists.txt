@@ -22,14 +22,23 @@ scada_add_test(scada-conf-unit-test KIND unit
     runtime_expressions_test.cpp
     tag_names_test.cpp
     tag_rules_test.cpp
-    tag_set_builder_test.cpp
     tag_names_prefix_test.cpp
     schema_examples_test.cpp
     schema_test.cpp
-    short_names_test.cpp
     tree_scan_test.cpp
     yaml_test.cpp
   DEPENDS scada::conf scada::test-support)
+# Stage 6, the tag set (#101): trees of more than 1,000 tasks and channels
+# of 1,000 tags, so an executable of its own with its own time limit; under
+# the thread sanitizer they took the unit tests above past theirs.
+scada_add_test(scada-conf-tag-set-test KIND unit
+  SOURCES
+    tag_set_builder_test.cpp
+    short_names_test.cpp
+  DEPENDS scada::conf scada::test-support)
+# tag_set_builder.h and validate_internal.h: stage 6's internal interface.
+target_include_directories(scada-conf-tag-set-test
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
 # The conformance corpus of contract section 14, read in place: every case
 # validated in full, a tree of 65,538 points among them, so it is an
 # executable of its own with its own time limit (#198).

@@ -27,6 +27,7 @@ scada_add_test(scada-tag-unit-test KIND unit
     tag_access_test.cpp
     tag_record_test.cpp
     tag_set_json_test.cpp
+    tag_set_json_writer_test.cpp
     tag_set_test.cpp
     types_test.cpp
   DEPENDS scada::tag)

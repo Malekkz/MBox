@@ -1,0 +1,20 @@
+{"format": 1,
+ "heartbeat_check_ms": 250,
+ "processes": [
+  {"name": "control", "uid": 992, "heartbeat_timeout_ms": 500, "realtime": true},
+  {"name": "io", "uid": 991, "heartbeat_timeout_ms": 500, "realtime": true},
+  {"name": "journal", "uid": 993, "heartbeat_timeout_ms": 3000, "realtime": false}],
+ "owners": [
+  {"name": "control.fast", "process": "control", "change_ring_capacity": 65536},
+  {"name": "control.slow", "process": "control", "change_ring_capacity": 65536},
+  {"name": "io", "process": "io", "change_ring_capacity": 1024}],
+ "queues": [
+  {"name": "cmd.io.control.fast", "producer": "control", "consumer": "io", "capacity": 1024},
+  {"name": "events.control.fast", "producer": "control", "consumer": "journal", "capacity": 4096},
+  {"name": "result.io.control.fast", "producer": "io", "consumer": "control", "capacity": 1024}],
+ "tags": [
+  {"name": "plant.pump1.label", "owner": "control.slow", "type": "string", "retain": false, "writable_by_command": false, "retain_now": false},
+  {"name": "plant.pump1.mode", "owner": "control.slow", "type": "int64", "retain": true, "writable_by_command": false, "retain_now": true},
+  {"name": "plant.pump1.running", "owner": "io", "type": "bool", "retain": false, "writable_by_command": false, "retain_now": false},
+  {"name": "plant.pump1.speed", "owner": "io", "type": "float64", "retain": false, "writable_by_command": true, "retain_now": false},
+  {"name": "plant.pump1.starts", "owner": "control.fast", "type": "uint64", "retain": true, "writable_by_command": false, "retain_now": false}]}

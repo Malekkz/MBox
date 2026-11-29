@@ -30,7 +30,7 @@ build/dev/services/scada-tagd/scada-tagd --help
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--tag-set <file>` | `/etc/scada/tag-set.json` | The tag-set file. It must hold a process named `tagd` whose `uid` is the user `scada-tagd` runs as. |
+| `--tag-set <file>` | `/var/lib/scada/conf/active/tag-set.json` | The tag-set file, as `scada-conf` writes it for the active version (configuration schemas contract 13.2). It must hold a process named `tagd` whose `uid` is the user `scada-tagd` runs as. |
 | `--base-dir <directory>` | `/dev/shm/scada` | The directory of the tag database. It must exist, be owned by the user `scada-tagd` runs as, and have mode `2750`. |
 | `--retain-dir <directory>` | `/var/lib/scada/retain` | The directory of the retained values. It must exist, be owned by the user `scada-tagd` runs as, and have mode `2750`; `scada-tagd` does not create it. |
 | `--retain-interval-ms <ms>` | `5000` | The shortest time between two writes of the retain file of one owner, 100 to 3,600,000 ms. A change of a `retain_now` tag is written at the next liveness check. |

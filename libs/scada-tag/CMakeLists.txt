@@ -27,6 +27,7 @@ scada_add_library(scada-tag
     src/tag_record.cpp
     src/tag_set.cpp
     src/tag_set_json.cpp
+    src/tag_set_json_writer.cpp
     src/utf8.cpp
     src/wait_set.cpp
   DEPENDS scada::common)

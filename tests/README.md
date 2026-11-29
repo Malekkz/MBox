@@ -103,6 +103,9 @@ own, whose SKIP_REGULAR_EXPRESSION makes a skip show as skipped;
 Tests that need root have the label `root` instead of `integration`, and
 `sudo ctest --preset root` runs them (decision D-42):
 `scada-tag-observer-users-test` becomes other users;
+`scada-conf-tagd-users-root-test` (conformance test 20 from configuration,
+D-164) starts `scada-tagd` and a client as two users through
+`scada-test-as-user`;
 `scada-tag-full-shm-root-test` (conformance test 11) mounts a small tmpfs
 in a mount namespace of its own and never touches `/dev/shm`;
 `scada-tag-false-trip-root-test` (conformance test 26) runs the readers of

@@ -76,8 +76,8 @@ TEST(TagdUsage, HelpDocumentsEveryOptionAndExitCode) {
     EXPECT_TRUE(result.err.empty());
     for (const std::string_view word :
          {"--tag-set", "--base-dir", "--help", "SIGTERM", "NOTIFY_SOCKET",
-          "WATCHDOG_USEC", "/etc/scada/tag-set.json", "/dev/shm/scada",
-          "--clock-wait-ms", ".alive", "Exit codes"}) {
+          "WATCHDOG_USEC", "/var/lib/scada/conf/active/tag-set.json",
+          "/dev/shm/scada", "--clock-wait-ms", ".alive", "Exit codes"}) {
         EXPECT_NE(result.out.find(word), std::string::npos) << word;
     }
 }

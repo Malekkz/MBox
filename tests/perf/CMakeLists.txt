@@ -9,6 +9,11 @@ scada_add_test(scada-tag-header-perf-test KIND perf
   SOURCES tag_header_perf_test.cpp
   DEPENDS scada::tag)
 
+# The largest tag-set file, written and parsed back (D-164, #212).
+scada_add_test(scada-tag-set-json-perf-test KIND perf
+  SOURCES tag_set_json_perf_test.cpp
+  DEPENDS scada::tag)
+
 # The wake-up of a blocked change ring consumer (issue P1-07): a writer
 # process and this one. It uses the fixture of the integration tests, and
 # scada_test_command from their CMakeLists.txt.

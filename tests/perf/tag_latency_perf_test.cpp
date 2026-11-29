@@ -336,8 +336,11 @@ protected:
                                 .owner = BENCH,
                                 .type = scada::tag::TagType::UINT64});
         }
+        const scada::Result<std::string> text =
+            scada::sim::tag_set_json(set, detail);
+        ASSERT_TRUE(text.ok()) << detail;
         std::ofstream file(tag_set_path());
-        file << scada::sim::tag_set_json(set);
+        file << text.value();
     }
 
     [[nodiscard]] static std::string bench_tag(std::size_t tag) {

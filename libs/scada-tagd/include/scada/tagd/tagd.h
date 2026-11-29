@@ -43,9 +43,11 @@ struct RunHooks {
     bool (*clock_wait_pause)(std::int64_t timeout_ns) = nullptr;
 };
 
-// Where the tag-set file is read from unless `--tag-set` names another.
+// Where the tag-set file is read from unless `--tag-set` names another: the
+// `tag-set.json` of the active version that `scada-conf` writes
+// (configuration schemas contract 13.2, 13.5; decision D-164).
 inline constexpr std::string_view DEFAULT_TAG_SET_PATH =
-    "/etc/scada/tag-set.json";
+    "/var/lib/scada/conf/active/tag-set.json";
 
 // Runs the `scada-tagd` command. `args` are the command-line arguments
 // without the program name and are treated as untrusted. Normal output goes

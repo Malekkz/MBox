@@ -11,7 +11,10 @@
 #include "scada/conf/expand.h"
 #include "scada/conf/references.h"
 #include "scada/conf/tag_set.h"
+#include "scada/tag/tag_set_json.h"
 #include "tag_names.h"
+
+#include <cstdint>
 
 #include <functional>
 #include <optional>
@@ -21,11 +24,14 @@
 
 namespace scada::conf {
 
-// The short names stage 6 uses: C() and T() of 12.3 unless a test gives
-// others, to make two names collide (conformance test 14).
-struct ShortNamers {
+// What a test may change in stage 6: the short names, C() and T() of 12.3
+// unless a test gives others, to make two names collide (conformance test
+// 14); and the largest tag-set file, so that a test reaches the limit,
+// which no valid tag set reaches (D-164).
+struct StageSixHooks {
     std::function<std::string(std::string_view)> channel;
     std::function<std::string(std::string_view)> task;
+    std::uint64_t file_limit = scada::tag::MAX_TAG_SET_JSON_BYTES;
 };
 
 // True if `process` has an owner of its own name, for the thread that
@@ -50,13 +56,15 @@ struct ShortNamers {
 // - CF-1010 for `heartbeat_check_ms` above 400 with a `retain_now` tag;
 // - CF-1014 for a task named `cmd`;
 // - CF-1011 for a refusal of `scada::tag::validate`, at system.yaml, made
-//   only when none of the above was found.
+//   only when none of the above was found, and for a tag set whose file
+//   would be larger than the parser reads (320 MiB, `file_limit` of
+//   `hooks`), a guard: no tag set `validate` accepts is that large.
 // Returns the tag set, with its hash unless offline, or nothing when it
 // added an error. Fails when a lookup of `users` fails.
 [[nodiscard]] Result<std::optional<BuiltTagSet>> build_tag_set(
     const TagNames& tags, const ExpandedTree& tree,
     std::span<const CheckedFile> files, const Users& users,
-    Diagnostics& diagnostics, const ShortNamers& namers = {});
+    Diagnostics& diagnostics, const StageSixHooks& hooks = {});
 
 }  // namespace scada::conf
 

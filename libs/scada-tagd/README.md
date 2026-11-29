@@ -221,8 +221,8 @@ before the first check. A reused generation keeps what the previous
   `run(args, out, err)` is the whole command.
 - Uses `libscada-tag` (`generation_host.h`, `tag_set_json.h`),
   `libscada-service` (readiness, watchdog) and `libscada-common` (log).
-- Files: the tag-set file, `/etc/scada/tag-set.json` by default; the tag
-  database under `/dev/shm/scada`.
+- Files: the tag-set file, `/var/lib/scada/conf/active/tag-set.json` by
+  default (D-164); the tag database under `/dev/shm/scada`.
 
 ## How to use it
 
