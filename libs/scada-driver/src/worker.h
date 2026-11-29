@@ -153,17 +153,6 @@ private:
     SCADA_RT [[nodiscard]] bool claim(std::uint64_t ticket) noexcept override;
     SCADA_RT void ended(const OrderEnd& end) noexcept override;
 
-    // An order the engine holds: its link cell, and where its outcome goes.
-    struct Held {
-        std::uint64_t ticket = 0;
-        std::uint64_t sequence = 0;
-        std::uint32_t cell = 0;
-        std::uint32_t slot = 0;
-        std::uint32_t generation = 0;
-    };
-    // The index of `ticket` in `held_`, or held_.size().
-    [[nodiscard]] std::size_t find_held(std::uint64_t ticket) const noexcept;
-    void drop_held(std::size_t index) noexcept;
     // Claims `order`'s cell and posts its end with nothing sent; nothing
     // when the stop claimed it first.
     void refuse(const Order& order, Reason reason) noexcept;
@@ -201,7 +190,7 @@ private:
     // The engine while it runs, for the host's epochs (worker thread).
     const ChannelEngine* engine_ = nullptr;
     // The orders the engine holds, reserved to the link's capacity.
-    std::vector<Held> held_;
+    HeldOrders held_;
     std::optional<EventLog> events_;
     std::atomic<Phase> phase_{Phase::STARTING};
     Status failure_;  // written before the phase becomes FAILED

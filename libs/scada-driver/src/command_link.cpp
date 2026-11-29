@@ -11,6 +11,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
+#include <vector>
 
 #include <fcntl.h>
 #include <sys/eventfd.h>
@@ -181,6 +183,60 @@ bool OrderLink::answer(const Outcome& outcome) noexcept {
     const bool posted = outcomes_.push(outcome);
     raise(outcome_fd_.get());
     return posted;
+}
+
+void HeldOrders::reserve(std::size_t capacity) {
+    held_.reserve(capacity);
+}
+
+bool HeldOrders::hold(const Order& order) noexcept {
+    if (held_.size() >= held_.capacity()) {
+        return false;
+    }
+    held_.push_back(Held{.ticket = order.ticket,
+                         .sequence = order.sequence,
+                         .cell = order.cell,
+                         .slot = order.slot,
+                         .generation = order.generation});
+    return true;
+}
+
+std::size_t HeldOrders::find(std::uint64_t ticket) const noexcept {
+    const auto found = std::find_if(
+        held_.begin(), held_.end(),
+        [ticket](const Held& held) { return held.ticket == ticket; });
+    return static_cast<std::size_t>(std::distance(held_.begin(), found));
+}
+
+void HeldOrders::drop(std::size_t index) noexcept {
+    // Order does not matter: swap with the last, without allocation.
+    held_[index] = held_.back();
+    held_.pop_back();
+}
+
+bool HeldOrders::claim(OrderLink& link, std::uint64_t ticket) noexcept {
+    const std::size_t index = find(ticket);
+    if (index >= held_.size()) {
+        return false;  // not one of ours: nothing is sent
+    }
+    const Held& held = held_[index];
+    if (link.claim(held.cell, held.sequence)) {
+        return true;
+    }
+    // The stop took it first (D-181): it is never sent and never ended;
+    // the command thread answered it.
+    drop(index);
+    return false;
+}
+
+bool HeldOrders::end(OrderLink& link, const OrderEnd& end) noexcept {
+    const std::size_t index = find(end.ticket);
+    if (index >= held_.size()) {
+        return false;
+    }
+    const Held held = held_[index];
+    drop(index);
+    return link.answer(outcome_of(end, held.generation, held.slot, held.cell));
 }
 
 void publish_devices(OrderLink& link, const FailureTracker& failures,

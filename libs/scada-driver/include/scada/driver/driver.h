@@ -73,12 +73,13 @@ inline constexpr std::int64_t MAX_HEARTBEAT_PERIOD_NS = 10'000'000'000;
     const CompiledChannel& channel, const FrameProtocol& protocol) noexcept;
 
 // The stop budget of a channel (DI 10; D-181): STOP_BUDGET_NS plus the
-// longest a write list of its enabled devices can take once begun, since
-// the stop completes an order whose first step was sent. That is each
-// step's whole wait, as the stall limit counts it with
-// `write_timeout_per_value`, after the longest pacing of the channel and
-// the device, all within SCADA_REQUEST_LIFETIME_MAX_MS: no step waits
-// past its order's expiry (8.7). Saturates.
+// longest write list of each of its units, summed, since the stop
+// completes every order whose first step was sent, one unit's list in
+// turn with another's. A list's worst is each step's whole wait, as the
+// stall limit counts it with `write_timeout_per_value`, after the longest
+// pacing of the channel and the device, all within
+// SCADA_REQUEST_LIFETIME_MAX_MS: no step waits past its order's expiry
+// (8.7). Disabled devices count nothing. Saturates.
 [[nodiscard]] std::int64_t stop_budget_ns(
     const CompiledChannel& channel, const FrameProtocol& protocol) noexcept;
 
@@ -88,10 +89,11 @@ inline constexpr std::int64_t MAX_HEARTBEAT_PERIOD_NS = 10'000'000'000;
 // without `on` and `off` encodings) targets a point whose raw shape its
 // protocol can write (`PointCaps::writable_shape`, 8.4). A bit or a field
 // of a register is written only through an encoding: the value list would
-// write the whole register. INVALID_ARGUMENT naming the output otherwise;
-// a target out of range too.
+// write the whole register. INVALID_ARGUMENT otherwise, a target out of
+// range too, with the output in `refused` when given.
 [[nodiscard]] Status check_writable_outputs(
-    const CompiledConfig& config, const FrameProtocol& protocol) noexcept;
+    const CompiledConfig& config, const FrameProtocol& protocol,
+    const CompiledOutput** refused = nullptr) noexcept;
 
 // The tag of a point (CS 12.4): `<device>.<point>`.
 [[nodiscard]] std::string point_tag_name(const CompiledDevice& device,

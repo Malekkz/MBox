@@ -23,7 +23,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
-#include <iterator>
 #include <limits>
 #include <memory>
 #include <new>
@@ -290,15 +289,10 @@ void Worker::answer_orders(ChannelEngine* engine) noexcept {
         // A READ_NOW (8.14) is slice 6b-3's; a channel without an engine (a
         // disabled one, whose devices check 8 refuses) executes nothing.
         if (engine == nullptr || order.output == NO_OUTPUT ||
-            held_.size() >= held_.capacity()) {
+            !held_.hold(order)) {
             refuse(order, Reason::NOT_SUPPORTED);
             continue;
         }
-        held_.push_back(Held{.ticket = order.ticket,
-                             .sequence = order.sequence,
-                             .cell = order.cell,
-                             .slot = order.slot,
-                             .generation = order.generation});
         // The engine ends it once, through `claim` and `ended` (D-180); a
         // refusal at once, before this returns.
         engine->add_order(EngineOrder{.ticket = order.ticket,
@@ -317,47 +311,18 @@ void Worker::refuse(const Order& order, Reason reason) noexcept {
     (void)link_->refuse(order, reason);
 }
 
-std::size_t Worker::find_held(std::uint64_t ticket) const noexcept {
-    const auto found = std::find_if(
-        held_.begin(), held_.end(),
-        [ticket](const Held& held) { return held.ticket == ticket; });
-    return static_cast<std::size_t>(std::distance(held_.begin(), found));
-}
-
-void Worker::drop_held(std::size_t index) noexcept {
-    // Order does not matter: swap with the last, without allocation.
-    held_[index] = held_.back();
-    held_.pop_back();
-}
-
 std::uint64_t Worker::epoch(std::uint32_t device) const noexcept {
     return engine_ == nullptr ? 0 : engine_->failures().epoch(device);
 }
 
 bool Worker::claim(std::uint64_t ticket) noexcept {
-    const std::size_t index = find_held(ticket);
-    if (index >= held_.size()) {
-        return false;  // not one of ours: nothing is sent
-    }
-    const Held& held = held_[index];
-    if (link_->claim(held.cell, held.sequence)) {
-        return true;
-    }
-    // The stop took it first (D-181): it is never sent and never ended;
-    // the command thread answered it.
-    drop_held(index);
-    return false;
+    return held_.claim(*link_, ticket);
 }
 
 void Worker::ended(const OrderEnd& end) noexcept {
-    const std::size_t index = find_held(end.ticket);
-    if (index >= held_.size()) {
-        return;
+    if (held_.end(*link_, end)) {
+        moved();
     }
-    const Held held = held_[index];
-    drop_held(index);
-    (void)link_->answer(outcome_of(end, held.generation, held.slot, held.cell));
-    moved();
 }
 
 void Worker::flush_events() noexcept {

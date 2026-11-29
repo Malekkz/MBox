@@ -239,6 +239,45 @@ private:
     std::uint64_t read_ = 0;
 };
 
+// The orders a worker's engine holds (D-181): each order's claim cell and
+// where its outcome goes, in a table reserved to the link's capacity. The
+// worker's claim at an order's first byte and its end go through here, so
+// that an order the stop claimed first is never sent and never answered
+// by the worker (the committee's K8 on PR 214). The worker's thread only.
+class HeldOrders {
+public:
+    // Reserves room for `capacity` orders, the link's. May throw
+    // std::bad_alloc.
+    void reserve(std::size_t capacity);
+    // True and `order` held; false, and nothing held, when the table is
+    // full. Never allocates.
+    SCADA_RT [[nodiscard]] bool hold(const Order& order) noexcept;
+    // The claim at the first byte: true when `ticket` is held and the
+    // worker won its cell in `link`. False when it is not held, or when the
+    // stop claimed it first: it is then no longer held, so nothing of it is
+    // sent and `end` posts nothing for it.
+    SCADA_RT [[nodiscard]] bool claim(OrderLink& link,
+                                      std::uint64_t ticket) noexcept;
+    // Posts the outcome of the held order `end` names to `link`, and drops
+    // it; false, and nothing posted, when it is not held.
+    bool end(OrderLink& link, const OrderEnd& end) noexcept;
+    [[nodiscard]] std::size_t size() const noexcept { return held_.size(); }
+
+private:
+    struct Held {
+        std::uint64_t ticket = 0;
+        std::uint64_t sequence = 0;
+        std::uint32_t cell = 0;
+        std::uint32_t slot = 0;
+        std::uint32_t generation = 0;
+    };
+    // The index of `ticket`, or held_.size().
+    [[nodiscard]] std::size_t find(std::uint64_t ticket) const noexcept;
+    void drop(std::size_t index) noexcept;
+
+    std::vector<Held> held_;
+};
+
 // The worker's publication (check 8; D-181): the state of each of the
 // link's devices, at most `count`, with the tracker's epoch, the one the
 // engine compares an order's with at execution (the committee's SHOULD 6

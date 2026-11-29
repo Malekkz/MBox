@@ -184,21 +184,24 @@ std::int64_t stall_limit_ns(const CompiledChannel& channel,
 }
 
 Status check_writable_outputs(const CompiledConfig& config,
-                              const FrameProtocol& protocol) noexcept {
+                              const FrameProtocol& protocol,
+                              const CompiledOutput** refused) noexcept {
     for (const CompiledChannel& channel : config.channels) {
         for (const CompiledDevice& device : channel.devices) {
             for (const CompiledOutput& output : device.outputs) {
-                if (output.point >= device.points.size()) {
-                    return {StatusCode::INVALID_ARGUMENT,
-                            "an output's target is out of range"};
-                }
                 const bool by_value =
                     output.kind == OutputKind::SETPOINT ||
                     (output.kind == OutputKind::SINGLE && output.on.size == 0 &&
                      output.off.size == 0);
-                if (by_value &&
-                    !protocol.point_caps(device.points[output.point])
-                         .writable_shape) {
+                const bool unwritable =
+                    output.point >= device.points.size() ||
+                    (by_value &&
+                     !protocol.point_caps(device.points[output.point])
+                          .writable_shape);
+                if (unwritable) {
+                    if (refused != nullptr) {
+                        *refused = &output;
+                    }
                     return {StatusCode::INVALID_ARGUMENT,
                             "an output's target cannot be written without "
                             "an encoding"};
@@ -209,39 +212,76 @@ Status check_writable_outputs(const CompiledConfig& config,
     return {};
 }
 
-std::int64_t stop_budget_ns(const CompiledChannel& channel,
-                            const FrameProtocol& protocol) noexcept {
+namespace {
+
+// The worst a write list of `device` can take once begun (D-181): each
+// step's whole wait after the longest pacing that may hold it (6.4), the
+// list within the longest request lifetime, since no step waits past its
+// order's expiry (8.7). 0 for a disabled device.
+std::int64_t longest_list_ns(const CompiledChannel& channel,
+                             const CompiledDevice& device,
+                             const FrameProtocol& protocol) noexcept {
     constexpr std::int64_t LIFETIME_NS =
         std::int64_t{SCADA_REQUEST_LIFETIME_MAX_MS} * NS_PER_MS;
+    if (!device.enabled) {
+        return 0;
+    }
+    const std::size_t frame = protocol.device_caps(device).max_frame_bytes;
+    const std::int64_t gap =
+        std::max({channel.pacing.min_request_interval_ns,
+                  channel.pacing.min_write_interval_ns,
+                  device.pacing.min_request_interval_ns,
+                  device.pacing.min_write_interval_ns, std::int64_t{0}});
     std::int64_t longest = 0;
-    for (const CompiledDevice& device : channel.devices) {
-        if (!device.enabled) {
-            continue;
-        }
-        const std::size_t frame = protocol.device_caps(device).max_frame_bytes;
-        // Before each step, the longest pacing the scheduler may keep it
-        // waiting for (6.4).
-        const std::int64_t gap =
-            std::max({channel.pacing.min_request_interval_ns,
-                      channel.pacing.min_write_interval_ns,
-                      device.pacing.min_request_interval_ns,
-                      device.pacing.min_write_interval_ns, std::int64_t{0}});
-        for (const CompiledOutput& output : device.outputs) {
-            for (const WriteList* list :
-                 {&output.value, &output.on, &output.off}) {
-                std::int64_t total = 0;
-                for (const WriteStep& step : steps_of(*list)) {
-                    total = add(add(total, gap),
-                                request_wait_ns(channel, frame,
-                                                write_timeout_ns(device.failure,
-                                                                 step.count)));
-                }
-                // No step waits past its order's expiry (8.7).
-                longest = std::max(longest, std::min(total, LIFETIME_NS));
+    for (const CompiledOutput& output : device.outputs) {
+        for (const WriteList* list : {&output.value, &output.on, &output.off}) {
+            std::int64_t total = 0;
+            for (const WriteStep& step : steps_of(*list)) {
+                total = add(add(total, gap),
+                            request_wait_ns(
+                                channel, frame,
+                                write_timeout_ns(device.failure, step.count)));
             }
+            longest = std::max(longest, std::min(total, LIFETIME_NS));
         }
     }
-    return add(longest, STOP_BUDGET_NS);
+    return longest;
+}
+
+// True when devices `one` and `other` are one unit on the wire (3.4).
+bool same_unit(const CompiledDevice& one,
+               const CompiledDevice& other) noexcept {
+    return one.unit != CompiledDevice::OWN_UNIT && one.unit == other.unit;
+}
+
+}  // namespace
+
+std::int64_t stop_budget_ns(const CompiledChannel& channel,
+                            const FrameProtocol& protocol) noexcept {
+    // A unit has at most one list in progress, but the worker completes
+    // the lists of several units in turn (the committee's re-check of PR
+    // 214): the longest list of each unit, summed.
+    const std::span<const CompiledDevice> devices(channel.devices);
+    std::int64_t units = 0;
+    for (std::size_t first = 0; first < devices.size(); ++first) {
+        const CompiledDevice& device = devices[first];
+        const auto before = devices.first(first);
+        if (std::any_of(before.begin(), before.end(),
+                        [&device](const CompiledDevice& earlier) {
+                            return same_unit(device, earlier);
+                        })) {
+            continue;  // counted with the unit's first device
+        }
+        std::int64_t longest = 0;
+        for (const CompiledDevice& other : devices.subspan(first)) {
+            if (&other == &device || same_unit(device, other)) {
+                longest = std::max(longest,
+                                   longest_list_ns(channel, other, protocol));
+            }
+        }
+        units = add(units, longest);
+    }
+    return add(units, STOP_BUDGET_NS);
 }
 
 Status block_stop_signals() noexcept {
@@ -1189,6 +1229,9 @@ RunEnd Driver::Impl::overrun(Worker& stuck, RunEnd end) noexcept {
         // holds stays unanswered (9.3; D-181).
         command_->stop();
     }
+    // As at a clean stop: no heartbeat follows (the committee's note on PR
+    // 214).
+    publish_counts();
     log(LogLevel::ERROR, "channel did not stop",
         {{"MESSAGE_ID", "driver-stop-overrun"},
          {"CHANNEL", stuck.channel().name}});
@@ -1387,11 +1430,14 @@ void Driver::Impl::drain_logs() noexcept {
 
 Status Driver::Impl::start() noexcept {
     // Before anything is attached or started (D-181).
-    Status status = check_writable_outputs(*config_, *protocol_);
+    const CompiledOutput* refused = nullptr;
+    Status status = check_writable_outputs(*config_, *protocol_, &refused);
     if (!status.ok()) {
-        status = fail_start(status,
-                            "an output's target cannot be written "
-                            "without an encoding (8.4)");
+        const std::string name =
+            refused == nullptr ? std::string() : refused->name;
+        status = fail_start(status, "output " + name +
+                                        ": its target cannot be written "
+                                        "without an encoding (8.4)");
     }
     if (status.ok()) {
         status = take_signals();
