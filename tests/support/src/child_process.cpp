@@ -47,6 +47,23 @@ std::optional<Pipe> make_pipe() {
     return Pipe{UniqueFd(fds[0]), UniqueFd(fds[1])};
 }
 
+// The size an output pipe is given (#194): the default `pipe-max-size`.
+// Linux makes a new pipe one page (4 KiB) once its user holds more than
+// `pipe-user-pages-soft` pages of pipes, as on a runner busy with many
+// tests. A child that writes more than that while the test is busy
+// elsewhere, and does not read its pipes, then finds them full: the
+// driver's log sink gives a record up after 100 ms (D-148), and a test
+// that sums the records sees a count go missing.
+constexpr int OUTPUT_PIPE_BYTES = 1 << 20;
+
+// Grows `pipe` to OUTPUT_PIPE_BYTES; best effort, as a smaller pipe still
+// works. An unprivileged process may grow a pipe up to `pipe-max-size`
+// whatever its soft limit.
+void grow(const UniqueFd& pipe) noexcept {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): fcntl has no other form
+    (void)::fcntl(pipe.get(), F_SETPIPE_SZ, OUTPUT_PIPE_BYTES);
+}
+
 // Only the read end: the flag is shared with every copy of a descriptor, and
 // the child must keep blocking writes on its end.
 bool set_non_blocking(const UniqueFd& descriptor) {
@@ -159,6 +176,8 @@ std::optional<ChildProcess> ChildProcess::start(
         !set_non_blocking(err_pipe->read_end)) {
         return std::nullopt;
     }
+    grow(out_pipe->read_end);
+    grow(err_pipe->read_end);
 
     // Not posix_spawn: the child has to set its parent-death signal between
     // fork and exec, which posix_spawn offers no way to do.

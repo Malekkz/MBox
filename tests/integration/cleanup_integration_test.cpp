@@ -212,5 +212,26 @@ TEST(TempDirectory, NamesAreUnique) {
     EXPECT_NE(first->cleaner_pid(), second->cleaner_pid());
 }
 
+TEST(ChildProcess, ItsPipesHoldWhatItWritesWhileTheTestReadsNothing) {
+    // 200,000 bytes to each output, more than the 64 KiB of a default pipe
+    // and far more than the 4 KiB Linux gives one over its soft limit
+    // (#194). The test reads neither pipe until the child has ended: with
+    // pipes too small for it, the child blocks in its write for good.
+    constexpr std::string_view WRITES =
+        "head -c 200000 /dev/zero && head -c 200000 /dev/zero >&2";
+    const std::vector<std::string> command{"sh", "-c", std::string(WRITES)};
+    std::optional<ChildProcess> child = ChildProcess::start(command);
+    if (!child.has_value()) {
+        FAIL() << "the child did not start";
+    }
+    const UniqueFd pidfd = watch_process(child->pid());
+    ASSERT_TRUE(pidfd.valid());
+    EXPECT_TRUE(ends(pidfd));
+    EXPECT_EQ(child->wait_for_exit(WAIT_LIMIT), 0);
+    constexpr std::size_t WRITTEN = 200'000;
+    EXPECT_EQ(child->out().size(), WRITTEN);
+    EXPECT_EQ(child->err().size(), WRITTEN);
+}
+
 }  // namespace
 }  // namespace scada::test::tagd
