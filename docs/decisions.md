@@ -3431,3 +3431,18 @@ Decision:
 - The tag database contract (1.1) and the driver interface contract (0.7) need no change: neither says that `tagd` has no owner. Tag database section 6, "`scada-tagd` never writes a tag record of another owner", holds as before.
 Reason: the owner's rulings, as recommended on #136.
 Consequences: `has_process_owner` of stage 6 (#101, slice 101a) gives `tagd` its owner. `libs/scada-tag/README.md` no longer calls the file temporary; files written by hand stay as test input.
+
+## D-163: Stage 6, slice 101b: the generated tags and the map of generated names
+Date: 2026-11-29
+Phase / issue: 2, #101
+Status: proposed (the lead, on #101)
+
+Context: slice 101a (D-161) built the tags of the tree (12.4). The generated tags of 12.5 and the map of generated names (12.3) are slice 101b's. The table of 12.5 gives each one's owner, type and flags; it leaves open how the builder finds them and what the map holds.
+Decision:
+- **One list of tags.** The generated tags are those `collect_tags` made at stage 5 (D-116), read with `TagNames::each_with_prefix`, so the tag set and the references of stage 5 have one set of names. Each is placed by its origin and name: an interlock in its task's owner; an alarm's state tags, on a tag or of an expression, `alarm`'s, RETAIN; a device's or a channel's tags the owner of its channel (found by the name node they are made from); `sys.proc.<process>.*` the owner `<process>`; `sys.area.<area>.authority` `cmd`'s, RETAIN and RETAIN_NOW; an output's tags by their suffix.
+- **An output's tags.** `.mode` `cmd`'s, RETAIN and RETAIN_NOW; `.status` `cmd`'s; `.req_manual` `cmd`'s, RETAIN; `.req_auto` the owner of the output's `task`, else of the task of the program that drives it, else `normal`; `.refresh`, `.failsafe` and `.device_selected` the owner of the target's channel (`io.scan` for `scada-io`). Whether `.failsafe` exists is stage 5's (#203, D-124). A task that does not exist is CF-1011 at the cause, as for an internal tag (D-161).
+- **Every tag is placed.** The tag set holds as many tags as `TagNames` counts; any other count fails the validation with INTERNAL, a defect of this software, never a tag set without some tag.
+- **The map of generated names** (`BuiltTagSet::names`) holds every owner and queue name of the tag set, each with a `kind` and the name it stands for: `process` (a process owner, `events.<process>`, `cmd.<protocol>.cmd` and its `result.` queue, all of `scada-cmd`), `channel` (`drv-<protocol>.<C>`), `task` (`control.<T>`, `events.control.<T>`, `cmd.<protocol>.<T>` and its `result.` queue) or `scan` (`io.scan`). It owns its strings. Its file, `tag-set-names.json` (13.2), is written by #102.
+- **Conformance test 1.** The corpus case `s5-valid-contract-examples` pins its tag set (`tag-set`, the text form of the unit tests) and `config_hash` (`config-hash`) on the corpus's fixed uid table; the corpus README gives the format.
+Reason: one source of the names keeps the tag set and stage 5 from disagreeing; the count check turns a family the builder misses into a failure rather than a smaller tag set.
+Consequences: the pinned hash of `TagSetBuilder.ThePinnedHash` changes from the value of slice 101a (`0914…b513`) to `02690b4e…3bf5`, because every tree now has its generated tags. A channel's owner counts its device and channel tags in its ring (12.3), so a channel of 1,000 tags is 975 points with one device. Tests `TagSetBuilder.TheTablesOfTheContract`, `AlarmStateTags`, `InterlockTags`, `TheOwnersOfAnOutputsTags`, `TheMapOfGeneratedNames`, `TheMapNamesTasksAndTheScan`, `EverySettingOf12_7ChangesTheHash`, and the corpus pins.

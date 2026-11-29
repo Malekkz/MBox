@@ -10,6 +10,7 @@
 #include "scada/conf/tag_set.h"
 #include "scada/conf/validate.h"
 #include "scada/tag/tag_set.h"
+#include "tag_set_cases.h"
 
 #include <gtest/gtest.h>
 
@@ -98,6 +99,50 @@ Outcome outcome_of(const fs::path& tree) {
     return got;
 }
 
+// The tag set and hex `config_hash` of a valid tree on the corpus's unit,
+// the users of `unit_users` (contract 14: "for a fixed uid table").
+struct UnitOutcome {
+    std::vector<std::string> tag_set;
+    std::vector<std::string> config_hash;
+};
+
+UnitOutcome unit_outcome_of(const fs::path& tree) {
+    const FixedUidLookup lookup(unit_users());
+    const Result<Validation> validation =
+        validate_and_expand(tree, Users::on_unit(lookup));
+    EXPECT_TRUE(validation.ok()) << validation.status().message();
+    UnitOutcome got;
+    if (!validation.ok()) {
+        return got;
+    }
+    const std::optional<BuiltTagSet>& built = validation.value().tag_set;
+    if (!built) {
+        return got;
+    }
+    got.tag_set = tag_set_lines(built->tag_set);
+    if (const std::optional<scada::tag::ConfigHash>& hash =
+            built->config_hash) {
+        got.config_hash = {hex_of(*hash)};
+    }
+    return got;
+}
+
+// A valid case may pin its tag set and config_hash (tests 1 and 13).
+void check_tag_set_pins(const fs::path& dir) {
+    const bool pins_tag_set = fs::is_regular_file(dir / "tag-set");
+    const bool pins_hash = fs::is_regular_file(dir / "config-hash");
+    if (!pins_tag_set && !pins_hash) {
+        return;
+    }
+    const UnitOutcome unit = unit_outcome_of(dir / "tree");
+    if (pins_tag_set) {
+        EXPECT_EQ(unit.tag_set, expected_lines(dir / "tag-set"));
+    }
+    if (pins_hash) {
+        EXPECT_EQ(unit.config_hash, expected_lines(dir / "config-hash"));
+    }
+}
+
 void check_case(const fs::path& dir) {
     const Outcome got = outcome_of(dir / "tree");
     EXPECT_EQ(got.diagnostics, expected_lines(dir / "expected"));
@@ -105,6 +150,7 @@ void check_case(const fs::path& dir) {
     if (fs::is_regular_file(dir / "expanded")) {
         EXPECT_EQ(got.points, expected_lines(dir / "expanded"));
     }
+    check_tag_set_pins(dir);
 }
 
 TEST(Corpus, EveryCaseGivesItsExpectedDiagnostics) {
