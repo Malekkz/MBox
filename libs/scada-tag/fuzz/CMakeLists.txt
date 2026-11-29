@@ -36,3 +36,10 @@ scada_add_fuzz_target(retain_file_fuzz
 # retain_file.h is private to the library.
 target_include_directories(retain_file_fuzz
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+
+scada_add_fuzz_target(alive_file_fuzz
+  SOURCES alive_file_fuzz.cpp
+  DEPENDS scada::tag)
+# alive_file.h is private to the library.
+target_include_directories(alive_file_fuzz
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")

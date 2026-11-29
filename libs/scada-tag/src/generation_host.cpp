@@ -1,5 +1,6 @@
 #include "scada/tag/generation_host.h"
 
+#include "alive_file.h"
 #include "layout.h"
 #include "proc_region.h"
 #include "queue_region.h"
@@ -25,6 +26,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
+#include <time.h>  // NOLINT(modernize-deprecated-headers): clock_nanosleep is declared here, not in <ctime>
 #include <unistd.h>
 
 #include <algorithm>
@@ -33,6 +35,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <functional>
 #include <limits>
 #include <map>
@@ -50,6 +53,17 @@ namespace scada::tag {
 namespace {
 
 constexpr std::int64_t NANOSECONDS_PER_MS = 1'000'000;
+constexpr std::int64_t NANOSECONDS_PER_SECOND = 1'000'000'000;
+
+// Sleeps `pause_ns` (>= 0) on CLOCK_MONOTONIC; never asked to stop: false.
+bool sleep_for(std::int64_t pause_ns) noexcept {
+    timespec pause{};
+    pause.tv_sec = static_cast<std::time_t>(pause_ns / NANOSECONDS_PER_SECOND);
+    // Below one second, which fits every `long`.
+    pause.tv_nsec = static_cast<long>(pause_ns % NANOSECONDS_PER_SECOND);
+    static_cast<void>(::clock_nanosleep(CLOCK_MONOTONIC, 0, &pause, nullptr));
+    return false;
+}
 
 // Mode of a generation directory between mkdir and the explicit chmod.
 constexpr mode_t DIRECTORY_CREATION_MODE = 0700;
@@ -578,6 +592,9 @@ public:
     [[nodiscard]] std::uint32_t heartbeat_check_ms() const noexcept {
         return heartbeat_check_ms_;
     }
+    [[nodiscard]] const ClockWait& clock_wait() const noexcept {
+        return clock_wait_;
+    }
     [[nodiscard]] std::uint32_t heartbeat_timeout_ms() const noexcept {
         return heartbeat_timeout_ms_;
     }
@@ -615,6 +632,12 @@ private:
     // header of the generation.
     void describe(const TagSet& tag_set, const ResolvedTagSet& resolved,
                   std::span<const std::byte> image);
+
+    // Contract 1.2, section 3.4 (decision D-171): at the first start in a
+    // boot with the clock not synchronised, waits at most
+    // `options.clock_wait_ms` for it; `generation_found`: the base
+    // directory holds a generation, so this is no first start.
+    void wait_for_clock(const HostOptions& options, bool generation_found);
 
     // Attaches `proc.tagd`, sets it RUNNING and writes the first heartbeat.
     [[nodiscard]] Status attach_own_region(std::string& detail);
@@ -670,6 +693,9 @@ private:
     std::unique_ptr<RetainKeeper> keeper_;
     // What `start` did to retained values, reported by the first check.
     CheckReport start_report_;
+    // The file system calls and clocks of the retain writer; borrowed.
+    RetainFileOps* ops_ = nullptr;
+    ClockWait clock_wait_;
 };
 
 void GenerationHost::Impl::describe(const TagSet& tag_set,
@@ -850,6 +876,47 @@ Status GenerationHost::Impl::open_generation(
     return {};
 }
 
+void GenerationHost::Impl::wait_for_clock(const HostOptions& options,
+                                          bool generation_found) {
+    if (options.clock_wait_ms == 0 || !keeper_->persists() ||
+        generation_found) {
+        return;
+    }
+    RetainClockSample clock = ops_->clock_now();
+    // A start after the first in this boot does not wait: the clock it
+    // found then is the one the processes restore with.
+    if (clock.clock_synced || keeper_->alive_file_of_boot(clock.boot_id)) {
+        return;
+    }
+    clock_wait_.waited = true;
+    // Bounded by a deadline on CLOCK_MONOTONIC, not by the pauses asked
+    // for: a pause that ends early (a signal, or a sigtimedwait that fails
+    // at once) must not end the wait early (review of PR 209). Such a pause
+    // makes the loop look at the clock more often, never longer than the
+    // bound.
+    const std::int64_t total =
+        std::int64_t{std::min(options.clock_wait_ms, MAX_CLOCK_WAIT_MS)} *
+        NANOSECONDS_PER_MS;
+    const std::int64_t began = ops_->now_mono_ns();
+    const std::int64_t deadline = began + total;
+    std::int64_t now = began;
+    while (!clock.clock_synced && now < deadline) {
+        const std::int64_t pause = std::min(deadline - now, CLOCK_WAIT_POLL_NS);
+        const bool stop = options.clock_wait_pause
+                              ? options.clock_wait_pause(pause)
+                              : sleep_for(pause);
+        now = ops_->now_mono_ns();
+        if (stop) {
+            clock_wait_.stopped = true;
+            break;
+        }
+        clock = ops_->clock_now();
+    }
+    clock_wait_.synced = clock.clock_synced;
+    clock_wait_.waited_ms =
+        std::clamp<std::int64_t>(now - began, 0, total) / NANOSECONDS_PER_MS;
+}
+
 Status GenerationHost::Impl::attach_own_region(std::string& detail) {
     const auto own = std::ranges::find_if(
         peers_, [](const Peer& peer) { return peer.self; });
@@ -910,16 +977,24 @@ Result<std::unique_ptr<GenerationHost::Impl>> GenerationHost::Impl::start(
     if (!hash.ok()) {
         return hash.status();
     }
+    impl->ops_ = options.retain_file_ops != nullptr ? options.retain_file_ops
+                                                    : &system_retain_file_ops();
     Result<std::unique_ptr<RetainKeeper>> keeper = RetainKeeper::open(
         options.retain_dir, options.tagd_uid, impl->base_.get(),
-        options.retain_interval_ms, hash.value(), detail,
-        options.retain_file_ops != nullptr ? *options.retain_file_ops
-                                           : system_retain_file_ops());
+        options.retain_interval_ms, hash.value(), detail, *impl->ops_,
+        options.alive_period_ns > 0 ? options.alive_period_ns
+                                    : ALIVE_PERIOD_NS);
     if (!keeper.ok()) {
         failure = HostStartFailure::RETAIN_DIRECTORY;
         return keeper.status();
     }
     impl->keeper_ = std::move(keeper).value();
+    impl->wait_for_clock(options, current.value().has_value());
+    if (impl->clock_wait_.stopped) {
+        failure = HostStartFailure::STOPPED;
+        detail = "asked to stop while waiting for the clock";
+        return Status(StatusCode::UNAVAILABLE, "stopped before it started");
+    }
     // Until scada-tagd says its loop period, the check interval of the set
     // bounds it (decision D-62).
     impl->keeper_->set_check_period(std::int64_t{tag_set.heartbeat_check_ms} *
@@ -978,6 +1053,10 @@ Status GenerationHost::Impl::watch_generations(std::string& detail) {
 
 CheckReport GenerationHost::Impl::check(std::int64_t now_mono_ns) {
     CheckReport report;
+    // Decision D-171: the clocks at the start of the check, so that a stamp
+    // is never later than the moment its process was seen alive.
+    const RetainClockSample sample = ops_->clock_now();
+    std::vector<std::string> alive;
     // A new generation starts with these flags at 1 (D-38): a process that
     // has not attached is no change and needs its own record.
     const bool list_missing = !checked_ && !reused_;
@@ -990,6 +1069,9 @@ CheckReport GenerationHost::Impl::check(std::int64_t now_mono_ns) {
                                      peer.heartbeat_timeout_ms, now_mono_ns);
         const bool down = reason != DownReason::NONE;
         peer.down = down;
+        if (!down) {
+            alive.push_back(peer.region.process);
+        }
         std::uint32_t& flag = down_flag(peer);
         // Relaxed load: this process is the only writer of the flag.
         const bool changed =
@@ -1011,7 +1093,7 @@ CheckReport GenerationHost::Impl::check(std::int64_t now_mono_ns) {
         judge_queue(queue, report);
     }
     sweep(report);
-    keeper_->check(base_.get(), now_mono_ns, report);
+    keeper_->check(base_.get(), now_mono_ns, report, sample, alive);
     if (!start_report_.retain_written.empty() ||
         !start_report_.retain_problems.empty()) {
         report.retain_written.insert(report.retain_written.begin(),
@@ -1269,6 +1351,10 @@ bool GenerationHost::reused() const noexcept {
 
 const std::vector<std::string>& GenerationHost::notes() const noexcept {
     return impl_->notes();
+}
+
+const ClockWait& GenerationHost::clock_wait() const noexcept {
+    return impl_->clock_wait();
 }
 
 std::uint32_t GenerationHost::heartbeat_check_ms() const noexcept {

@@ -542,8 +542,8 @@ private:
                       "retain_max_age must be between 5m and 3650d");
             }
             warning(site.source, *age, CW_AGE_NO_EFFECT,
-                    "retain_max_age has no effect until the tag database "
-                    "supports it (#89)");
+                    "retain_max_age has no effect until the service that "
+                    "owns the tag supports it");
         }
         if (retain && type == "string") {
             // At `retain`, or at what makes a manual tag retained.

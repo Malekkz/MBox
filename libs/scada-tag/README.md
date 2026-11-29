@@ -33,6 +33,7 @@ and write with the sequence lock; change rings; and reliable queues.
   "The side of scada-tagd" below.
 - For every other process (`scada/tag/scada_tag.h`, the C interface of
   contract section 13): `scada_tag_attach`, `scada_tag_attach_opts`,
+  `scada_tag_attach_retain` (with the age bounds of retained values),
   `scada_tag_detach`, `scada_tag_heartbeat` and `scada_tag_status`. See
   "Attach" below.
 - Tags, in the same header: `scada_tag_resolve`, `scada_tag_info`,
@@ -55,8 +56,9 @@ and write with the sequence lock; change rings; and reliable queues.
 
 ## Interfaces
 
-- Contract: `docs/contracts/tag-database.md`, version 1.1, layout version 1.
-  The retain age bound of 1.1 (section 12) is not implemented yet (#89).
+- Contract: `docs/contracts/tag-database.md`, version 1.2, layout version 1;
+  the retain part of 1.1 and the alive file of 1.2 (section 12, #89) are
+  implemented here.
 - Public headers in `include/scada/tag/`, namespace `scada::tag`:
 
   | Header | Content |
@@ -353,8 +355,35 @@ is unknown, the quality on file, and whether the FINAL wait ran out for it.
 The age is CLOCK_BOOTTIME since the write in the same boot; in another boot
 CLOCK_REALTIME since the write, only if the clock was synchronised at the
 write and is now (`adjtimex`); otherwise unknown. Attach never refuses a
-value on its age. The file format is version 2; files of version 1 are
+value on its age. `scada_tag_attach_retain` takes a bound on the age for
+some tags (contract 1.1, section 12; D-170): a value whose age is greater
+than its tag's bound, or unknown, is restored with quality BAD instead of
+UNCERTAIN, with RESTORED, the carried flags, the value and the source time
+as above. `scada-tagd` takes that record as no change and keeps the value
+on file until the owner writes the tag, also after a look at the files
+that could not read one (it looks again at the next check). A bound is
+judged once, at the restore of an attach that creates the region; the
+library keeps neither the bounds nor the names, and every attach passes
+them again. A bound for a name that is no RETAIN tag of the process is not
+used and is counted in `scada_retain_status_t.bounds_unused`; a NULL name,
+a name that is no tag name (at most 128 bytes are read), a bound not above
+0, two bounds for one name or more than 1,000,000 bounds are
+`SCADA_E_INVALID`. The file format is version 2; files of version 1 are
 still read, as UNCERTAIN without flags. String tags cannot be retained.
+
+The age a bound judges (contract 1.2, section 12; D-171) is how long the
+owner's process was down: attach reads the entry of its process in the
+alive file `.alive` of the retain directory, which `scada-tagd` writes,
+before its `proc` region can look alive, and judges each value of the
+owner's own file on it by the age rule above. A value from another owner's
+file, or ADOPTED, and a missing or refused file, a missing entry or an
+entry with a boot time later than now are judged on the age of the retain
+file instead, never on the smaller of
+the two; the last cases are counted in
+`scada_retain_status_t.alive_unusable`. `scada_tag_retain_info` gives the
+judged age in `judged_age_ns` and its stamp in `judged_by`, beside the age
+of the file in `age_ns`. The format of the alive file is in
+`src/alive_file.h`; the fuzz target `alive_file_fuzz` checks its parser.
 
 ## Tag read and write
 
