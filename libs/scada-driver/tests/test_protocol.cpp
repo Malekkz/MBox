@@ -137,9 +137,9 @@ DeviceCaps TestProtocol::device_caps(
                       .max_frame_bytes = ANSWER_HEADER_BYTES + (2 * MAX_UNITS)};
 }
 
-PointCaps TestProtocol::point_caps(
-    const CompiledPoint& /*point*/) const noexcept {
-    return PointCaps{};
+PointCaps TestProtocol::point_caps(const CompiledPoint& point) const noexcept {
+    const auto* binding = dynamic_cast<const TestPoint*>(point.protocol.get());
+    return PointCaps{.writable_shape = binding != nullptr && !binding->bit};
 }
 
 Status TestProtocol::plan(const CompiledDevice& device,

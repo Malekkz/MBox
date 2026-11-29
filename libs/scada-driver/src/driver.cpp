@@ -183,6 +183,32 @@ std::int64_t stall_limit_ns(const CompiledChannel& channel,
     return std::max(limit, MIN_STALL_LIMIT_NS);
 }
 
+Status check_writable_outputs(const CompiledConfig& config,
+                              const FrameProtocol& protocol) noexcept {
+    for (const CompiledChannel& channel : config.channels) {
+        for (const CompiledDevice& device : channel.devices) {
+            for (const CompiledOutput& output : device.outputs) {
+                if (output.point >= device.points.size()) {
+                    return {StatusCode::INVALID_ARGUMENT,
+                            "an output's target is out of range"};
+                }
+                const bool by_value =
+                    output.kind == OutputKind::SETPOINT ||
+                    (output.kind == OutputKind::SINGLE && output.on.size == 0 &&
+                     output.off.size == 0);
+                if (by_value &&
+                    !protocol.point_caps(device.points[output.point])
+                         .writable_shape) {
+                    return {StatusCode::INVALID_ARGUMENT,
+                            "an output's target cannot be written without "
+                            "an encoding"};
+                }
+            }
+        }
+    }
+    return {};
+}
+
 std::int64_t stop_budget_ns(const CompiledChannel& channel,
                             const FrameProtocol& protocol) noexcept {
     constexpr std::int64_t LIFETIME_NS =
@@ -1360,7 +1386,16 @@ void Driver::Impl::drain_logs() noexcept {
 }
 
 Status Driver::Impl::start() noexcept {
-    Status status = take_signals();
+    // Before anything is attached or started (D-181).
+    Status status = check_writable_outputs(*config_, *protocol_);
+    if (!status.ok()) {
+        status = fail_start(status,
+                            "an output's target cannot be written "
+                            "without an encoding (8.4)");
+    }
+    if (status.ok()) {
+        status = take_signals();
+    }
     if (status.ok()) {
         status = take_notify();
     }

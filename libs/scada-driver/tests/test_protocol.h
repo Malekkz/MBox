@@ -66,6 +66,9 @@ struct TestPoint final : ProtocolData {
     std::uint8_t space = 0;
     std::uint32_t first = 0;
     std::uint8_t count = 1;  // 1 to MAX_POINT_UNITS
+    // A bit of its register: its raw shape cannot be written alone, only
+    // through an encoding (`PointCaps::writable_shape`, 8.4; D-181).
+    bool bit = false;
 };
 
 class TestProtocol final : public FrameProtocol {

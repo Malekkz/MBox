@@ -31,6 +31,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -159,6 +160,56 @@ TEST(Driver, AListLongerThanARequestsLifetimeIsBoundedByIt) {
     channel.devices[1].failure.write_timeout_ns =
         std::numeric_limits<std::int64_t>::max();
     EXPECT_EQ(stop_budget_ns(channel, protocol), STOP_BUDGET_NS + LIFETIME_NS);
+}
+
+// One device whose point `p` is a bit of its register when `bit`, with
+// one output on it of `kind`, with `on` and `off` encodings when
+// `encoded`.
+CompiledConfig with_output(OutputKind kind, bool bit, bool encoded) {
+    CompiledConfig config;
+    CompiledChannel& channel = config.channels.emplace_back();
+    CompiledDevice& device = channel.devices.emplace_back();
+    CompiledPoint& point = device.points.emplace_back();
+    point.name = "p";
+    auto binding = std::make_unique<TestPoint>();
+    binding->bit = bit;
+    point.protocol = std::move(binding);
+    CompiledOutput output{.name = "o", .point = 0, .kind = kind};
+    output.value.size = 1;
+    if (encoded) {
+        output.on.size = 1;
+        output.off.size = 1;
+    }
+    device.outputs.push_back(output);
+    return config;
+}
+
+TEST(Driver, AnOutputWrittenByValueNeedsATargetItsProtocolCanWrite) {
+    // The lead's ruling on PR 214 (D-181), beside the validator's CF-702
+    // and CF-708: a single without encodings, and a setpoint, write the
+    // target's register whole, so a bit target is refused.
+    const TestProtocol protocol;
+    EXPECT_TRUE(check_writable_outputs(
+                    with_output(OutputKind::SINGLE, false, false), protocol)
+                    .ok());
+    EXPECT_TRUE(check_writable_outputs(
+                    with_output(OutputKind::SINGLE, true, true), protocol)
+                    .ok());
+    EXPECT_TRUE(check_writable_outputs(
+                    with_output(OutputKind::DOUBLE, true, true), protocol)
+                    .ok());
+    EXPECT_EQ(check_writable_outputs(
+                  with_output(OutputKind::SINGLE, true, false), protocol)
+                  .code(),
+              StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(check_writable_outputs(
+                  with_output(OutputKind::SETPOINT, true, false), protocol)
+                  .code(),
+              StatusCode::INVALID_ARGUMENT);
+    CompiledConfig outside = with_output(OutputKind::SINGLE, false, false);
+    outside.channels[0].devices[0].outputs[0].point = 1;
+    EXPECT_EQ(check_writable_outputs(outside, protocol).code(),
+              StatusCode::INVALID_ARGUMENT);
 }
 
 TEST(Driver, APointsTagIsItsDeviceAndItsName) {
@@ -330,6 +381,18 @@ TEST(Driver, SettingsOutOfRangeFailTheRunAtOnce) {
     big.worker_log_queue = LOG_MAX_QUEUE_CAPACITY + 1;
     EXPECT_EQ(run_with(std::move(big), failure), RunEnd::FAILED);
     EXPECT_EQ(failure.code(), StatusCode::INVALID_ARGUMENT);
+}
+
+TEST(Driver, AnOutputItCannotWriteFailsTheStartBeforeTheAttach) {
+    // The check runs first: no tag library is reached (none is there).
+    const CompiledConfig config = with_output(OutputKind::SINGLE, true, false);
+    const TestProtocol protocol;
+    SimClock clock;
+    Driver driver(config, protocol, {}, clock,
+                  settings("drv-test", DEFAULT_HEARTBEAT_PERIOD_NS), nullptr);
+    EXPECT_EQ(driver.run(), RunEnd::FAILED);
+    EXPECT_EQ(driver.failure().code(), StatusCode::INVALID_ARGUMENT);
+    EXPECT_TRUE(driver.joined());
 }
 
 TEST(Driver, ASecondRunIsRefused) {

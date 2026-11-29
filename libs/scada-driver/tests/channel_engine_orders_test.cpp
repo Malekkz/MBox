@@ -282,6 +282,37 @@ TEST(EngineOrders, ASetpointIsWrittenOnceWithTheOrdersValue) {
     EXPECT_EQ(rig.engine.orders(), 0U);
 }
 
+TEST(EngineOrders, ASingleWithoutEncodingsWritesTheWholeRegisterZeroOrOne) {
+    // The lead's ruling on PR 214 (CS 7.2; D-181): a single without `on`
+    // and `off` writes the exact inverse of its read. On a whole 16-bit
+    // register: 0x0001 for on and 0x0000 for off, one unit.
+    Rig rig;
+    rig.start();
+    CompiledOutput single{.name = "d1.out", .kind = OutputKind::SINGLE};
+    std::uint64_t ticket = 1;
+    for (const bool on : {true, false}) {
+        const OrderChoice choice =
+            order_choice(single, bool_value(on), RawValue{});
+        ASSERT_EQ(choice.list, OrderList::VALUE);
+        EngineOrder order = rig.order(ticket, 0, choice.pattern);
+        order.width = choice.width;
+        order.list = choice.list;
+        rig.engine.add_order(order);
+        ASSERT_TRUE(rig.run_until_writes(
+            ticket, rig.clock.monotonic_ns() + 2 * SECOND));
+        const LoggedRequest written = rig.writes().back();
+        EXPECT_EQ(written.first, TARGET);
+        EXPECT_EQ(written.count, 1U);
+        EXPECT_EQ(written.value, on ? 0x0001U : 0x0000U);
+        EXPECT_EQ(rig.bus.value(1, 0, TARGET), on ? 0x0001U : 0x0000U);
+        ++ticket;
+    }
+    rig.run_until(rig.clock.monotonic_ns() + SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 2U);
+    EXPECT_EQ(rig.host.ends[0].answer, of(SCADA_RESULT_OK, Reason::NONE));
+    EXPECT_EQ(rig.host.ends[1].answer, of(SCADA_RESULT_OK, Reason::NONE));
+}
+
 TEST(EngineOrders, AWriteStepHasNoStopWakeAndAnAbortiveClose) {
     // D-181 (DI 10; the committee's MUST 2 and 6): from the first byte to
     // the answer the stop cannot abandon the step, and a close is a reset;

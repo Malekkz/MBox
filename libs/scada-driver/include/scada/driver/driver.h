@@ -82,6 +82,17 @@ inline constexpr std::int64_t MAX_HEARTBEAT_PERIOD_NS = 10'000'000'000;
 [[nodiscard]] std::int64_t stop_budget_ns(
     const CompiledChannel& channel, const FrameProtocol& protocol) noexcept;
 
+// The driver's own check of its outputs, before it attaches, beside the
+// validator's CF-702 and CF-708 (the lead's ruling on PR 214; D-181): an
+// output whose `value` list a request sends (a setpoint, and a single
+// without `on` and `off` encodings) targets a point whose raw shape its
+// protocol can write (`PointCaps::writable_shape`, 8.4). A bit or a field
+// of a register is written only through an encoding: the value list would
+// write the whole register. INVALID_ARGUMENT naming the output otherwise;
+// a target out of range too.
+[[nodiscard]] Status check_writable_outputs(
+    const CompiledConfig& config, const FrameProtocol& protocol) noexcept;
+
 // The tag of a point (CS 12.4): `<device>.<point>`.
 [[nodiscard]] std::string point_tag_name(const CompiledDevice& device,
                                          const CompiledPoint& point);
