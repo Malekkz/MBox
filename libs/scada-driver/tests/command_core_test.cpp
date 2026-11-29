@@ -57,6 +57,12 @@ TagReading good_float(double value) {
     return reading;
 }
 
+// `reading` as updated at `update_mono_ns`.
+TagReading updated_at(TagReading reading, std::int64_t update_mono_ns) {
+    reading.value.update_mono_ns = update_mono_ns;
+    return reading;
+}
+
 class Reads final : public CommandReads {
 public:
     TagReading mode_reading = good_int(2);  // MANUAL
@@ -452,8 +458,9 @@ TEST(CommandCore, AValueWrittenFromOutsideResetsTheReference) {
     ASSERT_TRUE(rig.answer_next(true, SCADA_RESULT_OK, Reason::NONE));
     rig.core.collect(NOW, WALL);
     // A request that sees the readback, refused by the rate.
+    rig.reads.target_reading = updated_at(good_float(50.0), NOW + 1);
     rig.core.take(0, automatic(60.0), NOW + (SECOND / 100), WALL);
-    rig.reads.target_reading = good_float(40.0);
+    rig.reads.target_reading = updated_at(good_float(40.0), NOW + 2);
     rig.core.take(0, automatic(45.0), NOW + (2 * SECOND / 100), WALL);
     EXPECT_EQ(rig.core.in_flight(), 1U);
     EXPECT_EQ(rig.results.posted.size(), 2U);
@@ -487,8 +494,11 @@ TEST(CommandCore, AReadbackNotCaughtUpWithAnExecutedWriteIsNoOutsideChange) {
 TEST(CommandCore, AnExecutedWriteNotShownOutlivesALaterWriteNotExecuted) {
     // 55 executed, not shown yet; 55.05 admitted and not executed. The
     // device may still be on its way to 55: 45 stays a step from there.
+    // The target was last updated before the write (NB2: the new
+    // reference keeps the executed write's outcome time).
     Rig rig(2);
     rated(rig);
+    rig.reads.target_reading = updated_at(good_float(50.0), NOW - 1);
     rig.core.take(0, automatic(55.0), NOW, WALL);
     ASSERT_TRUE(rig.answer_next(true, SCADA_RESULT_OK, Reason::NONE));
     rig.core.collect(NOW, WALL);
@@ -514,9 +524,11 @@ TEST(CommandCore, AWriteNotExecutedKeepsTheReferenceOfAnotherInFlight) {
               code_of(Reason::INVALID_VALUE));
 }
 
-// Review NB1: the mark of an executed write is bounded. Here the bound is
-// the target's poll period (1 s) plus the device's time-out (1 s) after
-// the outcome is read. After it, the next GOOD readback is fresh.
+// Reviews NB1, NB2: the mark of an executed write ends at a fresh
+// readback, one updated after the outcome was read, or at the fallback:
+// here no `max_age`, so the poll period (1 s) plus three time-outs (1 s,
+// two retries), 4 s after the outcome. After the fallback any GOOD
+// readback decides.
 
 // The probes' first write: AUTO `value` from the GOOD 50 (1 s at 10/s),
 // executed, its outcome read at NOW.
@@ -567,9 +579,9 @@ TEST(CommandCore, AWriteTheDeviceNeverShowsEndsAtItsBound) {
 }
 
 TEST(CommandCore, AReadbackBehindWithinTheBoundKeepsTheReference) {
-    // 55 executed; 1.5 s later, within the 2 s bound, the target still
-    // reads 50. 64 is a step of 9 from the 55 in 1.5 s (15 allowed), not
-    // of 14 from the 50 (10).
+    // 55 executed; 1.5 s later, within the 4 s fallback, the target still
+    // reads 50, not updated since. 64 is a step of 9 from the 55 in 1.5 s (15
+    // allowed), not of 14 from the 50 (10).
     Rig rig(2);
     executed(rig, 55.0);
     rig.core.take(0, automatic(64.0), NOW + (3 * SECOND / 2), WALL);
@@ -605,14 +617,16 @@ TEST(CommandCore, AWriteReadBackAsTheDeviceHoldsItConfirmsTheReference) {
 }
 
 TEST(CommandCore, AChangeAfterAConfirmedRoundedWriteIsAnOutsideChange) {
-    // 55.06 confirmed by its readback at 55.1, within the bound; then the
-    // target reads 40: a change from outside, so 45 is from 40 (1 s).
+    // 55.06 confirmed by a fresh readback at 55.1; then the target is
+    // updated to 40: a change from outside, so 45 is from 40 (1 s).
     Rig rig(2);
     executed(rig, 55.06);
-    rig.reads.target_reading = good_float(held_55_06());
+    rig.reads.target_reading =
+        updated_at(good_float(held_55_06()), NOW + (SECOND / 200));
     rig.core.take(0, automatic(70.0), NOW + (SECOND / 100), WALL);
     expect_refused_as_invalid(rig, 2);  // the rate; the readback seen
-    rig.reads.target_reading = good_float(40.0);
+    rig.reads.target_reading =
+        updated_at(good_float(40.0), NOW + (3 * SECOND / 200));
     rig.core.take(0, automatic(45.0), NOW + (2 * SECOND / 100), WALL);
     EXPECT_EQ(rig.results.posted.size(), 2U);
     EXPECT_EQ(rig.core.in_flight(), 1U);
@@ -620,18 +634,117 @@ TEST(CommandCore, AChangeAfterAConfirmedRoundedWriteIsAnOutsideChange) {
 
 TEST(CommandCore, AWriteNotExecutedAfterTheBoundResetsTheReference) {
     // 55 executed; the target reads BAD, so nothing confirms or resets.
-    // 3 s later, past the bound, 60 is admitted and not executed: nothing
-    // holds the reference, and with the target BAD the first-write rule
-    // refuses 60.05.
+    // 5 s later, past the fallback, 60 is admitted and not executed:
+    // nothing holds the reference, and with the target BAD the first-write
+    // rule refuses 60.05.
     Rig rig(2);
     executed(rig, 55.0);
     rig.reads.target_reading.value.quality = SCADA_QUALITY_BAD;
-    rig.core.take(0, automatic(60.0), NOW + (3 * SECOND), WALL);
+    rig.core.take(0, automatic(60.0), NOW + (5 * SECOND), WALL);
     ASSERT_TRUE(rig.answer_next(false));
-    rig.core.collect(NOW + (3 * SECOND), WALL);
-    rig.core.take(0, automatic(60.05), NOW + (3 * SECOND) + (SECOND / 100),
+    rig.core.collect(NOW + (5 * SECOND), WALL);
+    rig.core.take(0, automatic(60.05), NOW + (5 * SECOND) + (SECOND / 100),
                   WALL);
     expect_refused_as_invalid(rig, 3);
+}
+
+TEST(CommandCore, AReadbackDelayedByRetriesIsNoOutsideChange) {
+    // Review NB2's probe: poll 100 ms, time-out 100 ms. 55 executed; 250
+    // ms later the poll is still retried and the target still reads the
+    // 50 of before the write: 45 is a step of 10 in 250 ms, refused. The
+    // 50 is updated at the outcome's read itself, which is not after it.
+    Rig rig(2);
+    rig.config.channels[0].poll_groups[0].period_ns = SECOND / 10;
+    rig.config.channels[0].devices[0].failure.timeout_ns = SECOND / 10;
+    executed(rig, 55.0);
+    rig.reads.target_reading = updated_at(good_float(50.0), NOW);
+    rig.core.take(0, automatic(45.0), NOW + (SECOND / 4), WALL);
+    expect_refused_as_invalid(rig, 2);
+}
+
+TEST(CommandCore, ADelayedFreshReadbackOfTheValueHeldConfirmsIt) {
+    // 55.06 executed; 3 s later, within the fallback, a poll reads 55.1:
+    // the value held. 80 is a step of 24.94 from the reference in 3 s (30
+    // allowed), not of 24.9 from the 55.1 by the first-write rule (10).
+    Rig rig(2);
+    executed(rig, 55.06);
+    rig.reads.target_reading =
+        updated_at(good_float(held_55_06()), NOW + (3 * SECOND) - 1);
+    rig.core.take(0, automatic(80.0), NOW + (3 * SECOND), WALL);
+    EXPECT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+}
+
+TEST(CommandCore, AFreshReadbackOfAnotherValueResetsTheReference) {
+    // 55 executed; 100 ms later a poll reads 50, updated after the
+    // outcome: the device did not take it. 45 is from 50 (1 s).
+    Rig rig(2);
+    executed(rig, 55.0);
+    rig.reads.target_reading = updated_at(good_float(50.0), NOW + 1);
+    rig.core.take(0, automatic(45.0), NOW + (SECOND / 10), WALL);
+    EXPECT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+}
+
+TEST(CommandCore, AFreshReadbackConfirmsTheWriteForALaterWriteNotExecuted) {
+    // 55.06 executed and read back fresh as the value held, 55.1:
+    // confirmed. 55.11, admitted and not executed, then leaves nothing to
+    // hold the reference; with the target BAD the first-write rule refuses
+    // 55.15.
+    Rig rig(2);
+    executed(rig, 55.06);
+    rig.reads.target_reading = updated_at(good_float(held_55_06()), NOW + 1);
+    rig.core.take(0, automatic(55.11), NOW + (SECOND / 100), WALL);
+    ASSERT_TRUE(rig.answer_next(false));
+    rig.core.collect(NOW + (SECOND / 100), WALL);
+    rig.reads.target_reading.value.quality = SCADA_QUALITY_BAD;
+    rig.core.take(0, automatic(55.15), NOW + (2 * SECOND / 100), WALL);
+    expect_refused_as_invalid(rig, 3);
+}
+
+TEST(CommandCore, AnOldReadbackOfTheValueConfirmsNothing) {
+    // The target read 55 before 55 was written. That reading is not the
+    // write's readback: the mark stays, and keeps the reference of 55.05,
+    // admitted and not executed; 55.1 is a step of 0.05 from it in 10 ms.
+    Rig rig(2);
+    rated(rig);
+    rig.reads.target_reading = updated_at(good_float(55.0), NOW - 1);
+    rig.core.take(0, automatic(55.0), NOW, WALL);
+    ASSERT_TRUE(rig.answer_next(true, SCADA_RESULT_OK, Reason::NONE));
+    rig.core.collect(NOW, WALL);
+    rig.core.take(0, automatic(55.05), NOW + (SECOND / 100), WALL);
+    ASSERT_TRUE(rig.answer_next(false));
+    rig.core.collect(NOW + (SECOND / 100), WALL);
+    rig.reads.target_reading.value.quality = SCADA_QUALITY_BAD;
+    rig.core.take(0, automatic(55.1), NOW + (2 * SECOND / 100), WALL);
+    EXPECT_EQ(rig.results.posted.size(), 2U);
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+}
+
+TEST(CommandCore, MaxAgeIsTheFallback) {
+    // A `max_age` of 500 ms replaces the 4 s: 55 executed, the target not
+    // updated. At 400 ms 45 is a step from the 55 (4 allowed), refused; at
+    // 600 ms the mark is over, the 50 differs, and 45 is from 50 (1 s).
+    for (const std::int64_t after : {4 * SECOND / 10, 6 * SECOND / 10}) {
+        Rig rig(2);
+        rig.config.channels[0].devices[0].points[0].rules.max_age_ns =
+            SECOND / 2;
+        executed(rig, 55.0);
+        rig.core.take(0, automatic(45.0), NOW + after, WALL);
+        EXPECT_EQ(rig.core.in_flight(), after < SECOND / 2 ? 0U : 1U) << after;
+    }
+}
+
+TEST(CommandCore, TheFallbacksOwnInstantStillWaits) {
+    // The bound is inclusive: at the fallback, 4 s after the outcome, the
+    // mark holds and 90 is a step of 35 from the 55 (40 allowed); 1 ns
+    // later the 50 decides, and 90 is a step of 40 from it (10 allowed).
+    for (const std::int64_t late : {std::int64_t{0}, std::int64_t{1}}) {
+        Rig rig(2);
+        executed(rig, 55.0);
+        rig.core.take(0, automatic(90.0), NOW + (4 * SECOND) + late, WALL);
+        EXPECT_EQ(rig.core.in_flight(), late == 0 ? 1U : 0U) << late;
+    }
 }
 
 // Review M2: a READ_NOW writes nothing, so its outcome leaves the output's

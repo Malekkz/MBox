@@ -78,21 +78,33 @@ struct RateReference {
     TagValue expected{};
     std::uint64_t epoch = 0;      // the device's (DeviceView)
     std::uint64_t mode_bits = 0;  // the mode tag's value
-    // A write of it was executed (sent, answered OK) and the target has
-    // not read GOOD with `expected` since (review M3), until
-    // `unconfirmed_until_ns` (monotonic) at most: the outcome's time, plus
-    // the target's poll period, plus the device's time-out (review NB1).
-    // After it the next GOOD readback is fresh: equal confirms, another
-    // value is a change from outside.
+    // A write of it was executed (sent, answered OK) at `outcome_ns`
+    // (monotonic, when the command thread read the outcome) and no fresh
+    // readback has come since (reviews M3, NB1, NB2). A readback is fresh
+    // when the target was updated after `outcome_ns`: equal to `expected`
+    // confirms, any other value is a change from outside. With none, the
+    // mark ends at `unconfirmed_until_ns`, the fallback: the target's
+    // `max_age` after the outcome, or with none its poll period plus
+    // (retries + 1) time-outs of its device.
     bool unconfirmed = false;
+    std::int64_t outcome_ns = 0;
     std::int64_t unconfirmed_until_ns = 0;
 };
 
-// True while an executed write of `reference` may still be on its way to
-// the target at `now_ns` (review NB1): marked, and the mark not past.
+// True while an executed write of `reference` still waits for its
+// readback at `now_ns`: marked, and the fallback not past. The fallback's
+// own instant still waits (review NB2).
 [[nodiscard]] inline bool awaiting_readback(const RateReference& reference,
                                             std::int64_t now_ns) noexcept {
     return reference.unconfirmed && now_ns <= reference.unconfirmed_until_ns;
+}
+
+// True when `target` was updated after the outcome of `reference`'s
+// executed write (`update_mono_ns`, the tag library's CLOCK_MONOTONIC):
+// a readback that can show the write (review NB2).
+[[nodiscard]] inline bool fresh_readback(const RateReference& reference,
+                                         const TagReading& target) noexcept {
+    return target.value.update_mono_ns > reference.outcome_ns;
 }
 
 // True while `reference` still holds (D-151; the 6a-2 requirement of the
@@ -244,9 +256,10 @@ private:
     // checked; reads through `once_`.
     [[nodiscard]] Resolved resolve(const TargetRef& target,
                                    std::int64_t now_ns) noexcept;
-    // How long after its outcome an executed write of `target` may take to
-    // read back (review NB1): the target's poll period (0 for a point never
-    // polled) and the device's time-out, saturated.
+    // How long after its outcome an executed write of `target` waits for
+    // a fresh readback at most (review NB2): the target's `max_age`, or
+    // with none its poll period (0 for a point never polled) plus
+    // (retries + 1) time-outs of its device, saturated.
     [[nodiscard]] std::int64_t readback_bound(
         const TargetRef& target) const noexcept;
     void answer(std::size_t source, std::uint64_t request_id,
@@ -268,9 +281,9 @@ private:
     void end(const Outcome& outcome, std::int64_t now_ns,
              std::int64_t wall_ns) noexcept;
     // The order of `slot` is over at `now_ns`: one fewer in flight for its
-    // output; an executed write marks the reference until its readback's
-    // bound, and one not executed resets it when nothing else holds it
-    // (D-151, reviews M3, NB1).
+    // output; an executed write marks the reference until a fresh readback
+    // or its fallback, and one not executed resets it when nothing else
+    // holds it (D-151, reviews M3, NB1, NB2).
     void settle(const Slot& slot, bool executed, std::int64_t now_ns) noexcept;
 
     const CompiledConfig* config_;

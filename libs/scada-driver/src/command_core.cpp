@@ -144,11 +144,19 @@ std::int64_t CommandCore::readback_bound(
     const CompiledChannel& channel = config_->channels[target.channel];
     const CompiledDevice& device = channel.devices[target.device];
     const CompiledPoint& point = device.points[target.point];
+    if (point.rules.max_age_ns > 0) {
+        return point.rules.max_age_ns;  // STALE after it (TD 5)
+    }
     std::int64_t period_ns = 0;
     if (point.poll_group && *point.poll_group < channel.poll_groups.size()) {
         period_ns = channel.poll_groups[*point.poll_group].period_ns;
     }
-    return saturated_sum(period_ns, device.failure.timeout_ns);
+    // A poll that times out is tried again `retries` times (CS 4.6).
+    std::int64_t waits = period_ns;
+    for (unsigned attempt = 0; attempt <= device.failure.retries; ++attempt) {
+        waits = saturated_sum(waits, device.failure.timeout_ns);
+    }
+    return waits;
 }
 
 CommandCore::Resolved CommandCore::resolve(const TargetRef& target,
@@ -190,14 +198,19 @@ CommandCore::Resolved CommandCore::resolve(const TargetRef& target,
     }
     const tag::TagType type = found.check.point->rules.tag_type;
     const TagReading readback = once_.target(output);
-    const bool settling =
-        pending_[index] > 0 || awaiting_readback(*reference, now_ns);
+    // An executed write waits for a readback updated after its outcome;
+    // only that one, or any once the fallback is past, decides (NB2).
+    const bool decided = !reference->unconfirmed ||
+                         fresh_readback(*reference, readback) ||
+                         !awaiting_readback(*reference, now_ns);
+    const bool settling = pending_[index] > 0 || !decided;
     if (!reference_holds(*reference, found.epoch, once_.mode(output), readback,
                          type, settling)) {
         reference.reset();  // the first-write rule applies (D-150)
         return found;
     }
-    if (reference->unconfirmed && shows(*reference, readback, type)) {
+    if (reference->unconfirmed && decided &&
+        shows(*reference, readback, type)) {
         reference->unconfirmed = false;
     }
     found.check.accepted = &reference->accepted;
@@ -243,6 +256,7 @@ void CommandCore::take(std::size_t source, const scada_write_request& request,
         const std::size_t index = output_index(target);
         std::optional<RateReference>& reference = references_[index];
         const bool unconfirmed = reference && reference->unconfirmed;
+        const std::int64_t outcome_ns = reference ? reference->outcome_ns : 0;
         const std::int64_t until =
             reference ? reference->unconfirmed_until_ns : 0;
         const bool converted = resolved.output->kind == OutputKind::SETPOINT;
@@ -252,6 +266,7 @@ void CommandCore::take(std::size_t source, const scada_write_request& request,
             .epoch = resolved.epoch,
             .mode_bits = once_.mode(*resolved.output).value.value,
             .unconfirmed = unconfirmed,
+            .outcome_ns = outcome_ns,
             .unconfirmed_until_ns = until};
         ++pending_[index];
     }
@@ -346,9 +361,11 @@ void CommandCore::settle(const Slot& slot, bool executed,
     }
     if (executed) {
         // The device has it, or soon will: the readback may lag (M3), by
-        // one poll and one exchange at most (NB1). Read here, the outcome
-        // is no earlier than this.
+        // a poll, its retries and a busy channel (NB2). Read here, the
+        // outcome is no later than this, so a target updated after it was
+        // read after the write.
         reference->unconfirmed = true;
+        reference->outcome_ns = now_ns;
         reference->unconfirmed_until_ns =
             saturated_sum(now_ns, readback_bound(written));
         return;

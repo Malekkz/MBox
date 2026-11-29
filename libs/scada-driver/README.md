@@ -123,10 +123,11 @@ The command thread (D-151) runs when the configuration names sources
 - The rate's reference of an output is kept while one of its orders is in
   flight, and after an executed write until the target reads the value the
   device holds (the raw value sent, through the point's scaling): a
-  readback that has not caught up is not a change from outside. That lasts
-  one poll period of the target plus the device's time-out after the
-  outcome at most; after it, a readback of another value resets the
-  reference. A READ_NOW leaves it alone.
+  readback that has not caught up is not a change from outside. Only a
+  readback updated after the write's outcome decides: its value confirms
+  the reference, any other resets it. Without one, the wait ends after the
+  target's `max_age`, or its poll period plus (retries + 1) time-outs; then
+  any readback decides. A READ_NOW leaves it alone.
 - At a stop, and after a stall, the command thread stops first. It posts
   the outcomes the workers posted already, then answers every order taken
   and not answered ABORTED NOT_STARTED, once. A request still in its queue
