@@ -249,7 +249,9 @@ void RetainWriter::run(const std::stop_token& stop) {
         }
         busy_ = true;
         try {
-            in_flight_ = job.has_value() ? job->key() : std::string{};
+            in_flight_ = job.has_value()     ? job->key()
+                         : alive.has_value() ? std::string(ALIVE_FILE_NAME)
+                                             : std::string{};
         } catch (const std::exception&) {
             in_flight_.clear();  // only for the log of a stop
         }
@@ -1594,6 +1596,16 @@ void RetainKeeper::flush(CheckReport& report) {
         unsaved += next;
     }
     if (count == 0) {
+        if (report.retain_writer_bound_reached &&
+            writer_->in_flight() == ALIVE_FILE_NAME) {
+            report.retain_problems.push_back(
+                {std::string(ALIVE_FILE_NAME),
+                 "the alive file was still being written at the stop; the "
+                 "one before it stays, with older stamps",
+                 RetainProblemKind::ALIVE_UNSAVED_AT_EXIT,
+                 {},
+                 {}});
+        }
         return;
     }
     if (cut) {

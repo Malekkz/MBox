@@ -637,6 +637,35 @@ TEST_F(HungWrite, AtTheStopTagdEndsWithCode3AndTheOldFileStays) {
     EXPECT_TRUE(stops_cleanly(*feeder) && next_start_removes(temporary));
 }
 
+// Notes of the review of PR 209: a write of the alive file that hangs at
+// the stop, the owner files being on disk, ends with code 3 and a record of
+// its own; no values are unsaved.
+TEST_F(HungWrite, AHungAliveWriteAtTheStopHasItsOwnExitRecord) {
+    std::optional<RunningTagd> hung =
+        ready_tagd((root() / "tag-set.json").string(), base().string(),
+                   QUIET_WATCHDOG, {}, "SCADA_TAGD_HUNG_ALIVE_COMMAND");
+    if (!hung.has_value()) {
+        return;
+    }
+    const std::filesystem::path alive =
+        std::filesystem::path(retain()) / ".alive";
+    const auto deadline = std::chrono::steady_clock::now() + WAIT_LIMIT;
+    while (!std::filesystem::exists(alive) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    ASSERT_TRUE(std::filesystem::exists(alive)) << hung->child.err();
+    const auto sent = std::chrono::steady_clock::now();
+    ASSERT_TRUE(hung->child.send_signal(SIGTERM));
+    const std::optional<int> code = hung->child.wait_for_exit(WAIT_LIMIT);
+    EXPECT_EQ(code, scada::tagd::EXIT_UNSAVED) << hung->child.err();
+    EXPECT_LT(std::chrono::steady_clock::now() - sent, UNSAVED_EXIT_LIMIT);
+    const std::string& err = hung->child.err();
+    EXPECT_TRUE(has(err, "alive file unsaved at exit")) << err;
+    EXPECT_TRUE(has(err, "fcf967a2b58d48e0a0b13081e9dc43a8")) << err;
+    EXPECT_FALSE(has(err, "values unsaved at exit")) << err;
+}
+
 // Decision D-59, point 4: plant.count moves from io to web, and web
 // attaches late. The first scada-tagd writes io's value F at its stop (the
 // first write); io goes on counting in generation 1 while no scada-tagd

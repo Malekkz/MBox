@@ -166,6 +166,10 @@ enum class RetainProblemKind : std::uint8_t {
     // The alive file could not be written (decision D-171): tried again a
     // period later, never fatal. Once until a write succeeds.
     ALIVE_WRITE_FAILED,
+    // The alive file was still being written when a stop reached
+    // RETAIN_WAIT_LIMIT, the owner files being on disk: the alive file
+    // before it stays, with older stamps (decision D-171).
+    ALIVE_UNSAVED_AT_EXIT,
 };
 
 // A retain file that was ignored because it failed its checks, or one that

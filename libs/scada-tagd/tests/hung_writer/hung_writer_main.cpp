@@ -7,6 +7,9 @@
 // HANG_LIMIT, then fails with EIO. A stop that reaches the 5-s bound of the
 // writer before that must end the process at once with EXIT_UNSAVED, which
 // `main` does with std::_Exit as the real `main` does.
+//
+// With the first argument --hang-alive, the alive file hangs instead, from
+// its second write on (decision D-171).
 
 #include "retain_file.h"
 
@@ -71,16 +74,26 @@ private:
 
 // The system's calls, with a HangingFile around every retain file created.
 // The alive file (decision D-171) is written as usual: it is no retain file.
+// With `hang_alive`, the other way round: retain files are written as usual,
+// and every alive file after the first hangs, so the first write at the
+// first check succeeds and the one at the stop (the next, after 60 s) hangs.
 class HangingOps final : public RetainFileOps {
 public:
+    explicit HangingOps(bool hang_alive) noexcept : hang_alive_(hang_alive) {}
+
     int create(int dir_fd, const std::string& name,
                std::unique_ptr<RetainWriteFile>& out) override {
         std::unique_ptr<RetainWriteFile> file;
         const int error = system().create(dir_fd, name, file);
-        if (error == 0 && name.starts_with(ALIVE_TEMPORARY)) {
-            out = std::move(file);
-        } else if (error == 0) {
+        if (error != 0) {
+            return error;
+        }
+        const bool alive = name.starts_with(ALIVE_TEMPORARY);
+        const bool hang = hang_alive_ ? alive && alive_seen_++ > 0 : !alive;
+        if (hang) {
             out = std::make_unique<HangingFile>(std::move(file));
+        } else {
+            out = std::move(file);
         }
         return error;
     }
@@ -102,6 +115,8 @@ private:
     static RetainFileOps& system() noexcept {
         return scada::tag::system_retain_file_ops();
     }
+    bool hang_alive_;
+    int alive_seen_ = 0;  // the writer thread only
 };
 
 }  // namespace
@@ -114,7 +129,12 @@ int main(int argc, char* argv[]) {
         const std::span<char*> options = raw_args.subspan(1);
         args.assign(options.begin(), options.end());
     }
-    HangingOps ops;
+    // Test option, before those of scada-tagd.
+    const bool hang_alive = !args.empty() && args.front() == "--hang-alive";
+    if (hang_alive) {
+        args.erase(args.begin());
+    }
+    HangingOps ops(hang_alive);
     scada::tagd::RunHooks hooks;
     hooks.retain_file_ops = &ops;
     // As in the real main (coding standard, section 7).

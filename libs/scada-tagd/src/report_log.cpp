@@ -216,6 +216,11 @@ void log_retain_problem(scada::Logger& logger,
             message = "alive file not written";
             message_id = MESSAGE_ID_ALIVE_WRITE_FAILED;
             break;
+        case RetainProblemKind::ALIVE_UNSAVED_AT_EXIT:
+            level = LogLevel::ERROR;
+            message = "alive file unsaved at exit";
+            message_id = MESSAGE_ID_ALIVE_UNSAVED_AT_EXIT;
+            break;
     }
     if (problem.kind == RetainProblemKind::UNSAVED_AT_EXIT) {
         // KEPT_WRITTEN_TIME_NS: the file of SUBJECT that survives the write

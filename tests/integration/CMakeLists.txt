@@ -209,6 +209,7 @@ scada_add_test(scada-tag-retain-integration-test KIND integration
     "SCADA_TAGD_COMMAND=${tagd_command}"
     "SCADA_TAG_RETAINER_COMMAND=${retainer_command}"
     "SCADA_TAGD_HUNG_WRITER_COMMAND=${hung_writer_command}"
+    "SCADA_TAGD_HUNG_ALIVE_COMMAND=${hung_writer_command}|--hang-alive"
     "SCADA_TAGD_CLOCK_SYNCS_COMMAND=${clock_wait_command}|syncs"
     "SCADA_TAGD_CLOCK_NEVER_COMMAND=${clock_wait_command}|never"
     "SCADA_TAGD_CLOCK_SIGNAL_COMMAND=${clock_wait_command}|signal")

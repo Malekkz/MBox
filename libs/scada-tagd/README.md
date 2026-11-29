@@ -178,6 +178,7 @@ the text:
 | `retain_now change reached the disk late` | `51a87b54784a4a21bd45dfb59069996d` |
 | `alive file not written` | `b406f73171184aa6891491ba8e1be9dc` |
 | `clock not synchronised at start` | `06d76e7575f84222a2addbc95ee1fae9` |
+| `alive file unsaved at exit` | `fcf967a2b58d48e0a0b13081e9dc43a8` |
 | `queue file created anew; audit records may be lost`, `queue file created anew; records may be lost` | `330f9ce1bb0547c098562d406ce2f774` |
 | `queue write_seq fell; ids may repeat` | `d673f795274a49d1882153ae03003b15` |
 

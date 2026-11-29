@@ -576,6 +576,25 @@ TEST_F(ReportLog, AFailedWriteOfTheAliveFileIsAWarningWithItsMessageId) {
     EXPECT_TRUE(has(records[0], "MESSAGE_ID=b406f73171184aa6891491ba8e1be9dc"));
 }
 
+// Notes of the review of PR 209: a hung write of the alive file at a stop
+// has a record of its own, not that of unsaved values.
+TEST_F(ReportLog, AnAliveFileUnsavedAtExitIsAnErrorWithItsMessageId) {
+    scada::tagd::log_retain_problem(
+        logger(), RetainProblem{".alive",
+                                "the alive file was still being written at "
+                                "the stop; the one before it stays, with "
+                                "older stamps",
+                                RetainProblemKind::ALIVE_UNSAVED_AT_EXIT,
+                                {},
+                                {}});
+    const std::vector<std::string> records = delivered();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_TRUE(has(records[0], "MESSAGE=alive file unsaved at exit"));
+    EXPECT_TRUE(has(records[0], "PRIORITY=3"));
+    EXPECT_TRUE(has(records[0], "SUBJECT=.alive"));
+    EXPECT_TRUE(has(records[0], "MESSAGE_ID=fcf967a2b58d48e0a0b13081e9dc43a8"));
+}
+
 // Contract 1.2, section 3.4: nothing without a wait, a notice when the
 // clock came, a warning with its ID when the wait ran out.
 TEST_F(ReportLog, TheWaitForTheClockIsLoggedOnlyWhenItHappened) {
