@@ -214,6 +214,19 @@ bool write_all(int descriptor, std::span<const std::byte> bytes) {
     return true;
 }
 
+// Prints the request's line, and a `write N` line for a frame that is not a
+// read: the test protocol reads only, so any other frame is a write,
+// counted so that a process test sees none reach a device until slice 6b
+// (D-151; the lead's ruling on 6a).
+void note_request(std::span<const std::byte> request, std::int64_t now,
+                  unsigned unit, std::uint32_t first, SimBus& bus) {
+    say("request " + std::to_string(now) + " " + std::to_string(unit) + " " +
+        std::to_string(first));
+    if (request[3] != std::byte{'R'}) {
+        say("write " + std::to_string(bus.note_write()));
+    }
+}
+
 // Takes the whole requests out of `pending` and answers each on `fd`.
 // Returns the answers written.
 std::size_t serve(std::vector<std::byte>& pending, SimBus& bus, int descriptor,
@@ -229,14 +242,7 @@ std::size_t serve(std::vector<std::byte>& pending, SimBus& bus, int descriptor,
                            (std::to_integer<std::uint32_t>(request[6]) << 16U) |
                            (std::to_integer<std::uint32_t>(request[7]) << 8U) |
                            std::to_integer<std::uint32_t>(request[8]);
-        say("request " + std::to_string(now) + " " + std::to_string(unit) +
-            " " + std::to_string(first));
-        // The test protocol reads only: any other frame is a write, counted
-        // so that a process test sees none reach a device until slice 6b
-        // (D-151; the lead's ruling on 6a).
-        if (request[3] != std::byte{'R'}) {
-            say("write " + std::to_string(bus.note_write()));
-        }
+        note_request(request, now, unit, first, bus);
         // A change due after this many requests to its unit, before the
         // answer: the answer to request `after` + 1 has the new value.
         for (LaterSet& change : later) {
