@@ -13,7 +13,7 @@
 //       [--map UNIT SPACE FIRST LAST] [--set UNIT SPACE ADDRESS VALUE]
 //       [--silent UNIT] [--silent-for UNIT REQUESTS] [--close-after ANSWERS]
 //       [--hold-writes UNIT] [--target-silent-write UNIT]
-//       [--unreachable-write UNIT]
+//       [--unreachable-write UNIT] [--delay-writes UNIT MS]
 //
 // `--target-silent-write` and `--unreachable-write`: the next write to UNIT
 // is answered as a gateway's 0x0B (forwarded, executed, the unit did not
@@ -23,6 +23,10 @@
 // is held, with a `held N` line, N counted from the start; each SIGUSR1
 // writes the oldest held answer
 // (D-181: the test decides when a write's answer comes, without a sleep).
+//
+// `--delay-writes` (TCP): a write to UNIT is executed at once and answered
+// MS ms later, with a `delayed N` line: a slow device (the stop budget,
+// D-181).
 //
 // Output lines: `tcp PORT` or `pty PATH` once ready; `request TIME UNIT
 // FIRST` when a request's last byte was read; `answer TIME` just before its
@@ -52,6 +56,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include <arpa/inet.h>
@@ -130,6 +135,11 @@ struct Options {
     // The answers held, oldest first, and how many were held in all.
     std::vector<std::vector<std::byte>> held;
     std::size_t held_count = 0;
+    std::optional<std::uint8_t> delay_writes;
+    std::int64_t delay_ns = 0;
+    // The answers delayed, oldest first, each with its time.
+    std::vector<std::pair<std::int64_t, std::vector<std::byte>>> delayed;
+    std::size_t delayed_count = 0;
 };
 
 // The `count` numbers after `args[index]`; empty when they are not there.
@@ -163,7 +173,7 @@ bool apply(std::span<char*> args, std::size_t& index, SimBus& bus,
         count = REGISTER_NUMBERS;
     } else if (arg == "--set-after") {
         count = LATER_NUMBERS;
-    } else if (arg == "--silent-for") {
+    } else if (arg == "--silent-for" || arg == "--delay-writes") {
         count = 2;
     }
     const std::vector<std::uint32_t> values = numbers_after(args, index, count);
@@ -195,6 +205,10 @@ bool apply(std::span<char*> args, std::size_t& index, SimBus& bus,
         options.close_after = values[0];
     } else if (arg == "--hold-writes") {
         options.hold_writes = unit;
+    } else if (arg == "--delay-writes") {
+        constexpr std::int64_t MS_NS = 1'000'000;
+        options.delay_writes = unit;
+        options.delay_ns = std::int64_t{values[1]} * MS_NS;
     } else if (arg == "--target-silent-write") {
         bus.script_writes(unit, {{SimBus::WriteAnswer::TARGET_SILENT, 0}});
     } else if (arg == "--unreachable-write") {
@@ -324,11 +338,17 @@ std::size_t serve(std::vector<std::byte>& pending, SimBus& bus, int descriptor,
         if (answer.empty()) {
             continue;  // a silent unit
         }
-        if (options.hold_writes && *options.hold_writes == unit &&
-            request[3] == scada::driver::test::WRITE_KIND) {
+        const bool write = request[3] == scada::driver::test::WRITE_KIND;
+        if (write && options.hold_writes && *options.hold_writes == unit) {
             options.held.push_back(answer);
             ++options.held_count;
             say("held " + std::to_string(options.held_count));
+            continue;
+        }
+        if (write && options.delay_writes && *options.delay_writes == unit) {
+            options.delayed.emplace_back(now + options.delay_ns, answer);
+            ++options.delayed_count;
+            say("delayed " + std::to_string(options.delayed_count));
             continue;
         }
         if (!write_answer(descriptor, answer)) {
@@ -375,6 +395,27 @@ bool release_one(int client, int release, Options& options) {
     return write_answer(client, answer);
 }
 
+// Writes the delayed answers whose time came; false when the connection
+// failed. The poll's time-out until the next one, -1 when none waits.
+bool write_due(int client, Options& options, int& timeout_ms) {
+    constexpr std::int64_t MS_NS = 1'000'000;
+    timeout_ms = -1;
+    while (!options.delayed.empty()) {
+        const std::int64_t left =
+            options.delayed.front().first - scada::monotonic_ns();
+        if (left > 0) {
+            timeout_ms = static_cast<int>((left + MS_NS - 1) / MS_NS);
+            return true;
+        }
+        const std::vector<std::byte> answer = options.delayed.front().second;
+        options.delayed.erase(options.delayed.begin());
+        if (!write_answer(client, answer)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Serves one connection until it ends: MORE when `--close-after` closed
 // it, END or RESET when the peer did.
 Input serve_client(int client, int release, SimBus& bus, Options& options) {
@@ -384,7 +425,11 @@ Input serve_client(int client, int release, SimBus& bus, Options& options) {
         pollfd{.fd = client, .events = POLLIN, .revents = 0},
         pollfd{.fd = release, .events = POLLIN, .revents = 0}};
     for (;;) {
-        if (::poll(waits.data(), waits.size(), -1) < 0) {
+        int timeout_ms = -1;
+        if (!write_due(client, options, timeout_ms)) {
+            return Input::RESET;
+        }
+        if (::poll(waits.data(), waits.size(), timeout_ms) < 0) {
             continue;  // EINTR: wait again
         }
         if ((waits[1].revents & POLLIN) != 0 &&
@@ -442,8 +487,10 @@ int run_tcp(SimBus& bus, Options& options) {
             return 1;
         }
         const Input input = serve_client(client.get(), release, bus, options);
-        options.held.clear();  // a held answer goes with its connection
-        client.reset();        // closed before it says so
+        // A held or delayed answer goes with its connection.
+        options.held.clear();
+        options.delayed.clear();
+        client.reset();  // closed before it says so
         if (input == Input::END) {
             say("peer closed");
         } else if (input == Input::RESET) {
@@ -500,7 +547,7 @@ int main(int argc, char** argv) {
             "[--set U S A V] [--set-after U S A V N] [--silent U] "
             "[--silent-for U N] "
             "[--close-after N] [--hold-writes U] [--target-silent-write U] "
-            "[--unreachable-write U]");
+            "[--unreachable-write U] [--delay-writes U MS]");
         return EXIT_USAGE;
     }
     return options.tcp ? run_tcp(bus, options) : run_pty(bus, options);

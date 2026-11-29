@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <ctime>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -99,6 +100,54 @@ TEST(Driver, ADisabledDeviceAndSaturationLeaveTheStallLimitSane) {
         std::numeric_limits<std::int64_t>::max();
     EXPECT_EQ(stall_limit_ns(channel, protocol),
               std::numeric_limits<std::int64_t>::max());
+}
+
+// `b` with a setpoint whose list has `steps` writes of `units` values.
+CompiledChannel with_list(std::uint8_t steps, std::uint64_t units) {
+    CompiledChannel channel = two_devices(SECOND, SECOND);
+    CompiledOutput output{
+        .name = "b.out", .point = 0, .kind = OutputKind::SETPOINT};
+    for (std::uint8_t step = 0; step < steps; ++step) {
+        *std::next(output.value.steps.begin(), step) =
+            WriteStep{.unit_id = 2, .first = step, .count = units};
+    }
+    output.value.size = steps;
+    channel.devices[1].outputs.push_back(output);
+    return channel;
+}
+
+TEST(Driver, TheStopBudgetHoldsTheLongestWriteListAfterTheFixedPart) {
+    // D-181, the committee's MUST 4: 2 s and each step's whole wait (the
+    // write time-out, its per-value part and the margin) after the longest
+    // pacing.
+    const TestProtocol protocol;
+    EXPECT_EQ(stop_budget_ns(two_devices(SECOND, SECOND), protocol),
+              STOP_BUDGET_NS);  // no output: the floor
+    CompiledChannel channel = with_list(3, 4);
+    channel.devices[1].failure.write_timeout_ns = 5 * SECOND;
+    channel.devices[1].failure.write_timeout_per_value_ns = 10 * MILLISECOND;
+    channel.devices[1].pacing.min_write_interval_ns = 200 * MILLISECOND;
+    channel.pacing.min_request_interval_ns = 100 * MILLISECOND;
+    const std::int64_t step =
+        200 * MILLISECOND + 5 * SECOND + 40 * MILLISECOND + MIN_MARGIN_NS;
+    EXPECT_EQ(stop_budget_ns(channel, protocol), STOP_BUDGET_NS + 3 * step);
+    // A disabled device's lists are never sent.
+    channel.devices[1].enabled = false;
+    EXPECT_EQ(stop_budget_ns(channel, protocol), STOP_BUDGET_NS);
+}
+
+TEST(Driver, AListLongerThanARequestsLifetimeIsBoundedByIt) {
+    // No step waits past its order's expiry (8.7), and no request lives
+    // longer than 60 s; a time-out without end saturates first.
+    const TestProtocol protocol;
+    CompiledChannel channel = with_list(8, 1);
+    channel.devices[1].failure.write_timeout_ns = 30 * SECOND;
+    constexpr std::int64_t LIFETIME_NS =
+        std::int64_t{SCADA_REQUEST_LIFETIME_MAX_MS} * MILLISECOND;
+    EXPECT_EQ(stop_budget_ns(channel, protocol), STOP_BUDGET_NS + LIFETIME_NS);
+    channel.devices[1].failure.write_timeout_ns =
+        std::numeric_limits<std::int64_t>::max();
+    EXPECT_EQ(stop_budget_ns(channel, protocol), STOP_BUDGET_NS + LIFETIME_NS);
 }
 
 TEST(Driver, APointsTagIsItsDeviceAndItsName) {

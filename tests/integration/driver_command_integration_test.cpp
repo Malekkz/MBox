@@ -492,6 +492,33 @@ TEST_F(Commands, TheStopCompletesAListAlreadyStarted) {
     EXPECT_TRUE(only_ok(requester)) << running->driver.err();
 }
 
+TEST_F(Commands, TheStopBudgetHoldsAWriteLongerThanItsFixedPart) {
+    // DI 10, the committee's MUST 4 (D-181): the device's write time-out is
+    // 6 s, and it answers a write 5 s after it came. The stop budget the
+    // driver logs at its start is 2 s plus the list's whole wait (6 s and
+    // the 20 ms margin of a stream). A write sent before SIGTERM is
+    // answered OK and the run stops cleanly, where a fixed 2 s budget
+    // would end it as an overrun with the write unanswered.
+    std::optional<Running> running =
+        run({}, {}, RESULTS, "1000", {"--delay-writes", "1", "5000"},
+            {"--timeout-ms", "6000"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    EXPECT_TRUE(logs(running->driver, R"(STOP_BUDGET_MS="8020")"))
+        << running->driver.err();
+    Requester& requester = *running->requester;
+    ASSERT_EQ(requester.post(0, direct(requester.handle("d1.v"), 50)),
+              SCADA_OK);
+    ASSERT_TRUE(says(running->sim, "delayed 1")) << running->sim.out();
+    ASSERT_TRUE(stopping(running->driver));
+    EXPECT_TRUE(ends_with(running->driver, 0));
+    EXPECT_FALSE(has(running->driver.err(), "driver-stop-overrun"))
+        << running->driver.err();
+    EXPECT_EQ(writes(running->sim, 1U), 1U) << running->sim.out();
+    EXPECT_TRUE(only_ok(requester)) << running->driver.err();
+}
+
 TEST_F(Commands, ChecksTwoToFourAnswerWithTheirReasons) {
     std::optional<Running> running = run({});
     if (!running.has_value()) {
