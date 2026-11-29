@@ -560,6 +560,49 @@ TEST_F(AliveKeeper, ARestoreBadBeforeAGenerationChangeStaysBadAfterIt) {
     EXPECT_EQ(quality_of(*moved, "plant.level"), SCADA_QUALITY_BAD);
 }
 
+// Review of PR 209, item 1: the C++ reviewer's repro, under the lead's
+// ruling. scada-tagd is down while io restarts and restores BAD; it then
+// starts on a changed tag set, and io moves to the new generation a moment
+// later: the value two hours old stays BAD under a bound of one hour.
+TEST_F(AliveKeeper, ReviewReproTrippedAcrossASwitchAfterATagdRestart) {
+    write_values(stamp_at(0));
+    write_alive_entry("io", stamp_at(0));
+    start(retained_set());
+    stop_host();  // scada-tagd is down
+    Attached feeder =
+        attached("io", {{"plant.level", AN_HOUR}}, at(2 * AN_HOUR));
+    ASSERT_NE(feeder, nullptr);
+    ASSERT_EQ(quality_of(*feeder, "plant.level"), SCADA_QUALITY_BAD);
+    ASSERT_EQ(feeder->heartbeat(), SCADA_OK);
+    ops().set_clock(at(2 * AN_HOUR + A_SECOND));
+    TagSet changed = retained_set();
+    changed.tags.push_back(
+        {.name = "plant.extra", .owner = "io", .type = TagType::BOOL});
+    start(changed);
+    ASSERT_EQ(host().generation(), 2U);
+    EXPECT_EQ(stamp_of("io"), stamp_at(0));  // nothing stamped at the switch
+    static_cast<void>(
+        round(scada::monotonic_ns(), at(2 * AN_HOUR + 2 * A_SECOND)));
+    {
+        const AliveFile file = on_disk();
+        ASSERT_NE(find_alive(file, "io"), nullptr);
+        EXPECT_EQ(find_alive(file, "io")->stamp, stamp_at(0));
+        EXPECT_TRUE(find_alive(file, "io")->tripped);
+    }
+    // io stops in generation 1 and starts in generation 2 a moment later.
+    feeder.reset();
+    constexpr int CHECKS = 20;
+    for (int i = 1; i <= CHECKS; ++i) {
+        static_cast<void>(
+            round(scada::monotonic_ns(), at(2 * AN_HOUR + (2 + i) * A_SECOND)));
+    }
+    const Attached next = attached("io", {{"plant.level", AN_HOUR}},
+                                   at(2 * AN_HOUR + 30 * A_SECOND));
+    ASSERT_NE(next, nullptr);
+    EXPECT_EQ(quality_of(*next, "plant.level"), SCADA_QUALITY_BAD)
+        << "a value two hours old restored as UNCERTAIN under a 1 h bound";
+}
+
 // Review of PR 209, item 1, at a clean stop: io restarted since the last
 // check and restored BAD; the stop judges it again and does not stamp it
 // as the last check saw it.
@@ -691,6 +734,26 @@ TEST_F(AliveKeeper, AFailedWriteIsReportedOnceAndTriedAgainAPeriodLater) {
 }
 
 // Review of PR 209, item 8: the rules that had no test.
+
+// Mutant K04 of the review: a record restored BAD that no file holds, after
+// a look that read every file, is a value its owner marked bad (D-45): the
+// keeper forgets it, and it does not make the process TRIPPED.
+TEST_F(AliveKeeper, ABadRestoreThatNoFileHoldsIsNotTripped) {
+    write_alive_entry("io", stamp_at(0));
+    start(retained_set());  // no file of io yet: the keeper has no value
+    write_values(stamp_at(0));
+    const Attached feeder =
+        attached("io", {{"plant.level", AN_HOUR}}, at(2 * AN_HOUR));
+    ASSERT_NE(feeder, nullptr);
+    ASSERT_EQ(quality_of(*feeder, "plant.level"), SCADA_QUALITY_BAD);
+    // The file now holds another value: none holds the restored one.
+    std::filesystem::remove(retain_dir() / "io.bin");
+    static_cast<void>(round(scada::monotonic_ns(), at(2 * AN_HOUR)));
+    const AliveFile file = on_disk();
+    ASSERT_NE(find_alive(file, "io"), nullptr);
+    EXPECT_FALSE(find_alive(file, "io")->tripped);
+    EXPECT_EQ(find_alive(file, "io")->stamp, stamp_at(2 * AN_HOUR));
+}
 
 // A stop at which the writer did not finish the owner files within its
 // bound does not stamp anything nor write the alive file.
