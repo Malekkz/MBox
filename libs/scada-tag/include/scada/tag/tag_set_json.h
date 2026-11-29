@@ -1,15 +1,17 @@
 #ifndef SCADA_TAG_TAG_SET_JSON_H
 #define SCADA_TAG_TAG_SET_JSON_H
 
-// The temporary tag-set file format of phase 1: one JSON document that lists
-// processes, owners, queues and tags. The real configuration replaces it in
-// phase 2; nothing but this header knows the format. `README.md` of this
-// library describes it.
+// The tag-set file: one JSON document that lists processes, owners, queues
+// and tags. It is the format of `tag-set.json` (configuration schemas
+// contract 13.2; decision D-162), which `scada-conf` writes for each
+// committed version and `scada-tagd` reads. Nothing but this header knows
+// the format. `README.md` of this library describes it.
 
 #include "scada/common/result.h"
 #include "scada/tag/tag_set.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -36,6 +38,22 @@ inline constexpr std::size_t MAX_TAG_SET_JSON_BYTES =
 // otherwise it is left unchanged.
 [[nodiscard]] Result<TagSet> parse_tag_set_json(std::string_view text,
                                                 std::string& detail);
+
+// Writes `tag_set` in this format, as the parser reads it: every field
+// written, defaults included, and each list sorted by name as bytes, so that
+// the text depends on the tag set only, not on the order of its entries.
+// The tag set is checked with `validate` first. Fails with OUT_OF_RANGE when
+// the document would be larger than MAX_TAG_SET_JSON_BYTES, so that the
+// parser can always read what it writes. A document it writes parses back to
+// a tag set with the same `config_hash`. On an error `detail` is replaced as
+// by `validate`, or by the size; otherwise it is left unchanged.
+[[nodiscard]] Result<std::string> write_tag_set_json(const TagSet& tag_set,
+                                                     std::string& detail);
+
+// The bytes `write_tag_set_json` would write for `tag_set`, without writing
+// them, for a check of the limit. For a tag set that is not valid the count
+// is that of the text the writer would make were it allowed.
+[[nodiscard]] std::uint64_t tag_set_json_size(const TagSet& tag_set);
 
 }  // namespace scada::tag
 

@@ -14,6 +14,7 @@
 #include "scada/conf/tree.h"
 #include "scada/tag/handle.h"
 #include "scada/tag/tag_set.h"
+#include "scada/tag/tag_set_json.h"
 #include "scada/tag/types.h"
 #include "short_names.h"
 #include "tag_names.h"
@@ -181,19 +182,19 @@ class Builder {
 public:
     Builder(const TagNames& tags, const ExpandedTree& tree,
             std::span<const CheckedFile> files, const Users& users,
-            Diagnostics& diagnostics, ShortNamers namers)
+            Diagnostics& diagnostics, StageSixHooks hooks)
         : names_(tags),
           files_(files),
           users_(users),
           expanded_(tree.document),
           reporter_(tree, diagnostics),
           diagnostics_(&diagnostics),
-          namers_(std::move(namers)) {
-        if (!namers_.channel) {
-            namers_.channel = channel_short_name;
+          hooks_(std::move(hooks)) {
+        if (!hooks_.channel) {
+            hooks_.channel = channel_short_name;
         }
-        if (!namers_.task) {
-            namers_.task = task_short_name;
+        if (!hooks_.task) {
+            hooks_.task = task_short_name;
         }
     }
 
@@ -239,6 +240,16 @@ public:
         const Status valid = scada::tag::validate(set_, detail);
         if (!valid.ok()) {
             error_at_system({}, CF_TAG_SET, "tag set: " + detail);
+            return std::optional<BuiltTagSet>();
+        }
+        // The file of the tag set (13.2) must be one the parser reads.
+        if (const std::uint64_t bytes = scada::tag::tag_set_json_size(set_);
+            bytes > hooks_.file_limit) {
+            error_at_system({}, CF_TAG_SET,
+                            "tag set: its file would be " +
+                                std::to_string(bytes) +
+                                " bytes, the limit is " +
+                                std::to_string(hooks_.file_limit));
             return std::optional<BuiltTagSet>();
         }
         BuiltTagSet built{
@@ -355,7 +366,7 @@ private:
 
     // A task and its short name, CF-1006 when another task has it.
     void add_task(std::string_view task, const Place& place) {
-        std::string short_name = namers_.task(task);
+        std::string short_name = hooks_.task(task);
         const auto [entry, added] =
             task_by_short_.try_emplace(short_name, task);
         if (!added && entry->second != task) {
@@ -476,7 +487,7 @@ private:
             Channel channel = read_channel(node);
             devices += channel.devices;
             if (channel.protocol != IO_PROTOCOL) {
-                const std::string short_name = namers_.channel(channel.name);
+                const std::string short_name = hooks_.channel(channel.name);
                 const auto [entry, added] = by_short.try_emplace(
                     std::pair(channel.protocol, short_name), channel.name);
                 if (!added && entry->second != channel.name) {
@@ -1218,7 +1229,7 @@ private:
     Reader expanded_;
     Reporter reporter_;
     Diagnostics* diagnostics_;
-    ShortNamers namers_;
+    StageSixHooks hooks_;
     const Document* system_ = nullptr;
 
     scada::tag::TagSet set_;
@@ -1254,8 +1265,8 @@ bool has_process_owner(std::string_view /*process*/) noexcept {
 Result<std::optional<BuiltTagSet>> build_tag_set(
     const TagNames& tags, const ExpandedTree& tree,
     std::span<const CheckedFile> files, const Users& users,
-    Diagnostics& diagnostics, const ShortNamers& namers) {
-    Builder builder(tags, tree, files, users, diagnostics, namers);
+    Diagnostics& diagnostics, const StageSixHooks& hooks) {
+    Builder builder(tags, tree, files, users, diagnostics, hooks);
     return builder.run();
 }
 

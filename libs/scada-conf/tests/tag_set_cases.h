@@ -52,7 +52,7 @@ inline std::map<std::string, std::uint32_t, std::less<>> unit_users() {
 
 // Validates the tree of `files`, with a system.yaml unless it holds one.
 inline Result<Validation> validated_with(const Files& files, const Users& users,
-                                         const ShortNamers& namers = {}) {
+                                         const StageSixHooks& hooks = {}) {
     std::optional<test::TempDirectory> temp =
         test::TempDirectory::create("scada-conf-tag-set-");
     if (!temp) {
@@ -67,7 +67,7 @@ inline Result<Validation> validated_with(const Files& files, const Users& users,
         out << content;
     }
     return validate_and_expand_with(temp->path(), users, {}, {},
-                                    SchemaSet::builtin(), namers);
+                                    SchemaSet::builtin(), hooks);
 }
 
 // The errors of a validation in the form of contract 1.4.

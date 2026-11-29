@@ -9,6 +9,7 @@
 #include "scada/conf/tag_set.h"
 #include "scada/conf/validate.h"
 #include "scada/tag/tag_set.h"
+#include "scada/tag/tag_set_json.h"
 #include "tag_set_cases.h"
 #include "uid_lookup.h"
 
@@ -139,10 +140,10 @@ bool all_owned_by(const Lines& lines, std::string_view prefix,
 Lines errors_on(const Files& files,
                 const std::map<std::string, std::uint32_t, std::less<>>& users =
                     unit_users(),
-                const ShortNamers& namers = {}) {
+                const StageSixHooks& hooks = {}) {
     const FixedUidLookup lookup(users);
     const Result<Validation> validation =
-        validated_with(files, Users::on_unit(lookup), namers);
+        validated_with(files, Users::on_unit(lookup), hooks);
     EXPECT_TRUE(validation.ok());
     if (!validation.ok()) {
         return {"not validated"};
@@ -836,6 +837,60 @@ TEST(TagSetBuilder, AnUndrivenOutputWithoutATaskNormal) {
                     "control/tasks.yaml does not define"});
 }
 
+// 101c: the hash scada-conf stores is the one scada-tagd computes from the
+// file it reads: built, written, parsed back, hashed (D-164).
+TEST(TagSetFile, TheHashOfTheFileIsTheStoredOne) {
+    const FixedUidLookup lookup(unit_users());
+    const Result<Validation> validation =
+        validated_with(base_tree(), Users::on_unit(lookup));
+    ASSERT_TRUE(validation.ok());
+    const std::optional<BuiltTagSet>& built = validation.value().tag_set;
+    ASSERT_TRUE(built.has_value());
+    std::string detail;
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): asserted above
+    const Result<std::string> file = tag_set_file(*built, detail);
+    ASSERT_TRUE(file.ok()) << detail;
+    const Result<scada::tag::TagSet> parsed =
+        scada::tag::parse_tag_set_json(file.value(), detail);
+    ASSERT_TRUE(parsed.ok()) << detail;
+    const Result<scada::tag::ConfigHash> hash =
+        scada::tag::config_hash(parsed.value(), detail);
+    ASSERT_TRUE(hash.ok()) << detail;
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): asserted above
+    EXPECT_EQ(std::optional<scada::tag::ConfigHash>(hash.value()),
+              built->config_hash);
+}
+
+// A tag set built offline has placeholder uids and no hash: it is never
+// written for the data plane.
+TEST(TagSetFile, AnOfflineTagSetIsNotWritten) {
+    const Result<Validation> validation =
+        validated_with(base_tree(), Users::offline());
+    ASSERT_TRUE(validation.ok());
+    const std::optional<BuiltTagSet>& built = validation.value().tag_set;
+    ASSERT_TRUE(built.has_value());
+    std::string detail;
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): asserted above
+    const Result<std::string> file = tag_set_file(*built, detail);
+    ASSERT_FALSE(file.ok());
+    EXPECT_EQ(file.status().code(), StatusCode::FAILED_PRECONDITION);
+}
+
+// Stage 6 refuses a tag set whose file the parser would not read (256 MiB),
+// with CF-1011 at system.yaml; a test hook lowers the limit.
+TEST(TagSetFile, AFileOverTheLimitIsCF1011) {
+    constexpr std::uint64_t SMALL = 1000;
+    StageSixHooks hooks;
+    hooks.file_limit = SMALL;
+    const Lines errors = errors_on(base_tree(), unit_users(), hooks);
+    ASSERT_EQ(errors.size(), 1U);
+    EXPECT_TRUE(errors.front().starts_with(
+        "system.yaml:1:1: error CF-1011: tag set: its file would be "))
+        << errors.front();
+    EXPECT_TRUE(errors.front().ends_with(" bytes, the limit is 1000"))
+        << errors.front();
+}
+
 // A meter template of `points` read points, for the ring sizes.
 std::string meter_of(std::size_t points) {
     std::string text = "template: meter_n\nprotocol: modbus\npoints:\n";
@@ -957,7 +1012,7 @@ TEST(TagSetBuilder, TwoEqualShortNamesAreCF1006) {
         "channel:\n  name: line2\n  type: rtu\n"
         "  device: /dev/serial/by-path/platform-serial2\n  baud: 9600\n"
         "devices:\n  - { name: ps1.m2, template: meter_t, unit_id: 1 }\n";
-    const ShortNamers same{
+    const StageSixHooks same{
         .channel = [](std::string_view) { return std::string("same-0000"); },
         .task = [](std::string_view) { return std::string("same-0000"); }};
     EXPECT_EQ(errors_on(files, unit_users(), same),
@@ -1050,7 +1105,7 @@ TEST(TagSetBuilder, TheRingOfTheIoScanIsTheLargest) {
 // refused at system.yaml, never at no place.
 TEST(TagSetBuilder, AnOwnerOfNoChannelIsRefusedAtSystemYaml) {
     constexpr std::size_t TASK_BYTES = 24;  // "control." and 24: 32 bytes
-    const ShortNamers long_task{
+    const StageSixHooks long_task{
         .channel = {}, .task = [](std::string_view name) {
             return name == "normal" ? std::string(TASK_BYTES, 't')
                                     : std::string(name);
@@ -1232,7 +1287,7 @@ TEST(TagSetBuilder, ANameOver31BytesIsCF1004) {
     // 11 + 21 bytes of an owner; 11 + 20 of a command queue, the limit.
     constexpr std::size_t CHANNEL_BYTES = 21;
     constexpr std::size_t TASK_BYTES = 20;
-    const ShortNamers long_names{
+    const StageSixHooks long_names{
         .channel =
             [](std::string_view) { return std::string(CHANNEL_BYTES, 'c'); },
         .task =

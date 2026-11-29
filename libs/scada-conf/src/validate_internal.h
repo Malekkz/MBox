@@ -19,11 +19,11 @@ namespace scada::conf {
 
 // As `validate_and_expand`; the checks of a merged point find the rules of
 // a computed value in `stage5_schemas` (stage 3 always reads the built-in
-// set), and stage 6 makes short names with `namers`.
+// set), and stage 6 makes short names with `hooks`.
 [[nodiscard]] Result<Validation> validate_and_expand_with(
     const std::filesystem::path& root, const Users& users,
     const ScanLimits& limits, const ExpandLimits& expand_limits,
-    const SchemaSet& stage5_schemas, const ShortNamers& namers = {});
+    const SchemaSet& stage5_schemas, const StageSixHooks& hooks = {});
 
 }  // namespace scada::conf
 
