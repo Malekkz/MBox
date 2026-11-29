@@ -1256,6 +1256,29 @@ TEST(TagSetBuilder, ADriverOfMoreThan126CommandQueuesIsCF1009) {
                     "126"});
 }
 
+// CF-1007 (101d, D-165): each driving task adds `events.control.<T>`,
+// `cmd.modbus.<T>` and `result.modbus.<T>` to the four queues of every tree
+// with a Modbus point, so 1,364 tasks are 4,096 queues and 1,365 are 4,099.
+// No tree gets there without passing the owner and command-queue limits
+// first: CF-1007 never comes alone.
+TEST(TagSetBuilder, MoreThan4096QueuesIsCF1007) {
+    constexpr std::size_t AT_THE_LIMIT = 1364;
+    const auto has_cf1007 = [](const Lines& errors) {
+        return std::ranges::any_of(errors, [](const std::string& error) {
+            return error.find("CF-1007") != std::string::npos;
+        });
+    };
+    EXPECT_FALSE(has_cf1007(errors_on(driving_tasks(AT_THE_LIMIT))));
+    EXPECT_EQ(errors_on(driving_tasks(AT_THE_LIMIT + 1)),
+              (Lines{"drivers/modbus/line1.yaml:2:9: error CF-1009: driver "
+                     "drv-modbus consumes 1366 command queues, the limit is "
+                     "126",
+                     "system.yaml:1:1: error CF-1007: 4099 queues, the limit "
+                     "is 4096",
+                     "system.yaml:1:1: error CF-1008: 1374 owners, the limit "
+                     "is 1023"}));
+}
+
 // A tree of `tasks` tasks, each the owner of one internal tag.
 Files owning_tasks(std::size_t tasks) {
     std::string list = "tasks:\n";
