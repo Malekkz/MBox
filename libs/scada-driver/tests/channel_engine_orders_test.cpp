@@ -22,7 +22,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <map>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -46,7 +48,8 @@ public:
     std::vector<OrderEnd> ends;
     bool grant = true;
 
-    SCADA_RT std::uint64_t epoch(std::uint32_t device) const noexcept override {
+    SCADA_RT [[nodiscard]] std::uint64_t epoch(
+        std::uint32_t device) const noexcept override {
         const auto found = epochs.find(device);
         return found == epochs.end() ? 0 : found->second;
     }
@@ -65,7 +68,7 @@ WriteList list_of_writes(std::uint8_t unit, std::uint8_t steps) {
     WriteList list;
     list.size = steps;
     for (std::uint8_t index = 0; index < steps; ++index) {
-        WriteStep& step = list.steps[index];
+        WriteStep& step = *std::next(list.steps.begin(), index);
         step.unit_id = unit;
         step.first = TARGET + index;
         step.count = 1;
@@ -143,9 +146,10 @@ struct Rig {
     }
     // An order to device `device`'s output, its value `value`, expiring
     // `life_ns` from now.
-    EngineOrder order(std::uint64_t ticket, std::uint32_t device = 0,
-                      std::uint64_t value = 0x1234,
-                      std::int64_t life_ns = 10 * SECOND) const {
+    [[nodiscard]] EngineOrder order(std::uint64_t ticket,
+                                    std::uint32_t device = 0,
+                                    std::uint64_t value = 0x1234,
+                                    std::int64_t life_ns = 10 * SECOND) const {
         return EngineOrder{.ticket = ticket,
                            .expiry_ns = clock.monotonic_ns() + life_ns,
                            .epoch = host.epoch(device),
@@ -163,6 +167,14 @@ struct Rig {
         return out;
     }
     [[nodiscard]] const OrderEnd& end() const { return host.ends.back(); }
+    // Runs a millisecond at a time until `count` writes reached the bus,
+    // up to `limit_ns`; true when they did.
+    bool run_until_writes(std::size_t count, std::int64_t limit_ns) {
+        while (writes().size() < count && clock.monotonic_ns() < limit_ns) {
+            run_until(clock.monotonic_ns() + MILLISECOND);
+        }
+        return writes().size() >= count;
+    }
 
     CompiledChannel channel;
     SimBus bus;
@@ -173,6 +185,32 @@ struct Rig {
     Host host;
     ChannelEngine engine;
 };
+
+// The registers of the three requests from the first write after `from`
+// in the bus's log; a read is given as 0.
+std::vector<std::uint32_t> three_from_first_write(const SimBus& bus,
+                                                  std::size_t from) {
+    std::vector<std::uint32_t> firsts;
+    const auto log = std::span(bus.log()).subspan(from);
+    auto write = std::find_if(
+        log.begin(), log.end(),
+        [](const LoggedRequest& request) { return request.write; });
+    for (; write != log.end() && firsts.size() < 3; ++write) {
+        firsts.push_back(write->write ? write->first : 0);
+    }
+    return firsts;
+}
+
+// Steps `engine` a millisecond at a time until `done` holds, up to
+// `limit_ns`; true when it does.
+template <class Done>
+bool step_until(ChannelEngine& engine, SimClock& clock, std::int64_t limit_ns,
+                Done done) {
+    while (!done() && clock.monotonic_ns() < limit_ns) {
+        (void)run_engine(engine, clock, clock.monotonic_ns() + MILLISECOND);
+    }
+    return done();
+}
 
 Answer of(std::uint8_t status, Reason reason, std::uint32_t raw = 0) {
     return Answer{.status = status, .reason = reason, .raw = raw};
@@ -210,17 +248,7 @@ TEST(EngineOrders, AListIsSentInOrderWithNothingBetweenItsWrites) {
     ASSERT_EQ(rig.host.ends.size(), 1U);
     EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_OK, Reason::NONE));
     EXPECT_LT(rig.end().first_sent_ns, rig.end().last_sent_ns);
-    std::vector<std::uint32_t> firsts;
-    for (std::size_t index = before; index < rig.bus.log().size(); ++index) {
-        const LoggedRequest& request = rig.bus.log()[index];
-        if (request.write || !firsts.empty()) {
-            firsts.push_back(request.write ? request.first : 0);
-        }
-        if (firsts.size() == 3) {
-            break;
-        }
-    }
-    EXPECT_EQ(firsts,
+    EXPECT_EQ(three_from_first_write(rig.bus, before),
               (std::vector<std::uint32_t>{TARGET, TARGET + 1, TARGET + 2}));
     EXPECT_EQ(rig.bus.value(1, 0, TARGET), 0x42U);
     EXPECT_EQ(rig.bus.value(1, 0, TARGET + 2), 0xA2U);
@@ -284,7 +312,7 @@ TEST(EngineOrders, AnEpochThatMovedSendsNothing) {
     // A restart between check 8 and the execution (D-151, D-180).
     Rig rig;
     rig.start();
-    EngineOrder order = rig.order(4);
+    const EngineOrder order = rig.order(4);
     rig.host.epochs[0] = order.epoch + 2;
     rig.engine.add_order(order);
     rig.run_until(2 * SECOND);
@@ -435,11 +463,7 @@ TEST(EngineOrders, AListInProgressWhenTheConnectionIsLostIsPartial) {
     Rig rig(3, 1, TransportKind::TCP, 50 * MILLISECOND);
     rig.start();
     rig.engine.add_order(rig.order(1));
-    std::int64_t now = SECOND;
-    while (rig.writes().empty() && now < 2 * SECOND) {
-        now += MILLISECOND;
-        rig.run_until(now);
-    }
+    ASSERT_TRUE(rig.run_until_writes(1, 2 * SECOND));
     ASSERT_EQ(rig.writes().size(), 1U);
     ASSERT_TRUE(rig.host.ends.empty());
     rig.transport.close_by_peer();
@@ -477,30 +501,24 @@ TEST(EngineOrders, AChainOnAnotherUnitInterruptedByAnOrderPublishesNothing) {
     (void)run_engine(engine, clock, SECOND);
     ASSERT_EQ(engine.failures().state(1), DeviceStatus::RUNNING);
     // Step until the chain's first request (unit 1, register 0) is read.
-    std::size_t seen = bus.log().size();
-    std::int64_t now = SECOND;
-    bool opened = false;
-    while (!opened && now < 3 * SECOND) {
-        now += MILLISECOND;
-        (void)run_engine(engine, clock, now);
-        for (; seen < bus.log().size(); ++seen) {
-            const LoggedRequest& request = bus.log()[seen];
-            if (!request.write && request.unit_id == 1 && request.first == 0) {
-                opened = true;
-            }
-        }
-    }
-    ASSERT_TRUE(opened);
+    const std::size_t seen = bus.log().size();
+    ASSERT_TRUE(step_until(engine, clock, 3 * SECOND, [&] {
+        const auto log = std::span(bus.log()).subspan(seen);
+        return std::any_of(log.begin(), log.end(),
+                           [](const LoggedRequest& request) {
+                               return !request.write && request.unit_id == 1 &&
+                                      request.first == 0;
+                           });
+    }));
     const int before = tags.point(0, 0).writes;
     bus.set(1, 0, 0, 2);
-    engine.add_order(EngineOrder{.ticket = 1,
-                                 .expiry_ns = now + (10 * SECOND),
-                                 .device = 1,
-                                 .width = 16});
-    while (tags.point(0, 0).writes == before && now < 5 * SECOND) {
-        now += MILLISECOND;
-        (void)run_engine(engine, clock, now);
-    }
+    engine.add_order(
+        EngineOrder{.ticket = 1,
+                    .expiry_ns = clock.monotonic_ns() + (10 * SECOND),
+                    .device = 1,
+                    .width = 16});
+    (void)step_until(engine, clock, 5 * SECOND,
+                     [&] { return tags.point(0, 0).writes != before; });
     ASSERT_EQ(host.ends.size(), 1U);
     EXPECT_EQ(tags.point(0, 0).writes, before + 1);
     EXPECT_EQ(tags.point(0, 0).value, 2);  // read after the write

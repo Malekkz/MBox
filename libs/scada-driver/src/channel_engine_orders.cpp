@@ -11,21 +11,27 @@
 // than the expiry (8.7). judge_step gives the verdict of each step.
 
 #include "scada/driver/channel_engine.h"
+#include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/exchange.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/plan.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/scheduler.h"
+#include "scada/driver/timing.h"
 #include "scada/driver/transport.h"
 #include "scada/driver/write_outcome.h"
 #include "scada/tag/scada_tag.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <span>
+#include <utility>
+#include <vector>
 
 namespace scada::driver {
 
@@ -76,16 +82,19 @@ void ChannelEngine::build_writes() noexcept {
         outputs.reserve(device.outputs.size());
         for (const CompiledOutput& output : device.outputs) {
             OutputWrites& built = outputs.emplace_back();
-            const std::array<const WriteList*, 3> lists{
-                &output.value, &output.on, &output.off};
-            for (std::size_t list = 0; list < lists.size(); ++list) {
-                const WriteList& steps = *lists[list];
+            // In OrderList order.
+            const std::array<std::pair<const WriteList*, std::vector<Request>*>,
+                             3>
+                lists{{{&output.value, &std::get<0>(built.lists)},
+                       {&output.on, &std::get<1>(built.lists)},
+                       {&output.off, &std::get<2>(built.lists)}}};
+            for (const auto& [steps, requests] : lists) {
                 const std::size_t size =
-                    std::min<std::size_t>(steps.size, WRITE_STEPS_MAX);
-                built.lists[list].reserve(size);
-                for (std::size_t index = 0; index < size; ++index) {
-                    const WriteStep& step = steps.steps[index];
-                    Request& request = built.lists[list].emplace_back();
+                    std::min<std::size_t>(steps->size, WRITE_STEPS_MAX);
+                requests->reserve(size);
+                const auto used = std::span(steps->steps).first(size);
+                for (const WriteStep& step : used) {
+                    Request& request = requests->emplace_back();
                     request.kind = Request::Kind::WRITE;
                     request.space = step.space;
                     request.unit_id = step.unit_id;
@@ -269,10 +278,10 @@ StepEnd ChannelEngine::send_step(PendingOrder& pending, std::uint32_t step,
     const CompiledDevice& device = channel_->devices[order.device];
     DeviceRun& run = devices_[order.device];
     const WriteList& list = *list_of(order);
-    const WriteStep& write = list.steps[step];
-    const Request& request =
-        writes_[order.device][order.output]
-            .lists[static_cast<std::size_t>(order.list) - 1][step];
+    const WriteStep& write = *std::next(list.steps.begin(), step);
+    const auto& lists = writes_[order.device][order.output].lists;
+    const Request& request = (*std::next(
+        lists.begin(), static_cast<std::ptrdiff_t>(order.list) - 1))[step];
     if (clock_->monotonic_ns() > order.expiry_ns) {
         return StepEnd::EXPIRED;  // check 11, and before each later step
     }

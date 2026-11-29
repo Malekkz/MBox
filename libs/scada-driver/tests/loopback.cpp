@@ -23,6 +23,7 @@ constexpr std::uint8_t GARBAGE_STATUS = 0xEE;
 
 constexpr unsigned BYTE_BITS = 8;
 constexpr std::uint64_t BYTE_MASK = 0xFFU;
+constexpr unsigned UNIT_BITS = 16;  // a register of the test protocol
 constexpr std::size_t TX_BYTES = 256;
 constexpr std::size_t SINK_SAMPLES = 256;
 
@@ -82,7 +83,8 @@ std::vector<std::byte> SimBus::answer(std::span<const std::byte> request,
          write && index < count &&
          REQUEST_BYTES + (2 * index) + 2 <= request.size();
          ++index) {
-        value = (value << 16U) | get(request, REQUEST_BYTES + (2 * index), 2);
+        value =
+            (value << UNIT_BITS) | get(request, REQUEST_BYTES + (2 * index), 2);
     }
     log_.push_back(LoggedRequest{.time_ns = now_ns,
                                  .unit_id = unit_id,
@@ -206,8 +208,10 @@ std::vector<std::byte> SimBus::answer_write(std::span<const std::byte> request,
         case WriteAnswer::OK:
             for (std::uint32_t index = 0; index < count; ++index) {
                 registers_[Key{key_of(unit_id, space), first + index}] =
-                    static_cast<std::uint16_t>(
-                        get(request, REQUEST_BYTES + (2 * index), 2));
+                    static_cast<std::uint16_t>(get(
+                        request,
+                        REQUEST_BYTES + (2 * static_cast<std::size_t>(index)),
+                        2));
             }
             break;
         case WriteAnswer::REFUSED:

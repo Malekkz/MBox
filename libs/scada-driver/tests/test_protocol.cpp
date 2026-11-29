@@ -23,6 +23,7 @@ namespace {
 constexpr unsigned BYTE_BITS = 8;
 constexpr std::uint64_t BYTE_MASK = 0xFFU;
 constexpr unsigned UNIT_BITS = 16;
+constexpr std::uint64_t UNIT_MASK = 0xFFFFU;
 constexpr std::uint8_t READ = 'R';
 constexpr std::uint8_t WRITE = 'W';
 constexpr std::uint16_t REJECTED_FIRST = 10;  // UNKNOWN_TARGET (8.8)
@@ -75,7 +76,7 @@ EncodeResult encode_write(const TestDevice& unit, ChannelState& channel,
     for (std::uint64_t index = 0; index < request.count; ++index) {
         const std::uint64_t shift = UNIT_BITS * (request.count - 1 - index);
         put(out.bytes, REQUEST_BYTES + (2 * index),
-            (attempt.write_pattern >> shift) & 0xFFFFU, 2);
+            (attempt.write_pattern >> shift) & UNIT_MASK, 2);
     }
     return EncodeResult{.kind = EncodeResult::Kind::OK,
                         .length = length,

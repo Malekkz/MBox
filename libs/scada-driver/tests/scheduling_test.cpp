@@ -730,6 +730,19 @@ TEST(Scheduling, AnOrderToASiblingNamesTheChainItDrops) {
     EXPECT_EQ(order.chain_device, 0U);
 }
 
+// The first register of `device`'s next read from `from_ns` on, a
+// millisecond a choice; NOT_A_READ when there is none within 100 choices.
+std::uint64_t next_read_of(Scheduler& scheduler, const CompiledChannel& channel,
+                           std::uint32_t device, std::int64_t from_ns) {
+    for (std::int64_t step = 0; step < 100; ++step) {
+        const Choice choice = scheduler.take(from_ns + (step * MILLISECOND));
+        if (choice.kind == Choice::Kind::POLL && choice.device == device) {
+            return channel.devices[device].plan.requests[choice.request].first;
+        }
+    }
+    return NOT_A_READ;
+}
+
 TEST(Scheduling, AnOrderDropsAChainOnAnotherUnitToo) {
     // D-180 (#104, the 6b precondition): device 0's chain on unit 7 is
     // open when an order to device 1, on unit 8, goes. The chain is dropped
@@ -751,12 +764,8 @@ TEST(Scheduling, AnOrderDropsAChainOnAnotherUnitToo) {
     EXPECT_EQ(order.device, 1U);
     EXPECT_TRUE(order.chain_dropped);
     EXPECT_EQ(order.chain_device, 0U);
-    Choice next = scheduler.take(2 * MILLISECOND);
-    while (next.kind == Choice::Kind::POLL && next.device != 0) {
-        next = scheduler.take(3 * MILLISECOND);
-    }
-    ASSERT_EQ(next.kind, Choice::Kind::POLL);
-    EXPECT_EQ(channel.devices[0].plan.requests[next.request].first, 0U);
+    // Device 0's next read starts its chain again.
+    EXPECT_EQ(next_read_of(scheduler, channel, 0, 2 * MILLISECOND), 0U);
 }
 
 TEST(Scheduling, DevicesWithoutAUnitKeyAreUnitsOfTheirOwn) {

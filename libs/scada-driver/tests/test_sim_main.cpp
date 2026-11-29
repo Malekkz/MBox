@@ -221,6 +221,36 @@ void note_request(std::int64_t now, unsigned unit, std::uint32_t first) {
         std::to_string(first));
 }
 
+// A change due after this many requests to its unit, before the answer:
+// the answer to request `after` + 1 has the new value.
+void apply_later(std::vector<LaterSet>& later, unsigned unit, SimBus& bus) {
+    for (LaterSet& change : later) {
+        if (change.unit != unit || change.done) {
+            continue;
+        }
+        if (change.after == 0) {
+            bus.set(change.unit, change.space, change.address, change.value);
+            change.done = true;
+        } else {
+            --change.after;
+        }
+    }
+}
+
+// The bus's answer to `request`, with a `write N` line for every write
+// frame, counted from the start, so that a process test counts the writes
+// that reach the device exactly (D-180).
+std::vector<std::byte> answer_counted(SimBus& bus,
+                                      std::span<const std::byte> request,
+                                      std::int64_t now) {
+    const std::uint64_t writes = bus.writes();
+    std::vector<std::byte> answer = bus.answer(request, now);
+    if (bus.writes() != writes) {
+        say("write " + std::to_string(bus.writes()));
+    }
+    return answer;
+}
+
 // Takes the whole requests out of `pending` and answers each on `fd`.
 // Returns the answers written.
 std::size_t serve(std::vector<std::byte>& pending, SimBus& bus, int descriptor,
@@ -239,28 +269,8 @@ std::size_t serve(std::vector<std::byte>& pending, SimBus& bus, int descriptor,
                            (std::to_integer<std::uint32_t>(request[7]) << 8U) |
                            std::to_integer<std::uint32_t>(request[8]);
         note_request(now, unit, first);
-        // A change due after this many requests to its unit, before the
-        // answer: the answer to request `after` + 1 has the new value.
-        for (LaterSet& change : later) {
-            if (change.unit != unit || change.done) {
-                continue;
-            }
-            if (change.after == 0) {
-                bus.set(change.unit, change.space, change.address,
-                        change.value);
-                change.done = true;
-            } else {
-                --change.after;
-            }
-        }
-        const std::uint64_t writes = bus.writes();
-        const std::vector<std::byte> answer = bus.answer(request, now);
-        // A `write N` line for every write frame, counted from the start,
-        // so that a process test counts the writes that reach the device
-        // exactly (D-180).
-        if (bus.writes() != writes) {
-            say("write " + std::to_string(bus.writes()));
-        }
+        apply_later(later, unit, bus);
+        const std::vector<std::byte> answer = answer_counted(bus, request, now);
         // The last silent request of a `--silent-for` unit: it answers from
         // the next one on.
         for (SilentFor& silent : silent_for) {

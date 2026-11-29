@@ -58,7 +58,7 @@ TEST(WriteOutcome, AnEpochThatMovedRefusesTheOrder) {
     }
 }
 
-TEST(WriteOutcome, AFirstStepAnsweredEndsAsTheDeviceSaid) {
+TEST(WriteOutcome, AFirstStepAcceptedBusyOrUnreachableEndsSo) {
     using Kind = DecodeResult::Kind;
     EXPECT_EQ(
         judge_step(0, 1, StepEnd::ANSWERED, decoded(Kind::WRITE_OK)).answer,
@@ -68,6 +68,10 @@ TEST(WriteOutcome, AFirstStepAnsweredEndsAsTheDeviceSaid) {
     EXPECT_EQ(
         judge_step(0, 1, StepEnd::ANSWERED, decoded(Kind::UNREACHABLE)).answer,
         of(SCADA_RESULT_REJECTED, Reason::COMM_FAIL));
+}
+
+TEST(WriteOutcome, AFirstStepRefusedKeepsTheDevicesReasonAndCode) {
+    using Kind = DecodeResult::Kind;
     // A refusal with a REJECTED reason keeps it, with the raw code.
     EXPECT_EQ(
         judge_step(0, 1, StepEnd::ANSWERED, decoded(Kind::REFUSED, 22, 0x0503))
@@ -80,6 +84,10 @@ TEST(WriteOutcome, AFirstStepAnsweredEndsAsTheDeviceSaid) {
     EXPECT_EQ(judge_step(0, 1, StepEnd::ANSWERED, decoded(Kind::REFUSED, 40, 4))
                   .answer,
               of(SCADA_RESULT_DEVICE_ERROR, Reason::DEVICE_FAULT, 4));
+}
+
+TEST(WriteOutcome, AFirstStepDecodedAsNoWriteAnswerIsNoResponse) {
+    using Kind = DecodeResult::Kind;
     // A decode a write never has: executed or not is unknown.
     for (const Kind kind : {Kind::SAMPLES, Kind::SPLIT, Kind::ABSENT,
                             Kind::DEVICE_INVALID, Kind::BROKEN}) {
@@ -110,10 +118,10 @@ TEST(WriteOutcome, AFirstStepThatNeverLeftSaysWhy) {
 }
 
 TEST(WriteOutcome, AListGoesOnWhileEachWriteIsAccepted) {
-    const DecodeResult ok = decoded(DecodeResult::Kind::WRITE_OK);
-    EXPECT_TRUE(judge_step(0, 3, StepEnd::ANSWERED, ok).next);
-    EXPECT_TRUE(judge_step(1, 3, StepEnd::ANSWERED, ok).next);
-    const StepVerdict last = judge_step(2, 3, StepEnd::ANSWERED, ok);
+    const DecodeResult accepted = decoded(DecodeResult::Kind::WRITE_OK);
+    EXPECT_TRUE(judge_step(0, 3, StepEnd::ANSWERED, accepted).next);
+    EXPECT_TRUE(judge_step(1, 3, StepEnd::ANSWERED, accepted).next);
+    const StepVerdict last = judge_step(2, 3, StepEnd::ANSWERED, accepted);
     EXPECT_FALSE(last.next);
     EXPECT_EQ(last.answer, of(SCADA_RESULT_OK, Reason::NONE));
 }

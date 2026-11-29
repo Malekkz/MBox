@@ -12,6 +12,8 @@
 #include "scada/common/realtime.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
+#include "scada/driver/plan.h"
+#include "scada/driver/sample_processing.h"
 #include "scada/driver/transport.h"
 #include "test_protocol.h"
 
@@ -23,17 +25,18 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <iterator>
 #include <memory>
 #include <new>
 #include <span>
 
 namespace {
 
-// Allocations made while `armed`, by any thread.
-std::atomic<bool> armed{
-    false};  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables): the counter of this test program
-std::atomic<std::uint64_t> allocations{
-    0};  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables): the counter of this test program
+// Allocations made while `armed`, by any thread: the counter of this test
+// program, which the replaced allocator below must reach.
+// NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables,cppcoreguidelines-owning-memory)
+std::atomic<bool> armed{false};
+std::atomic<std::uint64_t> allocations{0};
 
 void* counted(std::size_t size) {
     if (armed.load(std::memory_order_relaxed)) {
@@ -46,10 +49,11 @@ void* counted(std::size_t size) {
     }
     return memory;
 }
+// NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables,cppcoreguidelines-owning-memory)
 
 }  // namespace
 
-// NOLINTBEGIN(cppcoreguidelines-no-malloc,hicpp-no-malloc,misc-new-delete-overloads,readability-inconsistent-declaration-parameter-name): the replaced global allocator of this test program
+// NOLINTBEGIN(cppcoreguidelines-no-malloc,hicpp-no-malloc,misc-new-delete-overloads,readability-inconsistent-declaration-parameter-name,cppcoreguidelines-owning-memory): the replaced global allocator of this test program
 void* operator new(std::size_t size) {
     return counted(size);
 }
@@ -68,7 +72,7 @@ void operator delete(void* memory, std::size_t /*size*/) noexcept {
 void operator delete[](void* memory, std::size_t /*size*/) noexcept {
     std::free(memory);  // NOLINT(scada-banned): the replaced allocator
 }
-// NOLINTEND(cppcoreguidelines-no-malloc,hicpp-no-malloc,misc-new-delete-overloads,readability-inconsistent-declaration-parameter-name)
+// NOLINTEND(cppcoreguidelines-no-malloc,hicpp-no-malloc,misc-new-delete-overloads,readability-inconsistent-declaration-parameter-name,cppcoreguidelines-owning-memory)
 
 namespace scada::driver::test {
 namespace {
@@ -77,10 +81,10 @@ namespace {
 
 class StepClock final : public Clock {
 public:
-    SCADA_RT std::int64_t monotonic_ns() const noexcept override {
+    SCADA_RT [[nodiscard]] std::int64_t monotonic_ns() const noexcept override {
         return now_ns;
     }
-    SCADA_RT std::int64_t realtime_ns() const noexcept override {
+    SCADA_RT [[nodiscard]] std::int64_t realtime_ns() const noexcept override {
         return now_ns + 1'000'000'000'000'000;
     }
     std::int64_t now_ns = 0;
@@ -94,7 +98,7 @@ enum class Mode : std::uint8_t { OK, REFUSED, BUSY, SILENT, PARTIAL, FAIL };
 class FixedTransport final : public Transport {
 public:
     explicit FixedTransport(StepClock& clock) : clock_(&clock) {}
-    Mode mode = Mode::OK;
+    void answer_writes(Mode mode) noexcept { mode_ = mode; }
 
     IoStatus connect(std::int64_t /*deadline_ns*/) noexcept override {
         open_ = true;
@@ -104,17 +108,17 @@ public:
         open_ = false;
         length_ = 0;
     }
-    int poll_fd() const noexcept override { return -1; }
+    [[nodiscard]] int poll_fd() const noexcept override { return -1; }
     bool closed_by_peer() noexcept override { return false; }
     IoStatus send(std::span<const std::byte> frame) noexcept override {
         if (!open_ || frame.size() < REQUEST_BYTES) {
             return IoStatus::CLOSED;
         }
         const bool write = frame[3] == WRITE_KIND;
-        if (write && mode == Mode::PARTIAL) {
+        if (write && mode_ == Mode::PARTIAL) {
             return IoStatus::PARTIAL;
         }
-        if (write && mode == Mode::FAIL) {
+        if (write && mode_ == Mode::FAIL) {
             return IoStatus::FAILED;
         }
         const auto count = static_cast<std::size_t>(
@@ -130,7 +134,7 @@ public:
             length_ += 2 * count;
             return IoStatus::OK;
         }
-        switch (mode) {
+        switch (mode_) {
             case Mode::OK:
                 answer_[5] = static_cast<std::byte>(count);
                 break;
@@ -169,6 +173,7 @@ private:
     StepClock* clock_;
     std::array<std::byte, 256> answer_{};
     std::size_t length_ = 0;
+    Mode mode_ = Mode::OK;
     bool open_ = false;
 };
 
@@ -183,7 +188,7 @@ public:
 
 class CountingHost final : public OrderHost {
 public:
-    SCADA_RT std::uint64_t epoch(
+    SCADA_RT [[nodiscard]] std::uint64_t epoch(
         std::uint32_t /*device*/) const noexcept override {
         return 0;
     }
@@ -243,7 +248,8 @@ TEST(EngineAllocation, TheWritePathAllocatesNothingOnAnyOfItsEnds) {
     const std::uint64_t before = allocations.load();
     armed.store(true);
     for (std::uint64_t ticket = 1; ticket <= ORDERS; ++ticket) {
-        transport.mode = MODES[ticket % MODES.size()];
+        transport.answer_writes(*std::next(
+            MODES.begin(), static_cast<std::ptrdiff_t>(ticket % MODES.size())));
         // Every 7th order has expired already: check 11's path.
         const std::int64_t expiry =
             ticket % 7 == 0 ? clock.now_ns - 1 : clock.now_ns + 1'000'000'000;
