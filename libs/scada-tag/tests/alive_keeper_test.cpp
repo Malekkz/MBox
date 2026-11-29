@@ -239,8 +239,8 @@ protected:
         if (!file.has_value()) {
             return std::nullopt;
         }
-        const AliveEntry* entry =
-            find_alive(file.value_or(AliveFile{}), process);
+        // `*file`, not a copy: `entry` points into the file.
+        const AliveEntry* entry = find_alive(*file, process);
         return entry != nullptr ? std::optional<RetainStamp>(entry->stamp)
                                 : std::nullopt;
     }
