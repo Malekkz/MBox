@@ -693,12 +693,12 @@ bool defaults_act(const FailSafeRow& row) {
            acts(defaults.on_generation_change);
 }
 
-// Adds output `i` of `row`, an alarm whose setpoint is its `.failsafe` tag,
+// Adds output `index` of `row`, an alarm whose setpoint is its `.failsafe` tag,
 // and the CF-310 that alarm gives when the tag is not made.
-void add_fail_safe_row(const FailSafeRow& row, std::size_t i,
+void add_fail_safe_row(const FailSafeRow& row, std::size_t index,
                        std::string& outputs, std::string& alarms,
                        Lines& expected) {
-    const std::string name = "ps1.o" + std::to_string(i);
+    const std::string name = "ps1.o" + std::to_string(index);
     outputs.append("  - { name: ")
         .append(name)
         .append(", area: ps1, kind: ")
@@ -713,10 +713,10 @@ void add_fail_safe_row(const FailSafeRow& row, std::size_t i,
         .append("  - { tag: ps1.m1.flow, type: deviation, limit: 1, setpoint: ")
         .append(name)
         .append(".failsafe, priority: high, area: ps1, id: d")
-        .append(std::to_string(i))
+        .append(std::to_string(index))
         .append(" }\n");
     if (!row.has_tag) {
-        expected.push_back("alarms/site.yaml:" + std::to_string(i + 2) +
+        expected.push_back("alarms/site.yaml:" + std::to_string(index + 2) +
                            ":62: error CF-310: tag \"" + name +
                            ".failsafe\" does not exist");
     }
