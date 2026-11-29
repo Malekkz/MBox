@@ -646,6 +646,13 @@ std::vector<bool> Attachment::wait_for_finals(
 
 namespace {
 
+// The attach's wait for FINAL files: the option when a test sets one,
+// RETAIN_FINAL_WAIT_NS otherwise.
+std::int64_t final_wait_ns(const AttachOptions& options) noexcept {
+    return options.retain_final_wait_ns > 0 ? options.retain_final_wait_ns
+                                            : RETAIN_FINAL_WAIT_NS;
+}
+
 RetainOrigin origin_of(const RetainSource& source) noexcept {
     if (!source.own) {
         return RetainOrigin::OTHER_OWNER;
@@ -989,9 +996,7 @@ Result<std::unique_ptr<Attachment>> Attachment::attach(
                                       : options.retain_dir;
         attachment->retain_bounds_ = options.retain_bounds;
         attachment->retain_clock_ = options.retain_clock;
-        if (options.retain_final_wait_ns > 0) {
-            attachment->final_wait_ns_ = options.retain_final_wait_ns;
-        }
+        attachment->final_wait_ns_ = final_wait_ns(options);
         if (Status read = attachment->read_directory(detail); !read.ok()) {
             return read;
         }
