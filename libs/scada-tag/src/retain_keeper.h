@@ -410,6 +410,9 @@ private:
     void stamp_retired(std::int64_t now_mono_ns,
                        const RetainClockSample& sample,
                        std::span<const std::string> alive);
+    // At a stop whose owner files are on disk: reports an alive file still
+    // being written when the stop reached RETAIN_WAIT_LIMIT.
+    void note_alive_unsaved(CheckReport& report) const;
     // True if every owner with RETAIN tags of `process` in the current
     // generation has a `tags` region the last read found ready; `tripped`
     // if one of them holds a record restored BAD (decision D-171).

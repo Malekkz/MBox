@@ -35,6 +35,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <functional>
 #include <limits>
 #include <map>
@@ -54,12 +55,12 @@ namespace {
 constexpr std::int64_t NANOSECONDS_PER_MS = 1'000'000;
 constexpr std::int64_t NANOSECONDS_PER_SECOND = 1'000'000'000;
 
-// Sleeps `ns` (>= 0) on CLOCK_MONOTONIC; never asked to stop: false.
-bool sleep_for(std::int64_t ns) noexcept {
+// Sleeps `pause_ns` (>= 0) on CLOCK_MONOTONIC; never asked to stop: false.
+bool sleep_for(std::int64_t pause_ns) noexcept {
     timespec pause{};
-    pause.tv_sec = static_cast<std::time_t>(ns / NANOSECONDS_PER_SECOND);
+    pause.tv_sec = static_cast<std::time_t>(pause_ns / NANOSECONDS_PER_SECOND);
     // Below one second, which fits every `long`.
-    pause.tv_nsec = static_cast<long>(ns % NANOSECONDS_PER_SECOND);
+    pause.tv_nsec = static_cast<long>(pause_ns % NANOSECONDS_PER_SECOND);
     static_cast<void>(::clock_nanosleep(CLOCK_MONOTONIC, 0, &pause, nullptr));
     return false;
 }

@@ -87,7 +87,7 @@ bool return_at_once(std::int64_t /*timeout_ns*/) {
 bool wait_for_stop(std::int64_t timeout_ns) {
     static std::atomic<bool> told{false};
     if (!told.exchange(true)) {
-        std::cerr << "clock wait began" << std::endl;
+        std::cerr << "clock wait began\n";  // std::cerr is unbuffered
     }
     sigset_t signals{};
     static_cast<void>(::sigemptyset(&signals));

@@ -88,11 +88,11 @@ RetainClockSample at(std::int64_t later, bool synced = true) {
 // The clocks `later` after REAL_START in a boot whose boot_id is all
 // `boot`.
 RetainClockSample in_boot(std::uint8_t boot, std::int64_t later, bool synced) {
-    BootId id{};
-    id.fill(boot);
+    BootId boot_id{};
+    boot_id.fill(boot);
     return {.realtime_ns = REAL_START + later,
             .boottime_ns = later,
-            .boot_id = id,
+            .boot_id = boot_id,
             .clock_synced = synced};
 }
 
@@ -297,6 +297,48 @@ protected:
         std::string detail;
         ASSERT_TRUE(write_alive_file(directory.get(), file, detail).ok())
             << detail;
+    }
+
+    // `feeder` attached, restored plant.level BAD and beats.
+    [[nodiscard]] static ::testing::AssertionResult restored_bad(
+        Attachment* feeder) {
+        if (feeder == nullptr) {
+            return ::testing::AssertionFailure() << "no attach";
+        }
+        if (quality_of(*feeder, "plant.level") != SCADA_QUALITY_BAD ||
+            feeder->heartbeat() != SCADA_OK) {
+            return ::testing::AssertionFailure() << "not restored BAD";
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // scada-tagd started on the tag set with plant.extra added, in
+    // generation 2.
+    [[nodiscard]] ::testing::AssertionResult started_on_a_changed_set() {
+        TagSet changed = retained_set();
+        changed.tags.push_back(
+            {.name = "plant.extra", .owner = "io", .type = TagType::BOOL});
+        start(changed);
+        if (host_ == nullptr || host().generation() != 2U) {
+            return ::testing::AssertionFailure() << "not in generation 2";
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // The entry of io on disk has the stamp `stamp` and TRIPPED.
+    [[nodiscard]] ::testing::AssertionResult io_frozen_at(
+        const RetainStamp& stamp) const {
+        const AliveFile file = on_disk();
+        const AliveEntry* entry = find_alive(file, "io");
+        if (entry == nullptr) {
+            return ::testing::AssertionFailure() << "no entry of io";
+        }
+        if (!(entry->stamp == stamp) || !entry->tripped) {
+            return ::testing::AssertionFailure()
+                   << "io stamped " << entry->stamp.written_time_ns
+                   << (entry->tripped ? ", TRIPPED" : ", not TRIPPED");
+        }
+        return ::testing::AssertionSuccess();
     }
 
     // An alive file of one entry, `process` seen alive at `stamp`.
@@ -571,24 +613,13 @@ TEST_F(AliveKeeper, ReviewReproTrippedAcrossASwitchAfterATagdRestart) {
     stop_host();  // scada-tagd is down
     Attached feeder =
         attached("io", {{"plant.level", AN_HOUR}}, at(2 * AN_HOUR));
-    ASSERT_NE(feeder, nullptr);
-    ASSERT_EQ(quality_of(*feeder, "plant.level"), SCADA_QUALITY_BAD);
-    ASSERT_EQ(feeder->heartbeat(), SCADA_OK);
+    ASSERT_TRUE(restored_bad(feeder.get()));
     ops().set_clock(at(2 * AN_HOUR + A_SECOND));
-    TagSet changed = retained_set();
-    changed.tags.push_back(
-        {.name = "plant.extra", .owner = "io", .type = TagType::BOOL});
-    start(changed);
-    ASSERT_EQ(host().generation(), 2U);
+    ASSERT_TRUE(started_on_a_changed_set());
     EXPECT_EQ(stamp_of("io"), stamp_at(0));  // nothing stamped at the switch
     static_cast<void>(
         round(scada::monotonic_ns(), at(2 * AN_HOUR + 2 * A_SECOND)));
-    {
-        const AliveFile file = on_disk();
-        ASSERT_NE(find_alive(file, "io"), nullptr);
-        EXPECT_EQ(find_alive(file, "io")->stamp, stamp_at(0));
-        EXPECT_TRUE(find_alive(file, "io")->tripped);
-    }
+    EXPECT_TRUE(io_frozen_at(stamp_at(0)));
     // io stops in generation 1 and starts in generation 2 a moment later.
     feeder.reset();
     constexpr int CHECKS = 20;
@@ -886,7 +917,8 @@ TEST_F(AliveKeeper, AFirstStartWithoutASynchronisedClockWaitsAtMostTheBound) {
 // Review of PR 209, item 5: the unit allows a start 90 s.
 TEST_F(AliveKeeper, AWaitLongerThanTheLargestIsTakenAsTheLargest) {
     ops().set_clock(at(0, false));
-    start(retained_set(), 10 * MAX_CLOCK_WAIT_MS);
+    constexpr std::uint32_t TEN_TIMES = 10;
+    start(retained_set(), TEN_TIMES * MAX_CLOCK_WAIT_MS);
     EXPECT_EQ(host().clock_wait().waited_ms, std::int64_t{MAX_CLOCK_WAIT_MS});
     EXPECT_EQ(MAX_CLOCK_WAIT_MS, 60'000U);
 }

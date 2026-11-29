@@ -581,6 +581,40 @@ protected:
     [[nodiscard]] ::testing::AssertionResult next_start_removes(
         const std::string& name) const;
 
+    // Waits until the alive file is there, within WAIT_LIMIT.
+    [[nodiscard]] bool alive_written() const {
+        const std::filesystem::path alive =
+            std::filesystem::path(retain()) / ".alive";
+        const auto deadline = std::chrono::steady_clock::now() + WAIT_LIMIT;
+        while (!std::filesystem::exists(alive) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        return std::filesystem::exists(alive);
+    }
+
+    // Stops `tagd`, which must exit with EXIT_UNSAVED within
+    // UNSAVED_EXIT_LIMIT and log `alive file unsaved at exit` with its ID,
+    // and no unsaved values.
+    [[nodiscard]] static ::testing::AssertionResult ends_with_alive_unsaved(
+        RunningTagd& tagd) {
+        const auto sent = std::chrono::steady_clock::now();
+        if (!tagd.child.send_signal(SIGTERM)) {
+            return ::testing::AssertionFailure() << "no signal";
+        }
+        const std::optional<int> code = tagd.child.wait_for_exit(WAIT_LIMIT);
+        const auto took = std::chrono::steady_clock::now() - sent;
+        const std::string& err = tagd.child.err();
+        if (code != scada::tagd::EXIT_UNSAVED || took >= UNSAVED_EXIT_LIMIT ||
+            !has(err, "alive file unsaved at exit") ||
+            !has(err, "fcf967a2b58d48e0a0b13081e9dc43a8") ||
+            has(err, "values unsaved at exit")) {
+            return ::testing::AssertionFailure()
+                   << "exit " << code.value_or(-1) << ": " << err;
+        }
+        return ::testing::AssertionSuccess();
+    }
+
     // io.bin still holds OLD_VALUE and `temporary` is the one temporary
     // file: the hung write changed nothing under the real name.
     [[nodiscard]] ::testing::AssertionResult left_as_it_was(
@@ -647,23 +681,8 @@ TEST_F(HungWrite, AHungAliveWriteAtTheStopHasItsOwnExitRecord) {
     if (!hung.has_value()) {
         return;
     }
-    const std::filesystem::path alive =
-        std::filesystem::path(retain()) / ".alive";
-    const auto deadline = std::chrono::steady_clock::now() + WAIT_LIMIT;
-    while (!std::filesystem::exists(alive) &&
-           std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::yield();
-    }
-    ASSERT_TRUE(std::filesystem::exists(alive)) << hung->child.err();
-    const auto sent = std::chrono::steady_clock::now();
-    ASSERT_TRUE(hung->child.send_signal(SIGTERM));
-    const std::optional<int> code = hung->child.wait_for_exit(WAIT_LIMIT);
-    EXPECT_EQ(code, scada::tagd::EXIT_UNSAVED) << hung->child.err();
-    EXPECT_LT(std::chrono::steady_clock::now() - sent, UNSAVED_EXIT_LIMIT);
-    const std::string& err = hung->child.err();
-    EXPECT_TRUE(has(err, "alive file unsaved at exit")) << err;
-    EXPECT_TRUE(has(err, "fcf967a2b58d48e0a0b13081e9dc43a8")) << err;
-    EXPECT_FALSE(has(err, "values unsaved at exit")) << err;
+    ASSERT_TRUE(alive_written()) << hung->child.err();
+    EXPECT_TRUE(ends_with_alive_unsaved(*hung));
 }
 
 // Decision D-59, point 4: plant.count moves from io to web, and web

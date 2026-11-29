@@ -77,7 +77,7 @@ struct HostOptions {
     // `start` waits for it; true if scada-tagd was asked to stop, which ends
     // the wait and `start` (HostStartFailure::STOPPED). Unset: a plain
     // sleep that nothing ends. scada-tagd waits on its stop signals.
-    std::function<bool(std::int64_t timeout_ns)> clock_wait_pause{};
+    std::function<bool(std::int64_t timeout_ns)> clock_wait_pause = nullptr;
     // Tests only: the period of the alive file in ns; 0: ALIVE_PERIOD_NS.
     std::int64_t alive_period_ns = 0;
 };
