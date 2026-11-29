@@ -68,6 +68,11 @@ public:
         busy_at_[unit_id] = first;
     }
 
+    // Counts a frame that is not a read (the test protocol has no write,
+    // so every one is a write that should not have come); the count since
+    // the start.
+    std::uint64_t note_write() noexcept { return ++writes_; }
+
     // The answer to one request frame at `now_ns`; logs it.
     std::vector<std::byte> answer(std::span<const std::byte> request,
                                   std::int64_t now_ns);
@@ -91,6 +96,7 @@ private:
     std::map<std::uint8_t, std::uint32_t> busy_at_;
     std::vector<LoggedRequest> log_;
     std::size_t side_effect_reads_ = 0;
+    std::uint64_t writes_ = 0;
 };
 
 // CS 4.6 default of `max_pending_writes`.

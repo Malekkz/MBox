@@ -98,14 +98,19 @@ constexpr std::int64_t FAST_MS = 200;
 constexpr std::int64_t NORMAL_MS = 1'000;
 constexpr std::int64_t SLOW_MS = 10'000;
 constexpr std::size_t MAX_LOG_QUEUE = LOG_MAX_QUEUE_CAPACITY;
+// CS 4.6 `max_pending_writes`: 1 to 256.
+constexpr std::size_t MAX_PENDING_WRITES = 256;
+// A queue name is at most 31 bytes (TD 1.3): `result.test.` takes 12.
+constexpr std::size_t MAX_SOURCE_NAME = 19;
 
 constexpr std::string_view USAGE =
     "usage: scada-drv-test --base-dir DIR [--retain-dir DIR] [--tagd-uid N]\n"
     "           [--heartbeat-ms N] [--refuse-write TAG VALUE SKIP]\n"
-    "           [--worker-log-queue N] [--refuse-log MS]\n"
+    "           [--worker-log-queue N] [--refuse-log MS] [--source S]...\n"
     "         ( --channel NAME (tcp HOST PORT | serial PATH BAUD)\n"
     "               [--connect-timeout-ms N] [--reconnect-ms MIN MAX]\n"
-    "               [--disabled] [--hang | --spin]\n"
+    "               [--max-pending-writes N]\n"
+    "               [--disabled] [--hang | --spin | --hang-after N]\n"
     "           ( --device NAME UNIT [--timeout-ms N] [--retries N] "
     "[--disabled]\n"
     "             ( --point NAME FIRST GROUP [--max-age-ms N]\n"
@@ -121,13 +126,19 @@ constexpr std::string_view USAGE =
     "A driver of the test protocol. A point reads one unit of space 0 into\n"
     "an INT64 tag <device>.<point>; GROUP is 0 (200 ms), 1 (1 s) or 2\n"
     "(10 s). --hang and --spin make the channel's first receive block or\n"
-    "spin for good, deaf to the stop. --refuse-write refuses the writes of\n"
+    "spin for good, deaf to the stop; --hang-after makes the receive after\n"
+    "N exchanges block so. --refuse-write refuses the writes of\n"
     "VALUE to the system tag TAG once SKIP of them were written.\n"
     "--worker-log-queue sets the records of each worker's log queue (by\n"
     "default two per device of its channel, at least 64). --refuse-log\n"
     "writes every log record, waits MS ms (0 to 1000) and then reports it\n"
     "refused, as a slow journal that refuses it would, so that\n"
     "log_dropped counts it.\n"
+    "--source takes write requests from cmd.test.S and answers them in\n"
+    "result.test.S (a source of CS 12.3: cmd, or a task's short name);\n"
+    "until slice 6b every request that passes the checks is answered\n"
+    "REJECTED NOT_SUPPORTED and nothing is sent. --max-pending-writes sets\n"
+    "the orders a channel holds (1 to 256, by default 16).\n"
     "--substitute writes VALUE, UNCERTAIN with SUBSTITUTED, when the point\n"
     "reads RAW (`on_invalid: { substitute: VALUE }` of that pattern).\n"
     "--identify-equals checks that the device's POINT (its index among\n"
@@ -155,12 +166,14 @@ constexpr std::string_view USAGE =
     std::_Exit(EXIT_THREAD_CHECK);
 }
 
-// A transport whose first receive never returns and never looks at the
-// stop: a worker that stops moving its progress counter (2.6).
+// A transport whose first receive, or for HANG_AFTER the receive after
+// `hang_after` sends, never returns and never looks at the stop: a worker
+// that stops moving its progress counter (2.6).
 class FaultyTransport final : public Transport {
 public:
-    FaultyTransport(std::unique_ptr<Transport> inner, Fault fault)
-        : inner_(std::move(inner)), fault_(fault) {}
+    FaultyTransport(std::unique_ptr<Transport> inner, Fault fault,
+                    std::uint32_t hang_after)
+        : inner_(std::move(inner)), fault_(fault), hang_after_(hang_after) {}
     IoStatus connect(std::int64_t deadline_ns) noexcept override {
         return inner_->connect(deadline_ns);
     }
@@ -172,10 +185,14 @@ public:
         return inner_->closed_by_peer();
     }
     IoStatus send(std::span<const std::byte> frame) noexcept override {
+        ++sent_;
         return inner_->send(frame);
     }
-    IoStatus receive(std::span<std::byte> /*into*/, std::int64_t /*deadline*/,
+    IoStatus receive(std::span<std::byte> into, std::int64_t deadline,
                      std::size_t& received) noexcept override {
+        if (fault_ == Fault::HANG_AFTER && sent_ <= hang_after_) {
+            return inner_->receive(into, deadline, received);
+        }
         received = 0;
         std::atomic<std::uint64_t> turns{0};
         for (;;) {
@@ -194,6 +211,8 @@ public:
 private:
     std::unique_ptr<Transport> inner_;
     Fault fault_;
+    std::uint32_t hang_after_;
+    std::uint32_t sent_ = 0;  // the worker's thread only
 };
 
 template <class T>
@@ -296,6 +315,14 @@ private:
             options_.settings.worker_log_queue = records;
             return true;
         }
+        if (arg == "--source") {
+            const std::string_view source = next();
+            if (source.empty() || source.size() > MAX_SOURCE_NAME) {
+                return false;
+            }
+            options_.config.sources.emplace_back(source);
+            return true;
+        }
         if (arg == "--channel") {
             return channel();
         }
@@ -363,6 +390,15 @@ private:
                                millis(channel.connection.reconnect_max_ns);
             return valid && channel.connection.reconnect_max_ns >=
                                 channel.connection.reconnect_min_ns;
+        }
+        if (arg == "--max-pending-writes") {
+            return take(channel.max_pending_writes, MAX_PENDING_WRITES) &&
+                   channel.max_pending_writes > 0;
+        }
+        if (arg == "--hang-after") {
+            constexpr std::uint32_t MOST = 1'000'000;
+            options_.endpoints.back().fault = Fault::HANG_AFTER;
+            return take(options_.endpoints.back().hang_after, MOST);
         }
         if (arg == "--hang" || arg == "--spin") {
             options_.endpoints.back().fault =
@@ -698,8 +734,8 @@ std::unique_ptr<Transport> make_transport(const CompiledChannel& channel,
             clock);
     }
     if (endpoint.fault != Fault::NONE) {
-        made =
-            std::make_unique<FaultyTransport>(std::move(made), endpoint.fault);
+        made = std::make_unique<FaultyTransport>(
+            std::move(made), endpoint.fault, endpoint.hang_after);
     }
     return made;
 }

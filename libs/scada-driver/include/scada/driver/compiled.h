@@ -235,6 +235,14 @@ struct CompiledChannel {
 // protocol parts are owned.
 struct CompiledConfig {
     std::vector<CompiledChannel> channels;
+    // The sources of write requests (DI 2.4; CS 12.3): `cmd` for
+    // `scada-cmd`, a control task's short name for that task. Each has the
+    // queues `cmd.<protocol>.<source>` and `result.<protocol>.<source>`.
+    // None: the driver takes no request and has no command thread. Filled
+    // by the compile step (slice 8), until then by `scada-drv-test
+    // --source` (D-151).
+    // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
+    std::vector<std::string> sources{};
 };
 
 }  // namespace scada::driver

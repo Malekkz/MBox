@@ -107,9 +107,31 @@ nothing.
 - A READ_NOW takes checks 2 and 8 only.
 
 Selections come with slice 7: until then operators see NOT_SUPPORTED on
-every SELECT to an sbo output, and an OPERATE is NOT_SELECTED. The command
-thread that takes requests from the tag database and posts their results
-comes with 6a-2, the execution of an order with 6b.
+every SELECT to an sbo output, and an OPERATE is NOT_SELECTED.
+
+The command thread (D-151) runs when the configuration names sources
+(`scada-drv-test --source S`). It takes each request from
+`cmd.<protocol>.<S>`, checks it, and answers in `result.<protocol>.<S>`.
+
+- A request that fails a check is answered at once.
+- One that passes is an order to its channel's worker, at most
+  `max_pending_writes` per channel; beyond that it is answered BUSY.
+- Until slice 6b the worker answers every order REJECTED NOT_SUPPORTED, and
+  nothing is sent to the device.
+- A result its queue refuses as full is posted again until its request
+  expires, then counted in `sys.proc.<process>.answers_dropped`.
+- The rate's reference of an output is kept while one of its orders is in
+  flight, and after an executed write until the target reads the value the
+  device holds (the raw value sent, through the point's scaling): a
+  readback that has not caught up is not a change from outside. Only a
+  readback updated after the write's outcome decides: its value confirms
+  the reference, any other resets it. Without one, the wait ends after the
+  target's `max_age`, or its poll period plus (retries + 1) time-outs; then
+  any readback decides. A READ_NOW leaves it alone.
+- At a stop, and after a stall, the command thread stops first. It posts
+  the outcomes the workers posted already, then answers every order taken
+  and not answered ABORTED NOT_STARTED, once. A request still in its queue
+  is left there.
 
 ## Identity checks and restarts
 

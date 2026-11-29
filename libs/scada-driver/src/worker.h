@@ -3,6 +3,7 @@
 
 // The worker thread of one channel (driver.h; DI 2.4, 2.6, 9.1, 10; D-142).
 
+#include "command_link.h"
 #include "event_log.h"
 #include "scada/common/fd.h"
 #include "scada/common/log.h"
@@ -57,6 +58,10 @@ public:
     // The queue the worker logs into (11.3, D-148); none: it logs nothing.
     // Before `start`, main thread only.
     void set_log(std::shared_ptr<LogQueue> queue) noexcept;
+
+    // The link to the command thread (DI 2.4, D-151), borrowed; none: no
+    // order comes. Before `start`, main thread only.
+    void set_link(OrderLink* link) noexcept { link_ = link; }
 
     // Creates the stop and start eventfds and starts the thread, which
     // writes every tag of its owner at once (9.1). The calling thread must
@@ -126,6 +131,14 @@ private:
     // At the stop: logs every count `events_` holds, waiting for room in
     // the queue a bounded time (PR 182 M2).
     void flush_events() noexcept;
+    // Publishes each device's state to the command thread (check 8).
+    void publish_states(const ChannelEngine& engine) noexcept;
+    // Every order waiting: each gets its one outcome.
+    void answer_orders() noexcept;
+    // The eventfd of the orders, or -1 without a link.
+    [[nodiscard]] int order_wake() const noexcept {
+        return link_ == nullptr ? -1 : link_->order_wake();
+    }
 
     const CompiledChannel* channel_;
     const FrameProtocol* protocol_;
@@ -152,6 +165,7 @@ private:
     // The worker's log queue, shared with the Logger, and the log of its
     // devices' events, made by `start` before the thread runs (D-148).
     std::shared_ptr<LogQueue> log_queue_;
+    OrderLink* link_ = nullptr;
     std::optional<EventLog> events_;
     std::atomic<Phase> phase_{Phase::STARTING};
     Status failure_;  // written before the phase becomes FAILED

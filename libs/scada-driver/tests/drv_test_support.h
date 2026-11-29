@@ -35,6 +35,10 @@ enum class Fault : std::uint8_t {
     NONE = 0,
     HANG,  // the first receive blocks for good, deaf to the stop
     SPIN,  // the first receive spins on the CPU for good, deaf to the stop
+    // The receive after `hang_after` exchanges blocks for good, deaf to
+    // the stop: a worker stuck while its devices read RUNNING, which takes
+    // no order (D-151, review M1).
+    HANG_AFTER,
 };
 
 // Where a channel connects, beside its compiled form.
@@ -43,6 +47,7 @@ struct Endpoint {
     std::string host_or_path;
     std::uint32_t port_or_baud = 0;
     Fault fault = Fault::NONE;
+    std::uint32_t hang_after = 0;  // HANG_AFTER: the exchanges answered
 };
 
 struct DrvTestOptions {
