@@ -448,6 +448,61 @@ TEST(EngineOrders, AListInProgressWhenTheConnectionIsLostIsPartial) {
     EXPECT_EQ(rig.engine.orders(), 0U);
 }
 
+TEST(EngineOrders, AChainOnAnotherUnitInterruptedByAnOrderPublishesNothing) {
+    // #104, the 6b precondition; D-180: device 0 (unit 1) reads a point and
+    // its companion in two chained requests; an order to device 1 (unit 2)
+    // goes between them. Nothing read before the write is published after
+    // it: the chain is read again, and its next publication has the value
+    // the device holds after the write.
+    CompiledChannel channel = make_channel(
+        {{.name = "a",
+          .unit_id = 1,
+          .points = {{.first = 0, .companions = {1}}, {.first = 100}}},
+         {.name = "b", .unit_id = 2, .points = adjacent(0, 1, 0)}},
+        ReadRules{.max_units = 4});
+    channel.devices[1].outputs.push_back(CompiledOutput{
+        .name = "b.out", .point = 0, .value = list_of_writes(2, 1)});
+    SimBus bus = bus_of(2);
+    bus.set(1, 0, 0, 1);
+    SimClock clock;
+    SimTransport transport(bus, clock, LATENCY);
+    RecordingTags tags;
+    const TestProtocol protocol;
+    Host host;
+    ChannelEngine engine(channel, protocol, transport, clock, tags);
+    engine.set_order_host(host);
+    (void)run_engine(engine, clock, SECOND);
+    ASSERT_EQ(engine.failures().state(1), DeviceStatus::RUNNING);
+    // Step until the chain's first request (unit 1, register 0) is read.
+    std::size_t seen = bus.log().size();
+    std::int64_t now = SECOND;
+    bool opened = false;
+    while (!opened && now < 3 * SECOND) {
+        now += MILLISECOND;
+        (void)run_engine(engine, clock, now);
+        for (; seen < bus.log().size(); ++seen) {
+            const LoggedRequest& request = bus.log()[seen];
+            if (!request.write && request.unit_id == 1 && request.first == 0) {
+                opened = true;
+            }
+        }
+    }
+    ASSERT_TRUE(opened);
+    const int before = tags.point(0, 0).writes;
+    bus.set(1, 0, 0, 2);
+    engine.add_order(EngineOrder{.ticket = 1,
+                                 .expiry_ns = now + (10 * SECOND),
+                                 .device = 1,
+                                 .width = 16});
+    while (tags.point(0, 0).writes == before && now < 5 * SECOND) {
+        now += MILLISECOND;
+        (void)run_engine(engine, clock, now);
+    }
+    ASSERT_EQ(host.ends.size(), 1U);
+    EXPECT_EQ(tags.point(0, 0).writes, before + 1);
+    EXPECT_EQ(tags.point(0, 0).value, 2);  // read after the write
+}
+
 // --- Orders across a reconnect (conformance test 41) ---------------------
 
 TEST(EngineOrders, AnOrderQueuedAcrossAReconnectRunsOnceAfterIt) {

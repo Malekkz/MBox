@@ -119,3 +119,14 @@ scada_target_defaults(scada-drv-test-support)
 add_executable(scada-drv-test drv_test_main.cpp)
 target_link_libraries(scada-drv-test PRIVATE scada-drv-test-support)
 scada_target_defaults(scada-drv-test)
+
+# The order path allocates nothing (DI 2.5, conformance test 3; D-180): a
+# program of its own, which replaces the global allocator to count. Not in
+# the sanitizer builds, whose runtime allocates on its own.
+if(NOT SCADA_SANITIZER)
+  scada_add_test(scada-driver-alloc-test KIND unit
+    SOURCES
+      engine_alloc_test.cpp
+      test_protocol.cpp
+    DEPENDS scada::driver)
+endif()
