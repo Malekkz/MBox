@@ -206,26 +206,33 @@ upper bounds: a queue file is replaced only after damage or removal.
 
 ### Start it
 
-`scada-tagd` creates the shared-memory tag database from the tag-set file of
-the active configuration version, `/var/lib/scada/conf/active/tag-set.json`
-(configuration schemas contract 13.2; the format is in
-`libs/scada-tag/README.md`). `scada-conf` writes that file when a version is
-committed (#102). Until `scada-conf` is installed, write a first version by
-hand, owned by root and readable by the group `scada` (`scada-conf` takes
-the store over when it is installed); it names users by number. The
-smallest one holds only `scada-tagd` itself, with its process owner:
+`scada-tagd` creates the shared-memory tag database from a tag-set file
+(the format is in `libs/scada-tag/README.md`). By default it reads the file
+of the active configuration version, `/var/lib/scada/conf/active/tag-set.json`
+(configuration schemas contract 13.2), which only `scada-conf` writes, when
+a version is committed (#102). Until `scada-conf` is installed there is no
+active version, so give `scada-tagd` an interim file outside the version
+store, named with `--tag-set` in a drop-in of its unit; #102 removes this
+step. The file names users by number. The smallest one holds only
+`scada-tagd` itself, with its process owner:
 
 ```
-install -d -m 2750 -o root -g scada /var/lib/scada/conf /var/lib/scada/conf/versions/1
-cat > /var/lib/scada/conf/versions/1/tag-set.json <<END
+install -d -m 2750 -o root -g scada /var/lib/scada/interim
+cat > /var/lib/scada/interim/tag-set.json <<END
 {"format": 1,
  "processes": [{"name": "tagd", "uid": $(id -u scada-tagd)}],
  "owners": [{"name": "tagd", "process": "tagd", "change_ring_capacity": 1024}],
  "queues": [], "tags": []}
 END
-chown root:scada /var/lib/scada/conf/versions/1/tag-set.json
-chmod 0640 /var/lib/scada/conf/versions/1/tag-set.json
-ln -sfn versions/1 /var/lib/scada/conf/active
+chown root:scada /var/lib/scada/interim/tag-set.json
+chmod 0640 /var/lib/scada/interim/tag-set.json
+mkdir -p /etc/systemd/system/scada-tagd.service.d
+cat > /etc/systemd/system/scada-tagd.service.d/interim-tag-set.conf <<END
+[Service]
+ExecStart=
+ExecStart=/usr/bin/scada-tagd --tag-set /var/lib/scada/interim/tag-set.json
+END
+systemctl daemon-reload
 systemctl start scada-tagd.service
 systemctl status scada-tagd.service
 ls -ln /dev/shm/scada /dev/shm/scada/current/
@@ -283,6 +290,7 @@ accounts to `scada` that are trusted that far (decision D-42).
 
 ```
 systemctl stop scada-hello.service scada-tagd.service
+rm -f /etc/systemd/system/scada-tagd.service.d/interim-tag-set.conf
 rm -rf /dev/shm/scada
 tar -tf scada-stage.tar | grep -v '/$' | sed 's|^\./|/|' | xargs rm -f
 rm -rf /etc/scada /var/lib/scada /usr/lib/scada /usr/share/scada
