@@ -11,6 +11,7 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -340,14 +341,25 @@ void AliveTable::keep_only(const std::function<bool(std::string_view)>& keep) {
 
 void AliveTable::see(std::string_view process, const RetainClockSample& sample,
                      bool tripped) {
+    const auto known = entries_.find(process);
+    if (tripped) {
+        // Decision D-171: a TRIPPED entry keeps its last stamp of a sight
+        // without TRIPPED, so that the age judged later is never younger
+        // than the time since the process last held no value restored BAD.
+        // A process seen only TRIPPED gets no entry: its values are judged
+        // on the age of their file.
+        if (known != entries_.end() && !known->second.tripped) {
+            known->second.tripped = true;
+            moved_ = true;
+        }
+        return;
+    }
     AliveEntry entry;
     entry.process = std::string(process);
     entry.stamp = {.written_time_ns = sample.realtime_ns,
                    .written_boottime_ns = sample.boottime_ns,
                    .boot_id = sample.boot_id,
                    .clock_synced = sample.clock_synced};
-    entry.tripped = tripped;
-    const auto known = entries_.find(process);
     if (known != entries_.end()) {
         if (known->second == entry) {
             return;

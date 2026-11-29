@@ -241,14 +241,6 @@ public:
                const RetainClockSample& sample = {},
                std::span<const std::string> alive = {});
 
-    // Decision D-171: before scada-tagd switches `current` away from the
-    // generation `generation` of the base directory `base_fd`, every
-    // process alive there is stamped now, and the alive file is written,
-    // waiting at most RETAIN_WAIT_LIMIT. The processes that restore in the
-    // new generation then read stamps of this moment.
-    void stamp_before_switch(int base_fd, std::uint64_t generation,
-                             CheckReport& report);
-
     // True if the alive file found at start was written in the boot
     // `boot`, not all zero (decision D-171: scada-tagd ran in this boot).
     [[nodiscard]] bool alive_file_of_boot(const BootId& boot) const noexcept {
@@ -359,6 +351,8 @@ private:
         // age bound that this keeper keeps on file (decision D-171).
         bool region_ready = false;
         bool tripped = false;
+        // The tags the last read found marked bad by the owner (`forget`).
+        std::set<std::string, std::less<>> forgotten;
         // The values the owner has not written since they were loaded or
         // restored, with the stamp of the file they came from (decision
         // D-59); a write of the owner removes the entry.
@@ -412,10 +406,19 @@ private:
     void keep_alive(std::int64_t now_mono_ns, const RetainClockSample& sample,
                     std::span<const std::string> alive);
     // The processes alive in a retired generation and not in `alive`,
-    // stamped with `sample` (decision D-171).
+    // stamped with `sample` once `retired_ready` (decision D-171).
     void stamp_retired(std::int64_t now_mono_ns,
                        const RetainClockSample& sample,
                        std::span<const std::string> alive);
+    // True if every owner with RETAIN tags of `process` in the current
+    // generation has a `tags` region the last read found ready; `tripped`
+    // if one of them holds a record restored BAD (decision D-171).
+    bool current_ready(std::string_view process, bool& tripped) const;
+    // True if every owner with RETAIN tags of `process` in the retired
+    // generation `watched` has its `tags` region there; `tripped` if one
+    // of them holds a record restored BAD under an age bound.
+    static bool retired_ready(const Watched& watched, std::string_view process,
+                              bool& tripped);
     // At a stop: the processes the last check found alive stamped with the
     // clocks now, and the alive file written (decision D-171); nothing if
     // `report` says the writer did not finish within its bound.
@@ -500,7 +503,13 @@ private:
     bool alive_failing_ = false;  // the last write failed and was reported
     std::uint64_t alive_failures_ = 0;
     // The processes the last check stamped, for the stamp at a stop.
-    std::vector<std::string> alive_last_check_;
+    // A process the last check stamped, and the retired generation it was
+    // alive in (nothing: the current one).
+    struct AliveSight {
+        std::string process;
+        std::optional<std::uint64_t> retired;
+    };
+    std::vector<AliveSight> alive_last_check_;
     std::uint32_t tagd_uid_ = 0;
     std::int64_t interval_ns_ = 0;
     std::int64_t checks_between_writes_ =

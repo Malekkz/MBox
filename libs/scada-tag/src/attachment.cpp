@@ -780,11 +780,9 @@ std::pair<JudgedBy, std::optional<std::int64_t>> Attachment::judged_age(
         ++alive_unusable_;
         return {JudgedBy::FILE, file_age};
     }
-    // TRIPPED: a value of this process was judged too old; a restart must
-    // not make it usable, so the age of the file decides.
-    if (alive_entry_->tripped) {
-        return {JudgedBy::FILE, file_age};
-    }
+    // TRIPPED needs nothing here: scada-tagd froze the stamp at the last
+    // sight of the process without a value restored BAD (decision D-171),
+    // so the age below is never younger than the time since then.
     const RetainStamp& stamp = alive_entry_->stamp;
     const bool same_boot =
         stamp.boot_id != BootId{} && stamp.boot_id == clock.boot_id;

@@ -456,12 +456,34 @@ TEST(AliveTableTest, AnEntryThatIsNotSeenAgainKeepsItsLastStamp) {
     EXPECT_EQ(find_alive(file, "web")->stamp.written_time_ns, EARLY);
 }
 
-TEST(AliveTableTest, TrippedIsTakenAtEverySight) {
+// Decision D-171: TRIPPED freezes the stamp at the last sight without it.
+TEST(AliveTableTest, ATrippedSightKeepsTheLastStampWithoutTripped) {
+    AliveTable table(PERIOD);
+    table.see("io", sample_at(EARLY), false);
+    table.submitted(0);
+    table.see("io", sample_at(LATE), true);
+    ASSERT_NE(table.find("io"), nullptr);
+    EXPECT_TRUE(table.find("io")->tripped);
+    EXPECT_EQ(table.find("io")->stamp.written_time_ns,
+              sample_at(EARLY).realtime_ns);
+    EXPECT_TRUE(table.moved());  // TRIPPED is new
+    table.submitted(1);
+    table.see("io", sample_at(LATEST), true);
+    EXPECT_EQ(table.find("io")->stamp.written_time_ns,
+              sample_at(EARLY).realtime_ns);
+    EXPECT_FALSE(table.moved());
+    // Seen without it again: stamped, TRIPPED gone.
+    table.see("io", sample_at(LATEST), false);
+    EXPECT_FALSE(table.find("io")->tripped);
+    EXPECT_EQ(table.find("io")->stamp.written_time_ns,
+              sample_at(LATEST).realtime_ns);
+}
+
+TEST(AliveTableTest, AProcessSeenOnlyTrippedGetsNoEntry) {
     AliveTable table(PERIOD);
     table.see("io", sample_at(EARLY), true);
-    EXPECT_TRUE(table.find("io")->tripped);
-    table.see("io", sample_at(LATE), false);
-    EXPECT_FALSE(table.find("io")->tripped);
+    EXPECT_EQ(table.find("io"), nullptr);
+    EXPECT_FALSE(table.moved());
 }
 
 TEST(AliveTableTest, AProcessInNoWatchedGenerationIsDropped) {

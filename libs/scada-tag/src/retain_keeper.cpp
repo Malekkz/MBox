@@ -555,6 +555,7 @@ bool RetainKeeper::read_owner(const Watched& watched,
         return false;
     }
     OwnerState& state = states_[owner.name];
+    state.forgotten.clear();
     // Restored values this keeper does not have as they are on file.
     std::vector<RetainedTag> restored_tags;
     std::vector<RecordCopy> restored_copies;
@@ -600,17 +601,20 @@ bool RetainKeeper::read_owner(const Watched& watched,
         note_restores(owner.name, restored_tags, restored_copies);
     }
     if (current) {
-        // Kept: what is still on file after the records were judged.
+        // Decision D-171: every record restored BAD that this read did not
+        // find marked bad by its owner, also one this keeper could not place
+        // yet (a look that could not read every file).
         state.region_ready = true;
         state.tripped =
             std::ranges::any_of(restored_bad, [&state](std::string_view name) {
-                return state.values.contains(name);
+                return !state.forgotten.contains(name);
             });
     }
     return true;
 }
 
 void RetainKeeper::forget(OwnerState& state, const RetainedTag& tag) {
+    state.forgotten.insert(tag.name);
     if (state.values.erase(tag.name) != 0) {
         state.dirty = true;
         state.urgent = state.urgent || tag.now;
@@ -1379,39 +1383,41 @@ void RetainKeeper::keep_alive(std::int64_t now_mono_ns,
                               const RetainClockSample& sample,
                               std::span<const std::string> alive) {
     alive_last_check_.clear();
-    // Decision D-171: a process is stamped only once every `tags` region of
-    // its owners with RETAIN tags is ready, so that the stamp of a process
-    // that is restoring cannot come before its restore read the file.
-    const auto ready = [this](std::string_view process, bool& tripped) {
-        tripped = false;
-        if (current_ == nullptr) {
-            return true;
-        }
-        const HeaderContents& contents = current_->header->contents();
-        for (const WatchedOwner& owner : current_->owners) {
-            if (owner.process_index >= contents.processes.size() ||
-                contents.processes[owner.process_index].name != process) {
-                continue;
-            }
-            const auto state = states_.find(owner.name);
-            if (state == states_.end() || !state->second.region_ready) {
-                return false;
-            }
-            tripped = tripped || state->second.tripped;
-        }
-        return true;
-    };
     for (const std::string& process : alive) {
         bool tripped = false;
-        if (ready(process, tripped)) {
+        if (current_ready(process, tripped)) {
             alive_.see(process, sample, tripped);
-            alive_last_check_.push_back(process);
+            alive_last_check_.push_back({process, std::nullopt});
         }
     }
     stamp_retired(now_mono_ns, sample, alive);
     if (!alive_pending_ && alive_.due(now_mono_ns)) {
         submit_alive(now_mono_ns);
     }
+}
+
+bool RetainKeeper::current_ready(std::string_view process,
+                                 bool& tripped) const {
+    // Decision D-171: a process is stamped only once every `tags` region of
+    // its owners with RETAIN tags is ready, so that the stamp of a process
+    // that is restoring cannot come before its restore read the file.
+    tripped = false;
+    if (current_ == nullptr) {
+        return true;
+    }
+    const HeaderContents& contents = current_->header->contents();
+    for (const WatchedOwner& owner : current_->owners) {
+        if (owner.process_index >= contents.processes.size() ||
+            contents.processes[owner.process_index].name != process) {
+            continue;
+        }
+        const auto state = states_.find(owner.name);
+        if (state == states_.end() || !state->second.region_ready) {
+            return false;
+        }
+        tripped = tripped || state->second.tripped;
+    }
+    return true;
 }
 
 void RetainKeeper::stamp_at_stop(std::int64_t now_mono_ns,
@@ -1421,9 +1427,24 @@ void RetainKeeper::stamp_at_stop(std::int64_t now_mono_ns,
         return;
     }
     const RetainClockSample sample = ops_.clock_now();
-    for (const std::string& process : alive_last_check_) {
-        const AliveEntry* known = alive_.find(process);
-        alive_.see(process, sample, known != nullptr && known->tripped);
+    // The processes the last check stamped, judged again on what the stop
+    // read: one that restarted since must not be stamped as it was then.
+    for (const AliveSight& sight : alive_last_check_) {
+        bool tripped = false;
+        bool ready = false;
+        if (!sight.retired.has_value()) {
+            ready = current_ready(sight.process, tripped);
+        } else {
+            const auto watched = std::ranges::find_if(
+                retired_, [&sight](const std::unique_ptr<Watched>& item) {
+                    return item->generation == *sight.retired;
+                });
+            ready = watched != retired_.end() &&
+                    retired_ready(**watched, sight.process, tripped);
+        }
+        if (ready) {
+            alive_.see(sight.process, sample, tripped);
+        }
     }
     submit_alive(now_mono_ns);
     wait_bounded(report);
@@ -1434,7 +1455,8 @@ void RetainKeeper::stamp_retired(std::int64_t now_mono_ns,
                                  const RetainClockSample& sample,
                                  std::span<const std::string> alive) {
     // A process still alive in a retired generation is alive (decision
-    // D-171); what its owners hold there is not judged, so TRIPPED stays.
+    // D-171), under the rule of the current one: stamped only once this
+    // run has found every `tags` region of its owners there.
     for (const std::unique_ptr<Watched>& watched : retired_) {
         for (WatchedProcess& process : watched->processes) {
             if (std::ranges::find(alive, process.region.process) !=
@@ -1444,12 +1466,52 @@ void RetainKeeper::stamp_retired(std::int64_t now_mono_ns,
                                       now_mono_ns) != DownReason::NONE) {
                 continue;
             }
-            const AliveEntry* known = alive_.find(process.region.process);
-            alive_.see(process.region.process, sample,
-                       known != nullptr && known->tripped);
-            alive_last_check_.push_back(process.region.process);
+            bool tripped = false;
+            if (!retired_ready(*watched, process.region.process, tripped)) {
+                continue;
+            }
+            alive_.see(process.region.process, sample, tripped);
+            alive_last_check_.push_back(
+                {process.region.process, watched->generation});
         }
     }
+}
+
+bool RetainKeeper::retired_ready(const Watched& watched,
+                                 std::string_view process, bool& tripped) {
+    tripped = false;
+    if (watched.header == nullptr || watched.peers == nullptr) {
+        return false;
+    }
+    const HeaderContents& contents = watched.header->contents();
+    for (const WatchedOwner& owner : watched.owners) {
+        if (owner.tags.empty() ||
+            owner.process_index >= contents.processes.size() ||
+            contents.processes[owner.process_index].name != process) {
+            continue;
+        }
+        const std::size_t slot = watched.peers->tags_slot(owner.index);
+        static_cast<void>(watched.peers->look_now(watched.dir_fd, slot));
+        const std::span<std::byte> tags = watched.peers->bytes(slot);
+        if (tags.empty()) {
+            return false;
+        }
+        // Not judged against the files as in the current generation: every
+        // record restored BAD there counts, the safe side.
+        for (const RetainedTag& tag : owner.tags) {
+            const std::size_t offset =
+                sizeof(RegionHeader) +
+                (std::size_t{tag.slot} * sizeof(TagRecord));
+            RecordCopy copy;
+            if (fits(tags.size(), offset, sizeof(TagRecord)) &&
+                read_record(shared_at<TagRecord>(tags, offset), copy) &&
+                copy.type == to_raw(tag.type) &&
+                bound_restore(copy, tag.type)) {
+                tripped = true;
+            }
+        }
+    }
+    return true;
 }
 
 void RetainKeeper::submit_alive(std::int64_t now_mono_ns) {
@@ -1496,34 +1558,6 @@ void RetainKeeper::note_alive_done(const RetainWriter::Done& done,
              {},
              {}});
     }
-}
-
-void RetainKeeper::stamp_before_switch(int base_fd, std::uint64_t generation,
-                                       CheckReport& report) {
-    if (!persists()) {
-        return;
-    }
-    const RetainClockSample sample = ops_.clock_now();
-    const std::int64_t now = ops_.now_mono_ns();
-    static_cast<void>(watch_retired(base_fd, generation, now));
-    const std::unique_ptr<Watched> watched = std::move(retired_.back());
-    retired_.pop_back();
-    for (WatchedProcess& process : watched->processes) {
-        if (process.probe.observe(watched->dir_fd, process.region,
-                                  process.heartbeat_timeout_ms,
-                                  now) == DownReason::NONE) {
-            const AliveEntry* known = alive_.find(process.region.process);
-            alive_.see(process.region.process, sample,
-                       known != nullptr && known->tripped);
-        }
-    }
-    // Not `submit_alive`: no generation is watched yet, and every entry is
-    // kept until the first check. Not counted as a hand-over either: the
-    // first check writes the file again, as after every start.
-    writer_->submit_alive(alive_.file(ops_.clock_now()));
-    alive_pending_ = true;
-    wait_bounded(report);
-    collect(now, report);
 }
 
 void RetainKeeper::flush(CheckReport& report) {

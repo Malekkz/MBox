@@ -1302,16 +1302,17 @@ TEST_F(RestoreWithAlive, ABootTimeLaterThanNowIsNotUsed) {
 
 // TRIPPED: a value of the process was judged too old; a restart does not
 // make it usable, however short.
-TEST_F(RestoreWithAlive, ATrippedProcessIsJudgedOnTheAgeOfItsFile) {
+// Decision D-171: scada-tagd froze a TRIPPED stamp; the library judges on
+// it like on any other.
+TEST_F(RestoreWithAlive, ATrippedEntryIsJudgedOnItsStamp) {
     write_values(ago_in_this_boot(2 * AN_HOUR));
     write_alive(ago_in_this_boot(TEN_SECONDS), true);
     start_host(retained_set());
     const Attached feeder = attached_now(AN_HOUR);
     ASSERT_NE(feeder, nullptr);
-    EXPECT_EQ(level_quality(*feeder), SCADA_QUALITY_BAD);
+    EXPECT_EQ(level_quality(*feeder), SCADA_QUALITY_UNCERTAIN);
     EXPECT_EQ(info_of(*feeder, "plant.level").judged_by,
-              SCADA_RETAIN_JUDGED_FILE);
-    // Not a bad case of the alive file: not counted.
+              SCADA_RETAIN_JUDGED_ALIVE);
     EXPECT_EQ(feeder->status().alive_unusable, 0U);
 }
 

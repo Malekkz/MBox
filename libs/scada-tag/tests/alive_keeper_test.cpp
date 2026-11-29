@@ -35,7 +35,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <ios>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -79,6 +81,17 @@ RetainClockSample at(std::int64_t later, bool synced = true) {
     return {.realtime_ns = REAL_START + later,
             .boottime_ns = BOOT0 + later,
             .boot_id = this_boot(),
+            .clock_synced = synced};
+}
+
+// The clocks `later` after REAL_START in a boot whose boot_id is all
+// `boot`.
+RetainClockSample in_boot(std::uint8_t boot, std::int64_t later, bool synced) {
+    BootId id{};
+    id.fill(boot);
+    return {.realtime_ns = REAL_START + later,
+            .boottime_ns = later,
+            .boot_id = id,
             .clock_synced = synced};
 }
 
@@ -252,6 +265,15 @@ protected:
             << detail;
     }
 
+    // An alive file of one entry, `process` seen alive at `stamp`.
+    void write_alive_entry(std::string_view process, const RetainStamp& stamp,
+                           bool tripped = false) const {
+        AliveFile file;
+        file.written = stamp;
+        file.entries = {{std::string(process), stamp, tripped}};
+        write_alive(file);
+    }
+
     // The values of io on file: plant.level, its file stamped `stamp`.
     void write_values(const RetainStamp& stamp) const {
         RetainFile file;
@@ -264,6 +286,18 @@ protected:
         std::string detail;
         ASSERT_TRUE(write_retain_file(directory.get(), "io", file, detail).ok())
             << detail;
+    }
+
+    // io's retain file, damaged in place: its check sum no longer fits.
+    void damage_values() const {
+        const std::filesystem::path file = retain_ / "io.bin";
+        const auto size = std::filesystem::file_size(file);
+        std::fstream bytes(file,
+                           std::ios::in | std::ios::out | std::ios::binary);
+        ASSERT_TRUE(bytes.good());
+        bytes.seekp(static_cast<std::streamoff>(size - 1));
+        bytes.put('\x5a');
+        ASSERT_TRUE(bytes.good());
     }
 
     // The `proc` region of `process` in generation 1, as a process killed
@@ -400,8 +434,9 @@ TEST_F(AliveKeeper, AProcessIsNotStampedWhileATagsRegionOfItsOwnersIsMissing) {
 
 TEST_F(AliveKeeper, TrippedIsSetWhileARegionHoldsAKeptBadRestore) {
     write_values(stamp_at(0));
+    write_alive_entry("io", stamp_at(0));
     start(retained_set());
-    // The file is two hours old and no alive entry: BAD under one hour.
+    // io was last seen alive two hours ago: BAD under one hour.
     const Attached feeder =
         attached("io", {{"plant.level", AN_HOUR}}, at(2 * AN_HOUR));
     ASSERT_NE(feeder, nullptr);
@@ -411,6 +446,8 @@ TEST_F(AliveKeeper, TrippedIsSetWhileARegionHoldsAKeptBadRestore) {
     AliveFile file = on_disk();
     ASSERT_NE(find_alive(file, "io"), nullptr);
     EXPECT_TRUE(find_alive(file, "io")->tripped);
+    // Frozen at the last sight without TRIPPED (decision D-171).
+    EXPECT_EQ(find_alive(file, "io")->stamp, stamp_at(0));
     // The owner writes the tag: no longer tripped once the period passed.
     std::uint32_t handle = SCADA_INVALID_HANDLE;
     ASSERT_EQ(feeder->resolve("plant.level", handle), SCADA_OK);
@@ -424,6 +461,7 @@ TEST_F(AliveKeeper, TrippedIsSetWhileARegionHoldsAKeptBadRestore) {
     file = on_disk();
     ASSERT_NE(find_alive(file, "io"), nullptr);
     EXPECT_FALSE(find_alive(file, "io")->tripped);
+    EXPECT_EQ(find_alive(file, "io")->stamp, stamp_at(2 * AN_HOUR + PERIOD));
 }
 
 // TRIPPED, then a short restart: the value judged too old stays BAD.
@@ -443,23 +481,129 @@ TEST_F(AliveKeeper, ATrippedValueStaysBadOverAShortRestart) {
     EXPECT_EQ(quality_of(*next, "plant.level"), SCADA_QUALITY_BAD);
 }
 
-TEST_F(AliveKeeper, AGenerationChangeStampsTheLiveProcessesBeforeTheSwitch) {
+// Review of PR 209, item 1: io restarts while scada-tagd is down and
+// restores BAD; scada-tagd then starts on a changed tag set. Nothing is
+// stamped at the switch, and io, still alive in the retired generation, is
+// stamped there only with TRIPPED: its stamp stays, so io restores BAD again
+// in the new generation.
+TEST_F(AliveKeeper, ARestoreBadBeforeAGenerationChangeStaysBadAfterIt) {
+    write_values(stamp_at(0));
     start(retained_set());
-    const Attached feeder = attached("io");
-    ASSERT_NE(feeder, nullptr);
-    static_cast<void>(round(scada::monotonic_ns(), at(1)));
+    {
+        const Attached feeder = attached("io");
+        ASSERT_NE(feeder, nullptr);
+        static_cast<void>(round(scada::monotonic_ns(), at(1)));
+    }
+    ASSERT_EQ(stamp_of("io"), stamp_at(1));
     stop_host();
-    ops().set_clock(at(AN_HOUR));
+    std::filesystem::remove(generation_dir() / tags_region_name("io"));
+    Attached restarted =
+        attached("io", {{"plant.level", AN_HOUR}}, at(2 * AN_HOUR));
+    ASSERT_NE(restarted, nullptr);
+    ASSERT_EQ(quality_of(*restarted, "plant.level"), SCADA_QUALITY_BAD);
+    ops().set_clock(at(2 * AN_HOUR));
     TagSet changed = retained_set();
     changed.tags.push_back(
         {.name = "plant.extra", .owner = "io", .type = TagType::BOOL});
     start(changed);
     ASSERT_EQ(host().generation(), 2U);
-    // On disk before any check of the new generation.
-    EXPECT_EQ(stamp_of("io"), stamp_at(AN_HOUR));
-    // The first check of the new scada-tagd still writes the file.
-    static_cast<void>(round(scada::monotonic_ns(), at(AN_HOUR + 1)));
-    EXPECT_EQ(stamp_of("tagd"), stamp_at(AN_HOUR + 1));
+    EXPECT_EQ(stamp_of("io"), stamp_at(1));  // nothing stamped at the switch
+    static_cast<void>(round(scada::monotonic_ns(), at(2 * AN_HOUR + 1)));
+    const AliveFile file = on_disk();
+    ASSERT_NE(find_alive(file, "io"), nullptr);
+    EXPECT_EQ(find_alive(file, "io")->stamp, stamp_at(1));
+    EXPECT_TRUE(find_alive(file, "io")->tripped);
+    EXPECT_EQ(stamp_of("tagd"), stamp_at(2 * AN_HOUR + 1));
+    restarted.reset();
+    const Attached moved =
+        attached("io", {{"plant.level", AN_HOUR}}, at(2 * AN_HOUR + 2));
+    ASSERT_NE(moved, nullptr);
+    EXPECT_EQ(quality_of(*moved, "plant.level"), SCADA_QUALITY_BAD);
+}
+
+// Review of PR 209, item 1, at a clean stop: io restarted since the last
+// check and restored BAD; the stop judges it again and does not stamp it
+// as the last check saw it.
+TEST_F(AliveKeeper, ACleanStopAfterARestoreBadDoesNotStampTheProcess) {
+    write_values(stamp_at(0));
+    start(retained_set());
+    {
+        const Attached feeder = attached("io");
+        ASSERT_NE(feeder, nullptr);
+        static_cast<void>(round(scada::monotonic_ns(), at(1)));
+    }
+    std::filesystem::remove(generation_dir() / tags_region_name("io"));
+    Attached restarted =
+        attached("io", {{"plant.level", AN_HOUR}}, at(2 * AN_HOUR));
+    ASSERT_NE(restarted, nullptr);
+    ASSERT_EQ(quality_of(*restarted, "plant.level"), SCADA_QUALITY_BAD);
+    ops().set_clock(at(2 * AN_HOUR));
+    static_cast<void>(host().flush_retained());
+    const AliveFile file = on_disk();
+    ASSERT_NE(find_alive(file, "io"), nullptr);
+    EXPECT_EQ(find_alive(file, "io")->stamp, stamp_at(1));
+    EXPECT_TRUE(find_alive(file, "io")->tripped);
+    stop_host();
+    TagSet changed = retained_set();
+    changed.tags.push_back(
+        {.name = "plant.extra", .owner = "io", .type = TagType::BOOL});
+    start(changed);
+    restarted.reset();
+    const Attached moved =
+        attached("io", {{"plant.level", AN_HOUR}}, at(2 * AN_HOUR + 2));
+    ASSERT_NE(moved, nullptr);
+    EXPECT_EQ(quality_of(*moved, "plant.level"), SCADA_QUALITY_BAD);
+}
+
+// Review of PR 209, item 2: after a boot without a synchronised clock, a
+// later boot with one judges the values on the stamp frozen before, not on
+// the age of their file.
+TEST_F(AliveKeeper, ABootWithoutASynchronisedClockFreezesTheStampForTheNext) {
+    write_values(stamp_at(-3 * AN_HOUR));  // a quiet owner: an old file
+    write_alive_entry("io", stamp_at(0));
+    constexpr std::uint8_t UNSYNCED_BOOT = 0x32;
+    constexpr std::uint8_t SYNCED_BOOT = 0x33;
+    constexpr std::int64_t TEN_MINUTES = 600 * A_SECOND;
+    ops().set_clock(in_boot(UNSYNCED_BOOT, A_SECOND, false));
+    start(retained_set());
+    {
+        const Attached feeder =
+            attached("io", {{"plant.level", AN_HOUR}},
+                     in_boot(UNSYNCED_BOOT, A_SECOND, false));
+        ASSERT_NE(feeder, nullptr);
+        ASSERT_EQ(quality_of(*feeder, "plant.level"), SCADA_QUALITY_BAD);
+        static_cast<void>(round(scada::monotonic_ns(),
+                                in_boot(UNSYNCED_BOOT, A_SECOND, false)));
+    }
+    const AliveFile file = on_disk();
+    ASSERT_NE(find_alive(file, "io"), nullptr);
+    EXPECT_EQ(find_alive(file, "io")->stamp, stamp_at(0));
+    EXPECT_TRUE(find_alive(file, "io")->tripped);
+    std::filesystem::remove(generation_dir() / tags_region_name("io"));
+    // Ten minutes after the last sight without TRIPPED, the file over three
+    // hours old: the frozen stamp decides.
+    const Attached next = attached("io", {{"plant.level", AN_HOUR}},
+                                   in_boot(SYNCED_BOOT, TEN_MINUTES, true));
+    ASSERT_NE(next, nullptr);
+    EXPECT_EQ(quality_of(*next, "plant.level"), SCADA_QUALITY_UNCERTAIN);
+}
+
+// Review of PR 209, item 3: a record restored BAD that the keeper cannot
+// place, because a retain file it looked at was damaged, counts as TRIPPED.
+TEST_F(AliveKeeper, ABadRestoreTheKeeperCannotPlaceCountsAsTripped) {
+    write_alive_entry("io", stamp_at(0));
+    start(retained_set());  // no file of io yet: the keeper has no value
+    write_values(stamp_at(0));
+    const Attached feeder =
+        attached("io", {{"plant.level", AN_HOUR}}, at(2 * AN_HOUR));
+    ASSERT_NE(feeder, nullptr);
+    ASSERT_EQ(quality_of(*feeder, "plant.level"), SCADA_QUALITY_BAD);
+    damage_values();
+    static_cast<void>(round(scada::monotonic_ns(), at(2 * AN_HOUR)));
+    const AliveFile file = on_disk();
+    ASSERT_NE(find_alive(file, "io"), nullptr);
+    EXPECT_TRUE(find_alive(file, "io")->tripped);
+    EXPECT_EQ(find_alive(file, "io")->stamp, stamp_at(0));
 }
 
 TEST_F(AliveKeeper, ACleanStopStampsTheLiveProcessesAfterTheOwnerFiles) {

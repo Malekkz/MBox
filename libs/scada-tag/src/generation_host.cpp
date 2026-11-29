@@ -851,12 +851,6 @@ Status GenerationHost::Impl::open_generation(
     if (!room.ok()) {
         return room;
     }
-    // Decision D-171: the processes alive in the generation `current` names
-    // now are stamped before it is switched, for their restores in the new
-    // one.
-    if (current.has_value()) {
-        keeper_->stamp_before_switch(base_.get(), *current, start_report_);
-    }
     Result<OpenGeneration> created = create_generation(
         base_.get(), highest.value() + 1, tag_set, resolved, tagd_uid_, detail);
     if (!created.ok()) {

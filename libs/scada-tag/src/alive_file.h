@@ -80,8 +80,10 @@ struct AliveEntry {
     // (contract 10.1), as a stamp: its age is the time since then.
     RetainStamp stamp;
     // A `tags` region of an owner of the process held a value restored BAD
-    // under an age bound at that check: the library then judges the values
-    // of that process on the age of their retain file only.
+    // under an age bound at a later check. The stamp is then frozen at the
+    // last check that saw the process alive without it (decision D-171), so
+    // that a restart judges the values on an age that is never younger than
+    // the time since then.
     bool tripped = false;
     friend bool operator==(const AliveEntry&, const AliveEntry&) = default;
 };
@@ -158,8 +160,10 @@ public:
     void keep_only(const std::function<bool(std::string_view)>& keep);
 
     // `process` was seen alive (contract 10.1) at a check that began with
-    // the clocks `sample`, with `tripped` as defined for AliveEntry. The
-    // entry moves; one that is never seen again keeps its last stamp.
+    // the clocks `sample`, with `tripped` as defined for AliveEntry. Not
+    // tripped: the entry takes `sample` and loses TRIPPED. Tripped: an entry
+    // keeps its stamp and gets TRIPPED, and a process with no entry gets
+    // none. An entry that is never seen again keeps its last stamp.
     void see(std::string_view process, const RetainClockSample& sample,
              bool tripped);
 
