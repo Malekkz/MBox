@@ -3378,20 +3378,6 @@ Decision: the first. A map of 8 entries or fewer, as most points are, is scanned
 Reason: the most time for the least change, with no check touched.
 Consequences: the 65,536-point test, median of three runs on x86-64: dev 7.77 s → 6.19 s, release 0.94 s → 0.86 s. Its tsan time is in the pull request. Tests `Node.FindGivesTheSameOnEitherSideOfTheScan` (maps of 1, 2, 6, 8, 9 and 16 keys) and `Node.KeysThatTypeAlikeAreTwoTexts`. Every test and corpus case gives the same output as before. The narrower view, in the merged-point and Modbus rules only, stays open on #192 if the tsan time does not leave clear headroom.
 
-## D-162: Configuration schemas 0.8: the `tagd` owner and the tag-set file format
-Date: 2026-11-29
-Phase / issue: 2, #101 (rulings on #136)
-Status: accepted (the product owner, on #136, 2026-11-29)
-
-Context: configuration schemas 0.7, 12.3, gave a process owner to "every process but `tagd`", yet 12.5 makes `sys.proc.tagd.config_id` and `sys.proc.tagd.config_state`, which `scada-conf` reads in the apply (13.5, G2), so no owner wrote them. Section 13.2 named `tag-set.json` but not its format, and D-26 called the JSON tag-set file of phase 1 temporary. Both points went to the product owner from #101.
-Decision:
-- `tagd` has its process owner, `tagd`, for `sys.proc.tagd.*`, as every process has; `scada-tagd` writes those tags and no other (12.3).
-- `tag-set.json` is in the tag-set file format of `libs/scada-tag/README.md`, the JSON format of phase 1 made permanent (13.2). This supersedes D-26's "temporary" and "phase 2 replaces it". The file `scada-tagd` reads by default, D-27's path, changes with slice 101c of #101.
-- Configuration schemas 0.7 becomes 0.8, with this migration note: `config_hash` changes for every tree, because the tag set gains the owner `tagd`; no unit runs a tag set of 0.7, so no generation is reused across the change.
-- The tag database contract (1.1) and the driver interface contract (0.7) need no change: neither says that `tagd` has no owner. Tag database section 6, "`scada-tagd` never writes a tag record of another owner", holds as before.
-Reason: the owner's rulings, as recommended on #136.
-Consequences: `has_process_owner` of stage 6 (#101, slice 101a) gives `tagd` its owner. `libs/scada-tag/README.md` no longer calls the file temporary; files written by hand stay as test input.
-## D-151: SHA-256 is public in `libscada-common`
 ## D-160: SHA-256 is public in `libscada-common`
 Date: 2026-11-29
 Phase / issue: 2, #101
@@ -3429,3 +3415,17 @@ Decision:
 - **Correction to D-124:** its "the expanded outputs file that #101 writes" names the wrong issue: the expanded files are #102's (contract 13.3; ruling Q2). #101 keeps the duty that `<output>.failsafe` follows `fail_safe_defaults` (#203), in slice 101b.
 Reason: the simplest reading of section 12 that keeps every refusal at a line a user can change, and never builds an owner or a queue for something the tree does not define.
 Consequences: tests `TagSetBuilder.*`, `UidLookup.*` and `ShortNames.*`; the corpus test checks that every tag set it builds passes `scada::tag::validate`. Peak memory of stage 6 on the limit trees is in the pull request. Open: a stage-5 code for a default task `normal` that `control/tasks.yaml` does not define is queued on #136; until then stage 6 refuses an internal tag that comes to it with CF-1011, as above. The example `drv-modbus.inverter-3f9a1c22` of 12.3 keeps 8 bytes of the channel name where C() keeps 6 (`invert-…`), which the contract's editor should correct.
+
+## D-162: Configuration schemas 0.8: the `tagd` owner and the tag-set file format
+Date: 2026-11-29
+Phase / issue: 2, #101 (rulings on #136)
+Status: accepted (the product owner, on #136, 2026-11-29)
+
+Context: configuration schemas 0.7, 12.3, gave a process owner to "every process but `tagd`", yet 12.5 makes `sys.proc.tagd.config_id` and `sys.proc.tagd.config_state`, which `scada-conf` reads in the apply (13.5, G2), so no owner wrote them. Section 13.2 named `tag-set.json` but not its format, and D-26 called the JSON tag-set file of phase 1 temporary. Both points went to the product owner from #101.
+Decision:
+- `tagd` has its process owner, `tagd`, for `sys.proc.tagd.*`, as every process has; `scada-tagd` writes those tags and no other (12.3).
+- `tag-set.json` is in the tag-set file format of `libs/scada-tag/README.md`, the JSON format of phase 1 made permanent (13.2). This supersedes D-26's "temporary" and "phase 2 replaces it". The file `scada-tagd` reads by default, D-27's path, changes with slice 101c of #101.
+- Configuration schemas 0.7 becomes 0.8, with this migration note: `config_hash` changes for every tree, because the tag set gains the owner `tagd`; no unit runs a tag set of 0.7, so no generation is reused across the change.
+- The tag database contract (1.1) and the driver interface contract (0.7) need no change: neither says that `tagd` has no owner. Tag database section 6, "`scada-tagd` never writes a tag record of another owner", holds as before.
+Reason: the owner's rulings, as recommended on #136.
+Consequences: `has_process_owner` of stage 6 (#101, slice 101a) gives `tagd` its owner. `libs/scada-tag/README.md` no longer calls the file temporary; files written by hand stay as test input.

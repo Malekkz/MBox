@@ -757,6 +757,42 @@ TEST(TagSetBuilder, AShortNameDependsOnItsOwnNameOnly) {
     EXPECT_EQ(owner_and_queue_names(renamed), expected);
 }
 
+// The hash of `hash`, in lower-case hexadecimal.
+std::string hex(const scada::tag::ConfigHash& hash) {
+    constexpr std::string_view DIGITS = "0123456789abcdef";
+    constexpr unsigned NIBBLE_BITS = 4;
+    constexpr unsigned NIBBLE_MASK = 0xF;
+    std::string text;
+    for (const std::uint8_t byte : hash) {
+        text.push_back(DIGITS.at(byte >> NIBBLE_BITS));
+        text.push_back(DIGITS.at(byte & NIBBLE_MASK));
+    }
+    return text;
+}
+
+// Acceptance 1 of #101: the hash of one tree on the unit of `unit_users`,
+// pinned. The tree has a channel name that S() shortens, both REALTIME
+// processes (`control` and `io`, 500 ms), a channel's own ring capacity, and
+// tags of every kind of 12.4. CI runs it on x86-64 and ARM64. Slice 101b
+// adds the generated tags of 12.5 and changes this value.
+TEST(TagSetBuilder, ThePinnedHash) {
+    Files files = base_tree();
+    files["drivers/modbus/field_inverters_north.yaml"] =
+        "channel: { name: field_inverters_north, type: tcp, host: "
+        "192.0.2.10, change_ring_capacity: 2048 }\n"
+        "devices:\n  - { name: ps2.m1, template: meter_t, unit_id: 1 }\n";
+    const Lines lines = built_lines(files);
+    EXPECT_EQ(starting_with(lines, "owner drv-modbus.field_"),
+              Lines{"owner drv-modbus.field_-f68d1b62 of drv-modbus ring "
+                    "2048"});
+    const std::optional<scada::tag::ConfigHash> hash = hash_of(files);
+    ASSERT_TRUE(hash.has_value());
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): asserted above
+    EXPECT_EQ(
+        hex(*hash),
+        "091405547fb1b88af1f142b9a917c9d31f894d487ad41140cab53d482342b513");
+}
+
 // The errors of `getpwnam_r` (D-161).
 TEST(UidLookup, TheErrorsOfTheUserDatabase) {
     const std::array<std::pair<int, LookupAnswer>, 10> answers = {{
