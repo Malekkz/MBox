@@ -881,16 +881,16 @@ TEST(TagSetBuilder, AManualTagsRetainNow) {
                              "data_plane: { heartbeat_check_ms: 401 }\n")),
               Lines{"system.yaml:3:35: error CF-1010: heartbeat_check_ms must "
                     "be at most 400 in a tag set with a retain_now tag"});
-    EXPECT_FALSE(
-        starting_with(built_lines(tree("",
-                                       "data_plane: { heartbeat_check_ms: "
-                                       "401 }\n")),
-                      "tag ps1.sp")
-            .empty());
+    // A manual tag has an area, whose authority tag is RETAIN_NOW (12.5):
+    // a tree with one is held to 400 ms whatever the manual tag says.
+    EXPECT_EQ(errors_on(tree("", "data_plane: { heartbeat_check_ms: 401 }\n")),
+              Lines{"system.yaml:3:35: error CF-1010: heartbeat_check_ms must "
+                    "be at most 400 in a tag set with a retain_now tag"});
 }
 
 // S7, S8: a channel without a device has no point, so no command queue of
-// its protocol, and no tag, so no owner; its process still has its own.
+// its protocol; it still has its own tags (12.5), so its owner. An owner
+// without tags is not made: the task `slow` of the base tree has none.
 TEST(TagSetBuilder, AChannelWithoutDevices) {
     const Lines lines = built_lines(
         {{"drivers/modbus/line1.yaml",
@@ -898,11 +898,14 @@ TEST(TagSetBuilder, AChannelWithoutDevices) {
           "  device: /dev/serial/by-path/platform-serial1\n  baud: 9600\n"
           "devices: []\n"}});
     EXPECT_EQ(starting_with(lines, "owner drv-modbus"),
-              Lines{"owner drv-modbus of drv-modbus ring 1024"});
+              (Lines{"owner drv-modbus of drv-modbus ring 1024",
+                     "owner drv-modbus.line1 of drv-modbus ring 1024"}));
+    EXPECT_EQ(starting_with(lines, "tag sys.drv.line1.").size(), 8U);
     EXPECT_TRUE(starting_with(lines, "queue cmd.").empty());
     EXPECT_TRUE(starting_with(lines, "queue result.").empty());
-    EXPECT_FALSE(starting_with(built_lines(base_tree()), "queue cmd.modbus.cmd")
-                     .empty());
+    const Lines base = built_lines(base_tree());
+    EXPECT_FALSE(starting_with(base, "queue cmd.modbus.cmd").empty());
+    EXPECT_TRUE(starting_with(base, "owner control.slow").empty());
 }
 
 // S9: each value type reaches the tag set as its tag type.
