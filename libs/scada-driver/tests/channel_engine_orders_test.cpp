@@ -321,6 +321,30 @@ TEST(EngineOrders, AListBetweenItsStepsIsInProgress) {
     EXPECT_FALSE(rig.engine.order_in_progress());
 }
 
+TEST(EngineOrders, AtTheStopOnlyTheStepsOfAListInProgressAreSent) {
+    // DI 10, the committee's MUST 5 on PR 214 (D-181): a list of two
+    // writes to unit 1, 1 s apart (its write interval), and unit 2 polled
+    // every 200 ms. The stop comes after the first write: the second is
+    // sent in its time, and nothing else, then nothing at all; an order
+    // queued and not started is not sent either.
+    Rig rig(2, 2, TransportKind::TCP, SECOND);
+    rig.start();
+    rig.engine.add_order(rig.order(1));
+    ASSERT_TRUE(rig.run_until_writes(1, 3 * SECOND));
+    rig.engine.add_order(rig.order(2, 1));
+    rig.engine.finish_started();
+    const std::size_t from = rig.bus.log().size();
+    rig.run_until(rig.clock.monotonic_ns() + 3 * SECOND);
+    const auto after = std::span(rig.bus.log()).subspan(from);
+    ASSERT_EQ(after.size(), 1U);
+    EXPECT_TRUE(after[0].write);
+    EXPECT_EQ(after[0].unit_id, 1U);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().ticket, 1U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_OK, Reason::NONE));
+    EXPECT_FALSE(rig.engine.order_in_progress());
+}
+
 TEST(EngineOrders, AListIsSentInOrderWithNothingBetweenItsWrites) {
     // 6.6, 8.5: three writes to one unit, no read of it between them; the
     // last send's time is the freshness reference (#104; D-180).

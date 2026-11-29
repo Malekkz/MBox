@@ -496,7 +496,15 @@ FailureTracker running_three() {
 
 TEST(Failure, ARestartChecksEveryRunningDeviceOfTheUnitAgain) {
     FailureTracker tracked = running_three();
+    const std::uint64_t first = tracked.epoch(FIRST);
+    const std::uint64_t second = tracked.epoch(SECOND_DEVICE);
+    const std::uint64_t other = tracked.epoch(OTHER_UNIT);
     tracked.restarted(FIRST, 10 * SECOND);
+    // The restart's epoch (D-181, the committee's SHOULD 6 on PR 214): an
+    // order check 8 passed before it is refused at execution.
+    EXPECT_EQ(tracked.epoch(FIRST), first + 1);
+    EXPECT_EQ(tracked.epoch(SECOND_DEVICE), second + 1);
+    EXPECT_EQ(tracked.epoch(OTHER_UNIT), other);
     EXPECT_EQ(tracked.state(FIRST), DeviceStatus::INITIALISING);
     EXPECT_TRUE(tracked.identity_pending(FIRST));
     EXPECT_EQ(tracked.identity_since_ns(FIRST), 10 * SECOND);

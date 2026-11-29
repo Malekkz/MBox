@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <thread>
 
@@ -25,6 +26,19 @@ namespace {
 bool readable(int descriptor) {
     pollfd entry{.fd = descriptor, .events = POLLIN, .revents = 0};
     return ::poll(&entry, 1, 0) == 1 && (entry.revents & POLLIN) != 0;
+}
+
+// The longest a test spins for the other thread (the committee's SHOULD
+// 11 on PR 214): a bound, not a wait for things; past it the test fails
+// instead of hanging.
+constexpr std::chrono::seconds SPIN_LIMIT{60};
+
+std::chrono::steady_clock::time_point spin_deadline() {
+    return std::chrono::steady_clock::now() + SPIN_LIMIT;
+}
+
+bool past(std::chrono::steady_clock::time_point deadline) {
+    return std::chrono::steady_clock::now() > deadline;
 }
 
 TEST(SpscRing, KeepsOrderAndRefusesWhenFull) {
@@ -64,8 +78,9 @@ TEST(SpscRing, TwoThreadsPassEveryRecordOnceInOrder) {
     // ring is full and empty often; the sanitizer runs see any race.
     constexpr std::uint64_t COUNT = 200'000;
     SpscRing<std::uint64_t> ring(4);
-    std::thread producer([&ring] {
-        for (std::uint64_t next = 1; next <= COUNT;) {
+    const auto deadline = spin_deadline();
+    std::thread producer([&ring, deadline] {
+        for (std::uint64_t next = 1; next <= COUNT && !past(deadline);) {
             if (ring.push(next)) {
                 ++next;
             } else {
@@ -75,15 +90,19 @@ TEST(SpscRing, TwoThreadsPassEveryRecordOnceInOrder) {
     });
     std::uint64_t expected = 1;
     std::uint64_t out = 0;
-    while (expected <= COUNT) {
+    bool in_order = true;
+    while (expected <= COUNT && in_order && !past(deadline)) {
         if (ring.pop(out)) {
-            ASSERT_EQ(out, expected);
+            in_order = out == expected;
             ++expected;
         } else {
             std::this_thread::yield();
         }
     }
     producer.join();
+    EXPECT_TRUE(in_order) << "record " << out << " for " << expected - 1;
+    EXPECT_EQ(expected, COUNT + 1)
+        << "not all within " << SPIN_LIMIT.count() << " s";
     EXPECT_FALSE(ring.pop(out));
 }
 
@@ -179,6 +198,80 @@ TEST(DeviceView, AStateAndItsEpochArePublishedAndReadTogether) {
     EXPECT_EQ(seen.epoch, 8U);
 }
 
+TEST(OrderLink, TheWorkerPublishesTheTrackersEpochWithItsState) {
+    // D-181, the committee's SHOULD 6 on PR 214: the epoch check 8 reads
+    // is the one the engine compares at execution, not a count of the
+    // publications. Two changes between two publications move it by two.
+    OrderLink link(1, 2);
+    FailureTracker failures(
+        {FailureTracker::Device{.unit_id = 1, .rules = {}},
+         FailureTracker::Device{.unit_id = 2, .rules = {}}});
+    failures.connected(0);  // INITIALISING
+    failures.lost();        // CONNECTING
+    publish_devices(link, failures, 2);
+    for (std::uint32_t device = 0; device < 2; ++device) {
+        const DeviceView::Seen seen = link.device(device).seen();
+        EXPECT_EQ(seen.state, DeviceStatus::CONNECTING);
+        EXPECT_EQ(seen.epoch, failures.epoch(device));
+        EXPECT_EQ(seen.epoch, 2U);
+    }
+    // At most `count`: a link of more devices than the channel keeps the
+    // rest as they were.
+    OrderLink wider(1, 3);
+    publish_devices(wider, failures, 2);
+    EXPECT_EQ(wider.device(2).epoch(), 0U);
+}
+
+TEST(OrderLink, AnOutcomeCarriesTheFirstAndTheLastSendsTimes) {
+    // D-181, SHOULD 7 on PR 214: the first send's time for the write
+    // limits, the last's for the freshness of the readback.
+    const OrderEnd end{.ticket = 9,
+                       .answer = Answer{.status = SCADA_RESULT_OK},
+                       .first_sent_ns = 100,
+                       .last_sent_ns = 250,
+                       .sent = true};
+    const Outcome outcome = outcome_of(end, 3, 4, 5);
+    EXPECT_EQ(outcome.ticket, 9U);
+    EXPECT_EQ(outcome.generation, 3U);
+    EXPECT_EQ(outcome.slot, 4U);
+    EXPECT_EQ(outcome.cell, 5U);
+    EXPECT_EQ(outcome.status, SCADA_RESULT_OK);
+    EXPECT_TRUE(outcome.sent);
+    EXPECT_EQ(outcome.sent_ns, 100);
+    EXPECT_EQ(outcome.last_sent_ns, 250);
+    const Outcome refused =
+        outcome_of(OrderEnd{.ticket = 2,
+                            .answer = Answer{.status = SCADA_RESULT_REJECTED,
+                                             .reason = Reason::BUSY,
+                                             .raw = 7}},
+                   0, 0, 0);
+    EXPECT_FALSE(refused.sent);
+    EXPECT_EQ(refused.reason, static_cast<std::uint16_t>(Reason::BUSY));
+    EXPECT_EQ(refused.raw, 7U);
+}
+
+TEST(OrderLink, ARefusalPostsNothingForAnOrderTheStopClaimed) {
+    // D-181, the committee's K1 on PR 214: a refusal claims first, so an
+    // order the stop answered is never answered twice.
+    OrderLink link(2, 1);
+    ASSERT_TRUE(link.open(-1).ok());
+    Order stopped{.ticket = 1};
+    Order refused{.ticket = 2};
+    ASSERT_TRUE(link.admit(stopped));
+    ASSERT_TRUE(link.admit(refused));
+    ASSERT_TRUE(link.stop_claim(stopped.cell, stopped.sequence));
+    EXPECT_FALSE(link.refuse(stopped, Reason::NOT_SUPPORTED));
+    EXPECT_TRUE(link.refuse(refused, Reason::NOT_SUPPORTED));
+    Outcome outcome{};
+    ASSERT_TRUE(link.take_outcome(outcome));
+    EXPECT_EQ(outcome.ticket, 2U);
+    EXPECT_FALSE(outcome.sent);
+    EXPECT_EQ(outcome.status, SCADA_RESULT_REJECTED);
+    EXPECT_EQ(outcome.reason,
+              static_cast<std::uint16_t>(Reason::NOT_SUPPORTED));
+    EXPECT_FALSE(link.take_outcome(outcome));
+}
+
 TEST(OrderLink, AnOrdersCellGoesToTheWorkerOrToTheStopNeverBoth) {
     // D-181 (the committee's Q3): the first claim wins; the other fails.
     OrderLink link(2, 1);
@@ -226,12 +319,18 @@ TEST(OrderLink, AnOrderOfACellsEarlierUseNeverClaimsALaterOne) {
 // the worker's, which a second thread makes.
 class ClaimRace {
 public:
-    explicit ClaimRace(int rounds) : rounds_(rounds), link_(1, 1) {}
+    explicit ClaimRace(int rounds)
+        : rounds_(rounds), link_(1, 1), deadline_(spin_deadline()) {}
 
-    // The worker: claims the order of each round once.
+    // The worker: claims the order of each round once; returns early when
+    // the other side gave up or the spin limit passed.
     void worker() {
         for (int seen = 1; seen <= rounds_; ++seen) {
             while (round_.load(std::memory_order_acquire) < seen) {
+                if (given_up_.load(std::memory_order_acquire) ||
+                    past(deadline_)) {
+                    return;
+                }
                 std::this_thread::yield();
             }
             const std::uint64_t packed =
@@ -257,6 +356,9 @@ public:
         stop_wins_ += stopped ? 1 : 0;
         // The worker's claim of this round, won or lost.
         while (!stopped && link_.holder(order.cell) != Claim::WORKER) {
+            if (past(deadline_)) {
+                return false;
+            }
             std::this_thread::yield();
         }
         // Frees the cell for the next round: the worker's outcome, or for
@@ -269,6 +371,10 @@ public:
     }
 
     [[nodiscard]] bool open() noexcept { return link_.open(-1).ok(); }
+    // The command thread's side stopped early: the worker returns.
+    void give_up() noexcept {
+        given_up_.store(true, std::memory_order_release);
+    }
     [[nodiscard]] int wins() const noexcept {
         return stop_wins_ + worker_wins_.load();
     }
@@ -282,6 +388,8 @@ private:
     std::atomic<int> round_{0};
     std::atomic<int> worker_wins_{0};
     int stop_wins_ = 0;
+    std::chrono::steady_clock::time_point deadline_;
+    std::atomic<bool> given_up_{false};
 };
 
 TEST(OrderLink, TheWorkerAndTheStopRaceAndExactlyOneWinsEachOrder) {
@@ -294,6 +402,9 @@ TEST(OrderLink, TheWorkerAndTheStopRaceAndExactlyOneWinsEachOrder) {
     bool all = true;
     for (int next = 1; next <= ROUNDS && all; ++next) {
         all = race.round(next);
+    }
+    if (!all) {
+        race.give_up();
     }
     worker.join();
     ASSERT_TRUE(all);

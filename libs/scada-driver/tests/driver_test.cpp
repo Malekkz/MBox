@@ -136,6 +136,17 @@ TEST(Driver, TheStopBudgetHoldsTheLongestWriteListAfterTheFixedPart) {
     EXPECT_EQ(stop_budget_ns(channel, protocol), STOP_BUDGET_NS);
 }
 
+TEST(Driver, TheStallLimitCountsTheWriteTimeOutsPerValuePart) {
+    // The committee's MUST 3 on 6b and SHOULD 8 on PR 214 (D-181): a write
+    // step's whole wait, `write_timeout_per_value` times the largest step
+    // of any list, is a wait of the worker's too.
+    const TestProtocol protocol;
+    CompiledChannel channel = with_list(2, 50);
+    channel.devices[1].failure.write_timeout_per_value_ns = 20 * MILLISECOND;
+    EXPECT_EQ(stall_limit_ns(channel, protocol),
+              3 * (SECOND + 50 * 20 * MILLISECOND + MIN_MARGIN_NS));
+}
+
 TEST(Driver, AListLongerThanARequestsLifetimeIsBoundedByIt) {
     // No step waits past its order's expiry (8.7), and no request lives
     // longer than 60 s; a time-out without end saturates first.
