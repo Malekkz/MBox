@@ -1,0 +1,5 @@
+tags:
+  - { name: ps1.sp, type: manual, value_type: float64, area: ps1 }
+  - { name: ps1.count, type: internal, value_type: int64, task: normal, retain: true, retain_now: true }
+  - { name: ps1.written, type: internal, value_type: bool }
+  - { name: ps1.double_flow, type: virtual, expr: "ps1.m1.flow * 2" }

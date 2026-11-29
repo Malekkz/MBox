@@ -1,0 +1,2 @@
+tasks:
+  fast: { period: 100ms, programs: [ps1_pump] }

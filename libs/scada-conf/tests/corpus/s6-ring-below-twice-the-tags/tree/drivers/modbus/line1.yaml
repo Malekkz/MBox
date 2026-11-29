@@ -1,0 +1,8 @@
+channel:
+  name: line1
+  type: rtu
+  device: /dev/serial/by-path/platform-serial1
+  baud: 9600
+  change_ring_capacity: 1024
+devices:
+  - { name: ps1.m1, template: meter_n, unit_id: 1 }

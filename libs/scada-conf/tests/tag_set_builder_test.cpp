@@ -1256,6 +1256,29 @@ TEST(TagSetBuilder, ADriverOfMoreThan126CommandQueuesIsCF1009) {
                     "126"});
 }
 
+// CF-1007 (101d, D-165): each driving task adds `events.control.<T>`,
+// `cmd.modbus.<T>` and `result.modbus.<T>` to the four queues of every tree
+// with a Modbus point, so 1,364 tasks are 4,096 queues and 1,365 are 4,099.
+// CF-1009 caps a driver at 126 command queues, so a tree that passes it has
+// at most 756 queues on the two protocols: CF-1007 never comes alone.
+TEST(TagSetBuilder, MoreThan4096QueuesIsCF1007) {
+    constexpr std::size_t AT_THE_LIMIT = 1364;
+    const auto has_cf1007 = [](const Lines& errors) {
+        return std::ranges::any_of(errors, [](const std::string& error) {
+            return error.find("CF-1007") != std::string::npos;
+        });
+    };
+    EXPECT_FALSE(has_cf1007(errors_on(driving_tasks(AT_THE_LIMIT))));
+    EXPECT_EQ(errors_on(driving_tasks(AT_THE_LIMIT + 1)),
+              (Lines{"drivers/modbus/line1.yaml:2:9: error CF-1009: driver "
+                     "drv-modbus consumes 1366 command queues, the limit is "
+                     "126",
+                     "system.yaml:1:1: error CF-1007: 4099 queues, the limit "
+                     "is 4096",
+                     "system.yaml:1:1: error CF-1008: 1374 owners, the limit "
+                     "is 1023"}));
+}
+
 // A tree of `tasks` tasks, each the owner of one internal tag.
 Files owning_tasks(std::size_t tasks) {
     std::string list = "tasks:\n";
@@ -1414,48 +1437,20 @@ TEST(TagSetBuilder, ThePinnedHash) {
         "02690b4ee209e5202cc17abeb890387a1e191f3aab954c1da69fe64aecf73bf5");
 }
 
-std::string_view kind_name(GeneratedKind kind) {
-    switch (kind) {
-        case GeneratedKind::PROCESS:
-            return "process";
-        case GeneratedKind::CHANNEL:
-            return "channel";
-        case GeneratedKind::TASK:
-            return "task";
-        case GeneratedKind::SCAN:
-            return "scan";
-    }
-    return "?";
-}
-
-// The map of generated names of `files` on the unit, one line per name:
-// `<name> <kind> <of>`, then ` on <protocol>` when it has one; and whether
-// it lists exactly the owners and queues.
+// The map of generated names of `files` on the unit, and whether it lists
+// exactly the owners and queues.
 std::pair<Lines, bool> name_lines(const Files& files) {
     const FixedUidLookup lookup(unit_users());
     const Result<Validation> validation =
         validated_with(files, Users::on_unit(lookup));
-    if (!validation.ok() || !validation.value().tag_set) {
+    if (!validation.ok()) {
+        return {{"not validated"}, false};
+    }
+    const std::optional<BuiltTagSet>& built = validation.value().tag_set;
+    if (!built) {
         return {{"no tag set"}, false};
     }
-    const BuiltTagSet& built = validation.value().tag_set.value();
-    Lines names;
-    std::set<std::string> listed;
-    for (const auto& [name, source] : built.names) {
-        names.push_back(name + " " + std::string(kind_name(source.kind)) + " " +
-                        source.of +
-                        (source.protocol.empty() ? std::string()
-                                                 : " on " + source.protocol));
-        listed.insert(name);
-    }
-    std::set<std::string> generated;
-    for (const scada::tag::OwnerDefinition& owner : built.tag_set.owners) {
-        generated.insert(owner.name);
-    }
-    for (const scada::tag::QueueDefinition& queue : built.tag_set.queues) {
-        generated.insert(queue.name);
-    }
-    return {names, listed == generated};
+    return {name_map_lines(*built), lists_every_generated_name(*built)};
 }
 
 // Conformance test 14: the map of generated names lists every owner and

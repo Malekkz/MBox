@@ -1,0 +1,7 @@
+program: ps1_pump
+blocks:
+  - id: run
+    type: digital_output
+    in: { value: true }
+    out: { done: ps1.written }
+    output: ps1.pump

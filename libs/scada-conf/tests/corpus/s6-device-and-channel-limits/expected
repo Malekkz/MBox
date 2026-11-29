@@ -1,0 +1,5 @@
+# Stage 6 (contract 10.10, conformance test 2): two devices and two
+# channels where limits.max_devices and limits.max_channels are 1 (CF-1002),
+# at each limit. Invented.
+system.yaml:4:16: CF-1002
+system.yaml:5:17: CF-1002

@@ -1,0 +1,3 @@
+program: p102
+blocks:
+  - { id: run, type: digital_output, in: { value: true }, output: ps1.o102 }

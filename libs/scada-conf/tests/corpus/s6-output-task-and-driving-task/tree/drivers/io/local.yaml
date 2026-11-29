@@ -1,0 +1,3 @@
+channel: { name: local, backend: gpio, chip: gpiochip0 }
+devices:
+  - { name: ps1.io, template: io_t }

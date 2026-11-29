@@ -1,0 +1,6 @@
+# Conformance test 13: s6-hash-base with its tags in two files of other
+# names, each entry's keys in another order, the output in a file of another
+# name and the tasks in another order: the same config_hash
+# (same-hash-as). Channel, template and program files are named after what
+# they hold, so they keep their names. Invented.
+outputs/station.yaml:2:103: CW-712

@@ -1,0 +1,3 @@
+# Stage 6: output ps1.pump names the task slow, but its program runs in
+# the task normal (CF-1011, D-163), at the output's task. Invented.
+outputs/ps1.yaml:2:130: CF-1011

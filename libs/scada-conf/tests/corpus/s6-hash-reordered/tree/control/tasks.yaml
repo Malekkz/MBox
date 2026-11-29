@@ -1,0 +1,3 @@
+tasks:
+  slow: { period: 1s }
+  normal: { programs: [ps1_pump], period: 100ms }

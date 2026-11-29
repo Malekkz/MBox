@@ -1,0 +1,3 @@
+outputs:
+  - { name: a.pump_n, area: a, kind: single, target: a.m2.run_cmd, no_feedback: true, interlocks: [], safe_state: off, task: normal }
+  - { name: a.pump_p, area: a, kind: single, target: a.m2.run_cmd2, no_feedback: true, interlocks: [], safe_state: off, task: pressure_control }

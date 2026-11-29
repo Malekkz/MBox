@@ -1,0 +1,6 @@
+program: a_pressure
+blocks:
+  - id: run
+    type: digital_output
+    in: { value: true }
+    output: a.pump_p

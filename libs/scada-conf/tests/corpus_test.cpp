@@ -12,13 +12,19 @@
 #include "scada/tag/tag_set.h"
 #include "tag_set_cases.h"
 
+#include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <optional>
+#include <set>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace scada::conf {
@@ -104,6 +110,7 @@ Outcome outcome_of(const fs::path& tree) {
 struct UnitOutcome {
     std::vector<std::string> tag_set;
     std::vector<std::string> config_hash;
+    std::vector<std::string> names;  // the map of generated names
 };
 
 UnitOutcome unit_outcome_of(const fs::path& tree) {
@@ -120,6 +127,9 @@ UnitOutcome unit_outcome_of(const fs::path& tree) {
         return got;
     }
     got.tag_set = tag_set_lines(built->tag_set);
+    got.names = name_map_lines(*built);
+    // Conformance test 14: the map lists every generated name.
+    EXPECT_TRUE(lists_every_generated_name(*built));
     if (const std::optional<scada::tag::ConfigHash>& hash =
             built->config_hash) {
         got.config_hash = {hex_of(*hash)};
@@ -127,11 +137,13 @@ UnitOutcome unit_outcome_of(const fs::path& tree) {
     return got;
 }
 
-// A valid case may pin its tag set and config_hash (tests 1 and 13).
+// A valid case may pin its tag set and config_hash (tests 1 and 13) and
+// its map of generated names (test 14).
 void check_tag_set_pins(const fs::path& dir) {
     const bool pins_tag_set = fs::is_regular_file(dir / "tag-set");
     const bool pins_hash = fs::is_regular_file(dir / "config-hash");
-    if (!pins_tag_set && !pins_hash) {
+    const bool pins_names = fs::is_regular_file(dir / "names");
+    if (!pins_tag_set && !pins_hash && !pins_names) {
         return;
     }
     const UnitOutcome unit = unit_outcome_of(dir / "tree");
@@ -140,6 +152,119 @@ void check_tag_set_pins(const fs::path& dir) {
     }
     if (pins_hash) {
         EXPECT_EQ(unit.config_hash, expected_lines(dir / "config-hash"));
+    }
+    if (pins_names) {
+        EXPECT_EQ(unit.names, expected_lines(dir / "names"));
+    }
+}
+
+// The lines of `dir`'s `relation` file, or none if it has no such file.
+// Its first line names another case; lines that start with `#` are
+// comments.
+std::vector<std::string> relation_lines(const fs::path& dir,
+                                        std::string_view relation) {
+    const fs::path file = dir / relation;
+    if (!fs::is_regular_file(file)) {
+        return {};
+    }
+    std::vector<std::string> lines = expected_lines(file);
+    if (lines.empty()) {
+        ADD_FAILURE() << file << " must name a case";
+        return {};
+    }
+    if (!fs::is_directory(dir.parent_path() / lines.front() / "tree")) {
+        ADD_FAILURE() << "no case " << lines.front();
+        return {};
+    }
+    return lines;
+}
+
+// The other case that `dir`'s `relation` file names, which holds that name
+// only, or nothing if `dir` has no such file.
+std::optional<fs::path> related_case(const fs::path& dir,
+                                     std::string_view relation) {
+    const std::vector<std::string> lines = relation_lines(dir, relation);
+    if (lines.empty()) {
+        return std::nullopt;
+    }
+    EXPECT_EQ(lines.size(), 1U) << dir / relation << " must name one case";
+    return dir.parent_path() / lines.front();
+}
+
+// Conformance test 13: a case may say that its `config_hash` on the
+// corpus's unit equals another case's (`same-hash-as`) or differs from it
+// (`other-hash-than`). Both hashes are computed, so the relation holds even
+// if a pin is changed.
+void check_hash_relation(const fs::path& dir, std::string_view relation,
+                         bool same) {
+    const std::optional<fs::path> other = related_case(dir, relation);
+    if (!other) {
+        return;
+    }
+    const std::vector<std::string> mine =
+        unit_outcome_of(dir / "tree").config_hash;
+    const std::vector<std::string> theirs =
+        unit_outcome_of(*other / "tree").config_hash;
+    EXPECT_EQ(mine.size(), 1U) << "no config_hash";
+    EXPECT_EQ(theirs.size(), 1U) << "no config_hash of " << *other;
+    if (same) {
+        EXPECT_EQ(mine, theirs) << "a hash other than " << *other << "'s";
+    } else {
+        EXPECT_NE(mine, theirs) << "the hash of " << *other;
+    }
+}
+
+void check_hash_relations(const fs::path& dir) {
+    check_hash_relation(dir, "same-hash-as", true);
+    check_hash_relation(dir, "other-hash-than", false);
+}
+
+// The lines of `names` whose name, the first word, is not in `changed`.
+std::vector<std::string> names_except(const std::vector<std::string>& names,
+                                      const std::set<std::string>& changed) {
+    std::vector<std::string> kept;
+    for (const std::string& line : names) {
+        if (!changed.contains(line.substr(0, line.find(' ')))) {
+            kept.push_back(line);
+        }
+    }
+    return kept;
+}
+
+// The line of `name` in the map `names`, or nothing.
+std::optional<std::string> line_of(const std::vector<std::string>& names,
+                                   const std::string& name) {
+    for (const std::string& line : names) {
+        if (line.substr(0, line.find(' ')) == name) {
+            return line;
+        }
+    }
+    return std::nullopt;
+}
+
+// Conformance test 14: a case may say, in `same-names-as`, that its map of
+// generated names is another case's but for the names listed after that
+// case's name, those of the channel or task it adds, removes or renames.
+// Every other owner and queue name, and what it stands for, is unchanged,
+// and every listed name does change (is in one map only, or stands for
+// something else), so that the list cannot outgrow the change.
+void check_names_relation(const fs::path& dir) {
+    const std::vector<std::string> lines = relation_lines(dir, "same-names-as");
+    if (lines.empty()) {
+        return;
+    }
+    const std::set<std::string> changed(std::next(lines.begin()), lines.end());
+    const std::vector<std::string> all_mine =
+        unit_outcome_of(dir / "tree").names;
+    const std::vector<std::string> all_theirs =
+        unit_outcome_of(dir.parent_path() / lines.front() / "tree").names;
+    EXPECT_FALSE(all_mine.empty()) << "no map of generated names";
+    EXPECT_EQ(names_except(all_mine, changed),
+              names_except(all_theirs, changed))
+        << "names other than those of " << lines.front();
+    for (const std::string& name : changed) {
+        EXPECT_NE(line_of(all_mine, name), line_of(all_theirs, name))
+            << name << " is listed but does not change";
     }
 }
 
@@ -151,6 +276,50 @@ void check_case(const fs::path& dir) {
         EXPECT_EQ(got.points, expected_lines(dir / "expanded"));
     }
     check_tag_set_pins(dir);
+    check_hash_relations(dir);
+    check_names_relation(dir);
+}
+
+// The failures that checking the case `dir` gives, caught.
+std::vector<std::string> failures_of(const fs::path& dir) {
+    ::testing::TestPartResultArray results;
+    {
+        const ::testing::ScopedFakeTestPartResultReporter reporter(
+            ::testing::ScopedFakeTestPartResultReporter::
+                INTERCEPT_ONLY_CURRENT_THREAD,
+            &results);
+        check_case(dir);
+    }
+    std::vector<std::string> failures;
+    failures.reserve(static_cast<std::size_t>(results.size()));
+    for (int i = 0; i < results.size(); ++i) {
+        failures.emplace_back(results.GetTestPartResult(i).message());
+    }
+    return failures;
+}
+
+// The runner itself: each kind of relation and pin that a case can get
+// wrong fails the run (corpus_broken/, which the corpus run does not read).
+TEST(Corpus, ABrokenRelationOrPinFailsTheRun) {
+    const fs::path broken(SCADA_CONF_CORPUS_BROKEN_DIR);
+    EXPECT_TRUE(failures_of(broken / "base").empty());
+    for (const auto& [name, message] :
+         std::vector<std::pair<std::string, std::string>>{
+             {"same-hash-broken", "a hash other than"},
+             {"other-hash-broken", "the hash of"},
+             {"same-names-unlisted", "names other than those of"},
+             {"same-names-stale", "is listed but does not change"},
+             {"names-pin-wrong", "unit.names"},
+             {"relation-to-missing", "no case no-such-case"}}) {
+        SCOPED_TRACE(name);
+        const std::vector<std::string> failures = failures_of(broken / name);
+        EXPECT_TRUE(std::ranges::any_of(failures,
+                                        [&message](const std::string& failure) {
+                                            return failure.find(message) !=
+                                                   std::string::npos;
+                                        }))
+            << "no failure with '" << message << "'";
+    }
 }
 
 TEST(Corpus, EveryCaseGivesItsExpectedDiagnostics) {

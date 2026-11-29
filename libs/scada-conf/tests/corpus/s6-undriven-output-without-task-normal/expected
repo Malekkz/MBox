@@ -1,0 +1,4 @@
+# Stage 6: output ps1.lamp is driven by no program and names no task, so
+# its AUTO request falls to the task normal, which control/tasks.yaml does
+# not define (CF-1011, D-163), at the output. Invented.
+outputs/ps1.yaml:3:13: CF-1011

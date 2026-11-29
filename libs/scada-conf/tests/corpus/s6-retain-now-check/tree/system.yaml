@@ -1,0 +1,4 @@
+unit: { id: site-0042, name: Test unit }
+time: { timezone: Etc/UTC, sync: { mode: none } }
+data_plane:
+  heartbeat_check_ms: 401

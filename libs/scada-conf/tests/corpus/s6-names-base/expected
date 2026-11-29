@@ -1,0 +1,10 @@
+# Stage 6, conformance test 14: two Modbus channels and two tasks, one
+# name of each kept whole by C() and T() (line1, normal) and one shortened
+# with its hash (field_inverters_north, pressure_control). Its tag set pins
+# those names, and its names file the map of generated names (12.3), which
+# the runner checks lists every owner and queue. Invented.
+# Each task's program drives an output, so each task has command, result
+# and event queues named with its short name. The outputs have no
+# interlock (CW-712).
+outputs/a.yaml:2:99: CW-712
+outputs/a.yaml:3:100: CW-712

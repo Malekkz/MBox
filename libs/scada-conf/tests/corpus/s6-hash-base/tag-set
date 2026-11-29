@@ -1,0 +1,124 @@
+heartbeat_check_ms 250
+owner alarm of alarm ring 1024
+owner api of api ring 1024
+owner audit of audit ring 1024
+owner cmd of cmd ring 1024
+owner control of control ring 1024
+owner control.normal of control ring 1024
+owner drv-modbus of drv-modbus ring 1024
+owner drv-modbus.line1 of drv-modbus ring 1024
+owner hist of hist ring 1024
+owner io of io ring 1024
+owner io.scan of io ring 1024
+owner tagd of tagd ring 1024
+process alarm uid 903 timeout 3000
+process api uid 905 timeout 3000
+process audit uid 906 timeout 3000
+process cmd uid 902 timeout 3000
+process control uid 901 timeout 500 realtime
+process drv-modbus uid 908 timeout 3000
+process hist uid 904 timeout 3000
+process io uid 907 timeout 500 realtime
+process tagd uid 900 timeout 3000
+queue cmd.io.cmd cmd -> io 1024
+queue cmd.modbus.cmd cmd -> drv-modbus 1024
+queue cmd.modbus.normal control -> drv-modbus 1024
+queue events.alarm alarm -> audit 1024
+queue events.cmd cmd -> audit 1024
+queue events.control.normal control -> audit 1024
+queue result.io.cmd io -> cmd 1024
+queue result.modbus.cmd drv-modbus -> cmd 1024
+queue result.modbus.normal drv-modbus -> control 1024
+tag ps1.count control.normal int64 retain retain_now
+tag ps1.double_flow control.normal int64
+tag ps1.io.lamp io.scan bool
+tag ps1.m1.flow drv-modbus.line1 int64
+tag ps1.m1.run drv-modbus.line1 bool
+tag ps1.m1.run_cmd drv-modbus.line1 bool retain writable
+tag ps1.m1.trip drv-modbus.line1 bool retain
+tag ps1.pump.failsafe drv-modbus.line1 int64
+tag ps1.pump.mode cmd int64 retain retain_now
+tag ps1.pump.req_auto control.normal bool
+tag ps1.pump.req_manual cmd bool retain
+tag ps1.pump.status cmd int64
+tag ps1.sp cmd float64 retain
+tag ps1.written control.normal bool
+tag sys.area.ps1.authority cmd int64 retain retain_now
+tag sys.dev.ps1.io.errors io.scan uint64
+tag sys.dev.ps1.io.exceptions io.scan uint64
+tag sys.dev.ps1.io.invalid io.scan uint64
+tag sys.dev.ps1.io.last_command_stage io.scan int64
+tag sys.dev.ps1.io.last_ok_time io.scan int64
+tag sys.dev.ps1.io.last_status io.scan int64
+tag sys.dev.ps1.io.pacing_limited io.scan bool
+tag sys.dev.ps1.io.points_absent io.scan uint64
+tag sys.dev.ps1.io.refusals io.scan uint64
+tag sys.dev.ps1.io.requests io.scan uint64
+tag sys.dev.ps1.io.requests_per_scan io.scan uint64
+tag sys.dev.ps1.io.response_ms io.scan float64
+tag sys.dev.ps1.io.restarts io.scan uint64
+tag sys.dev.ps1.io.selections_lost io.scan uint64
+tag sys.dev.ps1.io.sentinels io.scan uint64
+tag sys.dev.ps1.io.state io.scan int64
+tag sys.dev.ps1.io.timeouts io.scan uint64
+tag sys.dev.ps1.m1.errors drv-modbus.line1 uint64
+tag sys.dev.ps1.m1.exceptions drv-modbus.line1 uint64
+tag sys.dev.ps1.m1.invalid drv-modbus.line1 uint64
+tag sys.dev.ps1.m1.last_command_stage drv-modbus.line1 int64
+tag sys.dev.ps1.m1.last_ok_time drv-modbus.line1 int64
+tag sys.dev.ps1.m1.last_status drv-modbus.line1 int64
+tag sys.dev.ps1.m1.pacing_limited drv-modbus.line1 bool
+tag sys.dev.ps1.m1.points_absent drv-modbus.line1 uint64
+tag sys.dev.ps1.m1.refusals drv-modbus.line1 uint64
+tag sys.dev.ps1.m1.requests drv-modbus.line1 uint64
+tag sys.dev.ps1.m1.requests_per_scan drv-modbus.line1 uint64
+tag sys.dev.ps1.m1.response_ms drv-modbus.line1 float64
+tag sys.dev.ps1.m1.restarts drv-modbus.line1 uint64
+tag sys.dev.ps1.m1.selections_lost drv-modbus.line1 uint64
+tag sys.dev.ps1.m1.sentinels drv-modbus.line1 uint64
+tag sys.dev.ps1.m1.state drv-modbus.line1 int64
+tag sys.dev.ps1.m1.timeouts drv-modbus.line1 uint64
+tag sys.drv.line1.connects drv-modbus.line1 uint64
+tag sys.drv.line1.period.fast drv-modbus.line1 float64
+tag sys.drv.line1.period.normal drv-modbus.line1 float64
+tag sys.drv.line1.period.slow drv-modbus.line1 float64
+tag sys.drv.line1.refused_connects drv-modbus.line1 uint64
+tag sys.drv.line1.requests_per_s drv-modbus.line1 float64
+tag sys.drv.line1.secured drv-modbus.line1 bool
+tag sys.drv.line1.state drv-modbus.line1 int64
+tag sys.drv.local.connects io.scan uint64
+tag sys.drv.local.period.fast io.scan float64
+tag sys.drv.local.period.normal io.scan float64
+tag sys.drv.local.period.slow io.scan float64
+tag sys.drv.local.refused_connects io.scan uint64
+tag sys.drv.local.requests_per_s io.scan float64
+tag sys.drv.local.secured io.scan bool
+tag sys.drv.local.state io.scan int64
+tag sys.proc.alarm.config_id alarm uint64
+tag sys.proc.alarm.config_state alarm int64
+tag sys.proc.api.config_id api uint64
+tag sys.proc.api.config_state api int64
+tag sys.proc.audit.config_id audit uint64
+tag sys.proc.audit.config_state audit int64
+tag sys.proc.cmd.config_id cmd uint64
+tag sys.proc.cmd.config_state cmd int64
+tag sys.proc.control.config_id control uint64
+tag sys.proc.control.config_state control int64
+tag sys.proc.drv-modbus.answers_dropped drv-modbus uint64
+tag sys.proc.drv-modbus.config_id drv-modbus uint64
+tag sys.proc.drv-modbus.config_state drv-modbus int64
+tag sys.proc.drv-modbus.log_dropped drv-modbus uint64
+tag sys.proc.drv-modbus.realtime drv-modbus bool
+tag sys.proc.drv-modbus.safe_unjournalled drv-modbus uint64
+tag sys.proc.drv-modbus.stale_outcomes drv-modbus uint64
+tag sys.proc.hist.config_id hist uint64
+tag sys.proc.hist.config_state hist int64
+tag sys.proc.io.answers_dropped io uint64
+tag sys.proc.io.config_id io uint64
+tag sys.proc.io.config_state io int64
+tag sys.proc.io.log_dropped io uint64
+tag sys.proc.io.realtime io bool
+tag sys.proc.io.safe_unjournalled io uint64
+tag sys.proc.io.stale_outcomes io uint64
+tag sys.proc.tagd.config_id tagd uint64
+tag sys.proc.tagd.config_state tagd int64

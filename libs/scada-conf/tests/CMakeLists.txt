@@ -46,7 +46,8 @@ scada_add_test(scada-conf-corpus-test KIND unit
   SOURCES corpus_test.cpp
   DEPENDS scada::conf scada::test-support)
 target_compile_definitions(scada-conf-corpus-test PRIVATE
-  "SCADA_CONF_CORPUS_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/corpus\"")
+  "SCADA_CONF_CORPUS_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/corpus\""
+  "SCADA_CONF_CORPUS_BROKEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/corpus_broken\"")
 # tag_set_cases.h: the fixed uid table and the text form of a tag set.
 target_include_directories(scada-conf-corpus-test
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")

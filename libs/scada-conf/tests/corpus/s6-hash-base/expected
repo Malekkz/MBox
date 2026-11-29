@@ -1,0 +1,5 @@
+# Stage 6, conformance test 13: the base of the hash cases, the tree of
+# the unit tests of stage 6 (tag_set_builder_test.cpp, base_tree): a Modbus
+# meter, an io lamp, an output, a program and four tags. Its tag set and
+# config_hash on the corpus's unit are pinned. Invented.
+outputs/ps1.yaml:2:103: CW-712

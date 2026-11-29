@@ -1,0 +1,12 @@
+template: meter_t
+protocol: modbus
+bit_order: lsb0
+points:
+  - { name: flow, address: { table: holding, register: 1, type: uint16 } }
+  - { name: run_cmd, address: { table: coil, register: 2 }, access: rw, storage: volatile, retain: true }
+  - { name: run_cmd2, address: { table: coil, register: 4 }, access: rw, storage: volatile }
+  - { name: run_cmd3, address: { table: coil, register: 5 }, access: rw, storage: volatile }
+  - name: status
+    address: { table: holding, register: 3, type: uint16 }
+    tag: false
+    bits: { 0: run, 1: { name: trip, retain: true } }

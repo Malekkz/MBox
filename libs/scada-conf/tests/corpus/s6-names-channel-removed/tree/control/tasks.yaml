@@ -1,0 +1,3 @@
+tasks:
+  normal: { period: 100ms, programs: [a_normal] }
+  pressure_control: { period: 1s, programs: [a_pressure] }

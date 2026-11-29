@@ -1,0 +1,11 @@
+channel:
+  name: line1
+  type: rtu
+  device: /dev/serial/by-path/platform-serial1
+  baud: 9600
+  poll_groups:
+    fast:   { period: 200ms, priority: 1 }
+    normal: { period: 1s,    priority: 2 }
+    slow:   { period: 10s,   priority: 3 }
+devices:
+  - { name: ps1.m1, template: meter_t, unit_id: 1 }
