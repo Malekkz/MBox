@@ -97,6 +97,11 @@ std::span<const NodeId> Document::items(NodeId node) const noexcept {
     return std::span<const NodeId>(items_).subspan(found.first, found.count);
 }
 
+namespace {
+// Up to this many entries a map is scanned rather than searched (#192).
+constexpr std::size_t SCAN_ENTRIES = 8;
+}  // namespace
+
 std::optional<NodeId> Document::find(NodeId map,
                                      std::string_view key) const noexcept {
     const Record& found = record(map);
@@ -104,6 +109,20 @@ std::optional<NodeId> Document::find(NodeId map,
         return std::nullopt;
     }
     const std::span<const Entry> all = entries(map);
+    // A small map, as most points are, is scanned: fewer steps than the
+    // search through the sorted index below (#192). Keys are distinct.
+    if (all.size() <= SCAN_ENTRIES) {
+        for (const Entry& entry : all) {
+            const Record& key_record = nodes_[entry.key];
+            if (key_record.kind == NodeKind::SCALAR &&
+                key_record.count == key.size() &&
+                std::string_view(text_).substr(key_record.first,
+                                               key_record.count) == key) {
+                return entry.value;
+            }
+        }
+        return std::nullopt;
+    }
     const std::span<const std::uint32_t> order =
         std::span<const std::uint32_t>(sorted_).subspan(found.first,
                                                         found.count);
@@ -303,13 +322,18 @@ Status DocumentBuilder::end(NodeKind kind) {
                 Entry{.key = children[2 * i], .value = children[(2 * i) + 1]});
             document_.sorted_.push_back(static_cast<std::uint32_t>(i));
         }
-        const std::span<const Entry> entries =
-            std::span<const Entry>(document_.entries_).subspan(first, count);
-        std::ranges::sort(
-            std::span<std::uint32_t>(document_.sorted_).subspan(first, count),
-            {}, [this, entries](std::uint32_t index) {
-                return document_.text(entries[index].key);
-            });
+        // A small map is scanned by find, not searched: its index is left
+        // in entry order, unsorted (#192).
+        if (count > SCAN_ENTRIES) {
+            const std::span<const Entry> entries =
+                std::span<const Entry>(document_.entries_)
+                    .subspan(first, count);
+            std::ranges::sort(std::span<std::uint32_t>(document_.sorted_)
+                                  .subspan(first, count),
+                              {}, [this, entries](std::uint32_t index) {
+                                  return document_.text(entries[index].key);
+                              });
+        }
     }
     pending_.resize(frame.first_pending);
     open_.pop_back();
