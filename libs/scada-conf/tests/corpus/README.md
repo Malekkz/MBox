@@ -28,7 +28,7 @@ set (#101): one tree per code of 10.10 that a tree in git can give (test 2),
 the `s6-hash-` cases and `s6-ring-sizes` (test 13), and the `s6-names-`
 cases (test 14). The codes of stage 6 that need the unit's user database
 (CF-1005) or a test hook (CF-1004, CF-1006), and CF-1007, which a tree only
-reaches with 1,365 programs and beside CF-1008 and CF-1009, are unit tests in
+reaches past CF-1009 (126 command queues a driver), are unit tests in
 `../tag_set_builder_test.cpp` (decision D-165).
 
 Cases that git cannot hold (a symbolic link, a FIFO, a socket, a file of

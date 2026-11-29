@@ -1259,8 +1259,8 @@ TEST(TagSetBuilder, ADriverOfMoreThan126CommandQueuesIsCF1009) {
 // CF-1007 (101d, D-165): each driving task adds `events.control.<T>`,
 // `cmd.modbus.<T>` and `result.modbus.<T>` to the four queues of every tree
 // with a Modbus point, so 1,364 tasks are 4,096 queues and 1,365 are 4,099.
-// No tree gets there without passing the owner and command-queue limits
-// first: CF-1007 never comes alone.
+// CF-1009 caps a driver at 126 command queues, so a tree that passes it has
+// at most 756 queues on the two protocols: CF-1007 never comes alone.
 TEST(TagSetBuilder, MoreThan4096QueuesIsCF1007) {
     constexpr std::size_t AT_THE_LIMIT = 1364;
     const auto has_cf1007 = [](const Lines& errors) {

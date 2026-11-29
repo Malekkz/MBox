@@ -1,4 +1,4 @@
-# Stage 6: 127 tasks, each driving one Modbus output, give drv-modbus 127
-# command queues, one more than its wait set holds (CF-1009, tag database
-# contract 8.4), at the first channel's name. Invented.
+# Stage 6: 126 tasks, each driving one Modbus output, give drv-modbus 127
+# command queues with cmd's own, one more than its wait set holds (CF-1009,
+# tag database contract 8.4), at the first channel's name. Invented.
 drivers/modbus/line1.yaml:2:9: CF-1009
