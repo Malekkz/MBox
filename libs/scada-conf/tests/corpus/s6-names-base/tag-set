@@ -1,0 +1,106 @@
+heartbeat_check_ms 250
+owner alarm of alarm ring 1024
+owner api of api ring 1024
+owner audit of audit ring 1024
+owner cmd of cmd ring 1024
+owner control of control ring 1024
+owner control.normal of control ring 1024
+owner control.pre-5ec5849d of control ring 1024
+owner drv-modbus of drv-modbus ring 1024
+owner drv-modbus.field_-f68d1b62 of drv-modbus ring 1024
+owner drv-modbus.line1 of drv-modbus ring 1024
+owner hist of hist ring 1024
+owner tagd of tagd ring 1024
+process alarm uid 903 timeout 3000
+process api uid 905 timeout 3000
+process audit uid 906 timeout 3000
+process cmd uid 902 timeout 3000
+process control uid 901 timeout 500 realtime
+process drv-modbus uid 908 timeout 3000
+process hist uid 904 timeout 3000
+process tagd uid 900 timeout 3000
+queue cmd.modbus.cmd cmd -> drv-modbus 1024
+queue events.alarm alarm -> audit 1024
+queue events.cmd cmd -> audit 1024
+queue result.modbus.cmd drv-modbus -> cmd 1024
+tag a.m1.flow drv-modbus.line1 int64
+tag a.m1.run drv-modbus.line1 bool
+tag a.m1.run_cmd drv-modbus.line1 bool retain
+tag a.m1.trip drv-modbus.line1 bool retain
+tag a.m2.flow drv-modbus.field_-f68d1b62 int64
+tag a.m2.run drv-modbus.field_-f68d1b62 bool
+tag a.m2.run_cmd drv-modbus.field_-f68d1b62 bool retain
+tag a.m2.trip drv-modbus.field_-f68d1b62 bool retain
+tag sys.dev.a.m1.errors drv-modbus.line1 uint64
+tag sys.dev.a.m1.exceptions drv-modbus.line1 uint64
+tag sys.dev.a.m1.invalid drv-modbus.line1 uint64
+tag sys.dev.a.m1.last_command_stage drv-modbus.line1 int64
+tag sys.dev.a.m1.last_ok_time drv-modbus.line1 int64
+tag sys.dev.a.m1.last_status drv-modbus.line1 int64
+tag sys.dev.a.m1.pacing_limited drv-modbus.line1 bool
+tag sys.dev.a.m1.points_absent drv-modbus.line1 uint64
+tag sys.dev.a.m1.refusals drv-modbus.line1 uint64
+tag sys.dev.a.m1.requests drv-modbus.line1 uint64
+tag sys.dev.a.m1.requests_per_scan drv-modbus.line1 uint64
+tag sys.dev.a.m1.response_ms drv-modbus.line1 float64
+tag sys.dev.a.m1.restarts drv-modbus.line1 uint64
+tag sys.dev.a.m1.selections_lost drv-modbus.line1 uint64
+tag sys.dev.a.m1.sentinels drv-modbus.line1 uint64
+tag sys.dev.a.m1.state drv-modbus.line1 int64
+tag sys.dev.a.m1.timeouts drv-modbus.line1 uint64
+tag sys.dev.a.m2.errors drv-modbus.field_-f68d1b62 uint64
+tag sys.dev.a.m2.exceptions drv-modbus.field_-f68d1b62 uint64
+tag sys.dev.a.m2.invalid drv-modbus.field_-f68d1b62 uint64
+tag sys.dev.a.m2.last_command_stage drv-modbus.field_-f68d1b62 int64
+tag sys.dev.a.m2.last_ok_time drv-modbus.field_-f68d1b62 int64
+tag sys.dev.a.m2.last_status drv-modbus.field_-f68d1b62 int64
+tag sys.dev.a.m2.pacing_limited drv-modbus.field_-f68d1b62 bool
+tag sys.dev.a.m2.points_absent drv-modbus.field_-f68d1b62 uint64
+tag sys.dev.a.m2.refusals drv-modbus.field_-f68d1b62 uint64
+tag sys.dev.a.m2.requests drv-modbus.field_-f68d1b62 uint64
+tag sys.dev.a.m2.requests_per_scan drv-modbus.field_-f68d1b62 uint64
+tag sys.dev.a.m2.response_ms drv-modbus.field_-f68d1b62 float64
+tag sys.dev.a.m2.restarts drv-modbus.field_-f68d1b62 uint64
+tag sys.dev.a.m2.selections_lost drv-modbus.field_-f68d1b62 uint64
+tag sys.dev.a.m2.sentinels drv-modbus.field_-f68d1b62 uint64
+tag sys.dev.a.m2.state drv-modbus.field_-f68d1b62 int64
+tag sys.dev.a.m2.timeouts drv-modbus.field_-f68d1b62 uint64
+tag sys.drv.field_inverters_north.connects drv-modbus.field_-f68d1b62 uint64
+tag sys.drv.field_inverters_north.period.fast drv-modbus.field_-f68d1b62 float64
+tag sys.drv.field_inverters_north.period.normal drv-modbus.field_-f68d1b62 float64
+tag sys.drv.field_inverters_north.period.slow drv-modbus.field_-f68d1b62 float64
+tag sys.drv.field_inverters_north.refused_connects drv-modbus.field_-f68d1b62 uint64
+tag sys.drv.field_inverters_north.requests_per_s drv-modbus.field_-f68d1b62 float64
+tag sys.drv.field_inverters_north.secured drv-modbus.field_-f68d1b62 bool
+tag sys.drv.field_inverters_north.state drv-modbus.field_-f68d1b62 int64
+tag sys.drv.line1.connects drv-modbus.line1 uint64
+tag sys.drv.line1.period.fast drv-modbus.line1 float64
+tag sys.drv.line1.period.normal drv-modbus.line1 float64
+tag sys.drv.line1.period.slow drv-modbus.line1 float64
+tag sys.drv.line1.refused_connects drv-modbus.line1 uint64
+tag sys.drv.line1.requests_per_s drv-modbus.line1 float64
+tag sys.drv.line1.secured drv-modbus.line1 bool
+tag sys.drv.line1.state drv-modbus.line1 int64
+tag sys.proc.alarm.config_id alarm uint64
+tag sys.proc.alarm.config_state alarm int64
+tag sys.proc.api.config_id api uint64
+tag sys.proc.api.config_state api int64
+tag sys.proc.audit.config_id audit uint64
+tag sys.proc.audit.config_state audit int64
+tag sys.proc.cmd.config_id cmd uint64
+tag sys.proc.cmd.config_state cmd int64
+tag sys.proc.control.config_id control uint64
+tag sys.proc.control.config_state control int64
+tag sys.proc.drv-modbus.answers_dropped drv-modbus uint64
+tag sys.proc.drv-modbus.config_id drv-modbus uint64
+tag sys.proc.drv-modbus.config_state drv-modbus int64
+tag sys.proc.drv-modbus.log_dropped drv-modbus uint64
+tag sys.proc.drv-modbus.realtime drv-modbus bool
+tag sys.proc.drv-modbus.safe_unjournalled drv-modbus uint64
+tag sys.proc.drv-modbus.stale_outcomes drv-modbus uint64
+tag sys.proc.hist.config_id hist uint64
+tag sys.proc.hist.config_state hist int64
+tag sys.proc.tagd.config_id tagd uint64
+tag sys.proc.tagd.config_state tagd int64
+tag v.a control.normal bool
+tag v.b control.pre-5ec5849d bool

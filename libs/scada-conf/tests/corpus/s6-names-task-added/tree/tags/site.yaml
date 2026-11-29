@@ -1,0 +1,4 @@
+tags:
+  - { name: v.a, type: internal, value_type: bool, task: normal }
+  - { name: v.b, type: internal, value_type: bool, task: pressure_control }
+  - { name: v.c, type: internal, value_type: bool, task: flow_balancing_east }

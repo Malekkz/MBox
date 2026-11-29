@@ -1437,48 +1437,20 @@ TEST(TagSetBuilder, ThePinnedHash) {
         "02690b4ee209e5202cc17abeb890387a1e191f3aab954c1da69fe64aecf73bf5");
 }
 
-std::string_view kind_name(GeneratedKind kind) {
-    switch (kind) {
-        case GeneratedKind::PROCESS:
-            return "process";
-        case GeneratedKind::CHANNEL:
-            return "channel";
-        case GeneratedKind::TASK:
-            return "task";
-        case GeneratedKind::SCAN:
-            return "scan";
-    }
-    return "?";
-}
-
-// The map of generated names of `files` on the unit, one line per name:
-// `<name> <kind> <of>`, then ` on <protocol>` when it has one; and whether
-// it lists exactly the owners and queues.
+// The map of generated names of `files` on the unit, and whether it lists
+// exactly the owners and queues.
 std::pair<Lines, bool> name_lines(const Files& files) {
     const FixedUidLookup lookup(unit_users());
     const Result<Validation> validation =
         validated_with(files, Users::on_unit(lookup));
-    if (!validation.ok() || !validation.value().tag_set) {
+    if (!validation.ok()) {
+        return {{"not validated"}, false};
+    }
+    const std::optional<BuiltTagSet>& built = validation.value().tag_set;
+    if (!built) {
         return {{"no tag set"}, false};
     }
-    const BuiltTagSet& built = validation.value().tag_set.value();
-    Lines names;
-    std::set<std::string> listed;
-    for (const auto& [name, source] : built.names) {
-        names.push_back(name + " " + std::string(kind_name(source.kind)) + " " +
-                        source.of +
-                        (source.protocol.empty() ? std::string()
-                                                 : " on " + source.protocol));
-        listed.insert(name);
-    }
-    std::set<std::string> generated;
-    for (const scada::tag::OwnerDefinition& owner : built.tag_set.owners) {
-        generated.insert(owner.name);
-    }
-    for (const scada::tag::QueueDefinition& queue : built.tag_set.queues) {
-        generated.insert(queue.name);
-    }
-    return {names, listed == generated};
+    return {name_map_lines(*built), lists_every_generated_name(*built)};
 }
 
 // Conformance test 14: the map of generated names lists every owner and

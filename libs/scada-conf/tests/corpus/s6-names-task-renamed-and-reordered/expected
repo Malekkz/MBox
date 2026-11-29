@@ -1,0 +1,3 @@
+# Conformance test 14: s6-names-base with the task normal renamed main and
+# the two tasks in the other order; no other name changes (same-names-as).
+# Invented.

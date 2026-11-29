@@ -17,7 +17,9 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -105,6 +107,7 @@ Outcome outcome_of(const fs::path& tree) {
 struct UnitOutcome {
     std::vector<std::string> tag_set;
     std::vector<std::string> config_hash;
+    std::vector<std::string> names;  // the map of generated names
 };
 
 UnitOutcome unit_outcome_of(const fs::path& tree) {
@@ -121,6 +124,9 @@ UnitOutcome unit_outcome_of(const fs::path& tree) {
         return got;
     }
     got.tag_set = tag_set_lines(built->tag_set);
+    got.names = name_map_lines(*built);
+    // Conformance test 14: the map lists every generated name.
+    EXPECT_TRUE(lists_every_generated_name(*built));
     if (const std::optional<scada::tag::ConfigHash>& hash =
             built->config_hash) {
         got.config_hash = {hex_of(*hash)};
@@ -128,11 +134,13 @@ UnitOutcome unit_outcome_of(const fs::path& tree) {
     return got;
 }
 
-// A valid case may pin its tag set and config_hash (tests 1 and 13).
+// A valid case may pin its tag set and config_hash (tests 1 and 13) and
+// its map of generated names (test 14).
 void check_tag_set_pins(const fs::path& dir) {
     const bool pins_tag_set = fs::is_regular_file(dir / "tag-set");
     const bool pins_hash = fs::is_regular_file(dir / "config-hash");
-    if (!pins_tag_set && !pins_hash) {
+    const bool pins_names = fs::is_regular_file(dir / "names");
+    if (!pins_tag_set && !pins_hash && !pins_names) {
         return;
     }
     const UnitOutcome unit = unit_outcome_of(dir / "tree");
@@ -142,25 +150,40 @@ void check_tag_set_pins(const fs::path& dir) {
     if (pins_hash) {
         EXPECT_EQ(unit.config_hash, expected_lines(dir / "config-hash"));
     }
+    if (pins_names) {
+        EXPECT_EQ(unit.names, expected_lines(dir / "names"));
+    }
 }
 
-// The other case that `dir`'s `relation` file names, or nothing if `dir`
-// has no such file. The file holds one case name; lines that start with
-// `#` are comments.
-std::optional<fs::path> related_case(const fs::path& dir,
-                                     std::string_view relation) {
+// The lines of `dir`'s `relation` file, or none if it has no such file.
+// Its first line names another case; lines that start with `#` are
+// comments.
+std::vector<std::string> relation_lines(const fs::path& dir,
+                                        std::string_view relation) {
     const fs::path file = dir / relation;
     if (!fs::is_regular_file(file)) {
+        return {};
+    }
+    std::vector<std::string> lines = expected_lines(file);
+    EXPECT_FALSE(lines.empty()) << file << " must name a case";
+    if (!lines.empty()) {
+        EXPECT_TRUE(
+            fs::is_directory(dir.parent_path() / lines.front() / "tree"))
+            << "no case " << lines.front();
+    }
+    return lines;
+}
+
+// The other case that `dir`'s `relation` file names, which holds that name
+// only, or nothing if `dir` has no such file.
+std::optional<fs::path> related_case(const fs::path& dir,
+                                     std::string_view relation) {
+    const std::vector<std::string> lines = relation_lines(dir, relation);
+    if (lines.empty()) {
         return std::nullopt;
     }
-    const std::vector<std::string> lines = expected_lines(file);
-    EXPECT_EQ(lines.size(), 1U) << file << " must name one case";
-    if (lines.size() != 1) {
-        return std::nullopt;
-    }
-    fs::path other = dir.parent_path() / lines.front();
-    EXPECT_TRUE(fs::is_directory(other / "tree")) << "no case " << other;
-    return other;
+    EXPECT_EQ(lines.size(), 1U) << dir / relation << " must name one case";
+    return dir.parent_path() / lines.front();
 }
 
 // Conformance test 13: a case may say that its `config_hash` on the
@@ -191,6 +214,37 @@ void check_hash_relations(const fs::path& dir) {
     check_hash_relation(dir, "other-hash-than", false);
 }
 
+// The lines of `names` whose name, the first word, is not in `changed`.
+std::vector<std::string> names_except(const std::vector<std::string>& names,
+                                      const std::set<std::string>& changed) {
+    std::vector<std::string> kept;
+    for (const std::string& line : names) {
+        if (!changed.contains(line.substr(0, line.find(' ')))) {
+            kept.push_back(line);
+        }
+    }
+    return kept;
+}
+
+// Conformance test 14: a case may say, in `same-names-as`, that its map of
+// generated names is another case's but for the names listed after that
+// case's name, those of the channel or task it adds, removes or renames.
+// Every other owner and queue name, and what it stands for, is unchanged.
+void check_names_relation(const fs::path& dir) {
+    const std::vector<std::string> lines = relation_lines(dir, "same-names-as");
+    if (lines.empty()) {
+        return;
+    }
+    const std::set<std::string> changed(std::next(lines.begin()), lines.end());
+    const std::vector<std::string> mine =
+        names_except(unit_outcome_of(dir / "tree").names, changed);
+    const std::vector<std::string> theirs = names_except(
+        unit_outcome_of(dir.parent_path() / lines.front() / "tree").names,
+        changed);
+    EXPECT_FALSE(mine.empty()) << "no map of generated names";
+    EXPECT_EQ(mine, theirs) << "names other than those of " << lines.front();
+}
+
 void check_case(const fs::path& dir) {
     const Outcome got = outcome_of(dir / "tree");
     EXPECT_EQ(got.diagnostics, expected_lines(dir / "expected"));
@@ -200,6 +254,7 @@ void check_case(const fs::path& dir) {
     }
     check_tag_set_pins(dir);
     check_hash_relations(dir);
+    check_names_relation(dir);
 }
 
 TEST(Corpus, EveryCaseGivesItsExpectedDiagnostics) {

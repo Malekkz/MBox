@@ -28,6 +28,7 @@
 #include <ios>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -130,6 +131,50 @@ inline Lines tag_set_lines(const scada::tag::TagSet& set) {
     }
     std::ranges::sort(lines);
     return lines;
+}
+
+inline std::string_view kind_name(GeneratedKind kind) {
+    switch (kind) {
+        case GeneratedKind::PROCESS:
+            return "process";
+        case GeneratedKind::CHANNEL:
+            return "channel";
+        case GeneratedKind::TASK:
+            return "task";
+        case GeneratedKind::SCAN:
+            return "scan";
+    }
+    return "?";
+}
+
+// The map of generated names (12.3), one line per name in name order:
+// `<name> <kind> <of>`, then ` on <protocol>` when it has one.
+inline Lines name_map_lines(const BuiltTagSet& built) {
+    Lines names;
+    for (const auto& [name, source] : built.names) {
+        names.push_back(name + " " + std::string(kind_name(source.kind)) + " " +
+                        source.of +
+                        (source.protocol.empty() ? std::string()
+                                                 : " on " + source.protocol));
+    }
+    return names;
+}
+
+// True if the map of generated names lists exactly the owners and queues of
+// the tag set (conformance test 14).
+inline bool lists_every_generated_name(const BuiltTagSet& built) {
+    std::set<std::string> listed;
+    for (const auto& [name, source] : built.names) {
+        listed.insert(name);
+    }
+    std::set<std::string> generated;
+    for (const scada::tag::OwnerDefinition& owner : built.tag_set.owners) {
+        generated.insert(owner.name);
+    }
+    for (const scada::tag::QueueDefinition& queue : built.tag_set.queues) {
+        generated.insert(queue.name);
+    }
+    return listed == generated;
 }
 
 // `hash` in lower-case hexadecimal.

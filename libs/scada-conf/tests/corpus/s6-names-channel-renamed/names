@@ -1,0 +1,16 @@
+alarm process alarm
+api process api
+audit process audit
+cmd process cmd
+cmd.modbus.cmd process cmd on modbus
+control process control
+control.normal task normal
+control.pre-5ec5849d task pressure_control
+drv-modbus process drv-modbus
+drv-modbus.field_-f68d1b62 channel field_inverters_north on modbus
+drv-modbus.line9 channel line9 on modbus
+events.alarm process alarm
+events.cmd process cmd
+hist process hist
+result.modbus.cmd process cmd on modbus
+tagd process tagd

@@ -1,0 +1,3 @@
+channel: { name: field_inverters_south, type: tcp, host: 192.0.2.3 }
+devices:
+  - { name: a.m3, template: meter_t, unit_id: 1 }

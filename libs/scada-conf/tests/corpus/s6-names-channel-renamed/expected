@@ -1,0 +1,3 @@
+# Conformance test 14: s6-names-base with the channel line1 renamed line9;
+# no other name changes (same-names-as). A channel's file is named after
+# it, so the order of channels changes only with a name. Invented.

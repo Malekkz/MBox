@@ -1,0 +1,4 @@
+tasks:
+  normal: { period: 100ms }
+  pressure_control: { period: 1s }
+  flow_balancing_east: { period: 500ms }
