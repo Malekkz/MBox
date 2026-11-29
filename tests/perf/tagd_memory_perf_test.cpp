@@ -190,13 +190,17 @@ class TagdMemoryPerf : public TagProcesses {};
 
 TEST_F(TagdMemoryPerf, TheLoopHoldsNeitherTheTextNorTheTagSet) {
     const std::optional<std::uint64_t> bytes = write_largest(tag_set_path());
-    ASSERT_TRUE(bytes.has_value());
+    if (!bytes.has_value()) {
+        FAIL() << "no tag-set file";
+    }
     RecordProperty("bytes", std::to_string(*bytes));
 
     const Clock::time_point begin = Clock::now();
     std::optional<RunningTagd> tagd =
         start_tagd(tag_set_path(), base(), WATCHDOG);
-    ASSERT_TRUE(tagd.has_value());
+    if (!tagd.has_value()) {
+        FAIL() << "no tagd";
+    }
     ASSERT_TRUE(becomes_ready(*tagd));
     const Clock::time_point ready = Clock::now();
     // The loop has run: the memory read next is that of the steady state.
@@ -207,13 +211,16 @@ TEST_F(TagdMemoryPerf, TheLoopHoldsNeitherTheTextNorTheTagSet) {
     const std::optional<std::uint64_t> rss = status_kb(pid, "VmRSS:");
     const std::optional<std::uint64_t> shmem = status_kb(pid, "RssShmem:");
     const std::optional<std::uint64_t> peak = status_kb(pid, "VmHWM:");
-    ASSERT_TRUE(anon.has_value() && rss.has_value() && shmem.has_value() &&
-                peak.has_value());
+    if (!anon.has_value() || !rss.has_value() || !shmem.has_value() ||
+        !peak.has_value()) {
+        FAIL() << "a figure is missing";
+    }
+    const std::string start_ms = milliseconds(ready - begin);
     std::cout << "tagd memory, largest tag set: bytes=" << *bytes
-              << " start_ms=" << milliseconds(ready - begin)
-              << " anon_kb=" << *anon << " rss_kb=" << *rss
-              << " shmem_kb=" << *shmem << " hwm_kb=" << *peak << "\n";
-    RecordProperty("start_ms", milliseconds(ready - begin));
+              << " start_ms=" << start_ms << " anon_kb=" << *anon
+              << " rss_kb=" << *rss << " shmem_kb=" << *shmem
+              << " hwm_kb=" << *peak << "\n";
+    RecordProperty("start_ms", start_ms);
     RecordProperty("anon_kb", std::to_string(*anon));
     RecordProperty("rss_kb", std::to_string(*rss));
     RecordProperty("hwm_kb", std::to_string(*peak));
