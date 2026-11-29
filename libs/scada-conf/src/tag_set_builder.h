@@ -26,8 +26,8 @@ namespace scada::conf {
 
 // What a test may change in stage 6: the short names, C() and T() of 12.3
 // unless a test gives others, to make two names collide (conformance test
-// 14); and the largest tag-set file, so that a test reaches the limit
-// without a tree of 256 MiB.
+// 14); and the largest tag-set file, so that a test reaches the limit,
+// which no valid tag set reaches (D-164).
 struct StageSixHooks {
     std::function<std::string(std::string_view)> channel;
     std::function<std::string(std::string_view)> task;
@@ -57,8 +57,8 @@ struct StageSixHooks {
 // - CF-1014 for a task named `cmd`;
 // - CF-1011 for a refusal of `scada::tag::validate`, at system.yaml, made
 //   only when none of the above was found, and for a tag set whose file
-//   would be larger than the parser reads (256 MiB, `file_limit` of
-//   `hooks`).
+//   would be larger than the parser reads (320 MiB, `file_limit` of
+//   `hooks`), a guard: no tag set `validate` accepts is that large.
 // Returns the tag set, with its hash unless offline, or nothing when it
 // added an error. Fails when a lookup of `users` fails.
 [[nodiscard]] Result<std::optional<BuiltTagSet>> build_tag_set(

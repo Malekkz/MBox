@@ -20,10 +20,13 @@ namespace scada::tag {
 // The version this parser reads (`"format"` in the file).
 inline constexpr std::uint32_t TAG_SET_JSON_FORMAT = 1;
 
-// The largest document the parser accepts, in bytes. A tag set of
-// MAX_TAGS tags with names of average length fits.
+// The largest document the parser accepts, in bytes: 320 MiB. The largest
+// document of a valid tag set is 274,928,748 bytes (every count limit of
+// the contract, every name at its longest, every number and flag at its
+// longest text; decision D-164), so the writer never refuses a tag set that
+// `validate` accepts.
 inline constexpr std::size_t MAX_TAG_SET_JSON_BYTES =
-    std::size_t{256} * 1024 * 1024;
+    std::size_t{320} * 1024 * 1024;
 
 // Parses a tag-set file. `text` is outside input: the whole document is
 // parsed and checked before anything is returned, and nothing in it drives

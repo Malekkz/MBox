@@ -876,8 +876,9 @@ TEST(TagSetFile, AnOfflineTagSetIsNotWritten) {
     EXPECT_EQ(file.status().code(), StatusCode::FAILED_PRECONDITION);
 }
 
-// Stage 6 refuses a tag set whose file the parser would not read (256 MiB),
-// with CF-1011 at system.yaml; a test hook lowers the limit.
+// Stage 6 refuses a tag set whose file the parser would not read (320 MiB),
+// with CF-1011 at system.yaml. No valid tag set is that large (D-164), so
+// the check is a guard, and a test hook lowers the limit.
 TEST(TagSetFile, AFileOverTheLimitIsCF1011) {
     constexpr std::uint64_t SMALL = 1000;
     StageSixHooks hooks;

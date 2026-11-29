@@ -190,14 +190,16 @@ The parser accepts a subset of JSON, enough for this format:
 - Numbers are whole numbers from 0 to 4,294,967,295.
 - An unknown key, a key that appears twice and a missing required key are
   errors. An error is reported as `line <l>, column <c>: <what>`.
-- A document is at most 256 MiB; a list is at most as long as the contract
-  allows.
+- A document is at most 320 MiB; a list is at most as long as the contract
+  allows. The largest document of a valid tag set is 274,928,748 bytes
+  (D-164).
 
 `write_tag_set_json` writes a `TagSet` in this format (decision D-164): it
 checks the tag set with `validate`, writes every field, defaults included,
 and sorts each list by name as bytes, so the text depends on the tag set
-alone, not on the order of its entries. It refuses a document over 256 MiB,
-so the parser can always read what it writes; `tag_set_json_size` gives
+alone, not on the order of its entries. It refuses a document over 320 MiB,
+which no valid tag set reaches, so the parser can always read what it
+writes; `tag_set_json_size` gives
 the size without writing it. A document it writes parses back to a tag set
 with the same `config_hash`, which the unit tests and the fuzz target
 check. It is a pure serializer: it does no I/O. `scada-conf` writes

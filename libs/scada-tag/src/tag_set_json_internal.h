@@ -2,7 +2,7 @@
 #define SCADA_TAG_SRC_TAG_SET_JSON_INTERNAL_H
 
 // `write_tag_set_json` with its size limit given, so that a test reaches the
-// limit without a tag set of 256 MiB.
+// limit, which no valid tag set reaches (D-164).
 
 #include "scada/common/result.h"
 #include "scada/tag/tag_set.h"
