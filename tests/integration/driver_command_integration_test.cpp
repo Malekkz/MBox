@@ -42,17 +42,30 @@ constexpr std::int32_t NOT_STARTED = 60 << REASON_SHIFT;
 constexpr std::int32_t NO_RESPONSE = 40 << REASON_SHIFT;
 constexpr std::int32_t COMM_FAIL = 25 << REASON_SHIFT;
 constexpr std::int32_t LOCAL_AUTHORITY = 70 << REASON_SHIFT;
+constexpr std::int32_t REJECTED_INTERLOCK = 20 << REASON_SHIFT;
+constexpr std::int32_t DEVICE_FAULT = 31 << REASON_SHIFT;
 constexpr std::uint32_t RESULTS = 1024;  // a result queue's records
 
 // d1 on unit 1 with its point `v`, the target of the setpoint `out1`
 // (at most 100), whose mode tag `out1.mode` and the panel input
-// `area.panel` are the requester's.
+// `area.panel` are the requester's. With `second_device_`, d2 on unit 2
+// too, the target of `out2`, its mode tag `out2.mode`; with
+// `second_channel_`, d2 is on a channel of its own, `line2`, served by a
+// second simulator started with `second_sim_`.
 class Commands : public DriverProcess {
 protected:
+    bool second_device_ = false;
+    bool second_channel_ = false;
+    std::vector<std::string> second_sim_;
+    std::string second_timeout_ms_ = "500";
+    // The driver's command line of the last `run`.
+    std::vector<std::string> last_args_;
+
     struct Running {
         ChildProcess sim;
         ChildProcess driver;
         std::unique_ptr<Requester> requester;
+        std::optional<ChildProcess> sim2;
     };
 
     std::optional<Running> run(
@@ -62,11 +75,30 @@ protected:
         const std::string& connect_ms = "1000",
         const std::vector<std::string>& sim_extra = {},
         const std::vector<std::string>& device_extra = {}) {
-        with_requester(
-            {.sources = {"cmd"},
-             .tags = {{"out1.mode", "int64"}, {"area.panel", "bool"}},
-             .result_capacity = result_capacity});
-        start_tagd({{.name = "line1", .tags = {"d1.v"}}});
+        std::vector<std::pair<std::string, std::string>> own{
+            {"out1.mode", "int64"}, {"area.panel", "bool"}};
+        std::vector<std::string> points{"d1.v"};
+        std::vector<std::string> sim_args{"--set", "1", "0", "0", "5"};
+        std::vector<std::string> second;
+        if (second_device_) {
+            own.emplace_back("out2.mode", "int64");
+            points.emplace_back("d2.v");
+            sim_args = joined(sim_args, std::vector<std::string>{
+                                            "--set", "2", "0", "0", "5"});
+            second =
+                joined(device("d2", 2, "0", second_timeout_ms_),
+                       std::vector<std::string>{"--output", "out2", "setpoint",
+                                                "--max", "100"});
+        }
+        with_requester({.sources = {"cmd"},
+                        .tags = own,
+                        .result_capacity = result_capacity});
+        std::vector<ChannelTags> channels{{.name = "line1", .tags = points}};
+        if (second_channel_) {
+            channels[0].tags = {"d1.v"};
+            channels.push_back({.name = "line2", .tags = {"d2.v"}});
+        }
+        start_tagd(channels);
         // Before the driver, as `scada-cmd` runs before it: a tag of a
         // process not attached yet reads as missing until the driver looks
         // for its region again, about a second later (TD 8.4), and check 5
@@ -75,21 +107,36 @@ protected:
             Requester::attach(base().string(), {"cmd"});
         if (requester == nullptr ||
             !requester->write_int("out1.mode", MANUAL) ||
-            !requester->write_bool("area.panel", false)) {
+            !requester->write_bool("area.panel", false) ||
+            (second_device_ && !requester->write_int("out2.mode", MANUAL))) {
             ADD_FAILURE() << "no requester";
             return std::nullopt;
         }
-        std::optional<ChildProcess> sim = start_sim(joined(
-            std::vector<std::string>{"--set", "1", "0", "0", "5"}, sim_extra));
+        std::optional<ChildProcess> sim =
+            start_sim(joined(sim_args, sim_extra));
         if (!sim.has_value()) {
             return std::nullopt;
+        }
+        std::optional<ChildProcess> sim2 =
+            second_channel_
+                ? start_sim(joined(
+                      std::vector<std::string>{"--set", "2", "0", "0", "5"},
+                      second_sim_))
+                : std::nullopt;
+        if (second_channel_) {
+            if (!sim2.has_value()) {
+                return std::nullopt;
+            }
+            second =
+                joined(tcp_channel("line2", port_of(*sim2), "1000"), second);
         }
         std::vector<std::string> args{"--source", "cmd"};
         args = joined(args, tcp_channel("line1", port_of(*sim), connect_ms),
                       channel_extra, device("d1", 1, "0"), device_extra,
                       std::vector<std::string>{"--output", "out1", "setpoint",
                                                "--max", "100"},
-                      output_extra);
+                      output_extra, second);
+        last_args_ = args;
         std::optional<ChildProcess> driver = start_driver(args);
         if (!driver.has_value()) {
             return std::nullopt;
@@ -100,16 +147,23 @@ protected:
             return std::nullopt;
         }
         // Check 8 takes writes only from a running device.
-        if (!eventually(
-                handle("sys.dev.d1.state"), [](const scada_value& value) {
-                    return std::bit_cast<std::int64_t>(value.value) == RUNNING;
-                })) {
-            ADD_FAILURE() << "the device did not run: " << driver->err();
-            return std::nullopt;
+        for (const char* const name : {"d1", "d2"}) {
+            if (std::string_view(name) == "d2" && !second_device_) {
+                break;
+            }
+            if (!eventually(handle(std::string("sys.dev.") + name + ".state"),
+                            [](const scada_value& value) {
+                                return std::bit_cast<std::int64_t>(
+                                           value.value) == RUNNING;
+                            })) {
+                ADD_FAILURE() << name << " did not run: " << driver->err();
+                return std::nullopt;
+            }
         }
         return Running{.sim = std::move(*sim),
                        .driver = std::move(*driver),
-                       .requester = std::move(requester)};
+                       .requester = std::move(requester),
+                       .sim2 = std::move(sim2)};
     }
 
     // An operator's DIRECT of `value` to `target`.
@@ -192,14 +246,15 @@ protected:
     }
 
     // The stop during held writes (D-181): the first write is held; the
-    // driver is stopped; with `kept`, no close comes within 500 ms (the
-    // write is not abandoned); then each of the `writes` held answers is
-    // released in turn, the next write held after each but the last, and
-    // the driver exits 0 after an orderly close.
+    // driver is stopped, and its workers told so (its record); with
+    // `kept`, the connection is still open then (the write is not
+    // abandoned; `answered_before_close` checks the rest without a fixed
+    // wait, the committee's note on PR 214); then each of the `writes`
+    // held answers is released in turn, the next write held after each
+    // but the last, and the driver exits 0 after an orderly close.
     static ::testing::AssertionResult stopped_while_held(Running& running,
                                                          std::size_t count,
                                                          bool kept) {
-        constexpr std::chrono::milliseconds KEPT{500};
         ChildProcess& sim = running.sim;
         if (!says(sim, "held 1")) {
             return ::testing::AssertionFailure()
@@ -209,7 +264,10 @@ protected:
             !stopped) {
             return stopped;
         }
-        if (kept && says(sim, "peer ", KEPT)) {
+        if (!logs(running.driver, "driver-commands-stopping")) {
+            return ::testing::AssertionFailure() << running.driver.err();
+        }
+        if (kept && has(sim.out(), "peer ")) {
             return ::testing::AssertionFailure()
                    << "the write was abandoned: " << sim.out();
         }
@@ -310,6 +368,74 @@ protected:
             return std::nullopt;
         }
         return busy->request_id;
+    }
+
+    // Takes `count` results; fewer if they do not come.
+    static std::vector<scada_write_result> results(Requester& requester,
+                                                   std::size_t count) {
+        std::vector<scada_write_result> taken;
+        for (std::size_t index = 0; index < count; ++index) {
+            const std::optional<scada_write_result> result =
+                requester.result(0);
+            if (!result.has_value()) {
+                break;
+            }
+            taken.push_back(*result);
+        }
+        return taken;
+    }
+
+    // How many of `taken` are `status` with `error`.
+    static std::size_t counted(const std::vector<scada_write_result>& taken,
+                               std::uint8_t status, std::int32_t error) {
+        return static_cast<std::size_t>(
+            std::count_if(taken.begin(), taken.end(),
+                          [status, error](const scada_write_result& result) {
+                              return result.status == status &&
+                                     result.protocol_error == error;
+                          }));
+    }
+
+    // No two of `taken` answer one request.
+    static bool once_each(const std::vector<scada_write_result>& taken) {
+        std::vector<std::uint64_t> ids;
+        for (const scada_write_result& result : taken) {
+            if (std::find(ids.begin(), ids.end(), result.request_id) !=
+                ids.end()) {
+                return false;
+            }
+            ids.push_back(result.request_id);
+        }
+        return true;
+    }
+
+    // No result comes within a short look: the driver has ended, so
+    // anything more would be queued already.
+    static bool nothing_more(Requester& requester) {
+        constexpr std::chrono::milliseconds LOOK{100};
+        return !requester.result(0, LOOK).has_value();
+    }
+
+    // Posts `queued` and then a request check 4 refuses (above the
+    // maximum) in one wake, and takes the refusal: the requests before it
+    // were taken and admitted (8.2, check 10 passed).
+    static ::testing::AssertionResult admitted(
+        Requester& requester, std::vector<scada_write_request> queued,
+        std::uint32_t refused_target) {
+        queued.push_back(direct(refused_target, 101));
+        if (const int code = requester.post_all(0, queued); code != SCADA_OK) {
+            return ::testing::AssertionFailure() << "post refused: " << code;
+        }
+        const std::optional<scada_write_result> result = requester.result(0);
+        if (!result.has_value() || result->status != SCADA_RESULT_REJECTED ||
+            result->protocol_error != INVALID_VALUE) {
+            const scada_write_result got =
+                result.value_or(scada_write_result{});
+            return ::testing::AssertionFailure()
+                   << "no refusal: status " << int{got.status}
+                   << ", protocol_error " << got.protocol_error;
+        }
+        return ::testing::AssertionSuccess();
     }
 
     static std::size_t count_of(std::string_view text, std::string_view what) {
@@ -453,10 +579,10 @@ TEST_F(Commands, AWriteAGatewayDidNotForwardIsCommFail) {
 TEST_F(Commands, TheStopCompletesAWriteAlreadySent) {
     // DI 10 step 3, the committee's MUST 2 (D-181): the write is sent and
     // its answer held when the stop comes. The worker does not abandon it:
-    // the connection stays open (no close within 500 ms) until the
-    // simulator answers, and the answer is read before the driver's orderly
-    // close. Its result, OK, is answered before the process detaches and
-    // exits, and the run stops cleanly.
+    // the connection stays open until the simulator answers, and the
+    // answer is read before the driver's orderly close. Its result, OK, is
+    // answered before the process detaches and exits, and the run stops
+    // cleanly.
     std::optional<Running> running =
         run({}, {}, RESULTS, "1000", {"--hold-writes", "1"},
             {"--timeout-ms", "1500"});
@@ -517,6 +643,226 @@ TEST_F(Commands, TheStopBudgetHoldsAWriteLongerThanItsFixedPart) {
         << running->driver.err();
     EXPECT_EQ(writes(running->sim, 1U), 1U) << running->sim.out();
     EXPECT_TRUE(only_ok(requester)) << running->driver.err();
+}
+
+TEST_F(Commands, TheStopSendsNoOrderQueuedBehindAWriteInProgress) {
+    // DI 10 steps 2 and 3, the committee's MUST 1 on PR 214 (D-181): A is
+    // sent and its answer held; B and C are queued behind it, and a
+    // request check 4 refuses after them says they were admitted. Then
+    // SIGTERM, and A's answer: A is answered OK, B and C ABORTED
+    // NOT_STARTED, once each; exactly one write reached the device, and
+    // the run stops cleanly.
+    std::optional<Running> running =
+        run({}, {}, RESULTS, "1000", {"--hold-writes", "1"},
+            {"--timeout-ms", "1500"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    Requester& requester = *running->requester;
+    const std::uint32_t target = requester.handle("d1.v");
+    ASSERT_EQ(requester.post(0, direct(target, 50)), SCADA_OK);
+    ASSERT_TRUE(says(running->sim, "held 1")) << running->sim.out();
+    ASSERT_TRUE(
+        admitted(requester, {direct(target, 51), direct(target, 52)}, target));
+    ASSERT_TRUE(stopping(running->driver));
+    ASSERT_TRUE(logs(running->driver, "driver-commands-stopping"));
+    ASSERT_TRUE(running->sim.send_signal(SIGUSR1));
+    EXPECT_TRUE(ends_with(running->driver, 0));
+    const std::vector<scada_write_result> taken = results(requester, 3);
+    EXPECT_EQ(counted(taken, SCADA_RESULT_OK, 0), 1U);
+    EXPECT_EQ(counted(taken, SCADA_RESULT_ABORTED, NOT_STARTED), 2U);
+    EXPECT_TRUE(once_each(taken));
+    EXPECT_TRUE(nothing_more(requester));
+    EXPECT_EQ(writes(running->sim, 1U), 1U) << running->sim.out();
+}
+
+TEST_F(Commands, ARequestPostedAfterTheStopIsNeverTakenAndWaitsForTheDrain) {
+    // DI 10 (D-181), the committee's MUST 2 on PR 214: once the command
+    // thread has begun its stop it takes no request; one posted then stays
+    // in its queue, is never sent, and the library answers it ABORTED when
+    // the next driver attaches (TD 9.2), with still no write.
+    std::optional<Running> running =
+        run({}, {}, RESULTS, "1000", {"--hold-writes", "1"},
+            {"--timeout-ms", "1500"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    Requester& requester = *running->requester;
+    const std::uint32_t target = requester.handle("d1.v");
+    ASSERT_EQ(requester.post(0, direct(target, 50)), SCADA_OK);
+    ASSERT_TRUE(says(running->sim, "held 1")) << running->sim.out();
+    ASSERT_TRUE(stopping(running->driver));
+    ASSERT_TRUE(logs(running->driver, "driver-commands-stopping"));
+    ASSERT_EQ(requester.post(0, direct(target, 60)), SCADA_OK);
+    ASSERT_TRUE(running->sim.send_signal(SIGUSR1));
+    EXPECT_TRUE(ends_with(running->driver, 0));
+    EXPECT_TRUE(only_ok(requester)) << running->driver.err();
+    EXPECT_EQ(writes(running->sim, 1U), 1U) << running->sim.out();
+    // The next attach drains it.
+    std::optional<ChildProcess> again = start_driver(last_args_);
+    ASSERT_TRUE(again.has_value());
+    ASSERT_TRUE(logs(*again, R"(MESSAGE_ID="driver-commands-running")"))
+        << again->err();
+    const std::optional<scada_write_result> drained = requester.result(0);
+    ASSERT_TRUE(drained.has_value());
+    EXPECT_EQ(drained->status, SCADA_RESULT_ABORTED);
+    EXPECT_TRUE(stops_cleanly(*again)) << again->err();
+    EXPECT_EQ(writes(running->sim, 1U), 1U) << running->sim.out();
+}
+
+TEST_F(Commands, ADeviceRefusalIsRejectedWithItsReasonAndCodeOnce) {
+    // 8.8, the committee's MUST 3 on PR 214 (D-180): the device refuses
+    // the write with code 20, a reason of 8.8 a device can give
+    // (REJECTED_INTERLOCK). The result carries it packed, the reason above
+    // the device's raw code; the write was sent once and not retried, and
+    // the next is executed.
+    std::optional<Running> running =
+        run({}, {}, RESULTS, "1000", {"--refuse-write", "1", "20"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    Requester& requester = *running->requester;
+    const std::uint32_t target = requester.handle("d1.v");
+    EXPECT_TRUE(answered(requester, direct(target, 50), SCADA_RESULT_REJECTED,
+                         REJECTED_INTERLOCK | 20));
+    EXPECT_EQ(writes(running->sim, 1U), 1U) << running->sim.out();
+    EXPECT_TRUE(answered(requester, direct(target, 51), SCADA_RESULT_OK, 0));
+    EXPECT_EQ(writes(running->sim, 2U), 2U) << running->sim.out();
+    EXPECT_TRUE(stops_cleanly(running->driver)) << running->driver.err();
+}
+
+TEST_F(Commands, ADeviceCodeOfNoReasonIsADeviceFaultWithTheCode) {
+    // 8.8 (D-180): code 300 is none of the reasons a device can give:
+    // DEVICE_ERROR DEVICE_FAULT, the code below it; sent once.
+    std::optional<Running> running =
+        run({}, {}, RESULTS, "1000", {"--refuse-write", "1", "300"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    Requester& requester = *running->requester;
+    EXPECT_TRUE(answered(requester, direct(requester.handle("d1.v"), 50),
+                         SCADA_RESULT_DEVICE_ERROR, DEVICE_FAULT | 300));
+    EXPECT_EQ(writes(running->sim, 1U), 1U) << running->sim.out();
+    EXPECT_TRUE(stops_cleanly(running->driver)) << running->driver.err();
+}
+
+TEST_F(Commands, ABusyDeviceIsRejectedBusyAndNotRetried) {
+    // 8.8, MUST 3: the device answers the write busy, not executed:
+    // REJECTED BUSY, sent once and not retried; the next is executed.
+    std::optional<Running> running =
+        run({}, {}, RESULTS, "1000", {"--busy-write", "1"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    Requester& requester = *running->requester;
+    const std::uint32_t target = requester.handle("d1.v");
+    EXPECT_TRUE(
+        answered(requester, direct(target, 50), SCADA_RESULT_REJECTED, BUSY));
+    EXPECT_EQ(writes(running->sim, 1U), 1U) << running->sim.out();
+    EXPECT_TRUE(answered(requester, direct(target, 51), SCADA_RESULT_OK, 0));
+    EXPECT_EQ(writes(running->sim, 2U), 2U) << running->sim.out();
+    EXPECT_TRUE(stops_cleanly(running->driver)) << running->driver.err();
+}
+
+TEST_F(Commands, AnOrderQueuedAcrossAReconnectIsWrittenOnceAfterIt) {
+    // Conformance test 41 (7.3), MUST 3: the write to d1 is not answered;
+    // an order for d2, on the same connection, is queued behind it. The
+    // write times out (TIMEOUT NO_RESPONSE), the stream is reset and
+    // opened again, and d2's order is executed exactly once after the
+    // reconnect, OK: two writes in all.
+    second_device_ = true;
+    std::optional<Running> running =
+        run({}, {}, RESULTS, "1000", {"--hold-writes", "1"},
+            {"--timeout-ms", "1500"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    Requester& requester = *running->requester;
+    ASSERT_EQ(requester.post(0, direct(requester.handle("d1.v"), 50)),
+              SCADA_OK);
+    ASSERT_TRUE(says(running->sim, "held 1")) << running->sim.out();
+    ASSERT_EQ(requester.post(0, direct(requester.handle("d2.v"), 60)),
+              SCADA_OK);
+    const std::vector<scada_write_result> taken = results(requester, 2);
+    ASSERT_EQ(taken.size(), 2U) << running->driver.err();
+    EXPECT_EQ(taken[0].status, SCADA_RESULT_TIMEOUT);
+    EXPECT_EQ(taken[0].protocol_error, NO_RESPONSE);
+    EXPECT_EQ(taken[1].status, SCADA_RESULT_OK);
+    EXPECT_EQ(writes(running->sim, 2U), 2U) << running->sim.out();
+    // The second write after the reset.
+    const std::string out = running->sim.out();
+    const std::size_t reset = out.find("peer reset");
+    ASSERT_NE(reset, std::string::npos) << out;
+    EXPECT_NE(out.find("write 2", reset), std::string::npos) << out;
+    EXPECT_TRUE(eventually(handle("d2.v"), [](const scada_value& value) {
+        return std::bit_cast<std::int64_t>(value.value) == 60;
+    }));
+    EXPECT_TRUE(stops_cleanly(running->driver)) << running->driver.err();
+}
+
+TEST_F(Commands, AtTheStopOnlyTheNextStepOfAListStartedIsSent) {
+    // DI 10, the committee's MUST 5 on PR 214 (D-181): a list of two
+    // writes to d1, whose writes are 1 s apart (`min_write_interval`), and
+    // d2 polled every 200 ms. The stop comes while the first write is
+    // held. After its answer, the one request the driver sends is the
+    // list's second write: no read of d2 or d1 while the list waits
+    // between its steps, nothing after it. The list is answered OK.
+    second_device_ = true;
+    std::optional<Running> running =
+        run({"--write-list", "2"}, {}, RESULTS, "1000", {"--hold-writes", "1"},
+            {"--timeout-ms", "1500", "--write-interval-ms", "1000"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    Requester& requester = *running->requester;
+    ASSERT_EQ(requester.post(0, direct(requester.handle("d1.v"), 50)),
+              SCADA_OK);
+    ChildProcess& sim = running->sim;
+    ASSERT_TRUE(says(sim, "held 1")) << sim.out();
+    ASSERT_TRUE(stopping(running->driver));
+    // The worker is told to stop before this record.
+    ASSERT_TRUE(logs(running->driver, "driver-commands-stopping"));
+    const std::size_t before = count_of(sim.out(), "request ");
+    ASSERT_TRUE(sim.send_signal(SIGUSR1));
+    ASSERT_TRUE(says(sim, "held 2")) << sim.out();
+    EXPECT_EQ(count_of(sim.out(), "request "), before + 1) << sim.out();
+    ASSERT_TRUE(sim.send_signal(SIGUSR1));
+    EXPECT_TRUE(ends_with(running->driver, 0));
+    EXPECT_EQ(count_of(sim.out(), "request "), before + 1) << sim.out();
+    EXPECT_EQ(writes(sim, 2U), 2U) << sim.out();
+    EXPECT_TRUE(only_ok(requester)) << running->driver.err();
+}
+
+TEST_F(Commands, TheStopWaitsForAResultHeldForRoomUntilItsExpiry) {
+    // D-181 step (d), the committee's SHOULD 9 on PR 214: a result queue
+    // of one record, which a refusal fills and the requester never
+    // empties. A, taken after the refusal, is sent and its answer held;
+    // the driver is stopped and A's answer released. Its result, refused
+    // full, is posted again until A's expiry, 3 s after its post: only
+    // then does the stop end, cleanly, with A's result counted in
+    // answers_dropped. A stop that did not wait would end at once.
+    std::optional<Running> running = run(
+        {}, {}, 1, "1000", {"--hold-writes", "1"}, {"--timeout-ms", "1500"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    Requester& requester = *running->requester;
+    const std::uint32_t target = requester.handle("d1.v");
+    constexpr std::chrono::milliseconds LIFETIME{3000};
+    ASSERT_EQ(requester.post(0, direct(target, 101)), SCADA_OK);
+    const auto before = std::chrono::steady_clock::now();
+    ASSERT_EQ(requester.post(0, direct(target, 50), LIFETIME), SCADA_OK);
+    // Taken after the refusal, whose result is in the queue then.
+    ASSERT_TRUE(says(running->sim, "held 1")) << running->sim.out();
+    ASSERT_TRUE(stopping(running->driver));
+    ASSERT_TRUE(logs(running->driver, "driver-commands-stopping"));
+    ASSERT_TRUE(running->sim.send_signal(SIGUSR1));
+    EXPECT_TRUE(ends_with(running->driver, 0));
+    EXPECT_GE(std::chrono::steady_clock::now() - before, LIFETIME);
+    EXPECT_TRUE(
+        eventually(handle("sys.proc.drv-test.answers_dropped"),
+                   [](const scada_value& value) { return value.value == 1; }));
+    EXPECT_EQ(writes(running->sim, 1U), 1U) << running->sim.out();
 }
 
 TEST_F(Commands, ChecksTwoToFourAnswerWithTheirReasons) {
@@ -668,6 +1014,44 @@ TEST_F(Commands, AStallAnswersEveryOrderInFlightAbortedOnce) {
     ASSERT_EQ(stall.size(), 1U) << running->driver.err();
     EXPECT_TRUE(aborted_once(requester, busy.value_or(0), stall[0]))
         << running->driver.err();
+}
+
+// A stall of one channel while the other's worker runs on (2.6, DI 10;
+// the committee's MUST 1 on PR 214, D-181): line2's write A2 is sent and
+// its answer held, B2 queued behind it (a refusal after it says it was
+// admitted); line1 hangs with orders in flight and stalls. The command
+// thread stops first: B2 and line1's orders are answered ABORTED
+// NOT_STARTED, once each. A2's answer is released after the stall: line2
+// completes it, but nothing is posted for it any more, and B2, claimed by
+// the stop, is never sent: one write on line2.
+TEST_F(Commands, AStallSendsNoOrderTheStopClaimedOnAnotherChannel) {
+    second_device_ = true;
+    second_channel_ = true;
+    second_sim_ = {"--hold-writes", "2"};
+    second_timeout_ms_ = "10000";  // A2 waits past the stall
+    std::optional<Running> running = run({}, hangs_holding(), RESULTS, "2000");
+    if (!running.has_value() || !running->sim2.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    Requester& requester = *running->requester;
+    ChildProcess& sim2 = *running->sim2;
+    const std::uint32_t d2 = requester.handle("d2.v");
+    ASSERT_EQ(requester.post(0, direct(d2, 50)), SCADA_OK);
+    ASSERT_TRUE(says(sim2, "held 1")) << sim2.out();
+    ASSERT_TRUE(admitted(requester, {direct(d2, 51)}, d2));
+    const std::optional<std::uint64_t> busy =
+        hold_orders(*running, requester.handle("d1.v"));
+    ASSERT_TRUE(busy.has_value()) << running->driver.err();
+    ASSERT_TRUE(logs(running->driver, R"(MESSAGE_ID="driver-stall")"))
+        << running->driver.err();
+    ASSERT_TRUE(sim2.send_signal(SIGUSR1));
+    EXPECT_TRUE(ends_with(running->driver, EXIT_STALL));
+    const std::vector<scada_write_result> taken = results(requester, HELD + 1);
+    EXPECT_EQ(counted(taken, SCADA_RESULT_ABORTED, NOT_STARTED), HELD + 1)
+        << running->driver.err();
+    EXPECT_TRUE(once_each(taken));
+    EXPECT_TRUE(nothing_more(requester));
+    EXPECT_EQ(writes(sim2, 1U), 1U) << sim2.out();
 }
 
 }  // namespace

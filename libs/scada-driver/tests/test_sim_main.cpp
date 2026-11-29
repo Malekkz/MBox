@@ -14,10 +14,13 @@
 //       [--silent UNIT] [--silent-for UNIT REQUESTS] [--close-after ANSWERS]
 //       [--hold-writes UNIT] [--target-silent-write UNIT]
 //       [--unreachable-write UNIT] [--delay-writes UNIT MS]
+//       [--refuse-write UNIT CODE] [--busy-write UNIT]
 //
 // `--target-silent-write` and `--unreachable-write`: the next write to UNIT
 // is answered as a gateway's 0x0B (forwarded, executed, the unit did not
 // answer) or 0x0A (not forwarded, not executed) would be (R-19, D-182).
+// `--refuse-write`: the next write to UNIT is refused with CODE, and not
+// executed; `--busy-write`: answered busy, not executed (D-181).
 //
 // `--hold-writes` (TCP): a write to UNIT is executed at once but its answer
 // is held, with a `held N` line, N counted from the start; each SIGUSR1
@@ -173,7 +176,8 @@ bool apply(std::span<char*> args, std::size_t& index, SimBus& bus,
         count = REGISTER_NUMBERS;
     } else if (arg == "--set-after") {
         count = LATER_NUMBERS;
-    } else if (arg == "--silent-for" || arg == "--delay-writes") {
+    } else if (arg == "--silent-for" || arg == "--delay-writes" ||
+               arg == "--refuse-write") {
         count = 2;
     }
     const std::vector<std::uint32_t> values = numbers_after(args, index, count);
@@ -213,6 +217,11 @@ bool apply(std::span<char*> args, std::size_t& index, SimBus& bus,
         bus.script_writes(unit, {{SimBus::WriteAnswer::TARGET_SILENT, 0}});
     } else if (arg == "--unreachable-write") {
         bus.script_writes(unit, {{SimBus::WriteAnswer::UNREACHABLE, 0}});
+    } else if (arg == "--refuse-write") {
+        bus.script_writes(unit, {{SimBus::WriteAnswer::REFUSED,
+                                  static_cast<std::uint16_t>(values[1])}});
+    } else if (arg == "--busy-write") {
+        bus.script_writes(unit, {{SimBus::WriteAnswer::BUSY, 0}});
     } else {
         return false;
     }
@@ -547,7 +556,8 @@ int main(int argc, char** argv) {
             "[--set U S A V] [--set-after U S A V N] [--silent U] "
             "[--silent-for U N] "
             "[--close-after N] [--hold-writes U] [--target-silent-write U] "
-            "[--unreachable-write U] [--delay-writes U MS]");
+            "[--unreachable-write U] [--delay-writes U MS] "
+            "[--refuse-write U CODE] [--busy-write U]");
         return EXIT_USAGE;
     }
     return options.tcp ? run_tcp(bus, options) : run_pty(bus, options);

@@ -114,6 +114,7 @@ constexpr std::string_view USAGE =
     "               [--disabled] [--hang | --spin | --hang-after N]\n"
     "           ( --device NAME UNIT [--timeout-ms N] [--retries N] "
     "[--disabled]\n"
+    "             [--write-interval-ms N]\n"
     "             ( --point NAME FIRST GROUP [--max-age-ms N]\n"
     "                 [--substitute RAW VALUE] )...\n"
     "             [--identify-equals POINT VALUE]... [--on-mismatch-warn]\n"
@@ -447,6 +448,11 @@ private:
         }
         if (arg == "--retries") {
             return take(device.failure.retries, MAX_RETRIES);
+        }
+        if (arg == "--write-interval-ms") {
+            // The device's `min_write_interval` (6.4): a list waits between
+            // its steps (D-181).
+            return millis(device.pacing.min_write_interval_ns);
         }
         if (arg == "--point") {
             CompiledPoint point;
