@@ -41,11 +41,11 @@
 namespace {
 
 using namespace scada::tag;
-using scada::test::tagd::TagProcesses;
 using scada::test::tagd::feeds_watchdog;
 using scada::test::tagd::RunningTagd;
 using scada::test::tagd::start_tagd;
 using scada::test::tagd::stop;
+using scada::test::tagd::TagProcesses;
 using Clock = std::chrono::steady_clock;
 
 // The gate (D-172).
