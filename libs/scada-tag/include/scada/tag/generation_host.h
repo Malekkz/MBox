@@ -90,8 +90,8 @@ struct ClockWait {
     bool waited = false;   // it waited: first start in a boot, not synchronised
     bool synced = false;   // the clock was synchronised when the wait ended
     bool stopped = false;  // a stop ended the wait
-    // The time waited, in ms: the pauses asked for, which is at most
-    // about the bound.
+    // The time waited, in ms, on CLOCK_MONOTONIC (RetainFileOps::now_mono_ns),
+    // at most the bound.
     std::int64_t waited_ms = 0;
 };
 

@@ -6,15 +6,18 @@
 //
 // The first argument is the mode, the rest are those of scada-tagd:
 //   syncs   the clock reads synchronised from the fourth look on; the pauses
-//           between the looks return at once
-//   never   the clock never reads synchronised; the pauses return at once,
-//           so the whole wait takes no real time
+//           between the looks return at once, and the monotonic clock the
+//           wait is bounded on moves by each pause's timeout
+//   never   the clock never reads synchronised; the pauses return at once
+//           and move that clock as in `syncs`, so the whole wait takes no
+//           real time
 //   signal  the clock never reads synchronised; the first pause prints
 //           "clock wait began" to the standard error stream, and every pause
 //           waits for SIGTERM or SIGINT as the real one does
 
 #include "retain_file.h"
 
+#include "scada/common/clock.h"
 #include "scada/tag/generation_host.h"
 #include "scada/tagd/tagd.h"
 
@@ -44,6 +47,13 @@ constexpr int UNSYNCED_LOOKS = 3;
 
 enum class Mode : std::uint8_t { SYNCS, NEVER, SIGNAL };
 
+// The monotonic clock of the modes `syncs` and `never`: it moves only by
+// the pauses' timeouts.
+std::atomic<std::int64_t>& test_mono() {
+    static std::atomic<std::int64_t> mono{1};
+    return mono;
+}
+
 // The system's calls, with a clock that reads not synchronised as the mode
 // says.
 class ClockOps final : public RetainFileOps {
@@ -70,6 +80,10 @@ public:
         sample.clock_synced = mode_ == Mode::SYNCS && looks >= UNSYNCED_LOOKS;
         return sample;
     }
+    std::int64_t now_mono_ns() noexcept override {
+        return mode_ == Mode::SIGNAL ? scada::monotonic_ns()
+                                     : test_mono().load();
+    }
 
 private:
     static RetainFileOps& system() noexcept {
@@ -79,7 +93,8 @@ private:
     std::atomic<int> looks_{0};
 };
 
-bool return_at_once(std::int64_t /*timeout_ns*/) {
+bool return_at_once(std::int64_t timeout_ns) {
+    test_mono().fetch_add(timeout_ns);
     return false;
 }
 

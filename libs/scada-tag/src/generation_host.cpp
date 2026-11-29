@@ -889,19 +889,23 @@ void GenerationHost::Impl::wait_for_clock(const HostOptions& options,
         return;
     }
     clock_wait_.waited = true;
-    // Counted in the pauses asked for, not on a clock: a test pause that
-    // returns at once then waits no real time.
-    std::int64_t left =
+    // Bounded by a deadline on CLOCK_MONOTONIC, not by the pauses asked
+    // for: a pause that ends early (a signal, or a sigtimedwait that fails
+    // at once) must not end the wait early (review of PR 209). Such a pause
+    // makes the loop look at the clock more often, never longer than the
+    // bound.
+    const std::int64_t total =
         std::int64_t{std::min(options.clock_wait_ms, MAX_CLOCK_WAIT_MS)} *
         NANOSECONDS_PER_MS;
-    std::int64_t waited_ns = 0;
-    while (!clock.clock_synced && left > 0) {
-        const std::int64_t pause = std::min(left, CLOCK_WAIT_POLL_NS);
+    const std::int64_t began = ops_->now_mono_ns();
+    const std::int64_t deadline = began + total;
+    std::int64_t now = began;
+    while (!clock.clock_synced && now < deadline) {
+        const std::int64_t pause = std::min(deadline - now, CLOCK_WAIT_POLL_NS);
         const bool stop = options.clock_wait_pause
                               ? options.clock_wait_pause(pause)
                               : sleep_for(pause);
-        left -= pause;
-        waited_ns += pause;
+        now = ops_->now_mono_ns();
         if (stop) {
             clock_wait_.stopped = true;
             break;
@@ -909,7 +913,8 @@ void GenerationHost::Impl::wait_for_clock(const HostOptions& options,
         clock = ops_->clock_now();
     }
     clock_wait_.synced = clock.clock_synced;
-    clock_wait_.waited_ms = waited_ns / NANOSECONDS_PER_MS;
+    clock_wait_.waited_ms =
+        std::clamp<std::int64_t>(now - began, 0, total) / NANOSECONDS_PER_MS;
 }
 
 Status GenerationHost::Impl::attach_own_region(std::string& detail) {
