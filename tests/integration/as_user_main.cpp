@@ -4,9 +4,10 @@
 // Usage: scada-test-as-user <uid> <gid> <command> [<argument>...]
 //
 // It sets its supplementary groups to <gid> alone, its group to <gid> and
-// its user to <uid>, checks that it is that user, and runs <command> from the
-// PATH. Exit code 2: wrong arguments; 126: the user could not be taken; 127:
-// the command could not be run.
+// its user to <uid>, checks that it is that user and group in every id and,
+// unless <uid> is root, that root cannot be taken back, and runs <command>
+// from the PATH. Exit code 2: wrong arguments; 126: the user could not be
+// taken; 127: the command could not be run.
 
 #include <grp.h>
 #include <unistd.h>
@@ -22,6 +23,27 @@
 #include <vector>
 
 namespace {
+
+// Becomes `uid` in group `gid` for good: the real, effective and saved ids
+// are those, and a user other than root cannot take root back.
+bool become(uid_t uid, gid_t gid) {
+    if (::setgroups(1, &gid) != 0 || ::setgid(gid) != 0 || ::setuid(uid) != 0) {
+        return false;
+    }
+    uid_t real = 0;
+    uid_t effective = 0;
+    uid_t saved = 0;
+    gid_t real_group = 0;
+    gid_t effective_group = 0;
+    gid_t saved_group = 0;
+    if (::getresuid(&real, &effective, &saved) != 0 ||
+        ::getresgid(&real_group, &effective_group, &saved_group) != 0 ||
+        real != uid || effective != uid || saved != uid || real_group != gid ||
+        effective_group != gid || saved_group != gid) {
+        return false;
+    }
+    return uid == 0 || ::setuid(0) != 0;
+}
 
 constexpr int EXIT_USAGE = 2;
 constexpr int EXIT_NO_USER = 126;
@@ -58,9 +80,7 @@ int main(int argc, char* argv[]) {
         std::cerr << "scada-test-as-user: bad uid or gid\n";
         return EXIT_USAGE;
     }
-    const gid_t group = *gid;
-    if (::setgroups(1, &group) != 0 || ::setgid(group) != 0 ||
-        ::setuid(*uid) != 0 || ::geteuid() != *uid) {
+    if (!become(*uid, *gid)) {
         std::cerr << "scada-test-as-user: cannot become user " << *uid << "\n";
         return EXIT_NO_USER;
     }
