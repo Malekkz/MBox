@@ -47,11 +47,13 @@ enum class AnswerStatus : std::uint8_t {
     BUSY = 2,
     DEVICE_INVALID = 3,
     ABSENT = 4,
-    UNREACHABLE = 5,
+    UNREACHABLE = 5,  // a gateway did not forward it (DecodeResult kind)
     // A write refused: `count` is the device's code. The test protocol
     // gives it as the reason of 8.8 when it is one of REJECTED (10 to 28),
     // and as DEVICE_FAULT otherwise (D-180).
     REFUSED = 6,
+    // A gateway forwarded it and the unit did not answer (R-19).
+    TARGET_SILENT = 7,
 };
 
 // The binding of a device: its unit id.

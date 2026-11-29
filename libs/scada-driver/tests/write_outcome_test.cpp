@@ -70,6 +70,18 @@ TEST(WriteOutcome, AFirstStepAcceptedBusyOrUnreachableEndsSo) {
         of(SCADA_RESULT_REJECTED, Reason::COMM_FAIL));
 }
 
+TEST(WriteOutcome, AWriteAGatewayForwardedAndGotNoAnswerForIsATimeOut) {
+    // R-19 (D-182; DI 8.8, annex A 0x0B): the write may have been carried
+    // out. 0x0A, not forwarded, stays REJECTED COMM_FAIL (above).
+    using Kind = DecodeResult::Kind;
+    EXPECT_EQ(judge_step(0, 1, StepEnd::ANSWERED, decoded(Kind::TARGET_SILENT))
+                  .answer,
+              of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE));
+    EXPECT_EQ(judge_step(1, 2, StepEnd::ANSWERED, decoded(Kind::TARGET_SILENT))
+                  .answer,
+              of(SCADA_RESULT_DEVICE_ERROR, Reason::PARTIAL));
+}
+
 TEST(WriteOutcome, AFirstStepRefusedKeepsTheDevicesReasonAndCode) {
     using Kind = DecodeResult::Kind;
     // A refusal with a REJECTED reason keeps it, with the raw code.
@@ -170,7 +182,8 @@ TEST(WriteOutcome, AnyFailureAfterAnAppliedWriteIsPartial) {
         EXPECT_EQ(verdict.answer,
                   of(SCADA_RESULT_DEVICE_ERROR, Reason::PARTIAL));
     }
-    for (const Kind kind : {Kind::BUSY, Kind::UNREACHABLE, Kind::BROKEN}) {
+    for (const Kind kind :
+         {Kind::BUSY, Kind::UNREACHABLE, Kind::TARGET_SILENT, Kind::BROKEN}) {
         EXPECT_EQ(judge_step(2, 3, StepEnd::ANSWERED, decoded(kind)).answer,
                   of(SCADA_RESULT_DEVICE_ERROR, Reason::PARTIAL));
     }

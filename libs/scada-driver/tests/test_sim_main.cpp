@@ -12,7 +12,12 @@
 //   scada-driver-test-sim (--tcp | --pty)
 //       [--map UNIT SPACE FIRST LAST] [--set UNIT SPACE ADDRESS VALUE]
 //       [--silent UNIT] [--silent-for UNIT REQUESTS] [--close-after ANSWERS]
-//       [--hold-writes UNIT]
+//       [--hold-writes UNIT] [--target-silent-write UNIT]
+//       [--unreachable-write UNIT]
+//
+// `--target-silent-write` and `--unreachable-write`: the next write to UNIT
+// is answered as a gateway's 0x0B (forwarded, executed, the unit did not
+// answer) or 0x0A (not forwarded, not executed) would be (R-19, D-182).
 //
 // `--hold-writes` (TCP): a write to UNIT is executed at once but its answer
 // is held, with a `held N` line, N counted from the start; each SIGUSR1
@@ -190,6 +195,10 @@ bool apply(std::span<char*> args, std::size_t& index, SimBus& bus,
         options.close_after = values[0];
     } else if (arg == "--hold-writes") {
         options.hold_writes = unit;
+    } else if (arg == "--target-silent-write") {
+        bus.script_writes(unit, {{SimBus::WriteAnswer::TARGET_SILENT, 0}});
+    } else if (arg == "--unreachable-write") {
+        bus.script_writes(unit, {{SimBus::WriteAnswer::UNREACHABLE, 0}});
     } else {
         return false;
     }
@@ -490,7 +499,8 @@ int main(int argc, char** argv) {
         say("usage: scada-driver-test-sim (--tcp | --pty) [--map U S F L] "
             "[--set U S A V] [--set-after U S A V N] [--silent U] "
             "[--silent-for U N] "
-            "[--close-after N] [--hold-writes U]");
+            "[--close-after N] [--hold-writes U] [--target-silent-write U] "
+            "[--unreachable-write U]");
         return EXIT_USAGE;
     }
     return options.tcp ? run_tcp(bus, options) : run_pty(bus, options);

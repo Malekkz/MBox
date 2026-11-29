@@ -40,6 +40,7 @@ constexpr std::int32_t INVALID_VALUE = 12 << REASON_SHIFT;
 constexpr std::int32_t BUSY = 19 << REASON_SHIFT;
 constexpr std::int32_t NOT_STARTED = 60 << REASON_SHIFT;
 constexpr std::int32_t NO_RESPONSE = 40 << REASON_SHIFT;
+constexpr std::int32_t COMM_FAIL = 25 << REASON_SHIFT;
 constexpr std::int32_t LOCAL_AUTHORITY = 70 << REASON_SHIFT;
 constexpr std::uint32_t RESULTS = 1024;  // a result queue's records
 
@@ -409,6 +410,42 @@ TEST_F(Commands, AWriteNotAnsweredTimesOutAndIsNeverSentAgain) {
             return count_of(out, "request ") > before;
         },
         WAIT_LIMIT));
+    EXPECT_EQ(writes(running->sim, 1U), 1U) << running->sim.out();
+    EXPECT_TRUE(stops_cleanly(running->driver)) << running->driver.err();
+}
+
+TEST_F(Commands, AWriteAGatewayForwardedWithoutAnswerIsATimeOut) {
+    // R-19 (D-182), conformance test 46: the gateway forwarded the write and
+    // its unit did not answer (0x0B). TIMEOUT NO_RESPONSE, the write sent
+    // exactly once and not retried, the connection kept (no peer close).
+    std::optional<Running> running =
+        run({}, {}, RESULTS, "1000", {"--target-silent-write", "1"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    Requester& requester = *running->requester;
+    const std::uint32_t target = requester.handle("d1.v");
+    EXPECT_TRUE(answered(requester, direct(target, 50), SCADA_RESULT_TIMEOUT,
+                         NO_RESPONSE))
+        << running->driver.err();
+    // The next write is answered: the same connection still serves it.
+    EXPECT_TRUE(answered(requester, direct(target, 51), SCADA_RESULT_OK, 0));
+    EXPECT_EQ(writes(running->sim, 2U), 2U) << running->sim.out();
+    EXPECT_FALSE(has(running->sim.out(), "peer ")) << running->sim.out();
+    EXPECT_TRUE(stops_cleanly(running->driver)) << running->driver.err();
+}
+
+TEST_F(Commands, AWriteAGatewayDidNotForwardIsCommFail) {
+    // R-19: 0x0A, not forwarded: REJECTED COMM_FAIL, sent once.
+    std::optional<Running> running =
+        run({}, {}, RESULTS, "1000", {"--unreachable-write", "1"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    Requester& requester = *running->requester;
+    EXPECT_TRUE(answered(requester, direct(requester.handle("d1.v"), 50),
+                         SCADA_RESULT_REJECTED, COMM_FAIL))
+        << running->driver.err();
     EXPECT_EQ(writes(running->sim, 1U), 1U) << running->sim.out();
     EXPECT_TRUE(stops_cleanly(running->driver)) << running->driver.err();
 }

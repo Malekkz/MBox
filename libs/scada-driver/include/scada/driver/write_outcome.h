@@ -60,7 +60,9 @@ struct StepVerdict {
 // - the first step: an answer as decoded (WRITE_OK, REJECTED BUSY,
 //   REFUSED with the protocol's reason and raw code when it is a reason a
 //   device can give, DEVICE_ERROR DEVICE_FAULT for any other (a reason of
-//   the framework's own never passes through), UNREACHABLE as COMM_FAIL);
+//   the framework's own never passes through), UNREACHABLE, a gateway that did
+//   not forward it, as COMM_FAIL; TARGET_SILENT, one that forwarded it and got
+//   no answer, as TIMEOUT NO_RESPONSE: R-19, D-182);
 //   TIMEOUT
 //   NO_RESPONSE when the write may have arrived (no answer, a partial send,
 //   a close after the send, a broken answer); COMM_FAIL when nothing left

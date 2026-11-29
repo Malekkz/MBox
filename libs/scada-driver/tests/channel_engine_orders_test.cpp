@@ -361,6 +361,8 @@ TEST(EngineOrders, AWriteIsNeverRetriedWhateverItsEnd) {
         {WriteAnswer::GARBAGE, of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE)},
         {WriteAnswer::UNREACHABLE,
          of(SCADA_RESULT_REJECTED, Reason::COMM_FAIL)},
+        {WriteAnswer::TARGET_SILENT,
+         of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE)},
     };
     for (const auto& [how, expected] : cases) {
         Rig rig;
@@ -373,6 +375,25 @@ TEST(EngineOrders, AWriteIsNeverRetriedWhateverItsEnd) {
         EXPECT_TRUE(rig.end().sent);
         EXPECT_EQ(rig.writes().size(), 1U) << static_cast<int>(how);
     }
+}
+
+TEST(EngineOrders, AWriteAGatewayForwardedKeepsItsConnection) {
+    // R-19 (D-182): TIMEOUT NO_RESPONSE, sent once, and the stream intact:
+    // no close, no reconnect. The device executed it, as a forwarded write
+    // may have been.
+    Rig rig;
+    rig.start();
+    const std::size_t connects = rig.transport.connect_times().size();
+    rig.bus.script_writes(1, {{WriteAnswer::TARGET_SILENT, 0}});
+    rig.engine.add_order(rig.order(1, 0, 0x55));
+    rig.run_until(3 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE));
+    EXPECT_TRUE(rig.end().sent);
+    EXPECT_EQ(rig.writes().size(), 1U);
+    EXPECT_EQ(rig.engine.counts().own_closes, 0U);
+    EXPECT_EQ(rig.transport.connect_times().size(), connects);
+    EXPECT_EQ(rig.bus.value(1, 0, TARGET), 0x55U);
 }
 
 // --- The refusal at execution (D-180) ------------------------------------

@@ -101,6 +101,8 @@ DecodeResult decode_write(std::span<const std::byte> frame) noexcept {
             return DecodeResult{.kind = Kind::BUSY};
         case AnswerStatus::UNREACHABLE:
             return DecodeResult{.kind = Kind::UNREACHABLE};
+        case AnswerStatus::TARGET_SILENT:
+            return DecodeResult{.kind = Kind::TARGET_SILENT};
         case AnswerStatus::REFUSED:
             return DecodeResult{
                 .kind = Kind::REFUSED,
@@ -282,6 +284,8 @@ DecodeResult TestProtocol::decode(const CompiledDevice& device,
             return DecodeResult{.kind = Kind::ABSENT};
         case AnswerStatus::UNREACHABLE:
             return DecodeResult{.kind = Kind::UNREACHABLE};
+        case AnswerStatus::TARGET_SILENT:
+            return DecodeResult{.kind = Kind::TARGET_SILENT};
         case AnswerStatus::REFUSED:
         default:
             return DecodeResult{.kind = Kind::BROKEN};

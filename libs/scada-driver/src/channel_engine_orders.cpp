@@ -229,7 +229,8 @@ bool ChannelEngine::count_write_end(std::uint32_t device, StepEnd end,
             RequestEnd counted = RequestEnd::ANSWERED;
             if (decoded.kind == DecodeResult::Kind::BUSY) {
                 counted = RequestEnd::NOT_COUNTED;
-            } else if (decoded.kind == DecodeResult::Kind::UNREACHABLE) {
+            } else if (decoded.kind == DecodeResult::Kind::UNREACHABLE ||
+                       decoded.kind == DecodeResult::Kind::TARGET_SILENT) {
                 counted = RequestEnd::FAILED;
             }
             (void)failures_.request_ended(device, counted, now_ns);
