@@ -233,6 +233,11 @@ void Worker::serve(TagWriter& writer) noexcept {
     // progress. Every order not started was claimed by the stop, which the
     // command thread made first: the engine sends nothing of it.
     while (!stopping() || engine->order_in_progress()) {
+        if (stopping()) {
+            // Only the steps of the orders in progress, nothing between
+            // them (the committee's MUST 5 on PR 214).
+            engine->finish_started();
+        }
         const std::int64_t next = engine->step();
         moved();
         publish_states(*engine);
@@ -272,15 +277,7 @@ void Worker::publish_states(const ChannelEngine& engine) noexcept {
     if (link_ == nullptr) {
         return;
     }
-    const std::size_t devices =
-        std::min(link_->devices(), channel_->devices.size());
-    for (std::size_t device = 0; device < devices; ++device) {
-        const auto index = static_cast<std::uint32_t>(device);
-        // The tracker's epoch with its state (D-181): the one the engine
-        // compares an order's with at execution.
-        link_->device(device).publish(engine.failures().state(index),
-                                      engine.failures().epoch(index));
-    }
+    publish_devices(*link_, engine.failures(), channel_->devices.size());
 }
 
 void Worker::answer_orders(ChannelEngine* engine) noexcept {
@@ -316,16 +313,8 @@ void Worker::answer_orders(ChannelEngine* engine) noexcept {
 }
 
 void Worker::refuse(const Order& order, Reason reason) noexcept {
-    if (!link_->claim(order.cell, order.sequence)) {
-        return;  // the stop claimed it, and answered it
-    }
-    (void)link_->answer(Outcome{.ticket = order.ticket,
-                                .generation = order.generation,
-                                .slot = order.slot,
-                                .cell = order.cell,
-                                .status = SCADA_RESULT_REJECTED,
-                                .sent = false,
-                                .reason = static_cast<std::uint16_t>(reason)});
+    // Nothing when the stop claimed it, and answered it.
+    (void)link_->refuse(order, reason);
 }
 
 std::size_t Worker::find_held(std::uint64_t ticket) const noexcept {
@@ -367,17 +356,7 @@ void Worker::ended(const OrderEnd& end) noexcept {
     }
     const Held held = held_[index];
     drop_held(index);
-    (void)link_->answer(
-        Outcome{.ticket = held.ticket,
-                .generation = held.generation,
-                .slot = held.slot,
-                .cell = held.cell,
-                .status = end.answer.status,
-                .sent = end.sent,
-                .reason = static_cast<std::uint16_t>(end.answer.reason),
-                .raw = end.answer.raw,
-                .sent_ns = end.first_sent_ns,
-                .last_sent_ns = end.last_sent_ns});
+    (void)link_->answer(outcome_of(end, held.generation, held.slot, held.cell));
     moved();
 }
 

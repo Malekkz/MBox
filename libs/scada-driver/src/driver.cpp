@@ -1179,16 +1179,30 @@ RunEnd Driver::Impl::finish(RunEnd end) noexcept {
     // answers every order not started ABORTED; the workers then complete
     // the orders they hold, each bounded by its deadline, while the command
     // thread answers their outcomes; then it stops, before the detach.
-    if (command_) {
-        (void)command_->begin_stop();
-    }
+    // Its result is logged, and the stop goes on either way: a command
+    // thread late to its first part still takes nothing once it runs, and
+    // `stop` ends it (the committee's note on PR 214). Logged once the
+    // workers are told too.
+    const bool began = !command_ || command_->begin_stop();
     stop_all();
+    if (!command_) {
+        // No command thread: nothing to say.
+    } else if (began) {
+        log(LogLevel::INFO, "requests no longer taken",
+            {{"MESSAGE_ID", "driver-commands-stopping"}});
+    } else {
+        log(LogLevel::WARNING, "command thread late to the stop",
+            {{"MESSAGE_ID", "driver-commands-stop-late"}});
+    }
     const std::int64_t until = add(scada::monotonic_ns(), stop_budget_ns_);
     for (;;) {
         if (stopped_and_answered(until)) {
             if (command_) {
                 command_->stop();
             }
+            // The answers dropped during the stop: no heartbeat publishes
+            // them after it (found by the test of SHOULD 9 on PR 214).
+            publish_counts();
             process_stopped();
             drain_logs();
             return end;

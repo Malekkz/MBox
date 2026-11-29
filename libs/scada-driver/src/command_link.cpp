@@ -4,6 +4,7 @@
 #include "scada/common/status.h"
 #include "scada/driver/failure.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -147,6 +148,19 @@ bool OrderLink::claim(std::uint32_t cell, std::uint64_t sequence) noexcept {
     return move(cell, sequence, Claim::QUEUED, Claim::WORKER);
 }
 
+bool OrderLink::refuse(const Order& order, Reason reason) noexcept {
+    if (!claim(order.cell, order.sequence)) {
+        return false;
+    }
+    return answer(Outcome{.ticket = order.ticket,
+                          .generation = order.generation,
+                          .slot = order.slot,
+                          .cell = order.cell,
+                          .status = SCADA_RESULT_REJECTED,
+                          .sent = false,
+                          .reason = static_cast<std::uint16_t>(reason)});
+}
+
 Claim OrderLink::holder(std::uint32_t cell) const noexcept {
     if (cell >= cells_.size()) {
         return Claim::FREE;
@@ -164,6 +178,30 @@ bool OrderLink::answer(const Outcome& outcome) noexcept {
     const bool posted = outcomes_.push(outcome);
     raise(outcome_fd_.get());
     return posted;
+}
+
+void publish_devices(OrderLink& link, const FailureTracker& failures,
+                     std::size_t count) noexcept {
+    const std::size_t devices = std::min(link.devices(), count);
+    for (std::size_t device = 0; device < devices; ++device) {
+        const auto index = static_cast<std::uint32_t>(device);
+        link.device(device).publish(failures.state(index),
+                                    failures.epoch(index));
+    }
+}
+
+Outcome outcome_of(const OrderEnd& end, std::uint32_t generation,
+                   std::uint32_t slot, std::uint32_t cell) noexcept {
+    return Outcome{.ticket = end.ticket,
+                   .generation = generation,
+                   .slot = slot,
+                   .cell = cell,
+                   .status = end.answer.status,
+                   .sent = end.sent,
+                   .reason = static_cast<std::uint16_t>(end.answer.reason),
+                   .raw = end.answer.raw,
+                   .sent_ns = end.first_sent_ns,
+                   .last_sent_ns = end.last_sent_ns};
 }
 
 }  // namespace scada::driver::detail

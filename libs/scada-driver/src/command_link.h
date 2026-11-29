@@ -190,6 +190,11 @@ public:
     // command thread. Never full while the command thread keeps to check
     // 10; false if it is (a broken invariant), and the outcome is lost.
     bool answer(const Outcome& outcome) noexcept;
+    // Ends `order` with nothing sent, REJECTED for `reason`: claims its
+    // cell and posts the outcome; true when posted. False, and nothing
+    // posted, when the stop claimed it first: the command thread answered
+    // it (D-181; the committee's K1 on PR 214).
+    bool refuse(const Order& order, Reason reason) noexcept;
 
     // --- Either ------------------------------------------------------------
 
@@ -233,6 +238,22 @@ private:
     std::uint64_t admitted_ = 0;
     std::uint64_t read_ = 0;
 };
+
+// The worker's publication (check 8; D-181): the state of each of the
+// link's devices, at most `count`, with the tracker's epoch, the one the
+// engine compares an order's with at execution (the committee's SHOULD 6
+// on PR 214).
+void publish_devices(OrderLink& link, const FailureTracker& failures,
+                     std::size_t count) noexcept;
+
+// The outcome the worker posts for an order the engine ended (D-181): its
+// ticket and result, whether a first byte was sent, the first send's time
+// (the write limits, 8.9) and the last's (the freshness reference, SHOULD
+// 7 on PR 214), for the slot, generation and claim cell it was admitted
+// with.
+[[nodiscard]] Outcome outcome_of(const OrderEnd& end, std::uint32_t generation,
+                                 std::uint32_t slot,
+                                 std::uint32_t cell) noexcept;
 
 }  // namespace scada::driver::detail
 

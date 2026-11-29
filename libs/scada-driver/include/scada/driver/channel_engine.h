@@ -251,6 +251,11 @@ public:
     // run: a list between its steps. The worker steps on at the stop until
     // none is, so that a started order completes (DI 10; D-181).
     [[nodiscard]] bool order_in_progress() const noexcept;
+    // The stop (DI 10; the committee's MUST 5 on PR 214, D-181): from now
+    // on `step` sends only the next steps of the orders in progress, none
+    // of another order, no read and no keep-alive, while a list waits
+    // between its steps. Never undone.
+    void finish_started() noexcept { finishing_ = true; }
 
     // One transaction boundary: checks staleness, applies the rules of a
     // lost connection when a close's `connect_timeout` has passed, connects
@@ -591,6 +596,8 @@ private:
     // `response_ms`); set by `wait_answer`.
     std::int64_t first_byte_ns_ = 0;
     bool connected_ = false;
+    // `finish_started` was called: the stop.
+    bool finishing_ = false;
     // A close the driver made itself, and when (7.3, R-17): the rules of a
     // lost connection apply when `connect_timeout` passes without the
     // reconnect, whatever the connect does after.

@@ -313,7 +313,8 @@ std::int64_t ChannelEngine::step() noexcept {
     if (discard_before_send_ && !settle(now)) {
         return quiet_until_ns_;  // bytes came during the quiet time (G3)
     }
-    const Choice choice = scheduler_.take(now);
+    const Choice choice =
+        finishing_ ? scheduler_.take_started(now) : scheduler_.take(now);
     switch (choice.kind) {
         case Choice::Kind::IDLE:
             return stale_due;
