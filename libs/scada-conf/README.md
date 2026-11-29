@@ -617,7 +617,9 @@ ctest --preset dev -R 'scada-conf|_fuzz-corpus'
 - `tests/references_test.cpp`: each check of stage 5 on a whole tree.
 - `tests/short_names_test.cpp`: C() and T() of short and long names, the
   digits computed apart from the code.
-- `tests/tag_set_builder_test.cpp`: stage 6 against the tables of 12.2 to
+- `tests/tag_set_builder_test.cpp`, with `tests/short_names_test.cpp` in
+  `scada-conf-tag-set-test`, an executable of its own with its own time
+  limit: stage 6 against the tables of 12.2 to
   12.4, each code of 10.10 with its line, offline mode, the uid lookup's
   errors, and conformance tests 13 (what changes `config_hash`, ring sizes)
   and 14 (short names that depend on their own name only, CF-1006 by a test
