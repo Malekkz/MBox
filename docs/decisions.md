@@ -3531,3 +3531,21 @@ Consequences:
 - `scada-driver-alloc-test`: 10,000 orders over every end of a step, every refusal (expired, a moved epoch, a device not RUNNING, a disabled device, no list), a lost claim, a reconnect in the middle of a list and an expiry while unconnected allocate nothing (DI 2.5, conformance test 3 for the write path), each path checked to have run; not in the sanitizer builds.
 - Equivalent mutants, left: the scheduler's abort after a failed step of a list (the next step finds no order and ends it), the engine's queue bound (the scheduler's is the same), the expiry walk's skip of an order in progress, and `>` for `>=` in the check before the encode (both above). The worker's drop of the scheduler's chains is not one: dropping every device's is killed (B1 above). Dropping none survives, since the chain read again from its first request brings newer samples of the same points, which supersede the held ones in its one publication, and a re-read that fails keeps only the failures (`ADroppedChainWhoseRestartFailsPublishesNothingOld`); the drop stays, so that nothing read before a write is held after it.
 - The worker still answers every order NOT_SUPPORTED; 6b-2 connects the engine's order path.
+
+## D-182: Driver interface 0.8: a gateway's 0x0B on a write
+Date: 2026-11-29
+Phase / issue: 2, #104 (P2-07)
+Status: for review by a person (contract change: driver interface contract 0.8; command handling). Ruled by the product owner on 2026-11-29 (R-19, on #104).
+
+Context: annex A of driver interface 0.7 maps the Modbus exceptions 0x0A ("gateway path unavailable") and 0x0B ("gateway target device failed to respond") alike to `UNREACHABLE`, and on a write to REJECTED `COMM_FAIL`, which 8.8 marks "may retry". With 0x0B the gateway has forwarded the request on its line: the write may have been carried out, and a retry by the requester can operate the output twice. Slice 6b-2 (D-181) kept the mapping in one place until the owner ruled.
+
+Decision:
+- **The ruling** (R-19): 0x0B on a write is TIMEOUT `NO_RESPONSE`, as a write sent and not answered: the outcome is unknown, it is not retried, it awaits its readback as any outcome of which something was sent (8.9), and it counts toward demotion (7.4). The connection is not closed for it: the stream is intact, and the abortive close of 7.3 is for a frame the kernel may still deliver. 0x0A on a write stays REJECTED `COMM_FAIL`: nothing left the gateway. Every gateway answer to a read is unchanged.
+- **A decode kind of its own**, `TARGET_SILENT`, beside `UNREACHABLE`, rather than a flag on `UNREACHABLE`: a protocol has to name which of the two it saw, so a protocol that does not tell them apart cannot leave a forwarded write looking retryable by a field left at its default. On a read the framework treats `TARGET_SILENT` as `UNREACHABLE`. On a later step of a list it is `PARTIAL`, as every failure of a later step (8.5).
+- Conformance test 46 covers both kinds on a write. The contract's 2.2, 7.4, 8.8 and annex A say so; section 18 records R-19.
+- The contract goes to 0.8; the migration note is in its change log.
+
+Reason: the owner's ruling, and the simplest form of it: one more decode kind, which the framework already switches on, and no new field.
+
+Consequences: no protocol of the project decodes a gateway answer yet (the Modbus drivers are #105 and #106). `libscada-driver` implements the ruling in slice 6b-2 (PR 214): the write's result of `TARGET_SILENT` in `unreachable_write`, the read side as `UNREACHABLE`, and the test protocol able to answer both, with unit tests of each and a process test of `TARGET_SILENT` on a write (TIMEOUT `NO_RESPONSE`, exactly one write, no retry).
+
