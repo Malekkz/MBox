@@ -15,17 +15,20 @@
 #include "scada/conf/rules.h"
 #include "scada/conf/scalar.h"
 #include "scada/conf/schema.h"
+#include "scada/conf/tag_set.h"
 #include "scada/conf/tree.h"
 #include "scada/conf/types.h"
 #include "scada/conf/yaml.h"
 #include "tag_names.h"
 #include "tag_rules.h"
+#include "tag_set_builder.h"
 #include "task_rules.h"
 #include "validate_internal.h"
 
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -208,9 +211,81 @@ void check_schema(ParsedFile& file, Diagnostics& diagnostics) {
 
 }  // namespace
 
+namespace {
+
+// Stage 6 on the tags of stage 5: the tag set into `validation`, and its
+// errors into its report.
+Status run_stage6(const TagNames& tags, const ExpandedTree& expanded,
+                  std::span<const CheckedFile> checked, const Users& users,
+                  const ShortNamers& namers, Validation& validation) {
+    Diagnostics stage6;
+    Result<std::optional<BuiltTagSet>> built =
+        build_tag_set(tags, expanded, checked, users, stage6, namers);
+    if (!built.ok()) {
+        return built.status();
+    }
+    validation.tag_set = std::move(built).value();
+    stage6.move_into(validation.report);
+    return {};
+}
+
+// Stage 5 on `expanded`, the expanded tree of `validation`, into `stage5`;
+// then stage 6, when stage 5 found no error and its tags are complete.
+Status check_expanded(const ExpandedTree& expanded,
+                      std::span<const CheckedFile> checked,
+                      const ExpandLimits& expand_limits,
+                      const SchemaSet& stage5_schemas, const Users& users,
+                      const ShortNamers& namers, Diagnostics& stage5,
+                      Validation& validation) {
+    const Status merged =
+        check_merged_points(expanded, checked, stage5, stage5_schemas);
+    if (!merged.ok()) {
+        return merged;
+    }
+    // The tags of the expanded tree and the references to them
+    // (D-116, slice 7a of #100).
+    TagNames tags = collect_tags(expanded, checked, stage5);
+    // Virtual tags get their types from their expressions before
+    // any reference reads them (D-117, slice 7b of #100).
+    // What each virtual tag and interlock reads, for the task
+    // rules (D-125).
+    TaskInputs task_inputs{.classify = input_classifier(expanded),
+                           .expressions = {},
+                           .whole = true};
+    check_run_time_expressions(tags, expanded, checked, stage5,
+                               expand_limits.kept_run_time,
+                               expand_limits.run_time_pattern_work,
+                               &validation.run_time, &task_inputs);
+    check_tag_references(tags, expanded, checked, stage5,
+                         expand_limits.applies_to_pattern_work);
+    check_tag_rules(tags, expanded, checked, stage5);
+    check_point_rules(expanded, checked, stage5,
+                      expand_limits.health_pattern_work);
+    check_modbus_rules(expanded, stage5);
+    // The channels against the limits and each other (D-123,
+    // slice 7d-3 of #100).
+    check_channel_rules(expanded, checked, stage5);
+    // Areas, outputs and their safe states (D-124, slice 7e-1
+    // of #100).
+    check_output_rules(tags, expanded, checked, stage5);
+    // The control tasks (D-125, slice 7e-2 of #100).
+    check_task_rules(tags, expanded, checked, task_inputs, stage5);
+    // Stage 6: the tag set (#101), on the tags stage 5 checked.
+    if (stage5.error_count() == 0 && tags.complete()) {
+        const Status stage6 =
+            run_stage6(tags, expanded, checked, users, namers, validation);
+        if (!stage6.ok()) {
+            return stage6;
+        }
+    }
+    return {};
+}
+
+}  // namespace
+
 Result<Report> validate_tree(const std::filesystem::path& root,
-                             const ScanLimits& limits) {
-    Result<Validation> validation = validate_and_expand(root, limits);
+                             const Users& users, const ScanLimits& limits) {
+    Result<Validation> validation = validate_and_expand(root, users, limits);
     if (!validation.ok()) {
         return validation.status();
     }
@@ -218,16 +293,19 @@ Result<Report> validate_tree(const std::filesystem::path& root,
 }
 
 Result<Validation> validate_and_expand(const std::filesystem::path& root,
+                                       const Users& users,
                                        const ScanLimits& limits,
                                        const ExpandLimits& expand_limits) {
-    return validate_and_expand_with(root, limits, expand_limits,
+    return validate_and_expand_with(root, users, limits, expand_limits,
                                     SchemaSet::builtin());
 }
 
 Result<Validation> validate_and_expand_with(const std::filesystem::path& root,
+                                            const Users& users,
                                             const ScanLimits& limits,
                                             const ExpandLimits& expand_limits,
-                                            const SchemaSet& stage5_schemas) {
+                                            const SchemaSet& stage5_schemas,
+                                            const ShortNamers& namers) {
     Validation validation;
     Report& report = validation.report;
     Diagnostics stage1;
@@ -298,43 +376,12 @@ Result<Validation> validate_and_expand_with(const std::filesystem::path& root,
             Diagnostics stage5;
             check_references(checked, stage5);
             if (validation.expanded) {
-                const Status merged = check_merged_points(
-                    *validation.expanded, checked, stage5, stage5_schemas);
-                if (!merged.ok()) {
-                    return merged;
+                const Status expanded = check_expanded(
+                    *validation.expanded, checked, expand_limits,
+                    stage5_schemas, users, namers, stage5, validation);
+                if (!expanded.ok()) {
+                    return expanded;
                 }
-                // The tags of the expanded tree and the references to them
-                // (D-116, slice 7a of #100).
-                TagNames tags =
-                    collect_tags(*validation.expanded, checked, stage5);
-                // Virtual tags get their types from their expressions before
-                // any reference reads them (D-117, slice 7b of #100).
-                // What each virtual tag and interlock reads, for the task
-                // rules (D-125).
-                TaskInputs task_inputs{
-                    .classify = input_classifier(*validation.expanded),
-                    .expressions = {},
-                    .whole = true};
-                check_run_time_expressions(tags, *validation.expanded, checked,
-                                           stage5, expand_limits.kept_run_time,
-                                           expand_limits.run_time_pattern_work,
-                                           &validation.run_time, &task_inputs);
-                check_tag_references(tags, *validation.expanded, checked,
-                                     stage5,
-                                     expand_limits.applies_to_pattern_work);
-                check_tag_rules(tags, *validation.expanded, checked, stage5);
-                check_point_rules(*validation.expanded, checked, stage5,
-                                  expand_limits.health_pattern_work);
-                check_modbus_rules(*validation.expanded, stage5);
-                // The channels against the limits and each other (D-123,
-                // slice 7d-3 of #100).
-                check_channel_rules(*validation.expanded, checked, stage5);
-                // Areas, outputs and their safe states (D-124, slice 7e-1
-                // of #100).
-                check_output_rules(tags, *validation.expanded, checked, stage5);
-                // The control tasks (D-125, slice 7e-2 of #100).
-                check_task_rules(tags, *validation.expanded, checked,
-                                 task_inputs, stage5);
             }
             stage5.move_into(report);
         }
@@ -345,6 +392,7 @@ Result<Validation> validate_and_expand_with(const std::filesystem::path& root,
         report.warnings.clear();
         report.warning_count = 0;
         validation.expanded.reset();
+        validation.tag_set.reset();
     }
     return validation;
 }

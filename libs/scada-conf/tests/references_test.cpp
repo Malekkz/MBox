@@ -5,6 +5,7 @@
 
 #include "scada/common/result.h"
 #include "scada/conf/diagnostic.h"
+#include "scada/conf/tag_set.h"
 #include "scada/conf/validate.h"
 #include "scada/test/temp_directory.h"
 
@@ -49,7 +50,7 @@ Lines validate(const Files& files) {
         out << content;
         EXPECT_TRUE(out.good());
     }
-    const Result<Report> report = validate_tree(temp->path());
+    const Result<Report> report = validate_tree(temp->path(), Users::offline());
     EXPECT_TRUE(report.ok());
     if (!report.ok()) {
         return {"not validated"};

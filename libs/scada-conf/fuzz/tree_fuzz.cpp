@@ -19,6 +19,7 @@
 #include "scada/conf/expand.h"
 #include "scada/conf/names.h"
 #include "scada/conf/node.h"
+#include "scada/conf/tag_set.h"
 #include "scada/conf/types.h"
 #include "scada/conf/validate.h"
 
@@ -272,7 +273,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
     write_tree(input, root);
 
     const scada::Result<scada::conf::Validation> validation =
-        scada::conf::validate_and_expand(root);
+        scada::conf::validate_and_expand(root, scada::conf::Users::offline());
     check(validation.ok());
     const scada::conf::Report& found = validation.value().report;
     check(found.error_count >= found.errors.size());
