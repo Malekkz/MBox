@@ -29,9 +29,8 @@ struct ShortNamers {
 };
 
 // True if `process` has an owner of its own name, for the thread that
-// writes `sys.proc.<process>.*` (12.3: every process but `tagd`). The one
-// place that answers it, while the owner of `sys.proc.tagd.*` is open with
-// the product owner.
+// writes `sys.proc.<process>.*`: every process, `tagd` included (12.3 of
+// configuration schemas 0.8, D-162). The one place that answers it.
 [[nodiscard]] bool has_process_owner(std::string_view process) noexcept;
 
 // Builds the tag set of `tree`, whose stages 1 to 5 found no error and whose

@@ -1,7 +1,7 @@
 #ifndef SCADA_CONF_SRC_UID_LOOKUP_H
 #define SCADA_CONF_SRC_UID_LOOKUP_H
 
-// How `SystemUidLookup` reads an error of `getpwnam_r` (decision D-152).
+// How `SystemUidLookup` reads an error of `getpwnam_r` (decision D-161).
 
 #include "scada/common/status.h"
 

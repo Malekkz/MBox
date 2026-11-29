@@ -42,7 +42,7 @@ public:
 // EBADF and EPERM, which the C library may give for a name it does not know.
 // EIO, EMFILE, ENFILE, ENOMEM and any other error fail the lookup. The
 // buffer starts at `sysconf(_SC_GETPW_R_SIZE_MAX)`, 16 KiB when that gives
-// no size, and doubles on ERANGE up to 1 MiB (decision D-152).
+// no size, and doubles on ERANGE up to 1 MiB (decision D-161).
 class SystemUidLookup final : public UidLookup {
 public:
     [[nodiscard]] Result<std::optional<std::uint32_t>> uid_of(

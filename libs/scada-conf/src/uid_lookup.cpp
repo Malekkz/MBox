@@ -1,5 +1,5 @@
 // The uid lookups of stage 6 (configuration schemas contract 12.2;
-// decision D-152).
+// decision D-161).
 
 #include "uid_lookup.h"
 
@@ -50,10 +50,10 @@ LookupAnswer lookup_answer(int error) noexcept {
 
 Status lookup_failure(int error) {
     if (error == ENOMEM || error == EMFILE || error == ENFILE) {
-        return Status(StatusCode::RESOURCE_EXHAUSTED,
-                      "cannot read the user database");
+        return {StatusCode::RESOURCE_EXHAUSTED,
+                "cannot read the user database"};
     }
-    return Status(StatusCode::IO_ERROR, "cannot read the user database");
+    return {StatusCode::IO_ERROR, "cannot read the user database"};
 }
 
 Result<std::optional<std::uint32_t>> SystemUidLookup::uid_of(

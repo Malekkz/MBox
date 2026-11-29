@@ -18,6 +18,13 @@ inline constexpr std::size_t SHA256_BLOCK_BYTES = 64;
 inline constexpr std::size_t SHA256_STATE_WORDS = 8;
 using Sha256Digest = std::array<std::uint8_t, SHA256_DIGEST_BYTES>;
 
+// The initial hash value: the first 32 bits of the fractional parts of the
+// square roots of the first eight primes.
+inline constexpr std::array<std::uint32_t, SHA256_STATE_WORDS>
+    SHA256_INITIAL_STATE{0x6A09'E667U, 0xBB67'AE85U, 0x3C6E'F372U,
+                         0xA54F'F53AU, 0x510E'527FU, 0x9B05'688CU,
+                         0x1F83'D9ABU, 0x5BE0'CD19U};
+
 // Computes one digest: any number of `update` calls, then one `finish`.
 class Sha256 {
 public:
@@ -32,11 +39,7 @@ private:
     // Mixes the full `block_` into `state_`.
     void compress() noexcept;
 
-    // The initial hash value: the first 32 bits of the fractional parts of
-    // the square roots of the first eight primes.
-    std::array<std::uint32_t, SHA256_STATE_WORDS> state_{
-        0x6A09'E667U, 0xBB67'AE85U, 0x3C6E'F372U, 0xA54F'F53AU,
-        0x510E'527FU, 0x9B05'688CU, 0x1F83'D9ABU, 0x5BE0'CD19U};
+    std::array<std::uint32_t, SHA256_STATE_WORDS> state_ = SHA256_INITIAL_STATE;
     std::array<std::uint8_t, SHA256_BLOCK_BYTES> block_{};
     std::size_t block_used_ = 0;
     std::uint64_t message_bytes_ = 0;
