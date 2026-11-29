@@ -848,7 +848,11 @@ ChannelEngine::Scan ChannelEngine::scan(const Request& request,
 
 void ChannelEngine::exchange(const Choice& choice) noexcept {
     if (choice.chain_dropped) {
-        drop_chain(devices_[choice.chain_device]);  // publishes nothing
+        // The scheduler dropped every chain of the channel (D-180): each
+        // publishes nothing.
+        for (DeviceRun& run : devices_) {
+            drop_chain(run);
+        }
     }
     DecodeResult decoded;
     const End end = attempt(choice, decoded);

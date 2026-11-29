@@ -730,6 +730,35 @@ TEST(Scheduling, AnOrderToASiblingNamesTheChainItDrops) {
     EXPECT_EQ(order.chain_device, 0U);
 }
 
+TEST(Scheduling, AnOrderDropsAChainOnAnotherUnitToo) {
+    // D-180 (#104, the 6b precondition): device 0's chain on unit 7 is
+    // open when an order to device 1, on unit 8, goes. The chain is dropped
+    // too, so that nothing it read before the write is published after it,
+    // and it is read again from its first request.
+    const CompiledChannel channel = make_channel(
+        {{.name = "a",
+          .unit_id = 7,
+          .points = {{.first = 0, .companions = {1}}, {.first = 100}}},
+         {.name = "b", .unit_id = 8, .points = adjacent(50, 1, SLOW)}},
+        ReadRules{.max_units = 4});
+    Scheduler scheduler(channel, 4, 0);
+    const Choice first = scheduler.take(0);
+    ASSERT_EQ(first.device, 0U);
+    ASSERT_EQ(channel.devices[0].plan.requests[first.request].first, 0U);
+    ASSERT_TRUE(scheduler.add_order(OrderTicket{.id = 1, .device = 1}));
+    const Choice order = scheduler.take(MILLISECOND);
+    ASSERT_EQ(order.kind, Choice::Kind::ORDER);
+    EXPECT_EQ(order.device, 1U);
+    EXPECT_TRUE(order.chain_dropped);
+    EXPECT_EQ(order.chain_device, 0U);
+    Choice next = scheduler.take(2 * MILLISECOND);
+    while (next.kind == Choice::Kind::POLL && next.device != 0) {
+        next = scheduler.take(3 * MILLISECOND);
+    }
+    ASSERT_EQ(next.kind, Choice::Kind::POLL);
+    EXPECT_EQ(channel.devices[0].plan.requests[next.request].first, 0U);
+}
+
 TEST(Scheduling, DevicesWithoutAUnitKeyAreUnitsOfTheirOwn) {
     // E3: two devices built without a unit key do not share pacing.
     CompiledChannel channel =

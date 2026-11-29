@@ -85,10 +85,13 @@ struct Choice {
     std::uint64_t order = 0;
     std::uint32_t step = 0;
     std::int64_t wake_ns = std::numeric_limits<std::int64_t>::max();
-    // An ORDER that interrupted a chain of companions (5.5) on its physical
-    // unit: the worker drops what it holds of the chain of `chain_device`,
-    // which publishes nothing and is read again from its first request
-    // (rulings R2, D2).
+    // An ORDER that interrupted chains of companions (5.5), an identity
+    // cycle's included: every chain in progress on the channel, on any unit,
+    // is dropped (rulings R2, D2; D-180). The worker drops what it holds of
+    // each; none publishes anything, and each is read again from its first
+    // request, so that no value read before a write is published after it
+    // (#104, the 6b precondition). `chain_device` is the first device whose
+    // chain was dropped.
     bool chain_dropped = false;
     std::uint32_t chain_device = 0;
     // A PROBE that opens one whole normal poll cycle of its device, for a
@@ -137,8 +140,8 @@ public:
     // Chooses the next request at `now_ns` and records it as sent then
     // (6.2): the next step of an exclusive order in progress first, then
     // the steps of other orders and new orders in arrival order (any order
-    // step interrupts a chain of companions open on its unit, which may be
-    // a sibling device's: `Choice::chain_device`; R2), then the next
+    // step interrupts every chain of companions open on the channel:
+    // `Choice::chain_dropped`; R2, D-180), then the next
     // request of a due poll group, a chain in progress first, then by
     // priority, due time and device order, then a keep-alive (6.5). Nothing
     // is chosen that the pacing of its unit or of the channel does not
@@ -478,10 +481,9 @@ private:
     void end_order(std::uint32_t device) noexcept;
     static void complete_cycle(GroupState& state, std::int64_t period_ns,
                                std::int64_t now_ns) noexcept;
-    // Drops a chain open on `device`'s unit before an order step; true when
-    // there was one, whose device is `chain_device`.
-    bool drop_unit_chain(std::uint32_t device,
-                         std::uint32_t& chain_device) noexcept;
+    // Drops every chain open on the channel before an order step (D-180);
+    // true when there was one, the first one's device in `chain_device`.
+    bool drop_chains(std::uint32_t& chain_device) noexcept;
     [[nodiscard]] bool polls_allowed(std::uint32_t device) const noexcept;
 
     Choice take_order_step(std::uint32_t device, std::int64_t now_ns) noexcept;
@@ -543,11 +545,10 @@ private:
     void advance_identity(std::uint32_t device, std::size_t index,
                           std::size_t part, bool in_split,
                           std::uint32_t sent) noexcept;
-    // Restarts an identity cycle on `device`'s unit that a chain of it holds,
-    // for an order step (D2): true when one was, its device in
-    // `chain_device`.
-    bool drop_unit_identity(std::uint32_t device,
-                            std::uint32_t& chain_device) noexcept;
+    // Restarts every identity cycle a chain of it holds on its unit, for an
+    // order step (D2, D-180): true when one was, the first one's device in
+    // `chain_device` unless one is there already.
+    bool drop_identity_chains(bool found, std::uint32_t& chain_device) noexcept;
     bool choose_poll(std::int64_t now_ns, Choice& out,
                      std::int64_t& wake) noexcept;
     bool choose_keepalive(std::int64_t now_ns, Choice& out,
