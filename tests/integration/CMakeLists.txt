@@ -127,6 +127,36 @@ scada_add_test(scadactl-integration-test KIND integration
 add_dependencies(scadactl-integration-test
   scadactl scada-tagd scada-tag-test-peer scada-sim)
 
+# Conformance test 20 from configuration (#101, D-164): scada-tagd reads
+# the tag sets that the validation built from trees, with a client
+# attached. The unprivileged test runs both as the user of the test; the
+# root test runs them as two users through scada-test-as-user, which is not
+# a CTest test and is not installed. The uid and group in its command are
+# TAGD_UID and DB_GID of conf_tagd_root_integration_test.cpp.
+scada_add_test(scada-conf-tagd-integration-test KIND integration
+  SOURCES conf_tagd_integration_test.cpp
+  DEPENDS scada::conf scada::tag scada::tagd scada::service
+    scada::test-support
+  ENVIRONMENT
+    "SCADA_TAGD_COMMAND=${tagd_command}"
+    "SCADA_TAG_PEER_COMMAND=${peer_command}")
+add_dependencies(scada-conf-tagd-integration-test
+  scada-tagd scada-tag-test-peer)
+add_executable(scada-test-as-user as_user_main.cpp)
+scada_target_defaults(scada-test-as-user)
+scada_test_command(as_user_command scada-test-as-user)
+scada_add_test(scada-conf-tagd-users-root-test KIND integration
+  SOURCES conf_tagd_root_integration_test.cpp
+  DEPENDS scada::conf scada::tag scada::tagd scada::service
+    scada::test-support
+  ENVIRONMENT
+    "SCADA_TAGD_AS_USER_COMMAND=${as_user_command}|65534|65534|${tagd_command}"
+    "SCADA_TEST_AS_USER_COMMAND=${as_user_command}"
+    "SCADA_TAG_PEER_COMMAND=${peer_command}")
+set_tests_properties(scada-conf-tagd-users-root-test PROPERTIES LABELS root)
+add_dependencies(scada-conf-tagd-users-root-test
+  scada-tagd scada-tag-test-peer scada-test-as-user)
+
 # Who may observe, with real users (contract, sections 3.1 and 11.4). It
 # must run as root to become other users, so it has the label `root`
 # instead of `integration`: the presets that run unprivileged leave it out,

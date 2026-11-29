@@ -750,7 +750,9 @@ ctest --preset perf -R scada-tag-wake-perf-test
 - `scada-tag-test-peer` (in `tests/peer/`) is a helper for integration
   tests: it attaches as one process through the C interface and writes its
   heartbeat until it is stopped or killed. With `mid-write` it leaves a tag
-  record with an odd sequence number, as a killed writer does.
+  record with an odd sequence number, as a killed writer does. With
+  `tagd-uid=<uid>` it takes another uid than its own for `scada-tagd`, for
+  a test that runs the two as two users.
 - `TagRecordLock.*` covers the sequence lock on records in plain memory:
   what a write stores, the sequence number, the change count, and a record
   left in the middle of a write.

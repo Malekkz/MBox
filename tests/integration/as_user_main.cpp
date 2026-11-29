@@ -1,0 +1,75 @@
+// scada-test-as-user: runs a command as another user, for the root tests
+// that start real services as two users. Test code; not installed.
+//
+// Usage: scada-test-as-user <uid> <gid> <command> [<argument>...]
+//
+// It sets its supplementary groups to <gid> alone, its group to <gid> and
+// its user to <uid>, checks that it is that user, and runs <command> from the
+// PATH. Exit code 2: wrong arguments; 126: the user could not be taken; 127:
+// the command could not be run.
+
+#include <grp.h>
+#include <unistd.h>
+
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <iostream>
+#include <optional>
+#include <span>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+namespace {
+
+constexpr int EXIT_USAGE = 2;
+constexpr int EXIT_NO_USER = 126;
+constexpr int EXIT_NO_COMMAND = 127;
+constexpr std::size_t FIRST_COMMAND_ARGUMENT = 3;
+// The largest uid or gid, below the "no user" value.
+constexpr std::uint64_t MAX_ID = 0xFFFF'FFFEU;
+
+std::optional<std::uint32_t> parse_id(std::string_view text) {
+    std::uint64_t value = 0;
+    const std::from_chars_result parsed =
+        std::from_chars(text.data(), text.data() + text.size(), value);
+    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() ||
+        value > MAX_ID) {
+        return std::nullopt;
+    }
+    return static_cast<std::uint32_t>(value);
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+    // argv is the one C array the language hands us; wrap it with its length
+    // at once so that nothing below indexes a raw pointer.
+    const std::span<char*> args(argv,
+                                argc > 0 ? static_cast<std::size_t>(argc) : 0);
+    if (args.size() <= FIRST_COMMAND_ARGUMENT) {
+        std::cerr << "scada-test-as-user: expected <uid> <gid> <command>\n";
+        return EXIT_USAGE;
+    }
+    const std::optional<std::uint32_t> uid = parse_id(args[1]);
+    const std::optional<std::uint32_t> gid = parse_id(args[2]);
+    if (!uid || !gid) {
+        std::cerr << "scada-test-as-user: bad uid or gid\n";
+        return EXIT_USAGE;
+    }
+    const gid_t group = *gid;
+    if (::setgroups(1, &group) != 0 || ::setgid(group) != 0 ||
+        ::setuid(*uid) != 0 || ::geteuid() != *uid) {
+        std::cerr << "scada-test-as-user: cannot become user " << *uid << "\n";
+        return EXIT_NO_USER;
+    }
+    // The arguments of the command, ending with the null pointer execvp
+    // reads.
+    std::vector<char*> command(args.begin() + FIRST_COMMAND_ARGUMENT,
+                               args.end());
+    command.push_back(nullptr);
+    ::execvp(command.front(), command.data());
+    std::cerr << "scada-test-as-user: cannot run " << command.front() << "\n";
+    return EXIT_NO_COMMAND;
+}

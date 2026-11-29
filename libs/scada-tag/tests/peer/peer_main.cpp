@@ -4,15 +4,16 @@
 // installed.
 //
 // Usage: scada-tag-test-peer <base directory> <process> <period in ms>
-//            [mid-write | late=<ms>]
+//            [mid-write | late=<ms> | tagd-uid=<uid>]
 //
 // The uid of scada-tagd is taken to be the user of the caller, as in the
-// tests. It prints "attached" once the process is RUNNING, and then
-// "regions created=<n> reused=<n> repaired=<n>". With `mid-write` it then
-// leaves the first tag record of the owner named like the process as a
-// write leaves it half way, with an odd sequence number, and prints
-// "mid-write"; the test kills it in that state. With `late=<ms>` the first
-// heartbeat after attach comes <ms> late, after which it prints "late".
+// tests, unless `tagd-uid=<uid>` gives another: a test that runs scada-tagd
+// and this process as two users. It prints "attached" once the process is
+// RUNNING, and then "regions created=<n> reused=<n> repaired=<n>". With
+// `mid-write` it then leaves the first tag record of the owner named like the
+// process as a write leaves it half way, with an odd sequence number, and
+// prints "mid-write"; the test kills it in that state. With `late=<ms>` the
+// first heartbeat after attach comes <ms> late, after which it prints "late".
 //
 // On SIGTERM it detaches and exits with code 0. Exit code 1: an error; 2:
 // wrong arguments; 3: the process name is already attached.
@@ -104,6 +105,7 @@ struct Extra {
     bool valid = true;
     bool mid_write = false;
     std::optional<std::uint64_t> late_ms;
+    std::optional<std::uint64_t> tagd_uid;
 };
 
 Extra parse_extra(std::span<const std::string_view> args) {
@@ -112,7 +114,14 @@ Extra parse_extra(std::span<const std::string_view> args) {
         return extra;
     }
     constexpr std::string_view LATE_PREFIX = "late=";
-    if (args[4] == "mid-write") {
+    constexpr std::string_view TAGD_UID_PREFIX = "tagd-uid=";
+    // The largest uid, below the "no user" value.
+    constexpr std::uint64_t MAX_UID = 0xFFFF'FFFEU;
+    if (args[4].starts_with(TAGD_UID_PREFIX)) {
+        extra.tagd_uid =
+            parse_number(args[4].substr(TAGD_UID_PREFIX.size()), MAX_UID);
+        extra.valid = extra.tagd_uid.has_value();
+    } else if (args[4] == "mid-write") {
         extra.mid_write = true;
     } else if (args[4].starts_with(LATE_PREFIX)) {
         extra.late_ms =
@@ -146,7 +155,8 @@ int run(std::span<const std::string_view> args) {
     const std::string process(args[2]);
     const scada_attach_opts options{.base_dir = base.c_str(),
                                     .retain_dir = nullptr,
-                                    .tagd_uid = std::int64_t{::geteuid()}};
+                                    .tagd_uid = static_cast<std::int64_t>(
+                                        extra.tagd_uid.value_or(::geteuid()))};
     scada_ctx* context = nullptr;
     const int attached =
         scada_tag_attach_opts(process.c_str(), &options, &context);
