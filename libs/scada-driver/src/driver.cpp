@@ -834,18 +834,19 @@ Status Driver::Impl::make_links() noexcept {
         }
         command_ = std::make_unique<detail::CommandThread>(
             ctx_, *config_, std::move(borrowed), *clock_);
+        for (std::size_t index = 0; index < links_.size(); ++index) {
+            const Status opened = links_[index]->open(command_->outcome_wake());
+            if (!opened.ok()) {
+                // The message is made here, in the try: it allocates.
+                return fail_start(opened,
+                                  "channel " + workers_[index]->channel().name +
+                                      ": " + std::string(opened.message()));
+            }
+            workers_[index]->set_link(links_[index].get());
+        }
     } catch (const std::bad_alloc&) {
         return fail_start({StatusCode::RESOURCE_EXHAUSTED, "out of memory"},
                           "no memory for the command thread's links");
-    }
-    for (std::size_t index = 0; index < links_.size(); ++index) {
-        const Status opened = links_[index]->open(command_->outcome_wake());
-        if (!opened.ok()) {
-            return fail_start(opened, "channel " +
-                                          workers_[index]->channel().name +
-                                          ": no eventfd for its orders");
-        }
-        workers_[index]->set_link(links_[index].get());
     }
     return {};
 }

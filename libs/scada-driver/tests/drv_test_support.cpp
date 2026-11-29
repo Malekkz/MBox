@@ -110,7 +110,7 @@ constexpr std::string_view USAGE =
     "         ( --channel NAME (tcp HOST PORT | serial PATH BAUD)\n"
     "               [--connect-timeout-ms N] [--reconnect-ms MIN MAX]\n"
     "               [--max-pending-writes N]\n"
-    "               [--disabled] [--hang | --spin]\n"
+    "               [--disabled] [--hang | --spin | --hang-after N]\n"
     "           ( --device NAME UNIT [--timeout-ms N] [--retries N] "
     "[--disabled]\n"
     "             ( --point NAME FIRST GROUP [--max-age-ms N]\n"
@@ -126,7 +126,8 @@ constexpr std::string_view USAGE =
     "A driver of the test protocol. A point reads one unit of space 0 into\n"
     "an INT64 tag <device>.<point>; GROUP is 0 (200 ms), 1 (1 s) or 2\n"
     "(10 s). --hang and --spin make the channel's first receive block or\n"
-    "spin for good, deaf to the stop. --refuse-write refuses the writes of\n"
+    "spin for good, deaf to the stop; --hang-after makes the receive after\n"
+    "N exchanges block so. --refuse-write refuses the writes of\n"
     "VALUE to the system tag TAG once SKIP of them were written.\n"
     "--worker-log-queue sets the records of each worker's log queue (by\n"
     "default two per device of its channel, at least 64). --refuse-log\n"
@@ -165,12 +166,14 @@ constexpr std::string_view USAGE =
     std::_Exit(EXIT_THREAD_CHECK);
 }
 
-// A transport whose first receive never returns and never looks at the
-// stop: a worker that stops moving its progress counter (2.6).
+// A transport whose first receive, or for HANG_AFTER the receive after
+// `hang_after` sends, never returns and never looks at the stop: a worker
+// that stops moving its progress counter (2.6).
 class FaultyTransport final : public Transport {
 public:
-    FaultyTransport(std::unique_ptr<Transport> inner, Fault fault)
-        : inner_(std::move(inner)), fault_(fault) {}
+    FaultyTransport(std::unique_ptr<Transport> inner, Fault fault,
+                    std::uint32_t hang_after)
+        : inner_(std::move(inner)), fault_(fault), hang_after_(hang_after) {}
     IoStatus connect(std::int64_t deadline_ns) noexcept override {
         return inner_->connect(deadline_ns);
     }
@@ -182,10 +185,14 @@ public:
         return inner_->closed_by_peer();
     }
     IoStatus send(std::span<const std::byte> frame) noexcept override {
+        ++sent_;
         return inner_->send(frame);
     }
-    IoStatus receive(std::span<std::byte> /*into*/, std::int64_t /*deadline*/,
+    IoStatus receive(std::span<std::byte> into, std::int64_t deadline,
                      std::size_t& received) noexcept override {
+        if (fault_ == Fault::HANG_AFTER && sent_ <= hang_after_) {
+            return inner_->receive(into, deadline, received);
+        }
         received = 0;
         std::atomic<std::uint64_t> turns{0};
         for (;;) {
@@ -204,6 +211,8 @@ public:
 private:
     std::unique_ptr<Transport> inner_;
     Fault fault_;
+    std::uint32_t hang_after_;
+    std::uint32_t sent_ = 0;  // the worker's thread only
 };
 
 template <class T>
@@ -385,6 +394,11 @@ private:
         if (arg == "--max-pending-writes") {
             return take(channel.max_pending_writes, MAX_PENDING_WRITES) &&
                    channel.max_pending_writes > 0;
+        }
+        if (arg == "--hang-after") {
+            constexpr std::uint32_t MOST = 1'000'000;
+            options_.endpoints.back().fault = Fault::HANG_AFTER;
+            return take(options_.endpoints.back().hang_after, MOST);
         }
         if (arg == "--hang" || arg == "--spin") {
             options_.endpoints.back().fault =
@@ -720,8 +734,8 @@ std::unique_ptr<Transport> make_transport(const CompiledChannel& channel,
             clock);
     }
     if (endpoint.fault != Fault::NONE) {
-        made =
-            std::make_unique<FaultyTransport>(std::move(made), endpoint.fault);
+        made = std::make_unique<FaultyTransport>(
+            std::move(made), endpoint.fault, endpoint.hang_after);
     }
     return made;
 }

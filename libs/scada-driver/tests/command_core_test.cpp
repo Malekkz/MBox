@@ -439,48 +439,196 @@ TEST(CommandCore, AChangeOfModeResetsTheReference) {
 }
 
 TEST(CommandCore, AValueWrittenFromOutsideResetsTheReference) {
-    // The target reads GOOD 40, not the 50 accepted: from 40, 1 s.
+    // The readback showed the 50 executed; then the target reads GOOD 40,
+    // with nothing in flight: from 40, 1 s.
     Rig rig(2);
     rated(rig);
     rig.core.take(0, automatic(50.0), NOW, WALL);
+    ASSERT_TRUE(rig.answer_next(true, SCADA_RESULT_OK, Reason::NONE));
+    rig.core.collect(NOW, WALL);
+    // A request that sees the readback, refused by the rate.
+    rig.core.take(0, automatic(60.0), NOW + (SECOND / 100), WALL);
     rig.reads.target_reading = good_float(40.0);
-    rig.core.take(0, automatic(49.0), NOW + (SECOND / 100), WALL);
-    EXPECT_EQ(rig.core.in_flight(), 2U);
+    rig.core.take(0, automatic(45.0), NOW + (2 * SECOND / 100), WALL);
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+    EXPECT_EQ(rig.results.posted.size(), 2U);
 }
 
-TEST(CommandCore, AReferenceHoldsWhileNothingChanged) {
+// Review M3: a probe at 10 per second, the target GOOD at 50. 55 is
+// accepted from 50 (1 s); 45, 10 ms later, is a step of 10 from the 55.
+TEST(CommandCore, AReadbackNotCaughtUpWithAnOrderInFlightIsNoOutsideChange) {
+    Rig rig(2);
+    rated(rig);
+    rig.core.take(0, automatic(55.0), NOW, WALL);
+    rig.core.take(0, automatic(45.0), NOW + (SECOND / 100), WALL);
+    ASSERT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.results.posted[0].second.protocol_error,
+              code_of(Reason::INVALID_VALUE));
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+}
+
+TEST(CommandCore, AReadbackNotCaughtUpWithAnExecutedWriteIsNoOutsideChange) {
+    Rig rig(2);
+    rated(rig);
+    rig.core.take(0, automatic(55.0), NOW, WALL);
+    ASSERT_TRUE(rig.answer_next(true, SCADA_RESULT_OK, Reason::NONE));
+    rig.core.collect(NOW, WALL);
+    rig.core.take(0, automatic(45.0), NOW + (SECOND / 100), WALL);
+    ASSERT_EQ(rig.results.posted.size(), 2U);
+    EXPECT_EQ(rig.results.posted[1].second.protocol_error,
+              code_of(Reason::INVALID_VALUE));
+}
+
+TEST(CommandCore, AnExecutedWriteNotShownOutlivesALaterWriteNotExecuted) {
+    // 55 executed, not shown yet; 55.05 admitted and not executed. The
+    // device may still be on its way to 55: 45 stays a step from there.
+    Rig rig(2);
+    rated(rig);
+    rig.core.take(0, automatic(55.0), NOW, WALL);
+    ASSERT_TRUE(rig.answer_next(true, SCADA_RESULT_OK, Reason::NONE));
+    rig.core.collect(NOW, WALL);
+    rig.core.take(0, automatic(55.05), NOW + (SECOND / 100), WALL);
+    ASSERT_TRUE(rig.answer_next(false));
+    rig.core.collect(NOW, WALL);
+    rig.core.take(0, automatic(45.0), NOW + (2 * SECOND / 100), WALL);
+    ASSERT_EQ(rig.results.posted.size(), 3U);
+    EXPECT_EQ(rig.results.posted[2].second.protocol_error,
+              code_of(Reason::INVALID_VALUE));
+}
+
+TEST(CommandCore, AWriteNotExecutedKeepsTheReferenceOfAnotherInFlight) {
+    Rig rig(3);
+    rated(rig);
+    rig.core.take(0, automatic(55.0), NOW, WALL);
+    rig.core.take(0, automatic(55.05), NOW + (SECOND / 100), WALL);
+    ASSERT_TRUE(rig.answer_next(false));  // the first, not executed
+    rig.core.collect(NOW, WALL);
+    rig.core.take(0, automatic(45.0), NOW + (2 * SECOND / 100), WALL);
+    ASSERT_EQ(rig.results.posted.size(), 2U);
+    EXPECT_EQ(rig.results.posted[1].second.protocol_error,
+              code_of(Reason::INVALID_VALUE));
+}
+
+// Review M2: a READ_NOW writes nothing, so its outcome leaves the output's
+// reference alone.
+TEST(CommandCore, AReadNowLeavesTheOutputsReference) {
+    Rig rig(2);
+    rated(rig);
+    rig.core.take(0, automatic(50.0), NOW, WALL);
+    ASSERT_TRUE(rig.answer_next(true, SCADA_RESULT_OK, Reason::NONE));
+    rig.core.collect(NOW, WALL);
+    scada_write_request read_now = automatic(0.0);
+    read_now.operation = SCADA_OP_READ_NOW;
+    read_now.request_id = 9;
+    rig.core.take(0, read_now, NOW, WALL);
+    ASSERT_TRUE(rig.answer_next());
+    EXPECT_EQ(rig.last_order.output, NO_OUTPUT);
+    rig.core.collect(NOW, WALL);
+    ASSERT_EQ(rig.results.posted.size(), 2U);
+    EXPECT_EQ(rig.results.posted[1].second.request_id, 9U);
+    rig.core.take(0, automatic(55.0), NOW + (SECOND / 100), WALL);
+    ASSERT_EQ(rig.results.posted.size(), 3U);
+    EXPECT_EQ(rig.results.posted[2].second.protocol_error,
+              code_of(Reason::INVALID_VALUE));
+}
+
+// Review S5: the reference stores the mode the checks read, read once.
+class CountedReads final : public CommandReads {
+public:
+    explicit CountedReads(CommandReads& reads) : reads_(&reads) {}
+    [[nodiscard]] int modes() const { return modes_; }
+    [[nodiscard]] int targets() const { return targets_; }
+    TagReading mode(const CompiledOutput& output) noexcept override {
+        ++modes_;
+        return reads_->mode(output);
+    }
+    TagReading panel(const CompiledOutput& output) noexcept override {
+        return reads_->panel(output);
+    }
+    TagReading target(const CompiledOutput& output) noexcept override {
+        ++targets_;
+        return reads_->target(output);
+    }
+
+private:
+    CommandReads* reads_;
+    int modes_ = 0;
+    int targets_ = 0;
+};
+
+TEST(CommandCore, ARequestReadsEachTagOnce) {
+    CompiledConfig config = make_config(2, {});
+    config.channels[0].devices[0].outputs[0].limits.rate = 10.0;
+    OrderLink link(2, 1);
+    ASSERT_TRUE(link.open(-1).ok());
+    link.device(0).publish(DeviceStatus::RUNNING);
+    std::array<OrderLink*, 1> links{&link};
+    Reads reads;
+    reads.mode_reading = good_int(1);
+    reads.target_reading = good_float(50.0);
+    CountedReads counted(reads);
+    Results results;
+    CommandCore core(config, std::span<OrderLink* const>(links), counted,
+                     results);
+    core.add_target(
+        SPEED, TargetRef{.channel = 0, .device = 0, .point = 0, .output = 0});
+    core.take(0, automatic(50.0), NOW, WALL);  // check 5, the first write
+    EXPECT_EQ(counted.modes(), 1);
+    EXPECT_EQ(counted.targets(), 1);
+    core.take(0, automatic(50.0), NOW + SECOND, WALL);  // and the reference
+    EXPECT_EQ(counted.modes(), 2);
+    EXPECT_EQ(counted.targets(), 2);
+    EXPECT_EQ(core.in_flight(), 2U);
+}
+
+// A reference of 50, its device's epoch 4, the mode AUTO.
+bool holds(std::uint64_t epoch, const TagReading& mode,
+           const TagReading& target, bool settling = false) {
     const RateReference reference{
         .accepted = {.value = float64_value(50.0), .at_ns = NOW},
         .epoch = 4,
         .mode_bits = 1};
+    return reference_holds(reference, epoch, mode, target,
+                           tag::TagType::FLOAT64, settling);
+}
+
+TEST(CommandCore, AReferenceHoldsWhileNothingChanged) {
     const TagReading mode = good_int(1);
-    EXPECT_TRUE(reference_holds(reference, 4, mode, good_float(50.0),
-                                tag::TagType::FLOAT64));
+    EXPECT_TRUE(holds(4, mode, good_float(50.0)));
     // A target that is not GOOD says nothing of a change.
     TagReading bad = good_float(10.0);
     bad.value.quality = SCADA_QUALITY_BAD;
-    EXPECT_TRUE(
-        reference_holds(reference, 4, mode, bad, tag::TagType::FLOAT64));
-    EXPECT_TRUE(reference_holds(reference, 4, mode, TagReading{},
-                                tag::TagType::FLOAT64));
-    EXPECT_FALSE(reference_holds(reference, 5, mode, good_float(50.0),
-                                 tag::TagType::FLOAT64));
-    EXPECT_FALSE(reference_holds(reference, 4, good_int(3), good_float(50.0),
-                                 tag::TagType::FLOAT64));
+    EXPECT_TRUE(holds(4, mode, bad));
+    EXPECT_TRUE(holds(4, mode, TagReading{}));
+    // Review S1: GOOD with TIME_UNCERTAIN is not GOOD here, and keeps it.
+    TagReading uncertain = good_float(10.0);
+    uncertain.value.quality_flags = SCADA_FLAG_TIME_UNCERTAIN;
+    EXPECT_TRUE(holds(4, mode, uncertain));
+}
+
+TEST(CommandCore, AReferenceGoesWithAChangeOfTheDeviceOrTheMode) {
+    const TagReading mode = good_int(1);
+    EXPECT_FALSE(holds(5, mode, good_float(50.0)));
+    EXPECT_FALSE(holds(4, good_int(3), good_float(50.0)));
     TagReading unread = good_int(1);
     unread.code = SCADA_E_NOT_FOUND;
-    EXPECT_FALSE(reference_holds(reference, 4, unread, good_float(50.0),
-                                 tag::TagType::FLOAT64));
-    EXPECT_FALSE(reference_holds(reference, 4, mode, good_float(50.5),
-                                 tag::TagType::FLOAT64));
+    EXPECT_FALSE(holds(4, unread, good_float(50.0)));
+    // Settling or not (review M3).
+    EXPECT_FALSE(holds(5, mode, good_float(50.0), true));
+    EXPECT_FALSE(holds(4, good_int(3), good_float(50.0), true));
+}
+
+TEST(CommandCore, AReferenceGoesWithAnotherValueUnlessSettling) {
+    const TagReading mode = good_int(1);
+    EXPECT_FALSE(holds(4, mode, good_float(50.5)));
     // #197: a target its driver wrote without a device time is GOOD too.
     TagReading local = good_float(50.5);
     local.value.quality_flags = SCADA_FLAG_LOCAL_TIME;
-    EXPECT_FALSE(
-        reference_holds(reference, 4, mode, local, tag::TagType::FLOAT64));
+    EXPECT_FALSE(holds(4, mode, local));
     local.value.value = std::bit_cast<std::uint64_t>(50.0);
-    EXPECT_TRUE(
-        reference_holds(reference, 4, mode, local, tag::TagType::FLOAT64));
+    EXPECT_TRUE(holds(4, mode, local));
+    // Review M3: settling, another GOOD value is a readback behind.
+    EXPECT_TRUE(holds(4, mode, good_float(50.5), true));
 }
 
 // --- Results (8.8) ----------------------------------------------------------
@@ -532,6 +680,18 @@ TEST(CommandCore, AnyOtherRefusalOfAResultIsDroppedAtOnce) {
     EXPECT_EQ(rig.core.answers_dropped(), 2U);
 }
 
+TEST(CommandCore, AResultBeyondTheHeldOnesIsDropped) {
+    // Review S4: RETRY_CAPACITY results held; the next FULL one is
+    // counted, not held (the reserve does not grow).
+    Rig rig;
+    rig.results.codes.assign(RETRY_CAPACITY + 1, SCADA_E_FULL);
+    for (std::size_t request = 0; request <= RETRY_CAPACITY; ++request) {
+        rig.core.take(0, direct(1.0, NOTHING), NOW, WALL);
+    }
+    EXPECT_EQ(rig.core.held(), RETRY_CAPACITY);
+    EXPECT_EQ(rig.core.answers_dropped(), 1U);
+}
+
 // --- The stop (D-151) ----------------------------------------------------
 
 // Two orders queued to the worker, none answered, then the stop.
@@ -543,7 +703,7 @@ Rig& stopped_with_two_orders(Rig& rig) {
     rig.core.take(0, first, NOW, WALL);
     rig.core.take(1, second, NOW, WALL);
     EXPECT_EQ(rig.core.in_flight(), 2U);
-    rig.core.abandon(WALL + 1);
+    rig.core.abandon(NOW, WALL + 1);
     return rig;
 }
 
@@ -573,6 +733,27 @@ TEST(CommandCore, TheStopAnswersEveryOrderInFlightAborted) {
     EXPECT_TRUE(aborted(rig.results.posted[1].second));
 }
 
+TEST(CommandCore, TheStopPostsTheOutcomesTheWorkersPostedFirst) {
+    // Review M1: an outcome posted and not yet collected when the stop
+    // comes is that order's answer, not ABORTED.
+    Rig rig(2);
+    scada_write_request first = direct(1.0);
+    first.request_id = 1;
+    scada_write_request second = direct(2.0);
+    second.request_id = 2;
+    rig.core.take(0, first, NOW, WALL);
+    rig.core.take(0, second, NOW, WALL);
+    ASSERT_TRUE(rig.answer_next());  // the first's, not collected
+    rig.core.abandon(NOW, WALL + 1);
+    ASSERT_EQ(rig.results.posted.size(), 2U);
+    EXPECT_EQ(rig.results.posted[0].second.request_id, 1U);
+    EXPECT_EQ(rig.results.posted[0].second.protocol_error,
+              code_of(Reason::NOT_SUPPORTED));
+    EXPECT_EQ(rig.results.posted[1].second.request_id, 2U);
+    EXPECT_TRUE(aborted(rig.results.posted[1].second));
+    EXPECT_EQ(rig.core.in_flight(), 0U);
+}
+
 TEST(CommandCore, TheStopReleasesTheReservations) {
     // Check 9 passes again, and only check 10 refuses (the worker never
     // answered, so the link is still full). Kept reservations would
@@ -594,7 +775,7 @@ TEST(CommandCore, TheStopPostsOnceAndWaitsForNothing) {
     rig.core.take(0, direct(2.0), NOW, WALL);           // in flight
     ASSERT_EQ(rig.core.held(), 1U);
     rig.results.codes = {SCADA_E_FULL, SCADA_OK};
-    rig.core.abandon(WALL);
+    rig.core.abandon(NOW, WALL);
     EXPECT_EQ(rig.core.held(), 0U);
     EXPECT_EQ(rig.core.in_flight(), 0U);
     EXPECT_EQ(rig.core.answers_dropped(), 1U);
@@ -613,6 +794,89 @@ TEST(CommandCore, AnOrdersOutcomeEndsItOnce) {
     ASSERT_TRUE(rig.link.answer(outcome));  // a broken worker's second
     rig.core.collect(NOW, WALL);
     EXPECT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.core.in_flight(), 0U);
+}
+
+// Review S2: the stop ended the order; the worker's late outcome is
+// ignored, no second answer and no second release or commit.
+TEST(CommandCore, AnOutcomeAfterTheStopIsIgnored) {
+    Rig rig(2, WriteLimits{.max_per_day = 1});
+    rig.core.take(0, direct(1.0), NOW, WALL);
+    Order order{};
+    ASSERT_TRUE(rig.link.take_order(order));
+    rig.core.abandon(NOW, WALL + 1);
+    ASSERT_EQ(rig.results.posted.size(), 1U);
+    ASSERT_TRUE(rig.link.answer(Outcome{.slot = order.slot,
+                                        .status = SCADA_RESULT_OK,
+                                        .sent = true,
+                                        .sent_ns = NOW}));
+    rig.core.collect(NOW, WALL + 2);
+    EXPECT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.core.in_flight(), 0U);
+    // The day's one write was not committed by the late outcome.
+    rig.core.take(0, direct(2.0), NOW + 1, WALL);
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+    EXPECT_EQ(rig.results.posted.size(), 1U);
+}
+
+// Review S3: every channel's outcomes are collected. Two channels as
+// make_config's one; SPEED is the first's setpoint, LEVEL the second's.
+CompiledConfig two_channels() {
+    CompiledConfig config = make_config(1, {});
+    config.channels.push_back(std::move(make_config(1, {}).channels[0]));
+    config.channels[1].name = "d";
+    return config;
+}
+
+struct TwoChannels {
+    TwoChannels()
+        : config(two_channels()),
+          first(1, 1),
+          second(1, 1),
+          core(config, std::span<OrderLink* const>(links), reads, results) {
+        EXPECT_TRUE(first.open(-1).ok());
+        EXPECT_TRUE(second.open(-1).ok());
+        first.device(0).publish(DeviceStatus::RUNNING);
+        second.device(0).publish(DeviceStatus::RUNNING);
+        core.add_target(SPEED, TargetRef{.channel = 0, .output = 0});
+        core.add_target(LEVEL, TargetRef{.channel = 1, .output = 0});
+    }
+
+    // Each worker answers the order it has; false if one has none.
+    bool answer_both() {
+        for (OrderLink* link : links) {
+            Order order{};
+            if (!link->take_order(order) ||
+                !link->answer(Outcome{.slot = order.slot})) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    CompiledConfig config;
+    OrderLink first;
+    OrderLink second;
+    std::array<OrderLink*, 2> links{&first, &second};
+    Reads reads;
+    Results results;
+    CommandCore core;
+};
+
+TEST(CommandCore, TheOutcomesOfEveryChannelAreCollected) {
+    TwoChannels rig;
+    scada_write_request one = direct(1.0);
+    one.request_id = 1;
+    scada_write_request two = direct(2.0, LEVEL);
+    two.request_id = 2;
+    rig.core.take(0, one, NOW, WALL);
+    rig.core.take(0, two, NOW, WALL);
+    ASSERT_EQ(rig.core.in_flight(), 2U);
+    ASSERT_TRUE(rig.answer_both());
+    rig.core.collect(NOW, WALL);
+    ASSERT_EQ(rig.results.posted.size(), 2U);
+    EXPECT_EQ(rig.results.posted[0].second.request_id, 1U);
+    EXPECT_EQ(rig.results.posted[1].second.request_id, 2U);
     EXPECT_EQ(rig.core.in_flight(), 0U);
 }
 

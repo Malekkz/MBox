@@ -120,8 +120,14 @@ The command thread (D-151) runs when the configuration names sources
   nothing is sent to the device.
 - A result its queue refuses as full is posted again until its request
   expires, then counted in `sys.proc.<process>.answers_dropped`.
-- At a stop the command thread stops first; an order taken and not answered
-  is lost, as for any driver that stops.
+- The rate's reference of an output is kept while one of its orders is in
+  flight, and after an executed write until the target reads its value: a
+  readback that has not caught up is not a change from outside. A READ_NOW
+  leaves it alone.
+- At a stop, and after a stall, the command thread stops first. It posts
+  the outcomes the workers posted already, then answers every order taken
+  and not answered ABORTED NOT_STARTED, once. A request still in its queue
+  is left there.
 
 ## Identity checks and restarts
 

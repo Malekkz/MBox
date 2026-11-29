@@ -104,11 +104,13 @@ CommandThread::~CommandThread() {
 Status CommandThread::open(const std::string& process,
                            std::span<const std::string> sources,
                            std::string& detail) noexcept {
-    if (!outcome_fd_.valid() || !stop_fd_.valid()) {
-        detail = "no eventfd for the command thread";
-        return {StatusCode::UNAVAILABLE, "no eventfd for the command thread"};
-    }
     try {
+        // Every `detail` is assigned in the try: it allocates.
+        if (!outcome_fd_.valid() || !stop_fd_.valid()) {
+            detail = "no eventfd for the command thread";
+            return {StatusCode::UNAVAILABLE,
+                    "no eventfd for the command thread"};
+        }
         if (scada_waitset_create(ctx_, &waitset_) != SCADA_OK) {
             detail = "cannot create the command thread's wait set";
             return {StatusCode::UNAVAILABLE, "no wait set"};
@@ -201,8 +203,7 @@ void CommandThread::run() noexcept {
     }
     // The stop: what the workers answered already is posted; then every
     // order still in flight is answered ABORTED, once (D-151).
-    finish_wake();
-    core_.abandon(clock_->realtime_ns());
+    core_.abandon(clock_->monotonic_ns(), clock_->realtime_ns());
     (void)scada_tag_notify(ctx_);
 }
 

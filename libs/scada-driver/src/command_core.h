@@ -73,17 +73,66 @@ struct RateReference {
     AcceptedValue accepted{};
     std::uint64_t epoch = 0;      // the device's (DeviceView)
     std::uint64_t mode_bits = 0;  // the mode tag's value
+    // A write of it was executed (sent, answered OK) and the target has
+    // not read GOOD with its value since (review M3).
+    bool unconfirmed = false;
 };
 
 // True while `reference` still holds (D-151; the 6a-2 requirement of the
 // PR 193 delta check): the device's epoch has not moved (no restart, no
 // lost connection, no other change of its state), the mode tag reads the
 // value it read then, and the target does not read GOOD with another value.
-// A target that is not GOOD says nothing of a change and keeps it.
+// A target that is not GOOD says nothing of a change and keeps it. While
+// `settling` (an order of the output in flight, or an executed write the
+// target has not shown yet), another GOOD value is a readback that has not
+// caught up, not a change from outside, and keeps it too (review M3).
 [[nodiscard]] bool reference_holds(const RateReference& reference,
                                    std::uint64_t epoch, const TagReading& mode,
-                                   const TagReading& target,
-                                   tag::TagType type) noexcept;
+                                   const TagReading& target, tag::TagType type,
+                                   bool settling) noexcept;
+
+// The tags one request's checks read (8.2), each read once and kept for
+// the rest of the request: the checks, the reference's test and the
+// reference stored all see the same reading (review S5).
+class ReadOnce final : public CommandReads {
+public:
+    explicit ReadOnce(CommandReads& reads) noexcept : reads_(&reads) {}
+    // A new request: nothing read yet.
+    void forget() noexcept {
+        mode_.read = false;
+        panel_.read = false;
+        target_.read = false;
+    }
+    TagReading mode(const CompiledOutput& output) noexcept override {
+        return once(mode_, output, &CommandReads::mode);
+    }
+    TagReading panel(const CompiledOutput& output) noexcept override {
+        return once(panel_, output, &CommandReads::panel);
+    }
+    TagReading target(const CompiledOutput& output) noexcept override {
+        return once(target_, output, &CommandReads::target);
+    }
+
+private:
+    struct Kept {
+        bool read = false;
+        TagReading reading{};
+    };
+    TagReading once(Kept& kept, const CompiledOutput& output,
+                    TagReading (CommandReads::*read)(
+                        const CompiledOutput&) noexcept) noexcept {
+        if (!kept.read) {
+            kept.reading = (reads_->*read)(output);
+            kept.read = true;
+        }
+        return kept.reading;
+    }
+
+    CommandReads* reads_;
+    Kept mode_;
+    Kept panel_;
+    Kept target_;
+};
 
 class CommandCore {
 public:
@@ -111,15 +160,16 @@ public:
     // whose request expired before `now_ns`.
     void retry(std::int64_t now_ns) noexcept;
 
-    // The stop (D-151): every order in flight, none of which was sent
-    // before slice 6b, is answered ABORTED NOT_STARTED (8.8; the request
-    // was taken and not started, 9.2 step 2), its reservation released;
-    // then each result held for a retry is posted once. Every post is
-    // made once: a refusal, FULL included, is counted in
-    // `answers_dropped`. Nothing waits. No order is taken after it.
-    // From 6b an order whose first byte may be on the wire stays
-    // unanswered, as 9.3 allows.
-    void abandon(std::int64_t wall_ns) noexcept;
+    // The stop (D-151): the outcomes the workers posted already end their
+    // orders as `collect` does; every order still in flight, none of
+    // which was sent before slice 6b, is answered ABORTED NOT_STARTED
+    // (8.8; the request was taken and not started, 9.2 step 2), its
+    // reservation released; then each result held for a retry is posted
+    // once. Every post is made once: a refusal, FULL included, is counted
+    // in `answers_dropped`. Nothing waits. An outcome after it is ignored,
+    // and no order is taken after it. From 6b an order whose first byte
+    // may be on the wire stays unanswered, as 9.3 allows.
+    void abandon(std::int64_t now_ns, std::int64_t wall_ns) noexcept;
 
     // Results posted since the last call (for `scada_tag_notify`); clears.
     [[nodiscard]] bool take_posted() noexcept {
@@ -140,14 +190,24 @@ public:
     }
 
 private:
-    // An order in flight: where its result goes, and what it reserved.
+    // An order in flight: where its result goes, what it reserved, and
+    // the output it writes: NO_OUTPUT for a READ_NOW, which writes none
+    // and leaves the output's reference alone (review M2).
     struct Slot {
         bool used = false;
         std::size_t source = 0;
         std::uint64_t request_id = 0;
         std::int64_t expiry_ns = 0;
         TargetRef target{};
+        std::uint32_t output = NO_OUTPUT;
         WriteLimiter* limiter = nullptr;  // the reservation's, if any
+    };
+    // A request's target as resolved: what the checks take, its output
+    // (null for none), and the device's epoch read with its state.
+    struct Resolved {
+        CheckTarget check{};
+        const CompiledOutput* output = nullptr;
+        std::uint64_t epoch = 0;
     };
     struct Retry {
         std::size_t source = 0;
@@ -161,9 +221,9 @@ private:
         const TargetRef& target) const noexcept;
     [[nodiscard]] std::size_t output_index(
         const TargetRef& target) const noexcept;
-    // The resolved target of a request, with its reference checked.
-    [[nodiscard]] CheckTarget resolve(const TargetRef& target,
-                                      const CompiledOutput*& output) noexcept;
+    // The resolved target of a request, with its reference checked; reads
+    // through `once_`.
+    [[nodiscard]] Resolved resolve(const TargetRef& target) noexcept;
     void answer(std::size_t source, std::uint64_t request_id,
                 std::int64_t expiry_ns, const Answer& given,
                 std::int64_t wall_ns) noexcept;
@@ -174,16 +234,21 @@ private:
     }
     // Hands the order of a request that passed checks 2 to 9 to its
     // worker (check 10); false when its ring is full.
+    // `output`: the one the order writes, NO_OUTPUT for none.
     [[nodiscard]] bool dispatch(std::size_t source,
                                 const scada_write_request& request,
-                                const TargetRef& target,
+                                const TargetRef& target, std::uint32_t output,
                                 const CheckOutcome& outcome,
                                 WriteLimiter* limiter) noexcept;
     void end(const Outcome& outcome, std::int64_t wall_ns) noexcept;
+    // The order of `slot` is over: one fewer in flight for its output,
+    // and its reference reset when `executed` is false and nothing else
+    // holds it (D-151, review M3).
+    void settle(const Slot& slot, bool executed) noexcept;
 
     const CompiledConfig* config_;
     std::vector<OrderLink*> links_;
-    CommandReads* reads_;
+    ReadOnce once_;  // over the reads given
     ResultPort* results_;
     std::unordered_map<std::uint32_t, TargetRef> targets_;
     // Per channel, per device: where its points and outputs start.
@@ -191,6 +256,7 @@ private:
     std::vector<std::vector<std::size_t>> first_output_;
     std::vector<std::optional<WriteLimiter>> limiters_;     // per point
     std::vector<std::optional<RateReference>> references_;  // per output
+    std::vector<std::uint32_t> pending_;  // per output: its orders in flight
     std::vector<Slot> slots_;
     std::vector<std::uint32_t> free_;  // free slots; reserved to their count
     std::vector<Retry> retries_;       // reserved to RETRY_CAPACITY

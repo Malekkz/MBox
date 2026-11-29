@@ -13,8 +13,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <bit>
 #include <chrono>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -36,6 +38,7 @@ constexpr std::int32_t WRONG_CONTROL_MODEL = 11 << REASON_SHIFT;
 constexpr std::int32_t INVALID_VALUE = 12 << REASON_SHIFT;
 constexpr std::int32_t BUSY = 19 << REASON_SHIFT;
 constexpr std::int32_t NOT_SUPPORTED = 24 << REASON_SHIFT;
+constexpr std::int32_t NOT_STARTED = 60 << REASON_SHIFT;
 constexpr std::int32_t LOCAL_AUTHORITY = 70 << REASON_SHIFT;
 constexpr std::uint32_t RESULTS = 1024;  // a result queue's records
 
@@ -53,7 +56,8 @@ protected:
     std::optional<Running> run(
         const std::vector<std::string>& output_extra,
         const std::vector<std::string>& channel_extra = {},
-        std::uint32_t result_capacity = RESULTS) {
+        std::uint32_t result_capacity = RESULTS,
+        const std::string& connect_ms = "1000") {
         with_requester(
             {.sources = {"cmd"},
              .tags = {{"out1.mode", "int64"}, {"area.panel", "bool"}},
@@ -77,8 +81,8 @@ protected:
             return std::nullopt;
         }
         std::vector<std::string> args{"--source", "cmd"};
-        args = joined(args, tcp_channel("line1", port_of(*sim)), channel_extra,
-                      device("d1", 1, "0"),
+        args = joined(args, tcp_channel("line1", port_of(*sim), connect_ms),
+                      channel_extra, device("d1", 1, "0"),
                       std::vector<std::string>{"--output", "out1", "setpoint",
                                                "--max", "100"},
                       output_extra);
@@ -87,9 +91,12 @@ protected:
             return std::nullopt;
         }
         observe();
+        if (!logs(*driver, R"(MESSAGE_ID="driver-commands-running")")) {
+            ADD_FAILURE() << "no command thread: " << driver->err();
+            return std::nullopt;
+        }
         // Check 8 takes writes only from a running device.
-        if (!logs(*driver, R"(MESSAGE_ID="driver-commands-running")") ||
-            !eventually(
+        if (!eventually(
                 handle("sys.dev.d1.state"), [](const scada_value& value) {
                     return std::bit_cast<std::int64_t>(value.value) == RUNNING;
                 })) {
@@ -151,6 +158,101 @@ protected:
         return ::testing::AssertionFailure()
                << "status " << int{result->status} << ", protocol_error "
                << result->protocol_error;
+    }
+    // A channel that hangs after EXCHANGES exchanges (`--hang-after`),
+    // with room for HELD orders, its device read RUNNING before.
+    static constexpr std::size_t HELD = 3;
+    static constexpr std::size_t EXCHANGES = 3;
+    static std::vector<std::string> hangs_holding() {
+        return {"--hang-after", std::to_string(EXCHANGES),
+                "--max-pending-writes", std::to_string(HELD)};
+    }
+
+    // Once the simulator has seen the request whose answer the worker
+    // waits for in vain, the worker is past its last boundary and takes
+    // no order. HELD + 1 requests in one wake then leave HELD in flight,
+    // and the last, BUSY at once, says the others were taken. The BUSY
+    // request's id (the library's); nothing if anything went otherwise.
+    static std::optional<std::uint64_t> hold_orders(Running& running,
+                                                    std::uint32_t target) {
+        const bool hung = running.sim.wait_for_output(
+            [](std::string_view out) {
+                return count_of(out, "request ") == EXCHANGES + 1;
+            },
+            WAIT_LIMIT);
+        if (!hung) {
+            ADD_FAILURE() << "no hung request: " << running.sim.out();
+            return std::nullopt;
+        }
+        Requester& requester = *running.requester;
+        if (const int code = requester.post_all(
+                0,
+                std::vector<scada_write_request>(HELD + 1, direct(target, 5)));
+            code != SCADA_OK) {
+            ADD_FAILURE() << "post refused: " << code;
+            return std::nullopt;
+        }
+        const std::optional<scada_write_result> busy = requester.result(0);
+        if (!busy.has_value() || busy->protocol_error != BUSY) {
+            const scada_write_result got = busy.value_or(scada_write_result{});
+            ADD_FAILURE() << "no BUSY for the last: status " << int{got.status}
+                          << ", protocol_error " << got.protocol_error;
+            return std::nullopt;
+        }
+        return busy->request_id;
+    }
+
+    static std::size_t count_of(std::string_view text, std::string_view what) {
+        std::size_t count = 0;
+        for (std::size_t at = text.find(what); at != std::string_view::npos;
+             at = text.find(what, at + what.size())) {
+            ++count;
+        }
+        return count;
+    }
+
+    // Takes the results of the orders held: success when each is ABORTED
+    // NOT_STARTED, one per request (HELD ids, none twice, none the BUSY
+    // one), completed no later than `before_ms` (a time of day in ms,
+    // UTC, as `record_times_ms` reads a log record's), and nothing follows.
+    static ::testing::AssertionResult aborted_once(Requester& requester,
+                                                   std::uint64_t busy_id,
+                                                   std::int64_t before_ms) {
+        constexpr std::int64_t DAY_MS = 86'400'000;
+        constexpr std::int64_t MS_NS = 1'000'000;
+        constexpr std::int64_t WITHIN_MS = 60'000;
+        std::vector<std::uint64_t> ids{busy_id};
+        for (std::size_t taken = 0; taken < HELD; ++taken) {
+            const std::optional<scada_write_result> result =
+                requester.result(0);
+            if (!result.has_value()) {
+                return ::testing::AssertionFailure() << taken << " results";
+            }
+            if (result->status != SCADA_RESULT_ABORTED ||
+                result->protocol_error != NOT_STARTED ||
+                std::find(ids.begin(), ids.end(), result->request_id) !=
+                    ids.end()) {
+                return ::testing::AssertionFailure()
+                       << "request " << result->request_id << ": status "
+                       << int{result->status} << ", protocol_error "
+                       << result->protocol_error;
+            }
+            ids.push_back(result->request_id);
+            // Modulo a day: a record a little after the answer is a small
+            // difference, one before it nearly a day.
+            const std::int64_t at_ms =
+                (result->completed_time_ns / MS_NS) % DAY_MS;
+            if ((before_ms - at_ms + DAY_MS) % DAY_MS > WITHIN_MS) {
+                return ::testing::AssertionFailure()
+                       << "answered at " << at_ms << " ms, after " << before_ms;
+            }
+        }
+        // The driver has ended: anything more would be queued already.
+        constexpr std::chrono::milliseconds LOOK{100};
+        if (requester.result(0, LOOK).has_value()) {
+            return ::testing::AssertionFailure() << "a result more";
+        }
+        return ::testing::AssertionSuccess();
     }
 };
 
@@ -286,6 +388,50 @@ TEST_F(Commands, AResultNotPostedByItsRequestsExpiryIsCounted) {
     EXPECT_EQ(first.value_or(scada_write_result{}).protocol_error,
               NOT_SUPPORTED);
     EXPECT_TRUE(stops_cleanly(running->driver)) << running->driver.err();
+}
+
+// The stop (DI 10, D-151; review M1): the command thread stops before the
+// workers and answers every order they did not answer ABORTED NOT_STARTED,
+// once. The channel's worker hangs deaf to the stop, so the run ends
+// after the stop's budget (2 s) with "channel did not stop": the answers
+// come before that record, which they would not if the workers were
+// stopped first. A connect time-out of 10 s keeps the stall limit (30 s)
+// out of the way.
+TEST_F(Commands, TheStopAnswersEveryOrderInFlightAbortedOnce) {
+    std::optional<Running> running = run({}, hangs_holding(), RESULTS, "10000");
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    Requester& requester = *running->requester;
+    const std::optional<std::uint64_t> busy =
+        hold_orders(*running, requester.handle("d1.v"));
+    ASSERT_TRUE(busy.has_value()) << running->driver.err();
+    ASSERT_TRUE(running->driver.send_signal(SIGTERM));
+    EXPECT_TRUE(ends_with(running->driver, EXIT_STALL));
+    const std::vector<std::int64_t> overrun =
+        record_times_ms(running->driver.err(), "driver-stop-overrun");
+    ASSERT_EQ(overrun.size(), 1U) << running->driver.err();
+    EXPECT_TRUE(aborted_once(requester, busy.value_or(0), overrun[0]))
+        << running->driver.err();
+}
+
+// A stall (2.6) stops the command thread first too, before it logs the
+// stall: a connect time-out of 2 s, so a stall limit of 6 s.
+TEST_F(Commands, AStallAnswersEveryOrderInFlightAbortedOnce) {
+    std::optional<Running> running = run({}, hangs_holding(), RESULTS, "2000");
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    Requester& requester = *running->requester;
+    const std::optional<std::uint64_t> busy =
+        hold_orders(*running, requester.handle("d1.v"));
+    ASSERT_TRUE(busy.has_value()) << running->driver.err();
+    EXPECT_TRUE(ends_with(running->driver, EXIT_STALL));
+    const std::vector<std::int64_t> stall =
+        record_times_ms(running->driver.err(), R"(MESSAGE_ID="driver-stall")");
+    ASSERT_EQ(stall.size(), 1U) << running->driver.err();
+    EXPECT_TRUE(aborted_once(requester, busy.value_or(0), stall[0]))
+        << running->driver.err();
 }
 
 }  // namespace

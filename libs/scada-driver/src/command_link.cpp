@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include <fcntl.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
 
@@ -60,7 +61,14 @@ Status OrderLink::open(int outcome_wake) noexcept {
     if (!order_fd_.valid()) {
         return {StatusCode::UNAVAILABLE, "no eventfd for a worker's orders"};
     }
-    outcome_wake_ = outcome_wake;
+    if (outcome_wake >= 0) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): fcntl has no other form
+        outcome_fd_ = Fd(::fcntl(outcome_wake, F_DUPFD_CLOEXEC, 0));
+        if (!outcome_fd_.valid()) {
+            return {StatusCode::UNAVAILABLE,
+                    "no copy of the command thread's eventfd"};
+        }
+    }
     return {};
 }
 
@@ -88,7 +96,7 @@ bool OrderLink::take_order(Order& out) noexcept {
 
 bool OrderLink::answer(const Outcome& outcome) noexcept {
     const bool posted = outcomes_.push(outcome);
-    raise(outcome_wake_);
+    raise(outcome_fd_.get());
     return posted;
 }
 

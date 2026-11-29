@@ -132,6 +132,22 @@ TEST(OrderLink, AnOrderWakesTheWorkerAndAnOutcomeTheCommandThread) {
     ::close(outcome_wake);
 }
 
+TEST(OrderLink, AWorkerThatOutlivesTheCommandThreadWakesNoOtherDescriptor) {
+    // Review M4: on a stall the command thread and its eventfd go, the
+    // worker and its link stay. The next descriptor made takes the closed
+    // one's number; the worker's outcome must not raise it.
+    const int outcome_wake = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    ASSERT_GE(outcome_wake, 0);
+    OrderLink link(1, 1);
+    ASSERT_TRUE(link.open(outcome_wake).ok());
+    ::close(outcome_wake);
+    const int reused = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    ASSERT_EQ(reused, outcome_wake);  // the lowest free number
+    EXPECT_TRUE(link.answer(Outcome{}));
+    EXPECT_FALSE(readable(reused));
+    ::close(reused);
+}
+
 TEST(DeviceView, TheEpochMovesAtEveryChangeOfState) {
     DeviceView view;
     EXPECT_EQ(view.state(), DeviceStatus::CONNECTING);  // nothing published

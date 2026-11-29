@@ -65,6 +65,23 @@ TEST(DrvTestArgs, AChannelWithADeviceAndAPoint) {
     EXPECT_EQ(parsed.config.channels[0].devices[0].unit, 7);
 }
 
+TEST(DrvTestArgs, AChannelThatHangsAfterSomeExchanges) {
+    std::string err;
+    const auto options = parse(
+        {"--base-dir", "/b", "--channel", "c1", "tcp", "127.0.0.1", "502",
+         "--hang-after", "5", "--device", "d1", "7", "--point", "v", "3", "1"},
+        err);
+    if (!options.has_value()) {
+        FAIL() << err;
+    }
+    EXPECT_EQ(options->endpoints[0].fault, Fault::HANG_AFTER);
+    EXPECT_EQ(options->endpoints[0].hang_after, 5U);
+    EXPECT_FALSE(parse({"--base-dir", "/b", "--channel", "c1", "tcp",
+                        "127.0.0.1", "502", "--hang-after", "x"},
+                       err)
+                     .has_value());
+}
+
 // One device d1 on a channel, with points v (0) and model (1) and `extra`.
 std::optional<DrvTestOptions> with_points(const std::vector<const char*>& extra,
                                           std::string& err) {

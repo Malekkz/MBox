@@ -102,9 +102,12 @@ public:
     // per device. Allocates once. May throw std::bad_alloc.
     OrderLink(std::size_t capacity, std::size_t devices);
 
-    // Makes the worker's order eventfd. `outcome_wake` is the command
-    // thread's eventfd, borrowed, raised after each outcome (-1: none, a
-    // unit test). UNAVAILABLE if the eventfd cannot be had.
+    // Makes the worker's order eventfd, and the link's own copy of
+    // `outcome_wake`, the command thread's eventfd, raised after each
+    // outcome (-1: none, a unit test). The copy is the link's so that a
+    // worker that outlives the command thread (a stall, whose link is
+    // leaked with it) never writes to a closed or reused descriptor
+    // (review M4). UNAVAILABLE if either cannot be had.
     [[nodiscard]] Status open(int outcome_wake) noexcept;
 
     // --- The command thread ------------------------------------------------
@@ -153,7 +156,7 @@ private:
     // Sized once: a DeviceView holds atomics and never moves.
     std::vector<DeviceView> views_;
     Fd order_fd_;
-    int outcome_wake_ = -1;
+    Fd outcome_fd_;  // the link's copy of the command thread's eventfd
     // The command thread's counts (check 10).
     std::uint64_t admitted_ = 0;
     std::uint64_t read_ = 0;
