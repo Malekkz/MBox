@@ -5,6 +5,7 @@
 
 #include "grouped_errors.h"
 #include "name_pattern.h"
+#include "output_rules.h"
 #include "point_types.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
@@ -883,7 +884,7 @@ private:
                           TagOrigin::GENERATED, cause);
             refresh_device(target, cause);
         }
-        if (has_failsafe_action(reader, output, target)) {
+        if (makes_failsafe_tag(reader, output, target)) {
             add_generated(dotted({base, "failsafe"}), "int64",
                           TagOrigin::GENERATED, cause);
         }
@@ -914,53 +915,30 @@ private:
         }
     }
 
-    // True if a fail-safe key of `output`, given or by its default (7.2,
-    // 7.4), is `safe` or `release` (12.5). A local output (`io`) shuts down
-    // to its safe state by default; a `step`, `pulse` or `trigger` never
-    // has a fail-safe tag (D-116).
-    [[nodiscard]] bool has_failsafe_action(
+    // True if `output` has `<output>.failsafe` (12.5): its target is a
+    // point's own tag, it is not a `step`, `pulse` or `trigger` (7.2, which
+    // have no safe action), and one of its fail-safe actions, written or by
+    // its default, is `safe` or `release`. The actions come from
+    // `fail_safe_actions`, which the checks of 7.4 read too, so that the
+    // tag and the defaults cannot disagree (#203). Any other target, a tag
+    // of a tag file, a bit or none, makes no tag, so that a tree refused
+    // for its target does not gain one (D-116). A target is dangerous as
+    // stage 5 reads it: a point's own tag with `dangerous: true`.
+    [[nodiscard]] bool makes_failsafe_tag(
         const Reader& reader, NodeId output,
         const std::optional<TagInfo>& target) const {
-        const auto acts = [](std::string_view action) {
-            return action == "safe" || action == "release";
-        };
-        // A `step`, `pulse` or `trigger` has no safe action (7.2, CF-719).
+        if (!target || target->origin != TagOrigin::POINT ||
+            target->point == 0) {
+            return false;
+        }
         if (const std::string_view kind = reader.text_of(output, "kind");
             kind == "step" || kind == "pulse" || kind == "trigger") {
             return false;
         }
-        const bool local = target && target->protocol == "io";
-        if (const std::optional<NodeId> given =
-                reader.scalar(output, "on_shutdown")) {
-            if (acts(reader.document().text(*given))) {
-                return true;
-            }
-        } else if (local) {
-            return true;
-        }
-        if (acts(reader.text_of(output, "on_generation_change"))) {
-            return true;
-        }
-        if (const std::optional<NodeId> loss =
-                reader.child(output, "on_control_loss")) {
-            return acts(reader.text_of(*loss, "action"));
-        }
-        return local || remote_switching(reader, output, target);
-    }
-
-    // A remote switching output (7.2): `single` or `double` on a protocol
-    // driver, not `dangerous`, with `safe_state` `off` or `on`.
-    [[nodiscard]] bool remote_switching(
-        const Reader& reader, NodeId output,
-        const std::optional<TagInfo>& target) const {
-        if (!target || target->protocol == "io" || target->point == 0) {
-            return false;
-        }
-        const std::string_view kind = reader.text_of(output, "kind");
-        const std::string_view safe = reader.text_of(output, "safe_state");
-        return (kind == "single" || kind == "double") &&
-               (safe == "off" || safe == "on") &&
-               expanded_.text_of(target->point, "dangerous") != "true";
+        const bool dangerous =
+            expanded_.text_of(target->point, "dangerous") == "true";
+        return has_failsafe_action(
+            fail_safe_actions(reader, output, target->protocol, dangerous));
     }
 
     const ExpandedTree* tree_;

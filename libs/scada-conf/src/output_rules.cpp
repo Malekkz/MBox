@@ -110,18 +110,6 @@ struct Target {
            value_type == "float64";
 }
 
-// The fail-safe actions of an output, each as written or its default (7.2,
-// 7.4; ruling Q7 of D-124): what the writer of the target does on an
-// orderly stop, on control lost and on a generation change.
-struct FailSafe {
-    std::string_view on_shutdown;
-    bool shutdown_given = false;
-    std::string_view on_control_loss;
-    bool loss_given = false;
-    std::string_view on_generation_change;
-    bool generation_given = false;
-};
-
 class Checker {
 public:
     Checker(const TagNames& tags, const ExpandedTree& tree,
@@ -993,47 +981,6 @@ private:
         }
     }
 
-    // The fail-safe actions of an output, written or by default (7.2, 7.4;
-    // ruling Q7 of D-124): a dangerous output and the kinds with no safe
-    // action hold on every protocol; an `io` output goes safe on a stop and
-    // at once on control lost; a remote switching output goes safe 30 s
-    // after control lost and holds on a stop; the others hold.
-    [[nodiscard]] static FailSafe fail_safe_of(const Reader& reader,
-                                               NodeId output,
-                                               std::string_view kind,
-                                               const Target& target) {
-        const FailSafeDefaults defaults =
-            fail_safe_defaults(kind, target.protocol, target.dangerous,
-                               reader.text_of(output, "safe_state"));
-        FailSafe fail_safe{
-            .on_shutdown = defaults.on_shutdown,
-            .shutdown_given = false,
-            .on_control_loss = defaults.on_control_loss,
-            .loss_given = false,
-            .on_generation_change = defaults.on_generation_change,
-            .generation_given = false};
-        if (const std::optional<NodeId> shutdown =
-                reader.scalar(output, "on_shutdown")) {
-            fail_safe.on_shutdown = reader.document().text(*shutdown);
-            fail_safe.shutdown_given = true;
-        }
-        if (const std::optional<NodeId> loss =
-                reader.child(output, "on_control_loss")) {
-            if (const std::optional<NodeId> action =
-                    reader.scalar(*loss, "action")) {
-                fail_safe.on_control_loss = reader.document().text(*action);
-                fail_safe.loss_given = true;
-            }
-        }
-        if (const std::optional<NodeId> generation =
-                reader.scalar(output, "on_generation_change")) {
-            fail_safe.on_generation_change =
-                reader.document().text(*generation);
-            fail_safe.generation_given = true;
-        }
-        return fail_safe;
-    }
-
     // CF-722 on the defaults (ruling Q7), and on an `io` line's `at_start:
     // safe` (rule (c)), where `safe_state` is `hold`; and the io
     // form of CW-721 (rule (h)).
@@ -1046,7 +993,8 @@ private:
             return;
         }
         const std::string_view state = reader.document().text(*safe_state);
-        const FailSafe fail_safe = fail_safe_of(reader, output, kind, target);
+        const FailSafe fail_safe = fail_safe_actions(
+            reader, output, target.protocol, target.dangerous);
         if (state == "hold" && !target.dangerous && !has_no_safe_action(kind)) {
             for (const auto& [key, action, given] :
                  {std::tuple{"on_shutdown", fail_safe.on_shutdown,
@@ -1305,6 +1253,51 @@ FailSafeDefaults fail_safe_defaults(std::string_view kind,
             .on_control_loss = "hold",
             .control_loss_after = {},
             .on_generation_change = "hold"};
+}
+
+FailSafe fail_safe_actions(const Reader& reader, NodeId output,
+                           std::string_view protocol, bool dangerous) {
+    const FailSafeDefaults defaults =
+        fail_safe_defaults(reader.text_of(output, "kind"), protocol, dangerous,
+                           reader.text_of(output, "safe_state"));
+    FailSafe fail_safe{.on_shutdown = defaults.on_shutdown,
+                       .shutdown_given = false,
+                       .on_control_loss = defaults.on_control_loss,
+                       .loss_given = false,
+                       .on_control_loss_after = defaults.control_loss_after,
+                       .on_generation_change = defaults.on_generation_change,
+                       .generation_given = false};
+    if (const std::optional<NodeId> shutdown =
+            reader.scalar(output, "on_shutdown")) {
+        fail_safe.on_shutdown = reader.document().text(*shutdown);
+        fail_safe.shutdown_given = true;
+    }
+    if (const std::optional<NodeId> loss =
+            reader.child(output, "on_control_loss")) {
+        if (const std::optional<NodeId> action =
+                reader.scalar(*loss, "action")) {
+            fail_safe.on_control_loss = reader.document().text(*action);
+            fail_safe.loss_given = true;
+            fail_safe.on_control_loss_after = {};
+        }
+        if (const std::optional<NodeId> after = reader.scalar(*loss, "after")) {
+            fail_safe.on_control_loss_after = reader.document().text(*after);
+        }
+    }
+    if (const std::optional<NodeId> generation =
+            reader.scalar(output, "on_generation_change")) {
+        fail_safe.on_generation_change = reader.document().text(*generation);
+        fail_safe.generation_given = true;
+    }
+    return fail_safe;
+}
+
+bool has_failsafe_action(const FailSafe& fail_safe) {
+    const auto acts = [](std::string_view action) {
+        return action == "safe" || action == "release";
+    };
+    return acts(fail_safe.on_shutdown) || acts(fail_safe.on_control_loss) ||
+           acts(fail_safe.on_generation_change);
 }
 
 void check_output_rules(const TagNames& tags, const ExpandedTree& tree,
