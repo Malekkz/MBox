@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.7 |
+| Contract version | 0.8 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -2251,7 +2251,7 @@ owner keeps its name when its process gains or loses other owners:
 
 | Owner | Process | Thread | Writes |
 | --- | --- | --- | --- |
-| `<process>` | every process but `tagd` | Main thread | `sys.proc.<process>.*` |
+| `<process>` | every process | Main thread | `sys.proc.<process>.*` |
 | `control.<T(task)>` | `control` | The task's thread | The task's virtual, internal and interlock tags, AUTO request tags, tunable parameter tags |
 | `cmd` | `cmd` | Its writing thread | Also manual tags, MANUAL request tags, mode and status tags of outputs, authority tags of areas |
 | `alarm` | `alarm` | Its writing thread | Also alarm state tags |
@@ -2260,6 +2260,9 @@ owner keeps its name when its process gains or loses other owners:
 
 - An owner without tags is not created, except the process owner, which
   always has its `sys.proc` tags.
+- `tagd` has its process owner and no other: `scada-tagd` writes
+  `sys.proc.tagd.*` and no other tag (ruled by the product owner on #136,
+  2026-11-29).
 - **Ring capacity.** Each owner's change ring is sized from its own tag
   count: the next power of two of at least four times its tags, and at least
   1,024 entries (tag database contract 5, 8.3: at least twice), at most
@@ -2517,7 +2520,7 @@ scada-drv-<protocol> --check <expanded-file>      (and scada-io --check)
   versions/<n>/                     one complete committed version; <n> counts up from 1
     tree/                           the configuration files of section 1 (config_id covers these)
     meta.json                       version id, parent, author, time, comment, config_id, config_hash, format
-    tag-set.json                    the tag set of section 12
+    tag-set.json                    the tag set of section 12, in the format below
     tag-set-names.json              the map of generated names (section 12.3), with config_hash
     expanded/<process>.json         one per process that loads configuration (13.3)
     signature                       phase 10 (reference 13.5)
@@ -2540,6 +2543,9 @@ scada-drv-<protocol> --check <expanded-file>      (and scada-io --check)
   done by `scada-conf` over the version directories. A version is never
   changed after it is written; a rollback is a new version whose tree
   equals an older one. Ruled by the product owner (O-11).
+- **`tag-set.json`** is in the tag-set file format of
+  `libs/scada-tag/README.md`: the JSON format of phase 1, made permanent
+  (ruled by the product owner on #136, 2026-11-29).
 - The files beside `tree/` are written by `scada-conf` only. They are not
   configuration: not validated as such, not in `config_id`, never edited by
   hand.
@@ -3103,6 +3109,7 @@ the reference finds it.
 | 0.5 | 2026-11-23 | Rulings of the product owner of 2026-11-23 (section 15): every ruling as drafted on the committee's recommendation, with three changes: X-5 (a refused newer request does not end the refresh, an unknown outcome ends it; `<output>.refresh` value 3), O-12 (remote switching outputs default to `safe` on control loss after 30 s and to `hold` at an orderly stop; CW-721 now warns on an explicit hold on control loss), `<output>.failsafe` value 3 for an action given up. Every "open" marker replaced by its ruling; status accepted for phase 2 implementation; reference architecture 1.2; differences 23 and 24; test 23. Migration: none |
 | 0.6 | 2026-11-23 | Corrections found while P2-03 (#100) implements the contract, agreed with the lead: CF-102 arises in stage 3 at the line of the name key, not in stage 1 (a file name can only be compared with its name key once parsed); CF-111 for keys equal only once typed arises in stage 3, which types them; a `value_type` of `int64` or `uint64` needs an integer scaling (CF-517, 4.7, 10.5), so the exact-integer write of 7.2 covers no `scale` and integer `gain` and `offset` only, and read and write of an integer point are exact inverses (the gap was found by #104); `divide_by: 1` and an absent `divide_by` are integer scalings (4.7); the keywords of the schema files, the project keywords `x-scada-*` and their types, with the types of the protocol, template and point files and the two expression forms (Annex C), and the expression syntax codes in stage 3; the YAML subset in detail (1.1, D-106): one stage 2 error per file, columns in characters, `Null` and `NULL`, the `\0` and surrogate escapes, `[a: b]`, tabs, U+FFFE and U+FFFF, and a flow collection's closing bracket; structured text is not available in this version, and every `.st` file is CF-920 at 1:1 (9.3); the corpus cases of these (test 3); `libscada-conf` for `libscada-config` (13.3). Migration: none (no tree of format 1 is deployed yet) |
 | 0.7 | 2026-11-26 | Tag database contract 1.1 (#151, D-143): the header, 12.3 and 12.6 cite 1.1, whose owner-name rule does not depend on the number of owners of a process; an owner keeps its name when its process gains or loses other owners (12.3, 12.6); 4.7 and difference 16 of section 16 cite the wider SUBSTITUTED of 1.1, section 6; 5.2 and CW-510 tie the effect of `retain_max_age` to the library part of the bound (#89), not to the version, and 5.2 says what age the bound is judged on. Migration: none. No owner, queue or tag name of this contract changes, and so no `config_hash`; the owner names of 12.3, `<process>` beside `<process>.<writer>` owners, were refused by tag database contract 1.0 and are accepted by 1.1, so `scada-conf` and `scada-tagd` are built to 1.1 before a tag set uses them. |
+| 0.8 | 2026-11-29 | Rulings of the product owner on #136 (#101, D-162): `tagd` has its process owner, for `sys.proc.tagd.*`, as every process has (12.3); `tag-set.json` is in the tag-set file format of `libs/scada-tag/README.md`, the JSON format of phase 1 made permanent (13.2). Migration: `config_hash` changes for every tree, because the tag set gains the owner `tagd`. No unit runs a tag set of 0.7, so no generation is reused across the change. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
