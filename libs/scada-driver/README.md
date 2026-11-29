@@ -107,9 +107,21 @@ nothing.
 - A READ_NOW takes checks 2 and 8 only.
 
 Selections come with slice 7: until then operators see NOT_SUPPORTED on
-every SELECT to an sbo output, and an OPERATE is NOT_SELECTED. The command
-thread that takes requests from the tag database and posts their results
-comes with 6a-2, the execution of an order with 6b.
+every SELECT to an sbo output, and an OPERATE is NOT_SELECTED.
+
+The command thread (D-151) runs when the configuration names sources
+(`scada-drv-test --source S`). It takes each request from
+`cmd.<protocol>.<S>`, checks it, and answers in `result.<protocol>.<S>`.
+
+- A request that fails a check is answered at once.
+- One that passes is an order to its channel's worker, at most
+  `max_pending_writes` per channel; beyond that it is answered BUSY.
+- Until slice 6b the worker answers every order REJECTED NOT_SUPPORTED, and
+  nothing is sent to the device.
+- A result its queue refuses as full is posted again until its request
+  expires, then counted in `sys.proc.<process>.answers_dropped`.
+- At a stop the command thread stops first; an order taken and not answered
+  is lost, as for any driver that stops.
 
 ## Identity checks and restarts
 

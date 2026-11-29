@@ -1,12 +1,15 @@
 #include "worker.h"
 
+#include "command_link.h"
 #include "event_log.h"
 #include "scada/common/log.h"
 
 #include "scada/common/fd.h"
 #include "scada/common/status.h"
 #include "scada/driver/channel_engine.h"
+#include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/failure.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/transport.h"
 #include "scada/tag/scada_tag.h"
@@ -214,10 +217,13 @@ void Worker::serve(TagWriter& writer) noexcept {
     writer.notify();
     // A stop gives up a read in flight and a connect (DI 10, R-14).
     transport_->set_wake(stop_fd_.get());
+    publish_states(*engine);
     phase_.store(Phase::RUNNING, std::memory_order_release);
     while (!stopping()) {
         const std::int64_t next = engine->step();
         moved();
+        publish_states(*engine);
+        answer_orders();
         writer.publish_system(*engine, *channel_, clock_->monotonic_ns(),
                               false);
         writer.notify();
@@ -225,7 +231,7 @@ void Worker::serve(TagWriter& writer) noexcept {
         hand_events(*engine);
         // After a stop the stop eventfd is readable: this wait returns at
         // once, and the loop ends at its check.
-        wait_until(std::min(next, writer.system_due_ns()), -1);
+        wait_until(std::min(next, writer.system_due_ns()), order_wake());
         moved();
     }
     // Stopped at a boundary: nothing more is read. The close is orderly (a
@@ -244,6 +250,39 @@ void Worker::serve(TagWriter& writer) noexcept {
     hand_events(*engine);
     // Every count the limit held, so that none is lost at the stop (11.3).
     flush_events();
+}
+
+void Worker::publish_states(const ChannelEngine& engine) noexcept {
+    if (link_ == nullptr) {
+        return;
+    }
+    const std::size_t devices =
+        std::min(link_->devices(), channel_->devices.size());
+    for (std::size_t device = 0; device < devices; ++device) {
+        link_->device(device).publish(
+            engine.failures().state(static_cast<std::uint32_t>(device)));
+    }
+}
+
+void Worker::answer_orders() noexcept {
+    if (link_ == nullptr) {
+        return;
+    }
+    Order order{};
+    while (link_->take_order(order)) {
+        // PLACEHOLDER until slice 6b (the lead's ruling on 6a; D-150,
+        // D-151): an order is taken and answered REJECTED NOT_SUPPORTED.
+        // Nothing is encoded and nothing is sent, so no byte of it ever
+        // reaches the device. 6b replaces this with the execution of 8.3
+        // to 8.7 and the read of 8.14.
+        (void)link_->answer(Outcome{
+            .generation = order.generation,
+            .slot = order.slot,
+            .status = SCADA_RESULT_REJECTED,
+            .sent = false,
+            .reason = static_cast<std::uint16_t>(Reason::NOT_SUPPORTED)});
+        moved();
+    }
 }
 
 void Worker::flush_events() noexcept {
@@ -313,11 +352,19 @@ void Worker::run() noexcept {
         // waits for the stop.
         writer.publish_idle(*channel_);
         writer.notify();
+        if (link_ != nullptr) {
+            for (std::size_t device = 0; device < link_->devices(); ++device) {
+                link_->device(device).publish(DeviceStatus::DISABLED);
+            }
+        }
         // Counted and logged as a running channel's (review M4).
         refused_.store(writer.refused(), std::memory_order_relaxed);
         phase_.store(Phase::RUNNING, std::memory_order_release);
         while (!stopping()) {
-            wait_until(NEVER, -1);
+            // Check 8 refuses every order to a disabled device; one that
+            // came before the state was published still gets its outcome.
+            answer_orders();
+            wait_until(NEVER, order_wake());
             moved();
         }
         phase_.store(Phase::DONE, std::memory_order_release);

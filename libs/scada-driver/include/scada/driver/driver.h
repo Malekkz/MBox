@@ -20,9 +20,10 @@
 // wait at most a third of the channel's stall limit; the stop eventfd also
 // ends the transport's own waits (DI 10). Each worker also writes the
 // system tags of its channel and devices, the main thread those of the
-// process (11.1, D-146). The command thread
-// comes with the command slices (6, 7), the workers' log queues with slice
-// 5b-3.
+// process (11.1, D-146). With sources in the configuration, a command
+// thread takes the write requests, checks them and hands the workers their
+// orders (8; D-150, D-151); it starts once the workers run and stops before
+// them.
 
 #include "scada/common/log.h"
 #include "scada/common/status.h"

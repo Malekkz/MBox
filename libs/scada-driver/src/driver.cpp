@@ -1,5 +1,8 @@
 #include "scada/driver/driver.h"
 
+#include "command_core.h"
+#include "command_link.h"
+#include "command_thread.h"
 #include "element.h"
 #include "scada/common/clock.h"
 #include "scada/common/fd.h"
@@ -204,17 +207,24 @@ public:
           logger_(logger) {}
 
     ~Impl() {
+        // The command thread first (DI 10): bounded, it closes its queues
+        // before the context is detached.
+        command_.reset();
         for (const std::unique_ptr<Worker>& worker : workers_) {
             worker->request_stop();
         }
         if (!all_joined()) {
             // A worker still runs: it is never freed and the context never
-            // detached under it. `main` ends the process at once (driver.h),
-            // so nothing is leaked for long.
+            // detached under it, nor its link to the command thread.
+            // `main` ends the process at once (driver.h), so nothing is
+            // leaked for long.
             for (std::unique_ptr<Worker>& worker : workers_) {
                 if (!worker->returned()) {
                     [[maybe_unused]] const Worker* left = worker.release();
                 }
+            }
+            for (std::unique_ptr<detail::OrderLink>& link : links_) {
+                [[maybe_unused]] const detail::OrderLink* left = link.release();
             }
             return;
         }
@@ -308,6 +318,21 @@ private:
     // 9.1 walk, its `sys.proc` tags resolved and written (D-146).
     [[nodiscard]] Status take_process_owner() noexcept;
     [[nodiscard]] Status begin_workers() noexcept;
+    // With sources: one link per channel and the command thread, made
+    // before the workers start, and each worker given its link (D-151).
+    [[nodiscard]] Status make_links() noexcept;
+    // With sources: the queues opened, every point and output resolved
+    // for the checks, and the command thread started, once the workers
+    // run (D-151).
+    [[nodiscard]] Status start_commands() noexcept;
+    // Resolves `name`, a tag another process may own, for a read; none
+    // (SCADA_INVALID_HANDLE) when it is not found, which fails closed.
+    [[nodiscard]] std::uint32_t read_handle(const std::string& name) noexcept;
+    // The handle of `target`'s point tag for the command thread, and the
+    // tags of its output, if any. Allocates.
+    void add_target(detail::TargetRef target);
+    // The process's counts in `sys.proc` (11.1), if they changed.
+    void publish_counts() noexcept;
     [[nodiscard]] Status await_running() noexcept;
     // One heartbeat and watchdog notification.
     Beat beat() noexcept;
@@ -351,7 +376,11 @@ private:
     bool heartbeat_logged_ = false;
     Fd signals_;
     scada_ctx* ctx_ = nullptr;
+    // Before the workers, so that they are freed after them.
+    std::vector<std::unique_ptr<detail::OrderLink>> links_;  // per channel
     std::vector<std::unique_ptr<Worker>> workers_;
+    // After the workers: freed first, before them and the links.
+    std::unique_ptr<detail::CommandThread> command_;
     std::vector<std::optional<std::uint16_t>> owners_;  // per worker
     std::optional<std::uint16_t> process_owner_;        // the main thread's
     std::optional<detail::ProcessTags> process_tags_;
@@ -554,6 +583,10 @@ Status Driver::Impl::make_workers() noexcept {
     const Status queues = make_log_queues();
     if (!queues.ok()) {
         return fail_start(queues, "cannot make the log queues");
+    }
+    const Status linked = make_links();
+    if (!linked.ok()) {
+        return linked;
     }
     for (const std::unique_ptr<Worker>& worker : workers_) {
         const Status started = worker->start();
@@ -775,6 +808,122 @@ Status Driver::Impl::begin_workers() noexcept {
     return {};
 }
 
+void Driver::Impl::publish_counts() noexcept {
+    if (!process_tags_.has_value()) {
+        return;
+    }
+    const bool logs = process_tags_->log_dropped(log_dropped());
+    const bool answers = process_tags_->answers_dropped(
+        command_ ? command_->answers_dropped() : 0);
+    if (logs || answers) {
+        // A refused notify only delays the readers to their next wake.
+        (void)scada_tag_notify(ctx_);
+    }
+}
+
+Status Driver::Impl::make_links() noexcept {
+    if (config_->sources.empty()) {
+        return {};
+    }
+    try {
+        std::vector<detail::OrderLink*> borrowed;
+        for (const CompiledChannel& channel : config_->channels) {
+            links_.push_back(std::make_unique<detail::OrderLink>(
+                channel.max_pending_writes, channel.devices.size()));
+            borrowed.push_back(links_.back().get());
+        }
+        command_ = std::make_unique<detail::CommandThread>(
+            ctx_, *config_, std::move(borrowed), *clock_);
+    } catch (const std::bad_alloc&) {
+        return fail_start({StatusCode::RESOURCE_EXHAUSTED, "out of memory"},
+                          "no memory for the command thread's links");
+    }
+    for (std::size_t index = 0; index < links_.size(); ++index) {
+        const Status opened = links_[index]->open(command_->outcome_wake());
+        if (!opened.ok()) {
+            return fail_start(opened, "channel " +
+                                          workers_[index]->channel().name +
+                                          ": no eventfd for its orders");
+        }
+        workers_[index]->set_link(links_[index].get());
+    }
+    return {};
+}
+
+void Driver::Impl::add_target(detail::TargetRef target) {
+    const CompiledDevice& owner =
+        config_->channels[target.channel].devices[target.device];
+    std::uint32_t handle = SCADA_INVALID_HANDLE;
+    if (scada_tag_resolve(
+            ctx_, point_tag_name(owner, owner.points[target.point]).c_str(),
+            &handle) != SCADA_OK) {
+        return;  // a point without a tag: no request names it
+    }
+    for (std::uint32_t output = 0; output < owner.outputs.size(); ++output) {
+        if (owner.outputs[output].point == target.point) {
+            target.output = output;
+        }
+    }
+    command_->add_target(handle, target);
+    if (target.output == detail::NO_OUTPUT) {
+        return;
+    }
+    const CompiledOutput& out = owner.outputs[target.output];
+    command_->add_output(
+        out, detail::OutputHandles{.mode = read_handle(out.name + ".mode"),
+                                   .panel = out.local_blocks_auto
+                                                ? read_handle(out.panel_input)
+                                                : SCADA_INVALID_HANDLE,
+                                   .target = handle});
+}
+
+std::uint32_t Driver::Impl::read_handle(const std::string& name) noexcept {
+    std::uint32_t handle = SCADA_INVALID_HANDLE;
+    if (scada_tag_resolve(ctx_, name.c_str(), &handle) != SCADA_OK) {
+        log(LogLevel::WARNING, "a tag of the checks is missing",
+            {{"MESSAGE_ID", "driver-check-tag-missing"}, {"TAG", name}});
+        return SCADA_INVALID_HANDLE;
+    }
+    return handle;
+}
+
+Status Driver::Impl::start_commands() noexcept {
+    if (!command_) {
+        return {};
+    }
+    std::string detail;
+    const Status opened =
+        command_->open(settings_.process, config_->sources, detail);
+    if (!opened.ok()) {
+        return fail_start(opened, detail);
+    }
+    try {
+        for (std::uint32_t channel = 0; channel < config_->channels.size();
+             ++channel) {
+            const CompiledChannel& compiled = config_->channels[channel];
+            for (std::uint32_t device = 0; device < compiled.devices.size();
+                 ++device) {
+                for (std::uint32_t point = 0;
+                     point < compiled.devices[device].points.size(); ++point) {
+                    add_target(detail::TargetRef{
+                        .channel = channel, .device = device, .point = point});
+                }
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        return fail_start({StatusCode::RESOURCE_EXHAUSTED, "out of memory"},
+                          "no memory for the command thread's targets");
+    }
+    const Status started = command_->start();
+    if (!started.ok()) {
+        return fail_start(started, "cannot start the command thread");
+    }
+    log(LogLevel::INFO, "command thread running",
+        {{"MESSAGE_ID", "driver-commands-running"},
+         {"SOURCES", std::to_string(config_->sources.size())}});
+    return {};
+}
+
 Status Driver::Impl::await_running() noexcept {
     const std::int64_t limit = add(scada::monotonic_ns(), START_LIMIT_NS);
     for (;;) {
@@ -873,6 +1022,9 @@ Worker* Driver::Impl::stalled(std::int64_t now) noexcept {
 }
 
 RunEnd Driver::Impl::after_stall(Worker& stalled) noexcept {
+    if (command_) {
+        command_->stop();  // bounded; no request is taken any more
+    }
     log(LogLevel::ERROR, "channel stalled",
         {{"MESSAGE_ID", "driver-stall"}, {"CHANNEL", stalled.channel().name}});
     if (logger_ != nullptr) {
@@ -923,6 +1075,11 @@ RunEnd Driver::Impl::after_stall(Worker& stalled) noexcept {
 }
 
 RunEnd Driver::Impl::finish(RunEnd end) noexcept {
+    // The command thread before the workers (DI 10): it posts what it
+    // holds and takes no new request.
+    if (command_) {
+        command_->stop();
+    }
     stop_all();
     const std::int64_t until = add(scada::monotonic_ns(), STOP_BUDGET_NS);
     for (;;) {
@@ -1111,6 +1268,9 @@ Status Driver::Impl::start() noexcept {
     if (status.ok()) {
         status = await_running();
     }
+    if (status.ok()) {
+        status = start_commands();
+    }
     if (status.ok() && notifier_.has_value() && notifier_->enabled() &&
         !notifier_->ready().ok()) {
         status =
@@ -1167,11 +1327,7 @@ RunEnd Driver::Impl::run(Status& failure) noexcept {
             return after_stall(*worker);
         }
         log_refused(now);
-        if (process_tags_.has_value() &&
-            process_tags_->log_dropped(log_dropped())) {
-            // A refused notify only delays the readers to their next wake.
-            (void)scada_tag_notify(ctx_);
-        }
+        publish_counts();
         const Beat said = beat();
         if (said == Beat::RETIRING) {
             failure = {StatusCode::UNAVAILABLE, "the generation is retiring"};

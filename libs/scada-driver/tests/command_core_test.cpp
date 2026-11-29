@@ -1,0 +1,629 @@
+// The command thread's logic (driver interface contract 2.4, 8.1, 8.2, 8.8,
+// 8.9; decisions D-150, D-151): a request to an order or an answer, check
+// 10, the outcome's release or commit, the rate's reference and its
+// resets, and the results' retry and drop, with a fake result queue and
+// fake tag reads.
+
+#include "../src/command_core.h"
+#include "../src/command_link.h"
+
+#include "scada/driver/command_check.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/failure.h"
+#include "scada/driver/point_rules.h"
+#include "scada/driver/raw_value.h"
+#include "scada/driver/tag_value.h"
+#include "scada/tag/scada_tag.h"
+#include "scada/tag/types.h"
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <span>
+#include <utility>
+#include <vector>
+
+namespace scada::driver::detail {
+namespace {
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers,misc-non-private-member-variables-in-classes)
+
+constexpr std::int64_t NOW = 1'000'000'000'000;
+constexpr std::int64_t SECOND = 1'000'000'000;
+constexpr std::int64_t WALL = 1'700'000'000'000'000'000;
+constexpr std::uint32_t SPEED = 100;  // the setpoint's target tag
+constexpr std::uint32_t LEVEL = 101;  // a read-only, polled point
+constexpr std::uint32_t NOTHING = 999;
+
+TagReading good_int(std::int64_t value) {
+    TagReading reading{.code = SCADA_OK};
+    reading.value.type = SCADA_TYPE_INT64;
+    reading.value.value = std::bit_cast<std::uint64_t>(value);
+    reading.value.quality = SCADA_QUALITY_GOOD;
+    return reading;
+}
+
+TagReading good_float(double value) {
+    TagReading reading{.code = SCADA_OK};
+    reading.value.type = SCADA_TYPE_FLOAT64;
+    reading.value.value = std::bit_cast<std::uint64_t>(value);
+    reading.value.quality = SCADA_QUALITY_GOOD;
+    return reading;
+}
+
+class Reads final : public CommandReads {
+public:
+    TagReading mode_reading = good_int(2);  // MANUAL
+    TagReading panel_reading{};
+    TagReading target_reading{};  // not found
+
+    TagReading mode(const CompiledOutput& /*output*/) noexcept override {
+        return mode_reading;
+    }
+    TagReading panel(const CompiledOutput& /*output*/) noexcept override {
+        return panel_reading;
+    }
+    TagReading target(const CompiledOutput& /*output*/) noexcept override {
+        return target_reading;
+    }
+};
+
+// Records every post; answers each with the next code given, else OK.
+class Results final : public ResultPort {
+public:
+    std::vector<std::pair<std::size_t, scada_write_result>> posted;
+    std::deque<int> codes;
+    int attempts = 0;
+
+    int post(std::size_t source,
+             const scada_write_result& result) noexcept override {
+        ++attempts;
+        int code = SCADA_OK;
+        if (!codes.empty()) {
+            code = codes.front();
+            codes.pop_front();
+        }
+        if (code == SCADA_OK) {
+            posted.emplace_back(source, result);
+        }
+        return code;
+    }
+};
+
+// One channel of `capacity` orders, one device: a FLOAT64 setpoint (raw
+// int16, gain 0.1), its output direct, and a read-only, polled point.
+CompiledConfig make_config(std::size_t capacity, WriteLimits limits) {
+    CompiledChannel channel;
+    channel.name = "c";
+    channel.max_pending_writes = capacity;
+    CompiledDevice device;
+    device.name = "pump";
+    CompiledPoint speed;
+    speed.name = "speed";
+    speed.access = Access::RW;
+    speed.poll_group = 0;
+    speed.rules.tag_type = tag::TagType::FLOAT64;
+    speed.rules.raw_kind = RawKind::SIGNED;
+    speed.rules.scale = ScaleRule{.gain = 0.1};
+    speed.write_limits = limits;
+    CompiledPoint level;
+    level.name = "level";
+    level.access = Access::RO;
+    level.poll_group = 0;
+    device.points.push_back(std::move(speed));
+    device.points.push_back(std::move(level));
+    device.outputs.push_back(
+        CompiledOutput{.name = "pump.speed_cmd",
+                       .point = 0,
+                       .kind = OutputKind::SETPOINT,
+                       .limits = OutputLimits{.min = float64_value(0.0),
+                                              .max = float64_value(100.0)},
+                       .raw_width = 16});
+    channel.devices.push_back(std::move(device));
+    CompiledConfig config;
+    config.channels.push_back(std::move(channel));
+    return config;
+}
+
+struct Rig {
+    explicit Rig(std::size_t capacity = 2, WriteLimits limits = {})
+        : config(make_config(capacity, limits)),
+          link(capacity, 1),
+          core(config, std::span<OrderLink* const>(links), reads, results) {
+        EXPECT_TRUE(link.open(-1).ok());
+        link.device(0).publish(DeviceStatus::RUNNING);
+        core.add_target(
+            SPEED,
+            TargetRef{.channel = 0, .device = 0, .point = 0, .output = 0});
+        core.add_target(
+            LEVEL,
+            TargetRef{
+                .channel = 0, .device = 0, .point = 1, .output = NO_OUTPUT});
+    }
+
+    CompiledOutput& output() {
+        return config.channels[0].devices[0].outputs[0];
+    }
+
+    // The worker's side: takes an order and answers it.
+    bool answer_next(bool sent = false,
+                     std::uint8_t status = SCADA_RESULT_REJECTED,
+                     Reason reason = Reason::NOT_SUPPORTED) {
+        Order order{};
+        if (!link.take_order(order)) {
+            return false;
+        }
+        last_order = order;
+        return link.answer(Outcome{.slot = order.slot,
+                                   .status = status,
+                                   .sent = sent,
+                                   .reason = static_cast<std::uint16_t>(reason),
+                                   .sent_ns = NOW});
+    }
+
+    // In this order: `core` borrows everything before it.
+    CompiledConfig config;
+    OrderLink link;
+    std::array<OrderLink*, 1> links{&link};
+    Reads reads;
+    Results results;
+    CommandCore core;
+    Order last_order{};
+};
+
+scada_write_request direct(double value, std::uint32_t handle = SPEED,
+                           std::uint8_t source = SCADA_SOURCE_OPERATOR) {
+    scada_write_request request{};
+    request.request_id = 41;
+    request.target_handle = handle;
+    request.operation = SCADA_OP_DIRECT;
+    request.source = source;
+    request.value_type = SCADA_TYPE_FLOAT64;
+    request.value = std::bit_cast<std::uint64_t>(value);
+    request.user_id = source == SCADA_SOURCE_OPERATOR ? 1 : 0;
+    request.expiry_mono_ns = NOW + (10 * SECOND);
+    return request;
+}
+
+std::int32_t code_of(Reason reason) {
+    return protocol_error(reason);
+}
+
+TEST(CommandCore, ARequestThatPassesIsAnOrderAndItsOutcomeIsItsResult) {
+    Rig rig;
+    rig.core.take(3, direct(12.5), NOW, WALL);
+    EXPECT_TRUE(rig.results.posted.empty());  // no answer before the outcome
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+    ASSERT_TRUE(rig.answer_next());
+    EXPECT_EQ(rig.last_order.device, 0U);
+    EXPECT_EQ(rig.last_order.point, 0U);
+    EXPECT_EQ(rig.last_order.output, 0U);
+    EXPECT_EQ(rig.last_order.request.request_id, 41U);
+    EXPECT_EQ(rig.last_order.value.kind, RawKind::SIGNED);
+    EXPECT_EQ(rig.last_order.value.pattern, 125U);  // 12.5 at gain 0.1
+    rig.core.collect(NOW, WALL + 5);
+    ASSERT_EQ(rig.results.posted.size(), 1U);
+    const auto& [source, result] = rig.results.posted[0];
+    EXPECT_EQ(source, 3U);
+    EXPECT_EQ(result.request_id, 41U);
+    EXPECT_EQ(result.status, SCADA_RESULT_REJECTED);
+    EXPECT_EQ(result.protocol_error, code_of(Reason::NOT_SUPPORTED));
+    EXPECT_EQ(result.completed_time_ns, WALL + 5);
+    EXPECT_EQ(rig.core.in_flight(), 0U);
+    EXPECT_TRUE(rig.core.take_posted());
+    EXPECT_FALSE(rig.core.take_posted());
+}
+
+TEST(CommandCore, AFailedCheckIsAnsweredAtOnceWithNoOrder) {
+    Rig rig;
+    rig.core.take(0, direct(1.0, NOTHING), NOW, WALL);  // check 2
+    rig.core.take(0, direct(500.0), NOW, WALL);         // check 4
+    rig.reads.mode_reading = good_int(1);               // AUTO
+    rig.core.take(0, direct(1.0), NOW, WALL);           // check 5
+    ASSERT_EQ(rig.results.posted.size(), 3U);
+    EXPECT_EQ(rig.results.posted[0].second.protocol_error,
+              code_of(Reason::UNKNOWN_TARGET));
+    EXPECT_EQ(rig.results.posted[1].second.protocol_error,
+              code_of(Reason::INVALID_VALUE));
+    EXPECT_EQ(rig.results.posted[2].second.status, SCADA_RESULT_NOT_AUTHORISED);
+    Order order{};
+    EXPECT_FALSE(rig.link.take_order(order));
+}
+
+TEST(CommandCore, Check8ReadsTheStateTheWorkerPublished) {
+    Rig rig;
+    rig.link.device(0).publish(DeviceStatus::DEMOTED);
+    rig.core.take(0, direct(1.0), NOW, WALL);
+    ASSERT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.results.posted[0].second.protocol_error,
+              code_of(Reason::DEVICE_UNAVAILABLE));
+}
+
+TEST(CommandCore, Check10AFullChannelIsBusy) {
+    Rig rig(1);
+    rig.core.take(0, direct(1.0), NOW, WALL);
+    rig.core.take(0, direct(2.0), NOW, WALL);
+    ASSERT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.results.posted[0].second.status, SCADA_RESULT_REJECTED);
+    EXPECT_EQ(rig.results.posted[0].second.protocol_error,
+              code_of(Reason::BUSY));
+    // Once the outcome is read, there is room again.
+    ASSERT_TRUE(rig.answer_next());
+    rig.core.collect(NOW, WALL);
+    rig.core.take(0, direct(3.0), NOW, WALL);
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+}
+
+TEST(CommandCore, ABusyRequestGivesItsReservationBack) {
+    // Room for three writes a day, one order in flight at a time: each
+    // BUSY request passed check 9 and must release what it reserved, or
+    // the fourth is refused by the limits, not by check 10.
+    Rig rig(1, WriteLimits{.max_per_day = 3});
+    rig.core.take(0, direct(1.0), NOW, WALL);  // in flight, reserved
+    for (int request = 0; request < 3; ++request) {
+        rig.core.take(0, direct(2.0), NOW, WALL);
+    }
+    ASSERT_EQ(rig.results.posted.size(), 3U);
+    for (const auto& [source, result] : rig.results.posted) {
+        EXPECT_EQ(result.protocol_error, code_of(Reason::BUSY));
+    }
+}
+
+TEST(CommandCore, AnOutcomeWithNothingSentReleasesItsReservation) {
+    Rig rig(1, WriteLimits{.max_per_day = 1});
+    rig.core.take(0, direct(1.0), NOW, WALL);
+    ASSERT_TRUE(rig.answer_next(false));
+    rig.core.collect(NOW, WALL);
+    rig.core.take(0, direct(2.0), NOW, WALL);  // the day has room again
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+}
+
+TEST(CommandCore, AnOutcomeWithAByteSentCountsTheWrite) {
+    Rig rig(1, WriteLimits{.max_per_day = 1});
+    rig.core.take(0, direct(1.0), NOW, WALL);
+    ASSERT_TRUE(rig.answer_next(true, SCADA_RESULT_OK, Reason::NONE));
+    rig.core.collect(NOW, WALL);
+    // After the first request's expiry: a reservation would have ended,
+    // the counted write still holds the day.
+    rig.core.take(0, direct(2.0), NOW + (11 * SECOND), WALL);
+    ASSERT_EQ(rig.results.posted.size(), 2U);
+    EXPECT_EQ(rig.results.posted[0].second.status, SCADA_RESULT_OK);
+    EXPECT_EQ(rig.results.posted[1].second.protocol_error,
+              code_of(Reason::RATE_LIMITED));
+}
+
+TEST(CommandCore, AReadNowIsAnOrderOfItsPointWithNoOutput) {
+    Rig rig(1, WriteLimits{.max_per_day = 1});
+    scada_write_request read_now{};
+    read_now.request_id = 9;
+    read_now.target_handle = LEVEL;
+    read_now.operation = SCADA_OP_READ_NOW;
+    read_now.source = SCADA_SOURCE_OPERATOR;
+    read_now.user_id = 1;
+    read_now.expiry_mono_ns = NOW + SECOND;
+    rig.core.take(0, read_now, NOW, WALL);
+    ASSERT_TRUE(rig.answer_next());
+    EXPECT_EQ(rig.last_order.point, 1U);
+    EXPECT_EQ(rig.last_order.output, NO_OUTPUT);
+    rig.core.collect(NOW, WALL);
+    ASSERT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.results.posted[0].second.request_id, 9U);
+}
+
+TEST(CommandCore, AReadNowWithBytesSentIsNoWrite) {
+    // A READ_NOW reserves nothing at check 9, so its outcome counts
+    // nothing, sent or not.
+    Rig rig(1, WriteLimits{.max_per_day = 1});
+    scada_write_request read_now{};
+    read_now.request_id = 9;
+    read_now.target_handle = SPEED;  // readable and polled
+    read_now.operation = SCADA_OP_READ_NOW;
+    read_now.source = SCADA_SOURCE_OPERATOR;
+    read_now.user_id = 1;
+    read_now.expiry_mono_ns = NOW + SECOND;
+    rig.core.take(0, read_now, NOW, WALL);
+    ASSERT_TRUE(rig.answer_next(true, SCADA_RESULT_OK, Reason::NONE));
+    rig.core.collect(NOW, WALL);
+    rig.core.take(0, direct(2.0), NOW + 1, WALL);  // the day has room
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+}
+
+// --- The rate's reference (D-150, D-151) ------------------------------------
+
+// The setpoint at 10 per second, AUTO, its target GOOD at 50.
+Rig& rated(Rig& rig) {
+    rig.output().limits.rate = 10.0;
+    rig.reads.mode_reading = good_int(1);
+    rig.reads.target_reading = good_float(50.0);
+    return rig;
+}
+
+scada_write_request automatic(double value) {
+    return direct(value, SPEED, SCADA_SOURCE_AUTO);
+}
+
+TEST(CommandCore, AnAcceptedValueIsTheNextRequestsReference) {
+    Rig rig(2);
+    rated(rig);
+    rig.core.take(0, automatic(50.0), NOW, WALL);  // from 50, 1 s
+    // 10 ms later, from the accepted 50: 0.1 at most.
+    rig.core.take(0, automatic(50.5), NOW + (SECOND / 100), WALL);
+    ASSERT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.results.posted[0].second.protocol_error,
+              code_of(Reason::INVALID_VALUE));
+}
+
+TEST(CommandCore, AWriteNotExecutedResetsTheReference) {
+    Rig rig(2);
+    rated(rig);
+    rig.core.take(0, automatic(50.0), NOW, WALL);
+    ASSERT_TRUE(rig.answer_next(false));  // nothing sent
+    rig.core.collect(NOW, WALL);
+    // The first-write rule again: from the GOOD 50, 1 s.
+    rig.core.take(0, automatic(50.5), NOW + (SECOND / 100), WALL);
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+}
+
+TEST(CommandCore, AnOutcomeWithNothingSentResetsTheReferenceWhateverItsStatus) {
+    Rig rig(2);
+    rated(rig);
+    rig.core.take(0, automatic(50.0), NOW, WALL);
+    ASSERT_TRUE(rig.answer_next(false, SCADA_RESULT_OK, Reason::NONE));
+    rig.core.collect(NOW, WALL);
+    rig.core.take(0, automatic(50.5), NOW + (SECOND / 100), WALL);
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+}
+
+TEST(CommandCore, AReferenceThatNoLongerHoldsIsDroppedForGood) {
+    // The mode leaves AUTO and comes back: the reference went with the
+    // first request that saw the change, refused or not.
+    Rig rig(2);
+    rated(rig);
+    rig.core.take(0, automatic(50.0), NOW, WALL);
+    ASSERT_TRUE(rig.answer_next(true, SCADA_RESULT_OK, Reason::NONE));
+    rig.core.collect(NOW, WALL);
+    rig.reads.mode_reading = good_int(2);  // MANUAL: AUTO is refused
+    rig.core.take(0, automatic(50.0), NOW, WALL);
+    rig.reads.mode_reading = good_int(1);
+    // From the GOOD 50, 1 s, not from the old reference, 10 ms.
+    rig.core.take(0, automatic(50.5), NOW + (SECOND / 100), WALL);
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+}
+
+TEST(CommandCore, AWriteRefusedByTheDeviceResetsTheReference) {
+    Rig rig(2);
+    rated(rig);
+    rig.core.take(0, automatic(50.0), NOW, WALL);
+    ASSERT_TRUE(
+        rig.answer_next(true, SCADA_RESULT_REJECTED, Reason::DEVICE_FAULT));
+    rig.core.collect(NOW, WALL);
+    rig.core.take(0, automatic(50.5), NOW + (SECOND / 100), WALL);
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+}
+
+TEST(CommandCore, AnExecutedWriteKeepsTheReference) {
+    Rig rig(2);
+    rated(rig);
+    rig.core.take(0, automatic(50.0), NOW, WALL);
+    ASSERT_TRUE(rig.answer_next(true, SCADA_RESULT_OK, Reason::NONE));
+    rig.core.collect(NOW, WALL);
+    rig.core.take(0, automatic(50.5), NOW + (SECOND / 100), WALL);
+    ASSERT_EQ(rig.results.posted.size(), 2U);
+    EXPECT_EQ(rig.results.posted[1].second.protocol_error,
+              code_of(Reason::INVALID_VALUE));
+}
+
+TEST(CommandCore, ADeviceThatChangedStateResetsTheReference) {
+    // A restart or a lost connection moves the device's epoch.
+    Rig rig(2);
+    rated(rig);
+    rig.core.take(0, automatic(50.0), NOW, WALL);
+    rig.link.device(0).publish(DeviceStatus::INITIALISING);
+    rig.link.device(0).publish(DeviceStatus::RUNNING);
+    rig.core.take(0, automatic(50.5), NOW + (SECOND / 100), WALL);
+    EXPECT_EQ(rig.core.in_flight(), 2U);
+}
+
+TEST(CommandCore, AChangeOfModeResetsTheReference) {
+    Rig rig(2);
+    rated(rig);
+    rig.core.take(0, automatic(50.0), NOW, WALL);
+    rig.reads.mode_reading = good_int(3);  // REMOTE
+    rig.core.take(0, direct(50.5, SPEED, SCADA_SOURCE_REMOTE),
+                  NOW + (SECOND / 100), WALL);
+    EXPECT_EQ(rig.core.in_flight(), 2U);
+}
+
+TEST(CommandCore, AValueWrittenFromOutsideResetsTheReference) {
+    // The target reads GOOD 40, not the 50 accepted: from 40, 1 s.
+    Rig rig(2);
+    rated(rig);
+    rig.core.take(0, automatic(50.0), NOW, WALL);
+    rig.reads.target_reading = good_float(40.0);
+    rig.core.take(0, automatic(49.0), NOW + (SECOND / 100), WALL);
+    EXPECT_EQ(rig.core.in_flight(), 2U);
+}
+
+TEST(CommandCore, AReferenceHoldsWhileNothingChanged) {
+    const RateReference reference{
+        .accepted = {.value = float64_value(50.0), .at_ns = NOW},
+        .epoch = 4,
+        .mode_bits = 1};
+    const TagReading mode = good_int(1);
+    EXPECT_TRUE(reference_holds(reference, 4, mode, good_float(50.0),
+                                tag::TagType::FLOAT64));
+    // A target that is not GOOD says nothing of a change.
+    TagReading bad = good_float(10.0);
+    bad.value.quality = SCADA_QUALITY_BAD;
+    EXPECT_TRUE(
+        reference_holds(reference, 4, mode, bad, tag::TagType::FLOAT64));
+    EXPECT_TRUE(reference_holds(reference, 4, mode, TagReading{},
+                                tag::TagType::FLOAT64));
+    EXPECT_FALSE(reference_holds(reference, 5, mode, good_float(50.0),
+                                 tag::TagType::FLOAT64));
+    EXPECT_FALSE(reference_holds(reference, 4, good_int(3), good_float(50.0),
+                                 tag::TagType::FLOAT64));
+    TagReading unread = good_int(1);
+    unread.code = SCADA_E_NOT_FOUND;
+    EXPECT_FALSE(reference_holds(reference, 4, unread, good_float(50.0),
+                                 tag::TagType::FLOAT64));
+    EXPECT_FALSE(reference_holds(reference, 4, mode, good_float(50.5),
+                                 tag::TagType::FLOAT64));
+    // #197: a target its driver wrote without a device time is GOOD too.
+    TagReading local = good_float(50.5);
+    local.value.quality_flags = SCADA_FLAG_LOCAL_TIME;
+    EXPECT_FALSE(
+        reference_holds(reference, 4, mode, local, tag::TagType::FLOAT64));
+    local.value.value = std::bit_cast<std::uint64_t>(50.0);
+    EXPECT_TRUE(
+        reference_holds(reference, 4, mode, local, tag::TagType::FLOAT64));
+}
+
+// --- Results (8.8) ----------------------------------------------------------
+
+TEST(CommandCore, AResultRefusedAsFullIsPostedAgainAtTheNextWake) {
+    Rig rig;
+    rig.results.codes = {SCADA_E_FULL, SCADA_E_FULL};
+    rig.core.take(0, direct(1.0, NOTHING), NOW, WALL);
+    EXPECT_EQ(rig.core.held(), 1U);
+    EXPECT_FALSE(rig.core.take_posted());
+    rig.core.retry(NOW + 1);  // still full
+    EXPECT_EQ(rig.core.held(), 1U);
+    rig.core.retry(NOW + 2);
+    EXPECT_EQ(rig.core.held(), 0U);
+    ASSERT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.results.posted[0].second.protocol_error,
+              code_of(Reason::UNKNOWN_TARGET));
+    EXPECT_TRUE(rig.core.take_posted());
+    EXPECT_EQ(rig.core.answers_dropped(), 0U);
+}
+
+TEST(CommandCore, AResultNotPostedByTheRequestsExpiryIsDropped) {
+    Rig rig;
+    rig.results.codes = {SCADA_E_FULL};
+    scada_write_request request = direct(1.0, NOTHING);
+    request.expiry_mono_ns = NOW + SECOND;
+    rig.core.take(0, request, NOW, WALL);
+    rig.core.retry(NOW + SECOND);  // at the expiry: still posted
+    EXPECT_EQ(rig.results.posted.size(), 1U);
+    rig.results.codes = {SCADA_E_FULL};
+    rig.core.take(0, request, NOW, WALL);
+    const int attempts = rig.results.attempts;
+    rig.core.retry(NOW + SECOND + 1);  // after it: dropped, not posted
+    EXPECT_EQ(rig.results.attempts, attempts);
+    EXPECT_EQ(rig.core.held(), 0U);
+    EXPECT_EQ(rig.core.answers_dropped(), 1U);
+}
+
+TEST(CommandCore, AnyOtherRefusalOfAResultIsDroppedAtOnce) {
+    Rig rig;
+    rig.results.codes = {SCADA_E_PEER_DOWN};
+    rig.core.take(0, direct(1.0, NOTHING), NOW, WALL);
+    EXPECT_EQ(rig.core.held(), 0U);
+    EXPECT_EQ(rig.core.answers_dropped(), 1U);
+    rig.results.codes = {SCADA_E_FULL, SCADA_E_INVALID};
+    rig.core.take(0, direct(1.0, NOTHING), NOW, WALL);
+    rig.core.retry(NOW + 1);
+    EXPECT_EQ(rig.core.held(), 0U);
+    EXPECT_EQ(rig.core.answers_dropped(), 2U);
+}
+
+// --- The stop (D-151) ----------------------------------------------------
+
+// Two orders queued to the worker, none answered, then the stop.
+Rig& stopped_with_two_orders(Rig& rig) {
+    scada_write_request first = direct(1.0);
+    first.request_id = 1;
+    scada_write_request second = direct(2.0);
+    second.request_id = 2;
+    rig.core.take(0, first, NOW, WALL);
+    rig.core.take(1, second, NOW, WALL);
+    EXPECT_EQ(rig.core.in_flight(), 2U);
+    rig.core.abandon(WALL + 1);
+    return rig;
+}
+
+::testing::AssertionResult aborted(const scada_write_result& result) {
+    if (result.status == SCADA_RESULT_ABORTED &&
+        result.protocol_error == code_of(Reason::NOT_STARTED) &&
+        result.completed_time_ns == WALL + 1) {
+        return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure()
+           << "status " << int{result.status} << ", protocol_error "
+           << result.protocol_error;
+}
+
+TEST(CommandCore, TheStopAnswersEveryOrderInFlightAborted) {
+    Rig rig(2);
+    stopped_with_two_orders(rig);
+    EXPECT_EQ(rig.core.in_flight(), 0U);
+    EXPECT_TRUE(rig.core.take_posted());
+    ASSERT_EQ(rig.results.posted.size(), 2U);
+    // Each to its own source.
+    EXPECT_EQ(rig.results.posted[0].first, 0U);
+    EXPECT_EQ(rig.results.posted[0].second.request_id, 1U);
+    EXPECT_TRUE(aborted(rig.results.posted[0].second));
+    EXPECT_EQ(rig.results.posted[1].first, 1U);
+    EXPECT_EQ(rig.results.posted[1].second.request_id, 2U);
+    EXPECT_TRUE(aborted(rig.results.posted[1].second));
+}
+
+TEST(CommandCore, TheStopReleasesTheReservations) {
+    // Check 9 passes again, and only check 10 refuses (the worker never
+    // answered, so the link is still full). Kept reservations would
+    // answer RATE_LIMITED.
+    Rig rig(2, WriteLimits{.max_per_day = 2});
+    stopped_with_two_orders(rig);
+    rig.core.take(0, direct(3.0), NOW, WALL);
+    ASSERT_EQ(rig.results.posted.size(), 3U);
+    EXPECT_EQ(rig.results.posted[2].second.protocol_error,
+              code_of(Reason::BUSY));
+}
+
+TEST(CommandCore, TheStopPostsOnceAndWaitsForNothing) {
+    // A FULL refusal at the stop is counted, not held; a result held from
+    // before gets one last post.
+    Rig rig;
+    rig.results.codes = {SCADA_E_FULL};
+    rig.core.take(0, direct(1.0, NOTHING), NOW, WALL);  // held
+    rig.core.take(0, direct(2.0), NOW, WALL);           // in flight
+    ASSERT_EQ(rig.core.held(), 1U);
+    rig.results.codes = {SCADA_E_FULL, SCADA_OK};
+    rig.core.abandon(WALL);
+    EXPECT_EQ(rig.core.held(), 0U);
+    EXPECT_EQ(rig.core.in_flight(), 0U);
+    EXPECT_EQ(rig.core.answers_dropped(), 1U);
+    ASSERT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.results.posted[0].second.protocol_error,
+              code_of(Reason::UNKNOWN_TARGET));
+}
+
+TEST(CommandCore, AnOrdersOutcomeEndsItOnce) {
+    Rig rig;
+    rig.core.take(0, direct(1.0), NOW, WALL);
+    Order order{};
+    ASSERT_TRUE(rig.link.take_order(order));
+    const Outcome outcome{.slot = order.slot};
+    ASSERT_TRUE(rig.link.answer(outcome));
+    ASSERT_TRUE(rig.link.answer(outcome));  // a broken worker's second
+    rig.core.collect(NOW, WALL);
+    EXPECT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.core.in_flight(), 0U);
+}
+
+TEST(CommandCore, AnOutcomeOfNoSlotIsIgnored) {
+    Rig rig;
+    ASSERT_TRUE(rig.link.answer(Outcome{.slot = 77}));
+    rig.core.collect(NOW, WALL);
+    EXPECT_TRUE(rig.results.posted.empty());
+}
+
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers,misc-non-private-member-variables-in-classes)
+
+}  // namespace
+}  // namespace scada::driver::detail

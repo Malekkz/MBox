@@ -37,6 +37,9 @@ scada_add_library(scada-driver
     src/worker.cpp
     src/write_conversion.cpp
     src/command_check.cpp
+    src/command_core.cpp
+    src/command_thread.cpp
+    src/command_link.cpp
     src/zone_file.cpp
     src/zone_table.cpp
   DEPENDS scada::common scada::conf scada::service scada::tag)

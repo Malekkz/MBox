@@ -231,6 +231,12 @@ std::size_t serve(std::vector<std::byte>& pending, SimBus& bus, int descriptor,
                            std::to_integer<std::uint32_t>(request[8]);
         say("request " + std::to_string(now) + " " + std::to_string(unit) +
             " " + std::to_string(first));
+        // The test protocol reads only: any other frame is a write, counted
+        // so that a process test sees none reach a device until slice 6b
+        // (D-151; the lead's ruling on 6a).
+        if (request[3] != std::byte{'R'}) {
+            say("write " + std::to_string(bus.note_write()));
+        }
         // A change due after this many requests to its unit, before the
         // answer: the answer to request `after` + 1 has the new value.
         for (LaterSet& change : later) {

@@ -1,0 +1,279 @@
+#include "command_thread.h"
+
+#include "command_core.h"
+#include "command_link.h"
+#include "scada/common/fd.h"
+#include "scada/common/status.h"
+#include "scada/driver/command_check.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/transport.h"
+#include "scada/tag/scada_tag.h"
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <span>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+
+namespace scada::driver::detail {
+
+namespace {
+
+constexpr std::string_view PROCESS_PREFIX = "drv-";
+// The longest wait: a second, so that held results are posted again and
+// the notify of a reader comes about once a second (TD 8.4).
+constexpr int WAIT_MS = 1000;
+// While results are held for a retry: wake at least this often, so that
+// one is posted soon after its queue has room.
+constexpr int RETRY_WAIT_MS = 50;
+constexpr std::int64_t NOTIFY_PERIOD_NS = 1'000'000'000;
+// The requests taken from one queue in one wake, at most (D-151): a
+// stopped queue returns at once without a record, so the loop must end.
+constexpr int TAKES_PER_WAKE = 1024;
+
+std::string protocol_of(const std::string& process) {
+    std::string_view name = process;
+    if (name.starts_with(PROCESS_PREFIX)) {
+        name.remove_prefix(PROCESS_PREFIX.size());
+    }
+    return std::string(name);
+}
+
+void clear(int descriptor) noexcept {
+    std::uint64_t count = 0;
+    if (::read(descriptor, &count, sizeof(count)) < 0) {
+        return;  // EAGAIN: not readable
+    }
+}
+
+void raise(int descriptor) noexcept {
+    const std::uint64_t one = 1;
+    if (::write(descriptor, &one, sizeof(one)) < 0) {
+        return;  // EAGAIN: readable already
+    }
+}
+
+}  // namespace
+
+std::string request_queue_name(const std::string& process,
+                               const std::string& source) {
+    return "cmd." + protocol_of(process) + "." + source;
+}
+
+std::string result_queue_name(const std::string& process,
+                              const std::string& source) {
+    return "result." + protocol_of(process) + "." + source;
+}
+
+CommandThread::CommandThread(scada_ctx* ctx, const CompiledConfig& config,
+                             std::vector<OrderLink*> links, const Clock& clock)
+    : ctx_(ctx),
+      links_(std::move(links)),
+      clock_(&clock),
+      outcome_fd_(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)),
+      stop_fd_(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)),
+      // The bases are made before the members: the core may hold them.
+      core_(config, std::span<OrderLink* const>(links_),
+            static_cast<CommandReads&>(*this),
+            static_cast<ResultPort&>(*this)) {}
+
+CommandThread::~CommandThread() {
+    stop();
+    for (scada_queue* queue : requests_) {
+        scada_queue_close(queue);
+    }
+    for (scada_queue* queue : results_) {
+        scada_queue_close(queue);
+    }
+    if (waitset_ != nullptr) {
+        scada_waitset_destroy(waitset_);
+    }
+}
+
+Status CommandThread::open(const std::string& process,
+                           std::span<const std::string> sources,
+                           std::string& detail) noexcept {
+    if (!outcome_fd_.valid() || !stop_fd_.valid()) {
+        detail = "no eventfd for the command thread";
+        return {StatusCode::UNAVAILABLE, "no eventfd for the command thread"};
+    }
+    try {
+        if (scada_waitset_create(ctx_, &waitset_) != SCADA_OK) {
+            detail = "cannot create the command thread's wait set";
+            return {StatusCode::UNAVAILABLE, "no wait set"};
+        }
+        for (const std::string& source : sources) {
+            const std::string request = request_queue_name(process, source);
+            const std::string result = result_queue_name(process, source);
+            scada_queue* taken = nullptr;
+            scada_queue* answers = nullptr;
+            int code = scada_queue_open(ctx_, request.c_str(), &taken);
+            if (code == SCADA_OK) {
+                requests_.push_back(taken);
+                code = scada_queue_open(ctx_, result.c_str(), &answers);
+                if (code != SCADA_OK) {
+                    detail = "cannot open the queue " + result + " (code " +
+                             std::to_string(code) + ")";
+                    return {StatusCode::NOT_FOUND, "a result queue"};
+                }
+                results_.push_back(answers);
+            } else {
+                detail = "cannot open the queue " + request + " (code " +
+                         std::to_string(code) + ")";
+                return {StatusCode::NOT_FOUND, "a request queue"};
+            }
+            if (scada_waitset_add_queue(waitset_, taken) != SCADA_OK) {
+                detail = "cannot wait on the queue " + request;
+                return {StatusCode::UNAVAILABLE, "a wait set source"};
+            }
+        }
+        // The library's thread starts here, inheriting the blocked
+        // signals; no source can be added from now on.
+        if (scada_waitset_fd(waitset_, &waitset_fd_) != SCADA_OK) {
+            detail = "no descriptor for the command thread's wait set";
+            return {StatusCode::UNAVAILABLE, "no wait set descriptor"};
+        }
+    } catch (const std::exception&) {
+        detail = "out of memory opening the queues";
+        return {StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
+    }
+    return {};
+}
+
+void CommandThread::add_target(std::uint32_t handle, TargetRef target) {
+    core_.add_target(handle, target);
+}
+
+void CommandThread::add_output(const CompiledOutput& output,
+                               OutputHandles handles) {
+    outputs_.insert_or_assign(&output, handles);
+}
+
+Status CommandThread::start() noexcept {
+    try {
+        thread_ = std::jthread([this] { run(); });
+    } catch (const std::system_error&) {
+        return {StatusCode::UNAVAILABLE, "cannot start the command thread"};
+    }
+    return {};
+}
+
+void CommandThread::stop() noexcept {
+    stopping_.store(true, std::memory_order_release);
+    if (stop_fd_.valid()) {
+        raise(stop_fd_.get());
+    }
+    if (thread_.joinable()) {
+        thread_.join();
+    }
+}
+
+void CommandThread::run() noexcept {
+    std::array<pollfd, 3> waits{
+        {{.fd = waitset_fd_, .events = POLLIN, .revents = 0},
+         {.fd = outcome_fd_.get(), .events = POLLIN, .revents = 0},
+         {.fd = stop_fd_.get(), .events = POLLIN, .revents = 0}}};
+    while (!stopping_.load(std::memory_order_acquire)) {
+        const int timeout = core_.held() > 0 ? RETRY_WAIT_MS : WAIT_MS;
+        // An interruption or a failure is a wake like any other: the
+        // queues are looked at with time-out 0 either way.
+        (void)::poll(waits.data(), waits.size(), timeout);
+        if (waitset_fd_ >= 0) {
+            clear(waitset_fd_);
+        }
+        clear(outcome_fd_.get());
+        if (stopping_.load(std::memory_order_acquire)) {
+            break;
+        }
+        take_requests();
+        finish_wake();
+    }
+    // The stop: what the workers answered already is posted; then every
+    // order still in flight is answered ABORTED, once (D-151).
+    finish_wake();
+    core_.abandon(clock_->realtime_ns());
+    (void)scada_tag_notify(ctx_);
+}
+
+void CommandThread::take_requests() noexcept {
+    scada_write_request request{};
+    for (std::size_t source = 0; source < requests_.size(); ++source) {
+        for (int taken = 0; taken < TAKES_PER_WAKE; ++taken) {
+            const int code = scada_queue_next(requests_[source], &request,
+                                              sizeof(request), 0);
+            if (code == SCADA_E_LAYOUT) {
+                continue;  // passed over; a stopped queue ends the bound
+            }
+            if (code != SCADA_OK) {
+                // TIMEOUT: none left. RETIRING: nothing more is taken from
+                // this generation (the change is slice 9's).
+                break;
+            }
+            core_.take(source, request, clock_->monotonic_ns(),
+                       clock_->realtime_ns());
+        }
+    }
+}
+
+void CommandThread::finish_wake() noexcept {
+    const std::int64_t now = clock_->monotonic_ns();
+    core_.collect(now, clock_->realtime_ns());
+    core_.retry(now);
+    // After the posts, and about once a second as a reader (TD 8.4).
+    if (core_.take_posted() || now - last_notify_ns_ >= NOTIFY_PERIOD_NS) {
+        last_notify_ns_ = now;
+        // A refused notify only delays the requesters to their next wake.
+        (void)scada_tag_notify(ctx_);
+    }
+}
+
+const OutputHandles* CommandThread::handles_of(
+    const CompiledOutput& output) const noexcept {
+    const auto found = outputs_.find(&output);
+    return found == outputs_.end() ? nullptr : &found->second;
+}
+
+TagReading CommandThread::read(std::uint32_t handle) const noexcept {
+    TagReading reading{};
+    if (handle == SCADA_INVALID_HANDLE) {
+        return reading;  // not found: fails closed
+    }
+    reading.code = scada_tag_read(ctx_, handle, &reading.value);
+    return reading;
+}
+
+TagReading CommandThread::mode(const CompiledOutput& output) noexcept {
+    const OutputHandles* handles = handles_of(output);
+    return handles == nullptr ? TagReading{} : read(handles->mode);
+}
+
+TagReading CommandThread::panel(const CompiledOutput& output) noexcept {
+    const OutputHandles* handles = handles_of(output);
+    return handles == nullptr ? TagReading{} : read(handles->panel);
+}
+
+TagReading CommandThread::target(const CompiledOutput& output) noexcept {
+    const OutputHandles* handles = handles_of(output);
+    return handles == nullptr ? TagReading{} : read(handles->target);
+}
+
+int CommandThread::post(std::size_t source,
+                        const scada_write_result& result) noexcept {
+    if (source >= results_.size()) {
+        return SCADA_E_INVALID;
+    }
+    return scada_queue_post(results_[source], &result, sizeof(result));
+}
+
+}  // namespace scada::driver::detail

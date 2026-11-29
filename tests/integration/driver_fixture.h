@@ -484,6 +484,19 @@ struct NotifyEnv {
     std::optional<std::chrono::microseconds> watchdog{};
 };
 
+// A requester process `cmd` in the tag set (D-151): the queues of its
+// sources, `cmd.test.<S>` to drv-test and `result.test.<S>` back, and its
+// own tags, such as an output's mode tag and a panel input, by name and
+// type. A long heartbeat timeout: it never beats while a test waits.
+struct RequesterSetup {
+    std::vector<std::string> sources;
+    // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
+    std::vector<std::pair<std::string, std::string>> tags{};
+    // Powers of two (TD 9.1).
+    std::uint32_t result_capacity = 1024;
+    std::uint32_t request_capacity = 1024;
+};
+
 class DriverProcess : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -553,6 +566,8 @@ protected:
         scada_tag_detach(ctx);
         return done;
     }
+    // The next tag sets have the requester `cmd` (D-151).
+    void with_requester(RequesterSetup setup) { requester_ = std::move(setup); }
     // The next tag sets are whole again.
     void whole_tag_sets() {
         omitted_.clear();
@@ -931,13 +946,17 @@ private:
             }
         }
         const std::string uid = std::to_string(::geteuid());
+        std::string requester;
+        std::string queues;
+        add_requester(uid, requester, owners, tags, queues);
         std::ofstream file(tag_set_path());
         file << R"({"format": 1, "heartbeat_check_ms": 50, "processes": [)"
              << R"({"name": "tagd", "uid": )" << uid << "}, "
              << R"({"name": "drv-test", "uid": )" << uid
              << R"(, "heartbeat_timeout_ms": )" << HEARTBEAT_TIMEOUT.count()
-             << R"(}], "owners": [)" << owners
-             << R"(], "queues": [], "tags": [)" << tags << "]}\n";
+             << "}" << requester << R"(], "owners": [)" << owners
+             << R"(], "queues": [)" << queues << R"(], "tags": [)" << tags
+             << "]}\n";
     }
 
     // Appends the tag to `tags` as `append_tag` does, unless `omit_tag`
@@ -969,8 +988,42 @@ private:
         return ring;
     }
 
+    static constexpr std::size_t LEAST_RING = 1024;
+
+    // The requester `cmd` of `with_requester`, if any: its process, owner,
+    // tags and queues, appended to the JSON lists (D-151).
+    void add_requester(const std::string& uid, std::string& process,
+                       std::string& owners, std::string& tags,
+                       std::string& queues) {
+        if (!requester_.has_value()) {
+            return;
+        }
+        process = R"(, {"name": "cmd", "uid": )" + uid +
+                  R"(, "heartbeat_timeout_ms": 600000})";
+        add_owner(owners, "cmd", false, LEAST_RING, "cmd");
+        for (const auto& [name, type] : requester_->tags) {
+            add_tag(tags, name, "cmd", type, false);
+        }
+        for (const std::string& source : requester_->sources) {
+            add_queue(queues, "cmd.test." + source, "cmd", "drv-test",
+                      requester_->request_capacity);
+            add_queue(queues, "result.test." + source, "drv-test", "cmd",
+                      requester_->result_capacity);
+        }
+    }
+
+    static void add_queue(std::string& queues, const std::string& name,
+                          const std::string& producer,
+                          const std::string& consumer, std::uint32_t capacity) {
+        queues += queues.empty() ? "" : ", ";
+        queues += R"({"name": ")" + name + R"(", "producer": ")" + producer +
+                  R"(", "consumer": ")" + consumer + R"(", "capacity": )" +
+                  std::to_string(capacity) + "}";
+    }
+
     void add_owner(std::string& owners, const std::string& owner,
-                   bool observed = true, std::size_t ring = 1024) {
+                   bool observed = true, std::size_t ring = LEAST_RING,
+                   const std::string& process = "drv-test") {
         if (std::find(owners_.begin(), owners_.end(), owner) != owners_.end() ||
             owners.find(R"("name": ")" + owner + "\"") != std::string::npos) {
             return;
@@ -980,7 +1033,8 @@ private:
         }
         owners += owners.empty() ? R"({"name": ")" : R"(, {"name": ")";
         owners += owner;
-        owners += R"(", "process": "drv-test", "change_ring_capacity": )";
+        owners +=
+            R"(", "process": ")" + process + R"(", "change_ring_capacity": )";
         owners += std::to_string(ring);
         owners += "}";
     }
@@ -992,6 +1046,7 @@ private:
     std::vector<std::string> process_extra_tags_;
     std::vector<std::pair<std::string, std::string>> retyped_;
     bool process_tags_ = true;  // the owner `drv-test` and its tags
+    std::optional<RequesterSetup> requester_;
     std::optional<RunningTagd> tagd_;
     std::unique_ptr<NotifyListener> listener_;
     scada_ctx* ctx_ = nullptr;
