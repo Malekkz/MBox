@@ -3,3 +3,9 @@
 s6-names-base
 control.normal
 control.main
+cmd.modbus.normal
+cmd.modbus.main
+events.control.normal
+events.control.main
+result.modbus.normal
+result.modbus.main

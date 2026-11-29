@@ -1,3 +1,8 @@
 # Conformance test 14: s6-names-base with the channel line1 renamed line9;
 # no other name changes (same-names-as). A channel's file is named after
 # it, so the order of channels changes only with a name. Invented.
+# Each task's program drives an output, so each task has command, result
+# and event queues named with its short name. The outputs have no
+# interlock (CW-712).
+outputs/a.yaml:2:99: CW-712
+outputs/a.yaml:3:100: CW-712

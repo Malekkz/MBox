@@ -2,3 +2,6 @@
 # entry of the map of s6-names-base is unchanged (conformance test 14).
 s6-names-base
 control.flo-0565dc1a
+cmd.modbus.flo-0565dc1a
+events.control.flo-0565dc1a
+result.modbus.flo-0565dc1a

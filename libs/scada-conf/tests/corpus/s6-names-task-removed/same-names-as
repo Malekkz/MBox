@@ -2,3 +2,6 @@
 # entry of the map of s6-names-base is unchanged (conformance test 14).
 s6-names-base
 control.pre-5ec5849d
+cmd.modbus.pre-5ec5849d
+events.control.pre-5ec5849d
+result.modbus.pre-5ec5849d

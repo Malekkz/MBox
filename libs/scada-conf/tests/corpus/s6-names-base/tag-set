@@ -20,17 +20,38 @@ process drv-modbus uid 908 timeout 3000
 process hist uid 904 timeout 3000
 process tagd uid 900 timeout 3000
 queue cmd.modbus.cmd cmd -> drv-modbus 1024
+queue cmd.modbus.normal control -> drv-modbus 1024
+queue cmd.modbus.pre-5ec5849d control -> drv-modbus 1024
 queue events.alarm alarm -> audit 1024
 queue events.cmd cmd -> audit 1024
+queue events.control.normal control -> audit 1024
+queue events.control.pre-5ec5849d control -> audit 1024
 queue result.modbus.cmd drv-modbus -> cmd 1024
+queue result.modbus.normal drv-modbus -> control 1024
+queue result.modbus.pre-5ec5849d drv-modbus -> control 1024
 tag a.m1.flow drv-modbus.line1 int64
 tag a.m1.run drv-modbus.line1 bool
 tag a.m1.run_cmd drv-modbus.line1 bool retain
+tag a.m1.run_cmd2 drv-modbus.line1 bool
+tag a.m1.run_cmd3 drv-modbus.line1 bool
 tag a.m1.trip drv-modbus.line1 bool retain
 tag a.m2.flow drv-modbus.field_-f68d1b62 int64
 tag a.m2.run drv-modbus.field_-f68d1b62 bool
-tag a.m2.run_cmd drv-modbus.field_-f68d1b62 bool retain
+tag a.m2.run_cmd drv-modbus.field_-f68d1b62 bool retain writable
+tag a.m2.run_cmd2 drv-modbus.field_-f68d1b62 bool writable
+tag a.m2.run_cmd3 drv-modbus.field_-f68d1b62 bool
 tag a.m2.trip drv-modbus.field_-f68d1b62 bool retain
+tag a.pump_n.failsafe drv-modbus.field_-f68d1b62 int64
+tag a.pump_n.mode cmd int64 retain retain_now
+tag a.pump_n.req_auto control.normal bool
+tag a.pump_n.req_manual cmd bool retain
+tag a.pump_n.status cmd int64
+tag a.pump_p.failsafe drv-modbus.field_-f68d1b62 int64
+tag a.pump_p.mode cmd int64 retain retain_now
+tag a.pump_p.req_auto control.pre-5ec5849d bool
+tag a.pump_p.req_manual cmd bool retain
+tag a.pump_p.status cmd int64
+tag sys.area.a.authority cmd int64 retain retain_now
 tag sys.dev.a.m1.errors drv-modbus.line1 uint64
 tag sys.dev.a.m1.exceptions drv-modbus.line1 uint64
 tag sys.dev.a.m1.invalid drv-modbus.line1 uint64
