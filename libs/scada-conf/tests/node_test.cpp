@@ -136,6 +136,66 @@ TEST(Node, FindLooksUpEveryKeyOfALargeMap) {
     EXPECT_FALSE(document.find(document.root(), "k1000"));
 }
 
+// The text of the value at `key` of the root, or "absent".
+std::string value_text(const Document& document, std::string_view key) {
+    const std::optional<NodeId> value = document.find(document.root(), key);
+    return value ? std::string(document.text(*value)) : "absent";
+}
+
+// A small map is scanned and a larger one searched through its sorted
+// index (#192): both give every key, and none that is absent, at sizes
+// either side of the change (big_map needs a size that 7 does not divide).
+TEST(Node, FindGivesTheSameOnEitherSideOfTheScan) {
+    for (const std::size_t keys : {1U, 2U, 6U, 8U, 9U, 16U}) {
+        const Document document = big_map(keys);
+        std::size_t found = 0;
+        for (std::size_t i = 0; i < keys; ++i) {
+            const std::string key = "k" + std::to_string(i);
+            found += value_text(document, key) == key ? 1U : 0U;
+        }
+        EXPECT_EQ(found, keys);
+        EXPECT_EQ(value_text(document, "k"), "absent");
+        EXPECT_EQ(value_text(document, "k" + std::to_string(keys)), "absent");
+    }
+}
+
+// A map with the keys `16`, `others` keys `k<n>`, then `0x10`.
+Document alike_keys(std::size_t others) {
+    DocumentBuilder builder;
+    bool good = builder.add_file("f.yaml").ok() &&
+                builder.begin_map(at(1, 1)).ok() &&
+                builder.key("16", ScalarStyle::PLAIN, at(1, 1)).ok() &&
+                builder.scalar("a", ScalarStyle::PLAIN, at(1, 1)).ok();
+    for (std::size_t i = 0; i < others && good; ++i) {
+        good =
+            builder.key("k" + std::to_string(i), ScalarStyle::PLAIN, at(1, 1))
+                .ok() &&
+            builder.scalar("x", ScalarStyle::PLAIN, at(1, 1)).ok();
+    }
+    good = good && builder.key("0x10", ScalarStyle::PLAIN, at(2, 1)).ok() &&
+           builder.scalar("b", ScalarStyle::PLAIN, at(2, 1)).ok() &&
+           builder.end_map().ok();
+    EXPECT_TRUE(good);
+    Result<Document> built = builder.finish();
+    if (!built.ok()) {
+        ADD_FAILURE() << "the map does not build";
+        return sample();
+    }
+    return std::move(built).value();
+}
+
+// Two keys that type alike (`16` and `0x10`, CF-111 after typing) are two
+// texts: each is found as itself, in a scanned map and a searched one. A
+// key text given twice is refused by the builder (below), so no map holds
+// one, and the scan and the search cannot differ on which entry they give.
+TEST(Node, KeysThatTypeAlikeAreTwoTexts) {
+    for (const std::size_t others : {0U, 10U}) {
+        const Document document = alike_keys(others);
+        EXPECT_EQ(value_text(document, "16"), "a");
+        EXPECT_EQ(value_text(document, "0x10"), "b");
+    }
+}
+
 TEST(Node, ADuplicateKeyIsRefusedAndTheBuilderStaysFailed) {
     DocumentBuilder builder;
     ASSERT_TRUE(builder.add_file("f.yaml").ok());
