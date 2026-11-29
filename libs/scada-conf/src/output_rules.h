@@ -80,6 +80,10 @@ struct FailSafe {
     bool shutdown_given = false;
     std::string_view on_control_loss;
     bool loss_given = false;
+    // The delay of `on_control_loss`: its `after` as written; empty when its
+    // action is written without one (CF-714 for an action that is not
+    // `hold`); else the default's, empty for `hold`.
+    std::string_view on_control_loss_after;
     std::string_view on_generation_change;
     bool generation_given = false;
 };

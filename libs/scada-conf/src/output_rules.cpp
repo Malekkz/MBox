@@ -1264,6 +1264,7 @@ FailSafe fail_safe_actions(const Reader& reader, NodeId output,
                        .shutdown_given = false,
                        .on_control_loss = defaults.on_control_loss,
                        .loss_given = false,
+                       .on_control_loss_after = defaults.control_loss_after,
                        .on_generation_change = defaults.on_generation_change,
                        .generation_given = false};
     if (const std::optional<NodeId> shutdown =
@@ -1277,6 +1278,10 @@ FailSafe fail_safe_actions(const Reader& reader, NodeId output,
                 reader.scalar(*loss, "action")) {
             fail_safe.on_control_loss = reader.document().text(*action);
             fail_safe.loss_given = true;
+            fail_safe.on_control_loss_after = {};
+        }
+        if (const std::optional<NodeId> after = reader.scalar(*loss, "after")) {
+            fail_safe.on_control_loss_after = reader.document().text(*after);
         }
     }
     if (const std::optional<NodeId> generation =

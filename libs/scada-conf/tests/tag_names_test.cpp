@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace scada::conf {
@@ -693,21 +694,31 @@ bool defaults_act(const FailSafeRow& row) {
            acts(defaults.on_generation_change);
 }
 
-// Adds output `index` of `row`, an alarm whose setpoint is its `.failsafe` tag,
-// and the CF-310 that alarm gives when the tag is not made.
-void add_fail_safe_row(const FailSafeRow& row, std::size_t index,
-                       std::string& outputs, std::string& alarms,
-                       Lines& expected) {
+// One output of the tests of `<output>.failsafe` (#203): its kind, target,
+// safe state and fail-safe keys as written, and whether it has the tag.
+struct FailSafeCase {
+    std::string_view kind;
+    std::string target;
+    std::string_view safe_state;
+    std::string_view keys;  // written after the safe state, or empty
+    bool has_tag;
+};
+
+// Adds output `index` of `output`, an alarm whose setpoint is its
+// `.failsafe` tag, and the CF-310 that alarm gives when the tag is not made.
+void add_fail_safe_case(const FailSafeCase& output, std::size_t index,
+                        std::string& outputs, std::string& alarms,
+                        Lines& expected) {
     const std::string name = "ps1.o" + std::to_string(index);
     outputs.append("  - { name: ")
         .append(name)
         .append(", area: ps1, kind: ")
-        .append(row.kind)
+        .append(output.kind)
         .append(", target: ")
-        .append(row.protocol == "io" ? "ps1.io." : "ps1.m1.")
-        .append(row.dangerous ? "danger" : "plain")
+        .append(output.target)
         .append(", no_feedback: true, interlocks: [], safe_state: ")
-        .append(row.safe_state)
+        .append(output.safe_state)
+        .append(output.keys)
         .append(" }\n");
     alarms
         .append("  - { tag: ps1.m1.flow, type: deviation, limit: 1, setpoint: ")
@@ -715,11 +726,64 @@ void add_fail_safe_row(const FailSafeRow& row, std::size_t index,
         .append(".failsafe, priority: high, area: ps1, id: d")
         .append(std::to_string(index))
         .append(" }\n");
-    if (!row.has_tag) {
+    if (!output.has_tag) {
         expected.push_back("alarms/site.yaml:" + std::to_string(index + 2) +
                            ":62: error CF-310: tag \"" + name +
                            ".failsafe\" does not exist");
     }
+}
+
+// The `.failsafe` lines of the errors of a tree of `cases`, and those
+// expected: a CF-310 at the alarm of each output without the tag. The
+// points: a value, a plain and a dangerous coil and a dangerous word with a
+// bit on Modbus, a plain and a dangerous output line on `io` (with
+// `at_start`), and a manual tag.
+std::pair<Lines, Lines> fail_safe_lines(
+    const std::vector<FailSafeCase>& cases) {
+    std::string outputs = "outputs:\n";
+    std::string alarms = "alarms:\n";
+    Lines expected;
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        add_fail_safe_case(cases[i], i, outputs, alarms, expected);
+    }
+    const Lines lines = errors(expand(
+        {{"areas.yaml", std::string(AREAS)},
+         {"templates/meter_f.yaml",
+          "template: meter_f\nprotocol: modbus\nbit_order: lsb0\npoints:\n"
+          "  - { name: flow, address: { table: holding, register: 1, type: "
+          "uint16 } }\n"
+          "  - { name: plain, address: { table: coil, register: 2 }, access: "
+          "rw, storage: volatile }\n"
+          "  - { name: danger, dangerous: true, address: { table: coil, "
+          "register: 3 }, access: rw, storage: volatile }\n"
+          "  - { name: dword, dangerous: true, address: { table: holding, "
+          "register: 4, type: uint16 }, access: rw, storage: volatile, bits: "
+          "{ 0: dbit } }\n"},
+         {"drivers/modbus/line1.yaml",
+          channel("  - { name: ps1.m1, template: meter_f, unit_id: 1 }\n")},
+         {"templates/io_f.yaml",
+          "template: io_f\nprotocol: io\npoints:\n"
+          "  - { name: plain, address: { line: 1, direction: output, "
+          "at_start: safe }, access: rw, storage: volatile }\n"
+          "  - { name: danger, dangerous: true, address: { line: 2, "
+          "direction: output, at_start: safe }, access: rw, storage: "
+          "volatile }\n"},
+         {"drivers/io/local.yaml",
+          "channel: { name: local, backend: gpio, chip: gpiochip0 }\n"
+          "devices:\n  - { name: ps1.io, template: io_f }\n"},
+         {"tags/site.yaml",
+          "tags:\n  - { name: ps1.man, type: manual, value_type: bool, area: "
+          "ps1 }\n"},
+         {"outputs/ps1.yaml", outputs},
+         {"alarms/site.yaml", alarms}}));
+    Lines missing;
+    for (const std::string& line : lines) {
+        if (line.find(".failsafe\" does not exist") != std::string::npos) {
+            missing.push_back(line);
+        }
+    }
+    EXPECT_FALSE(lines.empty());  // stage 5 ran
+    return {missing, expected};
 }
 
 // #203: the `<output>.failsafe` tag follows `fail_safe_defaults` (D-124,
@@ -764,46 +828,52 @@ TEST(TagNames, TheFailSafeTagFollowsTheDefaults) {
         {"double", "modbus", true, "hold", false},
         {"setpoint", "modbus", true, "hold", false},
         {"trigger", "modbus", true, "hold", false}};
-    std::string outputs = "outputs:\n";
-    std::string alarms = "alarms:\n";
-    Lines expected;
+    std::vector<FailSafeCase> cases;
     for (std::size_t i = 0; i < rows.size(); ++i) {
         // The table agrees with the one function of the defaults.
         EXPECT_EQ(defaults_act(rows[i]), rows[i].has_tag) << i;
-        add_fail_safe_row(rows[i], i, outputs, alarms, expected);
+        cases.push_back(FailSafeCase{
+            .kind = rows[i].kind,
+            .target =
+                std::string(rows[i].protocol == "io" ? "ps1.io." : "ps1.m1.") +
+                (rows[i].dangerous ? "danger" : "plain"),
+            .safe_state = rows[i].safe_state,
+            .keys = {},
+            .has_tag = rows[i].has_tag});
     }
-    const Lines lines = errors(expand(
-        {{"areas.yaml", std::string(AREAS)},
-         {"templates/meter_f.yaml",
-          "template: meter_f\nprotocol: modbus\npoints:\n"
-          "  - { name: flow, address: { table: holding, register: 1, type: "
-          "uint16 } }\n"
-          "  - { name: plain, address: { table: coil, register: 2 }, access: "
-          "rw, storage: volatile }\n"
-          "  - { name: danger, dangerous: true, address: { table: coil, "
-          "register: 3 }, access: rw, storage: volatile }\n"},
-         {"drivers/modbus/line1.yaml",
-          channel("  - { name: ps1.m1, template: meter_f, unit_id: 1 }\n")},
-         {"templates/io_f.yaml",
-          "template: io_f\nprotocol: io\npoints:\n"
-          "  - { name: plain, address: { line: 1, direction: output }, "
-          "access: rw, storage: volatile }\n"
-          "  - { name: danger, dangerous: true, address: { line: 2, "
-          "direction: output }, access: rw, storage: volatile }\n"},
-         {"drivers/io/local.yaml",
-          "channel: { name: local, backend: gpio, chip: gpiochip0 }\n"
-          "devices:\n  - { name: ps1.io, template: io_f }\n"},
-         {"outputs/ps1.yaml", outputs},
-         {"alarms/site.yaml", alarms}}));
-    Lines missing;
-    for (const std::string& line : lines) {
-        if (line.find(".failsafe\" does not exist") != std::string::npos) {
-            missing.push_back(line);
-        }
-    }
+    const auto [missing, expected] = fail_safe_lines(cases);
     EXPECT_EQ(missing, expected);
-    // Stage 5 ran: the tags were collected and the references checked.
-    EXPECT_FALSE(lines.empty());
+}
+
+// The review of #205 (M1, M2): written keys win over the defaults, `hold`
+// as much as `safe` or `release`; and a target that is not a point's own
+// tag (a tag of a tag file, none, a bit of a dangerous word), or a `step`,
+// `pulse` or `trigger` with `safe` written, has no tag, as before #203
+// (D-116), so that the alarm that reads it keeps its CF-310.
+TEST(TagNames, TheFailSafeTagFollowsWrittenKeysAndNeedsAPoint) {
+    const std::vector<FailSafeCase> cases = {
+        {"single", "ps1.man", "off", "", false},
+        {"single", "ps1.none", "off", "", false},
+        {"single", "ps1.m1.dbit", "off", "", false},
+        {"pulse", "ps1.m1.plain", "hold", ", on_shutdown: safe", false},
+        {"trigger", "ps1.io.plain", "hold",
+         ", on_control_loss: { action: safe, after: 1s }", false},
+        {"single", "ps1.io.plain", "off",
+         ", on_shutdown: hold, on_control_loss: { action: hold }, "
+         "on_generation_change: hold",
+         false},
+        {"single", "ps1.m1.plain", "off", ", on_control_loss: { action: hold }",
+         false},
+        {"single", "ps1.io.danger", "hold", ", on_shutdown: hold", false},
+        {"single", "ps1.m1.plain", "hold", ", on_shutdown: safe", true},
+        {"single", "ps1.m1.plain", "hold", ", on_generation_change: safe",
+         true},
+        {"single", "ps1.m1.plain", "off",
+         ", on_control_loss: { action: release, after: 1s }", true},
+        {"single", "ps1.m1.danger", "hold", ", on_shutdown: safe", true},
+        {"single", "ps1.io.plain", "off", ", on_shutdown: hold", true}};
+    const auto [missing, expected] = fail_safe_lines(cases);
+    EXPECT_EQ(missing, expected);
 }
 
 // Item 1 of the delta review: a `wo` point is never read (4.7) and has no
