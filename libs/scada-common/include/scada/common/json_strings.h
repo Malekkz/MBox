@@ -38,11 +38,13 @@ enum class Token : std::uint8_t {
     END,  // the one value and its trailing whitespace are read
 };
 
-// The defaults of ReaderLimits: 1 MiB, 32 levels, 64 KiB, 64 bytes.
+// The defaults of ReaderLimits: 1 MiB, 32 levels, 64 KiB, 64 bytes, and
+// 65,536 keys, the entries of one map (configuration schemas 1.3).
 inline constexpr std::size_t DEFAULT_MAX_BYTES = std::size_t{1} << 20U;
 inline constexpr std::size_t DEFAULT_MAX_DEPTH = 32;
 inline constexpr std::size_t DEFAULT_MAX_STRING_BYTES = std::size_t{64} << 10U;
 inline constexpr std::size_t DEFAULT_MAX_KEY_BYTES = 64;
+inline constexpr std::size_t DEFAULT_MAX_KEYS = 65'536;
 
 struct ReaderLimits {
     // The whole input, checked before anything is read.
@@ -52,6 +54,10 @@ struct ReaderLimits {
     // A string value and a key, unescaped, in bytes.
     std::size_t string_bytes = DEFAULT_MAX_STRING_BYTES;
     std::size_t key_bytes = DEFAULT_MAX_KEY_BYTES;
+    // The keys held for the duplicate check: those of every object open at
+    // once, so of one object too. With `key_bytes` it bounds the reader's
+    // memory, whatever the nesting (the review of #221, S2).
+    std::size_t keys = DEFAULT_MAX_KEYS;
     // `null` is a value; otherwise it is refused.
     bool allow_null = false;
 };
@@ -118,14 +124,17 @@ private:
     // the input.
     std::string buffer_;
     std::string_view text_;
+    // The keys the open objects hold, together.
+    std::size_t keys_held_ = 0;
     Status failed_;
     bool started_ = false;
     bool done_ = false;
 };
 
 // Writes a value in the same subset. Commas and the colon are its own. A
-// misuse (a key outside an object, a value where a key is due, an end that
-// does not match) or text that is not UTF-8 or holds U+0000 makes every
+// misuse (a key outside an object or after a key, a key the object has, a
+// value where a key is due, an end that does not match or right after a
+// key) or text that is not UTF-8 or holds U+0000 makes every
 // later call do nothing and `finish` fail with it.
 //
 // `lines`: a line break is written before each member or item of that
@@ -155,6 +164,9 @@ private:
         bool after_key = false;
         bool first = true;
         bool lines = false;
+        // The keys written, so that a duplicate is refused as the reader
+        // refuses it.
+        std::set<std::string, std::less<>> keys;
     };
 
     bool before_value();
