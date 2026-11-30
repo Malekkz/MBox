@@ -39,6 +39,7 @@ constexpr std::int64_t RETRY_NS = 10'000'000;
 // The holder's record is a few dozen bytes.
 constexpr std::size_t MAX_LOCK_FILE_BYTES = 4096;
 constexpr mode_t LOCK_MODE = 0600;
+constexpr mode_t ALL_PERMISSIONS = 07777;
 constexpr std::int64_t NS_PER_MS = 1'000'000;
 
 void pause_ns(std::int64_t nanoseconds) noexcept {
@@ -104,10 +105,22 @@ Result<StoreLock> StoreLock::acquire(const Store& store,
                                       : StatusCode::IO_ERROR,
                       "the lock file cannot be opened");
     }
+    // Checked on the opened file, so that nothing can swap it in between:
+    // a lock file of another owner could be held by that owner to block
+    // every commit.
     struct stat info {};
     if (::fstat(file.get(), &info) != 0 || !S_ISREG(info.st_mode)) {
         return Status(StatusCode::FAILED_PRECONDITION,
                       "the lock file is not a regular file");
+    }
+    if (info.st_uid != ::geteuid()) {
+        return Status(StatusCode::FAILED_PRECONDITION,
+                      "the lock file belongs to another user");
+    }
+    if ((info.st_mode & ALL_PERMISSIONS) != LOCK_MODE &&
+        ::fchmod(file.get(), LOCK_MODE) != 0) {
+        return Status(StatusCode::IO_ERROR,
+                      "the lock file's mode cannot be set");
     }
     const std::int64_t max_ms =
         std::numeric_limits<std::int64_t>::max() / NS_PER_MS / 2;
@@ -162,7 +175,22 @@ Result<LockHolder> read_lock_holder(const Store& store) {
             return Status(StatusCode::NOT_FOUND,
                           "the lock file records no holder");
         }
-        detail::Decoder decoder(text.value(), MAX_LOCK_COMMAND_BYTES);
+        return parse_lock_holder(text.value());
+    } catch (const std::bad_alloc&) {
+        return Status(StatusCode::RESOURCE_EXHAUSTED,
+                      "no memory to read the lock holder");
+    }
+}
+
+Result<LockHolder> parse_lock_holder(std::string_view text) {
+    if (text.size() > MAX_LOCK_FILE_BYTES) {
+        return detail::TOO_LARGE;
+    }
+    if (text.empty()) {
+        return Status(StatusCode::NOT_FOUND, "the lock file records no holder");
+    }
+    try {
+        detail::Decoder decoder(text, MAX_LOCK_COMMAND_BYTES);
         Status status = decoder.begin_object();
         if (status.ok()) {
             status = decoder.header(LOCK_KIND);
@@ -174,6 +202,9 @@ Result<LockHolder> read_lock_holder(const Store& store) {
         }
         if (status.ok()) {
             status = decoder.end();
+        }
+        if (status.code() == StatusCode::UNSUPPORTED) {
+            return status;
         }
         if (!status.ok() || !pid.ok() || !command.ok()) {
             return detail::CORRUPT;

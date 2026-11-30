@@ -83,8 +83,8 @@ struct VersionEntry {
 
 // A process name of the tag set (configuration schemas 12.2): `tagd`,
 // `control`, `cmd`, `alarm`, `hist`, `api`, `audit`, `io`, or
-// `drv-<protocol>`. The rule of `libscada-conf`, which this library does not
-// link (D-190).
+// `drv-<protocol>` for a protocol other than `io`, whose process is `io`.
+// The rule of `libscada-conf`, which this library does not link (D-190).
 [[nodiscard]] bool is_process_name(std::string_view text) noexcept;
 
 // A protocol name: `[a-z0-9]+`, 1 to 10 bytes, as `libscada-conf` checks it.

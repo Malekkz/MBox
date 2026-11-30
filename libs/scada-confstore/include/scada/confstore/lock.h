@@ -40,18 +40,23 @@ struct LockHolder {
 // The lock, held until it is destroyed. Moves; does not copy.
 class StoreLock {
 public:
-    // Takes the lock of `store`, creating `lock` (mode 0600, so that no
-    // service can take it and block a commit) if it is not
-    // there, and records this process's pid and `command` in it. Waits at
-    // most `wait` while another holds it, then gives TIMEOUT; the caller
-    // then names the holder with `read_lock_holder`. INVALID_ARGUMENT for a
-    // `command` that is empty, over MAX_LOCK_COMMAND_BYTES or not free
-    // text; FAILED_PRECONDITION if `lock` is not a regular file.
+    // Takes the lock of `store`, creating `lock` if it is not there, and
+    // records this process's pid and `command` in it. `lock` must be a
+    // regular file owned by the effective uid (FAILED_PRECONDITION
+    // otherwise), checked on the opened file before the lock is taken, and
+    // is set to mode 0600, so that no service can take it and block a
+    // commit. Waits at most `wait` while another holds it, then gives
+    // TIMEOUT; the caller then names the holder with `read_lock_holder`.
+    // INVALID_ARGUMENT for a `command` that is empty, over
+    // MAX_LOCK_COMMAND_BYTES or not free text.
     //
     // The lock belongs to the open file, not the process: a second
     // `acquire` in the same process waits as another process would, and a
     // child started with `exec` does not inherit it. The kernel releases it
-    // when its holder ends, however it ends, so it never goes stale.
+    // when its holder ends, however it ends, so it never goes stale. A child
+    // made by `fork` shares the open file: it must leave by `_exit` (or
+    // `exec`) and never destroy the parent's StoreLock, whose destructor
+    // would clear the holder's record.
     [[nodiscard]] static Result<StoreLock> acquire(
         const Store& store, std::string_view command,
         std::chrono::milliseconds wait = DEFAULT_LOCK_WAIT);
@@ -73,6 +78,11 @@ private:
 // or the last one released it); DATA_CORRUPT if the record is not in its
 // format. A message only: by the time it is read, the holder may be gone.
 [[nodiscard]] Result<LockHolder> read_lock_holder(const Store& store);
+
+// The holder in the text of `lock`, as `read_lock_holder` reads it: NOT_FOUND
+// for an empty text, DATA_CORRUPT for one outside its format, UNSUPPORTED
+// for another format version, OUT_OF_RANGE over 4 KiB. A fuzz target.
+[[nodiscard]] Result<LockHolder> parse_lock_holder(std::string_view text);
 
 }  // namespace scada::confstore
 

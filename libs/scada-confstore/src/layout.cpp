@@ -114,8 +114,13 @@ bool is_process_name(std::string_view text) noexcept {
             return true;
         }
     }
-    return text.starts_with(DRIVER_PREFIX) &&
-           is_protocol_name(text.substr(DRIVER_PREFIX.size()));
+    // The protocol `io` is run by the process `io`, never `drv-io`
+    // (configuration schemas 12.2).
+    if (!text.starts_with(DRIVER_PREFIX)) {
+        return false;
+    }
+    const std::string_view protocol = text.substr(DRIVER_PREFIX.size());
+    return protocol != "io" && is_protocol_name(protocol);
 }
 
 }  // namespace scada::confstore

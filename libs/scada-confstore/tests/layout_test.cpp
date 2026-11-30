@@ -89,8 +89,8 @@ TEST(StoreLayout, ProcessNames) {
         EXPECT_TRUE(is_process_name(process)) << process;
     }
     for (const std::string_view other :
-         {"", "tag", "drv-", "drv-Modbus", "drv-abcdefghijk", "drv-mod_bus",
-          "drv-mod-bus", "IO", "io "}) {
+         {"", "tag", "drv-", "drv-io", "drv-Modbus", "drv-abcdefghijk",
+          "drv-mod_bus", "drv-mod-bus", "IO", "io "}) {
         EXPECT_FALSE(is_process_name(other)) << other;
     }
 }

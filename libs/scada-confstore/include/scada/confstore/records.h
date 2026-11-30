@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -31,6 +32,9 @@ inline constexpr std::size_t MAX_PROTOCOLS = 64;
 inline constexpr std::size_t MAX_RECORD_PROCESSES = 1024;
 inline constexpr std::size_t MAX_WARNINGS = 100;
 inline constexpr std::size_t MAX_WARNING_BYTES = 512;
+// The warnings of one validation that a `started` entry may count beyond
+// those it holds.
+inline constexpr std::uint64_t MAX_WARNINGS_OMITTED = 1'000'000'000;
 // The largest uid: `(uid_t) -1` is "no uid" to the kernel.
 inline constexpr std::uint32_t MAX_UID = 4'294'967'294U;
 // 9999-12-31T23:59:59.999Z in milliseconds since the Unix epoch.
@@ -163,14 +167,25 @@ struct StartedEntry {
     std::string comment;
     ApplyKind kind = ApplyKind::RELOAD;
     std::vector<std::string> not_installed;
-    // The warnings of the validation, as they were reported.
+    // The warnings of the validation, at most MAX_WARNINGS of at most
+    // MAX_WARNING_BYTES each; `set_warnings` fits them.
     std::vector<std::string> warnings;
+    // The warnings not held in `warnings`.
+    std::uint64_t warnings_omitted = 0;
     Origin origin = Origin::COMMIT;
-    // Present exactly when `origin` is ROLLBACK.
+    // Present exactly when `origin` is ROLLBACK; older than `version`.
     std::optional<VersionNumber> rollback_of;
 
     friend bool operator==(const StartedEntry&, const StartedEntry&) = default;
 };
+
+// Puts the warnings of a validation into `entry` so that they never refuse
+// a commit (D-194): the first MAX_WARNINGS, each cut to MAX_WARNING_BYTES
+// on a UTF-8 boundary, a control character replaced by `?` and an empty one
+// by `(empty)`; the rest counted in `warnings_omitted`. RESOURCE_EXHAUSTED
+// if memory runs out; `entry` is then unchanged.
+[[nodiscard]] Status set_warnings(StartedEntry& entry,
+                                  std::span<const std::string> warnings);
 
 // The one result entry of a version in `history` (13.2, 13.6).
 struct ResultEntry {
@@ -184,7 +199,7 @@ struct ResultEntry {
     // with FAILED.
     std::optional<VersionNumber> switched_back_to;
     // The last version known to be good: the newest whose result was
-    // `applied` or `late`.
+    // `applied` or `late`; not newer than `version`.
     std::optional<VersionNumber> last_good;
 
     friend bool operator==(const ResultEntry&, const ResultEntry&) = default;
@@ -193,7 +208,8 @@ struct ResultEntry {
 // One line of `history`.
 using HistoryEntry = std::variant<StartedEntry, ResultEntry>;
 
-// The file's text: one object, ending in a line break. INVALID_ARGUMENT for
+// The file's text: one object, ending in a line break. Every writer and
+// reader returns RESOURCE_EXHAUSTED when memory runs out. INVALID_ARGUMENT for
 // a record a reader would refuse (a field out of its bounds, a list out of
 // order); nothing is written then.
 [[nodiscard]] Result<std::string> write_meta(const Meta& meta);
@@ -223,10 +239,21 @@ struct History {
     bool torn_tail = false;
 };
 
+// Where `read_history` refused a file.
+struct HistoryError {
+    // The byte offset and the 1-based number of the refused line.
+    std::size_t offset = 0;
+    std::size_t line = 0;
+};
+
 // Each complete line must be an entry, or the file is refused
-// (DATA_CORRUPT); a torn tail is reported, not refused. OUT_OF_RANGE over
-// MAX_HISTORY_BYTES.
-[[nodiscard]] Result<History> read_history(std::string_view text);
+// (DATA_CORRUPT, or UNSUPPORTED for a line of another format version), and
+// `error`, if given, says where; 102b-2 gives the repair path (D-194). A
+// torn tail is reported, not refused: the bytes after the last line feed,
+// and a last line that holds a NUL byte, the zeros a power cut can leave.
+// OUT_OF_RANGE over MAX_HISTORY_BYTES.
+[[nodiscard]] Result<History> read_history(std::string_view text,
+                                           HistoryError* error = nullptr);
 
 // The texts of the enumerators, as the files hold them.
 [[nodiscard]] std::string_view to_text(ApplyKind kind) noexcept;

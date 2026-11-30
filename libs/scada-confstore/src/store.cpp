@@ -81,7 +81,7 @@ struct DirCloser {
     }
 };
 
-Result<std::vector<VersionEntry>> list_entries(int versions_dir) {
+Result<VersionListing> list_entries(int versions_dir) {
     // fdopendir takes the descriptor it is given; it gets a copy, so that
     // `versions_dir` stays open. On success the stream owns the copy.
     const int copy = ::fcntl(versions_dir, F_DUPFD_CLOEXEC, 0);
@@ -94,7 +94,7 @@ Result<std::vector<VersionEntry>> list_entries(int versions_dir) {
         static_cast<void>(::close(copy));
         return status_of(error, "versions/ cannot be listed");
     }
-    std::vector<VersionEntry> entries;
+    VersionListing listing;
     while (true) {
         errno = 0;
         // NOLINTNEXTLINE(concurrency-mt-unsafe): the stream belongs to this call alone; readdir is safe on separate streams
@@ -103,17 +103,25 @@ Result<std::vector<VersionEntry>> list_entries(int versions_dir) {
             if (errno != 0) {
                 return status_of(errno, "versions/ cannot be listed");
             }
-            return entries;
+            return listing;
         }
         const std::string_view name(static_cast<const char*>(entry->d_name));
         if (name == "." || name == "..") {
             continue;
         }
-        if (entries.size() == MAX_VERSION_ENTRIES) {
+        const VersionEntry classified = classify_version_entry(name);
+        if (classified.kind == EntryKind::OTHER) {
+            ++listing.ignored;
+            if (listing.ignored_names.size() < MAX_IGNORED_NAMES) {
+                listing.ignored_names.emplace_back(name);
+            }
+            continue;
+        }
+        if (listing.entries.size() == MAX_VERSION_ENTRIES) {
             return Status(StatusCode::OUT_OF_RANGE,
                           "versions/ holds more entries than its bound");
         }
-        entries.push_back(classify_version_entry(name));
+        listing.entries.push_back(classified);
     }
 }
 
@@ -270,10 +278,17 @@ Result<Version> Store::open_active() const {
     if (!number.ok()) {
         return number.status();
     }
-    return open_version(number.value());
+    Result<Version> version = open_version(number.value());
+    if (!version.ok() && version.status().code() == StatusCode::NOT_FOUND) {
+        // The link was read, so there is an `active`: the version it named
+        // went between the read and the open.
+        return Status(StatusCode::UNAVAILABLE,
+                      "the version active named is gone; read active again");
+    }
+    return version;
 }
 
-Result<std::vector<VersionEntry>> Store::list_versions() const {
+Result<VersionListing> Store::list_versions() const {
     try {
         const Result<Fd> versions =
             open_directory_at(dir_.get(), std::string(VERSIONS_DIR));
@@ -286,20 +301,29 @@ Result<std::vector<VersionEntry>> Store::list_versions() const {
     }
 }
 
-Result<Version> Store::version_for_generation(
-    std::string_view config_hash) const {
+Result<Version> Store::version_for_generation(std::string_view config_hash,
+                                              ChoiceReport& report) const {
+    report = ChoiceReport{};
+    const Result<VersionNumber> active_link = active_number();
+    if (!active_link.ok()) {
+        return active_link.status();
+    }
     Result<Version> active = open_active();
-    if (!active.ok() || active.value().meta.config_hash == config_hash) {
+    if (!active.ok()) {
+        report.failed = active_link.value();
+        return active;
+    }
+    if (active.value().meta.config_hash == config_hash) {
         return active;
     }
     const VersionNumber active_version = active.value().number;
-    const Result<std::vector<VersionEntry>> entries = list_versions();
-    if (!entries.ok()) {
-        return entries.status();
+    const Result<VersionListing> listing = list_versions();
+    if (!listing.ok()) {
+        return listing.status();
     }
     try {
         std::vector<VersionNumber> older;
-        for (const VersionEntry& entry : entries.value()) {
+        for (const VersionEntry& entry : listing.value().entries) {
             if (entry.kind == EntryKind::VERSION &&
                 entry.number < active_version) {
                 older.push_back(entry.number);
@@ -309,14 +333,15 @@ Result<Version> Store::version_for_generation(
         for (const VersionNumber number : older) {
             Result<Version> candidate = open_version(number);
             if (!candidate.ok()) {
-                // Removed since the listing (retention), or damaged: passed
-                // over. Any other error is returned, so that a version that
-                // could not be read now is never skipped for an older one.
-                const StatusCode code = candidate.status().code();
-                if (code == StatusCode::NOT_FOUND ||
-                    code == StatusCode::DATA_CORRUPT) {
+                // Removed since the listing (retention): passed over. Any
+                // other error, a damaged version included, is returned, so
+                // that no version is skipped for an older one with the same
+                // hash and another configuration.
+                if (candidate.status().code() == StatusCode::NOT_FOUND) {
+                    report.passed_over.push_back(number);
                     continue;
                 }
+                report.failed = number;
                 return candidate.status();
             }
             if (candidate.value().meta.config_hash == config_hash) {

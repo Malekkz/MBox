@@ -91,6 +91,12 @@ protected:
         fs::rename(temporary, root() / "active");
     }
 
+    // The version of the generation of `config_hash`, the report dropped.
+    [[nodiscard]] Result<Version> choose(std::string_view config_hash) const {
+        ChoiceReport report;
+        return open_store().version_for_generation(config_hash, report);
+    }
+
     [[nodiscard]] Store open_store() const {
         Result<Store> store = Store::open(root().string());
         if (!store.ok()) {
@@ -117,7 +123,8 @@ TEST_F(StoreTest, NoActiveBeforeTheFirstCommit) {
     const Store store = open_store();
     EXPECT_EQ(store.active_number().status().code(), StatusCode::NOT_FOUND);
     EXPECT_EQ(store.open_active().status().code(), StatusCode::NOT_FOUND);
-    EXPECT_EQ(store.version_for_generation(HASH_A).status().code(),
+    ChoiceReport report;
+    EXPECT_EQ(store.version_for_generation(HASH_A, report).status().code(),
               StatusCode::NOT_FOUND);
 }
 
@@ -201,26 +208,45 @@ TEST_F(StoreTest, TheEntriesOfVersionsAreClassified) {
     fs::create_directory(versions() / "3.del");
     write_text(versions() / "notes", "x");
     const Store store = open_store();
-    Result<std::vector<VersionEntry>> entries = store.list_versions();
-    ASSERT_TRUE(entries.ok());
+    Result<VersionListing> listing = store.list_versions();
+    ASSERT_TRUE(listing.ok());
     std::vector<std::pair<EntryKind, VersionNumber>> found;
-    for (const VersionEntry& entry : entries.value()) {
+    for (const VersionEntry& entry : listing.value().entries) {
         found.emplace_back(entry.kind, entry.number);
     }
     std::sort(found.begin(), found.end());
     const std::vector<std::pair<EntryKind, VersionNumber>> expected = {
         {EntryKind::VERSION, 1},
         {EntryKind::TEMPORARY, 2},
-        {EntryKind::REMOVING, 3},
-        {EntryKind::OTHER, 0}};
+        {EntryKind::REMOVING, 3}};
     EXPECT_EQ(found, expected);
+    EXPECT_EQ(listing.value().ignored, 1U);
+    EXPECT_EQ(listing.value().ignored_names, std::vector<std::string>{"notes"});
+}
+
+TEST_F(StoreTest, JunkInVersionsDoesNotCountTowardItsBound) {
+    // More junk than the bound of entries: it is ignored and counted, its
+    // first names kept for the log, and the store still reads.
+    add_version(1, HASH_A);
+    set_active(1);
+    for (std::size_t i = 0; i < MAX_VERSION_ENTRIES + 1; ++i) {
+        write_text(versions() / ("junk-" + std::to_string(i)), "");
+    }
+    const Store store = open_store();
+    const Result<VersionListing> listing = store.list_versions();
+    ASSERT_TRUE(listing.ok());
+    EXPECT_EQ(listing.value().entries.size(), 1U);
+    EXPECT_EQ(listing.value().ignored, MAX_VERSION_ENTRIES + 1);
+    EXPECT_EQ(listing.value().ignored_names.size(), MAX_IGNORED_NAMES);
+    ChoiceReport report;
+    EXPECT_TRUE(store.version_for_generation(HASH_A, report).ok());
 }
 
 TEST_F(StoreTest, TheActiveVersionServesItsOwnGeneration) {
     add_version(1, HASH_A);
     add_version(2, HASH_A);
     set_active(2);
-    const Result<Version> chosen = open_store().version_for_generation(HASH_A);
+    const Result<Version> chosen = choose(HASH_A);
     ASSERT_TRUE(chosen.ok());
     EXPECT_EQ(chosen.value().number, 2U);
 }
@@ -235,28 +261,67 @@ TEST_F(StoreTest, AnOlderGenerationGetsTheNewestVersionNotNewerThanActive) {
     // ran, and is not chosen.
     add_version(4, HASH_A);
     set_active(3);
-    const Result<Version> chosen = open_store().version_for_generation(HASH_A);
+    const Result<Version> chosen = choose(HASH_A);
     ASSERT_TRUE(chosen.ok());
     EXPECT_EQ(chosen.value().number, 2U);
 }
 
-TEST_F(StoreTest, ADamagedVersionDoesNotHideAnOlderMatch) {
+TEST_F(StoreTest, ADamagedVersionFailsTheChoiceClosed) {
+    // An older version with the same hash may hold other addresses or
+    // fail-safe actions: the choice never falls back to it past a damaged
+    // newer one.
     add_version(1, HASH_A);
     add_version(2, HASH_A);
     add_version(3, HASH_B);
     set_active(3);
     write_text(versions() / "2" / "meta.json", "damaged");
     fs::create_directory(versions() / "2.tmp");
-    const Result<Version> chosen = open_store().version_for_generation(HASH_A);
-    ASSERT_TRUE(chosen.ok());
-    EXPECT_EQ(chosen.value().number, 1U);
+    ChoiceReport report;
+    EXPECT_EQ(
+        open_store().version_for_generation(HASH_A, report).status().code(),
+        StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(report.failed, 2U);
+    EXPECT_TRUE(report.passed_over.empty());
+}
+
+TEST_F(StoreTest, AnyOtherErrorOfAnOlderVersionIsReturned) {
+    // versions/2 is a regular file, not a directory.
+    add_version(1, HASH_A);
+    write_text(versions() / "2", "not a directory");
+    add_version(3, HASH_B);
+    set_active(3);
+    ChoiceReport report;
+    EXPECT_FALSE(open_store().version_for_generation(HASH_A, report).ok());
+    EXPECT_EQ(report.failed, 2U);
+}
+
+TEST_F(StoreTest, AVersionGoneBehindTheLinkIsUnavailable) {
+    // `active` names a version that is not there: the link was read, so it
+    // is not the first start (NOT_FOUND) but a version gone since.
+    add_version(1, HASH_A);
+    set_link(link_target(2));
+    const Store store = open_store();
+    EXPECT_EQ(store.open_active().status().code(), StatusCode::UNAVAILABLE);
+    ChoiceReport report;
+    EXPECT_EQ(store.version_for_generation(HASH_A, report).status().code(),
+              StatusCode::UNAVAILABLE);
+    EXPECT_EQ(report.failed, 2U);
+}
+
+TEST_F(StoreTest, ALinkedVersionDirectoryIsRefusedWhateverItsMetaSays) {
+    // versions/3 is a link to a directory whose meta.json says version 3.
+    const fs::path elsewhere = versions() / "elsewhere";
+    fs::create_directory(elsewhere);
+    write_text(elsewhere / "meta.json", meta_text(3, HASH_A));
+    fs::create_directory_symlink(elsewhere, versions() / "3");
+    const Store store = open_store();
+    EXPECT_EQ(store.open_version(3).status().code(), StatusCode::DATA_CORRUPT);
 }
 
 TEST_F(StoreTest, NoVersionCarriesTheGeneration) {
     add_version(1, HASH_B);
     set_active(1);
-    EXPECT_EQ(open_store().version_for_generation(HASH_A).status().code(),
-              StatusCode::NOT_FOUND);
+    EXPECT_EQ(choose(HASH_A).status().code(), StatusCode::NOT_FOUND);
 }
 
 TEST_F(StoreTest, ADamagedActiveVersionIsAnError) {
@@ -264,8 +329,7 @@ TEST_F(StoreTest, ADamagedActiveVersionIsAnError) {
     add_version(2, HASH_A);
     set_active(2);
     write_text(versions() / "2" / "meta.json", "damaged");
-    EXPECT_EQ(open_store().version_for_generation(HASH_A).status().code(),
-              StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(choose(HASH_A).status().code(), StatusCode::DATA_CORRUPT);
 }
 
 TEST_F(StoreTest, ReadingAFile) {

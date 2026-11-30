@@ -17,8 +17,8 @@ reading the active version. It links `libscada-common` only, so that
   formats and their bounds: D-194.
 - `store.h`: `Store` opens the store's root once. `open_active` reads the
   link once and opens the version it names once, so that two reads never mix
-  versions (13.5). `version_for_generation` chooses the version whose
-  expanded files belong to a generation (13.5).
+  versions (13.5). `version_for_generation` chooses, failing closed, the
+  version whose expanded files belong to a generation (13.5).
 - `lock.h`: the store lock (13.2, "one command at a time"): `flock` on
   `lock` (mode 0600), a bounded wait (60 s by default), and the holder's pid
   and command recorded so that a waiting command can name it (D-195).
@@ -43,7 +43,10 @@ Link the CMake target `scada::confstore`:
 auto store = scada::confstore::Store::open(
     std::string(scada::confstore::DEFAULT_STORE_ROOT));
 if (!store.ok()) { /* no store yet, or no access */ }
-auto version = store.value().version_for_generation(config_hash_hex);
+scada::confstore::ChoiceReport report;
+auto version =
+    store.value().version_for_generation(config_hash_hex, report);
+// Log report.passed_over; on an error, report.failed names the version.
 if (version.ok()) {
     // Read expanded/<process>.json through version.value().dir.
 }
@@ -52,7 +55,8 @@ if (version.ok()) {
 ## How to test it
 
 ```
-ctest --preset dev -R 'scada-confstore|meta_fuzz|apply_record_fuzz|history_fuzz'
+ctest --preset dev -R 'scada-confstore|meta_fuzz|apply_record_fuzz|history_fuzz|lock_holder_fuzz'
+sudo ctest --preset root -R scada-confstore   # a lock file of another owner
 ```
 
 The unit test builds stores in temporary directories and needs no root.

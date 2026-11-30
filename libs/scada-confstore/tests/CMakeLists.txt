@@ -21,3 +21,9 @@ scada_add_test(scada-confstore-lock-test KIND integration
   DEPENDS scada::confstore scada::test-support
   ENVIRONMENT "SCADA_CONFSTORE_LOCK_HOLDER_COMMAND=${holder_command}")
 add_dependencies(scada-confstore-lock-test scada-confstore-lock-holder)
+
+# Needs root to give the lock file another owner: sudo ctest --preset root.
+scada_add_test(scada-confstore-lock-root-test KIND integration
+  SOURCES lock_root_test.cpp
+  DEPENDS scada::confstore scada::test-support)
+set_tests_properties(scada-confstore-lock-root-test PROPERTIES LABELS root)

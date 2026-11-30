@@ -213,6 +213,9 @@ TEST(MetaFile, TheWriterRefusesWhatTheReaderWould) {
         },
         [](Meta& meta) { meta.config_id.pop_back(); },
         [](Meta& meta) { meta.config_hash.back() = 'A'; },
+        [](Meta& meta) { meta.config_id.back() = 'g'; },
+        [](Meta& meta) { meta.comment = "del \x7f"; },
+        [](Meta& meta) { meta.comment = "c1 \xc2\x9f"; },
         [](Meta& meta) { meta.expanded_format = "0"; },
         [](Meta& meta) { meta.expanded_format = "01"; },
         [](Meta& meta) { meta.checked[0].protocol = "IEC"; },
@@ -389,6 +392,18 @@ TEST(ApplyFile, TheStateDecidesTheFieldsBesideIt) {
             record.state = ApplyState::FAILED;
             record.revert_to = VERSION_THREE;
         },
+        [](ApplyRecord& record) {
+            // A switch back goes to `previous` and nowhere else.
+            record.previous = VERSION_FOUR + 1;
+            record.state = ApplyState::REVERTING;
+            record.finished_ms.reset();
+            record.revert_to = 2;
+        },
+        [](ApplyRecord& record) {
+            record.state = ApplyState::FAILED;
+            record.revert_to = 1;
+        },
+        [](ApplyRecord& record) { record.not_installed = {"drv-io"}; },
         [](ApplyRecord& record) { record.not_installed = {"hist", "api"}; },
         [](ApplyRecord& record) { record.not_installed = {"api", "api"}; },
         [](ApplyRecord& record) { record.not_installed = {"drv-"}; },
@@ -462,6 +477,7 @@ TEST(HistoryFile, EachEntryIsOneLine) {
         R"("time_ms":"1764460900000","comment":"roll back the meter",)"
         R"("kind":"reload","not_installed":["hist"],)"
         R"("warnings":["CW-721 at devices/meter.yaml:4:3: hold written"],)"
+        R"("warnings_omitted":"0",)"
         R"("origin":"rollback","rollback_of":"2"})"
         "\n");
     EXPECT_EQ(result_text(),
@@ -517,6 +533,49 @@ TEST(HistoryFile, ATornTailIsReportedAndNotRead) {
     EXPECT_EQ(zeros.value().complete_bytes, line.size());
 }
 
+TEST(ApplyFile, TheReaderRefusesASwitchBackToAnotherVersion) {
+    ApplyRecord record = sample_apply();
+    record.state = ApplyState::REVERTING;
+    record.finished_ms.reset();
+    record.revert_to = 2;
+    const std::string text = text_of(write_apply_record(record));
+    EXPECT_TRUE(read_apply_record(text).ok());
+    // The probe of the review: previous 4, revert_to 2.
+    EXPECT_EQ(
+        apply_code(replaced(text, R"("previous":"2")", R"("previous":"4")")),
+        StatusCode::DATA_CORRUPT);
+}
+
+TEST(HistoryFile, ALastLineOfZerosIsATornTail) {
+    // A last block that a power cut left as zeros, ended by the line feed
+    // of a later write.
+    const std::string line = started_text();
+    std::string zeros(ZEROS, '\0');
+    zeros.push_back('\n');
+    const Result<History> history = read_history(line + zeros);
+    ASSERT_TRUE(history.ok());
+    EXPECT_EQ(history.value().entries.size(), 1U);
+    EXPECT_TRUE(history.value().torn_tail);
+    EXPECT_EQ(history.value().complete_bytes, line.size());
+    // The same line anywhere else is damage, not a cut append.
+    HistoryError error;
+    EXPECT_EQ(read_history(line + zeros + line, &error).status().code(),
+              StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(error.offset, line.size());
+    EXPECT_EQ(error.line, 2U);
+}
+
+TEST(HistoryFile, ARefusedLineIsLocated) {
+    const std::string line = started_text();
+    const std::string result = result_text();
+    HistoryError error;
+    EXPECT_EQ(
+        read_history(line + result + "{}\n" + line, &error).status().code(),
+        StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(error.offset, line.size() + result.size());
+    EXPECT_EQ(error.line, 3U);
+}
+
 TEST(HistoryFile, ABadCompleteLineRefusesTheFile) {
     const std::string line = started_text();
     EXPECT_EQ(history_code(line + "{}\n" + line), StatusCode::DATA_CORRUPT);
@@ -529,6 +588,10 @@ TEST(HistoryFile, ABadCompleteLineRefusesTheFile) {
              {R"("entry":"started")", R"("entry":"result")"},
              {R"("entry":"started")", R"("entry":"other")"},
              {R"("parent":"3")", R"("parent":"4")"},
+             {R"("rollback_of":"2")", R"("rollback_of":"4")"},
+             {R"("warnings_omitted":"0")", R"("warnings_omitted":"-1")"},
+             {R"("warnings_omitted":"0")",
+              R"("warnings_omitted":"1000000001")"},
          }) {
         EXPECT_EQ(history_code(replaced(line, from, into)),
                   StatusCode::DATA_CORRUPT)
@@ -547,6 +610,7 @@ TEST(HistoryFile, AResultIsAResult) {
              {R"("switched_back_to":null)", R"("switched_back_to":"3")"},
              {R"("entry":"result")", R"("entry":"started")"},
              {R"("entry":"result")", R"("entry":"other")"},
+             {R"("last_good":"3")", R"("last_good":"5")"},
          }) {
         EXPECT_EQ(history_code(replaced(line, from, into)),
                   StatusCode::DATA_CORRUPT)
@@ -642,6 +706,46 @@ TEST(HistoryFile, TheOriginDecidesRollbackOf) {
     rollback.rollback_of.reset();
     EXPECT_EQ(write_history_entry(rollback).status().code(),
               StatusCode::INVALID_ARGUMENT);
+}
+
+// --- set_warnings ---------------------------------------------------------
+
+TEST(Warnings, TooManyAreCountedNotRefused) {
+    std::vector<std::string> many(MAX_WARNINGS + 2, "CW-721 hold written");
+    StartedEntry entry = sample_started();
+    ASSERT_TRUE(set_warnings(entry, many).ok());
+    EXPECT_EQ(entry.warnings.size(), MAX_WARNINGS);
+    EXPECT_EQ(entry.warnings_omitted, 2U);
+    EXPECT_TRUE(write_history_entry(entry).ok());
+    entry.warnings_omitted = MAX_WARNINGS_OMITTED + 1;
+    EXPECT_EQ(write_history_entry(entry).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+}
+
+TEST(Warnings, EachIsCutOnACharacter) {
+    // 511 bytes and a two-byte character: the cut at 512 bytes would split
+    // it, so the warning ends before it.
+    const std::string long_one =
+        std::string(MAX_WARNING_BYTES - 1, 'w') + "\xc3\xa9" + "tail";
+    StartedEntry entry = sample_started();
+    ASSERT_TRUE(set_warnings(entry, std::vector<std::string>{long_one}).ok());
+    ASSERT_EQ(entry.warnings.size(), 1U);
+    EXPECT_EQ(entry.warnings[0], std::string(MAX_WARNING_BYTES - 1, 'w'));
+    EXPECT_TRUE(write_history_entry(entry).ok());
+}
+
+TEST(Warnings, TextOutsideFreeTextIsReplaced) {
+    // A C1 control: U+0085, the bytes C2 85, between two letters.
+    const std::string c1_control = std::string("d\xc2\x85") + 'e';
+    const std::vector<std::string> odd = {"a\nb", "c\x7f", c1_control, "",
+                                          "bad \xff utf-8 \xc3\xa9"};
+    StartedEntry entry = sample_started();
+    ASSERT_TRUE(set_warnings(entry, odd).ok());
+    const std::vector<std::string> expected = {"a?b", "c?", "d?e", "(empty)",
+                                               "bad ? utf-8 ??"};
+    EXPECT_EQ(entry.warnings, expected);
+    EXPECT_EQ(entry.warnings_omitted, 0U);
+    EXPECT_TRUE(write_history_entry(entry).ok());
 }
 
 }  // namespace

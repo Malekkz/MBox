@@ -10,7 +10,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -29,6 +31,8 @@ using detail::TOO_LARGE;
 constexpr std::string_view META_KIND = "scada-conf-meta";
 constexpr std::string_view APPLY_KIND = "scada-conf-apply";
 constexpr std::string_view HISTORY_KIND = "scada-conf-history";
+constexpr Status NO_MEMORY{StatusCode::RESOURCE_EXHAUSTED,
+                           "no memory for a store record"};
 constexpr std::string_view STARTED_ENTRY = "started";
 constexpr std::string_view RESULT_ENTRY = "result";
 
@@ -202,10 +206,14 @@ bool valid_apply_record(const ApplyRecord& record) {
     const bool distinct =
         record.previous != std::optional<VersionNumber>(record.version) &&
         record.revert_to != std::optional<VersionNumber>(record.version);
+    // A switch back goes to the version that was active before (13.5).
+    const bool back_to_previous =
+        !record.revert_to.has_value() || record.revert_to == record.previous;
     return valid_version(record.version) &&
            valid_optional_version(record.previous) &&
            valid_optional_version(record.revert_to) && distinct &&
-           valid_time(record.started_ms) && valid_apply_state(record) &&
+           back_to_previous && valid_time(record.started_ms) &&
+           valid_apply_state(record) &&
            valid_process_list(record.not_installed) &&
            valid_reports(record.reports);
 }
@@ -220,8 +228,11 @@ bool valid_started(const StartedEntry& entry) {
            detail::is_free_text(entry.comment, MAX_COMMENT_BYTES) &&
            valid_process_list(entry.not_installed) &&
            valid_warnings(entry.warnings) &&
+           entry.warnings_omitted <= MAX_WARNINGS_OMITTED &&
            entry.rollback_of.has_value() == rollback &&
-           valid_optional_version(entry.rollback_of);
+           valid_optional_version(entry.rollback_of) &&
+           (!entry.rollback_of.has_value() ||
+            entry.rollback_of.value() < entry.version);
 }
 
 bool valid_result(const ResultEntry& entry) {
@@ -232,7 +243,9 @@ bool valid_result(const ResultEntry& entry) {
            valid_optional_version(entry.switched_back_to) &&
            entry.switched_back_to !=
                std::optional<VersionNumber>(entry.version) &&
-           valid_optional_version(entry.last_good);
+           valid_optional_version(entry.last_good) &&
+           (!entry.last_good.has_value() ||
+            entry.last_good.value() <= entry.version);
 }
 
 bool valid_history_entry(const HistoryEntry& entry) {
@@ -297,6 +310,17 @@ void write_reports(json::Writer& writer,
     writer.end_object();
 }
 
+// Runs `work`, turning memory it cannot have into RESOURCE_EXHAUSTED: no
+// exception leaves the library.
+template <typename Work>
+auto guarded(Work work) -> decltype(work()) {
+    try {
+        return work();
+    } catch (const std::bad_alloc&) {
+        return NO_MEMORY;
+    }
+}
+
 Result<std::string> finish(json::Writer& writer) {
     Result<std::string> text = writer.finish();
     if (!text.ok()) {
@@ -316,6 +340,8 @@ void write_started(json::Writer& writer, const StartedEntry& entry) {
     detail::write_field(writer, "kind", to_text(entry.kind));
     write_list(writer, "not_installed", entry.not_installed);
     write_list(writer, "warnings", entry.warnings);
+    detail::write_field(writer, "warnings_omitted",
+                        decimal(entry.warnings_omitted));
     detail::write_field(writer, "origin", to_text(entry.origin));
     detail::write_optional(writer, "rollback_of",
                            optional_decimal(entry.rollback_of));
@@ -447,6 +473,21 @@ Status read_enum(Decoder& decoder, std::string_view name,
         return CORRUPT;
     }
     out = value.value();
+    return {};
+}
+
+Status read_count(Decoder& decoder, std::string_view name, std::uint64_t max,
+                  std::uint64_t& out) {
+    const Result<std::string> text = decoder.field(name);
+    if (!text.ok()) {
+        return text.status();
+    }
+    const std::optional<std::uint64_t> number =
+        detail::parse_decimal(text.value(), max);
+    if (!number.has_value()) {
+        return CORRUPT;
+    }
+    out = number.value();
     return {};
 }
 
@@ -700,6 +741,10 @@ Status started_fields(Decoder& decoder, StartedEntry& entry) {
         status = read_list(decoder, "warnings", MAX_WARNINGS, entry.warnings);
     }
     if (status.ok()) {
+        status = read_count(decoder, "warnings_omitted", MAX_WARNINGS_OMITTED,
+                            entry.warnings_omitted);
+    }
+    if (status.ok()) {
         status = read_enum(decoder, "origin", ORIGIN_TEXTS, entry.origin);
     }
     if (status.ok()) {
@@ -766,7 +811,9 @@ std::string_view to_text(Origin origin) noexcept {
     return text_of(ORIGIN_TEXTS, origin);
 }
 
-Result<std::string> write_meta(const Meta& meta) {
+namespace {
+
+Result<std::string> write_meta_unguarded(const Meta& meta) {
     if (!valid_meta(meta)) {
         return BAD_RECORD;
     }
@@ -792,7 +839,7 @@ Result<std::string> write_meta(const Meta& meta) {
     return finish(writer);
 }
 
-Result<std::string> write_apply_record(const ApplyRecord& record) {
+Result<std::string> write_apply_record_unguarded(const ApplyRecord& record) {
     if (!valid_apply_record(record)) {
         return BAD_RECORD;
     }
@@ -820,7 +867,7 @@ Result<std::string> write_apply_record(const ApplyRecord& record) {
     return finish(writer);
 }
 
-Result<std::string> write_history_entry(const HistoryEntry& entry) {
+Result<std::string> write_history_entry_unguarded(const HistoryEntry& entry) {
     if (!valid_history_entry(entry)) {
         return BAD_RECORD;
     }
@@ -838,17 +885,18 @@ Result<std::string> write_history_entry(const HistoryEntry& entry) {
     return finish(writer);
 }
 
-Result<Meta> read_meta(std::string_view text) {
+Result<Meta> read_meta_unguarded(std::string_view text) {
     return read_record<Meta>(text, MAX_META_BYTES, META_KIND, meta_fields,
                              valid_meta);
 }
 
-Result<ApplyRecord> read_apply_record(std::string_view text) {
+Result<ApplyRecord> read_apply_record_unguarded(std::string_view text) {
     return read_record<ApplyRecord>(text, MAX_APPLY_BYTES, APPLY_KIND,
                                     apply_fields, valid_apply_record);
 }
 
-Result<History> read_history(std::string_view text) {
+Result<History> read_history_unguarded(std::string_view text,
+                                       HistoryError& error) {
     if (text.size() > MAX_HISTORY_BYTES) {
         return TOO_LARGE;
     }
@@ -862,10 +910,20 @@ Result<History> read_history(std::string_view text) {
         }
         // The line with its line break, as the writer wrote it.
         const std::string_view line = text.substr(start, end + 1 - start);
+        const bool last = end + 1 == text.size();
+        if (last && line.find('\0') != std::string_view::npos) {
+            // The zeros a power cut can leave in the last block, ending in
+            // a line feed of a later write: the end of a cut append, not an
+            // entry. The next append truncates them (13.2).
+            history.torn_tail = true;
+            break;
+        }
         Result<HistoryEntry> entry = read_record<HistoryEntry>(
             line, MAX_HISTORY_ENTRY_BYTES, HISTORY_KIND, history_fields,
             valid_history_entry);
         if (!entry.ok()) {
+            error.offset = start;
+            error.line = history.entries.size() + 1;
             // A line of another format version is UNSUPPORTED; any other
             // refusal of a complete line, its size included, is a file
             // outside the format.
@@ -879,6 +937,95 @@ Result<History> read_history(std::string_view text) {
         history.complete_bytes = start;
     }
     return history;
+}
+
+// A warning fitted to the bounds of a `started` entry (D-194).
+std::string fitted_warning(std::string_view text) {
+    constexpr unsigned char FIRST_PRINTABLE = 0x20;
+    constexpr unsigned char ASCII_DEL = 0x7F;
+    constexpr unsigned char C1_LEAD = 0xC2;
+    constexpr unsigned char C1_LOW = 0x80;
+    constexpr unsigned char C1_HIGH = 0x9F;
+    constexpr unsigned char FIRST_MULTIBYTE = 0x80;
+    constexpr unsigned char CONTINUATION_MASK = 0xC0;
+    constexpr unsigned char CONTINUATION = 0x80;
+    const bool utf8 = json::valid_text(text);
+    std::string out;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const auto byte = static_cast<unsigned char>(text[i]);
+        const bool c1_control =
+            byte == C1_LEAD && i + 1 < text.size() &&
+            static_cast<unsigned char>(text[i + 1]) >= C1_LOW &&
+            static_cast<unsigned char>(text[i + 1]) <= C1_HIGH;
+        if (byte < FIRST_PRINTABLE || byte == ASCII_DEL ||
+            (!utf8 && byte >= FIRST_MULTIBYTE)) {
+            out.push_back('?');
+        } else if (c1_control) {
+            out.push_back('?');
+            ++i;
+        } else {
+            out.push_back(text[i]);
+        }
+    }
+    if (out.size() > MAX_WARNING_BYTES) {
+        std::size_t cut = MAX_WARNING_BYTES;
+        while (cut > 0 && (static_cast<unsigned char>(out[cut]) &
+                           CONTINUATION_MASK) == CONTINUATION) {
+            --cut;
+        }
+        out.resize(cut);
+    }
+    if (out.empty()) {
+        out = "(empty)";
+    }
+    return out;
+}
+
+}  // namespace
+
+Status set_warnings(StartedEntry& entry,
+                    std::span<const std::string> warnings) {
+    try {
+        std::vector<std::string> kept;
+        const std::size_t count = std::min(warnings.size(), MAX_WARNINGS);
+        kept.reserve(count);
+        for (const std::string& warning : warnings.first(count)) {
+            kept.push_back(fitted_warning(warning));
+        }
+        entry.warnings = std::move(kept);
+        entry.warnings_omitted = std::min<std::uint64_t>(
+            warnings.size() - count, MAX_WARNINGS_OMITTED);
+        return {};
+    } catch (const std::bad_alloc&) {
+        return NO_MEMORY;
+    }
+}
+
+Result<std::string> write_meta(const Meta& meta) {
+    return guarded([&] { return write_meta_unguarded(meta); });
+}
+
+Result<std::string> write_apply_record(const ApplyRecord& record) {
+    return guarded([&] { return write_apply_record_unguarded(record); });
+}
+
+Result<std::string> write_history_entry(const HistoryEntry& entry) {
+    return guarded([&] { return write_history_entry_unguarded(entry); });
+}
+
+Result<Meta> read_meta(std::string_view text) {
+    return guarded([&] { return read_meta_unguarded(text); });
+}
+
+Result<ApplyRecord> read_apply_record(std::string_view text) {
+    return guarded([&] { return read_apply_record_unguarded(text); });
+}
+
+Result<History> read_history(std::string_view text, HistoryError* error) {
+    HistoryError ignored;
+    HistoryError& where = error != nullptr ? *error : ignored;
+    where = HistoryError{};
+    return guarded([&] { return read_history_unguarded(text, where); });
 }
 
 }  // namespace scada::confstore
