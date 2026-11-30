@@ -1,6 +1,5 @@
 #include "selection_log.h"
 
-#include "command_core.h"
 #include "log_limit.h"
 #include "scada/common/log.h"
 #include "scada/driver/command_check.h"

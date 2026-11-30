@@ -87,7 +87,9 @@ protected:
     const CompiledOutput& output(std::size_t index) {
         return config_.channels[0].devices[0].outputs[index];
     }
+    SelectionLogger& log() { return *log_; }
 
+private:
     CompiledConfig config_ = two_outputs();
     test::SimClock clock_;
     LinesSink* sink_ = nullptr;
@@ -96,7 +98,7 @@ protected:
 };
 
 TEST_F(SelectionLogged, AnUnaskedEndIsOneInfoRecordWithoutTheUser) {
-    log_->selection_ended(1, output(1), SelectionEnd::TIMEOUT, SECOND);
+    log().selection_ended(1, output(1), SelectionEnd::TIMEOUT, SECOND);
     const std::vector<std::string> logged = lines();
     ASSERT_EQ(logged.size(), 1U);
     EXPECT_EQ(logged[0],
@@ -106,8 +108,8 @@ TEST_F(SelectionLogged, AnUnaskedEndIsOneInfoRecordWithoutTheUser) {
 }
 
 TEST_F(SelectionLogged, ItsOperateAndItsCancelAreNotLogged) {
-    log_->selection_ended(0, output(0), SelectionEnd::OPERATE, SECOND);
-    log_->selection_ended(0, output(0), SelectionEnd::CANCEL, SECOND);
+    log().selection_ended(0, output(0), SelectionEnd::OPERATE, SECOND);
+    log().selection_ended(0, output(0), SelectionEnd::CANCEL, SECOND);
     EXPECT_TRUE(lines().empty());
 }
 
@@ -115,7 +117,7 @@ TEST_F(SelectionLogged, EachCauseIsNamed) {
     for (const SelectionEnd why :
          {SelectionEnd::MODE_CHANGE, SelectionEnd::OWNER_DOWN,
           SelectionEnd::DEVICE_RESTART, SelectionEnd::RELOAD}) {
-        log_->selection_ended(0, output(0), why, SECOND);
+        log().selection_ended(0, output(0), why, SECOND);
     }
     const std::vector<std::string> logged = lines();
     ASSERT_EQ(logged.size(), 4U);
@@ -129,13 +131,13 @@ TEST_F(SelectionLogged, MoreInOnePeriodAreOneSummaryAtItsEnd) {
     // Rate-limited per output and cause (11.3): the first at once, the
     // next two counted, and their summary when the 10 s period ends.
     for (int end = 0; end < 3; ++end) {
-        log_->selection_ended(0, output(0), SelectionEnd::TIMEOUT,
+        log().selection_ended(0, output(0), SelectionEnd::TIMEOUT,
                               SECOND + end);
     }
-    log_->selection_ended(1, output(1), SelectionEnd::TIMEOUT, SECOND);
-    log_->due(10 * SECOND);  // not yet
+    log().selection_ended(1, output(1), SelectionEnd::TIMEOUT, SECOND);
+    log().due(10 * SECOND);  // not yet
     EXPECT_EQ(lines().size(), 2U);
-    log_->due(11 * SECOND);
+    log().due(11 * SECOND);
     const std::vector<std::string> logged = lines();
     ASSERT_EQ(logged.size(), 3U);
     EXPECT_EQ(logged[2],
@@ -144,9 +146,9 @@ TEST_F(SelectionLogged, MoreInOnePeriodAreOneSummaryAtItsEnd) {
 }
 
 TEST_F(SelectionLogged, TheStopLogsWhatIsHeld) {
-    log_->selection_ended(0, output(0), SelectionEnd::RELOAD, SECOND);
-    log_->selection_ended(0, output(0), SelectionEnd::RELOAD, SECOND);
-    log_->flush();
+    log().selection_ended(0, output(0), SelectionEnd::RELOAD, SECOND);
+    log().selection_ended(0, output(0), SelectionEnd::RELOAD, SECOND);
+    log().flush();
     const std::vector<std::string> logged = lines();
     ASSERT_EQ(logged.size(), 2U);
     EXPECT_NE(logged[1].find("|COUNT=1"), std::string::npos);

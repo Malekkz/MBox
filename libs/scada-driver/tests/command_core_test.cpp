@@ -1348,13 +1348,13 @@ struct SboRig : Rig {
         core.set_selection_log(&ended);
     }
     // A request of the operator 1 on the setpoint: `operation` with
-    // `value`, request id `id`, naming SELECT `names`.
-    void send(std::uint8_t operation, double value, std::uint64_t id,
+    // `value`, request id `request_id`, naming SELECT `names`.
+    void send(std::uint8_t operation, double value, std::uint64_t request_id,
               std::uint64_t names = 0, std::int64_t at_ns = NOW,
               std::uint32_t user = 1) {
         scada_write_request request = direct(value);
         request.operation = operation;
-        request.request_id = id;
+        request.request_id = request_id;
         request.select_request_id = names;
         request.user_id = user;
         request.expiry_mono_ns = at_ns + (10 * SECOND);

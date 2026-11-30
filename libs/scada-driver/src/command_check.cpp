@@ -1,7 +1,5 @@
 #include "scada/driver/command_check.h"
 
-#include "scada/driver/selection.h"
-
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/identity.h"
@@ -522,11 +520,12 @@ CheckOutcome check_write(const scada_write_request& request,
     // limiter refuses (fail closed).
     const WriteLimits& limits = target.point->write_limits;
     const bool limited = limits.min_interval_ns > 0 || limits.max_per_day > 0;
-    const bool refused = target.limiter == nullptr
-                             ? limited
-                             : (select ? !target.limiter->allows(now_ns)
-                                       : !target.limiter->reserve(
-                                             now_ns, request.expiry_mono_ns));
+    bool refused = limited;
+    if (target.limiter != nullptr) {
+        refused =
+            select ? !target.limiter->allows(now_ns)
+                   : !target.limiter->reserve(now_ns, request.expiry_mono_ns);
+    }
     if (refused) {
         return answer(rejected(Reason::RATE_LIMITED));
     }

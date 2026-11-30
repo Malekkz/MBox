@@ -13,6 +13,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -213,7 +214,6 @@ void expect_pump_speed(const CompiledDevice& device) {
     EXPECT_EQ(output.point, 1U);
     EXPECT_EQ(output.kind, OutputKind::SETPOINT);
     EXPECT_EQ(output.model, ControlModel::SBO);
-    EXPECT_EQ(output.select_timeout_ns, 2'500'000'000);
     expect_pump_limits(output.limits);
     expect_pump_panel(output);
     EXPECT_EQ(output.raw_width, 16U);
@@ -250,8 +250,6 @@ TEST(DrvTestArgs, AnOutputOnTheLastPoint) {
                                 "pump.speed",
                                 "setpoint",
                                 "--sbo",
-                                "--select-timeout-ms",
-                                "2500",
                                 "--min",
                                 "0",
                                 "--max",
@@ -315,10 +313,45 @@ TEST(DrvTestArgs, RefusedOutputOptions) {
     EXPECT_TRUE(with("--write-max-per-day", "100000"));
     EXPECT_FALSE(with("--write-max-per-day", "100001"));
     EXPECT_FALSE(with("--panel-active", "2"));
-    // select_timeout: at most 60 s (CS), and above 0.
-    EXPECT_TRUE(with("--select-timeout-ms", "60000"));
-    EXPECT_FALSE(with("--select-timeout-ms", "60001"));
-    EXPECT_FALSE(with("--select-timeout-ms", "0"));
+}
+
+TEST(DrvTestArgs, TheSelectTimeoutIsAtMostAMinute) {
+    // CS `select_timeout`: at most 60 s, and above 0 (D-184).
+    std::string err;
+    const auto timeout = [&](const char* value) -> std::optional<std::int64_t> {
+        const auto options = parse({"--base-dir",
+                                    "/b",
+                                    "--channel",
+                                    "c",
+                                    "tcp",
+                                    "h",
+                                    "1",
+                                    "--device",
+                                    "d1",
+                                    "1",
+                                    "--point",
+                                    "r",
+                                    "0",
+                                    "0",
+                                    "--output",
+                                    "x",
+                                    "setpoint",
+                                    "--sbo",
+                                    "--select-timeout-ms",
+                                    value},
+                                   err);
+        if (!options.has_value()) {
+            return std::nullopt;
+        }
+        return options->config.channels.at(0)
+            .devices.at(0)
+            .outputs.at(0)
+            .select_timeout_ns;
+    };
+    EXPECT_EQ(timeout("2500"), 2'500'000'000);
+    EXPECT_EQ(timeout("60000"), 60'000'000'000);
+    EXPECT_FALSE(timeout("60001").has_value());
+    EXPECT_FALSE(timeout("0").has_value());
 }
 
 TEST(DrvTestArgs, AWriteOnlyTargetWithFeedbackAndSettle) {

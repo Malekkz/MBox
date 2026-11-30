@@ -106,17 +106,17 @@ CommandCore::CommandCore(const CompiledConfig& config,
     for (const CompiledChannel& channel : config.channels) {
         auto& point_starts = first_point_.emplace_back();
         auto& output_starts = first_output_.emplace_back();
-        for (std::uint32_t d = 0; d < channel.devices.size(); ++d) {
-            const CompiledDevice& device = channel.devices[d];
+        for (std::uint32_t unit = 0; unit < channel.devices.size(); ++unit) {
+            const CompiledDevice& device = channel.devices[unit];
             point_starts.push_back(points);
             output_starts.push_back(outputs);
-            for (std::uint32_t o = 0; o < device.outputs.size(); ++o) {
+            for (std::uint32_t out = 0; out < device.outputs.size(); ++out) {
                 output_targets_.push_back(TargetRef{
                     .channel =
                         static_cast<std::uint32_t>(first_point_.size() - 1),
-                    .device = d,
-                    .point = device.outputs[o].point,
-                    .output = o});
+                    .device = unit,
+                    .point = device.outputs[out].point,
+                    .output = out});
             }
             for (const CompiledPoint& point : device.points) {
                 const WriteLimits& limits = point.write_limits;
@@ -133,6 +133,7 @@ CommandCore::CommandCore(const CompiledConfig& config,
     references_.resize(outputs);
     pending_.resize(outputs, 0);
     selections_.resize(outputs);
+    selection_ends_.resize(SELECTION_ENDS, 0);
     free_.reserve(slots_.size());
     for (std::size_t slot = slots_.size(); slot > 0; --slot) {
         free_.push_back(static_cast<std::uint32_t>(slot - 1));

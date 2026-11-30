@@ -26,7 +26,6 @@
 #include "scada/driver/tag_value.h"
 #include "scada/tag/scada_tag.h"
 
-#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -203,8 +202,8 @@ private:
     }
     const std::int64_t left = due_ns - now_ns;
     const std::int64_t whole = left / MILLISECOND_NS;
-    const std::int64_t ms = whole + (left % MILLISECOND_NS != 0 ? 1 : 0);
-    return ms >= cap_ms ? cap_ms : static_cast<int>(ms);
+    const std::int64_t millis = whole + (left % MILLISECOND_NS != 0 ? 1 : 0);
+    return millis >= cap_ms ? cap_ms : static_cast<int>(millis);
 }
 
 class CommandCore {
@@ -406,7 +405,7 @@ private:
     std::vector<TargetRef> output_targets_;
     SelectionLog* selection_log_ = nullptr;
     std::uint64_t selections_made_ = 0;
-    std::array<std::uint64_t, SELECTION_ENDS> selection_ends_{};
+    std::vector<std::uint64_t> selection_ends_;  // per SelectionEnd
     std::vector<Slot> slots_;
     std::vector<std::uint32_t> free_;  // free slots; reserved to their count
     std::vector<Retry> retries_;       // reserved to RETRY_CAPACITY

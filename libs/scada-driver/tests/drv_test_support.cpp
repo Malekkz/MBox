@@ -570,7 +570,8 @@ private:
     // The keys of the device's last output, and the write limits of its
     // target.
     bool output_option(std::string_view arg, CompiledDevice& device) {
-        if (arg == "--wo" || arg == "--feedback" || arg == "--settle-ms") {
+        if (arg == "--wo" || arg == "--feedback" || arg == "--settle-ms" ||
+            arg == "--select-timeout-ms") {
             return read_back_option(arg, device);
         }
         CompiledOutput& last = device.outputs.back();
@@ -579,12 +580,6 @@ private:
         if (arg == "--sbo") {
             last.model = ControlModel::SBO;
             return true;
-        }
-        if (arg == "--select-timeout-ms") {
-            // CS `select_timeout`: 1 s to 60 s (8.6, rule 5); shorter for
-            // the tests, never longer.
-            return millis(last.select_timeout_ns) &&
-                   last.select_timeout_ns <= MAX_SELECT_TIMEOUT_NS;
         }
         if (arg == "--on-only") {
             last.on_only = true;
@@ -650,12 +645,24 @@ private:
         return false;
     }
 
+    // The output's `select_timeout` (8.6, rule 5; D-184): at most 60 s as
+    // CS allows; shorter for the tests.
+    bool select_timeout(CompiledOutput& last) {
+        return millis(last.select_timeout_ns) &&
+               last.select_timeout_ns <= MAX_SELECT_TIMEOUT_NS;
+    }
+
     // What follows a write of the device's last output (8.10; D-183): a
     // write-only target, never polled; a feedback point of the device (its
     // index among the device's points so far, at most two); the settle
     // time of its read-back.
+    // Also takes the output's `select_timeout`, so that `output_option`
+    // stays within its complexity.
     bool read_back_option(std::string_view arg, CompiledDevice& device) {
         CompiledOutput& last = device.outputs.back();
+        if (arg == "--select-timeout-ms") {
+            return select_timeout(last);
+        }
         if (arg == "--wo") {
             CompiledPoint& target = device.points.at(last.point);
             target.access = Access::WO;
