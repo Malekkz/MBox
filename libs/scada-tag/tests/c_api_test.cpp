@@ -33,8 +33,7 @@ using scada::tag::testing::QUEUE_CMD;
 // A generation left by the build before layout version 2, and one left by
 // a newer build before a rollback (issue #228).
 constexpr std::uint32_t EARLIER_LAYOUT_VERSION = 1;
-constexpr std::uint32_t LATER_LAYOUT_VERSION =
-    scada::tag::LAYOUT_VERSION + 1;
+constexpr std::uint32_t LATER_LAYOUT_VERSION = scada::tag::LAYOUT_VERSION + 1;
 // The bit patterns of two FLOAT64 values, 42.5 and -7.25.
 constexpr std::uint64_t LEVEL_BITS = 0x4045'4000'0000'0000U;
 constexpr std::uint64_t OTHER_LEVEL_BITS = 0xC01D'0000'0000'0000U;
@@ -632,10 +631,9 @@ TEST_F(CApi, TheFirstSelectOfQueueZeroCanBeOperatedAndCancelled) {
             request.value_type = SCADA_TYPE_BOOL;
             request.value = 1;
         }
-        request.expiry_mono_ns =
-            scada::monotonic_ns() +
-            (std::int64_t{SCADA_REQUEST_LIFETIME_MAX_MS} *
-             NANOSECONDS_PER_MILLISECOND);
+        request.expiry_mono_ns = scada::monotonic_ns() +
+                                 (std::int64_t{SCADA_REQUEST_LIFETIME_MAX_MS} *
+                                  NANOSECONDS_PER_MILLISECOND);
         return request;
     };
     const scada_write_request select = command(SCADA_OP_SELECT);

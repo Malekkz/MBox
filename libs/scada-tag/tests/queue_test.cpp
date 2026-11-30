@@ -1165,8 +1165,8 @@ TEST_F(Queues, ARequestGetsItsIdAndPostTimeFromTheLibrary) {
     EXPECT_EQ(got.value, VALUE);
     ASSERT_TRUE(posts(*out, record));
     // Layout version 2: the queue id is counted from 1 in the id (D-198).
-    EXPECT_TRUE(takes_request(*reader,
-                              ((std::uint64_t{CMD_WEB} + 1U) << 48U) | 1U));
+    EXPECT_TRUE(
+        takes_request(*reader, ((std::uint64_t{CMD_WEB} + 1U) << 48U) | 1U));
 }
 
 // Conformance test 17: a request taken is never delivered again, also not

@@ -352,9 +352,9 @@ TEST_F(Attach, Conformance12AHeaderOfALaterLayoutVersionIsRefused) {
             LATER_LAYOUT_VERSION;
     }
     EXPECT_EQ(attach("io").status().code(), StatusCode::UNSUPPORTED);
-    EXPECT_NE(detail().find("layout version " +
-                            std::to_string(LATER_LAYOUT_VERSION)),
-              std::string::npos)
+    EXPECT_NE(
+        detail().find("layout version " + std::to_string(LATER_LAYOUT_VERSION)),
+        std::string::npos)
         << detail();
     EXPECT_FALSE(std::filesystem::exists(generation_dir() / "proc.io"));
 }

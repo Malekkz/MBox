@@ -689,11 +689,11 @@ TEST_F(Host, GenerationOfAnotherLayoutVersionIsNotReused) {
         EXPECT_EQ(state_of(map_header(generation)),
                   to_raw(GenerationState::RUNNING));
         ASSERT_FALSE(host->notes().empty());
-        EXPECT_EQ(host->notes().front().rfind(
-                      "gen-" + std::to_string(generation - 1) +
-                          " is not reused: ",
-                      0),
-                  0U)
+        EXPECT_EQ(
+            host->notes().front().rfind(
+                "gen-" + std::to_string(generation - 1) + " is not reused: ",
+                0),
+            0U)
             << host->notes().front();
     }
 }
