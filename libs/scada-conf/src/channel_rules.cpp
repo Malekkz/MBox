@@ -4,6 +4,7 @@
 
 #include "channel_rules.h"
 
+#include "scada/conf/defaults.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
 #include "scada/conf/names.h"
@@ -37,10 +38,11 @@ constexpr std::uint16_t CW_SHARED_ENDPOINT = 621;
 // 4.1: `limits.max_devices_per_channel`, its range and default.
 constexpr std::int64_t MIN_DEVICES_PER_CHANNEL = 1;
 constexpr std::int64_t MAX_DEVICES_PER_CHANNEL = 256;
-constexpr std::int64_t DEFAULT_DEVICES_PER_CHANNEL = 247;
+constexpr std::int64_t DEFAULT_DEVICES_PER_CHANNEL =
+    defaults::MAX_DEVICES_PER_CHANNEL;
 
 // A.1: the port of a `tcp` or `rtu_over_tcp` channel that gives none.
-constexpr std::int64_t DEFAULT_PORT = 502;
+constexpr std::int64_t DEFAULT_PORT = defaults::MODBUS_PORT;
 constexpr std::int64_t MAX_PORT = 65535;
 
 // An address as 16 bytes, an IPv4 address mapped as ::ffff:a.b.c.d (RFC

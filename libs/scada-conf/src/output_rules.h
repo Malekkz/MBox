@@ -4,6 +4,7 @@
 // Stage 5 on areas, outputs and their safe states (configuration schemas
 // contract 7.1 to 7.4 and 10.7; decision D-124, slice 7e-1 of #100).
 
+#include "scada/conf/defaults.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
 #include "scada/conf/node.h"
@@ -94,8 +95,10 @@ struct FailSafe {
 };
 
 // The defaults of `failsafe_retry` and `failsafe_max_refusals` (7.2).
-inline constexpr std::string_view FAILSAFE_RETRY_DEFAULT = "5s";
-inline constexpr std::string_view FAILSAFE_MAX_REFUSALS_DEFAULT = "3";
+inline constexpr std::string_view FAILSAFE_RETRY_DEFAULT =
+    defaults::FAILSAFE_RETRY;
+inline constexpr std::string_view FAILSAFE_MAX_REFUSALS_DEFAULT =
+    defaults::FAILSAFE_MAX_REFUSALS;
 
 // The fail-safe actions of the output at `output` of `reader`'s document,
 // whose target is on a channel of `protocol` (empty when it names no tag)
