@@ -103,6 +103,14 @@ public:
     // `fail_once` does.
     void fail_next_after(std::string call) { fail_after_ = std::move(call); }
 
+    // The history rotates past `bytes` instead of 4 MiB.
+    void rotate_history_at(std::size_t bytes) noexcept {
+        rotation_bytes_ = bytes;
+    }
+    [[nodiscard]] std::size_t history_rotation_bytes() const noexcept override {
+        return rotation_bytes_.value_or(FileOps::history_rotation_bytes());
+    }
+
     [[nodiscard]] const std::vector<std::string>& calls() const noexcept {
         return calls_;
     }
@@ -206,6 +214,7 @@ private:
     std::string fail_prefix_;
     std::string fail_after_;
     bool fail_next_ = false;
+    std::optional<std::size_t> rotation_bytes_;
     std::vector<std::string> calls_;
 };
 

@@ -10,6 +10,7 @@
 
 #include <sys/types.h>
 
+#include <cstddef>
 #include <span>
 #include <string>
 
@@ -59,6 +60,12 @@ public:
     // unlinkat(2); `directory` for AT_REMOVEDIR.
     [[nodiscard]] virtual int remove(int dir, const std::string& name,
                                      bool directory) noexcept = 0;
+
+    // The size a history line may not take the history past; the history is
+    // rotated first (13.2). The system's is MAX_HISTORY_BYTES, 4 MiB; a test
+    // gives a smaller one so that a rotation costs a few KiB. A value above
+    // MAX_HISTORY_BYTES, the reader's bound, is taken as MAX_HISTORY_BYTES.
+    [[nodiscard]] virtual std::size_t history_rotation_bytes() const noexcept;
 };
 
 // The operating system's calls.

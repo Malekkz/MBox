@@ -140,7 +140,9 @@ Status append_history(const Store& store, const confstore::StoreLock& /*lock*/,
             return text.status();
         }
         std::size_t keep = append_point(text.value());
-        if (keep + line.value().size() > confstore::MAX_HISTORY_BYTES) {
+        const std::size_t bound = std::min(ops.history_rotation_bytes(),
+                                           confstore::MAX_HISTORY_BYTES);
+        if (keep + line.value().size() > bound) {
             if (const Status status = rotate(store, ops); !status.ok()) {
                 return status;
             }

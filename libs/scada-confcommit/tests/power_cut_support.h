@@ -131,33 +131,24 @@ inline std::vector<confstore::HistoryEntry> history_of(
     return entries;
 }
 
-// Fills the history to just under its bound, so that the next line
-// rotates it: long `started` lines of version 1, whose warnings make few
-// lines to parse, then results of version 1 up to the bound.
+// The history bound the rotation tests give the writer (through
+// `CrashingOps::rotate_history_at`), so that a rotation costs a few KiB;
+// `HistoryTest.AFullHistoryIsRotated` and `ReconcileTest.ARotationIsSynced`
+// rotate at the real 4 MiB.
+inline constexpr std::size_t SMALL_HISTORY_BYTES = 8192;
+
+// Fills the history to just under SMALL_HISTORY_BYTES with results of
+// version 1, so that the next line rotates it.
 inline void fill_history(const fs::path& root) {
-    confstore::StartedEntry started;
-    started.version = 1;
-    started.time_ms = COMMIT_MS;
-    started.author = {0, "root"};
-    ASSERT_TRUE(
-        confstore::set_warnings(
-            started, std::vector<std::string>(
-                         confstore::MAX_WARNINGS,
-                         std::string(confstore::MAX_WARNING_BYTES, 'w')))
-            .ok());
-    confstore::ResultEntry result;
-    result.version = 1;
-    result.time_ms = COMMIT_MS + 1;
-    result.result = confstore::ApplyState::APPLIED;
+    confstore::ResultEntry entry;
+    entry.version = 1;
+    entry.time_ms = COMMIT_MS + 1;
+    entry.result = confstore::ApplyState::APPLIED;
+    const Result<std::string> line = confstore::write_history_entry(entry);
+    ASSERT_TRUE(line.ok());
     std::string full = test_support::file_text(root / "history");
-    for (const confstore::HistoryEntry& entry :
-         {confstore::HistoryEntry(started), confstore::HistoryEntry(result)}) {
-        const Result<std::string> line = confstore::write_history_entry(entry);
-        ASSERT_TRUE(line.ok());
-        while (full.size() + line.value().size() <=
-               confstore::MAX_HISTORY_BYTES) {
-            full += line.value();
-        }
+    while (full.size() + line.value().size() <= SMALL_HISTORY_BYTES) {
+        full += line.value();
     }
     std::ofstream(root / "history", std::ios::binary | std::ios::trunc) << full;
 }
@@ -249,6 +240,9 @@ inline void stop_commit(const fs::path& root, std::size_t steps, bool full) {
         fill_history(root);
     }
     CrashingOps ops(steps);
+    if (full) {
+        ops.rotate_history_at(SMALL_HISTORY_BYTES);
+    }
     static_cast<void>(commit(before.store(), before.lock(),
                              sample_request(HASH_B), owner(), ops));
 }
@@ -268,12 +262,8 @@ inline void expect_whole_after_cut(std::size_t steps, bool full) {
     ASSERT_TRUE(next.ok());
     ASSERT_TRUE(recover(next.store(), next.lock(), NOW_MS, owner()).ok());
     // The store takes the next commit, once an apply that `active` reached
-    // has its result (`--observe`, 13.5); the sweep without a full history
-    // checks that, at a quarter of the cost.
+    // has its result (`--observe`, 13.5).
     const VersionNumber active = expect_whole(next.store(), root);
-    if (full) {
-        return;
-    }
     const Result<CommitOutcome> committed =
         commit(next.store(), next.lock(), sample_request(HASH_B), owner());
     if (active == 2) {
@@ -283,11 +273,9 @@ inline void expect_whole_after_cut(std::size_t steps, bool full) {
     }
 }
 
-// The cuts to try in a commit of version 2, as numbers of calls made:
-// every one; or, with a full history, the four states a rotation can leave
-// on disk (before the rename, after it, the new file made, the line written).
-// A cut after a sync, owner or mode call leaves the same files as the cut
-// before it, and each of these cuts reads 4 MiB several times.
+// The cuts to try in a commit of version 2, as numbers of calls made: every
+// one. With `full`, the commit's `started` entry rotates the history, and
+// the test checks that it did.
 inline std::vector<std::size_t> commit_cuts(bool full) {
     std::optional<test::TempDirectory> temp =
         test::TempDirectory::create("scada-confcommit-count-");
@@ -303,30 +291,21 @@ inline std::vector<std::size_t> commit_cuts(bool full) {
         fill_history(temp.value().path());
     }
     CrashingOps ops;
+    if (full) {
+        ops.rotate_history_at(SMALL_HISTORY_BYTES);
+    }
     if (!commit(opened.store(), opened.lock(), sample_request(HASH_B), owner(),
                 ops)
              .ok()) {
         return {};
     }
+    const bool rotated =
+        std::ranges::find(ops.calls(), "rename history history.1") !=
+        ops.calls().end();
+    EXPECT_EQ(rotated, full);
     std::vector<std::size_t> cuts;
-    if (!full) {
-        for (std::size_t steps = 0; steps <= ops.steps(); ++steps) {
-            cuts.push_back(steps);
-        }
-        return cuts;
-    }
-    const std::vector<std::string>& calls = ops.calls();
-    const auto rotated = std::ranges::find(calls, "rename history history.1");
-    const auto opened_file =
-        std::ranges::find(rotated, calls.end(), "open_append history");
-    const auto written = std::ranges::find(opened_file, calls.end(), "write");
-    EXPECT_NE(written, calls.end()) << "the history was not rotated";
-    if (written == calls.end()) {
-        return {};
-    }
-    for (const auto call :
-         {rotated, rotated + 1, opened_file + 1, written + 1}) {
-        cuts.push_back(static_cast<std::size_t>(call - calls.begin()));
+    for (std::size_t steps = 0; steps <= ops.steps(); ++steps) {
+        cuts.push_back(steps);
     }
     return cuts;
 }

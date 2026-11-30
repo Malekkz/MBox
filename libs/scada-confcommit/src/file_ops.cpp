@@ -1,6 +1,7 @@
 #include "scada/confcommit/file_ops.h"
 
 #include "scada/common/fd.h"
+#include "scada/confstore/records.h"
 
 #include <fcntl.h>
 #include <stdio.h>  // NOLINT(modernize-deprecated-headers): renameat is declared here, not in <cstdio>
@@ -100,6 +101,10 @@ public:
 };
 
 }  // namespace
+
+std::size_t FileOps::history_rotation_bytes() const noexcept {
+    return confstore::MAX_HISTORY_BYTES;
+}
 
 FileOps& system_file_ops() noexcept {
     // The calls of the operating system: no state, one for the process.

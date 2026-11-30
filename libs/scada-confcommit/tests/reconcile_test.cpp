@@ -44,6 +44,7 @@ namespace fs = std::filesystem;
 
 constexpr std::int64_t NOW_MS = COMMIT_MS + 60'000;
 constexpr std::size_t KEEP_ONE = 1;
+constexpr std::uint64_t REPORTED_MS = 250;
 
 class ReconcileTest : public StoreFixture {
 protected:
@@ -185,6 +186,33 @@ TEST_F(ReconcileTest, AnAppliedResultIsItsOwnLastGood) {
     const confstore::ResultEntry result = only_result(history(), 2);
     EXPECT_EQ(result.result, ApplyState::APPLIED);
     EXPECT_EQ(result.last_good, std::optional<VersionNumber>(2));
+}
+
+TEST_F(ReconcileTest, AFinalApplyWithoutItsResultIsNeverTakenForNotApplied) {
+    commit_ok(sample_request());
+    mark_applied(1);
+    commit_ok(sample_request(HASH_B));
+    // The observer's record written `applied`, its history result lost;
+    // version 2 stays active.
+    confstore::ApplyRecord record = apply();
+    record.state = ApplyState::APPLIED;
+    record.finished_ms = COMMIT_MS + 1;
+    record.reports = {{"io", REPORTED_MS, 0}};
+    ASSERT_TRUE(write_apply(store(), lock(), record, owner()).ok());
+    EXPECT_EQ(commit_ok(sample_request(HASH_B)), 3U);
+    // The result is the record's: its state, its time, its reports.
+    const confstore::ResultEntry result = only_result(history(), 2);
+    EXPECT_EQ(result.result, ApplyState::APPLIED);
+    EXPECT_EQ(result.time_ms, COMMIT_MS + 1);
+    EXPECT_EQ(result.reports, record.reports);
+    EXPECT_EQ(result.last_good, std::optional<VersionNumber>(2));
+    // Version 3 never reached `active`: a later recovery closes it, and
+    // version 2, the one a switch back would need, stays.
+    ASSERT_TRUE(switch_active(store(), lock(), 2).ok());
+    ASSERT_TRUE(run().ok());
+    EXPECT_EQ(only_result(history(), 3).result, ApplyState::NOT_APPLIED);
+    EXPECT_EQ(only_result(history(), 2).result, ApplyState::APPLIED);
+    EXPECT_EQ(version_names(), (std::vector<std::string>{"1", "2"}));
 }
 
 TEST_F(ReconcileTest, TheActiveVersionIsNeverClosedOrRemoved) {

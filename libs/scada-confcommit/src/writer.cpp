@@ -500,17 +500,54 @@ Status finish_not_applied(const Store& store, const confstore::StoreLock& lock,
     return write_apply(store, lock, record, owner, ops);
 }
 
+// The result `apply.json`'s final state gives the version it names, when
+// the history has none: the observer, like recovery, writes the history's
+// result before `apply.json` takes its final state, so a record whose
+// result is missing lost it to a failure between the two (D-196). Active or
+// not, that version ran or was refused: it is never taken for one that
+// never ran, and it is not removed.
+Status record_final_apply(const Store& store, const confstore::StoreLock& lock,
+                          std::vector<HistoryEntry>& history,
+                          const std::optional<ApplyRecord>& apply,
+                          const Stamp& stamp, const StoreOwner& owner,
+                          FileOps& ops, RecoveryReport& report) {
+    if (!apply.has_value() || !confstore::is_result(apply.value().state) ||
+        has_entry(history, apply.value().version, true)) {
+        return {};
+    }
+    const ApplyRecord& record = apply.value();
+    ResultEntry result = new_result(
+        record.version, record.state,
+        {record.finished_ms.value_or(stamp.now_ms), stamp.after_boot});
+    result.reports = record.reports;
+    if (record.state == ApplyState::FAILED) {
+        result.switched_back_to = record.revert_to;
+    }
+    if (const Status status =
+            record_result(store, lock, history, result, owner, ops);
+        !status.ok()) {
+        return status;
+    }
+    report.not_applied.push_back(record.version);
+    return {};
+}
+
 // Every version with a `started` entry and no result, that is neither
-// active nor the version of an unfinished apply, gets its result, first and
-// once (13.2, D-196): the final state `apply.json` holds for it when it
-// names it (a switch back finished from `apply.json` alone), `not applied`
-// otherwise. The caller removes a `not applied` version's directory after.
+// active nor the version `apply.json` names, never reached step 3: its
+// result `not applied`, first and once (13.2, D-196). The caller removes its
+// directory after. The version `apply.json` names is left to the record:
+// unfinished, it is not closed; final, `record_final_apply` wrote its result.
 Status reconcile_pending(const Store& store, const confstore::StoreLock& lock,
                          std::vector<HistoryEntry>& history,
                          const std::optional<ApplyRecord>& apply,
                          std::optional<VersionNumber> active,
                          const Stamp& stamp, const StoreOwner& owner,
                          FileOps& ops, RecoveryReport& report) {
+    if (const Status status = record_final_apply(store, lock, history, apply,
+                                                 stamp, owner, ops, report);
+        !status.ok()) {
+        return status;
+    }
     std::vector<VersionNumber> pending;
     for (const HistoryEntry& entry : history) {
         if (const auto* started = std::get_if<StartedEntry>(&entry);
@@ -522,21 +559,13 @@ Status reconcile_pending(const Store& store, const confstore::StoreLock& lock,
         if (has_entry(history, version, true)) {
             continue;  // a result, or a second `started` of a reused number
         }
-        ResultEntry result =
-            new_result(version, ApplyState::NOT_APPLIED, stamp);
         if (apply.has_value() && apply.value().version == version) {
-            const ApplyRecord& record = apply.value();
-            if (!confstore::is_result(record.state)) {
-                continue;  // its apply is unfinished
-            }
-            result.result = record.state;
-            result.reports = record.reports;
-            if (record.state == ApplyState::FAILED) {
-                result.switched_back_to = record.revert_to;
-            }
+            continue;  // left to the record (see above)
         }
-        if (const Status status =
-                record_result(store, lock, history, result, owner, ops);
+        if (const Status status = record_result(
+                store, lock, history,
+                new_result(version, ApplyState::NOT_APPLIED, stamp), owner,
+                ops);
             !status.ok()) {
             return status;
         }

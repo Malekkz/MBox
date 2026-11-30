@@ -1,7 +1,6 @@
-// A commit whose `started` entry rotates the history, stopped in each state
-// the rotation can leave on disk, and what the next start finds
-// (configuration schemas 13.2, 13.4; decision D-196). Its own test: each
-// cut reads a history of 4 MiB several times.
+// A commit whose `started` entry rotates the history, stopped after each of
+// its calls, and what the next start finds (configuration schemas 13.2,
+// 13.4; decision D-196). The history rotates at SMALL_HISTORY_BYTES here.
 
 #include "power_cut_support.h"
 
@@ -14,7 +13,7 @@
 namespace scada::confcommit::power_cut {
 namespace {
 
-TEST(PowerCut, EveryStateOfAHistoryRotationLeavesAWholeStore) {
+TEST(PowerCut, EveryStepOfACommitThatRotatesTheHistoryLeavesAWholeStore) {
     const std::vector<std::size_t> cuts = commit_cuts(true);
     ASSERT_FALSE(cuts.empty());
     for (const std::size_t steps : cuts) {
