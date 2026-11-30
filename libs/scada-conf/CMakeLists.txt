@@ -39,6 +39,7 @@ scada_add_library(scada-conf
   SOURCES
     src/channel_rules.cpp
     src/config_eval.cpp
+    src/config_id.cpp
     src/diagnostic.cpp
     src/expand.cpp
     src/expression.cpp

@@ -16,6 +16,15 @@ mapping and the real-time annotation.
 - `MappedRegion`: owns a shared mapping of a file, read-only or read-write,
   and removes it. It hands out the mapped bytes as a span; what the bytes
   mean is the business of the caller.
+- `json::Reader` and `json::Writer` (`json_strings.h`): a strict subset of
+  JSON with strings only, the form of the files `scada-conf` writes beside a
+  configuration tree (decision D-191): UTF-8 without a byte order mark,
+  objects, arrays, strings and, where the caller allows it, `null`; no
+  number, `true` or `false`, no duplicate key, the escapes of RFC 8259 only,
+  no U+0000. The reader is a pull reader for untrusted input: the size,
+  depth, string and key limits are checked before the work they bound, and
+  it holds one string and the keys of the objects it is in. It has a fuzz
+  target, `json_strings_fuzz`.
 - `panic()`: ends the process after a broken invariant.
 - `SCADA_RT`: the annotation that marks a function as real-time (`CLAUDE.md`,
   "Real-time code"). The library does not enforce the real-time rules itself;
@@ -70,7 +79,8 @@ No exception leaves the library. Functions that can fail return `Status` or
 
 - Public headers in `include/scada/common/`, namespace `scada`: `status.h`,
   `result.h`, `log.h`, `clock.h`, `fd.h`, `mapped_region.h`, `panic.h`,
-  `static_string.h`, `realtime.h`, `cpu_relax.h`, `sha256.h`.
+  `static_string.h`, `realtime.h`, `cpu_relax.h`, `sha256.h`,
+  `json_strings.h`.
 - `sha256.h` holds SHA-256 (FIPS 180-4), checked against the vectors of
   the standard. It identifies a tag set and makes configuration's short
   names; it protects no secret (decision D-160).
@@ -80,7 +90,7 @@ No exception leaves the library. Functions that can fail return `Status` or
   It is the one place outside the I/O HAL that names a processor
   instruction (decision D-29).
 - Uses the journal socket `/run/systemd/journal/socket`.
-- No contract; decisions D-9, D-14, D-15, D-29, D-31 and D-160 in
+- No contract; decisions D-9, D-14, D-15, D-29, D-31, D-160 and D-191 in
   `docs/decisions.md`.
 
 ## How to use it

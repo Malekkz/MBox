@@ -119,3 +119,31 @@ scada_add_dependency_case(malformed-json LIST malformed
   EXPECT_ERROR "the file is not valid JSON")
 scada_add_dependency_case(future-schema LIST future-schema
   EXPECT_ERROR "the file has schema_version '2'")
+
+# Tests of ScadaLinkCheck.cmake (D-190): a forbidden library linked through
+# another, by its alias or its name, fails the configuration; one not linked
+# does not. In LINK, "@<" stands for "$<", as above.
+function(scada_add_link_case name)
+  cmake_parse_arguments(PARSE_ARGV 1 arg "" "LINK;EXPECT_ERROR" "")
+  set(arguments
+    "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/link_fixture"
+    "-DBINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}/link-${name}"
+    "-DGENERATOR=${CMAKE_GENERATOR}"
+    "-DMODULE_DIR=${PROJECT_SOURCE_DIR}/cmake"
+    "-DLINK=${arg_LINK}")
+  if(DEFINED arg_EXPECT_ERROR)
+    list(APPEND arguments "-DEXPECT_ERROR=${arg_EXPECT_ERROR}")
+  endif()
+  add_test(NAME link-check-${name}
+    COMMAND "${CMAKE_COMMAND}" ${arguments}
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/run_link_case.cmake")
+  set_tests_properties(link-check-${name} PROPERTIES LABELS unit TIMEOUT 60)
+endfunction()
+
+scada_add_link_case(not-linked)
+scada_add_link_case(linked-by-name LINK forbidden
+  EXPECT_ERROR "target 'top' links 'forbidden', which it must not link")
+scada_add_link_case(linked-by-alias LINK fixture::forbidden
+  EXPECT_ERROR "target 'top' links 'forbidden', which it must not link")
+scada_add_link_case(linked-link-only LINK "@<LINK_ONLY:forbidden>"
+  EXPECT_ERROR "target 'top' links 'forbidden', which it must not link")

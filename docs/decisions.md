@@ -2255,6 +2255,8 @@ Decision:
 Reason: each choice is the reading of the contract that needs no new key or code, or the lead's ruling. Errors stay where the user can act on them: a template's at the template, an instance's at the instance with the template's line, and one cause once.
 Consequences: tag references and the checks of a merged point (CF-504, CF-516, CF-517 at stage 5, CF-202 of an incomplete merged map, the ranges of computed values) come in the next pull request of #103 and in slice 7 of #100, and read `ExpandedTree`. CF-1001 is given here, on the tags of the expanded points; the tag set (#101) counts the tags of the other files too. The README states the bound measured on the worst accepted trees (release build, x86-64, after E1 and E2 of the final pass): a peak of 858 MB (838 MiB), for one instance of 62,000 points each with an alarm `expr` of 4,056 bytes and 36 `invalid_values` (252 MiB of text, 3,844,027 nodes), and a run of 12.8 s, for the worst tree of expressions the expression budget accepts (G1; the expansion only). Stage 5's matching budgets each bound their own time, measured on their worst trees with the perf preset on x86-64: the `applies_to` budget of CF-311 (D-116) about 1.2 s, the health rules' budget of CF-612 (D-120) about 1.4 s, the run-time pattern budget of D-117 about 7 s at 1e10 units (the review of #179; D-117 measured 14.4 s for its worst accepted tree in an earlier build). One tree that met every budget at its worst would take their sum, about 23 s with the expansion, 10.7 s for 61 instances of a template of 65,536 written points that each keep one. `scada-conf` sizes its memory limit from this (#102). A template that no instance uses is now checked for its own faults, not for its names (D-113).
 
+Revision (#102, 2026-11-29): the peak above was mislabelled. What was measured is 838 MiB, about 858,000 KiB as `ru_maxrss` reports it (about 879 MB); "858 MB" put the unit of the KiB figure on it. The "858 MB" of D-116 and D-125 is the same peak. The README says 838 MiB. No figure was measured again.
+
 ## D-115: The checks of a merged point (stage 5)
 Date: 2026-11-24
 Phase / issue: 2, #103 (P2-06), second part; review of PR 149
@@ -3630,3 +3632,41 @@ Decision:
 Reason: the owner's ruling, and the simplest form of it: one more decode kind, which the framework already switches on, and no new field.
 
 Consequences: no protocol of the project decodes a gateway answer yet (the Modbus drivers are #105 and #106). `libscada-driver` implements the ruling in slice 6b-2 (PR 214): the write's result of `TARGET_SILENT` in `unreachable_write`, the read side as `UNREACHABLE`, and the test protocol able to answer both, with unit tests of each and a process test of `TARGET_SILENT` on a write (TIMEOUT `NO_RESPONSE`, exactly one write, no retry).
+
+## D-190: The libraries of #102, and scada-tagd never links libscada-conf
+Date: 2026-11-29
+Phase / issue: 2, #102 (P2-05)
+Status: accepted (the lead, on the #102 plan, 2026-11-29; no owner ruling needed)
+
+Context: #102 builds the version store and the apply (configuration schemas contract 13). `scada-tagd` reads the active version (`meta.json`, the choice of a version, the watch of `active`) but must never link `libscada-conf`, the validator (D-160), and the protocols must not reach `scada-conf` (D-81). The reference document names no library for the store.
+Decision:
+- `libscada-confstore`, linking `libscada-common` only: the layout of the version store, the formats of `meta.json` and `apply.json`, reading `active`, the choice of a version and the watch. It comes with the slices that need it (#102).
+- Commit, retention, recovery, the observer of the apply and the socket server go in a service library of `scada-conf` of their own, not in `libscada-conf`.
+- `ExpandedConfig`, the expanded file, stays in `libscada-conf` (13.3: one library type writes and reads it).
+- A build check: `scada_forbid_link` (`cmake/ScadaLinkCheck.cmake`) walks the link libraries of a target, alias names resolved and `$<LINK_ONLY:...>` read, and fails the configuration if a forbidden one is reached. The top-level `CMakeLists.txt` forbids `libscada-conf` to `scada-tagd`.
+Reason: the lead's answer to Q3 of the #102 plan.
+Consequences: the tests `link-check-*` (`cmake/tests/`, label `unit`) configure a fixture project in which the forbidden library is linked by name, by alias and as `LINK_ONLY` through another library, and is not linked at all; the first three fail with the message, the last passes.
+
+## D-191: A strict strings-only JSON reader and writer in libscada-common
+Date: 2026-11-29
+Phase / issue: 2, #102 (P2-05, slice 102a)
+Status: proposed (the lead, on #102)
+
+Context: 13.3 fixes the JSON subset of the expanded file: UTF-8 without a byte order mark; objects, arrays and strings only (`null` for `config_hash` offline); no duplicate key; the escapes of RFC 8259 and no others. `meta.json`, `apply.json` and the history (13.2, 13.6) are read by `scada-tagd`, which links neither `libscada-conf` nor a JSON library. The lead asked for one strict reader, reused by all of them and fuzzed.
+Decision:
+- `scada::json::Reader` and `scada::json::Writer` in `libscada-common` (`json_strings.h`), so that `libscada-conf`, `libscada-confstore` and `scada-tagd` share them.
+- The reader is a pull reader: `next()` gives one token (`BEGIN_OBJECT`, `END_OBJECT`, `BEGIN_ARRAY`, `END_ARRAY`, `KEY`, `STRING`, `NULL_VALUE`, `END`) with its unescaped text, so a caller builds its own types without a tree of JSON values in between. It holds one string and the keys of the objects it is in, for the duplicate check.
+- Refused: a byte order mark; a number, `true` or `false`; `null` unless the caller allows it; a raw control character; an escape outside RFC 8259; a lone surrogate, escaped or not; U+0000, escaped or not; invalid UTF-8 (an overlong form, a surrogate, a code point above U+10FFFF, a cut sequence); a duplicate key, also one written with an escape; a trailing comma; anything after the value but whitespace (space, tab, LF, CR). Limits, each checked before the work it bounds: the whole input (before anything is read), the depth, a string and a key after unescaping. An error is DATA_CORRUPT or OUT_OF_RANGE with the offset of the byte, and it stays.
+- The writer escapes `"`, `\` and every control character, refuses text that is not UTF-8 or holds U+0000, and refuses a misuse (a key outside an object, an end that does not match, two values); a container may ask for a line break before each entry.
+Reason: one strict parser for every file `scada-conf` writes; a pull reader keeps the memory of the expanded file's loader to the Document it builds.
+Consequences: `JsonReader.*`, `JsonWriter.*` and `JsonText.*` in `scada-common-unit-test`: every refused form, the offsets, the limits at and past their edge, a round trip. The fuzz target `json_strings_fuzz` reads any input and writes back what it accepts, which must read back to the same tokens.
+
+## D-193: `config_id` in the validation
+Date: 2026-11-29
+Phase / issue: 2, #102 (P2-05, slice 102a)
+Status: proposed (the lead, on #102)
+
+Context: configuration schemas 12.8 defines `config_id`, and 13.3 puts it in every expanded file; nothing computed it yet. Stage 2 frees the bytes of each file once it is parsed (the README's memory note).
+Decision: `config_id` (`scada/conf/config_id.h`) encodes the tree as 12.8 says, the files sorted by path again so that the result never depends on how a caller built the tree, and the bytes fed to SHA-256 through a block of 4 KiB. `validate_and_expand` computes it right after stage 1, before stage 2 frees the bytes, when stage 1 found no error, and gives it in `Validation::config_id`. `hex_text` writes it, and `config_hash`, as 64 lower-case hex digits. The first 64 bits that `sys.proc.<process>.config_id` carries (driver interface 11.1) are not read here; their byte order is decided with the apply (#102).
+Reason: the one point where the bytes are all there.
+Consequences: conformance test 15 in `ConfigId.*`: the encoding pinned on an empty tree and on two files given out of order (computed independently); one tree on two uid tables has one `config_id` and two `config_hash` values; a comment changes it, so do CRLF line ends; the tree written back gives the first id again.
