@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <optional>
 #include <span>
 #include <utility>
@@ -1321,6 +1322,205 @@ TEST(CommandCore, AnOutcomeOfNoSlotIsIgnored) {
     ASSERT_TRUE(rig.link.answer(Outcome{.slot = 77}));
     rig.core.collect(NOW, WALL);
     EXPECT_TRUE(rig.results.posted.empty());
+}
+
+// --- Selections (8.6; D-184) ---------------------------------------------
+
+// Records the unasked ends of selections the core reports (Q6).
+class Ended final : public SelectionLog {
+public:
+    std::vector<std::pair<std::size_t, SelectionEnd>> ends;
+
+    void selection_ended(std::size_t output, const CompiledOutput& /*compiled*/,
+                         SelectionEnd why,
+                         std::int64_t /*now_ns*/) noexcept override {
+        ends.emplace_back(output, why);
+    }
+};
+
+// The setpoint's output made `sbo`, its selections 5 s long, the mode tag
+// MANUAL with change count 3, and the ends logged into `ended`.
+struct SboRig : Rig {
+    SboRig() {
+        output().model = ControlModel::SBO;
+        output().select_timeout_ns = 5 * SECOND;
+        reads.mode_reading.value.change_count = 3;
+        core.set_selection_log(&ended);
+    }
+    // A request of the operator 1 on the setpoint: `operation` with
+    // `value`, request id `id`, naming SELECT `names`.
+    void send(std::uint8_t operation, double value, std::uint64_t id,
+              std::uint64_t names = 0, std::int64_t at_ns = NOW,
+              std::uint32_t user = 1) {
+        scada_write_request request = direct(value);
+        request.operation = operation;
+        request.request_id = id;
+        request.select_request_id = names;
+        request.user_id = user;
+        request.expiry_mono_ns = at_ns + (10 * SECOND);
+        if (operation == SCADA_OP_CANCEL) {
+            request.value_type = 0;
+            request.value = 0;
+        }
+        core.take(0, request, at_ns, WALL);
+    }
+    [[nodiscard]] scada_write_result last() const {
+        return results.posted.back().second;
+    }
+
+    Ended ended;
+};
+
+TEST(CommandCoreSelect, ASelectIsAnsweredOkAndItsOperateIsTheOrder) {
+    SboRig rig;
+    rig.send(SCADA_OP_SELECT, 12.5, 5);
+    ASSERT_EQ(rig.results.posted.size(), 1U);  // no device I/O
+    EXPECT_EQ(rig.last().status, SCADA_RESULT_OK);
+    EXPECT_EQ(rig.core.in_flight(), 0U);
+    EXPECT_EQ(rig.core.selections_made(), 1U);
+    rig.send(SCADA_OP_OPERATE, 12.5, 6, 5, NOW + SECOND);
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+    ASSERT_TRUE(rig.answer_next(true, SCADA_RESULT_OK, Reason::NONE));
+    EXPECT_EQ(rig.last_order.value.pattern, 125U);  // as a DIRECT would
+    EXPECT_EQ(rig.core.selections_ended(SelectionEnd::OPERATE), 1U);
+    // The selection is over: a second OPERATE names none.
+    rig.send(SCADA_OP_OPERATE, 12.5, 7, 5, NOW + (2 * SECOND));
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::NOT_SELECTED));
+    EXPECT_TRUE(rig.ended.ends.empty());  // nobody's unasked end
+}
+
+TEST(CommandCoreSelect, ASecondSelectAndADirectAreRefusedWhileItIsLive) {
+    // Rules 1 and 4. A REMOTE selection in REMOTE mode: a REMOTE DIRECT
+    // passes checks 3 to 6 and is refused SELECTED. (An AUTO DIRECT needs
+    // the mode AUTO, which ends the selection first: Q4.)
+    SboRig rig;
+    rig.reads.mode_reading = good_int(3);  // REMOTE
+    rig.reads.mode_reading.value.change_count = 3;
+    scada_write_request select = direct(12.5, SPEED, SCADA_SOURCE_REMOTE);
+    select.operation = SCADA_OP_SELECT;
+    select.request_id = 5;
+    rig.core.take(0, select, NOW, WALL);
+    ASSERT_EQ(rig.last().status, SCADA_RESULT_OK);
+    select.request_id = 6;
+    rig.core.take(0, select, NOW, WALL);
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::ALREADY_SELECTED));
+    rig.core.take(0, direct(20.0, SPEED, SCADA_SOURCE_REMOTE), NOW, WALL);
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::SELECTED));
+    EXPECT_EQ(rig.core.in_flight(), 0U);
+}
+
+TEST(CommandCoreSelect, TheSelectionEndsAtItsTimeoutAndIsLogged) {
+    SboRig rig;
+    rig.send(SCADA_OP_SELECT, 12.5, 5);
+    EXPECT_EQ(rig.core.sweep(NOW + SECOND), NOW + (5 * SECOND));
+    EXPECT_TRUE(rig.ended.ends.empty());
+    // One nanosecond before: live; at the timeout: over (one predicate).
+    rig.send(SCADA_OP_SELECT, 12.5, 6, 0, NOW + (5 * SECOND) - 1);
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::ALREADY_SELECTED));
+    EXPECT_FALSE(rig.core.sweep(NOW + (5 * SECOND)).has_value());
+    ASSERT_EQ(rig.ended.ends.size(), 1U);
+    EXPECT_EQ(rig.ended.ends[0],
+              std::make_pair(std::size_t{0}, SelectionEnd::TIMEOUT));
+    rig.send(SCADA_OP_OPERATE, 12.5, 7, 5, NOW + (5 * SECOND));
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::NOT_SELECTED));
+}
+
+TEST(CommandCoreSelect, ATimedOutSelectionIsNotActedOnBeforeTheSweep) {
+    // The live predicate at every use: an OPERATE at the timeout, before
+    // any sweep, names no selection.
+    SboRig rig;
+    rig.send(SCADA_OP_SELECT, 12.5, 5);
+    rig.send(SCADA_OP_OPERATE, 12.5, 6, 5, NOW + (5 * SECOND));
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::NOT_SELECTED));
+    EXPECT_EQ(rig.core.in_flight(), 0U);
+    EXPECT_EQ(rig.core.selections_ended(SelectionEnd::TIMEOUT), 1U);
+}
+
+TEST(CommandCoreSelect, AModeChangeOwnerDownOrRestartEndsIt) {
+    // Q4, B1, each seen by the sweep and logged (Q6).
+    const auto ended_by = [](const std::function<void(SboRig&)>& change) {
+        SboRig rig;
+        rig.send(SCADA_OP_SELECT, 12.5, 5);
+        change(rig);
+        (void)rig.core.sweep(NOW + SECOND);
+        return rig.ended.ends.empty() ? SelectionEnd::NONE
+                                      : rig.ended.ends.back().second;
+    };
+    EXPECT_EQ(ended_by([](SboRig&) {}), SelectionEnd::NONE);
+    EXPECT_EQ(ended_by([](SboRig& rig) {
+                  rig.reads.mode_reading.value.change_count = 5;  // and back
+              }),
+              SelectionEnd::MODE_CHANGE);
+    EXPECT_EQ(ended_by([](SboRig& rig) {
+                  rig.reads.mode_reading.value.quality = SCADA_QUALITY_BAD;
+                  rig.reads.mode_reading.value.quality_flags =
+                      SCADA_FLAG_OWNER_DOWN;
+              }),
+              SelectionEnd::OWNER_DOWN);
+    EXPECT_EQ(ended_by([](SboRig& rig) {
+                  rig.link.device(0).publish(DeviceStatus::INITIALISING);
+                  rig.link.device(0).publish(DeviceStatus::RUNNING);
+              }),
+              SelectionEnd::DEVICE_RESTART);
+}
+
+TEST(CommandCoreSelect, AnOperateRefusedByItsChecksStillEndsTheSelection) {
+    // Q2: the OPERATE names it and check 3 refuses it (the output is no
+    // longer sbo): the selection is over all the same. An OPERATE refused
+    // at check 4 with another value does not name it, and it stays.
+    SboRig rig;
+    rig.send(SCADA_OP_SELECT, 12.5, 5);
+    rig.send(SCADA_OP_OPERATE, 150.0, 6, 5, NOW + SECOND);
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::INVALID_VALUE));
+    rig.send(SCADA_OP_SELECT, 12.5, 7, 0, NOW + SECOND, 2);
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::ALREADY_SELECTED));
+    rig.output().model = ControlModel::DIRECT;
+    rig.send(SCADA_OP_OPERATE, 12.5, 8, 5, NOW + SECOND);
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::WRONG_CONTROL_MODEL));
+    EXPECT_EQ(rig.core.selections_ended(SelectionEnd::OPERATE), 1U);
+    rig.output().model = ControlModel::SBO;
+    rig.send(SCADA_OP_OPERATE, 12.5, 9, 5, NOW + SECOND);
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::NOT_SELECTED));
+}
+
+TEST(CommandCoreSelect, AMismatchLeavesItLiveAndItsCancelEndsIt) {
+    SboRig rig;
+    rig.send(SCADA_OP_SELECT, 12.5, 5);
+    rig.send(SCADA_OP_OPERATE, 13.0, 6, 5, NOW + SECOND);
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::SELECTION_MISMATCH));
+    rig.send(SCADA_OP_CANCEL, 0.0, 7, 5, NOW + SECOND, 2);  // another user
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::SELECTION_MISMATCH));
+    rig.send(SCADA_OP_CANCEL, 0.0, 8, 5, NOW + SECOND);
+    EXPECT_EQ(rig.last().status, SCADA_RESULT_OK);
+    EXPECT_EQ(rig.last().protocol_error, 0);
+    EXPECT_EQ(rig.core.selections_ended(SelectionEnd::CANCEL), 1U);
+    rig.send(SCADA_OP_CANCEL, 0.0, 9, 5, NOW + SECOND);
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::NOTHING_TO_CANCEL));
+}
+
+TEST(CommandCoreSelect, ASelectWhileAWriteIsPendingIsBusy) {
+    // B2: a DIRECT of the output is in flight.
+    SboRig rig;
+    rig.output().model = ControlModel::DIRECT;
+    rig.core.take(0, direct(12.5), NOW, WALL);
+    ASSERT_EQ(rig.core.in_flight(), 1U);
+    rig.output().model = ControlModel::SBO;
+    rig.send(SCADA_OP_SELECT, 12.5, 5, 0, NOW + MILLISECOND);
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::BUSY));
+    ASSERT_TRUE(rig.answer_next(true, SCADA_RESULT_OK, Reason::NONE));
+    rig.core.collect(NOW + (2 * MILLISECOND), WALL);
+    rig.send(SCADA_OP_SELECT, 12.5, 6, 0, NOW + (3 * MILLISECOND));
+    EXPECT_EQ(rig.last().status, SCADA_RESULT_OK);
+}
+
+TEST(CommandCoreSelect, AReloadEndsEverySelection) {
+    SboRig rig;
+    rig.send(SCADA_OP_SELECT, 12.5, 5);
+    rig.core.clear_selections(NOW + SECOND);
+    ASSERT_EQ(rig.ended.ends.size(), 1U);
+    EXPECT_EQ(rig.ended.ends[0].second, SelectionEnd::RELOAD);
+    rig.send(SCADA_OP_OPERATE, 12.5, 6, 5, NOW + SECOND);
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::NOT_SELECTED));
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers,misc-non-private-member-variables-in-classes)

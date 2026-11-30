@@ -6,10 +6,12 @@
 #include "scada/driver/identity.h"
 #include "scada/driver/plan.h"
 #include "scada/driver/raw_value.h"
+#include "scada/driver/selection.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
 
+#include <algorithm>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -104,9 +106,18 @@ CommandCore::CommandCore(const CompiledConfig& config,
     for (const CompiledChannel& channel : config.channels) {
         auto& point_starts = first_point_.emplace_back();
         auto& output_starts = first_output_.emplace_back();
-        for (const CompiledDevice& device : channel.devices) {
+        for (std::uint32_t d = 0; d < channel.devices.size(); ++d) {
+            const CompiledDevice& device = channel.devices[d];
             point_starts.push_back(points);
             output_starts.push_back(outputs);
+            for (std::uint32_t o = 0; o < device.outputs.size(); ++o) {
+                output_targets_.push_back(TargetRef{
+                    .channel =
+                        static_cast<std::uint32_t>(first_point_.size() - 1),
+                    .device = d,
+                    .point = device.outputs[o].point,
+                    .output = o});
+            }
             for (const CompiledPoint& point : device.points) {
                 const WriteLimits& limits = point.write_limits;
                 if (limits.min_interval_ns > 0 || limits.max_per_day > 0) {
@@ -121,6 +132,7 @@ CommandCore::CommandCore(const CompiledConfig& config,
     }
     references_.resize(outputs);
     pending_.resize(outputs, 0);
+    selections_.resize(outputs);
     free_.reserve(slots_.size());
     for (std::size_t slot = slots_.size(); slot > 0; --slot) {
         free_.push_back(static_cast<std::uint32_t>(slot - 1));
@@ -201,6 +213,17 @@ CommandCore::Resolved CommandCore::resolve(const TargetRef& target,
     found.output = &output;
     found.check.output = &output;
     const std::size_t index = output_index(target);
+    found.check.writes_pending = pending_[index] > 0;  // B2
+    if (selections_[index].used) {
+        // The read check 5 makes (Q4), and the epoch check 8 uses (B1).
+        const SelectionEnd why =
+            lapse(selections_[index], now_ns, once_.mode(output), found.epoch);
+        if (why == SelectionEnd::NONE) {
+            found.check.selection = selections_[index];
+        } else {
+            end_selection(index, why, now_ns);
+        }
+    }
     std::optional<RateReference>& reference = references_[index];
     if (!reference) {
         return found;
@@ -238,6 +261,20 @@ void CommandCore::take(std::size_t source, const scada_write_request& request,
     }
     const CheckOutcome outcome =
         check_request(request, resolved.check, once_, now_ns);
+    if (resolved.output != nullptr) {
+        const std::size_t index = output_index(target);
+        if (outcome.ends_selection) {
+            // Rule 3: its OPERATE, whatever the result, or its CANCEL.
+            end_selection(index,
+                          request.operation == SCADA_OP_CANCEL
+                              ? SelectionEnd::CANCEL
+                              : SelectionEnd::OPERATE,
+                          now_ns);
+        }
+        if (outcome.select) {
+            select(request, target, resolved, now_ns);
+        }
+    }
     if (!outcome.order) {
         answer(source, request.request_id, request.expiry_mono_ns,
                outcome.answer, wall_ns);
@@ -417,6 +454,79 @@ void CommandCore::settle(const Slot& slot, bool sent, std::int64_t last_sent_ns,
     // output may still execute, or an executed write is not shown yet.
     if (pending_[index] == 0 && !awaiting_readback(*reference, now_ns)) {
         reference.reset();
+    }
+}
+
+void CommandCore::select(const scada_write_request& request,
+                         const TargetRef& target, const Resolved& resolved,
+                         std::int64_t now_ns) noexcept {
+    const std::size_t index = output_index(target);
+    // What check 5 read, kept so that a change ends it (Q4).
+    const TagReading mode = once_.mode(*resolved.output);
+    selections_[index] = Selection{
+        .used = true,
+        .request_id = request.request_id,
+        .source = request.source,
+        .user_id = request.user_id,
+        .value_type = request.value_type,
+        .value = request.value,
+        .made_ns = now_ns,
+        .until_ns = saturated_sum(now_ns, resolved.output->select_timeout_ns),
+        .mode_changes = mode.value.change_count,
+        .mode_value = mode.value.value,
+        .epoch = resolved.epoch};
+    ++selections_made_;
+}
+
+void CommandCore::end_selection(std::size_t output, SelectionEnd why,
+                                std::int64_t now_ns) noexcept {
+    if (output >= selections_.size() || !selections_[output].used) {
+        return;
+    }
+    selections_[output].used = false;
+    ++selection_ends_[static_cast<std::size_t>(why)];
+    if (why != SelectionEnd::OPERATE && why != SelectionEnd::CANCEL &&
+        selection_log_ != nullptr) {
+        selection_log_->selection_ended(output, output_of(output), why, now_ns);
+    }
+}
+
+const CompiledOutput& CommandCore::output_of(std::size_t index) const noexcept {
+    const TargetRef& where = output_targets_[index];
+    return config_->channels[where.channel]
+        .devices[where.device]
+        .outputs[where.output];
+}
+
+std::optional<std::int64_t> CommandCore::sweep(std::int64_t now_ns) noexcept {
+    std::optional<std::int64_t> next;
+    for (std::size_t index = 0; index < selections_.size(); ++index) {
+        const Selection& selection = selections_[index];
+        if (!selection.used) {
+            continue;
+        }
+        const TargetRef& where = output_targets_[index];
+        once_.forget();
+        const std::uint64_t epoch =
+            where.channel < links_.size() &&
+                    where.device < links_[where.channel]->devices()
+                ? links_[where.channel]->device(where.device).seen().epoch
+                : selection.epoch + 1;  // no device: it cannot hold
+        const SelectionEnd why =
+            lapse(selection, now_ns, once_.mode(output_of(index)), epoch);
+        if (why != SelectionEnd::NONE) {
+            end_selection(index, why, now_ns);
+            continue;
+        }
+        next = next ? std::min(*next, selection.until_ns) : selection.until_ns;
+    }
+    once_.forget();
+    return next;
+}
+
+void CommandCore::clear_selections(std::int64_t now_ns) noexcept {
+    for (std::size_t index = 0; index < selections_.size(); ++index) {
+        end_selection(index, SelectionEnd::RELOAD, now_ns);
     }
 }
 
