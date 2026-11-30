@@ -7,6 +7,7 @@
 
 #include "scada/common/result.h"
 #include "scada/conf/expand.h"
+#include "scada/conf/expanded_config.h"
 #include "scada/conf/schema.h"
 #include "scada/conf/tag_set.h"
 #include "scada/conf/tree.h"
@@ -14,16 +15,30 @@
 #include "tag_set_builder.h"
 
 #include <filesystem>
+#include <string>
+#include <vector>
 
 namespace scada::conf {
 
+// What a test may change in stage 7 (D-192): the limits of an expanded
+// file, so that a test reaches them; the writer's name, fixed so that a
+// file can be pinned; and whether the configurations themselves are kept
+// beside their texts, for the round trip of conformance test 21.
+struct StageSevenHooks {
+    ExpandedFileLimits limits;
+    std::string writer = std::string(EXPANDED_WRITER);
+    std::vector<ExpandedConfig>* keep = nullptr;
+};
+
 // As `validate_and_expand`; the checks of a merged point find the rules of
 // a computed value in `stage5_schemas` (stage 3 always reads the built-in
-// set), and stage 6 makes short names with `hooks`.
+// set), stage 6 makes short names with `hooks`, and stage 7 follows
+// `stage7`.
 [[nodiscard]] Result<Validation> validate_and_expand_with(
     const std::filesystem::path& root, const Users& users,
     const ScanLimits& limits, const ExpandLimits& expand_limits,
-    const SchemaSet& stage5_schemas, const StageSixHooks& hooks = {});
+    const SchemaSet& stage5_schemas, const StageSixHooks& hooks = {},
+    const StageSevenHooks& stage7 = {});
 
 }  // namespace scada::conf
 

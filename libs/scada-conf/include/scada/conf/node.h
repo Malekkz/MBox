@@ -208,6 +208,15 @@ public:
     Status end_map();
     Status end_sequence();
 
+    // Makes room for `nodes` nodes, `text_bytes` bytes of scalar text,
+    // `items` sequence items and `entries` map entries, so that a reader
+    // that knows the counts builds without growing its arrays (the loader of
+    // the expanded file, contract 13.3). A hint only: more may be added.
+    // RESOURCE_EXHAUSTED when a count passes what a Document holds or the
+    // memory cannot be had.
+    Status reserve(std::size_t nodes, std::size_t text_bytes, std::size_t items,
+                   std::size_t entries);
+
     // The number of nodes added so far.
     [[nodiscard]] std::size_t size() const noexcept {
         return document_.nodes_.size();

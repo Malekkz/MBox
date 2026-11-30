@@ -1,0 +1,3 @@
+channel: { name: line1, type: tcp, host: 192.0.2.1 }
+devices:
+  - { name: a.m1, template: meter_t, unit_id: 1 }

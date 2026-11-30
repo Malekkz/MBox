@@ -1,0 +1,44 @@
+{
+"format":"scada-expanded",
+"format_version":"1",
+"writer":"*",
+"process":"io",
+"config_id":"224a0c1287e1a3167d0fdddeeba473b34ac266452432b67dfa7189d11acc90c4",
+"config_hash":null,
+"secrets":[],
+"counts":["85","499","6","39"],
+"files":["areas.yaml","drivers/io/local.yaml","outputs/ps1.yaml"],
+"instances":[["1","3","11"]],
+"fail_safe":[["safe","safe","0s","hold"]],
+"root":[
+"mf0:1.1",
+"nP1.1 channels",
+[
+"s1.1",
+[
+"mf1:1.1",
+"nP1.1 protocol",
+"sP1.1 io",
+"nP1.1 file",
+"sP1.1 drivers/io/local.yaml",
+"nP1.1 channel",
+[
+"m1.10",
+"nP1.12 name",
+"sPv1.18 local",
+"nP1.25 backend",
+"sPv1.34 gpio",
+"nP1.40 chip",
+"sDv1.46 main-gpio"
+],
+"nP1.1 devices",
+[
+"s1.1",
+[
+"m3.5",
+"nPi0:3.5 name",
+"sPvi0:3.11 ps1.pump1",
+"nPi0:3.5 points",
+[
+"s3.5",
+["mi0:5.9","nP5.9 name","sPv5.15 run_cmd","nP6.9 value_type","sPv6.21 bool","nP7.9 access","sPv7.17 rw","nP8.9 storage","sPv8.18 volatile","nP9.9 address",["m

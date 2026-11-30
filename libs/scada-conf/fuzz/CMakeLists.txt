@@ -35,3 +35,13 @@ scada_add_fuzz_target(tree_fuzz
 scada_add_fuzz_target(expression_fuzz
   SOURCES expression_fuzz.cpp
   DEPENDS scada::conf)
+
+# The loader of the expanded file (contract 13.3): a driver reads it as
+# outside input. Its seeds are expanded files of the corpus, cut and
+# changed.
+scada_add_fuzz_target(expanded_config_fuzz
+  SOURCES expanded_config_fuzz.cpp
+  DEPENDS scada::conf)
+# expanded_compare.h: the comparison of the round trip.
+target_include_directories(expanded_config_fuzz
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../tests")

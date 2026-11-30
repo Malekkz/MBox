@@ -1,0 +1,90 @@
+{
+"format":"scada-expanded",
+"format_version":"1",
+"writer":"*",
+"process":"io",
+"config_id":"224a0c1287e1a3167d0fdddeeba473b34ac266452432b67dfa7189d11acc90c4",
+"config_hash":null,
+"secrets":[],
+"counts":["85","499","6","39"],
+"files":["tags/f0.yaml","tags/f1.yaml","tags/f2.yaml","tags/f3.yaml","tags/f4.yaml","tags/f5.yaml","tags/f6.yaml","tags/f7.yaml","tags/f8.yaml","tags/f9.yaml","tags/f10.yaml","tags/f11.yaml","tags/f12.yaml","tags/f13.yaml","tags/f14.yaml","tags/f15.yaml","tags/f16.yaml"],
+"instances":[["1","3","11"]],
+"fail_safe":[["safe","safe","0s","hold"]],
+"root":[
+"mf0:1.1",
+"nP1.1 channels",
+[
+"s1.1",
+[
+"mf1:1.1",
+"nP1.1 protocol",
+"sP1.1 io",
+"nP1.1 file",
+"sP1.1 drivers/io/local.yaml",
+"nP1.1 channel",
+[
+"m1.10",
+"nP1.12 name",
+"sPv1.18 local",
+"nP1.25 backend",
+"sPv1.34 gpio",
+"nP1.40 chip",
+"sDv1.46 main-gpio"
+],
+"nP1.1 devices",
+[
+"s1.1",
+[
+"m3.5",
+"nPi0:3.5 name",
+"sPvi0:3.11 ps1.pump1",
+"nPi0:3.5 points",
+[
+"s3.5",
+["mi0:5.9","nP5.9 name","sPv5.15 run_cmd","nP6.9 value_type","sPv6.21 bool","nP7.9 access","sPv7.17 rw","nP8.9 storage","sPv8.18 volatile","nP9.9 address",["m9.18","nP9.20 line","sDv9.26 pump1-run","nP9.39 direction","sPv9.50 output","nP9.58 at_start","sPv9.68 safe"]],
+["mi0:10.9","nP10.9 name","sPv10.15 running","nP11.9 address",["m11.18","nP11.20 line","iPv11.26 7","nP11.29 direction","sPv11.40 input","nP11.47 bias","sPv11.53 pull_up","nP11.62 debounce","tPv11.72 20ms","nP11.78 active_low","bPv11.90 true"]]
+]
+]
+]
+]
+],
+"nPf2:5.1 outputs",
+[
+"sf2:6.3",
+[
+"m6.5",
+"nP6.5 name",
+"sPv6.11 ps1.pump1.cmd",
+"nP7.5 area",
+"sPv7.11 ps1",
+"nP8.5 kind",
+"sPv8.11 single",
+"nP9.5 target",
+"sPv9.13 ps1.pump1.run_cmd",
+"nP10.5 feedback",
+"sPv10.15 ps1.pump1.running",
+"nP11.5 feedback_timeout",
+"tPv11.23 5s",
+"nP12.5 interlocks",
+[
+"s12.17",
+"sPv12.18 ps1.pump1.permissive"
+],
+"nP13.5 safe_state",
+"sPv13.17 off",
+"nP14.5 on_shutdown",
+"sPv14.18 safe",
+"nP15.5 on_control_loss",
+[
+"m15.22",
+"nP15.24 action",
+"sPv15.32 safe",
+"nP15.38 after",
+"tPv15.45 0s"
+],
+"nP16.5 on_generation_change",
+"sPv16.27 hold"
+]
+]
+]
+}

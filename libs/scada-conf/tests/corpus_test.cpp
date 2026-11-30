@@ -3,14 +3,18 @@
 // the order of section 1.4, and for a valid tree its expanded points if the
 // case pins them. See corpus/README.md.
 
+#include "expanded_compare.h"
 #include "expanded_text.h"
 #include "scada/common/result.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
+#include "scada/conf/expanded_config.h"
+#include "scada/conf/schema.h"
 #include "scada/conf/tag_set.h"
 #include "scada/conf/validate.h"
 #include "scada/tag/tag_set.h"
 #include "tag_set_cases.h"
+#include "validate_internal.h"
 
 #include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
@@ -19,6 +23,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <ios>
 #include <iterator>
 #include <optional>
 #include <set>
@@ -66,15 +71,57 @@ std::string corpus_line(const Diagnostic& diagnostic) {
 }
 
 // The diagnostics of a tree as the corpus pins them, and its expanded
-// points when it is valid.
+// points and expanded files when it is valid.
 struct Outcome {
     std::vector<std::string> diagnostics;
     std::vector<std::string> points;
+    std::vector<ExpandedFile> files;
 };
 
+// `text` with the value of its `writer` field replaced by `*`, so that a
+// pinned file does not change with the build (D-192).
+std::string masked_writer(std::string text) {
+    constexpr std::string_view KEY = R"("writer":")";
+    const std::size_t start = text.find(KEY);
+    if (start == std::string::npos) {
+        return text;
+    }
+    const std::size_t value = start + KEY.size();
+    const std::size_t end = text.find('"', value);
+    if (end != std::string::npos) {
+        text.replace(value, end - value, "*");
+    }
+    return text;
+}
+
+// Conformance test 21 for one file: read back, it equals the configuration
+// in memory, field for field, and is written again to the same text.
+void check_one_round_trip(const ExpandedFile& file,
+                          const ExpandedConfig& kept) {
+    SCOPED_TRACE(file.process);
+    ExpandedLoadError error;
+    const Result<ExpandedConfig> loaded =
+        load_expanded_config(file.text, {}, &error);
+    ASSERT_TRUE(loaded.ok()) << error.reason << " at " << error.offset;
+    EXPECT_EQ(config_difference(loaded.value(), kept), "");
+    const Result<std::string> again = write_expanded_config(loaded.value());
+    EXPECT_EQ(again.ok() ? again.value() : std::string(), file.text);
+}
+
+void check_round_trip(const Validation& validation,
+                      const std::vector<ExpandedConfig>& kept) {
+    ASSERT_EQ(validation.expanded_files.size(), kept.size());
+    for (std::size_t i = 0; i < kept.size(); ++i) {
+        check_one_round_trip(validation.expanded_files[i], kept[i]);
+    }
+}
+
 Outcome outcome_of(const fs::path& tree) {
-    const Result<Validation> validation =
-        validate_and_expand(tree, Users::offline());
+    std::vector<ExpandedConfig> kept;
+    StageSevenHooks stage7;
+    stage7.keep = &kept;
+    const Result<Validation> validation = validate_and_expand_with(
+        tree, Users::offline(), {}, {}, SchemaSet::builtin(), {}, stage7);
     EXPECT_TRUE(validation.ok()) << validation.status().message();
     Outcome got;
     if (!validation.ok()) {
@@ -93,6 +140,8 @@ Outcome outcome_of(const fs::path& tree) {
             validation.value().expanded) {
         got.points = points_of(*expanded, true);
     }
+    check_round_trip(validation.value(), kept);
+    got.files = validation.value().expanded_files;
     // Conformance test 13: every tag set the corpus builds passes the
     // library's own check; a valid tree always has one.
     const std::optional<BuiltTagSet>& built = validation.value().tag_set;
@@ -268,6 +317,30 @@ void check_names_relation(const fs::path& dir) {
     }
 }
 
+// A valid case may pin its expanded files (13.3; test 21), offline, the
+// writer masked: `expanded-files/<process>.json`, one per process, no more.
+void check_expanded_files(const fs::path& dir, const Outcome& got) {
+    const fs::path pinned = dir / "expanded-files";
+    if (!fs::is_directory(pinned)) {
+        return;
+    }
+    std::set<std::string> names;
+    for (const fs::directory_entry& entry : fs::directory_iterator(pinned)) {
+        names.insert(entry.path().filename().string());
+    }
+    std::set<std::string> made;
+    for (const ExpandedFile& file : got.files) {
+        made.insert(file.process + ".json");
+        std::ifstream input(pinned / (file.process + ".json"),
+                            std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(input)),
+                               std::istreambuf_iterator<char>());
+        EXPECT_EQ(masked_writer(file.text), text)
+            << "the expanded file of " << file.process;
+    }
+    EXPECT_EQ(made, names) << "the expanded files pinned";
+}
+
 void check_case(const fs::path& dir) {
     const Outcome got = outcome_of(dir / "tree");
     EXPECT_EQ(got.diagnostics, expected_lines(dir / "expected"));
@@ -275,6 +348,7 @@ void check_case(const fs::path& dir) {
     if (fs::is_regular_file(dir / "expanded")) {
         EXPECT_EQ(got.points, expected_lines(dir / "expanded"));
     }
+    check_expanded_files(dir, got);
     check_tag_set_pins(dir);
     check_hash_relations(dir);
     check_names_relation(dir);
@@ -310,6 +384,8 @@ TEST(Corpus, ABrokenRelationOrPinFailsTheRun) {
              {"same-names-unlisted", "names other than those of"},
              {"same-names-stale", "is listed but does not change"},
              {"names-pin-wrong", "unit.names"},
+             {"expanded-pin-wrong", "the expanded file of drv-modbus"},
+             {"expanded-pin-missing", "the expanded files pinned"},
              {"relation-to-missing", "no case no-such-case"}}) {
         SCOPED_TRACE(name);
         const std::vector<std::string> failures = failures_of(broken / name);

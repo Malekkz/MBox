@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <new>
 #include <optional>
 #include <set>
 #include <span>
@@ -211,6 +212,30 @@ Result<NodeId> DocumentBuilder::add(NodeKind kind, ScalarStyle style,
     document_.nodes_.push_back(record);
     document_.verbatim_.push_back(false);
     return node;
+}
+
+Status DocumentBuilder::reserve(std::size_t nodes, std::size_t text_bytes,
+                                std::size_t items, std::size_t entries) {
+    if (!failure_.ok()) {
+        return failure_;
+    }
+    if (nodes > MAX_INDEX || text_bytes > MAX_INDEX || items > MAX_INDEX ||
+        entries > MAX_INDEX) {
+        return fail(Status(StatusCode::RESOURCE_EXHAUSTED,
+                           "DocumentBuilder: the document is too large"));
+    }
+    try {
+        document_.nodes_.reserve(nodes);
+        document_.verbatim_.reserve(nodes);
+        document_.text_.reserve(text_bytes);
+        document_.items_.reserve(items);
+        document_.entries_.reserve(entries);
+        document_.sorted_.reserve(entries);
+    } catch (const std::bad_alloc&) {
+        return fail(Status(StatusCode::RESOURCE_EXHAUSTED,
+                           "DocumentBuilder: no memory for the document"));
+    }
+    return {};
 }
 
 Result<NodeId> DocumentBuilder::scalar(std::string_view text, ScalarStyle style,

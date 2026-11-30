@@ -15,6 +15,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <string>
+#include <vector>
 
 namespace scada::conf {
 
@@ -41,6 +43,9 @@ namespace scada::conf {
 //   a device or a poll group (CF-301, CF-302, CF-310, CF-312, CF-604; D-116);
 //   every run-time expression against those tags, virtual tags typed first
 //   (CF-310, CF-311, CF-521 to CF-525, CF-527; D-117).
+// - stage 7, its first part, when stage 6 found no error: the expanded file
+//   of each process (expanded_config.h), CF-1016 for one over the limits of
+//   13.3 (D-192); the check modes of the protocols are not run yet (#102);
 // - stage 6, when stage 5 found no error and the tags are complete: the
 //   tag set and its `config_hash` (tag_set.h; CF-1002 to CF-1011, CF-1014;
 //   D-161, D-163): the tags of the tree (12.4) and the generated tags
@@ -73,6 +78,12 @@ struct RunTimeCounts {
     std::uint64_t pattern_work = 0;
 };
 
+// One expanded file (13.3): `expanded/<process>.json`.
+struct ExpandedFile {
+    std::string process;
+    std::string text;
+};
+
 struct Validation {
     Report report;
     std::optional<ExpandedTree> expanded;
@@ -84,6 +95,10 @@ struct Validation {
     std::optional<BuiltTagSet> tag_set;
     // `config_id` of the tree (12.8), once stage 1 read it without error.
     std::optional<Sha256Digest> config_id;
+    // The expanded file of each process that loads one (13.3), by process
+    // name, when the report has no error: what stage 7 checks and commit
+    // step 1 writes. Offline its `config_hash` is null (13.1).
+    std::vector<ExpandedFile> expanded_files;
 };
 
 // As `validate_tree`, and keeps the expanded tree, which the expanded files
