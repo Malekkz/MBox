@@ -3926,3 +3926,10 @@ Measured (GitHub Actions, `check (tidy N of 4)`, full lints):
 Decision: `check-tidy`'s `timeout-minutes` is 40 (`.github/workflows/pipeline.yml`). Nothing else changes: the same four shares, the same selection, the same checks; `check` still needs every share's record.
 Reason: the slowest finished share took 22.7 min and the cut ones were still linting; 40 minutes leaves room for the spread between runners while still ending a hung job.
 Consequences: a full lint can take up to 40 minutes before `check` reports. If shares come near 40 minutes, the answer is more shares (D-68's N), not a longer limit.
+
+## D-199: The framework's compile codes in the driver interface contract
+
+- **Context:** configuration schemas 0.11 (#102) reserves CF-641 to CF-649 and CW-641 to CW-649 for the shared driver framework and leaves each code to the driver interface contract. The compile step of #104 (slice 8a-2a, D-185) emits CF-641 to CF-644.
+- **Decision:** driver interface 0.9 lists them in a new 17.1, with the case of each and its message: CF-641 a value out of range or not allowed, CF-642 a missing key the framework does not default, CF-643 a fail-safe entry its output cannot carry out, CF-644 a reference not on this driver. A code is listed there, with a minor version, before the framework emits it; the rest of the block stays reserved.
+- **Consequence:** no tree changes. A refusal stands where validation places it. The lead ruled that the listing is covered by the product owner's approval of 0.11; the reload row for a change of an area's authority (committee item 6 on #233) and check 6 in the refresh conditions of 8.12 wait for their own rulings and are not in 0.9.
+

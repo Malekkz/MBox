@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.8 |
+| Contract version | 0.9 |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests. Ruled by the product owner on 2026-11-23 (section 18; issue #99, P2-02) |
 | Implements | Reference architecture 1.2, sections 6, 8.1 and 14.4; tag database contract 1.1, sections 6, 6.3, 9 and 9.5 |
 | Owners of this contract | `libscada-driver`; every `scada-drv-<protocol>` and `scada-io` |
@@ -2470,6 +2470,26 @@ protocol in a buffer it zeroes after the call; never logged, never in a
 tag. Sessions with secrets are not in phase 2 (O-9, ruled 2026-11-23, recorded
 in CS).
 
+### 17.1 Codes of the framework's compile
+
+CS 10.6 reserves CF-641 to CF-649 and CW-641 to CW-649 for the shared
+driver framework when it compiles a process's expanded file (`configure`
+and the framework's own pass, 10). They are a second line: validation
+refuses the same trees first wherever it can, so a committed version meets
+them only when validation and the framework disagree, and the check mode
+(10) then reports them at validation. Each refusal is placed as validation
+places it: at the device instance, with the template's line in a note.
+
+| Code | When | Message |
+| --- | --- | --- |
+| CF-641 | A value outside its range or not allowed: a number outside the range of CS 4.6 or 4.7, an unknown word (`access`, `storage`, `on_mismatch` and the like), bits of a floating-point or string word, a bit name taken by another bit or a point of the device | `{key}: {value} is not allowed` |
+| CF-642 | A key the framework needs and does not default is missing: `period` or `priority` of a written poll group, `storage` of an `rw` or `wo` point | `{key} is missing` |
+| CF-643 | A fail-safe entry its output cannot carry out (CS 7.4, 8.13) | `output {name}: {action} cannot be carried out` |
+| CF-644 | A reference to something that is not on this driver (a target, a poll group, an enumeration, an area) | `{key}: {name} is not on this driver` |
+
+CF-645 to CF-649 and CW-641 to CW-649 stay reserved. A code is added here,
+with a minor version, before the framework emits it.
+
 ## 18. Rulings of the product owner, 2026-11-23
 
 The product owner ruled every open point of this contract and of CS on
@@ -2587,6 +2607,7 @@ match, so these are no longer differences from the reference in force.
 | 0.6 | 2026-11-23 | With configuration schemas 0.6 (#100): an integer target takes no `divide_by` above 1, no decimal `gain` or `offset`, and no `exponent_from` (CS 4.7, CF-517; `divide_by: 1` is integer), so the integer path of 8.4 covers no `scale` and integer `gain` and `offset` only. Migration: none (no implementation yet). |
 | 0.7 | 2026-11-26 | Issue #154 (P2-15, D-145), with tag database contract 1.1 (#151): the header and TD cite 1.1; 5.2 and R-6 no longer wait for 1.1: a driver writes a configured substitute UNCERTAIN with SUBSTITUTED, the flag stays on every write that keeps that value and does not pass to a dependent point through a companion, and row 4 no longer lists SUBSTITUTED; 2.5 no longer names TD 1.1 for the wake-only form of #116. Migration: a consumer that took SUBSTITUTED from a driver as "entered by a person" uses the journal record (TD 1.1 migration note); nothing read the flag from a driver before. A value forced at the device is room only, not built: no protocol carries a value with a mark yet (#136). |
 | 0.8 | 2026-11-29 | Ruling R-19 of the product owner (#104, D-182): a gateway's 0x0B on a write is TIMEOUT `NO_RESPONSE`, not REJECTED `COMM_FAIL`; 0x0A on a write and every gateway answer to a read are unchanged. 2.2 adds the decode kind `TARGET_SILENT` (forwarded, no answer) beside `UNREACHABLE` (not forwarded); 7.4, 8.8 and annex A say so; test 46. Migration: a protocol maps 0x0B (or its own "forwarded, no answer") to `TARGET_SILENT` instead of `UNREACHABLE`; a requester that retried a REJECTED `COMM_FAIL` after a 0x0B now gets TIMEOUT `NO_RESPONSE` and reads the feedback first. No protocol of the project decodes a gateway answer yet (the Modbus drivers are #105 and #106); `libscada-driver` and the test protocol follow in the same slice (#104, PR 214). |
+| 0.9 | 2026-11-30 | With configuration schemas 0.11 (#102, approved by the product owner): 17.1 lists the codes of the framework's compile in the block CS 10.6 reserves, CF-641 (a value out of range or not allowed), CF-642 (a missing key the framework does not default), CF-643 (a fail-safe entry its output cannot carry out) and CF-644 (a reference not on this driver), each placed as validation places it; CF-645 to CF-649 and CW-641 to CW-649 stay reserved (#104, D-199). Migration: none. No key, default, validation code or `config_hash` changes, and no tree validation accepts is refused by them; no driver reads the expanded file before slice 8a-3 of #104. |
 | 0.4 | 2026-11-23 | Third pass of the committee on 0.3. The fail-safe state machine (8.13.1 to 8.13.5): the definition of control lost with its grace (`control_attach_grace`), what ends a condition (a mode change, an accepted request, control back), states and `<output>.failsafe`, a writer restart, which checks of 8.2 a fail-safe write passes, repeats with back-off, refusals and budgets (`failsafe_max_refusals`), the journal; removed outputs and slow writers at a generation change (O-18); tests 37 and 38 row by row. The run of consecutive timeouts as one determinate rule (7.3); a reconnect within `connect_timeout`; `TCP_USER_TIMEOUT` from the loss rule; a broken frame on `tcp` closes; a wrong unit id on `rtu_over_tcp` is dropped. `DecodeResult` with read-side kinds; the transaction id in a per-attempt record; run-time objects in the object table. Check 8 refuses a device before its identity check. Inverse scaling cites CS 7.2. Rulings R-18, O-18 to O-20; consequences of R-11, R-16, R-17. Tests 40 to 43. Migration: none |
 | 0.3 | 2026-11-23 | Delta check of 0.2 by the committee. Consecutive timeouts close a connection only when they span every live unit; a close the driver makes itself keeps tags and states; `rtu_over_tcp` read timeouts do not close; a side-effect read timeout closes (7.3, R-15). Two-stage timeout with a margin of 3.5 characters or 20 ms (7.1). Transaction ids per connection; `EncodeResult`, `FrameState`, `DecodeResult` defined; IEC 104 and DNP3 stated as room (2.2). Outcome-queue admission rule (2.4). Stall rule: waits capped, connect counted (2.6). Run-time state kept across a reload (3.2, 12). Non-finite values BAD with OUT_OF_RANGE; `keep_last` UNCERTAIN and STALE then BAD; health point as CS (5). Command kinds with target types and safe actions; master-timed pulses refused (8.3, O-16). Exact integer conversion (8.4). Local-panel input for `local_blocks_auto` (8.2, R-16). Fail-safe actions repeated until confirmed, `<output>.failsafe`; warning for remote switching outputs left at `hold` (8.13, R-11, O-12). `READ_NOW` as a probe on a demoted device (8.14, R-12). Apply as CS 13; a driver without a channel idles (10). A logger thread writes the journal (11.3). Local I/O: helper channels by bus, AO reserved, `hold` keeps direction, the stop step's scope and what it promises (13). Tests 35 to 39; the #108 composition is CS's. One ruling id across both contracts (18). Migration: none; no code depends on 0.2 |
 | 0.2 | 2026-11-22 | Committee review of 0.1 (C++, SCADA and Linux reviewers). The protocol interface is one request per call, the framework owns the exchange (2.2, D-93). Keys, defaults and codes are CS's; this contract cites them. Real-time tier in phase 2 is `scada-io` only; the `SCADA_RT` check stated as it is; allocation and system-call tests (2.5). Request queues per process and source, as reference 5.1. Watchdog ends the process (2.6). Reload builds aside and swaps (3.2). Raw pattern after byte and word order; non-finite values; exponent and integer arithmetic; counters (5). Side effects on register ranges (6.6). Timeout defined, frame time, serial lines, TCP rules: abortive close on a write timeout, consecutive timeouts, idle close, back-off, literal addresses (7). Command kinds, value conversion, selection on mode change, DIRECT on a selected output, `local_blocks_auto`, demoted devices refused, results retried, rate count at the first byte, refresh setpoint only and visible, one fail-safe table, fail-safe without waiting for audit (8). Process start and stop (10). Logging (11.3). Local I/O (13). Simulators and conformance tests extended; a composition for #108 (14, 15). Replayed events deferred (5.9). Decisions D-82 to D-99. Migration: none; no code depends on 0.1 |
