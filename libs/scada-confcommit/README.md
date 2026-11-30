@@ -51,5 +51,6 @@ ctest --preset dev -R scada-confcommit
 ```
 
 The unit test builds stores in temporary directories and needs no root. The
-power-cut tests stop a commit, a recovery, a history rotation and retention
-after each of their calls.
+power-cut tests (`scada-confcommit-power-cut-test`,
+`scada-confcommit-rotation-test`) stop a commit, a recovery, a history
+rotation and retention after each of their calls.
