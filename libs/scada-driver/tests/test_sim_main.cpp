@@ -11,7 +11,8 @@
 //
 //   scada-driver-test-sim (--tcp | --pty)
 //       [--map UNIT SPACE FIRST LAST] [--set UNIT SPACE ADDRESS VALUE]
-//       [--silent UNIT] [--silent-for UNIT REQUESTS] [--close-after ANSWERS]
+//       [--silent UNIT] [--silent-for UNIT REQUESTS]
+//       [--silent-between UNIT AFTER REQUESTS] [--close-after ANSWERS]
 //       [--hold-writes UNIT] [--target-silent-write UNIT]
 //       [--unreachable-write UNIT] [--delay-writes UNIT MS]
 //       [--delay-writes-from UNIT MS N]
@@ -125,10 +126,12 @@ struct LaterSet {
 };
 
 // A unit silent for its first `left` requests, then answering again: a
-// device that dies and comes back (`--silent-for`).
+// device that dies and comes back (`--silent-for`); with `answered`, only
+// after answering that many first (`--silent-between`, D-183).
 struct SilentFor {
     std::uint8_t unit = 0;
     std::uint32_t left = 0;
+    std::uint32_t answered = 0;
 };
 
 struct Options {
@@ -186,7 +189,7 @@ bool apply(std::span<char*> args, std::size_t& index, SimBus& bus,
         count = REGISTER_NUMBERS;
     } else if (arg == "--set-after") {
         count = LATER_NUMBERS;
-    } else if (arg == "--delay-writes-from") {
+    } else if (arg == "--delay-writes-from" || arg == "--silent-between") {
         count = 3;
     } else if (arg == "--silent-for" || arg == "--delay-writes" ||
                arg == "--refuse-write") {
@@ -217,6 +220,9 @@ bool apply(std::span<char*> args, std::size_t& index, SimBus& bus,
         bus.fault(unit, SimBus::Fault::SILENT);
         options.silent_for.push_back(
             SilentFor{.unit = unit, .left = values[1]});
+    } else if (arg == "--silent-between") {
+        options.silent_for.push_back(
+            SilentFor{.unit = unit, .left = values[2], .answered = values[1]});
     } else if (arg == "--close-after") {
         options.close_after = values[0];
     } else if (arg == "--hold-writes") {
@@ -363,6 +369,14 @@ std::size_t serve(std::vector<std::byte>& pending, SimBus& bus, int descriptor,
         // the next one on.
         for (SilentFor& silent : silent_for) {
             if (silent.unit != unit || silent.left == 0) {
+                continue;
+            }
+            if (silent.answered > 0) {
+                // Answered; silent from the next request on.
+                --silent.answered;
+                if (silent.answered == 0) {
+                    bus.fault(silent.unit, SimBus::Fault::SILENT);
+                }
                 continue;
             }
             --silent.left;
@@ -584,7 +598,7 @@ int main(int argc, char** argv) {
     if (args.size() < 2 || !parse(args.subspan(1), bus, options)) {
         say("usage: scada-driver-test-sim (--tcp | --pty) [--map U S F L] "
             "[--set U S A V] [--set-after U S A V N] [--silent U] "
-            "[--silent-for U N] "
+            "[--silent-for U N] [--silent-between U A N] "
             "[--close-after N] [--hold-writes U] [--target-silent-write U] "
             "[--unreachable-write U] [--delay-writes U MS] "
             "[--delay-writes-from U MS N] "

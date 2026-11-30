@@ -104,6 +104,10 @@ struct Rig {
         device.points.push_back(std::move(run));
         device.points.push_back(std::move(breaker));
         device.points.push_back(std::move(level));
+        // The polled points' requests, which a READ_NOW sends (D-183).
+        device.plan.requests = {Request{.points = {0}},
+                                Request{.first = 3, .points = {3}}};
+        device.plan.by_group = {{0, 1}};
         setpoint =
             CompiledOutput{.name = "pump.speed_cmd",
                            .point = 0,
@@ -225,8 +229,14 @@ TEST(CommandCheck, Check2AReadNowNeedsAReadablePoint) {
     level.output = nullptr;
     level.point = &rig.device.points[3];
     EXPECT_TRUE(check_request(read_now, level, rig.reads, NOW).order);
-    // The BOOL point is never polled: nothing to read.
+    // The BOOL point is read by no planned request: nothing a READ_NOW
+    // can send (8.14; the committee on 6b-3, Q1; D-183).
     level.point = &rig.device.points[1];
+    EXPECT_EQ(check_request(read_now, level, rig.reads, NOW).answer,
+              rejected(Reason::NOT_SUPPORTED));
+    // A point of another device is none of this one's.
+    const CompiledPoint stranger;
+    level.point = &stranger;
     EXPECT_EQ(check_request(read_now, level, rig.reads, NOW).answer,
               rejected(Reason::UNKNOWN_TARGET));
 }
@@ -1011,14 +1021,14 @@ TEST(CommandCheck, Check3AnUnknownOperationIsRefused) {
 TEST(CommandCheck, Check2AReadNowOfAWriteOnlyPointIsRefused) {
     Rig rig;
     CompiledPoint& level = rig.device.points[3];
-    level.access = Access::WO;  // polled, but not readable
+    level.access = Access::WO;  // planned, but not readable (8.14)
     CheckTarget target = rig.target(rig.setpoint);
     target.output = nullptr;
     target.point = &level;
     EXPECT_EQ(
         check_request(with(SCADA_OP_READ_NOW, 0, 0), target, rig.reads, NOW)
             .answer,
-        rejected(Reason::UNKNOWN_TARGET));
+        rejected(Reason::NOT_SUPPORTED));
 }
 
 // --- Check 4: the rate for AUTO and REMOTE (PR 193 M3) ----------------------

@@ -1,0 +1,436 @@
+// READ_NOW in the engine (driver interface contract 8.14; decision D-183;
+// the committee's rulings on 6b-3): the request it sends, its result, the
+// probe of a demoted device and its spacing per unit, and what it leaves
+// alone. Review by a person: command handling.
+
+#include "scada/driver/channel_engine.h"
+
+#include "channel_builder.h"
+#include "loopback.h"
+#include "scada/common/realtime.h"
+#include "scada/driver/command_check.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/failure.h"
+#include "scada/driver/plan.h"
+#include "scada/tag/scada_tag.h"
+#include "scada/tag/types.h"
+#include "sim_transport.h"
+#include "test_protocol.h"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace scada::driver::test {
+namespace {
+
+// NOLINTBEGIN(readability-magic-numbers,cppcoreguidelines-avoid-magic-numbers): the test data
+
+constexpr std::int64_t LATENCY = MILLISECOND;
+constexpr std::uint32_t NORMAL_GROUP = 1;  // 1 s
+
+// NOLINTBEGIN(misc-non-private-member-variables-in-classes): test rigs whose parts are their interface
+// The worker's side: the epochs it gives and every end it gets.
+struct Host final : OrderHost {
+    std::map<std::uint32_t, std::uint64_t> epochs;
+    std::vector<OrderEnd> ends;
+    std::vector<std::uint64_t> claims;
+    bool grant = true;
+
+    SCADA_RT [[nodiscard]] std::uint64_t epoch(
+        std::uint32_t device) const noexcept override {
+        const auto found = epochs.find(device);
+        return found == epochs.end() ? 0 : found->second;
+    }
+    SCADA_RT bool claim(std::uint64_t ticket) noexcept override {
+        claims.push_back(ticket);
+        return grant;
+    }
+    SCADA_RT void ended(const OrderEnd& end) noexcept override {
+        ends.push_back(end);
+    }
+};
+
+// `units` devices on TCP (unit ids 1 to `units`), each with one point at
+// register 0 in the normal group (1 s). Demotion after 3 failures, and a
+// back-off of 30 s, so that only a READ_NOW probes within a test.
+CompiledChannel channel_of(std::uint8_t units,
+                           std::uint32_t group = NORMAL_GROUP) {
+    std::vector<DeviceSpec> specs;
+    for (std::uint8_t unit = 1; unit <= units; ++unit) {
+        specs.push_back({.name = "d" + std::to_string(unit),
+                         .unit_id = unit,
+                         .points = adjacent(0, 1, group)});
+    }
+    CompiledChannel channel = make_channel(specs, ReadRules{.max_units = 64});
+    for (CompiledDevice& device : channel.devices) {
+        device.failure = FailureRules{.timeout_ns = 100 * MILLISECOND,
+                                      .retries = 2,
+                                      .demote_after = 3,
+                                      .backoff_ns = 30 * SECOND,
+                                      .backoff_max_ns = 30 * SECOND};
+    }
+    return channel;
+}
+
+struct Rig {
+    explicit Rig(CompiledChannel made, bool map_all = true)
+        : channel(std::move(made)) {
+        for (std::uint8_t unit = 1; map_all && unit <= channel.devices.size();
+             ++unit) {
+            bus.map(unit, 0, 0, 199);
+        }
+        engine.set_order_host(host);
+    }
+    // Runs until `end_ns` (monotonic).
+    void run_until(std::int64_t end_ns) {
+        (void)run_engine(engine, clock, end_ns);
+    }
+    void run_for(std::int64_t duration_ns) {
+        run_until(clock.monotonic_ns() + duration_ns);
+    }
+    // Every device RUNNING, its first poll answered.
+    void start() {
+        run_until(SECOND / 2);
+        for (std::uint32_t device = 0; device < channel.devices.size();
+             ++device) {
+            ASSERT_EQ(engine.failures().state(device), DeviceStatus::RUNNING);
+            host.epochs[device] = engine.failures().epoch(device);
+        }
+    }
+    [[nodiscard]] EngineOrder read_now(std::uint64_t ticket,
+                                       std::uint32_t device = 0,
+                                       std::uint32_t point = 0) const {
+        return EngineOrder{.ticket = ticket,
+                           .expiry_ns = clock.monotonic_ns() + 10 * SECOND,
+                           .epoch = host.epoch(device),
+                           .device = device,
+                           .point = point,
+                           .read_now = true};
+    }
+    // Requests to unit `unit` in the bus's log from position `from`.
+    [[nodiscard]] std::size_t requests_to(std::uint8_t unit,
+                                          std::size_t from = 0) const {
+        const auto log = std::span(bus.log()).subspan(from);
+        return static_cast<std::size_t>(std::count_if(
+            log.begin(), log.end(), [unit](const LoggedRequest& request) {
+                return request.unit_id == unit;
+            }));
+    }
+    [[nodiscard]] const OrderEnd& end() const { return host.ends.back(); }
+
+    CompiledChannel channel;
+    SimBus bus;
+    SimClock clock;
+    SimTransport transport{bus, clock, LATENCY};
+    RecordingTags tags;
+    TestProtocol protocol;
+    Host host;
+    ChannelEngine engine{channel, protocol, transport, clock, tags};
+};
+// NOLINTEND(misc-non-private-member-variables-in-classes)
+
+Answer of(std::uint8_t status, Reason reason) {
+    return Answer{.status = status, .reason = reason};
+}
+
+// Demotes device 0: unit 1 silent until three polls (with their retries)
+// failed. It stays silent.
+void demote(Rig& rig) {
+    rig.bus.fault(1, SimBus::Fault::SILENT);
+    for (int second = 0;
+         second < 10 && rig.engine.failures().state(0) != DeviceStatus::DEMOTED;
+         ++second) {
+        rig.run_for(SECOND);
+    }
+    ASSERT_EQ(rig.engine.failures().state(0), DeviceStatus::DEMOTED);
+    rig.host.epochs[0] = rig.engine.failures().epoch(0);
+}
+
+TEST(EngineReadNow, AReadNowReadsItsPointOnceAndIsAnsweredOk) {
+    Rig rig(channel_of(1));
+    rig.start();
+    rig.bus.set(1, 0, 0, 77);
+    const std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(rig.read_now(1));
+    rig.run_for(50 * MILLISECOND);  // before the next poll
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, Answer{});
+    EXPECT_TRUE(rig.end().sent);
+    EXPECT_EQ(rig.requests_to(1, from), 1U);
+    EXPECT_EQ(rig.tags.point(0, 0).value, 77);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
+}
+
+TEST(EngineReadNow, AReadNotAnsweredIsATimeOutAndIsNotRetried) {
+    // Q2: one attempt; it counts toward demotion.
+    Rig rig(channel_of(1));
+    rig.start();
+    rig.bus.fault(1, SimBus::Fault::SILENT);
+    const std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(rig.read_now(1));
+    rig.run_for(300 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE));
+    EXPECT_EQ(rig.requests_to(1, from), 1U);
+    EXPECT_EQ(rig.engine.failures().failures(0), 1U);
+}
+
+TEST(EngineReadNow, AReadNowTimeOutIsNotInTheRunOfTimeOuts) {
+    // The committee on 6b-3: never the run of consecutive time-outs (7.3).
+    // A run of 2 closes the connection; with no retries, a READ_NOW's
+    // time-out and then a poll's are a run of one, and it stays open.
+    CompiledChannel channel = channel_of(1, 2);  // slow group: 10 s
+    channel.connection.lost_after_timeouts = 2;
+    channel.devices[0].failure.retries = 0;
+    Rig rig(std::move(channel));
+    rig.start();
+    rig.bus.fault(1, SimBus::Fault::SILENT);
+    const int connects = rig.transport.connects();
+    rig.engine.add_order(rig.read_now(1));
+    rig.run_for(SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    const std::size_t from = rig.bus.log().size();
+    rig.run_for(10 * SECOND);  // the next poll, which times out
+    ASSERT_GE(rig.requests_to(1, from), 1U);
+    EXPECT_EQ(rig.transport.connects(), connects);
+}
+
+TEST(EngineReadNow, ABusyDeviceIsRejectedBusy) {
+    Rig rig(channel_of(1));
+    rig.start();
+    rig.bus.fault(1, SimBus::Fault::BUSY);
+    rig.engine.add_order(rig.read_now(1));
+    rig.run_for(50 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_REJECTED, Reason::BUSY));
+}
+
+TEST(EngineReadNow, ARequestWithASideEffectIsNeverSent) {
+    // B1: the planner may put a normal point into a request that reads a
+    // side-effect range (6.6). NOT_SUPPORTED, nothing sent.
+    CompiledChannel channel = channel_of(1);
+    for (Request& request : channel.devices[0].plan.requests) {
+        request.side_effect = true;
+    }
+    Rig rig(std::move(channel));
+    rig.run_until(SECOND / 2);
+    const std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(rig.read_now(1));
+    ASSERT_EQ(rig.host.ends.size(), 1U);  // at once
+    EXPECT_EQ(rig.end().answer,
+              of(SCADA_RESULT_REJECTED, Reason::NOT_SUPPORTED));
+    EXPECT_FALSE(rig.end().sent);
+    rig.run_for(50 * MILLISECOND);
+    EXPECT_EQ(rig.requests_to(1, from), 0U);
+}
+
+TEST(EngineReadNow, AnExclusiveOrChainedRequestIsNeverSent) {
+    // B1 and B2: never half a chain, never an exclusive range.
+    for (const bool chained : {true, false}) {
+        CompiledChannel channel = channel_of(1);
+        for (Request& request : channel.devices[0].plan.requests) {
+            (chained ? request.chained : request.exclusive) = true;
+        }
+        Rig rig(std::move(channel));
+        rig.engine.add_order(rig.read_now(1));
+        ASSERT_EQ(rig.host.ends.size(), 1U);
+        EXPECT_EQ(rig.end().answer,
+                  of(SCADA_RESULT_REJECTED, Reason::NOT_SUPPORTED))
+            << chained;
+    }
+}
+
+TEST(EngineReadNow, AWriteOnlyPointIsNotRead) {
+    CompiledChannel channel = channel_of(1);
+    channel.devices[0].points[0].access = Access::WO;
+    Rig rig(std::move(channel));
+    rig.engine.add_order(rig.read_now(1));
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer,
+              of(SCADA_RESULT_REJECTED, Reason::NOT_SUPPORTED));
+}
+
+TEST(EngineReadNow, OneReadNowOfAPointAtATime) {
+    // The committee on 6b-3 (starvation): a further one is BUSY.
+    Rig rig(channel_of(1));
+    rig.start();
+    rig.engine.add_order(rig.read_now(1));
+    rig.engine.add_order(rig.read_now(2));
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().ticket, 2U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_REJECTED, Reason::BUSY));
+    rig.run_for(50 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 2U);
+    EXPECT_EQ(rig.end().ticket, 1U);
+    EXPECT_EQ(rig.end().answer, Answer{});
+}
+
+TEST(EngineReadNow, ADeviceWhoseEpochMovedIsNotRead) {
+    // The gate: RUNNING with the epoch check 8 read, or refused.
+    Rig rig(channel_of(1));
+    rig.start();
+    EngineOrder order = rig.read_now(1);
+    order.epoch += 1;
+    const std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(order);
+    rig.run_for(50 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer,
+              of(SCADA_RESULT_REJECTED, Reason::DEVICE_UNAVAILABLE));
+    EXPECT_FALSE(rig.end().sent);
+    EXPECT_EQ(rig.requests_to(1, from), 0U);
+}
+
+TEST(EngineReadNow, AReadNowProbesADemotedDeviceAndRecoversIt) {
+    // 8.14: sent at once with the probe's time-out; a valid answer
+    // recovers the device, long before its 30 s back-off.
+    Rig rig(channel_of(1));
+    rig.start();
+    demote(rig);
+    rig.bus.fault(1, SimBus::Fault::NONE);
+    rig.engine.add_order(rig.read_now(1));
+    rig.run_for(50 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, Answer{});
+    EXPECT_NE(rig.engine.failures().state(0), DeviceStatus::DEMOTED);
+}
+
+TEST(EngineReadNow, OneProbeOfAUnitIn10Seconds) {
+    // 8.14, per physical unit, from the send: a further one is BUSY with
+    // nothing sent; after 10 s one is sent again.
+    Rig rig(channel_of(1));
+    rig.start();
+    demote(rig);
+    rig.engine.add_order(rig.read_now(1));
+    rig.run_for(SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE));
+    const std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(rig.read_now(2));
+    rig.run_for(50 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 2U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_REJECTED, Reason::BUSY));
+    EXPECT_EQ(rig.requests_to(1, from), 0U);
+    rig.run_for(9 * SECOND);
+    rig.engine.add_order(rig.read_now(3));
+    rig.run_for(SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 3U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE));
+}
+
+TEST(EngineReadNow, TheProbeSpacingIsPerUnit) {
+    // Two devices of one unit (3.4): a probe of one holds the other.
+    CompiledChannel channel = channel_of(1);
+    CompiledChannel twins = make_channel(
+        {{.name = "d1", .unit_id = 1, .points = adjacent(0, 1, NORMAL_GROUP)},
+         {.name = "d2", .unit_id = 1, .points = adjacent(1, 1, NORMAL_GROUP)}},
+        ReadRules{.max_units = 64});
+    for (CompiledDevice& device : twins.devices) {
+        device.failure = channel.devices[0].failure;
+    }
+    channel = std::move(twins);
+    channel.devices[0].unit = 7;
+    channel.devices[1].unit = 7;
+    Rig rig(std::move(channel));
+    rig.start();
+    demote(rig);
+    ASSERT_EQ(rig.engine.failures().state(1), DeviceStatus::DEMOTED);
+    rig.host.epochs[1] = rig.engine.failures().epoch(1);
+    rig.engine.add_order(rig.read_now(1, 0));
+    rig.run_for(SECOND);
+    rig.engine.add_order(rig.read_now(2, 1));
+    rig.run_for(50 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 2U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_REJECTED, Reason::BUSY));
+}
+
+TEST(EngineReadNow, ASplitRequestIsReadByTheSplitFormOfThePoint) {
+    // 6.3: points 0 and 1 in one request, register 1 not on the device.
+    // The polls split it; a READ_NOW of point 0 then sends its split form
+    // alone, and one of point 1 finds it ABSENT and answers OK with
+    // nothing sent (the tag says which).
+    CompiledChannel channel = make_channel(
+        {{.name = "d1", .unit_id = 1, .points = adjacent(0, 2, NORMAL_GROUP)}},
+        ReadRules{.max_units = 64});
+    channel.devices[0].failure = channel_of(1).devices[0].failure;
+    Rig rig(std::move(channel), false);
+    rig.bus.map(1, 0, 0, 0);
+    rig.start();
+    ASSERT_EQ(rig.tags.point(0, 1).quality, tag::Quality::BAD);  // ABSENT
+    rig.bus.set(1, 0, 0, 33);
+    std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(rig.read_now(1, 0, 0));
+    rig.run_for(50 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, Answer{});
+    ASSERT_EQ(rig.requests_to(1, from), 1U);
+    EXPECT_EQ(rig.bus.log().back().count, 1U);
+    EXPECT_EQ(rig.tags.point(0, 0).value, 33);
+    from = rig.bus.log().size();
+    rig.engine.add_order(rig.read_now(2, 0, 1));
+    rig.run_for(50 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 2U);
+    EXPECT_EQ(rig.end().answer, Answer{});
+    EXPECT_EQ(rig.requests_to(1, from), 0U);
+}
+
+TEST(EngineReadNow, AReadNowWithNoConnectionIsCommFailAtItsExpiry) {
+    // The committee on 6b-3: not connected is REJECTED COMM_FAIL, not
+    // TIMEOUT, and nothing is sent.
+    Rig rig(channel_of(1));
+    rig.start();
+    rig.transport.refuse_connects(1000, MILLISECOND);
+    rig.transport.close_by_peer();
+    rig.run_for(10 * MILLISECOND);
+    ASSERT_FALSE(rig.engine.connected());
+    EngineOrder order = rig.read_now(1);
+    order.expiry_ns = rig.clock.monotonic_ns() + SECOND;
+    const std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(order);
+    rig.run_for(2 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_REJECTED, Reason::COMM_FAIL));
+    EXPECT_FALSE(rig.end().sent);
+    EXPECT_EQ(rig.requests_to(1, from), 0U);
+}
+
+TEST(EngineReadNow, AnOrderTheStopTookIsNeverSent) {
+    Rig rig(channel_of(1));
+    rig.start();
+    rig.host.grant = false;  // the stop claimed it first
+    const std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(rig.read_now(1));
+    rig.run_for(50 * MILLISECOND);
+    EXPECT_TRUE(rig.host.ends.empty());
+    EXPECT_EQ(rig.requests_to(1, from), 0U);
+}
+
+TEST(EngineReadNow, PollsKeepTheirPeriodUnderSteadyReadNows) {
+    // The committee on 6b-3 (starvation): unit 2's point polled every
+    // 200 ms while unit 1's point is read now every 20 ms for 4 s.
+    Rig rig(make_channel(
+        {{.name = "d1", .unit_id = 1, .points = adjacent(0, 1, NORMAL_GROUP)},
+         {.name = "d2", .unit_id = 2, .points = adjacent(0, 1, 0)}},
+        ReadRules{.max_units = 64}));
+    rig.start();
+    const std::size_t from = rig.bus.log().size();
+    for (std::uint64_t ticket = 1; ticket <= 200; ++ticket) {
+        rig.engine.add_order(rig.read_now(ticket));
+        rig.run_for(20 * MILLISECOND);
+    }
+    EXPECT_GE(rig.requests_to(2, from), 19U);
+    EXPECT_GE(rig.requests_to(1, from), 150U);
+}
+
+// NOLINTEND(readability-magic-numbers,cppcoreguidelines-avoid-magic-numbers)
+
+}  // namespace
+}  // namespace scada::driver::test

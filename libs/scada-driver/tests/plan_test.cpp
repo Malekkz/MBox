@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <optional>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -70,6 +71,33 @@ void expect_refused(const std::vector<PlanPoint>& points,
     ReadPlan plan;
     EXPECT_EQ(plan_blocks(points, rules, groups, plan).code(),
               StatusCode::INVALID_ARGUMENT);
+}
+
+TEST(Plan, AReadNowSendsAPlannedRequestThatChangesNothing) {
+    // 8.14 (the committee on 6b-3, B1 and B2; D-183): the first planned
+    // request that reads the point, with no side effect, no exclusive
+    // range, and outside every chain; never a split form.
+    ReadPlan plan;
+    plan.requests = {Request{.points = {0, 1}, .side_effect = true},
+                     Request{.points = {1}},
+                     Request{.points = {2}, .chained = true},
+                     Request{.points = {3}},
+                     Request{.points = {4}, .exclusive = true},
+                     Request{.points = {5, 6}, .split = {6, 7}},
+                     Request{.points = {5}},
+                     Request{.points = {6}}};
+    plan.by_group = {{0, 1, 2, 3, 4, 5}};
+    EXPECT_EQ(read_now_request(plan, 0), std::nullopt);  // a side effect
+    EXPECT_EQ(read_now_request(plan, 1), std::optional<std::uint32_t>{1});
+    EXPECT_EQ(read_now_request(plan, 2), std::nullopt);  // chained
+    EXPECT_EQ(read_now_request(plan, 3), std::nullopt);  // a chain's last
+    EXPECT_EQ(read_now_request(plan, 4), std::nullopt);  // exclusive
+    EXPECT_EQ(read_now_request(plan, 5), std::optional<std::uint32_t>{5});
+    EXPECT_EQ(read_now_request(plan, 9), std::nullopt);  // read by none
+    EXPECT_TRUE(in_chain(plan, 2));
+    EXPECT_TRUE(in_chain(plan, 3));
+    EXPECT_FALSE(in_chain(plan, 1));
+    EXPECT_FALSE(in_chain(plan, 99));
 }
 
 TEST(Plan, AdjacentPointsAreOneRequestUpToTheLargest) {
