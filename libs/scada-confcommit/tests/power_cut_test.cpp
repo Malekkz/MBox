@@ -260,8 +260,12 @@ void expect_whole_after_cut(std::size_t steps, bool full) {
     ASSERT_TRUE(next.ok());
     ASSERT_TRUE(recover(next.store(), next.lock(), NOW_MS, owner()).ok());
     // The store takes the next commit, once an apply that `active` reached
-    // has its result (`--observe`, 13.5).
+    // has its result (`--observe`, 13.5); the sweep without a full history
+    // checks that, at a quarter of the cost.
     const VersionNumber active = expect_whole(next.store(), root);
+    if (full) {
+        return;
+    }
     const Result<CommitOutcome> committed =
         commit(next.store(), next.lock(), sample_request(HASH_B), owner());
     if (active == 2) {
@@ -271,15 +275,12 @@ void expect_whole_after_cut(std::size_t steps, bool full) {
     }
 }
 
-// The cuts to try in a commit of version 2: every step, or with a full
-// history the steps from the rotation to the sync after the new history
-// line (each of them reads 4 MiB: the rest is the sweep above).
-struct Cuts {
-    std::size_t first = 0;
-    std::size_t last = 0;
-};
-
-Cuts commit_cuts(bool full) {
+// The cuts to try in a commit of version 2, as numbers of calls made:
+// every one; or, with a full history, the four states a rotation can leave
+// on disk (before the rename, after it, the new file made, the line written).
+// A cut after a sync, owner or mode call leaves the same files as the cut
+// before it, and each of these cuts reads 4 MiB several times.
+std::vector<std::size_t> commit_cuts(bool full) {
     std::optional<test::TempDirectory> temp =
         test::TempDirectory::create("scada-confcommit-count-");
     if (!temp.has_value()) {
@@ -299,34 +300,41 @@ Cuts commit_cuts(bool full) {
              .ok()) {
         return {};
     }
+    std::vector<std::size_t> cuts;
     if (!full) {
-        return {0, ops.steps()};
+        for (std::size_t steps = 0; steps <= ops.steps(); ++steps) {
+            cuts.push_back(steps);
+        }
+        return cuts;
     }
     const std::vector<std::string>& calls = ops.calls();
     const auto rotated = std::ranges::find(calls, "rename history history.1");
-    const auto synced = std::ranges::find(rotated, calls.end(), "sync history");
-    EXPECT_NE(synced, calls.end()) << "the history was not rotated";
-    if (synced == calls.end()) {
+    const auto opened_file =
+        std::ranges::find(rotated, calls.end(), "open_append history");
+    const auto written = std::ranges::find(opened_file, calls.end(), "write");
+    EXPECT_NE(written, calls.end()) << "the history was not rotated";
+    if (written == calls.end()) {
         return {};
     }
-    // Up to the cut after the root's sync that follows the line's.
-    const auto after = synced - calls.begin() + 2;
-    return {static_cast<std::size_t>(rotated - calls.begin()),
-            static_cast<std::size_t>(after)};
+    for (const auto call :
+         {rotated, rotated + 1, opened_file + 1, written + 1}) {
+        cuts.push_back(static_cast<std::size_t>(call - calls.begin()));
+    }
+    return cuts;
 }
 
 TEST(PowerCut, EveryStepOfACommitLeavesAWholeStore) {
-    const Cuts cuts = commit_cuts(false);
-    ASSERT_GT(cuts.last, 0U);
-    for (std::size_t steps = cuts.first; steps <= cuts.last; ++steps) {
+    const std::vector<std::size_t> cuts = commit_cuts(false);
+    ASSERT_FALSE(cuts.empty());
+    for (const std::size_t steps : cuts) {
         expect_whole_after_cut(steps, false);
     }
 }
 
-TEST(PowerCut, EveryStepOfAHistoryRotationLeavesAWholeStore) {
-    const Cuts cuts = commit_cuts(true);
-    ASSERT_GT(cuts.last, 0U);
-    for (std::size_t steps = cuts.first; steps <= cuts.last; ++steps) {
+TEST(PowerCut, EveryStateOfAHistoryRotationLeavesAWholeStore) {
+    const std::vector<std::size_t> cuts = commit_cuts(true);
+    ASSERT_FALSE(cuts.empty());
+    for (const std::size_t steps : cuts) {
         expect_whole_after_cut(steps, true);
     }
 }
