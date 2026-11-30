@@ -66,7 +66,8 @@ private:
     std::vector<std::string> second_extra_;  // after d2's output
     // The driver's command line of the last `run`.
     std::vector<std::string> last_args_;
-    bool identified_ = false;  // d1 has `identify`
+    bool identified_ = false;                // d1 has `identify`
+    std::vector<std::string> extra_points_;  // tags of d1's further points
 
 protected:
     // The next `run` has d2 too, on line1, with `extra` after its output
@@ -89,6 +90,19 @@ protected:
     // The next `run`'s d1 has an identity check (its `device_extra`): the
     // tag set lists its identity tags (11.1).
     void with_identity() { identified_ = true; }
+    // The next `run`'s d1 has the further points `names` (tags d1.<name>),
+    // which its `device_extra` declares.
+    void with_points(std::vector<std::string> names) {
+        extra_points_ = std::move(names);
+    }
+    // The tags of d1's points: d1.v and those of `with_points`.
+    [[nodiscard]] std::vector<std::string> d1_points() const {
+        std::vector<std::string> points{"d1.v"};
+        for (const std::string& name : extra_points_) {
+            points.push_back("d1." + name);
+        }
+        return points;
+    }
     [[nodiscard]] const std::vector<std::string>& last_args() const {
         return last_args_;
     }
@@ -109,7 +123,7 @@ protected:
         const std::vector<std::string>& device_extra = {}) {
         std::vector<std::pair<std::string, std::string>> own{
             {"out1.mode", "int64"}, {"area.panel", "bool"}};
-        std::vector<std::string> points{"d1.v"};
+        std::vector<std::string> points = d1_points();
         std::vector<std::string> sim_args{"--set", "1", "0", "0", "5"};
         std::vector<std::string> second;
         if (second_device_) {
@@ -1178,6 +1192,94 @@ TEST_F(Commands, AReadNowProbeOfASwappedDeviceFindsTheMismatchAtOnce) {
     EXPECT_TRUE(answered(requester, read_now(requester.handle("d1.v")),
                          SCADA_RESULT_OK, 0));
     EXPECT_TRUE(mismatched_keeping(5)) << running->driver.err();
+    EXPECT_TRUE(stops_cleanly(running->driver));
+}
+
+// The time of the first `request T 1 FIRST` line at or after `from` in
+// the simulator's output, and where it ends; -1 when there is none.
+std::pair<std::int64_t, std::size_t> request_at(const std::string& out,
+                                                std::uint32_t first,
+                                                std::size_t from = 0) {
+    const std::string tail = " 1 " + std::to_string(first) + "\n";
+    for (std::size_t at = out.find("request ", from); at != std::string::npos;
+         at = out.find("request ", at + 1)) {
+        const std::size_t end = out.find('\n', at);
+        if (end == std::string::npos) {
+            break;
+        }
+        const std::string line = out.substr(at, end + 1 - at);
+        if (line.size() > tail.size() &&
+            line.compare(line.size() - tail.size(), tail.size(), tail) == 0) {
+            return {std::stoll(line.substr(std::string("request ").size())),
+                    end};
+        }
+    }
+    return {-1, std::string::npos};
+}
+
+// The first read of register 20 after `from` in the simulator's output
+// came at least `low` and less than `high` ns after the write of register
+// 10.
+::testing::AssertionResult read_back_between(const std::string& out,
+                                             std::size_t from, std::int64_t low,
+                                             std::int64_t high) {
+    const std::int64_t written = request_at(out, 10).first;
+    const std::int64_t read = request_at(out, 20, from).first;
+    if (written < 0 || read < 0 || read - written < low ||
+        read - written >= high) {
+        return ::testing::AssertionFailure()
+               << "written " << written << ", read " << read << ": " << out;
+    }
+    return ::testing::AssertionSuccess();
+}
+
+TEST_F(Commands, AWriteOnlyTargetShowsTheValueWrittenUncertain) {
+    // 8.10 (D-183): d1.w is write-only, never polled. After the OK its tag
+    // holds the value written, UNCERTAIN with LOCAL_TIME: never GOOD.
+    with_points({"w"});
+    std::optional<Running> running =
+        run({"--wo"}, {}, RESULTS, "1000", {}, {"--point", "w", "10", "0"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    Requester& requester = *running->requester;
+    EXPECT_TRUE(answered(requester, direct(requester.handle("d1.w"), 42),
+                         SCADA_RESULT_OK, 0));
+    EXPECT_TRUE(eventually(handle("d1.w"), [](const scada_value& value) {
+        return std::bit_cast<std::int64_t>(value.value) == 42 &&
+               value.quality == SCADA_QUALITY_UNCERTAIN &&
+               (value.quality_flags & SCADA_FLAG_LOCAL_TIME) != 0;
+    }));
+    EXPECT_EQ(request_at(running->sim.out(), 10).first, -1)
+        << "a wo point is never read: " << running->sim.out();
+    EXPECT_TRUE(stops_cleanly(running->driver));
+}
+
+TEST_F(Commands, TheFeedbackIsReadBackSettleAfterTheWrite) {
+    // 8.10 (D-183): d1.f, in the 10 s group, is the feedback of the output
+    // on d1.w; it is read once 300 ms after the write's OK, before its next
+    // poll.
+    with_points({"f", "w"});
+    std::optional<Running> running =
+        run({"--wo", "--feedback", "1", "--settle-ms", "300"}, {}, RESULTS,
+            "1000", {"--set", "1", "0", "20", "7"},
+            {"--point", "f", "20", "2", "--point", "w", "10", "0"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    Requester& requester = *running->requester;
+    ASSERT_TRUE(says(running->sim, "request "));
+    const std::size_t polled = request_at(running->sim.out(), 20).second;
+    ASSERT_NE(polled, std::string::npos) << running->sim.out();  // its poll
+    EXPECT_TRUE(answered(requester, direct(requester.handle("d1.w"), 42),
+                         SCADA_RESULT_OK, 0));
+    EXPECT_TRUE(running->sim.wait_for_output(
+        [polled](std::string_view out) {
+            return request_at(std::string(out), 20, polled).first >= 0;
+        },
+        WAIT_LIMIT));
+    EXPECT_TRUE(read_back_between(running->sim.out(), polled, 300'000'000,
+                                  5'000'000'000));  // not the next poll
     EXPECT_TRUE(stops_cleanly(running->driver));
 }
 

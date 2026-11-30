@@ -122,7 +122,8 @@ constexpr std::string_view USAGE =
     "             [--output NAME KIND [--write-list N] [--sbo] [--on-only]\n"
     "                [--min N] [--max N]\n"
     "                [--rate N] [--local-panel TAG] [--panel-active 0|1]\n"
-    "                [--write-min-interval-ms N] [--write-max-per-day N]]...\n"
+    "                [--write-min-interval-ms N] [--write-max-per-day N]\n"
+    "                [--wo] [--feedback POINT]... [--settle-ms N]]...\n"
     "           )... )...\n"
     "       scada-drv-test --help\n"
     "\n"
@@ -159,7 +160,12 @@ constexpr std::string_view USAGE =
     "--local-panel (the panel input of local_blocks_auto) and\n"
     "--panel-active (the value that input reads in local, by default 1)\n"
     "set its keys, and the --write-* options its target's write_limits\n"
-    "(--write-max-per-day at most 100000).\n"
+    "(--write-max-per-day at most 100000). --wo makes the target write-only:\n"
+    "never polled, its tag the value last written, UNCERTAIN with\n"
+    "LOCAL_TIME, on OK. --feedback (at most twice) names a point of the\n"
+    "device (its index among the device's points so far) as the output's\n"
+    "feedback, read back --settle-ms (by default 0) after an OK, PARTIAL or\n"
+    "TIMEOUT write.\n"
     "Every number is unsigned.\n"
     "Exit status: 0 stopped, 1 failed, 2 usage, 3 thread check, 4 stall.\n";
 
@@ -560,6 +566,9 @@ private:
     // The keys of the device's last output, and the write limits of its
     // target.
     bool output_option(std::string_view arg, CompiledDevice& device) {
+        if (arg == "--wo" || arg == "--feedback" || arg == "--settle-ms") {
+            return read_back_option(arg, device);
+        }
         CompiledOutput& last = device.outputs.back();
         CompiledPoint& target = device.points.at(last.point);
         std::int64_t number = 0;
@@ -629,6 +638,31 @@ private:
                         std::uint64_t{MAX_WRITES_PER_DAY});
         }
         return false;
+    }
+
+    // What follows a write of the device's last output (8.10; D-183): a
+    // write-only target, never polled; a feedback point of the device (its
+    // index among the device's points so far, at most two); the settle
+    // time of its read-back.
+    bool read_back_option(std::string_view arg, CompiledDevice& device) {
+        CompiledOutput& last = device.outputs.back();
+        if (arg == "--wo") {
+            CompiledPoint& target = device.points.at(last.point);
+            target.access = Access::WO;
+            target.poll_group = std::nullopt;
+            return true;
+        }
+        if (arg == "--settle-ms") {
+            return millis(last.settle_ns);
+        }
+        std::uint32_t point = 0;
+        if (!take(point, MAX_REGISTER) || point >= device.points.size() ||
+            last.feedback_count >= last.feedback_points.size()) {
+            return false;
+        }
+        *std::next(last.feedback_points.begin(), last.feedback_count) = point;
+        ++last.feedback_count;
+        return true;
     }
 
     // `--identify-equals POINT VALUE` and `--restart-decreases POINT`, on a
