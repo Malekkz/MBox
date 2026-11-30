@@ -1,0 +1,1 @@
+{"format":"scada-conf-lock","format_version":"1","pid":"4242","command":"scadactl config commit"}

@@ -1,0 +1,2 @@
+{"format":"scada-conf-history","format_version":"1","entry":"started","version":"4","parent":"3","author_uid":"1000","author_name":"op.one","time_ms":"1764460900000","comment":"roll back \"x\"","kind":"reload","not_installed":["hist"],"warnings":["CW-721 at devices/meter.yaml:4:3: hold written"],"warnings_omitted":"0","origin":"rollback","rollback_of":"2"}
+{"format":"scada-conf-history","format_v

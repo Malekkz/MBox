@@ -1,0 +1,14 @@
+{
+"format":"scada-conf-apply",
+"format_version":"1",
+"version":"3",
+"previous":"2",
+"kind":"restart",
+"not_installed":[],
+"state":"started",
+"started_ms":"1764460800000",
+"finished_ms":null,
+"revert_to":null,
+"after_restart":"yes",
+"reports":{}
+}
