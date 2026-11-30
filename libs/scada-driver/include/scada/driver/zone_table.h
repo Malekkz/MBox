@@ -52,7 +52,9 @@ public:
     // named by the environment variable TZDIR, else the one the build set
     // (CMake option SCADA_ZONEINFO_DIR). Reads a file and allocates. Fails
     // with INVALID_ARGUMENT for a name that is not a zone name, NOT_FOUND
-    // for a zone without a file, and as `from_tzif` for its bytes.
+    // for a zone without a file, UNAVAILABLE when renames elsewhere kept
+    // interrupting the lookup of its file (trying again later may work,
+    // #216), and as `from_tzif` for its bytes.
     [[nodiscard]] static Result<ZoneTable> build(
         std::string_view zone_name) noexcept;
 
