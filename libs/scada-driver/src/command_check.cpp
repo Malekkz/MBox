@@ -3,7 +3,6 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/identity.h"
-#include "scada/driver/plan.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/tag_value.h"
 #include "scada/driver/write_conversion.h"
@@ -15,7 +14,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
 #include <optional>
 #include <vector>
 

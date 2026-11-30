@@ -140,7 +140,7 @@ constexpr std::string_view USAGE =
     "--source takes write requests from cmd.test.S and answers them in\n"
     "result.test.S (a source of CS 12.3: cmd, or a task's short name); a\n"
     "request that passes the checks is executed and its result answered;\n"
-    "a READ_NOW is answered REJECTED NOT_SUPPORTED until slice 6b-3.\n"
+    "a READ_NOW reads its point once, and probes a demoted device.\n"
     "--max-pending-writes sets the orders a channel holds (1 to 256, by\n"
     "default 16).\n"
     "--substitute writes VALUE, UNCERTAIN with SUBSTITUTED, when the point\n"

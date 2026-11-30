@@ -4,6 +4,7 @@
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/identity.h"
+#include "scada/driver/plan.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/scada_tag.h"
