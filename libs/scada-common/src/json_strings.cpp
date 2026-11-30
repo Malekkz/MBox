@@ -37,6 +37,8 @@ constexpr std::string_view HEX_DIGITS = "0123456789abcdef";
 // The first byte that a string may hold raw (RFC 8259: U+0000 to U+001F
 // are escaped).
 constexpr std::uint8_t FIRST_RAW_BYTE = 0x20U;
+// The first lead byte of a sequence of two or more bytes.
+constexpr std::uint8_t UTF8_FIRST_MULTIBYTE = 0x80U;
 
 // UTF-16 surrogates, for `\u` escapes.
 constexpr std::uint32_t HIGH_SURROGATE_FIRST = 0xD800U;
@@ -167,6 +169,12 @@ void append_utf8(std::string& out, std::uint32_t code_point) {
 bool valid_text(std::string_view text) noexcept {
     std::size_t position = 0;
     while (position < text.size()) {
+        // Most text is ASCII: a byte from 0x01 to 0x7F is a whole character.
+        const std::uint8_t lead = byte_at(text, position);
+        if (lead != 0 && lead < UTF8_FIRST_MULTIBYTE) {
+            ++position;
+            continue;
+        }
         const std::size_t length = utf8_length(text, position);
         if (length == 0) {
             return false;
@@ -520,46 +528,75 @@ bool Writer::before_value() {
     return true;
 }
 
-void Writer::write_text(std::string_view text) {
-    if (!valid_text(text)) {
-        fail(WRITER_TEXT);
-        return;
-    }
-    out_.push_back('"');
-    for (const char character : text) {
-        const auto byte = static_cast<std::uint8_t>(character);
-        switch (character) {
-            case '"':
-                out_.append("\\\"");
-                break;
-            case '\\':
-                out_.append("\\\\");
-                break;
-            case '\b':
-                out_.append("\\b");
-                break;
-            case '\f':
-                out_.append("\\f");
-                break;
-            case '\n':
-                out_.append("\\n");
-                break;
-            case '\r':
-                out_.append("\\r");
-                break;
-            case '\t':
-                out_.append("\\t");
-                break;
-            default:
-                if (byte < FIRST_RAW_BYTE) {
-                    out_.append("\\u00");
-                    out_.push_back(HEX_DIGITS.at(byte >> NIBBLE_BITS));
-                    out_.push_back(HEX_DIGITS.at(byte & NIBBLE_MASK));
-                } else {
-                    out_.push_back(character);
-                }
+// Writes the escape of `character`, one that write_text cannot copy.
+void Writer::write_escape(char character) {
+    switch (character) {
+        case '"':
+            out_.append("\\\"");
+            break;
+        case '\\':
+            out_.append("\\\\");
+            break;
+        case '\b':
+            out_.append("\\b");
+            break;
+        case '\f':
+            out_.append("\\f");
+            break;
+        case '\n':
+            out_.append("\\n");
+            break;
+        case '\r':
+            out_.append("\\r");
+            break;
+        case '\t':
+            out_.append("\\t");
+            break;
+        default: {
+            const auto byte = static_cast<std::uint8_t>(character);
+            out_.append("\\u00");
+            out_.push_back(HEX_DIGITS.at(byte >> NIBBLE_BITS));
+            out_.push_back(HEX_DIGITS.at(byte & NIBBLE_MASK));
         }
     }
+}
+
+void Writer::write_text(std::string_view text) {
+    // One pass: the bytes that need no escape are copied a run index a time,
+    // a multi-byte sequence is checked where it starts, and text outside
+    // the subset (U+0000, ill-formed UTF-8) leaves nothing written.
+    const std::size_t start = out_.size();
+    out_.push_back('"');
+    std::size_t run = 0;
+    std::size_t index = 0;
+    while (index < text.size()) {
+        const char character = text[index];
+        const auto byte = static_cast<std::uint8_t>(character);
+        if (byte >= UTF8_FIRST_MULTIBYTE) {
+            const std::size_t length = utf8_length(text, index);
+            if (length == 0) {
+                out_.resize(start);
+                fail(WRITER_TEXT);
+                return;
+            }
+            index += length;
+            continue;
+        }
+        if (byte >= FIRST_RAW_BYTE && character != '"' && character != '\\') {
+            ++index;
+            continue;
+        }
+        if (byte == 0) {
+            out_.resize(start);
+            fail(WRITER_TEXT);
+            return;
+        }
+        out_.append(text.substr(run, index - run));
+        write_escape(character);
+        ++index;
+        run = index;
+    }
+    out_.append(text.substr(run));
     out_.push_back('"');
 }
 

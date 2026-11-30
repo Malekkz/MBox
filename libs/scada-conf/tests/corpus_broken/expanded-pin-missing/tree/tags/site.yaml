@@ -1,0 +1,3 @@
+tags:
+  - { name: v.a, type: internal, value_type: bool, task: normal }
+  - { name: v.b, type: internal, value_type: bool, task: pressure_control }

@@ -1,0 +1,177 @@
+#ifndef SCADA_CONF_EXPANDED_CONFIG_H
+#define SCADA_CONF_EXPANDED_CONFIG_H
+
+// The expanded file `expanded/<process>.json` of a committed version: the
+// interface between `scada-conf` and the drivers and `scada-io`
+// (configuration schemas contract 13.3; decision D-192). This type writes it
+// and reads it, and nothing else does.
+//
+// What a process gets: the channels of its protocol as stage 4 expanded
+// them, and the outputs whose target is a point of those channels, each
+// with its fail-safe actions as written or by their defaults. Every node
+// keeps the text, style, type, file, line and column it had in the tree, and
+// the device instance it belongs to, so that a driver places a diagnostic
+// exactly as validation does (`expanded_diagnostic`).
+
+#include "scada/common/result.h"
+#include "scada/conf/expand.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace scada::conf {
+
+inline constexpr std::string_view EXPANDED_FORMAT = "scada-expanded";
+// The format this version writes, and the oldest it reads (13.3: its own and
+// the one before; 1 is the first).
+inline constexpr std::string_view EXPANDED_FORMAT_VERSION = "1";
+// The `writer` of the files this build writes: `scada-conf <version>`.
+extern const std::string_view EXPANDED_WRITER;
+
+// The limits of an expanded file (13.3), checked by the loader before the
+// work they bound and by `scada-conf` on the file it writes (CF-1016).
+//
+// A node is a node of the configuration: a map, a sequence, a scalar or a
+// key, as in a Document. The JSON that encodes a node, the header and the
+// fail-safe table are not nodes; the header's tables have their own bounds
+// (`files`, `instances`, `outputs`), and no count of the header reserves
+// more than the file's size allows.
+// Every node of a file is a node of the expanded tree (at most 4,000,000,
+// D-114) or of an outputs file (at most 4,000,000 with the tree, 1.3), so a
+// tree that 1.3 accepts never passes `nodes`. The schemas bound a point to
+// 12 levels in the file, so neither does it pass `depth` (D-192).
+inline constexpr std::size_t EXPANDED_MAX_BYTES = std::size_t{64} << 20U;
+inline constexpr std::size_t EXPANDED_MAX_NODES = 8'000'000;
+inline constexpr std::size_t EXPANDED_MAX_DEPTH = 32;
+inline constexpr std::size_t EXPANDED_MAX_SCALAR_BYTES = std::size_t{64} << 10U;
+inline constexpr std::size_t EXPANDED_MAX_KEY_BYTES = 64;
+inline constexpr std::size_t EXPANDED_MAX_FILES = 20'000;
+inline constexpr std::size_t EXPANDED_MAX_INSTANCES = 10'000;
+inline constexpr std::size_t EXPANDED_MAX_OUTPUTS = 250'000;
+
+struct ExpandedFileLimits {
+    std::size_t bytes = EXPANDED_MAX_BYTES;
+    std::size_t nodes = EXPANDED_MAX_NODES;
+    // Collections open at once, the root collection counted as 1.
+    std::size_t depth = EXPANDED_MAX_DEPTH;
+    // A scalar's text and a key, in bytes (1.3).
+    std::size_t scalar_bytes = EXPANDED_MAX_SCALAR_BYTES;
+    std::size_t key_bytes = EXPANDED_MAX_KEY_BYTES;
+    // The names in the file table: the files of a tree (1.3).
+    std::size_t files = EXPANDED_MAX_FILES;
+    // The device instances: the devices of a unit (`limits.max_devices`,
+    // at most 10,000, CF-1002).
+    std::size_t instances = EXPANDED_MAX_INSTANCES;
+    // The outputs, and with them the fail-safe table: each output has at
+    // least four tags (`.mode`, `.status`, `.req_manual`, `.req_auto`;
+    // 12.5) within `limits.max_tags`, at most 1,000,000.
+    std::size_t outputs = EXPANDED_MAX_OUTPUTS;
+};
+
+// What an output's target writer does on an orderly stop, on control lost
+// and on a generation change (7.4), and how it repeats a fail-safe write
+// (7.2), each as written or by its default (`fail_safe_actions`, ruling
+// O-12; one place for every default). `output` is the output's `name`, so
+// that an entry cannot be taken for another output's.
+// `control_loss_after` is the delay of `on_control_loss`: a duration from
+// 0s to 10m, given for `safe` and `release`, empty or given for `hold`.
+// `release` is for a setpoint only. `failsafe_retry` is a duration from 1s
+// to 60s, `failsafe_max_refusals` a whole number from 1 to 10.
+struct FailSafeActions {
+    std::string output;
+    std::string on_shutdown;
+    std::string on_control_loss;
+    std::string control_loss_after;
+    std::string on_generation_change;
+    std::string failsafe_retry;
+    std::string failsafe_max_refusals;
+
+    friend bool operator==(const FailSafeActions&,
+                           const FailSafeActions&) = default;
+};
+
+// One expanded file in memory.
+struct ExpandedConfig {
+    std::string process;
+    // The build of `scada-conf` that wrote it.
+    std::string writer;
+    // `config_id` (12.8) and `config_hash` (12.7) in lower-case hex;
+    // `config_hash` is nothing for an offline validation (13.1).
+    std::string config_id;
+    std::optional<std::string> config_hash;
+    // The secrets the process may read (2.6). Always empty in this version:
+    // a secret reference is CF-214.
+    std::vector<std::string> secrets;
+    // The configuration, one Document:
+    //
+    //   channels: [ <each channel of the process's protocol, as in
+    //               ExpandedTree> ]
+    //   outputs:  [ <each output whose target is a point of those
+    //               channels, as written> ]        (only if there is one)
+    //
+    // Positions index `tree.document.files()`, the paths of the tree's
+    // files that the nodes came from. `instance_of` and `instances` are as
+    // in ExpandedTree, for the nodes of a device; an output belongs to no
+    // instance. `computed` and `from_defaults` are empty: they serve the
+    // checks of validation only.
+    ExpandedTree tree;
+    // The fail-safe actions of each item of `outputs`, in its order.
+    std::vector<FailSafeActions> fail_safe;
+};
+
+// The number of nodes and the depth of `config`, the measures of `nodes`
+// and `depth` in ExpandedFileLimits.
+struct ExpandedMeasure {
+    std::size_t nodes = 0;
+    std::size_t depth = 0;
+};
+[[nodiscard]] ExpandedMeasure measure(const ExpandedConfig& config);
+
+// The text of the expanded file of `config` (D-192 gives the encoding).
+// Fails with INVALID_ARGUMENT when `config` is not one this type can read
+// back: a text that is not UTF-8 or holds U+0000, a position outside the
+// file table, an instance outside its table, a fail-safe table that does
+// not pair with `outputs` by name or holds an action the loader refuses, a
+// field of the wrong form; with OUT_OF_RANGE as soon as the text would
+// pass `max_bytes`, so that no more than that is ever held; with
+// RESOURCE_EXHAUSTED when memory runs out. The node and depth limits are
+// not checked here: `scada-conf` compares `measure` with them first.
+[[nodiscard]] Result<std::string> write_expanded_config(
+    const ExpandedConfig& config, std::size_t max_bytes = EXPANDED_MAX_BYTES);
+
+// Why `load_expanded_config` refused a file: the byte offset and a reason
+// for the log. The returned Status says which kind (DATA_CORRUPT for a file
+// outside the format, OUT_OF_RANGE for a limit, UNSUPPORTED for another
+// format version).
+struct ExpandedLoadError {
+    std::size_t offset = 0;
+    std::string reason;
+};
+
+// Reads the expanded file of `process` as a whole, or refuses it as a
+// whole (13.3): nothing of a file that breaks a limit, is cut short, is of
+// another format or format version (UNSUPPORTED), or of another process
+// (DATA_CORRUPT), is returned. `text` is untrusted. No exception leaves:
+// memory that cannot be had is RESOURCE_EXHAUSTED.
+[[nodiscard]] Result<ExpandedConfig> load_expanded_config(
+    std::string_view text, std::string_view process,
+    const ExpandedFileLimits& limits = {}, ExpandedLoadError* error = nullptr);
+
+// Reads the expanded file open on `descriptor` (13.1 passes it as descriptor 3)
+// and loads it as `load_expanded_config` does: the descriptor must be a regular
+// file (`fstat`), of at most `limits.bytes`, which is checked before any
+// byte is read; it is read in full from offset 0, and a file that changes
+// size while it is read is refused. The one read path of the drivers'
+// check mode and run time (D-192). IO_ERROR for a read that fails,
+// FAILED_PRECONDITION for a descriptor that is no regular file.
+[[nodiscard]] Result<ExpandedConfig> read_expanded_file(
+    int descriptor, std::string_view process,
+    const ExpandedFileLimits& limits = {}, ExpandedLoadError* error = nullptr);
+
+}  // namespace scada::conf
+
+#endif  // SCADA_CONF_EXPANDED_CONFIG_H

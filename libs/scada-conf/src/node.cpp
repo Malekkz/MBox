@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <new>
 #include <optional>
 #include <set>
 #include <span>
@@ -158,7 +159,7 @@ Result<FileIndex> DocumentBuilder::add_file(std::string name) {
 
 // Places a finished node where the builder stands: the root, a sequence
 // item or a map's value.
-Status DocumentBuilder::place_value(NodeId node) noexcept {
+Status DocumentBuilder::place_value(NodeId node) {
     if (open_.empty()) {
         if (has_root_) {
             return fail(Status(StatusCode::FAILED_PRECONDITION,
@@ -213,6 +214,30 @@ Result<NodeId> DocumentBuilder::add(NodeKind kind, ScalarStyle style,
     return node;
 }
 
+Status DocumentBuilder::reserve(std::size_t nodes, std::size_t text_bytes,
+                                std::size_t items, std::size_t entries) {
+    if (!failure_.ok()) {
+        return failure_;
+    }
+    if (nodes > MAX_INDEX || text_bytes > MAX_INDEX || items > MAX_INDEX ||
+        entries > MAX_INDEX) {
+        return fail(Status(StatusCode::RESOURCE_EXHAUSTED,
+                           "DocumentBuilder: the document is too large"));
+    }
+    try {
+        document_.nodes_.reserve(nodes);
+        document_.verbatim_.reserve(nodes);
+        document_.text_.reserve(text_bytes);
+        document_.items_.reserve(items);
+        document_.entries_.reserve(entries);
+        document_.sorted_.reserve(entries);
+    } catch (const std::bad_alloc&) {
+        return fail(Status(StatusCode::RESOURCE_EXHAUSTED,
+                           "DocumentBuilder: no memory for the document"));
+    }
+    return {};
+}
+
 Result<NodeId> DocumentBuilder::scalar(std::string_view text, ScalarStyle style,
                                        SourcePosition where, bool verbatim) {
     const Result<NodeId> node = add(NodeKind::SCALAR, style, where, text);
@@ -241,7 +266,8 @@ Result<NodeId> DocumentBuilder::key(std::string_view text, ScalarStyle style,
         return node;
     }
     Frame& frame = open_.back();
-    if (!frame.keys.insert(node.value()).second) {
+    // A copy of a validated Document has unique keys in every map already.
+    if (check_keys_ && !frame.keys.insert(node.value()).second) {
         return fail(Status(StatusCode::ALREADY_EXISTS,
                            "DocumentBuilder: a duplicate key"));
     }
