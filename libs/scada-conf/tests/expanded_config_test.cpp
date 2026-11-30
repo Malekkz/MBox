@@ -6,6 +6,7 @@
 
 #include "expand_cases.h"
 #include "expanded_compare.h"
+#include "expanded_files.h"
 #include "scada/common/fd.h"
 #include "scada/common/json_strings.h"
 #include "scada/common/result.h"
@@ -18,6 +19,7 @@
 #include "scada/conf/tag_set.h"
 #include "scada/conf/types.h"
 #include "scada/conf/validate.h"
+#include "scada/conf/yaml.h"
 #include "scada/test/temp_directory.h"
 #include "tag_set_cases.h"
 #include "validate_internal.h"
@@ -998,6 +1000,56 @@ TEST(ExpandedLoader, RefusesAFailSafeEntryOutsideItsRules) {
               StatusCode::DATA_CORRUPT);
 }
 
+// --------------------------------------------------------- enumerations
+
+// The test tree with enums.yaml and a point of the meter naming one of its
+// tables: the expanded file is self-contained for enumerations (13.3).
+Files tree_with_enums() {
+    Files files = test_tree(false);
+    files["enums.yaml"] =
+        "enums:\n  meter_state: { 0: stopped, 1: running }\n"
+        "  unused: { 0: off }\n";
+    files["templates/meter_b.yaml"] =
+        std::string(METER) +
+        "  - { name: state, address: { table: holding, register: 40, "
+        "type: uint16 }, enum: meter_state }\n";
+    return files;
+}
+
+TEST(ExpandedFiles, ADevicesEnumsHoldTheTablesItsPointsName) {
+    const Expanded expanded = expanded_of(tree_with_enums());
+    ASSERT_TRUE(expanded.ok);
+    const ExpandedConfig* remote = config_of(expanded, "drv-modbus");
+    ASSERT_NE(remote, nullptr);
+    const NodeId enums =
+        at(*remote, {"channels", "[0]", "devices", "[0]", "enums"});
+    const Document& document = remote->tree.document;
+    ASSERT_EQ(document.kind(enums), NodeKind::MAP);
+    EXPECT_TRUE(document.find(enums, "meter_state").has_value());
+    EXPECT_FALSE(document.find(enums, "unused").has_value());
+    const NodeId stopped = at(*remote, {"channels", "[0]", "devices", "[0]",
+                                        "enums", "meter_state", "0"});
+    EXPECT_EQ(document.text(stopped), "stopped");
+}
+
+// The loader refuses an `enum` name that its device's `enums` lacks.
+TEST(ExpandedLoader, RefusesAnEnumNameTheDeviceLacks) {
+    const Expanded expanded = expanded_of(tree_with_enums());
+    ASSERT_TRUE(expanded.ok);
+    ASSERT_EQ(expanded.files.size(), 1U);
+    const std::string& text = expanded.files[0].text;
+    ASSERT_TRUE(load_expanded_config(text, "drv-modbus").ok());
+    // The point's name of the table, not the table's key.
+    const std::size_t named = text.find(" meter_state\"", text.find(" enum\""));
+    ASSERT_NE(named, std::string::npos);
+    std::string other = text;
+    other.replace(named, std::string_view(" meter_state").size(),
+                  " meter_other");
+    const Result<ExpandedConfig> loaded =
+        load_expanded_config(recounted(other), "drv-modbus");
+    EXPECT_EQ(loaded.status().code(), StatusCode::DATA_CORRUPT);
+}
+
 // Checks that no other check makes up for: with the counts made right, each
 // change meets only the check it names.
 TEST(ExpandedLoader, RefusesWhatOnlyItsOwnCheckFinds) {
@@ -1369,6 +1421,13 @@ TEST(ExpandedWriter, RefusesWhatCannotBeReadBack) {
         [](ExpandedConfig& config) {
             config.process_settings.io_priority.reset();
         },
+        // Parsed values that disagree with their text.
+        [](ExpandedConfig& config) {
+            config.process_settings.cpu_numbers = {2};
+        },
+        [](ExpandedConfig& config) {
+            config.process_settings.control_attach_grace_ns = 1;
+        },
         // An authority table that does not pair, or out of its rules;
         // sources out of order.
         [](ExpandedConfig& config) { config.authority.clear(); },
@@ -1395,6 +1454,9 @@ TEST(ExpandedWriter, RefusesWhatCannotBeReadBack) {
 
 // ------------------------------------------------------- process settings
 
+constexpr std::int64_t MS_NS = 1'000'000;
+constexpr std::int64_t SECOND_NS = 1'000 * MS_NS;
+
 // The settings of system.yaml a process acts on (13.3), with the defaults
 // of defaults.h when the tree gives none: io alone has io_priority.
 TEST(ExpandedFiles, ProcessSettingsTakeTheirDefaults) {
@@ -1407,12 +1469,20 @@ TEST(ExpandedFiles, ProcessSettingsTakeTheirDefaults) {
               (ProcessSettings{.generation_change_limit = "5s",
                                .control_attach_grace = "60s",
                                .cpus = {},
-                               .io_priority = std::nullopt}));
+                               .io_priority = std::nullopt,
+                               .generation_change_limit_ns = 5 * SECOND_NS,
+                               .control_attach_grace_ns = 60 * SECOND_NS,
+                               .cpu_numbers = {},
+                               .io_priority_value = std::nullopt}));
     EXPECT_EQ(local->process_settings,
               (ProcessSettings{.generation_change_limit = "5s",
                                .control_attach_grace = "60s",
                                .cpus = {},
-                               .io_priority = "95"}));
+                               .io_priority = "95",
+                               .generation_change_limit_ns = 5 * SECOND_NS,
+                               .control_attach_grace_ns = 60 * SECOND_NS,
+                               .cpu_numbers = {},
+                               .io_priority_value = 95}));
 }
 
 // Each file of `expanded` read back carries the settings in memory.
@@ -1448,12 +1518,20 @@ TEST(ExpandedFiles, ProcessSettingsAreAsWritten) {
               (ProcessSettings{.generation_change_limit = "2500ms",
                                .control_attach_grace = "10m",
                                .cpus = {"1", "0x2"},
-                               .io_priority = std::nullopt}));
+                               .io_priority = std::nullopt,
+                               .generation_change_limit_ns = 2'500 * MS_NS,
+                               .control_attach_grace_ns = 600 * SECOND_NS,
+                               .cpu_numbers = {1, 2},
+                               .io_priority_value = std::nullopt}));
     EXPECT_EQ(local->process_settings,
               (ProcessSettings{.generation_change_limit = "2500ms",
                                .control_attach_grace = "0s",
                                .cpus = {"1", "0x2"},
-                               .io_priority = "80"}));
+                               .io_priority = "80",
+                               .generation_change_limit_ns = 2'500 * MS_NS,
+                               .control_attach_grace_ns = 0,
+                               .cpu_numbers = {1, 2},
+                               .io_priority_value = 80}));
     expect_settings_read_back(expanded);
 }
 
@@ -1514,9 +1592,11 @@ TEST(ExpandedLoader, ProcessSettingsOnePastEachEdge) {
     for (const std::string& refused : {
              settings_with("999ms", "60s", "", "95"),
              settings_with("61s", "60s", "", "95"),
+             settings_with("60001ms", "60s", "", "95"),
              settings_with("", "60s", "", "95"),
              settings_with("5", "60s", "", "95"),
              settings_with("5s", "601s", "", "95"),
+             settings_with("5s", "600001ms", "", "95"),
              settings_with("5s", "-1s", "", "95"),
              settings_with("5s", "60s", R"("4096")", "95"),
              settings_with("5s", "60s", R"("-1")", "95"),
@@ -1667,6 +1747,66 @@ TEST(ExpandedFiles, ATaskIsASourceOfTheProcessItDrives) {
     ASSERT_NE(remote, nullptr);
     EXPECT_EQ(local->sources, (std::vector<std::string>{"cmd", "normal"}));
     EXPECT_EQ(remote->sources, std::vector<std::string>{"cmd"});
+}
+
+// The writer fails closed (command handling): a boolean of an area it
+// cannot read, or an output whose area it does not find, stops the file
+// with INTERNAL rather than default `local_blocks_auto` to false. Validation
+// refuses both trees, so the paths are reached with hand-built documents.
+std::optional<Document> areas_document(std::string_view text) {
+    Diagnostics diagnostics;
+    return parse_yaml(text, "areas.yaml", diagnostics);
+}
+
+TEST(ExpandedFiles, AnUnreadableAuthorityStopsTheWriter) {
+    for (const std::string_view text :
+         {"areas:\n  ps1: { authority: { local_blocks_auto: maybe } }\n",
+          "areas:\n  ps1:\n    authority:\n      local_panel: { input: "
+          "ps1.panel.local, active: 2 }\n"}) {
+        const std::optional<Document> document = areas_document(text);
+        if (!document.has_value()) {
+            ADD_FAILURE() << "not parsed: " << text;
+            continue;
+        }
+        const std::array<const Document*, 1> files{&document.value()};
+        EXPECT_EQ(area_authorities(files).status().code(), StatusCode::INTERNAL)
+            << text;
+    }
+}
+
+TEST(ExpandedFiles, AnOutputOfAnUnknownAreaStopsTheWriter) {
+    const std::optional<Document> document = areas_document(
+        "areas:\n  ps1:\n    authority:\n      local_panel: { input: "
+        "ps1.panel.local, active: true }\n      local_blocks_auto: true\n");
+    if (!document.has_value()) {
+        GTEST_FAIL() << "not parsed";
+    }
+    const std::array<const Document*, 1> files{&document.value()};
+    const Result<AreaAuthorities> areas = area_authorities(files);
+    ASSERT_TRUE(areas.ok());
+    const Result<OutputAuthority> known =
+        output_authority("ps1.a", "ps1", areas.value());
+    ASSERT_TRUE(known.ok());
+    EXPECT_EQ(known.value().local_blocks_auto, "true");
+    EXPECT_EQ(known.value().panel_input, "ps1.panel.local");
+    EXPECT_EQ(output_authority("ps1.a", "ps2", areas.value()).status().code(),
+              StatusCode::INTERNAL);
+}
+
+// `cmd` stands first even when a task's short name sorts before it.
+TEST(ExpandedFiles, CmdComesFirstWhateverTheTasksNames) {
+    Files files = test_tree();
+    files["control/tasks.yaml"] =
+        "tasks:\n  b1: { period: 100ms, programs: [ps1_horn] }\n"
+        "  normal: { period: 100ms }\n";
+    files["control/ps1_horn.yaml"] =
+        "program: ps1_horn\nblocks:\n  - id: run\n    type: digital_output\n"
+        "    in: { value: true }\n    output: ps1.l\n";
+    const Expanded expanded = expanded_of(files);
+    ASSERT_TRUE(expanded.ok);
+    const ExpandedConfig* local = config_of(expanded, "io");
+    ASSERT_NE(local, nullptr);
+    EXPECT_EQ(local->sources, (std::vector<std::string>{"cmd", "b1"}));
 }
 
 // The authority entry of ps1.e and the sources of small_file().

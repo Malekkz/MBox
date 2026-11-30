@@ -250,7 +250,7 @@ no error, except stage 3, which checks every file that parsed in stage 2.
 | 4 | Expansion of templates and instances | CF-4xx; CF-113 for the `repeat` limit; CF-1001 when the expanded tags pass `limits.max_tags` (expansion stops); CF-212 on a name made by expansion |
 | 5 | Names, references and cross-file rules of the expanded tree | CF-3xx, CF-5xx to CF-9xx (CF-517 when merging brought its keys together) |
 | 6 | The tag set, which gives the `config_hash` the expanded files carry | CF-10xx, but CF-1001, CF-1012 and CW-1013 |
-| 7 | Each protocol's check mode on the expanded files, run by `scada-conf` (section 13.1) | CF-650 to CF-699, CF-1012, CW-1013 |
+| 7 | Each protocol's check mode on the expanded files, run by `scada-conf` (section 13.1) | CF-641 to CF-649 and CW-641 to CW-649 (the shared driver framework), CF-650 to CF-699, CF-1012, CW-1013 |
 
 A code belongs to the stage in which it arises; the table lists where each
 can arise, and the corpus (test 5) pins it. Within a stage, errors are
@@ -1920,7 +1920,9 @@ The list covers reference 12.5 and the survey's rules. A new rule gets a new
 code; a rule that is removed keeps its code unused. These are the codes of
 every configuration refusal, also of those that need a protocol's
 knowledge: `scada-conf` runs each protocol's `configure` (section 13.1),
-whose refusals carry codes CF-650 to CF-699, listed in the protocol's annex.
+whose refusals carry codes CF-650 to CF-699, listed in the protocol's annex,
+and the shared driver framework's own refusals and warnings on the same run
+carry CF-641 to CF-649 and CW-641 to CW-649 (10.6).
 The driver interface contract cites these codes; its own codes are for
 runtime diagnostics only.
 
@@ -2312,7 +2314,7 @@ case) is CF-1014, so that its queues cannot be those of `scada-cmd`:
   of each task with a queue to it. Its expanded file lists them (section
   13.3), `cmd` first, then the tasks' short names in increasing byte order,
   each once; the list is empty when the process has no command queue, and
-  then it runs no command thread. It holds at most 126 sources (CF-1004).
+  then it runs no command thread. It holds at most 126 sources (CF-1009).
 - Queues are per driver process and source, as reference 5.1 names them
   (`cmd.<driver>.<source>`). Inside a driver, one command thread consumes
   them and routes each request by its target handle to the channel's worker,
@@ -2615,8 +2617,10 @@ scada-drv-<protocol> --check <expanded-file>      (and scada-io --check)
 - Its standard output is outside input to `scada-conf`: at most 1 MiB and
   10,000 lines of at most 4 KiB, read by a strict line parser that is a fuzz
   target (section 14). An output over a limit, a malformed line, a code
-  outside the protocol's range, or an exit status that disagrees with the
-  lines (exit 0 with an error line, exit 1 with none) is CF-1012.
+  outside the protocol's range and the framework's (CF-641 to CF-649,
+  CW-641 to CW-649, 10.6), or an exit status that disagrees with the lines
+  (exit 0 with an error line, exit 1 with none) is CF-1012. A framework
+  code is accepted and reported as it is, not as CF-1012.
 - **The files it checks.** Stage 7 writes the expanded files, with the
   `config_hash` of stage 6, to a private directory of `scada-conf`
   (`/var/lib/scada/conf/check/`, removed after the check) and runs each
@@ -2646,7 +2650,8 @@ scada-drv-<protocol> --check <expanded-file>      (and scada-io --check)
 - What only a protocol knows (a native select and its window, an address
   the protocol cannot write, a block plan that cannot be made) is therefore
   refused before the commit, with the file and line of the configuration
-  and a code of CF-650 to CF-699 (listed in the protocol's annex).
+  and a code of CF-650 to CF-699 (listed in the protocol's annex), or of
+  CF-641 to CF-649 for the shared driver framework (10.6).
 - Because the check reads the bytes the driver will read, a tree that
   `scada-conf` accepts is never refused by a driver on account of its
   configuration (the round trip is tested, 13.3).
@@ -2817,7 +2822,13 @@ library type of `libscada-conf`, `ExpandedConfig`, and by nothing else.
   default when the tree does not give it, as text like every other value.
   The key is `process_settings` because `process` already names the
   process. Its values are in the ranges of section 3, and `io_priority` is
-  in the file of `io` and of no other process.
+  in the file of `io` and of no other process. Only a real-time thread uses
+  `realtime.cpus` (section 3): a process without one, every protocol driver
+  in phase 2, carries the list and ignores it, and sets no CPU affinity.
+  CPU numbers go up to 4095, so a process that uses them sizes its CPU set
+  for them (`CPU_ALLOC`), not with the fixed set of 1,024 CPUs. The loader
+  gives each value read as well as its text (durations in nanoseconds, CPU
+  and priority numbers), so that no reader parses the text itself.
 - **Authority.** `authority` is a table beside the outputs, as the
   fail-safe table is: one entry per output, in the order of `outputs`, with
   the output's name, its area, the area's `local_blocks_auto` (`true` or
@@ -2832,6 +2843,13 @@ library type of `libscada-conf`, `ExpandedConfig`, and by nothing else.
   `cmd.<protocol>.cmd` queue, then `T(task)` of each task with a queue to
   it, in increasing byte order, each once. An empty list means no command
   queue: the process runs no command thread.
+- **Enumerations.** The file is self-contained for enumerations: a point's
+  `enum` is a table inline, or the name of a table in its device's `enums`.
+  Each table of `enums.yaml` that a point of the process names, and that
+  its device's own `enums` lacks (section 5.5 looks there first), is
+  copied into that device's `enums`, which is made when the device has
+  none; a table no point names is not copied. The loader refuses a file in
+  which a point names a table its device's `enums` lacks.
 - **Required parts.** `process_settings`, `authority` and `sources` are part
   of format 1 and required: the loader refuses a file without one of them,
   or with one outside its form, as a file outside the encoding, and the

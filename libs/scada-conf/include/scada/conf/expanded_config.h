@@ -41,9 +41,11 @@ extern const std::string_view EXPANDED_WRITER;
 // (`files`, `instances`, `outputs`), and no count of the header reserves
 // more than the file's size allows.
 // Every node of a file is a node of the expanded tree (at most 4,000,000,
-// D-114) or of an outputs file (at most 4,000,000 with the tree, 1.3), so a
-// tree that 1.3 accepts never passes `nodes`. The schemas bound a point to
-// 12 levels in the file, so neither does it pass `depth` (D-192).
+// D-114), of an outputs file (at most 4,000,000 with the tree, 1.3), or of
+// a table of enums.yaml copied into a device that names it (13.3). Without
+// such copies a tree that 1.3 accepts never passes `nodes`; with them, one
+// can, and validation refuses it (CF-1016), never the loader. The schemas bound
+// a point to 12 levels in the file, so neither does it pass `depth` (D-192).
 inline constexpr std::size_t EXPANDED_MAX_BYTES = std::size_t{64} << 20U;
 inline constexpr std::size_t EXPANDED_MAX_NODES = 8'000'000;
 inline constexpr std::size_t EXPANDED_MAX_DEPTH = 32;
@@ -142,9 +144,26 @@ struct ProcessSettings {
     // always there for it.
     std::optional<std::string> io_priority;
 
+    // The same values read and checked from the text by
+    // `resolve_process_settings`, which the writer's caller and the loader
+    // run, so that a driver parses none of the text itself (a hex CPU read
+    // wrongly would pin a real-time thread to another CPU): durations in
+    // nanoseconds, the CPU numbers in their order, the priority.
+    std::int64_t generation_change_limit_ns = 0;
+    std::int64_t control_attach_grace_ns = 0;
+    std::vector<std::uint32_t> cpu_numbers;
+    std::optional<std::int64_t> io_priority_value;
+
     friend bool operator==(const ProcessSettings&,
                            const ProcessSettings&) = default;
 };
+
+// Checks the text of `settings` for the process `process` (each value in
+// its key's range, section 3; `io_priority` for `io` and no other) and sets
+// the parsed values from it. False, with `settings` unchanged, for a text
+// outside its form.
+[[nodiscard]] bool resolve_process_settings(ProcessSettings& settings,
+                                            std::string_view process);
 
 // One expanded file in memory.
 struct ExpandedConfig {

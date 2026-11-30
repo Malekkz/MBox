@@ -12,9 +12,12 @@
 #include "scada/tag/tag_set.h"
 #include "tag_names.h"
 
+#include <functional>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace scada::conf {
@@ -25,6 +28,30 @@ struct ExpandedHeader {
     std::string config_id;
     std::optional<std::string> config_hash;
 };
+
+// The authority of an area (7.1) as the expanded file carries it.
+struct AreaAuthority {
+    std::string local_blocks_auto;  // "true" or "false"
+    std::string panel_input;        // a tag name, or empty
+    std::string panel_active;       // "true" or "false", empty without input
+    Location at;                    // the area's name in areas.yaml
+};
+
+using AreaAuthorities = std::map<std::string, AreaAuthority, std::less<>>;
+
+// The authority of every area of `areas`, the Documents of areas.yaml,
+// `local_blocks_auto` by its default (defaults.h) when the area does not
+// give it. Fails closed with INTERNAL on a boolean other than `true` or
+// `false`: validation refuses that tree, so the file is not written rather
+// than written with a guess.
+[[nodiscard]] Result<AreaAuthorities> area_authorities(
+    std::span<const Document* const> areas);
+
+// The authority entry of `output`, whose area is `area`. Fails closed with
+// INTERNAL when `areas` has no such area (validation refuses it, CF-310):
+// a default would let AUTO through a local panel.
+[[nodiscard]] Result<OutputAuthority> output_authority(
+    std::string output, std::string_view area, const AreaAuthorities& areas);
 
 // The expanded configuration of each process that loads one: `io` and
 // `drv-<protocol>` for each protocol with a channel in `tree`, by process

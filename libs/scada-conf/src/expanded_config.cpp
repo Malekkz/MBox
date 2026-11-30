@@ -213,36 +213,35 @@ constexpr Status OTHER_VERSION(StatusCode::UNSUPPORTED,
            refusals.has_value() && *refusals >= 1;
 }
 
-// An integer of the schema's form (`read_integer`) from `low` to `high`.
-[[nodiscard]] bool integer_within(std::string_view text, std::int64_t low,
-                                  std::int64_t high) {
+// An integer of the schema's form from `low` to `high`, or nothing.
+[[nodiscard]] std::optional<std::int64_t> integer_in(std::string_view text,
+                                                     std::int64_t low,
+                                                     std::int64_t high) {
     const std::optional<Integer> value = parse_integer(text);
     const std::optional<std::int64_t> number =
         value ? as_int64(*value) : std::nullopt;
-    return number.has_value() && *number >= low && *number <= high;
+    if (!number || *number < low || *number > high) {
+        return std::nullopt;
+    }
+    return number;
 }
 
-// The rules of `process_settings` (ProcessSettings; section 3, 13.3): each
-// value in its key's range, and `io_priority` for the process `io` and
-// for no other.
-[[nodiscard]] bool valid_process_settings(const ProcessSettings& settings,
-                                          std::string_view process) {
-    if (!duration_within(settings.generation_change_limit,
-                         MIN_GENERATION_CHANGE_MS, MAX_GENERATION_CHANGE_MS) ||
-        !duration_within(settings.control_attach_grace, 0,
-                         MAX_ATTACH_GRACE_MS) ||
-        settings.cpus.size() > EXPANDED_MAX_CPUS ||
-        settings.io_priority.has_value() != (process == IO_PROCESS)) {
-        return false;
+// A duration from `low_ms` to `high_ms`, in nanoseconds, or nothing.
+[[nodiscard]] std::optional<std::int64_t> duration_ns_in(
+    std::string_view text, std::uint64_t low_ms, std::uint64_t high_ms) {
+    if (!duration_within(text, low_ms, high_ms)) {
+        return std::nullopt;
     }
-    if (settings.io_priority.has_value() &&
-        !integer_within(*settings.io_priority, MIN_IO_PRIORITY,
-                        MAX_IO_PRIORITY)) {
-        return false;
-    }
-    return std::ranges::all_of(settings.cpus, [](const std::string& cpu) {
-        return integer_within(cpu, 0, MAX_CPU);
-    });
+    constexpr std::int64_t NS_PER_MS = 1'000'000;
+    return static_cast<std::int64_t>(parse_duration_ms(text).value_or(0)) *
+           NS_PER_MS;
+}
+
+// True if `settings` holds the values its text gives for `process`.
+[[nodiscard]] bool resolved(const ProcessSettings& settings,
+                            std::string_view process) {
+    ProcessSettings again = settings;
+    return resolve_process_settings(again, process) && again == settings;
 }
 
 // True if each entry of `fail_safe` belongs to the item of `outputs` at its
@@ -267,6 +266,67 @@ constexpr Status OTHER_VERSION(StatusCode::UNSUPPORTED,
                              fail_safe[i].on_control_loss == "release";
         if (release && document.text(*kind) != "setpoint") {
             return false;
+        }
+    }
+    return true;
+}
+
+// True if `device` names by a scalar `enum`, anywhere below it, only tables
+// of its own `enums` (13.3: the file is self-contained for enumerations).
+[[nodiscard]] bool device_enums_complete(const Document& document,
+                                         NodeId device) {
+    const std::optional<NodeId> own = document.find(device, "enums");
+    const auto has = [&](std::string_view name) {
+        return own && document.kind(*own) == NodeKind::MAP &&
+               document.find(*own, name).has_value();
+    };
+    std::vector<NodeId> stack{device};
+    while (!stack.empty()) {
+        const NodeId node = stack.back();
+        stack.pop_back();
+        if (document.kind(node) == NodeKind::SEQUENCE) {
+            for (const NodeId item : document.items(node)) {
+                stack.push_back(item);
+            }
+            continue;
+        }
+        if (document.kind(node) != NodeKind::MAP) {
+            continue;
+        }
+        for (const Entry& entry : document.entries(node)) {
+            const std::string_view key = document.text(entry.key);
+            if (key == "enum" &&
+                document.kind(entry.value) == NodeKind::SCALAR) {
+                if (!has(document.text(entry.value))) {
+                    return false;
+                }
+            } else if (node != device || key != "enums") {
+                stack.push_back(entry.value);
+            }
+        }
+    }
+    return true;
+}
+
+// `device_enums_complete` for every device of every channel.
+[[nodiscard]] bool enums_complete(const Document& document,
+                                  std::optional<NodeId> channels) {
+    if (!channels || document.kind(*channels) != NodeKind::SEQUENCE) {
+        return true;
+    }
+    for (const NodeId channel : document.items(*channels)) {
+        const std::optional<NodeId> devices =
+            document.kind(channel) == NodeKind::MAP
+                ? document.find(channel, "devices")
+                : std::nullopt;
+        if (!devices || document.kind(*devices) != NodeKind::SEQUENCE) {
+            continue;
+        }
+        for (const NodeId device : document.items(*devices)) {
+            if (document.kind(device) == NodeKind::MAP &&
+                !device_enums_complete(document, device)) {
+                return false;
+            }
         }
     }
     return true;
@@ -519,7 +579,7 @@ private:
                 return false;
             }
         }
-        if (!valid_process_settings(whole.process_settings, whole.process) ||
+        if (!resolved(whole.process_settings, whole.process) ||
             !valid_sources(whole.sources) ||
             !std::ranges::all_of(whole.authority, valid_authority)) {
             return false;
@@ -540,7 +600,9 @@ private:
         }
         return pairs_with_outputs(*document_, outputs, config().fail_safe) &&
                authority_pairs_with_outputs(*document_, outputs,
-                                            config().authority);
+                                            config().authority) &&
+               enums_complete(*document_,
+                              document_->find(document_->root(), "channels"));
     }
 
     void write_counts() {
@@ -1265,7 +1327,7 @@ private:
         } else if (*token != json::Token::END_OBJECT) {
             return reason("bad process_settings");
         }
-        if (!valid_process_settings(settings, config_.process)) {
+        if (!resolve_process_settings(settings, config_.process)) {
             return reason("bad process_settings");
         }
         return true;
@@ -1519,6 +1581,9 @@ private:
             return reason(
                 "an authority table that does not pair with the outputs");
         }
+        if (!enums_complete(document, channels)) {
+            return reason("an enum name that its device's enums lacks");
+        }
         return true;
     }
 
@@ -1644,6 +1709,41 @@ Result<ExpandedConfig> read_expanded_file(int descriptor,
     } catch (const std::bad_alloc&) {
         return NO_MEMORY;
     }
+}
+
+bool resolve_process_settings(ProcessSettings& settings,
+                              std::string_view process) {
+    const std::optional<std::int64_t> limit =
+        duration_ns_in(settings.generation_change_limit,
+                       MIN_GENERATION_CHANGE_MS, MAX_GENERATION_CHANGE_MS);
+    const std::optional<std::int64_t> grace =
+        duration_ns_in(settings.control_attach_grace, 0, MAX_ATTACH_GRACE_MS);
+    if (!limit || !grace || settings.cpus.size() > EXPANDED_MAX_CPUS ||
+        settings.io_priority.has_value() != (process == IO_PROCESS)) {
+        return false;
+    }
+    std::optional<std::int64_t> priority;
+    if (settings.io_priority) {
+        priority =
+            integer_in(*settings.io_priority, MIN_IO_PRIORITY, MAX_IO_PRIORITY);
+        if (!priority) {
+            return false;
+        }
+    }
+    std::vector<std::uint32_t> numbers;
+    numbers.reserve(settings.cpus.size());
+    for (const std::string& cpu : settings.cpus) {
+        const std::optional<std::int64_t> number = integer_in(cpu, 0, MAX_CPU);
+        if (!number) {
+            return false;
+        }
+        numbers.push_back(static_cast<std::uint32_t>(*number));
+    }
+    settings.generation_change_limit_ns = *limit;
+    settings.control_attach_grace_ns = *grace;
+    settings.cpu_numbers = std::move(numbers);
+    settings.io_priority_value = priority;
+    return true;
 }
 
 }  // namespace scada::conf
