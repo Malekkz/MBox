@@ -37,6 +37,7 @@ scada_add_library(scada-driver
     src/worker.cpp
     src/write_conversion.cpp
     src/command_check.cpp
+    src/selection.cpp
     src/write_outcome.cpp
     src/channel_engine_orders.cpp
     src/channel_engine_reads.cpp
