@@ -131,9 +131,13 @@ The command thread (D-151) runs when the configuration names sources
   request reads, and a `wo` point, are NOT_SUPPORTED. It is answered OK
   when the device answered (the tag says what it read), TIMEOUT
   NO_RESPONSE when it did not, REJECTED BUSY when the device was busy,
-  and is never retried. On a demoted device it is sent at once as a probe
-  (time-out at most 1 s), at most one per physical unit in 10 s; a valid
-  answer recovers the device. At most one READ_NOW of a point is queued.
+  and is never retried; its wait ends at its expiry, and a send that
+  failed is REJECTED COMM_FAIL with nothing sent. On a demoted device it
+  is sent at once as a probe (time-out at most 1 s), at most one per
+  physical unit in 10 s; a valid answer recovers the device, and a device
+  with an identity check is checked before anything of it is published. A
+  probe not answered leaves the unit's back-off and its next probe as they
+  were. At most one READ_NOW of a point is queued.
   It counts toward demotion but not in the run of time-outs that closes a
   connection.
 - From a write's first byte to its answer or deadline, the stop does not
