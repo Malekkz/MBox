@@ -68,6 +68,10 @@ public:
     // Clears the holder's record, then releases the lock.
     ~StoreLock();
 
+    // The open lock file, so that a writer can check that this lock is the
+    // one of the store it writes (the same file as the store's `lock`).
+    [[nodiscard]] int descriptor() const noexcept { return file_.get(); }
+
 private:
     explicit StoreLock(Fd file) noexcept : file_(std::move(file)) {}
 

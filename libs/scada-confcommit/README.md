@@ -1,0 +1,56 @@
+# libscada-confcommit
+
+Writes the version store of the configuration (configuration schemas
+contract 13.2, 13.4, 13.5): a commit's steps 1 to 3, the history, the switch
+of `active`, retention, and the part of start-time recovery that needs no
+service (`scada-conf --recover`). Decision D-196.
+
+## What it does
+
+- `writer.h`:
+  - `commit` writes a new version as 13.4 orders it, writes its `started`
+    history entry before the link moves, and switches `active`;
+  - `append_history` and `has_result` keep the history;
+  - `write_apply` and `switch_active` are the two atomic writes of step 3;
+  - `apply_retention` and `remove_version` remove old versions by way of
+    `<n>.del`;
+  - `recover` finishes what a power cut, a kill or a failed command left,
+    from `versions/` and from the history; `commit` runs it first;
+  - `read_tree` reads a version's tree back for a rollback.
+- `file_ops.h`: the calls that change the disk, behind an interface, so
+  that the tests stop a commit or a recovery after any one of them.
+- It writes what it is given and checks its form, not its configuration:
+  the caller validates the tree with `libscada-conf` (D-190).
+- Every function takes the store lock (`libscada-confstore`, D-195).
+- Not here: staging, the observer of the apply and the automatic commits
+  (102e), and the commands (`scadactl config`).
+
+## Interfaces
+
+- Public headers in `include/scada/confcommit/`, namespace
+  `scada::confcommit`.
+- Links `libscada-confstore` (and through it `libscada-common`).
+- Configuration schemas contract 13 (version 0.10).
+
+## How to use it
+
+Link the CMake target `scada::confcommit`, with the store lock held:
+
+```cpp
+#include "scada/confcommit/writer.h"
+
+auto outcome = scada::confcommit::commit(store, lock, request, owner);
+if (!outcome.ok()) { /* APPLY_IN_PROGRESS, or left to recovery */ }
+if (!outcome.value().durable) { /* switched; durability unknown */ }
+```
+
+## How to test it
+
+```
+ctest --preset dev -R scada-confcommit
+```
+
+The unit test builds stores in temporary directories and needs no root. The
+power-cut tests (`scada-confcommit-power-cut-test`,
+`scada-confcommit-rotation-test`) stop a commit, a recovery, a history
+rotation and retention after each of their calls.
