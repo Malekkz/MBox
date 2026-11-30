@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <ios>
@@ -29,6 +30,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -317,6 +319,23 @@ void check_names_relation(const fs::path& dir) {
     }
 }
 
+// The bytes of the file at `path`, or "" if it cannot be read. Read by
+// its size: an istreambuf_iterator here gives GCC 13 a false
+// -Wnull-dereference at -O2.
+std::string file_text(const fs::path& path) {
+    std::error_code error;
+    const std::uintmax_t size = fs::file_size(path, error);
+    if (error) {
+        return {};
+    }
+    std::string text(static_cast<std::size_t>(size), '\0');
+    std::ifstream input(path, std::ios::binary);
+    input.read(text.data(), static_cast<std::streamsize>(text.size()));
+    return input.gcount() == static_cast<std::streamsize>(text.size())
+               ? text
+               : std::string();
+}
+
 // A valid case may pin its expanded files (13.3; test 21), offline, the
 // writer masked: `expanded-files/<process>.json`, one per process, no more.
 void check_expanded_files(const fs::path& dir, const Outcome& got) {
@@ -331,11 +350,8 @@ void check_expanded_files(const fs::path& dir, const Outcome& got) {
     std::set<std::string> made;
     for (const ExpandedFile& file : got.files) {
         made.insert(file.process + ".json");
-        std::ifstream input(pinned / (file.process + ".json"),
-                            std::ios::binary);
-        const std::string text((std::istreambuf_iterator<char>(input)),
-                               std::istreambuf_iterator<char>());
-        EXPECT_EQ(masked_writer(file.text), text)
+        EXPECT_EQ(masked_writer(file.text),
+                  file_text(pinned / (file.process + ".json")))
             << "the expanded file of " << file.process;
     }
     EXPECT_EQ(made, names) << "the expanded files pinned";
