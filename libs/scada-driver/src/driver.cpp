@@ -10,6 +10,7 @@
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/failure.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/timing.h"
 #include "scada/driver/transport.h"
@@ -133,6 +134,27 @@ std::vector<DeviceCaps> caps_of(const CompiledChannel& channel,
 
 }  // namespace
 
+namespace {
+
+// The steps of `list` (6.6).
+std::span<const WriteStep> steps_of(const WriteList& list) noexcept {
+    return std::span(list.steps)
+        .first(std::min<std::size_t>(list.size, list.steps.size()));
+}
+
+// The whole wait of one request to a device of the channel whose frames
+// are at most `frame` bytes, with `timeout_ns` for its first answer byte
+// (7.1): the request on the wire, the time-out, the answer on the wire and
+// the margin. Saturates.
+std::int64_t request_wait_ns(const CompiledChannel& channel, std::size_t frame,
+                             std::int64_t timeout_ns) noexcept {
+    return answer_deadline_ns(
+        channel.line,
+        first_byte_deadline_ns(channel.line, 0, frame, timeout_ns), frame);
+}
+
+}  // namespace
+
 std::int64_t stall_limit_ns(const CompiledChannel& channel,
                             const FrameProtocol& protocol) noexcept {
     std::int64_t longest = channel.connection.connect_timeout_ns;
@@ -141,15 +163,125 @@ std::int64_t stall_limit_ns(const CompiledChannel& channel,
             continue;
         }
         const std::size_t frame = protocol.device_caps(device).max_frame_bytes;
-        const std::int64_t wait = std::max(device.failure.timeout_ns,
-                                           device.failure.write_timeout_ns);
-        const std::int64_t first =
-            first_byte_deadline_ns(channel.line, 0, frame, wait);
-        longest =
-            std::max(longest, answer_deadline_ns(channel.line, first, frame));
+        // A write step's whole wait, `write_timeout_per_value` included,
+        // for the largest step of any of its lists (the committee's MUST 3;
+        // D-181): the worker does not leave a write for the stop.
+        std::uint64_t units = 0;
+        for (const CompiledOutput& output : device.outputs) {
+            for (const WriteList* list :
+                 {&output.value, &output.on, &output.off}) {
+                for (const WriteStep& step : steps_of(*list)) {
+                    units = std::max(units, step.count);
+                }
+            }
+        }
+        const std::int64_t wait = std::max(
+            device.failure.timeout_ns, write_timeout_ns(device.failure, units));
+        longest = std::max(longest, request_wait_ns(channel, frame, wait));
     }
     const std::int64_t limit = longest > MAX_NS / 3 ? MAX_NS : longest * 3;
     return std::max(limit, MIN_STALL_LIMIT_NS);
+}
+
+Status check_writable_outputs(const CompiledConfig& config,
+                              const FrameProtocol& protocol,
+                              const CompiledOutput** refused) noexcept {
+    for (const CompiledChannel& channel : config.channels) {
+        for (const CompiledDevice& device : channel.devices) {
+            for (const CompiledOutput& output : device.outputs) {
+                const bool by_value =
+                    output.kind == OutputKind::SETPOINT ||
+                    (output.kind == OutputKind::SINGLE && output.on.size == 0 &&
+                     output.off.size == 0);
+                const bool unwritable =
+                    output.point >= device.points.size() ||
+                    (by_value &&
+                     !protocol.point_caps(device.points[output.point])
+                          .writable_shape);
+                if (unwritable) {
+                    if (refused != nullptr) {
+                        *refused = &output;
+                    }
+                    return {StatusCode::INVALID_ARGUMENT,
+                            "an output's target cannot be written without "
+                            "an encoding"};
+                }
+            }
+        }
+    }
+    return {};
+}
+
+namespace {
+
+// The worst a write list of `device` can take once begun (D-181): each
+// step's whole wait after the longest pacing that may hold it (6.4), the
+// list within the longest request lifetime, since no step waits past its
+// order's expiry (8.7). 0 for a disabled device.
+std::int64_t longest_list_ns(const CompiledChannel& channel,
+                             const CompiledDevice& device,
+                             const FrameProtocol& protocol) noexcept {
+    constexpr std::int64_t LIFETIME_NS =
+        std::int64_t{SCADA_REQUEST_LIFETIME_MAX_MS} * NS_PER_MS;
+    if (!device.enabled) {
+        return 0;
+    }
+    const std::size_t frame = protocol.device_caps(device).max_frame_bytes;
+    const std::int64_t gap =
+        std::max({channel.pacing.min_request_interval_ns,
+                  channel.pacing.min_write_interval_ns,
+                  device.pacing.min_request_interval_ns,
+                  device.pacing.min_write_interval_ns, std::int64_t{0}});
+    std::int64_t longest = 0;
+    for (const CompiledOutput& output : device.outputs) {
+        for (const WriteList* list : {&output.value, &output.on, &output.off}) {
+            std::int64_t total = 0;
+            for (const WriteStep& step : steps_of(*list)) {
+                total = add(add(total, gap),
+                            request_wait_ns(
+                                channel, frame,
+                                write_timeout_ns(device.failure, step.count)));
+            }
+            longest = std::max(longest, std::min(total, LIFETIME_NS));
+        }
+    }
+    return longest;
+}
+
+// True when devices `one` and `other` are one unit on the wire (3.4).
+bool same_unit(const CompiledDevice& one,
+               const CompiledDevice& other) noexcept {
+    return one.unit != CompiledDevice::OWN_UNIT && one.unit == other.unit;
+}
+
+}  // namespace
+
+std::int64_t stop_budget_ns(const CompiledChannel& channel,
+                            const FrameProtocol& protocol) noexcept {
+    // A unit has at most one list in progress, but the worker completes
+    // the lists of several units in turn (the committee's re-check of PR
+    // 214): the longest list of each unit, summed.
+    const std::span<const CompiledDevice> devices(channel.devices);
+    std::int64_t units = 0;
+    for (std::size_t first = 0; first < devices.size(); ++first) {
+        const CompiledDevice& device = devices[first];
+        const auto before = devices.first(first);
+        if (std::any_of(before.begin(), before.end(),
+                        [&device](const CompiledDevice& earlier) {
+                            return same_unit(device, earlier);
+                        })) {
+            continue;  // counted with the unit's first device
+        }
+        std::int64_t longest = 0;
+        for (const CompiledDevice& other : devices.subspan(first)) {
+            if (&other == &device || same_unit(device, other)) {
+                longest = std::max(longest,
+                                   longest_list_ns(channel, other, protocol));
+            }
+        }
+        units = add(units, longest);
+    }
+    return add(units, STOP_BUDGET_NS);
 }
 
 Status block_stop_signals() noexcept {
@@ -342,6 +474,11 @@ private:
     RunEnd after_stall(Worker& stalled) noexcept;
     // The bounded stop of every end but a stall (DI 10, review M1).
     RunEnd finish(RunEnd end) noexcept;
+    // True when every worker has stopped and the command thread holds no
+    // order and no result for a retry, or `until` has passed (D-181).
+    bool stopped_and_answered(std::int64_t until) noexcept;
+    // A worker that did not stop within the stop's budget (D-181).
+    RunEnd overrun(Worker& stuck, RunEnd end) noexcept;
     // Waits for a signal up to `until`; true when a stop signal came.
     bool signalled(std::int64_t until) noexcept;
     void stop_all() noexcept;
@@ -368,6 +505,8 @@ private:
     Logger* logger_;
     bool ran_ = false;
     bool joined_ = true;
+    // The largest stop budget of the channels (D-181), set by `start`.
+    std::int64_t stop_budget_ns_ = STOP_BUDGET_NS;
     std::optional<service::Notifier> notifier_;
     std::optional<std::chrono::microseconds> watchdog_interval_;
     std::int64_t last_watchdog_ns_ = 0;
@@ -566,6 +705,8 @@ Status Driver::Impl::make_workers() noexcept {
             }
         }
         owners_.push_back(owner);
+        stop_budget_ns_ =
+            std::max(stop_budget_ns_, stop_budget_ns(channel, *protocol_));
         workers_.push_back(std::make_unique<Worker>(
             channel, *protocol_, std::move(transport), *clock_, ctx_, owner,
             caps_of(channel, *protocol_), stall_limit_ns(channel, *protocol_)));
@@ -1075,16 +1216,62 @@ RunEnd Driver::Impl::after_stall(Worker& stalled) noexcept {
     }
 }
 
-RunEnd Driver::Impl::finish(RunEnd end) noexcept {
-    // The command thread before the workers (DI 10): it posts what it
-    // holds and takes no new request.
+bool Driver::Impl::stopped_and_answered(std::int64_t until) noexcept {
+    // Every worker stopped, and each outcome it posted answered (or the
+    // budget spent retrying a full result queue; D-181).
+    return all_joined() && (!command_ || command_->held_by_workers() == 0 ||
+                            scada::monotonic_ns() >= until);
+}
+
+RunEnd Driver::Impl::overrun(Worker& stuck, RunEnd end) noexcept {
     if (command_) {
+        // What the workers answered is posted; an order the stuck worker
+        // holds stays unanswered (9.3; D-181).
         command_->stop();
     }
+    // As at a clean stop: no heartbeat follows (the committee's note on PR
+    // 214).
+    publish_counts();
+    log(LogLevel::ERROR, "channel did not stop",
+        {{"MESSAGE_ID", "driver-stop-overrun"},
+         {"CHANNEL", stuck.channel().name}});
+    if (logger_ != nullptr) {
+        // A flush that times out loses only records.
+        (void)logger_->flush(LOG_FLUSH_LIMIT);
+    }
+    joined_ = false;
+    return end == RunEnd::STOPPED ? RunEnd::STALLED : end;
+}
+
+RunEnd Driver::Impl::finish(RunEnd end) noexcept {
+    // DI 10 (D-181): the command thread first takes no new request and
+    // answers every order not started ABORTED; the workers then complete
+    // the orders they hold, each bounded by its deadline, while the command
+    // thread answers their outcomes; then it stops, before the detach.
+    // Its result is logged, and the stop goes on either way: a command
+    // thread late to its first part still takes nothing once it runs, and
+    // `stop` ends it (the committee's note on PR 214). Logged once the
+    // workers are told too.
+    const bool began = !command_ || command_->begin_stop();
     stop_all();
-    const std::int64_t until = add(scada::monotonic_ns(), STOP_BUDGET_NS);
+    if (!command_) {
+        // No command thread: nothing to say.
+    } else if (began) {
+        log(LogLevel::INFO, "requests no longer taken",
+            {{"MESSAGE_ID", "driver-commands-stopping"}});
+    } else {
+        log(LogLevel::WARNING, "command thread late to the stop",
+            {{"MESSAGE_ID", "driver-commands-stop-late"}});
+    }
+    const std::int64_t until = add(scada::monotonic_ns(), stop_budget_ns_);
     for (;;) {
-        if (all_joined()) {
+        if (stopped_and_answered(until)) {
+            if (command_) {
+                command_->stop();
+            }
+            // The answers dropped during the stop: no heartbeat publishes
+            // them after it (found by the test of SHOULD 9 on PR 214).
+            publish_counts();
             process_stopped();
             drain_logs();
             return end;
@@ -1102,15 +1289,7 @@ RunEnd Driver::Impl::finish(RunEnd end) noexcept {
             }
         }
         if (stuck != nullptr) {
-            log(LogLevel::ERROR, "channel did not stop",
-                {{"MESSAGE_ID", "driver-stop-overrun"},
-                 {"CHANNEL", stuck->channel().name}});
-            if (logger_ != nullptr) {
-                // A flush that times out loses only records.
-                (void)logger_->flush(LOG_FLUSH_LIMIT);
-            }
-            joined_ = false;
-            return end == RunEnd::STOPPED ? RunEnd::STALLED : end;
+            return overrun(*stuck, end);
         }
         if (ctx_ != nullptr) {
             // The heartbeat goes on until the workers are stopped; what it
@@ -1250,7 +1429,19 @@ void Driver::Impl::drain_logs() noexcept {
 }
 
 Status Driver::Impl::start() noexcept {
-    Status status = take_signals();
+    // Before anything is attached or started (D-181).
+    const CompiledOutput* refused = nullptr;
+    Status status = check_writable_outputs(*config_, *protocol_, &refused);
+    if (!status.ok()) {
+        const std::string name =
+            refused == nullptr ? std::string() : refused->name;
+        status = fail_start(status, "output " + name +
+                                        ": its target cannot be written "
+                                        "without an encoding (8.4)");
+    }
+    if (status.ok()) {
+        status = take_signals();
+    }
     if (status.ok()) {
         status = take_notify();
     }
@@ -1304,7 +1495,8 @@ RunEnd Driver::Impl::run(Status& failure) noexcept {
     }
     log(LogLevel::INFO, "driver running",
         {{"MESSAGE_ID", "driver-running"},
-         {"CHANNELS", std::to_string(workers_.size())}});
+         {"CHANNELS", std::to_string(workers_.size())},
+         {"STOP_BUDGET_MS", std::to_string(stop_budget_ns_ / NS_PER_MS)}});
     std::int64_t next_beat = scada::monotonic_ns();
     for (;;) {
         if (signalled(next_beat)) {

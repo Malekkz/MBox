@@ -8,6 +8,8 @@ process. The executable in `services/scada-tagd` only calls it.
 
 - Reads the tag-set file (the temporary JSON format of phase 1, see
   `libs/scada-tag/README.md`).
+  The file's text is freed once it is parsed, and the parsed set once the
+  generation is started; the loop keeps neither (decision D-172).
 - Starts the generation through `scada::tag::GenerationHost`: reuses the
   current one if the tag set is unchanged, otherwise creates the next one
   and switches `current` to it.
@@ -254,3 +256,6 @@ ctest --preset dev -R scada-tagd
   `services/scada-tagd/README.md`.
 - The generation, reuse, liveness and sweep logic is tested in
   `libs/scada-tag/tests/generation_host_test.cpp`.
+- `scada-tagd-memory-perf-test` (`tests/perf/tagd_memory_perf_test.cpp`,
+  `ctest --preset perf`): the private memory of the running service on the
+  largest tag set it can start stays below 300 MiB (decision D-172).

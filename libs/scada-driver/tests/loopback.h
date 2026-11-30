@@ -55,6 +55,9 @@ public:
         UNREACHABLE,  // a gateway's answer that it cannot reach the unit
         GARBAGE,      // a frame no answer has: broken
         ABSENT,       // an answer that the points are not on this device
+        // A gateway's answer that it forwarded the request and the unit did
+        // not answer (R-19); to a write, the write was executed.
+        TARGET_SILENT,
     };
     void fault(std::uint8_t unit_id, Fault fault) { faults_[unit_id] = fault; }
     // Requests of `unit_id` that start at a register from `first` to `last`
@@ -79,6 +82,9 @@ public:
         SILENT,       // no answer
         UNREACHABLE,  // a gateway's answer that it cannot reach the unit
         GARBAGE,      // a frame no answer has
+        // The unit executes it, and a gateway answers that the unit did not
+        // answer (R-19): the worst case of a forwarded write.
+        TARGET_SILENT,
     };
     void script_writes(
         std::uint8_t unit_id,

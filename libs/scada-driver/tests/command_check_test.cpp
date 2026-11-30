@@ -1236,6 +1236,63 @@ TEST(CommandCheck, TheFirstFailingCheckAnswers) {
         rejected(Reason::RATE_LIMITED));
 }
 
+// D-181 (8.3): which list, and the raw value of its VALUE steps.
+const RawValue CONVERTED{.kind = RawKind::SIGNED, .width = 16, .pattern = 123};
+
+WriteList one_step() {
+    WriteList list;
+    list.size = 1;
+    return list;
+}
+
+TEST(OrderChoice, ASetpointSendsItsValueWithTheConvertedRawValue) {
+    const CompiledOutput output{.name = "o", .kind = OutputKind::SETPOINT};
+    const OrderChoice choice =
+        order_choice(output, float64_value(12.3), CONVERTED);
+    EXPECT_EQ(choice.list, OrderList::VALUE);
+    EXPECT_EQ(choice.pattern, 123U);
+    EXPECT_EQ(choice.width, 16U);
+}
+
+TEST(OrderChoice, ASingleWithoutEncodingsSendsItsValueInOneBit) {
+    const CompiledOutput output{.name = "o", .kind = OutputKind::SINGLE};
+    const OrderChoice closed =
+        order_choice(output, bool_value(true), CONVERTED);
+    EXPECT_EQ(closed.list, OrderList::VALUE);
+    EXPECT_EQ(closed.pattern, 1U);
+    EXPECT_EQ(closed.width, 1U);
+    EXPECT_EQ(order_choice(output, bool_value(false), CONVERTED).pattern, 0U);
+}
+
+// The list an order of an output of `kind` with encodings sends for
+// `value`.
+OrderList list_of(OutputKind kind, const TagValue& value) {
+    CompiledOutput output{.name = "o", .kind = kind};
+    output.on = one_step();
+    return order_choice(output, value, CONVERTED).list;
+}
+
+TEST(OrderChoice, ASingleAndADoubleSendTheirOnOrOffList) {
+    EXPECT_EQ(list_of(OutputKind::SINGLE, bool_value(true)), OrderList::ON);
+    EXPECT_EQ(list_of(OutputKind::SINGLE, bool_value(false)), OrderList::OFF);
+    EXPECT_EQ(list_of(OutputKind::DOUBLE, int64_value(2)), OrderList::ON);
+    EXPECT_EQ(list_of(OutputKind::DOUBLE, int64_value(1)), OrderList::OFF);
+}
+
+TEST(OrderChoice, AStepAPulseAndATriggerSendTheirOnOrOffList) {
+    CompiledOutput output{.name = "o", .kind = OutputKind::STEP};
+    output.on = one_step();
+    const auto list = [&output](const TagValue& value) {
+        return order_choice(output, value, CONVERTED).list;
+    };
+    EXPECT_EQ(list(int64_value(1)), OrderList::ON);
+    EXPECT_EQ(list(int64_value(-1)), OrderList::OFF);
+    output.kind = OutputKind::PULSE;
+    EXPECT_EQ(list(bool_value(true)), OrderList::ON);
+    output.kind = OutputKind::TRIGGER;
+    EXPECT_EQ(list(bool_value(true)), OrderList::ON);
+}
+
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers,misc-non-private-member-variables-in-classes)
 
 }  // namespace

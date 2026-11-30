@@ -175,15 +175,15 @@ CommandCore::Resolved CommandCore::resolve(const TargetRef& target,
     if (target.point >= device.points.size()) {
         return found;
     }
-    const DeviceView& view = links_[target.channel]->device(target.device);
-    // The epoch before the state: the worker moves the epoch first, so a
-    // change between the two reads leaves an epoch that is already old,
-    // and the next request resets the reference (S5).
-    found.epoch = view.epoch();
+    // The state and the epoch of one publication, read together (D-181):
+    // the order carries the epoch with which its state was checked.
+    const DeviceView::Seen seen =
+        links_[target.channel]->device(target.device).seen();
+    found.epoch = seen.epoch;
     std::optional<WriteLimiter>& limiter = limiters_[point_index(target)];
     found.check = CheckTarget{.device = &device,
                               .point = &device.points[target.point],
-                              .state = view.state(),
+                              .state = seen.state,
                               .limiter = limiter ? &*limiter : nullptr};
     if (target.output == NO_OUTPUT || target.output >= device.outputs.size()) {
         return found;
@@ -239,7 +239,8 @@ void CommandCore::take(std::size_t source, const scada_write_request& request,
     WriteLimiter* reserved = read_now ? nullptr : resolved.check.limiter;
     const std::uint32_t written =
         read_now || resolved.output == nullptr ? NO_OUTPUT : target.output;
-    if (!dispatch(source, request, target, written, outcome, reserved)) {
+    if (!dispatch(source, request, target, written, resolved.epoch, outcome,
+                  reserved)) {
         if (reserved != nullptr) {
             reserved->release(request.expiry_mono_ns);
         }
@@ -275,25 +276,38 @@ void CommandCore::take(std::size_t source, const scada_write_request& request,
 bool CommandCore::dispatch(std::size_t source,
                            const scada_write_request& request,
                            const TargetRef& target, std::uint32_t output,
-                           const CheckOutcome& outcome,
+                           std::uint64_t epoch, const CheckOutcome& outcome,
                            WriteLimiter* limiter) noexcept {
     if (free_.empty()) {
         return false;
     }
     const std::uint32_t slot = free_.back();
     const RawValue& raw = outcome.value.raw;
-    const Order order{.request = request,
-                      .generation = 0,
-                      .slot = slot,
-                      .device = target.device,
-                      .point = target.point,
-                      .output = output,
-                      .value = {.kind = raw.kind,
-                                .width = raw.width,
-                                .pattern = raw.pattern,
-                                .number_i = raw.number_i,
-                                .number_u = raw.number_u,
-                                .number_f = raw.number_f}};
+    OrderChoice choice{};
+    if (output != NO_OUTPUT) {
+        const CompiledOutput& written = config_->channels[target.channel]
+                                            .devices[target.device]
+                                            .outputs[output];
+        choice = order_choice(written, outcome.requested, raw);
+    }
+    // A ticket of its own for each dispatch, never reused: an outcome ends
+    // only the order it was posted for (the committee's MUST 8; D-181).
+    const std::uint64_t ticket = ++last_ticket_;
+    Order order{.request = request,
+                .ticket = ticket,
+                .epoch = epoch,
+                .generation = 0,
+                .slot = slot,
+                .device = target.device,
+                .point = target.point,
+                .output = output,
+                .list = choice.list,
+                .value = {.kind = raw.kind,
+                          .width = choice.width,
+                          .pattern = choice.pattern,
+                          .number_i = raw.number_i,
+                          .number_u = raw.number_u,
+                          .number_f = raw.number_f}};
     if (!links_[target.channel]->admit(order)) {
         return false;
     }
@@ -301,9 +315,12 @@ bool CommandCore::dispatch(std::size_t source,
     slots_[slot] = Slot{.used = true,
                         .source = source,
                         .request_id = request.request_id,
+                        .ticket = ticket,
                         .expiry_ns = request.expiry_mono_ns,
                         .target = target,
                         .output = output,
+                        .cell = order.cell,
+                        .sequence = order.sequence,
                         .limiter = limiter};
     return true;
 }
@@ -323,8 +340,10 @@ void CommandCore::end(const Outcome& outcome, std::int64_t now_ns,
         return;  // no slot of ours: a broken worker; nothing to answer
     }
     const Slot slot = slots_[outcome.slot];
-    if (!slot.used) {
-        return;  // ended already: an outcome twice is a broken worker
+    if (!slot.used || slot.ticket != outcome.ticket) {
+        // Ended already, or the slot holds a later order: an outcome is
+        // matched by its dispatch ticket, never by the request id (MUST 8).
+        return;
     }
     slots_[outcome.slot].used = false;
     free_.push_back(outcome.slot);
@@ -340,7 +359,7 @@ void CommandCore::end(const Outcome& outcome, std::int64_t now_ns,
     // after the first byte, a PARTIAL, a refusal after a send. Only a write
     // of which nothing left resets the reference (the committee on 6b,
     // MUST 5; D-180).
-    settle(slot, outcome.sent, now_ns);
+    settle(slot, outcome.sent, outcome.last_sent_ns, now_ns);
     answer(slot.source, slot.request_id, slot.expiry_ns,
            Answer{.status = outcome.status,
                   .reason = static_cast<Reason>(outcome.reason),
@@ -348,7 +367,7 @@ void CommandCore::end(const Outcome& outcome, std::int64_t now_ns,
            wall_ns);
 }
 
-void CommandCore::settle(const Slot& slot, bool sent,
+void CommandCore::settle(const Slot& slot, bool sent, std::int64_t last_sent_ns,
                          std::int64_t now_ns) noexcept {
     if (slot.output == NO_OUTPUT) {
         return;  // a READ_NOW: no output, no reference (review M2)
@@ -365,11 +384,13 @@ void CommandCore::settle(const Slot& slot, bool sent,
     }
     if (sent) {
         // The device has it, or soon will: the readback may lag (M3), by
-        // a poll, its retries and a busy channel (NB2). Read here, the
-        // outcome is no later than this, so a target updated after it was
-        // read after the write.
+        // a poll, its retries and a busy channel (NB2). A target updated
+        // after the last step was sent (`last_sent_ns`, CLOCK_MONOTONIC as
+        // the tag library's update time; strictly after) was read after
+        // the write (the committee's Q4; D-181). The bound counts from the
+        // outcome's reading, the later of the two.
         reference->unconfirmed = true;
-        reference->outcome_ns = now_ns;
+        reference->outcome_ns = last_sent_ns;
         reference->unconfirmed_until_ns =
             saturated_sum(now_ns, readback_bound(written));
         return;
@@ -382,13 +403,40 @@ void CommandCore::settle(const Slot& slot, bool sent,
     }
 }
 
-void CommandCore::abandon(std::int64_t now_ns, std::int64_t wall_ns) noexcept {
-    // What the workers answered is their answer (review M1); a result
-    // refused now is held, and gets its one post below.
+void CommandCore::stop_taking(std::int64_t now_ns,
+                              std::int64_t wall_ns) noexcept {
+    // What the workers answered is their answer (review M1).
     collect(now_ns, wall_ns);
-    // Nothing of any other order was sent before 6b: each is answered at
-    // once (the lead's ruling on the 6a-2 design; D-151). Each gets one
-    // post.
+    // Every order in flight is claimed for the stop (DI 10 step 2; D-181):
+    // one still queued is never sent, and is answered ABORTED NOT_STARTED
+    // (8.8; 9.2 step 2), once. One the worker claimed first is being
+    // executed: the worker completes it and posts its outcome, which
+    // `collect` answers as any other (DI 10 step 3).
+    for (std::uint32_t index = 0; index < slots_.size(); ++index) {
+        Slot& slot = slots_[index];
+        if (!slot.used || !links_[slot.target.channel]->stop_claim(
+                              slot.cell, slot.sequence)) {
+            continue;
+        }
+        slot.used = false;
+        free_.push_back(index);
+        if (slot.limiter != nullptr) {
+            slot.limiter->release(slot.expiry_ns);  // nothing was sent
+        }
+        settle(slot, false, 0, now_ns);
+        answer(slot.source, slot.request_id, slot.expiry_ns,
+               Answer{.status = SCADA_RESULT_ABORTED,
+                      .reason = Reason::NOT_STARTED},
+               wall_ns);
+    }
+}
+
+void CommandCore::abandon(std::int64_t now_ns, std::int64_t wall_ns) noexcept {
+    stop_taking(now_ns, wall_ns);
+    // The end of the stop: an order its worker still holds could not be
+    // answered within the stop's budget (a worker stuck past it, or one
+    // stalled). It stays unanswered, as 9.3 allows, and its reservation is
+    // counted, as a write that may have been sent is (D-181).
     abandoning_ = true;
     for (std::uint32_t index = 0; index < slots_.size(); ++index) {
         Slot& slot = slots_[index];
@@ -397,14 +445,10 @@ void CommandCore::abandon(std::int64_t now_ns, std::int64_t wall_ns) noexcept {
         }
         slot.used = false;
         free_.push_back(index);
+        ++unanswered_;
         if (slot.limiter != nullptr) {
-            slot.limiter->release(slot.expiry_ns);  // nothing was sent
+            slot.limiter->commit(now_ns, slot.expiry_ns);
         }
-        settle(slot, false, now_ns);
-        answer(slot.source, slot.request_id, slot.expiry_ns,
-               Answer{.status = SCADA_RESULT_ABORTED,
-                      .reason = Reason::NOT_STARTED},
-               wall_ns);
     }
     // The results held for a retry get their one last post.
     for (const Retry& held : retries_) {

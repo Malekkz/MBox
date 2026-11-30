@@ -37,6 +37,8 @@ constexpr int WAIT_MS = 1000;
 // While results are held for a retry: wake at least this often, so that
 // one is posted soon after its queue has room.
 constexpr int RETRY_WAIT_MS = 50;
+// `begin_stop` waits at most this for the thread's first part of the stop.
+constexpr int BEGIN_STOP_WAIT_MS = 1000;
 constexpr std::int64_t NOTIFY_PERIOD_NS = 1'000'000'000;
 // The requests taken from one queue in one wake, at most (D-151): a
 // stopped queue returns at once without a record, so the loop must end.
@@ -83,6 +85,7 @@ CommandThread::CommandThread(scada_ctx* ctx, const CompiledConfig& config,
       clock_(&clock),
       outcome_fd_(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)),
       stop_fd_(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)),
+      drained_fd_(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)),
       // The bases are made before the members: the core may hold them.
       core_(config, std::span<OrderLink* const>(links_),
             static_cast<CommandReads&>(*this),
@@ -106,7 +109,7 @@ Status CommandThread::open(const std::string& process,
                            std::string& detail) noexcept {
     try {
         // Every `detail` is assigned in the try: it allocates.
-        if (!outcome_fd_.valid() || !stop_fd_.valid()) {
+        if (!outcome_fd_.valid() || !stop_fd_.valid() || !drained_fd_.valid()) {
             detail = "no eventfd for the command thread";
             return {StatusCode::UNAVAILABLE,
                     "no eventfd for the command thread"};
@@ -171,6 +174,24 @@ Status CommandThread::start() noexcept {
     return {};
 }
 
+bool CommandThread::begin_stop() noexcept {
+    if (!thread_.joinable()) {
+        return true;
+    }
+    draining_.store(true, std::memory_order_release);
+    if (stop_fd_.valid()) {
+        raise(stop_fd_.get());
+    }
+    // Bounded: the thread wakes at once, and its first part waits for
+    // nothing.
+    pollfd entry{.fd = drained_fd_.get(), .events = POLLIN, .revents = 0};
+    return ::poll(&entry, 1, BEGIN_STOP_WAIT_MS) > 0;
+}
+
+std::size_t CommandThread::held_by_workers() const noexcept {
+    return held_.load(std::memory_order_acquire);
+}
+
 void CommandThread::stop() noexcept {
     stopping_.store(true, std::memory_order_release);
     if (stop_fd_.valid()) {
@@ -186,6 +207,7 @@ void CommandThread::run() noexcept {
         {{.fd = waitset_fd_, .events = POLLIN, .revents = 0},
          {.fd = outcome_fd_.get(), .events = POLLIN, .revents = 0},
          {.fd = stop_fd_.get(), .events = POLLIN, .revents = 0}}};
+    bool taking = true;
     while (!stopping_.load(std::memory_order_acquire)) {
         const int timeout = core_.held() > 0 ? RETRY_WAIT_MS : WAIT_MS;
         // An interruption or a failure is a wake like any other: the
@@ -198,13 +220,29 @@ void CommandThread::run() noexcept {
         if (stopping_.load(std::memory_order_acquire)) {
             break;
         }
-        take_requests();
+        if (taking && draining_.load(std::memory_order_acquire)) {
+            // The stop's first part (DI 10; D-181): no request is taken
+            // from now on, the queued orders are answered ABORTED, and
+            // the outcomes of the orders the workers hold are answered as
+            // they come, until `stop`.
+            taking = false;
+            clear(stop_fd_.get());
+            core_.stop_taking(clock_->monotonic_ns(), clock_->realtime_ns());
+            held_.store(core_.in_flight() + core_.held(),
+                        std::memory_order_release);
+            (void)scada_tag_notify(ctx_);
+            raise(drained_fd_.get());
+        }
+        if (taking) {
+            take_requests();
+        }
         finish_wake();
     }
-    // The stop: what the workers answered already is posted; then every
-    // order still in flight is answered ABORTED, once (D-151).
+    // The end of the stop: what the workers answered is posted; an order
+    // still held by a worker stays unanswered (D-151, D-181).
     core_.abandon(clock_->monotonic_ns(), clock_->realtime_ns());
     (void)scada_tag_notify(ctx_);
+    raise(drained_fd_.get());
 }
 
 void CommandThread::take_requests() noexcept {
@@ -231,6 +269,7 @@ void CommandThread::finish_wake() noexcept {
     const std::int64_t now = clock_->monotonic_ns();
     core_.collect(now, clock_->realtime_ns());
     core_.retry(now);
+    held_.store(core_.in_flight() + core_.held(), std::memory_order_release);
     // After the posts, and about once a second as a reader (TD 8.4).
     if (core_.take_posted() || now - last_notify_ns_ >= NOTIFY_PERIOD_NS) {
         last_notify_ns_ = now;

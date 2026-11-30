@@ -448,6 +448,18 @@ TEST(ChannelEngine, AGatewayThatCannotReachAUnitDemotesThatUnitOnly) {
     EXPECT_EQ(rig.engine.counts().losses, 0U);
 }
 
+TEST(ChannelEngine, AGatewaysUnitThatDidNotAnswerIsUnreachableForReads) {
+    // R-19 (D-182): TARGET_SILENT on a read is UNREACHABLE: that unit only
+    // is demoted, and the connection kept.
+    Rig rig(channel_of(2, quick_failure(0, 2), TransportKind::TCP), 2);
+    rig.bus.fault(1, Fault::TARGET_SILENT);
+    rig.run_until(SECOND);
+    EXPECT_EQ(rig.state(0), DeviceStatus::DEMOTED);
+    EXPECT_EQ(rig.state(1), DeviceStatus::RUNNING);
+    EXPECT_EQ(rig.engine.counts().own_closes, 0U);
+    EXPECT_EQ(rig.engine.counts().losses, 0U);
+}
+
 TEST(ChannelEngine, BusyAnswersNeverDemoteAndAreNotRetried) {
     // Conformance test 19, DI 7.4 and the lead's ruling on D-12: busy
     // neither fails nor answers, whatever `busy_retries` says; one request

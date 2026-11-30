@@ -13,14 +13,17 @@
 // `scada_tag_notify` about once a second even when nothing comes. The
 // checks and the orders are CommandCore's.
 //
-// The stop (10, 9.3): the main thread stops the command thread before the
-// workers. It takes the outcomes already posted and posts their results,
-// then answers every order still in flight ABORTED NOT_STARTED (none was
-// sent before slice 6b; the lead's ruling on the 6a-2 design), posts those
-// held for a retry once, and returns: each post once, a refusal counted,
-// nothing waited for. A request still queued stays for the library to
-// answer at the next attach (TD 9.2). From 6b an order whose bytes may be
-// on the wire stays unanswered, as 9.3 allows.
+// The stop (DI 10, 9.3; D-181) is in two parts. `begin_stop`, before the
+// workers stop: the thread takes no new request, posts the outcomes
+// already posted, and claims every order still in flight for the stop: one
+// not started is answered ABORTED NOT_STARTED and is never sent; one its
+// worker claimed first is completed by the worker, and its outcome is
+// answered as it comes, a full result queue retried. `stop`, once the
+// workers have stopped or the stop's budget is spent: an order whose
+// outcome has not come stays unanswered, as 9.3 allows; the results held
+// for a retry are posted once; each post once, a refusal counted, nothing
+// waited for. A request still queued stays for the library to answer at
+// the next attach (TD 9.2).
 
 #include "command_core.h"
 #include "command_link.h"
@@ -96,9 +99,22 @@ public:
     // signals (2.4). UNAVAILABLE if it cannot be started.
     [[nodiscard]] Status start() noexcept;
 
+    // The stop's first part (DI 10 steps 2 to 4; D-181): the thread takes
+    // no request from now on, answers every queued order ABORTED
+    // NOT_STARTED, and goes on answering the outcomes of the orders the
+    // workers hold, a full result queue retried, until `stop`. Waits at
+    // most a second for the first part; true when it was done. Main
+    // thread, before the workers are stopped.
+    bool begin_stop() noexcept;
+    // Orders still in flight and results held for a retry, as of the
+    // thread's last wake: the stop's second part waits for none. Any
+    // thread.
+    [[nodiscard]] std::size_t held_by_workers() const noexcept;
+
     // Stops the thread and joins it: bounded, the thread waits at most a
-    // second and wakes at the stop at once. Main thread; any number of
-    // times.
+    // second and wakes at the stop at once. An order a worker still holds
+    // then stays unanswered (9.3). Main thread, after the workers stopped
+    // or the stop's budget was spent; any number of times.
     void stop() noexcept;
 
     // Results lost (8.8). Any thread.
@@ -135,10 +151,14 @@ private:
     int waitset_fd_ = -1;  // the wait set's own; never closed here
     Fd outcome_fd_;
     Fd stop_fd_;
+    Fd drained_fd_;  // raised by the thread when `begin_stop`'s part is done
     std::unordered_map<const CompiledOutput*, OutputHandles> outputs_;
     CommandCore core_;
-    // Release by `stop`, acquire by the thread at each wake.
+    // Release by `begin_stop` and `stop`, acquire by the thread at each
+    // wake.
+    std::atomic<bool> draining_{false};
     std::atomic<bool> stopping_{false};
+    std::atomic<std::size_t> held_{0};
     std::jthread thread_;
     std::int64_t last_notify_ns_ = 0;
 };

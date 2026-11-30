@@ -3,6 +3,7 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/identity.h"
+#include "scada/driver/raw_value.h"
 #include "scada/driver/tag_value.h"
 #include "scada/driver/write_conversion.h"
 #include "scada/tag/scada_tag.h"
@@ -24,6 +25,9 @@ constexpr std::uint32_t RAW_MAX = 0xFFFF;
 constexpr int REASON_SHIFT = 16;
 constexpr std::int64_t DAY_NS = 86'400'000'000'000;
 constexpr double NS_PER_S = 1e9;
+// A double's values (8.3): 1 open (off), 2 closed (on).
+constexpr std::int64_t DOUBLE_OPEN = 1;
+constexpr std::int64_t DOUBLE_CLOSED = 2;
 
 constexpr Answer rejected(Reason reason) noexcept {
     return Answer{.status = SCADA_RESULT_REJECTED, .reason = reason};
@@ -179,7 +183,8 @@ bool kind_allows(const TagValue& value, const CompiledOutput& output) noexcept {
         case OutputKind::DOUBLE:
             // 1 open (off), 2 closed (on); 0 and 3 refused.
             return value.type == tag::TagType::INT64 &&
-                   (value.i == 2 || (value.i == 1 && !output.on_only));
+                   (value.i == DOUBLE_CLOSED ||
+                    (value.i == DOUBLE_OPEN && !output.on_only));
         case OutputKind::SETPOINT:
             return true;
         case OutputKind::STEP:
@@ -510,6 +515,36 @@ CheckOutcome check_request(const scada_write_request& request,
         return answer(rejected(Reason::RATE_LIMITED));
     }
     return order;
+}
+
+OrderChoice order_choice(const CompiledOutput& output,
+                         const TagValue& requested,
+                         const RawValue& converted) noexcept {
+    const bool on_value =
+        requested.type == tag::TagType::BOOL
+            ? requested.b
+            : requested.i ==
+                  (output.kind == OutputKind::DOUBLE ? DOUBLE_CLOSED : 1);
+    switch (output.kind) {
+        case OutputKind::SETPOINT:
+            return OrderChoice{.list = OrderList::VALUE,
+                               .pattern = converted.pattern,
+                               .width = converted.width};
+        case OutputKind::SINGLE:
+            if (output.on.size == 0 && output.off.size == 0) {
+                return OrderChoice{.list = OrderList::VALUE,
+                                   .pattern = on_value ? 1U : 0U,
+                                   .width = 1};
+            }
+            break;
+        case OutputKind::DOUBLE:
+        case OutputKind::STEP:
+            break;
+        case OutputKind::PULSE:
+        case OutputKind::TRIGGER:
+            return OrderChoice{.list = OrderList::ON};
+    }
+    return OrderChoice{.list = on_value ? OrderList::ON : OrderList::OFF};
 }
 
 }  // namespace scada::driver

@@ -95,6 +95,14 @@ public:
                              std::int64_t deadline_ns,
                              std::size_t& received) noexcept = 0;
 
+    // From a write's first byte to its answer or deadline (D-181; the
+    // committee on 6b, MUST 6): `abortive` makes a close of the connection in
+    // that span abortive whatever its kind, a process that ends included
+    // (`SO_LINGER` 0 on a stream); `false` restores the orderly close. A
+    // serial port has nothing to do. Never fails: a stream on which it
+    // cannot be set is closed abortively by the engine anyway (7.3).
+    virtual void abort_on_close(bool abortive) noexcept { (void)abortive; }
+
     // Drops every byte received and not yet read (7.2), and returns true
     // when there was any: the line was not quiet, so the engine keeps
     // another quiet time before it sends (review G3). Bytes that arrive

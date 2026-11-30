@@ -29,7 +29,9 @@
 #include <cstdint>
 #include <ctime>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -99,6 +101,145 @@ TEST(Driver, ADisabledDeviceAndSaturationLeaveTheStallLimitSane) {
         std::numeric_limits<std::int64_t>::max();
     EXPECT_EQ(stall_limit_ns(channel, protocol),
               std::numeric_limits<std::int64_t>::max());
+}
+
+// `b` with a setpoint whose list has `steps` writes of `units` values.
+CompiledChannel with_list(std::uint8_t steps, std::uint64_t units) {
+    CompiledChannel channel = two_devices(SECOND, SECOND);
+    CompiledOutput output{
+        .name = "b.out", .point = 0, .kind = OutputKind::SETPOINT};
+    for (std::uint8_t step = 0; step < steps; ++step) {
+        *std::next(output.value.steps.begin(), step) =
+            WriteStep{.unit_id = 2, .first = step, .count = units};
+    }
+    output.value.size = steps;
+    channel.devices[1].outputs.push_back(output);
+    return channel;
+}
+
+TEST(Driver, TheStopBudgetHoldsTheLongestWriteListAfterTheFixedPart) {
+    // D-181, the committee's MUST 4: 2 s and each step's whole wait (the
+    // write time-out, its per-value part and the margin) after the longest
+    // pacing.
+    const TestProtocol protocol;
+    EXPECT_EQ(stop_budget_ns(two_devices(SECOND, SECOND), protocol),
+              STOP_BUDGET_NS);  // no output: the floor
+    CompiledChannel channel = with_list(3, 4);
+    channel.devices[1].failure.write_timeout_ns = 5 * SECOND;
+    channel.devices[1].failure.write_timeout_per_value_ns = 10 * MILLISECOND;
+    channel.devices[1].pacing.min_write_interval_ns = 200 * MILLISECOND;
+    channel.pacing.min_request_interval_ns = 100 * MILLISECOND;
+    const std::int64_t step =
+        200 * MILLISECOND + 5 * SECOND + 40 * MILLISECOND + MIN_MARGIN_NS;
+    EXPECT_EQ(stop_budget_ns(channel, protocol), STOP_BUDGET_NS + 3 * step);
+    // A disabled device's lists are never sent.
+    channel.devices[1].enabled = false;
+    EXPECT_EQ(stop_budget_ns(channel, protocol), STOP_BUDGET_NS);
+}
+
+TEST(Driver, TheStallLimitCountsTheWriteTimeOutsPerValuePart) {
+    // The committee's MUST 3 on 6b and SHOULD 8 on PR 214 (D-181): a write
+    // step's whole wait, `write_timeout_per_value` times the largest step
+    // of any list, is a wait of the worker's too.
+    const TestProtocol protocol;
+    CompiledChannel channel = with_list(2, 50);
+    channel.devices[1].failure.write_timeout_per_value_ns = 20 * MILLISECOND;
+    EXPECT_EQ(stall_limit_ns(channel, protocol),
+              3 * (SECOND + (50 * (20 * MILLISECOND)) + MIN_MARGIN_NS));
+}
+
+TEST(Driver, TheStopBudgetSumsTheLongestListOfEachUnit) {
+    // The committee's re-check of PR 214 (D-181): one worker completes the
+    // lists in progress on two units in turn, so the budget holds both; two
+    // devices of one unit have one list in progress at most.
+    const TestProtocol protocol;
+    CompiledChannel only_b = with_list(3, 1);
+    only_b.devices[1].failure.write_timeout_ns = 2 * SECOND;
+    CompiledChannel both = with_list(3, 1);
+    both.devices[1].failure.write_timeout_ns = 2 * SECOND;
+    both.devices[0].outputs = both.devices[1].outputs;
+    both.devices[0].outputs[0].name = "a.out";
+    both.devices[0].failure.write_timeout_ns = 2 * SECOND;
+    const std::int64_t list = stop_budget_ns(only_b, protocol) - STOP_BUDGET_NS;
+    EXPECT_EQ(list, 3 * (2 * SECOND + MIN_MARGIN_NS));
+    EXPECT_EQ(stop_budget_ns(both, protocol), STOP_BUDGET_NS + (2 * list));
+    // One unit (3.4): the longer of the two lists, once.
+    both.devices[0].unit = 7;
+    both.devices[1].unit = 7;
+    EXPECT_EQ(stop_budget_ns(both, protocol), STOP_BUDGET_NS + list);
+    // A disabled device's lists count nothing.
+    both.devices[0].unit = CompiledDevice::OWN_UNIT;
+    both.devices[1].unit = CompiledDevice::OWN_UNIT;
+    both.devices[0].enabled = false;
+    EXPECT_EQ(stop_budget_ns(both, protocol), STOP_BUDGET_NS + list);
+}
+
+TEST(Driver, AListLongerThanARequestsLifetimeIsBoundedByIt) {
+    // No step waits past its order's expiry (8.7), and no request lives
+    // longer than 60 s; a time-out without end saturates first.
+    const TestProtocol protocol;
+    CompiledChannel channel = with_list(8, 1);
+    channel.devices[1].failure.write_timeout_ns = 30 * SECOND;
+    constexpr std::int64_t LIFETIME_NS =
+        std::int64_t{SCADA_REQUEST_LIFETIME_MAX_MS} * MILLISECOND;
+    EXPECT_EQ(stop_budget_ns(channel, protocol), STOP_BUDGET_NS + LIFETIME_NS);
+    channel.devices[1].failure.write_timeout_ns =
+        std::numeric_limits<std::int64_t>::max();
+    EXPECT_EQ(stop_budget_ns(channel, protocol), STOP_BUDGET_NS + LIFETIME_NS);
+}
+
+// One device whose point `p` is a bit of its register when `bit`, with
+// one output on it of `kind`, with `on` and `off` encodings when
+// `encoded`.
+CompiledConfig with_output(OutputKind kind, bool bit, bool encoded) {
+    CompiledConfig config;
+    CompiledChannel& channel = config.channels.emplace_back();
+    CompiledDevice& device = channel.devices.emplace_back();
+    CompiledPoint& point = device.points.emplace_back();
+    point.name = "p";
+    auto binding = std::make_unique<TestPoint>();
+    binding->bit = bit;
+    point.protocol = std::move(binding);
+    CompiledOutput output{.name = "o", .point = 0, .kind = kind};
+    output.value.size = 1;
+    if (encoded) {
+        output.on.size = 1;
+        output.off.size = 1;
+    }
+    device.outputs.push_back(output);
+    return config;
+}
+
+TEST(Driver, AnOutputWrittenByValueNeedsATargetItsProtocolCanWrite) {
+    // The lead's ruling on PR 214 (D-181), beside the validator's CF-702
+    // and CF-708: a single without encodings, and a setpoint, write the
+    // target's register whole, so a bit target is refused.
+    const TestProtocol protocol;
+    EXPECT_TRUE(check_writable_outputs(
+                    with_output(OutputKind::SINGLE, false, false), protocol)
+                    .ok());
+    EXPECT_TRUE(check_writable_outputs(
+                    with_output(OutputKind::SINGLE, true, true), protocol)
+                    .ok());
+    EXPECT_TRUE(check_writable_outputs(
+                    with_output(OutputKind::DOUBLE, true, true), protocol)
+                    .ok());
+    EXPECT_EQ(check_writable_outputs(
+                  with_output(OutputKind::SINGLE, true, false), protocol)
+                  .code(),
+              StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(check_writable_outputs(
+                  with_output(OutputKind::SETPOINT, true, false), protocol)
+                  .code(),
+              StatusCode::INVALID_ARGUMENT);
+    const CompiledConfig refused = with_output(OutputKind::SINGLE, true, false);
+    const CompiledOutput* named = nullptr;
+    EXPECT_FALSE(check_writable_outputs(refused, protocol, &named).ok());
+    EXPECT_EQ(named, refused.channels[0].devices[0].outputs.data());
+    CompiledConfig outside = with_output(OutputKind::SINGLE, false, false);
+    outside.channels[0].devices[0].outputs[0].point = 1;
+    EXPECT_EQ(check_writable_outputs(outside, protocol).code(),
+              StatusCode::INVALID_ARGUMENT);
 }
 
 TEST(Driver, APointsTagIsItsDeviceAndItsName) {
@@ -270,6 +411,18 @@ TEST(Driver, SettingsOutOfRangeFailTheRunAtOnce) {
     big.worker_log_queue = LOG_MAX_QUEUE_CAPACITY + 1;
     EXPECT_EQ(run_with(std::move(big), failure), RunEnd::FAILED);
     EXPECT_EQ(failure.code(), StatusCode::INVALID_ARGUMENT);
+}
+
+TEST(Driver, AnOutputItCannotWriteFailsTheStartBeforeTheAttach) {
+    // The check runs first: no tag library is reached (none is there).
+    const CompiledConfig config = with_output(OutputKind::SINGLE, true, false);
+    const TestProtocol protocol;
+    SimClock clock;
+    Driver driver(config, protocol, {}, clock,
+                  settings("drv-test", DEFAULT_HEARTBEAT_PERIOD_NS), nullptr);
+    EXPECT_EQ(driver.run(), RunEnd::FAILED);
+    EXPECT_EQ(driver.failure().code(), StatusCode::INVALID_ARGUMENT);
+    EXPECT_TRUE(driver.joined());
 }
 
 TEST(Driver, ASecondRunIsRefused) {

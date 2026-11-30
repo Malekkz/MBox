@@ -26,6 +26,18 @@ std::int64_t doubled(std::int64_t backoff_ns,
 
 }  // namespace
 
+std::int64_t write_timeout_ns(const FailureRules& rules,
+                              std::uint64_t units) noexcept {
+    constexpr std::int64_t MAX = std::numeric_limits<std::int64_t>::max();
+    const std::int64_t per =
+        std::max<std::int64_t>(rules.write_timeout_per_value_ns, 0);
+    const std::int64_t base = std::max<std::int64_t>(rules.write_timeout_ns, 0);
+    if (per > 0 && units > static_cast<std::uint64_t>((MAX - base) / per)) {
+        return MAX;
+    }
+    return base + (per * static_cast<std::int64_t>(units));
+}
+
 FailureTracker::FailureTracker(std::vector<Device> devices,
                                std::uint32_t lost_after_timeouts)
     : devices_(std::move(devices)),
@@ -68,8 +80,8 @@ void FailureTracker::connected(std::int64_t now_ns) noexcept {
             continue;
         }
         Run& run = runs_[index];
-        run.state =
-            run.demoted ? DeviceStatus::DEMOTED : DeviceStatus::INITIALISING;
+        enter(run,
+              run.demoted ? DeviceStatus::DEMOTED : DeviceStatus::INITIALISING);
         run.grace_until_ns =
             later(now_ns, devices_[index].rules.startup_grace_ns);
         // A demoted device is checked when a probe recovers it.
@@ -83,7 +95,7 @@ void FailureTracker::connected(std::int64_t now_ns) noexcept {
 void FailureTracker::lost() noexcept {
     for (std::size_t index = 0; index < devices_.size(); ++index) {
         if (devices_[index].enabled) {
-            runs_[index].state = DeviceStatus::CONNECTING;  // `demoted` kept
+            enter(runs_[index], DeviceStatus::CONNECTING);  // `demoted` kept
         }
     }
 }
@@ -147,7 +159,7 @@ bool FailureTracker::request_ended(std::uint32_t device, RequestEnd end,
     if (end == RequestEnd::ANSWERED) {
         count_of(device) = 0;
         if (!run.identity_pending) {
-            run.state = DeviceStatus::RUNNING;  // never before its check (M4)
+            enter(run, DeviceStatus::RUNNING);  // never before its check (M4)
         }
         // Only a poll that answered resets the probe back-off (Q3): a unit
         // that answers probes but no poll keeps its growing back-off.
@@ -178,7 +190,7 @@ bool FailureTracker::count_failure(std::uint32_t device,
                 doubled(demote.backoff_ns, devices_[other].rules);
             demote.probe_recovered = false;
         }
-        demote.state = DeviceStatus::DEMOTED;
+        enter(demote, DeviceStatus::DEMOTED);
         demote.demoted = true;
         demote.probe_due_ns = later(now_ns, demote.backoff_ns);
         demoted = true;
@@ -205,7 +217,7 @@ void FailureTracker::probe_ended(std::uint32_t device, bool answered,
         }
         const FailureRules& rules = devices_[other].rules;
         if (answered) {
-            run.state = DeviceStatus::INITIALISING;
+            enter(run, DeviceStatus::INITIALISING);
             run.demoted = false;
             run.probe_recovered = true;
             begin_check(other, now_ns);
@@ -228,6 +240,17 @@ bool FailureTracker::probes_for_unit(std::uint32_t device) const noexcept {
         }
     }
     return true;
+}
+
+void FailureTracker::enter(Run& run, DeviceStatus state) noexcept {
+    if (run.state != state) {
+        run.state = state;
+        ++run.changes;
+    }
+}
+
+std::uint64_t FailureTracker::epoch(std::uint32_t device) const noexcept {
+    return device < runs_.size() ? runs_[device].changes : 0;
 }
 
 DeviceStatus FailureTracker::state(std::uint32_t device) const noexcept {
@@ -267,7 +290,7 @@ void FailureTracker::identity_passed(std::uint32_t device) noexcept {
     Run& run = runs_[device];
     run.identity_pending = false;
     if (run.state == DeviceStatus::MISMATCH) {
-        run.state = DeviceStatus::INITIALISING;  // RUNNING on a poll's answer
+        enter(run, DeviceStatus::INITIALISING);  // RUNNING on a poll's answer
     }
 }
 
@@ -279,7 +302,7 @@ void FailureTracker::identity_mismatched(std::uint32_t device,
         return;
     }
     Run& run = runs_[device];
-    run.state = DeviceStatus::MISMATCH;
+    enter(run, DeviceStatus::MISMATCH);
     run.identity_pending = false;
     // At the constant `backoff` (DI 3.6), not the probe's grown one, after
     // the first mismatch and after every failed re-check (review M5). The
@@ -329,7 +352,7 @@ void FailureTracker::restarted(std::uint32_t device,
         if (run.state != DeviceStatus::RUNNING) {
             continue;  // counted by the engine, nothing else (item 6)
         }
-        run.state = DeviceStatus::INITIALISING;
+        enter(run, DeviceStatus::INITIALISING);
         begin_check(other, now_ns);
         if (rearm) {
             run.grace_until_ns =

@@ -475,20 +475,33 @@ void fail(Logger* logger, std::ostream& err, std::string_view what,
     err << '\n' << std::flush;
 }
 
-int start(const Options& options, std::ostream& err, const RunHooks& hooks) {
+// Reads and parses the tag-set file at `path`. Returns nothing, after
+// writing the reason to `err`, if it cannot. The file's text is released on
+// return (#213): it can reach MAX_TAG_SET_JSON_BYTES, and nothing after the
+// parse reads it.
+std::optional<TagSet> load_tag_set(const std::string& path, std::ostream& err) {
     std::string detail;
-    const Result<std::string> text = read_file(options.tag_set_path, detail);
+    const Result<std::string> text = read_file(path, detail);
     if (!text.ok()) {
         fail(nullptr, err, "cannot read the tag set", text.status(), detail);
-        return EXIT_ERROR;
+        return std::nullopt;
     }
-    const Result<TagSet> tag_set =
+    Result<TagSet> tag_set =
         scada::tag::parse_tag_set_json(text.value(), detail);
     if (!tag_set.ok()) {
         fail(nullptr, err, "the tag-set file is not valid", tag_set.status(),
              detail);
+        return std::nullopt;
+    }
+    return std::move(tag_set).value();
+}
+
+int start(const Options& options, std::ostream& err, const RunHooks& hooks) {
+    std::optional<TagSet> tag_set = load_tag_set(options.tag_set_path, err);
+    if (!tag_set.has_value()) {
         return EXIT_ERROR;
     }
+    std::string detail;
 
     const Result<NotifySettings> settings =
         scada::service::parse_notify_environment(
@@ -535,7 +548,7 @@ int start(const Options& options, std::ostream& err, const RunHooks& hooks) {
     };
     scada::tag::HostStartFailure failure = scada::tag::HostStartFailure::NONE;
     Result<GenerationHost> host =
-        GenerationHost::start(tag_set.value(),
+        GenerationHost::start(*tag_set,
                               {.base_dir = options.base_dir,
                                .tagd_uid = ::geteuid(),
                                .retain_dir = options.retain_dir,
@@ -544,6 +557,10 @@ int start(const Options& options, std::ostream& err, const RunHooks& hooks) {
                                .clock_wait_ms = options.clock_wait_ms,
                                .clock_wait_pause = pause},
                               detail, failure);
+    // The host keeps its own copy of what it needs from the tag set, and
+    // the loop below reads only the host (#213). The set is released here
+    // rather than at the end of the run.
+    tag_set.reset();
     if (!host.ok() && failure == scada::tag::HostStartFailure::STOPPED) {
         logger.value().log(LogLevel::NOTICE,
                            "stopped on request while waiting for the clock");

@@ -51,11 +51,12 @@ inline constexpr int EXIT_STALL = 4;
 // The least stall limit (2.6).
 inline constexpr std::int64_t MIN_STALL_LIMIT_NS = 1'000'000'000;
 
-// The stop budget (DI 10): from a stop signal, or a failed start, to the
-// detach. Every wait of a worker ends at the stop (a read in flight and a
-// connect are abandoned), so a worker that has not reached its boundary
-// within it is stuck: the run then ends without joining it (D-142). Below
-// every service manager's stop time the installed unit sets (#105).
+// The least stop budget (DI 10), and its part for all but a write list
+// (`stop_budget_ns`): from a stop signal, or a failed start, to the
+// detach. Every other wait of a worker ends at the stop (a read in flight
+// and a connect are abandoned), so a worker that has not reached its
+// boundary within the budget is stuck: the run then ends without joining
+// it (D-142). The installed unit's stop time is above the budget (#105).
 inline constexpr std::int64_t STOP_BUDGET_NS = 2'000'000'000;
 
 // The longest heartbeat period DriverSettings accepts.
@@ -70,6 +71,29 @@ inline constexpr std::int64_t MAX_HEARTBEAT_PERIOD_NS = 10'000'000'000;
 // and the margin. Saturates.
 [[nodiscard]] std::int64_t stall_limit_ns(
     const CompiledChannel& channel, const FrameProtocol& protocol) noexcept;
+
+// The stop budget of a channel (DI 10; D-181): STOP_BUDGET_NS plus the
+// longest write list of each of its units, summed, since the stop
+// completes every order whose first step was sent, one unit's list in
+// turn with another's. A list's worst is each step's whole wait, as the
+// stall limit counts it with `write_timeout_per_value`, after the longest
+// pacing of the channel and the device, all within
+// SCADA_REQUEST_LIFETIME_MAX_MS: no step waits past its order's expiry
+// (8.7). Disabled devices count nothing. Saturates.
+[[nodiscard]] std::int64_t stop_budget_ns(
+    const CompiledChannel& channel, const FrameProtocol& protocol) noexcept;
+
+// The driver's own check of its outputs, before it attaches, beside the
+// validator's CF-702 and CF-708 (the lead's ruling on PR 214; D-181): an
+// output whose `value` list a request sends (a setpoint, and a single
+// without `on` and `off` encodings) targets a point whose raw shape its
+// protocol can write (`PointCaps::writable_shape`, 8.4). A bit or a field
+// of a register is written only through an encoding: the value list would
+// write the whole register. INVALID_ARGUMENT otherwise, a target out of
+// range too, with the output in `refused` when given.
+[[nodiscard]] Status check_writable_outputs(
+    const CompiledConfig& config, const FrameProtocol& protocol,
+    const CompiledOutput** refused = nullptr) noexcept;
 
 // The tag of a point (CS 12.4): `<device>.<point>`.
 [[nodiscard]] std::string point_tag_name(const CompiledDevice& device,
@@ -168,12 +192,13 @@ public:
     // at once. Every end but a stall takes the bounded stop: the workers are
     // asked to stop (a read in flight and a connect are abandoned, DI 10),
     // the heartbeat and the stall check go on, and they are joined within
-    // STOP_BUDGET_NS. On a stall (2.6): logged with the channel's name and
-    // flushed, the other workers stopped, the heartbeat and the watchdog
-    // notification stopped, and STALLED returned. Whenever `joined()` is
-    // false after the run, a thread still runs: the caller, `main`, must end
-    // the process at once with `std::_Exit(exit_status(end))` (coding
-    // standard 7) and not destroy the Driver.
+    // the largest `stop_budget_ns` of the channels, logged at the start. On a
+    // stall (2.6): logged with the channel's name and flushed, the other
+    // workers stopped, the heartbeat and the watchdog notification stopped, and
+    // STALLED returned. Whenever `joined()` is false after the run, a thread
+    // still runs: the caller, `main`, must end the process at once with
+    // `std::_Exit(exit_status(end))` (coding standard 7) and not destroy the
+    // Driver.
     [[nodiscard]] RunEnd run() noexcept;
 
     // True when no thread of the Driver runs any more, so that destroying
