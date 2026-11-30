@@ -4,6 +4,7 @@
 #include "task_rules.h"
 #include "runtime_expressions.h"
 
+#include "scada/conf/defaults.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
 #include "scada/conf/node.h"
@@ -43,9 +44,8 @@ constexpr std::uint16_t CF_RT_INPUT = 904;
 constexpr std::uint16_t CF_WRITTEN_TWICE = 905;
 constexpr std::uint16_t CF_PRIORITY = 906;
 
-// 9.1, 4.1: the default task priority and the default I/O scan priority.
+// 9.1: the default task priority. The I/O scan's is in defaults.h.
 constexpr std::int64_t DEFAULT_PRIORITY = 50;
-constexpr std::int64_t DEFAULT_IO_PRIORITY = 95;
 
 // 9.1: the tasks of a tree without control/tasks.yaml, and their periods.
 constexpr std::array<std::string_view, 3> DEFAULT_TASKS = {"fast", "normal",
@@ -460,7 +460,7 @@ private:
     // The virtual tags, by name: what each reads.
     std::map<std::string_view, const ExpressionInputs*, std::less<>> virtuals_;
     std::vector<Reader> readers_;
-    std::optional<std::int64_t> io_priority_ = DEFAULT_IO_PRIORITY;
+    std::optional<std::int64_t> io_priority_ = defaults::IO_PRIORITY;
     const Reader* io_reader_ = nullptr;
     NodeId io_node_ = 0;
     // The tasks of the tree: views into tasks.yaml, or constants.
