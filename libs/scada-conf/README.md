@@ -94,8 +94,9 @@ most 2,000, past which an error is counted only.
 
 The bound, measured on the worst accepted trees (release build, x86-64,
 the whole of `validate_and_expand`):
-- memory: a peak of 858 MB (838 MiB) for one instance of 62,000 points,
-  each with an alarm `expr` of 4,056 bytes and 36 `invalid_values` (252
+- memory: a peak of 838 MiB (about 858,000 KiB as `ru_maxrss` reports
+  it; D-114, revised) for one instance of 62,000 points, each with an
+  alarm `expr` of 4,056 bytes and 36 `invalid_values` (252
   MiB of text, 3,844,027 nodes); 670 MB for 5 `repeat` blocks of 65,536
   points whose `when` is false; 641 MB for one instance of 3,997,723
   nodes;
@@ -255,6 +256,10 @@ The uids come from a `Users` the caller chooses: a unit's
 (`Users::offline()`), which gives placeholder uids and no hash. A failed
 lookup of the user database fails the validation; a user that is not there
 is CF-1005.
+
+`Validation::config_id` holds the tree's `config_id` (contract 12.8,
+`include/scada/conf/config_id.h`, D-193), computed after stage 1 from the
+bytes of every file.
 
 Not in phase 2: structured text is not parsed, and the block library
 declares no block type until phase 6, so a tree with control programs does
@@ -517,6 +522,8 @@ anything, and there are no lazy caches.
 - `include/scada/conf/schema.h`: `SchemaSet`, the compiled schema files and
   the validator of stage 3.
 - `include/scada/conf/expand.h`: `expand_tree` and `ExpandedTree`, stage 4.
+- `include/scada/conf/config_id.h`: `config_id` of a tree (12.8) and
+  `hex_text`.
 - `include/scada/conf/references.h`: `check_references`, the part of stage 5
   that needs no point tags.
 - `include/scada/conf/types.h`: `ScalarType` and `ScalarTypes`, the types

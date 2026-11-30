@@ -5,6 +5,7 @@
 // section 1.4). `scada-conf` validates a tree, never a single file.
 
 #include "scada/common/result.h"
+#include "scada/common/sha256.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
 #include "scada/conf/tag_set.h"
@@ -81,6 +82,8 @@ struct Validation {
     RunTimeCounts run_time;
     // The tag set of stage 6, when the report has no error.
     std::optional<BuiltTagSet> tag_set;
+    // `config_id` of the tree (12.8), once stage 1 read it without error.
+    std::optional<Sha256Digest> config_id;
 };
 
 // As `validate_tree`, and keeps the expanded tree, which the expanded files
