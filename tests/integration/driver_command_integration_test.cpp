@@ -31,6 +31,7 @@ namespace scada::test::driver_it {
 namespace {
 
 constexpr std::int64_t RUNNING = 3;
+constexpr std::int64_t DEMOTED = 4;
 constexpr std::int64_t AUTO = 1;
 constexpr std::int64_t MANUAL = 2;
 constexpr int REASON_SHIFT = 16;
@@ -202,6 +203,21 @@ protected:
         request.value = std::bit_cast<std::uint64_t>(value);
         request.user_id = source == SCADA_SOURCE_OPERATOR ? 1 : 0;
         return request;
+    }
+
+    // An operator's READ_NOW of `target` (8.14).
+    static scada_write_request read_now(std::uint32_t target) {
+        scada_write_request request = direct(target, 0);
+        request.operation = SCADA_OP_READ_NOW;
+        return request;
+    }
+
+    // True once d1's state tag reads `state`.
+    bool d1_is(std::int64_t state) {
+        return eventually(
+            handle("sys.dev.d1.state"), [state](const scada_value& value) {
+                return std::bit_cast<std::int64_t>(value.value) == state;
+            });
     }
 
     // Takes `count` results: how many were BUSY, and how many were
@@ -1044,6 +1060,70 @@ TEST_F(Commands, TheStopWaitsForAResultHeldForRoomUntilItsExpiry) {
         eventually(handle("sys.proc.drv-test.answers_dropped"),
                    [](const scada_value& value) { return value.value == 1; }));
     EXPECT_TRUE(wrote(running->sim, 1));
+}
+
+TEST_F(Commands, AReadNowIsAnsweredOkAndWritesNothing) {
+    // 8.14 (D-183): the point is read by one request and the READ_NOW is
+    // answered OK; nothing is written to the device. A tag that is no
+    // point of the driver is refused at check 2.
+    std::optional<Running> running = run({});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    Requester& requester = *running->requester;
+    // The polls of 1 s left alone: the READ_NOW's request comes now.
+    (void)says(running->sim, "request ");
+    const std::size_t before = count_of(running->sim.out(), "request ");
+    EXPECT_TRUE(answered(requester, read_now(requester.handle("d1.v")),
+                         SCADA_RESULT_OK, 0));
+    EXPECT_TRUE(running->sim.wait_for_output(
+        [before](std::string_view out) {
+            return count_of(out, "request ") > before;
+        },
+        WAIT_LIMIT));
+    EXPECT_TRUE(answered(requester, read_now(requester.handle("out1.mode")),
+                         SCADA_RESULT_REJECTED, UNKNOWN_TARGET));
+    EXPECT_TRUE(wrote(running->sim, 0));
+    EXPECT_TRUE(stops_cleanly(running->driver));
+}
+
+TEST_F(Commands, AReadNowRecoversADemotedDeviceBeforeItsBackOff) {
+    // 8.14 (R-12, D-183): unit 1 answers twice, then twelve requests go
+    // unanswered: after nine the run of time-outs resets the connection,
+    // and three more polls with their retries demote d1, whose back-off is
+    // 10 s. It answers again: a READ_NOW sent at once as a probe is
+    // answered OK and recovers it.
+    std::optional<Running> running =
+        run({}, {}, RESULTS, "1000", {"--silent-between", "1", "2", "12"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    ASSERT_TRUE(d1_is(DEMOTED)) << running->driver.err();
+    Requester& requester = *running->requester;
+    EXPECT_TRUE(answered(requester, read_now(requester.handle("d1.v")),
+                         SCADA_RESULT_OK, 0));
+    EXPECT_TRUE(d1_is(RUNNING));
+    EXPECT_TRUE(stops_cleanly(running->driver));
+}
+
+TEST_F(Commands, OneReadNowProbeOfADemotedDeviceIn10Seconds) {
+    // 8.14: unit 1 stays silent once demoted. The first READ_NOW probes it
+    // and times out; the next, within 10 s, is BUSY with nothing sent.
+    std::optional<Running> running =
+        run({}, {}, RESULTS, "1000", {"--silent-between", "1", "2", "100000"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    ASSERT_TRUE(d1_is(DEMOTED)) << running->driver.err();
+    Requester& requester = *running->requester;
+    const std::uint32_t target = requester.handle("d1.v");
+    EXPECT_TRUE(answered(requester, read_now(target), SCADA_RESULT_TIMEOUT,
+                         NO_RESPONSE));
+    const std::size_t before = count_of(running->sim.out(), "request ");
+    EXPECT_TRUE(
+        answered(requester, read_now(target), SCADA_RESULT_REJECTED, BUSY));
+    EXPECT_EQ(count_of(running->sim.out(), "request "), before);
+    EXPECT_TRUE(stops_cleanly(running->driver));
 }
 
 TEST_F(Commands, ChecksTwoToFourAnswerWithTheirReasons) {
