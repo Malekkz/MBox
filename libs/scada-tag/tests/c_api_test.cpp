@@ -597,7 +597,7 @@ TEST_F(CApi, ARequestIsPostedThroughTheCInterface) {
     scada_write_request got{};
     ASSERT_EQ(scada_queue_next(reader, &got, sizeof(got), WAIT_LIMIT_MS),
               SCADA_OK);
-    // Layout version 2: the queue id is counted from 1 in the id (D-199).
+    // Layout version 2: the queue id is counted from 1 in the id (D-200).
     EXPECT_EQ(got.request_id, (std::uint64_t{QUEUE_CMD} + 1U) << 48U);
     EXPECT_EQ(got.operation, SCADA_OP_READ_NOW);
     EXPECT_EQ(scada_queue_ack(reader), SCADA_E_INVALID);
