@@ -106,6 +106,10 @@ struct Request {
     // with no other request in between: a point and a companion that did
     // not fit in one request (5.5).
     bool chained = false;
+    // One of a chain of companions, its last included, as the planner built
+    // it (PR 219 S11): never sent alone, by a READ_NOW, a probe by one or a
+    // read-back.
+    bool chain_member = false;
     // The requests it becomes if the device refuses it as a whole as an
     // illegal address (indices into ReadPlan::requests). Empty: refused,
     // its points are ABSENT (6.3).
@@ -144,9 +148,9 @@ struct ReadPlan {
 // poll group of the device (6.3).
 [[nodiscard]] std::uint32_t requests_per_scan(const ReadPlan& plan) noexcept;
 
-// True when `request` is part of a chain of companions (5.5): `chained`
-// itself, or the last of a chain, whose request before it in its poll
-// group is `chained`.
+// True when `request` is part of a chain of companions (5.5), its last
+// included: the planner's `chain_member`. A chain's last request in no
+// poll group is a member too (PR 219 S11).
 [[nodiscard]] bool in_chain(const ReadPlan& plan,
                             std::uint32_t request) noexcept;
 

@@ -642,6 +642,7 @@ Status plan_group(std::vector<Segment> segments,
             order.push_back(static_cast<std::uint32_t>(out.requests.size()));
             Request request = request_of(block.whole, points);
             request.chained = position + 1 < chain.size();
+            request.chain_member = chain.size() > 1;
             out.requests.push_back(std::move(request));
             // A request of a chain has no split form: its parts are bound to
             // the other requests of the chain.
@@ -770,19 +771,7 @@ bool in_chain(const ReadPlan& plan, std::uint32_t request) noexcept {
     if (request >= plan.requests.size()) {
         return false;
     }
-    const Request& planned = plan.requests[request];
-    if (planned.chained) {
-        return true;
-    }
-    // The last request of a chain is not `chained`; the one before it is.
-    if (planned.poll_group >= plan.by_group.size()) {
-        return false;
-    }
-    const std::vector<std::uint32_t>& list = plan.by_group[planned.poll_group];
-    const auto found = std::find(list.begin(), list.end(), request);
-    return found != list.end() && found != list.begin() &&
-           *(found - 1) < plan.requests.size() &&
-           plan.requests[*(found - 1)].chained;
+    return plan.requests[request].chain_member;
 }
 
 std::optional<std::uint32_t> read_now_request(const ReadPlan& plan,

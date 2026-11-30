@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -243,7 +244,7 @@ TEST(EngineReadNow, AnExclusiveOrChainedRequestIsNeverSent) {
     for (const bool chained : {true, false}) {
         CompiledChannel channel = channel_of(1);
         for (Request& request : channel.devices[0].plan.requests) {
-            (chained ? request.chained : request.exclusive) = true;
+            (chained ? request.chain_member : request.exclusive) = true;
         }
         Rig rig(std::move(channel));
         rig.engine.add_order(rig.read_now(1));
@@ -573,6 +574,132 @@ TEST(EngineReadNow, ExpiryAtTheSendIsExpiredAndJustBeforeItIsSent) {
     ASSERT_EQ(rig.host.ends.size(), 2U);
     EXPECT_TRUE(rig.end().sent);
     EXPECT_EQ(rig.requests_to(1, from), 1U);
+}
+
+TEST(EngineReadNow, ARefusalAsAWholeSendsTheSplitFormOnce) {
+    // 6.3 met by the READ_NOW itself: points 0 and 1 in one request of the
+    // slow group, register 1 taken off the device after the start. The
+    // READ_NOW of point 0 is refused as a whole; its split form, sent once,
+    // reads it (Q2: not a retry). One of point 1 sends its own split form,
+    // refused too: ABSENT, answered OK. A third, of point 1, sends nothing.
+    CompiledChannel channel = make_channel(
+        {{.name = "d1", .unit_id = 1, .points = adjacent(0, 2, 2)}},
+        ReadRules{.max_units = 64});
+    channel.devices[0].failure = channel_of(1).devices[0].failure;
+    Rig rig(std::move(channel));
+    rig.start();
+    rig.bus.unmap(1, 0, 1);
+    rig.bus.set(1, 0, 0, 44);
+    std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(rig.read_now(1, 0, 0));
+    rig.run_for(50 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, Answer{});
+    ASSERT_EQ(rig.requests_to(1, from), 2U);  // the whole, then the form
+    EXPECT_EQ(rig.bus.log().at(from).count, 2U);
+    EXPECT_EQ(rig.bus.log().back().count, 1U);
+    EXPECT_EQ(rig.tags.point(0, 0).value, 44);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
+    from = rig.bus.log().size();
+    rig.engine.add_order(rig.read_now(2, 0, 1));
+    rig.run_for(50 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 2U);
+    EXPECT_EQ(rig.end().answer, Answer{});
+    EXPECT_EQ(rig.requests_to(1, from), 1U);  // its form, refused
+    EXPECT_EQ(rig.tags.point(0, 1).quality, tag::Quality::BAD);  // ABSENT
+    from = rig.bus.log().size();
+    rig.engine.add_order(rig.read_now(3, 0, 1));
+    rig.run_for(50 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 3U);
+    EXPECT_EQ(rig.end().answer, Answer{});
+    EXPECT_EQ(rig.requests_to(1, from), 0U);  // ABSENT already
+}
+
+TEST(EngineReadNow, ARefusalOfARequestWithNoSplitFormMakesItAbsent) {
+    // A one-point request refused: ABSENT samples (5.2), answered OK; the
+    // next READ_NOW of it sends nothing.
+    Rig rig(channel_of(1, 2));
+    rig.start();
+    ASSERT_EQ(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
+    rig.bus.unmap(1, 0, 0);
+    std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(rig.read_now(1));
+    rig.run_for(50 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, Answer{});
+    EXPECT_EQ(rig.requests_to(1, from), 1U);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::BAD);
+    from = rig.bus.log().size();
+    rig.engine.add_order(rig.read_now(2));
+    rig.run_for(50 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 2U);
+    EXPECT_EQ(rig.end().answer, Answer{});
+    EXPECT_EQ(rig.requests_to(1, from), 0U);
+}
+
+// The answer to a READ_NOW of `point` of a channel whose one device unit 1
+// has `points`, planned within `rules`; and the requests it sent.
+std::pair<Answer, std::size_t> read_now_of(const std::vector<PointSpec>& points,
+                                           const ReadRules& rules,
+                                           std::uint32_t point) {
+    CompiledChannel channel =
+        make_channel({{.name = "d1", .unit_id = 1, .points = points}}, rules);
+    channel.devices[0].failure = channel_of(1).devices[0].failure;
+    Rig rig(std::move(channel));
+    rig.run_for(SECOND / 2);
+    rig.host.epochs[0] = rig.engine.failures().epoch(0);
+    const std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(rig.read_now(1, 0, point));
+    rig.run_for(50 * MILLISECOND);
+    EXPECT_EQ(rig.host.ends.size(), 1U);
+    return {rig.host.ends.empty() ? Answer{} : rig.end().answer,
+            rig.requests_to(1, from)};
+}
+
+// True when a request of `plan` that reads `point` has `flag` set.
+bool read_by(const ReadPlan& plan, std::uint32_t point, bool Request::*flag) {
+    return std::any_of(
+        plan.requests.begin(), plan.requests.end(), [&](const Request& one) {
+            return one.*flag && std::find(one.points.begin(), one.points.end(),
+                                          point) != one.points.end();
+        });
+}
+
+TEST(EngineReadNow, ANormalPointThePlannerMergedWithASideEffectIsNotRead) {
+    // B1 on a plan the planner built: register 32 adjoins a side-effect
+    // range 30..31 and is merged into its request (6.6).
+    ReadRules rules{.max_units = 64};
+    rules.ranges = {ReadRange{.kind = ReadRange::Kind::SIDE_EFFECT,
+                              .space = 0,
+                              .unit_id = 1,
+                              .first = 30,
+                              .last = 31}};
+    const std::vector<PointSpec> points{PointSpec{.first = 31, .group = 2},
+                                        PointSpec{.first = 32, .group = 2}};
+    const CompiledChannel planned =
+        make_channel({{.name = "d1", .unit_id = 1, .points = points}}, rules);
+    ASSERT_TRUE(read_by(planned.devices[0].plan, 1, &Request::side_effect));
+    const auto [answer, sent] = read_now_of(points, rules, 1);
+    EXPECT_EQ(answer, of(SCADA_RESULT_REJECTED, Reason::NOT_SUPPORTED));
+    EXPECT_EQ(sent, 0U);
+}
+
+TEST(EngineReadNow, NoPointOfAChainThePlannerBuiltIsRead) {
+    // B2 on a plan the planner built: point 0 at 0 with its companion at
+    // 100, 4 units a request, is a chain of two; neither part is read.
+    const ReadRules rules{.max_units = 4};
+    const std::vector<PointSpec> points{
+        PointSpec{.first = 0, .group = 2, .companions = {1}},
+        PointSpec{.first = 100, .group = 2}};
+    const CompiledChannel planned =
+        make_channel({{.name = "d1", .unit_id = 1, .points = points}}, rules);
+    ASSERT_TRUE(read_by(planned.devices[0].plan, 0, &Request::chained));
+    for (const std::uint32_t point : {0U, 1U}) {
+        const auto [answer, sent] = read_now_of(points, rules, point);
+        EXPECT_EQ(answer, of(SCADA_RESULT_REJECTED, Reason::NOT_SUPPORTED))
+            << point;
+        EXPECT_EQ(sent, 0U) << point;
+    }
 }
 
 // NOLINTEND(readability-magic-numbers,cppcoreguidelines-avoid-magic-numbers)

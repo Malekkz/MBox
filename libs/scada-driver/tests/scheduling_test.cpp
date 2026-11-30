@@ -1656,6 +1656,8 @@ TEST(Scheduling, AChainOfTheIdentityCycleHoldsItsUnit) {
     const std::uint32_t head = plan.by_group[SLOW][0];
     const std::uint32_t tail = plan.by_group[SLOW][1];
     plan.requests[head].chained = true;
+    plan.requests[head].chain_member = true;  // as the planner marks them
+    plan.requests[tail].chain_member = true;
     plan.identity = {head, tail};
     plan.probe = plan.by_group[SLOW][2];
     plan.keepalive = plan.probe;
@@ -2164,6 +2166,8 @@ TEST(Scheduling, NoFloorProbeBetweenThePartsOfAnIdentityChain) {
     const std::uint32_t head = plan.by_group[SLOW][0];
     const std::uint32_t tail = plan.by_group[SLOW][1];
     plan.requests[head].chained = true;
+    plan.requests[head].chain_member = true;  // as the planner marks them
+    plan.requests[tail].chain_member = true;
     plan.identity = {head, tail};
     plan.probe.reset();  // neither may read part of a chain (6.5)
     plan.keepalive.reset();
@@ -2418,6 +2422,8 @@ CompiledChannel chained_identity(bool with_third) {
     const std::uint32_t head = plan.by_group[SLOW][0];
     const std::uint32_t tail = plan.by_group[SLOW][1];
     plan.requests[head].chained = true;
+    plan.requests[head].chain_member = true;  // as the planner marks them
+    plan.requests[tail].chain_member = true;
     plan.identity = {head, tail};
     if (with_third) {
         plan.identity.push_back(plan.by_group[SLOW][2]);
@@ -2629,6 +2635,8 @@ TEST(Scheduling, TheIdentityCycleWaitsForAnotherDevicesChain) {
     CompiledChannel channel = identity_on_shared_unit();
     ReadPlan& other = channel.devices[1].plan;
     other.requests[other.by_group[SLOW][0]].chained = true;
+    other.requests[other.by_group[SLOW][0]].chain_member = true;
+    other.requests[other.by_group[SLOW][1]].chain_member = true;
     other.probe.reset();
     other.keepalive.reset();
     Scheduler scheduler(channel, 4, 0);

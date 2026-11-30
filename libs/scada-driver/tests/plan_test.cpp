@@ -78,14 +78,15 @@ TEST(Plan, AReadNowSendsAPlannedRequestThatChangesNothing) {
     // request that reads the point, with no side effect, no exclusive
     // range, and outside every chain; never a split form.
     ReadPlan plan;
-    plan.requests = {Request{.points = {0, 1}, .side_effect = true},
-                     Request{.points = {1}},
-                     Request{.points = {2}, .chained = true},
-                     Request{.points = {3}},
-                     Request{.points = {4}, .exclusive = true},
-                     Request{.points = {5, 6}, .split = {6, 7}},
-                     Request{.points = {5}},
-                     Request{.points = {6}}};
+    plan.requests = {
+        Request{.points = {0, 1}, .side_effect = true},
+        Request{.points = {1}},
+        Request{.points = {2}, .chained = true, .chain_member = true},
+        Request{.points = {3}, .chain_member = true},
+        Request{.points = {4}, .exclusive = true},
+        Request{.points = {5, 6}, .split = {6, 7}},
+        Request{.points = {5}},
+        Request{.points = {6}}};
     plan.by_group = {{0, 1, 2, 3, 4, 5}};
     EXPECT_EQ(read_now_request(plan, 0), std::nullopt);  // a side effect
     EXPECT_EQ(read_now_request(plan, 1), std::optional<std::uint32_t>{1});
@@ -98,6 +99,42 @@ TEST(Plan, AReadNowSendsAPlannedRequestThatChangesNothing) {
     EXPECT_TRUE(in_chain(plan, 3));
     EXPECT_FALSE(in_chain(plan, 1));
     EXPECT_FALSE(in_chain(plan, 99));
+}
+
+TEST(Plan, TheLastRequestOfAChainInNoPollGroupIsInTheChain) {
+    // PR 219 S11: membership is the planner's flag on the request, not its
+    // place in a group's list: a chain's last request whose group lists
+    // none of it (an identity cycle's, D-147) is a member too.
+    ReadPlan plan;
+    plan.requests = {
+        Request{.poll_group = 0,
+                .points = {0},
+                .chained = true,
+                .chain_member = true},
+        Request{.poll_group = 7, .points = {1}, .chain_member = true},
+        Request{.poll_group = 0, .points = {2}}};
+    plan.by_group = {{2}};
+    EXPECT_TRUE(in_chain(plan, 0));
+    EXPECT_TRUE(in_chain(plan, 1));
+    EXPECT_FALSE(in_chain(plan, 2));
+    EXPECT_EQ(read_now_request(plan, 1), std::nullopt);
+    EXPECT_EQ(read_now_request(plan, 2), std::optional<std::uint32_t>{2});
+}
+
+TEST(Plan, ThePlannerMarksEveryRequestOfAChain) {
+    // PR 219 S11: point 0 at 0 with its companion at 100, 4 units a
+    // request: a chain of two, both members, the first `chained`.
+    PlanPoint companion = at(1, 100);
+    companion.cluster = 0;
+    const ReadPlan plan =
+        planned({at(0, 0), companion}, ReadRules{.max_units = 4});
+    ASSERT_EQ(plan.by_group[0].size(), 2U);
+    const Request& head = plan.requests[plan.by_group[0][0]];
+    const Request& tail = plan.requests[plan.by_group[0][1]];
+    EXPECT_TRUE(head.chained && head.chain_member);
+    EXPECT_TRUE(!tail.chained && tail.chain_member);
+    const ReadPlan alone = planned({at(0, 0)}, ReadRules{.max_units = 4});
+    EXPECT_FALSE(alone.requests[alone.by_group[0][0]].chain_member);
 }
 
 TEST(Plan, AdjacentPointsAreOneRequestUpToTheLargest) {
