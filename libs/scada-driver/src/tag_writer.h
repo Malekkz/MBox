@@ -19,16 +19,24 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
 namespace scada::driver::detail {
 
 // The handles of a channel's points: `handles[first[device] + point]`;
-// SCADA_INVALID_HANDLE for a point without a tag (`tag: false`).
+// SCADA_INVALID_HANDLE for a point without a tag (`tag: false`). The tags of
+// a point's bits (CS 5.4, `<device>.<name>`) are `bits[bit_first[i]]` and
+// on, one per bit rule in its order, where `i = first[device] + point`;
+// `bit_first` is empty or has one entry per handle.
 struct PointHandles {
     std::vector<std::uint32_t> handles;
     std::vector<std::size_t> first;  // one per device of the channel
+    // NOLINTBEGIN(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs them where a designated initializer leaves the member out
+    std::vector<std::uint32_t> bits{};
+    std::vector<std::size_t> bit_first{};
+    // NOLINTEND(readability-redundant-member-init)
 };
 
 // What TagWriter::seed hands each point's stored value to: the channel
@@ -68,10 +76,11 @@ public:
     TagWriter(scada_ctx* ctx, PointHandles handles, std::size_t strings,
               SystemTagHandles system);
 
-    // Writes the point's own tag (bits: their tags come with the compile
-    // step, slice 8). A STRING value is copied into its pending write,
-    // since `scada_tag_write_string` is not real-time; `notify` writes it.
-    // A point without a tag is skipped; a write the library refuses is
+    // Writes the point's own tag, then one BOOL tag per bit of the sample
+    // (CS 5.4) with the quality, flags and time of the point's value, a
+    // point with `tag: false` too. A STRING value is copied into its pending
+    // write, since `scada_tag_write_string` is not real-time; `notify` writes
+    // it. A point without a tag is skipped; a write the library refuses is
     // counted, never retried.
     SCADA_RT void write_point(std::uint32_t device, std::uint32_t point,
                               const ProcessedSample& sample) noexcept override;
@@ -125,8 +134,15 @@ public:
     }
 
 private:
+    // The index of the point in `handles_`, or nothing.
+    [[nodiscard]] std::optional<std::size_t> index(
+        std::uint32_t device, std::uint32_t point) const noexcept;
     [[nodiscard]] std::uint32_t handle(std::uint32_t device,
                                        std::uint32_t point) const noexcept;
+    SCADA_RT void write_bits(std::size_t point,
+                             const ProcessedSample& sample) noexcept;
+    SCADA_RT void write_value(std::uint32_t target,
+                              const scada_value& value) noexcept;
 
     // A STRING write that waits for `notify`.
     struct PendingText {

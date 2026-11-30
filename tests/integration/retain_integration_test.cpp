@@ -74,6 +74,9 @@ constexpr int FAST_PERIOD_MS = 10;
 constexpr int SLOW_PERIOD_MS = 100;
 constexpr int KILL_AFTER_MIN_MS = 20;
 constexpr int KILL_AFTER_MAX_MS = 400;
+// Logged by the check of scada-tagd that first finds io alive (contract
+// 10.1): a new generation starts with io down (D-38).
+constexpr std::string_view IO_UP = R"(process up PROCESS="io")";
 
 // The number after `key` in the last line of `text` that has it.
 std::optional<std::int64_t> last_number(std::string_view text,
@@ -883,6 +886,19 @@ protected:
         RunningTagd& first) {
         if (!file_reaches(1, WAIT_LIMIT)) {
             return ::testing::AssertionFailure() << "io.bin not written";
+        }
+        // The stop stamps only the processes the last check stamped
+        // (contract 1.2, section 12), and io.bin on disk does not show that
+        // a check did: a check probes liveness before it reads the regions,
+        // so io can turn RUNNING and write its first value in between, and
+        // that check writes io.bin without stamping io (issue #230). A check
+        // stamps io when io is alive and its region ready, and both stay so:
+        // the later of the check that wrote io.bin first, which found the
+        // region ready, and the one that logged io up, stamped io before
+        // the log line or the file was there.
+        const ::testing::AssertionResult io_up = logs(first, IO_UP);
+        if (!io_up) {
+            return io_up;
         }
         const std::int64_t before = scada::tag::retain_clock_now().boottime_ns;
         stop(first);
