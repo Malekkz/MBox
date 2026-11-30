@@ -19,8 +19,10 @@
 
 namespace scada::confstore {
 
-// How long a command waits for the lock unless told otherwise: longer than
-// a holder's 30 s observation of an apply (13.5).
+// How long a command waits for the lock unless told otherwise (13.2). A
+// holder keeps the lock from staging to the end of its observation, which
+// can be longer; a command that still finds it held then fails and names
+// the holder.
 inline constexpr std::chrono::milliseconds DEFAULT_LOCK_WAIT{60'000};
 
 // The longest command text a holder records.
