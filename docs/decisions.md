@@ -3927,7 +3927,7 @@ Decision: `check-tidy`'s `timeout-minutes` is 40 (`.github/workflows/pipeline.ym
 Reason: the slowest finished share took 22.7 min and the cut ones were still linting; 40 minutes leaves room for the spread between runners while still ending a hung job.
 Consequences: a full lint can take up to 40 minutes before `check` reports. If shares come near 40 minutes, the answer is more shares (D-68's N), not a longer limit.
 
-## D-199: libscada-confchild runs the children of scada-conf
+## D-202: libscada-confchild runs the children of scada-conf
 Date: 2026-11-30
 Phase / issue: 2, #102 (P2-05, slice 102c-3)
 Status: accepted (the lead's approval of the plan for the rest of 102c, 2026-11-30: a library of its own, its name recorded here, as the reference names none)

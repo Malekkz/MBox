@@ -8,7 +8,7 @@ add_executable(scada-confchild-probe probe/probe_main.cpp)
 scada_target_defaults(scada-confchild-probe)
 # ThreadSanitizer's runtime creates a file in /tmp as a process starts, which
 # RLIMIT_FSIZE 0 ends with SIGXFSZ. The probe links nothing else and has no
-# threads, so in that build it is built without the runtime (D-199).
+# threads, so in that build it is built without the runtime (D-202).
 if(SCADA_SANITIZER STREQUAL "thread")
   target_compile_options(scada-confchild-probe PRIVATE -fno-sanitize=thread)
   target_link_options(scada-confchild-probe PRIVATE -fno-sanitize=thread)

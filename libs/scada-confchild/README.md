@@ -7,7 +7,7 @@ tree. The child runs as the unprivileged system user `scada-check`, under
 fixed resource limits, in a process group of its own, with an empty
 environment and only the descriptors given. A crash or a blow-up of memory
 in the child takes down the child, not the caller. It links
-`libscada-common` only; the name is recorded in D-199.
+`libscada-common` only; the name is recorded in D-202.
 
 ## What it does
 
@@ -69,7 +69,7 @@ sudo ctest --preset root -R scada-confchild    # the drop to a real user
   not in a cross build run under qemu-user, which does not apply a guest's
   RLIMIT_DATA (native ARM64 runs them). In the `tsan` build the probe is
   built without ThreadSanitizer, whose runtime writes a file at start-up
-  that RLIMIT_FSIZE 0 forbids (D-199).
+  that RLIMIT_FSIZE 0 forbids (D-202).
 - `scada-confchild-root-test` (label `root`): the drop to nobody, with
   supplementary groups in the caller; a target of uid or gid 0 and a root
   test build refused by the verification; capabilities kept by secure bits
