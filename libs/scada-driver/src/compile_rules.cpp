@@ -1,0 +1,777 @@
+// The compile step's rules pass (configuration schemas 4.7, 5.3 to 5.5;
+// D-185): the rules of each point that sample processing applies, read
+// after the protocol's `configure` gave the raw kind and width, then the
+// tag type they give.
+
+#include "compile_rules.h"
+
+#include "compile_reader.h"
+#include "scada/common/result.h"
+#include "scada/common/status.h"
+#include "scada/conf/node.h"
+#include "scada/conf/read.h"
+#include "scada/driver/compile.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/point_rules.h"
+#include "scada/driver/raw_value.h"
+#include "scada/driver/tag_value.h"
+#include "scada/tag/types.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <map>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace scada::driver::detail {
+
+namespace {
+
+// The points of one device by name, for the keys that name a companion.
+using Names = std::map<std::string, std::uint32_t, std::less<>>;
+
+constexpr std::size_t MAX_COMPANIONS = std::numeric_limits<std::uint8_t>::max();
+
+class RulesCompiler {
+public:
+    RulesCompiler(Reader& reader, NodeId device_node, CompiledDevice& device)
+        : reader_(&reader), device_node_(device_node) {
+        for (std::size_t index = 0; index < device.points.size(); ++index) {
+            names_.emplace(device.points[index].name,
+                           static_cast<std::uint32_t>(index));
+        }
+    }
+
+    void point(NodeId node, CompiledPoint& point) {
+        PointRules& rules = point.rules;
+        scale(node, rules);
+        exponent(node, rules);
+        quality(node, rules);
+        source_time(node, rules);
+        raw_range(node, rules);
+        tag_type(node, rules);
+        markers(node, rules);
+        counter(node, rules);
+        double_point(node, rules);
+        enumeration(node, rules);
+    }
+
+private:
+    [[nodiscard]] const Document& document() const {
+        return reader_->document();
+    }
+
+    // The slot of the companion at `index` among `rules`' companions,
+    // added when it is new.
+    std::optional<std::uint8_t> slot(NodeId place, PointRules& rules,
+                                     std::uint32_t index) {
+        for (std::size_t slot = 0; slot < rules.companions.size(); ++slot) {
+            if (rules.companions[slot] == index) {
+                return static_cast<std::uint8_t>(slot);
+            }
+        }
+        if (rules.companions.size() >= MAX_COMPANIONS) {
+            reader_->refuse(FRAMEWORK_REFUSAL_VALUE, place,
+                            "a point has more than 255 companions");
+            return std::nullopt;
+        }
+        rules.companions.push_back(index);
+        return static_cast<std::uint8_t>(rules.companions.size() - 1);
+    }
+
+    // The companion named by the scalar at `node`: a point of the device.
+    std::optional<std::uint8_t> companion(NodeId node, PointRules& rules) {
+        const std::string_view name = document().kind(node) == NodeKind::SCALAR
+                                          ? document().text(node)
+                                          : std::string_view();
+        const auto found = names_.find(name);
+        if (found == names_.end()) {
+            reader_->refuse(FRAMEWORK_REFUSAL_TARGET, node,
+                            "no point of the device is named \"" +
+                                std::string(name) + "\"");
+            return std::nullopt;
+        }
+        return slot(node, rules, found->second);
+    }
+
+    // `scale` (4.7): `{ gain, offset }` or `{ divide_by, offset }`; an
+    // absent gain is 1 and an absent offset 0. Integer when each value
+    // given is written as an integer (1.2).
+    void scale(NodeId point, PointRules& rules) {
+        const std::optional<NodeId> node = reader_->child(point, "scale");
+        if (!node) {
+            return;
+        }
+        ScaleRule scale;
+        bool integer = true;
+        if (const std::optional<NodeId> gain = reader_->child(*node, "gain")) {
+            integer = number(*gain, "scale.gain", scale.gain, scale.gain_i) &&
+                      integer;
+        }
+        if (const std::optional<NodeId> offset =
+                reader_->child(*node, "offset")) {
+            integer =
+                number(*offset, "scale.offset", scale.offset, scale.offset_i) &&
+                integer;
+        }
+        if (const std::optional<NodeId> divide =
+                reader_->child(*node, "divide_by")) {
+            scale.form = ScaleRule::Form::DIVIDE_BY;
+            const Result<std::uint64_t> read =
+                conf::to_uint64(document(), *divide);
+            if (!read.ok() || read.value() == 0) {
+                reader_->refuse(FRAMEWORK_REFUSAL_VALUE, *divide,
+                                "`scale.divide_by` is not a positive integer");
+            } else {
+                scale.divide_by = read.value();
+            }
+        }
+        scale.integer = integer;
+        rules.scale = scale;
+    }
+
+    // A number of `scale`: its binary64 value, and its integer value when
+    // it is written as one that fits int64. True for an integer.
+    bool number(NodeId node, std::string_view key, double& value,
+                std::int64_t& integer) {
+        const Result<double> read = conf::to_decimal(document(), node);
+        if (!read.ok()) {
+            reader_->refuse(FRAMEWORK_REFUSAL_VALUE, node,
+                            "`" + std::string(key) + "` is not a number");
+            return false;
+        }
+        value = read.value();
+        if (!conf::is_integer_form(document(), node)) {
+            return false;
+        }
+        const Result<std::int64_t> whole = conf::to_int64(document(), node);
+        if (!whole.ok()) {
+            return false;  // beyond int64: a binary64 scaling (CF-517)
+        }
+        integer = whole.value();
+        return true;
+    }
+
+    // `exponent_from: { point, direction }` (4.7).
+    void exponent(NodeId point, PointRules& rules) {
+        const std::optional<NodeId> node =
+            reader_->child(point, "exponent_from");
+        if (!node) {
+            return;
+        }
+        const std::optional<NodeId> named = reader_->child(*node, "point");
+        if (!named) {
+            reader_->refuse(FRAMEWORK_REFUSAL_MISSING, *node,
+                            "`exponent_from` names no point");
+            return;
+        }
+        const std::optional<std::uint8_t> slot = companion(*named, rules);
+        if (slot) {
+            rules.exponent = ExponentRule{
+                .companion = *slot,
+                .divide = reader_->text(*node, "direction") == "divide"};
+        }
+    }
+
+    // `quality_from` (4.7): a list of `{ point, bit | field, map }`.
+    void quality(NodeId point, PointRules& rules) {
+        for (const NodeId item : reader_->items(point, "quality_from")) {
+            QualityRule rule;
+            const std::optional<NodeId> named = reader_->child(item, "point");
+            if (!named) {
+                reader_->refuse(FRAMEWORK_REFUSAL_MISSING, item,
+                                "a quality rule names no point");
+                continue;
+            }
+            if (reader_->text(item, "point") == "self") {
+                rule.self = true;
+            } else if (const std::optional<std::uint8_t> slot =
+                           companion(*named, rules)) {
+                rule.companion = *slot;
+            } else {
+                continue;
+            }
+            if (!field(item, rule.has_field, rule.lo, rule.hi) ||
+                !quality_map(item, rule)) {
+                continue;
+            }
+            rules.quality_rules.push_back(std::move(rule));
+        }
+    }
+
+    // `bit: n` or `field: [lo, hi]` of a rule, when given.
+    bool field(NodeId rule, bool& has_field, std::uint8_t& low,
+               std::uint8_t& high) {
+        const Range bits{.lo = 0, .hi = MAX_BIT_NUMBER};
+        if (const std::optional<NodeId> bit = reader_->child(rule, "bit")) {
+            const std::optional<std::int64_t> number =
+                reader_->integer_at(*bit, "bit", bits);
+            if (!number) {
+                return false;
+            }
+            has_field = true;
+            low = static_cast<std::uint8_t>(*number);
+            high = low;
+            return true;
+        }
+        const std::span<const NodeId> ends = reader_->items(rule, "field");
+        if (ends.empty()) {
+            return true;
+        }
+        const std::optional<std::int64_t> first =
+            ends.size() == 2 ? reader_->integer_at(ends[0], "field", bits)
+                             : std::nullopt;
+        const std::optional<std::int64_t> last =
+            first ? reader_->integer_at(ends[1], "field", bits) : std::nullopt;
+        if (!first || !last || *first > *last) {
+            reader_->refuse(FRAMEWORK_REFUSAL_VALUE, ends[0],
+                            "`field` is not [lo, hi] of bits 0 to 63");
+            return false;
+        }
+        has_field = true;
+        low = static_cast<std::uint8_t>(*first);
+        high = static_cast<std::uint8_t>(*last);
+        return true;
+    }
+
+    // The `map` of a quality rule: integer keys and `default`, each to a
+    // quality or a list of a quality and flags.
+    bool quality_map(NodeId rule, QualityRule& out) {
+        const std::optional<NodeId> map = reader_->child(rule, "map");
+        if (!map || document().kind(*map) != NodeKind::MAP) {
+            reader_->refuse(FRAMEWORK_REFUSAL_MISSING, rule,
+                            "a quality rule has no map");
+            return false;
+        }
+        std::map<std::int64_t, QualityMark> entries;
+        for (const conf::Entry& entry : document().entries(*map)) {
+            const std::optional<QualityMark> mark = quality_mark(entry.value);
+            if (!mark) {
+                return false;
+            }
+            if (document().text(entry.key) == "default") {
+                out.otherwise = *mark;
+                continue;
+            }
+            const Result<std::int64_t> key =
+                conf::to_int64(document(), entry.key);
+            if (!key.ok() || !entries.emplace(key.value(), *mark).second) {
+                reader_->refuse(FRAMEWORK_REFUSAL_VALUE, entry.key,
+                                "a quality map key is not a distinct integer");
+                return false;
+            }
+        }
+        for (const auto& [key, mark] : entries) {
+            out.entries.push_back(QualityRule::Entry{.key = key, .mark = mark});
+        }
+        return true;
+    }
+
+    // `good`, `uncertain`, `bad`, or a list of one of them and flags.
+    std::optional<QualityMark> quality_mark(NodeId node) {
+        if (document().kind(node) == NodeKind::SCALAR) {
+            return quality_word(node);
+        }
+        const std::span<const NodeId> items = document().items(node);
+        if (items.empty()) {
+            reader_->refuse(FRAMEWORK_REFUSAL_VALUE, node,
+                            "a quality mark is empty");
+            return std::nullopt;
+        }
+        std::optional<QualityMark> mark = quality_word(items[0]);
+        for (std::size_t index = 1; mark && index < items.size(); ++index) {
+            const std::optional<std::uint16_t> one = flag(items[index]);
+            if (!one) {
+                return std::nullopt;
+            }
+            mark->flags = static_cast<std::uint16_t>(mark->flags | *one);
+        }
+        return mark;
+    }
+
+    std::optional<QualityMark> quality_word(NodeId node) {
+        const std::string_view word = document().text(node);
+        if (word == "good") {
+            return QualityMark{.quality = tag::Quality::GOOD};
+        }
+        if (word == "uncertain") {
+            return QualityMark{.quality = tag::Quality::UNCERTAIN};
+        }
+        if (word == "bad") {
+            return QualityMark{.quality = tag::Quality::BAD};
+        }
+        reader_->refuse(FRAMEWORK_REFUSAL_VALUE, node,
+                        "a quality is good, uncertain or bad");
+        return std::nullopt;
+    }
+
+    // A flag a configuration may give (CONFIG_FLAGS_MASK).
+    std::optional<std::uint16_t> flag(NodeId node) {
+        const std::string_view word = document().text(node);
+        if (word == "OUT_OF_RANGE") {
+            return tag::to_raw(tag::QualityFlag::OUT_OF_RANGE);
+        }
+        if (word == "OVERFLOW") {
+            return tag::to_raw(tag::QualityFlag::OVERFLOW);
+        }
+        if (word == "BLOCKED") {
+            return tag::to_raw(tag::QualityFlag::BLOCKED);
+        }
+        if (word == "TEST") {
+            return tag::to_raw(tag::QualityFlag::TEST);
+        }
+        reader_->refuse(FRAMEWORK_REFUSAL_VALUE, node,
+                        "a flag is OUT_OF_RANGE, OVERFLOW, BLOCKED or TEST");
+        return std::nullopt;
+    }
+
+    // `source_time_from: <point>` (4.7).
+    void source_time(NodeId point, PointRules& rules) {
+        if (const std::optional<NodeId> named =
+                reader_->child(point, "source_time_from")) {
+            rules.time_companion = companion(*named, rules);
+        }
+    }
+
+    // `raw_range: [min, max]` (4.7).
+    void raw_range(NodeId point, PointRules& rules) {
+        const std::span<const NodeId> ends = reader_->items(point, "raw_range");
+        if (ends.empty()) {
+            return;
+        }
+        const std::optional<double> min =
+            ends.size() == 2 ? bound(ends[0]) : std::nullopt;
+        const std::optional<double> max =
+            ends.size() == 2 ? bound(ends[1]) : std::nullopt;
+        if (!min || !max || *min > *max) {
+            reader_->refuse(FRAMEWORK_REFUSAL_VALUE, ends[0],
+                            "`raw_range` is not [min, max]");
+            return;
+        }
+        rules.raw_range = RawRange{.min = *min, .max = *max};
+    }
+
+    // A number of a range. `to_decimal` refuses 0 (CF-203 is for a
+    // scaling), so a bound written as an integer is read as one.
+    [[nodiscard]] std::optional<double> bound(NodeId node) const {
+        if (conf::is_integer_form(document(), node)) {
+            const Result<std::int64_t> whole = conf::to_int64(document(), node);
+            if (whole.ok()) {
+                return static_cast<double>(whole.value());
+            }
+        }
+        const Result<double> read = conf::to_decimal(document(), node);
+        return read.ok() ? std::optional<double>(read.value()) : std::nullopt;
+    }
+
+    // The tag type (4.7): `value_type` when given; otherwise derived.
+    void tag_type(NodeId point, PointRules& rules) {
+        rules.tag_type = derived(point, rules);
+        const std::optional<NodeId> given = reader_->child(point, "value_type");
+        if (!given) {
+            return;
+        }
+        const std::optional<tag::TagType> type =
+            value_type_of(reader_->text(point, "value_type").value_or(""));
+        if (!type) {
+            reader_->refuse(FRAMEWORK_REFUSAL_VALUE, *given,
+                            "`value_type` is not a type of 4.7");
+            return;
+        }
+        rules.tag_type = *type;
+    }
+
+    // "Derived value type" of 4.7: a bit, a coil or a `bool` raw type gives
+    // BOOL; `kind: double_point` and `enum` give INT64; a string raw type
+    // STRING; a floating raw type, an exponent or a scaling that is not of
+    // integers FLOAT64; any other integer INT64 (UINT64 for an unsigned
+    // raw type of 64 bits).
+    [[nodiscard]] tag::TagType derived(NodeId point,
+                                       const PointRules& rules) const {
+        if (reader_->text(point, "kind") == "double_point" ||
+            reader_->child(point, "enum")) {
+            return tag::TagType::INT64;
+        }
+        switch (rules.raw_kind) {
+            case RawKind::BOOL:
+                return tag::TagType::BOOL;
+            case RawKind::STRING:
+                return tag::TagType::STRING;
+            case RawKind::FLOAT:
+                return tag::TagType::FLOAT64;
+            case RawKind::SIGNED:
+            case RawKind::UNSIGNED:
+            case RawKind::TIME:
+                break;
+        }
+        if (rules.exponent ||
+            (rules.scale && !is_integer_scaling(*rules.scale))) {
+            return tag::TagType::FLOAT64;
+        }
+        return rules.raw_kind == RawKind::UNSIGNED &&
+                       rules.raw_width == RAW_MAX_WIDTH
+                   ? tag::TagType::UINT64
+                   : tag::TagType::INT64;
+    }
+
+    // --- Invalid values (4.7) ------------------------------------------
+
+    // The name of the point's raw type in the map form of `invalid_values`
+    // (`{ uint16: [...], float32: [...] }`), from its raw kind and width.
+    [[nodiscard]] static std::string raw_type_name(const PointRules& rules) {
+        switch (rules.raw_kind) {
+            case RawKind::BOOL:
+                return "bool";
+            case RawKind::SIGNED:
+                return "int" + std::to_string(rules.raw_width);
+            case RawKind::UNSIGNED:
+                return "uint" + std::to_string(rules.raw_width);
+            case RawKind::FLOAT:
+                return "float" + std::to_string(rules.raw_width);
+            case RawKind::STRING:
+                return "string";
+            case RawKind::TIME:
+                break;
+        }
+        return "time";
+    }
+
+    // `invalid_values`: a list of entries; a map from raw type to a list,
+    // as `defaults` give it, of which the point's own raw type applies.
+    void markers(NodeId point, PointRules& rules) {
+        std::optional<NodeId> node = reader_->child(point, "invalid_values");
+        if (!node) {
+            return;
+        }
+        if (document().kind(*node) == NodeKind::MAP) {
+            node = reader_->child(*node, raw_type_name(rules));
+            if (!node) {
+                return;
+            }
+        }
+        const std::optional<InvalidMarker> fallback = on_invalid(point, rules);
+        if (!fallback) {
+            return;
+        }
+        for (const NodeId item : document().items(*node)) {
+            if (const std::optional<InvalidMarker> marker =
+                    invalid_marker(item, rules, *fallback)) {
+                rules.markers.push_back(*marker);
+            }
+        }
+    }
+
+    // `on_invalid`: the action of an entry that gives none; `bad` when the
+    // point gives none either.
+    std::optional<InvalidMarker> on_invalid(NodeId point,
+                                            const PointRules& rules) {
+        InvalidMarker marker;
+        if (const std::optional<NodeId> node =
+                reader_->child(point, "on_invalid")) {
+            if (!action(*node, rules, marker)) {
+                return std::nullopt;
+            }
+        }
+        return marker;
+    }
+
+    // One entry: a bare pattern, or `{ raw, action, flags, reason }`.
+    std::optional<InvalidMarker> invalid_marker(NodeId item,
+                                                const PointRules& rules,
+                                                const InvalidMarker& fallback) {
+        InvalidMarker marker = fallback;
+        const bool bare = document().kind(item) == NodeKind::SCALAR;
+        const std::optional<NodeId> raw =
+            bare ? std::optional<NodeId>(item) : reader_->child(item, "raw");
+        if (!raw) {
+            reader_->refuse(FRAMEWORK_REFUSAL_MISSING, item,
+                            "an invalid value has no raw pattern");
+            return std::nullopt;
+        }
+        if (!pattern(*raw, rules, marker)) {
+            return std::nullopt;
+        }
+        if (bare) {
+            return marker;
+        }
+        if (const std::optional<NodeId> node = reader_->child(item, "action")) {
+            if (!action(*node, rules, marker)) {
+                return std::nullopt;
+            }
+        }
+        for (const NodeId name : reader_->items(item, "flags")) {
+            const std::optional<std::uint16_t> one = flag(name);
+            if (!one) {
+                return std::nullopt;
+            }
+            marker.flags = static_cast<std::uint16_t>(marker.flags | *one);
+        }
+        return marker;
+    }
+
+    // A raw pattern of the point's raw width (2.3), or `nan` for a
+    // floating raw type.
+    bool pattern(NodeId node, const PointRules& rules, InvalidMarker& out) {
+        if (document().kind(node) == NodeKind::SCALAR &&
+            document().text(node) == "nan") {
+            if (rules.raw_kind != RawKind::FLOAT) {
+                reader_->refuse(FRAMEWORK_REFUSAL_VALUE, node,
+                                "`nan` is a marker of a floating raw type");
+                return false;
+            }
+            out.any_nan = true;
+            return true;
+        }
+        const Result<std::uint64_t> read =
+            conf::to_raw_pattern(document(), node, rules.raw_width);
+        if (!read.ok()) {
+            reader_->refuse(FRAMEWORK_REFUSAL_VALUE, node,
+                            "the pattern does not fit the raw type");
+            return false;
+        }
+        out.pattern = read.value();
+        return true;
+    }
+
+    // `bad`, `keep_last` or `{ substitute: <value> }`.
+    bool action(NodeId node, const PointRules& rules, InvalidMarker& out) {
+        if (document().kind(node) == NodeKind::SCALAR) {
+            const std::string_view word = document().text(node);
+            if (word == "bad" || word == "keep_last") {
+                out.action = word == "bad" ? InvalidAction::BAD
+                                           : InvalidAction::KEEP_LAST;
+                return true;
+            }
+        } else if (const std::optional<NodeId> value =
+                       reader_->child(node, "substitute")) {
+            const std::optional<TagValue> substitute =
+                value_of(*value, rules.tag_type);
+            if (!substitute) {
+                return false;
+            }
+            out.action = InvalidAction::SUBSTITUTE;
+            out.substitute = *substitute;
+            return true;
+        }
+        reader_->refuse(FRAMEWORK_REFUSAL_VALUE, node,
+                        "an action is bad, keep_last or { substitute }");
+        return false;
+    }
+
+    // A value of the tag's type (a substitute). A STRING point takes none:
+    // its raw value never matches a marker (InvalidMarker).
+    std::optional<TagValue> value_of(NodeId node, tag::TagType type) {
+        switch (type) {
+            case tag::TagType::BOOL:
+                if (const Result<bool> read = conf::to_bool(document(), node);
+                    read.ok()) {
+                    return bool_value(read.value());
+                }
+                break;
+            case tag::TagType::INT64:
+                if (const Result<std::int64_t> read =
+                        conf::to_int64(document(), node);
+                    read.ok()) {
+                    return int64_value(read.value());
+                }
+                break;
+            case tag::TagType::UINT64:
+                if (const Result<std::uint64_t> read =
+                        conf::to_uint64(document(), node);
+                    read.ok()) {
+                    return uint64_value(read.value());
+                }
+                break;
+            case tag::TagType::FLOAT64:
+                if (const std::optional<double> read = bound(node)) {
+                    return float64_value(*read);
+                }
+                break;
+            case tag::TagType::STRING:
+                break;
+        }
+        reader_->refuse(FRAMEWORK_REFUSAL_VALUE, node,
+                        "the value is not of the point's type");
+        return std::nullopt;
+    }
+
+    // --- Counters, double points, enumerations (5.3, 5.5) ---------------
+
+    // `kind: counter` with `counter: { limit, at_limit, on_decrease }`.
+    void counter(NodeId point, PointRules& rules) {
+        if (reader_->text(point, "kind") != "counter") {
+            return;
+        }
+        CounterRule rule{.limit = width_mask(rules.raw_width)};
+        const std::optional<NodeId> node = reader_->child(point, "counter");
+        if (node) {
+            if (const std::optional<NodeId> limit =
+                    reader_->child(*node, "limit")) {
+                const Result<std::uint64_t> read =
+                    conf::to_uint64(document(), *limit);
+                if (!read.ok()) {
+                    reader_->refuse(FRAMEWORK_REFUSAL_VALUE, *limit,
+                                    "`counter.limit` is not a whole number");
+                    return;
+                }
+                rule.limit = read.value();
+            }
+            rule.saturate = reader_->text(*node, "at_limit") == "saturate";
+            const std::string_view decrease =
+                reader_->text(*node, "on_decrease").value_or("accept");
+            if (decrease == "hold") {
+                rule.on_decrease = CounterRule::OnDecrease::HOLD;
+            } else if (decrease == "reset") {
+                rule.on_decrease = CounterRule::OnDecrease::RESET;
+            }
+        }
+        rules.counter = rule;
+    }
+
+    // `kind: double_point`: `states` maps the device's codes to 0 to 3;
+    // with none, the device gives the codes themselves (two bits, 5.3).
+    void double_point(NodeId point, PointRules& rules) {
+        if (reader_->text(point, "kind") != "double_point") {
+            return;
+        }
+        DoublePointRule rule;
+        const std::optional<NodeId> states = reader_->child(point, "states");
+        if (!states) {
+            for (const DoublePoint code :
+                 {DoublePoint::INTERMEDIATE, DoublePoint::OPEN,
+                  DoublePoint::CLOSED, DoublePoint::BAD_STATE}) {
+                rule.states.push_back(
+                    {.raw = static_cast<std::int64_t>(code), .code = code});
+            }
+            rules.double_point = std::move(rule);
+            return;
+        }
+        std::map<std::int64_t, DoublePoint> codes;
+        for (const conf::Entry& entry : document().entries(*states)) {
+            const Result<std::int64_t> raw =
+                conf::to_int64(document(), entry.key);
+            const std::optional<std::int64_t> code = reader_->integer_at(
+                entry.value, "states", Range{.lo = 0, .hi = 3});
+            if (!raw.ok() || !code ||
+                !codes.emplace(raw.value(), static_cast<DoublePoint>(*code))
+                     .second) {
+                if (!raw.ok()) {
+                    reader_->refuse(FRAMEWORK_REFUSAL_VALUE, entry.key,
+                                    "a state is not a distinct integer");
+                }
+                return;
+            }
+        }
+        for (const auto& [raw, code] : codes) {
+            rule.states.push_back({.raw = raw, .code = code});
+        }
+        rules.double_point = std::move(rule);
+    }
+
+    // A table named `name` in the `enums` map under `owner`, if any.
+    [[nodiscard]] std::optional<NodeId> enum_table(NodeId owner,
+                                                   std::string_view name) {
+        const std::optional<NodeId> enums = reader_->child(owner, "enums");
+        return enums ? reader_->child(*enums, name) : std::nullopt;
+    }
+
+    // `enum` (5.5): an inline map of codes, or the name of a table: the
+    // device's `enums` first, then the file's root `enums`, which holds the
+    // tables of `enums.yaml` the process's points name (CS 5.5, 13.3). The
+    // loader refuses a name in neither; this is a second line (D-185).
+    void enumeration(NodeId point, PointRules& rules) {
+        const std::optional<NodeId> node = reader_->child(point, "enum");
+        if (!node) {
+            return;
+        }
+        std::optional<NodeId> table = node;
+        if (document().kind(*node) == NodeKind::SCALAR) {
+            const std::string_view name = document().text(*node);
+            table = enum_table(device_node_, name);
+            if (!table) {
+                table = enum_table(document().root(), name);
+            }
+            if (!table) {
+                reader_->refuse(FRAMEWORK_REFUSAL_TARGET, *node,
+                                "the enumeration \"" + std::string(name) +
+                                    "\" is in neither the device's `enums` "
+                                    "nor the file's");
+                return;
+            }
+        }
+        std::vector<std::int64_t> codes;
+        for (const conf::Entry& entry : document().entries(*table)) {
+            const Result<std::int64_t> code =
+                conf::to_int64(document(), entry.key);
+            if (!code.ok()) {
+                reader_->refuse(FRAMEWORK_REFUSAL_VALUE, entry.key,
+                                "an enumeration code is not an integer");
+                return;
+            }
+            codes.push_back(code.value());
+        }
+        std::sort(codes.begin(), codes.end());
+        codes.erase(std::unique(codes.begin(), codes.end()), codes.end());
+        rules.has_enum = true;
+        rules.enum_codes = std::move(codes);
+    }
+
+    static std::optional<tag::TagType> value_type_of(std::string_view text) {
+        if (text == "bool") {
+            return tag::TagType::BOOL;
+        }
+        if (text == "int64") {
+            return tag::TagType::INT64;
+        }
+        if (text == "uint64") {
+            return tag::TagType::UINT64;
+        }
+        if (text == "float64") {
+            return tag::TagType::FLOAT64;
+        }
+        if (text == "string") {
+            return tag::TagType::STRING;
+        }
+        return std::nullopt;
+    }
+
+    Reader* reader_;
+    NodeId device_node_;
+    Names names_;
+};
+
+}  // namespace
+
+void compile_device_rules(Reader& reader, NodeId node, CompiledDevice& device) {
+    RulesCompiler rules(reader, node, device);
+    std::size_t index = 0;
+    for (const NodeId point : reader.items(node, "points")) {
+        if (index >= device.points.size()) {
+            return;
+        }
+        rules.point(point, device.points[index++]);
+    }
+    // What sample processing would refuse (validate_point_rules) is
+    // refused here, at the point (CF-504, CF-517 and the references).
+    index = 0;
+    for (const NodeId point : reader.items(node, "points")) {
+        if (index >= device.points.size()) {
+            break;
+        }
+        const Status valid = validate_point_rules(device.points[index++].rules);
+        if (!valid.ok()) {
+            reader.refuse(FRAMEWORK_REFUSAL_VALUE, point,
+                          "point " + device.points[index - 1].name + ": " +
+                              std::string(valid.message()));
+        }
+    }
+}
+
+}  // namespace scada::driver::detail

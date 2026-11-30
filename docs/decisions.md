@@ -3831,6 +3831,34 @@ Consequences (8a-2a):
 - The re-check of #233: `AProtocolFailureWithoutADiagnosticStopsTheCompile` (a `configure` that fails and adds nothing); `TheCompiledConfigOutlivesTheFile` now compiles a file with written keys and long names, moves the only parsed copy into a `unique_ptr`, frees it (the Document and its text), and then reads every compiled field, compared with the same file compiled and kept; `ReconnectMembersAndTheirOrder`; `DangerousIsCarried`; `BitSixtyThreeIsTheLast`; `DevicePacingHasItsOwnDefault`; `BitsOfAStringWordAreRefused`; `bool` and a `string` without its `length` refused as register types. The test protocol binds `type: string` with `length` (1 to 15 bytes) as a raw STRING of whole registers, so that the framework's checks of a string word are reachable. `protocol.h` declares `conf::ExpandedTree` instead of including its header.
 - `scada-drv-test` gains `--bit N NAME` and `--tag-false`.
 
+**Slice 8a-2b-1: the rules pass of the points** (configuration schemas 4.7, 5.3 to 5.5):
+- **Where**: after the protocol's `configure` has given each point its raw kind and width (`compile_rules.cpp`), device by device in the order of the file. The device-level rules (`identify`, `restart_indication`, `health`, `device_time`) come with 8a-2b-2 (the lead's cut).
+- **The tag type** (4.7, "derived value type"):
+  - `value_type` when given;
+  - otherwise BOOL for a bit, a coil or a `bool` raw type;
+  - INT64 for `kind: double_point` and `enum`;
+  - STRING for a string raw type;
+  - FLOAT64 for a floating raw type, an `exponent_from`, or a `scale` that is not of integers;
+  - otherwise INT64, or UINT64 for an unsigned raw type of 64 bits.
+  A scaling is of integers when each value given is written as an integer that fits int64 (1.2); `divide_by: 1` is one (D-133).
+- **Companions** (`exponent_from`, `quality_from`, `source_time_from`) are named points of the same device. A name that is no point is CF-644 at the name.
+- **Invalid values**:
+  - a list of entries or bare patterns, or the map by raw type that `defaults` give (the point's own raw type applies, named from its kind and width, `uint16`, `float32`);
+  - patterns of the raw width (2.3, `to_raw_pattern`);
+  - `nan` only on a floating raw type;
+  - an entry without `action` takes the point's `on_invalid` (`bad` by default);
+  - a `substitute` is of the tag's type. A STRING point takes none, since its raw value never matches a marker.
+- **Counters** (5.3): `limit` defaults to the largest value of the raw width, `at_limit` to `wrap`, `on_decrease` to `accept`.
+- **Double points** (5.3): `states` sorted by raw code. A double point without `states` takes the identity of the four codes, since a shape of bits gives them itself.
+- **Enumerations** (5.5):
+  - inline, or the name of a table of the device's `enums` (which expansion merged);
+  - codes sorted, duplicates removed;
+  - an `enum` name resolves in the device's `enums` first, then in the file's root `enums`, which holds the tables of `enums.yaml` the process's points name (CS 0.11, 13.3; #232). The loader already refuses a name in neither; the compile refuses it again with CF-644, a second line.
+- **A last check**: every point's rules pass `validate_point_rules` (CF-504, CF-517 and the references) or are refused at the point. What sample processing would refuse never reaches it.
+- **Still partial**: the device-level rules (8a-2b-2) and the outputs (8a-2c). `CompiledConfig::partial` stays set.
+
+Consequences (8a-2b): `compile_rules_test.cpp` on fixtures written as YAML (`compile_fixture.h`, parsed with libscada-conf's parser): the derived type in eleven cases, integer and `divide_by` scalings, the exponent and its companion, a companion that is no point (CF-644 at its line), `raw_range`, quality rules (field, map sorted, flags, `self`, no `default`), a flag a configuration cannot give, the time companion, markers with their actions, `nan`, a pattern wider than its type, invalid values by raw type, counters as written and by default, double points with and without `states`, enumerations inline, of the device and of the file's root `enums` (the device's first), a name in neither (refused), the corpus's `s5-valid-enums-from-file` (one table from each place), and a scaling an integer type cannot take (refused at the point). Every pinned corpus file still compiles. Mutants of the derived type (integer scaling, UINT64), `on_invalid`, the final check, the root `enums` ignored and the root before the device are each killed.
+
 ## D-190: The libraries of #102, and scada-tagd never links libscada-conf
 Date: 2026-11-29
 Phase / issue: 2, #102 (P2-05)
