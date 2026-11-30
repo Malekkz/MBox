@@ -11,6 +11,7 @@
 // worker applies it at each transaction boundary.
 
 #include "scada/common/realtime.h"
+#include "scada/conf/defaults.h"
 
 #include <cstdint>
 #include <limits>
@@ -33,10 +34,11 @@ enum class DeviceStatus : std::uint8_t {
 // A time that never comes, for a bound left unset.
 inline constexpr std::int64_t NEVER_NS =
     std::numeric_limits<std::int64_t>::max();
-inline constexpr std::int64_t DEFAULT_TIMEOUT_NS = 1'000'000'000;   // 1 s
-inline constexpr std::int64_t DEFAULT_BACKOFF_NS = 10'000'000'000;  // 10 s
+// The defaults are the contract's, from one table (D-185).
+inline constexpr std::int64_t DEFAULT_TIMEOUT_NS = conf::defaults::TIMEOUT_NS;
+inline constexpr std::int64_t DEFAULT_BACKOFF_NS = conf::defaults::BACKOFF_NS;
 inline constexpr std::int64_t DEFAULT_BACKOFF_MAX_NS =
-    300'000'000'000;  // 300 s
+    conf::defaults::BACKOFF_MAX_NS;
 
 // The failure keys of a device (CS 4.6), with their defaults.
 struct FailureRules {
@@ -46,13 +48,14 @@ struct FailureRules {
     std::int64_t write_timeout_ns = DEFAULT_TIMEOUT_NS;
     // `write_timeout_per_value` (CS 4.11): added to `write_timeout` for
     // each protocol unit a write carries; 0 by default.
-    std::int64_t write_timeout_per_value_ns = 0;
-    std::uint8_t retries = 2;
-    std::uint8_t busy_retries = 3;
-    std::uint8_t demote_after = 3;
+    std::int64_t write_timeout_per_value_ns =
+        conf::defaults::WRITE_TIMEOUT_PER_VALUE_NS;
+    std::uint8_t retries = conf::defaults::RETRIES;
+    std::uint8_t busy_retries = conf::defaults::BUSY_RETRIES;
+    std::uint8_t demote_after = conf::defaults::DEMOTE_AFTER;
     std::int64_t backoff_ns = DEFAULT_BACKOFF_NS;
     std::int64_t backoff_max_ns = DEFAULT_BACKOFF_MAX_NS;
-    std::int64_t startup_grace_ns = 0;
+    std::int64_t startup_grace_ns = conf::defaults::STARTUP_GRACE_NS;
 };
 
 // The time a write step of `units` protocol units waits for its answer

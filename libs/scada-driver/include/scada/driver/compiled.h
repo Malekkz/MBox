@@ -10,6 +10,7 @@
 // This slice holds what scheduling needs (sections 6.1 to 6.6); the keys of
 // failure handling, writes and diagnostics join it with their slices.
 
+#include "scada/conf/defaults.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/identity.h"
 #include "scada/driver/plan.h"
@@ -164,7 +165,7 @@ inline constexpr std::uint32_t MAX_WRITES_PER_DAY = 100'000;
 // that write requests name by its target's tag. Filled by the compile step
 // (slice 8), and until then by `scada-drv-test --output` (D-150).
 inline constexpr std::int64_t DEFAULT_SELECT_TIMEOUT_NS =
-    30'000'000'000;  // 30 s
+    conf::defaults::SELECT_TIMEOUT_NS;
 
 struct CompiledOutput {
     std::string name;  // the output's name: its mode tag is `<name>.mode`
@@ -213,13 +214,14 @@ struct CompiledOutput {
 
 // Pacing of a channel or a device (6.4); 0 means none.
 struct Pacing {
-    std::int64_t min_request_interval_ns = 0;
-    std::int64_t min_write_interval_ns = 0;
+    std::int64_t min_request_interval_ns =
+        conf::defaults::MIN_REQUEST_INTERVAL_NS;
+    std::int64_t min_write_interval_ns = conf::defaults::MIN_WRITE_INTERVAL_NS;
 };
 
 struct CompiledDevice {
     std::string name;
-    bool enabled = true;
+    bool enabled = conf::defaults::ENABLED;
     // The physical unit: devices of one channel with the same key are one
     // device on the wire (3.4: they share a unit id) and share its pacing
     // and exclusivity (ruling R3). The compile step sets it to the device's
@@ -255,13 +257,17 @@ enum class TransportKind : std::uint8_t {
     SERIAL,        // a serial line (`rtu`)
 };
 
-inline constexpr std::int64_t DEFAULT_RECONNECT_MIN_NS = 1'000'000'000;  // 1 s
+// The contract's defaults, from one table (D-185).
+inline constexpr std::int64_t DEFAULT_RECONNECT_MIN_NS =
+    conf::defaults::RECONNECT_MIN_NS;
 inline constexpr std::int64_t DEFAULT_RECONNECT_MAX_NS =
-    30'000'000'000;  // 30 s
-inline constexpr std::uint32_t DEFAULT_LOST_AFTER_TIMEOUTS = 3;
+    conf::defaults::RECONNECT_MAX_NS;
+inline constexpr std::uint32_t DEFAULT_LOST_AFTER_TIMEOUTS =
+    conf::defaults::LOST_AFTER_TIMEOUTS;
 inline constexpr std::int64_t DEFAULT_CONNECT_TIMEOUT_NS =
-    3'000'000'000;  // 3 s
-inline constexpr std::size_t DEFAULT_MAX_PENDING_WRITES = 16;
+    conf::defaults::CONNECT_TIMEOUT_NS;
+inline constexpr std::size_t DEFAULT_MAX_PENDING_WRITES =
+    conf::defaults::MAX_PENDING_WRITES;
 
 // The connection keys of a channel (CS 4.5, A.1), with their defaults.
 struct ConnectionRules {
@@ -277,7 +283,7 @@ struct ConnectionRules {
 
 struct CompiledChannel {
     std::string name;
-    bool enabled = true;
+    bool enabled = conf::defaults::ENABLED;
     TransportKind transport = TransportKind::TCP;
     // The character format of a serial line (bit rate 0 on a stream).
     LineTiming line{};

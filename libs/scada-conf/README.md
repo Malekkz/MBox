@@ -568,6 +568,10 @@ anything, and there are no lazy caches.
 - `include/scada/conf/read.h`: typed reads of a scalar node (`to_int64`,
   `to_uint64`, `to_decimal`, `to_bool`, `to_duration_ns`, `to_raw_pattern`,
   `is_integer_form`), each a `Result`, for later stages and the drivers.
+- `include/scada/conf/defaults.h`: the defaults of the keys that the
+  validator and the drivers both apply (4.1, 4.6, 4.7, 4.10, 7.2, A.1), one
+  table of constants, header only (D-185); `Defaults.*` pins each to the
+  contract's number.
 
 ## The schema files
 
