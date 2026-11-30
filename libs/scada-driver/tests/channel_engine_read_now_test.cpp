@@ -42,6 +42,8 @@ struct Host final : OrderHost {
     std::map<std::uint32_t, std::uint64_t> epochs;
     std::vector<OrderEnd> ends;
     std::vector<std::uint64_t> claims;
+    std::vector<std::int64_t> ended_at;  // the clock at each end
+    const SimClock* clock = nullptr;
     bool grant = true;
 
     SCADA_RT [[nodiscard]] std::uint64_t epoch(
@@ -55,6 +57,7 @@ struct Host final : OrderHost {
     }
     SCADA_RT void ended(const OrderEnd& end) noexcept override {
         ends.push_back(end);
+        ended_at.push_back(clock == nullptr ? 0 : clock->monotonic_ns());
     }
 };
 
@@ -87,6 +90,7 @@ struct Rig {
              ++unit) {
             bus.map(unit, 0, 0, 199);
         }
+        host.clock = &clock;
         engine.set_order_host(host);
     }
     // Runs until `end_ns` (monotonic).
@@ -211,6 +215,8 @@ TEST(EngineReadNow, ABusyDeviceIsRejectedBusy) {
     rig.run_for(50 * MILLISECOND);
     ASSERT_EQ(rig.host.ends.size(), 1U);
     EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_REJECTED, Reason::BUSY));
+    // Busy is no failure (7.4): nothing toward demotion.
+    EXPECT_EQ(rig.engine.failures().failures(0), 0U);
 }
 
 TEST(EngineReadNow, ARequestWithASideEffectIsNeverSent) {
@@ -428,6 +434,145 @@ TEST(EngineReadNow, PollsKeepTheirPeriodUnderSteadyReadNows) {
     }
     EXPECT_GE(rig.requests_to(2, from), 19U);
     EXPECT_GE(rig.requests_to(1, from), 150U);
+}
+
+// Demotes device 0 of `rig` whatever its time-out: unit 1 silent until
+// DEMOTED, up to `limit_ns`.
+void demote_within(Rig& rig, std::int64_t limit_ns) {
+    rig.bus.fault(1, SimBus::Fault::SILENT);
+    const std::int64_t end = rig.clock.monotonic_ns() + limit_ns;
+    while (rig.clock.monotonic_ns() < end &&
+           rig.engine.failures().state(0) != DeviceStatus::DEMOTED) {
+        rig.run_for(SECOND);
+    }
+    ASSERT_EQ(rig.engine.failures().state(0), DeviceStatus::DEMOTED);
+    rig.host.epochs[0] = rig.engine.failures().epoch(0);
+}
+
+TEST(EngineReadNow, AFailedProbeLeavesTheBackOffAndTheNextProbe) {
+    // PR 219 S1 (R-12): an operator's READ_NOW never pushes the automatic
+    // recovery out. The unit's next probe is due when it was.
+    Rig rig(channel_of(1));
+    rig.start();
+    demote(rig);
+    const std::int64_t due = rig.engine.failures().probe_due_ns(0);
+    rig.engine.add_order(rig.read_now(1));
+    rig.run_for(SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    ASSERT_EQ(rig.end().answer, of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE));
+    EXPECT_EQ(rig.engine.failures().probe_due_ns(0), due);
+    EXPECT_EQ(rig.engine.failures().state(0), DeviceStatus::DEMOTED);
+}
+
+TEST(EngineReadNow, TheWaitForTheAnswerEndsAtTheExpiry) {
+    // 8.7 (PR 219 S1): a device time-out of 2 s, an expiry 300 ms away:
+    // the result comes at the expiry, never after it.
+    CompiledChannel channel = channel_of(1);
+    channel.devices[0].failure.timeout_ns = 2 * SECOND;
+    Rig rig(std::move(channel));
+    rig.start();
+    rig.bus.fault(1, SimBus::Fault::SILENT);
+    EngineOrder order = rig.read_now(1);
+    order.expiry_ns = rig.clock.monotonic_ns() + 300 * MILLISECOND;
+    rig.engine.add_order(order);
+    rig.run_for(3 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE));
+    EXPECT_TRUE(rig.end().sent);
+    EXPECT_LE(rig.host.ended_at.back(), order.expiry_ns);
+}
+
+TEST(EngineReadNow, ASendThatFailedIsCommFailWithNothingSent) {
+    // PR 219 S5: sent only once a byte left.
+    Rig rig(channel_of(1));
+    rig.start();
+    rig.transport.failed_sends(1);
+    rig.engine.add_order(rig.read_now(1));
+    rig.run_for(50 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_REJECTED, Reason::COMM_FAIL));
+    EXPECT_FALSE(rig.end().sent);
+}
+
+TEST(EngineReadNow, TheProbeSpacingHoldsUntilItsTenthSecond) {
+    // 8.14 at its boundary: BUSY 9.5 s after the probe's send, sent again
+    // at exactly 10 s.
+    Rig rig(channel_of(1));
+    rig.start();
+    demote(rig);
+    const std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(rig.read_now(1));
+    rig.run_for(SECOND);
+    ASSERT_EQ(rig.requests_to(1, from), 1U);
+    const std::int64_t sent = rig.bus.log().at(from).time_ns;
+    rig.run_until(sent + 9'500 * MILLISECOND);
+    rig.engine.add_order(rig.read_now(2));
+    rig.run_for(MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 2U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_REJECTED, Reason::BUSY));
+    // The simulated clock stops a nanosecond past the time it runs to.
+    rig.run_until(sent + 10 * SECOND - 1);
+    ASSERT_EQ(rig.clock.monotonic_ns(), sent + 10 * SECOND);
+    const std::size_t again = rig.bus.log().size();
+    rig.engine.add_order(rig.read_now(3));
+    rig.run_for(SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 3U);
+    EXPECT_EQ(rig.requests_to(1, again), 1U);
+}
+
+TEST(EngineReadNow, AProbeOfADeviceWhoseEpochMovedIsRefused) {
+    // The gate: DEMOTED with the epoch check 8 read is a probe; a moved
+    // epoch is refused with nothing sent.
+    Rig rig(channel_of(1));
+    rig.start();
+    demote(rig);
+    EngineOrder order = rig.read_now(1);
+    order.epoch += 1;
+    const std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(order);
+    rig.run_for(50 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer.status, SCADA_RESULT_REJECTED);
+    EXPECT_FALSE(rig.end().sent);
+    EXPECT_EQ(rig.requests_to(1, from), 0U);
+}
+
+TEST(EngineReadNow, AProbeWaitsAtMostOneSecond) {
+    // 7.4: the probe's time-out is the device's, at most 1 s.
+    CompiledChannel channel = channel_of(1);
+    channel.devices[0].failure.timeout_ns = 3 * SECOND;
+    Rig rig(std::move(channel));
+    rig.start();
+    demote_within(rig, 60 * SECOND);
+    const std::int64_t added = rig.clock.monotonic_ns();
+    rig.engine.add_order(rig.read_now(1));
+    rig.run_for(5 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE));
+    EXPECT_LE(rig.host.ended_at.back() - added, SECOND + 10 * MILLISECOND);
+}
+
+TEST(EngineReadNow, ExpiryAtTheSendIsExpiredAndJustBeforeItIsSent) {
+    // At or after its expiry nothing is sent (8.7): EXPIRED. One
+    // nanosecond before, it is sent.
+    Rig rig(channel_of(1));
+    rig.start();
+    const std::size_t from = rig.bus.log().size();
+    EngineOrder late = rig.read_now(1);
+    late.expiry_ns = rig.clock.monotonic_ns();
+    rig.engine.add_order(late);
+    rig.run_for(50 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer,
+              of(SCADA_RESULT_EXPIRED, Reason::EXPIRED_BEFORE_SEND));
+    EXPECT_EQ(rig.requests_to(1, from), 0U);
+    EngineOrder just = rig.read_now(2);
+    just.expiry_ns = rig.clock.monotonic_ns() + 1;
+    rig.engine.add_order(just);
+    rig.run_for(50 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 2U);
+    EXPECT_TRUE(rig.end().sent);
+    EXPECT_EQ(rig.requests_to(1, from), 1U);
 }
 
 // NOLINTEND(readability-magic-numbers,cppcoreguidelines-avoid-magic-numbers)

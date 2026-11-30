@@ -388,15 +388,36 @@ private:
     // READ_NOW (channel_engine_reads.cpp; 8.14, D-183).
     void add_read_now(const EngineOrder& order) noexcept;
     void run_read_now(std::size_t index) noexcept;
+    // How one read of a READ_NOW ended: the answer to post; `sent` once a
+    // byte of it left (PR 219 S5); `split` when the device refused it whole
+    // and its split form is to be sent.
+    struct ReadEnd {
+        Answer answer{};
+        bool sent = false;
+        bool split = false;
+    };
     // Sends `request` of `device` once and judges its answer for a
-    // READ_NOW, a probe when `probe`; the answer to post. `split` is set
-    // when the device refused it whole and a split form is to be sent.
-    [[nodiscard]] Answer read_once(std::uint32_t device, std::uint32_t request,
-                                   bool probe, bool& split) noexcept;
+    // READ_NOW, a probe when `probe`, its wait for the answer never past
+    // `expiry_ns` (8.7; PR 219 S1).
+    [[nodiscard]] ReadEnd read_once(std::uint32_t device, std::uint32_t request,
+                                    bool probe,
+                                    std::int64_t expiry_ns) noexcept;
+    // Judges the answer `decoded` to the read of `request` (`read_once`).
+    [[nodiscard]] ReadEnd read_answered(std::uint32_t device,
+                                        std::uint32_t request, bool probe,
+                                        const DecodeResult& decoded,
+                                        std::int64_t now_ns) noexcept;
     // Counts a READ_NOW read of `sent` that ended `end` without an answer:
     // toward demotion, never the run of time-outs (the committee on 6b-3).
+    // A failed probe counts nothing: the unit's back-off and its next
+    // probe stand (PR 219 S1, R-12).
     void read_failed(std::uint32_t device, const Request& sent, End end,
                      bool probe, std::int64_t now_ns) noexcept;
+    // After a READ_NOW probe recovered `device` with its identity check
+    // pending: its answer is published nowhere, and the check reads its
+    // cycle, as after a scheduled probe (D-147; PR 219 B1).
+    void identity_after_probe(std::uint32_t device,
+                              std::int64_t now_ns) noexcept;
     // True when a READ_NOW probed a device of `device`'s unit within the
     // last 10 s (the committee on 6b-3: per physical unit).
     [[nodiscard]] bool probed_lately(std::uint32_t device,
@@ -638,6 +659,8 @@ private:
     // Input is discarded by `settle` at every step until the next send
     // (7.2: bytes that arrive during a quiet time are not the next answer).
     bool discard_before_send_ = false;
+    // A byte of the last `attempt` left (its send was OK or PARTIAL).
+    bool attempt_sent_ = false;
     // Quiet times keep finding bytes since `noisy_since_ns_`; `jammed_` once
     // that lasted JAM_NS.
     bool noisy_ = false;

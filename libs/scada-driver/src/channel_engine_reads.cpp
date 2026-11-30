@@ -147,36 +147,56 @@ void ChannelEngine::read_failed(std::uint32_t device, const Request& sent,
         }
     }
     after_bad_frame(sent, end);
-    if (probe) {
-        failures_.probe_ended(device, false, now_ns);
-    } else {
+    if (!probe) {
+        // Toward demotion, never the run of time-outs (the committee on
+        // 6b-3). A failed probe counts nothing: an operator's READ_NOW
+        // never pushes the automatic recovery out (R-12; PR 219 S1).
         (void)failures_.request_ended(device, RequestEnd::FAILED, now_ns);
     }
 }
 
-Answer ChannelEngine::read_once(std::uint32_t device, std::uint32_t request,
-                                bool probe, bool& split) noexcept {
-    split = false;
+void ChannelEngine::identity_after_probe(std::uint32_t device,
+                                         std::int64_t now_ns) noexcept {
+    // The mode first: a device entering IDENTITY has its next cycle set by
+    // `set_mode`, which would undo the cycle asked for below.
+    sync_scheduler();
+    if (!scheduler_.identity_running(device)) {
+        scheduler_.identity_again(device, now_ns,
+                                  Scheduler::IdentityFloor::FASTEST_PERIOD);
+    }
+}
+
+ChannelEngine::ReadEnd ChannelEngine::read_once(
+    std::uint32_t device, std::uint32_t request, bool probe,
+    std::int64_t expiry_ns) noexcept {
+    const std::int64_t start = clock_->monotonic_ns();
     const Choice choice{
         .kind = probe ? Choice::Kind::PROBE : Choice::Kind::ORDER,
         .device = device,
-        .request = request};
+        .request = request,
+        .timeout_ns = std::max<std::int64_t>(expiry_ns - start, 1)};
     DecodeResult decoded;
     End end = attempt(choice, decoded);
     const std::int64_t now = clock_->monotonic_ns();
     const Request& sent = channel_->devices[device].plan.requests[request];
+    const bool left = attempt_sent_;
     switch (end) {
         case End::NOT_SENT:
-            return rejected(Reason::NOT_SUPPORTED);
+            return ReadEnd{.answer = rejected(Reason::NOT_SUPPORTED)};
         case End::CLOSED:
             lose(now);  // every device of the channel (7.3)
-            return no_response();
+            if (!left) {
+                // Nothing left: the send failed or the peer had closed.
+                return ReadEnd{.answer = rejected(Reason::COMM_FAIL)};
+            }
+            return ReadEnd{.answer = no_response(), .sent = true};
         case End::ABANDONED:
-            return no_response();  // a stop gave up the read (DI 10)
+            // A stop gave up the read (DI 10).
+            return ReadEnd{.answer = no_response(), .sent = true};
         case End::PARTIAL:
             if (channel_->transport != TransportKind::SERIAL) {
                 close_own(now, false, CloseReason::PARTIAL);
-                return no_response();
+                return ReadEnd{.answer = no_response(), .sent = true};
             }
             end = End::TIMEOUT;  // as a time-out on a line (7.2)
             break;
@@ -188,26 +208,43 @@ Answer ChannelEngine::read_once(std::uint32_t device, std::uint32_t request,
     }
     if (end != End::ANSWER) {
         read_failed(device, sent, end, probe, now);
-        return no_response();
+        return ReadEnd{.answer = no_response(), .sent = true};
     }
-    if (probe) {
-        failures_.probe_ended(device, true, now);  // alive, busy or not
-    }
+    return read_answered(device, request, probe, decoded, now);
+}
+
+ChannelEngine::ReadEnd ChannelEngine::read_answered(
+    std::uint32_t device, std::uint32_t request, bool probe,
+    const DecodeResult& decoded, std::int64_t now_ns) noexcept {
     using Kind = DecodeResult::Kind;
+    if (probe) {
+        failures_.probe_ended(device, true, now_ns);  // alive, busy or not
+        if (failures_.identity_pending(device)) {
+            // Recovered with its identity to check: a swapped device's
+            // value is never published GOOD (D-147; PR 219 B1).
+            identity_after_probe(device, now_ns);
+            return ReadEnd{.answer = decoded.kind == Kind::BUSY
+                                         ? rejected(Reason::BUSY)
+                                         : Answer{},
+                           .sent = true};
+        }
+    }
     if (decoded.kind == Kind::BUSY) {
         if (!probe) {
-            (void)failures_.request_ended(device, RequestEnd::NOT_COUNTED, now);
+            (void)failures_.request_ended(device, RequestEnd::NOT_COUNTED,
+                                          now_ns);
         }
-        return rejected(Reason::BUSY);
+        return ReadEnd{.answer = rejected(Reason::BUSY), .sent = true};
     }
     if (!probe) {
-        (void)failures_.request_ended(device, RequestEnd::ANSWERED, now);
+        (void)failures_.request_ended(device, RequestEnd::ANSWERED, now_ns);
     }
     const bool refused = decoded.kind == Kind::SPLIT;
     if (refused && scheduler_.refused_by_read(device, request)) {
-        split = true;  // its split form follows (6.3): no retry (Q2)
-        return Answer{};
+        // Its split form follows (6.3): no retry (Q2).
+        return ReadEnd{.sent = true, .split = true};
     }
+    const Request& sent = channel_->devices[device].plan.requests[request];
     if (refused || decoded.kind == Kind::ABSENT) {
         // Not on this device: its points are ABSENT (5.2, 6.3).
         sink_count_ = 0;
@@ -221,7 +258,7 @@ Answer ChannelEngine::read_once(std::uint32_t device, std::uint32_t request,
     }
     // Every point the request read, as a poll's (the tag says which).
     process(device, std::span(sink_storage_).first(sink_count_));
-    return Answer{};
+    return ReadEnd{.sent = true};
 }
 
 void ChannelEngine::run_read_now(std::size_t index) noexcept {
@@ -286,20 +323,24 @@ void ChannelEngine::run_read_now(std::size_t index) noexcept {
     if (probe) {
         devices_[device].read_probe_ns = now;
     }
-    end.sent = true;
-    end.first_sent_ns = now;
-    end.last_sent_ns = now;
-    bool split = false;
-    end.answer = read_once(device, request, probe, split);
-    if (split) {
+    ReadEnd read = read_once(device, request, probe, order.expiry_ns);
+    // Sent only once a byte left (PR 219 S5).
+    end.sent = read.sent;
+    end.first_sent_ns = read.sent ? now : 0;
+    end.last_sent_ns = end.first_sent_ns;
+    if (read.split) {
         const std::optional<std::uint32_t> form =
             split_form_of(device, pending.request, order.point);
-        if (form.has_value()) {
-            end.last_sent_ns = clock_->monotonic_ns();
-            end.answer = read_once(device, *form, probe, split);
+        const std::int64_t form_ns = clock_->monotonic_ns();
+        if (form.has_value() && form_ns < order.expiry_ns) {
+            // The probe ended with the refusal: the split form is a read
+            // of the recovered device, not a second probe.
+            read = read_once(device, *form, false, order.expiry_ns);
+            end.last_sent_ns = read.sent ? form_ns : end.last_sent_ns;
         }
-        end.answer = split ? Answer{} : end.answer;  // refused again: ABSENT
+        read.answer = read.split ? Answer{} : read.answer;  // ABSENT
     }
+    end.answer = read.answer;
     publish_states();
     host_->ended(end);
 }

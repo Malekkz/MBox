@@ -58,6 +58,11 @@ void SimBus::map(std::uint8_t unit_id, std::uint8_t space, std::uint32_t first,
     }
 }
 
+void SimBus::unmap(std::uint8_t unit_id, std::uint8_t space,
+                   std::uint32_t address) {
+    registers_.erase(Key{key_of(unit_id, space), address});
+}
+
 void SimBus::set(std::uint8_t unit_id, std::uint8_t space,
                  std::uint32_t address, std::uint16_t value) {
     registers_[Key{key_of(unit_id, space), address}] = value;
