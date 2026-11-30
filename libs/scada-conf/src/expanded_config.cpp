@@ -5,6 +5,7 @@
 #include "scada/common/status.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
+#include "scada/conf/names.h"
 #include "scada/conf/node.h"
 #include "scada/conf/scalar.h"
 #include "scada/conf/tree.h"
@@ -36,8 +37,12 @@
 //   format, format_version, writer, process, config_id, config_hash (a
 //   string, or null offline), secrets [names], counts [nodes, text bytes,
 //   sequence items, map entries], files [paths], instances [[file, line,
-//   column]], fail_safe [[on_shutdown, on_control_loss, after,
-//   on_generation_change]], root <node>
+//   column]], fail_safe [[output, on_shutdown, on_control_loss, after,
+//   on_generation_change, failsafe_retry, failsafe_max_refusals]],
+//   authority [{output, area, local_blocks_auto, panel_input,
+//   panel_active, at "<file>:<line>.<column>"}], sources [names],
+//   process_settings {generation_change_limit, control_attach_grace, cpus
+//   [numbers], io_priority (for `io` only)}, root <node>
 //
 // Every value is a string. A node:
 //   scalar or key   "<type><style>[v]<position> <text>"
@@ -82,8 +87,20 @@ constexpr std::uint64_t MAX_LOSS_AFTER_MS = 10ULL * 60 * 1000;
 constexpr std::uint64_t MIN_RETRY_MS = 1000;
 constexpr std::uint64_t MAX_RETRY_MS = 60'000;
 constexpr std::uint64_t MAX_REFUSALS = 10;
-// The longest key of the header, `format_version`, with room.
-constexpr std::size_t HEADER_KEY_BYTES = 16;
+// The bounds of `process_settings` (section 3): the generation change
+// limit from 1 s to 60 s, the attach grace from 0 s to 600 s, CPU numbers
+// up to 4095, the I/O priority from 2 to 98.
+constexpr std::uint64_t MIN_GENERATION_CHANGE_MS = 1000;
+constexpr std::uint64_t MAX_GENERATION_CHANGE_MS = 60'000;
+constexpr std::uint64_t MAX_ATTACH_GRACE_MS = 600'000;
+constexpr std::int64_t MAX_CPU = 4095;
+constexpr std::int64_t MIN_IO_PRIORITY = 2;
+constexpr std::int64_t MAX_IO_PRIORITY = 98;
+// The process whose settings carry `io_priority`.
+constexpr std::string_view IO_PROCESS = "io";
+// The longest key of the header, `generation_change_limit` (23 bytes), with
+// room.
+constexpr std::size_t HEADER_KEY_BYTES = 24;
 constexpr std::size_t MAX_WRITER_BYTES = 256;
 constexpr std::size_t MAX_PROCESS_BYTES = 31;
 // The digits of a uint32_t in decimal, at most.
@@ -196,6 +213,37 @@ constexpr Status OTHER_VERSION(StatusCode::UNSUPPORTED,
            refusals.has_value() && *refusals >= 1;
 }
 
+// An integer of the schema's form from `low` to `high`, or nothing.
+[[nodiscard]] std::optional<std::int64_t> integer_in(std::string_view text,
+                                                     std::int64_t low,
+                                                     std::int64_t high) {
+    const std::optional<Integer> value = parse_integer(text);
+    const std::optional<std::int64_t> number =
+        value ? as_int64(*value) : std::nullopt;
+    if (!number || *number < low || *number > high) {
+        return std::nullopt;
+    }
+    return number;
+}
+
+// A duration from `low_ms` to `high_ms`, in nanoseconds, or nothing.
+[[nodiscard]] std::optional<std::int64_t> duration_ns_in(
+    std::string_view text, std::uint64_t low_ms, std::uint64_t high_ms) {
+    if (!duration_within(text, low_ms, high_ms)) {
+        return std::nullopt;
+    }
+    constexpr std::int64_t NS_PER_MS = 1'000'000;
+    return static_cast<std::int64_t>(parse_duration_ms(text).value_or(0)) *
+           NS_PER_MS;
+}
+
+// True if `settings` holds the values its text gives for `process`.
+[[nodiscard]] bool resolved(const ProcessSettings& settings,
+                            std::string_view process) {
+    ProcessSettings again = settings;
+    return resolve_process_settings(again, process) && again == settings;
+}
+
 // True if each entry of `fail_safe` belongs to the item of `outputs` at its
 // place, by its `name`, and `release` stands only on a setpoint (7.2): an
 // entry swapped, missing or extra, or a release of a switching output, is
@@ -217,6 +265,187 @@ constexpr Status OTHER_VERSION(StatusCode::UNSUPPORTED,
         const bool release = fail_safe[i].on_shutdown == "release" ||
                              fail_safe[i].on_control_loss == "release";
         if (release && document.text(*kind) != "setpoint") {
+            return false;
+        }
+    }
+    return true;
+}
+
+// True if the map `map` holds the key `name`.
+[[nodiscard]] bool map_has(const Document& document, std::optional<NodeId> map,
+                           std::string_view name) {
+    return map && document.kind(*map) == NodeKind::MAP &&
+           document.find(*map, name).has_value();
+}
+
+// True if `device` names by a scalar `enum`, anywhere below it, only tables
+// of its own `enums` or of the process's section `process` (13.3: the file
+// is self-contained for enumerations; 5.5: the device's first).
+[[nodiscard]] bool device_enums_complete(const Document& document,
+                                         NodeId device,
+                                         std::optional<NodeId> process) {
+    const std::optional<NodeId> own = document.find(device, "enums");
+    const auto has = [&](std::string_view name) {
+        return map_has(document, own, name) || map_has(document, process, name);
+    };
+    std::vector<NodeId> stack{device};
+    while (!stack.empty()) {
+        const NodeId node = stack.back();
+        stack.pop_back();
+        if (document.kind(node) == NodeKind::SEQUENCE) {
+            for (const NodeId item : document.items(node)) {
+                stack.push_back(item);
+            }
+            continue;
+        }
+        if (document.kind(node) != NodeKind::MAP) {
+            continue;
+        }
+        for (const Entry& entry : document.entries(node)) {
+            const std::string_view key = document.text(entry.key);
+            if (key == "enum" &&
+                document.kind(entry.value) == NodeKind::SCALAR) {
+                if (!has(document.text(entry.value))) {
+                    return false;
+                }
+            } else if (node != device || key != "enums") {
+                stack.push_back(entry.value);
+            }
+        }
+    }
+    return true;
+}
+
+// The root of an expanded file (13.3): `channels`, then `outputs` with at
+// least one item if any, then `enums`, a map of at least one table, if any.
+[[nodiscard]] bool valid_root(const Document& document) {
+    const NodeId root = document.root();
+    if (document.kind(root) != NodeKind::MAP) {
+        return false;
+    }
+    const std::optional<NodeId> channels = document.find(root, "channels");
+    const std::optional<NodeId> outputs = document.find(root, "outputs");
+    const std::optional<NodeId> enums = document.find(root, "enums");
+    const std::size_t keys =
+        std::size_t{1} + (outputs ? 1U : 0U) + (enums ? 1U : 0U);
+    const auto non_empty = [&](std::optional<NodeId> node, NodeKind kind) {
+        return !node || (document.kind(*node) == kind &&
+                         document.entry_count(*node) != 0);
+    };
+    if (!channels || document.kind(*channels) != NodeKind::SEQUENCE ||
+        document.entry_count(root) != keys ||
+        !non_empty(outputs, NodeKind::SEQUENCE) ||
+        !non_empty(enums, NodeKind::MAP)) {
+        return false;
+    }
+    return !enums || std::ranges::all_of(
+                         document.entries(*enums), [&](const Entry& table) {
+                             return document.kind(table.value) == NodeKind::MAP;
+                         });
+}
+
+// `device_enums_complete` for every device of every channel.
+[[nodiscard]] bool enums_complete(const Document& document) {
+    const NodeId root = document.root();
+    const std::optional<NodeId> channels = document.find(root, "channels");
+    const std::optional<NodeId> process = document.find(root, "enums");
+    if (!channels || document.kind(*channels) != NodeKind::SEQUENCE) {
+        return true;
+    }
+    for (const NodeId channel : document.items(*channels)) {
+        const std::optional<NodeId> devices =
+            document.kind(channel) == NodeKind::MAP
+                ? document.find(channel, "devices")
+                : std::nullopt;
+        if (!devices || document.kind(*devices) != NodeKind::SEQUENCE) {
+            continue;
+        }
+        for (const NodeId device : document.items(*devices)) {
+            if (document.kind(device) == NodeKind::MAP &&
+                !device_enums_complete(document, device, process)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool is_bool_text(std::string_view text) noexcept {
+    return text == "true" || text == "false";
+}
+
+// The rules of one authority entry on its own (OutputAuthority; 7.1,
+// CF-718): an output and an area named, `local_blocks_auto` a boolean, the
+// panel's input and value both given or both empty, and blocking only with
+// a panel.
+[[nodiscard]] bool valid_authority(const OutputAuthority& authority) {
+    const bool panel = !authority.panel_input.empty();
+    return !authority.output.empty() &&
+           authority.output.size() <= MAX_OUTPUT_NAME &&
+           !authority.at.file.empty() && authority.at.line != 0 &&
+           authority.at.column != 0 && is_identifier(authority.area) &&
+           is_bool_text(authority.local_blocks_auto) &&
+           (panel ? is_tag_name(authority.panel_input) &&
+                        is_bool_text(authority.panel_active)
+                  : authority.panel_active.empty() &&
+                        authority.local_blocks_auto == "false");
+}
+
+// True if each authority entry belongs to the item of `outputs` at its
+// place, by the output's `name` and `area`: an entry swapped, missing or
+// extra is refused. `outputs` is nothing when the root has no `outputs`.
+[[nodiscard]] bool authority_pairs_with_outputs(
+    const Document& document, std::optional<NodeId> outputs,
+    std::span<const OutputAuthority> authority) {
+    const std::span<const NodeId> items =
+        outputs ? document.items(*outputs) : std::span<const NodeId>();
+    if (items.size() != authority.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        const std::optional<NodeId> name = document.find(items[i], "name");
+        const std::optional<NodeId> area = document.find(items[i], "area");
+        if (!name || !area || document.text(*name) != authority[i].output ||
+            document.text(*area) != authority[i].area) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A queue source (12.3): `cmd`, a task name of at most 12 bytes, or a
+// shortened one, its first 3 bytes, `-` and 8 lower-case hex digits.
+[[nodiscard]] bool is_source_name(std::string_view text) {
+    if (text == "cmd") {
+        return true;
+    }
+    if (text.size() > EXPANDED_MAX_SOURCE_BYTES) {
+        return false;
+    }
+    if (is_identifier(text)) {
+        return true;
+    }
+    constexpr std::size_t KEPT = EXPANDED_MAX_SOURCE_BYTES - 9;
+    return text.size() == EXPANDED_MAX_SOURCE_BYTES &&
+           is_identifier(text.substr(0, KEPT)) && text[KEPT] == '-' &&
+           std::ranges::all_of(text.substr(KEPT + 1), [](char digit) {
+               return (digit >= '0' && digit <= '9') ||
+                      (digit >= 'a' && digit <= 'f');
+           });
+}
+
+// The sources of a process (12.3): each a source name, `cmd` first if
+// there, then the tasks' short names in strictly increasing byte order.
+[[nodiscard]] bool valid_sources(std::span<const std::string> sources) {
+    if (sources.size() > EXPANDED_MAX_SOURCES) {
+        return false;
+    }
+    const std::size_t tasks =
+        !sources.empty() && sources.front() == "cmd" ? 1 : 0;
+    for (std::size_t i = 0; i < sources.size(); ++i) {
+        if (!is_source_name(sources[i]) ||
+            (i >= tasks && sources[i] == "cmd") ||
+            (i > tasks && !(sources[i - 1] < sources[i]))) {
             return false;
         }
     }
@@ -278,6 +507,16 @@ public:
             writer_.end_array();
         }
         writer_.end_array();
+        if (!write_authority()) {
+            return WRITE_REFUSED;
+        }
+        writer_.key("sources");
+        writer_.begin_array();
+        for (const std::string& source : config().sources) {
+            writer_.string(source);
+        }
+        writer_.end_array();
+        write_process_settings();
         writer_.key("root");
         if (!write_node(document_->root(), NO_FILE, NO_INSTANCE, false, 1)) {
             return too_large_ ? WRITE_TOO_LARGE : WRITE_REFUSED;
@@ -299,6 +538,61 @@ private:
     void field(std::string_view key, std::string_view value) {
         writer_.key(key);
         writer_.string(value);
+    }
+
+    // The index of `path` in the file table, or nothing.
+    [[nodiscard]] std::optional<std::size_t> file_index_of(
+        std::string_view path) const {
+        const auto files = document_->files();
+        for (std::size_t i = 0; i < files.size(); ++i) {
+            if (files[i] == path) {
+                return i;
+            }
+        }
+        return std::nullopt;
+    }
+
+    // False if an entry's area is in a file outside the file table.
+    [[nodiscard]] bool write_authority() {
+        writer_.key("authority");
+        writer_.begin_array();
+        for (const OutputAuthority& entry : config().authority) {
+            const std::optional<std::size_t> file =
+                file_index_of(entry.at.file);
+            if (!file) {
+                return false;
+            }
+            writer_.begin_object(false);
+            field("output", entry.output);
+            field("area", entry.area);
+            field("local_blocks_auto", entry.local_blocks_auto);
+            field("panel_input", entry.panel_input);
+            field("panel_active", entry.panel_active);
+            field("at", std::to_string(*file) + ":" +
+                            std::to_string(entry.at.line) + "." +
+                            std::to_string(entry.at.column));
+            writer_.end_object();
+        }
+        writer_.end_array();
+        return true;
+    }
+
+    void write_process_settings() {
+        const ProcessSettings& settings = config().process_settings;
+        writer_.key("process_settings");
+        writer_.begin_object(false);
+        field("generation_change_limit", settings.generation_change_limit);
+        field("control_attach_grace", settings.control_attach_grace);
+        writer_.key("cpus");
+        writer_.begin_array();
+        for (const std::string& cpu : settings.cpus) {
+            writer_.string(cpu);
+        }
+        writer_.end_array();
+        if (settings.io_priority) {
+            field("io_priority", *settings.io_priority);
+        }
+        writer_.end_object();
     }
 
     // The fields the loader checks, so that what is written reads back.
@@ -323,21 +617,25 @@ private:
                 return false;
             }
         }
+        if (!resolved(whole.process_settings, whole.process) ||
+            !valid_sources(whole.sources) ||
+            !std::ranges::all_of(whole.authority, valid_authority)) {
+            return false;
+        }
         for (const std::string& file : document_->files()) {
             if (!classify_path(file, false)) {
                 return false;
             }
         }
-        if (document_->kind(document_->root()) != NodeKind::MAP) {
+        if (!valid_root(*document_)) {
             return false;
         }
         const std::optional<NodeId> outputs =
             document_->find(document_->root(), "outputs");
-        if (outputs && (document_->kind(*outputs) != NodeKind::SEQUENCE ||
-                        document_->entry_count(*outputs) == 0)) {
-            return false;
-        }
-        return pairs_with_outputs(*document_, outputs, config().fail_safe);
+        return pairs_with_outputs(*document_, outputs, config().fail_safe) &&
+               authority_pairs_with_outputs(*document_, outputs,
+                                            config().authority) &&
+               enums_complete(*document_);
     }
 
     void write_counts() {
@@ -583,7 +881,8 @@ public:
             !string_field("config_id", config_.config_id) ||
             !is_hex_id(config_.config_id) || !read_config_hash() ||
             !read_secrets() || !read_counts() || !read_files() ||
-            !read_instances() || !read_fail_safe() || !key("root")) {
+            !read_instances() || !read_fail_safe() || !read_authority() ||
+            !read_sources() || !read_process_settings() || !key("root")) {
             return failure();
         }
         Result<Document> document = read_document();
@@ -611,7 +910,10 @@ public:
                                  .computed = {},
                                  .from_defaults = {},
                                  .max_tags = ExpandedTree::DEFAULT_MAX_TAGS},
-            .fail_safe = std::move(config_.fail_safe)};
+            .fail_safe = std::move(config_.fail_safe),
+            .authority = std::move(config_.authority),
+            .sources = std::move(config_.sources),
+            .process_settings = std::move(config_.process_settings)};
     }
 
 private:
@@ -925,6 +1227,145 @@ private:
         }
     }
 
+    // One entry per output (13.3, 7.1), required in format 1 from 0.11.
+    bool read_authority() {
+        if (!key("authority") || !expect(json::Token::BEGIN_ARRAY)) {
+            return false;
+        }
+        while (true) {
+            const std::optional<json::Token> token = next();
+            if (!token) {
+                return false;
+            }
+            if (*token == json::Token::END_ARRAY) {
+                return true;
+            }
+            if (*token != json::Token::BEGIN_OBJECT) {
+                return reason("bad authority entry");
+            }
+            if (config_.authority.size() >= limits_.outputs) {
+                return limit("more authority entries than the limit");
+            }
+            OutputAuthority entry;
+            if (!string_field("output", entry.output) ||
+                !string_field("area", entry.area) ||
+                !string_field("local_blocks_auto", entry.local_blocks_auto) ||
+                !string_field("panel_input", entry.panel_input) ||
+                !string_field("panel_active", entry.panel_active) ||
+                !read_area_place(entry.at) ||
+                !expect(json::Token::END_OBJECT)) {
+                return false;
+            }
+            if (!valid_authority(entry)) {
+                return reason("bad authority entry");
+            }
+            config_.authority.push_back(std::move(entry));
+        }
+    }
+
+    // `at`: `<file>:<line>.<column>`, the file an index of the file table,
+    // line and column from 1, decimal without leading zeros.
+    bool read_area_place(Location& place) {
+        std::string text;
+        if (!string_field("at", text)) {
+            return false;
+        }
+        const std::size_t colon = text.find(':');
+        const std::size_t dot =
+            text.find('.', colon == std::string::npos ? text.size() : colon);
+        if (colon == std::string::npos || dot == std::string::npos) {
+            return reason("bad authority entry");
+        }
+        constexpr std::uint64_t MAX = std::numeric_limits<std::uint32_t>::max();
+        const std::string_view view(text);
+        const std::optional<std::uint64_t> file =
+            read_decimal(view.substr(0, colon), MAX);
+        const std::optional<std::uint64_t> line =
+            read_decimal(view.substr(colon + 1, dot - colon - 1), MAX);
+        const std::optional<std::uint64_t> column =
+            read_decimal(view.substr(dot + 1), MAX);
+        if (!file || !line || !column || *file >= file_count_ || *line == 0 ||
+            *column == 0) {
+            return reason("bad authority entry");
+        }
+        place = Location{.file = file_names_.at(*file),
+                         .line = static_cast<std::uint32_t>(*line),
+                         .column = static_cast<std::uint32_t>(*column)};
+        return true;
+    }
+
+    // The sources of the command queues (12.3), required in format 1 from
+    // 0.11; their order is checked once all are read.
+    bool read_sources() {
+        if (!key("sources") || !expect(json::Token::BEGIN_ARRAY)) {
+            return false;
+        }
+        while (true) {
+            const std::optional<json::Token> token = next();
+            if (!token) {
+                return false;
+            }
+            if (*token == json::Token::END_ARRAY) {
+                break;
+            }
+            if (*token != json::Token::STRING) {
+                return reason("bad sources");
+            }
+            if (config_.sources.size() >= EXPANDED_MAX_SOURCES) {
+                return limit("more sources than the limit");
+            }
+            config_.sources.emplace_back(reader_.text());
+        }
+        return valid_sources(config_.sources) || reason("bad sources");
+    }
+
+    // Required in format 1 (13.3): a file without it is outside the
+    // encoding. `io_priority` closes the object for `io` only.
+    bool read_process_settings() {
+        ProcessSettings& settings = config_.process_settings;
+        if (!key("process_settings") || !expect(json::Token::BEGIN_OBJECT) ||
+            !string_field("generation_change_limit",
+                          settings.generation_change_limit) ||
+            !string_field("control_attach_grace",
+                          settings.control_attach_grace) ||
+            !key("cpus") || !expect(json::Token::BEGIN_ARRAY)) {
+            return false;
+        }
+        while (true) {
+            const std::optional<json::Token> token = next();
+            if (!token) {
+                return false;
+            }
+            if (*token == json::Token::END_ARRAY) {
+                break;
+            }
+            if (*token != json::Token::STRING) {
+                return reason("bad cpus entry");
+            }
+            if (settings.cpus.size() >= EXPANDED_MAX_CPUS) {
+                return limit("more cpus than the limit");
+            }
+            settings.cpus.emplace_back(reader_.text());
+        }
+        const std::optional<json::Token> token = next();
+        if (!token) {
+            return false;
+        }
+        if (*token == json::Token::KEY && reader_.text() == "io_priority") {
+            std::string priority;
+            if (!string(priority) || !expect(json::Token::END_OBJECT)) {
+                return false;
+            }
+            settings.io_priority = std::move(priority);
+        } else if (*token != json::Token::END_OBJECT) {
+            return reason("bad process_settings");
+        }
+        if (!resolve_process_settings(settings, config_.process)) {
+            return reason("bad process_settings");
+        }
+        return true;
+    }
+
     // `[f<file>:][i<instance>:|i-:]<line>.<column>` at the start of `text`,
     // inheriting from `parent`; the rest of `text` after it.
     bool read_position(std::string_view& text, const Position& parent,
@@ -1155,18 +1596,21 @@ private:
         if (document.kind(root) != NodeKind::MAP) {
             return reason("the root is not a map");
         }
-        const std::optional<NodeId> channels = document.find(root, "channels");
         const std::optional<NodeId> outputs = document.find(root, "outputs");
-        const std::size_t keys = 1 + (outputs ? 1 : 0);
-        if (!channels || document.kind(*channels) != NodeKind::SEQUENCE ||
-            document.entry_count(root) != keys ||
-            (outputs && (document.kind(*outputs) != NodeKind::SEQUENCE ||
-                         document.entry_count(*outputs) == 0))) {
-            return reason("the root is not channels and outputs");
+        if (!valid_root(document)) {
+            return reason("the root is not channels, outputs and enums");
         }
         if (!pairs_with_outputs(document, outputs, config_.fail_safe)) {
             return reason(
                 "a fail_safe table that does not pair with the outputs");
+        }
+        if (!authority_pairs_with_outputs(document, outputs,
+                                          config_.authority)) {
+            return reason(
+                "an authority table that does not pair with the outputs");
+        }
+        if (!enums_complete(document)) {
+            return reason("an enum name that its device's enums lacks");
         }
         return true;
     }
@@ -1192,6 +1636,9 @@ private:
         std::vector<std::string> secrets;
         std::vector<Location> instances;
         std::vector<FailSafeActions> fail_safe;
+        std::vector<OutputAuthority> authority;
+        std::vector<std::string> sources;
+        ProcessSettings process_settings;
     };
     Fields config_;
     DocumentBuilder builder_;
@@ -1290,6 +1737,41 @@ Result<ExpandedConfig> read_expanded_file(int descriptor,
     } catch (const std::bad_alloc&) {
         return NO_MEMORY;
     }
+}
+
+bool resolve_process_settings(ProcessSettings& settings,
+                              std::string_view process) {
+    const std::optional<std::int64_t> limit =
+        duration_ns_in(settings.generation_change_limit,
+                       MIN_GENERATION_CHANGE_MS, MAX_GENERATION_CHANGE_MS);
+    const std::optional<std::int64_t> grace =
+        duration_ns_in(settings.control_attach_grace, 0, MAX_ATTACH_GRACE_MS);
+    if (!limit || !grace || settings.cpus.size() > EXPANDED_MAX_CPUS ||
+        settings.io_priority.has_value() != (process == IO_PROCESS)) {
+        return false;
+    }
+    std::optional<std::int64_t> priority;
+    if (settings.io_priority) {
+        priority =
+            integer_in(*settings.io_priority, MIN_IO_PRIORITY, MAX_IO_PRIORITY);
+        if (!priority) {
+            return false;
+        }
+    }
+    std::vector<std::uint32_t> numbers;
+    numbers.reserve(settings.cpus.size());
+    for (const std::string& cpu : settings.cpus) {
+        const std::optional<std::int64_t> number = integer_in(cpu, 0, MAX_CPU);
+        if (!number) {
+            return false;
+        }
+        numbers.push_back(static_cast<std::uint32_t>(*number));
+    }
+    settings.generation_change_limit_ns = *limit;
+    settings.control_attach_grace_ns = *grace;
+    settings.cpu_numbers = std::move(numbers);
+    settings.io_priority_value = priority;
+    return true;
 }
 
 }  // namespace scada::conf

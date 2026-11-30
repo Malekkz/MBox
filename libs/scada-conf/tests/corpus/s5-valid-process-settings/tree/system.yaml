@@ -1,0 +1,8 @@
+unit: { id: site-0042, name: Test unit }
+time: { timezone: Etc/UTC, sync: { mode: none } }
+data_plane:
+  generation_change_limit: 12s
+  processes:
+    drv-modbus: { control_attach_grace: 90s }
+    io: { control_attach_grace: 0s }
+realtime: { cpus: [2, 0x3], io_priority: 90 }

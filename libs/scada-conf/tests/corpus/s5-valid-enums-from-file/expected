@@ -1,0 +1,5 @@
+# Enumerations in the expanded file (13.3: the file is self-contained for
+# them): the power meter's template has its own table, local_mode, and a
+# point naming meter_state of enums.yaml. Its device's enums in the
+# expanded file holds both; enums.yaml's unused table is not copied. The
+# tree is s3-valid-power-meter's with these additions. Invented.

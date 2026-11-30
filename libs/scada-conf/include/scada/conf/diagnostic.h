@@ -19,6 +19,8 @@ struct Location {
     std::string file;
     std::uint32_t line = 1;
     std::uint32_t column = 1;
+
+    friend bool operator==(const Location&, const Location&) = default;
 };
 
 // An error (`CF-<n>`, blocks a commit) or a warning (`CW-<n>`).

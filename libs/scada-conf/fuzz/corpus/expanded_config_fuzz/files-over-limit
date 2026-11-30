@@ -10,6 +10,9 @@
 "files":["tags/f0.yaml","tags/f1.yaml","tags/f2.yaml","tags/f3.yaml","tags/f4.yaml","tags/f5.yaml","tags/f6.yaml","tags/f7.yaml","tags/f8.yaml","tags/f9.yaml","tags/f10.yaml","tags/f11.yaml","tags/f12.yaml","tags/f13.yaml","tags/f14.yaml","tags/f15.yaml","tags/f16.yaml"],
 "instances":[["1","3","11"]],
 "fail_safe":[["ps1.pump1.cmd","safe","safe","0s","hold","5s","3"]],
+"authority":[{"output":"ps1.pump1.cmd","area":"ps1","local_blocks_auto":"false","panel_input":"","panel_active":"","at":"0:1.1"}],
+"sources":["cmd"],
+"process_settings":{"generation_change_limit":"5s","control_attach_grace":"60s","cpus":[],"io_priority":"95"},
 "root":[
 "mf0:1.1",
 "nP1.1 channels",

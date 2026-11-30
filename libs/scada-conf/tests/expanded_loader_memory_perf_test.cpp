@@ -59,7 +59,9 @@ constexpr std::int64_t MOST_NODES_DATA_AFTER_KIB = std::int64_t{300} << 10U;
 constexpr std::size_t SMALL_DATA_LIMIT = std::size_t{32} << MIB_BITS;
 constexpr std::int64_t NO_MEMORY_TO_MAKE = -2;
 constexpr std::string_view MANY_NODES = "8000000";
-constexpr std::int64_t SMALL_FILE_BYTES = 400;
+// The header and its root, with the three required parts of 0.11 (13.3):
+// 460 bytes.
+constexpr std::int64_t SMALL_FILE_BYTES = 512;
 // The limits under which the load of the most nodes must return: from the
 // file and its copy to what loads it, in steps of 8 MiB.
 constexpr std::size_t TIGHT_LOW = std::size_t{136} << MIB_BITS;
@@ -96,7 +98,11 @@ std::string header(std::size_t items, std::size_t text_each) {
            std::to_string(nodes) + "\",\"" + std::to_string(text) + "\",\"" +
            std::to_string(items) +
            "\",\"1\"],\"files\":[\"drivers/modbus/a.yaml\"],"
-           "\"instances\":[],\"fail_safe\":[],\"root\":[\"mf0:1.1\","
+           "\"instances\":[],\"fail_safe\":[],\"authority\":[],"
+           "\"sources\":[],\"process_settings\":{"
+           "\"generation_change_limit\":\"5s\","
+           "\"control_attach_grace\":\"60s\",\"cpus\":[]},"
+           "\"root\":[\"mf0:1.1\","
            "\"nP1.1 channels\",[\"s1.1\"";
 }
 
