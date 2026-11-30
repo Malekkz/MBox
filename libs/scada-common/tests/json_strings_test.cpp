@@ -136,6 +136,17 @@ TEST(JsonReader, Escapes) {
     }
 }
 
+// A high surrogate makes a pair only with a low one in a \u escape.
+TEST(JsonReader, SurrogatePairs) {
+    EXPECT_EQ(tokens(R"("\ud83d\udc00")"), "s:\xF0\x9F\x90\x80 end");
+    // A high surrogate followed by the low one in another escape than \u,
+    // or by a second high surrogate, is no pair.
+    for (const std::string_view input :
+         {R"("\ud83d\xdc00")", R"("\ud83d\ud83d")", R"("\ud83d\\udc00")"}) {
+        EXPECT_EQ(tokens(input).substr(0, 18), "error DATA_CORRUPT") << input;
+    }
+}
+
 TEST(JsonReader, RefusesRawControlsAndBadUtf8) {
     for (const std::string_view input : {
              std::string_view("\"a\nb\"", 5),
@@ -288,6 +299,46 @@ TEST(JsonWriter, RefusesMisuseAndBadText) {
     }
 }
 
+// A value where a key is due, the object then ended: refused all the same.
+TEST(JsonWriter, RefusesAValueWhereAKeyIsDueAndTheObjectEnded) {
+    Writer writer;
+    writer.begin_object();
+    writer.string("a");
+    writer.end_object();
+    EXPECT_FALSE(writer.finish().ok());
+}
+
+// A refused string writes nothing: the output is what it was before, and
+// every later call fails.
+TEST(JsonWriter, ARefusedStringLeavesTheOutputUnchanged) {
+    for (const std::string_view bad :
+         {std::string_view("\x80"), std::string_view("ab\x80"),
+          std::string_view("a\"\x80"), std::string_view("a\0b", 3),
+          std::string_view("\xC3")}) {
+        Writer writer;
+        writer.begin_array();
+        writer.string("ok");
+        const std::size_t before = writer.size();
+        writer.string(bad);
+        EXPECT_EQ(writer.size(), before) << bad;
+        writer.end_array();
+        EXPECT_EQ(writer.size(), before) << bad;
+        EXPECT_FALSE(writer.finish().ok()) << bad;
+    }
+}
+
+// The same for a refused key: neither its separator nor its colon stays.
+TEST(JsonWriter, ARefusedKeyLeavesTheOutputUnchanged) {
+    Writer writer;
+    writer.begin_object();
+    writer.key("a");
+    writer.string("1");
+    const std::size_t before = writer.size();
+    writer.key("b\x80");
+    EXPECT_EQ(writer.size(), before);
+    EXPECT_FALSE(writer.finish().ok());
+}
+
 TEST(JsonWriter, RefusesAKeyAfterAKeyAndAnEndAfterAKey) {
     {
         Writer writer;
@@ -400,6 +451,12 @@ TEST(JsonText, Valid) {
     EXPECT_TRUE(valid_text("abc\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80"));
     EXPECT_FALSE(valid_text(std::string_view("\0", 1)));
     EXPECT_FALSE(valid_text("\xC3"));
+    // A lone continuation byte, alone and after ASCII.
+    EXPECT_FALSE(valid_text("\x80"));
+    EXPECT_FALSE(valid_text("abc\x80"));
+    Writer writer;
+    writer.string("\x80");
+    EXPECT_FALSE(writer.finish().ok());
     EXPECT_FALSE(valid_text("\xED\xBF\xBF"));
 }
 
