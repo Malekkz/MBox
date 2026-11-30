@@ -634,8 +634,8 @@ TEST(EngineReadNow, ARefusalAsAWholeSendsTheSplitFormOnce) {
 
 TEST(EngineReadNow, TheSplitFormIsNotSentPastTheExpiry) {
     // The C++ re-check of PR 219, X8: the refusal as a whole comes back
-    // after the expiry; the split form is not sent, and the point was not
-    // read: EXPIRED.
+    // after the expiry; the split form is not sent (8.7). The device
+    // answered, so the READ_NOW is OK; nothing is published.
     CompiledChannel channel = make_channel(
         {{.name = "d1", .unit_id = 1, .points = adjacent(0, 2, 2)}},
         ReadRules{.max_units = 64});
@@ -644,15 +644,16 @@ TEST(EngineReadNow, TheSplitFormIsNotSentPastTheExpiry) {
     rig.start();
     rig.bus.unmap(1, 0, 1);
     const std::size_t from = rig.bus.log().size();
+    const std::size_t published = rig.tags.history().size();
     EngineOrder order = rig.read_now(1, 0, 0);
     order.expiry_ns = rig.clock.monotonic_ns() + LATENCY;  // a round trip
     rig.engine.add_order(order);
     rig.run_for(50 * MILLISECOND);
     ASSERT_EQ(rig.host.ends.size(), 1U);
     EXPECT_EQ(rig.requests_to(1, from), 1U);  // the whole only
-    EXPECT_EQ(rig.end().answer,
-              of(SCADA_RESULT_EXPIRED, Reason::EXPIRED_BEFORE_SEND));
+    EXPECT_EQ(rig.end().answer, Answer{});
     EXPECT_TRUE(rig.end().sent);
+    EXPECT_EQ(rig.tags.history().size(), published);  // nothing published
 }
 
 TEST(EngineReadNow, AnAbsentAnswerMakesThePointsOfTheRequestAbsent) {
