@@ -62,7 +62,8 @@ jobs:
     needs: events
     if: needs.events.outputs.run == 'true'
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    # 40 minutes: the job already takes 24 to 29 on main (decision D-198).
+    timeout-minutes: 40
     # Conformance test 3 puts the writer and the readers on separate
     # processors; on a runner with one processor it fails instead of
     # skipping (decision D-57).

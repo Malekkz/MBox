@@ -3950,3 +3950,20 @@ Measured (GitHub Actions, `check (tidy N of 4)`, full lints):
 Decision: `check-tidy`'s `timeout-minutes` is 40 (`.github/workflows/pipeline.yml`). Nothing else changes: the same four shares, the same selection, the same checks; `check` still needs every share's record.
 Reason: the slowest finished share took 22.7 min and the cut ones were still linting; 40 minutes leaves room for the spread between runners while still ending a hung job.
 Consequences: a full lint can take up to 40 minutes before `check` reports. If shares come near 40 minutes, the answer is more shares (D-68's N), not a longer limit.
+
+## D-198: The build-and-test jobs' time limit is 40 minutes
+Date: 2026-11-30
+Phase / issue: 2, #104 (P2-07, PR #233)
+Status: accepted (the lead's ruling on #233: raise only the build-and-test job's `timeout-minutes` from 30 to 40, with the measured times; no test or step changes)
+
+Context: the `build-test` job builds and tests the dev and release presets and runs the `root` tests, on x86-64 and ARM64, with a limit of 30 minutes. It now takes nearly all of it. On #233 (run 46484416222), "build and test (x86-64)" was cancelled at 30.2 minutes. By then every test had passed (dev ctest, the dev `root` tests, the release build and release ctest, 118 of 118), and only the release `root` tests, about 44 s, were left.
+Measured (GitHub Actions, the six main runs before #233, x86-64 / ARM64, minutes):
+- run 46473359213: 24.0 / 25.9;
+- run 46457106557: 25.9 / 25.1;
+- run 46454719046: 24.1 / 25.1;
+- run 46417049651: 23.9 / 25.1;
+- run 46416998652: 29.2 / 25.1;
+- run 46389439864: 23.9 / 25.1.
+Decision: `build-test`'s `timeout-minutes` is 40 (`.github/workflows/pipeline.yml`). Nothing else changes: the same presets, steps and tests.
+Reason: the job's own time on main is 24 to 29 minutes, so its limit was within a runner's spread of being cut with no fault; 40 minutes leaves that spread while still ending a hung job.
+Consequences: a pull request's build and test can take up to 40 minutes before it reports. If the job comes near 40 minutes, the answer is to split it (dev and release in separate jobs), not a longer limit.
