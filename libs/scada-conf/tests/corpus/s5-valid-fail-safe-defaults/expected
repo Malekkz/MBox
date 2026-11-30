@@ -1,0 +1,22 @@
+# The fail-safe defaults of one output of each form a driver writes
+# (FailSafeActions; 7.2, 7.4, ruling O-12; the review of #222): on a
+# protocol driver, a remote switching output with safe_state off or on, an
+# on-only one, a dangerous target and a setpoint; hold written on control
+# loss (CW-721); safe written on a generation change; release, a delay and
+# a retry written on a setpoint. On scada-io, a single output, and a
+# dangerous target, a pulse and a trigger, which hold. The expanded files
+# pin each entry with its output's name. The outputs list no interlock
+# (CW-712). Invented.
+outputs/ps1.yaml:2:95: CW-712
+outputs/ps1.yaml:3:95: CW-712
+outputs/ps1.yaml:4:99: CW-712
+outputs/ps1.yaml:6:97: CW-712
+outputs/ps1.yaml:7:95: CW-712
+outputs/ps1.yaml:7:132: CW-721
+outputs/ps1.yaml:8:95: CW-712
+outputs/ps1.yaml:9:95: CW-712
+outputs/ps1.yaml:10:95: CW-712
+outputs/ps1.yaml:12:97: CW-712
+outputs/ps1.yaml:13:94: CW-712
+outputs/ps1.yaml:14:96: CW-712
+outputs/ps1.yaml:15:96: CW-712

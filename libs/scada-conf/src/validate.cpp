@@ -1,6 +1,7 @@
 #include "scada/conf/validate.h"
 
 #include "channel_rules.h"
+#include "expanded_files.h"
 #include "merged_points.h"
 #include "modbus_rules.h"
 #include "output_rules.h"
@@ -11,6 +12,7 @@
 #include "scada/conf/config_id.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
+#include "scada/conf/expanded_config.h"
 #include "scada/conf/node.h"
 #include "scada/conf/references.h"
 #include "scada/conf/rules.h"
@@ -230,14 +232,51 @@ Status run_stage6(const TagNames& tags, const ExpandedTree& expanded,
     return {};
 }
 
+// The first part of stage 7 (D-192): the expanded file of each process,
+// into `validation`, CF-1016 into its report. The check modes of the
+// protocols are run on these files later (#102).
+Status run_stage7_files(const TagNames& tags, const ExpandedTree& expanded,
+                        std::span<const CheckedFile> checked,
+                        const StageSevenHooks& stage7, Validation& validation) {
+    if (!validation.tag_set || !validation.config_id) {
+        return {};
+    }
+    ExpandedHeader header{.writer = stage7.writer,
+                          .config_id = hex_text(*validation.config_id),
+                          .config_hash = std::nullopt};
+    if (validation.tag_set->config_hash) {
+        header.config_hash = hex_text(*validation.tag_set->config_hash);
+    }
+    Result<std::vector<ExpandedConfig>> configs =
+        build_expanded_configs(tags, expanded, checked, header);
+    if (!configs.ok()) {
+        return configs.status();
+    }
+    Diagnostics stage7_diagnostics;
+    Result<std::vector<ExpandedText>> texts = write_expanded_files(
+        configs.value(), stage7.limits, checked, stage7_diagnostics);
+    if (!texts.ok()) {
+        return texts.status();
+    }
+    for (ExpandedText& text : texts.value()) {
+        validation.expanded_files.push_back(ExpandedFile{
+            .process = std::move(text.process), .text = std::move(text.text)});
+    }
+    if (stage7.keep != nullptr) {
+        *stage7.keep = std::move(configs).value();
+    }
+    stage7_diagnostics.move_into(validation.report);
+    return {};
+}
+
 // Stage 5 on `expanded`, the expanded tree of `validation`, into `stage5`;
 // then stage 6, when stage 5 found no error and its tags are complete.
 Status check_expanded(const ExpandedTree& expanded,
                       std::span<const CheckedFile> checked,
                       const ExpandLimits& expand_limits,
                       const SchemaSet& stage5_schemas, const Users& users,
-                      const StageSixHooks& hooks, Diagnostics& stage5,
-                      Validation& validation) {
+                      const StageSixHooks& hooks, const StageSevenHooks& stage7,
+                      Diagnostics& stage5, Validation& validation) {
     const Status merged =
         check_merged_points(expanded, checked, stage5, stage5_schemas);
     if (!merged.ok()) {
@@ -278,6 +317,13 @@ Status check_expanded(const ExpandedTree& expanded,
         if (!stage6.ok()) {
             return stage6;
         }
+        if (passed(validation.report)) {
+            const Status files =
+                run_stage7_files(tags, expanded, checked, stage7, validation);
+            if (!files.ok()) {
+                return files;
+            }
+        }
     }
     return {};
 }
@@ -306,7 +352,8 @@ Result<Validation> validate_and_expand_with(const std::filesystem::path& root,
                                             const ScanLimits& limits,
                                             const ExpandLimits& expand_limits,
                                             const SchemaSet& stage5_schemas,
-                                            const StageSixHooks& hooks) {
+                                            const StageSixHooks& hooks,
+                                            const StageSevenHooks& stage7) {
     Validation validation;
     Report& report = validation.report;
     Diagnostics stage1;
@@ -381,7 +428,7 @@ Result<Validation> validate_and_expand_with(const std::filesystem::path& root,
             if (validation.expanded) {
                 const Status expanded = check_expanded(
                     *validation.expanded, checked, expand_limits,
-                    stage5_schemas, users, hooks, stage5, validation);
+                    stage5_schemas, users, hooks, stage7, stage5, validation);
                 if (!expanded.ok()) {
                     return expanded;
                 }
@@ -396,6 +443,7 @@ Result<Validation> validate_and_expand_with(const std::filesystem::path& root,
         report.warning_count = 0;
         validation.expanded.reset();
         validation.tag_set.reset();
+        validation.expanded_files.clear();
     }
     return validation;
 }

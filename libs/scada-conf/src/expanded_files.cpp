@@ -1,0 +1,473 @@
+#include "expanded_files.h"
+
+#include "output_rules.h"
+#include "scada/common/result.h"
+#include "scada/common/status.h"
+#include "scada/conf/diagnostic.h"
+#include "scada/conf/expand.h"
+#include "scada/conf/expanded_config.h"
+#include "scada/conf/node.h"
+#include "scada/conf/references.h"
+#include "scada/conf/tree.h"
+#include "scada/conf/types.h"
+#include "tag_names.h"
+#include "tree_reader.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace scada::conf {
+
+namespace {
+
+using detail::Reader;
+
+constexpr std::uint16_t CF_EXPANDED_LIMIT = 1016;
+constexpr Status COPY_FAILED(StatusCode::INTERNAL,
+                             "an expanded configuration cannot be built");
+
+// The process that runs the channels of `protocol` (12.2).
+[[nodiscard]] std::string process_of(std::string_view protocol) {
+    return protocol == "io" ? std::string("io")
+                            : "drv-" + std::string(protocol);
+}
+
+// An output of an outputs file, and what its target says.
+struct Output {
+    const CheckedFile* file = nullptr;
+    NodeId node = 0;
+    FailSafeActions fail_safe;
+};
+
+// Copies nodes of the tree's Documents into one new Document, keeping each
+// node's text, style, type, position (its file renumbered) and instance
+// (renumbered to the instances the copy uses).
+class Copier {
+public:
+    explicit Copier(const ExpandedTree& tree) : tree_(tree) {
+        instance_map_.assign(tree.instances.size(), ExpandedTree::NO_INSTANCE);
+    }
+
+    // Copies the subtree at `node` of `document`, typed by `types`; its
+    // nodes belong to their instances of the expanded tree if `expanded`.
+    // NOLINTNEXTLINE(misc-no-recursion): bounded by the depth of a validated tree, 12 levels (D-192)
+    [[nodiscard]] bool copy(const Document& document, const ScalarTypes& types,
+                            NodeId node, bool expanded) {
+        const std::optional<SourcePosition> where = position(document, node);
+        if (!where) {
+            return false;
+        }
+        switch (document.kind(node)) {
+            case NodeKind::SCALAR:
+                note(document, types, node, expanded);
+                return builder_
+                    .scalar(document.text(node), document.style(node), *where,
+                            document.verbatim(node))
+                    .ok();
+            case NodeKind::MAP:
+                note(document, types, node, expanded);
+                if (!builder_.begin_map(*where).ok()) {
+                    return false;
+                }
+                for (const Entry& entry : document.entries(node)) {
+                    if (!copy_key(document, types, entry.key, expanded) ||
+                        !copy(document, types, entry.value, expanded)) {
+                        return false;
+                    }
+                }
+                return builder_.end_map().ok();
+            case NodeKind::SEQUENCE:
+                note(document, types, node, expanded);
+                if (!builder_.begin_sequence(*where).ok()) {
+                    return false;
+                }
+                for (const NodeId item : document.items(node)) {
+                    if (!copy(document, types, item, expanded)) {
+                        return false;
+                    }
+                }
+                return builder_.end_sequence().ok();
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool copy_key(const Document& document,
+                                const ScalarTypes& types, NodeId key,
+                                bool expanded) {
+        const std::optional<SourcePosition> where = position(document, key);
+        if (!where) {
+            return false;
+        }
+        note(document, types, key, expanded);
+        return builder_.key(document.text(key), document.style(key), *where)
+            .ok();
+    }
+
+    [[nodiscard]] bool begin_map(const Document& document, NodeId node) {
+        const std::optional<SourcePosition> where = position(document, node);
+        if (!where) {
+            return false;
+        }
+        types_.push_back(ScalarType::NONE);
+        instance_of_.push_back(ExpandedTree::NO_INSTANCE);
+        return builder_.begin_map(*where).ok();
+    }
+
+    [[nodiscard]] bool begin_sequence(const Document& document, NodeId node) {
+        const std::optional<SourcePosition> where = position(document, node);
+        if (!where) {
+            return false;
+        }
+        types_.push_back(ScalarType::NONE);
+        instance_of_.push_back(ExpandedTree::NO_INSTANCE);
+        return builder_.begin_sequence(*where).ok();
+    }
+
+    [[nodiscard]] bool end_map() { return builder_.end_map().ok(); }
+    [[nodiscard]] bool end_sequence() { return builder_.end_sequence().ok(); }
+
+    // The tree of the copy, once every collection is ended.
+    [[nodiscard]] std::optional<ExpandedTree> finish() {
+        Result<Document> document = builder_.finish();
+        if (!document.ok()) {
+            return std::nullopt;
+        }
+        if (instance_of_.size() != document.value().size()) {
+            return std::nullopt;
+        }
+        ScalarTypes types(document.value());
+        for (NodeId node = 0; node < types_.size(); ++node) {
+            types.set(node, types_[node]);
+        }
+        return ExpandedTree{.document = std::move(document).value(),
+                            .types = std::move(types),
+                            .instance_of = std::move(instance_of_),
+                            .instances = std::move(instances_),
+                            .computed = {},
+                            .from_defaults = {},
+                            .max_tags = ExpandedTree::DEFAULT_MAX_TAGS};
+    }
+
+private:
+    // The node's position, its file renumbered in the copy's table.
+    [[nodiscard]] std::optional<SourcePosition> position(
+        const Document& document, NodeId node) {
+        SourcePosition where = document.position(node);
+        // The renumbering of the document being copied, by its own file
+        // index: a lookup by path for each node costs more than the rest
+        // of the copy (#222).
+        if (&document != cached_document_) {
+            cached_document_ = &document;
+            cached_files_.assign(document.files().size(), std::nullopt);
+        }
+        if (where.file >= cached_files_.size()) {
+            return std::nullopt;
+        }
+        std::optional<FileIndex>& cached = cached_files_[where.file];
+        if (!cached) {
+            cached = file_index(document.files()[where.file]);
+            if (!cached) {
+                return std::nullopt;
+            }
+        }
+        where.file = cached.value();
+        return where;
+    }
+
+    [[nodiscard]] std::optional<FileIndex> file_index(const std::string& path) {
+        if (const auto found = files_.find(path); found != files_.end()) {
+            return found->second;
+        }
+        const Result<FileIndex> added = builder_.add_file(path);
+        if (!added.ok()) {
+            return std::nullopt;
+        }
+        files_.emplace(path, added.value());
+        return added.value();
+    }
+
+    // Records the type and instance of the node about to be added.
+    void note(const Document& document, const ScalarTypes& types, NodeId node,
+              bool expanded) {
+        types_.push_back(document.kind(node) == NodeKind::SCALAR
+                             ? types.of(node)
+                             : ScalarType::NONE);
+        std::uint32_t instance = ExpandedTree::NO_INSTANCE;
+        if (expanded && node < tree_.instance_of.size()) {
+            instance = renumbered(tree_.instance_of[node]);
+        }
+        instance_of_.push_back(instance);
+    }
+
+    [[nodiscard]] std::uint32_t renumbered(std::uint32_t instance) {
+        if (instance >= instance_map_.size()) {
+            return ExpandedTree::NO_INSTANCE;
+        }
+        std::uint32_t& mapped = instance_map_[instance];
+        if (mapped == ExpandedTree::NO_INSTANCE) {
+            const Location& location = tree_.instances[instance];
+            // The writer finds an instance's file in the file table.
+            if (!file_index(location.file)) {
+                return ExpandedTree::NO_INSTANCE;
+            }
+            mapped = static_cast<std::uint32_t>(instances_.size());
+            instances_.push_back(location);
+        }
+        return mapped;
+    }
+
+    const ExpandedTree& tree_;
+    // Every map copied comes from a validated Document, the expanded tree or
+    // an outputs file, whose keys are unique; the root's two keys differ.
+    // So the copy skips the duplicate check (ValidatedSource; D-192).
+    DocumentBuilder builder_{DocumentBuilder::ValidatedSource()};
+    std::map<std::string, FileIndex, std::less<>> files_;
+    const Document* cached_document_ = nullptr;
+    std::vector<std::optional<FileIndex>> cached_files_;
+    std::vector<std::uint32_t> instance_map_;
+    std::vector<Location> instances_;
+    std::vector<ScalarType> types_;
+    std::vector<std::uint32_t> instance_of_;
+};
+
+// The outputs of `files` by the process that writes their target, in the
+// order of the files and of each file.
+std::map<std::string, std::vector<Output>, std::less<>> outputs_by_process(
+    const TagNames& tags, const ExpandedTree& tree,
+    std::span<const CheckedFile> files) {
+    std::map<std::string, std::vector<Output>, std::less<>> out;
+    const Reader expanded(tree.document);
+    for (const CheckedFile& file : files) {
+        if (file.source->path_class.type != FileType::OUTPUTS) {
+            continue;
+        }
+        const Reader reader(*file.document);
+        for (const NodeId output :
+             reader.items(file.document->root(), "outputs")) {
+            const std::optional<TagInfo> target =
+                tags.find(reader.text_of(output, "target"));
+            // A target that is not a point's own tag or bit is written by
+            // no driver (validation refuses it, D-124).
+            if (!target || target->protocol.empty() ||
+                (target->origin != TagOrigin::POINT &&
+                 target->origin != TagOrigin::BIT)) {
+                continue;
+            }
+            const bool dangerous =
+                target->point != 0 &&
+                expanded.text_of(target->point, "dangerous") == "true";
+            const FailSafe actions =
+                fail_safe_actions(reader, output, target->protocol, dangerous);
+            out[process_of(target->protocol)].push_back(Output{
+                .file = &file,
+                .node = output,
+                .fail_safe = FailSafeActions{
+                    .output = std::string(reader.text_of(output, "name")),
+                    .on_shutdown = std::string(actions.on_shutdown),
+                    .on_control_loss = std::string(actions.on_control_loss),
+                    .control_loss_after =
+                        std::string(actions.on_control_loss_after),
+                    .on_generation_change =
+                        std::string(actions.on_generation_change),
+                    .failsafe_retry = std::string(actions.failsafe_retry),
+                    .failsafe_max_refusals =
+                        std::string(actions.failsafe_max_refusals)}});
+        }
+    }
+    return out;
+}
+
+// The entry of `key` in the root map of `document`.
+[[nodiscard]] std::optional<Entry> root_entry(const Document& document,
+                                              std::string_view key) {
+    for (const Entry& entry : document.entries(document.root())) {
+        if (document.text(entry.key) == key) {
+            return entry;
+        }
+    }
+    return std::nullopt;
+}
+
+// The expanded configuration of `process`, which runs the channels of
+// `protocol`.
+Result<ExpandedConfig> build_one(const ExpandedTree& tree,
+                                 std::string_view protocol,
+                                 std::span<const Output> outputs,
+                                 const ExpandedHeader& header) {
+    const Document& document = tree.document;
+    const std::optional<Entry> channels = root_entry(document, "channels");
+    if (!channels) {
+        return COPY_FAILED;
+    }
+    Copier copier(tree);
+    if (!copier.begin_map(document, document.root()) ||
+        !copier.copy_key(document, tree.types, channels->key, false) ||
+        !copier.begin_sequence(document, channels->value)) {
+        return COPY_FAILED;
+    }
+    const Reader reader(document);
+    for (const NodeId channel : document.items(channels->value)) {
+        if (reader.text_of(channel, "protocol") == protocol &&
+            !copier.copy(document, tree.types, channel, true)) {
+            return COPY_FAILED;
+        }
+    }
+    if (!copier.end_sequence()) {
+        return COPY_FAILED;
+    }
+    std::vector<FailSafeActions> fail_safe;
+    if (!outputs.empty()) {
+        // The `outputs` key and sequence of the first outputs file stand
+        // for the outputs of every file.
+        const Document& first = *outputs.front().file->document;
+        const std::optional<Entry> entry = root_entry(first, "outputs");
+        if (!entry ||
+            !copier.copy_key(first, *outputs.front().file->types, entry->key,
+                             false) ||
+            !copier.begin_sequence(first, entry->value)) {
+            return COPY_FAILED;
+        }
+        for (const Output& output : outputs) {
+            if (!copier.copy(*output.file->document, *output.file->types,
+                             output.node, false)) {
+                return COPY_FAILED;
+            }
+            fail_safe.push_back(output.fail_safe);
+        }
+        if (!copier.end_sequence()) {
+            return COPY_FAILED;
+        }
+    }
+    if (!copier.end_map()) {
+        return COPY_FAILED;
+    }
+    std::optional<ExpandedTree> copied = copier.finish();
+    if (!copied) {
+        return COPY_FAILED;
+    }
+    return ExpandedConfig{.process = process_of(protocol),
+                          .writer = header.writer,
+                          .config_id = header.config_id,
+                          .config_hash = header.config_hash,
+                          .secrets = {},
+                          .tree = std::move(*copied),
+                          .fail_safe = std::move(fail_safe)};
+}
+
+// The location of the root of system.yaml, where CF-1016 stands.
+[[nodiscard]] Location system_location(std::span<const CheckedFile> files) {
+    for (const CheckedFile& file : files) {
+        if (file.source->path_class.type == FileType::SYSTEM) {
+            return file.document->location(file.document->root());
+        }
+    }
+    return Location{.file = "system.yaml", .line = 1, .column = 1};
+}
+
+}  // namespace
+
+Result<std::vector<ExpandedConfig>> build_expanded_configs(
+    const TagNames& tags, const ExpandedTree& tree,
+    std::span<const CheckedFile> files, const ExpandedHeader& header) {
+    std::set<std::string, std::less<>> protocols;
+    const Reader reader(tree.document);
+    for (const NodeId channel :
+         reader.items(tree.document.root(), "channels")) {
+        protocols.emplace(reader.text_of(channel, "protocol"));
+    }
+    const auto outputs = outputs_by_process(tags, tree, files);
+    std::map<std::string, ExpandedConfig, std::less<>> by_process;
+    for (const std::string& protocol : protocols) {
+        const auto found = outputs.find(process_of(protocol));
+        const std::span<const Output> own =
+            found == outputs.end() ? std::span<const Output>()
+                                   : std::span<const Output>(found->second);
+        Result<ExpandedConfig> config = build_one(tree, protocol, own, header);
+        if (!config.ok()) {
+            return config.status();
+        }
+        std::string process = config.value().process;
+        by_process.emplace(std::move(process), std::move(config).value());
+    }
+    std::vector<ExpandedConfig> out;
+    out.reserve(by_process.size());
+    for (auto& [process, config] : by_process) {
+        out.push_back(std::move(config));
+    }
+    return out;
+}
+
+Result<std::vector<ExpandedText>> write_expanded_files(
+    std::span<const ExpandedConfig> configs, const ExpandedFileLimits& limits,
+    std::span<const CheckedFile> files, Diagnostics& diagnostics) {
+    std::vector<ExpandedText> out;
+    const auto refuse = [&](const ExpandedConfig& config, std::size_t n,
+                            std::string_view unit, std::size_t limit) {
+        diagnostics.error(CF_EXPANDED_LIMIT, system_location(files),
+                          "process " + config.process +
+                              ": the expanded configuration has " +
+                              std::to_string(n) + " " + std::string(unit) +
+                              ", the limit is " + std::to_string(limit));
+    };
+    for (const ExpandedConfig& config : configs) {
+        const ExpandedMeasure size = measure(config);
+        if (size.nodes > limits.nodes) {
+            refuse(config, size.nodes, "nodes", limits.nodes);
+            continue;
+        }
+        if (size.depth > limits.depth) {
+            refuse(config, size.depth, "levels", limits.depth);
+            continue;
+        }
+        // The header's tables: no valid tree passes them (CF-1002 bounds
+        // the devices, CF-1001 the outputs, 1.3 the files), so these are
+        // guards that only a test reaches.
+        if (config.tree.document.files().size() > limits.files) {
+            refuse(config, config.tree.document.files().size(), "files",
+                   limits.files);
+            continue;
+        }
+        if (config.tree.instances.size() > limits.instances) {
+            refuse(config, config.tree.instances.size(), "instances",
+                   limits.instances);
+            continue;
+        }
+        if (config.fail_safe.size() > limits.outputs) {
+            refuse(config, config.fail_safe.size(), "outputs", limits.outputs);
+            continue;
+        }
+        // Written up to the size limit and no further (13.3): the text of
+        // a file over it is never held whole.
+        Result<std::string> text = write_expanded_config(config, limits.bytes);
+        if (!text.ok() && text.status().code() == StatusCode::OUT_OF_RANGE) {
+            diagnostics.error(CF_EXPANDED_LIMIT, system_location(files),
+                              "process " + config.process +
+                                  ": the expanded configuration has more "
+                                  "than " +
+                                  std::to_string(limits.bytes) +
+                                  " bytes, the limit is " +
+                                  std::to_string(limits.bytes));
+            continue;
+        }
+        if (!text.ok()) {
+            return text.status().code() == StatusCode::RESOURCE_EXHAUSTED
+                       ? text.status()
+                       : Status(StatusCode::INTERNAL,
+                                "an expanded configuration cannot be written");
+        }
+        out.push_back(ExpandedText{.process = config.process,
+                                   .text = std::move(text).value()});
+    }
+    return out;
+}
+
+}  // namespace scada::conf

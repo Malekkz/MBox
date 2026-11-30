@@ -257,9 +257,35 @@ The uids come from a `Users` the caller chooses: a unit's
 lookup of the user database fails the validation; a user that is not there
 is CF-1005.
 
-`Validation::config_id` holds the tree's `config_id` (contract 12.8,
-`include/scada/conf/config_id.h`, D-193), computed after stage 1 from the
-bytes of every file.
+Stage 7, its first part (#102, D-192): for a tree that stages 1 to 6
+accept, the expanded file of contract 13.3 of each process that loads one,
+`io` and `drv-<protocol>` for each protocol with a channel
+(`ExpandedConfig`, `include/scada/conf/expanded_config.h`,
+`src/expanded_files.cpp`): the channels of the protocol as stage 4 expanded
+them and the outputs whose target is a point of one of them, every node
+with its text, style, type, file, line, column and device instance, and
+each output's fail-safe actions and fail-safe retry from
+`fail_safe_actions`, the one place that resolves them, an entry per output
+with its name. `Validation::expanded_files` holds their texts, and
+`Validation::config_id` the tree's `config_id` (12.8, `config_id.h`). A
+file over the limits of 13.3 is CF-1016 at system.yaml. The check modes of
+the protocols, the rest of stage 7, are not run yet (#102).
+
+The expanded file is one strings-only JSON object (D-192 gives the
+encoding). The writer stops at the size limit as it writes.
+`load_expanded_config` reads it as a whole or refuses it as a whole: a
+file over a limit, cut short, of another format or format version
+(`UNSUPPORTED`), of another process, outside the encoding in any field, or
+with a fail-safe entry outside the rules of 7.2 and 7.4 or of another
+output; memory it cannot have is `RESOURCE_EXHAUSTED`, and no exception
+leaves it. `read_expanded_file` is the one read path of a driver: a
+regular file open on a descriptor, its size checked before it is read. A tree that 1.3
+accepts never passes the node or depth limit: a node is a node of the
+configuration, which comes from the expanded tree (at most 4,000,000) or an
+outputs file (at most 4,000,000 with the tree), and the schemas bound a
+point to 12 levels. The size limit of 64 MiB can be passed (CF-1016).
+Memory of the loader at the limits (`ctest --preset perf -R
+expanded-loader`, x86-64, release flags): see D-192.
 
 Not in phase 2: structured text is not parsed, and the block library
 declares no block type until phase 6, so a tree with control programs does
@@ -522,6 +548,9 @@ anything, and there are no lazy caches.
 - `include/scada/conf/schema.h`: `SchemaSet`, the compiled schema files and
   the validator of stage 3.
 - `include/scada/conf/expand.h`: `expand_tree` and `ExpandedTree`, stage 4.
+- `include/scada/conf/expanded_config.h`: `ExpandedConfig`, its writer and
+  its loader, the expanded file of contract 13.3, for `scada-conf` and the
+  drivers.
 - `include/scada/conf/config_id.h`: `config_id` of a tree (12.8) and
   `hex_text`.
 - `include/scada/conf/references.h`: `check_references`, the part of stage 5

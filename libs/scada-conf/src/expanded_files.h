@@ -1,0 +1,53 @@
+#ifndef SCADA_CONF_SRC_EXPANDED_FILES_H
+#define SCADA_CONF_SRC_EXPANDED_FILES_H
+
+// The expanded files of a tree that stages 1 to 6 accepted: the first part
+// of stage 7 (configuration schemas contract 13.1, 13.3; decision D-192).
+
+#include "scada/common/result.h"
+#include "scada/conf/diagnostic.h"
+#include "scada/conf/expand.h"
+#include "scada/conf/expanded_config.h"
+#include "scada/conf/references.h"
+#include "tag_names.h"
+
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace scada::conf {
+
+// What the expanded files carry besides the configuration.
+struct ExpandedHeader {
+    std::string writer;
+    std::string config_id;
+    std::optional<std::string> config_hash;
+};
+
+// The expanded configuration of each process that loads one: `io` and
+// `drv-<protocol>` for each protocol with a channel in `tree`, by process
+// name. A process gets the channels of its protocol and the outputs whose
+// target is a point (or a bit) of one of them, with their fail-safe
+// actions from `fail_safe_actions`, the one place that resolves them
+// (#203). Fails with INTERNAL on a defect: a node the copy cannot add.
+[[nodiscard]] Result<std::vector<ExpandedConfig>> build_expanded_configs(
+    const TagNames& tags, const ExpandedTree& tree,
+    std::span<const CheckedFile> files, const ExpandedHeader& header);
+
+// Writes each of `configs` and checks it against `limits`: CF-1016 at
+// system.yaml for a file over one, `process {name}: the expanded
+// configuration has {n} {unit}, the limit is {limit}`, into `diagnostics`.
+// The texts of the files within the limits, by process; INTERNAL if a
+// config cannot be written, a defect.
+struct ExpandedText {
+    std::string process;
+    std::string text;
+};
+[[nodiscard]] Result<std::vector<ExpandedText>> write_expanded_files(
+    std::span<const ExpandedConfig> configs, const ExpandedFileLimits& limits,
+    std::span<const CheckedFile> files, Diagnostics& diagnostics);
+
+}  // namespace scada::conf
+
+#endif  // SCADA_CONF_SRC_EXPANDED_FILES_H

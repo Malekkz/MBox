@@ -42,6 +42,8 @@ scada_add_library(scada-conf
     src/config_id.cpp
     src/diagnostic.cpp
     src/expand.cpp
+    src/expanded_config.cpp
+    src/expanded_files.cpp
     src/expression.cpp
     src/expression_site.cpp
     src/expression_types.cpp
@@ -75,6 +77,10 @@ scada_add_library(scada-conf
     src/yaml_parser.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/builtin_schemas.cpp"
   DEPENDS scada::common scada::tag)
+
+# The `writer` of the expanded files (contract 13.3).
+target_compile_definitions(libscada-conf PRIVATE
+  "SCADA_CONF_VERSION=\"${PROJECT_VERSION}\"")
 
 if(BUILD_TESTING)
   add_subdirectory(tests)

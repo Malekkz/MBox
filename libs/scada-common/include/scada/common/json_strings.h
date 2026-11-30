@@ -172,6 +172,7 @@ private:
     bool before_value();
     void fail(Status status) noexcept;
     void write_text(std::string_view text);
+    void write_escape(char character);
     void end(bool object);
 
     std::string out_;
