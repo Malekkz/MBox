@@ -18,6 +18,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace scada::confchild::test {
@@ -50,6 +51,59 @@ inline std::string absolute(const std::string& name) {
     return name;
 }
 
+// A copy of an executable that a dropped child can reach, made once per
+// test process and removed with it. As root the child runs as nobody, who
+// may not pass the directories of a build tree (a CI runner's home is
+// 0750); the copy lies in a directory of the system's temporary directory
+// that everyone may enter.
+class ReachableCopy {
+public:
+    explicit ReachableCopy(const std::string& executable) {
+        namespace fs = std::filesystem;
+        std::string pattern =
+            (fs::temp_directory_path() / "scada-confchild-XXXXXX").string();
+        if (::mkdtemp(pattern.data()) == nullptr) {
+            return;
+        }
+        dir_ = pattern;
+        std::error_code error;
+        fs::permissions(dir_,
+                        fs::perms::owner_all | fs::perms::group_read |
+                            fs::perms::group_exec | fs::perms::others_read |
+                            fs::perms::others_exec,
+                        error);
+        const fs::path copy = dir_ / fs::path(executable).filename();
+        if (fs::copy_file(executable, copy, error)) {
+            path_ = copy.string();
+        }
+    }
+    ~ReachableCopy() {
+        std::error_code error;
+        if (!dir_.empty()) {
+            std::filesystem::remove_all(dir_, error);
+        }
+    }
+    ReachableCopy(const ReachableCopy&) = delete;
+    ReachableCopy& operator=(const ReachableCopy&) = delete;
+    ReachableCopy(ReachableCopy&&) = delete;
+    ReachableCopy& operator=(ReachableCopy&&) = delete;
+
+    [[nodiscard]] const std::string& path() const { return path_; }
+
+private:
+    std::filesystem::path dir_;
+    std::string path_;
+};
+
+// `executable`, or as root its reachable copy.
+inline std::string reachable(const std::string& executable) {
+    if (::geteuid() != 0) {
+        return executable;
+    }
+    static const ReachableCopy COPY(executable);
+    return COPY.path().empty() ? executable : COPY.path();
+}
+
 // `spec` running the probe with `arguments`: the command CTest gives,
 // `|`-separated (an emulator first in a cross build).
 inline ChildSpec probe(const std::vector<std::string>& arguments) {
@@ -66,6 +120,9 @@ inline ChildSpec probe(const std::vector<std::string>& arguments) {
         // run_child takes absolute paths only.
         spec.executable = absolute(parts.front());
         spec.arguments.assign(parts.begin() + 1, parts.end());
+        if (spec.arguments.empty()) {
+            spec.executable = reachable(spec.executable);
+        }
     }
     spec.arguments.insert(spec.arguments.end(), arguments.begin(),
                           arguments.end());
