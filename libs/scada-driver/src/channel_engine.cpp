@@ -214,7 +214,8 @@ ChannelEngine::ChannelEngine(const CompiledChannel& channel,
       transport_(&transport),
       clock_(&clock),
       tags_(&tags),
-      scheduler_(channel, channel.max_pending_writes, clock.monotonic_ns()),
+      // One more than the writes: the read-back handed to it (B3).
+      scheduler_(channel, channel.max_pending_writes + 1, clock.monotonic_ns()),
       failures_(tracked_devices(channel), lost_after(channel)),
       devices_(channel.devices.size()),
       backoff_ns_(channel.connection.reconnect_min_ns) {
@@ -273,6 +274,7 @@ ChannelEngine::ChannelEngine(const CompiledChannel& channel,
     build_writes();
     orders_.reserve(channel.max_pending_writes);
     ended_.resize(channel.devices.size());
+    set_up_read_backs();
 }
 
 void ChannelEngine::seed_point(std::uint32_t device, std::uint32_t point,
@@ -318,13 +320,15 @@ std::int64_t ChannelEngine::step() noexcept {
     if (discard_before_send_ && !settle(now)) {
         return quiet_until_ns_;  // bytes came during the quiet time (G3)
     }
+    // A read-back that is due goes to the scheduler as a read (8.10; B3).
+    const std::int64_t read_back_due = finishing_ ? NEVER : hand_read_back(now);
     const Choice choice =
         finishing_ ? scheduler_.take_started(now) : scheduler_.take(now);
     switch (choice.kind) {
         case Choice::Kind::IDLE:
-            return stale_due;
+            return std::min(stale_due, read_back_due);
         case Choice::Kind::WAIT:
-            return std::min(choice.wake_ns, stale_due);
+            return std::min({choice.wake_ns, stale_due, read_back_due});
         case Choice::Kind::ORDER:
             run_order(choice);
             publish_states();
@@ -475,6 +479,7 @@ void ChannelEngine::apply_loss(CloseReason reason) noexcept {
 void ChannelEngine::lose(std::int64_t now_ns) noexcept {
     transport_->close(false);
     end_in_progress();  // after the close, before anything else (7.3)
+    drop_read_backs();  // the reconnect's polls read afresh (B3)
     connected_ = false;
     set_link(ChannelLink::DISCONNECTED);
     carry_ = 0;
@@ -486,6 +491,7 @@ void ChannelEngine::close_own(std::int64_t now_ns, bool lost,
                               CloseReason reason) noexcept {
     transport_->close(true);
     end_in_progress();  // after the close, before anything else (7.3)
+    drop_read_backs();  // the reconnect's polls read afresh (B3)
     connected_ = false;
     set_link(ChannelLink::DISCONNECTED);
     carry_ = 0;

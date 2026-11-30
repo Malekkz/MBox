@@ -5,6 +5,7 @@
 #include "scada/driver/channel_engine.h"
 
 #include "channel_builder.h"
+#include "loopback.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
@@ -17,8 +18,11 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <map>
+#include <utility>
 #include <vector>
 
 namespace scada::driver::test {
@@ -34,6 +38,8 @@ constexpr std::uint32_t TARGET = 50;  // the output's register
 struct Host final : OrderHost {
     std::map<std::uint32_t, std::uint64_t> epochs;
     std::vector<OrderEnd> ends;
+    std::vector<std::int64_t> ended_at;  // the clock at each end
+    const SimClock* clock = nullptr;
 
     SCADA_RT [[nodiscard]] std::uint64_t epoch(
         std::uint32_t device) const noexcept override {
@@ -45,6 +51,7 @@ struct Host final : OrderHost {
     }
     SCADA_RT void ended(const OrderEnd& end) noexcept override {
         ends.push_back(end);
+        ended_at.push_back(clock == nullptr ? 0 : clock->monotonic_ns());
     }
 };
 
@@ -76,9 +83,38 @@ CompiledChannel channel_of(bool write_only) {
     return channel;
 }
 
+constexpr std::uint32_t SLOW_GROUP = 2;  // 10 s: no poll in a test's window
+
+// Unit 1: point 0 at register 0 of space 0 in the slow group, the output's
+// feedback; point 1 the wo target; point 2 at register 0 of space 1, a
+// second feedback read by a request of its own. The output's feedback is
+// `feedback` points of {0, 2}, read back `settle_ns` after the write.
+CompiledChannel read_back_channel(std::int64_t settle_ns,
+                                  std::uint8_t feedback = 1) {
+    const std::vector<PointSpec> points{
+        PointSpec{.first = 0, .group = SLOW_GROUP},
+        PointSpec{.first = TARGET, .group = SLOW_GROUP, .access = Access::WO},
+        PointSpec{.first = 0, .group = SLOW_GROUP, .space = 1}};
+    CompiledChannel channel = make_channel(
+        {{.name = "d1", .unit_id = 1, .points = points}}, ReadRules{});
+    CompiledChannel shaped = channel_of(true);
+    channel.connection = shaped.connection;
+    CompiledDevice& device = channel.devices[0];
+    device.failure = shaped.devices[0].failure;
+    device.outputs = shaped.devices[0].outputs;
+    CompiledOutput& output = device.outputs[0];
+    output.feedback_points = {0, 2};
+    output.feedback_count = feedback;
+    output.settle_ns = settle_ns;
+    return channel;
+}
+
 struct Rig {
-    explicit Rig(bool write_only) : channel(channel_of(write_only)) {
+    explicit Rig(bool write_only) : Rig(channel_of(write_only)) {}
+    explicit Rig(CompiledChannel made) : channel(std::move(made)) {
         bus.map(1, 0, 0, 199);
+        bus.map(1, 1, 0, 199);
+        host.clock = &clock;
         engine.set_order_host(host);
     }
     void run_for(std::int64_t duration_ns) {
@@ -101,6 +137,29 @@ struct Rig {
     }
     [[nodiscard]] RecordingTags::Written target() const {
         return tags.point(0, 1);
+    }
+    // The reads of register 0 of `space` in the bus's log, from `from`.
+    [[nodiscard]] std::vector<LoggedRequest> reads(
+        std::size_t from, std::uint8_t space = 0) const {
+        std::vector<LoggedRequest> out;
+        const std::vector<LoggedRequest>& log = bus.log();
+        for (std::size_t index = from; index < log.size(); ++index) {
+            if (!log[index].write && log[index].space == space &&
+                log[index].first == 0) {
+                out.push_back(log[index]);
+            }
+        }
+        return out;
+    }
+    // The time of the first write in the bus's log from `from`.
+    [[nodiscard]] std::int64_t write_time(std::size_t from) const {
+        const std::vector<LoggedRequest>& log = bus.log();
+        for (std::size_t index = from; index < log.size(); ++index) {
+            if (log[index].write) {
+                return log[index].time_ns;
+            }
+        }
+        return -1;
     }
 
     CompiledChannel channel;
@@ -169,6 +228,200 @@ TEST(EngineWrittenTag, AWritableTargetIsShownByItsPollsOnly) {
     ASSERT_EQ(rig.host.ends.size(), 1U);
     EXPECT_EQ(rig.target().writes, polled);
     EXPECT_NE(rig.target().quality, tag::Quality::UNCERTAIN);
+}
+
+TEST(EngineReadBack, TheFeedbackIsReadOnceSettleAfterTheWritesAnswer) {
+    // 8.10, Q3: from the write's end; one read, its sample processed.
+    Rig rig(read_back_channel(200 * MILLISECOND));
+    rig.start();
+    rig.bus.set(1, 0, 0, 77);
+    const std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(rig.order(1, 5, 5));
+    rig.run_for(150 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    ASSERT_EQ(rig.host.ends.back().answer, Answer{});
+    EXPECT_TRUE(rig.reads(from).empty());  // not before `settle`
+    rig.run_for(SECOND);
+    const std::vector<LoggedRequest> reads = rig.reads(from);
+    ASSERT_EQ(reads.size(), 1U);
+    // `settle` after the write's answer (Q3), at once then.
+    const std::int64_t answered = rig.host.ended_at.back();
+    EXPECT_GE(answered, rig.write_time(from) + LATENCY);
+    EXPECT_GE(reads[0].time_ns, answered + 200 * MILLISECOND);
+    EXPECT_LT(reads[0].time_ns, answered + 210 * MILLISECOND);
+    EXPECT_EQ(rig.tags.point(0, 0).value, 77);
+    EXPECT_EQ(rig.tags.point(0, 0).time_ns,
+              reads[0].time_ns + LATENCY + SimClock::REALTIME_OFFSET_NS);
+}
+
+TEST(EngineReadBack, ARefusedWriteIsNotReadBack) {
+    // After OK, PARTIAL or TIMEOUT only (8.10).
+    Rig rig(read_back_channel(0));
+    rig.start();
+    rig.bus.script_writes(
+        1, {{SimBus::WriteAnswer::REFUSED, 3}, {SimBus::WriteAnswer::BUSY, 0}});
+    const std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(rig.order(1, 5, 5));
+    rig.run_for(100 * MILLISECOND);
+    rig.engine.add_order(rig.order(2, 5, 5));
+    rig.run_for(SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 2U);
+    EXPECT_TRUE(rig.reads(from).empty());
+}
+
+TEST(EngineReadBack, ATimeOutThatClosedTheConnectionLeavesItToThePolls) {
+    // Q-d: a lost connection drops the read-back; the feedback is next read
+    // by its group's poll after the reconnect, at the group's period.
+    Rig rig(read_back_channel(0));
+    rig.start();
+    rig.bus.script_writes(1, {{SimBus::WriteAnswer::SILENT, 0}});
+    const std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(rig.order(1, 5, 5));
+    rig.run_for(300 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.host.ends.back().answer.status, SCADA_RESULT_TIMEOUT);
+    EXPECT_TRUE(rig.reads(from).empty());  // no read-back on the closed link
+    rig.run_for(3 * SECOND);
+    EXPECT_TRUE(rig.reads(from).empty());  // reconnected, not polled yet
+    rig.run_for(8 * SECOND);
+    const std::vector<LoggedRequest> reads = rig.reads(from);
+    ASSERT_EQ(reads.size(), 1U);  // the slow group's next poll, at 10 s
+    EXPECT_EQ(reads[0].time_ns, 10 * SECOND);
+}
+
+TEST(EngineReadBack, ANewerWriteOfTheOutputReplacesItsReadBack) {
+    Rig rig(read_back_channel(300 * MILLISECOND));
+    rig.start();
+    const std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(rig.order(1, 5, 5));
+    rig.run_for(100 * MILLISECOND);
+    rig.engine.add_order(rig.order(2, 6, 6));
+    rig.run_for(SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 2U);
+    const std::vector<LoggedRequest> reads = rig.reads(from);
+    ASSERT_EQ(reads.size(), 1U);
+    EXPECT_GE(reads[0].time_ns,
+              rig.bus.log().at(from + 1).time_ns + 300 * MILLISECOND);
+}
+
+TEST(EngineReadBack, AReadBackWaitsForTheOrdersAndNeverEntersOne) {
+    // Q-a: never into an order's pacing gap. Two writes 200 ms apart by
+    // the write interval: the read-back of the first, due at once, comes
+    // after the second.
+    CompiledChannel channel = read_back_channel(0);
+    channel.devices[0].pacing.min_write_interval_ns = 200 * MILLISECOND;
+    Rig rig(std::move(channel));
+    rig.start();
+    const std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(rig.order(1, 5, 5));
+    rig.engine.add_order(rig.order(2, 6, 6));
+    rig.run_for(SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 2U);
+    const std::vector<LoggedRequest>& log = rig.bus.log();
+    ASSERT_EQ(log.size(), from + 3);
+    EXPECT_TRUE(log[from].write);
+    EXPECT_TRUE(log[from + 1].write);
+    EXPECT_FALSE(log[from + 2].write);
+}
+
+TEST(EngineReadBack, AReadBackIsAReadNotDelayedByTheWriteInterval) {
+    // Q-a: a read obeys the request pacing only.
+    CompiledChannel channel = read_back_channel(0);
+    channel.devices[0].pacing.min_write_interval_ns = SECOND;
+    Rig rig(std::move(channel));
+    rig.start();
+    const std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(rig.order(1, 5, 5));
+    rig.run_for(100 * MILLISECOND);
+    const std::vector<LoggedRequest> reads = rig.reads(from);
+    ASSERT_EQ(reads.size(), 1U);
+    EXPECT_LT(reads[0].time_ns, rig.write_time(from) + 20 * MILLISECOND);
+}
+
+TEST(EngineReadBack, TwoFeedbackPointsOfTwoRequestsAreReadOnceEach) {
+    // Q-c: two entries, due together, each sent once.
+    Rig rig(read_back_channel(50 * MILLISECOND, 2));
+    rig.start();
+    const std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(rig.order(1, 5, 5));
+    rig.run_for(SECOND);
+    EXPECT_EQ(rig.reads(from, 0).size(), 1U);
+    EXPECT_EQ(rig.reads(from, 1).size(), 1U);
+}
+
+TEST(EngineReadBack, TheStopRunsNoReadBack) {
+    // B3: dropped at the stop.
+    Rig rig(read_back_channel(300 * MILLISECOND));
+    rig.start();
+    const std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(rig.order(1, 5, 5));
+    rig.run_for(100 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    rig.engine.finish_started();
+    rig.run_for(SECOND);
+    EXPECT_TRUE(rig.reads(from).empty());
+}
+
+TEST(EngineReadBack, AFeedbackOnlyInASideEffectRequestIsNotReadBack) {
+    // B1: a read-back sends only a request that changes nothing.
+    // Only point 0's request: the device's other request makes it RUNNING,
+    // and is its probe and keep-alive, which never read a side effect.
+    CompiledChannel channel = read_back_channel(0);
+    ReadPlan& plan = channel.devices[0].plan;
+    for (std::uint32_t index = 0; index < plan.requests.size(); ++index) {
+        Request& request = plan.requests[index];
+        request.side_effect =
+            std::find(request.points.begin(), request.points.end(), 0U) !=
+            request.points.end();
+        if (!request.side_effect) {
+            plan.probe = index;
+            if (plan.keepalive.has_value()) {
+                plan.keepalive = index;
+            }
+        }
+    }
+    Rig rig(std::move(channel));
+    rig.start();
+    const std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(rig.order(1, 5, 5));
+    rig.run_for(SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_TRUE(rig.reads(from).empty());
+}
+
+TEST(EngineReadBack, ADeviceDemotedBeforeItsReadBackIsNotReadBack) {
+    // The gate: RUNNING with the epoch it was armed in; a read-back never
+    // probes. The device is demoted by three READ_NOWs of point 2 that time
+    // out (they count toward demotion), and its probe reads point 2 too, so
+    // a read of point 0 could only be the read-back.
+    CompiledChannel channel = read_back_channel(SECOND);
+    ReadPlan& plan = channel.devices[0].plan;
+    for (std::uint32_t index = 0; index < plan.requests.size(); ++index) {
+        const std::vector<std::uint32_t>& points = plan.requests[index].points;
+        if (std::find(points.begin(), points.end(), 2U) != points.end()) {
+            plan.probe = index;
+        }
+    }
+    Rig rig(std::move(channel));
+    rig.start();
+    rig.engine.add_order(rig.order(1, 5, 5));
+    rig.run_for(50 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    ASSERT_EQ(rig.host.ends.back().answer, Answer{});
+    rig.bus.fault(1, SimBus::Fault::SILENT);
+    for (std::uint64_t ticket = 2; ticket <= 4; ++ticket) {
+        rig.engine.add_order(
+            EngineOrder{.ticket = ticket,
+                        .expiry_ns = rig.clock.monotonic_ns() + 10 * SECOND,
+                        .epoch = rig.host.epoch(0),
+                        .point = 2,
+                        .read_now = true});
+        rig.run_for(150 * MILLISECOND);
+    }
+    ASSERT_EQ(rig.engine.failures().state(0), DeviceStatus::DEMOTED);
+    const std::size_t from = rig.bus.log().size();
+    rig.run_for(2 * SECOND);  // past the read-back's due time
+    EXPECT_TRUE(rig.reads(from, 0).empty());
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

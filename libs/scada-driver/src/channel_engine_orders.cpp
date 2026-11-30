@@ -297,6 +297,10 @@ void ChannelEngine::after_write(StepEnd end, bool lost,
 }
 
 void ChannelEngine::run_order(const Choice& choice) noexcept {
+    if ((choice.order & READ_BACK_TICKET) != 0) {
+        run_read_back(choice.order);  // channel_engine_readback.cpp
+        return;
+    }
     drop_order_chains(choice);
     const std::size_t index = find_order(choice.order);
     if (index == NOT_FOUND || host_ == nullptr) {
@@ -366,7 +370,7 @@ void ChannelEngine::run_order(const Choice& choice) noexcept {
     const EngineOrder order = pending.order;
     const OrderEnd ended = take_order(index, verdict.answer);
     after_write(end, lost, now);
-    written_end(order, verdict.answer);
+    written_end(order, verdict.answer, ended.sent, now);
     host_->ended(ended);
 }
 
