@@ -24,7 +24,6 @@
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
-#include "scada/driver/plan.h"
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/scheduler.h"
 #include "scada/tag/scada_tag.h"
@@ -36,6 +35,7 @@
 #include <iterator>
 #include <limits>
 #include <optional>
+#include <vector>
 
 namespace scada::driver {
 
@@ -106,16 +106,20 @@ void ChannelEngine::written_end(const EngineOrder& order, const Answer& answer,
             const std::uint32_t point =
                 *std::next(output.feedback_points.begin(),
                            static_cast<std::ptrdiff_t>(index));
-            const std::optional<std::uint32_t> request =
-                read_now_request(channel_->devices[source].plan, point);
-            if (!request.has_value()) {
+            // The request a READ_NOW of the point sends, found at the start
+            // (PR 219 S10).
+            const std::vector<std::uint32_t>& requests =
+                devices_[source].read_now;
+            const std::uint32_t request =
+                point < requests.size() ? requests[point] : NO_REQUEST;
+            if (request == NO_REQUEST) {
                 continue;  // none that changes nothing (B1, B2): no read-back
             }
             entry = ReadBack{.due_ns = later(end_ns, output.settle_ns),
                              .epoch = failures_.epoch(source),
                              .device = source,
                              .point = point,
-                             .request = *request,
+                             .request = request,
                              .armed = true};
         }
     }
