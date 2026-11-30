@@ -61,7 +61,9 @@ Fd input_with(const std::string& text) {
     return opened;
 }
 
+#if !defined(SCADA_CONFCHILD_NO_DATA_LIMIT)
 constexpr std::uint64_t TEST_DATA = 256 * MIB;
+#endif
 // Above every descriptor the child places, so that only close_range can
 // remove it.
 constexpr int STRAY_FD = 20;
