@@ -24,10 +24,6 @@
 
 namespace scada::driver::detail {
 
-namespace {
-
-constexpr int FILE_FLAGS = O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK;
-
 Status open_failure(int error) noexcept {
     switch (error) {
         case ENOENT:
@@ -37,22 +33,23 @@ Status open_failure(int error) noexcept {
         case ELOOP:
             return {StatusCode::PERMISSION_DENIED,
                     "time zone file outside the zone directory"};
+        case EAGAIN:
+            return {StatusCode::UNAVAILABLE,
+                    "time zone lookup kept being interrupted by renames"};
         default:
             return {StatusCode::IO_ERROR, "time zone file not readable"};
     }
 }
 
-// A descriptor, or -1 with the error of the call that failed.
-struct Opened {
-    int descriptor = -1;
-    int error = 0;
-};
+namespace {
+
+constexpr int FILE_FLAGS = O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK;
 
 Opened failed(int error) noexcept {
     return Opened{.descriptor = -1, .error = error};
 }
 
-// openat2 beneath an open directory.
+// openat2 beneath an open directory, retried on EAGAIN (#216).
 Opened open_with_openat2(const std::string& directory,
                          const std::string& name) noexcept {
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
@@ -63,13 +60,15 @@ Opened open_with_openat2(const std::string& directory,
     open_how how{};
     how.flags = FILE_FLAGS;
     how.resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS;
-    // glibc has no wrapper for openat2.
-    // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): syscall has no other form
-    const long result =
-        ::syscall(SYS_openat2, base.get(), name.c_str(), &how, sizeof(how));
-    // NOLINTEND(cppcoreguidelines-pro-type-vararg)
-    return result < 0 ? failed(errno)
-                      : Opened{.descriptor = static_cast<int>(result)};
+    return open_retrying([&]() noexcept {
+        // glibc has no wrapper for openat2.
+        // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): syscall has no other form
+        const long result =
+            ::syscall(SYS_openat2, base.get(), name.c_str(), &how, sizeof(how));
+        // NOLINTEND(cppcoreguidelines-pro-type-vararg)
+        return result < 0 ? failed(errno)
+                          : Opened{.descriptor = static_cast<int>(result)};
+    });
 }
 
 // The fallback: resolve in user space, check the result lies beneath the

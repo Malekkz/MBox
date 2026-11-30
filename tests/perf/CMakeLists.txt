@@ -97,3 +97,15 @@ set_tests_properties(scada-tag-huge-pages-root-test PROPERTIES LABELS root)
 target_include_directories(scada-tag-huge-pages-root-test
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../integration")
 add_dependencies(scada-tag-huge-pages-root-test scada-tagd scada-sim)
+
+# The steady-state memory of scada-tagd on the largest tag set it can start
+# (issue #213, decision D-172): it releases the tag-set text and the parsed
+# set once the host has started.
+scada_add_test(scada-tagd-memory-perf-test KIND perf
+  SOURCES tagd_memory_perf_test.cpp
+  DEPENDS scada::tag scada::tagd scada::sim scada::service scada::test-support
+  ENVIRONMENT
+    "SCADA_TAGD_COMMAND=${tagd_command}")
+target_include_directories(scada-tagd-memory-perf-test
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../integration")
+add_dependencies(scada-tagd-memory-perf-test scada-tagd)

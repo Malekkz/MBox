@@ -320,6 +320,10 @@ carry them there. They are read when a configuration is compiled.
   zone aliases are installed, is followed; a link that leads out of it, or
   an absolute link, is refused. Where the kernel has no `openat2` (ENOSYS)
   the path is resolved and checked in user space (D-130).
+- With `RESOLVE_BENEATH` the kernel fails a lookup through `..` when any
+  rename runs during it (EAGAIN). The open is tried up to 8 times; if every
+  try is interrupted the zone fails with UNAVAILABLE, not as unreadable
+  (#216, D-173).
 - Deployment requirement: a service sandbox (a seccomp filter, a container
   profile) must allow `openat2`. A filter that answers EPERM is a refusal
   and is not taken as a missing call, so the zone file is not read and a
