@@ -11,11 +11,13 @@
 #include "scada/common/status.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
+#include "scada/driver/point_rules.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/timing.h"
 #include "scada/driver/transport.h"
 #include "scada/service/notify.h"
 #include "scada/tag/scada_tag.h"
+#include "scada/tag/types.h"
 #include "stall_watch.h"
 #include "system_tags.h"
 #include "tag_writer.h"
@@ -438,6 +440,12 @@ private:
     [[nodiscard]] Status resolve(const CompiledChannel& channel,
                                  std::optional<std::uint16_t> owner,
                                  PointHandles& out) noexcept;
+    // One tag of the channel: it exists, has `type` and the channel's owner.
+    [[nodiscard]] Status resolve_owned(const CompiledChannel& channel,
+                                       std::optional<std::uint16_t> owner,
+                                       const std::string& name,
+                                       tag::TagType type,
+                                       std::uint32_t& handle) noexcept;
     // The system tags of the channel and its devices (11.1, D-146), with
     // the same checks as the point tags.
     [[nodiscard]] Status resolve_system(const CompiledChannel& channel,
@@ -754,35 +762,57 @@ Status Driver::Impl::resolve(const CompiledChannel& channel,
             if (++count % HEARTBEAT_EVERY_TAGS == 0) {
                 (void)beat();  // a retiring generation is seen by the loop
             }
-            if (!point.rules.has_tag) {
-                out.handles.push_back(SCADA_INVALID_HANDLE);
-                continue;
+            out.bit_first.push_back(out.bits.size());
+            for (const BitRule& bit : point.rules.bits) {
+                std::uint32_t handle = SCADA_INVALID_HANDLE;
+                if (!bit.name.empty()) {
+                    // CS 5.4: a bit's tag is `<device>.<name>`, a BOOL.
+                    const Status found = resolve_owned(
+                        channel, owner, device.name + "." + bit.name,
+                        tag::TagType::BOOL, handle);
+                    if (!found.ok()) {
+                        return found;
+                    }
+                }
+                out.bits.push_back(handle);
             }
-            const std::string name = point_tag_name(device, point);
             std::uint32_t handle = SCADA_INVALID_HANDLE;
-            scada_tag_info_t info{};
-            if (scada_tag_resolve(ctx_, name.c_str(), &handle) != SCADA_OK ||
-                scada_tag_info(ctx_, handle, &info) != SCADA_OK) {
-                return fail_start({StatusCode::NOT_FOUND, "a point has no tag"},
-                                  "the tag set has no tag " + name);
-            }
-            if (info.type != static_cast<std::uint8_t>(point.rules.tag_type)) {
-                return fail_start(
-                    {StatusCode::FAILED_PRECONDITION,
-                     "a point's tag is not of its type"},
-                    "tag " + name + " is not of the point's type");
-            }
-            // Every tag of a channel has the channel's owner (review M3).
-            if (!owner.has_value() || info.owner_index != *owner) {
-                return fail_start({StatusCode::FAILED_PRECONDITION,
-                                   "a channel's tags have two owners"},
-                                  "tag " + name + " of channel " +
-                                      channel.name + " is owned by " +
-                                      text_of(info.owner) +
-                                      ", not by the channel's owner");
+            if (point.rules.has_tag) {
+                const Status found =
+                    resolve_owned(channel, owner, point_tag_name(device, point),
+                                  point.rules.tag_type, handle);
+                if (!found.ok()) {
+                    return found;
+                }
             }
             out.handles.push_back(handle);
         }
+    }
+    return {};
+}
+
+Status Driver::Impl::resolve_owned(const CompiledChannel& channel,
+                                   std::optional<std::uint16_t> owner,
+                                   const std::string& name, tag::TagType type,
+                                   std::uint32_t& handle) noexcept {
+    scada_tag_info_t info{};
+    if (scada_tag_resolve(ctx_, name.c_str(), &handle) != SCADA_OK ||
+        scada_tag_info(ctx_, handle, &info) != SCADA_OK) {
+        return fail_start({StatusCode::NOT_FOUND, "a point has no tag"},
+                          "the tag set has no tag " + name);
+    }
+    if (info.type != static_cast<std::uint8_t>(type)) {
+        return fail_start({StatusCode::FAILED_PRECONDITION,
+                           "a point's tag is not of its type"},
+                          "tag " + name + " is not of the point's type");
+    }
+    // Every tag of a channel has the channel's owner (review M3).
+    if (!owner.has_value() || info.owner_index != *owner) {
+        return fail_start({StatusCode::FAILED_PRECONDITION,
+                           "a channel's tags have two owners"},
+                          "tag " + name + " of channel " + channel.name +
+                              " is owned by " + text_of(info.owner) +
+                              ", not by the channel's owner");
     }
     return {};
 }
@@ -1442,6 +1472,14 @@ void Driver::Impl::drain_logs() noexcept {
 }
 
 Status Driver::Impl::start() noexcept {
+    // A partial compile never runs (D-185): its outputs and point rules
+    // are missing, not empty.
+    if (config_->partial) {
+        return fail_start({StatusCode::FAILED_PRECONDITION,
+                           "the configuration is compiled in part"},
+                          "the configuration is compiled in part: its point "
+                          "rules and outputs are not compiled yet");
+    }
     // Before anything is attached or started (D-181).
     const CompiledOutput* refused = nullptr;
     Status status = check_writable_outputs(*config_, *protocol_, &refused);

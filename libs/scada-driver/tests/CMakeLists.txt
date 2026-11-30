@@ -1,5 +1,6 @@
 scada_add_test(scada-driver-unit-test KIND unit
   SOURCES
+    compile_test.cpp
     failure_test.cpp
     golden_samples_test.cpp
     golden_vectors_test.cpp
@@ -37,11 +38,16 @@ scada_add_test(scada-driver-unit-test KIND unit
     system_tags_test.cpp
     text_pattern_test.cpp
     test_protocol.cpp
+    test_protocol_configure.cpp
     timing_test.cpp
     tzif_test.cpp
     zone_file_test.cpp
     zone_table_test.cpp
   DEPENDS scada::driver)
+# The compile step's tests read the expanded files that scada-conf's corpus
+# pins (D-185).
+target_compile_definitions(scada-driver-unit-test PRIVATE
+  "SCADA_CONF_CORPUS_DIR=\"${PROJECT_SOURCE_DIR}/libs/scada-conf/tests/corpus\"")
 # The tests compute expected values with the same arithmetic as the library
 # (a read of the raw value written), so they too are compiled without
 # floating-point contraction (decision D-98); otherwise ARM64 fuses the
@@ -60,6 +66,7 @@ scada_add_test(scada-driver-engine-property-test KIND unit
     loopback.cpp
     sim_transport.cpp
     test_protocol.cpp
+    test_protocol_configure.cpp
   DEPENDS scada::driver)
 target_compile_options(scada-driver-engine-property-test
   PRIVATE -ffp-contract=off)
@@ -77,6 +84,7 @@ scada_add_test(scada-driver-line-perf-test KIND perf
     loopback.cpp
     sim_transport.cpp
     test_protocol.cpp
+    test_protocol_configure.cpp
   DEPENDS scada::driver)
 
 # Every zone of the build machine's database against the C library
@@ -91,7 +99,8 @@ target_compile_definitions(scada-driver-zones-test PRIVATE
 # The test protocol's simulator as a process of its own (contract 14), for
 # the integration test of the real transports.
 add_executable(scada-driver-test-sim
-  test_sim_main.cpp loopback.cpp test_protocol.cpp)
+  test_sim_main.cpp loopback.cpp test_protocol.cpp
+  test_protocol_configure.cpp)
 # loopback.cpp checks its inputs with GoogleTest assertions.
 target_link_libraries(scada-driver-test-sim PRIVATE scada::driver GTest::gtest)
 scada_target_defaults(scada-driver-test-sim)
@@ -108,6 +117,7 @@ scada_add_test(scada-driver-transport-test KIND integration
     loopback.cpp
     sim_transport.cpp
     test_protocol.cpp
+    test_protocol_configure.cpp
   DEPENDS scada::driver scada::test-support
   ENVIRONMENT "SCADA_DRIVER_TEST_SIM_COMMAND=${sim_command}")
 add_dependencies(scada-driver-transport-test scada-driver-test-sim)
@@ -115,7 +125,8 @@ add_dependencies(scada-driver-transport-test scada-driver-test-sim)
 # A driver process of the test protocol, for the integration tests of the
 # driver process in tests/integration (decision D-142). Not installed.
 # Its logic is a library of its own, so that the unit tests reach it.
-add_library(scada-drv-test-support STATIC drv_test_support.cpp test_protocol.cpp)
+add_library(scada-drv-test-support STATIC drv_test_support.cpp test_protocol.cpp
+  test_protocol_configure.cpp)
 target_link_libraries(scada-drv-test-support PUBLIC scada::driver)
 target_include_directories(scada-drv-test-support PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR})
@@ -132,5 +143,6 @@ if(NOT SCADA_SANITIZER)
     SOURCES
       engine_alloc_test.cpp
       test_protocol.cpp
+      test_protocol_configure.cpp
     DEPENDS scada::driver)
 endif()

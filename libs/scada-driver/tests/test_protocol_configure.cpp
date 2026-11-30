@@ -1,0 +1,263 @@
+// The test protocol's `configure` (driver interface contract 2.2, 17;
+// D-185): a subset of the Modbus addresses of configuration schemas Annex
+// A, so that the compile step is tested on the trees of the conformance
+// corpus without the Modbus driver.
+//
+// A channel's `type` gives its transport; a device's `unit_id` its unit; a
+// point's `address` `{ table, register, type }` or `{ table, register, bit }`
+// its space (coil 0, discrete 1, input 2, holding 3), its first unit, its
+// unit count (16 bits each) and its raw kind and width; an address of
+// encodings only (`write: { on, off }`) the register of `on`. The frames stay
+// the test protocol's: it reads every point as an unsigned value of its units,
+// so a decode is right for the unsigned and bit kinds only. Anything else
+// in an address is refused with CF-650, the first protocol code.
+
+#include "test_protocol.h"
+
+#include "scada/common/result.h"
+#include "scada/common/status.h"
+#include "scada/conf/node.h"
+#include "scada/conf/read.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/protocol.h"
+#include "scada/driver/raw_value.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+
+namespace scada::driver::test {
+
+namespace {
+
+using conf::Document;
+using conf::NodeId;
+using conf::NodeKind;
+
+constexpr std::uint16_t CF_ADDRESS = 650;
+constexpr std::uint8_t UNIT_BITS = 16;
+constexpr std::int64_t MAX_REGISTER = 65'535;
+constexpr std::int64_t MAX_UNIT_ID = 255;
+
+struct TableName {
+    std::string_view name;
+    std::uint8_t space;
+};
+constexpr std::array<TableName, 4> TABLES{
+    {{"coil", 0}, {"discrete", 1}, {"input", 2}, {"holding", 3}}};
+
+struct RawType {
+    std::string_view name;
+    RawKind kind;
+    std::uint8_t width;
+};
+constexpr std::array<RawType, 9> RAW_TYPES{{
+    {"bool", RawKind::BOOL, 1},
+    {"int16", RawKind::SIGNED, 16},
+    {"uint16", RawKind::UNSIGNED, 16},
+    {"int32", RawKind::SIGNED, 32},
+    {"uint32", RawKind::UNSIGNED, 32},
+    {"float32", RawKind::FLOAT, 32},
+    {"int64", RawKind::SIGNED, 64},
+    {"uint64", RawKind::UNSIGNED, 64},
+    {"float64", RawKind::FLOAT, 64},
+}};
+
+class Binder {
+public:
+    Binder(const Document& document, ConfigErrors& errors)
+        : document_(&document), errors_(&errors) {}
+
+    [[nodiscard]] bool ok() const noexcept { return ok_; }
+
+    [[nodiscard]] std::optional<NodeId> child(NodeId map,
+                                              std::string_view key) const {
+        if (document_->kind(map) != NodeKind::MAP) {
+            return std::nullopt;
+        }
+        return document_->find(map, key);
+    }
+
+    [[nodiscard]] std::string_view text(NodeId map,
+                                        std::string_view key) const {
+        const std::optional<NodeId> node = child(map, key);
+        if (!node || document_->kind(*node) != NodeKind::SCALAR) {
+            return {};
+        }
+        return document_->text(*node);
+    }
+
+    void refuse(NodeId node, const std::string& message) {
+        ok_ = false;
+        errors_->error(CF_ADDRESS, document_->location(node), message);
+    }
+
+    static void channel(std::string_view type, CompiledChannel& out) {
+        out.transport = TransportKind::TCP;
+        if (type == "rtu") {
+            out.transport = TransportKind::SERIAL;
+        } else if (type == "rtu_over_tcp") {
+            out.transport = TransportKind::RTU_OVER_TCP;
+        }
+    }
+
+    void device(NodeId node, CompiledDevice& out) {
+        auto binding = std::make_unique<TestDevice>();
+        if (const std::optional<NodeId> unit = child(node, "unit_id")) {
+            const Result<std::int64_t> read = conf::to_int64(*document_, *unit);
+            if (!read.ok() || read.value() < 0 || read.value() > MAX_UNIT_ID) {
+                refuse(*unit, "unit_id is not 0 to 255");
+            } else {
+                binding->unit_id = static_cast<std::uint8_t>(read.value());
+            }
+        }
+        out.unit = binding->unit_id;
+        out.read_rules.max_units = MAX_UNITS;
+        out.protocol = std::move(binding);
+    }
+
+    void point(NodeId node, CompiledPoint& out) {
+        const std::optional<NodeId> address = child(node, "address");
+        if (!address) {
+            refuse(node, "point " + out.name + " has no address");
+            return;
+        }
+        auto binding = std::make_unique<TestPoint>();
+        // A `wo` point whose address gives only its encodings
+        // (`write: { on, off }`, A.5) is bound to the register of `on`; its
+        // write lists come with the outputs.
+        NodeId place = *address;
+        if (!child(*address, "table")) {
+            if (const std::optional<NodeId> write = child(*address, "write")) {
+                place = child(*write, "on").value_or(*write);
+            }
+        }
+        if (!table(place, *binding) || !first(place, *binding)) {
+            return;
+        }
+        if (place != *address) {
+            out.rules.raw_kind = RawKind::UNSIGNED;
+            out.rules.raw_width = UNIT_BITS;
+        } else if (const std::optional<NodeId> bit = child(*address, "bit")) {
+            if (!bit_of(*bit, *binding)) {
+                return;
+            }
+            out.rules.raw_kind = RawKind::BOOL;
+            out.rules.raw_width = 1;
+        } else if (binding->space <= 1) {
+            out.rules.raw_kind = RawKind::BOOL;
+            out.rules.raw_width = 1;
+        } else if (!raw_type(*address, *binding, out.rules)) {
+            return;
+        }
+        out.protocol = std::move(binding);
+    }
+
+private:
+    bool table(NodeId address, TestPoint& out) {
+        const std::string_view name = text(address, "table");
+        for (const TableName& table : TABLES) {
+            if (table.name == name) {
+                out.space = table.space;
+                return true;
+            }
+        }
+        refuse(address,
+               "the test protocol has no table \"" + std::string(name) + "\"");
+        return false;
+    }
+
+    bool first(NodeId address, TestPoint& out) {
+        const std::optional<NodeId> node = child(address, "register");
+        if (!node) {
+            refuse(address, "the address has no register");
+            return false;
+        }
+        const Result<std::int64_t> read = conf::to_int64(*document_, *node);
+        if (!read.ok() || read.value() < 0 || read.value() > MAX_REGISTER) {
+            refuse(*node, "register is not 0 to 65535");
+            return false;
+        }
+        out.first = static_cast<std::uint32_t>(read.value());
+        return true;
+    }
+
+    bool bit_of(NodeId node, TestPoint& out) {
+        const Result<std::int64_t> read = conf::to_int64(*document_, node);
+        if (!read.ok() || read.value() < 0 || read.value() >= UNIT_BITS) {
+            refuse(node, "bit is not 0 to 15");
+            return false;
+        }
+        out.bit = true;
+        return true;
+    }
+
+    bool raw_type(NodeId address, TestPoint& binding, PointRules& rules) {
+        const std::string_view name = text(address, "type");
+        for (const RawType& type : RAW_TYPES) {
+            if (type.name == name && type.kind != RawKind::BOOL) {
+                rules.raw_kind = type.kind;
+                rules.raw_width = type.width;
+                binding.count =
+                    static_cast<std::uint8_t>(type.width / UNIT_BITS);
+                return true;
+            }
+        }
+        refuse(address, "the test protocol has no raw type \"" +
+                            std::string(name) + "\"");
+        return false;
+    }
+
+    const Document* document_;
+    ConfigErrors* errors_;
+    bool ok_ = true;
+};
+
+}  // namespace
+
+Status TestProtocol::configure(const DriverConfig& config, CompiledConfig& out,
+                               ConfigErrors& errors) const noexcept {
+    const Document& document = *config.document;
+    Binder binder(document, errors);
+    const std::optional<NodeId> channels =
+        binder.child(config.root, "channels");
+    if (!channels) {
+        return {};
+    }
+    std::size_t channel_index = 0;
+    for (const NodeId item : document.items(*channels)) {
+        CompiledChannel& channel = out.channels[channel_index++];
+        if (const std::optional<NodeId> keys = binder.child(item, "channel")) {
+            Binder::channel(binder.text(*keys, "type"), channel);
+        }
+        const std::optional<NodeId> devices = binder.child(item, "devices");
+        if (!devices) {
+            continue;
+        }
+        std::size_t device_index = 0;
+        for (const NodeId device_node : document.items(*devices)) {
+            CompiledDevice& device = channel.devices[device_index++];
+            binder.device(device_node, device);
+            const std::optional<NodeId> points =
+                binder.child(device_node, "points");
+            if (!points) {
+                continue;
+            }
+            std::size_t point_index = 0;
+            for (const NodeId point_node : document.items(*points)) {
+                binder.point(point_node, device.points[point_index++]);
+            }
+        }
+    }
+    if (!binder.ok()) {
+        return {StatusCode::INVALID_ARGUMENT, "an address is refused"};
+    }
+    return {};
+}
+
+}  // namespace scada::driver::test

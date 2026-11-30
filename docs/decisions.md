@@ -3789,6 +3789,33 @@ Reason: the lead's ruling (option a): one public table in libscada-conf that the
 
 Consequences: no behaviour changes; every existing validation and driver test passes unchanged. The compile step of slice 8a takes each default it applies from here, and its corpus tests check each defaulted field against this table.
 
+**Slice 8a-2a: the compile step's framework pass** (built to the lead's rulings Q1, Q2(a), Q5 and the format gaps on slice 8a):
+- **`compile_config`** (`scada/driver/compile.h`): the expanded file (13.3) to a `CompiledConfig`, built aside and moved into `out` only when everything passed, so a refusal leaves `out` as it was. Pure: no I/O, thread or clock. Nothing compiled points into the file's Document (every name is copied). An allocation failure is RESOURCE_EXHAUSTED; nothing is thrown. The same function will run at start and in the check mode (8a-3), so a file the check accepted is not refused at run time by the same build.
+- **Order**: the framework's pass reads the common keys of every channel, device, point and bit in the order of the file (`channels[i].devices[j].points[k]`), each default from `scada/conf/defaults.h`. Then the protocol's `configure` reads its binding of the same objects in the same order (transport, unit, address, raw kind and width, the device's read limits). Then each point's tag type is set. Then each device is planned, with one empty list per poll group of its channel.
+- **The keys of this slice**:
+  - channel: `name`, `enabled`, `poll_groups`, the pacing intervals, `reconnect`, `lost_after_timeouts`, `connect_timeout`, `max_pending_writes`;
+  - device: `name`, `enabled`, the failure keys of 4.6 (`write_timeout` defaulting to `timeout`), the pacing intervals, `keepalive` (`off` or a duration), `on_mismatch`, `max_values_per_request`;
+  - point: `name`, `access`, `storage`, `dangerous`, `invert`, `tag`, `write_limits` (the `nvm` default when not given), `poll_group` (`normal` by default; none for `wo`), `max_age` (three periods of its group by default), `value_type`, `bits`.
+- **The tag type** is the point's `value_type`, else derived from the raw kind: a bit or `bool` gives BOOL, a float FLOAT64, an unsigned 64-bit UINT64, any other integer INT64. The derivation from `scale`, `exponent_from`, `kind` and `enum` (4.7) comes with the rules pass (8a-2b).
+- **Bits** (Q1): a bit rule carries its name, and its tag is `<device>.<name>`, a BOOL. The start resolves it with the point tags, with the same type and owner checks. The tag writer writes it with the quality, flags and source time of the point's value, for a point with `tag: false` too.
+- **Refusals**: a value of the wrong form or outside the contract's range, a required key missing, or a poll group the channel does not have is refused at its place, as validation places it (`expanded_diagnostic`). Validation refuses these first, so this is a second line. The codes are in the block that config-schemas 0.11 reserves for the driver framework (CF-641 to CF-649; the owner's approval, written by #102): CF-641 a value, CF-642 a missing key, CF-643 a fail-safe entry its output cannot carry out, CF-644 a reference not on this driver. The driver interface contract is to list them (0.11 points there).
+- **Carried, not acted on yet**, each with the slice that acts on it: `storage` and `dangerous` (the outputs, 8a-2c); `max_values_per_request` reaches the planner now.
+- **Not yet compiled**, and so not yet run from a file: the point rules of 4.7 to 4.9 (8a-2b) and the outputs (8a-2c). Until 8a-2c, a tree's outputs are not compiled: they are missing, not empty. The driver does not call the compile before the load at start (8a-3). For the committee (the lead's note): nothing may treat a partial compile as complete. So `compile_config` marks its result `CompiledConfig::partial`, and the driver's start refuses such a configuration (FAILED_PRECONDITION) before it attaches or starts anything. 8a-2c removes the mark once the outputs are compiled.
+- **What comes beside the file**: only the process's `sources`, until the load at start (8a-3) reads the file's own (0.11). The outputs' area authority and the process settings, which 0.11 adds to the file (`ExpandedConfig::authority`, `::process_settings`), are read by the slices that use them (8a-2c, 8a-3): the compile has no stand-in for them.
+- **The test protocol's `configure`** binds a subset of the Modbus addresses of Annex A: `table`, `register`, `type` or `bit`, and an address of encodings only (`write: { on, off }`, bound to its `on` register). The compile's tests can then use the expanded files that `scada-conf`'s corpus pins, the files validation itself wrote, with no validator linked into the driver's tests.
+
+Consequences (8a-2a):
+- `compile_test.cpp`:
+  - the corpus power meter, with every default checked against `defaults.h`;
+  - every pinned Modbus file of the corpus compiles;
+  - written device keys win over the table;
+  - a value out of range is CF-641 at its file, line and column, and nothing is compiled;
+  - no file is refused and `out` is untouched;
+  - the result is marked partial.
+- `driver_test.cpp`: `Driver.APartialCompileFailsTheStartBeforeTheAttach`. Removing the start's check, or the mark, fails a test.
+- The process test `DriverProcess.EachNamedBitWritesItsOwnTag`: three bits of one word, one with the point's own tag off. Removing the bit writes, or writing bit 0 for every bit, fails it.
+- `scada-drv-test` gains `--bit N NAME` and `--tag-false`.
+
 ## D-190: The libraries of #102, and scada-tagd never links libscada-conf
 Date: 2026-11-29
 Phase / issue: 2, #102 (P2-05)

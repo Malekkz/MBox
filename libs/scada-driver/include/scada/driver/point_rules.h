@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace scada::driver {
@@ -179,6 +180,10 @@ inline constexpr std::size_t MAX_POINT_BITS = 64;
 struct BitRule {
     std::uint8_t bit = 0;  // from the least significant bit, at most 63
     bool invert = false;
+    // The bit's name (CS 5.4): its tag is `<device>.<name>`. Set by the
+    // compile step; empty in tests that build rules in code.
+    // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
+    std::string name{};
 };
 
 // `device_time` (CS 4.6) of the values a point reads as times.
@@ -201,6 +206,10 @@ struct PointRules {
     // point of every protocol. The default is no choice to rely on: a BOOL
     // or STRING point left with it is refused, and every sample BAD (#169).
     RawKind raw_kind = RawKind::UNSIGNED;
+    // The width of the raw pattern in bits (1 to 64), as the protocol's
+    // `configure` reads it from the address; the invalid markers and a
+    // `raw` safe state are patterns of this width (CS 2.3). 0: not set.
+    std::uint8_t raw_width = 0;
     bool has_tag = true;  // `tag: false` writes only the bits
     bool invert = false;  // BOOL points: the device's 1 is `false`
 

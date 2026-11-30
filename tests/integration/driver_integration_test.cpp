@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <optional>
 #include <string>
@@ -144,6 +145,44 @@ TEST_F(DriverProcess, ABusyReadIsReadAgain) {
     busy = 3;
     EXPECT_TRUE(good_with(read(tag), 11));
     EXPECT_GE(reads, 2 + 3 + 2);
+    EXPECT_TRUE(stops_cleanly(*driver));
+}
+
+// A predicate of `eventually`: a GOOD BOOL value `expected`.
+std::function<bool(const scada_value&)> good_bool(bool expected) {
+    return [expected](const scada_value& value) {
+        return value.type == SCADA_TYPE_BOOL &&
+               value.quality == SCADA_QUALITY_GOOD &&
+               value.value == (expected ? 1U : 0U);
+    };
+}
+
+// CS 5.4 (D-185): each named bit of a point writes its own BOOL tag
+// `<device>.<name>` from the one read of the word, with the word's
+// quality; a point with `tag: false` writes its bits only.
+TEST_F(DriverProcess, EachNamedBitWritesItsOwnTag) {
+    start_tagd({{.name = "line1",
+                 .tags = {"d1.v"},
+                 .bool_tags = {"d1.low", "d1.second", "d1.high"}}});
+    // Register 0 holds 0b1000'0000'0000'0101 = 32773: bits 0, 2 and 15.
+    auto sim = start_sim({"--set", "1", "0", "0", "32773"});
+    if (!sim.has_value()) {
+        FAIL() << "no simulator";
+    }
+    std::vector<std::string> args =
+        joined(tcp_channel("line1", port_of(*sim)), device("d1", 1, "0"));
+    args.insert(args.end(), {"--bit", "0", "low", "--bit", "1", "second",
+                             "--bit", "15", "high", "--tag-false"});
+    auto driver = start_driver(args);
+    if (!driver.has_value()) {
+        FAIL() << "no driver";
+    }
+    observe();
+    EXPECT_TRUE(eventually(handle("d1.low"), good_bool(true)));
+    EXPECT_TRUE(eventually(handle("d1.second"), good_bool(false)));
+    EXPECT_TRUE(eventually(handle("d1.high"), good_bool(true)));
+    // `tag: false`: the word's own tag keeps the writes of 9.1.
+    EXPECT_EQ(read(handle("d1.v")).quality, SCADA_QUALITY_BAD);
     EXPECT_TRUE(stops_cleanly(*driver));
 }
 
