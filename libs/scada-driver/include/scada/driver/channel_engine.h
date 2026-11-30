@@ -444,6 +444,9 @@ private:
     };
 
     // Members in the order that packs them best.
+    // No request: a point no READ_NOW can read (DeviceRun::read_now).
+    static constexpr std::uint32_t NO_REQUEST =
+        std::numeric_limits<std::uint32_t>::max();
     struct DeviceRun {
         std::uint64_t answers = 0;  // its polls that answered
         std::size_t max_frame = 0;  // `DeviceCaps::max_frame_bytes`
@@ -489,6 +492,9 @@ private:
         bool absent_noted = false;    // POINT_ABSENT since the connect
         // When a READ_NOW last probed it (monotonic), or none (8.14).
         std::optional<std::int64_t> read_probe_ns;
+        // Per point, the request a READ_NOW of it sends, found once at the
+        // start (`read_now_request`; PR 219 S10); NO_REQUEST: none.
+        std::vector<std::uint32_t> read_now;
     };
 
     // The exchange and the connection: not real-time, since they reach the

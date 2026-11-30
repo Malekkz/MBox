@@ -71,9 +71,12 @@ void ChannelEngine::add_read_now(const EngineOrder& order) noexcept {
         return;
     }
     // B1, B2: a request that changes nothing and publishes no half chain.
-    const std::optional<std::uint32_t> request =
-        read_now_request(device.plan, order.point);
-    if (!request.has_value() || order.point >= device.points.size() ||
+    // Found once at the start (PR 219 S10).
+    const std::vector<std::uint32_t>& requests =
+        devices_[order.device].read_now;
+    const std::uint32_t request =
+        order.point < requests.size() ? requests[order.point] : NO_REQUEST;
+    if (request == NO_REQUEST ||
         device.points[order.point].access == Access::WO) {
         refuse(Reason::NOT_SUPPORTED);
         return;
@@ -99,7 +102,7 @@ void ChannelEngine::add_read_now(const EngineOrder& order) noexcept {
         return;
     }
     orders_.push_back(
-        PendingOrder{.order = order, .steps = 1, .request = *request});
+        PendingOrder{.order = order, .steps = 1, .request = request});
 }
 
 bool ChannelEngine::probed_lately(std::uint32_t device,

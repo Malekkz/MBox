@@ -203,6 +203,10 @@ struct CheckTarget {
     WriteLimiter* limiter = nullptr;
     // For `limits.rate`: none since the start, or the last accepted value.
     const AcceptedValue* accepted = nullptr;
+    // The request a READ_NOW of the point sends (`read_now_request`), found
+    // once at the start (PR 219 S10); none: check 2 refuses NOT_SUPPORTED.
+    // NOLINTNEXTLINE(readability-redundant-member-init): designated initializers may omit it (-Wmissing-field-initializers)
+    std::optional<std::uint32_t> read_now{};
 };
 
 // What the checks decided: an answer the command thread posts at once, or
