@@ -22,6 +22,7 @@
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/raw_value.h"
+#include "scada/driver/tag_value.h"
 #include "scada/tag/scada_tag.h"
 #include "spsc_ring.h"
 
@@ -44,6 +45,10 @@ struct OrderValue {
     std::int64_t number_i = 0;
     std::uint64_t number_u = 0;
     double number_f = 0.0;
+    // The value the device holds after the write (8.4, WriteValue::written):
+    // a wo target's tag shows it on OK (8.10; the committee on 6b-3, Q5).
+    // Never TEXT: no write carries text, so `written.text` is empty.
+    TagValue written{};
 };
 
 // An order (8.1): the request, the generation it was taken in (0 until the

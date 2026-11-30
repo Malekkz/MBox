@@ -188,6 +188,14 @@ struct CompiledOutput {
     // own device; set by the compile step (slice 8). An order drops the
     // chains on its own unit and on this device's (D-180).
     std::optional<std::uint32_t> feedback_device{};
+    // The points of the read-back device (`feedback_device`, else the
+    // target's own) that hold the feedback: one tag or a double point, or
+    // the two of `{ on, off }` (CS 7.2). Empty: none on this channel, and no
+    // read-back (8.10). `settle_ns`: CS `feedback.settle`, the wait from the
+    // write's end to its read-back (the committee on 6b-3, Q3; D-183).
+    std::array<std::uint32_t, 2> feedback_points{};
+    std::uint8_t feedback_count = 0;
+    std::int64_t settle_ns = 0;
     // `authority.local_blocks_auto` of the output's area, its
     // `local_panel.input` tag, and the value that input reads when the
     // panel is in local (`local_panel.active`; CS 7.1; DI 8.2 check 6).

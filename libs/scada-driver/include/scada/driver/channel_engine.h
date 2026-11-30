@@ -85,6 +85,8 @@ struct EngineOrder {
     OrderList list = OrderList::VALUE;
     std::uint8_t width = 0;
     bool read_now = false;
+    // The value the device holds after the write (OrderValue::written).
+    TagValue written{};
 };
 
 // How an order ended: its result, whether a first byte of it was sent and
@@ -385,6 +387,9 @@ private:
     // sent (conformance test 41). The next expiry, or NEVER.
     std::int64_t expire_unconnected(std::int64_t now_ns) noexcept;
 
+    // After a write order ended with `answer` (channel_engine_readback.cpp;
+    // 8.10, D-183): a wo target's tag shows the value written on OK.
+    void written_end(const EngineOrder& order, const Answer& answer) noexcept;
     // READ_NOW (channel_engine_reads.cpp; 8.14, D-183).
     void add_read_now(const EngineOrder& order) noexcept;
     void run_read_now(std::size_t index) noexcept;

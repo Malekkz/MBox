@@ -363,8 +363,10 @@ void ChannelEngine::run_order(const Choice& choice) noexcept {
     }
     // The connection first, then the result (7.3): a requester that reads
     // the result finds the write's connection already closed.
+    const EngineOrder order = pending.order;
     const OrderEnd ended = take_order(index, verdict.answer);
     after_write(end, lost, now);
+    written_end(order, verdict.answer);
     host_->ended(ended);
 }
 
