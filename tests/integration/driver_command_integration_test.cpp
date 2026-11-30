@@ -32,6 +32,9 @@ namespace {
 
 constexpr std::int64_t RUNNING = 3;
 constexpr std::int64_t DEMOTED = 4;
+constexpr std::int64_t MISMATCH = 5;
+// A READ_NOW probe starts the identity check at once (PR 219 B1).
+constexpr std::chrono::milliseconds MISMATCH_WITHIN{1000};
 constexpr std::int64_t AUTO = 1;
 constexpr std::int64_t MANUAL = 2;
 constexpr int REASON_SHIFT = 16;
@@ -63,6 +66,7 @@ private:
     std::vector<std::string> second_extra_;  // after d2's output
     // The driver's command line of the last `run`.
     std::vector<std::string> last_args_;
+    bool identified_ = false;  // d1 has `identify`
 
 protected:
     // The next `run` has d2 too, on line1, with `extra` after its output
@@ -82,6 +86,9 @@ protected:
         second_sim_ = std::move(sim);
         second_timeout_ms_ = std::move(timeout_ms);
     }
+    // The next `run`'s d1 has an identity check (its `device_extra`): the
+    // tag set lists its identity tags (11.1).
+    void with_identity() { identified_ = true; }
     [[nodiscard]] const std::vector<std::string>& last_args() const {
         return last_args_;
     }
@@ -119,6 +126,9 @@ protected:
                         .tags = own,
                         .result_capacity = result_capacity});
         std::vector<ChannelTags> channels{{.name = "line1", .tags = points}};
+        if (identified_) {
+            channels[0].identified = {"d1"};
+        }
         if (second_channel_) {
             channels[0].tags = {"d1.v"};
             channels.push_back({.name = "line2", .tags = {"d2.v"}});
@@ -210,6 +220,29 @@ protected:
         scada_write_request request = direct(target, 0);
         request.operation = SCADA_OP_READ_NOW;
         return request;
+    }
+
+    // d1 is MISMATCH within a second, and d1.v reads `kept`, not GOOD.
+    // MISMATCH keeps the tag's last value: had a swapped device's value
+    // been published, d1.v would read it now.
+    ::testing::AssertionResult mismatched_keeping(std::int64_t kept) {
+        if (!eventually(
+                handle("sys.dev.d1.state"),
+                [](const scada_value& value) {
+                    return std::bit_cast<std::int64_t>(value.value) == MISMATCH;
+                },
+                MISMATCH_WITHIN)) {
+            return ::testing::AssertionFailure() << "d1 is not MISMATCH";
+        }
+        const scada_value shown =
+            try_read(handle("d1.v")).value_or(scada_value{});
+        if (std::bit_cast<std::int64_t>(shown.value) != kept ||
+            shown.quality == SCADA_QUALITY_GOOD) {
+            return ::testing::AssertionFailure()
+                   << "d1.v reads " << std::bit_cast<std::int64_t>(shown.value)
+                   << ", quality " << static_cast<int>(shown.quality);
+        }
+        return ::testing::AssertionSuccess();
     }
 
     // True once d1's state tag reads `state`.
@@ -1123,6 +1156,28 @@ TEST_F(Commands, OneReadNowProbeOfADemotedDeviceIn10Seconds) {
     EXPECT_TRUE(
         answered(requester, read_now(target), SCADA_RESULT_REJECTED, BUSY));
     EXPECT_EQ(count_of(running->sim.out(), "request "), before);
+    EXPECT_TRUE(stops_cleanly(running->driver));
+}
+
+TEST_F(Commands, AReadNowProbeOfASwappedDeviceFindsTheMismatchAtOnce) {
+    // PR 219 B1 (D-147): d1's identity is v reading 5. Unit 1 answers
+    // twice, falls silent until d1 is demoted, and comes back with 6, as
+    // another device would. A READ_NOW probe recovers it: the check runs
+    // at once, d1 is MISMATCH within a second, and 6 is never published.
+    with_identity();
+    std::optional<Running> running =
+        run({}, {}, RESULTS, "1000",
+            {"--silent-between", "1", "2", "12", "--set-after", "1", "0", "0",
+             "6", "14"},
+            {"--identify-equals", "0", "5"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    ASSERT_TRUE(d1_is(DEMOTED)) << running->driver.err();
+    Requester& requester = *running->requester;
+    EXPECT_TRUE(answered(requester, read_now(requester.handle("d1.v")),
+                         SCADA_RESULT_OK, 0));
+    EXPECT_TRUE(mismatched_keeping(5)) << running->driver.err();
     EXPECT_TRUE(stops_cleanly(running->driver));
 }
 
