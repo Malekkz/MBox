@@ -6,6 +6,7 @@
 
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
+#include "scada/driver/plan.h"
 #include "scada/driver/point_rules.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/tag_value.h"
@@ -104,6 +105,10 @@ struct Rig {
         device.points.push_back(std::move(run));
         device.points.push_back(std::move(breaker));
         device.points.push_back(std::move(level));
+        // The polled points' requests, which a READ_NOW sends (D-183).
+        device.plan.requests = {Request{.points = {0}},
+                                Request{.first = 3, .points = {3}}};
+        device.plan.by_group = {{0, 1}};
         setpoint =
             CompiledOutput{.name = "pump.speed_cmd",
                            .point = 0,
@@ -125,12 +130,15 @@ struct Rig {
     [[nodiscard]] CheckTarget target(
         const CompiledOutput& output,
         DeviceStatus state = DeviceStatus::RUNNING) {
-        return CheckTarget{.device = &device,
-                           .point = &device.points[output.point],
-                           .output = &output,
-                           .state = state,
-                           .limiter = &limiter,
-                           .accepted = accepted ? &*accepted : nullptr};
+        return CheckTarget{
+            .device = &device,
+            .point = &device.points[output.point],
+            .output = &output,
+            .state = state,
+            .limiter = &limiter,
+            .accepted = accepted ? &*accepted : nullptr,
+            .read_now = read_now_request(
+                device.plan, static_cast<std::uint32_t>(output.point))};
     }
 
     CompiledDevice device;
@@ -223,10 +231,21 @@ TEST(CommandCheck, Check2AReadNowNeedsAReadablePoint) {
     const scada_write_request read_now = with(SCADA_OP_READ_NOW, 0, 0);
     CheckTarget level = rig.target(rig.setpoint);
     level.output = nullptr;
+    // The target carries the request found for its point at the start
+    // (PR 219 S10).
     level.point = &rig.device.points[3];
+    level.read_now = read_now_request(rig.device.plan, 3);
     EXPECT_TRUE(check_request(read_now, level, rig.reads, NOW).order);
-    // The BOOL point is never polled: nothing to read.
+    // The BOOL point is read by no planned request: nothing a READ_NOW
+    // can send (8.14; the committee on 6b-3, Q1; D-183).
     level.point = &rig.device.points[1];
+    level.read_now = read_now_request(rig.device.plan, 1);
+    ASSERT_FALSE(level.read_now.has_value());
+    EXPECT_EQ(check_request(read_now, level, rig.reads, NOW).answer,
+              rejected(Reason::NOT_SUPPORTED));
+    // A point of another device is none of this one's.
+    const CompiledPoint stranger;
+    level.point = &stranger;
     EXPECT_EQ(check_request(read_now, level, rig.reads, NOW).answer,
               rejected(Reason::UNKNOWN_TARGET));
 }
@@ -1011,14 +1030,14 @@ TEST(CommandCheck, Check3AnUnknownOperationIsRefused) {
 TEST(CommandCheck, Check2AReadNowOfAWriteOnlyPointIsRefused) {
     Rig rig;
     CompiledPoint& level = rig.device.points[3];
-    level.access = Access::WO;  // polled, but not readable
+    level.access = Access::WO;  // planned, but not readable (8.14)
     CheckTarget target = rig.target(rig.setpoint);
     target.output = nullptr;
     target.point = &level;
     EXPECT_EQ(
         check_request(with(SCADA_OP_READ_NOW, 0, 0), target, rig.reads, NOW)
             .answer,
-        rejected(Reason::UNKNOWN_TARGET));
+        rejected(Reason::NOT_SUPPORTED));
 }
 
 // --- Check 4: the rate for AUTO and REMOTE (PR 193 M3) ----------------------

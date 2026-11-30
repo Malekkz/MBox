@@ -43,6 +43,9 @@ public:
              std::uint32_t last);
     void set(std::uint8_t unit_id, std::uint8_t space, std::uint32_t address,
              std::uint16_t value);
+    // Takes register `address` of `space` off `unit_id`: an illegal
+    // address from now on, as a device reconfigured under the driver.
+    void unmap(std::uint8_t unit_id, std::uint8_t space, std::uint32_t address);
     // Registers whose read clears them (6.6).
     void side_effect(std::uint8_t unit_id, std::uint8_t space,
                      std::uint32_t first, std::uint32_t last);

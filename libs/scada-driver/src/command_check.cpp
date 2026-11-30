@@ -334,10 +334,25 @@ std::optional<Answer> refused_by_state(DeviceStatus state,
 }
 
 CheckOutcome check_read_now(const CheckTarget& target) noexcept {
-    // Check 2: a readable point of this driver.
-    if (target.device == nullptr || target.point == nullptr ||
-        target.point->access == Access::WO || !target.point->poll_group) {
+    // Check 2: a point of this driver.
+    if (target.device == nullptr || target.point == nullptr) {
         return answer(rejected(Reason::UNKNOWN_TARGET));
+    }
+    const std::vector<CompiledPoint>& points = target.device->points;
+    const auto found = std::find_if(points.begin(), points.end(),
+                                    [&target](const CompiledPoint& point) {
+                                        return &point == target.point;
+                                    });
+    if (found == points.end()) {
+        return answer(rejected(Reason::UNKNOWN_TARGET));
+    }
+    // One a READ_NOW can read (8.14; the committee on 6b-3, Q1, B1, B2;
+    // D-183): not wo, and read by a planned request with neither a side
+    // effect nor an exclusive range, outside every chain, found at the
+    // start. A point in no poll group with such a request is read too
+    // (D-147).
+    if (target.point->access == Access::WO || !target.read_now.has_value()) {
+        return answer(rejected(Reason::NOT_SUPPORTED));
     }
     if (const std::optional<Answer> refused =
             refused_by_state(target.state, true)) {

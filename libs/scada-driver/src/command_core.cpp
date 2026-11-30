@@ -4,6 +4,7 @@
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/identity.h"
+#include "scada/driver/plan.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/scada_tag.h"
@@ -128,6 +129,13 @@ CommandCore::CommandCore(const CompiledConfig& config,
 }
 
 void CommandCore::add_target(std::uint32_t handle, TargetRef target) {
+    // Once, at the start: never per READ_NOW (PR 219 S10).
+    if (target.channel < config_->channels.size() &&
+        target.device < config_->channels[target.channel].devices.size()) {
+        target.read_now = read_now_request(
+            config_->channels[target.channel].devices[target.device].plan,
+            target.point);
+    }
     targets_.insert_or_assign(handle, target);
 }
 
@@ -184,7 +192,8 @@ CommandCore::Resolved CommandCore::resolve(const TargetRef& target,
     found.check = CheckTarget{.device = &device,
                               .point = &device.points[target.point],
                               .state = seen.state,
-                              .limiter = limiter ? &*limiter : nullptr};
+                              .limiter = limiter ? &*limiter : nullptr,
+                              .read_now = target.read_now};
     if (target.output == NO_OUTPUT || target.output >= device.outputs.size()) {
         return found;
     }

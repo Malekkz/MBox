@@ -39,6 +39,7 @@ scada_add_library(scada-driver
     src/command_check.cpp
     src/write_outcome.cpp
     src/channel_engine_orders.cpp
+    src/channel_engine_reads.cpp
     src/command_core.cpp
     src/command_thread.cpp
     src/command_link.cpp

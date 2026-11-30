@@ -6,6 +6,7 @@
 #include "channel_builder.h"
 #include "loopback.h"
 #include "scada/driver/channel_engine.h"
+#include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/identity.h"
@@ -21,6 +22,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -620,6 +622,59 @@ TEST(EngineIdentity, AnIdentityProbesAnswerIsNeverPublished) {
 // model answers on the new connection. No GOOD value after the swap, and
 // entering MISMATCH writes every point BAD, without COMM_FAIL, the value
 // kept.
+// The worker's side of a READ_NOW: the epochs it gives and every end.
+// NOLINTBEGIN(misc-non-private-member-variables-in-classes): a test host whose parts are its interface
+struct ReadNowHost final : OrderHost {
+    std::map<std::uint32_t, std::uint64_t> epochs;
+    std::vector<OrderEnd> ends;
+
+    SCADA_RT [[nodiscard]] std::uint64_t epoch(
+        std::uint32_t device) const noexcept override {
+        const auto found = epochs.find(device);
+        return found == epochs.end() ? 0 : found->second;
+    }
+    SCADA_RT bool claim(std::uint64_t /*ticket*/) noexcept override {
+        return true;
+    }
+    SCADA_RT void ended(const OrderEnd& end) noexcept override {
+        ends.push_back(end);
+    }
+};
+// NOLINTEND(misc-non-private-member-variables-in-classes)
+
+TEST(EngineIdentity, AReadNowProbeOfASwappedDeviceChecksItAndPublishesNothing) {
+    // PR 219 B1: a device swapped while demoted, recovered by a READ_NOW
+    // probe with its identity check pending. Nothing of its answer is
+    // published, and the check reads its cycle at once: MISMATCH within a
+    // second, not at the identity period. The back-off is long, so no
+    // scheduled probe comes first.
+    CompiledChannel channel = identity_channel();
+    channel.devices[0].failure.backoff_ns = 60 * SECOND;
+    channel.devices[0].failure.backoff_max_ns = 60 * SECOND;
+    Rig rig(std::move(channel), identity_bus());
+    ReadNowHost host;
+    rig.engine.set_order_host(host);
+    rig.bus.fault(1, SimBus::Fault::SILENT);
+    rig.run_until(1'500 * MILLISECOND);
+    ASSERT_EQ(rig.state(), DeviceStatus::DEMOTED);
+    rig.bus.set(1, 0, IDENTITY, 8);
+    rig.bus.set(1, 0, DATA, 9);
+    rig.bus.fault(1, SimBus::Fault::NONE);
+    host.epochs[0] = rig.engine.failures().epoch(0);
+    const std::size_t before = rig.tags.history().size();
+    const std::int64_t now = rig.clock.monotonic_ns();
+    rig.engine.add_order(EngineOrder{.ticket = 1,
+                                     .expiry_ns = now + 10 * SECOND,
+                                     .epoch = host.epochs[0],
+                                     .point = 0,
+                                     .read_now = true});
+    rig.run_until(now + SECOND);
+    ASSERT_EQ(host.ends.size(), 1U);
+    EXPECT_EQ(host.ends[0].answer, Answer{});  // the device answered
+    EXPECT_FALSE(written_good(rig.tags, 0, before));
+    EXPECT_EQ(rig.state(), DeviceStatus::MISMATCH);
+}
+
 TEST(EngineIdentity, AHotSwappedDeviceIsWithheldInMismatch) {
     CompiledChannel channel = identity_channel();
     channel.transport = TransportKind::TCP;

@@ -286,23 +286,26 @@ void Worker::answer_orders(ChannelEngine* engine) noexcept {
     Order order{};
     while (link_->take_order(order)) {
         moved();
-        // A READ_NOW (8.14) is slice 6b-3's; a channel without an engine (a
-        // disabled one, whose devices check 8 refuses) executes nothing.
-        if (engine == nullptr || order.output == NO_OUTPUT ||
-            !held_.hold(order)) {
+        // A channel without an engine (a disabled one, whose devices check
+        // 8 refuses) executes nothing.
+        if (engine == nullptr || !held_.hold(order)) {
             refuse(order, Reason::NOT_SUPPORTED);
             continue;
         }
         // The engine ends it once, through `claim` and `ended` (D-180); a
-        // refusal at once, before this returns.
+        // refusal at once, before this returns. A READ_NOW names its point
+        // (8.14; D-183).
+        const bool read_now = order.output == NO_OUTPUT;
         engine->add_order(EngineOrder{.ticket = order.ticket,
                                       .expiry_ns = order.request.expiry_mono_ns,
                                       .epoch = order.epoch,
                                       .pattern = order.value.pattern,
                                       .device = order.device,
-                                      .output = order.output,
+                                      .output = read_now ? 0 : order.output,
+                                      .point = order.point,
                                       .list = order.list,
-                                      .width = order.value.width});
+                                      .width = order.value.width,
+                                      .read_now = read_now});
     }
 }
 

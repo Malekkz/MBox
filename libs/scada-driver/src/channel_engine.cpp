@@ -253,6 +253,11 @@ ChannelEngine::ChannelEngine(const CompiledChannel& channel,
         device_points = std::max(device_points, device.points.size());
         run.chain.reserve(device.points.size());
         run.rests.resize(device.plan.requests.size());
+        run.read_now.reserve(device.points.size());
+        for (std::uint32_t point = 0; point < device.points.size(); ++point) {
+            run.read_now.push_back(
+                read_now_request(device.plan, point).value_or(NO_REQUEST));
+        }
         set_up_identity(static_cast<std::uint32_t>(index), now);
         run.published =
             device.enabled ? DeviceStatus::CONNECTING : DeviceStatus::DISABLED;
@@ -718,6 +723,7 @@ ChannelEngine::End ChannelEngine::attempt(const Choice& choice,
     // `settle` dropped what came during the quiet time in this same step,
     // just before this send (7.2, G3).
     discard_before_send_ = false;
+    attempt_sent_ = false;
     if (transport_->closed_by_peer()) {
         return End::CLOSED;  // checked before a write (7.3)
     }
@@ -728,18 +734,23 @@ ChannelEngine::End ChannelEngine::attempt(const Choice& choice,
     ++run.diag.requests;
     request_rate_.add(sent_ns);
     if (status == IoStatus::PARTIAL) {
+        attempt_sent_ = true;
         return End::PARTIAL;
     }
     if (status != IoStatus::OK) {
         return End::CLOSED;  // nothing sent: the connection failed
     }
+    attempt_sent_ = true;
     std::int64_t timeout = device.failure.timeout_ns;
     if (choice.kind == Choice::Kind::PROBE) {
         // At most 1 s (7.4), and ended when the next poll falls due (G7).
         timeout = std::min(timeout, PROBE_TIMEOUT_MAX_NS);
-        if (choice.timeout_ns > 0) {
-            timeout = std::min(timeout, choice.timeout_ns);
-        }
+    }
+    if ((choice.kind == Choice::Kind::PROBE ||
+         choice.kind == Choice::Kind::ORDER) &&
+        choice.timeout_ns > 0) {
+        // A probe's window (G7); a READ_NOW's expiry (8.7).
+        timeout = std::min(timeout, choice.timeout_ns);
     }
     std::size_t have = 0;
     std::size_t frame_bytes = 0;

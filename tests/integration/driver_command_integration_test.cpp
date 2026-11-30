@@ -31,6 +31,10 @@ namespace scada::test::driver_it {
 namespace {
 
 constexpr std::int64_t RUNNING = 3;
+constexpr std::int64_t DEMOTED = 4;
+constexpr std::int64_t MISMATCH = 5;
+// A READ_NOW probe starts the identity check at once (PR 219 B1).
+constexpr std::chrono::milliseconds MISMATCH_WITHIN{1000};
 constexpr std::int64_t AUTO = 1;
 constexpr std::int64_t MANUAL = 2;
 constexpr int REASON_SHIFT = 16;
@@ -62,6 +66,7 @@ private:
     std::vector<std::string> second_extra_;  // after d2's output
     // The driver's command line of the last `run`.
     std::vector<std::string> last_args_;
+    bool identified_ = false;  // d1 has `identify`
 
 protected:
     // The next `run` has d2 too, on line1, with `extra` after its output
@@ -81,6 +86,9 @@ protected:
         second_sim_ = std::move(sim);
         second_timeout_ms_ = std::move(timeout_ms);
     }
+    // The next `run`'s d1 has an identity check (its `device_extra`): the
+    // tag set lists its identity tags (11.1).
+    void with_identity() { identified_ = true; }
     [[nodiscard]] const std::vector<std::string>& last_args() const {
         return last_args_;
     }
@@ -118,6 +126,9 @@ protected:
                         .tags = own,
                         .result_capacity = result_capacity});
         std::vector<ChannelTags> channels{{.name = "line1", .tags = points}};
+        if (identified_) {
+            channels[0].identified = {"d1"};
+        }
         if (second_channel_) {
             channels[0].tags = {"d1.v"};
             channels.push_back({.name = "line2", .tags = {"d2.v"}});
@@ -202,6 +213,44 @@ protected:
         request.value = std::bit_cast<std::uint64_t>(value);
         request.user_id = source == SCADA_SOURCE_OPERATOR ? 1 : 0;
         return request;
+    }
+
+    // An operator's READ_NOW of `target` (8.14).
+    static scada_write_request read_now(std::uint32_t target) {
+        scada_write_request request = direct(target, 0);
+        request.operation = SCADA_OP_READ_NOW;
+        return request;
+    }
+
+    // d1 is MISMATCH within a second, and d1.v reads `kept`, not GOOD.
+    // MISMATCH keeps the tag's last value: had a swapped device's value
+    // been published, d1.v would read it now.
+    ::testing::AssertionResult mismatched_keeping(std::int64_t kept) {
+        if (!eventually(
+                handle("sys.dev.d1.state"),
+                [](const scada_value& value) {
+                    return std::bit_cast<std::int64_t>(value.value) == MISMATCH;
+                },
+                MISMATCH_WITHIN)) {
+            return ::testing::AssertionFailure() << "d1 is not MISMATCH";
+        }
+        const scada_value shown =
+            try_read(handle("d1.v")).value_or(scada_value{});
+        if (std::bit_cast<std::int64_t>(shown.value) != kept ||
+            shown.quality == SCADA_QUALITY_GOOD) {
+            return ::testing::AssertionFailure()
+                   << "d1.v reads " << std::bit_cast<std::int64_t>(shown.value)
+                   << ", quality " << static_cast<int>(shown.quality);
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // True once d1's state tag reads `state`.
+    bool d1_is(std::int64_t state) {
+        return eventually(
+            handle("sys.dev.d1.state"), [state](const scada_value& value) {
+                return std::bit_cast<std::int64_t>(value.value) == state;
+            });
     }
 
     // Takes `count` results: how many were BUSY, and how many were
@@ -1044,6 +1093,92 @@ TEST_F(Commands, TheStopWaitsForAResultHeldForRoomUntilItsExpiry) {
         eventually(handle("sys.proc.drv-test.answers_dropped"),
                    [](const scada_value& value) { return value.value == 1; }));
     EXPECT_TRUE(wrote(running->sim, 1));
+}
+
+TEST_F(Commands, AReadNowIsAnsweredOkAndWritesNothing) {
+    // 8.14 (D-183): the point is read by one request and the READ_NOW is
+    // answered OK; nothing is written to the device. A tag that is no
+    // point of the driver is refused at check 2.
+    std::optional<Running> running = run({});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    Requester& requester = *running->requester;
+    // The polls of 1 s left alone: the READ_NOW's request comes now.
+    (void)says(running->sim, "request ");
+    const std::size_t before = count_of(running->sim.out(), "request ");
+    EXPECT_TRUE(answered(requester, read_now(requester.handle("d1.v")),
+                         SCADA_RESULT_OK, 0));
+    EXPECT_TRUE(running->sim.wait_for_output(
+        [before](std::string_view out) {
+            return count_of(out, "request ") > before;
+        },
+        WAIT_LIMIT));
+    EXPECT_TRUE(answered(requester, read_now(requester.handle("out1.mode")),
+                         SCADA_RESULT_REJECTED, UNKNOWN_TARGET));
+    EXPECT_TRUE(wrote(running->sim, 0));
+    EXPECT_TRUE(stops_cleanly(running->driver));
+}
+
+TEST_F(Commands, AReadNowRecoversADemotedDeviceBeforeItsBackOff) {
+    // 8.14 (R-12, D-183): unit 1 answers twice, then twelve requests go
+    // unanswered: after nine the run of time-outs resets the connection,
+    // and three more polls with their retries demote d1, whose back-off is
+    // 10 s. It answers again: a READ_NOW sent at once as a probe is
+    // answered OK and recovers it.
+    std::optional<Running> running =
+        run({}, {}, RESULTS, "1000", {"--silent-between", "1", "2", "12"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    ASSERT_TRUE(d1_is(DEMOTED)) << running->driver.err();
+    Requester& requester = *running->requester;
+    EXPECT_TRUE(answered(requester, read_now(requester.handle("d1.v")),
+                         SCADA_RESULT_OK, 0));
+    EXPECT_TRUE(d1_is(RUNNING));
+    EXPECT_TRUE(stops_cleanly(running->driver));
+}
+
+TEST_F(Commands, OneReadNowProbeOfADemotedDeviceIn10Seconds) {
+    // 8.14: unit 1 stays silent once demoted. The first READ_NOW probes it
+    // and times out; the next, within 10 s, is BUSY with nothing sent.
+    std::optional<Running> running =
+        run({}, {}, RESULTS, "1000", {"--silent-between", "1", "2", "100000"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    ASSERT_TRUE(d1_is(DEMOTED)) << running->driver.err();
+    Requester& requester = *running->requester;
+    const std::uint32_t target = requester.handle("d1.v");
+    EXPECT_TRUE(answered(requester, read_now(target), SCADA_RESULT_TIMEOUT,
+                         NO_RESPONSE));
+    const std::size_t before = count_of(running->sim.out(), "request ");
+    EXPECT_TRUE(
+        answered(requester, read_now(target), SCADA_RESULT_REJECTED, BUSY));
+    EXPECT_EQ(count_of(running->sim.out(), "request "), before);
+    EXPECT_TRUE(stops_cleanly(running->driver));
+}
+
+TEST_F(Commands, AReadNowProbeOfASwappedDeviceFindsTheMismatchAtOnce) {
+    // PR 219 B1 (D-147): d1's identity is v reading 5. Unit 1 answers
+    // twice, falls silent until d1 is demoted, and comes back with 6, as
+    // another device would. A READ_NOW probe recovers it: the check runs
+    // at once, d1 is MISMATCH within a second, and 6 is never published.
+    with_identity();
+    std::optional<Running> running =
+        run({}, {}, RESULTS, "1000",
+            {"--silent-between", "1", "2", "12", "--set-after", "1", "0", "0",
+             "6", "14"},
+            {"--identify-equals", "0", "5"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    ASSERT_TRUE(d1_is(DEMOTED)) << running->driver.err();
+    Requester& requester = *running->requester;
+    EXPECT_TRUE(answered(requester, read_now(requester.handle("d1.v")),
+                         SCADA_RESULT_OK, 0));
+    EXPECT_TRUE(mismatched_keeping(5)) << running->driver.err();
+    EXPECT_TRUE(stops_cleanly(running->driver));
 }
 
 TEST_F(Commands, ChecksTwoToFourAnswerWithTheirReasons) {

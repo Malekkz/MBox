@@ -10,6 +10,7 @@
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
+#include "scada/driver/plan.h"
 #include "scada/driver/point_rules.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/tag_value.h"
@@ -128,6 +129,10 @@ CompiledConfig make_config(std::size_t capacity, WriteLimits limits) {
     level.poll_group = 0;
     device.points.push_back(std::move(speed));
     device.points.push_back(std::move(level));
+    // The polled points' requests, which a READ_NOW sends (D-183).
+    device.plan.requests = {Request{.points = {0}},
+                            Request{.first = 1, .points = {1}}};
+    device.plan.by_group = {{0, 1}};
     device.outputs.push_back(
         CompiledOutput{.name = "pump.speed_cmd",
                        .point = 0,

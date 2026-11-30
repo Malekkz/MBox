@@ -106,6 +106,10 @@ struct Request {
     // with no other request in between: a point and a companion that did
     // not fit in one request (5.5).
     bool chained = false;
+    // One of a chain of companions, its last included, as the planner built
+    // it (PR 219 S11): never sent alone, by a READ_NOW, a probe by one or a
+    // read-back.
+    bool chain_member = false;
     // The requests it becomes if the device refuses it as a whole as an
     // illegal address (indices into ReadPlan::requests). Empty: refused,
     // its points are ABSENT (6.3).
@@ -143,6 +147,23 @@ struct ReadPlan {
 // `sys.dev.<device>.requests_per_scan`: the requests of one period of every
 // poll group of the device (6.3).
 [[nodiscard]] std::uint32_t requests_per_scan(const ReadPlan& plan) noexcept;
+
+// True when `request` is part of a chain of companions (5.5), its last
+// included: the planner's `chain_member`, which marks a chain's last
+// request in no group's list too (PR 219 S11); or, for a plan that sets
+// `chained` only, a `chained` request and the one after it in its group's
+// list.
+[[nodiscard]] bool in_chain(const ReadPlan& plan,
+                            std::uint32_t request) noexcept;
+
+// The planned request (not a split form) a READ_NOW, a probe by one or a
+// read-back of `point` sends (8.10, 8.14; the committee on 6b-3, B1 and
+// B2; D-183): the first that reads the point and has neither
+// `side_effect` nor `exclusive` set and is no part of a chain. None when
+// no such request reads it: a wo point, a point only a side-effect or
+// exclusive request reads, or one of a chain. Never allocates.
+[[nodiscard]] std::optional<std::uint32_t> read_now_request(
+    const ReadPlan& plan, std::uint32_t point) noexcept;
 
 // Plans the points of one device for `poll_groups` poll groups within
 // `rules` (6.3). An atomic range is read whole. All points of a side-effect

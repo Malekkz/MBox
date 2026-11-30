@@ -43,6 +43,10 @@ struct TargetRef {
     std::uint32_t device = 0;
     std::uint32_t point = 0;
     std::uint32_t output = NO_OUTPUT;
+    // The request a READ_NOW of the point sends, set by `add_target` at the
+    // start (PR 219 S10).
+    // NOLINTNEXTLINE(readability-redundant-member-init): designated initializers may omit it (-Wmissing-field-initializers)
+    std::optional<std::uint32_t> read_now{};
 };
 
 // Where results go: the `result` queue of a source.
