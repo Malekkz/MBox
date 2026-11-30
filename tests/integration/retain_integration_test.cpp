@@ -896,9 +896,9 @@ protected:
         // the later of the check that wrote io.bin first, which found the
         // region ready, and the one that logged io up, stamped io before
         // the log line or the file was there.
-        const ::testing::AssertionResult up = logs(first, IO_UP);
-        if (!up) {
-            return up;
+        const ::testing::AssertionResult io_up = logs(first, IO_UP);
+        if (!io_up) {
+            return io_up;
         }
         const std::int64_t before = scada::tag::retain_clock_now().boottime_ns;
         stop(first);
