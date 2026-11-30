@@ -3927,7 +3927,7 @@ Decision: `check-tidy`'s `timeout-minutes` is 40 (`.github/workflows/pipeline.ym
 Reason: the slowest finished share took 22.7 min and the cut ones were still linting; 40 minutes leaves room for the spread between runners while still ending a hung job.
 Consequences: a full lint can take up to 40 minutes before `check` reports. If shares come near 40 minutes, the answer is more shares (D-68's N), not a longer limit.
 
-## D-198: Validation that runs out of memory returns RESOURCE_EXHAUSTED
+## D-201: Validation that runs out of memory returns RESOURCE_EXHAUSTED
 Date: 2026-11-30
 Phase / issue: 2, #102 (P2-05, slice 102c-2)
 Status: accepted (queued for 102c by the lead in the review of #227)

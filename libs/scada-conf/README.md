@@ -590,7 +590,7 @@ a defect of the software, found by `BuiltinSchemas.AllCompile`.
   stage 6.
 - `include/scada/conf/validate.h`: `validate_tree` and
   `validate_and_expand`, the entry points that run the stages. Memory that
-  runs out in any stage is `RESOURCE_EXHAUSTED`, never an exception (D-198;
+  runs out in any stage is `RESOURCE_EXHAUSTED`, never an exception (D-201;
   `scada-conf-validate-memory-test`, built without a sanitizer only).
 - Namespace `scada::conf`; CMake target `scada::conf`.
 
