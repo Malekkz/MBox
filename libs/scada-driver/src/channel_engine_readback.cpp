@@ -8,9 +8,9 @@
 
 #include "scada/driver/channel_engine.h"
 
+#include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/sample_processing.h"
-#include "scada/driver/write_outcome.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
 

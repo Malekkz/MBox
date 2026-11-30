@@ -5,8 +5,10 @@
 #include "scada/driver/channel_engine.h"
 
 #include "channel_builder.h"
+#include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
+#include "scada/driver/plan.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
@@ -48,10 +50,11 @@ struct Host final : OrderHost {
 
 // One device on unit 1: point 0 polled, point 1 the output's target at
 // register TARGET, write-only when `wo`.
-CompiledChannel channel_of(bool wo) {
+CompiledChannel channel_of(bool write_only) {
     std::vector<PointSpec> points = adjacent(0, 1, 1);
-    points.push_back(PointSpec{
-        .first = TARGET, .group = 1, .access = wo ? Access::WO : Access::RW});
+    points.push_back(PointSpec{.first = TARGET,
+                               .group = 1,
+                               .access = write_only ? Access::WO : Access::RW});
     CompiledChannel channel = make_channel(
         {{.name = "d1", .unit_id = 1, .points = points}}, ReadRules{});
     channel.connection.reconnect_min_ns = SECOND;
@@ -74,7 +77,7 @@ CompiledChannel channel_of(bool wo) {
 }
 
 struct Rig {
-    explicit Rig(bool wo) : channel(channel_of(wo)) {
+    explicit Rig(bool write_only) : channel(channel_of(write_only)) {
         bus.map(1, 0, 0, 199);
         engine.set_order_host(host);
     }
