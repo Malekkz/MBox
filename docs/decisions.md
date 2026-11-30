@@ -3590,6 +3590,16 @@ Decision:
 Reason: freeing what the loop does not read is the smallest change that removes the memory; a gate on private memory catches its return without depending on the shared memory of the generation, which tag database contract 14 bounds.
 Consequences: the memory limit of the installed unit (#105) can use the figures above. In the perf jobs of PR 218 (`perf` build, native runners) the test took 8.90 s on x86-64 and 9.43 s on ARM64; `scada-tagd` was ready after 6.1 s and 6.7 s, with RssAnon 193,428 kB and 193,424 kB, VmRSS 501,232 kB and 500,432 kB, and VmHWM 742,900 kB and 742,220 kB. There the generation's pages count as file pages (RssShmem 0), which the gate does not read.
 
+## D-173: A zone file lookup interrupted by a rename is tried again, at most 8 times
+Date: 2026-11-30
+Phase / issue: 2, #216; follows D-130
+Status: accepted for review
+
+Context: `read_zone_file_beneath` opens a zone file with `openat2` and `RESOLVE_BENEATH` (D-130). For a path that resolves through `..`, as the links of zones such as `Arctic/Longyearbyen` do, the kernel fails the lookup with EAGAIN when any rename on the system ran during it (the rename sequence lock is global). The open mapped EAGAIN to IO_ERROR, "time zone file not readable", so a zone could fail to load for no real reason; on a unit `scada-conf` and `scada-tagd` rename files in normal work (atomic writes). Measured on the 4-core build machine, opening a `..` link 2,000,000 times: 0 EAGAIN with no renames; with 1, 3 and 8 threads renaming a file in a loop, 6.1 %, 2.5 % and 2.4 % of the opens, and never more than 3 in a row.
+Decision: `open_with_openat2` calls `openat2` up to `OPENAT2_ATTEMPTS` = 8 times for one file, again only after EAGAIN, with no pause between attempts (the loader thread reads zone files when a configuration is compiled; it is not real-time code, and a lookup takes microseconds). If the 8th still gives EAGAIN, the read fails with UNAVAILABLE, "time zone lookup kept being interrupted by renames" (trying again later may work), not IO_ERROR. The user-space fallback (ENOSYS) is unchanged; it does not see EAGAIN.
+Reason: 8 is more than twice the longest run measured, and at the worst measured rate all 8 fail about twice in 10^10 reads (0.061^8), while the bound keeps the time of a read under a continuous rename storm at 8 lookups. A separate code tells a caller that the file exists and may be read later, which IO_ERROR does not.
+Consequences: `ZoneTable::build` can fail with UNAVAILABLE (documented in `zone_table.h`). Tests: `open_retrying` with a fake open (success at the 8th attempt, UNAVAILABLE after 8, no retry for another error), and a read of a `..` link 20,000 times while a thread renames a file in a loop, which fails about 550 reads without the retry and none with it.
+
 ## D-180: The worker executes writes (slice 6b-1: the engine's order path)
 Date: 2026-11-29
 Phase / issue: 2, #104

@@ -14,6 +14,8 @@
 #include <unistd.h>
 
 #include <array>
+#include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -21,12 +23,17 @@
 #include <ios>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 namespace scada::driver {
 namespace {
 
 using detail::BeneathMethod;
+using detail::OPENAT2_ATTEMPTS;
+using detail::open_failure;
+using detail::open_retrying;
+using detail::Opened;
 using detail::read_zone_file_beneath;
 
 constexpr std::int32_t PLUS_ONE_S = 3600;
@@ -130,6 +137,81 @@ TEST(ZoneFile, AFifoOrADirectoryIsNotAZoneFileAndNeverBlocks) {
         EXPECT_EQ(directory.read("Area/Town", method).status().code(),
                   StatusCode::NOT_FOUND);
     }
+}
+
+// An open that fails with `error` for its first `failures` calls, then
+// gives descriptor 3; counts its calls.
+struct FlakyOpen {
+    int failures = 0;
+    int error = EAGAIN;
+    int* calls = nullptr;
+    Opened operator()() const noexcept {
+        ++*calls;
+        return *calls <= failures ? Opened{.descriptor = -1, .error = error}
+                                  : Opened{.descriptor = 3};
+    }
+};
+
+TEST(ZoneFile, ALookupInterruptedByARenameIsTriedAgain) {
+    int calls = 0;
+    const Opened opened = open_retrying(
+        FlakyOpen{.failures = OPENAT2_ATTEMPTS - 1, .calls = &calls});
+    EXPECT_EQ(opened.descriptor, 3);
+    EXPECT_EQ(calls, OPENAT2_ATTEMPTS);
+}
+
+TEST(ZoneFile, ALookupInterruptedEveryTimeIsUnavailable) {
+    int calls = 0;
+    const Opened opened = open_retrying(
+        FlakyOpen{.failures = OPENAT2_ATTEMPTS, .calls = &calls});
+    EXPECT_EQ(opened.descriptor, -1);
+    EXPECT_EQ(calls, OPENAT2_ATTEMPTS);
+    EXPECT_EQ(open_failure(opened.error).code(), StatusCode::UNAVAILABLE);
+}
+
+TEST(ZoneFile, OnlyAnInterruptedLookupIsTriedAgain) {
+    int calls = 0;
+    const Opened opened = open_retrying(
+        FlakyOpen{.failures = 1, .error = ENOENT, .calls = &calls});
+    EXPECT_EQ(opened.error, ENOENT);
+    EXPECT_EQ(calls, 1);
+}
+
+// #216: the kernel fails an openat2 lookup through `..` with EAGAIN when any
+// rename runs during it. A thread renames a file outside the zone directory
+// in a loop while a zone behind a `..` link is read; without the retry about
+// one read in twenty fails.
+TEST(ZoneFile, AZoneBehindAParentLinkIsReadWhileFilesAreRenamed) {
+    constexpr int READS = 20'000;
+    const ZoneDirectory directory;
+    const std::filesystem::path one = directory.zones().parent_path() / "one";
+    const std::filesystem::path two = directory.zones().parent_path() / "two";
+    { std::ofstream file(one); }
+    std::atomic<bool> stop{false};
+    std::atomic<long> renames{0};
+    std::thread renamer([&] {
+        while (!stop.load()) {
+            if (::rename(one.c_str(), two.c_str()) == 0 &&
+                ::rename(two.c_str(), one.c_str()) == 0) {
+                renames.fetch_add(1);
+            }
+        }
+    });
+    // The reads overlap the renames from the first one on.
+    while (renames.load() == 0) {
+        std::this_thread::yield();
+    }
+    int failures = 0;
+    for (int read = 0; read < READS; ++read) {
+        if (!directory.read("Area/Up", BeneathMethod::AUTOMATIC).ok()) {
+            ++failures;
+        }
+    }
+    const long during = renames.load();
+    stop.store(true);
+    renamer.join();
+    EXPECT_EQ(failures, 0) << "of " << READS << " reads, " << during
+                           << " renames";
 }
 
 TEST(ZoneFile, TheDirectoryMustBeAnAbsolutePath) {
