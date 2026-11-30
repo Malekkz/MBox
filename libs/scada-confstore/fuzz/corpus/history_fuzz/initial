@@ -1,0 +1,1 @@
+{"format":"scada-conf-history","format_version":"1","version":"1","parent":"3","author_uid":"1000","author_name":"op.one","time_ms":"1764460900000","comment":"roll back","kind":"reload","result":"applied","after_restart":"no","not_installed":["hist"],"reports":{"io":{"elapsed_ms":"310","config_state":"1"}},"warnings":[],"origin":"initial","rollback_of":null,"last_good":"3"}

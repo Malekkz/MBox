@@ -1,0 +1,817 @@
+#include "scada/confstore/records.h"
+
+#include "codec.h"
+#include "scada/common/json_strings.h"
+#include "scada/common/result.h"
+#include "scada/common/status.h"
+#include "scada/confstore/layout.h"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace scada::confstore {
+
+namespace {
+
+using detail::BAD_RECORD;
+using detail::CORRUPT;
+using detail::Decoder;
+using detail::TOO_LARGE;
+
+constexpr std::string_view META_KIND = "scada-conf-meta";
+constexpr std::string_view APPLY_KIND = "scada-conf-apply";
+constexpr std::string_view HISTORY_KIND = "scada-conf-history";
+
+constexpr std::uint8_t MAX_CONFIG_STATE = 3;
+// The expanded file's `format_version`: decimal, 1 to this.
+constexpr std::uint64_t MAX_EXPANDED_FORMAT = 999'999;
+// The longest string any record holds: the comment.
+constexpr std::size_t LONGEST_STRING = MAX_COMMENT_BYTES;
+
+constexpr std::array<std::pair<ApplyKind, std::string_view>, 2> KIND_TEXTS = {
+    {{ApplyKind::RELOAD, "reload"}, {ApplyKind::RESTART, "restart"}}};
+
+constexpr std::array<std::pair<ApplyState, std::string_view>, 7> STATE_TEXTS = {
+    {{ApplyState::STARTED, "started"},
+     {ApplyState::REVERTING, "reverting"},
+     {ApplyState::APPLIED, "applied"},
+     {ApplyState::LATE, "late"},
+     {ApplyState::FAILED, "failed"},
+     {ApplyState::NOT_APPLIED, "not applied"},
+     {ApplyState::INCOMPLETE, "incomplete"}}};
+
+constexpr std::array<std::pair<Origin, std::string_view>, 6> ORIGIN_TEXTS = {
+    {{Origin::COMMIT, "commit"},
+     {Origin::ROLLBACK, "rollback"},
+     {Origin::SWITCH_BACK, "switch back"},
+     {Origin::UID, "uid"},
+     {Origin::FORMAT, "format"},
+     {Origin::INITIAL, "initial"}}};
+
+template <typename Enum, std::size_t N>
+std::string_view text_of(
+    const std::array<std::pair<Enum, std::string_view>, N>& texts,
+    Enum value) noexcept {
+    for (const auto& [entry, text] : texts) {
+        if (entry == value) {
+            return text;
+        }
+    }
+    return {};
+}
+
+template <typename Enum, std::size_t N>
+std::optional<Enum> value_of(
+    const std::array<std::pair<Enum, std::string_view>, N>& texts,
+    std::string_view text) noexcept {
+    for (const auto& [entry, name] : texts) {
+        if (name == text) {
+            return entry;
+        }
+    }
+    return std::nullopt;
+}
+
+// --- Checks shared by the writers and the readers -------------------------
+
+bool valid_author(const Author& author) {
+    return author.uid <= MAX_UID && detail::is_user_name(author.name);
+}
+
+bool valid_time(std::int64_t time_ms) {
+    return time_ms >= 0 && time_ms <= MAX_TIME_MS;
+}
+
+bool valid_version(VersionNumber version) {
+    return version >= 1 && version <= MAX_VERSION;
+}
+
+bool valid_optional_version(const std::optional<VersionNumber>& version) {
+    return !version.has_value() || valid_version(version.value());
+}
+
+bool valid_process_list(const std::vector<std::string>& processes) {
+    if (processes.size() > MAX_RECORD_PROCESSES) {
+        return false;
+    }
+    for (std::size_t i = 0; i < processes.size(); ++i) {
+        if (!is_process_name(processes[i]) ||
+            (i > 0 && !(processes[i - 1] < processes[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool valid_reports(const std::vector<ProcessReport>& reports) {
+    if (reports.size() > MAX_RECORD_PROCESSES) {
+        return false;
+    }
+    for (std::size_t i = 0; i < reports.size(); ++i) {
+        const ProcessReport& report = reports[i];
+        if (!is_process_name(report.process) ||
+            (i > 0 && !(reports[i - 1].process < report.process))) {
+            return false;
+        }
+        if (report.elapsed_ms.has_value() &&
+            report.elapsed_ms.value() > MAX_ELAPSED_MS) {
+            return false;
+        }
+        if (report.config_state.has_value() &&
+            report.config_state.value() > MAX_CONFIG_STATE) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool valid_checked(const std::vector<CheckedBuild>& checked) {
+    if (checked.size() > MAX_PROTOCOLS) {
+        return false;
+    }
+    for (std::size_t i = 0; i < checked.size(); ++i) {
+        if (!is_protocol_name(checked[i].protocol) ||
+            !detail::is_token_text(checked[i].build, MAX_BUILD_BYTES) ||
+            (i > 0 && !(checked[i - 1].protocol < checked[i].protocol))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool valid_warnings(const std::vector<std::string>& warnings) {
+    if (warnings.size() > MAX_WARNINGS) {
+        return false;
+    }
+    return std::ranges::all_of(warnings, [](const std::string& warning) {
+        return !warning.empty() &&
+               detail::is_free_text(warning, MAX_WARNING_BYTES);
+    });
+}
+
+bool valid_meta(const Meta& meta) {
+    const bool parent_older =
+        !meta.parent.has_value() || meta.parent.value() < meta.version;
+    return valid_version(meta.version) && valid_optional_version(meta.parent) &&
+           parent_older && valid_author(meta.author) &&
+           valid_time(meta.time_ms) &&
+           detail::is_free_text(meta.comment, MAX_COMMENT_BYTES) &&
+           detail::is_digest_text(meta.config_id) &&
+           detail::is_digest_text(meta.config_hash) &&
+           detail::parse_decimal(meta.expanded_format, MAX_EXPANDED_FORMAT)
+                   .value_or(0) != 0 &&
+           valid_checked(meta.checked);
+}
+
+// The fields of 13.4 and 13.5 that must agree with the state.
+bool valid_apply_state(const ApplyRecord& record) {
+    const bool result = is_result(record.state);
+    if (record.finished_ms.has_value() != result) {
+        return false;
+    }
+    if (record.finished_ms.has_value() &&
+        (!valid_time(record.finished_ms.value()) ||
+         record.finished_ms.value() < record.started_ms)) {
+        return false;
+    }
+    switch (record.state) {
+        case ApplyState::REVERTING:
+            return record.revert_to.has_value();
+        case ApplyState::FAILED:
+            return true;
+        case ApplyState::STARTED:
+        case ApplyState::APPLIED:
+        case ApplyState::LATE:
+        case ApplyState::NOT_APPLIED:
+        case ApplyState::INCOMPLETE:
+            return !record.revert_to.has_value();
+    }
+    return false;
+}
+
+bool valid_apply_record(const ApplyRecord& record) {
+    const bool distinct =
+        record.previous != std::optional<VersionNumber>(record.version) &&
+        record.revert_to != std::optional<VersionNumber>(record.version);
+    return valid_version(record.version) &&
+           valid_optional_version(record.previous) &&
+           valid_optional_version(record.revert_to) && distinct &&
+           valid_time(record.started_ms) && valid_apply_state(record) &&
+           valid_process_list(record.not_installed) &&
+           valid_reports(record.reports);
+}
+
+bool valid_history_entry(const HistoryEntry& entry) {
+    const bool rollback = entry.origin == Origin::ROLLBACK;
+    return valid_version(entry.version) &&
+           valid_optional_version(entry.parent) && valid_author(entry.author) &&
+           valid_time(entry.time_ms) &&
+           detail::is_free_text(entry.comment, MAX_COMMENT_BYTES) &&
+           is_result(entry.result) && valid_process_list(entry.not_installed) &&
+           valid_reports(entry.reports) && valid_warnings(entry.warnings) &&
+           entry.rollback_of.has_value() == rollback &&
+           valid_optional_version(entry.rollback_of) &&
+           valid_optional_version(entry.last_good);
+}
+
+// --- Writing ----------------------------------------------------------------
+
+std::string decimal(std::uint64_t number) {
+    return std::to_string(number);
+}
+
+std::optional<std::string> optional_decimal(
+    const std::optional<std::uint64_t>& number) {
+    if (!number.has_value()) {
+        return std::nullopt;
+    }
+    return decimal(number.value());
+}
+
+std::string_view yes_no(bool value) noexcept {
+    return value ? "yes" : "no";
+}
+
+void write_author(json::Writer& writer, const Author& author) {
+    detail::write_field(writer, "author_uid", decimal(author.uid));
+    detail::write_field(writer, "author_name", author.name);
+}
+
+void write_list(json::Writer& writer, std::string_view name,
+                const std::vector<std::string>& items) {
+    writer.key(name);
+    writer.begin_array();
+    for (const std::string& item : items) {
+        writer.string(item);
+    }
+    writer.end_array();
+}
+
+void write_reports(json::Writer& writer,
+                   const std::vector<ProcessReport>& reports, bool lines) {
+    writer.key("reports");
+    writer.begin_object(lines);
+    for (const ProcessReport& report : reports) {
+        writer.key(report.process);
+        writer.begin_object();
+        detail::write_optional(writer, "elapsed_ms",
+                               optional_decimal(report.elapsed_ms));
+        std::optional<std::uint64_t> state;
+        if (report.config_state.has_value()) {
+            state = report.config_state.value();
+        }
+        detail::write_optional(writer, "config_state", optional_decimal(state));
+        writer.end_object();
+    }
+    writer.end_object();
+}
+
+Result<std::string> finish(json::Writer& writer) {
+    Result<std::string> text = writer.finish();
+    if (!text.ok()) {
+        return BAD_RECORD;
+    }
+    return text;
+}
+
+// --- Reading ----------------------------------------------------------------
+
+// Each reader fills its record from the decoder and leaves the checks to
+// the `valid_*` functions the writers use, so that both agree.
+
+Status read_version(Decoder& decoder, std::string_view name,
+                    VersionNumber& out) {
+    const Result<std::string> text = decoder.field(name);
+    if (!text.ok()) {
+        return text.status();
+    }
+    const std::optional<VersionNumber> number =
+        parse_version_number(text.value());
+    if (!number.has_value()) {
+        return CORRUPT;
+    }
+    out = number.value();
+    return {};
+}
+
+Status read_optional_version(Decoder& decoder, std::string_view name,
+                             std::optional<VersionNumber>& out) {
+    const Result<std::optional<std::string>> text =
+        decoder.optional_field(name);
+    if (!text.ok()) {
+        return text.status();
+    }
+    out.reset();
+    const std::optional<std::string>& found = text.value();
+    if (!found.has_value()) {
+        return {};
+    }
+    const std::optional<VersionNumber> number =
+        parse_version_number(found.value());
+    if (!number.has_value()) {
+        return CORRUPT;
+    }
+    out = number;
+    return {};
+}
+
+Status read_time(Decoder& decoder, std::string_view name, std::int64_t& out) {
+    const Result<std::string> text = decoder.field(name);
+    if (!text.ok()) {
+        return text.status();
+    }
+    const std::optional<std::uint64_t> number = detail::parse_decimal(
+        text.value(), static_cast<std::uint64_t>(MAX_TIME_MS));
+    if (!number.has_value()) {
+        return CORRUPT;
+    }
+    out = static_cast<std::int64_t>(number.value());
+    return {};
+}
+
+Status read_optional_time(Decoder& decoder, std::string_view name,
+                          std::optional<std::int64_t>& out) {
+    const Result<std::optional<std::string>> text =
+        decoder.optional_field(name);
+    if (!text.ok()) {
+        return text.status();
+    }
+    out.reset();
+    const std::optional<std::string>& found = text.value();
+    if (!found.has_value()) {
+        return {};
+    }
+    const std::optional<std::uint64_t> number = detail::parse_decimal(
+        found.value(), static_cast<std::uint64_t>(MAX_TIME_MS));
+    if (!number.has_value()) {
+        return CORRUPT;
+    }
+    out = static_cast<std::int64_t>(number.value());
+    return {};
+}
+
+Status read_text(Decoder& decoder, std::string_view name, std::string& out) {
+    Result<std::string> text = decoder.field(name);
+    if (!text.ok()) {
+        return text.status();
+    }
+    out = std::move(text).value();
+    return {};
+}
+
+Status read_author(Decoder& decoder, Author& out) {
+    const Result<std::string> uid = decoder.field("author_uid");
+    if (!uid.ok()) {
+        return uid.status();
+    }
+    const std::optional<std::uint64_t> number =
+        detail::parse_decimal(uid.value(), MAX_UID);
+    if (!number.has_value()) {
+        return CORRUPT;
+    }
+    out.uid = static_cast<std::uint32_t>(number.value());
+    return read_text(decoder, "author_name", out.name);
+}
+
+template <typename Enum, std::size_t N>
+Status read_enum(Decoder& decoder, std::string_view name,
+                 const std::array<std::pair<Enum, std::string_view>, N>& texts,
+                 Enum& out) {
+    const Result<std::string> text = decoder.field(name);
+    if (!text.ok()) {
+        return text.status();
+    }
+    const std::optional<Enum> value = value_of(texts, text.value());
+    if (!value.has_value()) {
+        return CORRUPT;
+    }
+    out = value.value();
+    return {};
+}
+
+Status read_yes_no(Decoder& decoder, std::string_view name, bool& out) {
+    const Result<std::string> text = decoder.field(name);
+    if (!text.ok()) {
+        return text.status();
+    }
+    if (text.value() != "yes" && text.value() != "no") {
+        return CORRUPT;
+    }
+    out = text.value() == "yes";
+    return {};
+}
+
+Status read_list(Decoder& decoder, std::string_view name, std::size_t max_items,
+                 std::vector<std::string>& out) {
+    if (const Status status = decoder.key(name); !status.ok()) {
+        return status;
+    }
+    if (const Status status = decoder.begin_array(); !status.ok()) {
+        return status;
+    }
+    out.clear();
+    while (true) {
+        Result<std::optional<std::string>> item = decoder.next_string();
+        if (!item.ok()) {
+            return item.status();
+        }
+        std::optional<std::string>& found = item.value();
+        if (!found.has_value()) {
+            return {};
+        }
+        if (out.size() == max_items) {
+            return CORRUPT;
+        }
+        out.push_back(std::move(found.value()));
+    }
+}
+
+Status read_report(Decoder& decoder, ProcessReport& report) {
+    if (const Status status = decoder.begin_object(); !status.ok()) {
+        return status;
+    }
+    const Result<std::optional<std::string>> elapsed =
+        decoder.optional_field("elapsed_ms");
+    if (!elapsed.ok()) {
+        return elapsed.status();
+    }
+    if (const std::optional<std::string>& found = elapsed.value();
+        found.has_value()) {
+        report.elapsed_ms =
+            detail::parse_decimal(found.value(), MAX_ELAPSED_MS);
+        if (!report.elapsed_ms.has_value()) {
+            return CORRUPT;
+        }
+    }
+    const Result<std::optional<std::string>> state =
+        decoder.optional_field("config_state");
+    if (!state.ok()) {
+        return state.status();
+    }
+    if (const std::optional<std::string>& found = state.value();
+        found.has_value()) {
+        const std::optional<std::uint64_t> number =
+            detail::parse_decimal(found.value(), MAX_CONFIG_STATE);
+        if (!number.has_value()) {
+            return CORRUPT;
+        }
+        report.config_state = static_cast<std::uint8_t>(number.value());
+    }
+    return decoder.end_object();
+}
+
+Status read_reports(Decoder& decoder, std::vector<ProcessReport>& out) {
+    if (const Status status = decoder.key("reports"); !status.ok()) {
+        return status;
+    }
+    if (const Status status = decoder.begin_object(); !status.ok()) {
+        return status;
+    }
+    out.clear();
+    while (true) {
+        Result<std::optional<std::string>> process = decoder.next_key();
+        if (!process.ok()) {
+            return process.status();
+        }
+        std::optional<std::string>& found = process.value();
+        if (!found.has_value()) {
+            return {};
+        }
+        if (out.size() == MAX_RECORD_PROCESSES) {
+            return CORRUPT;
+        }
+        ProcessReport report;
+        report.process = std::move(found.value());
+        if (const Status status = read_report(decoder, report); !status.ok()) {
+            return status;
+        }
+        out.push_back(std::move(report));
+    }
+}
+
+Status read_checked(Decoder& decoder, std::vector<CheckedBuild>& out) {
+    if (const Status status = decoder.key("checked"); !status.ok()) {
+        return status;
+    }
+    if (const Status status = decoder.begin_object(); !status.ok()) {
+        return status;
+    }
+    out.clear();
+    while (true) {
+        Result<std::optional<std::string>> protocol = decoder.next_key();
+        if (!protocol.ok()) {
+            return protocol.status();
+        }
+        std::optional<std::string>& found = protocol.value();
+        if (!found.has_value()) {
+            return {};
+        }
+        if (out.size() == MAX_PROTOCOLS) {
+            return CORRUPT;
+        }
+        CheckedBuild entry;
+        entry.protocol = std::move(found.value());
+        // The build is the value of the key just read.
+        Result<std::string> build = decoder.string_value();
+        if (!build.ok()) {
+            return build.status();
+        }
+        entry.build = std::move(build).value();
+        out.push_back(std::move(entry));
+    }
+}
+
+// Reads the object of `kind` with `fields`, then checks it with `valid`.
+template <typename Record, typename Fields, typename Valid>
+Result<Record> read_record(std::string_view text, std::size_t max_bytes,
+                           std::string_view kind, Fields fields, Valid valid) {
+    if (text.size() > max_bytes) {
+        return TOO_LARGE;
+    }
+    Decoder decoder(text, LONGEST_STRING);
+    Record record;
+    Status status = decoder.begin_object();
+    if (status.ok()) {
+        status = decoder.header(kind);
+    }
+    if (status.ok()) {
+        status = fields(decoder, record);
+    }
+    if (status.ok()) {
+        status = decoder.end_object();
+    }
+    if (status.ok()) {
+        status = decoder.end();
+    }
+    if (!status.ok()) {
+        return status;
+    }
+    if (!valid(record)) {
+        return CORRUPT;
+    }
+    return record;
+}
+
+Status meta_fields(Decoder& decoder, Meta& meta) {
+    Status status = read_version(decoder, "version", meta.version);
+    if (status.ok()) {
+        status = read_optional_version(decoder, "parent", meta.parent);
+    }
+    if (status.ok()) {
+        status = read_author(decoder, meta.author);
+    }
+    if (status.ok()) {
+        status = read_time(decoder, "time_ms", meta.time_ms);
+    }
+    if (status.ok()) {
+        status = read_text(decoder, "comment", meta.comment);
+    }
+    if (status.ok()) {
+        status = read_text(decoder, "config_id", meta.config_id);
+    }
+    if (status.ok()) {
+        status = read_text(decoder, "config_hash", meta.config_hash);
+    }
+    if (status.ok()) {
+        status = read_text(decoder, "expanded_format", meta.expanded_format);
+    }
+    if (status.ok()) {
+        status = read_checked(decoder, meta.checked);
+    }
+    return status;
+}
+
+Status apply_fields(Decoder& decoder, ApplyRecord& record) {
+    Status status = read_version(decoder, "version", record.version);
+    if (status.ok()) {
+        status = read_optional_version(decoder, "previous", record.previous);
+    }
+    if (status.ok()) {
+        status = read_enum(decoder, "kind", KIND_TEXTS, record.kind);
+    }
+    if (status.ok()) {
+        status = read_list(decoder, "not_installed", MAX_RECORD_PROCESSES,
+                           record.not_installed);
+    }
+    if (status.ok()) {
+        status = read_enum(decoder, "state", STATE_TEXTS, record.state);
+    }
+    if (status.ok()) {
+        status = read_time(decoder, "started_ms", record.started_ms);
+    }
+    if (status.ok()) {
+        status = read_optional_time(decoder, "finished_ms", record.finished_ms);
+    }
+    if (status.ok()) {
+        status = read_optional_version(decoder, "revert_to", record.revert_to);
+    }
+    if (status.ok()) {
+        status = read_yes_no(decoder, "after_restart", record.after_restart);
+    }
+    if (status.ok()) {
+        status = read_reports(decoder, record.reports);
+    }
+    return status;
+}
+
+Status history_fields(Decoder& decoder, HistoryEntry& entry) {
+    Status status = read_version(decoder, "version", entry.version);
+    if (status.ok()) {
+        status = read_optional_version(decoder, "parent", entry.parent);
+    }
+    if (status.ok()) {
+        status = read_author(decoder, entry.author);
+    }
+    if (status.ok()) {
+        status = read_time(decoder, "time_ms", entry.time_ms);
+    }
+    if (status.ok()) {
+        status = read_text(decoder, "comment", entry.comment);
+    }
+    if (status.ok()) {
+        status = read_enum(decoder, "kind", KIND_TEXTS, entry.kind);
+    }
+    if (status.ok()) {
+        status = read_enum(decoder, "result", STATE_TEXTS, entry.result);
+    }
+    if (status.ok()) {
+        status = read_yes_no(decoder, "after_restart", entry.after_restart);
+    }
+    if (status.ok()) {
+        status = read_list(decoder, "not_installed", MAX_RECORD_PROCESSES,
+                           entry.not_installed);
+    }
+    if (status.ok()) {
+        status = read_reports(decoder, entry.reports);
+    }
+    if (status.ok()) {
+        status = read_list(decoder, "warnings", MAX_WARNINGS, entry.warnings);
+    }
+    if (status.ok()) {
+        status = read_enum(decoder, "origin", ORIGIN_TEXTS, entry.origin);
+    }
+    if (status.ok()) {
+        status =
+            read_optional_version(decoder, "rollback_of", entry.rollback_of);
+    }
+    if (status.ok()) {
+        status = read_optional_version(decoder, "last_good", entry.last_good);
+    }
+    return status;
+}
+
+}  // namespace
+
+bool is_result(ApplyState state) noexcept {
+    return state != ApplyState::STARTED && state != ApplyState::REVERTING;
+}
+
+std::string_view to_text(ApplyKind kind) noexcept {
+    return text_of(KIND_TEXTS, kind);
+}
+
+std::string_view to_text(ApplyState state) noexcept {
+    return text_of(STATE_TEXTS, state);
+}
+
+std::string_view to_text(Origin origin) noexcept {
+    return text_of(ORIGIN_TEXTS, origin);
+}
+
+Result<std::string> write_meta(const Meta& meta) {
+    if (!valid_meta(meta)) {
+        return BAD_RECORD;
+    }
+    json::Writer writer;
+    writer.begin_object(true);
+    detail::write_header(writer, META_KIND);
+    detail::write_field(writer, "version", decimal(meta.version));
+    detail::write_optional(writer, "parent", optional_decimal(meta.parent));
+    write_author(writer, meta.author);
+    detail::write_field(writer, "time_ms",
+                        decimal(static_cast<std::uint64_t>(meta.time_ms)));
+    detail::write_field(writer, "comment", meta.comment);
+    detail::write_field(writer, "config_id", meta.config_id);
+    detail::write_field(writer, "config_hash", meta.config_hash);
+    detail::write_field(writer, "expanded_format", meta.expanded_format);
+    writer.key("checked");
+    writer.begin_object(true);
+    for (const CheckedBuild& entry : meta.checked) {
+        detail::write_field(writer, entry.protocol, entry.build);
+    }
+    writer.end_object();
+    writer.end_object();
+    return finish(writer);
+}
+
+Result<std::string> write_apply_record(const ApplyRecord& record) {
+    if (!valid_apply_record(record)) {
+        return BAD_RECORD;
+    }
+    json::Writer writer;
+    writer.begin_object(true);
+    detail::write_header(writer, APPLY_KIND);
+    detail::write_field(writer, "version", decimal(record.version));
+    detail::write_optional(writer, "previous",
+                           optional_decimal(record.previous));
+    detail::write_field(writer, "kind", to_text(record.kind));
+    write_list(writer, "not_installed", record.not_installed);
+    detail::write_field(writer, "state", to_text(record.state));
+    detail::write_field(writer, "started_ms",
+                        decimal(static_cast<std::uint64_t>(record.started_ms)));
+    std::optional<std::uint64_t> finished;
+    if (record.finished_ms.has_value()) {
+        finished = static_cast<std::uint64_t>(record.finished_ms.value());
+    }
+    detail::write_optional(writer, "finished_ms", optional_decimal(finished));
+    detail::write_optional(writer, "revert_to",
+                           optional_decimal(record.revert_to));
+    detail::write_field(writer, "after_restart", yes_no(record.after_restart));
+    write_reports(writer, record.reports, true);
+    writer.end_object();
+    return finish(writer);
+}
+
+Result<std::string> write_history_entry(const HistoryEntry& entry) {
+    if (!valid_history_entry(entry)) {
+        return BAD_RECORD;
+    }
+    json::Writer writer;
+    writer.begin_object();
+    detail::write_header(writer, HISTORY_KIND);
+    detail::write_field(writer, "version", decimal(entry.version));
+    detail::write_optional(writer, "parent", optional_decimal(entry.parent));
+    write_author(writer, entry.author);
+    detail::write_field(writer, "time_ms",
+                        decimal(static_cast<std::uint64_t>(entry.time_ms)));
+    detail::write_field(writer, "comment", entry.comment);
+    detail::write_field(writer, "kind", to_text(entry.kind));
+    detail::write_field(writer, "result", to_text(entry.result));
+    detail::write_field(writer, "after_restart", yes_no(entry.after_restart));
+    write_list(writer, "not_installed", entry.not_installed);
+    write_reports(writer, entry.reports, false);
+    write_list(writer, "warnings", entry.warnings);
+    detail::write_field(writer, "origin", to_text(entry.origin));
+    detail::write_optional(writer, "rollback_of",
+                           optional_decimal(entry.rollback_of));
+    detail::write_optional(writer, "last_good",
+                           optional_decimal(entry.last_good));
+    writer.end_object();
+    Result<std::string> text = finish(writer);
+    if (text.ok() && text.value().size() > MAX_HISTORY_ENTRY_BYTES) {
+        return BAD_RECORD;
+    }
+    return text;
+}
+
+Result<Meta> read_meta(std::string_view text) {
+    return read_record<Meta>(text, MAX_META_BYTES, META_KIND, meta_fields,
+                             valid_meta);
+}
+
+Result<ApplyRecord> read_apply_record(std::string_view text) {
+    return read_record<ApplyRecord>(text, MAX_APPLY_BYTES, APPLY_KIND,
+                                    apply_fields, valid_apply_record);
+}
+
+Result<History> read_history(std::string_view text) {
+    if (text.size() > MAX_HISTORY_BYTES) {
+        return TOO_LARGE;
+    }
+    History history;
+    std::size_t start = 0;
+    while (start < text.size()) {
+        const std::size_t end = text.find('\n', start);
+        if (end == std::string_view::npos) {
+            history.torn_tail = true;
+            break;
+        }
+        // The line with its line break, as the writer wrote it.
+        const std::string_view line = text.substr(start, end + 1 - start);
+        Result<HistoryEntry> entry = read_record<HistoryEntry>(
+            line, MAX_HISTORY_ENTRY_BYTES, HISTORY_KIND, history_fields,
+            valid_history_entry);
+        if (!entry.ok()) {
+            // A line of another format version is UNSUPPORTED; any other
+            // refusal of a complete line, its size included, is a file
+            // outside the format.
+            if (entry.status().code() == StatusCode::UNSUPPORTED) {
+                return entry.status();
+            }
+            return CORRUPT;
+        }
+        history.entries.push_back(std::move(entry).value());
+        start = end + 1;
+        history.complete_bytes = start;
+    }
+    return history;
+}
+
+}  // namespace scada::confstore

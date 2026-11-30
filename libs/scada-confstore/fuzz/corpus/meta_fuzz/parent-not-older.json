@@ -1,0 +1,14 @@
+{
+"format":"scada-conf-meta",
+"format_version":"1",
+"version":"3",
+"parent":"3",
+"author_uid":"0",
+"author_name":"root",
+"time_ms":"1764460800000",
+"comment":"new meter \u00e9 \"x\"",
+"config_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+"config_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+"expanded_format":"1",
+"checked":{}
+}
