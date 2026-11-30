@@ -1,6 +1,7 @@
 scada_add_test(scada-conf-unit-test KIND unit
   SOURCES
     config_eval_test.cpp
+    defaults_test.cpp
     diagnostic_test.cpp
     expand_test.cpp
     merged_points_test.cpp

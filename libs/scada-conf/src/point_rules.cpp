@@ -5,6 +5,7 @@
 #include "point_rules.h"
 
 #include "name_pattern.h"
+#include "scada/conf/defaults.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
 #include "scada/conf/node.h"
@@ -50,13 +51,24 @@ constexpr std::uint16_t CF_KEEP_LAST_NO_MAX_AGE = 640;
 
 // 4.6: the poll groups of a channel that gives none, and their periods.
 constexpr std::array<std::pair<std::string_view, std::uint64_t>, 3>
-    DEFAULT_PERIODS_MS = {{{"fast", 200}, {"normal", 1000}, {"slow", 10000}}};
+    DEFAULT_PERIODS_MS = {{
+        {defaults::POLL_GROUPS[0].name,
+         static_cast<std::uint64_t>(defaults::POLL_GROUPS[0].period_ns /
+                                    defaults::MILLISECOND)},
+        {defaults::POLL_GROUPS[1].name,
+         static_cast<std::uint64_t>(defaults::POLL_GROUPS[1].period_ns /
+                                    defaults::MILLISECOND)},
+        {defaults::POLL_GROUPS[2].name,
+         static_cast<std::uint64_t>(defaults::POLL_GROUPS[2].period_ns /
+                                    defaults::MILLISECOND)},
+    }};
 
 // 4.7: a point without `poll_group` is in `normal`.
-constexpr std::string_view DEFAULT_GROUP = "normal";
+constexpr std::string_view DEFAULT_GROUP = defaults::POLL_GROUP;
 
 // 4.7: the default `max_age` is this many poll group periods.
-constexpr std::uint64_t MAX_AGE_PERIODS = 3;
+constexpr std::uint64_t MAX_AGE_PERIODS =
+    static_cast<std::uint64_t>(defaults::MAX_AGE_PERIODS);
 
 // The keys a `wo` point must not have (CF-614).
 constexpr std::array<std::string_view, 3> READ_KEYS = {"poll_group", "alarms",

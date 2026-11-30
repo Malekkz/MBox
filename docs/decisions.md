@@ -3772,6 +3772,23 @@ Consequences:
 - After the review of PR 229, `command_core_test.cpp` also: a SELECT whose OK is refused, or dropped at its expiry, ends its selection, logged; one posted on a retry keeps it; a lost OK ends no later selection; a SELECT on a CONNECTING device makes none; `command_check_test.cpp`: COMM_FAIL at check 8 for a SELECT, and a DIRECT still passes.
 - Process tests (`driver_command_integration_test.cpp`): a SELECT then its OPERATE writes once and a second OPERATE is NOT_SELECTED; a selection ends at its timeout, logged, and its OPERATE writes nothing; a change of the mode tag and back ends it.
 
+## D-185: One table of the configuration defaults (slice 8a-1)
+Date: 2026-11-30
+Phase / issue: 2, #104
+Status: proposed (built to the lead's ruling Q2(a) on slice 8a).
+
+Context: the configuration schemas contract (4.1, 4.6, 4.7, 4.10, 7.2, A.1) gives each key its default once, and both `scada-conf`'s validation and the drivers apply them: validation to check a tree (a point's default `max_age` against its poll group, CF-640 and others), the driver to run it. Until now each kept its own copy: the validator inline in four files, the driver in `failure.h` and `compiled.h`. Two copies of one number can drift apart, and a tree validated with one default would then run with another. The slice 8a compile step adds a third reader.
+
+Decision:
+- **One header-only table**, `scada/conf/defaults.h` in libscada-conf, namespace `scada::conf::defaults`: constants only, so including it adds no code and no link dependency to a driver (the parser, the validator and the expansion stay out of `scada-drv-*`; slice 8a's link test checks that). Durations are in nanoseconds; the fail-safe repeats are kept in the text form the expanded file carries (13.3, D-192).
+- **What it holds**: the channel keys (`poll_groups` fast 200 ms/1, normal 1 s/2, slow 10 s/3; `reconnect` 1 s to 30 s; `lost_after_timeouts` 3; `max_pending_writes` 16; `connect_timeout` 3 s; `min_request_interval` and `min_write_interval` 0 s; `enabled` true), the device keys (`timeout` 1 s, `write_timeout_per_value` 0 s, `retries` 2, `busy_retries` 3, `demote_after` 3, `backoff` 10 s, `backoff_max` 300 s, `startup_grace` 0 s), the point keys (`poll_group` normal, `max_age` 3 periods, the `nvm` `write_limits` 1 h and 10 a day), the output keys (`select_timeout` 30 s, `feedback.timeout` 10 s, `failsafe_retry` 5s, `failsafe_max_refusals` 3), and `limits.max_devices_per_channel` 247 and the Modbus port 502, which only the validator reads. `write_timeout` defaults to the device's `timeout`, and `keepalive` and `idle_timeout` to the template's, so neither has a number in the table.
+- **The readers switched to it**: the validator's `channel_rules.cpp` (devices per channel, port), `modbus_rules.cpp` (poll groups, default group, `backoff_max`), `point_rules.cpp` (poll groups, default group, `max_age` periods) and `output_rules.h` (the fail-safe repeats); the driver's `failure.h` (`timeout`, `backoff`, `backoff_max` and the other failure keys) and `compiled.h` (`reconnect`, `lost_after_timeouts`, `connect_timeout`, `max_pending_writes`, pacing, `enabled`, `select_timeout`). Each keeps its local name, now defined from the table, so no rule changes.
+- **A test pins each value** to the number in the contract's text (`Defaults.*` in `scada-conf-unit-test`): a change to the table or to the contract is seen there.
+
+Reason: the lead's ruling (option a): one public table in libscada-conf that the validator and the drivers both read, rather than a copy in the driver kept equal by a test.
+
+Consequences: no behaviour changes; every existing validation and driver test passes unchanged. The compile step of slice 8a takes each default it applies from here, and its corpus tests check each defaulted field against this table.
+
 ## D-190: The libraries of #102, and scada-tagd never links libscada-conf
 Date: 2026-11-29
 Phase / issue: 2, #102 (P2-05)

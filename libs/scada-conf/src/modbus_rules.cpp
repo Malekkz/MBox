@@ -4,6 +4,7 @@
 #include "modbus_rules.h"
 
 #include "point_types.h"
+#include "scada/conf/defaults.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
 #include "scada/conf/node.h"
@@ -73,11 +74,22 @@ constexpr std::uint64_t MAX_UNIT = 255;
 
 // 4.6: the poll groups of a channel that gives none, and their periods.
 constexpr std::array<std::pair<std::string_view, std::uint64_t>, 3>
-    DEFAULT_PERIODS_MS = {{{"fast", 200}, {"normal", 1000}, {"slow", 10000}}};
-constexpr std::string_view DEFAULT_GROUP = "normal";
+    DEFAULT_PERIODS_MS = {{
+        {defaults::POLL_GROUPS[0].name,
+         static_cast<std::uint64_t>(defaults::POLL_GROUPS[0].period_ns /
+                                    defaults::MILLISECOND)},
+        {defaults::POLL_GROUPS[1].name,
+         static_cast<std::uint64_t>(defaults::POLL_GROUPS[1].period_ns /
+                                    defaults::MILLISECOND)},
+        {defaults::POLL_GROUPS[2].name,
+         static_cast<std::uint64_t>(defaults::POLL_GROUPS[2].period_ns /
+                                    defaults::MILLISECOND)},
+    }};
+constexpr std::string_view DEFAULT_GROUP = defaults::POLL_GROUP;
 
 // 4.6: the default `backoff_max`.
-constexpr std::uint64_t DEFAULT_BACKOFF_MAX_MS = 300'000;
+constexpr std::uint64_t DEFAULT_BACKOFF_MAX_MS = static_cast<std::uint64_t>(
+    defaults::BACKOFF_MAX_NS / defaults::MILLISECOND);
 
 // The four tables of A.2, in the order of their read functions' names.
 enum class Table : std::uint8_t { COIL, DISCRETE, INPUT, HOLDING };
