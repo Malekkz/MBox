@@ -38,7 +38,7 @@ constexpr std::string_view LOCK_KIND = "scada-conf-lock";
 constexpr std::int64_t RETRY_NS = 10'000'000;
 // The holder's record is a few dozen bytes.
 constexpr std::size_t MAX_LOCK_FILE_BYTES = 4096;
-constexpr mode_t LOCK_MODE = 0640;
+constexpr mode_t LOCK_MODE = 0600;
 constexpr std::int64_t NS_PER_MS = 1'000'000;
 
 void pause_ns(std::int64_t nanoseconds) noexcept {

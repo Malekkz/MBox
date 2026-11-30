@@ -68,10 +68,8 @@ TEST_F(LockTest, TheHolderIsRecorded) {
     const Result<StoreLock> lock =
         StoreLock::acquire(store(), "scadactl config commit", milliseconds(0));
     ASSERT_TRUE(lock.ok());
-    EXPECT_EQ(
-        fs::status(lock_path()).permissions() & fs::perms::all,
-        fs::perms::owner_read | fs::perms::owner_write | fs::perms::group_read)
-        << "with a umask of 022 or 027";
+    EXPECT_EQ(fs::status(lock_path()).permissions() & fs::perms::all,
+              fs::perms::owner_read | fs::perms::owner_write);
     const Result<LockHolder> holder = read_lock_holder(store());
     ASSERT_TRUE(holder.ok());
     EXPECT_EQ(holder.value().pid, ::getpid());

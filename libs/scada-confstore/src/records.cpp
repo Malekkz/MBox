@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace scada::confstore {
@@ -28,6 +29,8 @@ using detail::TOO_LARGE;
 constexpr std::string_view META_KIND = "scada-conf-meta";
 constexpr std::string_view APPLY_KIND = "scada-conf-apply";
 constexpr std::string_view HISTORY_KIND = "scada-conf-history";
+constexpr std::string_view STARTED_ENTRY = "started";
+constexpr std::string_view RESULT_ENTRY = "result";
 
 constexpr std::uint8_t MAX_CONFIG_STATE = 3;
 // The expanded file's `format_version`: decimal, 1 to this.
@@ -47,10 +50,9 @@ constexpr std::array<std::pair<ApplyState, std::string_view>, 7> STATE_TEXTS = {
      {ApplyState::NOT_APPLIED, "not applied"},
      {ApplyState::INCOMPLETE, "incomplete"}}};
 
-constexpr std::array<std::pair<Origin, std::string_view>, 6> ORIGIN_TEXTS = {
+constexpr std::array<std::pair<Origin, std::string_view>, 5> ORIGIN_TEXTS = {
     {{Origin::COMMIT, "commit"},
      {Origin::ROLLBACK, "rollback"},
-     {Origin::SWITCH_BACK, "switch back"},
      {Origin::UID, "uid"},
      {Origin::FORMAT, "format"},
      {Origin::INITIAL, "initial"}}};
@@ -208,17 +210,39 @@ bool valid_apply_record(const ApplyRecord& record) {
            valid_reports(record.reports);
 }
 
-bool valid_history_entry(const HistoryEntry& entry) {
+bool valid_started(const StartedEntry& entry) {
     const bool rollback = entry.origin == Origin::ROLLBACK;
+    const bool parent_older =
+        !entry.parent.has_value() || entry.parent.value() < entry.version;
     return valid_version(entry.version) &&
-           valid_optional_version(entry.parent) && valid_author(entry.author) &&
-           valid_time(entry.time_ms) &&
+           valid_optional_version(entry.parent) && parent_older &&
+           valid_author(entry.author) && valid_time(entry.time_ms) &&
            detail::is_free_text(entry.comment, MAX_COMMENT_BYTES) &&
-           is_result(entry.result) && valid_process_list(entry.not_installed) &&
-           valid_reports(entry.reports) && valid_warnings(entry.warnings) &&
+           valid_process_list(entry.not_installed) &&
+           valid_warnings(entry.warnings) &&
            entry.rollback_of.has_value() == rollback &&
-           valid_optional_version(entry.rollback_of) &&
+           valid_optional_version(entry.rollback_of);
+}
+
+bool valid_result(const ResultEntry& entry) {
+    const bool switched_back = entry.switched_back_to.has_value();
+    return valid_version(entry.version) && valid_time(entry.time_ms) &&
+           is_result(entry.result) && valid_reports(entry.reports) &&
+           (!switched_back || entry.result == ApplyState::FAILED) &&
+           valid_optional_version(entry.switched_back_to) &&
+           entry.switched_back_to !=
+               std::optional<VersionNumber>(entry.version) &&
            valid_optional_version(entry.last_good);
+}
+
+bool valid_history_entry(const HistoryEntry& entry) {
+    if (const auto* started = std::get_if<StartedEntry>(&entry)) {
+        return valid_started(*started);
+    }
+    if (const auto* result = std::get_if<ResultEntry>(&entry)) {
+        return valid_result(*result);
+    }
+    return false;
 }
 
 // --- Writing ----------------------------------------------------------------
@@ -279,6 +303,36 @@ Result<std::string> finish(json::Writer& writer) {
         return BAD_RECORD;
     }
     return text;
+}
+
+void write_started(json::Writer& writer, const StartedEntry& entry) {
+    detail::write_field(writer, "entry", STARTED_ENTRY);
+    detail::write_field(writer, "version", decimal(entry.version));
+    detail::write_optional(writer, "parent", optional_decimal(entry.parent));
+    write_author(writer, entry.author);
+    detail::write_field(writer, "time_ms",
+                        decimal(static_cast<std::uint64_t>(entry.time_ms)));
+    detail::write_field(writer, "comment", entry.comment);
+    detail::write_field(writer, "kind", to_text(entry.kind));
+    write_list(writer, "not_installed", entry.not_installed);
+    write_list(writer, "warnings", entry.warnings);
+    detail::write_field(writer, "origin", to_text(entry.origin));
+    detail::write_optional(writer, "rollback_of",
+                           optional_decimal(entry.rollback_of));
+}
+
+void write_result(json::Writer& writer, const ResultEntry& entry) {
+    detail::write_field(writer, "entry", RESULT_ENTRY);
+    detail::write_field(writer, "version", decimal(entry.version));
+    detail::write_field(writer, "time_ms",
+                        decimal(static_cast<std::uint64_t>(entry.time_ms)));
+    detail::write_field(writer, "result", to_text(entry.result));
+    detail::write_field(writer, "after_restart", yes_no(entry.after_restart));
+    write_reports(writer, entry.reports, false);
+    detail::write_optional(writer, "switched_back_to",
+                           optional_decimal(entry.switched_back_to));
+    detail::write_optional(writer, "last_good",
+                           optional_decimal(entry.last_good));
 }
 
 // --- Reading ----------------------------------------------------------------
@@ -621,7 +675,7 @@ Status apply_fields(Decoder& decoder, ApplyRecord& record) {
     return status;
 }
 
-Status history_fields(Decoder& decoder, HistoryEntry& entry) {
+Status started_fields(Decoder& decoder, StartedEntry& entry) {
     Status status = read_version(decoder, "version", entry.version);
     if (status.ok()) {
         status = read_optional_version(decoder, "parent", entry.parent);
@@ -639,17 +693,8 @@ Status history_fields(Decoder& decoder, HistoryEntry& entry) {
         status = read_enum(decoder, "kind", KIND_TEXTS, entry.kind);
     }
     if (status.ok()) {
-        status = read_enum(decoder, "result", STATE_TEXTS, entry.result);
-    }
-    if (status.ok()) {
-        status = read_yes_no(decoder, "after_restart", entry.after_restart);
-    }
-    if (status.ok()) {
         status = read_list(decoder, "not_installed", MAX_RECORD_PROCESSES,
                            entry.not_installed);
-    }
-    if (status.ok()) {
-        status = read_reports(decoder, entry.reports);
     }
     if (status.ok()) {
         status = read_list(decoder, "warnings", MAX_WARNINGS, entry.warnings);
@@ -661,10 +706,46 @@ Status history_fields(Decoder& decoder, HistoryEntry& entry) {
         status =
             read_optional_version(decoder, "rollback_of", entry.rollback_of);
     }
+    return status;
+}
+
+Status result_fields(Decoder& decoder, ResultEntry& entry) {
+    Status status = read_version(decoder, "version", entry.version);
+    if (status.ok()) {
+        status = read_time(decoder, "time_ms", entry.time_ms);
+    }
+    if (status.ok()) {
+        status = read_enum(decoder, "result", STATE_TEXTS, entry.result);
+    }
+    if (status.ok()) {
+        status = read_yes_no(decoder, "after_restart", entry.after_restart);
+    }
+    if (status.ok()) {
+        status = read_reports(decoder, entry.reports);
+    }
+    if (status.ok()) {
+        status = read_optional_version(decoder, "switched_back_to",
+                                       entry.switched_back_to);
+    }
     if (status.ok()) {
         status = read_optional_version(decoder, "last_good", entry.last_good);
     }
     return status;
+}
+
+// The `entry` field names which of the two follows.
+Status history_fields(Decoder& decoder, HistoryEntry& entry) {
+    const Result<std::string> which = decoder.field("entry");
+    if (!which.ok()) {
+        return which.status();
+    }
+    if (which.value() == STARTED_ENTRY) {
+        return started_fields(decoder, entry.emplace<StartedEntry>());
+    }
+    if (which.value() == RESULT_ENTRY) {
+        return result_fields(decoder, entry.emplace<ResultEntry>());
+    }
+    return CORRUPT;
 }
 
 }  // namespace
@@ -746,29 +827,15 @@ Result<std::string> write_history_entry(const HistoryEntry& entry) {
     json::Writer writer;
     writer.begin_object();
     detail::write_header(writer, HISTORY_KIND);
-    detail::write_field(writer, "version", decimal(entry.version));
-    detail::write_optional(writer, "parent", optional_decimal(entry.parent));
-    write_author(writer, entry.author);
-    detail::write_field(writer, "time_ms",
-                        decimal(static_cast<std::uint64_t>(entry.time_ms)));
-    detail::write_field(writer, "comment", entry.comment);
-    detail::write_field(writer, "kind", to_text(entry.kind));
-    detail::write_field(writer, "result", to_text(entry.result));
-    detail::write_field(writer, "after_restart", yes_no(entry.after_restart));
-    write_list(writer, "not_installed", entry.not_installed);
-    write_reports(writer, entry.reports, false);
-    write_list(writer, "warnings", entry.warnings);
-    detail::write_field(writer, "origin", to_text(entry.origin));
-    detail::write_optional(writer, "rollback_of",
-                           optional_decimal(entry.rollback_of));
-    detail::write_optional(writer, "last_good",
-                           optional_decimal(entry.last_good));
-    writer.end_object();
-    Result<std::string> text = finish(writer);
-    if (text.ok() && text.value().size() > MAX_HISTORY_ENTRY_BYTES) {
-        return BAD_RECORD;
+    if (const auto* started = std::get_if<StartedEntry>(&entry)) {
+        write_started(writer, *started);
+    } else if (const auto* result = std::get_if<ResultEntry>(&entry)) {
+        write_result(writer, *result);
     }
-    return text;
+    writer.end_object();
+    // Every entry within the bounds of its fields fits
+    // MAX_HISTORY_ENTRY_BYTES (`HistoryFile.TheLargestEntriesFitALine`).
+    return finish(writer);
 }
 
 Result<Meta> read_meta(std::string_view text) {

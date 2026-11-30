@@ -18,6 +18,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace scada::confstore {
@@ -143,40 +144,54 @@ struct ApplyRecord {
     friend bool operator==(const ApplyRecord&, const ApplyRecord&) = default;
 };
 
-// Why a history entry was written (13.2).
+// Why a version was committed (13.2): the origin of its `started` entry.
 enum class Origin : std::uint8_t {
     COMMIT,
-    ROLLBACK,     // `rollback_of` names the version restored
-    SWITCH_BACK,  // after a refused G2 (13.5)
-    UID,          // automatic: a service uid changed
-    FORMAT,       // automatic: the expanded format changed
-    INITIAL,      // automatic: the first start
+    ROLLBACK,  // `rollback_of` names the version restored
+    UID,       // automatic: a service uid changed
+    FORMAT,    // automatic: the expanded format changed
+    INITIAL,   // automatic: the first start
 };
 
-// One entry of `history` (13.2).
-struct HistoryEntry {
+// The first entry of a commit in `history`, written before the link moves
+// (13.2).
+struct StartedEntry {
     VersionNumber version = 0;
     std::optional<VersionNumber> parent;
     Author author;
     std::int64_t time_ms = 0;
     std::string comment;
     ApplyKind kind = ApplyKind::RELOAD;
-    // Always a result (`is_result`).
-    ApplyState result = ApplyState::APPLIED;
-    bool after_restart = false;
     std::vector<std::string> not_installed;
-    std::vector<ProcessReport> reports;
     // The warnings of the validation, as they were reported.
     std::vector<std::string> warnings;
     Origin origin = Origin::COMMIT;
     // Present exactly when `origin` is ROLLBACK.
     std::optional<VersionNumber> rollback_of;
-    // The last version known to be good: the newest whose apply was
+
+    friend bool operator==(const StartedEntry&, const StartedEntry&) = default;
+};
+
+// The one result entry of a version in `history` (13.2, 13.6).
+struct ResultEntry {
+    VersionNumber version = 0;
+    std::int64_t time_ms = 0;
+    // Always a result (`is_result`).
+    ApplyState result = ApplyState::APPLIED;
+    bool after_restart = false;
+    std::vector<ProcessReport> reports;
+    // The version `active` went back to after a refused G2 (13.5): only
+    // with FAILED.
+    std::optional<VersionNumber> switched_back_to;
+    // The last version known to be good: the newest whose result was
     // `applied` or `late`.
     std::optional<VersionNumber> last_good;
 
-    friend bool operator==(const HistoryEntry&, const HistoryEntry&) = default;
+    friend bool operator==(const ResultEntry&, const ResultEntry&) = default;
 };
+
+// One line of `history`.
+using HistoryEntry = std::variant<StartedEntry, ResultEntry>;
 
 // The file's text: one object, ending in a line break. INVALID_ARGUMENT for
 // a record a reader would refuse (a field out of its bounds, a list out of
@@ -185,8 +200,8 @@ struct HistoryEntry {
 [[nodiscard]] Result<std::string> write_apply_record(const ApplyRecord& record);
 
 // One entry as one line, ending in a line break, so that `history` is
-// appended to a line at a time. INVALID_ARGUMENT as above, also for an
-// entry over MAX_HISTORY_ENTRY_BYTES.
+// appended to a line at a time. INVALID_ARGUMENT as above. Every entry
+// within the bounds of its fields fits MAX_HISTORY_ENTRY_BYTES.
 [[nodiscard]] Result<std::string> write_history_entry(
     const HistoryEntry& entry);
 

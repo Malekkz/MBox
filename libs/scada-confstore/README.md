@@ -10,7 +10,8 @@ reading the active version. It links `libscada-common` only, so that
 
 - `layout.h`: the names under `/var/lib/scada/conf/` and of a version
   (`<n>`, `<n>.tmp`, `<n>.del`, the target `versions/<n>` of `active`).
-- `records.h`: `meta.json`, `apply.json` and the entries of `history`, each
+- `records.h`: `meta.json`, `apply.json` and the `started` and result
+  entries of `history`, each
   written and read in the strict strings-only JSON of `json_strings.h`
   (D-191). The readers take untrusted bytes and refuse a file whole. The
   formats and their bounds: D-194.
@@ -19,8 +20,8 @@ reading the active version. It links `libscada-common` only, so that
   versions (13.5). `version_for_generation` chooses the version whose
   expanded files belong to a generation (13.5).
 - `lock.h`: the store lock (13.2, "one command at a time"): `flock` on
-  `lock`, a bounded wait (30 s by default), and the holder's pid and command
-  recorded so that a waiting command can name it (D-195).
+  `lock` (mode 0600), a bounded wait (60 s by default), and the holder's pid
+  and command recorded so that a waiting command can name it (D-195).
 - It does not write versions, remove old ones, recover after a power cut or
   observe an apply: those come with the next slice of #102.
 

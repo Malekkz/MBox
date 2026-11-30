@@ -33,6 +33,7 @@ constexpr std::uint32_t OPERATOR_UID = 1000;
 constexpr std::int64_t COMMIT_MS = 1'764'460'800'000;
 constexpr std::int64_t FINISH_MS = 1'764'460'806'250;
 constexpr std::int64_t ENTRY_MS = 1'764'460'900'000;
+constexpr std::int64_t RESULT_MS = 1'764'460'900'410;
 constexpr std::uint64_t DRIVER_MS = 5900;
 constexpr std::uint64_t TAGD_MS = 1200;
 constexpr std::uint64_t IO_MS = 310;
@@ -40,6 +41,7 @@ constexpr std::uint8_t WAITING = 3;
 constexpr std::uint8_t TOO_HIGH_STATE = 4;
 constexpr std::size_t FIRST_DRIVER = 10'000;
 constexpr std::size_t ZEROS = 16;
+constexpr std::size_t LONGEST_PROCESS_NAME = 14;
 
 Meta sample_meta() {
     Meta meta;
@@ -71,20 +73,27 @@ ApplyRecord sample_apply() {
     return record;
 }
 
-HistoryEntry sample_entry() {
-    HistoryEntry entry;
+StartedEntry sample_started() {
+    StartedEntry entry;
     entry.version = VERSION_FOUR;
     entry.parent = VERSION_THREE;
     entry.author = {OPERATOR_UID, "op.one"};
     entry.time_ms = ENTRY_MS;
     entry.comment = "roll back the meter";
     entry.kind = ApplyKind::RELOAD;
-    entry.result = ApplyState::APPLIED;
     entry.not_installed = {"hist"};
-    entry.reports = {{"io", IO_MS, 1}};
     entry.warnings = {"CW-721 at devices/meter.yaml:4:3: hold written"};
     entry.origin = Origin::ROLLBACK;
     entry.rollback_of = 2;
+    return entry;
+}
+
+ResultEntry sample_result() {
+    ResultEntry entry;
+    entry.version = VERSION_FOUR;
+    entry.time_ms = RESULT_MS;
+    entry.result = ApplyState::APPLIED;
+    entry.reports = {{"io", IO_MS, 1}};
     entry.last_good = VERSION_THREE;
     return entry;
 }
@@ -112,8 +121,11 @@ std::string meta_text() {
 std::string apply_text() {
     return text_of(write_apply_record(sample_apply()));
 }
-std::string entry_text() {
-    return text_of(write_history_entry(sample_entry()));
+std::string started_text() {
+    return text_of(write_history_entry(sample_started()));
+}
+std::string result_text() {
+    return text_of(write_history_entry(sample_result()));
 }
 
 StatusCode meta_code(std::string_view text) {
@@ -438,41 +450,46 @@ TEST(ApplyFile, TheBoundAndTheFormatVersion) {
 
 // --- history ----------------------------------------------------------------
 
-TEST(HistoryFile, AnEntryIsOneLine) {
-    const std::string text = entry_text();
-    ASSERT_FALSE(text.empty());
-    EXPECT_EQ(text.find('\n'), text.size() - 1);
+TEST(HistoryFile, EachEntryIsOneLine) {
+    const std::string started = started_text();
+    ASSERT_FALSE(started.empty());
+    EXPECT_EQ(started.find('\n'), started.size() - 1);
     EXPECT_EQ(
-        text,
+        started,
         R"({"format":"scada-conf-history","format_version":"1",)"
-        R"("version":"4","parent":"3","author_uid":"1000",)"
-        R"("author_name":"op.one","time_ms":"1764460900000",)"
-        R"("comment":"roll back the meter","kind":"reload",)"
-        R"("result":"applied","after_restart":"no",)"
-        R"("not_installed":["hist"],"reports":{"io":)"
-        R"({"elapsed_ms":"310","config_state":"1"}},)"
+        R"("entry":"started","version":"4","parent":"3",)"
+        R"("author_uid":"1000","author_name":"op.one",)"
+        R"("time_ms":"1764460900000","comment":"roll back the meter",)"
+        R"("kind":"reload","not_installed":["hist"],)"
         R"("warnings":["CW-721 at devices/meter.yaml:4:3: hold written"],)"
-        R"("origin":"rollback","rollback_of":"2","last_good":"3"})"
+        R"("origin":"rollback","rollback_of":"2"})"
         "\n");
+    EXPECT_EQ(result_text(),
+              R"({"format":"scada-conf-history","format_version":"1",)"
+              R"("entry":"result","version":"4","time_ms":"1764460900410",)"
+              R"("result":"applied","after_restart":"no",)"
+              R"("reports":{"io":{"elapsed_ms":"310","config_state":"1"}},)"
+              R"("switched_back_to":null,"last_good":"3"})"
+              "\n");
 }
 
 TEST(HistoryFile, EntriesReadBackEqual) {
-    HistoryEntry second = sample_entry();
-    second.version = VERSION_FIVE;
-    second.origin = Origin::SWITCH_BACK;
-    second.rollback_of.reset();
-    second.result = ApplyState::FAILED;
-    second.warnings.clear();
-    const Result<std::string> text = write_history_entry(second);
+    ResultEntry refused = sample_result();
+    refused.version = VERSION_FIVE;
+    refused.result = ApplyState::FAILED;
+    refused.switched_back_to = VERSION_FOUR;
+    refused.after_restart = true;
+    const Result<std::string> text = write_history_entry(refused);
     ASSERT_TRUE(text.ok());
-    const Result<History> history = read_history(entry_text() + text.value());
+    const std::string whole = started_text() + result_text() + text.value();
+    const Result<History> history = read_history(whole);
     ASSERT_TRUE(history.ok());
-    ASSERT_EQ(history.value().entries.size(), 2U);
-    EXPECT_EQ(history.value().entries[0], sample_entry());
-    EXPECT_EQ(history.value().entries[1], second);
+    ASSERT_EQ(history.value().entries.size(), 3U);
+    EXPECT_EQ(history.value().entries[0], HistoryEntry(sample_started()));
+    EXPECT_EQ(history.value().entries[1], HistoryEntry(sample_result()));
+    EXPECT_EQ(history.value().entries[2], HistoryEntry(refused));
     EXPECT_FALSE(history.value().torn_tail);
-    EXPECT_EQ(history.value().complete_bytes,
-              entry_text().size() + text.value().size());
+    EXPECT_EQ(history.value().complete_bytes, whole.size());
 
     const Result<History> empty = read_history("");
     ASSERT_TRUE(empty.ok());
@@ -489,7 +506,7 @@ void expect_torn(const std::string& line, std::size_t cut) {
 }
 
 TEST(HistoryFile, ATornTailIsReportedAndNotRead) {
-    const std::string line = entry_text();
+    const std::string line = started_text();
     for (std::size_t cut = 0; cut + 1 < line.size(); ++cut) {
         expect_torn(line, cut);
     }
@@ -501,20 +518,47 @@ TEST(HistoryFile, ATornTailIsReportedAndNotRead) {
 }
 
 TEST(HistoryFile, ABadCompleteLineRefusesTheFile) {
-    const std::string line = entry_text();
+    const std::string line = started_text();
     EXPECT_EQ(history_code(line + "{}\n" + line), StatusCode::DATA_CORRUPT);
     EXPECT_EQ(history_code("\n" + line), StatusCode::DATA_CORRUPT);
     EXPECT_EQ(history_code(line.substr(0, line.size() - 2) + "\n"),
               StatusCode::DATA_CORRUPT);
-    EXPECT_EQ(history_code(replaced(line, R"("origin":"rollback")",
-                                    R"("origin":"commit")")),
-              StatusCode::DATA_CORRUPT);
-    EXPECT_EQ(history_code(replaced(line, R"("result":"applied")",
-                                    R"("result":"started")")),
-              StatusCode::DATA_CORRUPT);
+    for (const auto& [from, into] : std::vector<Edit>{
+             {R"("origin":"rollback")", R"("origin":"commit")"},
+             {R"("origin":"rollback")", R"("origin":"switch back")"},
+             {R"("entry":"started")", R"("entry":"result")"},
+             {R"("entry":"started")", R"("entry":"other")"},
+             {R"("parent":"3")", R"("parent":"4")"},
+         }) {
+        EXPECT_EQ(history_code(replaced(line, from, into)),
+                  StatusCode::DATA_CORRUPT)
+            << into;
+    }
     EXPECT_EQ(history_code(replaced(line, R"("format_version":"1")",
                                     R"("format_version":"2")")),
               StatusCode::UNSUPPORTED);
+}
+
+TEST(HistoryFile, AResultIsAResult) {
+    const std::string line = result_text();
+    for (const auto& [from, into] : std::vector<Edit>{
+             {R"("result":"applied")", R"("result":"started")"},
+             {R"("result":"applied")", R"("result":"reverting")"},
+             {R"("switched_back_to":null)", R"("switched_back_to":"3")"},
+             {R"("entry":"result")", R"("entry":"started")"},
+             {R"("entry":"result")", R"("entry":"other")"},
+         }) {
+        EXPECT_EQ(history_code(replaced(line, from, into)),
+                  StatusCode::DATA_CORRUPT)
+            << into;
+    }
+    ResultEntry back = sample_result();
+    back.result = ApplyState::FAILED;
+    back.switched_back_to = VERSION_FOUR;
+    EXPECT_EQ(write_history_entry(back).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+    back.switched_back_to = VERSION_THREE;
+    EXPECT_TRUE(write_history_entry(back).ok());
 }
 
 TEST(HistoryFile, TheBoundOfTheFile) {
@@ -523,7 +567,7 @@ TEST(HistoryFile, TheBoundOfTheFile) {
 }
 
 TEST(HistoryFile, TheBoundsOfTheWarnings) {
-    HistoryEntry entry = sample_entry();
+    StartedEntry entry = sample_started();
     entry.warnings.assign(MAX_WARNINGS, std::string(MAX_WARNING_BYTES, 'w'));
     EXPECT_TRUE(write_history_entry(entry).ok());
     entry.warnings.emplace_back("one more");
@@ -538,26 +582,44 @@ TEST(HistoryFile, TheBoundsOfTheWarnings) {
               StatusCode::INVALID_ARGUMENT);
 }
 
-TEST(HistoryFile, AnEntryOverItsBoundIsNotWritten) {
-    // Every list at its bound, with text that escapes to twice its size,
-    // passes the size of a line: the writer refuses it rather than write a
-    // line the reader would refuse.
-    HistoryEntry entry = sample_entry();
-    entry.warnings.assign(MAX_WARNINGS, std::string(MAX_WARNING_BYTES, '"'));
-    entry.comment = std::string(MAX_COMMENT_BYTES, '\\');
-    entry.reports.clear();
-    entry.not_installed.clear();
+// The largest name a process can have: `drv-` and 10 bytes of protocol.
+std::string longest_process(std::size_t index) {
+    std::string name = "drv-p" + std::to_string(FIRST_DRIVER + index);
+    name.resize(LONGEST_PROCESS_NAME, 'x');
+    return name;
+}
+
+void expect_fits_a_line(const HistoryEntry& entry) {
+    const Result<std::string> text = write_history_entry(entry);
+    ASSERT_TRUE(text.ok());
+    EXPECT_LE(text.value().size(), MAX_HISTORY_ENTRY_BYTES);
+    const Result<History> history = read_history(text.value());
+    ASSERT_TRUE(history.ok());
+    ASSERT_EQ(history.value().entries.size(), 1U);
+    EXPECT_EQ(history.value().entries[0], entry);
+}
+
+TEST(HistoryFile, TheLargestEntriesFitALine) {
+    // Every list at its bound, with text that escapes to twice its size:
+    // each entry still fits MAX_HISTORY_ENTRY_BYTES, so the writer never
+    // writes a line the reader refuses.
+    StartedEntry started = sample_started();
+    started.warnings.assign(MAX_WARNINGS, std::string(MAX_WARNING_BYTES, '"'));
+    started.comment = std::string(MAX_COMMENT_BYTES, '\\');
+    started.author = {MAX_UID, std::string(MAX_USER_NAME_BYTES, 'a')};
+    started.not_installed.clear();
+    ResultEntry result = sample_result();
+    result.reports.clear();
     for (std::size_t i = 0; i < MAX_RECORD_PROCESSES; ++i) {
-        std::string process = "drv-p" + std::to_string(FIRST_DRIVER + i);
-        entry.reports.push_back({process, MAX_ELAPSED_MS, WAITING});
-        entry.not_installed.push_back(std::move(process));
+        started.not_installed.push_back(longest_process(i));
+        result.reports.push_back({longest_process(i), MAX_ELAPSED_MS, WAITING});
     }
-    EXPECT_EQ(write_history_entry(entry).status().code(),
-              StatusCode::INVALID_ARGUMENT);
+    expect_fits_a_line(HistoryEntry(started));
+    expect_fits_a_line(HistoryEntry(result));
 }
 
 void expect_origin_round_trip(Origin origin) {
-    HistoryEntry entry = sample_entry();
+    StartedEntry entry = sample_started();
     entry.origin = origin;
     EXPECT_EQ(write_history_entry(entry).status().code(),
               StatusCode::INVALID_ARGUMENT)
@@ -568,15 +630,15 @@ void expect_origin_round_trip(Origin origin) {
     const Result<History> history = read_history(text.value());
     ASSERT_TRUE(history.ok()) << to_text(origin);
     ASSERT_EQ(history.value().entries.size(), 1U);
-    EXPECT_EQ(history.value().entries[0], entry);
+    EXPECT_EQ(history.value().entries[0], HistoryEntry(entry));
 }
 
 TEST(HistoryFile, TheOriginDecidesRollbackOf) {
-    for (const Origin origin : {Origin::COMMIT, Origin::SWITCH_BACK,
-                                Origin::UID, Origin::FORMAT, Origin::INITIAL}) {
+    for (const Origin origin :
+         {Origin::COMMIT, Origin::UID, Origin::FORMAT, Origin::INITIAL}) {
         expect_origin_round_trip(origin);
     }
-    HistoryEntry rollback = sample_entry();
+    StartedEntry rollback = sample_started();
     rollback.rollback_of.reset();
     EXPECT_EQ(write_history_entry(rollback).status().code(),
               StatusCode::INVALID_ARGUMENT);

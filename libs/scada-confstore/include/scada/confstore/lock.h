@@ -19,13 +19,16 @@
 
 namespace scada::confstore {
 
-// How long a command waits for the lock unless told otherwise.
-inline constexpr std::chrono::milliseconds DEFAULT_LOCK_WAIT{30'000};
+// How long a command waits for the lock unless told otherwise: longer than
+// a holder's 30 s observation of an apply (13.5).
+inline constexpr std::chrono::milliseconds DEFAULT_LOCK_WAIT{60'000};
 
 // The longest command text a holder records.
 inline constexpr std::size_t MAX_LOCK_COMMAND_BYTES = 128;
 
 // Who holds the lock, as the holder wrote it into `lock` once it held it.
+// Information for a message only: the `flock` alone decides who holds the
+// store.
 struct LockHolder {
     std::int64_t pid = 0;
     // For example `scadactl config commit` or `scada-conf --recover`.
@@ -35,7 +38,8 @@ struct LockHolder {
 // The lock, held until it is destroyed. Moves; does not copy.
 class StoreLock {
 public:
-    // Takes the lock of `store`, creating `lock` (mode 0640) if it is not
+    // Takes the lock of `store`, creating `lock` (mode 0600, so that no
+    // service can take it and block a commit) if it is not
     // there, and records this process's pid and `command` in it. Waits at
     // most `wait` while another holds it, then gives TIMEOUT; the caller
     // then names the holder with `read_lock_holder`. INVALID_ARGUMENT for a
@@ -44,7 +48,8 @@ public:
     //
     // The lock belongs to the open file, not the process: a second
     // `acquire` in the same process waits as another process would, and a
-    // child started with `exec` does not inherit it.
+    // child started with `exec` does not inherit it. The kernel releases it
+    // when its holder ends, however it ends, so it never goes stale.
     [[nodiscard]] static Result<StoreLock> acquire(
         const Store& store, std::string_view command,
         std::chrono::milliseconds wait = DEFAULT_LOCK_WAIT);
