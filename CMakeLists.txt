@@ -15,6 +15,7 @@ include(CTest)
 include(ScadaSanitizers)
 include(ScadaTargets)
 include(ScadaDependencies)
+include(ScadaLinkCheck)
 
 # Third-party dependency list, licence check, licence report and bill of
 # materials (reference 13.6, 16.3). Must precede the first target.
@@ -40,3 +41,6 @@ add_subdirectory(tests)
 if(BUILD_TESTING)
   add_subdirectory(cmake/tests)
 endif()
+
+# Decision D-190: the data plane's daemon never links the validator.
+scada_forbid_link(TARGET scada-tagd FORBIDDEN libscada-conf)

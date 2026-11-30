@@ -33,6 +33,7 @@ scada_add_test(scada-conf-unit-test KIND unit
 # the thread sanitizer they took the unit tests above past theirs.
 scada_add_test(scada-conf-tag-set-test KIND unit
   SOURCES
+    config_id_test.cpp
     tag_set_builder_test.cpp
     short_names_test.cpp
   DEPENDS scada::conf scada::test-support)

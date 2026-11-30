@@ -8,6 +8,7 @@
 #include "runtime_expressions.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/conf/config_id.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
 #include "scada/conf/node.h"
@@ -318,6 +319,8 @@ Result<Validation> validate_and_expand_with(const std::filesystem::path& root,
     if (stage1_failed) {
         return validation;
     }
+    // Before stage 2 frees the bytes of each file it parsed.
+    validation.config_id = config_id(tree.value());
 
     // Stage 2: every YAML file. Structured text is not available in this
     // version: a `.st` file is refused, so that a program that is not run
