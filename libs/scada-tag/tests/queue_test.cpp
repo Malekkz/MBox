@@ -1137,6 +1137,57 @@ TEST_F(Queues, AnOperatorRequestWithoutAUserIsCountedInvalidByTheDrain) {
     EXPECT_TRUE(takes_answers(*results, SCADA_RESULT_ABORTED, {1}));
 }
 
+// Issue #228: the consumer computes the id of a request again when it takes
+// it. This is why layout version 2 refuses mixed builds: a request carrying
+// the id of layout version 1, (queue_id << 48) | position, or the id of
+// another queue, is passed over and counted invalid, not delivered.
+constexpr std::uint64_t layout_1_id(std::size_t queue_id,
+                                    std::uint64_t position) {
+    return (std::uint64_t{queue_id} << REQUEST_ID_SEQ_BITS) | position;
+}
+
+TEST_F(Queues, ARequestWithAnIdThatIsNotItsOwnIsPassedOverWhenTaken) {
+    const QueuePtr out = open(*web(), "cmd.io.web");
+    const QueuePtr reader = open(*io(), "cmd.io.web");
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(posts(*out, request()));
+    }
+    change_record<WriteRequest>("cmd.io.web", 0, [](WriteRequest& record) {
+        record.request_id = layout_1_id(CMD_WEB, 0);
+    });
+    change_record<WriteRequest>("cmd.io.web", 1, [](WriteRequest& record) {
+        record.request_id = request_id_of(RESULT_WEB, 1);
+    });
+    EXPECT_TRUE(gives<scada_write_request>(*reader, SCADA_E_LAYOUT));
+    EXPECT_TRUE(gives<scada_write_request>(*reader, SCADA_E_LAYOUT));
+    EXPECT_EQ(reader->stats().invalid, 2U);
+    EXPECT_TRUE(takes_request(*reader, request_id_of(CMD_WEB, 2)));
+    // The requester gets no answer for them and sees them expire.
+    const QueuePtr results = open(*web(), "result.io.web");
+    EXPECT_TRUE(gives<scada_write_result>(*results, SCADA_E_TIMEOUT));
+}
+
+// The same two requests found by the drain at attach are counted invalid,
+// not aborted, and get no answer; the valid one is answered ABORTED.
+TEST_F(Queues, ARequestWithAnIdThatIsNotItsOwnIsCountedInvalidByTheDrain) {
+    const QueuePtr out = open(*web(), "cmd.io.web");
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(posts(*out, request()));
+    }
+    change_record<WriteRequest>("cmd.io.web", 0, [](WriteRequest& record) {
+        record.request_id = layout_1_id(CMD_WEB, 0);
+    });
+    change_record<WriteRequest>("cmd.io.web", 1, [](WriteRequest& record) {
+        record.request_id = request_id_of(RESULT_WEB, 1);
+    });
+    restart(io(), "io");
+    const QueuePtr reader = open(*io(), "cmd.io.web");
+    EXPECT_EQ(reader->stats().invalid, 2U);
+    EXPECT_EQ(reader->stats().aborted, 1U);
+    const QueuePtr results = open(*web(), "result.io.web");
+    EXPECT_TRUE(takes_answers(*results, SCADA_RESULT_ABORTED, {2}));
+}
+
 TEST_F(Queues, AResultThatIsNotValidIsRefusedAtPost) {
     const QueuePtr results = open(*io(), "result.io.web");
     EXPECT_TRUE(posts(*results, result(1, 0), SCADA_E_INVALID));

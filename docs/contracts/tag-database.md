@@ -2774,9 +2774,11 @@ attach, `Attachment::drain_file`) and passes over a request whose id is not
 its own, unanswered; under mixed builds every request would be passed over
 and seen to expire. The layout version is what keeps them apart:
 
-- Stop every scada service, or reboot, before installing. The upgrade
-  replaces, together, every service that links `libscada-tag` (the library
-  is static), with `scada-tagd`. A reboot is the clean path.
+- Required step: stop every scada service, or reboot, before installing,
+  and before a rollback alike. The upgrade replaces, together, every
+  service that links `libscada-tag` (the library is static), with
+  `scada-tagd`. A reboot is the clean path. Nothing enforces the step yet:
+  enforcement is for #234 or the installer.
 - A library of either version refuses to attach to a region of the other
   with `SCADA_E_LAYOUT` (conformance test 12); a service of the old build
   that starts after the install fails at attach and exits.
@@ -2784,15 +2786,27 @@ and seen to expire. The layout version is what keeps them apart:
   `scada-tagd` cannot set a generation of another layout version to
   RETIRING (#234), so that service keeps running its outputs on the
   orphaned generation until it is stopped, and requests to it fail as its
-  process being down in the new generation.
+  process being down in the new generation. Two hazards follow for a
+  driver left running. On a TCP device the old and the new driver may both
+  connect and write one output: two writers. On a serial line the new
+  driver cannot open the port the old one holds, so the outputs on that
+  line have no writer in the new generation.
 - `scada-tagd` never reuses a generation of another layout version (11.1,
   step 2): it builds the next generation, also on a rollback to a build of
   layout version 1, which meets a generation of layout version 2 in the
   same way.
-- Outputs follow their `on_shutdown` setting while the services stop
-  (reference 14.4). Like any data-plane restart, the restart has the 5 s
-  limit of reference 5.5: a writer late past it sends its `hold` outputs to
-  their safe state.
+- Outputs, on the upgrade and on a rollback alike: this is a stop and a
+  start of the services, not a generation change, so the 5 s limit of
+  reference 5.5 and `on_generation_change` (configuration schemas 13.5,
+  G6, ruling O-18) do not apply: they need a generation that retires while
+  its writers are attached. At the stop each output follows its
+  `on_shutdown` setting (reference 14.4; driver interface 13.4). At the
+  start a GPIO output follows its `at_start` (driver interface 13.4);
+  outputs are not driven until a full control cycle with valid inputs and
+  the restore of retained modes and setpoints (reference 14.4; configuration
+  schemas, `areas.<area>.auto_resume`); and control is not lost before the
+  writer has seen `scada-control` up or `control_attach_grace` has passed
+  (driver interface 8.13.2).
 - Retained values carry over: the retain and alive files have their own
   format versions, which do not change, and hold no request id. Nothing on
   disk changes. Shared memory is rebuilt.

@@ -74,8 +74,10 @@ SCADA_RT [[nodiscard]] constexpr std::uint64_t request_id_of(
     std::size_t queue_id, std::uint64_t position) noexcept {
     return ((std::uint64_t{queue_id} + 1U) << REQUEST_ID_SEQ_BITS) | position;
 }
-// The largest queue id, counted from 1, fits the bits above the position.
-static_assert(MAX_QUEUES <=
+// The largest queue id, counted from 1, is MAX_QUEUES. It must be below
+// 2^16, the first value the bits above the position cannot hold: at 65,536
+// it would wrap to 0, and that queue's first id would be 0 again.
+static_assert(MAX_QUEUES <
               (std::uint64_t{1} << (std::numeric_limits<std::uint64_t>::digits -
                                     REQUEST_ID_SEQ_BITS)));
 

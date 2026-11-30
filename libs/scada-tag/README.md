@@ -56,8 +56,8 @@ and write with the sequence lock; change rings; and reliable queues.
 
 ## Interfaces
 
-- Contract: `docs/contracts/tag-database.md`, version 1.2, layout version 1;
-  the retain part of 1.1 and the alive file of 1.2 (section 12, #89) are
+- Contract: `docs/contracts/tag-database.md`, version 2.0, layout version 2
+  (D-200: a request id is never 0, section 14.2); the retain part of 1.1 and the alive file of 1.2 (section 12, #89) are
   implemented here.
 - Public headers in `include/scada/tag/`, namespace `scada::tag`:
 
