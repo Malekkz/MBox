@@ -160,6 +160,12 @@ public:
                             .max_tags = ExpandedTree::DEFAULT_MAX_TAGS};
     }
 
+    // Puts `path` in the copy's file table, if it is not there: a file that
+    // a table beside the nodes names (the areas of `authority`).
+    [[nodiscard]] bool keep_file(const std::string& path) {
+        return file_index(path).has_value();
+    }
+
 private:
     // The node's position, its file renumbered in the copy's table.
     [[nodiscard]] std::optional<SourcePosition> position(
@@ -305,6 +311,7 @@ struct AreaAuthority {
     std::string local_blocks_auto;
     std::string panel_input;
     std::string panel_active;
+    Location at;  // the area's name in areas.yaml
 };
 
 using AreaAuthorities = std::map<std::string, AreaAuthority, std::less<>>;
@@ -329,7 +336,8 @@ using AreaAuthorities = std::map<std::string, AreaAuthority, std::less<>>;
             AreaAuthority authority{
                 .local_blocks_auto = std::string(defaults::LOCAL_BLOCKS_AUTO),
                 .panel_input = {},
-                .panel_active = {}};
+                .panel_active = {},
+                .at = document.location(area.key)};
             if (const std::optional<NodeId> map =
                     reader.child(area.value, "authority")) {
                 if (const std::optional<NodeId> blocks =
@@ -448,11 +456,15 @@ struct ProcessParts {
         .area = area,
         .local_blocks_auto = std::string(defaults::LOCAL_BLOCKS_AUTO),
         .panel_input = {},
-        .panel_active = {}};
+        .panel_active = {},
+        .at = {}};
+    // Validation has found every output's area (CF-3xx), so its place is
+    // always set; an empty one would make the writer refuse the file.
     if (const auto found = areas.find(area); found != areas.end()) {
         entry.local_blocks_auto = found->second.local_blocks_auto;
         entry.panel_input = found->second.panel_input;
         entry.panel_active = found->second.panel_active;
+        entry.at = found->second.at;
     }
     return entry;
 }
@@ -510,6 +522,11 @@ Result<ExpandedConfig> build_one(const ExpandedTree& tree,
     }
     if (!copier.end_map()) {
         return COPY_FAILED;
+    }
+    for (const OutputAuthority& entry : authority) {
+        if (!copier.keep_file(entry.at.file)) {
+            return COPY_FAILED;
+        }
     }
     std::optional<ExpandedTree> copied = copier.finish();
     if (!copied) {

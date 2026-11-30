@@ -1587,22 +1587,27 @@ TEST(ExpandedFiles, AuthorityTakesTheAreasDefaults) {
     ASSERT_EQ(remote->authority.size(), remote->fail_safe.size());
     for (std::size_t i = 0; i < remote->authority.size(); ++i) {
         EXPECT_EQ(remote->authority[i],
-                  (OutputAuthority{.output = remote->fail_safe[i].output,
-                                   .area = "ps1",
-                                   .local_blocks_auto = "false",
-                                   .panel_input = "",
-                                   .panel_active = ""}));
+                  (OutputAuthority{
+                      .output = remote->fail_safe[i].output,
+                      .area = "ps1",
+                      .local_blocks_auto = "false",
+                      .panel_input = "",
+                      .panel_active = "",
+                      .at = {.file = "areas.yaml", .line = 2, .column = 3}}));
     }
 }
 
 // Every entry blocks AUTO on the panel input ps1.m1.c6, local when false.
 void expect_panel(std::span<const OutputAuthority> authority) {
     for (const OutputAuthority& entry : authority) {
-        EXPECT_EQ(entry, (OutputAuthority{.output = entry.output,
-                                          .area = "ps1",
-                                          .local_blocks_auto = "true",
-                                          .panel_input = "ps1.m1.c6",
-                                          .panel_active = "false"}));
+        EXPECT_EQ(entry,
+                  (OutputAuthority{
+                      .output = entry.output,
+                      .area = "ps1",
+                      .local_blocks_auto = "true",
+                      .panel_input = "ps1.m1.c6",
+                      .panel_active = "false",
+                      .at = {.file = "areas.yaml", .line = 2, .column = 3}}));
     }
 }
 
@@ -1665,16 +1670,59 @@ TEST(ExpandedFiles, ATaskIsASourceOfTheProcessItDrives) {
 }
 
 // The authority entry of ps1.e and the sources of small_file().
+// The fields before `at`: an entry changed here keeps its place.
 constexpr std::string_view LAMP_AUTHORITY =
     R"({"output":"ps1.e","area":"ps1","local_blocks_auto":"false",)"
-    R"("panel_input":"","panel_active":""})";
+    R"("panel_input":"","panel_active":"")";
 constexpr std::string_view SOURCES = R"("sources":["cmd"])";
 
 std::string authority_entry(std::string_view blocks, std::string_view input,
                             std::string_view active) {
     return R"({"output":"ps1.e","area":"ps1","local_blocks_auto":")" +
            std::string(blocks) + R"(","panel_input":")" + std::string(input) +
-           R"(","panel_active":")" + std::string(active) + "\"}";
+           R"(","panel_active":")" + std::string(active) + "\"";
+}
+
+// The `at` of ps1.e's entry in `text`, `"at":"<file>:<line>.<column>"`.
+std::string lamp_at(const std::string& text) {
+    const std::size_t entry = text.find(LAMP_AUTHORITY);
+    const std::size_t start = text.find(R"("at":")", entry);
+    const std::size_t end =
+        text.find('"', start + std::string_view(R"("at":")").size());
+    if (entry == std::string::npos || start == std::string::npos ||
+        end == std::string::npos) {
+        ADD_FAILURE() << "no at";
+        return {};
+    }
+    return text.substr(start, end + 1 - start);
+}
+
+// Where ps1.e's area is named: in areas.yaml, at its key `ps1`.
+TEST(ExpandedLoader, AnAuthorityEntryNamesItsAreasPlace) {
+    const std::string text = small_file();
+    const std::string place = lamp_at(text);
+    const Result<ExpandedConfig> loaded = load_expanded_config(text, "io");
+    ASSERT_TRUE(loaded.ok());
+    ASSERT_FALSE(loaded.value().authority.empty());
+    EXPECT_EQ(loaded.value().authority.front().at,
+              (Location{.file = "areas.yaml", .line = 2, .column = 3}));
+    const std::string index = place.substr(6, place.find(':', 6) - 6);
+    EXPECT_EQ(refusal(changed(text, place, R"("at":")" + index + R"(:1.1")")),
+              StatusCode::OK);
+    const std::vector<std::string> refused{R"("at":"x:2.3")",
+                                           R"("at":"99:2.3")",
+                                           R"("at":")" + index + ":0.3\"",
+                                           R"("at":")" + index + ":2.0\"",
+                                           R"("at":")" + index + ":02.3\"",
+                                           R"("at":")" + index + ":2\"",
+                                           R"("at":")" + index + "-2.3\"",
+                                           R"("at":"")",
+                                           R"("place":"0:2.3")"};
+    for (const std::string& change : refused) {
+        EXPECT_EQ(refusal(changed(text, place, change)),
+                  StatusCode::DATA_CORRUPT)
+            << change;
+    }
 }
 
 // Test 21: a format-1 file without either part is refused (0.11).
@@ -1719,18 +1767,18 @@ TEST(ExpandedLoader, RefusesAnAuthorityEntryOutsideItsRules) {
              // Another output or area; a key out of order, missing or more.
              std::string(R"({"output":"ps1.l","area":"ps1",)"
                          R"("local_blocks_auto":"false","panel_input":"",)"
-                         R"("panel_active":""})"),
+                         R"("panel_active":"")"),
              std::string(R"({"output":"ps1.e","area":"ps2",)"
                          R"("local_blocks_auto":"false","panel_input":"",)"
-                         R"("panel_active":""})"),
+                         R"("panel_active":"")"),
              std::string(R"({"area":"ps1","output":"ps1.e",)"
                          R"("local_blocks_auto":"false","panel_input":"",)"
-                         R"("panel_active":""})"),
+                         R"("panel_active":"")"),
              std::string(R"({"output":"ps1.e","area":"ps1",)"
-                         R"("local_blocks_auto":"false","panel_input":""})"),
+                         R"("local_blocks_auto":"false","panel_input":"")"),
              std::string(R"({"output":"ps1.e","area":"ps1",)"
                          R"("local_blocks_auto":"false","panel_input":"",)"
-                         R"("panel_active":"","x":""})"),
+                         R"("panel_active":"","x":"")"),
          }) {
         EXPECT_EQ(refusal(changed(text, LAMP_AUTHORITY, refused)),
                   StatusCode::DATA_CORRUPT)

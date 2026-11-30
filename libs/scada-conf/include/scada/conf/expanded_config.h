@@ -117,6 +117,9 @@ struct OutputAuthority {
     // "true" or "false", the value of `panel_input` that means local;
     // empty exactly when `panel_input` is.
     std::string panel_active;
+    // Where the area is named in areas.yaml, so that a driver places a
+    // refusal of the authority on the area; its file is in the file table.
+    Location at;
 
     friend bool operator==(const OutputAuthority&,
                            const OutputAuthority&) = default;

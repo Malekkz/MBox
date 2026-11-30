@@ -7,10 +7,10 @@
 "config_hash":null,
 "secrets":[],
 "counts":["1163","4999","80","541"],
-"files":["alarms/ps1.yaml","drivers/modbus/glue.yaml","templates/glue_dev.yaml","drivers/modbus/line1.yaml","templates/flow_meter_x.yaml","outputs/ps1.yaml"],
+"files":["alarms/ps1.yaml","drivers/modbus/glue.yaml","templates/glue_dev.yaml","drivers/modbus/line1.yaml","templates/flow_meter_x.yaml","outputs/ps1.yaml","areas.yaml"],
 "instances":[["1","6","13"],["1","7","13"],["1","8","13"],["1","9","13"],["1","10","13"],["1","11","13"],["3","12","13"],["3","13","13"]],
 "fail_safe":[["ps1.pump2.speed_cmd","hold","safe","2s","hold","5s","3"],["ps1.cb1.cmd","hold","hold","","hold","5s","3"]],
-"authority":[{"output":"ps1.pump2.speed_cmd","area":"ps1","local_blocks_auto":"true","panel_input":"ps1.panel.local","panel_active":"true"},{"output":"ps1.cb1.cmd","area":"ps1","local_blocks_auto":"true","panel_input":"ps1.panel.local","panel_active":"true"}],
+"authority":[{"output":"ps1.pump2.speed_cmd","area":"ps1","local_blocks_auto":"true","panel_input":"ps1.panel.local","panel_active":"true","at":"6:2.3"},{"output":"ps1.cb1.cmd","area":"ps1","local_blocks_auto":"true","panel_input":"ps1.panel.local","panel_active":"true","at":"6:2.3"}],
 "sources":["cmd","normal"],
 "process_settings":{"generation_change_limit":"5s","control_attach_grace":"60s","cpus":[]},
 "root":[

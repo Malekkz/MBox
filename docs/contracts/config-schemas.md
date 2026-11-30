@@ -2821,9 +2821,11 @@ library type of `libscada-conf`, `ExpandedConfig`, and by nothing else.
 - **Authority.** `authority` is a table beside the outputs, as the
   fail-safe table is: one entry per output, in the order of `outputs`, with
   the output's name, its area, the area's `local_blocks_auto` (`true` or
-  `false`, its default applied), and the area's `local_panel.input` and
-  `active`, or both empty when the area has no panel (section 7.1). An entry
-  that blocks AUTO has a panel (CF-718). The driver framework's check 6 reads
+  `false`, its default applied), the area's `local_panel.input` and
+  `active`, or both empty when the area has no panel (section 7.1), and
+  where the area is named in areas.yaml, so that a driver places a refusal
+  on the area as validation would. An entry that blocks AUTO has a panel
+  (CF-718). The driver framework's check 6 reads
   it (driver interface contract 8.2).
 - **Sources.** `sources` lists the sources of the process's command queues
   in the order of section 12.3: `cmd` first when the process has a

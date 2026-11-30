@@ -10,7 +10,7 @@
 "files":["areas.yaml","drivers/io/local.yaml","outputs/ps1.yaml"],
 "instances":[["1","3","11"]],
 "fail_safe":[["ps1.pump1.cmd","safe","safe","0s","hold","5s","3"]],
-"authority":[{"output":"ps1.pump1.cmd","area":"ps1","local_blocks_auto":"false","panel_input":"","panel_active":""}],
+"authority":[{"output":"ps1.pump1.cmd","area":"ps1","local_blocks_auto":"false","panel_input":"","panel_active":"","at":"0:1.1"}],
 "sources":["cmd"],
 "process_settings":{"generation_change_limit":"5s","control_attach_grace":"60s","cpus":[],"io_priority":"95"},
 "root":[

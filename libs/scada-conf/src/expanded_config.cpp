@@ -40,7 +40,7 @@
 //   column]], fail_safe [[output, on_shutdown, on_control_loss, after,
 //   on_generation_change, failsafe_retry, failsafe_max_refusals]],
 //   authority [{output, area, local_blocks_auto, panel_input,
-//   panel_active}], sources [names],
+//   panel_active, at "<file>:<line>.<column>"}], sources [names],
 //   process_settings {generation_change_limit, control_attach_grace, cpus
 //   [numbers], io_priority (for `io` only)}, root <node>
 //
@@ -284,7 +284,8 @@ constexpr Status OTHER_VERSION(StatusCode::UNSUPPORTED,
     const bool panel = !authority.panel_input.empty();
     return !authority.output.empty() &&
            authority.output.size() <= MAX_OUTPUT_NAME &&
-           is_identifier(authority.area) &&
+           !authority.at.file.empty() && authority.at.line != 0 &&
+           authority.at.column != 0 && is_identifier(authority.area) &&
            is_bool_text(authority.local_blocks_auto) &&
            (panel ? is_tag_name(authority.panel_input) &&
                         is_bool_text(authority.panel_active)
@@ -408,7 +409,9 @@ public:
             writer_.end_array();
         }
         writer_.end_array();
-        write_authority();
+        if (!write_authority()) {
+            return WRITE_REFUSED;
+        }
         writer_.key("sources");
         writer_.begin_array();
         for (const std::string& source : config().sources) {
@@ -439,19 +442,41 @@ private:
         writer_.string(value);
     }
 
-    void write_authority() {
+    // The index of `path` in the file table, or nothing.
+    [[nodiscard]] std::optional<std::size_t> file_index_of(
+        std::string_view path) const {
+        const auto files = document_->files();
+        for (std::size_t i = 0; i < files.size(); ++i) {
+            if (files[i] == path) {
+                return i;
+            }
+        }
+        return std::nullopt;
+    }
+
+    // False if an entry's area is in a file outside the file table.
+    [[nodiscard]] bool write_authority() {
         writer_.key("authority");
         writer_.begin_array();
         for (const OutputAuthority& entry : config().authority) {
+            const std::optional<std::size_t> file =
+                file_index_of(entry.at.file);
+            if (!file) {
+                return false;
+            }
             writer_.begin_object(false);
             field("output", entry.output);
             field("area", entry.area);
             field("local_blocks_auto", entry.local_blocks_auto);
             field("panel_input", entry.panel_input);
             field("panel_active", entry.panel_active);
+            field("at", std::to_string(*file) + ":" +
+                            std::to_string(entry.at.line) + "." +
+                            std::to_string(entry.at.column));
             writer_.end_object();
         }
         writer_.end_array();
+        return true;
     }
 
     void write_process_settings() {
@@ -1132,6 +1157,7 @@ private:
                 !string_field("local_blocks_auto", entry.local_blocks_auto) ||
                 !string_field("panel_input", entry.panel_input) ||
                 !string_field("panel_active", entry.panel_active) ||
+                !read_area_place(entry.at) ||
                 !expect(json::Token::END_OBJECT)) {
                 return false;
             }
@@ -1140,6 +1166,37 @@ private:
             }
             config_.authority.push_back(std::move(entry));
         }
+    }
+
+    // `at`: `<file>:<line>.<column>`, the file an index of the file table,
+    // line and column from 1, decimal without leading zeros.
+    bool read_area_place(Location& place) {
+        std::string text;
+        if (!string_field("at", text)) {
+            return false;
+        }
+        const std::size_t colon = text.find(':');
+        const std::size_t dot =
+            text.find('.', colon == std::string::npos ? text.size() : colon);
+        if (colon == std::string::npos || dot == std::string::npos) {
+            return reason("bad authority entry");
+        }
+        constexpr std::uint64_t MAX = std::numeric_limits<std::uint32_t>::max();
+        const std::string_view view(text);
+        const std::optional<std::uint64_t> file =
+            read_decimal(view.substr(0, colon), MAX);
+        const std::optional<std::uint64_t> line =
+            read_decimal(view.substr(colon + 1, dot - colon - 1), MAX);
+        const std::optional<std::uint64_t> column =
+            read_decimal(view.substr(dot + 1), MAX);
+        if (!file || !line || !column || *file >= file_count_ || *line == 0 ||
+            *column == 0) {
+            return reason("bad authority entry");
+        }
+        place = Location{.file = file_names_.at(*file),
+                         .line = static_cast<std::uint32_t>(*line),
+                         .column = static_cast<std::uint32_t>(*column)};
+        return true;
     }
 
     // The sources of the command queues (12.3), required in format 1 from
