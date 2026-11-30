@@ -552,6 +552,24 @@ TEST(EngineReadNow, AProbeWaitsAtMostOneSecond) {
     EXPECT_LE(rig.host.ended_at.back() - added, SECOND + 10 * MILLISECOND);
 }
 
+TEST(EngineReadNow, ABusyProbeRecoversTheDeviceAndCountsNothing) {
+    // 7.4 (the lead's ruling on PR 219, item 5): a busy answer proves the
+    // device is there. The probe is answered REJECTED BUSY and recovers the
+    // device to INITIALISING; busy is no failure, so nothing counts toward
+    // demotion.
+    Rig rig(channel_of(1));
+    rig.start();
+    demote(rig);
+    rig.bus.fault(1, SimBus::Fault::BUSY);
+    rig.engine.add_order(rig.read_now(1));
+    rig.run_for(MILLISECOND * 10);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_REJECTED, Reason::BUSY));
+    EXPECT_TRUE(rig.end().sent);
+    EXPECT_EQ(rig.engine.failures().state(0), DeviceStatus::INITIALISING);
+    EXPECT_EQ(rig.engine.failures().failures(0), 0U);
+}
+
 TEST(EngineReadNow, ExpiryAtTheSendIsExpiredAndJustBeforeItIsSent) {
     // At or after its expiry nothing is sent (8.7): EXPIRED. One
     // nanosecond before, it is sent.
