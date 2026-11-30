@@ -77,6 +77,8 @@ int refusing_write(scada_ctx* ctx, std::uint32_t handle,
 
 constexpr std::int64_t NS_PER_MS = 1'000'000;
 constexpr std::int64_t MAX_MS = 3'600'000;
+// CS `select_timeout`'s maximum (60 s).
+constexpr std::int64_t MAX_SELECT_TIMEOUT_NS = 60'000'000'000;
 constexpr std::uint16_t SERIAL_BITS_8N1 = 10;
 // The limits of the command line: those of CS 4.6 and A.1 where it has them.
 constexpr std::int64_t MAX_UID = std::int64_t{1} << 31;
@@ -119,7 +121,8 @@ constexpr std::string_view USAGE =
     "                 [--substitute RAW VALUE] )...\n"
     "             [--identify-equals POINT VALUE]... [--on-mismatch-warn]\n"
     "             [--restart-decreases POINT]...\n"
-    "             [--output NAME KIND [--write-list N] [--sbo] [--on-only]\n"
+    "             [--output NAME KIND [--write-list N] [--sbo]\n"
+    "                [--select-timeout-ms N] [--on-only]\n"
     "                [--min N] [--max N]\n"
     "                [--rate N] [--local-panel TAG] [--panel-active 0|1]\n"
     "                [--write-min-interval-ms N] [--write-max-per-day N]\n"
@@ -156,7 +159,8 @@ constexpr std::string_view USAGE =
     "NAME.mode, written at the point's register: the value for a setpoint\n"
     "and a single, 1 for on and 0 for off for the other kinds;\n"
     "--write-list N (1 to 4) adds the writes of 1 to N-1 to the registers\n"
-    "after it, one list; --sbo, --on-only, --min, --max, --rate (per second),\n"
+    "after it, one list; --sbo, --select-timeout-ms (at most 60000; by\n"
+    "default 30000), --on-only, --min, --max, --rate (per second),\n"
     "--local-panel (the panel input of local_blocks_auto) and\n"
     "--panel-active (the value that input reads in local, by default 1)\n"
     "set its keys, and the --write-* options its target's write_limits\n"
@@ -566,7 +570,8 @@ private:
     // The keys of the device's last output, and the write limits of its
     // target.
     bool output_option(std::string_view arg, CompiledDevice& device) {
-        if (arg == "--wo" || arg == "--feedback" || arg == "--settle-ms") {
+        if (arg == "--wo" || arg == "--feedback" || arg == "--settle-ms" ||
+            arg == "--select-timeout-ms") {
             return read_back_option(arg, device);
         }
         CompiledOutput& last = device.outputs.back();
@@ -640,12 +645,24 @@ private:
         return false;
     }
 
+    // The output's `select_timeout` (8.6, rule 5; D-184): at most 60 s as
+    // CS allows; shorter for the tests.
+    bool select_timeout(CompiledOutput& last) {
+        return millis(last.select_timeout_ns) &&
+               last.select_timeout_ns <= MAX_SELECT_TIMEOUT_NS;
+    }
+
     // What follows a write of the device's last output (8.10; D-183): a
     // write-only target, never polled; a feedback point of the device (its
     // index among the device's points so far, at most two); the settle
     // time of its read-back.
+    // Also takes the output's `select_timeout`, so that `output_option`
+    // stays within its complexity.
     bool read_back_option(std::string_view arg, CompiledDevice& device) {
         CompiledOutput& last = device.outputs.back();
+        if (arg == "--select-timeout-ms") {
+            return select_timeout(last);
+        }
         if (arg == "--wo") {
             CompiledPoint& target = device.points.at(last.point);
             target.access = Access::WO;

@@ -22,6 +22,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace scada::driver {
@@ -190,6 +191,41 @@ struct AcceptedValue {
     std::int64_t at_ns = 0;  // monotonic
 };
 
+// Why a selection ended (8.6, rule 3). The ones a selection's holder did
+// not ask for are logged and counted (the committee on slice 7, Q6).
+enum class SelectionEnd : std::uint8_t {
+    NONE = 0,
+    OPERATE,         // the OPERATE that names it, whatever its result
+    CANCEL,          // the CANCEL that names it
+    TIMEOUT,         // `select_timeout` passed (rule 5)
+    MODE_CHANGE,     // the mode tag changed, or reads other than GOOD
+    OWNER_DOWN,      // the mode tag's owner is down
+    DEVICE_RESTART,  // the device's epoch moved (B1)
+    RELOAD,          // a reload of the output or a generation change
+    // The SELECT's OK could not be posted (refused, or dropped at its
+    // request's expiry): its requester never learns of it, and nothing could
+    // name it (the review of PR 229).
+    ANSWER_LOST,
+};
+inline constexpr std::size_t SELECTION_ENDS = 9;
+
+// A selection: the SELECT that made it, and what it was made against.
+struct Selection {
+    bool used = false;
+    std::uint64_t request_id = 0;  // the SELECT's
+    std::uint8_t source = 0;
+    std::uint32_t user_id = 0;
+    std::uint8_t value_type = 0;  // the SELECT's value, type and bit pattern
+    std::uint64_t value = 0;
+    std::int64_t made_ns = 0;   // monotonic
+    std::int64_t until_ns = 0;  // made_ns + select_timeout
+    // The mode tag at the SELECT, read as check 5 reads it: its change
+    // count and its stored value, MANUAL (Q4).
+    std::uint32_t mode_changes = 0;
+    std::uint64_t mode_value = 0;
+    std::uint64_t epoch = 0;  // the device's at the SELECT (B1)
+};
+
 // The target of a request, resolved by its tag handle (check 2). Null
 // pointers: the handle names nothing of this driver that the operation
 // can act on.
@@ -207,6 +243,13 @@ struct CheckTarget {
     // once at the start (PR 219 S10); none: check 2 refuses NOT_SUPPORTED.
     // NOLINTNEXTLINE(readability-redundant-member-init): designated initializers may omit it (-Wmissing-field-initializers)
     std::optional<std::uint32_t> read_now{};
+    // The output's live selection, already found to hold (8.6; D-184);
+    // none: nullopt.
+    // NOLINTNEXTLINE(readability-redundant-member-init): designated initializers may omit it (-Wmissing-field-initializers)
+    std::optional<Selection> selection{};
+    // A write order of the output is queued or in flight (a read-back is
+    // not one): a SELECT is refused BUSY (the committee on slice 7, B2).
+    bool writes_pending = false;
 };
 
 // What the checks decided: an answer the command thread posts at once, or
@@ -218,15 +261,22 @@ struct CheckOutcome {
     Answer answer{};
     TagValue requested{};
     WriteValue value{};
+    // A SELECT that passed: `answer` is OK, and the command thread makes
+    // the selection (8.6, gateway select).
+    bool select = false;
+    // The request names the output's live selection, which ends, whatever
+    // the answer (8.6, rule 3; Q2).
+    bool ends_selection = false;
 };
 
 // Runs checks 2 to 9 of DI 8.2, in that order, on `request` and its
 // `target` at `now_ns` (monotonic). Reads the target tag for the rate of a
 // first AUTO or REMOTE write at check 4, the mode tag for check 5, and the
 // panel input for check 6 when the request is AUTO and the output's area
-// has `local_blocks_auto`. A READ_NOW takes checks 2 and 8 only. Until slice 7
-// no selection is ever live: a SELECT is answered NOT_SUPPORTED, an OPERATE
-// NOT_SELECTED, a CANCEL OK with NOTHING_TO_CANCEL (8.6, rules 2 and 6; D-150).
+// has `local_blocks_auto`. A READ_NOW takes checks 2 and 8 only. Check 7 is
+// `selection_rule` on `target.selection` (8.6; D-184). A SELECT that passes
+// is answered OK with `select` set and reserves nothing: check 9 only looks
+// whether the limits would take a write now (the committee on slice 7, Q1).
 [[nodiscard]] CheckOutcome check_request(const scada_write_request& request,
                                          const CheckTarget& target,
                                          CommandReads& reads,

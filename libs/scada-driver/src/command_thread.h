@@ -33,10 +33,13 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/transport.h"
 #include "scada/tag/scada_tag.h"
+#include "selection_log.h"
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <thread>
@@ -95,6 +98,11 @@ public:
     void add_target(std::uint32_t handle, TargetRef target);
     void add_output(const CompiledOutput& output, OutputHandles handles);
 
+    // Main thread, before `start`: the thread's log queue, for the ends of
+    // selections nobody asked for (Q6; D-184). None: not logged. May throw
+    // std::bad_alloc.
+    void set_log(std::shared_ptr<LogQueue> queue);
+
     // Starts the thread. The calling thread must have blocked the stop
     // signals (2.4). UNAVAILABLE if it cannot be started.
     [[nodiscard]] Status start() noexcept;
@@ -143,6 +151,7 @@ private:
              const scada_write_result& result) noexcept override;
 
     scada_ctx* ctx_;
+    const CompiledConfig* config_;
     std::vector<OrderLink*> links_;  // before `core_`, which borrows them
     const Clock* clock_;
     std::vector<scada_queue*> requests_;  // one per source
@@ -161,6 +170,10 @@ private:
     std::atomic<std::size_t> held_{0};
     std::jthread thread_;
     std::int64_t last_notify_ns_ = 0;
+    std::unique_ptr<SelectionLogger> selection_log_;
+    // The next selection's timeout, as of the last wake: the thread wakes
+    // for it (8.6, rule 5).
+    std::optional<std::int64_t> next_selection_;
 };
 
 }  // namespace scada::driver::detail

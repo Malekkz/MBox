@@ -163,12 +163,18 @@ inline constexpr std::uint32_t MAX_WRITES_PER_DAY = 100'000;
 // An output of a device (CS 7.2; DI 8): the configured controllable point
 // that write requests name by its target's tag. Filled by the compile step
 // (slice 8), and until then by `scada-drv-test --output` (D-150).
+inline constexpr std::int64_t DEFAULT_SELECT_TIMEOUT_NS =
+    30'000'000'000;  // 30 s
+
 struct CompiledOutput {
     std::string name;  // the output's name: its mode tag is `<name>.mode`
     std::uint32_t point = 0;  // the target, an index into the device's points
     OutputKind kind = OutputKind::SETPOINT;
     bool on_only = false;  // "off" is refused (CS 7.2)
     ControlModel model = ControlModel::DIRECT;
+    // CS `select_timeout` (1 s to 60 s, default 30 s): how long a selection
+    // of an `sbo` output lives (DI 8.6, rule 5; D-184).
+    std::int64_t select_timeout_ns = DEFAULT_SELECT_TIMEOUT_NS;
     OutputLimits limits{};
     // The raw width of the target's read type, for the conversion of 8.4
     // when the point gives no `write.type`.

@@ -29,6 +29,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -63,6 +64,27 @@ public:
     // sources); the library's return code (`scada_queue_post`).
     [[nodiscard]] virtual int post(
         std::size_t source, const scada_write_result& result) noexcept = 0;
+};
+
+// Where the ends of selections nobody asked to end go (the committee on
+// slice 7, Q6): one call per selection ended by its timeout, a mode change,
+// its mode's owner down, a device restart or a reload; never for its
+// OPERATE or CANCEL. The command thread logs them, rate-limited, without
+// the user. `output` indexes all outputs, in the order of the channels and
+// devices.
+class SelectionLog {
+public:
+    SelectionLog() = default;
+    SelectionLog(const SelectionLog&) = delete;
+    SelectionLog& operator=(const SelectionLog&) = delete;
+    SelectionLog(SelectionLog&&) = delete;
+    SelectionLog& operator=(SelectionLog&&) = delete;
+    virtual ~SelectionLog() = default;
+
+    virtual void selection_ended(std::size_t output,
+                                 const CompiledOutput& compiled,
+                                 SelectionEnd why,
+                                 std::int64_t now_ns) noexcept = 0;
 };
 
 // The results held for a retry at once, at most (D-151): 32 B each and
@@ -169,6 +191,22 @@ private:
     Kept target_;
 };
 
+// The milliseconds to wait from `now_ns` until `due_ns` (both monotonic),
+// rounded up so that a wake never comes before it (the committee on slice
+// 7), and at most `cap_ms`; 0 when it is due.
+[[nodiscard]] constexpr int wait_ms_until(std::int64_t due_ns,
+                                          std::int64_t now_ns,
+                                          int cap_ms) noexcept {
+    constexpr std::int64_t MILLISECOND_NS = 1'000'000;
+    if (due_ns <= now_ns) {
+        return 0;
+    }
+    const std::int64_t left = due_ns - now_ns;
+    const std::int64_t whole = left / MILLISECOND_NS;
+    const std::int64_t millis = whole + (left % MILLISECOND_NS != 0 ? 1 : 0);
+    return millis >= cap_ms ? cap_ms : static_cast<int>(millis);
+}
+
 class CommandCore {
 public:
     // `config` and every link are borrowed; one link per channel, in the
@@ -233,6 +271,32 @@ public:
         // Relaxed: a count for a tag, ordering nothing.
         return dropped_.load(std::memory_order_relaxed);
     }
+    // Where the selections' unasked ends go; none: not logged.
+    void set_selection_log(SelectionLog* log) noexcept { selection_log_ = log; }
+
+    // Ends every selection whose timeout passed, whose output's mode tag
+    // changed or whose device's epoch moved, as the next use would (8.6,
+    // rule 3; Q4; B1), so that the end is logged when it happens. Reads the
+    // mode tag of each live selection. Returns the time (monotonic) of the
+    // next selection's timeout, or none.
+    [[nodiscard]] std::optional<std::int64_t> sweep(
+        std::int64_t now_ns) noexcept;
+
+    // Ends every selection: a reload of the outputs or a generation change
+    // (8.6, rule 3), which slices 8 and 9 bring.
+    void clear_selections(std::int64_t now_ns) noexcept;
+
+    // Selections made, and ended by each cause, since the start (Q6: counts,
+    // no tag). Command thread.
+    [[nodiscard]] std::uint64_t selections_made() const noexcept {
+        return selections_made_;
+    }
+    [[nodiscard]] std::uint64_t selections_ended(
+        SelectionEnd why) const noexcept {
+        const auto index = static_cast<std::size_t>(why);
+        return index < selection_ends_.size() ? selection_ends_[index] : 0;
+    }
+
     // Results held for a retry, and orders waiting for their outcome.
     [[nodiscard]] std::size_t held() const noexcept { return retries_.size(); }
     [[nodiscard]] std::size_t in_flight() const noexcept {
@@ -263,11 +327,34 @@ private:
         const CompiledOutput* output = nullptr;
         std::uint64_t epoch = 0;
     };
+    // No selection: the result answers no SELECT that made one.
+    static constexpr std::size_t NO_SELECTION =
+        std::numeric_limits<std::size_t>::max();
     struct Retry {
         std::size_t source = 0;
         std::int64_t expiry_ns = 0;
         scada_write_result result{};
+        std::size_t selection = NO_SELECTION;  // the output the SELECT made
     };
+
+    // Ends the selection `request` names (its OPERATE or CANCEL), and makes
+    // the selection of a SELECT that passed; the output whose selection it
+    // made, or NO_SELECTION.
+    [[nodiscard]] std::size_t apply_selection(
+        const scada_write_request& request, const TargetRef& target,
+        const Resolved& resolved, const CheckOutcome& outcome,
+        std::int64_t now_ns) noexcept;
+    // Makes the selection of the SELECT `request` on `target`'s output,
+    // resolved as `resolved`, at `now_ns` (8.6, gateway select).
+    void select(const scada_write_request& request, const TargetRef& target,
+                const Resolved& resolved, std::int64_t now_ns) noexcept;
+    // Ends selection `output` (an index of all outputs) for `why`: counted,
+    // and logged when nobody asked for it (Q6).
+    void end_selection(std::size_t output, SelectionEnd why,
+                       std::int64_t now_ns) noexcept;
+    // The output of `index` among all outputs.
+    [[nodiscard]] const CompiledOutput& output_of(
+        std::size_t index) const noexcept;
 
     // The index of a point among all points, and of an output among all
     // outputs, in the order of the channels and devices.
@@ -285,11 +372,18 @@ private:
     // (retries + 1) time-outs of its device, saturated.
     [[nodiscard]] std::int64_t readback_bound(
         const TargetRef& target) const noexcept;
+    // `selection`: the output whose selection the answered SELECT made,
+    // which ends when its OK cannot be posted (the review of PR 229).
     void answer(std::size_t source, std::uint64_t request_id,
                 std::int64_t expiry_ns, const Answer& given,
-                std::int64_t wall_ns) noexcept;
+                std::int64_t wall_ns,
+                std::size_t selection = NO_SELECTION) noexcept;
     void post(std::size_t source, std::int64_t expiry_ns,
-              const scada_write_result& result) noexcept;
+              const scada_write_result& result,
+              std::size_t selection = NO_SELECTION) noexcept;
+    // The OK of the SELECT `request_id` that made selection `output` was not
+    // posted, and will not be: the selection ends, if it is still that one.
+    void answer_lost(std::size_t output, std::uint64_t request_id) noexcept;
     void dropped() noexcept {
         dropped_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -325,6 +419,15 @@ private:
     std::vector<std::optional<WriteLimiter>> limiters_;     // per point
     std::vector<std::optional<RateReference>> references_;  // per output
     std::vector<std::uint32_t> pending_;  // per output: its orders in flight
+    // Per output: its selection, and where it is (8.6). Sized at the start.
+    std::vector<Selection> selections_;
+    std::vector<TargetRef> output_targets_;
+    SelectionLog* selection_log_ = nullptr;
+    // The monotonic time of the call being served (take, collect, retry, the
+    // stop), for an end its post decides.
+    std::int64_t now_ns_ = 0;
+    std::uint64_t selections_made_ = 0;
+    std::vector<std::uint64_t> selection_ends_;  // per SelectionEnd
     std::vector<Slot> slots_;
     std::vector<std::uint32_t> free_;  // free slots; reserved to their count
     std::vector<Retry> retries_;       // reserved to RETRY_CAPACITY

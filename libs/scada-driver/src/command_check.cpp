@@ -4,6 +4,7 @@
 #include "scada/driver/failure.h"
 #include "scada/driver/identity.h"
 #include "scada/driver/raw_value.h"
+#include "scada/driver/selection.h"
 #include "scada/driver/tag_value.h"
 #include "scada/driver/write_conversion.h"
 #include "scada/tag/scada_tag.h"
@@ -470,17 +471,14 @@ void WriteLimiter::commit(std::int64_t sent_ns,
     counted_ = std::min(counted_ + 1, times_.size());
 }
 
-CheckOutcome check_request(const scada_write_request& request,
-                           const CheckTarget& target, CommandReads& reads,
-                           std::int64_t now_ns) noexcept {
-    if (request.operation == SCADA_OP_READ_NOW) {
-        return check_read_now(target);
-    }
-    // 2: a point of this driver with an output.
-    if (target.device == nullptr || target.point == nullptr ||
-        target.output == nullptr) {
-        return answer(rejected(Reason::UNKNOWN_TARGET));
-    }
+namespace {
+
+// Checks 3 to 9 of a write, SELECT, OPERATE or CANCEL whose check 7 is
+// `verdict`.
+CheckOutcome check_write(const scada_write_request& request,
+                         const CheckTarget& target, CommandReads& reads,
+                         std::int64_t now_ns,
+                         const SelectionVerdict& verdict) noexcept {
     const CompiledOutput& output = *target.output;
     // 3: the operation against the kind and control model.
     if (!allowed_operation(request, output)) {
@@ -502,34 +500,70 @@ CheckOutcome check_request(const scada_write_request& request,
         return answer(Answer{.status = SCADA_RESULT_NOT_AUTHORISED,
                              .reason = Reason::LOCAL_AUTHORITY});
     }
-    // 7: selections. None is live until slice 7 (D-150).
-    switch (request.operation) {
-        case SCADA_OP_SELECT:
-            return answer(rejected(Reason::NOT_SUPPORTED));
-        case SCADA_OP_OPERATE:
-            return answer(rejected(Reason::NOT_SELECTED));
-        case SCADA_OP_CANCEL:
-            // Nothing is sent (8.6, rule 6).
-            return answer(Answer{.status = SCADA_RESULT_OK,
-                                 .reason = Reason::NOTHING_TO_CANCEL});
-        default:
-            break;  // a DIRECT: no selection is live, so no SELECTED
+    // 7: selections (8.6, rules 1, 2, 4 and 6).
+    if (verdict.answer) {
+        return answer(*verdict.answer);
+    }
+    const bool select = request.operation == SCADA_OP_SELECT;
+    if (select && target.writes_pending) {
+        // A write of the output is queued or in flight: the operator would
+        // select against a value about to change (B2).
+        return answer(rejected(Reason::BUSY));
     }
     // 8: the device's state.
     if (const std::optional<Answer> refused =
             refused_by_state(target.state, false)) {
         return answer(*refused);
     }
-    // 9: the point's write limits. The order reserves its write; a point
-    // with limits and no limiter refuses (fail closed).
+    if (select && target.state != DeviceStatus::RUNNING) {
+        // A selection is made against a device that answers: one not
+        // connected (CONNECTING) would be made against an epoch about to
+        // move (the review of PR 229).
+        return answer(rejected(Reason::COMM_FAIL));
+    }
+    // 9: the point's write limits. An order reserves its write; a SELECT
+    // only looks, and its OPERATE reserves (Q1). A point with limits and no
+    // limiter refuses (fail closed).
     const WriteLimits& limits = target.point->write_limits;
     const bool limited = limits.min_interval_ns > 0 || limits.max_per_day > 0;
-    if (target.limiter == nullptr
-            ? limited
-            : !target.limiter->reserve(now_ns, request.expiry_mono_ns)) {
+    bool refused = limited;
+    if (target.limiter != nullptr) {
+        refused =
+            select ? !target.limiter->allows(now_ns)
+                   : !target.limiter->reserve(now_ns, request.expiry_mono_ns);
+    }
+    if (refused) {
         return answer(rejected(Reason::RATE_LIMITED));
     }
+    if (select) {
+        // The gateway select: no device I/O (8.6).
+        CheckOutcome selected = answer(Answer{.status = SCADA_RESULT_OK});
+        selected.select = true;
+        return selected;
+    }
     return order;
+}
+
+}  // namespace
+
+CheckOutcome check_request(const scada_write_request& request,
+                           const CheckTarget& target, CommandReads& reads,
+                           std::int64_t now_ns) noexcept {
+    if (request.operation == SCADA_OP_READ_NOW) {
+        return check_read_now(target);
+    }
+    // 2: a point of this driver with an output.
+    if (target.device == nullptr || target.point == nullptr ||
+        target.output == nullptr) {
+        return answer(rejected(Reason::UNKNOWN_TARGET));
+    }
+    // Check 7 is decided first, so that a request that names the live
+    // selection ends it whatever the answer, a refusal at checks 3 to 6
+    // included (8.6, rule 3; the committee on slice 7, Q2).
+    const SelectionVerdict verdict = selection_rule(request, target.selection);
+    CheckOutcome outcome = check_write(request, target, reads, now_ns, verdict);
+    outcome.ends_selection = verdict.names;
+    return outcome;
 }
 
 OrderChoice order_choice(const CompiledOutput& output,

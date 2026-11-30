@@ -13,6 +13,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -312,6 +313,45 @@ TEST(DrvTestArgs, RefusedOutputOptions) {
     EXPECT_TRUE(with("--write-max-per-day", "100000"));
     EXPECT_FALSE(with("--write-max-per-day", "100001"));
     EXPECT_FALSE(with("--panel-active", "2"));
+}
+
+TEST(DrvTestArgs, TheSelectTimeoutIsAtMostAMinute) {
+    // CS `select_timeout`: at most 60 s, and above 0 (D-184).
+    std::string err;
+    const auto timeout = [&](const char* value) -> std::optional<std::int64_t> {
+        const auto options = parse({"--base-dir",
+                                    "/b",
+                                    "--channel",
+                                    "c",
+                                    "tcp",
+                                    "h",
+                                    "1",
+                                    "--device",
+                                    "d1",
+                                    "1",
+                                    "--point",
+                                    "r",
+                                    "0",
+                                    "0",
+                                    "--output",
+                                    "x",
+                                    "setpoint",
+                                    "--sbo",
+                                    "--select-timeout-ms",
+                                    value},
+                                   err);
+        if (!options.has_value()) {
+            return std::nullopt;
+        }
+        return options->config.channels.at(0)
+            .devices.at(0)
+            .outputs.at(0)
+            .select_timeout_ns;
+    };
+    EXPECT_EQ(timeout("2500"), 2'500'000'000);
+    EXPECT_EQ(timeout("60000"), 60'000'000'000);
+    EXPECT_FALSE(timeout("60001").has_value());
+    EXPECT_FALSE(timeout("0").has_value());
 }
 
 TEST(DrvTestArgs, AWriteOnlyTargetWithFeedbackAndSettle) {

@@ -20,6 +20,7 @@
 #include <limits>
 #include <optional>
 #include <utility>
+#include <vector>
 
 namespace scada::driver {
 namespace {
@@ -593,20 +594,181 @@ TEST(CommandCheck, Check6TheOperatorIsNotBlockedByThePanel) {
 // --- Check 7: selections, none live until slice 7 ---------------------------
 
 TEST(CommandCheck, Check7WithNoSelectionLive) {
+    // A SELECT makes the selection, with no device I/O (8.6, gateway
+    // select); an OPERATE names none; a CANCEL has nothing to cancel.
     Rig rig;
+    const CheckOutcome selected =
+        check_request(with(SCADA_OP_SELECT, SCADA_TYPE_INT64, 2),
+                      rig.target(rig.breaker_cmd), rig.reads, NOW);
+    EXPECT_FALSE(selected.order);
+    EXPECT_TRUE(selected.select);
+    EXPECT_EQ(selected.answer, Answer{});
     const auto on_breaker = [&](std::uint8_t operation, std::uint8_t type,
                                 std::uint64_t value) {
         return check_request(with(operation, type, value),
-                             rig.target(rig.breaker_cmd), rig.reads, NOW)
-            .answer;
+                             rig.target(rig.breaker_cmd), rig.reads, NOW);
     };
-    EXPECT_EQ(on_breaker(SCADA_OP_SELECT, SCADA_TYPE_INT64, 2),
-              rejected(Reason::NOT_SUPPORTED));
-    EXPECT_EQ(on_breaker(SCADA_OP_OPERATE, SCADA_TYPE_INT64, 2),
+    EXPECT_EQ(on_breaker(SCADA_OP_OPERATE, SCADA_TYPE_INT64, 2).answer,
               rejected(Reason::NOT_SELECTED));
-    EXPECT_EQ(on_breaker(SCADA_OP_CANCEL, 0, 0),
-              (Answer{.status = SCADA_RESULT_OK,
-                      .reason = Reason::NOTHING_TO_CANCEL}));
+    const CheckOutcome cancelled = on_breaker(SCADA_OP_CANCEL, 0, 0);
+    EXPECT_EQ(cancelled.answer, (Answer{.status = SCADA_RESULT_OK,
+                                        .reason = Reason::NOTHING_TO_CANCEL}));
+    EXPECT_FALSE(cancelled.ends_selection);
+}
+
+// The breaker's selection: request 5, the operator 1, value 2 (closed).
+Selection held_breaker() {
+    return Selection{.used = true,
+                     .request_id = 5,
+                     .source = SCADA_SOURCE_OPERATOR,
+                     .user_id = 1,
+                     .value_type = SCADA_TYPE_INT64,
+                     .value = 2,
+                     .made_ns = NOW,
+                     .until_ns = NOW + (30 * SECOND)};
+}
+
+// An OPERATE (or CANCEL) of the breaker's selection 5.
+scada_write_request naming(std::uint8_t operation, std::uint64_t value = 2) {
+    scada_write_request request =
+        with(operation, operation == SCADA_OP_CANCEL ? 0 : SCADA_TYPE_INT64,
+             operation == SCADA_OP_CANCEL ? 0 : value);
+    request.select_request_id = 5;
+    return request;
+}
+
+TEST(CommandCheck, Check7AnOperateThatNamesTheSelectionIsAnOrderAndEndsIt) {
+    Rig rig;
+    CheckTarget target = rig.target(rig.breaker_cmd);
+    target.selection = held_breaker();
+    const CheckOutcome operated =
+        check_request(naming(SCADA_OP_OPERATE), target, rig.reads, NOW);
+    EXPECT_TRUE(operated.order);
+    EXPECT_TRUE(operated.ends_selection);
+    const CheckOutcome cancelled =
+        check_request(naming(SCADA_OP_CANCEL), target, rig.reads, NOW);
+    EXPECT_EQ(cancelled.answer, Answer{});
+    EXPECT_FALSE(cancelled.order);
+    EXPECT_TRUE(cancelled.ends_selection);
+}
+
+TEST(CommandCheck, Check7AnOperateRefusedEarlierStillEndsItsSelection) {
+    // Q2: rule 3 literally, a refusal at checks 3 to 6 included: here the
+    // mode is no longer MANUAL (check 5).
+    Rig rig;
+    CheckTarget target = rig.target(rig.breaker_cmd);
+    target.selection = held_breaker();
+    rig.reads.mode_reading =
+        Reads::good_int(static_cast<std::int64_t>(OutputMode::AUTO));
+    const CheckOutcome operated =
+        check_request(naming(SCADA_OP_OPERATE), target, rig.reads, NOW);
+    EXPECT_EQ(operated.answer.status, SCADA_RESULT_NOT_AUTHORISED);
+    EXPECT_TRUE(operated.ends_selection);
+    // A value out of the double's range (check 4).
+    const CheckOutcome invalid =
+        check_request(naming(SCADA_OP_OPERATE, 7), target, rig.reads, NOW);
+    EXPECT_FALSE(invalid.ends_selection);  // 7 is not the selection's value
+    EXPECT_EQ(invalid.answer, rejected(Reason::INVALID_VALUE));
+}
+
+TEST(CommandCheck, Check7AMismatchLeavesTheSelectionLive) {
+    // Q3: another value, user or source is SELECTION_MISMATCH; another
+    // request id is NOT_SELECTED; neither ends the selection.
+    Rig rig;
+    CheckTarget target = rig.target(rig.breaker_cmd);
+    target.selection = held_breaker();
+    scada_write_request other_value = naming(SCADA_OP_OPERATE, 1);
+    scada_write_request other_user = naming(SCADA_OP_OPERATE);
+    other_user.user_id = 2;
+    scada_write_request other_id = naming(SCADA_OP_OPERATE);
+    other_id.select_request_id = 6;
+    scada_write_request cancel_other_user = naming(SCADA_OP_CANCEL);
+    cancel_other_user.user_id = 2;
+    for (const auto& [request, reason] :
+         std::vector<std::pair<scada_write_request, Reason>>{
+             {other_value, Reason::SELECTION_MISMATCH},
+             {other_user, Reason::SELECTION_MISMATCH},
+             {other_id, Reason::NOT_SELECTED},
+             {cancel_other_user, Reason::SELECTION_MISMATCH}}) {
+        const CheckOutcome outcome =
+            check_request(request, target, rig.reads, NOW);
+        EXPECT_EQ(outcome.answer, rejected(reason));
+        EXPECT_FALSE(outcome.ends_selection);
+        EXPECT_FALSE(outcome.order);
+    }
+}
+
+TEST(CommandCheck, Check7ALiveSelectionRefusesASelectAndADirect) {
+    // Rules 1 and 4, whoever sends them.
+    Rig rig;
+    CheckTarget target = rig.target(rig.breaker_cmd);
+    target.selection = held_breaker();
+    EXPECT_EQ(check_request(with(SCADA_OP_SELECT, SCADA_TYPE_INT64, 2), target,
+                            rig.reads, NOW)
+                  .answer,
+              rejected(Reason::ALREADY_SELECTED));
+    rig.reads.mode_reading =
+        Reads::good_int(static_cast<std::int64_t>(OutputMode::AUTO));
+    EXPECT_EQ(check_request(
+                  with(SCADA_OP_DIRECT, SCADA_TYPE_INT64, 2, SCADA_SOURCE_AUTO),
+                  target, rig.reads, NOW)
+                  .answer,
+              rejected(Reason::SELECTED));
+}
+
+TEST(CommandCheck, Check7ASelectWhileAWriteOfTheOutputIsPendingIsBusy) {
+    // B2: not while a write order of the output is queued or in flight.
+    Rig rig;
+    CheckTarget target = rig.target(rig.breaker_cmd);
+    target.writes_pending = true;
+    const CheckOutcome outcome = check_request(
+        with(SCADA_OP_SELECT, SCADA_TYPE_INT64, 2), target, rig.reads, NOW);
+    EXPECT_EQ(outcome.answer, rejected(Reason::BUSY));
+    EXPECT_FALSE(outcome.select);
+}
+
+TEST(CommandCheck, Check9ASelectLooksAtTheLimitsAndReservesNothing) {
+    // Q1: the SELECT is refused RATE_LIMITED when the limits would refuse a
+    // write now, and holds no place: its OPERATE reserves.
+    Rig rig;
+    rig.limiter = WriteLimiter(WriteLimits{.min_interval_ns = SECOND});
+    count_write(rig.limiter, NOW);
+    const scada_write_request select =
+        with(SCADA_OP_SELECT, SCADA_TYPE_INT64, 2);
+    EXPECT_EQ(check_request(select, rig.target(rig.breaker_cmd), rig.reads,
+                            NOW + SECOND - 1)
+                  .answer,
+              rejected(Reason::RATE_LIMITED));
+    EXPECT_TRUE(check_request(select, rig.target(rig.breaker_cmd), rig.reads,
+                              NOW + SECOND)
+                    .select);
+    // Nothing reserved: a reservation now still passes.
+    EXPECT_TRUE(rig.limiter.reserve(NOW + SECOND, LATER));
+}
+
+TEST(CommandCheck, Check8ASelectOnADeviceNotConnectedIsCommFail) {
+    // The review of PR 229: a SELECT needs a RUNNING device; a DIRECT on
+    // a CONNECTING one still passes, answered by the worker at check 11.
+    Rig rig;
+    const CheckOutcome selected = check_request(
+        with(SCADA_OP_SELECT, SCADA_TYPE_INT64, 2),
+        rig.target(rig.breaker_cmd, DeviceStatus::CONNECTING), rig.reads, NOW);
+    EXPECT_EQ(selected.answer, rejected(Reason::COMM_FAIL));
+    EXPECT_FALSE(selected.select);
+    EXPECT_TRUE(
+        check_request(direct_float(1.0),
+                      rig.target(rig.setpoint, DeviceStatus::CONNECTING),
+                      rig.reads, NOW)
+            .order);
+}
+
+TEST(CommandCheck, Check8ASelectOnAnUnavailableDeviceIsRefused) {
+    Rig rig;
+    EXPECT_EQ(check_request(with(SCADA_OP_SELECT, SCADA_TYPE_INT64, 2),
+                            rig.target(rig.breaker_cmd, DeviceStatus::DEMOTED),
+                            rig.reads, NOW)
+                  .answer,
+              rejected(Reason::DEVICE_UNAVAILABLE));
 }
 
 // --- Check 8: the device's state --------------------------------------------

@@ -3,6 +3,7 @@
 #include "command_core.h"
 #include "command_link.h"
 #include "scada/common/fd.h"
+#include "scada/common/log.h"
 #include "scada/common/status.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
@@ -14,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -81,6 +83,7 @@ std::string result_queue_name(const std::string& process,
 CommandThread::CommandThread(scada_ctx* ctx, const CompiledConfig& config,
                              std::vector<OrderLink*> links, const Clock& clock)
     : ctx_(ctx),
+      config_(&config),
       links_(std::move(links)),
       clock_(&clock),
       outcome_fd_(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)),
@@ -209,7 +212,13 @@ void CommandThread::run() noexcept {
          {.fd = stop_fd_.get(), .events = POLLIN, .revents = 0}}};
     bool taking = true;
     while (!stopping_.load(std::memory_order_acquire)) {
-        const int timeout = core_.held() > 0 ? RETRY_WAIT_MS : WAIT_MS;
+        int timeout = core_.held() > 0 ? RETRY_WAIT_MS : WAIT_MS;
+        if (next_selection_) {
+            // Woken at a selection's timeout, so that its end is logged
+            // then (rule 5; Q6).
+            timeout = wait_ms_until(*next_selection_, clock_->monotonic_ns(),
+                                    timeout);
+        }
         // An interruption or a failure is a wake like any other: the
         // queues are looked at with time-out 0 either way.
         (void)::poll(waits.data(), waits.size(), timeout);
@@ -241,6 +250,9 @@ void CommandThread::run() noexcept {
     // The end of the stop: what the workers answered is posted; an order
     // still held by a worker stays unanswered (D-151, D-181).
     core_.abandon(clock_->monotonic_ns(), clock_->realtime_ns());
+    if (selection_log_) {
+        selection_log_->flush();
+    }
     (void)scada_tag_notify(ctx_);
     raise(drained_fd_.get());
 }
@@ -269,6 +281,12 @@ void CommandThread::finish_wake() noexcept {
     const std::int64_t now = clock_->monotonic_ns();
     core_.collect(now, clock_->realtime_ns());
     core_.retry(now);
+    // Selections whose timeout passed or whose mode or device changed end
+    // now, and are logged (rule 3; Q4, Q6).
+    next_selection_ = core_.sweep(now);
+    if (selection_log_) {
+        selection_log_->due(now);
+    }
     held_.store(core_.in_flight() + core_.held(), std::memory_order_release);
     // After the posts, and about once a second as a reader (TD 8.4).
     if (core_.take_posted() || now - last_notify_ns_ >= NOTIFY_PERIOD_NS) {
@@ -282,6 +300,12 @@ const OutputHandles* CommandThread::handles_of(
     const CompiledOutput& output) const noexcept {
     const auto found = outputs_.find(&output);
     return found == outputs_.end() ? nullptr : &found->second;
+}
+
+void CommandThread::set_log(std::shared_ptr<LogQueue> queue) {
+    selection_log_ =
+        std::make_unique<SelectionLogger>(*config_, std::move(queue), *clock_);
+    core_.set_selection_log(selection_log_.get());
 }
 
 TagReading CommandThread::read(std::uint32_t handle) const noexcept {

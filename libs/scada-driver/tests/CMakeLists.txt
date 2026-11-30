@@ -14,6 +14,8 @@ scada_add_test(scada-driver-unit-test KIND unit
     channel_engine_readback_test.cpp
     channel_engine_identity_test.cpp
     command_check_test.cpp
+    selection_test.cpp
+    selection_log_test.cpp
     command_core_test.cpp
     write_outcome_test.cpp
     command_link_test.cpp

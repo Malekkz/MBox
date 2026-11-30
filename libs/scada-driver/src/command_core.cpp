@@ -6,10 +6,12 @@
 #include "scada/driver/identity.h"
 #include "scada/driver/plan.h"
 #include "scada/driver/raw_value.h"
+#include "scada/driver/selection.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
 
+#include <algorithm>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -104,9 +106,18 @@ CommandCore::CommandCore(const CompiledConfig& config,
     for (const CompiledChannel& channel : config.channels) {
         auto& point_starts = first_point_.emplace_back();
         auto& output_starts = first_output_.emplace_back();
-        for (const CompiledDevice& device : channel.devices) {
+        for (std::uint32_t unit = 0; unit < channel.devices.size(); ++unit) {
+            const CompiledDevice& device = channel.devices[unit];
             point_starts.push_back(points);
             output_starts.push_back(outputs);
+            for (std::uint32_t out = 0; out < device.outputs.size(); ++out) {
+                output_targets_.push_back(TargetRef{
+                    .channel =
+                        static_cast<std::uint32_t>(first_point_.size() - 1),
+                    .device = unit,
+                    .point = device.outputs[out].point,
+                    .output = out});
+            }
             for (const CompiledPoint& point : device.points) {
                 const WriteLimits& limits = point.write_limits;
                 if (limits.min_interval_ns > 0 || limits.max_per_day > 0) {
@@ -121,6 +132,8 @@ CommandCore::CommandCore(const CompiledConfig& config,
     }
     references_.resize(outputs);
     pending_.resize(outputs, 0);
+    selections_.resize(outputs);
+    selection_ends_.resize(SELECTION_ENDS, 0);
     free_.reserve(slots_.size());
     for (std::size_t slot = slots_.size(); slot > 0; --slot) {
         free_.push_back(static_cast<std::uint32_t>(slot - 1));
@@ -201,6 +214,17 @@ CommandCore::Resolved CommandCore::resolve(const TargetRef& target,
     found.output = &output;
     found.check.output = &output;
     const std::size_t index = output_index(target);
+    found.check.writes_pending = pending_[index] > 0;  // B2
+    if (selections_[index].used) {
+        // The read check 5 makes (Q4), and the epoch check 8 uses (B1).
+        const SelectionEnd why =
+            lapse(selections_[index], now_ns, once_.mode(output), found.epoch);
+        if (why == SelectionEnd::NONE) {
+            found.check.selection = selections_[index];
+        } else {
+            end_selection(index, why, now_ns);
+        }
+    }
     std::optional<RateReference>& reference = references_[index];
     if (!reference) {
         return found;
@@ -228,6 +252,7 @@ CommandCore::Resolved CommandCore::resolve(const TargetRef& target,
 
 void CommandCore::take(std::size_t source, const scada_write_request& request,
                        std::int64_t now_ns, std::int64_t wall_ns) noexcept {
+    now_ns_ = now_ns;
     once_.forget();
     Resolved resolved{};
     TargetRef target{};
@@ -238,9 +263,13 @@ void CommandCore::take(std::size_t source, const scada_write_request& request,
     }
     const CheckOutcome outcome =
         check_request(request, resolved.check, once_, now_ns);
+    const std::size_t made =
+        apply_selection(request, target, resolved, outcome, now_ns);
     if (!outcome.order) {
+        // A SELECT's OK that cannot be posted ends its selection (the
+        // review of PR 229).
         answer(source, request.request_id, request.expiry_mono_ns,
-               outcome.answer, wall_ns);
+               outcome.answer, wall_ns, made);
         return;
     }
     const bool read_now = request.operation == SCADA_OP_READ_NOW;
@@ -343,6 +372,7 @@ bool CommandCore::dispatch(std::size_t source,
 }
 
 void CommandCore::collect(std::int64_t now_ns, std::int64_t wall_ns) noexcept {
+    now_ns_ = now_ns;
     Outcome outcome{};
     for (OrderLink* link : links_) {
         while (link->take_outcome(outcome)) {
@@ -420,6 +450,103 @@ void CommandCore::settle(const Slot& slot, bool sent, std::int64_t last_sent_ns,
     }
 }
 
+std::size_t CommandCore::apply_selection(const scada_write_request& request,
+                                         const TargetRef& target,
+                                         const Resolved& resolved,
+                                         const CheckOutcome& outcome,
+                                         std::int64_t now_ns) noexcept {
+    if (resolved.output == nullptr) {
+        return NO_SELECTION;
+    }
+    const std::size_t index = output_index(target);
+    if (outcome.ends_selection) {
+        // Rule 3: its OPERATE, whatever the result, or its CANCEL.
+        end_selection(index,
+                      request.operation == SCADA_OP_CANCEL
+                          ? SelectionEnd::CANCEL
+                          : SelectionEnd::OPERATE,
+                      now_ns);
+    }
+    if (!outcome.select) {
+        return NO_SELECTION;
+    }
+    select(request, target, resolved, now_ns);
+    return index;
+}
+
+void CommandCore::select(const scada_write_request& request,
+                         const TargetRef& target, const Resolved& resolved,
+                         std::int64_t now_ns) noexcept {
+    const std::size_t index = output_index(target);
+    // What check 5 read, kept so that a change ends it (Q4).
+    const TagReading mode = once_.mode(*resolved.output);
+    selections_[index] = Selection{
+        .used = true,
+        .request_id = request.request_id,
+        .source = request.source,
+        .user_id = request.user_id,
+        .value_type = request.value_type,
+        .value = request.value,
+        .made_ns = now_ns,
+        .until_ns = saturated_sum(now_ns, resolved.output->select_timeout_ns),
+        .mode_changes = mode.value.change_count,
+        .mode_value = mode.value.value,
+        .epoch = resolved.epoch};
+    ++selections_made_;
+}
+
+void CommandCore::end_selection(std::size_t output, SelectionEnd why,
+                                std::int64_t now_ns) noexcept {
+    if (output >= selections_.size() || !selections_[output].used) {
+        return;
+    }
+    selections_[output].used = false;
+    ++selection_ends_[static_cast<std::size_t>(why)];
+    if (why != SelectionEnd::OPERATE && why != SelectionEnd::CANCEL &&
+        selection_log_ != nullptr) {
+        selection_log_->selection_ended(output, output_of(output), why, now_ns);
+    }
+}
+
+const CompiledOutput& CommandCore::output_of(std::size_t index) const noexcept {
+    const TargetRef& where = output_targets_[index];
+    return config_->channels[where.channel]
+        .devices[where.device]
+        .outputs[where.output];
+}
+
+std::optional<std::int64_t> CommandCore::sweep(std::int64_t now_ns) noexcept {
+    std::optional<std::int64_t> next;
+    for (std::size_t index = 0; index < selections_.size(); ++index) {
+        const Selection& selection = selections_[index];
+        if (!selection.used) {
+            continue;
+        }
+        const TargetRef& where = output_targets_[index];
+        once_.forget();
+        const std::uint64_t epoch =
+            where.channel < links_.size() &&
+                    where.device < links_[where.channel]->devices()
+                ? links_[where.channel]->device(where.device).seen().epoch
+                : selection.epoch + 1;  // no device: it cannot hold
+        const SelectionEnd why =
+            lapse(selection, now_ns, once_.mode(output_of(index)), epoch);
+        if (why != SelectionEnd::NONE) {
+            end_selection(index, why, now_ns);
+            continue;
+        }
+        next = next ? std::min(*next, selection.until_ns) : selection.until_ns;
+    }
+    once_.forget();
+    return next;
+}
+
+void CommandCore::clear_selections(std::int64_t now_ns) noexcept {
+    for (std::size_t index = 0; index < selections_.size(); ++index) {
+        end_selection(index, SelectionEnd::RELOAD, now_ns);
+    }
+}
+
 void CommandCore::stop_taking(std::int64_t now_ns,
                               std::int64_t wall_ns) noexcept {
     // What the workers answered is their answer (review M1).
@@ -450,6 +577,7 @@ void CommandCore::stop_taking(std::int64_t now_ns,
 
 void CommandCore::abandon(std::int64_t now_ns, std::int64_t wall_ns) noexcept {
     stop_taking(now_ns, wall_ns);
+    now_ns_ = now_ns;
     // The end of the stop: an order its worker still holds could not be
     // answered within the stop's budget (a worker stuck past it, or one
     // stalled). It stays unanswered, as 9.3 allows, and its reservation is
@@ -473,6 +601,7 @@ void CommandCore::abandon(std::int64_t now_ns, std::int64_t wall_ns) noexcept {
             posted_ = true;
         } else {
             dropped();
+            answer_lost(held.selection, held.result.request_id);
         }
     }
     retries_.clear();
@@ -480,17 +609,18 @@ void CommandCore::abandon(std::int64_t now_ns, std::int64_t wall_ns) noexcept {
 
 void CommandCore::answer(std::size_t source, std::uint64_t request_id,
                          std::int64_t expiry_ns, const Answer& given,
-                         std::int64_t wall_ns) noexcept {
+                         std::int64_t wall_ns, std::size_t selection) noexcept {
     scada_write_result result{};
     result.request_id = request_id;
     result.status = given.status;
     result.protocol_error = protocol_error(given.reason, given.raw);
     result.completed_time_ns = wall_ns;
-    post(source, expiry_ns, result);
+    post(source, expiry_ns, result, selection);
 }
 
 void CommandCore::post(std::size_t source, std::int64_t expiry_ns,
-                       const scada_write_result& result) noexcept {
+                       const scada_write_result& result,
+                       std::size_t selection) noexcept {
     const int code = results_->post(source, result);
     if (code == SCADA_OK) {
         posted_ = true;
@@ -498,18 +628,34 @@ void CommandCore::post(std::size_t source, std::int64_t expiry_ns,
     }
     if (code == SCADA_E_FULL && !abandoning_ &&
         retries_.size() < retries_.capacity()) {
-        retries_.push_back(
-            Retry{.source = source, .expiry_ns = expiry_ns, .result = result});
+        retries_.push_back(Retry{.source = source,
+                                 .expiry_ns = expiry_ns,
+                                 .result = result,
+                                 .selection = selection});
         return;
     }
     dropped();
+    answer_lost(selection, result.request_id);
+}
+
+void CommandCore::answer_lost(std::size_t output,
+                              std::uint64_t request_id) noexcept {
+    // Its requester never learns the SELECT passed: its next SELECT would
+    // meet its own selection, which nothing could name (the review of PR
+    // 229). Only that selection: a later one of the output stays.
+    if (output < selections_.size() && selections_[output].used &&
+        selections_[output].request_id == request_id) {
+        end_selection(output, SelectionEnd::ANSWER_LOST, now_ns_);
+    }
 }
 
 void CommandCore::retry(std::int64_t now_ns) noexcept {
+    now_ns_ = now_ns;
     std::size_t kept = 0;
     for (const Retry& held : retries_) {
         if (now_ns > held.expiry_ns) {
             dropped();  // not posted by the request's expiry (8.8)
+            answer_lost(held.selection, held.result.request_id);
             continue;
         }
         const int code = results_->post(held.source, held.result);
@@ -519,6 +665,7 @@ void CommandCore::retry(std::int64_t now_ns) noexcept {
         }
         if (code != SCADA_E_FULL) {
             dropped();
+            answer_lost(held.selection, held.result.request_id);
             continue;
         }
         retries_[kept] = held;
