@@ -659,25 +659,37 @@ void Writer::key(std::string_view text) {
         fail(WRITER_MISUSE);
         return;
     }
+    // A refused text leaves the output as it was, separator included.
+    const std::size_t start = out_.size();
     Frame& frame = stack_.back();
-    frame.keys.emplace(text);
     if (!frame.first) {
         out_.push_back(',');
     }
-    frame.first = false;
     if (frame.lines) {
         out_.push_back('\n');
     }
     write_text(text);
+    if (!failed_.ok()) {
+        out_.resize(start);
+        return;
+    }
+    frame.keys.emplace(text);
+    frame.first = false;
     out_.push_back(':');
     frame.after_key = true;
 }
 
 void Writer::string(std::string_view text) {
+    // A refused text leaves the output as it was, separator included.
+    const std::size_t start = out_.size();
     if (!before_value()) {
         return;
     }
     write_text(text);
+    if (!failed_.ok()) {
+        out_.resize(start);
+        return;
+    }
     complete_ = stack_.empty();
 }
 

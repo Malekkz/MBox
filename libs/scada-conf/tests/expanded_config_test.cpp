@@ -1160,6 +1160,157 @@ TEST(ExpandedLoader, CountsBeyondTheFileAreRefused) {
     EXPECT_EQ(refusal(many), StatusCode::DATA_CORRUPT);
 }
 
+// `text` with its counts replaced by `counts` (nodes, text, items, entries).
+std::string with_counts(std::string text,
+                        const std::array<std::size_t, 4>& counts) {
+    constexpr std::string_view COUNTS = R"("counts":[)";
+    const std::size_t first = text.find(COUNTS) + COUNTS.size();
+    const std::size_t last = text.find(']', first);
+    text.replace(first, last - first,
+                 "\"" + std::to_string(counts[0]) + "\",\"" +
+                     std::to_string(counts[1]) + "\",\"" +
+                     std::to_string(counts[2]) + "\",\"" +
+                     std::to_string(counts[3]) + "\"");
+    return text;
+}
+
+// The counts of `text` as written.
+std::array<std::size_t, 4> counts_of(std::string_view text) {
+    constexpr std::string_view COUNTS = R"("counts":[")";
+    std::size_t offset = text.find(COUNTS) + COUNTS.size();
+    std::array<std::size_t, 4> counts{};
+    for (std::size_t& count : counts) {
+        const std::size_t end = text.find('"', offset);
+        count = std::stoul(std::string(text.substr(offset, end - offset)));
+        offset = end + 3;  // past `","`
+    }
+    return counts;
+}
+
+// The loader's refusal of `text` and its reason.
+std::pair<StatusCode, std::string> refusal_and_reason(std::string_view text) {
+    ExpandedLoadError error;
+    const Result<ExpandedConfig> loaded =
+        load_expanded_config(text, "io", {}, &error);
+    return {loaded.ok() ? StatusCode::OK : loaded.status().code(),
+            error.reason};
+}
+
+// The bounds that the text, item and entry counts of the header are held to
+// before they size memory, each at its edge: the text at most the file's
+// bytes, the items fewer than the nodes, twice the entries fewer than the
+// nodes. They are hints for the reserve, so a value within them that is not
+// the file's own loads.
+TEST(ExpandedLoader, TheTextCountIsAtMostTheFile) {
+    const std::string text = small_file();
+    const auto counts = counts_of(text);
+    // The size whose count makes a file of that size.
+    std::size_t bytes = text.size();
+    const auto with_text = [&](std::size_t count) {
+        return with_counts(text, {counts[0], count, counts[2], counts[3]});
+    };
+    while (with_text(bytes).size() != bytes) {
+        bytes = with_text(bytes).size();
+    }
+    EXPECT_EQ(refusal_and_reason(with_text(bytes)).first, StatusCode::OK);
+    const auto past = refusal_and_reason(with_text(bytes + 1));
+    EXPECT_EQ(past.first, StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(past.second, "counts that cannot be");
+}
+
+TEST(ExpandedLoader, TheItemCountIsBelowTheNodes) {
+    const std::string text = small_file();
+    const auto counts = counts_of(text);
+    const std::size_t nodes = counts[0];
+    EXPECT_EQ(refusal_and_reason(
+                  with_counts(text, {nodes, counts[1], nodes - 1, counts[3]}))
+                  .first,
+              StatusCode::OK);
+    const auto past = refusal_and_reason(
+        with_counts(text, {nodes, counts[1], nodes, counts[3]}));
+    EXPECT_EQ(past.first, StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(past.second, "counts that cannot be");
+}
+
+TEST(ExpandedLoader, TwiceTheEntryCountIsBelowTheNodes) {
+    const std::string text = small_file();
+    const auto counts = counts_of(text);
+    const std::size_t nodes = counts[0];
+    const std::size_t most = (nodes - 1) / 2;
+    EXPECT_EQ(refusal_and_reason(
+                  with_counts(text, {nodes, counts[1], counts[2], most}))
+                  .first,
+              StatusCode::OK);
+    const auto past = refusal_and_reason(
+        with_counts(text, {nodes, counts[1], counts[2], most + 1}));
+    EXPECT_EQ(past.first, StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(past.second, "counts that cannot be");
+}
+
+// A header that counts one node more or one less than the file holds.
+TEST(ExpandedLoader, RefusesFewerOrMoreNodesThanCounted) {
+    const std::string text = small_file();
+    auto counts = counts_of(text);
+    ++counts[0];
+    const auto fewer = refusal_and_reason(with_counts(text, counts));
+    EXPECT_EQ(fewer.first, StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(fewer.second, "fewer nodes than counted");
+    counts[0] -= 2;
+    const auto more = refusal_and_reason(with_counts(text, counts));
+    EXPECT_EQ(more.first, StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(more.second, "more nodes than counted");
+}
+
+// One past each edge of a fail-safe entry, in milliseconds: `after` up to
+// 10 minutes, the retry from 1 s to 60 s.
+TEST(ExpandedLoader, AFailSafeEntryOnePastEachEdge) {
+    const std::string text = small_file();
+    for (const std::string_view entry :
+         {R"(["ps1.e","safe","safe","600000ms","hold","5s","3"])",
+          R"(["ps1.e","safe","safe","0s","hold","1000ms","3"])",
+          R"(["ps1.e","safe","safe","0s","hold","60000ms","3"])"}) {
+        EXPECT_EQ(refusal(changed(text, LAMP, entry)), StatusCode::OK) << entry;
+    }
+    for (const std::string_view entry :
+         {R"(["ps1.e","safe","safe","600001ms","hold","5s","3"])",
+          R"(["ps1.e","safe","safe","0s","hold","60001ms","3"])"}) {
+        EXPECT_EQ(refusal(changed(text, LAMP, entry)), StatusCode::DATA_CORRUPT)
+            << entry;
+    }
+}
+
+// An output's name in its fail-safe entry: 127 bytes load, 128 do not. The
+// output itself is renamed too, with the counts made right, so that only
+// the length is judged and not the pairing by name.
+TEST(ExpandedLoader, AnOutputNameOfOneByteTooMany) {
+    const std::string text = small_file();
+    constexpr std::size_t MAX_NAME = 127;
+    const auto named = [&](std::size_t length) {
+        const std::string name = "ps1." + std::string(length - 4, 'x');
+        std::string renamed =
+            changed(text, R"("sPv6.13 ps1.e")", "\"sPv6.13 " + name + "\"");
+        renamed = changed(renamed, R"(["ps1.e",)", "[\"" + name + "\",");
+        return refusal(recounted(renamed));
+    };
+    EXPECT_EQ(named(MAX_NAME), StatusCode::OK);
+    EXPECT_EQ(named(MAX_NAME + 1), StatusCode::DATA_CORRUPT);
+}
+
+// A file that holds more than `fstat` gave when it was read is refused: a
+// file of /proc reports a size of 0 and has content, so the read finds a
+// byte past the size, as for a file that grew while it was read.
+TEST(ExpandedReadPath, AFileThatGrewWhileReadIsRefused) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd file(::open("/proc/self/status", O_RDONLY | O_CLOEXEC));
+    ASSERT_TRUE(file.valid());
+    struct stat info {};
+    ASSERT_EQ(::fstat(file.get(), &info), 0);
+    ASSERT_TRUE(S_ISREG(info.st_mode));
+    ASSERT_EQ(info.st_size, 0);
+    EXPECT_EQ(read_expanded_file(file.get(), "io").status().code(),
+              StatusCode::IO_ERROR);
+}
+
 TEST(ExpandedWriter, RefusesWhatCannotBeReadBack) {
     const Expanded expanded = expanded_of(test_tree());
     const ExpandedConfig* local = config_of(expanded, "io");
