@@ -90,6 +90,9 @@ struct ChannelTags {
     // The devices with `identify`: they have the identity tags too (11.1).
     // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
     std::vector<std::string> identified{};
+    // BOOL tags of the channel's owner: the tags of bits (CS 5.4).
+    // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
+    std::vector<std::string> bool_tags{};
 };
 
 // One system tag of driver interface contract 11.1: its signal and type.
@@ -912,13 +915,16 @@ private:
                                           : channel.owner;
             // The owner's change ring at least twice its tags (CF-1003).
             const std::size_t owned =
-                channel.tags.size() +
+                channel.tags.size() + channel.bool_tags.size() +
                 (channel.system_tags && channel.system_owner.empty()
                      ? system_tags_of(channel).size()
                      : 0);
             add_owner(owners, owner, true, ring_for(owned));
             for (const std::string& tag : channel.tags) {
                 add_tag(tags, tag, owner, "int64", channel.retain);
+            }
+            for (const std::string& tag : channel.bool_tags) {
+                add_tag(tags, tag, owner, "bool", channel.retain);
             }
             // With the channel's owner (CS 12.5), or the one the test gives.
             if (channel.system_tags) {

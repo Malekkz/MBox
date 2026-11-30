@@ -118,6 +118,7 @@ constexpr std::string_view USAGE =
     "[--disabled]\n"
     "             [--write-interval-ms N]\n"
     "             ( --point NAME FIRST GROUP [--max-age-ms N]\n"
+    "                 [--bit N NAME]... [--tag-false]\n"
     "                 [--substitute RAW VALUE] )...\n"
     "             [--identify-equals POINT VALUE]... [--on-mismatch-warn]\n"
     "             [--restart-decreases POINT]...\n"
@@ -478,6 +479,10 @@ private:
             device.points.push_back(std::move(point));
             return true;
         }
+        if ((arg == "--bit" || arg == "--tag-false") &&
+            !device.points.empty()) {
+            return bit_option(arg, device.points.back());
+        }
         if (arg == "--max-age-ms" && !device.points.empty()) {
             return millis(device.points.back().rules.max_age_ns);
         }
@@ -684,6 +689,25 @@ private:
 
     // `--identify-equals POINT VALUE` and `--restart-decreases POINT`, on a
     // point the device already has.
+    // `--bit N NAME`: a bit of `point` with its own BOOL tag
+    // `<device>.<name>` (CS 5.4); `--tag-false`: no tag of its own.
+    bool bit_option(std::string_view arg, CompiledPoint& point) {
+        if (arg == "--tag-false") {
+            point.rules.has_tag = false;
+            return true;
+        }
+        std::uint8_t bit = 0;
+        if (!take(bit, MAX_BIT_NUMBER)) {
+            return false;
+        }
+        BitRule rule{.bit = bit, .name = std::string(next())};
+        if (rule.name.empty()) {
+            return false;
+        }
+        point.rules.bits.push_back(std::move(rule));
+        return true;
+    }
+
     bool identity_option(std::string_view arg, CompiledDevice& device) {
         std::uint32_t point = 0;
         if (!take(point, MAX_REGISTER) || point >= device.points.size()) {

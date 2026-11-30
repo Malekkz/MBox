@@ -3789,6 +3789,48 @@ Reason: the lead's ruling (option a): one public table in libscada-conf that the
 
 Consequences: no behaviour changes; every existing validation and driver test passes unchanged. The compile step of slice 8a takes each default it applies from here, and its corpus tests check each defaulted field against this table.
 
+**Slice 8a-2a: the compile step's framework pass** (built to the lead's rulings Q1, Q2(a), Q5 and the format gaps on slice 8a):
+- **`compile_config`** (`scada/driver/compile.h`): the expanded file (13.3) to a `CompiledConfig`, built aside and moved into `out` only when everything passed, so a refusal leaves `out` as it was. Pure: no I/O, thread or clock. Nothing compiled points into the file's Document (every name is copied). An allocation failure is RESOURCE_EXHAUSTED; nothing is thrown. The same function will run at start and in the check mode (8a-3), so a file the check accepted is not refused at run time by the same build.
+- **Order**: the framework's pass reads the common keys of every channel, device, point and bit in the order of the file (`channels[i].devices[j].points[k]`), each default from `scada/conf/defaults.h`. Then the protocol's `configure` reads its binding of the same objects in the same order (transport, unit, address, raw kind and width, the device's read limits). Then each point's tag type is set. Then each device is planned, with one empty list per poll group of its channel.
+- **The keys of this slice**:
+  - channel: `name`, `enabled`, `poll_groups`, the pacing intervals, `reconnect`, `lost_after_timeouts`, `connect_timeout`, `max_pending_writes`;
+  - device: `name`, `enabled`, the failure keys of 4.6 (`write_timeout` defaulting to `timeout`), the pacing intervals, `keepalive` (`off` or a duration), `on_mismatch`, `max_values_per_request`;
+  - point: `name`, `access`, `storage`, `dangerous`, `invert`, `tag`, `write_limits` (the `nvm` default when not given), `poll_group` (`normal` by default; none for `wo`), `max_age` (three periods of its group by default), `value_type`, `bits`.
+- **The tag type** is the point's `value_type`, else derived from the raw kind: a bit or `bool` gives BOOL, a float FLOAT64, an unsigned 64-bit UINT64, any other integer INT64. The derivation from `scale`, `exponent_from`, `kind` and `enum` (4.7) comes with the rules pass (8a-2b).
+- **Bits** (Q1): a bit rule carries its name, and its tag is `<device>.<name>`, a BOOL. The start resolves it with the point tags, with the same type and owner checks. The tag writer writes it with the quality, flags and source time of the point's value, for a point with `tag: false` too.
+- **Refusals**: a value of the wrong form or outside the contract's range, a required key missing, or a poll group the channel does not have is refused at its place, as validation places it (`expanded_diagnostic`). Validation refuses these first, so this is a second line. The codes are in the block that config-schemas 0.11 reserves for the driver framework (CF-641 to CF-649; the owner's approval, written by #102): CF-641 a value, CF-642 a missing key, CF-643 a fail-safe entry its output cannot carry out, CF-644 a reference not on this driver. The driver interface contract is to list them (0.11 points there).
+- **Carried, not acted on yet**, each with the slice that acts on it: `storage` and `dangerous` (the outputs, 8a-2c); `max_values_per_request` reaches the planner now.
+- **Not yet compiled**, and so not yet run from a file: the point rules of 4.7 to 4.9 (8a-2b) and the outputs (8a-2c). Until 8a-2c, a tree's outputs are not compiled: they are missing, not empty. The driver does not call the compile before the load at start (8a-3). For the committee (the lead's note): nothing may treat a partial compile as complete. So `compile_config` marks its result `CompiledConfig::partial`, and the driver's start refuses such a configuration (FAILED_PRECONDITION) before it attaches or starts anything. 8a-2c removes the mark once the outputs are compiled.
+- **What comes beside the file**: only the process's `sources`, until the load at start (8a-3) reads the file's own (0.11). The outputs' area authority and the process settings, which 0.11 adds to the file (`ExpandedConfig::authority`, `::process_settings`), are read by the slices that use them (8a-2c, 8a-3): the compile has no stand-in for them.
+- **The test protocol's `configure`** binds a subset of the Modbus addresses of Annex A: `table`, `register`, `type` or `bit`, and an address of encodings only (`write: { on, off }`, bound to its `on` register). The compile's tests can then use the expanded files that `scada-conf`'s corpus pins, the files validation itself wrote, with no validator linked into the driver's tests.
+
+**The review of #233** (the committee: SCADA, C++ and systems):
+- **Required keys are refused, never defaulted**: a written poll group without `period` or `priority` (CF-642; a default would have been the fastest period, or the highest priority); a writable point (`rw`, `wo`) without `storage` (CF-642; it protects device flash, CF-619); an unknown `storage` or `access` (CF-641).
+- **An `nvm` point that gives one member of `write_limits`** takes the other from the nvm default (`defaults.h`: 1 h, 10 a day), never "no limit" (the lead's ruling). CS 4.7 gives the default for an `nvm` point that gives no `write_limits` and says nothing of one member; a volatile point's missing member is no limit.
+- **The ranges are the validator's** (libscada-conf's schemas), each edge tested. `write_limits.min_interval` is 1 ms with no upper bound; it had been 0 to 1 day, which would have refused at run time a tree validation accepts.
+- **Second-line refusals**: a bit name taken by another bit or point of the device (CF-416 in validation); bits on a floating or string word.
+- **Where refusals stand**: a refusal of the plan stands at the device, not at the file's root. `DriverConfig` gains the expanded tree, so that a protocol's refusal stands where validation places it, at the device instance with the template's line in a note (`expanded_diagnostic`). Every index into the compiled channels, devices and points is checked against its size after the protocol's `configure`.
+- **A protocol refusal stops the compile** even when `configure` returns OK: any error it added refuses the file.
+- **The start's heartbeat** during tag resolution counts the bit tags as well as the point tags.
+- **`scada-driver-process-integration-test`** is one CTest test per suite (`scada_add_test(... SUITES ...)`), with `.others` running any suite not named. Together they took 248 to 256 s against the 300 s an integration test has, so the one test failed under load; each suite now has the limit to itself, and the limit is unchanged.
+- **The build-and-test jobs' limit** is 40 minutes (D-198).
+
+Consequences (8a-2a):
+- `compile_test.cpp`:
+  - the corpus power meter, with every default checked against `defaults.h`;
+  - every pinned Modbus file of the corpus compiles;
+  - written device keys win over the table;
+  - a value out of range is CF-641 at its file, line and column, and nothing is compiled;
+  - no file is refused and `out` is untouched;
+  - the result is marked partial.
+- `driver_test.cpp`: `Driver.APartialCompileFailsTheStartBeforeTheAttach`. Removing the start's check, or the mark, fails a test.
+- The process test `DriverProcess.EachNamedBitWritesItsOwnTag`: three bits of one word, one with the point's own tag off. Removing the bit writes, or writing bit 0 for every bit, fails it.
+- `DriverProcess.ABitHasItsWordsQualityAndTime`: a substituted word's bit is UNCERTAIN with SUBSTITUTED and has the word's source time. Writing a bit GOOD, or without its source time, fails it.
+- `compile_keys_test.cpp` (the review of #233): every range edge against the validator's numbers; each required key refused; nvm limits by default and with one member; a volatile point without limits; a `wo` point in no poll group; `keepalive: off`; `value_type`; `invert` of a point and of a bit; the unsigned boundary of the derived type (UINT64 only at 64 bits); a bit name taken twice or by a point; bits on a float word; the test protocol's binding of each table, a bit, the raw types, the transports, the unit, and an address of encodings only, and its refusals; its own status when it refuses; a protocol that refuses but says OK (the compile stops); a plan refusal at the device; the compiled configuration read after the file is freed (meaningful under ASan). `compile_test.cpp`: a protocol refusal at the instance with the template's note.
+- Mutants of each fix above, of the test protocol's eight binding and refusal paths, and of the instance placement are each killed.
+- The re-check of #233: `AProtocolFailureWithoutADiagnosticStopsTheCompile` (a `configure` that fails and adds nothing); `TheCompiledConfigOutlivesTheFile` now compiles a file with written keys and long names, moves the only parsed copy into a `unique_ptr`, frees it (the Document and its text), and then reads every compiled field, compared with the same file compiled and kept; `ReconnectMembersAndTheirOrder`; `DangerousIsCarried`; `BitSixtyThreeIsTheLast`; `DevicePacingHasItsOwnDefault`; `BitsOfAStringWordAreRefused`; `bool` and a `string` without its `length` refused as register types. The test protocol binds `type: string` with `length` (1 to 15 bytes) as a raw STRING of whole registers, so that the framework's checks of a string word are reachable. `protocol.h` declares `conf::ExpandedTree` instead of including its header.
+- `scada-drv-test` gains `--bit N NAME` and `--tag-false`.
+
 ## D-190: The libraries of #102, and scada-tagd never links libscada-conf
 Date: 2026-11-29
 Phase / issue: 2, #102 (P2-05)
@@ -3926,3 +3968,20 @@ Measured (GitHub Actions, `check (tidy N of 4)`, full lints):
 Decision: `check-tidy`'s `timeout-minutes` is 40 (`.github/workflows/pipeline.yml`). Nothing else changes: the same four shares, the same selection, the same checks; `check` still needs every share's record.
 Reason: the slowest finished share took 22.7 min and the cut ones were still linting; 40 minutes leaves room for the spread between runners while still ending a hung job.
 Consequences: a full lint can take up to 40 minutes before `check` reports. If shares come near 40 minutes, the answer is more shares (D-68's N), not a longer limit.
+
+## D-198: The build-and-test jobs' time limit is 40 minutes
+Date: 2026-11-30
+Phase / issue: 2, #104 (P2-07, PR #233)
+Status: accepted (the lead's ruling on #233: raise only the build-and-test job's `timeout-minutes` from 30 to 40, with the measured times; no test or step changes)
+
+Context: the `build-test` job builds and tests the dev and release presets and runs the `root` tests, on x86-64 and ARM64, with a limit of 30 minutes. It now takes nearly all of it. On #233 (run 46484416222), "build and test (x86-64)" was cancelled at 30.2 minutes. By then every test had passed (dev ctest, the dev `root` tests, the release build and release ctest, 118 of 118), and only the release `root` tests, about 44 s, were left.
+Measured (GitHub Actions, the six main runs before #233, x86-64 / ARM64, minutes):
+- run 46473359213: 24.0 / 25.9;
+- run 46457106557: 25.9 / 25.1;
+- run 46454719046: 24.1 / 25.1;
+- run 46417049651: 23.9 / 25.1;
+- run 46416998652: 29.2 / 25.1;
+- run 46389439864: 23.9 / 25.1.
+Decision: `build-test`'s `timeout-minutes` is 40 (`.github/workflows/pipeline.yml`). Nothing else changes: the same presets, steps and tests.
+Reason: the job's own time on main is 24 to 29 minutes, so its limit was within a runner's spread of being cut with no fault; 40 minutes leaves that spread while still ending a hung job.
+Consequences: a pull request's build and test can take up to 40 minutes before it reports. If the job comes near 40 minutes, the answer is to split it (dev and release in separate jobs), not a longer limit.
