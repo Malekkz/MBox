@@ -250,8 +250,9 @@ jobs:
     needs: events
     if: needs.events.outputs.run == 'true'
     runs-on: ubuntu-24.04
-    # A share of a full lint takes about 10 minutes (D-68).
-    timeout-minutes: 25
+    # A share of a full lint took about 10 minutes (D-68); it now takes 13
+    # to 23 minutes, and 25 cut four shares that were still linting (D-197).
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:

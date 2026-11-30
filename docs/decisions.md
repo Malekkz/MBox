@@ -3855,3 +3855,16 @@ Decision:
 - **Not in this slice:** staging (`scadactl config stage`, the modes of 13.2 for `staging/`) and the automatic commits are 102e's, with the command that uses them.
 Reason: the store's writes follow 13.4 call for call, and each can be stopped in a test.
 Consequences: `scada-confcommit-unit-test` (`CommitTest.*`, `RequestTest.*`, `HistoryTest.*`, `RecoverTest.*`, `ReconcileTest.*`), `scada-confcommit-power-cut-test` and `scada-confcommit-rotation-test` (`PowerCut.*`; separate tests so that each stays well within the unit tests' 60 s limit under emulation). Not tested by size: `read_tree`'s bound of 256 MiB in all (it would need that much in memory); its per-file bound of 8 MiB and its depth bound are tested. Each guard named above was removed in turn and a test failed.
+
+## D-197: The tidy shares' time limit is 40 minutes
+Date: 2026-11-30
+Phase / issue: 2, #102 (P2-05, PR #227)
+Status: accepted (the lead's ruling on #226 and #227: if a tidy share times out twice, raise only the tidy job's `timeout-minutes` to 40, with the measured times; the lint itself stays as it is)
+
+Context: D-68 split a full clang-tidy lint across four jobs of about 10 minutes each, with a limit of 25. A pull request that changes `libs/CMakeLists.txt` lints every unit, about 96 per share. With the units added since, the shares take longer, and the limit cut shares that were still linting, with no finding, so the required `check` failed.
+Measured (GitHub Actions, `check (tidy N of 4)`, full lints):
+- shares that finished: 12.7 to 22.7 min (runs 46371846791, 46389944182, 46392793659, 46396244625, 46412875331, 46417896601, 46435761167);
+- shares cut at 25.3 min: #225 run 46392793659 share 2 (attempt 1; passed in 17.2 min on its re-run); #226 run 46396244625 share 4 (attempt 1; passed in 15.2 min on its re-run); #227 run 46435761167 share 2, attempts 1 and 2 (the re-run cut again).
+Decision: `check-tidy`'s `timeout-minutes` is 40 (`.github/workflows/pipeline.yml`). Nothing else changes: the same four shares, the same selection, the same checks; `check` still needs every share's record.
+Reason: the slowest finished share took 22.7 min and the cut ones were still linting; 40 minutes leaves room for the spread between runners while still ending a hung job.
+Consequences: a full lint can take up to 40 minutes before `check` reports. If shares come near 40 minutes, the answer is more shares (D-68's N), not a longer limit.
