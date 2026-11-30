@@ -107,8 +107,17 @@ nothing.
 - A READ_NOW takes checks 2 and 8 only; check 2 also refuses a point a
   READ_NOW cannot read (D-183).
 
-Selections come with slice 7: until then operators see NOT_SUPPORTED on
-every SELECT to an sbo output, and an OPERATE is NOT_SELECTED.
+Selections (8.6, D-184) are the command thread's, one per output, made by
+a SELECT with no device I/O (the gateway select). Its OPERATE (same
+`select_request_id`, source, user and value) writes as a DIRECT would, and
+ends it whatever its result; its CANCEL ends it. It also ends at its
+`select_timeout` (`scada-drv-test --select-timeout-ms`, by default 30 s),
+at a change of the output's mode tag or a read of it that is not GOOD, and
+when its device's state changes. While it lives, a second SELECT is
+ALREADY_SELECTED and a DIRECT SELECTED; a SELECT is BUSY while a write of
+the output is pending, and RATE_LIMITED when the write limits would refuse
+a write now (it reserves nothing). Each end nobody asked for is logged once
+(`driver-selection-ended`, without the user), rate-limited.
 
 The command thread (D-151) runs when the configuration names sources
 (`scada-drv-test --source S`). It takes each request from
