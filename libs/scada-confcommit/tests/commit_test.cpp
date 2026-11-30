@@ -27,9 +27,11 @@
 namespace scada::confcommit {
 namespace {
 
+using test_support::between;
 using test_support::CrashingOps;
 using test_support::HASH_A;
 using test_support::HASH_B;
+using test_support::place_of;
 using test_support::sample_request;
 using test_support::StoreFixture;
 namespace fs = std::filesystem;
@@ -199,21 +201,6 @@ TEST_F(CommitTest, AFailedHistoryAppendMovesNothing) {
     const confstore::ApplyRecord record = apply();
     EXPECT_EQ(record.state, confstore::ApplyState::APPLIED);
     EXPECT_EQ(history().size(), 2U) << "no entry for version 2";
-}
-
-// The place of `call` in `calls`; the test fails if it is not there.
-std::ptrdiff_t place_of(const std::vector<std::string>& calls,
-                        const std::string& call) {
-    const auto found = std::find(calls.begin(), calls.end(), call);
-    EXPECT_NE(found, calls.end()) << call;
-    return found - calls.begin();
-}
-
-// True if `call` comes somewhere in calls[from, to).
-bool between(const std::vector<std::string>& calls, std::ptrdiff_t from,
-             std::ptrdiff_t upto, const std::string& call) {
-    return std::find(calls.begin() + from, calls.begin() + upto, call) !=
-           calls.begin() + upto;
 }
 
 TEST_F(CommitTest, StepsComeInTheOrderOf13_4) {

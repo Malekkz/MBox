@@ -43,11 +43,14 @@ struct StoreOwner {
 inline constexpr mode_t DIRECTORY_MODE = 02750;
 inline constexpr mode_t FILE_MODE = 0640;
 
-// The bounds of a tree to write, those of configuration schemas 1.3, so
-// that a caller's mistake cannot fill the disk.
+// The bounds of a tree, those of configuration schemas 1 and 1.3, so that
+// a caller's mistake cannot fill the disk and a damaged store cannot make a
+// reader run away. One depth bounds writing, `read_tree` and removal: the
+// deepest path the tree's grammar allows, `drivers/<protocol>/<file>`.
 inline constexpr std::size_t MAX_TREE_FILES = 20'000;
+inline constexpr std::size_t MAX_TREE_BYTES = std::size_t{256} << 20U;
 inline constexpr std::size_t MAX_TREE_PATH_BYTES = 1024;
-inline constexpr std::size_t MAX_TREE_DEPTH = 16;
+inline constexpr std::size_t MAX_TREE_DEPTH = 3;
 inline constexpr std::size_t MAX_NAME_BYTES = 255;
 
 // A file of the configuration tree: its path below `tree/`, `/` between
@@ -124,6 +127,16 @@ struct CommitRequest {
                                    VersionNumber version,
                                    FileOps& ops = system_file_ops());
 
+// What a commit did.
+struct CommitOutcome {
+    VersionNumber version = 0;
+    // False if `active` was renamed to the new version but the `fsync` of
+    // the root after it failed: the switch has happened, and may or may not
+    // survive a power cut. The caller observes and records the apply as for
+    // any commit, and says the durability is unknown.
+    bool durable = true;
+};
+
 // A commit's steps 1 to 3 (13.4): the version written as `<n>.tmp`, each
 // file and then each directory `fsync`ed, deepest first; renamed to `<n>`
 // and `versions/` `fsync`ed; the `started` history entry appended (if it
@@ -132,8 +145,11 @@ struct CommitRequest {
 // the new version's number. FAILED_PRECONDITION (APPLY_IN_PROGRESS) while
 // `apply.json` says `started` or `reverting`: the caller finishes that
 // record first (13.4). INVALID_ARGUMENT for a request outside its form (a
-// tree path, a process name, a field the records refuse).
-[[nodiscard]] Result<VersionNumber> commit(const confstore::Store& store,
+// tree path, a process name, a field the records refuse). Before anything
+// else it checks that `lock` is this store's, and runs the store part of
+// recovery (`recover`, not after a boot), so that one failed commit does not
+// block every later command until the next boot.
+[[nodiscard]] Result<CommitOutcome> commit(const confstore::Store& store,
                                            const confstore::StoreLock& lock,
                                            const CommitRequest& request,
                                            const StoreOwner& owner,
@@ -146,11 +162,13 @@ struct CommitRequest {
                                     VersionNumber version,
                                     FileOps& ops = system_file_ops());
 
-// Retention (13.2): keeps the newest `keep` versions, the active one and
-// the newest whose `config_hash` is `current_config_hash`; removes the
-// others, oldest first. Returns the numbers removed. A version that cannot
-// be read is kept and not counted toward `keep`: retention never deletes
-// what it does not understand.
+// Retention (13.2): keeps the newest `keep` versions, the active one, the
+// newest whose `config_hash` is `current_config_hash`, the last version
+// known to be good, and, while an apply is unfinished, its version and the
+// one before it; removes the others, oldest first. Returns the numbers
+// removed. A version that cannot be read is kept and not counted toward
+// `keep`, and a record that cannot be read stops it before any removal:
+// retention never deletes what it does not understand.
 [[nodiscard]] Result<std::vector<VersionNumber>> apply_retention(
     const confstore::Store& store, const confstore::StoreLock& lock,
     std::size_t keep, const std::string& current_config_hash,
@@ -161,8 +179,9 @@ struct RecoveryReport {
     // `.tmp` and `.del` entries removed, and stale `apply.json.tmp` or
     // `active.tmp`.
     std::vector<std::string> removed_entries;
-    // Versions that never reached commit step 3, removed and recorded `not
-    // applied` when the history holds their `started` entry.
+    // Versions whose `started` entry had no result, now recorded (`not
+    // applied`, or the result `apply.json` holds for them) and removed if
+    // they never became active.
     std::vector<VersionNumber> not_applied;
     // Versions removed without a `started` entry: only logged.
     std::vector<VersionNumber> removed_unreported;
@@ -171,13 +190,20 @@ struct RecoveryReport {
 };
 
 // The part of start-time recovery that needs no service (13, `scada-conf
-// --recover`; 13.4; 13.5). An `apply.json` that cannot be read, or a
-// missing one beside a history with a result entry, stops it with an error
-// and it deletes nothing (D-196). `now_ms` stamps the records it writes.
+// --recover`; 13.4; 13.5). It reconciles from the history as well as from
+// `versions/`: every version with a `started` entry and no result, that is
+// neither active nor the version of an unfinished apply, gets its result
+// first (exactly once), and is then removed if it is still there. An
+// `apply.json` that cannot be read, or a missing one beside a history with
+// a result entry, stops it with an error and it deletes nothing; a history
+// that cannot be read stops it too, after it has finished a switch back
+// from `apply.json` alone (D-196). `now_ms` stamps the records it writes;
+// `after_boot` marks its results "after restart" (13.5).
 [[nodiscard]] Result<RecoveryReport> recover(const confstore::Store& store,
                                              const confstore::StoreLock& lock,
                                              std::int64_t now_ms,
                                              const StoreOwner& owner,
+                                             bool after_boot = true,
                                              FileOps& ops = system_file_ops());
 
 // The tree of `version`, for a rollback (13.2: a new version whose tree

@@ -14,7 +14,8 @@ service (`scada-conf --recover`). Decision D-196.
   - `write_apply` and `switch_active` are the two atomic writes of step 3;
   - `apply_retention` and `remove_version` remove old versions by way of
     `<n>.del`;
-  - `recover` finishes what a power cut or a kill left;
+  - `recover` finishes what a power cut, a kill or a failed command left,
+    from `versions/` and from the history; `commit` runs it first;
   - `read_tree` reads a version's tree back for a rollback.
 - `file_ops.h`: the calls that change the disk, behind an interface, so
   that the tests stop a commit or a recovery after any one of them.
@@ -38,8 +39,9 @@ Link the CMake target `scada::confcommit`, with the store lock held:
 ```cpp
 #include "scada/confcommit/writer.h"
 
-auto version = scada::confcommit::commit(store, lock, request, owner);
-if (!version.ok()) { /* APPLY_IN_PROGRESS, or nothing moved */ }
+auto outcome = scada::confcommit::commit(store, lock, request, owner);
+if (!outcome.ok()) { /* APPLY_IN_PROGRESS, or left to recovery */ }
+if (!outcome.value().durable) { /* switched; durability unknown */ }
 ```
 
 ## How to test it
@@ -49,4 +51,5 @@ ctest --preset dev -R scada-confcommit
 ```
 
 The unit test builds stores in temporary directories and needs no root. The
-power-cut tests stop a commit and a recovery after each of their calls.
+power-cut tests stop a commit, a recovery, a history rotation and retention
+after each of their calls.

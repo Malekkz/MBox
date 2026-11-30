@@ -56,6 +56,14 @@ constexpr Status NO_APPLY_BESIDE_RESULTS{
     StatusCode::FAILED_PRECONDITION,
     "apply.json is missing beside a history with results; recovery deletes "
     "nothing"};
+constexpr Status LOCK_NOT_THIS_STORE{
+    StatusCode::FAILED_PRECONDITION,
+    "the lock held is not the lock of this store"};
+constexpr Status NO_SWITCH_BACK_TARGET{
+    StatusCode::FAILED_PRECONDITION,
+    "the version apply.json switches back to cannot be opened"};
+constexpr Status TREE_TOO_LARGE{StatusCode::DATA_CORRUPT,
+                                "a stored tree is larger than its bound"};
 
 // The largest file of a tree read back (configuration schemas 1.3).
 constexpr std::size_t MAX_TREE_FILE_BYTES = std::size_t{8} << 20U;
@@ -65,6 +73,27 @@ Status sync_directory(FileOps& ops, int dir) {
         return detail::status_of(error,
                                  "a directory of the store cannot be "
                                  "synced");
+    }
+    return {};
+}
+
+// The lock is this store's: its open file is the store's `lock` (the same
+// device and inode), so that a caller cannot write one store under the lock
+// of another.
+Status check_lock(const Store& store, const confstore::StoreLock& lock) {
+    struct stat held {};
+    if (::fstat(lock.descriptor(), &held) != 0) {
+        return detail::status_of(errno, "the lock cannot be read");
+    }
+    struct stat named {};
+    if (::fstatat(store.descriptor(), std::string(confstore::LOCK_FILE).c_str(),
+                  &named, AT_SYMLINK_NOFOLLOW) != 0) {
+        return errno == ENOENT ? LOCK_NOT_THIS_STORE
+                               : detail::status_of(
+                                     errno, "the store's lock cannot be read");
+    }
+    if (held.st_dev != named.st_dev || held.st_ino != named.st_ino) {
+        return LOCK_NOT_THIS_STORE;
     }
     return {};
 }
@@ -89,6 +118,32 @@ Status remove_if_there(FileOps& ops, int dir, const std::string& name,
     }
     removed = true;
     return {};
+}
+
+// Moves `active` to `version` through `active.tmp`; `renamed` tells whether
+// the rename happened, whatever the sync after it gives.
+Status switch_link(const Store& store, VersionNumber version, FileOps& ops,
+                   bool& renamed) {
+    renamed = false;
+    const int root = store.descriptor();
+    const std::string temporary(confstore::ACTIVE_TMP);
+    bool removed = false;
+    if (const Status status = remove_if_there(ops, root, temporary, removed);
+        !status.ok()) {
+        return status;
+    }
+    if (const int error =
+            ops.make_link(confstore::link_target(version), root, temporary);
+        error != 0) {
+        return detail::status_of(error, "active.tmp cannot be made");
+    }
+    if (const int error =
+            ops.rename(root, temporary, std::string(confstore::ACTIVE_LINK));
+        error != 0) {
+        return detail::status_of(error, "active cannot be switched");
+    }
+    renamed = true;
+    return sync_directory(ops, root);
 }
 
 // The checks of a request that the records do not make: the tree's paths
@@ -293,17 +348,54 @@ bool has_entry(const std::vector<HistoryEntry>& history, VersionNumber version,
     });
 }
 
+// The result the history holds for `version`, if any.
+std::optional<ApplyState> result_in(const std::vector<HistoryEntry>& history,
+                                    VersionNumber version) {
+    for (const HistoryEntry& entry : history) {
+        const auto* result = std::get_if<ResultEntry>(&entry);
+        if (result != nullptr && result->version == version) {
+            return result->result;
+        }
+    }
+    return std::nullopt;
+}
+
+// When and by whom a recovery's records are written: `after_boot` marks
+// them "after restart" (13.5), which only `--recover` and `--observe` after
+// a boot do (D-196).
+struct Stamp {
+    std::int64_t now_ms = 0;
+    bool after_boot = false;
+};
+
+ResultEntry new_result(VersionNumber version, ApplyState state,
+                       const Stamp& stamp) {
+    ResultEntry result;
+    result.version = version;
+    result.time_ms = stamp.now_ms;
+    result.result = state;
+    result.after_restart = stamp.after_boot;
+    return result;
+}
+
 // Writes the result entry of `version` unless the history has one (13.2:
-// at most one per version). `history` is the history as read before.
+// at most one per version). `history` is the history as read before. The
+// last good version of an `applied` or `late` result is that version
+// itself; of another result, the newest good one before it (D-196).
 Status record_result(const Store& store, const confstore::StoreLock& lock,
                      std::vector<HistoryEntry>& history, ResultEntry entry,
                      const StoreOwner& owner, FileOps& ops) {
     if (has_entry(history, entry.version, true)) {
         return {};
     }
-    entry.last_good = last_good(history);
-    if (entry.last_good.has_value() && entry.last_good > entry.version) {
-        entry.last_good.reset();
+    if (entry.result == ApplyState::APPLIED ||
+        entry.result == ApplyState::LATE) {
+        entry.last_good = entry.version;
+    } else {
+        entry.last_good = last_good(history);
+        if (entry.last_good.has_value() && entry.last_good > entry.version) {
+            entry.last_good.reset();
+        }
     }
     if (const Status status = append_history(store, lock, entry, owner, ops);
         !status.ok()) {
@@ -313,45 +405,52 @@ Status record_result(const Store& store, const confstore::StoreLock& lock,
     return {};
 }
 
-// A version that never reached commit step 3: removed, and its result
-// `not applied` if its `started` entry was written (13.4).
+// A version that never reached commit step 3 (13.4). With a `started`
+// entry, its result `not applied` is written first and the directory
+// removed after: a cut between the two leaves a version whose result says
+// it never ran, which the next recovery removes. Without one, it is only
+// removed and logged.
 Status remove_never_applied(const Store& store,
                             const confstore::StoreLock& lock,
                             std::vector<HistoryEntry>& history,
-                            VersionNumber version, std::int64_t now_ms,
+                            VersionNumber version, const Stamp& stamp,
                             const StoreOwner& owner, FileOps& ops,
                             RecoveryReport& report) {
+    if (has_entry(history, version, false)) {
+        const bool recording = !has_entry(history, version, true);
+        if (const Status status = record_result(
+                store, lock, history,
+                new_result(version, ApplyState::NOT_APPLIED, stamp), owner,
+                ops);
+            !status.ok()) {
+            return status;
+        }
+        if (recording) {
+            report.not_applied.push_back(version);
+        }
+    } else {
+        report.removed_unreported.push_back(version);
+    }
     if (const Status status = remove_version(store, lock, version, ops);
         !status.ok() && status.code() != StatusCode::NOT_FOUND) {
         return status;
     }
-    if (!has_entry(history, version, false)) {
-        report.removed_unreported.push_back(version);
-        return {};
-    }
-    ResultEntry result;
-    result.version = version;
-    result.time_ms = now_ms;
-    result.result = ApplyState::NOT_APPLIED;
-    result.after_restart = true;
-    if (const Status status =
-            record_result(store, lock, history, result, owner, ops);
-        !status.ok()) {
-        return status;
-    }
-    report.not_applied.push_back(version);
     return {};
 }
 
 // Completes a switch back that `reverting` left (13.5): `active` to the
-// version `apply.json` names, the record `failed`.
+// version `apply.json` names, which must open, the history's result if
+// `history` is given, then the record `failed`.
 Status finish_switch_back(const Store& store, const confstore::StoreLock& lock,
-                          std::vector<HistoryEntry>& history,
+                          std::vector<HistoryEntry>* history,
                           ApplyRecord record,
                           std::optional<VersionNumber> active,
-                          std::int64_t now_ms, const StoreOwner& owner,
+                          const Stamp& stamp, const StoreOwner& owner,
                           FileOps& ops, RecoveryReport& report) {
     const VersionNumber target = record.revert_to.value_or(0);
+    if (!store.open_version(target).ok()) {
+        return NO_SWITCH_BACK_TARGET;
+    }
     if (active != target) {
         if (const Status status = switch_active(store, lock, target, ops);
             !status.ok()) {
@@ -361,22 +460,21 @@ Status finish_switch_back(const Store& store, const confstore::StoreLock& lock,
     // The history's result first, then `apply.json`: a cut between the two
     // leaves `reverting`, the next recovery comes here again, and the result
     // already written is not written twice (13.2).
-    const std::int64_t finished = std::max(now_ms, record.started_ms);
-    ResultEntry result;
-    result.version = record.version;
-    result.time_ms = finished;
-    result.result = ApplyState::FAILED;
-    result.after_restart = true;
-    result.reports = record.reports;
-    result.switched_back_to = target;
-    if (const Status status =
-            record_result(store, lock, history, result, owner, ops);
-        !status.ok()) {
-        return status;
+    const std::int64_t finished = std::max(stamp.now_ms, record.started_ms);
+    if (history != nullptr) {
+        ResultEntry result = new_result(record.version, ApplyState::FAILED,
+                                        {finished, stamp.after_boot});
+        result.reports = record.reports;
+        result.switched_back_to = target;
+        if (const Status status =
+                record_result(store, lock, *history, result, owner, ops);
+            !status.ok()) {
+            return status;
+        }
     }
     record.state = ApplyState::FAILED;
     record.finished_ms = finished;
-    record.after_restart = true;
+    record.after_restart = stamp.after_boot;
     report.switched_back_to = target;
     return write_apply(store, lock, record, owner, ops);
 }
@@ -385,21 +483,66 @@ Status finish_switch_back(const Store& store, const confstore::StoreLock& lock,
 // `active` does not name it (13.4).
 Status finish_not_applied(const Store& store, const confstore::StoreLock& lock,
                           std::vector<HistoryEntry>& history,
-                          ApplyRecord record, std::int64_t now_ms,
+                          ApplyRecord record, const Stamp& stamp,
                           const StoreOwner& owner, FileOps& ops,
                           RecoveryReport& report) {
-    // The version removed and the history's result written first, then
-    // `apply.json`: a cut before the last leaves `started`, and the next
-    // recovery repeats the steps, each of which then finds itself done.
+    // The history's result, then the version removed, then `apply.json`: a
+    // cut before the last leaves `started`, and the next recovery repeats
+    // the steps, each of which then finds itself done.
     if (const Status status = remove_never_applied(
-            store, lock, history, record.version, now_ms, owner, ops, report);
+            store, lock, history, record.version, stamp, owner, ops, report);
         !status.ok()) {
         return status;
     }
     record.state = ApplyState::NOT_APPLIED;
-    record.finished_ms = std::max(now_ms, record.started_ms);
-    record.after_restart = true;
+    record.finished_ms = std::max(stamp.now_ms, record.started_ms);
+    record.after_restart = stamp.after_boot;
     return write_apply(store, lock, record, owner, ops);
+}
+
+// Every version with a `started` entry and no result, that is neither
+// active nor the version of an unfinished apply, gets its result, first and
+// once (13.2, D-196): the final state `apply.json` holds for it when it
+// names it (a switch back finished from `apply.json` alone), `not applied`
+// otherwise. The caller removes a `not applied` version's directory after.
+Status reconcile_pending(const Store& store, const confstore::StoreLock& lock,
+                         std::vector<HistoryEntry>& history,
+                         const std::optional<ApplyRecord>& apply,
+                         std::optional<VersionNumber> active,
+                         const Stamp& stamp, const StoreOwner& owner,
+                         FileOps& ops, RecoveryReport& report) {
+    std::vector<VersionNumber> pending;
+    for (const HistoryEntry& entry : history) {
+        if (const auto* started = std::get_if<StartedEntry>(&entry);
+            started != nullptr && active != started->version) {
+            pending.push_back(started->version);
+        }
+    }
+    for (const VersionNumber version : pending) {
+        if (has_entry(history, version, true)) {
+            continue;  // a result, or a second `started` of a reused number
+        }
+        ResultEntry result =
+            new_result(version, ApplyState::NOT_APPLIED, stamp);
+        if (apply.has_value() && apply.value().version == version) {
+            const ApplyRecord& record = apply.value();
+            if (!confstore::is_result(record.state)) {
+                continue;  // its apply is unfinished
+            }
+            result.result = record.state;
+            result.reports = record.reports;
+            if (record.state == ApplyState::FAILED) {
+                result.switched_back_to = record.revert_to;
+            }
+        }
+        if (const Status status =
+                record_result(store, lock, history, result, owner, ops);
+            !status.ok()) {
+            return status;
+        }
+        report.not_applied.push_back(version);
+    }
+    return {};
 }
 
 // The `.tmp` and `.del` entries of `versions/`, and stale temporary names
@@ -441,11 +584,86 @@ Status remove_leftovers(const Store& store, FileOps& ops, int versions,
     return {};
 }
 
+// The state `apply.json` leaves to recovery (13.4, 13.5): a switch back
+// to finish, or a version `started` that `active` does not name.
+Status finish_apply(const Store& store, const confstore::StoreLock& lock,
+                    std::vector<HistoryEntry>& history,
+                    const std::optional<ApplyRecord>& apply,
+                    std::optional<VersionNumber> active, const Stamp& stamp,
+                    const StoreOwner& owner, FileOps& ops,
+                    RecoveryReport& report) {
+    if (!apply.has_value()) {
+        return {};
+    }
+    const ApplyRecord& record = apply.value();
+    if (record.state == ApplyState::REVERTING) {
+        return finish_switch_back(store, lock, &history, record, active, stamp,
+                                  owner, ops, report);
+    }
+    if (record.state == ApplyState::STARTED && active != record.version) {
+        return finish_not_applied(store, lock, history, record, stamp, owner,
+                                  ops, report);
+    }
+    return {};
+}
+
+// A history that cannot be read stops recovery, but a switch back needs
+// only `apply.json`: the services must not stay on a refused version while
+// a person repairs the history. Its result is written by the first recovery
+// that reads the history again, from the record (D-196).
+Status switch_back_without_history(const Store& store,
+                                   const confstore::StoreLock& lock,
+                                   const std::optional<ApplyRecord>& apply,
+                                   std::optional<VersionNumber> active,
+                                   const Stamp& stamp, const StoreOwner& owner,
+                                   FileOps& ops) {
+    if (!apply.has_value() || apply.value().state != ApplyState::REVERTING) {
+        return {};
+    }
+    RecoveryReport unused;
+    return finish_switch_back(store, lock, nullptr, apply.value(), active,
+                              stamp, owner, ops, unused);
+}
+
+// Removed: a version, not active, whose result says it never ran; and one
+// above the version `apply.json` names that nothing reported, which never
+// reached step 3 either (13.4).
+Status remove_never_ran(const Store& store, const confstore::StoreLock& lock,
+                        std::vector<HistoryEntry>& history,
+                        const confstore::VersionListing& listing,
+                        const std::optional<ApplyRecord>& apply,
+                        std::optional<VersionNumber> active, const Stamp& stamp,
+                        const StoreOwner& owner, FileOps& ops,
+                        RecoveryReport& report) {
+    const VersionNumber applied = apply.has_value() ? apply.value().version : 0;
+    for (const confstore::VersionEntry& entry : listing.entries) {
+        if (entry.kind != EntryKind::VERSION || active == entry.number) {
+            continue;
+        }
+        const bool never_ran =
+            result_in(history, entry.number) == ApplyState::NOT_APPLIED;
+        const bool unreported =
+            entry.number > applied && !has_entry(history, entry.number, false);
+        if (!never_ran && !unreported) {
+            continue;
+        }
+        if (const Status status = remove_never_applied(
+                store, lock, history, entry.number, stamp, owner, ops, report);
+            !status.ok()) {
+            return status;
+        }
+    }
+    return {};
+}
+
 Result<RecoveryReport> recover_unguarded(const Store& store,
                                          const confstore::StoreLock& lock,
-                                         std::int64_t now_ms,
+                                         const Stamp& stamp,
                                          const StoreOwner& owner,
                                          FileOps& ops) {
+    if (const Status status = check_lock(store, lock); !status.ok()) {
+        return status;
+    }
     RecoveryReport report;
     // The records first: recovery decides nothing, and deletes nothing,
     // from a record it cannot read (D-196).
@@ -453,9 +671,15 @@ Result<RecoveryReport> recover_unguarded(const Store& store,
     if (!apply.ok()) {
         return apply.status();
     }
+    const Result<std::optional<VersionNumber>> active = active_or_none(store);
+    if (!active.ok()) {
+        return active.status();
+    }
     Result<std::vector<HistoryEntry>> history = detail::history_entries(store);
     if (!history.ok()) {
-        return history.status();
+        const Status status = switch_back_without_history(
+            store, lock, apply.value(), active.value(), stamp, owner, ops);
+        return status.ok() ? history.status() : status;
     }
     const bool any_result =
         std::ranges::any_of(history.value(), [](const HistoryEntry& entry) {
@@ -463,10 +687,6 @@ Result<RecoveryReport> recover_unguarded(const Store& store,
         });
     if (!apply.value().has_value() && any_result) {
         return NO_APPLY_BESIDE_RESULTS;
-    }
-    const Result<std::optional<VersionNumber>> active = active_or_none(store);
-    if (!active.ok()) {
-        return active.status();
     }
     Result<Fd> versions = detail::open_directory(
         ops, store.descriptor(), std::string(confstore::VERSIONS_DIR));
@@ -486,44 +706,52 @@ Result<RecoveryReport> recover_unguarded(const Store& store,
         !status.ok()) {
         return status;
     }
-    VersionNumber applied = 0;
-    if (const std::optional<ApplyRecord>& found = apply.value();
-        found.has_value()) {
-        const ApplyRecord& record = found.value();
-        applied = record.version;
-        Status status;
-        if (record.state == ApplyState::REVERTING) {
-            status =
-                finish_switch_back(store, lock, history.value(), record,
-                                   active.value(), now_ms, owner, ops, report);
-        } else if (record.state == ApplyState::STARTED &&
-                   active.value() != record.version) {
-            status = finish_not_applied(store, lock, history.value(), record,
-                                        now_ms, owner, ops, report);
-        }
-        if (!status.ok()) {
-            return status;
-        }
+    if (const Status status =
+            finish_apply(store, lock, history.value(), apply.value(),
+                         active.value(), stamp, owner, ops, report);
+        !status.ok()) {
+        return status;
     }
-    // Versions above the one `apply.json` names, not named by `active`,
-    // never reached step 3 (13.4).
-    for (const confstore::VersionEntry& entry : listing.value().entries) {
-        if (entry.kind == EntryKind::VERSION && entry.number > applied &&
-            active.value() != entry.number) {
-            if (const Status status = remove_never_applied(
-                    store, lock, history.value(), entry.number, now_ms, owner,
-                    ops, report);
-                !status.ok()) {
-                return status;
-            }
-        }
+    if (const Status status =
+            reconcile_pending(store, lock, history.value(), apply.value(),
+                              active.value(), stamp, owner, ops, report);
+        !status.ok()) {
+        return status;
+    }
+    if (const Status status = remove_never_ran(
+            store, lock, history.value(), listing.value(), apply.value(),
+            active.value(), stamp, owner, ops, report);
+        !status.ok()) {
+        return status;
     }
     return report;
 }
 
+// One file of a stored tree, within the bounds of the tree.
+Status read_tree_file(int dir, const std::string& name, std::string path,
+                      std::vector<TreeFile>& files, std::size_t& total) {
+    if (files.size() == MAX_TREE_FILES) {
+        return {StatusCode::DATA_CORRUPT, "a stored tree holds too many files"};
+    }
+    Result<std::string> bytes =
+        confstore::read_file_at(dir, name, MAX_TREE_FILE_BYTES);
+    if (!bytes.ok()) {
+        return bytes.status().code() == StatusCode::FAILED_PRECONDITION
+                   ? Status(StatusCode::DATA_CORRUPT,
+                            "a stored tree holds a file that is not regular")
+                   : bytes.status();
+    }
+    total += bytes.value().size();
+    if (total > MAX_TREE_BYTES) {
+        return TREE_TOO_LARGE;
+    }
+    files.push_back({std::move(path), std::move(bytes).value()});
+    return {};
+}
+
 // NOLINTNEXTLINE(misc-no-recursion): bounded by MAX_TREE_DEPTH, checked first
 Status read_tree_level(int dir, const std::string& prefix, std::size_t depth,
-                       std::vector<TreeFile>& files) {
+                       std::vector<TreeFile>& files, std::size_t& total) {
     if (depth > MAX_TREE_DEPTH) {
         return {StatusCode::DATA_CORRUPT, "a stored tree is nested too deeply"};
     }
@@ -553,28 +781,51 @@ Status read_tree_level(int dir, const std::string& prefix, std::size_t depth,
                 return child.status();
             }
             if (const Status status = read_tree_level(child.value().get(), path,
-                                                      depth + 1, files);
+                                                      depth + 1, files, total);
                 !status.ok()) {
                 return status;
             }
             continue;
         }
-        if (files.size() == MAX_TREE_FILES) {
-            return {StatusCode::DATA_CORRUPT,
-                    "a stored tree holds too many files"};
+        if (const Status status =
+                read_tree_file(dir, name, std::move(path), files, total);
+            !status.ok()) {
+            return status;
         }
-        Result<std::string> bytes =
-            confstore::read_file_at(dir, name, MAX_TREE_FILE_BYTES);
-        if (!bytes.ok()) {
-            return bytes.status().code() == StatusCode::FAILED_PRECONDITION
-                       ? Status(StatusCode::DATA_CORRUPT,
-                                "a stored tree holds a file that is not "
-                                "regular")
-                       : bytes.status();
-        }
-        files.push_back({path, std::move(bytes).value()});
     }
     return {};
+}
+
+// What retention never removes, whatever `keep` is: the active version,
+// the last good one and, while an apply is unfinished, its version and the
+// one before it, which a switch back may need (13.5). Read before anything
+// is removed: a record that cannot be read stops retention.
+Result<std::set<VersionNumber>> versions_always_kept(
+    const Store& store, std::optional<VersionNumber> active) {
+    const Result<std::optional<ApplyRecord>> apply = read_apply(store);
+    if (!apply.ok()) {
+        return apply.status();
+    }
+    const Result<std::vector<HistoryEntry>> history =
+        detail::history_entries(store);
+    if (!history.ok()) {
+        return history.status();
+    }
+    std::set<VersionNumber> kept;
+    for (const std::optional<VersionNumber> number :
+         {active, last_good(history.value())}) {
+        if (number.has_value()) {
+            kept.insert(number.value());
+        }
+    }
+    if (const std::optional<ApplyRecord>& found = apply.value();
+        found.has_value() && !confstore::is_result(found.value().state)) {
+        kept.insert(found.value().version);
+        if (found.value().previous.has_value()) {
+            kept.insert(found.value().previous.value());
+        }
+    }
+    return kept;
 }
 
 }  // namespace
@@ -645,37 +896,27 @@ Status write_apply(const Store& store, const confstore::StoreLock& /*lock*/,
 Status switch_active(const Store& store, const confstore::StoreLock& /*lock*/,
                      VersionNumber version, FileOps& ops) {
     try {
-        const int root = store.descriptor();
-        const std::string temporary(confstore::ACTIVE_TMP);
-        bool removed = false;
-        if (const Status status =
-                remove_if_there(ops, root, temporary, removed);
-            !status.ok()) {
-            return status;
-        }
-        if (const int error =
-                ops.make_link(confstore::link_target(version), root, temporary);
-            error != 0) {
-            return detail::status_of(error, "active.tmp cannot be made");
-        }
-        if (const int error = ops.rename(root, temporary,
-                                         std::string(confstore::ACTIVE_LINK));
-            error != 0) {
-            return detail::status_of(error, "active cannot be switched");
-        }
-        return sync_directory(ops, root);
+        bool renamed = false;
+        return switch_link(store, version, ops, renamed);
     } catch (const std::bad_alloc&) {
         return NO_MEMORY;
     }
 }
 
-Result<VersionNumber> commit(const Store& store,
+Result<CommitOutcome> commit(const Store& store,
                              const confstore::StoreLock& lock,
                              const CommitRequest& request,
                              const StoreOwner& owner, FileOps& ops) {
     try {
         if (!valid_request(request)) {
             return BAD_REQUEST;
+        }
+        // What an earlier command left is finished first, so that one
+        // failed commit does not block every later one until a boot.
+        if (const Result<RecoveryReport> recovered = recover_unguarded(
+                store, lock, {request.time_ms, false}, owner, ops);
+            !recovered.ok()) {
+            return recovered.status();
         }
         const Result<std::optional<ApplyRecord>> apply = read_apply(store);
         if (!apply.ok()) {
@@ -785,11 +1026,15 @@ Result<VersionNumber> commit(const Store& store,
             !status.ok()) {
             return status;
         }
-        if (const Status status = switch_active(store, lock, version, ops);
+        bool renamed = false;
+        if (const Status status = switch_link(store, version, ops, renamed);
             !status.ok()) {
+            if (renamed) {
+                return CommitOutcome{version, false};
+            }
             return status;
         }
-        return version;
+        return CommitOutcome{version, true};
     } catch (const std::bad_alloc&) {
         return NO_MEMORY;
     }
@@ -825,6 +1070,9 @@ Result<std::vector<VersionNumber>> apply_retention(
     const Store& store, const confstore::StoreLock& lock, std::size_t keep,
     const std::string& current_config_hash, FileOps& ops) {
     try {
+        if (const Status status = check_lock(store, lock); !status.ok()) {
+            return status;
+        }
         const Result<confstore::VersionListing> listing = store.list_versions();
         if (!listing.ok()) {
             return listing.status();
@@ -833,6 +1081,11 @@ Result<std::vector<VersionNumber>> apply_retention(
             active_or_none(store);
         if (!active.ok()) {
             return active.status();
+        }
+        const Result<std::set<VersionNumber>> always_kept =
+            versions_always_kept(store, active.value());
+        if (!always_kept.ok()) {
+            return always_kept.status();
         }
         std::vector<VersionNumber> numbers;
         for (const confstore::VersionEntry& entry : listing.value().entries) {
@@ -856,7 +1109,7 @@ Result<std::vector<VersionNumber>> apply_retention(
             current_kept = current_kept || current;
             if (kept < keep) {
                 ++kept;
-            } else if (active.value() != number && !current) {
+            } else if (!always_kept.value().contains(number) && !current) {
                 doomed.push_back(number);
             }
         }
@@ -876,9 +1129,9 @@ Result<std::vector<VersionNumber>> apply_retention(
 Result<RecoveryReport> recover(const Store& store,
                                const confstore::StoreLock& lock,
                                std::int64_t now_ms, const StoreOwner& owner,
-                               FileOps& ops) {
+                               bool after_boot, FileOps& ops) {
     try {
-        return recover_unguarded(store, lock, now_ms, owner, ops);
+        return recover_unguarded(store, lock, {now_ms, after_boot}, owner, ops);
     } catch (const std::bad_alloc&) {
         return NO_MEMORY;
     }
@@ -898,8 +1151,9 @@ Result<std::vector<TreeFile>> read_tree(const Store& store,
             return tree.status();
         }
         std::vector<TreeFile> files;
+        std::size_t total = 0;
         if (const Status status =
-                read_tree_level(tree.value().get(), "", 1, files);
+                read_tree_level(tree.value().get(), "", 1, files, total);
             !status.ok()) {
             return status;
         }

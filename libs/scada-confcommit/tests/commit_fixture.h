@@ -35,6 +35,7 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace scada::confcommit::test_support {
@@ -97,6 +98,10 @@ public:
     // The first call whose record starts with `prefix` fails with EIO, and
     // changes nothing; the calls after it go on.
     void fail_once(std::string prefix) { fail_prefix_ = std::move(prefix); }
+
+    // The call just after the first one recorded as `call` fails once, as
+    // `fail_once` does.
+    void fail_next_after(std::string call) { fail_after_ = std::move(call); }
 
     [[nodiscard]] const std::vector<std::string>& calls() const noexcept {
         return calls_;
@@ -181,7 +186,15 @@ private:
             fail_prefix_.clear();
             return false;
         }
+        if (fail_next_) {
+            fail_next_ = false;
+            return false;
+        }
         try {
+            if (!fail_after_.empty() && call == fail_after_) {
+                fail_after_.clear();
+                fail_next_ = true;
+            }
             calls_.push_back(std::move(call));
         } catch (...) {
             return false;
@@ -191,8 +204,41 @@ private:
 
     std::optional<std::size_t> crash_after_;
     std::string fail_prefix_;
+    std::string fail_after_;
+    bool fail_next_ = false;
     std::vector<std::string> calls_;
 };
+
+// The place of `call` in `calls`, from `from` on; the test fails if it is
+// not there.
+inline std::ptrdiff_t place_of(const std::vector<std::string>& calls,
+                               const std::string& call,
+                               std::ptrdiff_t from = 0) {
+    const auto found = std::find(calls.begin() + from, calls.end(), call);
+    EXPECT_NE(found, calls.end()) << call;
+    return found - calls.begin();
+}
+
+// True if `call` comes somewhere in calls[from, upto).
+inline bool between(const std::vector<std::string>& calls, std::ptrdiff_t from,
+                    std::ptrdiff_t upto, const std::string& call) {
+    return std::find(calls.begin() + from, calls.begin() + upto, call) !=
+           calls.begin() + upto;
+}
+
+// The result entries of `version` in `entries`.
+inline std::vector<confstore::ResultEntry> results_of(
+    const std::vector<confstore::HistoryEntry>& entries,
+    VersionNumber version) {
+    std::vector<confstore::ResultEntry> found;
+    for (const confstore::HistoryEntry& entry : entries) {
+        const auto* result = std::get_if<confstore::ResultEntry>(&entry);
+        if (result != nullptr && result->version == version) {
+            found.push_back(*result);
+        }
+    }
+    return found;
+}
 
 // A store in a temporary directory, opened, with its lock taken.
 class StoreFixture : public ::testing::Test {
@@ -242,10 +288,14 @@ protected:
     // Commits `request` with the system's calls; the test fails if it
     // cannot.
     VersionNumber commit_ok(const CommitRequest& request) {
-        const Result<VersionNumber> version =
+        const Result<CommitOutcome> outcome =
             commit(store(), lock(), request, owner());
-        EXPECT_TRUE(version.ok()) << to_string(version.status().code());
-        return version.ok() ? version.value() : 0;
+        EXPECT_TRUE(outcome.ok()) << to_string(outcome.status().code());
+        if (!outcome.ok()) {
+            return 0;
+        }
+        EXPECT_TRUE(outcome.value().durable);
+        return outcome.value().version;
     }
 
     // Records `version`'s apply as `applied`, as the observer would.

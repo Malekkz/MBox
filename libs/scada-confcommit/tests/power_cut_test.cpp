@@ -26,6 +26,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <ios>
 #include <optional>
 #include <string>
 #include <utility>
@@ -103,17 +105,55 @@ void prepare(const confstore::Store& store, const confstore::StoreLock& lock) {
     ASSERT_TRUE(append_history(store, lock, result, owner()).ok());
 }
 
+// The entries of both history files, `history.1` first.
 std::vector<confstore::HistoryEntry> history_of(const confstore::Store& store) {
-    const Result<std::string> text = confstore::read_file_at(
-        store.descriptor(), "history", confstore::MAX_HISTORY_BYTES);
-    if (!text.ok()) {
-        return {};
+    std::vector<confstore::HistoryEntry> entries;
+    for (const char* name : {"history.1", "history"}) {
+        const Result<std::string> text = confstore::read_file_at(
+            store.descriptor(), name, confstore::MAX_HISTORY_BYTES);
+        if (!text.ok()) {
+            continue;
+        }
+        const Result<confstore::History> history =
+            confstore::read_history(text.value());
+        EXPECT_TRUE(history.ok());
+        if (history.ok()) {
+            entries.insert(entries.end(), history.value().entries.begin(),
+                           history.value().entries.end());
+        }
     }
-    const Result<confstore::History> history =
-        confstore::read_history(text.value());
-    EXPECT_TRUE(history.ok());
-    return history.ok() ? history.value().entries
-                        : std::vector<confstore::HistoryEntry>{};
+    return entries;
+}
+
+// Fills the history to just under its bound, so that the next line
+// rotates it: long `started` lines of version 1, whose warnings make few
+// lines to parse, then results of version 1 up to the bound.
+void fill_history(const fs::path& root) {
+    confstore::StartedEntry started;
+    started.version = 1;
+    started.time_ms = COMMIT_MS;
+    started.author = {0, "root"};
+    ASSERT_TRUE(
+        confstore::set_warnings(
+            started, std::vector<std::string>(
+                         confstore::MAX_WARNINGS,
+                         std::string(confstore::MAX_WARNING_BYTES, 'w')))
+            .ok());
+    confstore::ResultEntry result;
+    result.version = 1;
+    result.time_ms = COMMIT_MS + 1;
+    result.result = confstore::ApplyState::APPLIED;
+    std::string full = test_support::file_text(root / "history");
+    for (const confstore::HistoryEntry& entry :
+         {confstore::HistoryEntry(started), confstore::HistoryEntry(result)}) {
+        const Result<std::string> line = confstore::write_history_entry(entry);
+        ASSERT_TRUE(line.ok());
+        while (full.size() + line.value().size() <=
+               confstore::MAX_HISTORY_BYTES) {
+            full += line.value();
+        }
+    }
+    std::ofstream(root / "history", std::ios::binary | std::ios::trunc) << full;
 }
 
 confstore::ApplyRecord apply_of(const confstore::Store& store) {
@@ -191,34 +231,38 @@ VersionNumber expect_whole(const confstore::Store& store,
     return number;
 }
 
-// In one process: version 1 committed and applied, then the commit of
-// version 2 stopped after `steps` calls.
-void stop_commit(const fs::path& root, std::size_t steps) {
+// In one process: version 1 committed and applied, the history filled if
+// `full`, then the commit of version 2 stopped after `steps` calls.
+void stop_commit(const fs::path& root, std::size_t steps, bool full) {
     const OpenStore before(root, "before");
     ASSERT_TRUE(before.ok());
     prepare(before.store(), before.lock());
+    if (full) {
+        fill_history(root);
+    }
     CrashingOps ops(steps);
     static_cast<void>(commit(before.store(), before.lock(),
                              sample_request(HASH_B), owner(), ops));
 }
 
 // The commit of version 2 stopped after `steps` calls, then a recovery.
-void expect_whole_after_cut(std::size_t steps) {
-    SCOPED_TRACE("stopped after " + std::to_string(steps) + " steps");
+void expect_whole_after_cut(std::size_t steps, bool full) {
+    SCOPED_TRACE("stopped after " + std::to_string(steps) + " steps" +
+                 (full ? ", the history full" : ""));
     std::optional<test::TempDirectory> temp =
         test::TempDirectory::create("scada-confcommit-cut-");
     if (!temp.has_value()) {
         GTEST_FAIL() << "no temporary directory";
     }
     const fs::path root = temp.value().path();
-    stop_commit(root, steps);
+    stop_commit(root, steps, full);
     const OpenStore next(root, "--recover");
     ASSERT_TRUE(next.ok());
     ASSERT_TRUE(recover(next.store(), next.lock(), NOW_MS, owner()).ok());
     // The store takes the next commit, once an apply that `active` reached
     // has its result (`--observe`, 13.5).
     const VersionNumber active = expect_whole(next.store(), root);
-    const Result<VersionNumber> committed =
+    const Result<CommitOutcome> committed =
         commit(next.store(), next.lock(), sample_request(HASH_B), owner());
     if (active == 2) {
         EXPECT_EQ(committed.status().code(), StatusCode::FAILED_PRECONDITION);
@@ -227,45 +271,95 @@ void expect_whole_after_cut(std::size_t steps) {
     }
 }
 
-// The calls of a whole commit of version 2.
-std::size_t commit_steps() {
+// The cuts to try in a commit of version 2: every step, or with a full
+// history the steps from the rotation to the sync after the new history
+// line (each of them reads 4 MiB: the rest is the sweep above).
+struct Cuts {
+    std::size_t first = 0;
+    std::size_t last = 0;
+};
+
+Cuts commit_cuts(bool full) {
     std::optional<test::TempDirectory> temp =
         test::TempDirectory::create("scada-confcommit-count-");
     if (!temp.has_value()) {
-        return 0;
+        return {};
     }
     const OpenStore opened(temp.value().path(), "count");
     if (!opened.ok()) {
-        return 0;
+        return {};
     }
     prepare(opened.store(), opened.lock());
+    if (full) {
+        fill_history(temp.value().path());
+    }
     CrashingOps ops;
     if (!commit(opened.store(), opened.lock(), sample_request(HASH_B), owner(),
                 ops)
              .ok()) {
-        return 0;
+        return {};
     }
-    return ops.steps();
+    if (!full) {
+        return {0, ops.steps()};
+    }
+    const std::vector<std::string>& calls = ops.calls();
+    const auto rotated = std::ranges::find(calls, "rename history history.1");
+    const auto synced = std::ranges::find(rotated, calls.end(), "sync history");
+    EXPECT_NE(synced, calls.end()) << "the history was not rotated";
+    if (synced == calls.end()) {
+        return {};
+    }
+    // Up to the cut after the root's sync that follows the line's.
+    const auto after = synced - calls.begin() + 2;
+    return {static_cast<std::size_t>(rotated - calls.begin()),
+            static_cast<std::size_t>(after)};
 }
 
 TEST(PowerCut, EveryStepOfACommitLeavesAWholeStore) {
-    const std::size_t total = commit_steps();
-    ASSERT_GT(total, 0U);
-    for (std::size_t steps = 0; steps <= total; ++steps) {
-        expect_whole_after_cut(steps);
+    const Cuts cuts = commit_cuts(false);
+    ASSERT_GT(cuts.last, 0U);
+    for (std::size_t steps = cuts.first; steps <= cuts.last; ++steps) {
+        expect_whole_after_cut(steps, false);
     }
 }
 
-// The two states a recovery acts on: a commit cut after `apply.json` was
-// written `started` and before `active` moved; and a switch back left
-// `reverting` with `active` still on the refused version.
-enum class Scenario : std::uint8_t { NOT_APPLIED, REVERTING };
+TEST(PowerCut, EveryStepOfAHistoryRotationLeavesAWholeStore) {
+    const Cuts cuts = commit_cuts(true);
+    ASSERT_GT(cuts.last, 0U);
+    for (std::size_t steps = cuts.first; steps <= cuts.last; ++steps) {
+        expect_whole_after_cut(steps, true);
+    }
+}
+
+// The states a recovery acts on: a commit cut after `apply.json` was
+// written `started` and before `active` moved; a switch back left
+// `reverting` with `active` still on the refused version; a `started` entry
+// whose sync failed; and one followed by a failed write of `apply.json`.
+enum class Scenario : std::uint8_t {
+    NOT_APPLIED,
+    REVERTING,
+    HISTORY_SYNC_FAILED,
+    APPLY_WRITE_FAILED
+};
+
+const char* failing_call(Scenario scenario) {
+    switch (scenario) {
+        case Scenario::HISTORY_SYNC_FAILED:
+            return "sync history";
+        case Scenario::APPLY_WRITE_FAILED:
+            return "create apply.json.tmp";
+        case Scenario::NOT_APPLIED:
+        case Scenario::REVERTING:
+            break;
+    }
+    return "make_link active.tmp";
+}
 
 void make_scenario(const confstore::Store& store,
                    const confstore::StoreLock& lock, Scenario scenario) {
     prepare(store, lock);
     CrashingOps ops;
-    ops.fail_once("make_link active.tmp");
+    ops.fail_once(failing_call(scenario));
     static_cast<void>(
         commit(store, lock, sample_request(HASH_B), owner(), ops));
     if (scenario == Scenario::REVERTING) {
@@ -285,7 +379,28 @@ void stop_recovery(const fs::path& root, Scenario scenario, std::size_t steps) {
     make_scenario(before.store(), before.lock(), scenario);
     CrashingOps ops(steps);
     static_cast<void>(
-        recover(before.store(), before.lock(), NOW_MS, owner(), ops));
+        recover(before.store(), before.lock(), NOW_MS, owner(), true, ops));
+}
+
+// The versions a whole recovery of `scenario` leaves: the refused version
+// stays after a switch back (13.5); one that never ran is removed.
+std::vector<std::string> versions_after(Scenario scenario) {
+    if (scenario == Scenario::REVERTING) {
+        return {"1", "2"};
+    }
+    return {"1"};
+}
+
+// After a whole recovery: version 1 active, one result for version 2, a
+// final `apply.json`.
+void expect_recovered(const confstore::Store& store, const fs::path& root,
+                      Scenario scenario) {
+    const Result<VersionNumber> active = store.active_number();
+    EXPECT_TRUE(active.ok());
+    EXPECT_EQ(active.ok() ? active.value() : 0, 1U);
+    EXPECT_EQ(count_of<confstore::ResultEntry>(history_of(store), 2), 1U);
+    EXPECT_TRUE(confstore::is_result(apply_of(store).state));
+    EXPECT_EQ(names_in(root / "versions"), versions_after(scenario));
 }
 
 // Recovery stopped after `steps` calls, then a whole recovery: version 1
@@ -302,12 +417,7 @@ void expect_recovery_repeats(Scenario scenario, std::size_t steps) {
     const OpenStore next(root, "--recover");
     ASSERT_TRUE(next.ok());
     ASSERT_TRUE(recover(next.store(), next.lock(), NOW_MS, owner()).ok());
-    const Result<VersionNumber> active = next.store().active_number();
-    ASSERT_TRUE(active.ok());
-    EXPECT_EQ(active.value(), 1U);
-    EXPECT_EQ(count_of<confstore::ResultEntry>(history_of(next.store()), 2),
-              1U);
-    EXPECT_TRUE(confstore::is_result(apply_of(next.store()).state));
+    expect_recovered(next.store(), root, scenario);
 }
 
 // The calls of a whole recovery of `scenario`.
@@ -323,7 +433,8 @@ std::size_t recovery_steps(Scenario scenario) {
     }
     make_scenario(opened.store(), opened.lock(), scenario);
     CrashingOps ops;
-    if (!recover(opened.store(), opened.lock(), NOW_MS, owner(), ops).ok()) {
+    if (!recover(opened.store(), opened.lock(), NOW_MS, owner(), true, ops)
+             .ok()) {
         return 0;
     }
     return ops.steps();
@@ -331,12 +442,79 @@ std::size_t recovery_steps(Scenario scenario) {
 
 TEST(PowerCut, ACutRecoveryIsRepeatedAndWritesOneResult) {
     for (const Scenario scenario :
-         {Scenario::NOT_APPLIED, Scenario::REVERTING}) {
+         {Scenario::NOT_APPLIED, Scenario::REVERTING,
+          Scenario::HISTORY_SYNC_FAILED, Scenario::APPLY_WRITE_FAILED}) {
+        SCOPED_TRACE("scenario " + std::to_string(static_cast<int>(scenario)));
         const std::size_t total = recovery_steps(scenario);
         ASSERT_GT(total, 0U);
         for (std::size_t steps = 0; steps <= total; ++steps) {
             expect_recovery_repeats(scenario, steps);
         }
+    }
+}
+
+// Versions 1 to 3 committed and applied, then retention to the newest
+// stopped after `steps` calls; `steps` empty runs it whole. Returns the
+// calls made.
+std::size_t stop_retention(const fs::path& root,
+                           std::optional<std::size_t> steps) {
+    const OpenStore before(root, "before");
+    EXPECT_TRUE(before.ok());
+    if (!before.ok()) {
+        return 0;
+    }
+    prepare(before.store(), before.lock());
+    for (VersionNumber version = 2; version <= 3; ++version) {
+        const Result<CommitOutcome> outcome = commit(
+            before.store(), before.lock(), sample_request(HASH_B), owner());
+        EXPECT_TRUE(outcome.ok());
+        confstore::ApplyRecord record = apply_of(before.store());
+        record.state = confstore::ApplyState::APPLIED;
+        record.finished_ms = COMMIT_MS + 1;
+        EXPECT_TRUE(
+            write_apply(before.store(), before.lock(), record, owner()).ok());
+        confstore::ResultEntry result;
+        result.version = version;
+        result.time_ms = COMMIT_MS + 1;
+        result.result = confstore::ApplyState::APPLIED;
+        EXPECT_TRUE(
+            append_history(before.store(), before.lock(), result, owner())
+                .ok());
+    }
+    CrashingOps ops(steps);
+    static_cast<void>(
+        apply_retention(before.store(), before.lock(), 1, "", ops));
+    return ops.steps();
+}
+
+// Retention stopped after `steps` calls, then a recovery and a whole
+// retention: the newest version alone, nothing left over.
+void expect_retention_finished(std::size_t steps) {
+    SCOPED_TRACE("retention stopped after " + std::to_string(steps) + " steps");
+    std::optional<test::TempDirectory> temp =
+        test::TempDirectory::create("scada-confcommit-retain-");
+    if (!temp.has_value()) {
+        GTEST_FAIL() << "no temporary directory";
+    }
+    const fs::path root = temp.value().path();
+    stop_retention(root, steps);
+    const OpenStore next(root, "--recover");
+    ASSERT_TRUE(next.ok());
+    ASSERT_TRUE(recover(next.store(), next.lock(), NOW_MS, owner()).ok());
+    ASSERT_TRUE(apply_retention(next.store(), next.lock(), 1, "").ok());
+    EXPECT_EQ(names_in(root / "versions"), std::vector<std::string>{"3"});
+}
+
+TEST(PowerCut, ACutRetentionIsFinishedByTheNextOne) {
+    std::optional<test::TempDirectory> counted =
+        test::TempDirectory::create("scada-confcommit-count-");
+    if (!counted.has_value()) {
+        GTEST_FAIL() << "no temporary directory";
+    }
+    const std::size_t total = stop_retention(counted.value().path(), {});
+    ASSERT_GT(total, 0U);
+    for (std::size_t steps = 0; steps <= total; ++steps) {
+        expect_retention_finished(steps);
     }
 }
 

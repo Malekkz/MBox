@@ -40,10 +40,11 @@ bool is_name_character(char character) noexcept {
 }
 
 // Removes what `dir` holds, each entry judged by `fstatat` without
-// following a link.
-// NOLINTNEXTLINE(misc-no-recursion): bounded by MAX_TREE_DEPTH, checked first
+// following a link. A version's directory holds `tree/`, one level above
+// the tree's own depth: nothing removed is deeper than that.
+// NOLINTNEXTLINE(misc-no-recursion): bounded by MAX_TREE_DEPTH + 1, checked first
 Status remove_contents(FileOps& ops, int dir, std::size_t depth) {
-    if (depth > MAX_TREE_DEPTH) {
+    if (depth > MAX_TREE_DEPTH + 1) {
         return {StatusCode::OUT_OF_RANGE,
                 "a directory to remove is nested too deeply"};
     }
