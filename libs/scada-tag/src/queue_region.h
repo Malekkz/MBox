@@ -67,7 +67,7 @@ struct RecordWords {
 
 // The request id of the record at `position` of the CMD queue `queue_id`.
 // The queue id is counted from 1 in the id, so that no id is 0, the value
-// of `select_request_id` that names no SELECT (issue #228, decision D-198).
+// of `select_request_id` that names no SELECT (issue #228, decision D-199).
 // `queue_id` is below MAX_QUEUES and `position` at most MAX_REQUEST_SEQ.
 SCADA_RT [[nodiscard]] constexpr std::uint64_t request_id_of(
     std::size_t queue_id, std::uint64_t position) noexcept {

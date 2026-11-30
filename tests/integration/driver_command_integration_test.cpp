@@ -1344,7 +1344,7 @@ TEST_F(Commands, ASelectThenItsOperateWritesOnce) {
     if (!made.has_value()) {
         FAIL() << "no simulator, driver, requester or selection";
     }
-    // Issue #228 (D-198): the SELECT is the first request of queue 0, whose
+    // Issue #228 (D-199): the SELECT is the first request of queue 0, whose
     // id was 0 in layout version 1, and no OPERATE could name it.
     EXPECT_EQ(made->selection, FIRST_ID_OF_QUEUE_ZERO);
     Requester& requester = *made->running.requester;

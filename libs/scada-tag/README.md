@@ -594,7 +594,7 @@ the producer, or its cursor is out of range; with `SCADA_E_FULL` when
 when the record fails its checks. The library sets the id: `seq` of an
 event and `request_id` of a request are taken from `write_seq`, which
 survives a producer restart, so no id is reused in a generation. A request
-id is `((queue_id + 1) << 48) | position` (layout version 2, D-198), never
+id is `((queue_id + 1) << 48) | position` (layout version 2, D-199), never
 0, so `select_request_id` 0 names no request; it also
 sets `posted_mono_ns` of a request to the time of the post (a guard against
 a caller's bug, not a security boundary: the consumer bounds the lifetime on

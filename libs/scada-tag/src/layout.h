@@ -80,7 +80,7 @@ template <std::size_t Count>
 // "SCADARGN" read as a little-endian integer.
 inline constexpr std::uint64_t REGION_MAGIC = 0x4E47'5241'4441'4353U;
 // Version 2 differs from 1 only in the request id encoding (issue #228,
-// decision D-198).
+// decision D-199).
 inline constexpr std::uint32_t LAYOUT_VERSION = 2;
 
 // `RegionHeader.queue_id` of a region that is not a queue.

@@ -3765,7 +3765,7 @@ Decision:
   - The sweep reads one mode tag per live selection per wake (at least once a second): a few reads per wake with a handful of live selections, and none with none.
 - **`select_timeout`**: `CompiledOutput::select_timeout_ns`, CS `select_timeout` (1 s to 60 s, default 30 s); filled by the compile step (slice 8), until then by `scada-drv-test --select-timeout-ms`.
 
-Limitation, a request id of 0 (#228): fixed by D-198 (tag database 2.0, layout version 2). The process tests no longer post a READ_NOW before each SELECT.
+Limitation, a request id of 0 (#228): fixed by D-199 (tag database 2.0, layout version 2). The process tests no longer post a READ_NOW before each SELECT.
 
 Consequences:
 - Unit tests: `selection_test.cpp` (the tables of check 7 and of `lapse`, and `live`); `command_check_test.cpp` (a SELECT made, OPERATE and CANCEL naming it, Q2 at check 5, mismatches, rules 1 and 4, B2, Q1, check 8); `command_core_test.cpp` (SELECT then OPERATE as an order, rules 1 and 4, the timeout and its log, the live predicate before any sweep, mode change, owner down and restart, Q2 at check 3, a mismatch and the CANCEL, B2, the reload, the wait rounded up); `selection_log_test.cpp` (the record, no user, each cause, OPERATE and CANCEL not logged, the summary, the stop); `drv_test_support_test.cpp` (`--select-timeout-ms` and its range).
@@ -3924,7 +3924,7 @@ Decision: `check-tidy`'s `timeout-minutes` is 40 (`.github/workflows/pipeline.ym
 Reason: the slowest finished share took 22.7 min and the cut ones were still linting; 40 minutes leaves room for the spread between runners while still ending a hung job.
 Consequences: a full lint can take up to 40 minutes before `check` reports. If shares come near 40 minutes, the answer is more shares (D-68's N), not a longer limit.
 
-## D-198: A request id is never 0 (tag database 2.0, layout version 2)
+## D-199: A request id is never 0 (tag database 2.0, layout version 2)
 Date: 2026-11-30
 Phase / issue: 2, #228
 Status: accepted (approved by the product owner on 2026-11-30 on the committee's rulings to Q1 to Q4 of the plan on #228). **Review by a person** (the shared-memory layout, command handling).
