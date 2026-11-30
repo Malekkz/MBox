@@ -100,7 +100,8 @@ void ChannelEngine::written_end(const EngineOrder& order, const Answer& answer,
             entry.armed = false;
             entry.handed = false;
             if (index >= output.feedback_count ||
-                source >= channel_->devices.size()) {
+                source >= channel_->devices.size() ||
+                !channel_->devices[source].enabled) {
                 continue;
             }
             const std::uint32_t point =
@@ -171,7 +172,14 @@ std::int64_t ChannelEngine::hand_read_back(std::int64_t now_ns) noexcept {
                              .kind = OrderKind::READ_NOW,
                              .steps = 1};
     entry.handed = scheduler_.add_order(ticket);
-    return entry.handed ? NEVER : now_ns;
+    if (!entry.handed) {
+        // Refused (a device the scheduler does not serve): dropped, so the
+        // step never comes back to it at once (the review of PR 225: the
+        // worker spun). The next step looks at the others.
+        entry.armed = false;
+        return now_ns;
+    }
+    return NEVER;
 }
 
 void ChannelEngine::run_read_back(std::uint64_t ticket) noexcept {

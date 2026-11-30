@@ -297,11 +297,13 @@ void ChannelEngine::after_write(StepEnd end, bool lost,
 }
 
 void ChannelEngine::run_order(const Choice& choice) noexcept {
+    // One rule for every order step, a read-back's too (the review of PR
+    // 225).
+    drop_order_chains(choice);
     if ((choice.order & READ_BACK_TICKET) != 0) {
         run_read_back(choice.order);  // channel_engine_readback.cpp
         return;
     }
-    drop_order_chains(choice);
     const std::size_t index = find_order(choice.order);
     if (index == NOT_FOUND || host_ == nullptr) {
         (void)scheduler_.not_sent();  // not ours: nothing to send

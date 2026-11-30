@@ -639,6 +639,19 @@ TEST(CommandCore, AWriteReadBackAsTheDeviceHoldsItConfirmsTheReference) {
     EXPECT_EQ(rig.core.in_flight(), 1U);
 }
 
+TEST(CommandCore, ASetpointsOrderCarriesTheValueTheDeviceHolds) {
+    // 8.10, Q5: a wo target's tag shows what the device holds after the
+    // write, 55.1 for 55.06 at a gain of 0.1, not the value requested (the
+    // review of PR 225, item 3).
+    Rig rig(2);
+    rated(rig);
+    rig.core.take(0, automatic(55.06), NOW, WALL);
+    ASSERT_TRUE(rig.answer_next(true, SCADA_RESULT_OK, Reason::NONE));
+    ASSERT_NE(held_55_06(), 55.06);
+    EXPECT_EQ(rig.last_order.value.written.type, tag::TagType::FLOAT64);
+    EXPECT_EQ(rig.last_order.value.written.f, held_55_06());
+}
+
 TEST(CommandCore, AChangeAfterAConfirmedRoundedWriteIsAnOutsideChange) {
     // 55.06 confirmed by a fresh readback at 55.1; then the target is
     // updated to 40: a change from outside, so 45 is from 40 (1 s).

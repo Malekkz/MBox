@@ -276,7 +276,8 @@ enum class Case : std::uint8_t {
 };
 
 // Two devices of one channel: d1 answers, d2 never does. Each output sends
-// a list of two steps, the second a fixed pattern.
+// a list of two steps, the second a fixed pattern. d1's output reads its
+// point 0 back after the write (8.10; the review of PR 225, item 3).
 CompiledChannel two_devices() {
     WriteList list;
     list.size = 2;
@@ -300,6 +301,9 @@ CompiledChannel two_devices() {
         device.outputs.push_back(
             CompiledOutput{.name = "out", .point = 0, .value = list});
     }
+    CompiledOutput& read_back = channel.devices[0].outputs[0];
+    read_back.feedback_points = {0, 0};
+    read_back.feedback_count = 1;
     return channel;
 }
 
