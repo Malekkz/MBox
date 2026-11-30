@@ -51,6 +51,38 @@ TEST(ConfigId, TheEncodingOf12_8) {
         "9ee58f3777145710db9cb0ea48e883121179e5f9e82442201580cacfebbe3193");
 }
 
+// The files in byte order of their paths: `.` (0x2E) before `/` (0x2F)
+// before `_` (0x5F), whatever order the tree holds them in (computed
+// independently).
+TEST(ConfigId, PathsInByteOrder) {
+    Tree tree;
+    for (const auto& [path, content] :
+         {std::pair{"x_y.yaml", "3"}, std::pair{"x/y.yaml", "2"},
+          std::pair{"x.yaml", "1"}}) {
+        tree.files.push_back(
+            TreeFile{.path = path, .path_class = {}, .content = content});
+    }
+    EXPECT_EQ(
+        hex_text(config_id(tree)),
+        "c4295cb632956ce29c7b03a1ab4d49dc4d4eff4d11b9b01027537b05da68d2b5");
+}
+
+// A file renamed, its bytes the same, gives another id.
+TEST(ConfigId, ARenamedFileChangesIt) {
+    const auto id_of = [](std::string path) {
+        Tree tree;
+        tree.files.push_back(TreeFile{
+            .path = std::move(path), .path_class = {}, .content = "x"});
+        return hex_text(config_id(tree));
+    };
+    EXPECT_EQ(
+        id_of("areas.yaml"),
+        "e56a5531ffaceb63c719c8ae3219c266c8052010e0449c8b215d771e114cce23");
+    EXPECT_EQ(
+        id_of("enums.yaml"),
+        "008d83e8517ac7b254943696c9a9f3bfd4ece20b7d4fd700af9617fc1727dff5");
+}
+
 // A tree of `files` and the test system.yaml in a temporary directory.
 class TreeOnDisk {
 public:

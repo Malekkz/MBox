@@ -25,6 +25,9 @@ constexpr Status STRING_TOO_LONG(StatusCode::OUT_OF_RANGE,
                                  "a string or key is longer than its limit");
 constexpr Status DUPLICATE_KEY(StatusCode::DATA_CORRUPT,
                                "an object holds a key twice");
+constexpr Status TOO_MANY_KEYS(StatusCode::OUT_OF_RANGE,
+                               "the open objects hold more keys than the "
+                               "limit");
 
 constexpr std::string_view NULL_TEXT = "null";
 constexpr std::size_t HEX4_DIGITS = 4;
@@ -375,6 +378,7 @@ Result<Token> Reader::value() {
 Result<Token> Reader::end_container() {
     ++at_;
     const bool object = stack_.back().object;
+    keys_held_ -= stack_.back().keys.size();
     stack_.pop_back();
     value_done();
     return object ? Token::END_OBJECT : Token::END_ARRAY;
@@ -411,7 +415,11 @@ Result<Token> Reader::read_key() {
     if (frame.keys.contains(text_)) {
         return fail(DUPLICATE_KEY, offset_);
     }
+    if (keys_held_ >= limits_.keys) {
+        return fail(TOO_MANY_KEYS, offset_);
+    }
     frame.keys.emplace(text_);
+    ++keys_held_;
     frame.after_key = true;
     return Token::KEY;
 }
@@ -560,8 +568,11 @@ void Writer::begin_object(bool lines) {
         return;
     }
     out_.push_back('{');
-    stack_.push_back(Frame{
-        .object = true, .after_key = false, .first = true, .lines = lines});
+    stack_.push_back(Frame{.object = true,
+                           .after_key = false,
+                           .first = true,
+                           .lines = lines,
+                           .keys = {}});
 }
 
 void Writer::begin_array(bool lines) {
@@ -569,8 +580,11 @@ void Writer::begin_array(bool lines) {
         return;
     }
     out_.push_back('[');
-    stack_.push_back(Frame{
-        .object = false, .after_key = false, .first = true, .lines = lines});
+    stack_.push_back(Frame{.object = false,
+                           .after_key = false,
+                           .first = true,
+                           .lines = lines,
+                           .keys = {}});
 }
 
 void Writer::end(bool object) {
@@ -603,11 +617,13 @@ void Writer::key(std::string_view text) {
     if (!failed_.ok()) {
         return;
     }
-    if (stack_.empty() || !stack_.back().object || stack_.back().after_key) {
+    if (stack_.empty() || !stack_.back().object || stack_.back().after_key ||
+        stack_.back().keys.contains(text)) {
         fail(WRITER_MISUSE);
         return;
     }
     Frame& frame = stack_.back();
+    frame.keys.emplace(text);
     if (!frame.first) {
         out_.push_back(',');
     }

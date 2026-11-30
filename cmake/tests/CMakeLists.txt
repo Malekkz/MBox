@@ -121,8 +121,9 @@ scada_add_dependency_case(future-schema LIST future-schema
   EXPECT_ERROR "the file has schema_version '2'")
 
 # Tests of ScadaLinkCheck.cmake (D-190): a forbidden library linked through
-# another, by its alias or its name, fails the configuration; one not linked
-# does not. In LINK, "@<" stands for "$<", as above.
+# another, by its alias or its name, as `LINK_ONLY` or `BUILD_INTERFACE`,
+# fails the configuration; so does a generator expression the check cannot
+# read; one not linked does not. In LINK, "@<" stands for "$<", as above.
 function(scada_add_link_case name)
   cmake_parse_arguments(PARSE_ARGV 1 arg "" "LINK;EXPECT_ERROR" "")
   set(arguments
@@ -147,3 +148,12 @@ scada_add_link_case(linked-by-alias LINK fixture::forbidden
   EXPECT_ERROR "target 'top' links 'forbidden', which it must not link")
 scada_add_link_case(linked-link-only LINK "@<LINK_ONLY:forbidden>"
   EXPECT_ERROR "target 'top' links 'forbidden', which it must not link")
+scada_add_link_case(linked-build-interface
+  LINK "@<BUILD_INTERFACE:fixture::forbidden>"
+  EXPECT_ERROR "target 'top' links 'forbidden', which it must not link")
+scada_add_link_case(linked-nested
+  LINK "@<LINK_ONLY:@<BUILD_INTERFACE:forbidden>>"
+  EXPECT_ERROR "target 'top' links 'forbidden', which it must not link")
+# An expression it cannot read fails closed, whatever it names.
+scada_add_link_case(unreadable-expression LINK "@<@<CONFIG:Debug>:base>"
+  EXPECT_ERROR "link check cannot read")

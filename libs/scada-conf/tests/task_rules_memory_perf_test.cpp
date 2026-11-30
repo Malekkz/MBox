@@ -21,8 +21,8 @@ namespace scada::conf {
 namespace {
 
 // The bound of the process's peak, in KiB: well under the bound of D-114
-// (858 MB) and far below the 3.1 GB of the first form (D-125 gives the
-// measured peak).
+// (838 MiB, revised) and far below the 3.1 GB of the first form (D-125 gives
+// the measured peak).
 constexpr std::int64_t MAX_PEAK_KIB = std::int64_t{256} * 1024;
 
 TEST(TaskRulesMemory, ManyReadersOfAPatternOfVirtualTags) {

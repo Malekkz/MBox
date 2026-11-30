@@ -1,7 +1,9 @@
 # scada_forbid_link(TARGET <target> FORBIDDEN <targets...>)
 #
 # Fails the configuration if <target> links any of the FORBIDDEN targets,
-# directly or through any library it links, alias names resolved. It reads
+# directly or through any library it links, alias names resolved, and if a
+# link list holds a generator expression other than `$<LINK_ONLY:...>` and
+# `$<BUILD_INTERFACE:...>`, which it cannot read. It reads
 # LINK_LIBRARIES and INTERFACE_LINK_LIBRARIES, so call it once every target
 # is defined. Decision D-190: scada-tagd never links libscada-conf, whose
 # protocols and validator must not reach the data plane's own process
@@ -45,14 +47,28 @@ function(scada_forbid_link)
       list(APPEND links ${interface})
     endif()
     foreach(link IN LISTS links)
-      # `$<LINK_ONLY:x>` and other generator expressions name a target too.
-      string(REGEX REPLACE "^\\$<LINK_ONLY:(.*)>$" "\\1" link "${link}")
-      if(link MATCHES "^\\$<")
-        continue()
-      endif()
-      list(APPEND pending "${link}")
+      _scada_link_target(target "${arg_TARGET}" "${link}")
+      list(APPEND pending "${target}")
     endforeach()
   endwhile()
+endfunction()
+
+# The library that `link`, an entry of a link list, names in the build:
+# `$<LINK_ONLY:x>` and `$<BUILD_INTERFACE:x>`, nested in any order, name x.
+# Any other generator expression cannot be read here, so the check fails
+# closed on it rather than skip a library it might hide (the review of
+# #221, S1).
+function(_scada_link_target out checked link)
+  set(name "${link}")
+  while(name MATCHES "^\\$<(LINK_ONLY|BUILD_INTERFACE):(.*)>$")
+    set(name "${CMAKE_MATCH_2}")
+  endwhile()
+  if(name MATCHES "\\$<")
+    message(FATAL_ERROR
+      "target '${checked}' links '${link}', a generator expression the "
+      "link check cannot read")
+  endif()
+  set(${out} "${name}" PARENT_SCOPE)
 endfunction()
 
 # The target an alias stands for, or the name itself.

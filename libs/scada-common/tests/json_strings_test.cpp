@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -129,8 +130,8 @@ TEST(JsonReader, Escapes) {
     EXPECT_EQ(tokens(R"("\ud83d\ude00")"), "s:\xF0\x9F\x98\x80 end");
     for (const std::string_view input :
          {R"("\x41")", R"("\a")", R"("\u12")", R"("\u12G4")", R"("\ud83d")",
-          R"("\ud83dx")", R"("\ud83d\u0041")", R"("\ude00")", R"("\u0000")",
-          R"("\U0041")", R"("\)"}) {
+          R"("\ud83dx")", R"("\ud83d\n")", R"("\ud83d\u0041")", R"("\ude00")",
+          R"("\u0000")", R"("\U0041")", R"("\)"}) {
         EXPECT_EQ(tokens(input).substr(0, 18), "error DATA_CORRUPT") << input;
     }
 }
@@ -149,6 +150,7 @@ TEST(JsonReader, RefusesRawControlsAndBadUtf8) {
              std::string_view("\"\xE0\x80\xAF\"", 5),  // overlong
              std::string_view("\"\xED\xA0\x80\"", 5),  // a surrogate
              std::string_view("\"\xF4\x90\x80\x80\"", 6),  // above U+10FFFF
+             std::string_view("\"\xF0\x8F\xBF\xBF\"", 6),  // overlong
              std::string_view("\"\xF5\x80\x80\x80\"", 6),
              std::string_view("\"\xE2\x82\"", 4),  // cut short
          }) {
@@ -284,6 +286,113 @@ TEST(JsonWriter, RefusesMisuseAndBadText) {
         Writer writer;
         EXPECT_FALSE(writer.finish().ok());  // nothing written
     }
+}
+
+TEST(JsonWriter, RefusesAKeyAfterAKeyAndAnEndAfterAKey) {
+    {
+        Writer writer;
+        writer.begin_object();
+        writer.key("a");
+        writer.key("b");
+        EXPECT_FALSE(writer.finish().ok());
+    }
+    {
+        Writer writer;
+        writer.begin_object();
+        writer.key("a");
+        writer.end_object();
+        EXPECT_FALSE(writer.finish().ok());
+    }
+}
+
+// The writer refuses a key its object has, as the reader would.
+TEST(JsonWriter, RefusesADuplicateKey) {
+    Writer writer;
+    writer.begin_object();
+    writer.key("a");
+    writer.string("1");
+    writer.key("a");
+    writer.string("2");
+    writer.end_object();
+    EXPECT_FALSE(writer.finish().ok());
+    // The same key in another object is no duplicate.
+    Writer nested;
+    nested.begin_object();
+    nested.key("a");
+    nested.begin_object();
+    nested.key("a");
+    nested.string("1");
+    nested.end_object();
+    nested.end_object();
+    EXPECT_TRUE(nested.finish().ok());
+}
+
+TEST(JsonWriter, EmptyContainersWithLineBreaks) {
+    {
+        Writer writer;
+        writer.begin_object(true);
+        writer.end_object();
+        const Result<std::string> text = writer.finish();
+        EXPECT_EQ(text.ok() ? text.value() : std::string(), "{}\n");
+    }
+    {
+        Writer writer;
+        writer.begin_object(true);
+        writer.key("a");
+        writer.begin_array(true);
+        writer.end_array();
+        writer.end_object();
+        const Result<std::string> text = writer.finish();
+        EXPECT_EQ(text.ok() ? text.value() : std::string(), "{\n\"a\":[]\n}\n");
+    }
+}
+
+// An object of `count` keys `k0`, `k1`, ... with string values.
+std::string object_of(std::size_t count) {
+    std::string text = "{";
+    for (std::size_t i = 0; i < count; ++i) {
+        text += (i == 0 ? R"("k)" : R"(,"k)") + std::to_string(i) + R"(":"v")";
+    }
+    return text + "}";
+}
+
+// True if `input` is read to its end with the default limits but its size.
+bool reads_whole(std::string_view input) {
+    ReaderLimits limits;
+    limits.bytes = input.size();
+    Reader reader(input, limits);
+    while (true) {
+        const Result<Token> token = reader.next();
+        if (!token.ok()) {
+            return false;
+        }
+        if (token.value() == Token::END) {
+            return true;
+        }
+    }
+}
+
+// The keys held for the duplicate check are bounded, for one object and
+// for every object open at once; an object's keys go when it closes.
+TEST(JsonReader, TheKeysHeldAreBounded) {
+    ReaderLimits limits;
+    limits.keys = 3;
+    EXPECT_EQ(tokens(object_of(3), limits).substr(0, 1), "{");
+    EXPECT_NE(tokens(object_of(3), limits).find("end"), std::string::npos);
+    EXPECT_NE(tokens(object_of(4), limits).find("error OUT_OF_RANGE"),
+              std::string::npos);
+    // Two keys outside and two inside: four held at once.
+    EXPECT_NE(tokens(R"({"a":"1","b":{"c":"2","d":"3"}})", limits)
+                  .find("error OUT_OF_RANGE"),
+              std::string::npos);
+    // Two siblings of three keys each: three at most held at once.
+    EXPECT_NE(tokens(R"([{"a":"1","b":"2","c":"3"},{"a":"1","b":"2","c":"3"}])",
+                     limits)
+                  .find("end"),
+              std::string::npos);
+    // The default is the 65,536 entries of a map (1.3).
+    EXPECT_TRUE(reads_whole(object_of(DEFAULT_MAX_KEYS)));
+    EXPECT_FALSE(reads_whole(object_of(DEFAULT_MAX_KEYS + 1)));
 }
 
 TEST(JsonText, Valid) {
