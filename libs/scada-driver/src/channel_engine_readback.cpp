@@ -72,10 +72,22 @@ void ChannelEngine::set_up_read_backs() {
     read_backs_.resize(count);
 }
 
+void ChannelEngine::drop_read_back(std::size_t index) noexcept {
+    ReadBack& entry = read_backs_[index];
+    if (entry.handed) {
+        // Its ticket leaves the scheduler too: a dropped ticket left queued
+        // would let a second read-back take the one place kept for it, and
+        // a write the queue admits would be refused BUSY (the re-check of
+        // PR 225).
+        (void)scheduler_.remove_order(READ_BACK_TICKET | index);
+    }
+    entry.armed = false;
+    entry.handed = false;
+}
+
 void ChannelEngine::drop_read_backs() noexcept {
-    for (ReadBack& entry : read_backs_) {
-        entry.armed = false;
-        entry.handed = false;
+    for (std::size_t index = 0; index < read_backs_.size(); ++index) {
+        drop_read_back(index);
     }
 }
 
@@ -96,9 +108,8 @@ void ChannelEngine::written_end(const EngineOrder& order, const Answer& answer,
         const std::size_t base =
             read_back_base_[order.device] + (2 * std::size_t{order.output});
         for (std::size_t index = 0; index < 2; ++index) {
+            drop_read_back(base + index);
             ReadBack& entry = read_backs_[base + index];
-            entry.armed = false;
-            entry.handed = false;
             if (index >= output.feedback_count ||
                 source >= channel_->devices.size() ||
                 !channel_->devices[source].enabled) {

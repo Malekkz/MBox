@@ -404,6 +404,9 @@ private:
     std::int64_t hand_read_back(std::int64_t now_ns) noexcept;
     // Runs the read-back of `ticket` (READ_BACK_TICKET set).
     void run_read_back(std::uint64_t ticket) noexcept;
+    // Forgets the read-back `index`, and removes its ticket from the
+    // scheduler when it was handed: at most one is ever queued there.
+    void drop_read_back(std::size_t index) noexcept;
     // Forgets every read-back: a lost or closed connection, the stop.
     void drop_read_backs() noexcept;
     // The request to send now for `request` of `device`, which reads

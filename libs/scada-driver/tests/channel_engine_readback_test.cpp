@@ -239,6 +239,16 @@ struct Rig {
         }
         return out;
     }
+    // The reads of unit `unit_id` in the bus's log, from `from`.
+    [[nodiscard]] std::size_t reads_of_unit(std::size_t from,
+                                            std::uint8_t unit_id) const {
+        const std::vector<LoggedRequest>& log = bus.log();
+        return static_cast<std::size_t>(
+            std::count_if(log.begin() + static_cast<std::ptrdiff_t>(from),
+                          log.end(), [unit_id](const LoggedRequest& logged) {
+                              return !logged.write && logged.unit_id == unit_id;
+                          }));
+    }
     // The time of the first write in the bus's log from `from`.
     [[nodiscard]] std::int64_t write_time(std::size_t from) const {
         const std::vector<LoggedRequest>& log = bus.log();
@@ -854,6 +864,58 @@ TEST(EngineReadBack, AReadBackBetweenTheRequestsOfAChainDropsWhatItHeld) {
                                             tag::Quality::GOOD;
                              }))
         << "the value read before the read-back was published after it";
+}
+
+TEST(EngineReadBack, AReplacedReadBackLeavesTheSchedulerWithItsTicket) {
+    // The re-check of PR 225, (a): the read-back of write 1, on unit 2, is
+    // handed and held by unit 2's pacing (2 s); write 2 on unit 1 runs
+    // first and replaces it. Its ticket leaves the scheduler with it, so
+    // with write 2's read-back handed the scheduler holds one, and a third
+    // write, which the queue of one admits, is not BUSY.
+    CompiledChannel channel = two_unit_channel();
+    channel.max_pending_writes = 1;
+    channel.devices[1].pacing.min_request_interval_ns = 2 * SECOND;
+    Rig rig(std::move(channel));
+    rig.bus.map(2, 0, 0, 199);
+    rig.start();
+    const std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(rig.order(1, 5, 5));
+    rig.run_for(100 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    rig.engine.add_order(rig.order(2, 6, 6));
+    rig.run_for(200 * MILLISECOND);  // past the write interval
+    ASSERT_EQ(rig.host.ends.size(), 2U);
+    ASSERT_EQ(rig.host.ends.back().answer, Answer{});
+    for (int wake = 0; wake < 3; ++wake) {
+        (void)rig.engine.step();  // the worker woken: write 2's read-back
+    }
+    rig.engine.add_order(rig.order(3, 7, 7));
+    rig.run_for(3 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 3U);
+    EXPECT_EQ(rig.host.ends.back().answer, Answer{});
+    // Write 1's read-back was never sent; write 2's was, once.
+    EXPECT_EQ(rig.reads_of_unit(from, 2), 1U);
+}
+
+TEST(EngineReadBack, ARefusedReadBackIsDroppedAndNeverSpins) {
+    // The re-check of PR 225, (b): the scheduler refuses a read-back it
+    // would not serve, here a feedback device disabled after the write
+    // armed it (the scheduler reads the same configuration). The entry is
+    // dropped at the refusal, so the worker does not spin.
+    CompiledChannel channel = two_unit_channel();
+    channel.devices[0].outputs[0].settle_ns = 300 * MILLISECOND;
+    Rig rig(std::move(channel));
+    rig.bus.map(2, 0, 0, 199);
+    rig.start();
+    rig.engine.add_order(rig.order(1, 5, 5));
+    rig.run_for(100 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    rig.channel.devices[1].enabled = false;  // armed, then refused
+    const std::size_t from = rig.bus.log().size();
+    const std::size_t steps =
+        run_engine(rig.engine, rig.clock, rig.clock.monotonic_ns() + SECOND);
+    EXPECT_LT(steps, 10U);
+    EXPECT_EQ(rig.bus.log().size(), from);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
