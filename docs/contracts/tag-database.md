@@ -2774,11 +2774,17 @@ attach, `Attachment::drain_file`) and passes over a request whose id is not
 its own, unanswered; under mixed builds every request would be passed over
 and seen to expire. The layout version is what keeps them apart:
 
-- The upgrade replaces, together, every service that links `libscada-tag`
-  (the library is static), with `scada-tagd`. A reboot is the clean path.
+- Stop every scada service, or reboot, before installing. The upgrade
+  replaces, together, every service that links `libscada-tag` (the library
+  is static), with `scada-tagd`. A reboot is the clean path.
 - A library of either version refuses to attach to a region of the other
-  with `SCADA_E_LAYOUT` (conformance test 12); a service still on the old
-  build fails its start at attach and exits.
+  with `SCADA_E_LAYOUT` (conformance test 12); a service of the old build
+  that starts after the install fails at attach and exits.
+- A service of the old build left running is not stopped by the install:
+  `scada-tagd` cannot set a generation of another layout version to
+  RETIRING (#234), so that service keeps running its outputs on the
+  orphaned generation until it is stopped, and requests to it fail as its
+  process being down in the new generation.
 - `scada-tagd` never reuses a generation of another layout version (11.1,
   step 2): it builds the next generation, also on a rollback to a build of
   layout version 1, which meets a generation of layout version 2 in the
