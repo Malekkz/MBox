@@ -928,6 +928,22 @@ std::string recounted(std::string text) {
     return text;
 }
 
+// A duplicate key inside a point, with the counts made right, which only
+// the builder's duplicate check finds: the loader keeps it, as every reader
+// of outside input does (only stage 7's copy of a validated tree skips it).
+TEST(ExpandedLoader, RefusesADuplicateKeyInsideAPoint) {
+    const std::string text = small_file();
+    ASSERT_EQ(recounted(text), text);
+    // The lamp point's `access` key written as a second `name`.
+    const std::string twice =
+        recounted(changed(text, R"("nP4.19 access")", R"("nP4.19 name")"));
+    ExpandedLoadError error;
+    EXPECT_EQ(load_expanded_config(twice, "io", {}, &error).status().code(),
+              StatusCode::DATA_CORRUPT);
+    EXPECT_NE(error.reason.find("a key twice"), std::string::npos)
+        << error.reason;
+}
+
 // The rules of a fail-safe entry (FailSafeActions; 7.2, 7.4), at their
 // edges: each refusal is DATA_CORRUPT, and the value next to it passes.
 TEST(ExpandedLoader, RefusesAFailSafeEntryOutsideItsRules) {

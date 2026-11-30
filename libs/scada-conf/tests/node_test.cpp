@@ -210,6 +210,62 @@ TEST(Node, ADuplicateKeyIsRefusedAndTheBuilderStaysFailed) {
     EXPECT_EQ(builder.finish().status().code(), StatusCode::ALREADY_EXISTS);
 }
 
+// The map {a: 1, b: 2}, or {a: 1, a: 2} if `duplicate`, built with
+// `builder`: OK, or the first refusal.
+StatusCode build_two_keys(DocumentBuilder& builder, bool duplicate) {
+    const bool started = builder.add_file("f.yaml").ok() &&
+                         builder.begin_map(at(1, 1)).ok() &&
+                         builder.key("a", ScalarStyle::PLAIN, at(1, 1)).ok() &&
+                         builder.scalar("1", ScalarStyle::PLAIN, at(1, 4)).ok();
+    if (!started) {
+        return StatusCode::INTERNAL;
+    }
+    const Result<NodeId> second =
+        builder.key(duplicate ? "a" : "b", ScalarStyle::PLAIN, at(2, 1));
+    if (!second.ok()) {
+        return second.status().code();
+    }
+    const bool ended = builder.scalar("2", ScalarStyle::PLAIN, at(2, 4)).ok() &&
+                       builder.end_map().ok();
+    return ended ? StatusCode::OK : StatusCode::INTERNAL;
+}
+
+// True if `one` and `other` hold the same nodes: kind and text, in order.
+bool same_nodes(const Document& one, const Document& other) {
+    if (one.size() != other.size()) {
+        return false;
+    }
+    for (NodeId node = 0; node < one.size(); ++node) {
+        if (one.kind(node) != other.kind(node) ||
+            one.text(node) != other.text(node)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The builder of a copy of a validated Document (stage 7, D-192) does not
+// look for a duplicate key, which its source cannot hold; it builds the same
+// Document as the checking builder does from the same calls.
+TEST(Node, ACopyOfAValidatedDocumentSkipsOnlyTheDuplicateCheck) {
+    DocumentBuilder checked;
+    DocumentBuilder copy{DocumentBuilder::ValidatedSource()};
+    ASSERT_EQ(build_two_keys(checked, false), StatusCode::OK);
+    ASSERT_EQ(build_two_keys(copy, false), StatusCode::OK);
+    const Result<Document> one = checked.finish();
+    const Result<Document> other = copy.finish();
+    ASSERT_TRUE(one.ok());
+    ASSERT_TRUE(other.ok());
+    EXPECT_TRUE(same_nodes(one.value(), other.value()));
+    EXPECT_EQ(value_text(other.value(), "b"), "2");
+    // A default builder still refuses a duplicate; the copy's builder does
+    // not look, as its contract says.
+    DocumentBuilder checked_again;
+    EXPECT_EQ(build_two_keys(checked_again, true), StatusCode::ALREADY_EXISTS);
+    DocumentBuilder copy_again{DocumentBuilder::ValidatedSource()};
+    EXPECT_EQ(build_two_keys(copy_again, true), StatusCode::OK);
+}
+
 TEST(Node, TheBuilderRefusesMisuse) {
     {
         DocumentBuilder builder;

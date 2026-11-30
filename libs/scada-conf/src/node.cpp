@@ -266,7 +266,8 @@ Result<NodeId> DocumentBuilder::key(std::string_view text, ScalarStyle style,
         return node;
     }
     Frame& frame = open_.back();
-    if (!frame.keys.insert(node.value()).second) {
+    // A copy of a validated Document has unique keys in every map already.
+    if (check_keys_ && !frame.keys.insert(node.value()).second) {
         return fail(Status(StatusCode::ALREADY_EXISTS,
                            "DocumentBuilder: a duplicate key"));
     }

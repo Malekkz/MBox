@@ -176,7 +176,19 @@ private:
 // from one thread.
 class DocumentBuilder {
 public:
+    // Tag of the builder that copies a Document already built and
+    // validated, whose maps hold unique keys: `key` then skips the
+    // duplicate check, which would only find none at the cost of a set per
+    // map (stage 7 copies the expanded tree, D-192). Only that copy uses it;
+    // every reader of outside input builds with the check.
+    struct ValidatedSource {
+        explicit ValidatedSource() = default;
+    };
+
     DocumentBuilder() = default;
+    // A builder for a copy of a validated Document (see ValidatedSource).
+    explicit DocumentBuilder(ValidatedSource /*unused*/) noexcept
+        : check_keys_(false) {}
     DocumentBuilder(const DocumentBuilder&) = delete;
     DocumentBuilder(DocumentBuilder&&) = delete;
     DocumentBuilder& operator=(const DocumentBuilder&) = delete;
@@ -194,8 +206,8 @@ public:
                           SourcePosition where, bool verbatim = false);
 
     // Adds the key of the next entry of the innermost map. ALREADY_EXISTS if
-    // the map has a key of the same text; the builder stays usable for no
-    // other call then.
+    // the map has a key of the same text, unless the builder copies a
+    // validated source; the builder stays usable for no other call then.
     Result<NodeId> key(std::string_view text, ScalarStyle style,
                        SourcePosition where);
 
@@ -260,6 +272,8 @@ private:
 
     Document document_;
     std::vector<Frame> open_;
+    // False only for a copy of a validated Document (ValidatedSource).
+    bool check_keys_ = true;
     std::vector<NodeId> pending_;
     bool has_root_ = false;
     Status failure_;

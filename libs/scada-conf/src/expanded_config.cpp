@@ -86,6 +86,8 @@ constexpr std::uint64_t MAX_REFUSALS = 10;
 constexpr std::size_t HEADER_KEY_BYTES = 16;
 constexpr std::size_t MAX_WRITER_BYTES = 256;
 constexpr std::size_t MAX_PROCESS_BYTES = 31;
+// The digits of a uint32_t in decimal, at most.
+constexpr std::size_t DECIMAL_DIGITS = 10;
 constexpr std::size_t MAX_SECRET_BYTES = 64;
 
 constexpr Status WRITE_REFUSED(StatusCode::INVALID_ARGUMENT,
@@ -391,25 +393,38 @@ private:
     }
 
     // The position of `node` relative to its parent's file and instance.
-    [[nodiscard]] std::string position(NodeId node, std::uint32_t file,
-                                       std::uint32_t instance) const {
+    // Appends the decimal of `value` to `out`.
+    static void append_decimal(std::string& out, std::uint32_t value) {
+        std::array<char, DECIMAL_DIGITS> digits{};
+        const auto [end, error] =
+            std::to_chars(digits.data(), digits.data() + digits.size(), value);
+        static_cast<void>(error);  // ten digits always fit a uint32_t
+        out.append(digits.data(), end);
+    }
+
+    // Appends the position of `node` to `out`, its file and instance when
+    // they are not those of the enclosing collection.
+    void append_position(std::string& out, NodeId node, std::uint32_t file,
+                         std::uint32_t instance) const {
         const SourcePosition where = document_->position(node);
-        std::string out;
         if (where.file != file) {
             out += 'f';
-            out += std::to_string(where.file);
+            append_decimal(out, where.file);
             out += ':';
         }
         const std::uint32_t own = config().tree.instance_of[node];
         if (own != instance) {
-            out += own == NO_INSTANCE ? std::string("i-")
-                                      : 'i' + std::to_string(own);
+            if (own == NO_INSTANCE) {
+                out += "i-";
+            } else {
+                out += 'i';
+                append_decimal(out, own);
+            }
             out += ':';
         }
-        out += std::to_string(where.line);
+        append_decimal(out, where.line);
         out += '.';
-        out += std::to_string(where.column);
-        return out;
+        append_decimal(out, where.column);
     }
 
     [[nodiscard]] bool write_scalar(NodeId node, std::uint32_t file,
@@ -420,7 +435,9 @@ private:
                 STYLE_LETTERS.size()) {
             return false;
         }
-        std::string out;
+        // One buffer for every node's string: its capacity is kept.
+        std::string& out = scratch_;
+        out.clear();
         out += type_letter(type);
         out += style_letter(document_->style(node));
         if (document_->verbatim(node)) {
@@ -429,7 +446,7 @@ private:
             }
             out += 'v';
         }
-        out += position(node, file, instance);
+        append_position(out, node, file, instance);
         out += ' ';
         out += document_->text(node);
         writer_.string(out);
@@ -461,8 +478,10 @@ private:
             return false;
         }
         writer_.begin_array(depth <= LINES_DEPTH);
-        writer_.string((kind == NodeKind::MAP ? "m" : "s") +
-                       position(node, file, instance));
+        scratch_.clear();
+        scratch_ += kind == NodeKind::MAP ? 'm' : 's';
+        append_position(scratch_, node, file, instance);
+        writer_.string(scratch_);
         const std::uint32_t own_file = document_->position(node).file;
         const std::uint32_t own_instance = config().tree.instance_of[node];
         if (kind == NodeKind::MAP) {
@@ -495,6 +514,8 @@ private:
     std::size_t max_bytes_;
     bool too_large_ = false;
     json::Writer writer_;
+    // The string of the node being written (write_scalar, write_node).
+    std::string scratch_;
 };
 
 // The depth of `document`: its collections open at once, the root as 1. A

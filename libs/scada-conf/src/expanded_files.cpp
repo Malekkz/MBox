@@ -162,12 +162,24 @@ private:
     [[nodiscard]] std::optional<SourcePosition> position(
         const Document& document, NodeId node) {
         SourcePosition where = document.position(node);
-        const std::optional<FileIndex> file =
-            file_index(document.files()[where.file]);
-        if (!file) {
+        // The renumbering of the document being copied, by its own file
+        // index: a lookup by path for each node costs more than the rest
+        // of the copy (#222).
+        if (&document != cached_document_) {
+            cached_document_ = &document;
+            cached_files_.assign(document.files().size(), std::nullopt);
+        }
+        if (where.file >= cached_files_.size()) {
             return std::nullopt;
         }
-        where.file = *file;
+        std::optional<FileIndex>& cached = cached_files_[where.file];
+        if (!cached) {
+            cached = file_index(document.files()[where.file]);
+            if (!cached) {
+                return std::nullopt;
+            }
+        }
+        where.file = cached.value();
         return where;
     }
 
@@ -214,8 +226,13 @@ private:
     }
 
     const ExpandedTree& tree_;
-    DocumentBuilder builder_;
+    // Every map copied comes from a validated Document, the expanded tree or
+    // an outputs file, whose keys are unique; the root's two keys differ.
+    // So the copy skips the duplicate check (ValidatedSource; D-192).
+    DocumentBuilder builder_{DocumentBuilder::ValidatedSource()};
     std::map<std::string, FileIndex, std::less<>> files_;
+    const Document* cached_document_ = nullptr;
+    std::vector<std::optional<FileIndex>> cached_files_;
     std::vector<std::uint32_t> instance_map_;
     std::vector<Location> instances_;
     std::vector<ScalarType> types_;
