@@ -202,8 +202,12 @@ enum class SelectionEnd : std::uint8_t {
     OWNER_DOWN,      // the mode tag's owner is down
     DEVICE_RESTART,  // the device's epoch moved (B1)
     RELOAD,          // a reload of the output or a generation change
+    // The SELECT's OK could not be posted (refused, or dropped at its
+    // request's expiry): its requester never learns of it, and nothing could
+    // name it (the review of PR 229).
+    ANSWER_LOST,
 };
-inline constexpr std::size_t SELECTION_ENDS = 8;
+inline constexpr std::size_t SELECTION_ENDS = 9;
 
 // A selection: the SELECT that made it, and what it was made against.
 struct Selection {

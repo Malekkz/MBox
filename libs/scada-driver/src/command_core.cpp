@@ -252,6 +252,7 @@ CommandCore::Resolved CommandCore::resolve(const TargetRef& target,
 
 void CommandCore::take(std::size_t source, const scada_write_request& request,
                        std::int64_t now_ns, std::int64_t wall_ns) noexcept {
+    now_ns_ = now_ns;
     once_.forget();
     Resolved resolved{};
     TargetRef target{};
@@ -262,23 +263,13 @@ void CommandCore::take(std::size_t source, const scada_write_request& request,
     }
     const CheckOutcome outcome =
         check_request(request, resolved.check, once_, now_ns);
-    if (resolved.output != nullptr) {
-        const std::size_t index = output_index(target);
-        if (outcome.ends_selection) {
-            // Rule 3: its OPERATE, whatever the result, or its CANCEL.
-            end_selection(index,
-                          request.operation == SCADA_OP_CANCEL
-                              ? SelectionEnd::CANCEL
-                              : SelectionEnd::OPERATE,
-                          now_ns);
-        }
-        if (outcome.select) {
-            select(request, target, resolved, now_ns);
-        }
-    }
+    const std::size_t made =
+        apply_selection(request, target, resolved, outcome, now_ns);
     if (!outcome.order) {
+        // A SELECT's OK that cannot be posted ends its selection (the
+        // review of PR 229).
         answer(source, request.request_id, request.expiry_mono_ns,
-               outcome.answer, wall_ns);
+               outcome.answer, wall_ns, made);
         return;
     }
     const bool read_now = request.operation == SCADA_OP_READ_NOW;
@@ -381,6 +372,7 @@ bool CommandCore::dispatch(std::size_t source,
 }
 
 void CommandCore::collect(std::int64_t now_ns, std::int64_t wall_ns) noexcept {
+    now_ns_ = now_ns;
     Outcome outcome{};
     for (OrderLink* link : links_) {
         while (link->take_outcome(outcome)) {
@@ -456,6 +448,30 @@ void CommandCore::settle(const Slot& slot, bool sent, std::int64_t last_sent_ns,
     if (pending_[index] == 0 && !awaiting_readback(*reference, now_ns)) {
         reference.reset();
     }
+}
+
+std::size_t CommandCore::apply_selection(const scada_write_request& request,
+                                         const TargetRef& target,
+                                         const Resolved& resolved,
+                                         const CheckOutcome& outcome,
+                                         std::int64_t now_ns) noexcept {
+    if (resolved.output == nullptr) {
+        return NO_SELECTION;
+    }
+    const std::size_t index = output_index(target);
+    if (outcome.ends_selection) {
+        // Rule 3: its OPERATE, whatever the result, or its CANCEL.
+        end_selection(index,
+                      request.operation == SCADA_OP_CANCEL
+                          ? SelectionEnd::CANCEL
+                          : SelectionEnd::OPERATE,
+                      now_ns);
+    }
+    if (!outcome.select) {
+        return NO_SELECTION;
+    }
+    select(request, target, resolved, now_ns);
+    return index;
 }
 
 void CommandCore::select(const scada_write_request& request,
@@ -561,6 +577,7 @@ void CommandCore::stop_taking(std::int64_t now_ns,
 
 void CommandCore::abandon(std::int64_t now_ns, std::int64_t wall_ns) noexcept {
     stop_taking(now_ns, wall_ns);
+    now_ns_ = now_ns;
     // The end of the stop: an order its worker still holds could not be
     // answered within the stop's budget (a worker stuck past it, or one
     // stalled). It stays unanswered, as 9.3 allows, and its reservation is
@@ -584,6 +601,7 @@ void CommandCore::abandon(std::int64_t now_ns, std::int64_t wall_ns) noexcept {
             posted_ = true;
         } else {
             dropped();
+            answer_lost(held.selection, held.result.request_id);
         }
     }
     retries_.clear();
@@ -591,17 +609,18 @@ void CommandCore::abandon(std::int64_t now_ns, std::int64_t wall_ns) noexcept {
 
 void CommandCore::answer(std::size_t source, std::uint64_t request_id,
                          std::int64_t expiry_ns, const Answer& given,
-                         std::int64_t wall_ns) noexcept {
+                         std::int64_t wall_ns, std::size_t selection) noexcept {
     scada_write_result result{};
     result.request_id = request_id;
     result.status = given.status;
     result.protocol_error = protocol_error(given.reason, given.raw);
     result.completed_time_ns = wall_ns;
-    post(source, expiry_ns, result);
+    post(source, expiry_ns, result, selection);
 }
 
 void CommandCore::post(std::size_t source, std::int64_t expiry_ns,
-                       const scada_write_result& result) noexcept {
+                       const scada_write_result& result,
+                       std::size_t selection) noexcept {
     const int code = results_->post(source, result);
     if (code == SCADA_OK) {
         posted_ = true;
@@ -609,18 +628,34 @@ void CommandCore::post(std::size_t source, std::int64_t expiry_ns,
     }
     if (code == SCADA_E_FULL && !abandoning_ &&
         retries_.size() < retries_.capacity()) {
-        retries_.push_back(
-            Retry{.source = source, .expiry_ns = expiry_ns, .result = result});
+        retries_.push_back(Retry{.source = source,
+                                 .expiry_ns = expiry_ns,
+                                 .result = result,
+                                 .selection = selection});
         return;
     }
     dropped();
+    answer_lost(selection, result.request_id);
+}
+
+void CommandCore::answer_lost(std::size_t output,
+                              std::uint64_t request_id) noexcept {
+    // Its requester never learns the SELECT passed: its next SELECT would
+    // meet its own selection, which nothing could name (the review of PR
+    // 229). Only that selection: a later one of the output stays.
+    if (output < selections_.size() && selections_[output].used &&
+        selections_[output].request_id == request_id) {
+        end_selection(output, SelectionEnd::ANSWER_LOST, now_ns_);
+    }
 }
 
 void CommandCore::retry(std::int64_t now_ns) noexcept {
+    now_ns_ = now_ns;
     std::size_t kept = 0;
     for (const Retry& held : retries_) {
         if (now_ns > held.expiry_ns) {
             dropped();  // not posted by the request's expiry (8.8)
+            answer_lost(held.selection, held.result.request_id);
             continue;
         }
         const int code = results_->post(held.source, held.result);
@@ -630,6 +665,7 @@ void CommandCore::retry(std::int64_t now_ns) noexcept {
         }
         if (code != SCADA_E_FULL) {
             dropped();
+            answer_lost(held.selection, held.result.request_id);
             continue;
         }
         retries_[kept] = held;

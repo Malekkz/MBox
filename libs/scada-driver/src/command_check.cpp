@@ -515,6 +515,12 @@ CheckOutcome check_write(const scada_write_request& request,
             refused_by_state(target.state, false)) {
         return answer(*refused);
     }
+    if (select && target.state != DeviceStatus::RUNNING) {
+        // A selection is made against a device that answers: one not
+        // connected (CONNECTING) would be made against an epoch about to
+        // move (the review of PR 229).
+        return answer(rejected(Reason::COMM_FAIL));
+    }
     // 9: the point's write limits. An order reserves its write; a SELECT
     // only looks, and its OPERATE reserves (Q1). A point with limits and no
     // limiter refuses (fail closed).

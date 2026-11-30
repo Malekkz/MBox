@@ -18,10 +18,10 @@ namespace scada::driver::detail {
 
 namespace {
 
-// The causes logged, as LogLimit's kinds: TIMEOUT to RELOAD.
+// The causes logged, as LogLimit's kinds: TIMEOUT to ANSWER_LOST.
 constexpr auto FIRST_LOGGED = static_cast<std::size_t>(SelectionEnd::TIMEOUT);
 constexpr std::size_t LOGGED_ENDS =
-    static_cast<std::size_t>(SelectionEnd::RELOAD) - FIRST_LOGGED + 1;
+    static_cast<std::size_t>(SelectionEnd::ANSWER_LOST) - FIRST_LOGGED + 1;
 
 // Decimal digits of the largest 64-bit unsigned value.
 constexpr std::size_t DIGITS = 20;
@@ -73,6 +73,8 @@ std::string_view selection_end_text(SelectionEnd why) noexcept {
             return "device restart";
         case SelectionEnd::RELOAD:
             return "reload";
+        case SelectionEnd::ANSWER_LOST:
+            return "answer lost";
     }
     return "unknown";
 }

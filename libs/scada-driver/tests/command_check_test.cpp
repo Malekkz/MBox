@@ -746,6 +746,22 @@ TEST(CommandCheck, Check9ASelectLooksAtTheLimitsAndReservesNothing) {
     EXPECT_TRUE(rig.limiter.reserve(NOW + SECOND, LATER));
 }
 
+TEST(CommandCheck, Check8ASelectOnADeviceNotConnectedIsCommFail) {
+    // The review of PR 229: a SELECT needs a RUNNING device; a DIRECT on
+    // a CONNECTING one still passes, answered by the worker at check 11.
+    Rig rig;
+    const CheckOutcome selected = check_request(
+        with(SCADA_OP_SELECT, SCADA_TYPE_INT64, 2),
+        rig.target(rig.breaker_cmd, DeviceStatus::CONNECTING), rig.reads, NOW);
+    EXPECT_EQ(selected.answer, rejected(Reason::COMM_FAIL));
+    EXPECT_FALSE(selected.select);
+    EXPECT_TRUE(
+        check_request(direct_float(1.0),
+                      rig.target(rig.setpoint, DeviceStatus::CONNECTING),
+                      rig.reads, NOW)
+            .order);
+}
+
 TEST(CommandCheck, Check8ASelectOnAnUnavailableDeviceIsRefused) {
     Rig rig;
     EXPECT_EQ(check_request(with(SCADA_OP_SELECT, SCADA_TYPE_INT64, 2),

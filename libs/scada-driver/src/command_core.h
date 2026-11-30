@@ -29,6 +29,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -326,12 +327,23 @@ private:
         const CompiledOutput* output = nullptr;
         std::uint64_t epoch = 0;
     };
+    // No selection: the result answers no SELECT that made one.
+    static constexpr std::size_t NO_SELECTION =
+        std::numeric_limits<std::size_t>::max();
     struct Retry {
         std::size_t source = 0;
         std::int64_t expiry_ns = 0;
         scada_write_result result{};
+        std::size_t selection = NO_SELECTION;  // the output the SELECT made
     };
 
+    // Ends the selection `request` names (its OPERATE or CANCEL), and makes
+    // the selection of a SELECT that passed; the output whose selection it
+    // made, or NO_SELECTION.
+    [[nodiscard]] std::size_t apply_selection(
+        const scada_write_request& request, const TargetRef& target,
+        const Resolved& resolved, const CheckOutcome& outcome,
+        std::int64_t now_ns) noexcept;
     // Makes the selection of the SELECT `request` on `target`'s output,
     // resolved as `resolved`, at `now_ns` (8.6, gateway select).
     void select(const scada_write_request& request, const TargetRef& target,
@@ -360,11 +372,18 @@ private:
     // (retries + 1) time-outs of its device, saturated.
     [[nodiscard]] std::int64_t readback_bound(
         const TargetRef& target) const noexcept;
+    // `selection`: the output whose selection the answered SELECT made,
+    // which ends when its OK cannot be posted (the review of PR 229).
     void answer(std::size_t source, std::uint64_t request_id,
                 std::int64_t expiry_ns, const Answer& given,
-                std::int64_t wall_ns) noexcept;
+                std::int64_t wall_ns,
+                std::size_t selection = NO_SELECTION) noexcept;
     void post(std::size_t source, std::int64_t expiry_ns,
-              const scada_write_result& result) noexcept;
+              const scada_write_result& result,
+              std::size_t selection = NO_SELECTION) noexcept;
+    // The OK of the SELECT `request_id` that made selection `output` was not
+    // posted, and will not be: the selection ends, if it is still that one.
+    void answer_lost(std::size_t output, std::uint64_t request_id) noexcept;
     void dropped() noexcept {
         dropped_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -404,6 +423,9 @@ private:
     std::vector<Selection> selections_;
     std::vector<TargetRef> output_targets_;
     SelectionLog* selection_log_ = nullptr;
+    // The monotonic time of the call being served (take, collect, retry, the
+    // stop), for an end its post decides.
+    std::int64_t now_ns_ = 0;
     std::uint64_t selections_made_ = 0;
     std::vector<std::uint64_t> selection_ends_;  // per SelectionEnd
     std::vector<Slot> slots_;

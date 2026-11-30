@@ -1524,6 +1524,78 @@ TEST(CommandCoreSelect, TheWaitForATimeoutIsRoundedUpToTheMillisecond) {
     EXPECT_EQ(wait_ms_until(NOW + (5 * SECOND), NOW, 50), 50);
 }
 
+TEST(CommandCoreSelect, ASelectWhoseOkIsRefusedEndsItsSelection) {
+    // The review of PR 229: the requester never learns the SELECT passed;
+    // its selection ends there and then, logged, and a new SELECT passes.
+    SboRig rig;
+    rig.results.codes = {SCADA_E_INVALID};
+    rig.send(SCADA_OP_SELECT, 12.5, 5);
+    EXPECT_TRUE(rig.results.posted.empty());
+    EXPECT_EQ(rig.core.answers_dropped(), 1U);
+    EXPECT_EQ(rig.core.selections_ended(SelectionEnd::ANSWER_LOST), 1U);
+    ASSERT_EQ(rig.ended.ends.size(), 1U);
+    EXPECT_EQ(rig.ended.ends[0].second, SelectionEnd::ANSWER_LOST);
+    rig.send(SCADA_OP_SELECT, 12.5, 6);
+    EXPECT_EQ(rig.last().status, SCADA_RESULT_OK);
+    EXPECT_EQ(rig.last().protocol_error, 0);
+}
+
+TEST(CommandCoreSelect, ASelectWhoseOkIsDroppedAtItsExpiryEndsItsSelection) {
+    // Held for a full queue and not posted by the request's expiry (8.8).
+    SboRig rig;
+    rig.results.codes = {SCADA_E_FULL, SCADA_E_FULL};
+    rig.send(SCADA_OP_SELECT, 12.5, 5);
+    ASSERT_EQ(rig.core.held(), 1U);
+    rig.core.retry(NOW + SECOND);  // still full: kept, and the selection
+    EXPECT_EQ(rig.core.held(), 1U);
+    EXPECT_TRUE(rig.ended.ends.empty());
+    rig.core.retry(NOW + (10 * SECOND) + 1);  // past its expiry
+    EXPECT_EQ(rig.core.held(), 0U);
+    EXPECT_EQ(rig.core.selections_ended(SelectionEnd::ANSWER_LOST), 1U);
+}
+
+TEST(CommandCoreSelect, ASelectWhoseOkIsPostedOnARetryKeepsItsSelection) {
+    SboRig rig;
+    rig.results.codes = {SCADA_E_FULL};
+    rig.send(SCADA_OP_SELECT, 12.5, 5);
+    rig.core.retry(NOW + SECOND);
+    ASSERT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.last().status, SCADA_RESULT_OK);
+    rig.send(SCADA_OP_SELECT, 12.5, 6, 0, NOW + SECOND, 2);
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::ALREADY_SELECTED));
+    EXPECT_EQ(rig.core.selections_ended(SelectionEnd::ANSWER_LOST), 0U);
+}
+
+TEST(CommandCoreSelect, AnAnswerLostForAnEndedSelectionEndsNoLaterOne) {
+    // Only the selection the SELECT made: here its OPERATE ended it and a
+    // new one was made before the old OK was dropped.
+    SboRig rig;
+    rig.results.codes = {SCADA_E_FULL};
+    rig.send(SCADA_OP_SELECT, 12.5, 5);
+    rig.results.codes = {SCADA_E_FULL, SCADA_E_FULL};
+    rig.send(SCADA_OP_CANCEL, 0.0, 6, 5);
+    rig.results.codes = {SCADA_E_FULL, SCADA_E_FULL, SCADA_E_FULL};
+    rig.send(SCADA_OP_SELECT, 12.5, 7);
+    // The first SELECT's OK is refused; the CANCEL's and the second
+    // SELECT's are posted.
+    rig.results.codes = {SCADA_E_INVALID};
+    rig.core.retry(NOW + SECOND);
+    EXPECT_EQ(rig.core.selections_ended(SelectionEnd::ANSWER_LOST), 0U);
+    EXPECT_EQ(rig.core.selections_ended(SelectionEnd::CANCEL), 1U);
+    rig.send(SCADA_OP_SELECT, 12.5, 8, 0, NOW + SECOND, 2);  // 7 is live
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::ALREADY_SELECTED));
+}
+
+TEST(CommandCoreSelect, ASelectOnADeviceNotConnectedMakesNoSelection) {
+    // The review of PR 229: COMM_FAIL, nothing made.
+    SboRig rig;
+    rig.link.device(0).publish(DeviceStatus::CONNECTING);
+    rig.send(SCADA_OP_SELECT, 12.5, 5);
+    EXPECT_EQ(rig.last().status, SCADA_RESULT_REJECTED);
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::COMM_FAIL));
+    EXPECT_EQ(rig.core.selections_made(), 0U);
+}
+
 TEST(CommandCoreSelect, AReloadEndsEverySelection) {
     SboRig rig;
     rig.send(SCADA_OP_SELECT, 12.5, 5);

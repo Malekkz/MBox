@@ -116,15 +116,17 @@ TEST_F(SelectionLogged, ItsOperateAndItsCancelAreNotLogged) {
 TEST_F(SelectionLogged, EachCauseIsNamed) {
     for (const SelectionEnd why :
          {SelectionEnd::MODE_CHANGE, SelectionEnd::OWNER_DOWN,
-          SelectionEnd::DEVICE_RESTART, SelectionEnd::RELOAD}) {
+          SelectionEnd::DEVICE_RESTART, SelectionEnd::RELOAD,
+          SelectionEnd::ANSWER_LOST}) {
         log().selection_ended(0, output(0), why, SECOND);
     }
     const std::vector<std::string> logged = lines();
-    ASSERT_EQ(logged.size(), 4U);
+    ASSERT_EQ(logged.size(), 5U);
     EXPECT_NE(logged[0].find("|REASON=mode change|"), std::string::npos);
     EXPECT_NE(logged[1].find("|REASON=mode owner down|"), std::string::npos);
     EXPECT_NE(logged[2].find("|REASON=device restart|"), std::string::npos);
     EXPECT_NE(logged[3].find("|REASON=reload|"), std::string::npos);
+    EXPECT_NE(logged[4].find("|REASON=answer lost|"), std::string::npos);
 }
 
 TEST_F(SelectionLogged, MoreInOnePeriodAreOneSummaryAtItsEnd) {

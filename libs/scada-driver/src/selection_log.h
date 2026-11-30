@@ -4,9 +4,10 @@
 // The command thread's log of the selections nobody asked to end (driver
 // interface contract 8.6, 11.3; the committee on slice 7, Q6; D-184): one
 // INFO record per selection ended by its timeout, a mode change, its mode's
-// owner down, a device restart or a reload, naming the output and the
-// cause and never the user. Rate-limited per output and cause by LogLimit:
-// within a period the rest are counted, and a summary carries the count.
+// owner down, a device restart, a reload or its SELECT's OK lost, naming the
+// output and the cause and never the user. Rate-limited per output and cause by
+// LogLimit: within a period the rest are counted, and a summary carries the
+// count.
 //
 // Command thread only. Nothing after the constructor allocates, locks or
 // makes a system call. A record the full queue refuses gives its count back

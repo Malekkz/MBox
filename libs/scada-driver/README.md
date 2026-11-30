@@ -119,6 +119,13 @@ the output is pending, and RATE_LIMITED when the write limits would refuse
 a write now (it reserves nothing). Each end nobody asked for is logged once
 (`driver-selection-ended`, without the user), rate-limited.
 
+For operators:
+- A SELECT on a device that is not connected is REJECTED COMM_FAIL, and
+  nothing is selected.
+- After the device restarts or is demoted, its selections are over: an
+  OPERATE answers NOT_SELECTED; select again. A quick reconnect keeps them.
+- A SELECT whose OK could not be posted is not held: select again.
+
 The command thread (D-151) runs when the configuration names sources
 (`scada-drv-test --source S`). It takes each request from
 `cmd.<protocol>.<S>`, checks it, and answers in `result.<protocol>.<S>`.
