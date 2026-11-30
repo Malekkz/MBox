@@ -6,6 +6,7 @@
 
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
+#include "scada/driver/plan.h"
 #include "scada/driver/point_rules.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/tag_value.h"

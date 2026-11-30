@@ -257,14 +257,16 @@ void ChannelEngine::run_read_now(std::size_t index) noexcept {
         return;
     }
     // The request as the device takes it now (6.3).
-    std::optional<std::uint32_t> request = pending.request;
-    if (scheduler_.absent_now(device, pending.request)) {
-        request.reset();
-    } else if (scheduler_.split_now(device, pending.request)) {
-        request = split_form_of(device, pending.request, order.point);
-        if (request.has_value() && scheduler_.absent_now(device, *request)) {
-            request.reset();  // its split form was refused too
-        }
+    // A plain index and a flag, not an optional: GCC's release build
+    // misreads the optional's value as uninitialized.
+    std::uint32_t request = pending.request;
+    bool send = !scheduler_.absent_now(device, request);
+    if (send && scheduler_.split_now(device, request)) {
+        const std::optional<std::uint32_t> form =
+            split_form_of(device, pending.request, order.point);
+        request = form.value_or(pending.request);
+        // No split form, or its split form was refused too.
+        send = form.has_value() && !scheduler_.absent_now(device, request);
     }
     if (!host_->claim(order.ticket)) {
         // The stop took it first: nothing is sent, nothing posted.
@@ -275,7 +277,7 @@ void ChannelEngine::run_read_now(std::size_t index) noexcept {
     // Out of the queue before any I/O: a close in the exchange ends the
     // orders in progress, and this one is ended here.
     OrderEnd end = take_order(index, Answer{});
-    if (!request.has_value()) {
+    if (!send) {
         // ABSENT already, its tag says so: nothing is sent.
         (void)scheduler_.not_sent();
         host_->ended(end);
@@ -288,7 +290,7 @@ void ChannelEngine::run_read_now(std::size_t index) noexcept {
     end.first_sent_ns = now;
     end.last_sent_ns = now;
     bool split = false;
-    end.answer = read_once(device, *request, probe, split);
+    end.answer = read_once(device, request, probe, split);
     if (split) {
         const std::optional<std::uint32_t> form =
             split_form_of(device, pending.request, order.point);

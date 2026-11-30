@@ -343,13 +343,35 @@ std::optional<std::int64_t> delay_of(Options& options, unsigned unit) {
     return std::nullopt;
 }
 
+// Counts a request to `unit` against each `--silent-for` and
+// `--silent-between` of it: after its answered requests the unit goes
+// silent, and after its last silent request it answers from the next one on.
+void count_silent(std::vector<SilentFor>& silent_for, unsigned unit,
+                  SimBus& bus) {
+    for (SilentFor& silent : silent_for) {
+        if (silent.unit != unit || silent.left == 0) {
+            continue;
+        }
+        if (silent.answered > 0) {
+            --silent.answered;
+            if (silent.answered == 0) {
+                bus.fault(silent.unit, SimBus::Fault::SILENT);
+            }
+            continue;
+        }
+        --silent.left;
+        if (silent.left == 0) {
+            bus.fault(silent.unit, SimBus::Fault::NONE);
+        }
+    }
+}
+
 // Takes the whole requests out of `pending` and answers each on `fd`, but
 // holds the answer to a write to `options.hold_writes`. Returns the answers
 // written.
 std::size_t serve(std::vector<std::byte>& pending, SimBus& bus, int descriptor,
                   Options& options) {
     std::vector<LaterSet>& later = options.later;
-    std::vector<SilentFor>& silent_for = options.silent_for;
     std::size_t answered = 0;
     while (pending.size() >= REQUEST_BYTES &&
            pending.size() >= request_length(pending)) {
@@ -365,25 +387,7 @@ std::size_t serve(std::vector<std::byte>& pending, SimBus& bus, int descriptor,
         note_request(now, unit, first);
         apply_later(later, unit, bus);
         const std::vector<std::byte> answer = answer_counted(bus, request, now);
-        // The last silent request of a `--silent-for` unit: it answers from
-        // the next one on.
-        for (SilentFor& silent : silent_for) {
-            if (silent.unit != unit || silent.left == 0) {
-                continue;
-            }
-            if (silent.answered > 0) {
-                // Answered; silent from the next request on.
-                --silent.answered;
-                if (silent.answered == 0) {
-                    bus.fault(silent.unit, SimBus::Fault::SILENT);
-                }
-                continue;
-            }
-            --silent.left;
-            if (silent.left == 0) {
-                bus.fault(silent.unit, SimBus::Fault::NONE);
-            }
-        }
+        count_silent(options.silent_for, unit, bus);
         pending.erase(pending.begin(),
                       pending.begin() + static_cast<std::ptrdiff_t>(length));
         if (answer.empty()) {
