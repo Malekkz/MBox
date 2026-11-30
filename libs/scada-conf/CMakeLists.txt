@@ -38,6 +38,8 @@ configure_file(src/builtin_schemas.cpp.in
 scada_add_library(scada-conf
   SOURCES
     src/channel_rules.cpp
+    src/check_output.cpp
+    src/check_run.cpp
     src/config_eval.cpp
     src/config_id.cpp
     src/diagnostic.cpp
@@ -76,11 +78,19 @@ scada_add_library(scada-conf
     src/validate.cpp
     src/yaml_parser.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/builtin_schemas.cpp"
-  DEPENDS scada::common scada::tag)
+  DEPENDS scada::common scada::tag scada::confchild)
 
 # The `writer` of the expanded files (contract 13.3).
 target_compile_definitions(libscada-conf PRIVATE
   "SCADA_CONF_VERSION=\"${PROJECT_VERSION}\"")
+
+# The limit of a check child that is a build setting (13.1, D-203): no data
+# limit under a sanitizer, whose shadow memory reserves address space beyond
+# any bound. Every other build keeps 13.1's 512 MiB; nothing selects it at
+# run time.
+if(NOT SCADA_SANITIZER STREQUAL "")
+  target_compile_definitions(libscada-conf PRIVATE SCADA_CHECK_NO_DATA_LIMIT)
+endif()
 
 if(BUILD_TESTING)
   add_subdirectory(tests)

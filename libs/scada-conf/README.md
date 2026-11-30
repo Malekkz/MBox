@@ -275,8 +275,18 @@ system.yaml
 `io_priority`), each as written or by its default from
 `include/scada/conf/defaults.h`, the one list of the contract's defaults. `Validation::expanded_files` holds their texts, and
 `Validation::config_id` the tree's `config_id` (12.8, `config_id.h`). A
-file over the limits of 13.3 is CF-1016 at system.yaml. The check modes of
-the protocols, the rest of stage 7, are not run yet (#102).
+file over the limits of 13.3 is CF-1016 at system.yaml.
+
+The rest of stage 7 is a step of its own (`check_run.h`, D-203):
+`run_checks` runs each protocol's check mode on its expanded file with a
+`CheckRunner` and reads its output (`check_output.h`, the line form of
+13.1) as outside input. A check's diagnostics reach the report at the
+places they name. A check that could not run, crashed, passed a limit,
+exited 2 or broke the line form is CF-1012. A driver that is not installed
+is CW-1013 offline and CF-1012 on the unit. `ProcessCheckRunner` runs each
+check as a child dropped to `scada-check` (libscada-confchild), with the
+limits of `check_limits()`: 13.1's, fixed by the build (no data limit
+under a sanitizer, a file limit under ThreadSanitizer only).
 
 The expanded file is one strings-only JSON object (D-192 gives the
 encoding). The writer stops at the size limit as it writes.

@@ -21,6 +21,7 @@
 #include <sys/resource.h>
 #endif
 
+#include <array>
 #include <bit>
 #include <cerrno>
 #include <chrono>
@@ -32,6 +33,7 @@
 #include <ios>
 #include <map>
 #include <string>
+#include <thread>
 
 namespace scada::confchild {
 namespace {
@@ -365,8 +367,8 @@ TEST(Child, StandardErrorIsMadeSafeToLog) {
 TEST(Child, EachEndingIsDescribed) {
     constexpr std::uint64_t CPU_SECONDS = 10;
     constexpr std::chrono::seconds WALL{30};
-    constexpr std::chrono::milliseconds NINE_TENTHS{9'000};
-    constexpr std::chrono::milliseconds UNDER_NINE_TENTHS{8'999};
+    constexpr std::chrono::milliseconds WITHIN_MARGIN{9'750};
+    constexpr std::chrono::milliseconds BEFORE_MARGIN{9'749};
     constexpr int EXEC_FAILED = 127;
     ChildLimits limits;
     limits.cpu_seconds = CPU_SECONDS;
@@ -379,9 +381,9 @@ TEST(Child, EachEndingIsDescribed) {
     outcome.cpu_time = std::chrono::seconds(CPU_SECONDS);
     EXPECT_EQ(describe(outcome, limits), "it exceeded its CPU limit of 10 s");
     // Accounting by ticks can report a little less than the limit.
-    outcome.cpu_time = NINE_TENTHS;
+    outcome.cpu_time = WITHIN_MARGIN;
     EXPECT_EQ(describe(outcome, limits), "it exceeded its CPU limit of 10 s");
-    outcome.cpu_time = UNDER_NINE_TENTHS;
+    outcome.cpu_time = BEFORE_MARGIN;
     EXPECT_EQ(describe(outcome, limits), "it ended by signal 9");
     outcome.code = SIGXFSZ;
     EXPECT_EQ(describe(outcome, limits), "it tried to write a file");
@@ -446,6 +448,24 @@ TEST(Child, AChildOfAnotherUidDoesNotRun) {
     ASSERT_TRUE(outcome.ok());
     EXPECT_EQ(outcome.value().ending, Ending::NOT_STARTED);
     EXPECT_EQ(outcome.value().step, SetupStep::VERIFY_UIDS);
+}
+
+// Children run one at a time across the process (RLIMIT_NPROC counts a
+// user's processes): two threads that each start a child that lingers
+// 300 ms take at least 600 ms between them.
+TEST(Child, ChildrenRunOneAtATime) {
+    constexpr int LINGER_MS = 300;
+    const ChildSpec spec = probe({"linger", std::to_string(LINGER_MS)});
+    std::array<ChildOutcome, 2> outcomes;
+    const auto start = std::chrono::steady_clock::now();
+    std::thread other([&] { outcomes[1] = run(spec); });
+    outcomes[0] = run(spec);
+    other.join();
+    EXPECT_GE(std::chrono::steady_clock::now() - start,
+              std::chrono::milliseconds(2 * LINGER_MS));
+    for (const ChildOutcome& outcome : outcomes) {
+        EXPECT_EQ(outcome.ending, Ending::EXITED) << to_string(outcome.step);
+    }
 }
 
 TEST(Child, ASpecOutsideItsRangesIsRefused) {

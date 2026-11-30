@@ -154,18 +154,20 @@ struct ChildOutcome {
                                    const ChildLimits& limits);
 
 // Starts `spec` as `target`, waits for it to end, and returns how it ended
-// with what it wrote. Between fork and exec the child, in this order: puts
-// /dev/null, the pipes and `spec.input` on 0 to 3 and closes every other
-// descriptor (close_range; the descriptor that reports a failed set-up
-// closes at exec); makes itself a process group; sets the limits; drops to
-// `target` (setgroups(0), setgid, setuid; skipped for CALLER_TEST_BUILD);
-// sets PR_SET_PDEATHSIG to SIGKILL and exits if its parent is no longer the
-// one that forked it; sets PR_SET_NO_NEW_PRIVS; verifies its real,
-// effective and saved uids and gids are `target.user`'s, that it has no
-// supplementary group (TO_CHECK_USER), no effective, permitted or ambient
-// capability, and that setuid(0) fails; and execs `spec.executable` with an
-// empty environment. The process group is killed when the child ends, at
-// the wall-clock limit, or when its output passes its limit.
+// with what it wrote. Calls run one at a time across the process (a second
+// waits for the first): RLIMIT_NPROC 1 counts the processes of a user. Between
+// fork and exec the child, in this order: puts /dev/null, the pipes and
+// `spec.input` on 0 to 3 and closes every other descriptor (close_range; the
+// descriptor that reports a failed set-up closes at exec); makes itself a
+// process group; sets the limits; drops to `target` (setgroups(0), setgid,
+// setuid; skipped for CALLER_TEST_BUILD); sets PR_SET_PDEATHSIG to SIGKILL and
+// exits if its parent is no longer the one that forked it; sets
+// PR_SET_NO_NEW_PRIVS; verifies its real, effective and saved uids and gids are
+// `target.user`'s, that it has no supplementary group (TO_CHECK_USER), no
+// effective, permitted or ambient capability, and that setuid(0) fails; and
+// execs `spec.executable` with an empty environment. The process group is
+// killed when the child ends, at the wall-clock limit, or when its output
+// passes its limit.
 //
 // The wait for the set-up report, before exec, is bounded by the
 // wall-clock limit too: a child stuck before exec (a hung path) is killed

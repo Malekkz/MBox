@@ -55,3 +55,9 @@ target_include_directories(scada-confchild-test PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/../src")
 target_include_directories(scada-confchild-root-test PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+
+# Run as root, these tests drop their children to one user, and RLIMIT_NPROC
+# 1 refuses a second child of that user at once across processes: they and
+# libscada-conf's stage-7 tests never run in parallel (ctest -j).
+set_tests_properties(scada-confchild-test scada-confchild-root-test
+  PROPERTIES RESOURCE_LOCK scada-check-user)

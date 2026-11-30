@@ -45,7 +45,8 @@ namespace scada::conf {
 //   (CF-310, CF-311, CF-521 to CF-525, CF-527; D-117).
 // - stage 7, its first part, when stage 6 found no error: the expanded file
 //   of each process (expanded_config.h), CF-1016 for one over the limits of
-//   13.3 (D-192); the check modes of the protocols are not run yet (#102);
+//   13.3 (D-192); the check modes of the protocols, the second part, are
+//   run on these files by `run_checks` (check_run.h), a step of its own;
 // - stage 6, when stage 5 found no error and the tags are complete: the
 //   tag set and its `config_hash` (tag_set.h; CF-1002 to CF-1011, CF-1014;
 //   D-161, D-163): the tags of the tree (12.4) and the generated tags
@@ -84,6 +85,9 @@ struct RunTimeCounts {
 struct ExpandedFile {
     std::string process;
     std::string text;
+    // The names of its `files` table: the places its check may name
+    // (13.1).
+    std::vector<std::string> files;
 };
 
 struct Validation {

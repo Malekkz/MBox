@@ -48,14 +48,15 @@ in the child takes down the child, not the caller. It links
   (`wait4`).
 - RLIMIT_NPROC 1: the child starts no process, so nothing it starts can
   call `setsid`, leave the group and run on with fresh budgets. RLIMIT_NPROC
-  counts the processes of a user, so a caller runs the children of one user
-  one at a time.
+  counts the processes of a user, so `run_child` runs the children of the
+  process one at a time: a second call waits for the first (before Linux
+  5.17 a second child of the user at once fails at exec).
 - `describe(outcome, limits)` puts how a child ended in the words of
   CF-1012 (slice 102c-4):
 
   | How it ended | Words |
   | --- | --- |
-  | SIGXCPU, or a SIGKILL the parent did not send after 90 % of the CPU limit (soft = hard ends with SIGKILL; `wait4` counts by ticks) | it exceeded its CPU limit of N s |
+  | SIGXCPU, or a SIGKILL the parent did not send within 250 ms of the CPU limit (soft = hard ends with SIGKILL; `wait4` scales its times from tick samples, more than 50 ms short on a loaded machine) | it exceeded its CPU limit of N s |
   | SIGXFSZ | it tried to write a file |
   | The wall-clock limit, before or after exec | it ran past its wall-clock limit of N s |
   | More output than its limit | it wrote more than N bytes to its standard output |

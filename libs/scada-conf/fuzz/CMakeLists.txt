@@ -45,3 +45,9 @@ scada_add_fuzz_target(expanded_config_fuzz
 # expanded_compare.h: the comparison of the round trip.
 target_include_directories(expanded_config_fuzz
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../tests")
+
+# The reader of a check mode's standard output (contract 13.1): outside
+# input from a protocol's driver. Its seeds are outputs of every form.
+scada_add_fuzz_target(check_output_fuzz
+  SOURCES check_output_fuzz.cpp
+  DEPENDS scada::conf)

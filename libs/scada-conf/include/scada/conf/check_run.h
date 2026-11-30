@@ -1,0 +1,136 @@
+#ifndef SCADA_CONF_CHECK_RUN_H
+#define SCADA_CONF_CHECK_RUN_H
+
+// Stage 7's second part (configuration schemas 13.1): each protocol's check
+// mode on its expanded file, run by a CheckRunner, and its output read as
+// outside input into the report: the protocol's diagnostics, CF-1012 for a
+// check that could not run or broke its format, CW-1013 offline for a
+// driver that is not installed.
+
+#include "scada/common/result.h"
+#include "scada/conf/check_output.h"
+#include "scada/conf/validate.h"
+#include "scada/confchild/check_user.h"
+
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <string_view>
+
+namespace scada::conf {
+
+inline constexpr std::uint16_t CF_CHECK_FAILED = 1012;
+inline constexpr std::uint16_t CW_NOT_CHECKED = 1013;
+
+// One check, as stage 7 asks it.
+struct CheckRequest {
+    // `io` or `drv-<protocol>`.
+    std::string_view process;
+    // The expanded file's bytes, exactly as commit step 1 writes them.
+    std::string_view text;
+};
+
+// How a check went, as its runner saw it.
+struct CheckRun {
+    enum class Kind : unsigned char {
+        // The check ran and exited: `exit_status` and `output` hold.
+        RAN,
+        // The protocol's driver executable is not installed.
+        NOT_INSTALLED,
+        // The check could not run, crashed, passed a limit or was killed:
+        // `reason` says which (CF-1012).
+        FAILED,
+    };
+    Kind kind = Kind::FAILED;
+    int exit_status = 0;
+    std::string output;
+    std::string reason;
+};
+
+// Runs one check; the process runner below runs it as a dropped child.
+class CheckRunner {
+public:
+    CheckRunner() = default;
+    virtual ~CheckRunner() = default;
+    CheckRunner(const CheckRunner&) = delete;
+    CheckRunner& operator=(const CheckRunner&) = delete;
+    CheckRunner(CheckRunner&&) = delete;
+    CheckRunner& operator=(CheckRunner&&) = delete;
+
+    [[nodiscard]] virtual CheckRun run(const CheckRequest& request) = 0;
+};
+
+// Runs the check of each of `validation.expanded_files` with `runner` and
+// adds what it finds to `validation.report`, at the place each diagnostic
+// names, or for CF-1012 and CW-1013 at `system.yaml`:
+// - exit 0 or 1 with output in the format of check_output.h: its
+//   diagnostics; the `more` it counted as errors after exit 1 and warnings
+//   after exit 0;
+// - exit 2, any other status, FAILED, or output outside the format:
+//   CF-1012 `protocol {name}: the check could not run: {reason}`;
+// - NOT_INSTALLED: offline, CW-1013 `protocol {name}: not checked (driver
+//   not installed)`; on the unit, CF-1012, as a commit always runs stage 7.
+// Every protocol is checked, whatever another gave. Does nothing for a
+// validation without expanded files (one that did not pass stage 6).
+void run_checks(Validation& validation, CheckRunner& runner, bool offline);
+
+// The limits of a check child (13.1): RLIMIT_DATA 512 MiB in a build
+// without a sanitizer and none in a sanitizer build, a build setting not
+// selectable at run time; RLIMIT_FSIZE 0 in every build (D-203).
+struct CheckLimits {
+    std::uint64_t data_bytes = 0;
+    std::uint64_t file_bytes = 0;
+    std::uint64_t cpu_seconds = 0;
+    std::uint64_t open_files = 0;
+    std::uint64_t wall_seconds = 0;
+    std::uint64_t output_bytes = 0;
+    std::uint64_t error_bytes = 0;
+};
+[[nodiscard]] CheckLimits check_limits() noexcept;
+
+// What the process runner needs.
+struct ProcessCheckSetup {
+    // The directory of the driver executables in the install tree: the
+    // check of `drv-<protocol>` runs `<dir>/scada-drv-<protocol> --check`,
+    // that of `io` runs `<dir>/scada-io --check`.
+    std::filesystem::path executables;
+    // The private directory of `scada-conf` the files are written to for
+    // the check, removed after it (13.1: `/var/lib/scada/conf/check/`).
+    std::filesystem::path check_dir;
+    // The user database the check user is looked up in; the system's when
+    // null. A test gives its own.
+    const confchild::UserDirectory* users = nullptr;
+};
+
+// A runner that runs each check as a child of this process, dropped to
+// `scada-check` (libscada-confchild): the user is looked up once here, and
+// a refusal makes every check FAILED with its reason, so that no checker
+// runs. A caller that is not root runs it as itself (the test build); the
+// runner logs nothing itself, and `test_build()` tells the caller to log
+// it. The expanded file reaches the child as descriptor 3, read-only.
+class ProcessCheckRunner final : public CheckRunner {
+public:
+    explicit ProcessCheckRunner(ProcessCheckSetup setup);
+    ~ProcessCheckRunner() override;
+    ProcessCheckRunner(const ProcessCheckRunner&) = delete;
+    ProcessCheckRunner& operator=(const ProcessCheckRunner&) = delete;
+    ProcessCheckRunner(ProcessCheckRunner&&) = delete;
+    ProcessCheckRunner& operator=(ProcessCheckRunner&&) = delete;
+
+    [[nodiscard]] CheckRun run(const CheckRequest& request) override;
+
+    // True if the checks run as the caller (13.1, "A test build").
+    [[nodiscard]] bool test_build() const noexcept;
+    // What the last check wrote to its standard error, up to 64 KiB, for
+    // the caller's log; never parsed.
+    [[nodiscard]] const std::string& last_errors() const noexcept;
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
+}  // namespace scada::conf
+
+#endif  // SCADA_CONF_CHECK_RUN_H

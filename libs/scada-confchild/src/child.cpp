@@ -27,6 +27,7 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <new>
 #include <string>
 #include <string_view>
@@ -752,13 +753,14 @@ std::string describe(const ChildOutcome& outcome, const ChildLimits& limits) {
     }
     const std::chrono::seconds cpu_limit(limits.cpu_seconds);
     // With its soft limit equal to its hard one, RLIMIT_CPU ends a child
-    // with SIGKILL, and the CPU time `wait4` reports can fall a little
-    // short of the limit (accounting is by ticks): a SIGKILL the parent did
-    // not send, after 90 % of the limit, is the CPU limit's.
-    constexpr int TENTHS = 10;
-    constexpr int NINE_TENTHS = 9;
-    const bool near_cpu_limit =
-        outcome.cpu_time * TENTHS >= cpu_limit * NINE_TENTHS;
+    // with SIGKILL, and the CPU time `wait4` reports, scaled from tick
+    // samples, can fall short of the limit: 10 ms short alone, more than
+    // 50 ms short under a loaded machine (a parallel ctest). A SIGKILL the
+    // parent did not send within CPU_MARGIN of the limit is the CPU
+    // limit's; earlier, it is another's (an out-of-memory kill at 9 s of a
+    // 10 s limit, say).
+    constexpr std::chrono::milliseconds CPU_MARGIN{250};
+    const bool near_cpu_limit = outcome.cpu_time + CPU_MARGIN >= cpu_limit;
     // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
     if (outcome.code == SIGXCPU ||
         // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
@@ -777,12 +779,25 @@ Result<ChildOutcome> run_child(const ChildSpec& spec,
     return testing::run_child_with_faults(spec, target, testing::Faults{});
 }
 
+namespace {
+
+// The process-wide singleton that runs the children one at a time:
+// RLIMIT_NPROC counts the processes of a user, so a second child of the
+// same user at once would be refused (at exec before Linux 5.17).
+std::mutex& one_child_at_a_time() {
+    static std::mutex lock;
+    return lock;
+}
+
+}  // namespace
+
 namespace testing {
 
 Result<ChildOutcome> run_child_with_faults(const ChildSpec& spec,
                                            const ChildTarget& target,
                                            const Faults& faults) {
     try {
+        const std::scoped_lock one(one_child_at_a_time());
         return run_unguarded(spec, target, faults);
     } catch (const std::bad_alloc&) {
         return Status(StatusCode::RESOURCE_EXHAUSTED,

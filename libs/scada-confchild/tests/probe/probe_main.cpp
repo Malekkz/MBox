@@ -19,6 +19,7 @@
 //                     it is killed
 //   escape            writes control characters and a terminal escape to
 //                     standard error
+//   linger <ms>       waits that long, then exits 0
 
 #include <fcntl.h>
 #include <linux/capability.h>
@@ -331,6 +332,10 @@ int main(int argc, char** argv, char** environment) {
             [[maybe_unused]] const ssize_t written =
                 ::write(STDOUT_FILENO, block.data(), block.size());
         }
+    }
+    if (mode == "linger") {
+        ::poll(nullptr, 0, static_cast<int>(number(value)));
+        return 0;
     }
     if (mode == "escape") {
         constexpr std::string_view TEXT = "\x1b[31mred\n\x07\\";
