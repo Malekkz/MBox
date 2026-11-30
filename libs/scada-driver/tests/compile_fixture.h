@@ -73,7 +73,10 @@ inline std::optional<conf::ExpandedConfig> expanded_of(std::string_view yaml) {
                                    .instances = {},
                                    .computed = {},
                                    .from_defaults = {}},
-        .fail_safe = {}};
+        .fail_safe = {},
+        .authority = {},
+        .sources = {},
+        .process_settings = {}};
 }
 
 // The diagnostics of `errors` as formatted lines.
