@@ -424,6 +424,41 @@ TEST(EngineReadBack, ADeviceDemotedBeforeItsReadBackIsNotReadBack) {
     EXPECT_TRUE(rig.reads(from, 0).empty());
 }
 
+TEST(EngineReadBack, AReadBackReadsAfterTheWritesLastSend) {
+    // The committee on 6b-3, freshness: the command thread counts a target
+    // updated strictly after the write's last send as its readback (D-181).
+    // A read-back is sent after the write's answer, so its sample is.
+    Rig rig(read_back_channel(0));
+    rig.start();
+    const std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(rig.order(1, 5, 5));
+    rig.run_for(SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    const std::vector<LoggedRequest> reads = rig.reads(from);
+    ASSERT_EQ(reads.size(), 1U);
+    EXPECT_GT(reads[0].time_ns, rig.host.ends[0].last_sent_ns);
+}
+
+TEST(EngineReadBack, AReadNowQueuedBeforeAWriteReadsBeforeIt) {
+    // Freshness: a READ_NOW queued before a write runs first, so its sample
+    // is older than the write's last send and is not its readback.
+    Rig rig(read_back_channel(SECOND));
+    rig.start();
+    const std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(
+        EngineOrder{.ticket = 1,
+                    .expiry_ns = rig.clock.monotonic_ns() + 10 * SECOND,
+                    .epoch = rig.host.epoch(0),
+                    .point = 0,
+                    .read_now = true});
+    rig.engine.add_order(rig.order(2, 5, 5));
+    rig.run_for(100 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 2U);
+    const std::vector<LoggedRequest> reads = rig.reads(from);
+    ASSERT_EQ(reads.size(), 1U);  // the READ_NOW; the read-back is later
+    EXPECT_LT(reads[0].time_ns, rig.host.ends[1].last_sent_ns);
+}
+
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
 }  // namespace

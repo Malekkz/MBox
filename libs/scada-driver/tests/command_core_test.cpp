@@ -725,6 +725,40 @@ TEST(CommandCore, AFreshReadbackConfirmsTheWriteForALaterWriteNotExecuted) {
     expect_refused_as_invalid(rig, 3);
 }
 
+// A write that timed out after its first byte (8.10): it may have executed.
+void timed_out(Rig& rig, double value) {
+    rated(rig);
+    rig.core.take(0, automatic(value), NOW, WALL);
+    ASSERT_TRUE(
+        rig.answer_next(true, SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE));
+    rig.core.collect(NOW, WALL);
+}
+
+TEST(CommandCore, ATimedOutWriteIsConfirmedByTheNextPollsReading) {
+    // The lead's Q-d: a time-out that closed the connection has no
+    // read-back; the next poll after the reconnect, updated after the last
+    // send, is the readback. Here it shows the value held: confirmed, and
+    // 100 s later 80 is a step from the reference, not from the 55.1.
+    Rig rig(2);
+    timed_out(rig, 55.06);
+    rig.reads.target_reading =
+        updated_at(good_float(held_55_06()), NOW + (SECOND / 2));
+    rig.core.take(0, automatic(80.0), NOW + (100 * SECOND), WALL);
+    EXPECT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+}
+
+TEST(CommandCore, ATimedOutWriteNotExecutedIsResetByTheNextPollsReading) {
+    // The next poll reads 50, updated after the last send: the device did
+    // not take the 55. 45 is from 50 (1 s).
+    Rig rig(2);
+    timed_out(rig, 55.0);
+    rig.reads.target_reading = updated_at(good_float(50.0), NOW + 1);
+    rig.core.take(0, automatic(45.0), NOW + (SECOND / 10), WALL);
+    EXPECT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+}
+
 TEST(CommandCore, AnOldReadbackOfTheValueConfirmsNothing) {
     // The target read 55 before 55 was written. That reading is not the
     // write's readback: the mark stays, and keeps the reference of 55.05,
