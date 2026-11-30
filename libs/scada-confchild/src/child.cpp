@@ -1,0 +1,612 @@
+#include "scada/confchild/child.h"
+
+#include "scada/common/fd.h"
+#include "scada/common/result.h"
+#include "scada/common/status.h"
+#include "scada/confchild/check_user.h"
+
+#include <fcntl.h>
+#include <grp.h>
+#include <linux/capability.h>
+#include <linux/prctl.h>
+#include <poll.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstddef>
+#include <cstdint>
+#include <new>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace scada::confchild {
+namespace {
+
+// The child's descriptors: the standard streams, the input, and the pipe
+// that reports a failed set-up (close-on-exec, so gone at exec).
+constexpr int REPORT_FD = 4;
+// Where the child moves the descriptors it was given before it places
+// them, so that placing one never closes another.
+constexpr int SCRATCH_FD = 10;
+// The highest capability the ambient check asks about; the kernel answers
+// EINVAL past its last one.
+constexpr int MAX_CAPABILITY = 63;
+constexpr std::size_t READ_BLOCK = std::size_t{16} * 1024;
+constexpr int EXEC_FAILED_STATUS = 127;
+
+// What the child writes to REPORT_FD before it exits for a failed step.
+struct Report {
+    unsigned char step = 0;
+    int error_number = 0;
+};
+
+// Everything the child needs, made before the fork: no allocation after.
+struct Prepared {
+    const char* executable = nullptr;
+    char* const* argv = nullptr;
+    char* const* envp = nullptr;
+    int null_fd = -1;
+    int out_fd = -1;
+    int err_fd = -1;
+    int input_fd = -1;
+    int report_fd = -1;
+    pid_t parent = 0;
+    const ChildLimits* limits = nullptr;
+    const ChildTarget* target = nullptr;
+};
+
+// Writes `step` and errno to the report pipe and exits. Async-signal-safe.
+[[noreturn]] void fail(SetupStep step, int error_number) noexcept {
+    const Report report{.step = static_cast<unsigned char>(step),
+                        .error_number = error_number};
+    // Nothing to do if the write fails: the parent sees an exit without a
+    // report and an exit status of EXEC_FAILED_STATUS.
+    [[maybe_unused]] const ssize_t written =
+        ::write(REPORT_FD, &report, sizeof report);
+    ::_exit(EXEC_FAILED_STATUS);
+}
+
+// Moves `descriptor` above the standard streams, or keeps -1.
+[[nodiscard]] int lift(int descriptor) noexcept {
+    if (descriptor < 0) {
+        return -1;
+    }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): fcntl has no other form
+    return ::fcntl(descriptor, F_DUPFD_CLOEXEC, SCRATCH_FD);
+}
+
+// 13.1 step 1: 0 to 3 and REPORT_FD, every other descriptor closed.
+void place_descriptors(const Prepared& prepared) noexcept {
+    const int null_fd = lift(prepared.null_fd);
+    const int out_fd = lift(prepared.out_fd);
+    const int err_fd = lift(prepared.err_fd);
+    const int input_fd = lift(prepared.input_fd);
+    const int report_fd = lift(prepared.report_fd);
+    if (null_fd < 0 || out_fd < 0 || err_fd < 0 || report_fd < 0 ||
+        (prepared.input_fd >= 0 && input_fd < 0)) {
+        ::_exit(EXEC_FAILED_STATUS);
+    }
+    // The report pipe first, so that every later failure is reported.
+    if (::dup3(report_fd, REPORT_FD, O_CLOEXEC) != REPORT_FD) {
+        ::_exit(EXEC_FAILED_STATUS);
+    }
+    if (::dup2(null_fd, STDIN_FILENO) != STDIN_FILENO ||
+        ::dup2(out_fd, STDOUT_FILENO) != STDOUT_FILENO ||
+        ::dup2(err_fd, STDERR_FILENO) != STDERR_FILENO) {
+        fail(SetupStep::DESCRIPTORS, errno);
+    }
+    if (input_fd >= 0) {
+        if (::dup2(input_fd, INPUT_FD) != INPUT_FD) {
+            fail(SetupStep::DESCRIPTORS, errno);
+        }
+    } else {
+        ::close(INPUT_FD);
+    }
+    // Called through syscall() because the C library wrapper is newer than
+    // some of the toolchains this builds with.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): syscall has no other form
+    if (::syscall(SYS_close_range, REPORT_FD + 1, ~0U, 0U) != 0) {
+        fail(SetupStep::DESCRIPTORS, errno);
+    }
+}
+
+// The type of a resource as setrlimit takes it (an enumeration in glibc).
+using Resource = decltype(RLIMIT_CORE);
+
+// Sets `resource` to `value`, soft and hard.
+[[nodiscard]] bool set_limit(Resource resource, std::uint64_t value) noexcept {
+    const rlimit limit{.rlim_cur = static_cast<rlim_t>(value),
+                       .rlim_max = static_cast<rlim_t>(value)};
+    return ::setrlimit(resource, &limit) == 0;
+}
+
+// 13.1 step 2.
+void set_limits(const ChildLimits& limits) noexcept {
+    if (!set_limit(RLIMIT_CORE, 0) ||
+        !set_limit(RLIMIT_FSIZE, limits.file_bytes) ||
+        !set_limit(RLIMIT_NOFILE, limits.open_files) ||
+        !set_limit(RLIMIT_CPU, limits.cpu_seconds) ||
+        (limits.data_bytes != 0 &&
+         !set_limit(RLIMIT_DATA, limits.data_bytes))) {
+        fail(SetupStep::LIMITS, errno);
+    }
+}
+
+// 13.1 step 3.
+void change_user(const ChildTarget& target) noexcept {
+    if (target.drop != Drop::TO_CHECK_USER) {
+        return;
+    }
+    if (::setgroups(0, nullptr) != 0) {
+        fail(SetupStep::GROUPS, errno);
+    }
+    if (::setgid(target.user.gid) != 0) {
+        fail(SetupStep::GID, errno);
+    }
+    if (::setuid(target.user.uid) != 0) {
+        fail(SetupStep::UID, errno);
+    }
+}
+
+// True if any capability of the effective, permitted or ambient set is
+// held.
+[[nodiscard]] bool holds_capability() noexcept {
+    __user_cap_header_struct header{.version = _LINUX_CAPABILITY_VERSION_3,
+                                    .pid = 0};
+    std::array<__user_cap_data_struct, _LINUX_CAPABILITY_U32S_3> data{};
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): syscall has no other form
+    if (::syscall(SYS_capget, &header, data.data()) != 0) {
+        return true;
+    }
+    for (const __user_cap_data_struct& word : data) {
+        if (word.effective != 0 || word.permitted != 0) {
+            return true;
+        }
+    }
+    for (int capability = 0; capability <= MAX_CAPABILITY; ++capability) {
+        // prctl has no other form.
+        // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg)
+        const int set =
+            ::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, capability, 0, 0);
+        // NOLINTEND(cppcoreguidelines-pro-type-vararg)
+        if (set < 0 && errno == EINVAL) {
+            break;
+        }
+        if (set != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 13.1 step 6.
+void verify(const ChildTarget& target) noexcept {
+    uid_t real_uid = 0;
+    uid_t effective_uid = 0;
+    uid_t saved_uid = 0;
+    if (::getresuid(&real_uid, &effective_uid, &saved_uid) != 0) {
+        fail(SetupStep::VERIFY_UIDS, errno);
+    }
+    const uid_t uid = target.user.uid;
+    if (real_uid != uid || effective_uid != uid || saved_uid != uid ||
+        uid == 0) {
+        fail(SetupStep::VERIFY_UIDS, 0);
+    }
+    gid_t real_gid = 0;
+    gid_t effective_gid = 0;
+    gid_t saved_gid = 0;
+    if (::getresgid(&real_gid, &effective_gid, &saved_gid) != 0) {
+        fail(SetupStep::VERIFY_GIDS, errno);
+    }
+    const gid_t gid = target.user.gid;
+    // The check user's gid is never 0 (13.1, checked before the fork too).
+    if (real_gid != gid || effective_gid != gid || saved_gid != gid ||
+        (target.drop == Drop::TO_CHECK_USER && gid == 0)) {
+        fail(SetupStep::VERIFY_GIDS, 0);
+    }
+    // An unprivileged caller cannot drop its supplementary groups; the test
+    // build verifies its uid and gids only (13.1, "A test build").
+    if (target.drop == Drop::TO_CHECK_USER && ::getgroups(0, nullptr) != 0) {
+        fail(SetupStep::VERIFY_GROUPS, 0);
+    }
+    if (holds_capability()) {
+        fail(SetupStep::VERIFY_CAPABILITIES, 0);
+    }
+    if (::setuid(0) == 0) {
+        fail(SetupStep::VERIFY_SETUID, 0);
+    }
+}
+
+// The child, from the fork to exec. Async-signal-safe calls only.
+[[noreturn]] void become_child(const Prepared& prepared) noexcept {
+    place_descriptors(prepared);
+    if (::setpgid(0, 0) != 0) {
+        fail(SetupStep::PROCESS_GROUP, errno);
+    }
+    set_limits(*prepared.limits);
+    change_user(*prepared.target);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,misc-include-cleaner): prctl has no other form; SIGKILL is from <csignal>, which the check does not map
+    if (::prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0) {
+        fail(SetupStep::DEATH_SIGNAL, errno);
+    }
+    // A parent that ended before the signal was set leaves the child
+    // unwatched (13.1 step 4).
+    if (::getppid() != prepared.parent) {
+        fail(SetupStep::PARENT_GONE, 0);
+    }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): prctl has no other form
+    if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        fail(SetupStep::NO_NEW_PRIVS, errno);
+    }
+    verify(*prepared.target);
+    ::execve(prepared.executable, prepared.argv, prepared.envp);
+    fail(SetupStep::EXEC, errno);
+}
+
+// A pipe whose ends are close-on-exec.
+struct Pipe {
+    Fd read_end;
+    Fd write_end;
+};
+
+[[nodiscard]] Result<Pipe> make_pipe() {
+    std::array<int, 2> ends{-1, -1};
+    if (::pipe2(ends.data(), O_CLOEXEC) != 0) {
+        return Status(errno == EMFILE || errno == ENFILE
+                          ? StatusCode::RESOURCE_EXHAUSTED
+                          : StatusCode::IO_ERROR,
+                      "a pipe to the child could not be made");
+    }
+    return Pipe{.read_end = Fd(ends[0]), .write_end = Fd(ends[1])};
+}
+
+[[nodiscard]] Status check_spec(const ChildSpec& spec) {
+    const ChildLimits& limits = spec.limits;
+    constexpr std::uint64_t MIN_OPEN_FILES = REPORT_FD + 1;
+    if (spec.executable.empty() || spec.executable.front() != '/' ||
+        spec.executable.find('\0') != std::string::npos) {
+        return {StatusCode::INVALID_ARGUMENT,
+                "the executable is not an absolute path"};
+    }
+    if (spec.input < -1) {
+        return {StatusCode::INVALID_ARGUMENT, "the input is invalid"};
+    }
+    if (limits.cpu_seconds == 0 || limits.open_files < MIN_OPEN_FILES ||
+        limits.wall.count() <= 0) {
+        return {StatusCode::INVALID_ARGUMENT,
+                "a limit of the child is out of range"};
+    }
+    for (const std::string& argument : spec.arguments) {
+        if (argument.find('\0') != std::string::npos) {
+            return {StatusCode::INVALID_ARGUMENT,
+                    "an argument holds a NUL byte"};
+        }
+    }
+    return {};
+}
+
+// Reads what is ready on `descriptor` into `kept`, up to `limit` bytes
+// kept; true at end of file. `over` is set when more than `limit` arrived.
+[[nodiscard]] bool read_some(int descriptor, std::string& kept,
+                             std::size_t limit, bool& over) {
+    std::array<char, READ_BLOCK> buffer{};
+    const ssize_t count = ::read(descriptor, buffer.data(), buffer.size());
+    if (count < 0) {
+        return errno != EINTR && errno != EAGAIN;
+    }
+    if (count == 0) {
+        return true;
+    }
+    const auto size = static_cast<std::size_t>(count);
+    const std::size_t room = limit - std::min(limit, kept.size());
+    kept.append(buffer.data(), std::min(room, size));
+    if (size > room) {
+        over = true;
+    }
+    return false;
+}
+
+// The parent's side once the child has exec'd: reads its output and waits
+// for it within the wall-clock limit.
+class Watch {
+public:
+    Watch(const ChildSpec& spec, pid_t pid, Fd pidfd, Fd out, Fd err)
+        : output_limit_(spec.output_limit),
+          error_limit_(spec.error_limit),
+          pid_(pid),
+          pidfd_(std::move(pidfd)),
+          out_(std::move(out)),
+          err_(std::move(err)),
+          deadline_(std::chrono::steady_clock::now() + spec.limits.wall) {}
+
+    [[nodiscard]] ChildOutcome run(ChildOutcome outcome) {
+        bool exited = false;
+        while (out_.valid() || err_.valid() || !exited) {
+            const auto left = deadline_ - std::chrono::steady_clock::now();
+            if (left <= std::chrono::steady_clock::duration::zero()) {
+                kill_group();
+                killed_ = Ending::TIMED_OUT;
+                break;
+            }
+            std::array<pollfd, 3> fds{{
+                {.fd = out_.get(), .events = POLLIN, .revents = 0},
+                {.fd = err_.get(), .events = POLLIN, .revents = 0},
+                {.fd = exited ? -1 : pidfd_.get(),
+                 .events = POLLIN,
+                 .revents = 0},
+            }};
+            const auto wait_ms =
+                std::chrono::ceil<std::chrono::milliseconds>(left).count();
+            const int ready =
+                ::poll(fds.data(), fds.size(), static_cast<int>(wait_ms));
+            if (ready < 0 && errno != EINTR) {
+                kill_group();
+                break;
+            }
+            take(fds[0], out_, outcome.output, output_limit_, true, outcome);
+            take(fds[1], err_, outcome.errors, error_limit_, false, outcome);
+            if (!exited && fds[2].revents != 0) {
+                exited = true;
+                // Whatever the child left in its group goes with it, so a
+                // descendant holding a pipe cannot keep the parent waiting.
+                kill_group();
+            }
+        }
+        // Killed or not, the group is gone before the child is reaped, so
+        // that its id cannot have been reused.
+        kill_group();
+        int status = 0;
+        while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
+        }
+        if (killed_ != Ending::EXITED) {
+            outcome.ending = killed_;
+            outcome.code = SIGKILL;
+        } else if (WIFEXITED(status)) {
+            outcome.ending = Ending::EXITED;
+            outcome.code = WEXITSTATUS(status);
+        } else {
+            outcome.ending = Ending::SIGNALED;
+            outcome.code = WTERMSIG(status);
+        }
+        return outcome;
+    }
+
+private:
+    void kill_group() const noexcept {
+        // The group and the child; ESRCH when they are gone already.
+        // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
+        ::kill(-pid_, SIGKILL);
+        // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
+        ::kill(pid_, SIGKILL);
+    }
+
+    void take(const pollfd& ready, Fd& stream, std::string& kept,
+              std::size_t limit, bool is_output, ChildOutcome& outcome) {
+        if (!stream.valid() || ready.revents == 0) {
+            return;
+        }
+        bool over = false;
+        const bool done = read_some(stream.get(), kept, limit, over);
+        if (over && is_output) {
+            kill_group();
+            if (killed_ == Ending::EXITED) {
+                killed_ = Ending::OUTPUT_OVER;
+            }
+            stream.reset();
+            return;
+        }
+        if (over) {
+            outcome.errors_cut = true;
+        }
+        if (done) {
+            stream.reset();
+        }
+    }
+
+    std::size_t output_limit_;
+    std::size_t error_limit_;
+    pid_t pid_;
+    Fd pidfd_;
+    Fd out_;
+    Fd err_;
+    std::chrono::steady_clock::time_point deadline_;
+    // EXITED: not killed by the parent; else why it was.
+    Ending killed_ = Ending::EXITED;
+};
+
+// The child's arguments and environment as execve takes them.
+struct Argv {
+    std::vector<std::string> strings;
+    std::vector<char*> pointers;
+    std::vector<char*> environment{nullptr};
+};
+
+[[nodiscard]] Argv make_argv(const ChildSpec& spec) {
+    Argv argv;
+    argv.strings.reserve(spec.arguments.size() + 1);
+    argv.strings.push_back(spec.executable);
+    argv.strings.insert(argv.strings.end(), spec.arguments.begin(),
+                        spec.arguments.end());
+    for (std::string& text : argv.strings) {
+        argv.pointers.push_back(text.data());
+    }
+    argv.pointers.push_back(nullptr);
+    return argv;
+}
+
+// The three pipes to a child: standard output, standard error, and the
+// report of a failed set-up step.
+struct Pipes {
+    Pipe out;
+    Pipe err;
+    Pipe report;
+};
+
+[[nodiscard]] Result<Pipes> make_pipes() {
+    Result<Pipe> out = make_pipe();
+    if (!out.ok()) {
+        return out.status();
+    }
+    Result<Pipe> err = make_pipe();
+    if (!err.ok()) {
+        return err.status();
+    }
+    Result<Pipe> report = make_pipe();
+    if (!report.ok()) {
+        return report.status();
+    }
+    return Pipes{.out = std::move(out).value(),
+                 .err = std::move(err).value(),
+                 .report = std::move(report).value()};
+}
+
+// Reads the report of a failed step: the number of bytes read, 0 when the
+// pipe closed at exec.
+[[nodiscard]] ssize_t read_report(const Fd& pipe, Report& failed) {
+    while (true) {
+        const ssize_t count = ::read(pipe.get(), &failed, sizeof failed);
+        if (count >= 0 || errno != EINTR) {
+            return count;
+        }
+    }
+}
+
+// Reaps a child that did not reach exec, or whose pidfd could not be made,
+// and says why it did not start.
+[[nodiscard]] ChildOutcome not_started(pid_t pid, ssize_t count,
+                                       const Report& failed, bool have_pidfd) {
+    // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
+    ::kill(pid, SIGKILL);
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    ChildOutcome outcome;
+    outcome.ending = Ending::NOT_STARTED;
+    if (count == static_cast<ssize_t>(sizeof failed)) {
+        outcome.step = static_cast<SetupStep>(failed.step);
+        outcome.error_number = failed.error_number;
+    } else if (have_pidfd) {
+        outcome.step = SetupStep::DESCRIPTORS;
+    }
+    return outcome;
+}
+
+[[nodiscard]] Result<ChildOutcome> run_unguarded(const ChildSpec& spec,
+                                                 const ChildTarget& target) {
+    if (const Status status = check_spec(spec); !status.ok()) {
+        return status;
+    }
+    Argv argv = make_argv(spec);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd null_fd(::open("/dev/null", O_RDONLY | O_CLOEXEC));
+    if (!null_fd.valid()) {
+        return Status(StatusCode::IO_ERROR, "/dev/null could not be opened");
+    }
+    Result<Pipes> pipes = make_pipes();
+    if (!pipes.ok()) {
+        return pipes.status();
+    }
+    Pipes& made = pipes.value();
+    const Prepared prepared{.executable = argv.strings.front().c_str(),
+                            .argv = argv.pointers.data(),
+                            .envp = argv.environment.data(),
+                            .null_fd = null_fd.get(),
+                            .out_fd = made.out.write_end.get(),
+                            .err_fd = made.err.write_end.get(),
+                            .input_fd = spec.input,
+                            .report_fd = made.report.write_end.get(),
+                            .parent = ::getpid(),
+                            .limits = &spec.limits,
+                            .target = &target};
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        return Status(errno == EAGAIN || errno == ENOMEM
+                          ? StatusCode::RESOURCE_EXHAUSTED
+                          : StatusCode::IO_ERROR,
+                      "the child could not be made");
+    }
+    if (pid == 0) {
+        become_child(prepared);
+    }
+    // Also here, so that the group exists before the parent may kill it,
+    // whichever runs first; EACCES once the child has exec'd, ESRCH once it
+    // has gone, both harmless.
+    ::setpgid(pid, pid);
+    made.out.write_end.reset();
+    made.err.write_end.reset();
+    made.report.write_end.reset();
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): syscall has no other form
+    Fd pidfd(static_cast<int>(::syscall(SYS_pidfd_open, pid, 0U)));
+    // The report pipe closes at exec, or carries the failed step: the steps
+    // before exec make system calls only, so this read is short.
+    Report failed;
+    const ssize_t count = read_report(made.report.read_end, failed);
+    if (count != 0 || !pidfd.valid()) {
+        return not_started(pid, count, failed, pidfd.valid());
+    }
+    Watch watch(spec, pid, std::move(pidfd), std::move(made.out.read_end),
+                std::move(made.err.read_end));
+    return watch.run(ChildOutcome{});
+}
+
+}  // namespace
+
+const char* to_string(SetupStep step) noexcept {
+    switch (step) {
+        case SetupStep::NONE:
+            return "none";
+        case SetupStep::PROCESS_GROUP:
+            return "setpgid";
+        case SetupStep::DESCRIPTORS:
+            return "descriptors";
+        case SetupStep::LIMITS:
+            return "setrlimit";
+        case SetupStep::GROUPS:
+            return "setgroups";
+        case SetupStep::GID:
+            return "setgid";
+        case SetupStep::UID:
+            return "setuid";
+        case SetupStep::DEATH_SIGNAL:
+            return "parent-death signal";
+        case SetupStep::PARENT_GONE:
+            return "parent gone";
+        case SetupStep::NO_NEW_PRIVS:
+            return "no new privileges";
+        case SetupStep::VERIFY_UIDS:
+            return "verify uids";
+        case SetupStep::VERIFY_GIDS:
+            return "verify gids";
+        case SetupStep::VERIFY_GROUPS:
+            return "verify groups";
+        case SetupStep::VERIFY_CAPABILITIES:
+            return "verify capabilities";
+        case SetupStep::VERIFY_SETUID:
+            return "verify setuid";
+        case SetupStep::EXEC:
+            return "exec";
+    }
+    return "unknown";
+}
+
+Result<ChildOutcome> run_child(const ChildSpec& spec,
+                               const ChildTarget& target) {
+    try {
+        return run_unguarded(spec, target);
+    } catch (const std::bad_alloc&) {
+        return Status(StatusCode::RESOURCE_EXHAUSTED,
+                      "no memory to run the child");
+    }
+}
+
+}  // namespace scada::confchild
