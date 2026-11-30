@@ -336,6 +336,29 @@ public:
     // `chained`, or it ends a chain.
     [[nodiscard]] bool in_chain(std::uint32_t device,
                                 std::uint32_t request) const noexcept;
+    // `refused` for a READ_NOW's request (8.14; D-183): the request is
+    // replaced by its split form, or, with none left, ABSENT, as for a
+    // poll, but no cycle is rewound: poll-cycle state is left alone (the
+    // committee on 6b-3). True when a split form is to be sent. Never
+    // allocates.
+    SCADA_RT bool refused_by_read(std::uint32_t device,
+                                  std::uint32_t request) noexcept;
+    // Whether `request` of `device` was replaced by its split form (6.3),
+    // until `reconnect`.
+    [[nodiscard]] bool split_now(std::uint32_t device,
+                                 std::uint32_t request) const noexcept {
+        return device < devices_.size() &&
+               request < devices_[device].split.size() &&
+               devices_[device].split[request];
+    }
+    // Whether `request` of `device` was refused with no split form left:
+    // its points are ABSENT, it is not sent (6.3), until `reconnect`.
+    [[nodiscard]] bool absent_now(std::uint32_t device,
+                                  std::uint32_t request) const noexcept {
+        return device < devices_.size() &&
+               request < devices_[device].absent.size() &&
+               devices_[device].absent[request];
+    }
     // Whether `request` of `device` rests.
     [[nodiscard]] bool resting(std::uint32_t device,
                                std::uint32_t request) const noexcept {

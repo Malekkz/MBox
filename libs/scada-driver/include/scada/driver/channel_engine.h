@@ -72,7 +72,8 @@ public:
 
 // An order the worker hands the engine (8.1; D-180): its target output, the
 // list it sends and the raw value its VALUE steps carry (8.4), the
-// request's expiry, and the device's epoch that check 8 read.
+// request's expiry, and the device's epoch that check 8 read. A READ_NOW
+// (8.14; D-183) names a point instead and sends no list.
 struct EngineOrder {
     std::uint64_t ticket = 0;    // unique among the orders of the channel
     std::int64_t expiry_ns = 0;  // monotonic
@@ -80,8 +81,10 @@ struct EngineOrder {
     std::uint64_t pattern = 0;  // `width` bits
     std::uint32_t device = 0;
     std::uint32_t output = 0;  // an index into the device's outputs
+    std::uint32_t point = 0;   // a READ_NOW's: an index into its points
     OrderList list = OrderList::VALUE;
     std::uint8_t width = 0;
+    bool read_now = false;
 };
 
 // How an order ended: its result, whether a first byte of it was sent and
@@ -339,6 +342,8 @@ private:
         std::uint32_t steps = 0;
         bool sent = false;
         bool claimed = false;  // the host's claim was taken
+        // A READ_NOW's planned request (`read_now_request`).
+        std::uint32_t request = 0;
     };
     // The WRITE Requests of an output's lists (OrderList order), built at
     // start from its WriteSteps: the order path builds none (D-180).
@@ -379,6 +384,27 @@ private:
     // Orders that expire while there is no connection: COMM_FAIL, nothing
     // sent (conformance test 41). The next expiry, or NEVER.
     std::int64_t expire_unconnected(std::int64_t now_ns) noexcept;
+
+    // READ_NOW (channel_engine_reads.cpp; 8.14, D-183).
+    void add_read_now(const EngineOrder& order) noexcept;
+    void run_read_now(std::size_t index) noexcept;
+    // Sends `request` of `device` once and judges its answer for a
+    // READ_NOW, a probe when `probe`; the answer to post. `split` is set
+    // when the device refused it whole and a split form is to be sent.
+    [[nodiscard]] Answer read_once(std::uint32_t device, std::uint32_t request,
+                                   bool probe, bool& split) noexcept;
+    // Counts a READ_NOW read of `sent` that ended `end` without an answer:
+    // toward demotion, never the run of time-outs (the committee on 6b-3).
+    void read_failed(std::uint32_t device, const Request& sent, End end,
+                     bool probe, std::int64_t now_ns) noexcept;
+    // True when a READ_NOW probed a device of `device`'s unit within the
+    // last 10 s (the committee on 6b-3: per physical unit).
+    [[nodiscard]] bool probed_lately(std::uint32_t device,
+                                     std::int64_t now_ns) const noexcept;
+    // The split form of `request` of `device` that reads `point`, if any.
+    [[nodiscard]] std::optional<std::uint32_t> split_form_of(
+        std::uint32_t device, std::uint32_t request,
+        std::uint32_t point) const noexcept;
 
     struct PointRun {
         PointState state;
@@ -440,6 +466,8 @@ private:
         std::array<EventRecord, DEVICE_EVENTS> events{};
         bool logged_demoted = false;  // a DEMOTED event not yet RECOVERED
         bool absent_noted = false;    // POINT_ABSENT since the connect
+        // When a READ_NOW last probed it (monotonic), or none (8.14).
+        std::optional<std::int64_t> read_probe_ns;
     };
 
     // The exchange and the connection: not real-time, since they reach the

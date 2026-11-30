@@ -1,0 +1,305 @@
+// READ_NOW (driver interface contract 8.14; decision D-183): an order that
+// reads one point at the head of the channel's orders, and on a demoted
+// device probes it. Review by a person: command handling.
+//
+// A READ_NOW sends only a planned request, or its split form, with neither
+// `side_effect` nor `exclusive` set and outside every chain (the committee
+// on 6b-3, B1 and B2): it changes nothing on the device and never
+// publishes half a chain. It counts toward demotion but never touches the
+// run of consecutive time-outs (7.3), and leaves the poll cycles alone.
+
+#include "scada/driver/channel_engine.h"
+
+#include "scada/driver/command_check.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/exchange.h"
+#include "scada/driver/failure.h"
+#include "scada/driver/plan.h"
+#include "scada/driver/protocol.h"
+#include "scada/driver/raw_value.h"
+#include "scada/driver/sample_processing.h"
+#include "scada/driver/scheduler.h"
+#include "scada/driver/transport.h"
+#include "scada/driver/write_outcome.h"
+#include "scada/tag/scada_tag.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+
+namespace scada::driver {
+
+namespace {
+
+// At most one READ_NOW probe of a physical unit in this time (8.14).
+constexpr std::int64_t PROBE_SPACING_NS = 10'000'000'000;
+
+Answer rejected(Reason reason) noexcept {
+    return Answer{.status = SCADA_RESULT_REJECTED, .reason = reason};
+}
+
+// The answer of a READ_NOW whose read was COMM_FAIL (8.14).
+Answer no_response() noexcept {
+    return Answer{.status = SCADA_RESULT_TIMEOUT,
+                  .reason = Reason::NO_RESPONSE};
+}
+
+// True when devices `one` and `other` of a channel are one unit (3.4).
+bool one_unit(const CompiledDevice& one, const CompiledDevice& other) noexcept {
+    return &one == &other ||
+           (one.unit != CompiledDevice::OWN_UNIT && one.unit == other.unit);
+}
+
+}  // namespace
+
+void ChannelEngine::add_read_now(const EngineOrder& order) noexcept {
+    const auto refuse = [this, &order](Reason reason) {
+        if (host_->claim(order.ticket)) {
+            host_->ended(
+                OrderEnd{.ticket = order.ticket, .answer = rejected(reason)});
+        }
+    };
+    if (order.device >= channel_->devices.size()) {
+        refuse(Reason::NOT_SUPPORTED);
+        return;
+    }
+    const CompiledDevice& device = channel_->devices[order.device];
+    if (!device.enabled) {
+        refuse(Reason::CONFIG_MISMATCH);  // a disabled device (8.8)
+        return;
+    }
+    // B1, B2: a request that changes nothing and publishes no half chain.
+    const std::optional<std::uint32_t> request =
+        read_now_request(device.plan, order.point);
+    if (!request.has_value() || order.point >= device.points.size() ||
+        device.points[order.point].access == Access::WO) {
+        refuse(Reason::NOT_SUPPORTED);
+        return;
+    }
+    // At most one READ_NOW of a point in flight (the committee on 6b-3:
+    // steady READ_NOWs do not starve the polls).
+    const bool queued = std::any_of(
+        orders_.begin(), orders_.end(), [&order](const PendingOrder& pending) {
+            return pending.order.read_now &&
+                   pending.order.device == order.device &&
+                   pending.order.point == order.point;
+        });
+    if (queued) {
+        refuse(Reason::BUSY);
+        return;
+    }
+    const OrderTicket ticket{.id = order.ticket,
+                             .device = order.device,
+                             .kind = OrderKind::READ_NOW,
+                             .steps = 1};
+    if (orders_.size() >= orders_.capacity() || !scheduler_.add_order(ticket)) {
+        refuse(Reason::BUSY);
+        return;
+    }
+    orders_.push_back(
+        PendingOrder{.order = order, .steps = 1, .request = *request});
+}
+
+bool ChannelEngine::probed_lately(std::uint32_t device,
+                                  std::int64_t now_ns) const noexcept {
+    const CompiledDevice& own = channel_->devices[device];
+    for (std::size_t other = 0; other < channel_->devices.size(); ++other) {
+        const std::optional<std::int64_t>& sent = devices_[other].read_probe_ns;
+        if (sent.has_value() && one_unit(own, channel_->devices[other]) &&
+            now_ns - *sent < PROBE_SPACING_NS) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::optional<std::uint32_t> ChannelEngine::split_form_of(
+    std::uint32_t device, std::uint32_t request,
+    std::uint32_t point) const noexcept {
+    const ReadPlan& plan = channel_->devices[device].plan;
+    for (const std::uint32_t form : plan.requests[request].split) {
+        if (form >= plan.requests.size()) {
+            continue;
+        }
+        const Request& split = plan.requests[form];
+        if (!split.side_effect && !split.exclusive &&
+            std::find(split.points.begin(), split.points.end(), point) !=
+                split.points.end()) {
+            return form;
+        }
+    }
+    return std::nullopt;
+}
+
+void ChannelEngine::read_failed(std::uint32_t device, const Request& sent,
+                                End end, bool probe,
+                                std::int64_t now_ns) noexcept {
+    DeviceRun& run = devices_[device];
+    if (end == End::BROKEN) {
+        ++counts_.broken;
+        ++run.diag.errors;
+    } else {
+        ++counts_.timeouts;
+        if (end == End::TIMEOUT) {
+            ++run.diag.timeouts;
+        }
+    }
+    after_bad_frame(sent, end);
+    if (probe) {
+        failures_.probe_ended(device, false, now_ns);
+    } else {
+        (void)failures_.request_ended(device, RequestEnd::FAILED, now_ns);
+    }
+}
+
+Answer ChannelEngine::read_once(std::uint32_t device, std::uint32_t request,
+                                bool probe, bool& split) noexcept {
+    split = false;
+    const Choice choice{
+        .kind = probe ? Choice::Kind::PROBE : Choice::Kind::ORDER,
+        .device = device,
+        .request = request};
+    DecodeResult decoded;
+    End end = attempt(choice, decoded);
+    const std::int64_t now = clock_->monotonic_ns();
+    const Request& sent = channel_->devices[device].plan.requests[request];
+    switch (end) {
+        case End::NOT_SENT:
+            return rejected(Reason::NOT_SUPPORTED);
+        case End::CLOSED:
+            lose(now);  // every device of the channel (7.3)
+            return no_response();
+        case End::ABANDONED:
+            return no_response();  // a stop gave up the read (DI 10)
+        case End::PARTIAL:
+            if (channel_->transport != TransportKind::SERIAL) {
+                close_own(now, false, CloseReason::PARTIAL);
+                return no_response();
+            }
+            end = End::TIMEOUT;  // as a time-out on a line (7.2)
+            break;
+        case End::ANSWER:
+        case End::TIMEOUT:
+        case End::BROKEN:
+        case End::UNREACHABLE:
+            break;
+    }
+    if (end != End::ANSWER) {
+        read_failed(device, sent, end, probe, now);
+        return no_response();
+    }
+    if (probe) {
+        failures_.probe_ended(device, true, now);  // alive, busy or not
+    }
+    using Kind = DecodeResult::Kind;
+    if (decoded.kind == Kind::BUSY) {
+        if (!probe) {
+            (void)failures_.request_ended(device, RequestEnd::NOT_COUNTED, now);
+        }
+        return rejected(Reason::BUSY);
+    }
+    if (!probe) {
+        (void)failures_.request_ended(device, RequestEnd::ANSWERED, now);
+    }
+    const bool refused = decoded.kind == Kind::SPLIT;
+    if (refused && scheduler_.refused_by_read(device, request)) {
+        split = true;  // its split form follows (6.3): no retry (Q2)
+        return Answer{};
+    }
+    if (refused || decoded.kind == Kind::ABSENT) {
+        // Not on this device: its points are ABSENT (5.2, 6.3).
+        sink_count_ = 0;
+        for (const std::uint32_t point : sent.points) {
+            if (sink_count_ < sink_storage_.size()) {
+                sink_storage_[sink_count_++] = DeliveredSample{
+                    .point = point,
+                    .sample = RawSample{.outcome = Outcome::ABSENT}};
+            }
+        }
+    }
+    // Every point the request read, as a poll's (the tag says which).
+    process(device, std::span(sink_storage_).first(sink_count_));
+    return Answer{};
+}
+
+void ChannelEngine::run_read_now(std::size_t index) noexcept {
+    const PendingOrder pending = orders_[index];
+    const EngineOrder& order = pending.order;
+    const std::uint32_t device = order.device;
+    const std::int64_t now = clock_->monotonic_ns();
+    // The gate at execution (the committee on 6b-3): RUNNING with the
+    // epoch check 8 read is a read, DEMOTED with it a probe; anything else
+    // is refused with nothing sent.
+    const bool moved = host_->epoch(device) != order.epoch;
+    const DeviceStatus state = failures_.state(device);
+    const bool probe = state == DeviceStatus::DEMOTED && !moved;
+    if (!probe) {
+        if (const std::optional<Answer> refused =
+                refuse_at_execution(state, moved)) {
+            refuse_order(index, *refused);
+            return;
+        }
+    } else if (probed_lately(device, now)) {
+        refuse_order(index, rejected(Reason::BUSY));  // one per 10 s
+        return;
+    }
+    if (now >= order.expiry_ns) {
+        refuse_order(index, Answer{.status = SCADA_RESULT_EXPIRED,
+                                   .reason = Reason::EXPIRED_BEFORE_SEND});
+        return;
+    }
+    if (transport_->closed_by_peer()) {
+        // Nothing leaves (7.3): not connected is COMM_FAIL.
+        refuse_order(index, rejected(Reason::COMM_FAIL));
+        lose(now);
+        return;
+    }
+    // The request as the device takes it now (6.3).
+    std::optional<std::uint32_t> request = pending.request;
+    if (scheduler_.absent_now(device, pending.request)) {
+        request.reset();
+    } else if (scheduler_.split_now(device, pending.request)) {
+        request = split_form_of(device, pending.request, order.point);
+        if (request.has_value() && scheduler_.absent_now(device, *request)) {
+            request.reset();  // its split form was refused too
+        }
+    }
+    if (!host_->claim(order.ticket)) {
+        // The stop took it first: nothing is sent, nothing posted.
+        (void)scheduler_.not_sent();
+        orders_.erase(orders_.begin() + static_cast<std::ptrdiff_t>(index));
+        return;
+    }
+    // Out of the queue before any I/O: a close in the exchange ends the
+    // orders in progress, and this one is ended here.
+    OrderEnd end = take_order(index, Answer{});
+    if (!request.has_value()) {
+        // ABSENT already, its tag says so: nothing is sent.
+        (void)scheduler_.not_sent();
+        host_->ended(end);
+        return;
+    }
+    if (probe) {
+        devices_[device].read_probe_ns = now;
+    }
+    end.sent = true;
+    end.first_sent_ns = now;
+    end.last_sent_ns = now;
+    bool split = false;
+    end.answer = read_once(device, *request, probe, split);
+    if (split) {
+        const std::optional<std::uint32_t> form =
+            split_form_of(device, pending.request, order.point);
+        if (form.has_value()) {
+            end.last_sent_ns = clock_->monotonic_ns();
+            end.answer = read_once(device, *form, probe, split);
+        }
+        end.answer = split ? Answer{} : end.answer;  // refused again: ABSENT
+    }
+    publish_states();
+    host_->ended(end);
+}
+
+}  // namespace scada::driver

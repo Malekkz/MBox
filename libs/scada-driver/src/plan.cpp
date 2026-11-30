@@ -766,6 +766,48 @@ std::uint32_t requests_per_scan(const ReadPlan& plan) noexcept {
     return static_cast<std::uint32_t>(total);
 }
 
+bool in_chain(const ReadPlan& plan, std::uint32_t request) noexcept {
+    if (request >= plan.requests.size()) {
+        return false;
+    }
+    const Request& planned = plan.requests[request];
+    if (planned.chained) {
+        return true;
+    }
+    // The last request of a chain is not `chained`; the one before it is.
+    if (planned.poll_group >= plan.by_group.size()) {
+        return false;
+    }
+    const std::vector<std::uint32_t>& list = plan.by_group[planned.poll_group];
+    const auto found = std::find(list.begin(), list.end(), request);
+    return found != list.end() && found != list.begin() &&
+           *(found - 1) < plan.requests.size() &&
+           plan.requests[*(found - 1)].chained;
+}
+
+std::optional<std::uint32_t> read_now_request(const ReadPlan& plan,
+                                              std::uint32_t point) noexcept {
+    const auto split_form = [&plan](std::uint32_t index) {
+        return std::any_of(plan.requests.begin(), plan.requests.end(),
+                           [index](const Request& request) {
+                               return std::find(request.split.begin(),
+                                                request.split.end(),
+                                                index) != request.split.end();
+                           });
+    };
+    for (std::uint32_t index = 0; index < plan.requests.size(); ++index) {
+        const Request& request = plan.requests[index];
+        if (request.side_effect || request.exclusive ||
+            std::find(request.points.begin(), request.points.end(), point) ==
+                request.points.end() ||
+            in_chain(plan, index) || split_form(index)) {
+            continue;
+        }
+        return index;
+    }
+    return std::nullopt;
+}
+
 Status plan_blocks(const std::vector<PlanPoint>& points, const ReadRules& rules,
                    std::uint32_t poll_groups, ReadPlan& out) {
     const std::vector<ReadRange> merged = merged_ranges(rules);

@@ -1428,6 +1428,22 @@ bool Scheduler::refused(std::uint32_t device, std::uint32_t request) noexcept {
     return true;
 }
 
+bool Scheduler::refused_by_read(std::uint32_t device,
+                                std::uint32_t request) noexcept {
+    if (device >= devices_.size() ||
+        request >= channel_->devices[device].plan.requests.size()) {
+        return false;
+    }
+    DeviceRun& run = devices_[device];
+    if (channel_->devices[device].plan.requests[request].split.empty() ||
+        run.split[request]) {
+        run.absent[request] = true;
+        return false;
+    }
+    run.split[request] = true;
+    return true;
+}
+
 std::size_t Scheduler::reconnect(std::span<std::uint64_t> ended) noexcept {
     std::size_t count = 0;
     for (std::uint32_t device = 0; device < devices_.size(); ++device) {
@@ -1529,25 +1545,8 @@ void Scheduler::set_probe(std::uint32_t device, std::int64_t due_ns,
 
 bool Scheduler::in_chain(std::uint32_t device,
                          std::uint32_t request) const noexcept {
-    if (device >= devices_.size()) {
-        return false;
-    }
-    const ReadPlan& plan = channel_->devices[device].plan;
-    if (request >= plan.requests.size()) {
-        return false;
-    }
-    const Request& planned = plan.requests[request];
-    if (planned.chained) {
-        return true;
-    }
-    // The last request of a chain is not `chained`; the one before it is.
-    if (planned.poll_group >= plan.by_group.size()) {
-        return false;
-    }
-    const std::vector<std::uint32_t>& list = plan.by_group[planned.poll_group];
-    const auto found = std::find(list.begin(), list.end(), request);
-    return found != list.end() && found != list.begin() &&
-           plan.requests[*(found - 1)].chained;
+    return device < devices_.size() &&
+           scada::driver::in_chain(channel_->devices[device].plan, request);
 }
 
 void Scheduler::rest(std::uint32_t device, std::uint32_t request,

@@ -151,6 +151,10 @@ void ChannelEngine::add_order(const EngineOrder& order) noexcept {
     if (host_ == nullptr) {
         return;  // no host: nothing can be ended (a misuse)
     }
+    if (order.read_now) {
+        add_read_now(order);  // channel_engine_reads.cpp
+        return;
+    }
     const WriteList* list = list_of(order);
     const auto refuse = [this, &order](Reason reason) {
         if (host_->claim(order.ticket)) {
@@ -297,6 +301,10 @@ void ChannelEngine::run_order(const Choice& choice) noexcept {
     const std::size_t index = find_order(choice.order);
     if (index == NOT_FOUND || host_ == nullptr) {
         (void)scheduler_.not_sent();  // not ours: nothing to send
+        return;
+    }
+    if (orders_[index].order.read_now) {
+        run_read_now(index);  // channel_engine_reads.cpp
         return;
     }
     PendingOrder& pending = orders_[index];
