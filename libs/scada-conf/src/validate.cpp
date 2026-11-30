@@ -247,8 +247,8 @@ Status run_stage7_files(const TagNames& tags, const ExpandedTree& expanded,
     if (validation.tag_set->config_hash) {
         header.config_hash = hex_text(*validation.tag_set->config_hash);
     }
-    Result<std::vector<ExpandedConfig>> configs =
-        build_expanded_configs(tags, expanded, checked, header);
+    Result<std::vector<ExpandedConfig>> configs = build_expanded_configs(
+        tags, expanded, checked, validation.tag_set->tag_set.queues, header);
     if (!configs.ok()) {
         return configs.status();
     }

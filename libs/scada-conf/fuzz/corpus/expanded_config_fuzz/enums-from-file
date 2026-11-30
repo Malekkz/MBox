@@ -1,0 +1,84 @@
+{
+"format":"scada-expanded",
+"format_version":"1",
+"writer":"*",
+"process":"drv-modbus",
+"config_id":"d4776b4ca6e40fef7be78cb326547eaee153c922b9b32f18f78d4cb0181edc64",
+"config_hash":null,
+"secrets":[],
+"counts":["189","883","18","85"],
+"files":["alarms/ps1.yaml","drivers/modbus/meters.yaml","templates/meter_a.yaml","enums.yaml"],
+"instances":[["1","3","13"]],
+"fail_safe":[],
+"authority":[],
+"sources":["cmd"],
+"process_settings":{"generation_change_limit":"5s","control_attach_grace":"60s","cpus":[]},
+"root":[
+"mf0:1.1",
+"nP1.1 channels",
+[
+"s1.1",
+[
+"mf1:1.1",
+"nP1.1 protocol",
+"sP1.1 modbus",
+"nP1.1 file",
+"sP1.1 drivers/modbus/meters.yaml",
+"nP1.1 channel",
+[
+"m1.10",
+"nP1.12 name",
+"sPv1.18 meters",
+"nP1.26 type",
+"sPv1.32 tcp",
+"nP1.37 host",
+"sPv1.43 192.0.2.30"
+],
+"nP1.1 devices",
+[
+"s1.1",
+[
+"m3.5",
+"nPf2:i0:3.1 bit_order",
+"sPvf2:i0:3.12 lsb0",
+"nPf2:i0:5.3 enums",
+[
+"mf2:i0:5.3",
+"nP5.3 local_mode",
+["m5.15","nP5.17 0","sPv5.20 local","nP5.27 1","sPv5.30 remote"]
+],
+"nPi0:3.7 name",
+"sPvi0:3.13 ps1.meter1",
+"nPi0:3.44 unit_id",
+"iPvi0:3.53 0",
+"nPi0:3.5 points",
+[
+"s3.5",
+["mf2:i0:7.5","nP7.5 name","sPv7.11 voltage","nP8.5 address",["m8.14","nP8.16 table","sPv8.23 holding","nP8.32 register","iPv8.42 10","nP8.46 type","sPv8.52 float32","nP8.61 word_order","sPv8.73 little"],"nP9.5 unit","sPv9.11 V","nP10.5 range",["s10.12","iPv10.13 0","iPv10.16 500"],"nP11.5 invalid_values",["s11.21",["m11.23","nP11.25 raw","sPv11.30 nan","nP11.35 action","sPv11.43 keep_last"],"iPv11.56 0x7F800000"],"nP12.5 max_age","tPv12.14 10s","nP13.5 quality_from",["s13.19",["m13.21","nP13.23 point","sPv13.30 status","nP13.38 field",["s13.45","iPv13.46 0","iPv13.49 3"],"nP13.53 map",["m13.58","nP13.60 0","sPv13.63 good","nP13.69 5",["s13.72","sPv13.73 bad","sPv13.78 TEST"],"nP13.85 default","sPv13.94 uncertain"]]]],
+["mf2:i0:14.5","nP14.5 name","sPv14.11 current","nP15.5 address",["m15.14","nP15.16 table","sPv15.23 holding","nP15.32 register","iPv15.42 12","nP15.46 type","sPv15.52 int16"],"nP16.5 exponent_from",["m16.20","nP16.22 point","sPv16.29 current_exp","nP16.42 direction","sPv16.53 multiply"],"nP17.5 unit","sPv17.11 A"],
+["mf2:i0:18.5","nP18.5 name","sPv18.11 current_exp","nP19.5 address",["m19.14","nP19.16 table","sPv19.23 holding","nP19.32 register","iPv19.42 13","nP19.46 type","sPv19.52 int16"],"nP20.5 tag","bPv20.10 false"],
+["mf2:i0:21.5","nP21.5 name","sPv21.11 energy","nP22.5 value_type","sPv22.17 uint64","nP23.5 address",["m23.14","nP23.16 table","sPv23.23 holding","nP23.32 register","iPv23.42 20","nP23.46 type","sPv23.52 uint64"],"nP24.5 kind","sPv24.11 counter","nP25.5 counter",["m25.14","nP25.16 limit","iPv25.23 0xFFFFFFFFFFFFFFFF","nP25.43 at_limit","sPv25.53 wrap","nP25.59 on_decrease","sPv25.72 hold"],"nP26.5 unit","sPv26.11 Wh"],
+["mf2:i0:27.5","nP27.5 name","sPv27.11 status","nP28.5 address",["m28.14","nP28.16 table","sPv28.23 holding","nP28.32 register","iPv28.42 30","nP28.46 type","sPv28.52 uint16"],"nP29.5 tag","bPv29.10 false"],
+["mf2:i0:30.5","nP30.5 name","sPv30.11 state","nP31.5 address",["m31.14","nP31.16 table","sPv31.23 holding","nP31.32 register","iPv31.42 40","nP31.46 type","sPv31.52 uint16"],"nP32.5 enum","sPv32.11 meter_state"],
+["mf2:i0:33.5","nP33.5 name","sPv33.11 mode","nP34.5 address",["m34.14","nP34.16 table","sPv34.23 holding","nP34.32 register","iPv34.42 41","nP34.46 type","sPv34.52 uint16"],"nP35.5 enum","sPv35.11 local_mode"]
+]
+]
+]
+]
+],
+"nPf3:1.1 enums",
+[
+"mf3:2.3",
+"sP2.3 meter_state",
+[
+"m2.16",
+"iP2.18 0",
+"sPv2.21 stopped",
+"iP2.30 1",
+"sPv2.33 running",
+"iP2.42 3",
+"sPv2.45 fault"
+]
+]
+]
+}

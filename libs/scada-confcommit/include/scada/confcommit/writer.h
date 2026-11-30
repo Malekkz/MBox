@@ -179,10 +179,13 @@ struct RecoveryReport {
     // `.tmp` and `.del` entries removed, and stale `apply.json.tmp` or
     // `active.tmp`.
     std::vector<std::string> removed_entries;
-    // Versions whose `started` entry had no result, now recorded (`not
-    // applied`, or the result `apply.json` holds for them) and removed if
-    // they never became active.
+    // Versions whose `started` entry had no result, now recorded `not
+    // applied` and removed if they never became active.
     std::vector<VersionNumber> not_applied;
+    // The version `apply.json` names, whose final state there had no
+    // result in the history: that state now recorded as its result. It ran
+    // or was refused, and is not removed.
+    std::vector<VersionNumber> results_from_apply;
     // Versions removed without a `started` entry: only logged.
     std::vector<VersionNumber> removed_unreported;
     // A switch back that `reverting` left, completed.

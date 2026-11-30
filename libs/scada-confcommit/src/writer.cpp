@@ -528,7 +528,7 @@ Status record_final_apply(const Store& store, const confstore::StoreLock& lock,
         !status.ok()) {
         return status;
     }
-    report.not_applied.push_back(record.version);
+    report.results_from_apply.push_back(record.version);
     return {};
 }
 

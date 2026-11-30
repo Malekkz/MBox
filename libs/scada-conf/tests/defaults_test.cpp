@@ -62,6 +62,17 @@ TEST(Defaults, OutputKeys) {
     EXPECT_EQ(defaults::FAILSAFE_MAX_REFUSALS, "3");        // 7.2
 }
 
+TEST(Defaults, AreaKeys) {
+    EXPECT_EQ(defaults::LOCAL_BLOCKS_AUTO, "false");  // 7.1
+}
+
+TEST(Defaults, ProcessSettings) {
+    EXPECT_EQ(defaults::GENERATION_CHANGE_LIMIT, "5s");  // 3
+    EXPECT_EQ(defaults::CONTROL_ATTACH_GRACE, "60s");    // 3
+    EXPECT_EQ(defaults::IO_PRIORITY, 95);                // 3, 9.1
+    EXPECT_EQ(defaults::IO_PRIORITY_TEXT, "95");         // 3
+}
+
 TEST(Defaults, SystemAndModbusKeys) {
     EXPECT_EQ(defaults::MAX_DEVICES_PER_CHANNEL, 247);  // 4.1
     EXPECT_EQ(defaults::MODBUS_PORT, 502);              // A.1

@@ -182,7 +182,11 @@ TEST_F(ReconcileTest, AnAppliedResultIsItsOwnLastGood) {
     record.state = ApplyState::APPLIED;
     record.finished_ms = COMMIT_MS + 1;
     ASSERT_TRUE(write_apply(store(), lock(), record, owner()).ok());
-    ASSERT_TRUE(run().ok());
+    const Result<RecoveryReport> report = run();
+    ASSERT_TRUE(report.ok());
+    // Reported as a result taken from the record, never as `not applied`.
+    EXPECT_EQ(report.value().results_from_apply, std::vector<VersionNumber>{2});
+    EXPECT_TRUE(report.value().not_applied.empty());
     const confstore::ResultEntry result = only_result(history(), 2);
     EXPECT_EQ(result.result, ApplyState::APPLIED);
     EXPECT_EQ(result.last_good, std::optional<VersionNumber>(2));
