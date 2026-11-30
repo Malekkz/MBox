@@ -149,8 +149,10 @@ struct ReadPlan {
 [[nodiscard]] std::uint32_t requests_per_scan(const ReadPlan& plan) noexcept;
 
 // True when `request` is part of a chain of companions (5.5), its last
-// included: the planner's `chain_member`. A chain's last request in no
-// poll group is a member too (PR 219 S11).
+// included: the planner's `chain_member`, which marks a chain's last
+// request in no group's list too (PR 219 S11); or, for a plan that sets
+// `chained` only, a `chained` request and the one after it in its group's
+// list.
 [[nodiscard]] bool in_chain(const ReadPlan& plan,
                             std::uint32_t request) noexcept;
 

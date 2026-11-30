@@ -632,6 +632,75 @@ TEST(EngineReadNow, ARefusalAsAWholeSendsTheSplitFormOnce) {
     EXPECT_EQ(rig.requests_to(1, from), 0U);  // ABSENT already
 }
 
+TEST(EngineReadNow, TheSplitFormIsNotSentPastTheExpiry) {
+    // The C++ re-check of PR 219, X8: the refusal as a whole comes back
+    // after the expiry; the split form is not sent, and the point was not
+    // read: EXPIRED.
+    CompiledChannel channel = make_channel(
+        {{.name = "d1", .unit_id = 1, .points = adjacent(0, 2, 2)}},
+        ReadRules{.max_units = 64});
+    channel.devices[0].failure = channel_of(1).devices[0].failure;
+    Rig rig(std::move(channel));
+    rig.start();
+    rig.bus.unmap(1, 0, 1);
+    const std::size_t from = rig.bus.log().size();
+    EngineOrder order = rig.read_now(1, 0, 0);
+    order.expiry_ns = rig.clock.monotonic_ns() + LATENCY;  // a round trip
+    rig.engine.add_order(order);
+    rig.run_for(50 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.requests_to(1, from), 1U);  // the whole only
+    EXPECT_EQ(rig.end().answer,
+              of(SCADA_RESULT_EXPIRED, Reason::EXPIRED_BEFORE_SEND));
+    EXPECT_TRUE(rig.end().sent);
+}
+
+TEST(EngineReadNow, AnAbsentAnswerMakesThePointsOfTheRequestAbsent) {
+    // The C++ re-check of PR 219, R20: an answer that the points are not on
+    // the device (not a refusal as a whole) writes them ABSENT: BAD, the
+    // READ_NOW answered OK.
+    Rig rig(channel_of(1, 2));
+    rig.start();
+    ASSERT_EQ(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
+    const int before = rig.tags.point(0, 0).writes;
+    rig.bus.fault(1, SimBus::Fault::ABSENT);
+    rig.engine.add_order(rig.read_now(1));
+    rig.run_for(50 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, Answer{});
+    EXPECT_EQ(rig.tags.point(0, 0).writes, before + 1);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::BAD);
+}
+
+TEST(EngineReadNow, AChainOfAPlanThatSetsOnlyChainedIsNotRead) {
+    // The C++ re-check of PR 219: a protocol's own plan sets `chained` on a
+    // chain's head and nothing on its last; neither part is read alone.
+    CompiledChannel channel = make_channel(
+        {{.name = "d1", .unit_id = 1, .points = adjacent(0, 2, 2)}},
+        ReadRules{});
+    channel.devices[0].failure = channel_of(1).devices[0].failure;
+    ReadPlan& plan = channel.devices[0].plan;
+    ASSERT_EQ(plan.by_group[2].size(), 2U);
+    for (Request& request : plan.requests) {
+        request.chain_member = false;
+    }
+    plan.requests[plan.by_group[2][0]].chained = true;
+    plan.probe.reset();  // neither may read part of a chain (6.5)
+    plan.keepalive.reset();
+    Rig rig(std::move(channel));
+    rig.start();
+    for (const std::uint32_t point : {0U, 1U}) {
+        const std::size_t from = rig.bus.log().size();
+        rig.engine.add_order(rig.read_now(point + 1, 0, point));
+        rig.run_for(50 * MILLISECOND);
+        ASSERT_EQ(rig.host.ends.size(), point + 1);
+        EXPECT_EQ(rig.end().answer,
+                  of(SCADA_RESULT_REJECTED, Reason::NOT_SUPPORTED))
+            << point;
+        EXPECT_EQ(rig.requests_to(1, from), 0U) << point;
+    }
+}
+
 TEST(EngineReadNow, ARefusalOfARequestWithNoSplitFormMakesItAbsent) {
     // A one-point request refused: ABSENT samples (5.2), answered OK; the
     // next READ_NOW of it sends nothing.

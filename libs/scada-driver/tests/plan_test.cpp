@@ -121,6 +121,22 @@ TEST(Plan, TheLastRequestOfAChainInNoPollGroupIsInTheChain) {
     EXPECT_EQ(read_now_request(plan, 2), std::optional<std::uint32_t>{2});
 }
 
+TEST(Plan, APlanThatSetsOnlyChainedHasBothPartsInTheChain) {
+    // The C++ re-check of PR 219: a protocol's own plan may set `chained`
+    // and not `chain_member`. Its head and its last are still in the chain,
+    // and no READ_NOW reads either alone.
+    ReadPlan plan;
+    plan.requests = {Request{.points = {0}, .chained = true},
+                     Request{.points = {1}}, Request{.points = {2}}};
+    plan.by_group = {{0, 1, 2}};
+    EXPECT_TRUE(in_chain(plan, 0));
+    EXPECT_TRUE(in_chain(plan, 1));
+    EXPECT_FALSE(in_chain(plan, 2));
+    EXPECT_EQ(read_now_request(plan, 0), std::nullopt);
+    EXPECT_EQ(read_now_request(plan, 1), std::nullopt);
+    EXPECT_EQ(read_now_request(plan, 2), std::optional<std::uint32_t>{2});
+}
+
 TEST(Plan, ThePlannerMarksEveryRequestOfAChain) {
     // PR 219 S11: point 0 at 0 with its companion at 100, 4 units a
     // request: a chain of two, both members, the first `chained`.

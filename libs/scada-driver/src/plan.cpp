@@ -771,7 +771,21 @@ bool in_chain(const ReadPlan& plan, std::uint32_t request) noexcept {
     if (request >= plan.requests.size()) {
         return false;
     }
-    return plan.requests[request].chain_member;
+    const Request& planned = plan.requests[request];
+    if (planned.chain_member || planned.chained) {
+        return true;
+    }
+    // A plan that sets `chained` only, as a protocol's own may (the C++
+    // re-check of PR 219): the request after a `chained` one in its group's
+    // list is a chain's last.
+    if (planned.poll_group >= plan.by_group.size()) {
+        return false;
+    }
+    const std::vector<std::uint32_t>& list = plan.by_group[planned.poll_group];
+    const auto found = std::find(list.begin(), list.end(), request);
+    return found != list.end() && found != list.begin() &&
+           *(found - 1) < plan.requests.size() &&
+           plan.requests[*(found - 1)].chained;
 }
 
 std::optional<std::uint32_t> read_now_request(const ReadPlan& plan,

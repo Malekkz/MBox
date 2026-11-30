@@ -336,13 +336,19 @@ void ChannelEngine::run_read_now(std::size_t index) noexcept {
         const std::optional<std::uint32_t> form =
             split_form_of(device, pending.request, order.point);
         const std::int64_t form_ns = clock_->monotonic_ns();
-        if (form.has_value() && form_ns < order.expiry_ns) {
+        if (!form.has_value()) {
+            read.answer = Answer{};  // no form reads it: ABSENT (6.3)
+        } else if (form_ns >= order.expiry_ns) {
+            // Not sent past the expiry (8.7): the point was not read.
+            read.answer = Answer{.status = SCADA_RESULT_EXPIRED,
+                                 .reason = Reason::EXPIRED_BEFORE_SEND};
+        } else {
             // The probe ended with the refusal: the split form is a read
             // of the recovered device, not a second probe.
             read = read_once(device, *form, false, order.expiry_ns);
             end.last_sent_ns = read.sent ? form_ns : end.last_sent_ns;
+            read.answer = read.split ? Answer{} : read.answer;  // ABSENT
         }
-        read.answer = read.split ? Answer{} : read.answer;  // ABSENT
     }
     end.answer = read.answer;
     publish_states();
