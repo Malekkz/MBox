@@ -9,7 +9,8 @@
 // unit count (16 bits each) and its raw kind and width; an address of
 // encodings only (`write: { on, off }`) the register of `on`. The frames stay
 // the test protocol's: it reads every point as an unsigned value of its units,
-// so a decode is right for the unsigned and bit kinds only. Anything else
+// so a decode is right for the unsigned and bit kinds only. A `string`
+// address with a `length` binds a raw STRING of whole registers. Anything else
 // in an address is refused with CF-650, the first protocol code.
 
 #include "test_protocol.h"
@@ -44,6 +45,7 @@ constexpr std::uint16_t CF_ADDRESS = 650;
 constexpr std::uint8_t UNIT_BITS = 16;
 constexpr std::int64_t MAX_REGISTER = 65'535;
 constexpr std::int64_t MAX_UNIT_ID = 255;
+constexpr std::int64_t MAX_STRING_BYTES = 15;
 
 struct TableName {
     std::string_view name;
@@ -208,6 +210,9 @@ private:
 
     bool raw_type(NodeId address, TestPoint& binding, PointRules& rules) {
         const std::string_view name = text(address, "type");
+        if (name == "string") {
+            return string_type(address, binding, rules);
+        }
         for (const RawType& type : RAW_TYPES) {
             if (type.name == name && type.kind != RawKind::BOOL) {
                 rules.raw_kind = type.kind;
@@ -220,6 +225,27 @@ private:
         refuse(address, "the test protocol has no raw type \"" +
                             std::string(name) + "\"");
         return false;
+    }
+
+    // `type: string` with `length` in bytes (A.3), two to a register: a
+    // raw STRING of whole registers, so that the framework's checks of a
+    // string word are reachable. Up to 15 bytes, so that the width in bits
+    // fits its byte.
+    bool string_type(NodeId address, TestPoint& binding, PointRules& rules) {
+        const std::optional<NodeId> length = child(address, "length");
+        if (!length) {
+            refuse(address, "a string needs a length");
+            return false;
+        }
+        const Result<std::int64_t> read = conf::to_int64(*document_, *length);
+        if (!read.ok() || read.value() < 1 || read.value() > MAX_STRING_BYTES) {
+            refuse(*length, "a string's length is not 1 to 15");
+            return false;
+        }
+        binding.count = static_cast<std::uint8_t>((read.value() + 1) / 2);
+        rules.raw_kind = RawKind::STRING;
+        rules.raw_width = static_cast<std::uint8_t>(binding.count * UNIT_BITS);
+        return true;
     }
 
     const Document* document_;

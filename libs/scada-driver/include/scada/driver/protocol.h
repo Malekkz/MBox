@@ -12,7 +12,6 @@
 #include "scada/common/realtime.h"
 #include "scada/common/status.h"
 #include "scada/conf/diagnostic.h"
-#include "scada/conf/expand.h"
 #include "scada/conf/node.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/exchange.h"
@@ -21,6 +20,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+
+namespace scada::conf {
+struct ExpandedTree;  // scada/conf/expand.h: only a pointer is passed here
+}  // namespace scada::conf
 
 namespace scada::driver {
 

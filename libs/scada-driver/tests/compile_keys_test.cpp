@@ -11,7 +11,9 @@
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/exchange.h"
+#include "scada/driver/failure.h"
 #include "scada/driver/plan.h"
+#include "scada/driver/point_rules.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
 #include "scada/tag/types.h"
@@ -25,6 +27,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -330,6 +333,65 @@ TEST(CompileKeys, KeepaliveOffAndAValueType) {
     EXPECT_EQ(point->rules.tag_type, tag::TagType::FLOAT64);
 }
 
+// `reconnect`: a member left out is its default; `max` below `min` is
+// refused.
+TEST(CompileKeys, ReconnectMembersAndTheirOrder) {
+    const Compiled max_only =
+        compile_yaml(tree("reconnect: { max: 5m }", "", PLAIN));
+    ASSERT_TRUE(max_only.status.ok()) << joined(max_only.errors);
+    const ConnectionRules& max_rules =
+        max_only.config.channels.at(0).connection;
+    EXPECT_EQ(max_rules.reconnect_min_ns, defaults::RECONNECT_MIN_NS);
+    EXPECT_EQ(max_rules.reconnect_max_ns, 300 * defaults::SECOND);
+    const Compiled min_only =
+        compile_yaml(tree("reconnect: { min: 2s }", "", PLAIN));
+    ASSERT_TRUE(min_only.status.ok()) << joined(min_only.errors);
+    const ConnectionRules& min_rules =
+        min_only.config.channels.at(0).connection;
+    EXPECT_EQ(min_rules.reconnect_min_ns, 2 * defaults::SECOND);
+    EXPECT_EQ(min_rules.reconnect_max_ns, defaults::RECONNECT_MAX_NS);
+    const Compiled equal =
+        compile_yaml(tree("reconnect: { min: 2s, max: 2s }", "", PLAIN));
+    EXPECT_TRUE(equal.status.ok()) << joined(equal.errors);
+    const Compiled reversed =
+        compile_yaml(tree("reconnect: { min: 2s, max: 1999ms }", "", PLAIN));
+    EXPECT_TRUE(refused_with(reversed, "CF-641")) << joined(reversed.errors);
+}
+
+TEST(CompileKeys, DangerousIsCarried) {
+    const Compiled marked = compile_yaml(tree(
+        "", "", point_with("access: rw, storage: volatile, dangerous: true")));
+    const CompiledPoint* point = only_point(marked);
+    ASSERT_NE(point, nullptr);
+    EXPECT_TRUE(point->dangerous);
+    const Compiled plain =
+        compile_yaml(tree("", "", point_with("access: rw, storage: volatile")));
+    const CompiledPoint* unmarked = only_point(plain);
+    ASSERT_NE(unmarked, nullptr);
+    EXPECT_FALSE(unmarked->dangerous);
+}
+
+// A device's pacing: the table's default, or its own key; never the
+// channel's.
+TEST(CompileKeys, DevicePacingHasItsOwnDefault) {
+    const Compiled defaulted = compile_yaml(
+        tree("min_request_interval: 5s, min_write_interval: 6s", "", PLAIN));
+    ASSERT_TRUE(defaulted.status.ok()) << joined(defaulted.errors);
+    const Pacing& device_default =
+        defaulted.config.channels.at(0).devices.at(0).pacing;
+    EXPECT_EQ(device_default.min_request_interval_ns,
+              defaults::MIN_REQUEST_INTERVAL_NS);
+    EXPECT_EQ(device_default.min_write_interval_ns,
+              defaults::MIN_WRITE_INTERVAL_NS);
+    const Compiled written = compile_yaml(
+        tree("", "min_request_interval: 7s, min_write_interval: 8s", PLAIN));
+    ASSERT_TRUE(written.status.ok()) << joined(written.errors);
+    const Pacing& device_written =
+        written.config.channels.at(0).devices.at(0).pacing;
+    EXPECT_EQ(device_written.min_request_interval_ns, 7 * defaults::SECOND);
+    EXPECT_EQ(device_written.min_write_interval_ns, 8 * defaults::SECOND);
+}
+
 TEST(CompileKeys, InvertOnAPointAndOnABit) {
     const Compiled point_compiled = compile_yaml(tree(
         "", "",
@@ -388,6 +450,33 @@ TEST(CompileKeys, BitsOfAFloatWordAreRefused) {
     const Compiled compiled =
         compile_yaml(tree("", "", point_with("bits: { 0: b }", "float32")));
     EXPECT_TRUE(refused_with(compiled, "CF-641")) << joined(compiled.errors);
+}
+
+TEST(CompileKeys, BitsOfAStringWordAreRefused) {
+    const std::string string_point =
+        "{ name: p, address: { table: holding, register: 1, type: string, "
+        "length: 4 }";
+    const Compiled plain = compile_yaml(tree("", "", string_point + " }"));
+    const CompiledPoint* point = only_point(plain);
+    ASSERT_NE(point, nullptr);
+    EXPECT_EQ(point->rules.raw_kind, RawKind::STRING);
+    EXPECT_EQ(point->rules.tag_type, tag::TagType::STRING);
+    const Compiled with_bits =
+        compile_yaml(tree("", "", string_point + ", bits: { 0: b } }"));
+    EXPECT_TRUE(refused_with(with_bits, "CF-641")) << joined(with_bits.errors);
+}
+
+// A bit number is 0 to 63 (5.4).
+TEST(CompileKeys, BitSixtyThreeIsTheLast) {
+    const Compiled last =
+        compile_yaml(tree("", "", point_with("bits: { 63: top }", "uint64")));
+    const CompiledPoint* point = only_point(last);
+    ASSERT_NE(point, nullptr);
+    ASSERT_EQ(point->rules.bits.size(), 1U);
+    EXPECT_EQ(point->rules.bits[0].bit, 63U);
+    const Compiled over =
+        compile_yaml(tree("", "", point_with("bits: { 64: over }", "uint64")));
+    EXPECT_TRUE(refused_with(over, "CF-641")) << joined(over.errors);
 }
 
 // --- The test protocol's binding (its configure)
@@ -477,7 +566,11 @@ TEST(CompileKeys, TheTestProtocolRefusesWhatItCannotBind) {
              "{ table: holdings, register: 1, type: uint16 }",
              "{ table: holding, register: 65536, type: uint16 }",
              "{ table: holding, register: 1, bit: 16 }",
-             "{ table: holding, register: 1, type: uint8 }"}) {
+             "{ table: holding, register: 1, type: uint8 }",
+             // `bool` is a coil's or a discrete input's, not a register's
+             "{ table: holding, register: 1, type: bool }",
+             "{ table: holding, register: 1, type: string }",
+             "{ table: holding, register: 1, type: string, length: 16 }"}) {
         points.push_back("{ name: p, address: " + address + " }");
     }
     for (const std::string& point : points) {
@@ -497,7 +590,11 @@ public:
     [[nodiscard]] Status configure(
         const DriverConfig& config, CompiledConfig& out,
         ConfigErrors& errors) const noexcept override {
-        (void)inner_.configure(config, out, errors);
+        const Status inner = inner_.configure(config, out, errors);
+        if (silent_failure_ && inner.ok()) {
+            // Fails with no diagnostic: the compile must stop all the same.
+            return {StatusCode::INVALID_ARGUMENT, "refused, unsaid"};
+        }
         return {};
     }
     [[nodiscard]] DeviceCaps device_caps(
@@ -533,10 +630,12 @@ public:
         return inner_.decode(device, state, request, attempt, frame, out);
     }
     void refuse_plans() { planned_ = false; }
+    void fail_silently() { silent_failure_ = true; }
 
 private:
     test::TestProtocol inner_;
     bool planned_ = true;
+    bool silent_failure_ = false;
 };
 
 Compiled compile_with(const FrameProtocol& protocol, const std::string& yaml) {
@@ -560,6 +659,17 @@ TEST(CompileKeys, AProtocolRefusalStopsTheCompileEvenIfItSaysOk) {
     EXPECT_FALSE(compiled.status.ok());
     EXPECT_TRUE(compiled.config.channels.empty());
     EXPECT_TRUE(refused_with(compiled, "CF-650")) << joined(compiled.errors);
+}
+
+// `configure` fails and adds no diagnostic (the committee's re-check,
+// item 1): the compile stops, and `out` is untouched.
+TEST(CompileKeys, AProtocolFailureWithoutADiagnosticStopsTheCompile) {
+    SaysOk protocol;
+    protocol.fail_silently();
+    const Compiled compiled = compile_with(protocol, tree("", "", PLAIN));
+    EXPECT_EQ(compiled.status.code(), StatusCode::INVALID_ARGUMENT);
+    EXPECT_TRUE(compiled.errors.empty()) << joined(compiled.errors);
+    EXPECT_TRUE(compiled.config.channels.empty());
 }
 
 // The test protocol's own `configure` says what it refused: not OK.
@@ -598,38 +708,119 @@ TEST(CompileKeys, APlanRefusalStandsAtTheDevice) {
 // --- Nothing compiled points into the file (item 5; meaningful under ASan)
 // ----
 
+// Every field the compile fills, as text: reading it all after the file is
+// freed is what ASan checks.
+void dump_point(std::ostringstream& out, const CompiledPoint& point) {
+    const PointRules& rules = point.rules;
+    out << " point " << point.name << ' ' << static_cast<int>(point.access)
+        << ' ' << point.poll_group.value_or(99) << ' ' << point.nvm << ' '
+        << point.dangerous << ' ' << point.write_limits.min_interval_ns << ' '
+        << point.write_limits.max_per_day << ' '
+        << static_cast<int>(rules.tag_type) << ' '
+        << static_cast<int>(rules.raw_kind) << ' '
+        << static_cast<int>(rules.raw_width) << ' ' << rules.has_tag << ' '
+        << rules.invert << ' ' << rules.max_age_ns << ' '
+        << (point.protocol != nullptr);
+    for (const BitRule& bit : rules.bits) {
+        out << " bit " << bit.name << ' ' << static_cast<int>(bit.bit) << ' '
+            << bit.invert;
+    }
+}
+
+void dump_device(std::ostringstream& out, const CompiledDevice& device) {
+    const FailureRules& failure = device.failure;
+    out << " device " << device.name << ' ' << device.enabled << ' '
+        << device.unit << ' ' << failure.timeout_ns << ' '
+        << failure.write_timeout_ns << ' ' << failure.write_timeout_per_value_ns
+        << ' ' << static_cast<int>(failure.retries) << ' '
+        << static_cast<int>(failure.busy_retries) << ' '
+        << static_cast<int>(failure.demote_after) << ' ' << failure.backoff_ns
+        << ' ' << failure.backoff_max_ns << ' ' << failure.startup_grace_ns
+        << ' ' << device.pacing.min_request_interval_ns << ' '
+        << device.pacing.min_write_interval_ns << ' ' << device.keepalive_ns
+        << ' ' << device.refuse_on_mismatch << ' '
+        << device.read_rules.max_values << ' ' << device.plan.requests.size()
+        << ' ' << device.plan.by_group.size();
+    for (const CompiledPoint& point : device.points) {
+        dump_point(out, point);
+    }
+}
+
+std::string dump(const CompiledConfig& config) {
+    std::ostringstream out;
+    for (const CompiledChannel& channel : config.channels) {
+        const ConnectionRules& connection = channel.connection;
+        out << "channel " << channel.name << ' ' << channel.enabled << ' '
+            << static_cast<int>(channel.transport) << ' '
+            << connection.reconnect_min_ns << ' ' << connection.reconnect_max_ns
+            << ' ' << connection.lost_after_timeouts << ' '
+            << connection.connect_timeout_ns << ' '
+            << channel.max_pending_writes << ' '
+            << channel.pacing.min_request_interval_ns << ' '
+            << channel.pacing.min_write_interval_ns;
+        for (const CompiledPollGroup& group : channel.poll_groups) {
+            out << " group " << group.name << ' ' << group.period_ns << ' '
+                << static_cast<int>(group.priority);
+        }
+        for (const CompiledDevice& device : channel.devices) {
+            dump_device(out, device);
+        }
+    }
+    for (const std::string& source : config.sources) {
+        out << " source " << source;
+    }
+    out << " partial " << config.partial;
+    return out.str();
+}
+
+// Written keys everywhere, and names longer than a short-string buffer, so
+// that a view into the Document's text would point at freed memory.
+std::string long_named_tree() {
+    return tree(
+        "poll_groups: { group_with_a_long_name: { period: 1s, priority: 2 } "
+        "}, reconnect: { min: 2s, max: 1m }, min_request_interval: 5ms",
+        "retries: 4, timeout: 300ms, keepalive: 10s",
+        point_with("poll_group: group_with_a_long_name, max_age: 9s, bits: { "
+                   "0: a_bit_with_a_long_name_too, 5: { name: "
+                   "another_bit_with_a_long_name, invert: true } }") +
+            ",\n{ name: a_point_with_a_rather_long_name_as_well, access: rw, "
+            "storage: nvm, dangerous: true, poll_group: "
+            "group_with_a_long_name, "
+            "address: { table: holding, "
+            "register: 9, type: int32 } }");
+}
+
+// The committee's S5: the parsed file, the Document and every text in it,
+// is freed before any compiled field is read. The same file compiled and
+// kept alive gives the reference.
 TEST(CompileKeys, TheCompiledConfigOutlivesTheFile) {
-    CompiledConfig compiled;
+    const Compiled kept = compile_yaml(long_named_tree());
+    ASSERT_TRUE(kept.status.ok()) << joined(kept.errors);
+    CompiledConfig freed;
     {
-        std::optional<conf::ExpandedConfig> parsed = test::expanded_of(
-            tree("poll_groups: { group_with_a_long_name: { period: 1s, "
-                 "priority: 1 } }",
-                 "",
-                 point_with("poll_group: group_with_a_long_name, bits: { 0: "
-                            "a_bit_with_a_long_name_too }")));
+        std::optional<conf::ExpandedConfig> parsed =
+            test::expanded_of(long_named_tree());
         if (!parsed) {
             FAIL();
         }
+        // The one and only copy: moved out, then the optional emptied.
         auto file = std::make_unique<conf::ExpandedConfig>(std::move(*parsed));
         parsed.reset();
         const test::TestProtocol protocol;
         conf::Diagnostics errors;
         ASSERT_TRUE(compile_config(CompileSource{.file = file.get()}, protocol,
-                                   compiled, errors)
+                                   freed, errors)
                         .ok());
         file.reset();  // the Document and every text in it are freed
     }
-    // Every name is read after the file is gone: a view into it would be
-    // a use after free, which ASan reports.
-    const CompiledChannel& channel = compiled.channels.at(0);
-    EXPECT_EQ(std::string(channel.name), "c1");
-    EXPECT_EQ(std::string(channel.poll_groups.at(0).name),
-              "group_with_a_long_name");
-    EXPECT_EQ(std::string(channel.devices.at(0).name), "d1");
-    EXPECT_EQ(std::string(channel.devices.at(0).points.at(0).name), "p");
-    EXPECT_EQ(
-        std::string(channel.devices.at(0).points.at(0).rules.bits.at(0).name),
-        "a_bit_with_a_long_name_too");
+    const std::string text = dump(freed);
+    EXPECT_EQ(text, dump(kept.config));
+    for (const char* name :
+         {"group_with_a_long_name", "a_bit_with_a_long_name_too",
+          "another_bit_with_a_long_name",
+          "a_point_with_a_rather_long_name_as_well"}) {
+        EXPECT_NE(text.find(name), std::string::npos) << name;
+    }
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
