@@ -98,7 +98,8 @@ struct Compiled {
     std::vector<std::string> errors;
 };
 
-inline Compiled compile_yaml(std::string_view yaml) {
+inline Compiled compile_yaml(std::string_view yaml,
+                             const ZoneSource* zones = nullptr) {
     Compiled out;
     const std::optional<conf::ExpandedConfig> file = expanded_of(yaml);
     if (!file) {
@@ -107,8 +108,8 @@ inline Compiled compile_yaml(std::string_view yaml) {
     }
     const TestProtocol protocol;
     conf::Diagnostics errors;
-    out.status = compile_config(CompileSource{.file = &*file}, protocol,
-                                out.config, errors);
+    out.status = compile_config(CompileSource{.file = &*file, .zones = zones},
+                                protocol, out.config, errors);
     out.errors = lines_of(errors);
     return out;
 }

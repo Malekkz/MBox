@@ -2,8 +2,13 @@
 // D-185), on fixtures written as YAML.
 
 #include "compile_fixture.h"
+#include "scada/common/result.h"
+#include "scada/common/status.h"
+#include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/identity.h"
 #include "scada/driver/point_rules.h"
+#include "scada/driver/zone_table.h"
 #include "scada/tag/types.h"
 
 #include <gtest/gtest.h>
@@ -11,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace scada::driver {
@@ -558,6 +564,214 @@ TEST(CompileRules, AnEnumerationNotInTheFileIsRefused) {
     EXPECT_FALSE(compiled.status.ok());
     ASSERT_EQ(compiled.errors.size(), 1U) << joined(compiled.errors);
     EXPECT_NE(compiled.errors[0].find("CF-644"), std::string::npos);
+}
+
+// --- identify, restart_indication, health (4.8, 4.9)
+// --------------------------
+
+TEST(CompileRules, IdentityChecksOnAPointAndOnAnAddress) {
+    const Compiled compiled = compile_yaml(one_device(
+        point("model", "") + point("serial", ""),
+        "        identify:\n"
+        "          - { point: model, in: [7, 9] }\n"
+        "          - { address: { table: input, register: 100, type: uint16 },"
+        " range: [1, 5] }\n"
+        "          - { point: serial, equals: 3 }\n"));
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    const CompiledDevice& device = compiled.config.channels.at(0).devices.at(0);
+    // The address's point comes after the file's points, with no tag and in
+    // no poll group (D-147).
+    ASSERT_EQ(device.points.size(), 3U);
+    EXPECT_EQ(device.points[2].name, "identify.1");
+    EXPECT_FALSE(device.points[2].rules.has_tag);
+    EXPECT_FALSE(device.points[2].poll_group.has_value());
+    ASSERT_NE(device.points[2].protocol, nullptr);
+    ASSERT_EQ(device.identify.size(), 3U);
+    EXPECT_EQ(device.identify[0].point, 0U);
+    EXPECT_EQ(device.identify[0].kind, IdentityCheck::Kind::IN);
+    EXPECT_EQ(device.identify[0].values.size(), 2U);
+    EXPECT_EQ(device.identify[1].point, 2U);
+    EXPECT_EQ(device.identify[1].kind, IdentityCheck::Kind::RANGE);
+    EXPECT_EQ(device.identify[1].values.at(1).i, 5);
+    EXPECT_EQ(device.identify[2].kind, IdentityCheck::Kind::EQUALS);
+    EXPECT_EQ(device.identify[2].values.at(0).i, 3);
+}
+
+// Each address check reads its own point, in the order of the checks.
+TEST(CompileRules, TwoAddressChecksReadTwoPoints) {
+    const Compiled compiled = compile_yaml(one_device(
+        point("model", ""),
+        "        identify:\n"
+        "          - { address: { table: input, register: 100, type: uint16 },"
+        " equals: 1 }\n"
+        "          - { address: { table: input, register: 101, type: uint16 },"
+        " equals: 2 }\n"));
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    const CompiledDevice& device = compiled.config.channels.at(0).devices.at(0);
+    ASSERT_EQ(device.points.size(), 3U);
+    ASSERT_EQ(device.identify.size(), 2U);
+    EXPECT_EQ(device.identify[0].point, 1U);
+    EXPECT_EQ(device.identify[1].point, 2U);
+    EXPECT_EQ(device.points[2].name, "identify.1");
+}
+
+TEST(CompileRules, ARangeTheWrongWayRoundIsRefused) {
+    const Compiled compiled = compile_yaml(
+        one_device(point("model", ""),
+                   "        identify: [ { point: model, range: [5, 1] } ]\n"));
+    EXPECT_FALSE(compiled.status.ok());
+    ASSERT_EQ(compiled.errors.size(), 1U) << joined(compiled.errors);
+    EXPECT_NE(compiled.errors[0].find("CF-641"), std::string::npos);
+}
+
+TEST(CompileRules, RestartIndications) {
+    const Compiled compiled = compile_yaml(
+        one_device(point("uptime", "") + point("boot", "") + point("flag", ""),
+                   "        restart_indication:\n"
+                   "          - { point: uptime, rule: decreases }\n"
+                   "          - { point: boot, rule: changes }\n"
+                   "          - { point: flag, rule: { equals: 1 } }\n"));
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    const CompiledDevice& device = compiled.config.channels.at(0).devices.at(0);
+    ASSERT_EQ(device.restart_indication.size(), 3U);
+    EXPECT_EQ(device.restart_indication[0].kind, RestartRule::Kind::DECREASES);
+    EXPECT_EQ(device.restart_indication[1].kind, RestartRule::Kind::CHANGES);
+    EXPECT_EQ(device.restart_indication[1].point, 1U);
+    EXPECT_EQ(device.restart_indication[2].kind, RestartRule::Kind::EQUALS);
+    EXPECT_EQ(device.restart_indication[2].value.i, 1);
+}
+
+// A restart rule outside `decreases`, `changes` and `{ equals }` is
+// refused, never read as `decreases`.
+TEST(CompileRules, AnUnknownRestartRuleIsRefused) {
+    for (const char* rule : {"falls", "{ above: 3 }"}) {
+        const Compiled compiled = compile_yaml(
+            one_device(point("uptime", ""),
+                       std::string("        restart_indication:\n"
+                                   "          - { point: uptime, rule: ") +
+                           rule + " }\n"));
+        EXPECT_FALSE(compiled.status.ok()) << rule;
+        EXPECT_NE(joined(compiled.errors).find("CF-641"), std::string::npos)
+            << rule << "\n"
+            << joined(compiled.errors);
+    }
+}
+
+// The health rule of the fixture below on one of its flow points.
+void expect_status_health(const PointRules& rules) {
+    ASSERT_EQ(rules.health.size(), 1U);
+    const HealthRule& rule = rules.health[0];
+    EXPECT_EQ(rules.companions.at(rule.companion), 0U);
+    EXPECT_TRUE(rule.has_field && rule.lo == 0 && rule.hi == 1);
+    EXPECT_EQ(rule.good, (std::vector<std::int64_t>{0, 2}));
+    EXPECT_TRUE(rule.comm_fail);
+    EXPECT_TRUE(validate_point_rules(rules).ok());
+}
+
+TEST(CompileRules, AHealthRuleOnThePointsItAppliesTo) {
+    const Compiled compiled = compile_yaml(one_device(
+        point("status", "tag: false") + point("flow_a", "") +
+            point("flow_b", "") + point("temp", ""),
+        "        health:\n"
+        "          - { point: status, good_when: { field: [0, 1], equals: [2,"
+        " 0] }, applies_to: [\"flow_*\"], comm_fail: true }\n"));
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    const CompiledDevice& device = compiled.config.channels.at(0).devices.at(0);
+    EXPECT_TRUE(device.points[0].rules.health.empty());
+    EXPECT_TRUE(device.points[3].rules.health.empty());
+    expect_status_health(device.points[1].rules);
+    expect_status_health(device.points[2].rules);
+}
+
+// --- device_time (4.6)
+// --------------------------------------------------------
+
+// Every zone is UTC, and only Europe/Berlin exists.
+class OneZone final : public ZoneSource {
+public:
+    [[nodiscard]] Result<ZoneTable> zone(
+        std::string_view name) const noexcept override {
+        ++asked_;
+        if (name != "Europe/Berlin") {
+            return Status{StatusCode::NOT_FOUND, "no such zone"};
+        }
+        return ZoneTable{};
+    }
+    [[nodiscard]] int asked() const { return asked_; }
+
+private:
+    mutable int asked_ = 0;
+};
+
+TEST(CompileRules, ALocalDeviceTimeIsAZoneOwnedByTheConfiguration) {
+    const OneZone zones;
+    const Compiled compiled = compile_yaml(
+        one_device(point("p", "") + point("q", ""),
+                   "        device_time: { zone: local, tz: Europe/Berlin, "
+                   "trust: synced }\n"),
+        &zones);
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    ASSERT_EQ(compiled.config.zones.size(), 1U);
+    EXPECT_EQ(zones.asked(), 1);
+    const PointRules* rules = rules_of(compiled, 1);
+    ASSERT_NE(rules, nullptr);
+    EXPECT_TRUE(rules->device_time.local);
+    EXPECT_TRUE(rules->device_time.synced);
+    EXPECT_EQ(rules->device_time.zone, compiled.config.zones[0].get());
+}
+
+// `zone` is `utc` or `local`, `trust` `unknown` or `synced`; another word
+// is refused, never read as the default. `utc` needs no zone source.
+TEST(CompileRules, DeviceTimeWordsOutsideTheirSetAreRefused) {
+    const Compiled utc = compile_yaml(
+        one_device(point("p", ""),
+                   "        device_time: { zone: utc, trust: unknown }\n"));
+    EXPECT_TRUE(utc.status.ok()) << joined(utc.errors);
+    for (const char* keys : {"{ zone: gmt }", "{ zone: utc, trust: always }",
+                             "{ zone: Local, tz: Europe/Berlin }"}) {
+        const OneZone zones;
+        const Compiled compiled = compile_yaml(
+            one_device(point("p", ""),
+                       std::string("        device_time: ") + keys + "\n"),
+            &zones);
+        EXPECT_FALSE(compiled.status.ok()) << keys;
+        EXPECT_NE(joined(compiled.errors).find("CF-641"), std::string::npos)
+            << keys << "\n"
+            << joined(compiled.errors);
+    }
+}
+
+// Two devices of one zone: the zone is asked for and kept once.
+TEST(CompileRules, AZoneIsReadOnceForEveryDeviceOfIt) {
+    const OneZone zones;
+    std::string yaml =
+        one_device(point("p", ""),
+                   "        device_time: { zone: local, tz: Europe/Berlin }\n");
+    yaml +=
+        "      - name: d2\n"
+        "        unit_id: 2\n"
+        "        device_time: { zone: local, tz: Europe/Berlin }\n"
+        "        points:\n" +
+        point("q", "");
+    const Compiled compiled = compile_yaml(yaml, &zones);
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    EXPECT_EQ(zones.asked(), 1);
+    ASSERT_EQ(compiled.config.zones.size(), 1U);
+    const CompiledChannel& channel = compiled.config.channels.at(0);
+    EXPECT_EQ(channel.devices.at(1).points.at(0).rules.device_time.zone,
+              compiled.config.zones[0].get());
+}
+
+TEST(CompileRules, AnUnknownZoneIsRefusedAtItsName) {
+    const OneZone zones;
+    const Compiled compiled = compile_yaml(
+        one_device(point("p", ""),
+                   "        device_time: { zone: local, tz: Mars/Olympus }\n"),
+        &zones);
+    EXPECT_FALSE(compiled.status.ok());
+    ASSERT_EQ(compiled.errors.size(), 1U) << joined(compiled.errors);
+    EXPECT_NE(compiled.errors[0].find("CF-641"), std::string::npos);
+    EXPECT_NE(compiled.errors[0].find("Mars/Olympus"), std::string::npos);
 }
 
 // The rules are checked as sample processing would check them: an integer

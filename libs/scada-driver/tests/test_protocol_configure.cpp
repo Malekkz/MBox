@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -89,6 +90,15 @@ public:
             return std::nullopt;
         }
         return document_->find(map, key);
+    }
+
+    [[nodiscard]] std::span<const NodeId> items(NodeId map,
+                                                std::string_view key) const {
+        const std::optional<NodeId> node = child(map, key);
+        if (!node || document_->kind(*node) != NodeKind::SEQUENCE) {
+            return {};
+        }
+        return document_->items(*node);
     }
 
     [[nodiscard]] std::string_view text(NodeId map,
@@ -263,6 +273,26 @@ private:
     bool ok_ = true;
 };
 
+// One device: its unit, its points in the order of the file, then one
+// point per identity check that reads an address (D-147).
+void bind_device(Binder& binder, NodeId device_node, CompiledDevice& device) {
+    binder.device(device_node, device);
+    std::size_t point_index = 0;
+    for (const NodeId point_node : binder.items(device_node, "points")) {
+        if (point_index >= device.points.size()) {
+            binder.refuse(point_node, "more points than compiled");
+            return;
+        }
+        binder.point(point_node, device.points[point_index++]);
+    }
+    for (const NodeId check : binder.items(device_node, "identify")) {
+        if (binder.child(check, "address") &&
+            point_index < device.points.size()) {
+            binder.point(check, device.points[point_index++]);
+        }
+    }
+}
+
 }  // namespace
 
 Status TestProtocol::configure(const DriverConfig& config, CompiledConfig& out,
@@ -294,21 +324,7 @@ Status TestProtocol::configure(const DriverConfig& config, CompiledConfig& out,
                 binder.refuse(device_node, "more devices than compiled");
                 break;
             }
-            CompiledDevice& device = channel.devices[device_index++];
-            binder.device(device_node, device);
-            const std::optional<NodeId> points =
-                binder.child(device_node, "points");
-            if (!points) {
-                continue;
-            }
-            std::size_t point_index = 0;
-            for (const NodeId point_node : document.items(*points)) {
-                if (point_index >= device.points.size()) {
-                    binder.refuse(point_node, "more points than compiled");
-                    break;
-                }
-                binder.point(point_node, device.points[point_index++]);
-            }
+            bind_device(binder, device_node, channel.devices[device_index++]);
         }
     }
     if (!binder.ok()) {

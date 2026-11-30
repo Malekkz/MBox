@@ -309,6 +309,21 @@ void compile_bits(Reader& reader, NodeId point, PointRules& out) {
     }
 }
 
+// After the file's points, one point per `identify` check that reads an
+// `address` (CS 4.8; D-147): no tag, no poll group; the protocol binds it.
+void add_identity_points(Reader& reader, NodeId device_node,
+                         CompiledDevice& device) {
+    std::size_t check = 0;
+    for (const NodeId item : reader.items(device_node, "identify")) {
+        if (reader.child(item, "address")) {
+            CompiledPoint& point = device.points.emplace_back();
+            point.name = "identify." + std::to_string(check);
+            point.rules.has_tag = false;
+        }
+        ++check;
+    }
+}
+
 // The framework's pass: every channel, device and point in the order of
 // the file, so that the protocol's `configure` meets the same objects.
 void compile_common(Reader& reader, NodeId root, CompiledConfig& out) {
@@ -339,6 +354,7 @@ void compile_common(Reader& reader, NodeId root, CompiledConfig& out) {
                 compile_point_keys(reader, point_node, channel, point);
                 compile_bits(reader, point_node, point.rules);
             }
+            add_identity_points(reader, device_node, device);
         }
     }
 }
@@ -368,12 +384,11 @@ void check_bits(Reader& reader, NodeId point_node, const PointRules& rules,
 }
 
 // The device's points after the protocol's `configure`, its rules, then
-// its plan
-// (6.3), with one empty list per poll group of its channel. A refusal of
-// the plan stands at the device.
+// its plan (6.3), with one empty list per poll group of its channel. A
+// refusal of the plan stands at the device.
 void compile_device_after(Reader& reader, const FrameProtocol& protocol,
                           NodeId device_node, std::size_t groups,
-                          CompiledDevice& device) {
+                          detail::ZoneContext& zones, CompiledDevice& device) {
     std::set<std::string, std::less<>> names;
     for (const CompiledPoint& point : device.points) {
         names.insert(point.name);
@@ -390,7 +405,7 @@ void compile_device_after(Reader& reader, const FrameProtocol& protocol,
     }
     // The rules pass (compile_rules.cpp): the tag type and every point
     // rule, in the order of the file.
-    detail::compile_device_rules(reader, device_node, device);
+    detail::compile_device_rules(reader, device_node, device, zones);
     if (!reader.ok()) {
         return;
     }
@@ -407,7 +422,9 @@ void compile_device_after(Reader& reader, const FrameProtocol& protocol,
 // After the protocol's `configure`, in the order of the file; every index
 // into `out` is checked, as the protocol may have changed its sizes.
 void compile_after_configure(Reader& reader, const FrameProtocol& protocol,
-                             NodeId root, CompiledConfig& out) {
+                             NodeId root, const ZoneSource* zones,
+                             CompiledConfig& out) {
+    detail::ZoneContext context{.source = zones, .owned = &out.zones};
     std::size_t channel_index = 0;
     for (const NodeId item : reader.items(root, "channels")) {
         if (channel_index >= out.channels.size()) {
@@ -424,7 +441,7 @@ void compile_after_configure(Reader& reader, const FrameProtocol& protocol,
                 return;
             }
             compile_device_after(reader, protocol, device_node,
-                                 channel.poll_groups.size(),
+                                 channel.poll_groups.size(), context,
                                  channel.devices[device_index++]);
         }
     }
@@ -456,7 +473,7 @@ Status compile_all(const CompileSource& source, const FrameProtocol& protocol,
                                         "the protocol refused the file"}
                                : configured;
     }
-    compile_after_configure(reader, protocol, root, built);
+    compile_after_configure(reader, protocol, root, source.zones, built);
     if (!reader.ok()) {
         return {StatusCode::INVALID_ARGUMENT, "the file is refused"};
     }

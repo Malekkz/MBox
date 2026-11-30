@@ -12,9 +12,12 @@
 #include "scada/conf/read.h"
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/identity.h"
 #include "scada/driver/point_rules.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/tag_value.h"
+#include "scada/driver/text_pattern.h"
+#include "scada/driver/zone_table.h"
 #include "scada/tag/types.h"
 
 #include <algorithm>
@@ -24,6 +27,7 @@
 #include <initializer_list>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -42,12 +46,82 @@ constexpr std::size_t MAX_COMPANIONS = std::numeric_limits<std::uint8_t>::max();
 
 class RulesCompiler {
 public:
-    RulesCompiler(Reader& reader, NodeId device_node, CompiledDevice& device)
-        : reader_(&reader), device_node_(device_node) {
+    RulesCompiler(Reader& reader, NodeId device_node, CompiledDevice& device,
+                  ZoneContext& zones)
+        : reader_(&reader),
+          device_node_(device_node),
+          device_(&device),
+          zones_(&zones) {
         for (std::size_t index = 0; index < device.points.size(); ++index) {
             names_.emplace(device.points[index].name,
                            static_cast<std::uint32_t>(index));
         }
+    }
+
+    // The device's `device_time` (4.6), before its points.
+    void device_time() {
+        const std::optional<NodeId> node =
+            reader_->child(device_node_, "device_time");
+        if (!node) {
+            return;
+        }
+        // Words outside their set are refused, never read as the default.
+        const std::optional<std::string_view> trust =
+            word(*node, "trust", {"unknown", "synced"}, "unknown");
+        const std::optional<std::string_view> zone_word =
+            word(*node, "zone", {"utc", "local"}, "utc");
+        if (!trust || !zone_word) {
+            return;
+        }
+        device_time_.synced = *trust == "synced";
+        if (*zone_word != "local") {
+            return;
+        }
+        const std::optional<NodeId> zone_name = reader_->child(*node, "tz");
+        if (!zone_name) {
+            reader_->refuse(FRAMEWORK_REFUSAL_MISSING, *node,
+                            "`zone: local` needs `tz`");
+            return;
+        }
+        const ZoneTable* table = zone(*zone_name);
+        if (table != nullptr) {
+            device_time_.local = true;
+            device_time_.zone = table;
+        }
+    }
+
+    // The table of the zone named at `node`, asked once per name.
+    const ZoneTable* zone(NodeId node) {
+        const std::string_view name = document().text(node);
+        if (const auto found = zones_->by_name.find(name);
+            found != zones_->by_name.end()) {
+            return found->second;
+        }
+        if (zones_->source == nullptr || zones_->owned == nullptr) {
+            reader_->refuse(FRAMEWORK_REFUSAL_VALUE, node,
+                            "no zone tables are given to the compile");
+            return nullptr;
+        }
+        Result<ZoneTable> table = zones_->source->zone(name);
+        if (!table.ok()) {
+            reader_->refuse(FRAMEWORK_REFUSAL_VALUE, node,
+                            "the zone \"" + std::string(name) +
+                                "\" cannot be read: " +
+                                std::string(table.status().message()));
+            return nullptr;
+        }
+        zones_->owned->push_back(
+            std::make_unique<ZoneTable>(std::move(table).value()));
+        const ZoneTable* kept = zones_->owned->back().get();
+        zones_->by_name.emplace(std::string(name), kept);
+        return kept;
+    }
+
+    // A point the file does not hold (an identity check's address): its
+    // type from its raw kind.
+    void synthesized(CompiledPoint& point) {
+        point.rules.tag_type = derived(conf::NodeId{0}, point.rules, false);
+        point.rules.device_time = device_time_;
     }
 
     void point(NodeId node, CompiledPoint& point) {
@@ -58,6 +132,8 @@ public:
         source_time(node, rules);
         raw_range(node, rules);
         tag_type(node, rules);
+        rules.device_time = device_time_;
+        rules.companion_time = device_time_;
         markers(node, rules);
         counter(node, rules);
         double_point(node, rules);
@@ -424,10 +500,10 @@ private:
     // STRING; a floating raw type, an exponent or a scaling that is not of
     // integers FLOAT64; any other integer INT64 (UINT64 for an unsigned
     // raw type of 64 bits).
-    [[nodiscard]] tag::TagType derived(NodeId point,
-                                       const PointRules& rules) const {
-        if (reader_->text(point, "kind") == "double_point" ||
-            reader_->child(point, "enum")) {
+    [[nodiscard]] tag::TagType derived(NodeId point, const PointRules& rules,
+                                       bool in_file = true) const {
+        if (in_file && (reader_->text(point, "kind") == "double_point" ||
+                        reader_->child(point, "enum"))) {
             return tag::TagType::INT64;
         }
         switch (rules.raw_kind) {
@@ -793,6 +869,268 @@ private:
         rules.enum_codes = std::move(codes);
     }
 
+    // --- Identity, restart and health (4.8, 4.9) --------------------------
+
+public:
+    // `identify` (4.8): each check names a point, or reads an `address`
+    // whose point the framework added after the file's points.
+    void identify(std::size_t file_points) {
+        std::size_t next_address = file_points;
+        for (const NodeId item : reader_->items(device_node_, "identify")) {
+            std::optional<std::uint32_t> index;
+            if (reader_->child(item, "address")) {
+                index = static_cast<std::uint32_t>(next_address++);
+            } else if (const std::optional<NodeId> named =
+                           reader_->child(item, "point")) {
+                index = point_index(*named);
+            } else {
+                reader_->refuse(FRAMEWORK_REFUSAL_MISSING, item,
+                                "an identity check has no point or address");
+            }
+            if (!index || *index >= device_->points.size()) {
+                continue;
+            }
+            if (std::optional<IdentityCheck> check =
+                    identity_check(item, *index)) {
+                device_->identify.push_back(std::move(*check));
+            }
+        }
+    }
+
+    // `restart_indication` (4.9): `{ point, rule }`.
+    void restart() {
+        for (const NodeId item :
+             reader_->items(device_node_, "restart_indication")) {
+            const std::optional<NodeId> named = reader_->child(item, "point");
+            const std::optional<NodeId> rule_node =
+                reader_->child(item, "rule");
+            if (!named || !rule_node) {
+                reader_->refuse(
+                    FRAMEWORK_REFUSAL_MISSING, item,
+                    "a restart indication needs a point and a rule");
+                continue;
+            }
+            const std::optional<std::uint32_t> index = point_index(*named);
+            if (!index) {
+                continue;
+            }
+            const PointRules& target = device_->points[*index].rules;
+            RestartRule rule{.point = *index};
+            if (document().kind(*rule_node) == NodeKind::SCALAR) {
+                const std::string_view text = document().text(*rule_node);
+                if (text != "decreases" && text != "changes") {
+                    reader_->refuse(FRAMEWORK_REFUSAL_VALUE, *rule_node,
+                                    "a restart rule is decreases, changes or "
+                                    "{ equals }");
+                    continue;
+                }
+                rule.kind = text == "changes" ? RestartRule::Kind::CHANGES
+                                              : RestartRule::Kind::DECREASES;
+            } else if (const std::optional<NodeId> value =
+                           reader_->child(*rule_node, "equals")) {
+                const std::optional<ExpectedValue> expected =
+                    expected_of(*value, target.tag_type);
+                if (!expected) {
+                    continue;
+                }
+                rule.kind = RestartRule::Kind::EQUALS;
+                rule.value = *expected;
+            } else {
+                reader_->refuse(FRAMEWORK_REFUSAL_VALUE, *rule_node,
+                                "a restart rule is decreases, changes or "
+                                "{ equals }");
+                continue;
+            }
+            const Status valid = validate_restart_rule(
+                rule, target.tag_type, target.raw_kind == RawKind::TIME);
+            if (!valid.ok()) {
+                reader_->refuse(FRAMEWORK_REFUSAL_VALUE, *rule_node,
+                                std::string(valid.message()));
+                continue;
+            }
+            device_->restart_indication.push_back(std::move(rule));
+        }
+    }
+
+    // `health` (4.9): `{ point, good_when, applies_to, comm_fail }`, a rule
+    // on each point it applies to, with the health point a companion.
+    void health(std::size_t file_points) {
+        for (const NodeId item : reader_->items(device_node_, "health")) {
+            const std::optional<NodeId> named = reader_->child(item, "point");
+            const std::optional<std::uint32_t> index =
+                named ? point_index(*named) : std::nullopt;
+            if (!index) {
+                if (!named) {
+                    reader_->refuse(FRAMEWORK_REFUSAL_MISSING, item,
+                                    "a health rule names no point");
+                }
+                continue;
+            }
+            const std::uint32_t health_point = *index;
+            HealthRule rule;
+            rule.comm_fail = reader_->boolean(item, "comm_fail", false);
+            if (!good_when(item, rule)) {
+                continue;
+            }
+            for (std::size_t target = 0; target < file_points; ++target) {
+                if (!applies(item, device_->points[target].name)) {
+                    continue;
+                }
+                PointRules& rules = device_->points[target].rules;
+                const std::optional<std::uint8_t> companion =
+                    slot(item, rules, health_point);
+                if (!companion) {
+                    break;
+                }
+                HealthRule placed = rule;
+                placed.companion = *companion;
+                rules.health.push_back(std::move(placed));
+            }
+        }
+    }
+
+private:
+    std::optional<std::uint32_t> point_index(NodeId node) {
+        const std::string_view name = document().kind(node) == NodeKind::SCALAR
+                                          ? document().text(node)
+                                          : std::string_view();
+        const auto found = names_.find(name);
+        if (found == names_.end()) {
+            reader_->refuse(FRAMEWORK_REFUSAL_TARGET, node,
+                            "no point of the device is named \"" +
+                                std::string(name) + "\"");
+            return std::nullopt;
+        }
+        return found->second;
+    }
+
+    std::optional<IdentityCheck> identity_check(NodeId item,
+                                                std::uint32_t index) {
+        const tag::TagType type = device_->points[index].rules.tag_type;
+        IdentityCheck check;
+        check.point = index;
+        if (const std::optional<NodeId> node = reader_->child(item, "equals")) {
+            check.kind = IdentityCheck::Kind::EQUALS;
+            if (!expect_into(*node, type, check)) {
+                return std::nullopt;
+            }
+        } else if (const std::optional<NodeId> listed =
+                       reader_->child(item, "in")) {
+            check.kind = IdentityCheck::Kind::IN;
+            for (const NodeId value : document().items(*listed)) {
+                if (!expect_into(value, type, check)) {
+                    return std::nullopt;
+                }
+            }
+        } else if (const std::optional<NodeId> range =
+                       reader_->child(item, "range")) {
+            check.kind = IdentityCheck::Kind::RANGE;
+            for (const NodeId value : document().items(*range)) {
+                if (!expect_into(value, type, check)) {
+                    return std::nullopt;
+                }
+            }
+        } else if (const std::optional<std::string_view> pattern =
+                       reader_->text(item, "pattern")) {
+            check.kind = IdentityCheck::Kind::PATTERN;
+            check.pattern = std::string(*pattern);
+        }
+        const Status valid = validate_identity_check(check, type);
+        if (!valid.ok()) {
+            reader_->refuse(FRAMEWORK_REFUSAL_VALUE, item,
+                            std::string(valid.message()));
+            return std::nullopt;
+        }
+        return check;
+    }
+
+    bool expect_into(NodeId node, tag::TagType type, IdentityCheck& check) {
+        std::optional<ExpectedValue> value = expected_of(node, type);
+        if (!value) {
+            return false;
+        }
+        check.values.push_back(std::move(*value));
+        return true;
+    }
+
+    // A value a check or a rule compares with, in the point's type.
+    std::optional<ExpectedValue> expected_of(NodeId node, tag::TagType type) {
+        if (type == tag::TagType::STRING &&
+            document().kind(node) == NodeKind::SCALAR) {
+            return ExpectedValue{.type = type,
+                                 .text = std::string(document().text(node))};
+        }
+        if (type == tag::TagType::STRING) {
+            reader_->refuse(FRAMEWORK_REFUSAL_VALUE, node,
+                            "the value is not a text");
+            return std::nullopt;
+        }
+        const std::optional<TagValue> value = value_of(node, type);
+        if (!value) {
+            return std::nullopt;
+        }
+        return ExpectedValue{.type = type,
+                             .b = value->b,
+                             .i = value->i,
+                             .u = value->u,
+                             .f = value->f};
+    }
+
+    // `good_when`: a value, a list, or `{ field, equals }`.
+    bool good_when(NodeId item, HealthRule& rule) {
+        const std::optional<NodeId> node = reader_->child(item, "good_when");
+        if (!node) {
+            reader_->refuse(FRAMEWORK_REFUSAL_MISSING, item,
+                            "a health rule has no good_when");
+            return false;
+        }
+        std::optional<NodeId> values = node;
+        if (document().kind(*node) == NodeKind::MAP) {
+            if (!field(*node, rule.has_field, rule.lo, rule.hi)) {
+                return false;
+            }
+            values = reader_->child(*node, "equals");
+            if (!values) {
+                reader_->refuse(FRAMEWORK_REFUSAL_MISSING, *node,
+                                "`good_when` with a field needs `equals`");
+                return false;
+            }
+        }
+        std::vector<NodeId> listed;
+        if (document().kind(*values) == NodeKind::SEQUENCE) {
+            const std::span<const NodeId> items = document().items(*values);
+            listed.assign(items.begin(), items.end());
+        } else {
+            listed.push_back(*values);
+        }
+        for (const NodeId value : listed) {
+            const Result<std::int64_t> read = conf::to_int64(document(), value);
+            if (!read.ok()) {
+                reader_->refuse(FRAMEWORK_REFUSAL_VALUE, value,
+                                "a good_when value is not an integer");
+                return false;
+            }
+            rule.good.push_back(read.value());
+        }
+        std::sort(rule.good.begin(), rule.good.end());
+        rule.good.erase(std::unique(rule.good.begin(), rule.good.end()),
+                        rule.good.end());
+        return true;
+    }
+
+    // `applies_to`: `all`, or names and patterns (2.5).
+    [[nodiscard]] bool applies(NodeId item, std::string_view name) const {
+        const std::optional<NodeId> node = reader_->child(item, "applies_to");
+        if (!node || (document().kind(*node) == NodeKind::SCALAR &&
+                      document().text(*node) == "all")) {
+            return true;
+        }
+        return std::ranges::any_of(
+            document().items(*node), [&](NodeId pattern) {
+                return text_matches(document().text(pattern), name);
+            });
+    }
+
     static std::optional<tag::TagType> value_type_of(std::string_view text) {
         if (text == "bool") {
             return tag::TagType::BOOL;
@@ -814,7 +1152,10 @@ private:
 
     Reader* reader_;
     NodeId device_node_;
+    CompiledDevice* device_;
+    ZoneContext* zones_;
     Names names_;
+    DeviceTimeRule device_time_{};
 };
 
 }  // namespace
@@ -862,8 +1203,10 @@ void check_companion_rings(Reader& reader, std::span<const NodeId> nodes,
     }
 }
 
-void compile_device_rules(Reader& reader, NodeId node, CompiledDevice& device) {
-    RulesCompiler rules(reader, node, device);
+void compile_device_rules(Reader& reader, NodeId node, CompiledDevice& device,
+                          ZoneContext& zones) {
+    RulesCompiler rules(reader, node, device, zones);
+    rules.device_time();
     std::vector<NodeId> nodes;
     std::size_t index = 0;
     for (const NodeId point : reader.items(node, "points")) {
@@ -873,6 +1216,13 @@ void compile_device_rules(Reader& reader, NodeId node, CompiledDevice& device) {
         nodes.push_back(point);
         rules.point(point, device.points[index++]);
     }
+    const std::size_t file_points = index;
+    for (; index < device.points.size(); ++index) {
+        rules.synthesized(device.points[index]);
+    }
+    rules.identify(file_points);
+    rules.restart();
+    rules.health(file_points);
     if (!reader.ok()) {
         return;
     }

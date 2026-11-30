@@ -3873,6 +3873,38 @@ Consequences (8a-2a):
 
 Consequences (8a-2b): `compile_rules_test.cpp` on fixtures written as YAML (`compile_fixture.h`, parsed with libscada-conf's parser): the derived type in eleven cases, integer and `divide_by` scalings, the exponent and its companion, a companion that is no point (CF-644 at its line), `raw_range`, quality rules (field, map sorted, flags, `self`, no `default`), a flag a configuration cannot give, the time companion, markers with their actions, `nan`, a pattern wider than its type, invalid values by raw type, counters as written and by default, double points with `states`, of two bits by default (the identity), of a field or an integer without `states` (refused), `wo` without `states`, a code given twice (refused), enumerations inline, of the device and of the file's root `enums` (the device's first), a name in neither (refused), the corpus's `s5-valid-enums-from-file` (one table from each place), a scaling an integer type cannot take (refused at the point), each second-line refusal above, a signed raw type taking its own list of the map, a float substitute, `on_decrease: reset`, and a time taking no marker from the map. Every pinned corpus file still compiles. Mutants of the derived type (integer scaling, UINT64), `on_invalid`, the final check, the root `enums` ignored, the root before the device, and one for each fix of the review of #239 (a code given twice dropped, `states` never or always needed, a `wo` point needing `states`, the identity default, each word check, the width of `counter.limit`, `gain` with `divide_by`, rings ignored, a signed type taking the `uint` list, the key `time`, `on_invalid` read only with markers) are each killed.
 
+**Slice 8a-2b-2: the device-level rules** (configuration schemas 4.6, 4.8, 4.9; the lead's cut of 8a-2b):
+- **Where**: in the rules pass (`compile_rules.cpp`). The device's `device_time` comes before its points; `identify`, `restart_indication` and `health` come after them, and the final `validate_point_rules` check after those.
+- **Identity checks** (4.8; D-147):
+  - a check on an `address` reads a point the framework adds after the device's points, named `identify.<n>`, with no tag and in no poll group;
+  - the protocol's `configure` binds it from that address, a convention now written on `FrameProtocol::configure`;
+  - expected values are of the point's type, and each check passes `validate_identity_check`.
+- **Restart indications** (4.9): `decreases`, `changes` or `{ equals }`, each passing `validate_restart_rule`. Another word or map is refused (CF-641), never read as `decreases`.
+- **Health** (4.9):
+  - each rule is placed on every point of the file its `applies_to` names (`all` by default; names and 2.5 patterns, `text_matches`), with the health point as a companion;
+  - `good_when` is a value, a list, or `{ field, equals }`, sorted.
+- **Device time** (4.6; the zone source approved by the lead):
+  - `zone` is `utc` (the default) or `local`, `trust` `unknown` (the default) or `synced`; another word is refused (CF-641), never read as the default (as #239's review ruled for the point keys);
+  - `device_time: { zone: local, tz }` needs a zone table, which is read from the zone directory, so the compile asks a `ZoneSource` the caller gives (`CompileSource::zones`) once per name and stays pure;
+  - the `CompiledConfig` owns the tables (`zones`), so they live as long as the rules that point to them;
+  - with no source, or for a zone it cannot give, CF-641 at `tz`;
+  - the tests give a fake. 8a-3 and the check mode give the zone directory, whose files are outside input: the real source reads them only through the existing bounded reader (`zone_file.h`, PR 220, through `ZoneTable::build`), never a new one;
+  - a device's rule applies to its points and to their companions. A `device_time` given in an address is not compiled yet (the protocol's part, with #105's Modbus addresses).
+- **Still partial**: the outputs (8a-2c). `CompiledConfig::partial` stays set.
+
+Consequences (8a-2b-2): `compile_rules_test.cpp` covers:
+- identity checks on a point and on an address;
+- two address checks reading two points;
+- a reversed range (refused);
+- restart indications;
+- health on the points it applies to;
+- a local device time owned by the configuration and asked once;
+- one zone of two devices asked once;
+- an unknown zone (refused at its name);
+- `device_time` and restart words outside their sets (refused).
+
+Mutants of the zone cache, the address points' order, `applies_to`, the device time and each word check are each killed.
+
 ## D-190: The libraries of #102, and scada-tagd never links libscada-conf
 Date: 2026-11-29
 Phase / issue: 2, #102 (P2-05)
