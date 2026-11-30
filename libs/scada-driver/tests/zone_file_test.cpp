@@ -18,6 +18,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <ios>
@@ -30,9 +31,9 @@ namespace scada::driver {
 namespace {
 
 using detail::BeneathMethod;
-using detail::OPENAT2_ATTEMPTS;
 using detail::open_failure;
 using detail::open_retrying;
+using detail::OPENAT2_ATTEMPTS;
 using detail::Opened;
 using detail::read_zone_file_beneath;
 
@@ -140,30 +141,35 @@ TEST(ZoneFile, AFifoOrADirectoryIsNotAZoneFileAndNeverBlocks) {
 }
 
 // An open that fails with `error` for its first `failures` calls, then
-// gives descriptor 3; counts its calls.
-struct FlakyOpen {
-    int failures = 0;
-    int error = EAGAIN;
-    int* calls = nullptr;
+// gives descriptor 3; counts its calls in `calls`.
+class FlakyOpen {
+public:
+    FlakyOpen(int failures, int error, int& calls) noexcept
+        : failures_(failures), error_(error), calls_(&calls) {}
     Opened operator()() const noexcept {
-        ++*calls;
-        return *calls <= failures ? Opened{.descriptor = -1, .error = error}
-                                  : Opened{.descriptor = 3};
+        ++*calls_;
+        return *calls_ <= failures_ ? Opened{.descriptor = -1, .error = error_}
+                                    : Opened{.descriptor = 3};
     }
+
+private:
+    int failures_;
+    int error_;
+    int* calls_;
 };
 
 TEST(ZoneFile, ALookupInterruptedByARenameIsTriedAgain) {
     int calls = 0;
-    const Opened opened = open_retrying(
-        FlakyOpen{.failures = OPENAT2_ATTEMPTS - 1, .calls = &calls});
+    const Opened opened =
+        open_retrying(FlakyOpen(OPENAT2_ATTEMPTS - 1, EAGAIN, calls));
     EXPECT_EQ(opened.descriptor, 3);
     EXPECT_EQ(calls, OPENAT2_ATTEMPTS);
 }
 
 TEST(ZoneFile, ALookupInterruptedEveryTimeIsUnavailable) {
     int calls = 0;
-    const Opened opened = open_retrying(
-        FlakyOpen{.failures = OPENAT2_ATTEMPTS, .calls = &calls});
+    const Opened opened =
+        open_retrying(FlakyOpen(OPENAT2_ATTEMPTS, EAGAIN, calls));
     EXPECT_EQ(opened.descriptor, -1);
     EXPECT_EQ(calls, OPENAT2_ATTEMPTS);
     EXPECT_EQ(open_failure(opened.error).code(), StatusCode::UNAVAILABLE);
@@ -171,8 +177,7 @@ TEST(ZoneFile, ALookupInterruptedEveryTimeIsUnavailable) {
 
 TEST(ZoneFile, OnlyAnInterruptedLookupIsTriedAgain) {
     int calls = 0;
-    const Opened opened = open_retrying(
-        FlakyOpen{.failures = 1, .error = ENOENT, .calls = &calls});
+    const Opened opened = open_retrying(FlakyOpen(1, ENOENT, calls));
     EXPECT_EQ(opened.error, ENOENT);
     EXPECT_EQ(calls, 1);
 }
@@ -186,7 +191,7 @@ TEST(ZoneFile, AZoneBehindAParentLinkIsReadWhileFilesAreRenamed) {
     const ZoneDirectory directory;
     const std::filesystem::path one = directory.zones().parent_path() / "one";
     const std::filesystem::path two = directory.zones().parent_path() / "two";
-    { std::ofstream file(one); }
+    std::ofstream(one).close();
     std::atomic<bool> stop{false};
     std::atomic<long> renames{0};
     std::thread renamer([&] {
