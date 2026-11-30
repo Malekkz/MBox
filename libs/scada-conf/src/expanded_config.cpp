@@ -338,10 +338,10 @@ constexpr Status OTHER_VERSION(StatusCode::UNSUPPORTED,
         !non_empty(enums, NodeKind::MAP)) {
         return false;
     }
-    return !enums ||
-           std::ranges::all_of(document.entries(*enums), [&](const Entry& e) {
-               return document.kind(e.value) == NodeKind::MAP;
-           });
+    return !enums || std::ranges::all_of(
+                         document.entries(*enums), [&](const Entry& table) {
+                             return document.kind(table.value) == NodeKind::MAP;
+                         });
 }
 
 // `device_enums_complete` for every device of every channel.

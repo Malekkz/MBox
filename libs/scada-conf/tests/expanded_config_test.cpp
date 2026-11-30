@@ -1068,21 +1068,54 @@ TEST(ExpandedLoader, RefusesAnEnumNameTheDeviceLacks) {
     EXPECT_EQ(loaded.status().code(), StatusCode::DATA_CORRUPT);
 }
 
+constexpr int LARGE_CODES = 1'000;
+constexpr int LARGE_CHANNELS = 17;
+constexpr int LARGE_PER_CHANNEL = 236;  // 4,012 devices; 247 at most a channel
+
+// A Modbus channel `line<line>` of LARGE_PER_CHANNEL devices of template
+// `one`.
+std::string large_channel(int line) {
+    const std::string number = std::to_string(line);
+    std::string text = "channel:\n  name: line" + number +
+                       "\n  type: rtu\n  device: /dev/serial/by-path/"
+                       "platform-serial" +
+                       number + "\n  baud: 9600\ndevices:\n";
+    for (int unit = 1; unit <= LARGE_PER_CHANNEL; ++unit) {
+        const std::string unit_text = std::to_string(unit);
+        text += "  - { name: ps1.d";
+        text += number;
+        text += "_";
+        text += unit_text;
+        text += ", template: one, unit_id: ";
+        text += unit_text;
+        text += " }\n";
+    }
+    return text;
+}
+
+// enums.yaml with one table `big` of LARGE_CODES codes.
+std::string large_table() {
+    std::string table = "enums:\n  big:\n";
+    for (int code = 0; code < LARGE_CODES; ++code) {
+        table += "    ";
+        table += std::to_string(code);
+        table += ": s";
+        table += std::to_string(code);
+        table += "\n";
+    }
+    return table;
+}
+
 // D-192's example: about 4,000 devices whose points name one table of
 // 1,000 codes. A copy per device would be 8,000,000 nodes and fail CF-1016
 // on a tree 1.3 accepts; the process section holds the table once.
 TEST(ExpandedFiles, ManyDevicesNamingOneLargeTableStayBelowTheLimits) {
-    constexpr int CODES = 1'000;
-    constexpr int CHANNELS = 17;
-    constexpr int PER_CHANNEL = 236;  // 4,012 devices, 247 at most a channel
-    std::string table = "enums:\n  big:\n";
-    for (int code = 0; code < CODES; ++code) {
-        table +=
-            "    " + std::to_string(code) + ": s" + std::to_string(code) + "\n";
-    }
+    constexpr int CODES = LARGE_CODES;
+    constexpr int CHANNELS = LARGE_CHANNELS;
+    constexpr int PER_CHANNEL = LARGE_PER_CHANNEL;
     Files files{
         {"areas.yaml", "areas:\n  ps1: { description: Station }\n"},
-        {"enums.yaml", table},
+        {"enums.yaml", large_table()},
         {"templates/one.yaml",
          "template: one\nprotocol: modbus\npoints:\n"
          "  - { name: state, address: { table: holding, register: 1, type: "
@@ -1091,17 +1124,9 @@ TEST(ExpandedFiles, ManyDevicesNamingOneLargeTableStayBelowTheLimits) {
          std::string(SYSTEM) +
              "limits: { max_devices: 10000, max_tags: 1000000 }\n"},
     };
-    for (int c = 0; c < CHANNELS; ++c) {
-        std::string text = "channel:\n  name: line" + std::to_string(c) +
-                           "\n  type: rtu\n  device: /dev/serial/by-path/"
-                           "platform-serial" +
-                           std::to_string(c) + "\n  baud: 9600\ndevices:\n";
-        for (int u = 1; u <= PER_CHANNEL; ++u) {
-            text += "  - { name: ps1.d" + std::to_string(c) + "_" +
-                    std::to_string(u) +
-                    ", template: one, unit_id: " + std::to_string(u) + " }\n";
-        }
-        files["drivers/modbus/line" + std::to_string(c) + ".yaml"] = text;
+    for (int line = 0; line < CHANNELS; ++line) {
+        files["drivers/modbus/line" + std::to_string(line) + ".yaml"] =
+            large_channel(line);
     }
     const Expanded expanded = expanded_of(files);
     // Valid, so no CF-1016 either.
