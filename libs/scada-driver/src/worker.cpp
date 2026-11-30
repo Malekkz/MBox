@@ -305,7 +305,8 @@ void Worker::answer_orders(ChannelEngine* engine) noexcept {
                                       .point = order.point,
                                       .list = order.list,
                                       .width = order.value.width,
-                                      .read_now = read_now});
+                                      .read_now = read_now,
+                                      .written = order.value.written});
     }
 }
 

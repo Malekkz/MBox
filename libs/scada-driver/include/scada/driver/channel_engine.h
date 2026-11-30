@@ -85,6 +85,8 @@ struct EngineOrder {
     OrderList list = OrderList::VALUE;
     std::uint8_t width = 0;
     bool read_now = false;
+    // The value the device holds after the write (OrderValue::written).
+    TagValue written{};
 };
 
 // How an order ended: its result, whether a first byte of it was sent and
@@ -258,7 +260,10 @@ public:
     // on `step` sends only the next steps of the orders in progress, none
     // of another order, no read and no keep-alive, while a list waits
     // between its steps. Never undone.
-    void finish_started() noexcept { finishing_ = true; }
+    void finish_started() noexcept {
+        finishing_ = true;
+        drop_read_backs();  // the stop runs no read-back (B3)
+    }
 
     // One transaction boundary: checks staleness, applies the rules of a
     // lost connection when a close's `connect_timeout` has passed, connects
@@ -385,6 +390,32 @@ private:
     // sent (conformance test 41). The next expiry, or NEVER.
     std::int64_t expire_unconnected(std::int64_t now_ns) noexcept;
 
+    // After a write order ended with `answer` at `end_ns`, its write sent
+    // when `sent` (channel_engine_readback.cpp; 8.10, D-183): a wo target's
+    // tag shows the value written on OK, and the output's feedback on this
+    // channel is read back `settle` after `end_ns`.
+    void written_end(const EngineOrder& order, const Answer& answer, bool sent,
+                     std::int64_t end_ns) noexcept;
+    // The read-back table (the committee on 6b-3, B3): two entries per
+    // output, made at start.
+    void set_up_read_backs();
+    // Hands the read-back that is due to the scheduler, one at a time and
+    // only when no order waits or runs. The next one's due time, or NEVER.
+    std::int64_t hand_read_back(std::int64_t now_ns) noexcept;
+    // Runs the read-back of `ticket` (READ_BACK_TICKET set).
+    void run_read_back(std::uint64_t ticket) noexcept;
+    // Forgets the read-back `index`, and removes its ticket from the
+    // scheduler when it was handed: at most one is ever queued there.
+    void drop_read_back(std::size_t index) noexcept;
+    // Forgets every read-back: a lost or closed connection, the stop.
+    void drop_read_backs() noexcept;
+    // The request to send now for `request` of `device`, which reads
+    // `point`: itself, or its split form (6.3); `send` false when it, or
+    // its split form, is known ABSENT, or it has no split form.
+    [[nodiscard]] std::uint32_t request_as_now(std::uint32_t device,
+                                               std::uint32_t request,
+                                               std::uint32_t point,
+                                               bool& send) const noexcept;
     // READ_NOW (channel_engine_reads.cpp; 8.14, D-183).
     void add_read_now(const EngineOrder& order) noexcept;
     void run_read_now(std::size_t index) noexcept;
@@ -638,6 +669,23 @@ private:
     std::vector<DeliveredSample> sink_storage_;
     std::vector<std::vector<OutputWrites>> writes_;  // per device, output
     std::vector<PendingOrder> orders_;  // reserved to max_pending_writes
+    // A read-back of a write's feedback (8.10; B3): read `point` of `device`
+    // by `request` from `due_ns` on, if the device is RUNNING with `epoch`.
+    struct ReadBack {
+        std::int64_t due_ns = 0;
+        std::uint64_t epoch = 0;
+        std::uint32_t device = 0;
+        std::uint32_t point = 0;
+        std::uint32_t request = 0;
+        bool armed = false;
+        bool handed = false;  // to the scheduler, not run yet
+    };
+    // The scheduler's ticket of a read-back: this bit and its entry. The
+    // command thread's tickets count from 1 and never reach it (D-181).
+    static constexpr std::uint64_t READ_BACK_TICKET = std::uint64_t{1} << 63U;
+    // Two per output: entry `read_back_base_[device] + 2 * output + k`.
+    std::vector<ReadBack> read_backs_;
+    std::vector<std::size_t> read_back_base_;
     std::vector<std::uint64_t> ended_;  // reserved to the device count
     OrderHost* host_ = nullptr;
     std::size_t sink_count_ = 0;          // samples of the last decoded answer

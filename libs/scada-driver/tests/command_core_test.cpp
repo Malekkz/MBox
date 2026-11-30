@@ -639,6 +639,19 @@ TEST(CommandCore, AWriteReadBackAsTheDeviceHoldsItConfirmsTheReference) {
     EXPECT_EQ(rig.core.in_flight(), 1U);
 }
 
+TEST(CommandCore, ASetpointsOrderCarriesTheValueTheDeviceHolds) {
+    // 8.10, Q5: a wo target's tag shows what the device holds after the
+    // write, 55.1 for 55.06 at a gain of 0.1, not the value requested (the
+    // review of PR 225, item 3).
+    Rig rig(2);
+    rated(rig);
+    rig.core.take(0, automatic(55.06), NOW, WALL);
+    ASSERT_TRUE(rig.answer_next(true, SCADA_RESULT_OK, Reason::NONE));
+    ASSERT_NE(held_55_06(), 55.06);
+    EXPECT_EQ(rig.last_order.value.written.type, tag::TagType::FLOAT64);
+    EXPECT_EQ(rig.last_order.value.written.f, held_55_06());
+}
+
 TEST(CommandCore, AChangeAfterAConfirmedRoundedWriteIsAnOutsideChange) {
     // 55.06 confirmed by a fresh readback at 55.1; then the target is
     // updated to 40: a change from outside, so 45 is from 40 (1 s).
@@ -723,6 +736,40 @@ TEST(CommandCore, AFreshReadbackConfirmsTheWriteForALaterWriteNotExecuted) {
     rig.reads.target_reading.value.quality = SCADA_QUALITY_BAD;
     rig.core.take(0, automatic(55.15), NOW + (2 * SECOND / 100), WALL);
     expect_refused_as_invalid(rig, 3);
+}
+
+// A write that timed out after its first byte (8.10): it may have executed.
+void timed_out(Rig& rig, double value) {
+    rated(rig);
+    rig.core.take(0, automatic(value), NOW, WALL);
+    ASSERT_TRUE(
+        rig.answer_next(true, SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE));
+    rig.core.collect(NOW, WALL);
+}
+
+TEST(CommandCore, ATimedOutWriteIsConfirmedByTheNextPollsReading) {
+    // The lead's Q-d: a time-out that closed the connection has no
+    // read-back; the next poll after the reconnect, updated after the last
+    // send, is the readback. Here it shows the value held: confirmed, and
+    // 100 s later 80 is a step from the reference, not from the 55.1.
+    Rig rig(2);
+    timed_out(rig, 55.06);
+    rig.reads.target_reading =
+        updated_at(good_float(held_55_06()), NOW + (SECOND / 2));
+    rig.core.take(0, automatic(80.0), NOW + (100 * SECOND), WALL);
+    EXPECT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+}
+
+TEST(CommandCore, ATimedOutWriteNotExecutedIsResetByTheNextPollsReading) {
+    // The next poll reads 50, updated after the last send: the device did
+    // not take the 55. 45 is from 50 (1 s).
+    Rig rig(2);
+    timed_out(rig, 55.0);
+    rig.reads.target_reading = updated_at(good_float(50.0), NOW + 1);
+    rig.core.take(0, automatic(45.0), NOW + (SECOND / 10), WALL);
+    EXPECT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.core.in_flight(), 1U);
 }
 
 TEST(CommandCore, AnOldReadbackOfTheValueConfirmsNothing) {

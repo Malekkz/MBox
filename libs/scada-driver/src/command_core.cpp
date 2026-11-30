@@ -293,11 +293,18 @@ bool CommandCore::dispatch(std::size_t source,
     const std::uint32_t slot = free_.back();
     const RawValue& raw = outcome.value.raw;
     OrderChoice choice{};
+    // What a wo target's tag shows on OK (8.10; Q5): the value the device
+    // holds for a setpoint (8.4), the requested state otherwise, as the
+    // rate reference compares (S5).
+    TagValue shown = outcome.requested;
     if (output != NO_OUTPUT) {
         const CompiledOutput& written = config_->channels[target.channel]
                                             .devices[target.device]
                                             .outputs[output];
         choice = order_choice(written, outcome.requested, raw);
+        if (written.kind == OutputKind::SETPOINT) {
+            shown = outcome.value.written;
+        }
     }
     // A ticket of its own for each dispatch, never reused: an outcome ends
     // only the order it was posted for (the committee's MUST 8; D-181).
@@ -316,7 +323,8 @@ bool CommandCore::dispatch(std::size_t source,
                           .pattern = choice.pattern,
                           .number_i = raw.number_i,
                           .number_u = raw.number_u,
-                          .number_f = raw.number_f}};
+                          .number_f = raw.number_f,
+                          .written = shown}};
     if (!links_[target.channel]->admit(order)) {
         return false;
     }

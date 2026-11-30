@@ -31,6 +31,7 @@ struct PointSpec {
     // NOLINTBEGIN(readability-redundant-member-init): designated initializers may omit them (-Wmissing-field-initializers)
     std::vector<std::uint32_t> companions{};
     // NOLINTEND(readability-redundant-member-init)
+    Access access = Access::RO;  // a `wo` point is not planned (8.10)
 };
 
 struct DeviceSpec {
@@ -73,6 +74,7 @@ inline CompiledDevice make_device(const DeviceSpec& spec) {
         CompiledPoint point;
         point.name = spec.name + ".p" + std::to_string(index);
         point.poll_group = point_spec.group;
+        point.access = point_spec.access;
         point.rules.companions = point_spec.companions;
         auto point_binding = std::make_unique<TestPoint>();
         point_binding->space = point_spec.space;

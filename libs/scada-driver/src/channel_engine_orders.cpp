@@ -297,7 +297,13 @@ void ChannelEngine::after_write(StepEnd end, bool lost,
 }
 
 void ChannelEngine::run_order(const Choice& choice) noexcept {
+    // One rule for every order step, a read-back's too (the review of PR
+    // 225).
     drop_order_chains(choice);
+    if ((choice.order & READ_BACK_TICKET) != 0) {
+        run_read_back(choice.order);  // channel_engine_readback.cpp
+        return;
+    }
     const std::size_t index = find_order(choice.order);
     if (index == NOT_FOUND || host_ == nullptr) {
         (void)scheduler_.not_sent();  // not ours: nothing to send
@@ -363,8 +369,10 @@ void ChannelEngine::run_order(const Choice& choice) noexcept {
     }
     // The connection first, then the result (7.3): a requester that reads
     // the result finds the write's connection already closed.
+    const EngineOrder order = pending.order;
     const OrderEnd ended = take_order(index, verdict.answer);
     after_write(end, lost, now);
+    written_end(order, verdict.answer, ended.sent, now);
     host_->ended(ended);
 }
 

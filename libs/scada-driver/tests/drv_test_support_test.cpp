@@ -314,6 +314,48 @@ TEST(DrvTestArgs, RefusedOutputOptions) {
     EXPECT_FALSE(with("--panel-active", "2"));
 }
 
+TEST(DrvTestArgs, AWriteOnlyTargetWithFeedbackAndSettle) {
+    // 8.10 (D-183): --wo makes the target write-only and unpolled;
+    // --feedback names points of the device, at most two; --settle-ms.
+    std::string err;
+    const auto options =
+        parse({"--base-dir",  "/b",       "--channel",  "c", "tcp",        "h",
+               "1",           "--device", "d1",         "1", "--point",    "v",
+               "0",           "0",        "--point",    "f", "1",          "2",
+               "--point",     "w",        "2",          "0", "--output",   "x",
+               "setpoint",    "--wo",     "--feedback", "0", "--feedback", "1",
+               "--settle-ms", "250"},
+              err);
+    if (!options.has_value()) {
+        FAIL() << err;
+    }
+    const CompiledDevice& device = options->config.channels.at(0).devices.at(0);
+    const CompiledOutput& output = device.outputs.at(0);
+    EXPECT_EQ(device.points.at(2).access, Access::WO);
+    EXPECT_FALSE(device.points.at(2).poll_group.has_value());
+    ASSERT_EQ(output.feedback_count, 2U);
+    EXPECT_EQ(output.feedback_points[0], 0U);
+    EXPECT_EQ(output.feedback_points[1], 1U);
+    EXPECT_EQ(output.settle_ns, 250'000'000);
+}
+
+TEST(DrvTestArgs, RefusedFeedbackOptions) {
+    // A point the device does not have yet, and a third feedback point.
+    std::string err;
+    const auto with = [&](std::vector<const char*> extra) {
+        std::vector<const char*> args{
+            "--base-dir", "/b",       "--channel", "c", "tcp",     "h",
+            "1",          "--device", "d1",        "1", "--point", "v",
+            "0",          "0",        "--output",  "x", "setpoint"};
+        args.insert(args.end(), extra.begin(), extra.end());
+        return parse(args, err).has_value();
+    };
+    EXPECT_TRUE(with({"--feedback", "0"}));
+    EXPECT_FALSE(with({"--feedback", "1"}));
+    EXPECT_FALSE(
+        with({"--feedback", "0", "--feedback", "0", "--feedback", "0"}));
+}
+
 TEST(DrvTestArgs, TheWorkerLogQueueSize) {
     // Sized from the devices by default; 1 to the logger's limit (D-148).
     std::string err;

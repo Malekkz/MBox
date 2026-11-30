@@ -140,6 +140,21 @@ The command thread (D-151) runs when the configuration names sources
   were. At most one READ_NOW of a point is queued.
   It counts toward demotion but not in the run of time-outs that closes a
   connection.
+- After an OK, PARTIAL or TIMEOUT write of which something was sent, the
+  output's feedback points on the channel (at most two) are read back once
+  `settle` after the write's answer or deadline (8.10, D-183), by the
+  request a READ_NOW would send. A read-back is a read: it obeys the
+  request pacing, not the write interval, and runs only when no order
+  waits or runs, one at a time: steady writes can postpone it, and an
+  order waits behind at most one read-back. It has a table of its own, two
+  entries per output, and is dropped at a lost or closed connection, at
+  the stop and on a device that is not RUNNING with the same epoch; a
+  newer write of the output replaces it. None is armed for a disabled
+  feedback device. After a time-out that closed the connection the
+  feedback waits for its group's next poll.
+- A `wo` target's tag shows the value the device holds after an OK write,
+  UNCERTAIN with LOCAL_TIME, its source time the time of the OK. It is
+  never GOOD, and a `wo` point is never polled.
 - From a write's first byte to its answer or deadline, the stop does not
   abandon it and a close of the connection is a reset (SO_LINGER 0). At
   the stop, an order not started is answered ABORTED NOT_STARTED and never

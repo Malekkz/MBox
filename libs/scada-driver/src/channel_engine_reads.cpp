@@ -159,6 +159,23 @@ void ChannelEngine::read_failed(std::uint32_t device, const Request& sent,
     }
 }
 
+std::uint32_t ChannelEngine::request_as_now(std::uint32_t device,
+                                            std::uint32_t request,
+                                            std::uint32_t point,
+                                            bool& send) const noexcept {
+    // A plain index and a flag, not an optional: GCC's release build
+    // misreads the optional's value as uninitialized.
+    send = !scheduler_.absent_now(device, request);
+    if (!send || !scheduler_.split_now(device, request)) {
+        return request;
+    }
+    const std::optional<std::uint32_t> form =
+        split_form_of(device, request, point);
+    // No split form, or its split form was refused too.
+    send = form.has_value() && !scheduler_.absent_now(device, *form);
+    return form.value_or(request);
+}
+
 void ChannelEngine::identity_after_probe(std::uint32_t device,
                                          std::int64_t now_ns) noexcept {
     // The mode first: a device entering IDENTITY has its next cycle set by
@@ -298,17 +315,9 @@ void ChannelEngine::run_read_now(std::size_t index) noexcept {
         return;
     }
     // The request as the device takes it now (6.3).
-    // A plain index and a flag, not an optional: GCC's release build
-    // misreads the optional's value as uninitialized.
-    std::uint32_t request = pending.request;
-    bool send = !scheduler_.absent_now(device, request);
-    if (send && scheduler_.split_now(device, request)) {
-        const std::optional<std::uint32_t> form =
-            split_form_of(device, pending.request, order.point);
-        request = form.value_or(pending.request);
-        // No split form, or its split form was refused too.
-        send = form.has_value() && !scheduler_.absent_now(device, request);
-    }
+    bool send = false;
+    const std::uint32_t request =
+        request_as_now(device, pending.request, order.point, send);
     if (!host_->claim(order.ticket)) {
         // The stop took it first: nothing is sent, nothing posted.
         (void)scheduler_.not_sent();
