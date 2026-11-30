@@ -191,6 +191,22 @@ private:
     Kept target_;
 };
 
+// The milliseconds to wait from `now_ns` until `due_ns` (both monotonic),
+// rounded up so that a wake never comes before it (the committee on slice
+// 7), and at most `cap_ms`; 0 when it is due.
+[[nodiscard]] constexpr int wait_ms_until(std::int64_t due_ns,
+                                          std::int64_t now_ns,
+                                          int cap_ms) noexcept {
+    constexpr std::int64_t MILLISECOND_NS = 1'000'000;
+    if (due_ns <= now_ns) {
+        return 0;
+    }
+    const std::int64_t left = due_ns - now_ns;
+    const std::int64_t whole = left / MILLISECOND_NS;
+    const std::int64_t ms = whole + (left % MILLISECOND_NS != 0 ? 1 : 0);
+    return ms >= cap_ms ? cap_ms : static_cast<int>(ms);
+}
+
 class CommandCore {
 public:
     // `config` and every link are borrowed; one link per channel, in the

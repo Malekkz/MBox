@@ -1513,6 +1513,17 @@ TEST(CommandCoreSelect, ASelectWhileAWriteIsPendingIsBusy) {
     EXPECT_EQ(rig.last().status, SCADA_RESULT_OK);
 }
 
+TEST(CommandCoreSelect, TheWaitForATimeoutIsRoundedUpToTheMillisecond) {
+    // The committee on slice 7: never a wake before the timeout.
+    EXPECT_EQ(wait_ms_until(NOW + MILLISECOND, NOW, 1000), 1);
+    EXPECT_EQ(wait_ms_until(NOW + MILLISECOND + 1, NOW, 1000), 2);
+    EXPECT_EQ(wait_ms_until(NOW + 1, NOW, 1000), 1);
+    EXPECT_EQ(wait_ms_until(NOW, NOW, 1000), 0);
+    EXPECT_EQ(wait_ms_until(NOW - 1, NOW, 1000), 0);
+    EXPECT_EQ(wait_ms_until(NOW + (5 * SECOND), NOW, 1000), 1000);
+    EXPECT_EQ(wait_ms_until(NOW + (5 * SECOND), NOW, 50), 50);
+}
+
 TEST(CommandCoreSelect, AReloadEndsEverySelection) {
     SboRig rig;
     rig.send(SCADA_OP_SELECT, 12.5, 5);

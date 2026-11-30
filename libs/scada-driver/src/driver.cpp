@@ -74,6 +74,9 @@ constexpr std::int64_t REFUSED_LOG_PERIOD_NS = NS_PER_S;
 // the Logger's thread first drains it (PR 182 S5, D-148). Each worker's is
 // `worker_log_queue_size`.
 constexpr std::size_t MAIN_LOG_QUEUE = 1024;
+// The command thread's: a record per selection ended unasked, rate-limited
+// per output and cause (D-184).
+constexpr std::size_t COMMAND_LOG_QUEUE = 256;
 // "process paused" is logged at most this often, with the pauses since.
 constexpr std::int64_t PAUSE_LOG_PERIOD_NS = 10 * NS_PER_S;
 constexpr std::chrono::milliseconds LOG_FLUSH_LIMIT{1000};
@@ -975,6 +978,16 @@ Status Driver::Impl::make_links() noexcept {
         }
         command_ = std::make_unique<detail::CommandThread>(
             ctx_, *config_, std::move(borrowed), *clock_);
+        if (logger_ != nullptr) {
+            // The command thread's own queue: the ends of selections nobody
+            // asked for (Q6; D-184).
+            Result<std::shared_ptr<LogQueue>> command =
+                logger_->make_queue(COMMAND_LOG_QUEUE, "command");
+            if (!command.ok()) {
+                return command.status();
+            }
+            command_->set_log(std::move(command).value());
+        }
         for (std::size_t index = 0; index < links_.size(); ++index) {
             const Status opened = links_[index]->open(command_->outcome_wake());
             if (!opened.ok()) {
