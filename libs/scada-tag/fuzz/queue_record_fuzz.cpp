@@ -4,12 +4,16 @@
 // each kind; a record that passes is checked against the rules on its
 // fields again, written another way, and must survive the round trip
 // through its structure unchanged. The last 8 bytes, if any, are a time for
-// the expiry check, which must not overflow on any pair of times.
+// the expiry check, which must not overflow on any pair of times. The
+// first three words also give two queue ids and two positions, whose request
+// ids must never be 0 and must differ unless queue and position both match
+// (issue #228).
 
 #include "layout.h"
 #include "queue_region.h"
 
 #include "scada/common/panic.h"
+#include "scada/tag/tag_set.h"
 
 #include <algorithm>
 #include <array>
@@ -90,6 +94,34 @@ bool beyond(std::int64_t later, std::int64_t earlier) {
     return later > earlier + LIMIT;
 }
 
+// Panics unless the request ids of two places in CMD queues, taken from
+// `words`, are not 0, give back their queue id and position, and are equal
+// only for the same place: ids are unique across the queues of a
+// generation, and select_request_id 0 names no request.
+void check_request_ids(const RecordWords& words) {
+    constexpr unsigned QUEUE_BITS = 16;
+    const auto word = [&words](std::size_t index) {
+        return std::span(words.words)[index];
+    };
+    const std::size_t queue_a = word(0) % scada::tag::MAX_QUEUES;
+    const std::size_t queue_b =
+        (word(0) >> QUEUE_BITS) % scada::tag::MAX_QUEUES;
+    const std::uint64_t position_a = word(1) & scada::tag::MAX_REQUEST_SEQ;
+    const std::uint64_t position_b = word(2) & scada::tag::MAX_REQUEST_SEQ;
+    const std::uint64_t id_a = scada::tag::request_id_of(queue_a, position_a);
+    const std::uint64_t id_b = scada::tag::request_id_of(queue_b, position_b);
+    const auto splits = [](std::uint64_t id, std::size_t queue,
+                           std::uint64_t position) {
+        return (id >> scada::tag::REQUEST_ID_SEQ_BITS) == queue + 1U &&
+               (id & scada::tag::MAX_REQUEST_SEQ) == position;
+    };
+    if (id_a == 0 || id_b == 0 || !splits(id_a, queue_a, position_a) ||
+        !splits(id_b, queue_b, position_b) ||
+        (id_a == id_b) != (queue_a == queue_b && position_a == position_b)) {
+        scada::panic("a request id is 0 or not unique");
+    }
+}
+
 }  // namespace
 
 // NOLINTNEXTLINE(readability-identifier-naming): the name is set by libFuzzer
@@ -121,6 +153,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
                      sizeof(WriteResult))) {
         scada::panic("write result check or round trip differs");
     }
+
+    check_request_ids(words);
 
     std::int64_t now = 0;
     if (input.size() >= sizeof(now)) {

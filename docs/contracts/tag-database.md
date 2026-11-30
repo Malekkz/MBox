@@ -2,9 +2,9 @@
 
 | | |
 | --- | --- |
-| Contract version | 1.2 |
-| Layout version | 1 |
-| Status | Accepted as 1.0 at the close of phase 1 (issue #21, P1-13, D-66). 1.1 approved by the product owner on 2026-11-26 (issue #151, D-143). 1.2 approved by the product owner on 2026-11-28 (issue #89, D-171): the alive file, the age a bound judges and the wait for the clock at start; with it the retain part of 1.1 is implemented. Layout version 1 is frozen. |
+| Contract version | 2.0 |
+| Layout version | 2 |
+| Status | Accepted as 1.0 at the close of phase 1 (issue #21, P1-13, D-66). 1.1 approved by the product owner on 2026-11-26 (issue #151, D-143). 1.2 approved by the product owner on 2026-11-28 (issue #89, D-171): the alive file, the age a bound judges and the wait for the clock at start; with it the retain part of 1.1 is implemented. 2.0 approved by the product owner on 2026-11-30 (issue #228, D-198): layout version 2, a request id is never 0. Layout version 2 is frozen. |
 | Implements | Reference architecture 1.1, section 5 |
 | Owners of this contract | `scada-tagd`, `libscada-tag` |
 
@@ -12,10 +12,11 @@ This contract defines the shared-memory data plane exactly enough that two
 independent implementations would interoperate. All access goes through
 `libscada-tag`; no other code may depend on the binary layout.
 
-This is version 1.2, and layout version 1 is frozen. A later change is one
-of three levels (product owner, 2026-11-22, D-66):
+This is version 2.0, and layout version 2 is frozen. Layout version 2
+differs from 1 only in the request id encoding (section 14.2). A later
+change is one of three levels (product owner, 2026-11-22, D-66):
 
-1. Layout version (now 1). `libscada-tag` refuses to attach to a region
+1. Layout version (now 2). `libscada-tag` refuses to attach to a region
    whose layout version is not its own (section 11.2, step 1). It goes up
    when a process built to the old contract and one built to the new could
    not safely share a generation:
@@ -1082,7 +1083,7 @@ struct EventRecord {             // 256 bytes, queues of kind EVENTS
 };
 
 struct WriteRequest {            // 64 bytes, queues of kind CMD
-  uint64_t request_id;           // (queue_id << 48) | write_seq, set by the library
+  uint64_t request_id;           // ((queue_id + 1) << 48) | write_seq, set by the library
   uint32_t target_handle;
   uint8_t  operation;            // 1 DIRECT, 2 SELECT, 3 OPERATE, 4 CANCEL, 5 READ_NOW
   uint8_t  source;               // 1 AUTO, 2 OPERATOR, 3 REMOTE
@@ -1142,8 +1143,16 @@ Checks of a record, made at post (`SCADA_E_INVALID`) and when it is taken:
   9.2. The target handle is the driver's to judge.
 - Result: `status` 1 to 7.
 - When taken, the id of an event or request equals its position
-  (`seq`, or `request_id = (queue_id << 48) | position`). A `cmd` queue
-  whose `write_seq` reaches 2^48 refuses further posts with `SCADA_E_FULL`.
+  (`seq`, or `request_id = ((queue_id + 1) << 48) | position`). A `cmd`
+  queue whose `write_seq` reaches 2^48 refuses further posts with
+  `SCADA_E_FULL`.
+
+The queue id is counted from 1 in a request id (layout version 2, issue
+#228, D-198), so a request id is never 0 and `select_request_id` 0 names
+no request: an OPERATE or CANCEL can name any SELECT, the first request of
+queue 0 included. Request ids of different queues of a generation differ:
+a queue id is below 4,096 (section 14), so `queue_id + 1` fits the 16 bits
+above the position.
 
 Record ids come from the queue's `write_seq`, which lives in the region and
 survives a producer restart, so an id is never reused within a generation. Ids
@@ -1209,7 +1218,8 @@ Decision D-54 (issue #65).
   generation (section 13); how a real-time task takes requests is #116.
   A driver detaches outside its cycle.
 - Nothing is carried over: every region of the new generation is new, so
-  `write_seq`, cursors and ids start at 0 (section 9.4). The processes do
+  `write_seq`, cursors and positions start at 0, and request ids at
+  `(queue_id + 1) << 48` (section 9.4). The processes do
   their part: a driver never answers in the new generation a request it took
   in the old one; a requester clears its table of pending requests at
   detach, and reports a request that was taken (not answered ABORTED) and
@@ -2467,6 +2477,20 @@ the consumer's library answers it EXPIRED when taken (`queue_region.cpp`,
 request is never executed after its expiry, but a request one end accepts
 is refused by the other.
 
+### 14.2 What layout version 2 changes
+
+Layout version 2 (contract 2.0, issue #228, D-198) differs from layout
+version 1 only in the request id encoding: `WriteRequest.request_id` is
+`((queue_id + 1) << 48) | position`, where layout version 1 had
+`(queue_id << 48) | position` and gave the first request of queue 0 the id
+0, which `select_request_id` uses for "none". Every structure, size,
+offset, file, owner, mode, protocol step and limit of layout version 1
+holds for layout version 2, and so does everything this contract states
+"for layout version 1". It is a layout version and not a minor version
+because the consumer computes the id again when it takes a request and
+passes over one whose id is not its own (section 9.4): a consumer of one
+version would refuse every request of a producer of the other.
+
 ## 15. Conformance tests
 
 Phase 1 is accepted only when automated tests show all of these on x86-64 and
@@ -2741,6 +2765,35 @@ Smaller points where this contract adds to or narrows the reference:
 | 1.0 | 2026-11-16 | Issue #21 (P1-13, D-66). Section 16: every point settled: the gap half of the default ring capacity (0 gaps in 30,000,000 changes at the reference load, 600 s, run 43905525505), huge pages not used, the read retry limit of 64 confirmed by a second 600 s run, suspend handled by option A (report only; option B in phase 5, #109); commands after lost audit records deferred by the owner, does not block 1.0. Layout version 1 frozen. Rulings of the product owner, 2026-11-22 (D-66): later changes are of three levels, layout version, minor version with a migration note, or editorial revision, each with a change-log row (introduction); what 1.0 freezes, the reserved fields and unknown values with their place in the code, the choices that close at the freeze (the 10/22 handle split, 4 free quality-flag bits, no spare bytes in `ChangeEntry`, `scada_value` and `scada_status`), and the constants that are not frozen (14.1); a worse figure on the target board changes no layout (16). Section 17: reference 1.1 section 5 matches this contract, and reference 1.1 corrects the lines of 3.1, 4.2, 6.1, 14.4 and 17.4 that refer to it (17.4: REMOTE writes need their event record, as in 9.3; ruling of 2026-11-22, D-66); 9.3 and 16: one event record per request or per change of state for AUTO and REMOTE, deferred to phase 5 (#83); reference 10.4 remains a gap for phase 7 (#75). Issue #41 stays open as the hardware acceptance before the first release on the target board. 1.0 is cut on top of 0.24 (#96, PR #111), the last phase 1 change. Committee review of PR #115, wording to match the code: the memory orders of 6.1, 9.1 and 9.2; kept records after an owner restart (6.3, #99); per-process liveness and `SCADA_E_BUSY` (6.2, 10, 10.1, #116); `scada-tagd` and tag records of other owners (6); queue names (3); accepted risks and deployment requirements (3.3, 3.4, #117); `ProcHeader.pid` marked A (10, #118); `scada_queue_next` not RT-safe (9.5, 13, #116); tags per owner (14); what the figures of 16 settle; the differences that remain (17); a missing code fence in 13. |
 | 1.1 | 2026-11-26 | Issue #151 (P2-14, D-143), approved by the product owner on 2026-11-26. Section 2: an owner is named `<process>` or `<process>.<writer>` with a writer that is not empty, whatever the number of owners of its process (committee recommendation on #136). Section 6: SUBSTITUTED also marks a value substituted by configuration and a value the device reports as forced; a consumer tells an entry by a person by its journal record (#89, second comment). Section 12: the age bound: the owner passes the bounds to its library at attach, which restores a value older than its bound, or of unknown age, as BAD with RESTORED before the region is `ready`; `scada-tagd` takes that record as no change and keeps the value on file (#89, first comment). Section 13: `scada_retain_bound`, `scada_tag_attach_retain`, `scada_retain_status_t.bounds_unused` in place of `reserved`. Section 17: the difference from reference 5.6. The retain part (the bound in the library and the kept record in `scada-tagd`) is implemented by the pull request that closes #89; until it is merged no owner passes bounds. |
 | 1.2 | 2026-11-28 | Issue #89 (P2-14b, D-170, D-171), approved by the product owner on 2026-11-28; the committee's corrections to option C. Section 12: the age a bound judges is the downtime of the owner's process, from the alive file `.alive` that `scada-tagd` writes (its format 1, its checks, when it is written, what it carries, TRIPPED, which freezes the stamp, no stamp at a generation switch, the stamp at a stop, a failed write and one unsaved at exit); the age of the retain file decides for a moved or adopted value and when there is no usable entry; the limits of the stamp; the retain part of 1.1 is implemented. Section 3.4: at its first start in a boot `scada-tagd` waits for the clock, at most `--clock-wait-ms` (30 s, at most 60 s), and a stop ends the wait; when the wait runs out the bounded values of another boot restore BAD and stay on file; what counts as synchronised, with the `rtcsync` requirement on the time client; the deployment note on a missing time source. Section 13: `alive_unusable` and a reserved word in `scada_retain_status_t`, the judged age in `scada_tag_retain_info_t`, both 32 bytes. Section 14.1: the alive file in the table, P and the wait among the constants not frozen. Section 15: test 30. |
+| 2.0 | 2026-11-30 | Issue #228 (D-198), approved by the product owner on 2026-11-30 on the committee's rulings. Layout version 2: a request id is `((queue_id + 1) << 48) \| position`, never 0, so an OPERATE or CANCEL can name the first request of queue 0 (sections 9.4, 9.5, 14.2). The introduction and the status: version 2.0, layout version 2 frozen. Nothing else changes. |
+
+Migration, 1.2 to 2.0. A layout version: a process of layout version 1
+and one of layout version 2 cannot share a generation. A consumer computes
+the id of a request again when it takes it (`Queue::poll`, and the drain at
+attach, `Attachment::drain_file`) and passes over a request whose id is not
+its own, unanswered; under mixed builds every request would be passed over
+and seen to expire. The layout version is what keeps them apart:
+
+- The upgrade replaces, together, every service that links `libscada-tag`
+  (the library is static), with `scada-tagd`. A reboot is the clean path.
+- A library of either version refuses to attach to a region of the other
+  with `SCADA_E_LAYOUT` (conformance test 12); a service still on the old
+  build fails its start at attach and exits.
+- `scada-tagd` never reuses a generation of another layout version (11.1,
+  step 2): it builds the next generation, also on a rollback to a build of
+  layout version 1, which meets a generation of layout version 2 in the
+  same way.
+- Outputs follow their `on_shutdown` setting while the services stop
+  (reference 14.4). Like any data-plane restart, the restart has the 5 s
+  limit of reference 5.5: a writer late past it sends its `hold` outputs to
+  their safe state.
+- Retained values carry over: the retain and alive files have their own
+  format versions, which do not change, and hold no request id. Nothing on
+  disk changes. Shared memory is rebuilt.
+- A requester or driver that keeps request ids treats them as opaque and
+  only compares them; none takes a queue id out of one. Ids of a generation
+  of layout version 1 are not comparable with ids of one of layout version
+  2, as ids of any two generations are not (section 9.5).
 
 Migration, 1.1 to 1.2. None is for data: the layout version stays 1, no
 structure in shared memory, owner, mode or retain file format changes, and

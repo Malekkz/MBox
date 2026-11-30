@@ -666,6 +666,38 @@ TEST_F(Host, GenerationWithADamagedHeaderIsNotReused) {
                             "its header is not the one this tag set builds");
 }
 
+// Section 11.1, step 2, and issue #228: a generation of another layout
+// version, left by the build before an upgrade (1) or by a newer build
+// before a rollback, is never reused; the start builds the next one.
+TEST_F(Host, GenerationOfAnotherLayoutVersionIsNotReused) {
+    constexpr std::uint32_t EARLIER = 1;
+    static_assert(EARLIER < LAYOUT_VERSION);
+    std::uint64_t generation = 1;
+    { const std::unique_ptr<GenerationHost> first = started(); }
+    for (const std::uint32_t version : {EARLIER, LAYOUT_VERSION + 1}) {
+        {
+            const MappedRegion header = map_header(generation);
+            ASSERT_TRUE(header.valid());
+            shared_at<RegionHeader>(header.bytes(), 0).layout_version = version;
+        }
+        const std::unique_ptr<GenerationHost> host = started();
+        ASSERT_NE(host, nullptr) << version;
+        EXPECT_FALSE(host->reused());
+        ++generation;
+        EXPECT_EQ(host->generation(), generation);
+        EXPECT_EQ(current_target(), "gen-" + std::to_string(generation));
+        EXPECT_EQ(state_of(map_header(generation)),
+                  to_raw(GenerationState::RUNNING));
+        ASSERT_FALSE(host->notes().empty());
+        EXPECT_EQ(host->notes().front().rfind(
+                      "gen-" + std::to_string(generation - 1) +
+                          " is not reused: ",
+                      0),
+                  0U)
+            << host->notes().front();
+    }
+}
+
 TEST_F(Host, DirectoriesLeftByACrashWhileBuildingAreRemoved) {
     // A generation without header, one with a half-built header, and a
     // stale link under its temporary name. Nothing points to them.

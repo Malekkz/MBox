@@ -1164,7 +1164,9 @@ TEST_F(Queues, ARequestGetsItsIdAndPostTimeFromTheLibrary) {
                 got.posted_mono_ns <= scada::monotonic_ns());
     EXPECT_EQ(got.value, VALUE);
     ASSERT_TRUE(posts(*out, record));
-    EXPECT_TRUE(takes_request(*reader, (std::uint64_t{CMD_WEB} << 48U) | 1U));
+    // Layout version 2: the queue id is counted from 1 in the id (D-198).
+    EXPECT_TRUE(takes_request(*reader,
+                              ((std::uint64_t{CMD_WEB} + 1U) << 48U) | 1U));
 }
 
 // Conformance test 17: a request taken is never delivered again, also not

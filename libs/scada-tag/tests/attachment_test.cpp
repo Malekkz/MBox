@@ -73,7 +73,12 @@ using scada::tag::testing::UMASK_077;
 constexpr mode_t REGION_MODE = 0640;
 constexpr mode_t GENERATION_MODE = 03770;
 // A layout version this library does not have.
-constexpr std::uint32_t OTHER_LAYOUT_VERSION = 2;
+// The layout version before this build's (issue #228), and one after it: a
+// generation left by the build before an upgrade, and one left by a newer
+// build before a rollback.
+constexpr std::uint32_t EARLIER_LAYOUT_VERSION = 1;
+static_assert(EARLIER_LAYOUT_VERSION < LAYOUT_VERSION);
+constexpr std::uint32_t LATER_LAYOUT_VERSION = LAYOUT_VERSION + 1;
 // What a test leaves in a record or a string slot to see whether it stays.
 constexpr std::uint64_t KEPT_VALUE = 0x4045'0000'0000'0000U;
 constexpr std::uint32_t EVEN_SEQ = 6;
@@ -326,15 +331,31 @@ TEST_F(Attach, ACurrentThatIsNoLinkToAGenerationIsRefused) {
     EXPECT_EQ(attach("io").status().code(), StatusCode::DATA_CORRUPT);
 }
 
-TEST_F(Attach, Conformance12AHeaderOfAnotherLayoutVersionIsRefused) {
+TEST_F(Attach, Conformance12AHeaderOfAnEarlierLayoutVersionIsRefused) {
     start_host();
     {
         const MappedRegion header = map_file("header");
         shared_at<RegionHeader>(header.bytes(), 0).layout_version =
-            OTHER_LAYOUT_VERSION;
+            EARLIER_LAYOUT_VERSION;
     }
     EXPECT_EQ(attach("io").status().code(), StatusCode::UNSUPPORTED);
-    EXPECT_NE(detail().find("layout version 2"), std::string::npos) << detail();
+    EXPECT_NE(detail().find("layout version 1"), std::string::npos) << detail();
+    EXPECT_FALSE(std::filesystem::exists(generation_dir() / "proc.io"));
+}
+
+// A rollback (issue #228): a build meets the generation of a newer build.
+TEST_F(Attach, Conformance12AHeaderOfALaterLayoutVersionIsRefused) {
+    start_host();
+    {
+        const MappedRegion header = map_file("header");
+        shared_at<RegionHeader>(header.bytes(), 0).layout_version =
+            LATER_LAYOUT_VERSION;
+    }
+    EXPECT_EQ(attach("io").status().code(), StatusCode::UNSUPPORTED);
+    EXPECT_NE(detail().find("layout version " +
+                            std::to_string(LATER_LAYOUT_VERSION)),
+              std::string::npos)
+        << detail();
     EXPECT_FALSE(std::filesystem::exists(generation_dir() / "proc.io"));
 }
 

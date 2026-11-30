@@ -941,7 +941,8 @@ typedef struct {
 /* NOLINTNEXTLINE(modernize-use-using): C interface */
 typedef struct {
     uint64_t request_id;        /* set by scada_queue_post:
-                                   (queue id << 48) | position */
+                                   ((queue id + 1) << 48) | position; never
+                                   0 (layout version 2) */
     uint32_t target_handle;     /* the tag to write */
     uint8_t operation;          /* SCADA_OP_* */
     uint8_t source;             /* SCADA_SOURCE_* */

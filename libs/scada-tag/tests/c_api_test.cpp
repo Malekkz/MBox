@@ -30,7 +30,11 @@ using scada::tag::GenerationState;
 using scada::tag::testing::PROCESS_IO;
 using scada::tag::testing::QUEUE_CMD;
 
-constexpr std::uint32_t OTHER_LAYOUT_VERSION = 2;
+// A generation left by the build before layout version 2, and one left by
+// a newer build before a rollback (issue #228).
+constexpr std::uint32_t EARLIER_LAYOUT_VERSION = 1;
+constexpr std::uint32_t LATER_LAYOUT_VERSION =
+    scada::tag::LAYOUT_VERSION + 1;
 // The bit patterns of two FLOAT64 values, 42.5 and -7.25.
 constexpr std::uint64_t LEVEL_BITS = 0x4045'4000'0000'0000U;
 constexpr std::uint64_t OTHER_LEVEL_BITS = 0xC01D'0000'0000'0000U;
@@ -219,14 +223,17 @@ TEST_F(CApi, OperatingSystemErrorsComeWithErrno) {
 
 TEST_F(CApi, Conformance12AnotherLayoutVersionRefusesToAttach) {
     start_host();
-    {
-        const MappedRegion header = map_file("header");
-        scada::tag::shared_at<scada::tag::RegionHeader>(header.bytes(), 0)
-            .layout_version = OTHER_LAYOUT_VERSION;
+    for (const std::uint32_t version :
+         {EARLIER_LAYOUT_VERSION, LATER_LAYOUT_VERSION}) {
+        {
+            const MappedRegion header = map_file("header");
+            scada::tag::shared_at<scada::tag::RegionHeader>(header.bytes(), 0)
+                .layout_version = version;
+        }
+        Context none;
+        EXPECT_EQ(attach("io", none), SCADA_E_LAYOUT) << version;
+        EXPECT_EQ(none.get(), nullptr);
     }
-    Context none;
-    EXPECT_EQ(attach("io", none), SCADA_E_LAYOUT);
-    EXPECT_EQ(none.get(), nullptr);
 }
 
 TEST_F(CApi, ARetiringGenerationIsReportedEverywhere) {
@@ -591,9 +598,63 @@ TEST_F(CApi, ARequestIsPostedThroughTheCInterface) {
     scada_write_request got{};
     ASSERT_EQ(scada_queue_next(reader, &got, sizeof(got), WAIT_LIMIT_MS),
               SCADA_OK);
-    EXPECT_EQ(got.request_id, std::uint64_t{QUEUE_CMD} << 48U);
+    // Layout version 2: the queue id is counted from 1 in the id (D-198).
+    EXPECT_EQ(got.request_id, (std::uint64_t{QUEUE_CMD} + 1U) << 48U);
     EXPECT_EQ(got.operation, SCADA_OP_READ_NOW);
     EXPECT_EQ(scada_queue_ack(reader), SCADA_E_INVALID);
+    scada_queue_close(reader);
+    scada_queue_close(out);
+}
+
+// Issue #228: the first request of queue 0 is a SELECT, and an OPERATE and
+// a CANCEL can name it. With the id (queue_id << 48) | position of layout
+// version 1 its id was 0, the select_request_id that names no SELECT, and
+// both posts were refused SCADA_E_INVALID.
+TEST_F(CApi, TheFirstSelectOfQueueZeroCanBeOperatedAndCancelled) {
+    static_assert(QUEUE_CMD == 0);
+    start_host();
+    Context web;
+    Context driver;
+    ASSERT_EQ(attach("io", driver), SCADA_OK);
+    ASSERT_EQ(attach("web", web), SCADA_OK);
+    scada_queue* out = nullptr;
+    scada_queue* reader = nullptr;
+    ASSERT_EQ(scada_queue_open(web.get(), "cmd.io.web", &out), SCADA_OK);
+    ASSERT_EQ(scada_queue_open(driver.get(), "cmd.io.web", &reader), SCADA_OK);
+    constexpr std::uint32_t OPERATOR_ID = 7;
+    const auto command = [](std::uint8_t operation) {
+        scada_write_request request{};
+        request.target_handle = 1;
+        request.operation = operation;
+        request.source = SCADA_SOURCE_OPERATOR;
+        request.user_id = OPERATOR_ID;
+        if (operation != SCADA_OP_CANCEL) {
+            request.value_type = SCADA_TYPE_BOOL;
+            request.value = 1;
+        }
+        request.expiry_mono_ns =
+            scada::monotonic_ns() +
+            (std::int64_t{SCADA_REQUEST_LIFETIME_MAX_MS} *
+             NANOSECONDS_PER_MILLISECOND);
+        return request;
+    };
+    const scada_write_request select = command(SCADA_OP_SELECT);
+    ASSERT_EQ(scada_queue_post(out, &select, sizeof(select)), SCADA_OK);
+    scada_write_request got{};
+    ASSERT_EQ(scada_queue_next(reader, &got, sizeof(got), WAIT_LIMIT_MS),
+              SCADA_OK);
+    ASSERT_EQ(got.operation, SCADA_OP_SELECT);
+    const std::uint64_t selection = got.request_id;
+    EXPECT_NE(selection, 0U);
+    for (const std::uint8_t operation : {SCADA_OP_OPERATE, SCADA_OP_CANCEL}) {
+        scada_write_request naming = command(operation);
+        naming.select_request_id = selection;
+        ASSERT_EQ(scada_queue_post(out, &naming, sizeof(naming)), SCADA_OK);
+        ASSERT_EQ(scada_queue_next(reader, &got, sizeof(got), WAIT_LIMIT_MS),
+                  SCADA_OK);
+        EXPECT_EQ(got.operation, operation);
+        EXPECT_EQ(got.select_request_id, selection);
+    }
     scada_queue_close(reader);
     scada_queue_close(out);
 }
