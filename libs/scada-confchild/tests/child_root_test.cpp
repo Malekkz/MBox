@@ -6,6 +6,7 @@
 // here is nobody (65534); the lookup of `scada-check` itself is tested with
 // a fake database in check_user_test.cpp.
 
+#include "child_testing.h"
 #include "probe_support.h"
 #include "scada/common/result.h"
 #include "scada/confchild/check_user.h"
@@ -14,9 +15,11 @@
 #include <gtest/gtest.h>
 
 #include <grp.h>
+#include <linux/capability.h>
 #include <linux/prctl.h>
 #include <linux/securebits.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -104,6 +107,67 @@ TEST_F(ChildRoot, CapabilitiesKeptBySecureBitsAreRefused) {
     EXPECT_EQ(outcome.value().ending, Ending::NOT_STARTED);
     EXPECT_EQ(outcome.value().step, SetupStep::VERIFY_CAPABILITIES);
     EXPECT_TRUE(outcome.value().output.empty());
+}
+
+// The step of a child run with `faults` that refused it, or NONE if it
+// ran.
+SetupStep refused_at(const testing::Faults& faults) {
+    const Result<ChildOutcome> outcome =
+        testing::run_child_with_faults(probe({"report"}), NOBODY, faults);
+    if (!outcome.ok()) {
+        ADD_FAILURE() << outcome.status().message();
+        return SetupStep::NONE;
+    }
+    EXPECT_TRUE(outcome.value().output.empty());
+    return outcome.value().ending == Ending::NOT_STARTED ? outcome.value().step
+                                                         : SetupStep::NONE;
+}
+
+// Each step of the drop that is skipped is caught by the verification
+// before exec (13.1 step 6).
+TEST_F(ChildRoot, ASkippedStepIsCaughtByItsCheck) {
+    EXPECT_EQ(refused_at({.skip_groups = true}), SetupStep::VERIFY_GROUPS);
+    EXPECT_EQ(refused_at({.skip_gid = true}), SetupStep::VERIFY_GIDS);
+    EXPECT_EQ(refused_at({.skip_uid = true}), SetupStep::VERIFY_UIDS);
+    // Real and effective uid changed, the saved one kept.
+    EXPECT_EQ(refused_at({.keep_saved_uid = true}), SetupStep::VERIFY_UIDS);
+}
+
+// Capabilities kept across the change of uid (secure bits) and an ambient
+// set: each check stands alone behind the one before it.
+TEST_F(ChildRoot, EachCapabilityCheckStandsAlone) {
+    const auto bits =
+        static_cast<unsigned long>(issecure_mask(SECURE_NO_SETUID_FIXUP) |
+                                   issecure_mask(SECURE_KEEP_CAPS));
+    // An ambient capability needs it in the inheritable set too.
+    __user_cap_header_struct header{.version = _LINUX_CAPABILITY_VERSION_3,
+                                    .pid = 0};
+    std::array<__user_cap_data_struct, _LINUX_CAPABILITY_U32S_3> caps{};
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): syscall has no other form
+    ASSERT_EQ(::syscall(SYS_capget, &header, caps.data()), 0);
+    const std::array<__user_cap_data_struct, _LINUX_CAPABILITY_U32S_3> saved =
+        caps;
+    caps[0].inheritable |= 1U << CAP_NET_BIND_SERVICE;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): syscall has no other form
+    ASSERT_EQ(::syscall(SYS_capset, &header, caps.data()), 0);
+    // prctl has no other form.
+    // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg)
+    ASSERT_EQ(::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE,
+                      CAP_NET_BIND_SERVICE, 0, 0),
+              0);
+    ASSERT_EQ(::prctl(PR_SET_SECUREBITS, bits, 0, 0, 0), 0);
+    const SetupStep sets = refused_at({});
+    const SetupStep ambient = refused_at({.skip_capability_sets = true});
+    const SetupStep setuid_probe =
+        refused_at({.skip_capability_sets = true, .skip_ambient = true});
+    ::prctl(PR_SET_SECUREBITS, 0UL, 0, 0, 0);
+    ::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+    // NOLINTEND(cppcoreguidelines-pro-type-vararg)
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): syscall has no other form
+    ::syscall(SYS_capset, &header, saved.data());
+    EXPECT_EQ(sets, SetupStep::VERIFY_CAPABILITIES);
+    EXPECT_EQ(ambient, SetupStep::VERIFY_AMBIENT);
+    EXPECT_EQ(setuid_probe, SetupStep::VERIFY_SETUID);
 }
 
 // A root caller that asks for a test build is refused by the verification:

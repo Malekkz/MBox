@@ -12,6 +12,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <map>
@@ -32,6 +33,14 @@ inline constexpr gid_t NOBODY_GID = 65534;
 inline constexpr std::chrono::seconds TEST_WALL{10};
 inline constexpr std::size_t TEST_OUTPUT_LIMIT = std::size_t{1} << 20U;
 inline constexpr std::size_t TEST_ERROR_LIMIT = std::size_t{64} << 10U;
+// The data limit of a test's child unless it sets its own: none in a
+// sanitizer build, where only that is allowed; far above the probe's needs
+// elsewhere, an emulator's included.
+#if defined(SCADA_CONFCHILD_TEST_SANITIZER)
+inline constexpr std::uint64_t TEST_DATA_LIMIT = 0;
+#else
+inline constexpr std::uint64_t TEST_DATA_LIMIT = std::uint64_t{4} << 30U;
+#endif
 
 // `name` if it holds a `/`, else its first match in PATH.
 inline std::string absolute(const std::string& name) {
@@ -127,6 +136,7 @@ inline ChildSpec probe(const std::vector<std::string>& arguments) {
     spec.arguments.insert(spec.arguments.end(), arguments.begin(),
                           arguments.end());
     spec.limits.wall = TEST_WALL;
+    spec.limits.data_bytes = TEST_DATA_LIMIT;
     spec.output_limit = TEST_OUTPUT_LIMIT;
     spec.error_limit = TEST_ERROR_LIMIT;
     return spec;

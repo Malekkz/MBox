@@ -29,6 +29,12 @@ namespace scada::confchild {
 // descriptor 3"; the staged tree's directory for the validation child).
 inline constexpr int INPUT_FD = 3;
 
+// RLIMIT_NPROC of every child (13.1, the lead's ruling on #238): it starts
+// no process of its own, so nothing it starts can leave its process group
+// and outlive the kill with budgets of its own. As RLIMIT_NPROC counts the
+// processes of a user, children of one user must run one at a time.
+inline constexpr std::uint64_t CHILD_PROCESSES = 1;
+
 // The defaults of ChildLimits: 13.1's open files, and a short wall-clock
 // limit that a caller sets for its own work.
 inline constexpr std::uint64_t DEFAULT_OPEN_FILES = 16;
@@ -37,8 +43,10 @@ inline constexpr std::chrono::milliseconds DEFAULT_WALL{1'000};
 // The resource limits of a child, each set with its soft limit equal to its
 // hard limit, and RLIMIT_CORE 0 always (13.1 step 2).
 struct ChildLimits {
-    // RLIMIT_DATA in bytes; 0 sets none (the sanitizer builds, whose shadow
-    // memory reserves address space beyond any useful bound).
+    // RLIMIT_DATA in bytes. 0, no data limit, is accepted only in a
+    // sanitizer build, whose shadow memory reserves address space beyond
+    // any useful bound (a build setting, never a run-time choice); every
+    // other build refuses it.
     std::uint64_t data_bytes = 0;
     // RLIMIT_CPU in seconds, at least 1.
     std::uint64_t cpu_seconds = 1;
@@ -64,11 +72,12 @@ struct ChildSpec {
     // parent.
     int input = -1;
     ChildLimits limits;
-    // Standard output is kept up to this many bytes; one more ends the
-    // child (Ending::OUTPUT_OVER).
+    // Standard output is kept up to this many bytes, at least 1; one more
+    // ends the child (Ending::OUTPUT_OVER).
     std::size_t output_limit = 0;
     // Standard error is kept up to this many bytes and the rest read and
-    // dropped, for the caller's log; it is never parsed (13.1).
+    // dropped, for the caller's log; it is never parsed (13.1). What is
+    // kept is made safe to log: see ChildOutcome::errors.
     std::size_t error_limit = 0;
 };
 
@@ -86,6 +95,8 @@ enum class SetupStep : unsigned char {
     NONE,
     DESCRIPTORS,    // the standard streams, INPUT_FD, close_range (step 1)
     PROCESS_GROUP,  // setpgid
+    SIGNALS,        // the signal mask emptied, every disposition default
+    DIRECTORY,      // chdir("/")
     LIMITS,         // setrlimit (step 2)
     GROUPS,         // setgroups (step 3)
     GID,            // setgid
@@ -96,7 +107,8 @@ enum class SetupStep : unsigned char {
     VERIFY_UIDS,    // getresuid (step 6)
     VERIFY_GIDS,    // getresgid
     VERIFY_GROUPS,  // getgroups
-    VERIFY_CAPABILITIES,  // capget and the ambient set
+    VERIFY_CAPABILITIES,  // the effective and permitted sets (capget)
+    VERIFY_AMBIENT,       // the ambient set
     VERIFY_SETUID,        // setuid(0) succeeded
     EXEC,                 // execve
 };
@@ -108,7 +120,7 @@ enum class SetupStep : unsigned char {
 enum class Ending : unsigned char {
     EXITED,       // `code` is its exit status
     SIGNALED,     // `code` is the signal (SIGKILL for RLIMIT_CPU's hard end)
-    TIMED_OUT,    // killed after `limits.wall`
+    TIMED_OUT,    // killed after `limits.wall`, before or after exec
     OUTPUT_OVER,  // killed after more than `output_limit` bytes of output
     NOT_STARTED,  // a set-up step failed; `step` and `error_number` say which
 };
@@ -119,11 +131,27 @@ struct ChildOutcome {
     SetupStep step = SetupStep::NONE;
     // errno of the failed step, 0 for a check that found a wrong value.
     int error_number = 0;
+    // The child's user and system CPU time (wait4).
+    std::chrono::microseconds cpu_time{0};
     std::string output;
+    // Standard error, up to `error_limit` bytes, with every byte that is
+    // not printable ASCII written `\xHH` and a backslash `\\`: control
+    // characters and terminal escapes cannot reach a log (one line, no
+    // escape sequence).
     std::string errors;
     // True if standard error had more than `error_limit` bytes.
     bool errors_cut = false;
 };
+
+// How `outcome` ended, in words for CF-1012 (13.1; the table in the
+// library's README): "it exceeded its CPU limit of 10 s", "it tried to
+// write a file", "it ran past its wall-clock limit of 30 s", "it wrote
+// more than 1048576 bytes to its standard output", "it could not start:
+// setuid (Operation not permitted)", "it ended by signal 11", "it exited
+// with status 127". A caller reports CF-1012 for any end but exits 0, 1
+// and 2 of the program it ran, and for exit 2, never a refusal of the tree.
+[[nodiscard]] std::string describe(const ChildOutcome& outcome,
+                                   const ChildLimits& limits);
 
 // Starts `spec` as `target`, waits for it to end, and returns how it ended
 // with what it wrote. Between fork and exec the child, in this order: puts
@@ -139,8 +167,15 @@ struct ChildOutcome {
 // empty environment. The process group is killed when the child ends, at
 // the wall-clock limit, or when its output passes its limit.
 //
+// The wait for the set-up report, before exec, is bounded by the
+// wall-clock limit too: a child stuck before exec (a hung path) is killed
+// and ends TIMED_OUT. Between fork and exec the child also empties its
+// signal mask, sets every signal's disposition to default and changes to
+// `/`; its limits include RLIMIT_NPROC CHILD_PROCESSES.
+//
 // INVALID_ARGUMENT for a relative executable, a negative input other than
-// -1, or limits outside their ranges; IO_ERROR or RESOURCE_EXHAUSTED if the
+// -1, an output limit of 0, no data limit outside a sanitizer build, or
+// limits outside their ranges; IO_ERROR or RESOURCE_EXHAUSTED if the
 // pipes or the process cannot be made. A child that fails is an outcome,
 // not an error.
 [[nodiscard]] Result<ChildOutcome> run_child(const ChildSpec& spec,

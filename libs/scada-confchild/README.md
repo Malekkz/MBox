@@ -22,26 +22,58 @@ in the child takes down the child, not the caller. It links
 - `child.h`: `run_child` forks, and the child does, in this order (13.1):
   1. places /dev/null, the output pipes and the input (descriptor 3) and
      closes every other descriptor (`close_range`);
-  2. makes itself a process group;
-  3. sets RLIMIT_CORE 0, FSIZE, NOFILE, CPU and DATA (none when 0, for the
-     sanitizer builds), each soft equal to hard;
+  2. makes itself a process group, empties its signal mask, sets every
+     signal's disposition to default, and changes to `/`;
+  3. sets RLIMIT_CORE 0, NPROC 1, FSIZE, NOFILE, CPU and DATA, each soft
+     equal to hard (no data limit is accepted in a sanitizer build only, a
+     build setting; every other build refuses it);
   4. `setgroups(0)`, `setgid`, `setuid` to the check user (skipped in a test
      build);
   5. `PR_SET_PDEATHSIG` SIGKILL, then exits if `getppid` is not the parent
      that forked it;
   6. `PR_SET_NO_NEW_PRIVS`;
   7. verifies its real, effective and saved uids and gids, no supplementary
-     group, no effective, permitted or ambient capability, and that
-     `setuid(0)` fails;
+     group, no effective or permitted capability, no ambient capability, and
+     that `setuid(0)` fails, each a check of its own;
   8. `execve` with an empty environment.
   The first step that fails is reported to the parent through a
   close-on-exec pipe (`SetupStep` and errno), and nothing runs. The parent
-  reads standard output up to its limit (one byte more kills the child),
-  keeps standard error up to its limit and drops the rest, and kills the
+  waits for that report against the wall-clock limit, so a child stuck
+  before exec (a hung path) is killed too. It reads standard output up to
+  its limit (one byte more kills the child), keeps standard error up to
+  its limit with every byte that is not printable ASCII written `\xHH`
+  (no control character or terminal escape reaches a log), and kills the
   process group with SIGKILL when the child ends, at the wall-clock limit,
-  or when the output passes its limit.
+  or when the output passes its limit. It returns the child's CPU time
+  (`wait4`).
+- RLIMIT_NPROC 1: the child starts no process, so nothing it starts can
+  call `setsid`, leave the group and run on with fresh budgets. RLIMIT_NPROC
+  counts the processes of a user, so a caller runs the children of one user
+  one at a time.
+- `describe(outcome, limits)` puts how a child ended in the words of
+  CF-1012 (slice 102c-4):
+
+  | How it ended | Words |
+  | --- | --- |
+  | SIGXCPU, or a SIGKILL the parent did not send after 90 % of the CPU limit (soft = hard ends with SIGKILL; `wait4` counts by ticks) | it exceeded its CPU limit of N s |
+  | SIGXFSZ | it tried to write a file |
+  | The wall-clock limit, before or after exec | it ran past its wall-clock limit of N s |
+  | More output than its limit | it wrote more than N bytes to its standard output |
+  | A set-up step failed | it could not start: <step> (<errno text>) |
+  | Out of memory | as the program ends: a signal (SIGABRT from an uncaught `std::bad_alloc`, SIGSEGV) or an exit status |
+  | Another signal | it ended by signal N |
+  | An exit | it exited with status N |
+
+  Any end other than exit 0 or 1 of the program it ran, exit 2 and the
+  library's own 127 included, is CF-1012, "the check could not run", never
+  a refusal of the tree.
 - Between fork and exec the child makes async-signal-safe system calls
   only and allocates nothing, so a caller with threads may use it.
+- **For callers:** the parent-death signal is tied by the kernel to the
+  thread that forks, not to the process. `run_child` waits for the child
+  in that thread, so it holds while `run_child` runs; call it from a thread
+  that lives at least that long. `close_range` needs Linux 5.9 (the
+  reference's minimum is 5.16).
 - Not here: what the child runs and what its output means. Stage 7's check
   run and its output parser come with slice 102c-4, the validation child
   with 102c-5.
@@ -67,9 +99,10 @@ sudo ctest --preset root -R scada-confchild    # the drop to a real user
   nobody (65534); otherwise it runs as the caller. The data-limit checks
   are built only where a data limit can hold: not under a sanitizer, and
   not in a cross build run under qemu-user, which does not apply a guest's
-  RLIMIT_DATA (native ARM64 runs them). In the `tsan` build the probe is
-  built without ThreadSanitizer, whose runtime writes a file at start-up
-  that RLIMIT_FSIZE 0 forbids (D-202).
+  RLIMIT_DATA (native ARM64 runs them). In the sanitizer builds the probe
+  is built without sanitizers: ThreadSanitizer's runtime writes a file at
+  start-up, which RLIMIT_FSIZE 0 forbids, and LeakSanitizer's starts a
+  process at exit, which RLIMIT_NPROC 1 forbids (D-202).
 - `scada-confchild-root-test` (label `root`): the drop to nobody, with
   supplementary groups in the caller; a target of uid or gid 0 and a root
   test build refused by the verification; capabilities kept by secure bits

@@ -4,6 +4,7 @@
 // is a test build and runs as the caller.
 
 #include "scada/confchild/child.h"
+#include "child_testing.h"
 #include "probe_support.h"
 #include "scada/common/fd.h"
 #include "scada/common/result.h"
@@ -13,10 +14,14 @@
 #include <gtest/gtest.h>
 
 #include <fcntl.h>
-#include <sys/resource.h>
+#include <signal.h>  // NOLINT(modernize-deprecated-headers): POSIX signal functions are declared here, not in <csignal>
 #include <sys/types.h>
 #include <unistd.h>
+#if defined(SCADA_CONFCHILD_TEST_SANITIZER)
+#include <sys/resource.h>
+#endif
 
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -31,8 +36,10 @@
 namespace scada::confchild {
 namespace {
 
+#if defined(SCADA_CONFCHILD_TEST_SANITIZER)
 // RLIM_INFINITY, which the C library defines with a C-style cast.
 constexpr rlim_t UNLIMITED = ~rlim_t{0};
+#endif
 
 using test::probe;
 using test::report_of;
@@ -180,8 +187,12 @@ TEST(Child, WithoutAnInputDescriptorThreeIsClosed) {
 }
 
 // A sanitizer build sets no data limit (13.1).
-TEST(Child, ADataLimitOfZeroSetsNone) {
-    const ChildOutcome outcome = run(probe({"report"}));
+// No data limit is a sanitizer build's setting alone (13.1).
+#if defined(SCADA_CONFCHILD_TEST_SANITIZER)
+TEST(Child, ADataLimitOfZeroSetsNoneInASanitizerBuild) {
+    ChildSpec spec = probe({"report"});
+    spec.limits.data_bytes = 0;
+    const ChildOutcome outcome = run(spec);
     ASSERT_EQ(outcome.ending, Ending::EXITED);
     rlimit own{};
     ASSERT_EQ(::getrlimit(RLIMIT_DATA, &own), 0);
@@ -192,6 +203,14 @@ TEST(Child, ADataLimitOfZeroSetsNone) {
     EXPECT_EQ(report_of(outcome.output).at("data"),
               text(own.rlim_cur) + ":" + text(own.rlim_max));
 }
+#else
+TEST(Child, ADataLimitOfZeroIsRefused) {
+    ChildSpec spec = probe({"report"});
+    spec.limits.data_bytes = 0;
+    EXPECT_EQ(run_child(spec, test_target()).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+}
+#endif
 
 TEST(Child, AnExitStatusIsReported) {
     for (const int code : {0, 1, 2, 42}) {
@@ -211,6 +230,9 @@ TEST(Child, TheCpuLimitEndsAChildThatSpins) {
     ChildSpec spec = probe({"spin"});
     spec.limits.cpu_seconds = 1;
     const ChildOutcome outcome = run(spec);
+    EXPECT_GE(outcome.cpu_time, std::chrono::milliseconds(900));
+    EXPECT_EQ(describe(outcome, spec.limits),
+              "it exceeded its CPU limit of 1 s");
     EXPECT_EQ(outcome.ending, Ending::SIGNALED);
     // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
     EXPECT_TRUE(outcome.code == SIGXCPU || outcome.code == SIGKILL)
@@ -268,18 +290,118 @@ TEST(Child, ErrorsPastTheirLimitAreCutAndTheChildRuns) {
     EXPECT_TRUE(outcome.errors_cut);
 }
 
-// A descendant holding the output does not keep the parent waiting: the
-// group goes when the child ends.
-TEST(Child, TheGroupIsKilledWhenTheChildEnds) {
-    ChildSpec spec = probe({"orphan"});
+// RLIMIT_NPROC 1 (13.1): the child starts no process, so nothing of it
+// can leave its group and outlive run_child.
+TEST(Child, TheChildStartsNoProcess) {
+    const ChildOutcome forked = run(probe({"fork"}));
+    EXPECT_EQ(forked.ending, Ending::EXITED);
+    EXPECT_EQ(forked.output, "fork=refused\n");
+    EXPECT_EQ(report_of(run(probe({"report"})).output).at("nproc"), "1:1");
+}
+
+// The output limit kills a child that would write on: one that ignores
+// SIGPIPE stops only by the kill, well before the wall-clock limit.
+TEST(Child, TheOutputLimitKillsAChildThatIgnoresSigpipe) {
+    ChildSpec spec = probe({"flood-forever"});
     constexpr std::chrono::seconds LONG_WALL{20};
     spec.limits.wall = LONG_WALL;
     const auto start = std::chrono::steady_clock::now();
     const ChildOutcome outcome = run(spec);
-    EXPECT_EQ(outcome.ending, Ending::EXITED);
-    EXPECT_EQ(outcome.code, 0);
+    EXPECT_EQ(outcome.ending, Ending::OUTPUT_OVER);
+    EXPECT_EQ(outcome.output.size(), spec.output_limit);
     EXPECT_LT(std::chrono::steady_clock::now() - start,
               std::chrono::seconds(10));
+}
+
+// A child stuck before exec is killed at the wall-clock limit: the wait
+// for its set-up report has the deadline too.
+TEST(Child, AChildStuckBeforeExecIsKilledAtTheDeadline) {
+    ChildSpec spec = probe({"report"});
+    constexpr std::chrono::milliseconds SHORT_WALL{300};
+    spec.limits.wall = SHORT_WALL;
+    const auto start = std::chrono::steady_clock::now();
+    const Result<ChildOutcome> outcome = testing::run_child_with_faults(
+        spec, test_target(), testing::Faults{.hang_before_exec = true});
+    ASSERT_TRUE(outcome.ok());
+    EXPECT_EQ(outcome.value().ending, Ending::TIMED_OUT);
+    EXPECT_TRUE(outcome.value().output.empty());
+    EXPECT_LT(std::chrono::steady_clock::now() - start,
+              std::chrono::seconds(5));
+}
+
+// The caller's ignored and blocked signals and its directory do not reach
+// the child.
+TEST(Child, SignalsAndTheDirectoryAreReset) {
+    sigset_t block;
+    sigemptyset(&block);
+    sigaddset(&block, SIGUSR1);
+    sigset_t saved;
+    ASSERT_EQ(::pthread_sigmask(SIG_BLOCK, &block, &saved), 0);
+    struct sigaction ignore {};
+    // SIG_IGN, which the C library defines with a C-style cast: the
+    // handler whose value is 1.
+    ignore.sa_handler = std::bit_cast<sighandler_t>(std::uintptr_t{1});
+    struct sigaction old_pipe {};
+    ASSERT_EQ(::sigaction(SIGPIPE, &ignore, &old_pipe), 0);
+    const ChildOutcome outcome = run(probe({"report"}));
+    ::sigaction(SIGPIPE, &old_pipe, nullptr);
+    ::pthread_sigmask(SIG_SETMASK, &saved, nullptr);
+    ASSERT_EQ(outcome.ending, Ending::EXITED);
+    std::map<std::string, std::string> report = report_of(outcome.output);
+    EXPECT_EQ(report["blocked"], "0");
+    EXPECT_EQ(report["ignored"], "0");
+    EXPECT_EQ(report["cwd"], "/");
+}
+
+// Standard error reaches a log as one line with no control character or
+// terminal escape.
+TEST(Child, StandardErrorIsMadeSafeToLog) {
+    const ChildOutcome outcome = run(probe({"escape"}));
+    EXPECT_EQ(outcome.ending, Ending::EXITED);
+    EXPECT_EQ(outcome.errors, "\\x1b[31mred\\x0a\\x07\\\\");
+}
+
+// How a child ended, in the words of CF-1012.
+TEST(Child, EachEndingIsDescribed) {
+    constexpr std::uint64_t CPU_SECONDS = 10;
+    constexpr std::chrono::seconds WALL{30};
+    constexpr std::chrono::milliseconds NINE_TENTHS{9'000};
+    constexpr std::chrono::milliseconds UNDER_NINE_TENTHS{8'999};
+    constexpr int EXEC_FAILED = 127;
+    ChildLimits limits;
+    limits.cpu_seconds = CPU_SECONDS;
+    limits.wall = WALL;
+    ChildOutcome outcome;
+    outcome.ending = Ending::SIGNALED;
+    outcome.code = SIGXCPU;
+    EXPECT_EQ(describe(outcome, limits), "it exceeded its CPU limit of 10 s");
+    outcome.code = SIGKILL;
+    outcome.cpu_time = std::chrono::seconds(CPU_SECONDS);
+    EXPECT_EQ(describe(outcome, limits), "it exceeded its CPU limit of 10 s");
+    // Accounting by ticks can report a little less than the limit.
+    outcome.cpu_time = NINE_TENTHS;
+    EXPECT_EQ(describe(outcome, limits), "it exceeded its CPU limit of 10 s");
+    outcome.cpu_time = UNDER_NINE_TENTHS;
+    EXPECT_EQ(describe(outcome, limits), "it ended by signal 9");
+    outcome.code = SIGXFSZ;
+    EXPECT_EQ(describe(outcome, limits), "it tried to write a file");
+    outcome.code = SIGSEGV;
+    EXPECT_EQ(describe(outcome, limits), "it ended by signal 11");
+    outcome.ending = Ending::TIMED_OUT;
+    EXPECT_EQ(describe(outcome, limits),
+              "it ran past its wall-clock limit of 30 s");
+    outcome.ending = Ending::OUTPUT_OVER;
+    outcome.output = std::string(4, 'x');
+    EXPECT_EQ(describe(outcome, limits),
+              "it wrote more than 4 bytes to its standard output");
+    outcome.ending = Ending::NOT_STARTED;
+    outcome.step = SetupStep::UID;
+    outcome.error_number = EPERM;
+    EXPECT_EQ(describe(outcome, limits),
+              "it could not start: setuid (Operation not permitted)");
+    outcome.ending = Ending::EXITED;
+    outcome.code = EXEC_FAILED;
+    EXPECT_EQ(describe(outcome, limits), "it exited with status 127");
 }
 
 TEST(Child, AFailedStepIsReportedAndNothingRuns) {
@@ -342,6 +464,10 @@ TEST(Child, ASpecOutsideItsRangesIsRefused) {
     ChildSpec bad_input = probe({"report"});
     bad_input.input = -2;
     EXPECT_EQ(run_child(bad_input, test_target()).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+    ChildSpec no_output = probe({"report"});
+    no_output.output_limit = 0;
+    EXPECT_EQ(run_child(no_output, test_target()).status().code(),
               StatusCode::INVALID_ARGUMENT);
 }
 

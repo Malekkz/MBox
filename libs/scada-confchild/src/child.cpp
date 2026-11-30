@@ -1,5 +1,6 @@
 #include "scada/confchild/child.h"
 
+#include "child_testing.h"
 #include "scada/common/fd.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
@@ -10,9 +11,11 @@
 #include <linux/capability.h>
 #include <linux/prctl.h>
 #include <poll.h>
+#include <signal.h>  // NOLINT(modernize-deprecated-headers): POSIX signal functions are declared here, not in <csignal>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -26,6 +29,8 @@
 #include <cstdint>
 #include <new>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -63,6 +68,7 @@ struct Prepared {
     pid_t parent = 0;
     const ChildLimits* limits = nullptr;
     const ChildTarget* target = nullptr;
+    const testing::Faults* faults = nullptr;
 };
 
 // Writes `step` and errno to the report pipe and exits. Async-signal-safe.
@@ -136,6 +142,7 @@ void set_limits(const ChildLimits& limits) noexcept {
         !set_limit(RLIMIT_FSIZE, limits.file_bytes) ||
         !set_limit(RLIMIT_NOFILE, limits.open_files) ||
         !set_limit(RLIMIT_CPU, limits.cpu_seconds) ||
+        !set_limit(RLIMIT_NPROC, CHILD_PROCESSES) ||
         (limits.data_bytes != 0 &&
          !set_limit(RLIMIT_DATA, limits.data_bytes))) {
         fail(SetupStep::LIMITS, errno);
@@ -143,23 +150,49 @@ void set_limits(const ChildLimits& limits) noexcept {
 }
 
 // 13.1 step 3.
-void change_user(const ChildTarget& target) noexcept {
+void change_user(const ChildTarget& target,
+                 const testing::Faults& faults) noexcept {
     if (target.drop != Drop::TO_CHECK_USER) {
         return;
     }
-    if (::setgroups(0, nullptr) != 0) {
+    if (!faults.skip_groups && ::setgroups(0, nullptr) != 0) {
         fail(SetupStep::GROUPS, errno);
     }
-    if (::setgid(target.user.gid) != 0) {
+    if (!faults.skip_gid && ::setgid(target.user.gid) != 0) {
         fail(SetupStep::GID, errno);
     }
-    if (::setuid(target.user.uid) != 0) {
+    if (faults.keep_saved_uid) {
+        constexpr auto UNCHANGED = static_cast<uid_t>(-1);
+        if (::setresuid(target.user.uid, target.user.uid, UNCHANGED) != 0) {
+            fail(SetupStep::UID, errno);
+        }
+    } else if (!faults.skip_uid && ::setuid(target.user.uid) != 0) {
         fail(SetupStep::UID, errno);
     }
 }
 
-// True if any capability of the effective, permitted or ambient set is
-// held.
+// The signal mask emptied and every signal's disposition the default, so
+// that a check inherits neither a blocked nor an ignored signal of the
+// caller (SIGPIPE ignored, say). Async-signal-safe calls only.
+void reset_signals() noexcept {
+    sigset_t empty;
+    if (::sigemptyset(&empty) != 0 ||
+        ::pthread_sigmask(SIG_SETMASK, &empty, nullptr) != 0) {
+        fail(SetupStep::SIGNALS, errno);
+    }
+    // SIG_DFL is the null handler (the macro is a C-style cast).
+    struct sigaction initial {};
+    initial.sa_handler = nullptr;
+    for (int signal = 1; signal < NSIG; ++signal) {
+        // SIGKILL, SIGSTOP and the signals the C library keeps for itself
+        // refuse with EINVAL; every other must take the default.
+        if (::sigaction(signal, &initial, nullptr) != 0 && errno != EINVAL) {
+            fail(SetupStep::SIGNALS, errno);
+        }
+    }
+}
+
+// True if any capability of the effective or permitted set is held.
 [[nodiscard]] bool holds_capability() noexcept {
     __user_cap_header_struct header{.version = _LINUX_CAPABILITY_VERSION_3,
                                     .pid = 0};
@@ -168,11 +201,13 @@ void change_user(const ChildTarget& target) noexcept {
     if (::syscall(SYS_capget, &header, data.data()) != 0) {
         return true;
     }
-    for (const __user_cap_data_struct& word : data) {
-        if (word.effective != 0 || word.permitted != 0) {
-            return true;
-        }
-    }
+    return std::ranges::any_of(data, [](const __user_cap_data_struct& word) {
+        return word.effective != 0 || word.permitted != 0;
+    });
+}
+
+// True if any capability of the ambient set is held.
+[[nodiscard]] bool holds_ambient() noexcept {
     for (int capability = 0; capability <= MAX_CAPABILITY; ++capability) {
         // prctl has no other form.
         // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg)
@@ -190,7 +225,7 @@ void change_user(const ChildTarget& target) noexcept {
 }
 
 // 13.1 step 6.
-void verify(const ChildTarget& target) noexcept {
+void verify(const ChildTarget& target, const testing::Faults& faults) noexcept {
     uid_t real_uid = 0;
     uid_t effective_uid = 0;
     uid_t saved_uid = 0;
@@ -219,8 +254,11 @@ void verify(const ChildTarget& target) noexcept {
     if (target.drop == Drop::TO_CHECK_USER && ::getgroups(0, nullptr) != 0) {
         fail(SetupStep::VERIFY_GROUPS, 0);
     }
-    if (holds_capability()) {
+    if (!faults.skip_capability_sets && holds_capability()) {
         fail(SetupStep::VERIFY_CAPABILITIES, 0);
+    }
+    if (!faults.skip_ambient && holds_ambient()) {
+        fail(SetupStep::VERIFY_AMBIENT, 0);
     }
     if (::setuid(0) == 0) {
         fail(SetupStep::VERIFY_SETUID, 0);
@@ -233,8 +271,12 @@ void verify(const ChildTarget& target) noexcept {
     if (::setpgid(0, 0) != 0) {
         fail(SetupStep::PROCESS_GROUP, errno);
     }
+    reset_signals();
+    if (::chdir("/") != 0) {
+        fail(SetupStep::DIRECTORY, errno);
+    }
     set_limits(*prepared.limits);
-    change_user(*prepared.target);
+    change_user(*prepared.target, *prepared.faults);
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,misc-include-cleaner): prctl has no other form; SIGKILL is from <csignal>, which the check does not map
     if (::prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0) {
         fail(SetupStep::DEATH_SIGNAL, errno);
@@ -248,7 +290,10 @@ void verify(const ChildTarget& target) noexcept {
     if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
         fail(SetupStep::NO_NEW_PRIVS, errno);
     }
-    verify(*prepared.target);
+    verify(*prepared.target, *prepared.faults);
+    while (prepared.faults->hang_before_exec) {
+        ::pause();
+    }
     ::execve(prepared.executable, prepared.argv, prepared.envp);
     fail(SetupStep::EXEC, errno);
 }
@@ -282,10 +327,17 @@ struct Pipe {
         return {StatusCode::INVALID_ARGUMENT, "the input is invalid"};
     }
     if (limits.cpu_seconds == 0 || limits.open_files < MIN_OPEN_FILES ||
-        limits.wall.count() <= 0) {
+        limits.wall.count() <= 0 || spec.output_limit == 0) {
         return {StatusCode::INVALID_ARGUMENT,
                 "a limit of the child is out of range"};
     }
+#if !defined(SCADA_CONFCHILD_SANITIZER_BUILD)
+    // No data limit is a build setting of the sanitizer builds only (13.1).
+    if (limits.data_bytes == 0) {
+        return {StatusCode::INVALID_ARGUMENT,
+                "a child without a data limit outside a sanitizer build"};
+    }
+#endif
     for (const std::string& argument : spec.arguments) {
         if (argument.find('\0') != std::string::npos) {
             return {StatusCode::INVALID_ARGUMENT,
@@ -316,18 +368,56 @@ struct Pipe {
     return false;
 }
 
+// Reaps `pid` (wait4) and returns its user and system CPU time.
+[[nodiscard]] std::chrono::microseconds reap(pid_t pid, int& status) noexcept {
+    rusage usage{};
+    while (::wait4(pid, &status, 0, &usage) < 0 && errno == EINTR) {
+    }
+    const auto micros = [](const timeval& time) {
+        return std::chrono::seconds(time.tv_sec) +
+               std::chrono::microseconds(time.tv_usec);
+    };
+    return micros(usage.ru_utime) + micros(usage.ru_stime);
+}
+
+// `text` with every byte that is not printable ASCII as `\xHH` and a
+// backslash as `\\`, so that it is one line with no control character or
+// terminal escape.
+[[nodiscard]] std::string neutral(std::string_view text) {
+    constexpr std::string_view DIGITS = "0123456789abcdef";
+    constexpr unsigned char FIRST_PRINTABLE = 0x20;
+    constexpr unsigned char LAST_PRINTABLE = 0x7E;
+    constexpr unsigned HEX_BASE = 16;
+    std::string out;
+    out.reserve(text.size());
+    for (const char character : text) {
+        const auto byte = static_cast<unsigned char>(character);
+        if (byte == '\\') {
+            out += "\\\\";
+        } else if (byte >= FIRST_PRINTABLE && byte <= LAST_PRINTABLE) {
+            out.push_back(character);
+        } else {
+            out += "\\x";
+            out.push_back(DIGITS[byte / HEX_BASE]);
+            out.push_back(DIGITS[byte % HEX_BASE]);
+        }
+    }
+    return out;
+}
+
 // The parent's side once the child has exec'd: reads its output and waits
 // for it within the wall-clock limit.
 class Watch {
 public:
-    Watch(const ChildSpec& spec, pid_t pid, Fd pidfd, Fd out, Fd err)
+    Watch(const ChildSpec& spec, pid_t pid, Fd pidfd, Fd out, Fd err,
+          std::chrono::steady_clock::time_point deadline)
         : output_limit_(spec.output_limit),
           error_limit_(spec.error_limit),
           pid_(pid),
           pidfd_(std::move(pidfd)),
           out_(std::move(out)),
           err_(std::move(err)),
-          deadline_(std::chrono::steady_clock::now() + spec.limits.wall) {}
+          deadline_(deadline) {}
 
     [[nodiscard]] ChildOutcome run(ChildOutcome outcome) {
         bool exited = false;
@@ -366,8 +456,8 @@ public:
         // that its id cannot have been reused.
         kill_group();
         int status = 0;
-        while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
-        }
+        outcome.cpu_time = reap(pid_, status);
+        outcome.errors = neutral(outcome.errors);
         if (killed_ != Ending::EXITED) {
             outcome.ending = killed_;
             outcome.code = SIGKILL;
@@ -470,13 +560,30 @@ struct Pipes {
                  .report = std::move(report).value()};
 }
 
-// Reads the report of a failed step: the number of bytes read, 0 when the
-// pipe closed at exec.
-[[nodiscard]] ssize_t read_report(const Fd& pipe, Report& failed) {
+// Waits for the report of a failed step until `deadline`: the number of
+// bytes read, 0 when the pipe closed at exec, or -1 at the deadline (a
+// child stuck before exec) or on an error.
+[[nodiscard]] ssize_t read_report(
+    const Fd& pipe, Report& failed,
+    std::chrono::steady_clock::time_point deadline) {
     while (true) {
-        const ssize_t count = ::read(pipe.get(), &failed, sizeof failed);
-        if (count >= 0 || errno != EINTR) {
-            return count;
+        const auto left = deadline - std::chrono::steady_clock::now();
+        if (left <= std::chrono::steady_clock::duration::zero()) {
+            return -1;
+        }
+        pollfd ready{.fd = pipe.get(), .events = POLLIN, .revents = 0};
+        const auto wait_ms =
+            std::chrono::ceil<std::chrono::milliseconds>(left).count();
+        const int count = ::poll(&ready, 1, static_cast<int>(wait_ms));
+        if (count < 0 && errno != EINTR) {
+            return -1;
+        }
+        if (count <= 0) {
+            continue;
+        }
+        const ssize_t got = ::read(pipe.get(), &failed, sizeof failed);
+        if (got >= 0 || errno != EINTR) {
+            return got;
         }
     }
 }
@@ -486,13 +593,18 @@ struct Pipes {
 [[nodiscard]] ChildOutcome not_started(pid_t pid, ssize_t count,
                                        const Report& failed, bool have_pidfd) {
     // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
+    ::kill(-pid, SIGKILL);
+    // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
     ::kill(pid, SIGKILL);
     int status = 0;
-    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
     ChildOutcome outcome;
+    outcome.cpu_time = reap(pid, status);
     outcome.ending = Ending::NOT_STARTED;
-    if (count == static_cast<ssize_t>(sizeof failed)) {
+    if (count < 0) {
+        // Stuck before exec until the wall-clock limit.
+        outcome.ending = Ending::TIMED_OUT;
+        outcome.code = SIGKILL;
+    } else if (count == static_cast<ssize_t>(sizeof failed)) {
         outcome.step = static_cast<SetupStep>(failed.step);
         outcome.error_number = failed.error_number;
     } else if (have_pidfd) {
@@ -501,8 +613,9 @@ struct Pipes {
     return outcome;
 }
 
-[[nodiscard]] Result<ChildOutcome> run_unguarded(const ChildSpec& spec,
-                                                 const ChildTarget& target) {
+[[nodiscard]] Result<ChildOutcome> run_unguarded(
+    const ChildSpec& spec, const ChildTarget& target,
+    const testing::Faults& faults) {
     if (const Status status = check_spec(spec); !status.ok()) {
         return status;
     }
@@ -527,7 +640,9 @@ struct Pipes {
                             .report_fd = made.report.write_end.get(),
                             .parent = ::getpid(),
                             .limits = &spec.limits,
-                            .target = &target};
+                            .target = &target,
+                            .faults = &faults};
+    const auto deadline = std::chrono::steady_clock::now() + spec.limits.wall;
     const pid_t pid = ::fork();
     if (pid < 0) {
         return Status(errno == EAGAIN || errno == ENOMEM
@@ -547,15 +662,16 @@ struct Pipes {
     made.report.write_end.reset();
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): syscall has no other form
     Fd pidfd(static_cast<int>(::syscall(SYS_pidfd_open, pid, 0U)));
-    // The report pipe closes at exec, or carries the failed step: the steps
-    // before exec make system calls only, so this read is short.
+    // The report pipe closes at exec, or carries the failed step. The steps
+    // before exec make system calls only, but exec itself can hang on a
+    // path, so the wait has the wall-clock limit too.
     Report failed;
-    const ssize_t count = read_report(made.report.read_end, failed);
+    const ssize_t count = read_report(made.report.read_end, failed, deadline);
     if (count != 0 || !pidfd.valid()) {
         return not_started(pid, count, failed, pidfd.valid());
     }
     Watch watch(spec, pid, std::move(pidfd), std::move(made.out.read_end),
-                std::move(made.err.read_end));
+                std::move(made.err.read_end), deadline);
     return watch.run(ChildOutcome{});
 }
 
@@ -567,6 +683,10 @@ const char* to_string(SetupStep step) noexcept {
             return "none";
         case SetupStep::PROCESS_GROUP:
             return "setpgid";
+        case SetupStep::SIGNALS:
+            return "signals";
+        case SetupStep::DIRECTORY:
+            return "chdir";
         case SetupStep::DESCRIPTORS:
             return "descriptors";
         case SetupStep::LIMITS:
@@ -591,6 +711,8 @@ const char* to_string(SetupStep step) noexcept {
             return "verify groups";
         case SetupStep::VERIFY_CAPABILITIES:
             return "verify capabilities";
+        case SetupStep::VERIFY_AMBIENT:
+            return "verify ambient capabilities";
         case SetupStep::VERIFY_SETUID:
             return "verify setuid";
         case SetupStep::EXEC:
@@ -599,14 +721,75 @@ const char* to_string(SetupStep step) noexcept {
     return "unknown";
 }
 
+std::string describe(const ChildOutcome& outcome, const ChildLimits& limits) {
+    const auto seconds = [](auto duration) {
+        return std::to_string(
+                   std::chrono::duration_cast<std::chrono::seconds>(duration)
+                       .count()) +
+               " s";
+    };
+    switch (outcome.ending) {
+        case Ending::NOT_STARTED:
+            return std::string("it could not start: ") +
+                   to_string(outcome.step) +
+                   (outcome.error_number != 0
+                        ? " (" +
+                              std::generic_category().message(
+                                  outcome.error_number) +
+                              ")"
+                        : std::string());
+        case Ending::TIMED_OUT:
+            return "it ran past its wall-clock limit of " +
+                   seconds(limits.wall);
+        case Ending::OUTPUT_OVER:
+            return "it wrote more than " +
+                   std::to_string(outcome.output.size()) +
+                   " bytes to its standard output";
+        case Ending::SIGNALED:
+            break;
+        case Ending::EXITED:
+            return "it exited with status " + std::to_string(outcome.code);
+    }
+    const std::chrono::seconds cpu_limit(limits.cpu_seconds);
+    // With its soft limit equal to its hard one, RLIMIT_CPU ends a child
+    // with SIGKILL, and the CPU time `wait4` reports can fall a little
+    // short of the limit (accounting is by ticks): a SIGKILL the parent did
+    // not send, after 90 % of the limit, is the CPU limit's.
+    constexpr int TENTHS = 10;
+    constexpr int NINE_TENTHS = 9;
+    const bool near_cpu_limit =
+        outcome.cpu_time * TENTHS >= cpu_limit * NINE_TENTHS;
+    // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
+    if (outcome.code == SIGXCPU ||
+        // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
+        (outcome.code == SIGKILL && near_cpu_limit)) {
+        return "it exceeded its CPU limit of " + seconds(cpu_limit);
+    }
+    // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
+    if (outcome.code == SIGXFSZ) {
+        return {"it tried to write a file"};
+    }
+    return "it ended by signal " + std::to_string(outcome.code);
+}
+
 Result<ChildOutcome> run_child(const ChildSpec& spec,
                                const ChildTarget& target) {
+    return testing::run_child_with_faults(spec, target, testing::Faults{});
+}
+
+namespace testing {
+
+Result<ChildOutcome> run_child_with_faults(const ChildSpec& spec,
+                                           const ChildTarget& target,
+                                           const Faults& faults) {
     try {
-        return run_unguarded(spec, target);
+        return run_unguarded(spec, target, faults);
     } catch (const std::bad_alloc&) {
         return Status(StatusCode::RESOURCE_EXHAUSTED,
                       "no memory to run the child");
     }
 }
+
+}  // namespace testing
 
 }  // namespace scada::confchild

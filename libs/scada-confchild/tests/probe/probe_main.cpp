@@ -13,22 +13,28 @@
 //   allocate          allocates and touches memory until it fails; exits 3
 //   flood <n>         writes n bytes to standard output
 //   flood-errors <n>  writes n bytes to standard error
-//   orphan            starts a grandchild that holds standard output and
-//                     waits, then exits 0
+//   fork              tries to start a process; prints `fork=ok` or
+//                     `fork=refused`, exits 0
+//   flood-forever     ignores SIGPIPE and writes to standard output until
+//                     it is killed
+//   escape            writes control characters and a terminal escape to
+//                     standard error
 
 #include <fcntl.h>
 #include <linux/capability.h>
 #include <linux/prctl.h>
 #include <poll.h>
+#include <signal.h>  // NOLINT(modernize-deprecated-headers): POSIX signal functions are declared here, not in <csignal>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
-#include <sys/types.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -159,6 +165,40 @@ std::size_t variables(char** environment) {
     return count;
 }
 
+// How many signals are blocked.
+int blocked_signals() {
+    sigset_t mask;
+    if (::sigemptyset(&mask) != 0 ||
+        ::pthread_sigmask(SIG_BLOCK, nullptr, &mask) != 0) {
+        return -1;
+    }
+    int count = 0;
+    for (int signal = 1; signal < NSIG; ++signal) {
+        count += sigismember(&mask, signal) == 1 ? 1 : 0;
+    }
+    return count;
+}
+
+// SIG_IGN, which the C library defines with a C-style cast: the handler
+// whose value is 1.
+sighandler_t ignore_handler() {
+    return std::bit_cast<sighandler_t>(std::uintptr_t{1});
+}
+
+// How many signals are ignored: those whose disposition is not the
+// default, as exec keeps only SIG_IGN of a caller's dispositions.
+int ignored_signals() {
+    int count = 0;
+    for (int signal = 1; signal < NSIG; ++signal) {
+        struct sigaction current {};
+        if (::sigaction(signal, nullptr, &current) == 0 &&
+            current.sa_handler != nullptr) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 int report(char** environment) {
     uid_t ruid = 0;
     uid_t euid = 0;
@@ -193,7 +233,11 @@ int report(char** environment) {
               << "group_leader=" << (::getpgrp() == ::getpid() ? 1 : 0) << "\n"
               << "input=" << input() << "\n"
               << "raise_data=" << (raise_ok ? "ok" : "refused") << "\n"
-              << "setuid0=" << (setuid_ok ? "ok" : "refused") << "\n";
+              << "setuid0=" << (setuid_ok ? "ok" : "refused") << "\n"
+              << "nproc=" << limit_text(RLIMIT_NPROC) << "\n"
+              << "blocked=" << blocked_signals() << "\n"
+              << "ignored=" << ignored_signals() << "\n"
+              << "cwd=" << std::filesystem::current_path().string() << "\n";
     std::cout.flush();
     return 0;
 }
@@ -268,10 +312,30 @@ int main(int argc, char** argv, char** environment) {
         write_all(STDERR_FILENO, number(value));
         return 0;
     }
-    if (mode == "orphan") {
-        if (::fork() == 0) {
-            wait_forever();
+    if (mode == "fork") {
+        const pid_t child = ::fork();
+        if (child == 0) {
+            ::_exit(0);
         }
+        std::cout << "fork=" << (child < 0 ? "refused" : "ok") << "\n";
+        return 0;
+    }
+    if (mode == "flood-forever") {
+        struct sigaction ignore {};
+        ignore.sa_handler = ignore_handler();
+        if (::sigaction(SIGPIPE, &ignore, nullptr) != 0) {
+            return BAD_USE;
+        }
+        const std::string block(BLOCK, 'x');
+        while (true) {
+            [[maybe_unused]] const ssize_t written =
+                ::write(STDOUT_FILENO, block.data(), block.size());
+        }
+    }
+    if (mode == "escape") {
+        constexpr std::string_view TEXT = "\x1b[31mred\n\x07\\";
+        [[maybe_unused]] const ssize_t written =
+            ::write(STDERR_FILENO, TEXT.data(), TEXT.size());
         return 0;
     }
     return BAD_USE;
