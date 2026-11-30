@@ -289,10 +289,10 @@ one of them outside its form; memory it cannot have is `RESOURCE_EXHAUSTED`, and
 leaves it. `read_expanded_file` is the one read path of a driver: a
 regular file open on a descriptor, its size checked before it is read. A tree that 1.3
 accepts never passes the depth limit (the schemas bound a point to 12
-levels), nor the node limit unless its devices name large tables of
-enums.yaml, which are copied into each device that names one (13.3): a node
-is a node of the configuration, from the expanded tree (at most 4,000,000),
-an outputs file (at most 4,000,000 with the tree) or such a copy. A file
+levels), nor the node limit: a node is a node of the configuration, from the
+expanded tree (at most 4,000,000), or from an outputs file or enums.yaml
+(at most 4,000,000 with the rest of the tree), each at most once, as the
+tables of enums.yaml a process names are one section of its file (13.3). A file
 over the node or size limit (64 MiB) is CF-1016 at validation.
 Memory of the loader at the limits (`ctest --preset perf -R
 expanded-loader`, x86-64, release flags): see D-192.

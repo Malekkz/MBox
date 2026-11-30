@@ -135,8 +135,8 @@ public:
         return builder_.begin_sequence(*where).ok();
     }
 
-    // As above, for a collection of the tree that its own nodes follow:
-    // its type and instance are noted as `copy` notes them.
+    // As above, for a map of the tree that its own nodes follow: its type
+    // and instance are noted as `copy` notes them.
     [[nodiscard]] bool begin_map(const Document& document,
                                  const ScalarTypes& types, NodeId node,
                                  bool expanded) {
@@ -146,17 +146,6 @@ public:
         }
         note(document, types, node, expanded);
         return builder_.begin_map(*where).ok();
-    }
-
-    [[nodiscard]] bool begin_sequence(const Document& document,
-                                      const ScalarTypes& types, NodeId node,
-                                      bool expanded) {
-        const std::optional<SourcePosition> where = position(document, node);
-        if (!where) {
-            return false;
-        }
-        note(document, types, node, expanded);
-        return builder_.begin_sequence(*where).ok();
     }
 
     [[nodiscard]] bool end_map() { return builder_.end_map().ok(); }
@@ -493,14 +482,30 @@ void named_enums(const Document& document, NodeId device,
     }
 }
 
-// Copies the entries of the map `map` of the expanded tree into the map
-// being copied.
-[[nodiscard]] bool copy_entries(Copier& copier, const Document& document,
-                                const ScalarTypes& types, NodeId map) {
-    for (const Entry& entry : document.entries(map)) {
-        if (!copier.copy_key(document, types, entry.key, true) ||
-            !copier.copy(document, types, entry.value, true)) {
-            return false;
+// The tables of enums.yaml that the points of `channel`'s devices name and
+// their device's own `enums` lacks (5.5: a name resolves in the device's
+// `enums` first, then in enums.yaml), into `names`. False for a name in
+// neither place, which validation refuses (CF-310).
+[[nodiscard]] bool process_enums(const Document& document, NodeId channel,
+                                 const EnumTables& tables,
+                                 std::set<std::string, std::less<>>& names) {
+    const std::optional<NodeId> devices = document.find(channel, "devices");
+    if (!devices || document.kind(*devices) != NodeKind::SEQUENCE) {
+        return true;
+    }
+    for (const NodeId device : document.items(*devices)) {
+        std::set<std::string, std::less<>> named;
+        named_enums(document, device, named);
+        const std::optional<NodeId> own = document.find(device, "enums");
+        for (const std::string& name : named) {
+            if (own && document.kind(*own) == NodeKind::MAP &&
+                document.find(*own, name)) {
+                continue;
+            }
+            if (!tables.contains(name)) {
+                return false;
+            }
+            names.insert(name);
         }
     }
     return true;
@@ -524,96 +529,19 @@ void named_enums(const Document& document, NodeId device,
     return true;
 }
 
-// A device, its points' enumerations made its own (13.3): each table of
-// enums.yaml that a point names and the device's `enums` lacks is added to
-// the device's `enums`, which is made if it has none, so that a driver finds
-// every enumeration in its own file. Fails for a name in neither place,
-// which validation refuses (CF-310).
-[[nodiscard]] bool copy_device(Copier& copier, const ExpandedTree& tree,
-                               NodeId device, const EnumTables& tables) {
-    const Document& document = tree.document;
-    std::set<std::string, std::less<>> needed;
-    named_enums(document, device, needed);
-    const std::optional<NodeId> own = document.find(device, "enums");
-    if (own && document.kind(*own) == NodeKind::MAP) {
-        for (const Entry& entry : document.entries(*own)) {
-            needed.erase(std::string(document.text(entry.key)));
-        }
-    }
-    for (const std::string& name : needed) {
-        if (!tables.contains(name)) {
-            return false;
-        }
-    }
-    if (!copier.begin_map(document, tree.types, device, true)) {
-        return false;
-    }
-    bool added = needed.empty();
-    for (const Entry& entry : document.entries(device)) {
-        if (!copier.copy_key(document, tree.types, entry.key, true)) {
-            return false;
-        }
-        const bool tables_here = document.text(entry.key) == "enums" &&
-                                 document.kind(entry.value) == NodeKind::MAP;
-        if (!tables_here) {
-            if (!copier.copy(document, tree.types, entry.value, true)) {
-                return false;
-            }
-            continue;
-        }
-        if (!copier.begin_map(document, tree.types, entry.value, true) ||
-            !copy_entries(copier, document, tree.types, entry.value) ||
-            !copy_tables(copier, needed, tables) || !copier.end_map()) {
-            return false;
-        }
-        added = true;
-    }
-    if (!added) {
-        // No `enums` of its own: the key and map of enums.yaml stand for it.
-        const EnumTable& first = tables.find(*needed.begin())->second;
-        const CheckedFile& file = *first.file;
-        if (!copier.copy_key(*file.document, *file.types, first.enums.key,
-                             false) ||
-            !copier.begin_map(*file.document, *file.types, first.enums.value,
-                              false) ||
-            !copy_tables(copier, needed, tables) || !copier.end_map()) {
-            return false;
-        }
-    }
-    return copier.end_map();
-}
-
-// A channel, each of its devices by `copy_device`.
-[[nodiscard]] bool copy_channel(Copier& copier, const ExpandedTree& tree,
-                                NodeId channel, const EnumTables& tables) {
-    const Document& document = tree.document;
-    if (!copier.begin_map(document, tree.types, channel, true)) {
-        return false;
-    }
-    for (const Entry& entry : document.entries(channel)) {
-        if (!copier.copy_key(document, tree.types, entry.key, true)) {
-            return false;
-        }
-        if (document.text(entry.key) != "devices" ||
-            document.kind(entry.value) != NodeKind::SEQUENCE) {
-            if (!copier.copy(document, tree.types, entry.value, true)) {
-                return false;
-            }
-            continue;
-        }
-        if (!copier.begin_sequence(document, tree.types, entry.value, true)) {
-            return false;
-        }
-        for (const NodeId device : document.items(entry.value)) {
-            if (!copy_device(copier, tree, device, tables)) {
-                return false;
-            }
-        }
-        if (!copier.end_sequence()) {
-            return false;
-        }
-    }
-    return copier.end_map();
+// The process's section of enumerations (13.3): the root's `enums`, each
+// table of `names` once, in byte order, with the key and map of enums.yaml's
+// root `enums` standing for the section.
+[[nodiscard]] bool copy_process_enums(
+    Copier& copier, const std::set<std::string, std::less<>>& names,
+    const EnumTables& tables) {
+    const EnumTable& first = tables.find(*names.begin())->second;
+    const CheckedFile& file = *first.file;
+    return copier.copy_key(*file.document, *file.types, first.enums.key,
+                           false) &&
+           copier.begin_map(*file.document, *file.types, first.enums.value,
+                            false) &&
+           copy_tables(copier, names, tables) && copier.end_map();
 }
 
 // The outputs of the process, each with its fail-safe actions and its
@@ -671,9 +599,11 @@ Result<ExpandedConfig> build_one(const ExpandedTree& tree,
         return COPY_FAILED;
     }
     const Reader reader(document);
+    std::set<std::string, std::less<>> enums;
     for (const NodeId channel : document.items(channels->value)) {
         if (reader.text_of(channel, "protocol") == protocol &&
-            !copy_channel(copier, tree, channel, *parts.enums)) {
+            (!copier.copy(document, tree.types, channel, true) ||
+             !process_enums(document, channel, *parts.enums, enums))) {
             return COPY_FAILED;
         }
     }
@@ -686,6 +616,9 @@ Result<ExpandedConfig> build_one(const ExpandedTree& tree,
             copy_outputs(copier, outputs, parts, fail_safe, authority);
         !status.ok()) {
         return status;
+    }
+    if (!enums.empty() && !copy_process_enums(copier, enums, *parts.enums)) {
+        return COPY_FAILED;
     }
     if (!copier.end_map()) {
         return COPY_FAILED;

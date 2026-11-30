@@ -271,14 +271,22 @@ constexpr Status OTHER_VERSION(StatusCode::UNSUPPORTED,
     return true;
 }
 
+// True if the map `map` holds the key `name`.
+[[nodiscard]] bool map_has(const Document& document, std::optional<NodeId> map,
+                           std::string_view name) {
+    return map && document.kind(*map) == NodeKind::MAP &&
+           document.find(*map, name).has_value();
+}
+
 // True if `device` names by a scalar `enum`, anywhere below it, only tables
-// of its own `enums` (13.3: the file is self-contained for enumerations).
+// of its own `enums` or of the process's section `process` (13.3: the file
+// is self-contained for enumerations; 5.5: the device's first).
 [[nodiscard]] bool device_enums_complete(const Document& document,
-                                         NodeId device) {
+                                         NodeId device,
+                                         std::optional<NodeId> process) {
     const std::optional<NodeId> own = document.find(device, "enums");
     const auto has = [&](std::string_view name) {
-        return own && document.kind(*own) == NodeKind::MAP &&
-               document.find(*own, name).has_value();
+        return map_has(document, own, name) || map_has(document, process, name);
     };
     std::vector<NodeId> stack{device};
     while (!stack.empty()) {
@@ -308,9 +316,39 @@ constexpr Status OTHER_VERSION(StatusCode::UNSUPPORTED,
     return true;
 }
 
+// The root of an expanded file (13.3): `channels`, then `outputs` with at
+// least one item if any, then `enums`, a map of at least one table, if any.
+[[nodiscard]] bool valid_root(const Document& document) {
+    const NodeId root = document.root();
+    if (document.kind(root) != NodeKind::MAP) {
+        return false;
+    }
+    const std::optional<NodeId> channels = document.find(root, "channels");
+    const std::optional<NodeId> outputs = document.find(root, "outputs");
+    const std::optional<NodeId> enums = document.find(root, "enums");
+    const std::size_t keys =
+        std::size_t{1} + (outputs ? 1U : 0U) + (enums ? 1U : 0U);
+    const auto non_empty = [&](std::optional<NodeId> node, NodeKind kind) {
+        return !node || (document.kind(*node) == kind &&
+                         document.entry_count(*node) != 0);
+    };
+    if (!channels || document.kind(*channels) != NodeKind::SEQUENCE ||
+        document.entry_count(root) != keys ||
+        !non_empty(outputs, NodeKind::SEQUENCE) ||
+        !non_empty(enums, NodeKind::MAP)) {
+        return false;
+    }
+    return !enums ||
+           std::ranges::all_of(document.entries(*enums), [&](const Entry& e) {
+               return document.kind(e.value) == NodeKind::MAP;
+           });
+}
+
 // `device_enums_complete` for every device of every channel.
-[[nodiscard]] bool enums_complete(const Document& document,
-                                  std::optional<NodeId> channels) {
+[[nodiscard]] bool enums_complete(const Document& document) {
+    const NodeId root = document.root();
+    const std::optional<NodeId> channels = document.find(root, "channels");
+    const std::optional<NodeId> process = document.find(root, "enums");
     if (!channels || document.kind(*channels) != NodeKind::SEQUENCE) {
         return true;
     }
@@ -324,7 +362,7 @@ constexpr Status OTHER_VERSION(StatusCode::UNSUPPORTED,
         }
         for (const NodeId device : document.items(*devices)) {
             if (document.kind(device) == NodeKind::MAP &&
-                !device_enums_complete(document, device)) {
+                !device_enums_complete(document, device, process)) {
                 return false;
             }
         }
@@ -589,20 +627,15 @@ private:
                 return false;
             }
         }
-        if (document_->kind(document_->root()) != NodeKind::MAP) {
+        if (!valid_root(*document_)) {
             return false;
         }
         const std::optional<NodeId> outputs =
             document_->find(document_->root(), "outputs");
-        if (outputs && (document_->kind(*outputs) != NodeKind::SEQUENCE ||
-                        document_->entry_count(*outputs) == 0)) {
-            return false;
-        }
         return pairs_with_outputs(*document_, outputs, config().fail_safe) &&
                authority_pairs_with_outputs(*document_, outputs,
                                             config().authority) &&
-               enums_complete(*document_,
-                              document_->find(document_->root(), "channels"));
+               enums_complete(*document_);
     }
 
     void write_counts() {
@@ -1563,14 +1596,9 @@ private:
         if (document.kind(root) != NodeKind::MAP) {
             return reason("the root is not a map");
         }
-        const std::optional<NodeId> channels = document.find(root, "channels");
         const std::optional<NodeId> outputs = document.find(root, "outputs");
-        const std::size_t keys = 1 + (outputs ? 1 : 0);
-        if (!channels || document.kind(*channels) != NodeKind::SEQUENCE ||
-            document.entry_count(root) != keys ||
-            (outputs && (document.kind(*outputs) != NodeKind::SEQUENCE ||
-                         document.entry_count(*outputs) == 0))) {
-            return reason("the root is not channels and outputs");
+        if (!valid_root(document)) {
+            return reason("the root is not channels, outputs and enums");
         }
         if (!pairs_with_outputs(document, outputs, config_.fail_safe)) {
             return reason(
@@ -1581,7 +1609,7 @@ private:
             return reason(
                 "an authority table that does not pair with the outputs");
         }
-        if (!enums_complete(document, channels)) {
+        if (!enums_complete(document)) {
             return reason("an enum name that its device's enums lacks");
         }
         return true;

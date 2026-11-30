@@ -6,7 +6,7 @@
 "config_id":"d4776b4ca6e40fef7be78cb326547eaee153c922b9b32f18f78d4cb0181edc64",
 "config_hash":null,
 "secrets":[],
-"counts":["187","878","18","84"],
+"counts":["189","883","18","85"],
 "files":["alarms/ps1.yaml","drivers/modbus/meters.yaml","templates/meter_a.yaml","enums.yaml"],
 "instances":[["1","3","13"]],
 "fail_safe":[],
@@ -45,9 +45,7 @@
 [
 "mf2:i0:5.3",
 "nP5.3 local_mode",
-["m5.15","nP5.17 0","sPv5.20 local","nP5.27 1","sPv5.30 remote"],
-"sPf3:i-:2.3 meter_state",
-["mf3:i-:2.16","iP2.18 0","sPv2.21 stopped","iP2.30 1","sPv2.33 running","iP2.42 3","sPv2.45 fault"]
+["m5.15","nP5.17 0","sPv5.20 local","nP5.27 1","sPv5.30 remote"]
 ],
 "nPi0:3.7 name",
 "sPvi0:3.13 ps1.meter1",
@@ -66,6 +64,20 @@
 ]
 ]
 ]
+]
+],
+"nPf3:1.1 enums",
+[
+"mf3:2.3",
+"sP2.3 meter_state",
+[
+"m2.16",
+"iP2.18 0",
+"sPv2.21 stopped",
+"iP2.30 1",
+"sPv2.33 running",
+"iP2.42 3",
+"sPv2.45 fault"
 ]
 ]
 ]

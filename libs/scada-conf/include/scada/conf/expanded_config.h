@@ -41,11 +41,11 @@ extern const std::string_view EXPANDED_WRITER;
 // (`files`, `instances`, `outputs`), and no count of the header reserves
 // more than the file's size allows.
 // Every node of a file is a node of the expanded tree (at most 4,000,000,
-// D-114), of an outputs file (at most 4,000,000 with the tree, 1.3), or of
-// a table of enums.yaml copied into a device that names it (13.3). Without
-// such copies a tree that 1.3 accepts never passes `nodes`; with them, one
-// can, and validation refuses it (CF-1016), never the loader. The schemas bound
-// a point to 12 levels in the file, so neither does it pass `depth` (D-192).
+// D-114), or of an outputs file or enums.yaml (at most 4,000,000 with the
+// rest of the tree, 1.3), each at most once: the process's tables of
+// enums.yaml are in one section, not copied per device (13.3). So a tree
+// that 1.3 accepts never passes `nodes`, and the schemas bound a point to
+// 12 levels in the file, so neither does it pass `depth` (D-192).
 inline constexpr std::size_t EXPANDED_MAX_BYTES = std::size_t{64} << 20U;
 inline constexpr std::size_t EXPANDED_MAX_NODES = 8'000'000;
 inline constexpr std::size_t EXPANDED_MAX_DEPTH = 32;

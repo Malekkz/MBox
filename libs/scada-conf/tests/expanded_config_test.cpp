@@ -1016,20 +1016,38 @@ Files tree_with_enums() {
     return files;
 }
 
-TEST(ExpandedFiles, ADevicesEnumsHoldTheTablesItsPointsName) {
+TEST(ExpandedFiles, AProcessGetsTheTablesItsPointsName) {
     const Expanded expanded = expanded_of(tree_with_enums());
     ASSERT_TRUE(expanded.ok);
     const ExpandedConfig* remote = config_of(expanded, "drv-modbus");
     ASSERT_NE(remote, nullptr);
-    const NodeId enums =
-        at(*remote, {"channels", "[0]", "devices", "[0]", "enums"});
     const Document& document = remote->tree.document;
+    const NodeId enums = at(*remote, {"enums"});
     ASSERT_EQ(document.kind(enums), NodeKind::MAP);
-    EXPECT_TRUE(document.find(enums, "meter_state").has_value());
-    EXPECT_FALSE(document.find(enums, "unused").has_value());
-    const NodeId stopped = at(*remote, {"channels", "[0]", "devices", "[0]",
-                                        "enums", "meter_state", "0"});
-    EXPECT_EQ(document.text(stopped), "stopped");
+    EXPECT_EQ(document.entry_count(enums), 1U) << "unused is not copied";
+    EXPECT_EQ(document.text(at(*remote, {"enums", "meter_state", "0"})),
+              "stopped");
+    // The device keeps its own enums as written: none here.
+    const NodeId device = at(*remote, {"channels", "[0]", "devices", "[0]"});
+    EXPECT_FALSE(document.find(device, "enums").has_value());
+}
+
+// A name the device's own `enums` holds resolves there (5.5): the process
+// section does not get the table of enums.yaml with that name.
+TEST(ExpandedFiles, ADevicesOwnTableComesFirst) {
+    Files files = tree_with_enums();
+    files["templates/meter_b.yaml"] =
+        "enums:\n  meter_state: { 0: off, 1: on }\n" +
+        files["templates/meter_b.yaml"];
+    const Expanded expanded = expanded_of(files);
+    ASSERT_TRUE(expanded.ok);
+    const ExpandedConfig* remote = config_of(expanded, "drv-modbus");
+    ASSERT_NE(remote, nullptr);
+    const Document& document = remote->tree.document;
+    EXPECT_FALSE(document.find(document.root(), "enums").has_value());
+    EXPECT_EQ(document.text(at(*remote, {"channels", "[0]", "devices", "[0]",
+                                         "enums", "meter_state", "0"})),
+              "off");
 }
 
 // The loader refuses an `enum` name that its device's `enums` lacks.
@@ -1048,6 +1066,113 @@ TEST(ExpandedLoader, RefusesAnEnumNameTheDeviceLacks) {
     const Result<ExpandedConfig> loaded =
         load_expanded_config(recounted(other), "drv-modbus");
     EXPECT_EQ(loaded.status().code(), StatusCode::DATA_CORRUPT);
+}
+
+// D-192's example: about 4,000 devices whose points name one table of
+// 1,000 codes. A copy per device would be 8,000,000 nodes and fail CF-1016
+// on a tree 1.3 accepts; the process section holds the table once.
+TEST(ExpandedFiles, ManyDevicesNamingOneLargeTableStayBelowTheLimits) {
+    constexpr int CODES = 1'000;
+    constexpr int CHANNELS = 17;
+    constexpr int PER_CHANNEL = 236;  // 4,012 devices, 247 at most a channel
+    std::string table = "enums:\n  big:\n";
+    for (int code = 0; code < CODES; ++code) {
+        table +=
+            "    " + std::to_string(code) + ": s" + std::to_string(code) + "\n";
+    }
+    Files files{
+        {"areas.yaml", "areas:\n  ps1: { description: Station }\n"},
+        {"enums.yaml", table},
+        {"templates/one.yaml",
+         "template: one\nprotocol: modbus\npoints:\n"
+         "  - { name: state, address: { table: holding, register: 1, type: "
+         "uint16 }, enum: big }\n"},
+        {"system.yaml",
+         std::string(SYSTEM) +
+             "limits: { max_devices: 10000, max_tags: 1000000 }\n"},
+    };
+    for (int c = 0; c < CHANNELS; ++c) {
+        std::string text = "channel:\n  name: line" + std::to_string(c) +
+                           "\n  type: rtu\n  device: /dev/serial/by-path/"
+                           "platform-serial" +
+                           std::to_string(c) + "\n  baud: 9600\ndevices:\n";
+        for (int u = 1; u <= PER_CHANNEL; ++u) {
+            text += "  - { name: ps1.d" + std::to_string(c) + "_" +
+                    std::to_string(u) +
+                    ", template: one, unit_id: " + std::to_string(u) + " }\n";
+        }
+        files["drivers/modbus/line" + std::to_string(c) + ".yaml"] = text;
+    }
+    const Expanded expanded = expanded_of(files);
+    // Valid, so no CF-1016 either.
+    ASSERT_TRUE(expanded.ok);
+    EXPECT_EQ(expanded.report.error_count, 0U);
+    const ExpandedConfig* remote = config_of(expanded, "drv-modbus");
+    ASSERT_NE(remote, nullptr);
+    const Document& document = remote->tree.document;
+    const NodeId enums = at(*remote, {"enums"});
+    ASSERT_EQ(document.entry_count(enums), 1U);
+    EXPECT_EQ(document.entry_count(at(*remote, {"enums", "big"})),
+              static_cast<std::size_t>(CODES));
+    // One table, not one per device: far below a copy per device.
+    EXPECT_LT(document.size(),
+              static_cast<std::size_t>(CHANNELS * PER_CHANNEL * CODES));
+}
+
+// The code of the drv-modbus loader's refusal of `text`, or OK.
+StatusCode modbus_refusal(std::string_view text) {
+    const Result<ExpandedConfig> loaded =
+        load_expanded_config(text, "drv-modbus");
+    return loaded.ok() ? StatusCode::OK : loaded.status().code();
+}
+
+// The process section holds maps of codes: a table of another shape is
+// refused, as in a device's `enums`, and the same file with a table of codes
+// in its place is read.
+TEST(ExpandedLoader, RefusesAProcessTableThatIsNotAMap) {
+    const Expanded expanded = expanded_of(tree_with_enums());
+    ASSERT_TRUE(expanded.ok);
+    const std::string& text = expanded.files[0].text;
+    constexpr std::string_view HEAD = "\"mf3:2.3\",\n";
+    ASSERT_NE(text.find(HEAD), std::string::npos);
+    const auto with = [&](std::string_view table) {
+        return recounted(changed(text, HEAD,
+                                 std::string(HEAD) + "\"sP2.3 other\"," +
+                                     std::string(table) + ",\n"));
+    };
+    EXPECT_EQ(modbus_refusal(with(R"(["m2.3","iP2.3 0","sPv2.3 x"])")),
+              StatusCode::OK);
+    EXPECT_EQ(modbus_refusal(with(R"("sPv2.3 x")")), StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(modbus_refusal(with(R"(["s2.3","sPv2.3 x"])")),
+              StatusCode::DATA_CORRUPT);
+}
+
+// A file whose points name no table of enums.yaml has no process section,
+// and one with an empty section, or a section that is not a map, is refused.
+TEST(ExpandedLoader, RefusesAnEmptyOrMisshapenProcessSection) {
+    Files files = tree_with_enums();
+    files["templates/meter_b.yaml"] =
+        "enums:\n  meter_state: { 0: off, 1: on }\n" +
+        files["templates/meter_b.yaml"];
+    const Expanded expanded = expanded_of(files);
+    ASSERT_TRUE(expanded.ok);
+    const std::string& text = expanded.files[0].text;
+    constexpr std::string_view END = "]\n]\n}\n";
+    ASSERT_TRUE(text.ends_with(END));
+    const auto with = [&](std::string_view section) {
+        std::string other = text.substr(0, text.size() - END.size());
+        other += "]\n,\"nP1.1 enums\",\n";
+        other += section;
+        other += "\n]\n}\n";
+        return recounted(other);
+    };
+    EXPECT_EQ(modbus_refusal(
+                  with(R"(["m2.3","sP2.3 t",["m2.3","iP2.3 0","sPv2.3 x"]])")),
+              StatusCode::OK);
+    EXPECT_EQ(modbus_refusal(with(R"(["m2.3"])")), StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(modbus_refusal(with(R"(["s2.3",["m2.3","iP2.3 0","sPv2.3 x"]])")),
+              StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(modbus_refusal(with(R"("sPv2.3 x")")), StatusCode::DATA_CORRUPT);
 }
 
 // Checks that no other check makes up for: with the counts made right, each
