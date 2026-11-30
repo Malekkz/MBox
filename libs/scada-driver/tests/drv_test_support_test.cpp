@@ -213,6 +213,7 @@ void expect_pump_speed(const CompiledDevice& device) {
     EXPECT_EQ(output.point, 1U);
     EXPECT_EQ(output.kind, OutputKind::SETPOINT);
     EXPECT_EQ(output.model, ControlModel::SBO);
+    EXPECT_EQ(output.select_timeout_ns, 2'500'000'000);
     expect_pump_limits(output.limits);
     expect_pump_panel(output);
     EXPECT_EQ(output.raw_width, 16U);
@@ -249,6 +250,8 @@ TEST(DrvTestArgs, AnOutputOnTheLastPoint) {
                                 "pump.speed",
                                 "setpoint",
                                 "--sbo",
+                                "--select-timeout-ms",
+                                "2500",
                                 "--min",
                                 "0",
                                 "--max",
@@ -312,6 +315,10 @@ TEST(DrvTestArgs, RefusedOutputOptions) {
     EXPECT_TRUE(with("--write-max-per-day", "100000"));
     EXPECT_FALSE(with("--write-max-per-day", "100001"));
     EXPECT_FALSE(with("--panel-active", "2"));
+    // select_timeout: at most 60 s (CS), and above 0.
+    EXPECT_TRUE(with("--select-timeout-ms", "60000"));
+    EXPECT_FALSE(with("--select-timeout-ms", "60001"));
+    EXPECT_FALSE(with("--select-timeout-ms", "0"));
 }
 
 TEST(DrvTestArgs, AWriteOnlyTargetWithFeedbackAndSettle) {

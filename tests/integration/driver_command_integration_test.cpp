@@ -48,6 +48,7 @@ constexpr std::int32_t COMM_FAIL = 25 << REASON_SHIFT;
 constexpr std::int32_t LOCAL_AUTHORITY = 70 << REASON_SHIFT;
 constexpr std::int32_t REJECTED_INTERLOCK = 20 << REASON_SHIFT;
 constexpr std::int32_t DEVICE_FAULT = 31 << REASON_SHIFT;
+constexpr std::int32_t NOT_SELECTED = 13 << REASON_SHIFT;
 constexpr std::uint32_t RESULTS = 1024;  // a result queue's records
 constexpr std::int64_t ABOVE_MAX = 101;  // check 4 refuses it (`--max 100`)
 
@@ -414,6 +415,39 @@ protected:
                << "status " << int{result->status} << ", protocol_error "
                << result->protocol_error;
     }
+    // An operator's SELECT of `value` on `target`, answered OK; its request
+    // id, which its OPERATE names. Nothing when it was not answered OK.
+    // The first request of queue 0 has the id 0 (TD 9: `(queue_id << 48) |
+    // position`), which no OPERATE can name: `select_request_id` 0 means
+    // none, and the library refuses it. A READ_NOW goes first, so that the
+    // SELECT's id is not 0; the gap is raised with the lead (D-184).
+    static std::optional<std::uint64_t> selected(Requester& requester,
+                                                 std::uint32_t target,
+                                                 std::int64_t value) {
+        if (!answered(requester, read_now(target), SCADA_RESULT_OK, 0)) {
+            return std::nullopt;
+        }
+        scada_write_request select = direct(target, value);
+        select.operation = SCADA_OP_SELECT;
+        if (requester.post(0, select) != SCADA_OK) {
+            return std::nullopt;
+        }
+        const std::optional<scada_write_result> result = requester.result(0);
+        if (!result.has_value() || result->status != SCADA_RESULT_OK ||
+            result->protocol_error != 0) {
+            return std::nullopt;
+        }
+        return result->request_id;
+    }
+    // The OPERATE of `value` on `target` naming SELECT `selection`.
+    static scada_write_request operate(std::uint32_t target, std::int64_t value,
+                                       std::uint64_t selection) {
+        scada_write_request request = direct(target, value);
+        request.operation = SCADA_OP_OPERATE;
+        request.select_request_id = selection;
+        return request;
+    }
+
     // A channel that hangs after EXCHANGES exchanges (`--hang-after`),
     // with room for HELD orders, its device read RUNNING before.
     static constexpr std::size_t HELD = 3;
@@ -1281,6 +1315,73 @@ TEST_F(Commands, TheFeedbackIsReadBackSettleAfterTheWrite) {
     EXPECT_TRUE(read_back_between(running->sim.out(), polled, 300'000'000,
                                   5'000'000'000));  // not the next poll
     EXPECT_TRUE(stops_cleanly(running->driver));
+}
+
+TEST_F(Commands, ASelectThenItsOperateWritesOnce) {
+    // 8.6, the gateway select: the SELECT is answered OK with nothing
+    // sent; its OPERATE writes as a DIRECT would, once, and ends it.
+    std::optional<Running> running = run({"--sbo"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    Requester& requester = *running->requester;
+    const std::uint32_t target = requester.handle("d1.v");
+    const std::optional<std::uint64_t> selection =
+        selected(requester, target, 42);
+    ASSERT_TRUE(selection.has_value()) << running->driver.err();
+    EXPECT_EQ(writes(running->sim, 0U), 0U) << running->sim.out();
+    EXPECT_TRUE(answered(requester, operate(target, 42, *selection),
+                         SCADA_RESULT_OK, 0))
+        << running->driver.err();
+    EXPECT_EQ(writes(running->sim, 1U), 1U) << running->sim.out();
+    EXPECT_TRUE(answered(requester, operate(target, 42, *selection),
+                         SCADA_RESULT_REJECTED, NOT_SELECTED));
+    EXPECT_EQ(writes(running->sim, 1U), 1U) << running->sim.out();
+    EXPECT_TRUE(stops_cleanly(running->driver)) << running->driver.err();
+}
+
+TEST_F(Commands, ASelectionEndsAtItsTimeoutAndTheEndIsLogged) {
+    // Rule 5: the driver times it; Q6: one INFO record, without the user.
+    std::optional<Running> running =
+        run({"--sbo", "--select-timeout-ms", "1000"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    Requester& requester = *running->requester;
+    const std::uint32_t target = requester.handle("d1.v");
+    const std::optional<std::uint64_t> selection =
+        selected(requester, target, 42);
+    ASSERT_TRUE(selection.has_value()) << running->driver.err();
+    EXPECT_TRUE(logs(
+        running->driver,
+        R"(MESSAGE_ID="driver-selection-ended" OUTPUT="out1" REASON="timeout")"))
+        << running->driver.err();
+    EXPECT_TRUE(answered(requester, operate(target, 42, *selection),
+                         SCADA_RESULT_REJECTED, NOT_SELECTED));
+    EXPECT_EQ(writes(running->sim, 0U), 0U) << running->sim.out();
+    EXPECT_TRUE(stops_cleanly(running->driver)) << running->driver.err();
+}
+
+TEST_F(Commands, AChangeOfTheModeTagEndsTheSelection) {
+    // Q4: the mode tag changed and back to MANUAL: its change count moved,
+    // so the OPERATE names no selection, and nothing is written.
+    std::optional<Running> running = run({"--sbo"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    Requester& requester = *running->requester;
+    const std::uint32_t target = requester.handle("d1.v");
+    const std::optional<std::uint64_t> selection =
+        selected(requester, target, 42);
+    ASSERT_TRUE(selection.has_value()) << running->driver.err();
+    ASSERT_TRUE(requester.write_int("out1.mode", AUTO));
+    ASSERT_TRUE(requester.write_int("out1.mode", MANUAL));
+    EXPECT_TRUE(answered(requester, operate(target, 42, *selection),
+                         SCADA_RESULT_REJECTED, NOT_SELECTED));
+    EXPECT_TRUE(logs(running->driver, R"(OUTPUT="out1" REASON="mode change")"))
+        << running->driver.err();
+    EXPECT_EQ(writes(running->sim, 0U), 0U) << running->sim.out();
+    EXPECT_TRUE(stops_cleanly(running->driver)) << running->driver.err();
 }
 
 TEST_F(Commands, ChecksTwoToFourAnswerWithTheirReasons) {
