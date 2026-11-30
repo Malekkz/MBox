@@ -513,6 +513,28 @@ protected:
                      position, changed);
     }
 
+    // `out` (cmd.io.web) posts three requests, and the first two are given
+    // ids that are not their own (issue #228): position 0 the id of layout
+    // version 1, (queue_id << 48) | position, and position 1 the id of
+    // another queue.
+    [[nodiscard]] ::testing::AssertionResult posts_two_with_ids_not_their_own(
+        Queue& out) const {
+        for (int i = 0; i < 3; ++i) {
+            if (const ::testing::AssertionResult posted = posts(out, request());
+                !posted) {
+                return posted;
+            }
+        }
+        change_record<WriteRequest>("cmd.io.web", 0, [](WriteRequest& record) {
+            record.request_id =
+                (std::uint64_t{CMD_WEB} << REQUEST_ID_SEQ_BITS) | 0U;
+        });
+        change_record<WriteRequest>("cmd.io.web", 1, [](WriteRequest& record) {
+            record.request_id = request_id_of(RESULT_WEB, 1);
+        });
+        return ::testing::AssertionSuccess();
+    }
+
     [[nodiscard]] Attached& io() { return io_; }
     [[nodiscard]] Attached& web() { return web_; }
 
@@ -1141,23 +1163,11 @@ TEST_F(Queues, AnOperatorRequestWithoutAUserIsCountedInvalidByTheDrain) {
 // it. This is why layout version 2 refuses mixed builds: a request carrying
 // the id of layout version 1, (queue_id << 48) | position, or the id of
 // another queue, is passed over and counted invalid, not delivered.
-constexpr std::uint64_t layout_1_id(std::size_t queue_id,
-                                    std::uint64_t position) {
-    return (std::uint64_t{queue_id} << REQUEST_ID_SEQ_BITS) | position;
-}
 
 TEST_F(Queues, ARequestWithAnIdThatIsNotItsOwnIsPassedOverWhenTaken) {
     const QueuePtr out = open(*web(), "cmd.io.web");
     const QueuePtr reader = open(*io(), "cmd.io.web");
-    for (int i = 0; i < 3; ++i) {
-        ASSERT_TRUE(posts(*out, request()));
-    }
-    change_record<WriteRequest>("cmd.io.web", 0, [](WriteRequest& record) {
-        record.request_id = layout_1_id(CMD_WEB, 0);
-    });
-    change_record<WriteRequest>("cmd.io.web", 1, [](WriteRequest& record) {
-        record.request_id = request_id_of(RESULT_WEB, 1);
-    });
+    ASSERT_TRUE(posts_two_with_ids_not_their_own(*out));
     EXPECT_TRUE(gives<scada_write_request>(*reader, SCADA_E_LAYOUT));
     EXPECT_TRUE(gives<scada_write_request>(*reader, SCADA_E_LAYOUT));
     EXPECT_EQ(reader->stats().invalid, 2U);
@@ -1171,15 +1181,7 @@ TEST_F(Queues, ARequestWithAnIdThatIsNotItsOwnIsPassedOverWhenTaken) {
 // not aborted, and get no answer; the valid one is answered ABORTED.
 TEST_F(Queues, ARequestWithAnIdThatIsNotItsOwnIsCountedInvalidByTheDrain) {
     const QueuePtr out = open(*web(), "cmd.io.web");
-    for (int i = 0; i < 3; ++i) {
-        ASSERT_TRUE(posts(*out, request()));
-    }
-    change_record<WriteRequest>("cmd.io.web", 0, [](WriteRequest& record) {
-        record.request_id = layout_1_id(CMD_WEB, 0);
-    });
-    change_record<WriteRequest>("cmd.io.web", 1, [](WriteRequest& record) {
-        record.request_id = request_id_of(RESULT_WEB, 1);
-    });
+    ASSERT_TRUE(posts_two_with_ids_not_their_own(*out));
     restart(io(), "io");
     const QueuePtr reader = open(*io(), "cmd.io.web");
     EXPECT_EQ(reader->stats().invalid, 2U);
