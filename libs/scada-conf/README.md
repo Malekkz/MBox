@@ -266,7 +266,10 @@ them and the outputs whose target is a point of one of them, every node
 with its text, style, type, file, line, column and device instance, and
 each output's fail-safe actions and fail-safe retry from
 `fail_safe_actions`, the one place that resolves them, an entry per output
-with its name; and the process's settings of system.yaml
+with its name, and its area's authority (`local_blocks_auto` and the
+local panel, resolved, an entry per output); the sources of the process's
+command queues, from the tag set's queues; and the process's settings of
+system.yaml
 (`process_settings`: the generation change limit, its own
 `control_attach_grace`, `realtime.cpus`, and for `io` its
 `io_priority`), each as written or by its default from
@@ -281,8 +284,8 @@ encoding). The writer stops at the size limit as it writes.
 file over a limit, cut short, of another format or format version
 (`UNSUPPORTED`), of another process, outside the encoding in any field, or
 with a fail-safe entry outside the rules of 7.2 and 7.4 or of another
-output, or without `process_settings` or with a setting outside its
-range; memory it cannot have is `RESOURCE_EXHAUSTED`, and no exception
+output, or without `authority`, `sources` or `process_settings`, or with
+one of them outside its form; memory it cannot have is `RESOURCE_EXHAUSTED`, and no exception
 leaves it. `read_expanded_file` is the one read path of a driver: a
 regular file open on a descriptor, its size checked before it is read. A tree that 1.3
 accepts never passes the node or depth limit: a node is a node of the

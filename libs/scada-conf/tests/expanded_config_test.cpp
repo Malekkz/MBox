@@ -40,6 +40,7 @@
 #include <ios>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -1032,6 +1033,11 @@ TEST(ExpandedLoader, RefusesWhatOnlyItsOwnCheckFinds) {
     const std::size_t table_end = empty.find("]],", table);
     ASSERT_NE(table, std::string::npos);
     empty.replace(table, table_end + 2 - table, R"("fail_safe":[])");
+    const std::size_t rights = empty.find(R"("authority":[)");
+    const std::size_t rights_end = empty.find("}],", rights);
+    ASSERT_NE(rights, std::string::npos);
+    ASSERT_NE(rights_end, std::string::npos);
+    empty.replace(rights, rights_end + 2 - rights, R"("authority":[])");
     EXPECT_EQ(refusal(recounted(empty)), StatusCode::DATA_CORRUPT);
     std::string none = empty;
     const std::size_t key = none.find(R"(,
@@ -1290,6 +1296,8 @@ TEST(ExpandedLoader, AnOutputNameOfOneByteTooMany) {
         std::string renamed =
             changed(text, R"("sPv6.13 ps1.e")", "\"sPv6.13 " + name + "\"");
         renamed = changed(renamed, R"(["ps1.e",)", "[\"" + name + "\",");
+        renamed = changed(renamed, R"({"output":"ps1.e",)",
+                          R"({"output":")" + name + "\",");
         return refusal(recounted(renamed));
     };
     EXPECT_EQ(named(MAX_NAME), StatusCode::OK);
@@ -1360,6 +1368,22 @@ TEST(ExpandedWriter, RefusesWhatCannotBeReadBack) {
         },
         [](ExpandedConfig& config) {
             config.process_settings.io_priority.reset();
+        },
+        // An authority table that does not pair, or out of its rules;
+        // sources out of order.
+        [](ExpandedConfig& config) { config.authority.clear(); },
+        [](ExpandedConfig& config) { config.authority.at(0).area = "ps2"; },
+        [](ExpandedConfig& config) {
+            config.authority.at(0).local_blocks_auto = "true";
+        },
+        [](ExpandedConfig& config) { config.sources = {"normal", "cmd"}; },
+        [](ExpandedConfig& config) {
+            config.sources.clear();
+            for (std::size_t i = 0; i <= EXPANDED_MAX_SOURCES; ++i) {
+                const std::string name = std::to_string(i);
+                config.sources.push_back(
+                    "t" + std::string(3 - name.size(), '0') + name);
+            }
         },
     };
     for (const auto& change : changes) {
@@ -1549,6 +1573,205 @@ TEST(ExpandedLoader, CpusAtTheirLimitAndOnePast) {
     cpus += R"(,"0")";
     EXPECT_EQ(refusal(changed(text, IO_SETTINGS,
                               settings_with("5s", "60s", cpus, "95"))),
+              StatusCode::OUT_OF_RANGE);
+}
+
+// ------------------------------------------------ authority and sources
+
+// Each output's area authority (7.1), resolved for the driver's check 6:
+// by default, no panel and AUTO not blocked.
+TEST(ExpandedFiles, AuthorityTakesTheAreasDefaults) {
+    const Expanded expanded = expanded_of(test_tree());
+    const ExpandedConfig* remote = config_of(expanded, "drv-modbus");
+    ASSERT_NE(remote, nullptr);
+    ASSERT_EQ(remote->authority.size(), remote->fail_safe.size());
+    for (std::size_t i = 0; i < remote->authority.size(); ++i) {
+        EXPECT_EQ(remote->authority[i],
+                  (OutputAuthority{.output = remote->fail_safe[i].output,
+                                   .area = "ps1",
+                                   .local_blocks_auto = "false",
+                                   .panel_input = "",
+                                   .panel_active = ""}));
+    }
+}
+
+// Every entry blocks AUTO on the panel input ps1.m1.c6, local when false.
+void expect_panel(std::span<const OutputAuthority> authority) {
+    for (const OutputAuthority& entry : authority) {
+        EXPECT_EQ(entry, (OutputAuthority{.output = entry.output,
+                                          .area = "ps1",
+                                          .local_blocks_auto = "true",
+                                          .panel_input = "ps1.m1.c6",
+                                          .panel_active = "false"}));
+    }
+}
+
+// Each file of `expanded` read back carries the authority in memory.
+void expect_authority_read_back(const Expanded& expanded) {
+    for (const ExpandedFile& file : expanded.files) {
+        const Result<ExpandedConfig> loaded =
+            load_expanded_config(file.text, file.process);
+        const ExpandedConfig* kept = config_of(expanded, file.process);
+        if (!loaded.ok() || kept == nullptr) {
+            ADD_FAILURE() << file.process << " does not read back";
+            continue;
+        }
+        EXPECT_EQ(loaded.value().authority, kept->authority);
+    }
+}
+
+TEST(ExpandedFiles, AuthorityCarriesTheAreasPanel) {
+    Files files = test_tree();
+    files["areas.yaml"] =
+        "areas:\n  ps1:\n    description: Station\n    authority:\n"
+        "      local_panel: { input: ps1.m1.c6, active: false }\n"
+        "      local_blocks_auto: true\n";
+    const Expanded expanded = expanded_of(files);
+    ASSERT_TRUE(expanded.ok);
+    for (const ExpandedConfig& config : expanded.configs) {
+        EXPECT_FALSE(config.authority.empty()) << config.process;
+        expect_panel(config.authority);
+    }
+    expect_authority_read_back(expanded);
+}
+
+// The sources of each process's command queues (12.3): with no control
+// task, `cmd` alone, for a protocol with a point.
+TEST(ExpandedFiles, SourcesAreThoseOfTheCommandQueues) {
+    const Expanded expanded = expanded_of(test_tree());
+    for (const std::string_view process : {"drv-modbus", "io"}) {
+        const ExpandedConfig* config = config_of(expanded, process);
+        ASSERT_NE(config, nullptr) << process;
+        EXPECT_EQ(config->sources, std::vector<std::string>{"cmd"}) << process;
+    }
+}
+
+// A task that drives an output of io is a source of io's queues only.
+TEST(ExpandedFiles, ATaskIsASourceOfTheProcessItDrives) {
+    Files files = test_tree();
+    files["control/tasks.yaml"] =
+        "tasks:\n  normal: { period: 100ms, programs: [ps1_horn] }\n";
+    files["control/ps1_horn.yaml"] =
+        "program: ps1_horn\nblocks:\n  - id: run\n    type: digital_output\n"
+        "    in: { value: true }\n    output: ps1.l\n";
+    const Expanded expanded = expanded_of(files);
+    ASSERT_TRUE(expanded.ok);
+    const ExpandedConfig* local = config_of(expanded, "io");
+    const ExpandedConfig* remote = config_of(expanded, "drv-modbus");
+    ASSERT_NE(local, nullptr);
+    ASSERT_NE(remote, nullptr);
+    EXPECT_EQ(local->sources, (std::vector<std::string>{"cmd", "normal"}));
+    EXPECT_EQ(remote->sources, std::vector<std::string>{"cmd"});
+}
+
+// The authority entry of ps1.e and the sources of small_file().
+constexpr std::string_view LAMP_AUTHORITY =
+    R"({"output":"ps1.e","area":"ps1","local_blocks_auto":"false",)"
+    R"("panel_input":"","panel_active":""})";
+constexpr std::string_view SOURCES = R"("sources":["cmd"])";
+
+std::string authority_entry(std::string_view blocks, std::string_view input,
+                            std::string_view active) {
+    return R"({"output":"ps1.e","area":"ps1","local_blocks_auto":")" +
+           std::string(blocks) + R"(","panel_input":")" + std::string(input) +
+           R"(","panel_active":")" + std::string(active) + "\"}";
+}
+
+// Test 21: a format-1 file without either part is refused (0.11).
+TEST(ExpandedLoader, RefusesAFileWithoutAuthorityOrSources) {
+    const std::string text = small_file();
+    ASSERT_EQ(refusal(text), StatusCode::OK);
+    const std::size_t table = text.find(R"("authority":[)");
+    const std::size_t end = text.find('\n', table);
+    ASSERT_NE(table, std::string::npos);
+    std::string without = text;
+    without.erase(table, end + 1 - table);
+    EXPECT_EQ(refusal(without), StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(refusal(changed(text, std::string(SOURCES) + ",\n", "")),
+              StatusCode::DATA_CORRUPT);
+}
+
+TEST(ExpandedLoader, AnAuthorityEntryAtItsEdges) {
+    const std::string text = small_file();
+    for (const std::string& accepted :
+         {authority_entry("true", "ps1.panel.local", "true"),
+          authority_entry("false", "ps1.panel.local", "false"),
+          authority_entry("false", "", "")}) {
+        EXPECT_EQ(refusal(changed(text, LAMP_AUTHORITY, accepted)),
+                  StatusCode::OK)
+            << accepted;
+    }
+}
+
+TEST(ExpandedLoader, RefusesAnAuthorityEntryOutsideItsRules) {
+    const std::string text = small_file();
+    for (const std::string& refused : {
+             // Blocking needs a panel (CF-718); booleans as text only.
+             authority_entry("true", "", ""),
+             authority_entry("yes", "", ""),
+             authority_entry("yes", "ps1.panel.local", "true"),
+             authority_entry("", "", ""),
+             // The panel's input and value together, the input a tag name.
+             authority_entry("false", "ps1.panel.local", ""),
+             authority_entry("false", "", "true"),
+             authority_entry("false", "ps1.panel.local", "1"),
+             authority_entry("false", "PS1.Panel", "true"),
+             // Another output or area; a key out of order, missing or more.
+             std::string(R"({"output":"ps1.l","area":"ps1",)"
+                         R"("local_blocks_auto":"false","panel_input":"",)"
+                         R"("panel_active":""})"),
+             std::string(R"({"output":"ps1.e","area":"ps2",)"
+                         R"("local_blocks_auto":"false","panel_input":"",)"
+                         R"("panel_active":""})"),
+             std::string(R"({"area":"ps1","output":"ps1.e",)"
+                         R"("local_blocks_auto":"false","panel_input":"",)"
+                         R"("panel_active":""})"),
+             std::string(R"({"output":"ps1.e","area":"ps1",)"
+                         R"("local_blocks_auto":"false","panel_input":""})"),
+             std::string(R"({"output":"ps1.e","area":"ps1",)"
+                         R"("local_blocks_auto":"false","panel_input":"",)"
+                         R"("panel_active":"","x":""})"),
+         }) {
+        EXPECT_EQ(refusal(changed(text, LAMP_AUTHORITY, refused)),
+                  StatusCode::DATA_CORRUPT)
+            << refused;
+    }
+}
+
+TEST(ExpandedLoader, SourcesAtTheirEdges) {
+    const std::string text = small_file();
+    for (const std::string_view accepted :
+         {R"("sources":[])", R"("sources":["cmd","fast","normal"])",
+          R"("sources":["normal"])", R"("sources":["cmd","abc-0123abcd"])",
+          R"("sources":["cmd","abcdefghijkl"])"}) {
+        EXPECT_EQ(refusal(changed(text, SOURCES, accepted)), StatusCode::OK)
+            << accepted;
+    }
+    for (const std::string_view refused :
+         {R"("sources":["fast","cmd"])", R"("sources":["cmd","normal","fast"])",
+          R"("sources":["cmd","cmd"])", R"("sources":["normal","normal"])",
+          R"("sources":["Normal"])", R"("sources":["abcdefghijklm"])",
+          R"("sources":["abc-0123ABCD"])", R"("sources":["abcd-0123abc"])",
+          R"("sources":["abc-0123abcz"])", R"("sources":["abc.0123abcd"])",
+          R"("sources":["abc-0123abc"])", R"("sources":[""])",
+          R"("sources":["a.b"])", R"("sources":[[]])"}) {
+        EXPECT_EQ(refusal(changed(text, SOURCES, refused)),
+                  StatusCode::DATA_CORRUPT)
+            << refused;
+    }
+}
+
+// At most 126 sources: one wait set's command queues (tag database
+// contract 8.4).
+TEST(ExpandedLoader, SourcesAtTheirLimitAndOnePast) {
+    const std::string text = small_file();
+    std::string sources = R"("sources":["cmd")";
+    for (std::size_t i = 1; i < EXPANDED_MAX_SOURCES; ++i) {
+        const std::string name = std::to_string(i);
+        sources += ",\"t" + std::string(3 - name.size(), '0') + name + "\"";
+    }
+    EXPECT_EQ(refusal(changed(text, SOURCES, sources + "]")), StatusCode::OK);
+    EXPECT_EQ(refusal(changed(text, SOURCES, sources + R"(,"t999"])")),
               StatusCode::OUT_OF_RANGE);
 }
 

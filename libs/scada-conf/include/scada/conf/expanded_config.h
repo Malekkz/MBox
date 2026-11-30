@@ -54,6 +54,12 @@ inline constexpr std::size_t EXPANDED_MAX_INSTANCES = 10'000;
 inline constexpr std::size_t EXPANDED_MAX_OUTPUTS = 250'000;
 // The CPUs of `process_settings`: the entries of one sequence (1.3).
 inline constexpr std::size_t EXPANDED_MAX_CPUS = 65'536;
+// The queue sources of a process: its command queues, at most 126 (tag
+// database contract 8.4; CF-1004).
+inline constexpr std::size_t EXPANDED_MAX_SOURCES = 126;
+// A queue source: `cmd`, or a task's short name T(task) of 12 bytes at most
+// (12.3).
+inline constexpr std::size_t EXPANDED_MAX_SOURCE_BYTES = 12;
 
 struct ExpandedFileLimits {
     std::size_t bytes = EXPANDED_MAX_BYTES;
@@ -94,6 +100,26 @@ struct FailSafeActions {
 
     friend bool operator==(const FailSafeActions&,
                            const FailSafeActions&) = default;
+};
+
+// The area authority of one output (7.1), for the driver framework's check
+// 6 (driver interface contract 8.2): resolved from the output's area, the
+// default of `local_blocks_auto` included, so that a driver defaults none
+// of it. `output` and `area` name the output and its area.
+struct OutputAuthority {
+    std::string output;
+    std::string area;
+    // "true" or "false": the area's `authority.local_blocks_auto`.
+    std::string local_blocks_auto;
+    // The area's `authority.local_panel.input`, a tag name, or empty when
+    // the area has no local panel; "true" needs one (CF-718).
+    std::string panel_input;
+    // "true" or "false", the value of `panel_input` that means local;
+    // empty exactly when `panel_input` is.
+    std::string panel_active;
+
+    friend bool operator==(const OutputAuthority&,
+                           const OutputAuthority&) = default;
 };
 
 // The settings of `system.yaml` that a process acts on (13.3), resolved:
@@ -144,7 +170,15 @@ struct ExpandedConfig {
     ExpandedTree tree;
     // The fail-safe actions of each item of `outputs`, in its order.
     std::vector<FailSafeActions> fail_safe;
-    // Required in format 1: a file without it is refused (13.3).
+    // The area authority of each item of `outputs`, in its order.
+    std::vector<OutputAuthority> authority;
+    // The sources of the process's command queues (12.3): `cmd` first when
+    // `cmd.<protocol>.cmd` exists, then T(task) of each control task that
+    // drives one of its outputs, sorted by their bytes, each once. Empty: no
+    // command queue, so no command thread.
+    std::vector<std::string> sources;
+    // Required in format 1, as `authority` and `sources` are: a file
+    // without them is refused (13.3).
     ProcessSettings process_settings;
 };
 
@@ -162,7 +196,9 @@ struct ExpandedMeasure {
 // file table, an instance outside its table, a fail-safe table that does
 // not pair with `outputs` by name or holds an action the loader refuses,
 // process settings outside their ranges or with `io_priority` given for a
-// process other than `io` or missing for `io`, a field of the wrong form; with
+// process other than `io` or missing for `io`, an authority table that does
+// not pair with `outputs` by name and area or holds a value outside its
+// form, sources outside their form or order, a field of the wrong form; with
 // OUT_OF_RANGE as soon as the text would pass `max_bytes`, so that no more than
 // that is ever held; with RESOURCE_EXHAUSTED when memory runs out. The node and
 // depth limits are not checked here: `scada-conf` compares `measure` with them

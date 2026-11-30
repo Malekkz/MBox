@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.10 |
+| Contract version | 0.11 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -1416,6 +1416,12 @@ Every output, manual tag and alarm names an area. An area is used by at least
 one of them, or warning CW-701. Each area gets a generated authority tag
 (section 12.5).
 
+The driver framework enforces `local_blocks_auto` (check 6 of the driver
+interface contract), so each output's authority reaches the driver that
+writes its target resolved, in that process's expanded file: the area, its
+`local_blocks_auto` with the default applied, and its `local_panel` input
+and value or none (section 13.3). A driver defaults none of it.
+
 ### 7.2 Outputs
 
 ```yaml
@@ -2029,6 +2035,7 @@ runtime diagnostics only.
 | CW-621 | Two channels to one host and port | `channels {a} and {b} both connect to {endpoint}; most devices allow one client` |
 | CF-622 | A key or value of a protocol schema refused by its rules (Annex A.1: `data_bits` 7 on RTU, a loopback, multicast or broadcast address) | `{key}: {reason}` |
 | CF-640 | `keep_last` (in `on_invalid` or an `action`) on a point without `max_age` | `point {name}: keep_last needs max_age` |
+| CF-641 to CF-649, CW-641 to CW-649 | Reserved for refusals and warnings of the shared driver framework when it compiles a process's expanded file (driver interface contract), each listed there. They are a second line: validation refuses the same trees first wherever it can, so a committed version never meets them unless validation and the framework disagree | as listed |
 | CF-650 to CF-699 | Refusals of a protocol's `configure` and `plan` (section 13.1), each listed in the protocol's annex | as listed |
 
 ### 10.7 Areas and outputs (CF-7xx)
@@ -2300,6 +2307,12 @@ case) is CF-1014, so that its queues cannot be those of `scada-cmd`:
 | `events.alarm` | `alarm`, `audit` | Always |
 | `events.drv-<protocol>`, `events.io` | the driver process (its main thread), `audit` | From phase 5: the process has an output whose `on_shutdown`, `on_control_loss` or `on_generation_change` is not `hold`, or an output with `refresh`; it journals its own fail-safe writes after them (section 7.4) and the end of a refresh (driver interface contract) |
 
+- **Sources.** The sources of a driver process are the `<S>` of its
+  `cmd.<protocol>.<S>` queues: `cmd` when that queue exists, and `T(task)`
+  of each task with a queue to it. Its expanded file lists them (section
+  13.3), `cmd` first, then the tasks' short names in increasing byte order,
+  each once; the list is empty when the process has no command queue, and
+  then it runs no command thread. It holds at most 126 sources (CF-1004).
 - Queues are per driver process and source, as reference 5.1 names them
   (`cmd.<driver>.<source>`). Inside a driver, one command thread consumes
   them and routes each request by its target handle to the channel's worker,
@@ -2803,11 +2816,27 @@ library type of `libscada-conf`, `ExpandedConfig`, and by nothing else.
   `realtime.cpus` and, for `io`, `realtime.io_priority`, each with its
   default when the tree does not give it, as text like every other value.
   The key is `process_settings` because `process` already names the
-  process. It is part of format 1 and required: the loader refuses a file
-  without it, as a file outside the encoding. The writer and the loader
-  merged with #222 (slice 102a of #102) do not have it yet; that loader is
-  used by tests only, and no driver reads format 1 before 0.10. Slice 102c
-  of #102 adds `process_settings` to both, before a driver reads the file
+  process. Its values are in the ranges of section 3, and `io_priority` is
+  in the file of `io` and of no other process.
+- **Authority.** `authority` is a table beside the outputs, as the
+  fail-safe table is: one entry per output, in the order of `outputs`, with
+  the output's name, its area, the area's `local_blocks_auto` (`true` or
+  `false`, its default applied), and the area's `local_panel.input` and
+  `active`, or both empty when the area has no panel (section 7.1). An entry
+  that blocks AUTO has a panel (CF-718). The driver framework's check 6 reads
+  it (driver interface contract 8.2).
+- **Sources.** `sources` lists the sources of the process's command queues
+  in the order of section 12.3: `cmd` first when the process has a
+  `cmd.<protocol>.cmd` queue, then `T(task)` of each task with a queue to
+  it, in increasing byte order, each once. An empty list means no command
+  queue: the process runs no command thread.
+- **Required parts.** `process_settings`, `authority` and `sources` are part
+  of format 1 and required: the loader refuses a file without one of them,
+  or with one outside its form, as a file outside the encoding, and the
+  writer writes each of them always, every value resolved. The writer and
+  the loader merged with #222 (slice 102a of #102) had none of them; that
+  loader was used by tests only, and no driver read format 1 before 0.11.
+  Slice 102c of #102 adds them to both, before a driver reads the file
   (#104, #107).
 - **Values keep their written form.** Every scalar is stored as its source
   text with its resolved type (section 1.2): `10` and `10.0`, `0x7FFF`, a
@@ -3292,7 +3321,11 @@ order of section 1.4. The tests run on x86-64 and ARM64.
     compiled from its expanded file written and read back; `10` and `10.0`,
     a 64-bit pattern and a decimal keep their type and value; a file over a
     limit, of another `format_version`, or cut short is refused as a whole;
-    so is a format-1 file without `process_settings`.
+    so is a format-1 file without `process_settings`, `authority` or
+    `sources`, or with one of them outside its form; each process's file
+    carries the settings, the authority of its outputs and its sources as
+    resolved from the tree, with a tree that writes every setting and an
+    area with a local panel among them.
 22. Check mode (section 13.1): a protocol's `--check` on a tree of test 17
     gives the same codes and locations as the corpus; a check that crashes,
     exceeds 10 s, passes its memory limit of 512 MiB or exits 2 is CF-1012
@@ -3508,6 +3541,7 @@ the reference finds it.
 | 0.8 | 2026-11-29 | Rulings of the product owner on #136 (#101, D-162): `tagd` has its process owner, for `sys.proc.tagd.*`, as every process has (12.3); `tag-set.json` is in the tag-set file format of `libs/scada-tag/README.md`, the JSON format of phase 1 made permanent (13.2). Migration: `config_hash` changes for every tree, because the tag set gains the owner `tagd`. No unit runs a tag set of 0.7, so no generation is reused across the change. |
 | 0.9 | 2026-11-29 | Tag database contract 1.2 (#89, D-171): the header cites 1.2; 5.2 says that the age `retain_max_age` judges is the downtime of the owner's process, and, with the CW-510 row, ties the effect of the key to the service that passes the bounds (#101), since the library part is implemented. Review of PR 209: 5.2 gives the range `5m` to `3650d` with CF-204, as `scada-conf` has refused a bound below 5 minutes since slice 7f of #100, and the error bound of the age as tag database contract 12 states it; the message of CW-510 names the owning service, not #89. Migration: none. No key or default changes; the message of CW-510 changes. |
 | 0.10 | 2026-11-30 | Rulings of the product owner on #102 (section 15.1, C-1 to C-4, C-3 as amended the same day) and the lead's errata from the #102 committee and its review of 0.10: who `scada-conf` is in phase 2 (13): root only through `scadactl config`, no service, socket or configuring group, the author the real uid, and two boot oneshots, `scada-conf --recover` (the store, before the services) and `scada-conf --observe` (the reports, after `scada-tagd`), with the power-cut table naming which does each row; commit step 3 `fsync`s `/var/lib/scada/conf/` between the rename of `apply.json` and that of `active` (13.4, an erratum: POSIX does not order two renames); the switch back after a refused G2 in the same order, with state `reverting` (13.5); start-time recovery from `apply.json` and the `.tmp` and `.del` names, never from "newer than active"; retention by way of `<k>.del`, a refused version kept until it falls out of `conf.keep_versions`, version numbers never reused (13.2); the history: a `started` entry before the link moves and one result entry per version, its framing, rotation and origins, the record until `scada-audit` (13.2); a `started` apply whose holder is gone finished by the next command, `APPLY_IN_PROGRESS` only while another holds the lock (13.4); the store lock, 0600 root, close-on-exec, a 60 s wait (13.2); `staging/` 0750 root:`scada-check` and `stage` refusing symbolic and hard links (13.2); "not installed" from a build-time list, fixed at commit, shown and stored (13.6); the check child and the validation child drop to the user `scada-check` before `exec`, with the checks before the fork, the order of steps, the checks after it, a test build's skip, each child's limits (512 MiB for the check child) and the remaining risk (13.1); the oneshots' units and order (13); every power-cut row from commit step 1 to the switch back, the cut after step 2 included (13.4, 13.5); `scada-tagd`'s refusal record when no generation exists, in `/run/scada/tagd/` (13.5); `staging/` group `scada-check`; recovery that never deletes on an unreadable `apply.json`; the start of `--observe`'s 30 s and its exit status; `process_settings` in the expanded file, format 1 (13.3); `limits.rate` on a `wo` target refused by validation, new code CF-724 (7.2, 10.7); tests 16, 21 and 22 extended; differences 25, 27 to 29. **Migration:** a tree with `limits.rate` on an output whose target is `wo` is refused from 0.10 on (CF-724); no such tree is deployed, since no driver writes a `wo` target before #136. No other tree changes: no other key, default, code or `config_hash` changes. Store layout: `history` and `lock` are new files beside the versions, and the store is owned by root, group `scada`, instead of the `scada-conf` user; no unit has a version store yet (#102 builds the first), so nothing on disk moves. Expanded file: `process_settings` joins format 1 as a required section, so `format_version` stays 1. This holds because no driver reads the expanded file before 0.10: the writer and loader merged with #222 lack the section and are used by tests only, and slice 102c adds it to both before #104 and #107 read the file; from then on, a reader refuses a format-1 file without `process_settings`. The check of CF-724 is #136's, not #102's. |
+| 0.11 | 2026-11-30 | Approved by the product owner on #102 (2026-11-30): the expanded file carries what the driver framework needs, resolved, so that a driver defaults none of it (13.3): each output's area authority for check 6, in a table `authority` beside the outputs (7.1); the sources of the process's command queues, `sources`, in the order 12.3 now fixes; and `process_settings` as 0.10 gave it, with its ranges and `io_priority` for `io` only. All three are required parts of format 1. CF-641 to CF-649 and CW-641 to CW-649 reserved for the shared driver framework, a second line behind validation (10.6). Test 21 extended. **Migration:** no tree changes: no key, default, code of validation or `config_hash` changes. Expanded file: `authority` and `sources` join format 1 as required parts beside `process_settings`, so `format_version` stays 1. This holds because no driver reads the expanded file before 0.11: the writer and loader merged with #222 lack all three and are used by tests only, and slice 102c-1 of #102 adds them to both before #104 and #107 read the file; from then on, a reader refuses a format-1 file without them. No unit has a committed version yet (#102 builds the store), so no stored file is rewritten. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with

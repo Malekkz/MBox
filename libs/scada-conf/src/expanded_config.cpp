@@ -5,6 +5,7 @@
 #include "scada/common/status.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
+#include "scada/conf/names.h"
 #include "scada/conf/node.h"
 #include "scada/conf/scalar.h"
 #include "scada/conf/tree.h"
@@ -38,6 +39,8 @@
 //   sequence items, map entries], files [paths], instances [[file, line,
 //   column]], fail_safe [[output, on_shutdown, on_control_loss, after,
 //   on_generation_change, failsafe_retry, failsafe_max_refusals]],
+//   authority [{output, area, local_blocks_auto, panel_input,
+//   panel_active}], sources [names],
 //   process_settings {generation_change_limit, control_attach_grace, cpus
 //   [numbers], io_priority (for `io` only)}, root <node>
 //
@@ -269,6 +272,87 @@ constexpr Status OTHER_VERSION(StatusCode::UNSUPPORTED,
     return true;
 }
 
+[[nodiscard]] bool is_bool_text(std::string_view text) noexcept {
+    return text == "true" || text == "false";
+}
+
+// The rules of one authority entry on its own (OutputAuthority; 7.1,
+// CF-718): an output and an area named, `local_blocks_auto` a boolean, the
+// panel's input and value both given or both empty, and blocking only with
+// a panel.
+[[nodiscard]] bool valid_authority(const OutputAuthority& authority) {
+    const bool panel = !authority.panel_input.empty();
+    return !authority.output.empty() &&
+           authority.output.size() <= MAX_OUTPUT_NAME &&
+           is_identifier(authority.area) &&
+           is_bool_text(authority.local_blocks_auto) &&
+           (panel ? is_tag_name(authority.panel_input) &&
+                        is_bool_text(authority.panel_active)
+                  : authority.panel_active.empty() &&
+                        authority.local_blocks_auto == "false");
+}
+
+// True if each authority entry belongs to the item of `outputs` at its
+// place, by the output's `name` and `area`: an entry swapped, missing or
+// extra is refused. `outputs` is nothing when the root has no `outputs`.
+[[nodiscard]] bool authority_pairs_with_outputs(
+    const Document& document, std::optional<NodeId> outputs,
+    std::span<const OutputAuthority> authority) {
+    const std::span<const NodeId> items =
+        outputs ? document.items(*outputs) : std::span<const NodeId>();
+    if (items.size() != authority.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        const std::optional<NodeId> name = document.find(items[i], "name");
+        const std::optional<NodeId> area = document.find(items[i], "area");
+        if (!name || !area || document.text(*name) != authority[i].output ||
+            document.text(*area) != authority[i].area) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A queue source (12.3): `cmd`, a task name of at most 12 bytes, or a
+// shortened one, its first 3 bytes, `-` and 8 lower-case hex digits.
+[[nodiscard]] bool is_source_name(std::string_view text) {
+    if (text == "cmd") {
+        return true;
+    }
+    if (text.size() > EXPANDED_MAX_SOURCE_BYTES) {
+        return false;
+    }
+    if (is_identifier(text)) {
+        return true;
+    }
+    constexpr std::size_t KEPT = EXPANDED_MAX_SOURCE_BYTES - 9;
+    return text.size() == EXPANDED_MAX_SOURCE_BYTES &&
+           is_identifier(text.substr(0, KEPT)) && text[KEPT] == '-' &&
+           std::ranges::all_of(text.substr(KEPT + 1), [](char digit) {
+               return (digit >= '0' && digit <= '9') ||
+                      (digit >= 'a' && digit <= 'f');
+           });
+}
+
+// The sources of a process (12.3): each a source name, `cmd` first if
+// there, then the tasks' short names in strictly increasing byte order.
+[[nodiscard]] bool valid_sources(std::span<const std::string> sources) {
+    if (sources.size() > EXPANDED_MAX_SOURCES) {
+        return false;
+    }
+    const std::size_t tasks =
+        !sources.empty() && sources.front() == "cmd" ? 1 : 0;
+    for (std::size_t i = 0; i < sources.size(); ++i) {
+        if (!is_source_name(sources[i]) ||
+            (i >= tasks && sources[i] == "cmd") ||
+            (i > tasks && !(sources[i - 1] < sources[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // --------------------------------------------------------------- writing
 
 class Encoder {
@@ -324,6 +408,13 @@ public:
             writer_.end_array();
         }
         writer_.end_array();
+        write_authority();
+        writer_.key("sources");
+        writer_.begin_array();
+        for (const std::string& source : config().sources) {
+            writer_.string(source);
+        }
+        writer_.end_array();
         write_process_settings();
         writer_.key("root");
         if (!write_node(document_->root(), NO_FILE, NO_INSTANCE, false, 1)) {
@@ -346,6 +437,21 @@ private:
     void field(std::string_view key, std::string_view value) {
         writer_.key(key);
         writer_.string(value);
+    }
+
+    void write_authority() {
+        writer_.key("authority");
+        writer_.begin_array();
+        for (const OutputAuthority& entry : config().authority) {
+            writer_.begin_object(false);
+            field("output", entry.output);
+            field("area", entry.area);
+            field("local_blocks_auto", entry.local_blocks_auto);
+            field("panel_input", entry.panel_input);
+            field("panel_active", entry.panel_active);
+            writer_.end_object();
+        }
+        writer_.end_array();
     }
 
     void write_process_settings() {
@@ -388,7 +494,9 @@ private:
                 return false;
             }
         }
-        if (!valid_process_settings(whole.process_settings, whole.process)) {
+        if (!valid_process_settings(whole.process_settings, whole.process) ||
+            !valid_sources(whole.sources) ||
+            !std::ranges::all_of(whole.authority, valid_authority)) {
             return false;
         }
         for (const std::string& file : document_->files()) {
@@ -405,7 +513,9 @@ private:
                         document_->entry_count(*outputs) == 0)) {
             return false;
         }
-        return pairs_with_outputs(*document_, outputs, config().fail_safe);
+        return pairs_with_outputs(*document_, outputs, config().fail_safe) &&
+               authority_pairs_with_outputs(*document_, outputs,
+                                            config().authority);
     }
 
     void write_counts() {
@@ -651,8 +761,8 @@ public:
             !string_field("config_id", config_.config_id) ||
             !is_hex_id(config_.config_id) || !read_config_hash() ||
             !read_secrets() || !read_counts() || !read_files() ||
-            !read_instances() || !read_fail_safe() ||
-            !read_process_settings() || !key("root")) {
+            !read_instances() || !read_fail_safe() || !read_authority() ||
+            !read_sources() || !read_process_settings() || !key("root")) {
             return failure();
         }
         Result<Document> document = read_document();
@@ -681,6 +791,8 @@ public:
                                  .from_defaults = {},
                                  .max_tags = ExpandedTree::DEFAULT_MAX_TAGS},
             .fail_safe = std::move(config_.fail_safe),
+            .authority = std::move(config_.authority),
+            .sources = std::move(config_.sources),
             .process_settings = std::move(config_.process_settings)};
     }
 
@@ -995,6 +1107,66 @@ private:
         }
     }
 
+    // One entry per output (13.3, 7.1), required in format 1 from 0.11.
+    bool read_authority() {
+        if (!key("authority") || !expect(json::Token::BEGIN_ARRAY)) {
+            return false;
+        }
+        while (true) {
+            const std::optional<json::Token> token = next();
+            if (!token) {
+                return false;
+            }
+            if (*token == json::Token::END_ARRAY) {
+                return true;
+            }
+            if (*token != json::Token::BEGIN_OBJECT) {
+                return reason("bad authority entry");
+            }
+            if (config_.authority.size() >= limits_.outputs) {
+                return limit("more authority entries than the limit");
+            }
+            OutputAuthority entry;
+            if (!string_field("output", entry.output) ||
+                !string_field("area", entry.area) ||
+                !string_field("local_blocks_auto", entry.local_blocks_auto) ||
+                !string_field("panel_input", entry.panel_input) ||
+                !string_field("panel_active", entry.panel_active) ||
+                !expect(json::Token::END_OBJECT)) {
+                return false;
+            }
+            if (!valid_authority(entry)) {
+                return reason("bad authority entry");
+            }
+            config_.authority.push_back(std::move(entry));
+        }
+    }
+
+    // The sources of the command queues (12.3), required in format 1 from
+    // 0.11; their order is checked once all are read.
+    bool read_sources() {
+        if (!key("sources") || !expect(json::Token::BEGIN_ARRAY)) {
+            return false;
+        }
+        while (true) {
+            const std::optional<json::Token> token = next();
+            if (!token) {
+                return false;
+            }
+            if (*token == json::Token::END_ARRAY) {
+                break;
+            }
+            if (*token != json::Token::STRING) {
+                return reason("bad sources");
+            }
+            if (config_.sources.size() >= EXPANDED_MAX_SOURCES) {
+                return limit("more sources than the limit");
+            }
+            config_.sources.emplace_back(reader_.text());
+        }
+        return valid_sources(config_.sources) || reason("bad sources");
+    }
+
     // Required in format 1 (13.3): a file without it is outside the
     // encoding. `io_priority` closes the object for `io` only.
     bool read_process_settings() {
@@ -1285,6 +1457,11 @@ private:
             return reason(
                 "a fail_safe table that does not pair with the outputs");
         }
+        if (!authority_pairs_with_outputs(document, outputs,
+                                          config_.authority)) {
+            return reason(
+                "an authority table that does not pair with the outputs");
+        }
         return true;
     }
 
@@ -1309,6 +1486,8 @@ private:
         std::vector<std::string> secrets;
         std::vector<Location> instances;
         std::vector<FailSafeActions> fail_safe;
+        std::vector<OutputAuthority> authority;
+        std::vector<std::string> sources;
         ProcessSettings process_settings;
     };
     Fields config_;

@@ -9,8 +9,10 @@
 #include "scada/conf/expanded_config.h"
 #include "scada/conf/node.h"
 #include "scada/conf/references.h"
+#include "scada/conf/scalar.h"
 #include "scada/conf/tree.h"
 #include "scada/conf/types.h"
+#include "scada/tag/tag_set.h"
 #include "tag_names.h"
 #include "tree_reader.h"
 
@@ -298,6 +300,84 @@ std::map<std::string, std::vector<Output>, std::less<>> outputs_by_process(
     return std::nullopt;
 }
 
+// The authority of an area (7.1) as the expanded file carries it.
+struct AreaAuthority {
+    std::string local_blocks_auto;
+    std::string panel_input;
+    std::string panel_active;
+};
+
+using AreaAuthorities = std::map<std::string, AreaAuthority, std::less<>>;
+
+// A boolean of the tree as "true" or "false"; validation has checked it.
+[[nodiscard]] std::string bool_text(std::string_view text) {
+    return parse_boolean(text).value_or(false) ? "true" : "false";
+}
+
+// The authority of every area of areas.yaml, `local_blocks_auto` by its
+// default (defaults.h) when the area does not give it.
+[[nodiscard]] AreaAuthorities area_authorities(
+    std::span<const CheckedFile> files) {
+    AreaAuthorities out;
+    for (const CheckedFile& file : files) {
+        if (file.source->path_class.type != FileType::AREAS) {
+            continue;
+        }
+        const Document& document = *file.document;
+        const Reader reader(document);
+        for (const Entry& area : reader.entries(document.root(), "areas")) {
+            AreaAuthority authority{
+                .local_blocks_auto = std::string(defaults::LOCAL_BLOCKS_AUTO),
+                .panel_input = {},
+                .panel_active = {}};
+            if (const std::optional<NodeId> map =
+                    reader.child(area.value, "authority")) {
+                if (const std::optional<NodeId> blocks =
+                        reader.scalar(*map, "local_blocks_auto")) {
+                    authority.local_blocks_auto =
+                        bool_text(document.text(*blocks));
+                }
+                if (const std::optional<NodeId> panel =
+                        reader.child(*map, "local_panel")) {
+                    authority.panel_input = reader.text_of(*panel, "input");
+                    authority.panel_active =
+                        bool_text(reader.text_of(*panel, "active"));
+                }
+            }
+            out.insert_or_assign(std::string(document.text(area.key)),
+                                 std::move(authority));
+        }
+    }
+    return out;
+}
+
+// The sources of the command queues of `process` (12.3): the last part of
+// each `cmd.<protocol>.<source>` queue it consumes, `cmd` first, the
+// tasks' short names after it in byte order.
+[[nodiscard]] std::vector<std::string> sources_of(
+    std::span<const scada::tag::QueueDefinition> queues,
+    std::string_view process) {
+    bool from_cmd = false;
+    std::set<std::string, std::less<>> tasks;
+    for (const scada::tag::QueueDefinition& queue : queues) {
+        if (queue.consumer != process || !queue.name.starts_with("cmd.")) {
+            continue;
+        }
+        std::string source = queue.name.substr(queue.name.rfind('.') + 1);
+        if (source == "cmd") {
+            from_cmd = true;
+        } else {
+            tasks.insert(std::move(source));
+        }
+    }
+    std::vector<std::string> out;
+    if (from_cmd) {
+        out.emplace_back("cmd");
+    }
+    out.insert(out.end(), tasks.begin(), tasks.end());
+    return out;
+}
+
 // The settings of system.yaml that `process` acts on (13.3), each as
 // written or by its default (defaults.h). Validation has checked their
 // forms and ranges; a tree without system.yaml gives every default.
@@ -351,10 +431,36 @@ std::map<std::string, std::vector<Output>, std::less<>> outputs_by_process(
 
 // The expanded configuration of `process`, which runs the channels of
 // `protocol`.
+// The process-level parts of one expanded file, made before its copy.
+struct ProcessParts {
+    std::span<const CheckedFile> files;
+    std::span<const scada::tag::QueueDefinition> queues;
+    const AreaAuthorities* areas = nullptr;
+};
+
+// The authority entry of `output`, from its area (7.1).
+[[nodiscard]] OutputAuthority authority_of(const Output& output,
+                                           const AreaAuthorities& areas) {
+    const Reader reader(*output.file->document);
+    const std::string area(reader.text_of(output.node, "area"));
+    OutputAuthority entry{
+        .output = output.fail_safe.output,
+        .area = area,
+        .local_blocks_auto = std::string(defaults::LOCAL_BLOCKS_AUTO),
+        .panel_input = {},
+        .panel_active = {}};
+    if (const auto found = areas.find(area); found != areas.end()) {
+        entry.local_blocks_auto = found->second.local_blocks_auto;
+        entry.panel_input = found->second.panel_input;
+        entry.panel_active = found->second.panel_active;
+    }
+    return entry;
+}
+
 Result<ExpandedConfig> build_one(const ExpandedTree& tree,
                                  std::string_view protocol,
                                  std::span<const Output> outputs,
-                                 std::span<const CheckedFile> files,
+                                 const ProcessParts& parts,
                                  const ExpandedHeader& header) {
     const Document& document = tree.document;
     const std::optional<Entry> channels = root_entry(document, "channels");
@@ -378,6 +484,7 @@ Result<ExpandedConfig> build_one(const ExpandedTree& tree,
         return COPY_FAILED;
     }
     std::vector<FailSafeActions> fail_safe;
+    std::vector<OutputAuthority> authority;
     if (!outputs.empty()) {
         // The `outputs` key and sequence of the first outputs file stand
         // for the outputs of every file.
@@ -395,6 +502,7 @@ Result<ExpandedConfig> build_one(const ExpandedTree& tree,
                 return COPY_FAILED;
             }
             fail_safe.push_back(output.fail_safe);
+            authority.push_back(authority_of(output, *parts.areas));
         }
         if (!copier.end_sequence()) {
             return COPY_FAILED;
@@ -408,7 +516,8 @@ Result<ExpandedConfig> build_one(const ExpandedTree& tree,
         return COPY_FAILED;
     }
     std::string process = process_of(protocol);
-    ProcessSettings settings = process_settings_of(files, process);
+    ProcessSettings settings = process_settings_of(parts.files, process);
+    std::vector<std::string> sources = sources_of(parts.queues, process);
     return ExpandedConfig{.process = std::move(process),
                           .writer = header.writer,
                           .config_id = header.config_id,
@@ -416,6 +525,8 @@ Result<ExpandedConfig> build_one(const ExpandedTree& tree,
                           .secrets = {},
                           .tree = std::move(*copied),
                           .fail_safe = std::move(fail_safe),
+                          .authority = std::move(authority),
+                          .sources = std::move(sources),
                           .process_settings = std::move(settings)};
 }
 
@@ -433,7 +544,11 @@ Result<ExpandedConfig> build_one(const ExpandedTree& tree,
 
 Result<std::vector<ExpandedConfig>> build_expanded_configs(
     const TagNames& tags, const ExpandedTree& tree,
-    std::span<const CheckedFile> files, const ExpandedHeader& header) {
+    std::span<const CheckedFile> files,
+    std::span<const scada::tag::QueueDefinition> queues,
+    const ExpandedHeader& header) {
+    const AreaAuthorities areas = area_authorities(files);
+    const ProcessParts parts{.files = files, .queues = queues, .areas = &areas};
     std::set<std::string, std::less<>> protocols;
     const Reader reader(tree.document);
     for (const NodeId channel :
@@ -448,7 +563,7 @@ Result<std::vector<ExpandedConfig>> build_expanded_configs(
             found == outputs.end() ? std::span<const Output>()
                                    : std::span<const Output>(found->second);
         Result<ExpandedConfig> config =
-            build_one(tree, protocol, own, files, header);
+            build_one(tree, protocol, own, parts, header);
         if (!config.ok()) {
             return config.status();
         }

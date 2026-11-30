@@ -12,6 +12,12 @@
 
 namespace scada::conf::defaults {
 
+// `areas.yaml` (section 7.1).
+
+// `authority.local_blocks_auto`: whether local also blocks automatic
+// commands.
+inline constexpr std::string_view LOCAL_BLOCKS_AUTO = "false";
+
 // `system.yaml` (section 3).
 
 // `data_plane.generation_change_limit`: the time limit of a coordinated

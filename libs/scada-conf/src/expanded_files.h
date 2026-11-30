@@ -9,6 +9,7 @@
 #include "scada/conf/expand.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/conf/references.h"
+#include "scada/tag/tag_set.h"
 #include "tag_names.h"
 
 #include <optional>
@@ -30,10 +31,15 @@ struct ExpandedHeader {
 // name. A process gets the channels of its protocol and the outputs whose
 // target is a point (or a bit) of one of them, with their fail-safe
 // actions from `fail_safe_actions`, the one place that resolves them
-// (#203). Fails with INTERNAL on a defect: a node the copy cannot add.
+// (#203), and their area authority from areas.yaml; the sources of its
+// command queues from `queues`, the queues of the tag set (12.3); and its
+// settings of system.yaml (13.3). Fails with INTERNAL on a defect: a node
+// the copy cannot add.
 [[nodiscard]] Result<std::vector<ExpandedConfig>> build_expanded_configs(
     const TagNames& tags, const ExpandedTree& tree,
-    std::span<const CheckedFile> files, const ExpandedHeader& header);
+    std::span<const CheckedFile> files,
+    std::span<const scada::tag::QueueDefinition> queues,
+    const ExpandedHeader& header);
 
 // Writes each of `configs` and checks it against `limits`: CF-1016 at
 // system.yaml for a file over one, `process {name}: the expanded
