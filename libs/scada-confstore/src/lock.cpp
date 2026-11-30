@@ -144,7 +144,10 @@ StoreLock::~StoreLock() {
     if (file_.valid()) {
         // An empty record says "no holder" to a command that reads it
         // before the next holder writes its own. Closing releases the lock.
-        static_cast<void>(::ftruncate(file_.get(), 0));
+        // A failure leaves the old record, which only a message reads; the
+        // lock is released by the close all the same.
+        const int cleared = ::ftruncate(file_.get(), 0);
+        static_cast<void>(cleared);
     }
 }
 

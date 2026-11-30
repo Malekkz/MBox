@@ -52,9 +52,12 @@ if (version.ok()) {
 ## How to test it
 
 ```
-ctest --preset dev -R 'scada-confstore-unit-test|meta_fuzz|apply_record_fuzz|history_fuzz'
+ctest --preset dev -R 'scada-confstore|meta_fuzz|apply_record_fuzz|history_fuzz'
 ```
 
 The unit test builds stores in temporary directories and needs no root.
+The integration test `scada-confstore-lock-test` starts a helper,
+`scada-confstore-lock-holder`, that holds the lock in another process, and
+kills it to show that a dead holder's lock is free at once.
 `fuzz/` holds a fuzz target for each reader; their seed corpora are replayed
 as unit tests and fuzzed in the `fuzz` build.
