@@ -138,15 +138,12 @@ constexpr Status OTHER_VERSION(StatusCode::UNSUPPORTED,
     });
 }
 
-// `io` or `drv-<protocol>`, lower-case letters, digits and `-`.
-[[nodiscard]] bool is_process_name(std::string_view text) noexcept {
-    if (text.empty() || text.size() > MAX_PROCESS_BYTES) {
-        return false;
-    }
-    return std::ranges::all_of(text, [](char character) {
-        return (character >= 'a' && character <= 'z') ||
-               (character >= '0' && character <= '9') || character == '-';
-    });
+// A process that loads an expanded file: `io` or `drv-<protocol>` (12.2,
+// 13.3), never `drv-io`.
+[[nodiscard]] bool is_loading_process(std::string_view text) noexcept {
+    return text.size() <= MAX_PROCESS_BYTES &&
+           (text == "io" ||
+            (text.starts_with("drv-") && is_process_name(text)));
 }
 
 // A secret's name (2.6): letters, digits, `_`, `-` and `.`.
@@ -600,7 +597,7 @@ private:
         const ExpandedConfig& whole = config();
         const ExpandedTree& tree = whole.tree;
         const std::optional<std::string>& hash = whole.config_hash;
-        if (!is_process_name(whole.process) ||
+        if (!is_loading_process(whole.process) ||
             whole.writer.size() > MAX_WRITER_BYTES ||
             !is_hex_id(whole.config_id) ||
             (hash.has_value() && !is_hex_id(*hash)) ||
@@ -877,7 +874,7 @@ public:
         if (!string_field("writer", config_.writer) ||
             config_.writer.size() > MAX_WRITER_BYTES ||
             !string_field("process", config_.process) ||
-            !is_process_name(config_.process) || !own_process() ||
+            !is_loading_process(config_.process) || !own_process() ||
             !string_field("config_id", config_.config_id) ||
             !is_hex_id(config_.config_id) || !read_config_hash() ||
             !read_secrets() || !read_counts() || !read_files() ||
