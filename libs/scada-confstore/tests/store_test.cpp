@@ -284,6 +284,79 @@ TEST_F(StoreTest, ADamagedVersionFailsTheChoiceClosed) {
     EXPECT_TRUE(report.passed_over.empty());
 }
 
+// Retention as 13.2 does it: the version renamed to `<n>.del`, then
+// emptied.
+void remove_as_retention(const fs::path& versions, VersionNumber number) {
+    const fs::path removing = versions / removing_name(number);
+    fs::rename(versions / version_name(number), removing);
+    fs::remove_all(removing);
+}
+
+TEST_F(StoreTest, AVersionRemovedWhileItIsReadIsPassedOver) {
+    // Retention removes version 2 after its directory was opened and
+    // before its meta.json is read: gone, not damaged.
+    add_version(1, HASH_A);
+    add_version(2, HASH_A);
+    add_version(3, HASH_B);
+    set_active(3);
+    Store store = open_store();
+    const fs::path dir = versions();
+    store.set_step_hook_for_test(
+        [&dir](Store::ReadStep where, VersionNumber number) {
+            if (where == Store::ReadStep::BEFORE_META && number == 2) {
+                remove_as_retention(dir, number);
+            }
+        });
+    ChoiceReport report;
+    const Result<Version> chosen = store.version_for_generation(HASH_A, report);
+    ASSERT_TRUE(chosen.ok());
+    EXPECT_EQ(chosen.value().number, 1U);
+    EXPECT_EQ(report.passed_over, std::vector<VersionNumber>{2});
+    EXPECT_EQ(report.failed, 0U);
+}
+
+TEST_F(StoreTest, AVersionRemovedAfterTheListingIsPassedOver) {
+    add_version(1, HASH_A);
+    add_version(2, HASH_A);
+    add_version(3, HASH_B);
+    set_active(3);
+    Store store = open_store();
+    const fs::path dir = versions();
+    store.set_step_hook_for_test(
+        [&dir](Store::ReadStep where, VersionNumber number) {
+            if (where == Store::ReadStep::BEFORE_OPEN && number == 2) {
+                remove_as_retention(dir, number);
+            }
+        });
+    ChoiceReport report;
+    const Result<Version> chosen = store.version_for_generation(HASH_A, report);
+    ASSERT_TRUE(chosen.ok());
+    EXPECT_EQ(chosen.value().number, 1U);
+    EXPECT_EQ(report.passed_over, std::vector<VersionNumber>{2});
+}
+
+TEST_F(StoreTest, AVersionThatLosesItsMetaInPlaceIsDamaged) {
+    // The same loss of meta.json with the version still under its name is
+    // damage, and the choice fails closed.
+    add_version(1, HASH_A);
+    add_version(2, HASH_A);
+    add_version(3, HASH_B);
+    set_active(3);
+    Store store = open_store();
+    const fs::path dir = versions();
+    store.set_step_hook_for_test(
+        [&dir](Store::ReadStep where, VersionNumber number) {
+            if (where == Store::ReadStep::BEFORE_META && number == 2) {
+                fs::remove(dir / version_name(number) / "meta.json");
+            }
+        });
+    ChoiceReport report;
+    EXPECT_EQ(store.version_for_generation(HASH_A, report).status().code(),
+              StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(report.failed, 2U);
+    EXPECT_TRUE(report.passed_over.empty());
+}
+
 TEST_F(StoreTest, AnyOtherErrorOfAnOlderVersionIsReturned) {
     // versions/2 is a regular file, not a directory.
     add_version(1, HASH_A);

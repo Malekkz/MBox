@@ -734,6 +734,21 @@ TEST(Warnings, EachIsCutOnACharacter) {
     EXPECT_TRUE(write_history_entry(entry).ok());
 }
 
+TEST(Warnings, TheLastC1ControlAndTheFirstByteTooManyAreFitted) {
+    // U+009F, the last C1 control (bytes C2 9F), and a warning of exactly
+    // one byte over the bound: either, written as is, would make the writer
+    // refuse the entry, and so the commit.
+    const std::string last_c1 = std::string("x\xc2\x9f") + 'y';
+    const std::string one_over(MAX_WARNING_BYTES + 1, 'w');
+    StartedEntry entry = sample_started();
+    ASSERT_TRUE(
+        set_warnings(entry, std::vector<std::string>{last_c1, one_over}).ok());
+    const std::vector<std::string> expected = {
+        "x?y", std::string(MAX_WARNING_BYTES, 'w')};
+    EXPECT_EQ(entry.warnings, expected);
+    EXPECT_TRUE(write_history_entry(entry).ok());
+}
+
 TEST(Warnings, TextOutsideFreeTextIsReplaced) {
     // A C1 control: U+0085, the bytes C2 85, between two letters.
     const std::string c1_control = std::string("d\xc2\x85") + 'e';

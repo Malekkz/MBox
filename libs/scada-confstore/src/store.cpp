@@ -35,6 +35,8 @@ constexpr Status NO_MEMORY{StatusCode::RESOURCE_EXHAUSTED,
                            "no memory to read the version store"};
 constexpr Status STORE_DAMAGED{StatusCode::DATA_CORRUPT,
                                "the version store is not in its layout"};
+constexpr Status VERSION_GONE{StatusCode::NOT_FOUND,
+                              "the version was removed while it was read"};
 constexpr Status META_MISMATCH{StatusCode::DATA_CORRUPT,
                                "a version's meta.json names another version"};
 
@@ -73,6 +75,14 @@ Result<Fd> open_directory_at(int dir, const std::string& name) {
                          "opened");
     }
     return opened;
+}
+
+// True unless `name` is certainly absent from `dir`: an error other than
+// ENOENT counts as present, so that it never turns damage into "gone".
+bool name_present(int dir, const std::string& name) noexcept {
+    struct stat info {};
+    return ::fstatat(dir, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0 ||
+           errno != ENOENT;
 }
 
 struct DirCloser {
@@ -240,28 +250,37 @@ Result<Version> Store::open_version(VersionNumber number) const {
         if (!versions.ok()) {
             return versions.status();
         }
-        Result<Fd> dir =
-            open_directory_at(versions.value().get(), version_name(number));
+        const std::string name = version_name(number);
+        Result<Fd> dir = open_directory_at(versions.value().get(), name);
         if (!dir.ok()) {
             return dir.status();
         }
+        step(ReadStep::BEFORE_META, number);
+        Status failure;
         const Result<std::string> text = read_file_at(
             dir.value().get(), std::string(META_FILE), MAX_META_BYTES);
+        Result<Meta> meta = text.ok() ? read_meta(text.value()) : text.status();
         if (!text.ok()) {
             // A version directory without its meta.json is not a version.
-            if (text.status().code() == StatusCode::NOT_FOUND ||
-                text.status().code() == StatusCode::FAILED_PRECONDITION ||
-                text.status().code() == StatusCode::OUT_OF_RANGE) {
-                return STORE_DAMAGED;
+            const StatusCode code = text.status().code();
+            failure = code == StatusCode::NOT_FOUND ||
+                              code == StatusCode::FAILED_PRECONDITION ||
+                              code == StatusCode::OUT_OF_RANGE
+                          ? STORE_DAMAGED
+                          : text.status();
+        } else if (!meta.ok()) {
+            failure = STORE_DAMAGED;
+        } else if (meta.value().version != number) {
+            failure = META_MISMATCH;
+        }
+        if (!failure.ok()) {
+            // Retention renames a version to `<n>.del` before it empties it
+            // (13.2), so a version read while it goes looks damaged. If its
+            // name is gone, it was removed, not damaged.
+            if (!name_present(versions.value().get(), name)) {
+                return VERSION_GONE;
             }
-            return text.status();
-        }
-        Result<Meta> meta = read_meta(text.value());
-        if (!meta.ok()) {
-            return STORE_DAMAGED;
-        }
-        if (meta.value().version != number) {
-            return META_MISMATCH;
+            return failure;
         }
         Version version;
         version.number = number;
@@ -331,6 +350,7 @@ Result<Version> Store::version_for_generation(std::string_view config_hash,
         }
         std::sort(older.begin(), older.end(), std::greater<>());
         for (const VersionNumber number : older) {
+            step(ReadStep::BEFORE_OPEN, number);
             Result<Version> candidate = open_version(number);
             if (!candidate.ok()) {
                 // Removed since the listing (retention): passed over. Any

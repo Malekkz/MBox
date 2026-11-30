@@ -12,6 +12,8 @@
 #include "scada/confstore/records.h"
 
 #include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -76,8 +78,11 @@ public:
     [[nodiscard]] Result<VersionNumber> active_number() const;
 
     // Opens `versions/<number>` and reads its `meta.json`. NOT_FOUND if the
-    // version does not exist; DATA_CORRUPT if its `meta.json` is refused or
-    // names another version.
+    // version does not exist, also if it went while it was read (retention
+    // renamed it to `<n>.del` and is emptying it: its meta.json is missing,
+    // and `versions/<n>` is no longer there); DATA_CORRUPT if its
+    // `meta.json` is refused or names another version while the version is
+    // still in its place.
     [[nodiscard]] Result<Version> open_version(VersionNumber number) const;
 
     // The version `active` names, opened as by `open_version`. A switch of
@@ -106,10 +111,30 @@ public:
     [[nodiscard]] Result<Version> version_for_generation(
         std::string_view config_hash, ChoiceReport& report) const;
 
+    // The points where another process can change the store under a
+    // reader: before a listed version is opened, and between opening its
+    // directory and reading its `meta.json`.
+    enum class ReadStep : std::uint8_t { BEFORE_OPEN, BEFORE_META };
+
+    // For tests only: `hook` runs at each ReadStep with the version's
+    // number, so that a test can remove a version there as retention would.
+    // Nothing else sets it.
+    void set_step_hook_for_test(
+        std::function<void(ReadStep, VersionNumber)> hook) {
+        step_hook_ = std::move(hook);
+    }
+
 private:
     explicit Store(Fd dir) noexcept : dir_(std::move(dir)) {}
 
+    void step(ReadStep where, VersionNumber number) const {
+        if (step_hook_) {
+            step_hook_(where, number);
+        }
+    }
+
     Fd dir_;
+    std::function<void(ReadStep, VersionNumber)> step_hook_;
 };
 
 // Reads the regular file `name` in the directory `dir` whole, at most
