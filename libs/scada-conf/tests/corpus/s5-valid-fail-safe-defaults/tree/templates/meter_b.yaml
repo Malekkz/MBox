@@ -1,0 +1,20 @@
+template: meter_b
+protocol: modbus
+points:
+  - { name: c1, access: rw, storage: volatile, address: { table: coil, register: 10 } }
+  - { name: c2, access: rw, storage: volatile, address: { table: coil, register: 11 } }
+  - { name: c3, access: rw, storage: volatile, address: { table: coil, register: 12 } }
+  - { name: c4, access: rw, storage: volatile, address: { table: coil, register: 13 } }
+  - { name: c5, access: rw, storage: volatile, address: { table: coil, register: 14 } }
+  - { name: c6, access: rw, storage: volatile, address: { table: coil, register: 15 } }
+  - { name: danger, access: rw, storage: volatile, dangerous: true, address: { table: coil, register: 20 } }
+  - { name: sp3, access: rw, storage: volatile, address: { table: holding, register: 5, type: uint16 } }
+  - { name: sp, access: rw, storage: volatile, address: { table: holding, register: 2, type: uint16 } }
+  - { name: brk, kind: double_point, access: wo, storage: volatile, address: { write: { on: { table: holding, register: 60, value: 1 }, off: { table: holding, register: 61, value: 1 } } } }
+  - { name: whole, scale: { gain: 10 }, address: { table: holding, register: 3, type: uint16 } }
+  - { name: real, scale: { gain: 10.0 }, address: { table: holding, register: 4, type: int16 } }
+  - name: energy
+    value_type: uint64
+    address: { table: holding, register: 20, type: uint64 }
+    kind: counter
+    counter: { limit: 0xFFFFFFFFFFFFFFFF, at_limit: wrap, on_decrease: hold }

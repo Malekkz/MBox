@@ -264,16 +264,22 @@ accept, the expanded file of contract 13.3 of each process that loads one,
 `src/expanded_files.cpp`): the channels of the protocol as stage 4 expanded
 them and the outputs whose target is a point of one of them, every node
 with its text, style, type, file, line, column and device instance, and
-each output's fail-safe actions from `fail_safe_actions`, the one place
-that resolves them. `Validation::expanded_files` holds their texts, and
+each output's fail-safe actions and fail-safe retry from
+`fail_safe_actions`, the one place that resolves them, an entry per output
+with its name. `Validation::expanded_files` holds their texts, and
 `Validation::config_id` the tree's `config_id` (12.8, `config_id.h`). A
 file over the limits of 13.3 is CF-1016 at system.yaml. The check modes of
 the protocols, the rest of stage 7, are not run yet (#102).
 
 The expanded file is one strings-only JSON object (D-192 gives the
-encoding). `load_expanded_config` reads it as a whole or refuses it as a
-whole: a file over a limit, cut short, of another format or format version
-(`UNSUPPORTED`), or outside the encoding in any field. A tree that 1.3
+encoding). The writer stops at the size limit as it writes.
+`load_expanded_config` reads it as a whole or refuses it as a whole: a
+file over a limit, cut short, of another format or format version
+(`UNSUPPORTED`), of another process, outside the encoding in any field, or
+with a fail-safe entry outside the rules of 7.2 and 7.4 or of another
+output; memory it cannot have is `RESOURCE_EXHAUSTED`, and no exception
+leaves it. `read_expanded_file` is the one read path of a driver: a
+regular file open on a descriptor, its size checked before it is read. A tree that 1.3
 accepts never passes the node or depth limit: a node is a node of the
 configuration, which comes from the expanded tree (at most 4,000,000) or an
 outputs file (at most 4,000,000 with the tree), and the schemas bound a

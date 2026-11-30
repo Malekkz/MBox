@@ -1266,7 +1266,17 @@ FailSafe fail_safe_actions(const Reader& reader, NodeId output,
                        .loss_given = false,
                        .on_control_loss_after = defaults.control_loss_after,
                        .on_generation_change = defaults.on_generation_change,
-                       .generation_given = false};
+                       .generation_given = false,
+                       .failsafe_retry = FAILSAFE_RETRY_DEFAULT,
+                       .failsafe_max_refusals = FAILSAFE_MAX_REFUSALS_DEFAULT};
+    if (const std::optional<NodeId> retry =
+            reader.scalar(output, "failsafe_retry")) {
+        fail_safe.failsafe_retry = reader.document().text(*retry);
+    }
+    if (const std::optional<NodeId> refusals =
+            reader.scalar(output, "failsafe_max_refusals")) {
+        fail_safe.failsafe_max_refusals = reader.document().text(*refusals);
+    }
     if (const std::optional<NodeId> shutdown =
             reader.scalar(output, "on_shutdown")) {
         fail_safe.on_shutdown = reader.document().text(*shutdown);

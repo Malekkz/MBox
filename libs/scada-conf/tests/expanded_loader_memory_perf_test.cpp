@@ -8,6 +8,7 @@
 // before and after the load. A performance test, with release flags.
 
 #include "scada/common/result.h"
+#include "scada/common/status.h"
 #include "scada/conf/expanded_config.h"
 
 #include <gtest/gtest.h>
@@ -25,6 +26,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <new>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -48,6 +50,21 @@ constexpr std::int64_t MOST_NODES_AT_LEAST = 7'000'000;
 constexpr std::size_t STEP = std::size_t{4} << MIB_BITS;
 constexpr std::size_t SEARCH_LOW = LIMIT_BYTES;
 constexpr std::size_t SEARCH_HIGH = std::size_t{1} << (MIB_BITS + 10);
+// The data segment after the load of the most nodes, the file still held:
+// at most 300 MiB (measured: 277,980 KiB; D-192), so that a regression of
+// the loader's memory fails the run.
+constexpr std::int64_t MOST_NODES_DATA_AFTER_KIB = std::int64_t{300} << 10U;
+// The header guard's run: a data limit far below what 8,000,000 nodes
+// would take, and the code of memory not had while the file is made.
+constexpr std::size_t SMALL_DATA_LIMIT = std::size_t{32} << MIB_BITS;
+constexpr std::int64_t NO_MEMORY_TO_MAKE = -2;
+constexpr std::string_view MANY_NODES = "8000000";
+constexpr std::int64_t SMALL_FILE_BYTES = 400;
+// The limits under which the load of the most nodes must return: from the
+// file and its copy to what loads it, in steps of 8 MiB.
+constexpr std::size_t TIGHT_LOW = std::size_t{136} << MIB_BITS;
+constexpr std::size_t SEARCH_HIGH_ENOUGH = std::size_t{328} << MIB_BITS;
+constexpr std::size_t TIGHT_STEP = std::size_t{8} << MIB_BITS;
 
 // A field of /proc/self/status in KiB, or -1.
 std::int64_t status_kib(std::string_view field) {
@@ -109,10 +126,15 @@ struct Measured {
     std::int64_t bytes = -1;
     std::int64_t load_ms = -1;
     std::int64_t loaded = 0;
+    // The status code of the load, or -1: none reported, -2: bad_alloc
+    // while the file was made.
+    std::int64_t code = -1;
 };
 
 // Runs `make` and the load in a child process and returns what it measured,
-// under an RLIMIT_DATA of `data_limit` bytes if not 0.
+// under an RLIMIT_DATA of `data_limit` bytes if not 0. The child writes no
+// core file, and memory it cannot have while it makes the file is reported
+// (code -2), not thrown: the loader itself throws nothing.
 Measured measure_in_child(const std::function<std::string()>& make,
                           std::size_t data_limit = 0) {
     std::array<int, 2> pipe_ends{-1, -1};
@@ -122,6 +144,10 @@ Measured measure_in_child(const std::function<std::string()>& make,
     const pid_t child = ::fork();
     if (child == 0) {
         ::close(pipe_ends[0]);
+        const rlimit no_core{.rlim_cur = 0, .rlim_max = 0};
+        if (::setrlimit(RLIMIT_CORE, &no_core) != 0) {
+            ::_exit(2);
+        }
         if (data_limit != 0) {
             const rlimit limit{.rlim_cur = data_limit, .rlim_max = data_limit};
             if (::setrlimit(RLIMIT_DATA, &limit) != 0) {
@@ -129,17 +155,20 @@ Measured measure_in_child(const std::function<std::string()>& make,
             }
         }
         Measured measured;
-        {
+        try {
             const std::string text = make();
             measured.bytes = static_cast<std::int64_t>(text.size());
             measured.data_before_kib = status_kib("VmData");
             const auto start = std::chrono::steady_clock::now();
-            const Result<ExpandedConfig> config = load_expanded_config(text);
+            const Result<ExpandedConfig> config =
+                load_expanded_config(text, "drv-modbus");
             measured.load_ms =
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - start)
                     .count();
             measured.loaded = config.ok() ? 1 : 0;
+            measured.code = static_cast<std::int64_t>(
+                config.ok() ? StatusCode::OK : config.status().code());
             if (config.ok()) {
                 measured.nodes = static_cast<std::int64_t>(
                     config.value().tree.document.size());
@@ -147,6 +176,9 @@ Measured measure_in_child(const std::function<std::string()>& make,
             measured.data_after_kib = status_kib("VmData");
             measured.peak_kib = status_kib("VmPeak");
             measured.hwm_kib = status_kib("VmHWM");
+        } catch (const std::bad_alloc&) {
+            measured.loaded = 0;
+            measured.code = NO_MEMORY_TO_MAKE;
         }
         const std::string line = std::to_string(measured.data_before_kib) +
                                  " " + std::to_string(measured.data_after_kib) +
@@ -155,7 +187,8 @@ Measured measure_in_child(const std::function<std::string()>& make,
                                  std::to_string(measured.nodes) + " " +
                                  std::to_string(measured.bytes) + " " +
                                  std::to_string(measured.load_ms) + " " +
-                                 std::to_string(measured.loaded) + "\n";
+                                 std::to_string(measured.loaded) + " " +
+                                 std::to_string(measured.code) + "\n";
         const ssize_t written = ::write(pipe_ends[1], line.data(), line.size());
         ::_exit(written == static_cast<ssize_t>(line.size()) ? 0 : 1);
     }
@@ -177,7 +210,7 @@ Measured measure_in_child(const std::function<std::string()>& make,
     std::istringstream values(out);
     values >> measured.data_before_kib >> measured.data_after_kib >>
         measured.peak_kib >> measured.hwm_kib >> measured.nodes >>
-        measured.bytes >> measured.load_ms >> measured.loaded;
+        measured.bytes >> measured.load_ms >> measured.loaded >> measured.code;
     return measured;
 }
 
@@ -209,6 +242,32 @@ TEST(ExpandedLoaderMemory, TheMostNodes) {
     report(measured);
     ASSERT_EQ(measured.loaded, 1);
     EXPECT_GT(measured.nodes, MOST_NODES_AT_LEAST);
+    EXPECT_LE(measured.data_after_kib, MOST_NODES_DATA_AFTER_KIB);
+}
+
+// A file of about 340 bytes whose header claims 8,000,000 nodes is refused
+// as DATA_CORRUPT from its size, before anything is reserved for the
+// nodes: under a data limit of 32 MiB, a loader that reserved first would
+// run out of memory (RESOURCE_EXHAUSTED) instead. With release flags, so
+// that no sanitizer's allocator hides the reservation.
+TEST(ExpandedLoaderMemory, AHeaderThatClaimsTooManyNodesReservesNothing) {
+    const Measured measured = measure_in_child(
+        [] {
+            std::string text = header(0, NO_TEXT) + "]]}\n";
+            constexpr std::string_view NODES = R"("counts":["3")";
+            const std::size_t found = text.find(NODES);
+            if (found != std::string::npos) {
+                text.replace(found, NODES.size(),
+                             R"("counts":[")" + std::string(MANY_NODES) + "\"");
+            }
+            return text;
+        },
+        SMALL_DATA_LIMIT);
+    report(measured);
+    EXPECT_LT(measured.bytes, SMALL_FILE_BYTES);
+    EXPECT_EQ(measured.loaded, 0);
+    EXPECT_EQ(measured.code,
+              static_cast<std::int64_t>(StatusCode::DATA_CORRUPT));
 }
 
 // The smallest RLIMIT_DATA, in steps of 4 MiB, under which the file of the
@@ -234,6 +293,29 @@ TEST(ExpandedLoaderMemory, TheSmallestDataLimitForTheMostNodes) {
     std::cout << "the smallest RLIMIT_DATA that loads the most nodes: "
               << (high >> MIB_BITS) << " MiB\n";
     EXPECT_GT(high, SEARCH_LOW);
+}
+
+// Under any data limit, the load returns: the file, or RESOURCE_EXHAUSTED.
+// No allocation may fail where an exception cannot reach the loader's
+// catch and end the process (a `noexcept` function of the document builder
+// did, below 320 MiB, before the fix in #222).
+TEST(ExpandedLoaderMemory, UnderAnyDataLimitTheLoadReturns) {
+    std::size_t exhausted = 0;
+    for (std::size_t limit = TIGHT_LOW; limit <= SEARCH_HIGH_ENOUGH;
+         limit += TIGHT_STEP) {
+        const Measured measured =
+            measure_in_child([] { return file_of(NO_TEXT); }, limit);
+        const auto code = measured.code;
+        EXPECT_TRUE(
+            code == static_cast<std::int64_t>(StatusCode::OK) ||
+            code == static_cast<std::int64_t>(StatusCode::RESOURCE_EXHAUSTED) ||
+            code == NO_MEMORY_TO_MAKE)
+            << "data limit " << (limit >> MIB_BITS) << " MiB: code " << code;
+        if (code == static_cast<std::int64_t>(StatusCode::RESOURCE_EXHAUSTED)) {
+            ++exhausted;
+        }
+    }
+    EXPECT_GT(exhausted, 0U);
 }
 
 // The most text: scalars at the limit of 64 KiB.

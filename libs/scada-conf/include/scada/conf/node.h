@@ -253,7 +253,9 @@ private:
     Status fail(Status status) noexcept;
     Result<NodeId> add(NodeKind kind, ScalarStyle style, SourcePosition where,
                        std::string_view text);
-    Status place_value(NodeId node) noexcept;
+    // Not noexcept: it grows `pending_`, and memory that cannot be had
+    // must reach the reader's catch, not end the process.
+    Status place_value(NodeId node);
     Status end(NodeKind kind);
 
     Document document_;

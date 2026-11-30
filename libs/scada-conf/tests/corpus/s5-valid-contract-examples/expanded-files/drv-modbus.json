@@ -9,7 +9,7 @@
 "counts":["1163","4999","80","541"],
 "files":["alarms/ps1.yaml","drivers/modbus/glue.yaml","templates/glue_dev.yaml","drivers/modbus/line1.yaml","templates/flow_meter_x.yaml","outputs/ps1.yaml"],
 "instances":[["1","6","13"],["1","7","13"],["1","8","13"],["1","9","13"],["1","10","13"],["1","11","13"],["3","12","13"],["3","13","13"]],
-"fail_safe":[["hold","safe","2s","hold"],["hold","hold","","hold"]],
+"fail_safe":[["ps1.pump2.speed_cmd","hold","safe","2s","hold","5s","3"],["ps1.cb1.cmd","hold","hold","","hold","5s","3"]],
 "root":[
 "mf0:1.1",
 "nP1.1 channels",

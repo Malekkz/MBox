@@ -159,7 +159,7 @@ Result<FileIndex> DocumentBuilder::add_file(std::string name) {
 
 // Places a finished node where the builder stands: the root, a sequence
 // item or a map's value.
-Status DocumentBuilder::place_value(NodeId node) noexcept {
+Status DocumentBuilder::place_value(NodeId node) {
     if (open_.empty()) {
         if (has_root_) {
             return fail(Status(StatusCode::FAILED_PRECONDITION,

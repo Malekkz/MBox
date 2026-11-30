@@ -86,7 +86,16 @@ struct FailSafe {
     std::string_view on_control_loss_after;
     std::string_view on_generation_change;
     bool generation_given = false;
+    // The first interval of the repeats of a fail-safe write and the
+    // refusals after which they stop (7.2; driver interface 8.13.4), each
+    // as written or its default.
+    std::string_view failsafe_retry;
+    std::string_view failsafe_max_refusals;
 };
+
+// The defaults of `failsafe_retry` and `failsafe_max_refusals` (7.2).
+inline constexpr std::string_view FAILSAFE_RETRY_DEFAULT = "5s";
+inline constexpr std::string_view FAILSAFE_MAX_REFUSALS_DEFAULT = "3";
 
 // The fail-safe actions of the output at `output` of `reader`'s document,
 // whose target is on a channel of `protocol` (empty when it names no tag)

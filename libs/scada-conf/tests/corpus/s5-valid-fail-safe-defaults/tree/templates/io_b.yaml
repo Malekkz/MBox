@@ -1,0 +1,7 @@
+template: io_b
+protocol: io
+points:
+  - { name: lamp, access: rw, storage: volatile, address: { line: 1, direction: output, at_start: safe } }
+  - { name: horn, access: rw, storage: volatile, dangerous: true, address: { line: 6, direction: output, at_start: hold } }
+  - { name: p1, access: rw, storage: volatile, address: { line: 2, direction: output, at_start: hold } }
+  - { name: t1, access: rw, storage: volatile, address: { line: 3, direction: output, at_start: hold } }

@@ -254,12 +254,16 @@ std::map<std::string, std::vector<Output>, std::less<>> outputs_by_process(
                 .file = &file,
                 .node = output,
                 .fail_safe = FailSafeActions{
+                    .output = std::string(reader.text_of(output, "name")),
                     .on_shutdown = std::string(actions.on_shutdown),
                     .on_control_loss = std::string(actions.on_control_loss),
                     .control_loss_after =
                         std::string(actions.on_control_loss_after),
                     .on_generation_change =
-                        std::string(actions.on_generation_change)}});
+                        std::string(actions.on_generation_change),
+                    .failsafe_retry = std::string(actions.failsafe_retry),
+                    .failsafe_max_refusals =
+                        std::string(actions.failsafe_max_refusals)}});
         }
     }
     return out;
@@ -424,14 +428,24 @@ Result<std::vector<ExpandedText>> write_expanded_files(
             refuse(config, config.fail_safe.size(), "outputs", limits.outputs);
             continue;
         }
-        Result<std::string> text = write_expanded_config(config);
-        if (!text.ok()) {
-            return Status(StatusCode::INTERNAL,
-                          "an expanded configuration cannot be written");
-        }
-        if (text.value().size() > limits.bytes) {
-            refuse(config, text.value().size(), "bytes", limits.bytes);
+        // Written up to the size limit and no further (13.3): the text of
+        // a file over it is never held whole.
+        Result<std::string> text = write_expanded_config(config, limits.bytes);
+        if (!text.ok() && text.status().code() == StatusCode::OUT_OF_RANGE) {
+            diagnostics.error(CF_EXPANDED_LIMIT, system_location(files),
+                              "process " + config.process +
+                                  ": the expanded configuration has more "
+                                  "than " +
+                                  std::to_string(limits.bytes) +
+                                  " bytes, the limit is " +
+                                  std::to_string(limits.bytes));
             continue;
+        }
+        if (!text.ok()) {
+            return text.status().code() == StatusCode::RESOURCE_EXHAUSTED
+                       ? text.status()
+                       : Status(StatusCode::INTERNAL,
+                                "an expanded configuration cannot be written");
         }
         out.push_back(ExpandedText{.process = config.process,
                                    .text = std::move(text).value()});

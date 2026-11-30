@@ -48,8 +48,13 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
     limits.files = MAX_FILES;
     limits.instances = MAX_INSTANCES;
     limits.outputs = MAX_OUTPUTS;
-    const scada::Result<scada::conf::ExpandedConfig> loaded =
-        scada::conf::load_expanded_config(text, limits);
+    // The file names its process; the loader takes only the one it is
+    // asked for, so both of the seeds' processes are tried.
+    scada::Result<scada::conf::ExpandedConfig> loaded =
+        scada::conf::load_expanded_config(text, "io", limits);
+    if (!loaded.ok()) {
+        loaded = scada::conf::load_expanded_config(text, "drv-modbus", limits);
+    }
     if (!loaded.ok()) {
         return 0;
     }
@@ -59,7 +64,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
         scada::panic("the writer refused a configuration the loader read");
     }
     const scada::Result<scada::conf::ExpandedConfig> again =
-        scada::conf::load_expanded_config(written.value());
+        scada::conf::load_expanded_config(written.value(),
+                                          loaded.value().process);
     if (!again.ok()) {
         scada::panic("the loader refused what the writer wrote");
     }

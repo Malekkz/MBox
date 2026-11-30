@@ -73,14 +73,22 @@ struct ExpandedFileLimits {
 };
 
 // What an output's target writer does on an orderly stop, on control lost
-// and on a generation change (7.4), each as written or by its default
-// (`fail_safe_actions`, ruling O-12). `control_loss_after` is the delay of
-// `on_control_loss`, empty for `hold` without one.
+// and on a generation change (7.4), and how it repeats a fail-safe write
+// (7.2), each as written or by its default (`fail_safe_actions`, ruling
+// O-12; one place for every default). `output` is the output's `name`, so
+// that an entry cannot be taken for another output's.
+// `control_loss_after` is the delay of `on_control_loss`: a duration from
+// 0s to 10m, given for `safe` and `release`, empty or given for `hold`.
+// `release` is for a setpoint only. `failsafe_retry` is a duration from 1s
+// to 60s, `failsafe_max_refusals` a whole number from 1 to 10.
 struct FailSafeActions {
+    std::string output;
     std::string on_shutdown;
     std::string on_control_loss;
     std::string control_loss_after;
     std::string on_generation_change;
+    std::string failsafe_retry;
+    std::string failsafe_max_refusals;
 
     friend bool operator==(const FailSafeActions&,
                            const FailSafeActions&) = default;
@@ -126,11 +134,14 @@ struct ExpandedMeasure {
 // The text of the expanded file of `config` (D-192 gives the encoding).
 // Fails with INVALID_ARGUMENT when `config` is not one this type can read
 // back: a text that is not UTF-8 or holds U+0000, a position outside the
-// file table, an instance outside its table, a fail-safe table of another
-// length than `outputs`, a field of the wrong form. The limits are not
-// checked here: `scada-conf` compares `measure` and the size with them.
+// file table, an instance outside its table, a fail-safe table that does
+// not pair with `outputs` by name or holds an action the loader refuses, a
+// field of the wrong form; with OUT_OF_RANGE as soon as the text would
+// pass `max_bytes`, so that no more than that is ever held; with
+// RESOURCE_EXHAUSTED when memory runs out. The node and depth limits are
+// not checked here: `scada-conf` compares `measure` with them first.
 [[nodiscard]] Result<std::string> write_expanded_config(
-    const ExpandedConfig& config);
+    const ExpandedConfig& config, std::size_t max_bytes = EXPANDED_MAX_BYTES);
 
 // Why `load_expanded_config` refused a file: the byte offset and a reason
 // for the log. The returned Status says which kind (DATA_CORRUPT for a file
@@ -141,12 +152,25 @@ struct ExpandedLoadError {
     std::string reason;
 };
 
-// Reads an expanded file as a whole, or refuses it as a whole (13.3):
-// nothing of a file that breaks a limit, is cut short, or is of another
-// format or format version is returned. `text` is untrusted.
+// Reads the expanded file of `process` as a whole, or refuses it as a
+// whole (13.3): nothing of a file that breaks a limit, is cut short, is of
+// another format or format version (UNSUPPORTED), or of another process
+// (DATA_CORRUPT), is returned. `text` is untrusted. No exception leaves:
+// memory that cannot be had is RESOURCE_EXHAUSTED.
 [[nodiscard]] Result<ExpandedConfig> load_expanded_config(
-    std::string_view text, const ExpandedFileLimits& limits = {},
-    ExpandedLoadError* error = nullptr);
+    std::string_view text, std::string_view process,
+    const ExpandedFileLimits& limits = {}, ExpandedLoadError* error = nullptr);
+
+// Reads the expanded file open on `descriptor` (13.1 passes it as descriptor 3)
+// and loads it as `load_expanded_config` does: the descriptor must be a regular
+// file (`fstat`), of at most `limits.bytes`, which is checked before any
+// byte is read; it is read in full from offset 0, and a file that changes
+// size while it is read is refused. The one read path of the drivers'
+// check mode and run time (D-192). IO_ERROR for a read that fails,
+// FAILED_PRECONDITION for a descriptor that is no regular file.
+[[nodiscard]] Result<ExpandedConfig> read_expanded_file(
+    int descriptor, std::string_view process,
+    const ExpandedFileLimits& limits = {}, ExpandedLoadError* error = nullptr);
 
 }  // namespace scada::conf
 

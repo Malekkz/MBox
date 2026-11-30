@@ -1,0 +1,134 @@
+{
+"format":"scada-expanded",
+"format_version":"1",
+"writer":"*",
+"process":"io",
+"config_id":"997953750a8a2dad59f0b1babcced6595be6bb650b79029820d6d4b8bee727fd",
+"config_hash":null,
+"secrets":[],
+"counts":["147","725","10","68"],
+"files":["areas.yaml","drivers/io/local.yaml","templates/io_b.yaml","outputs/ps1.yaml"],
+"instances":[["1","3","13"]],
+"fail_safe":[["ps1.e","release","safe","0s","hold","5s","3"],["ps1.l","hold","hold","","hold","5s","3"],["ps1.m","hold","hold","","hold","5s","3"],["ps1.n","hold","hold","","hold","5s","3"]],
+"root":[
+"mf0:1.1",
+"nP1.1 channels",
+[
+"s1.1",
+[
+"mf1:1.1",
+"nP1.1 protocol",
+"sP1.1 io",
+"nP1.1 file",
+"sP1.1 drivers/io/local.yaml",
+"nP1.1 channel",
+[
+"m1.10",
+"nP1.12 name",
+"sPv1.18 local",
+"nP1.25 backend",
+"sPv1.34 gpio",
+"nP1.40 chip",
+"sPv1.46 gpiochip0"
+],
+"nP1.1 devices",
+[
+"s1.1",
+[
+"m3.5",
+"nPi0:3.7 name",
+"sPvi0:3.13 ps1.io",
+"nPi0:3.5 points",
+[
+"s3.5",
+["mf2:i0:4.5","nP4.7 name","sPv4.13 lamp","nP4.19 access","sPv4.27 rw","nP4.31 storage","sPv4.40 volatile","nP4.50 address",["m4.59","nP4.61 line","iPv4.67 1","nP4.70 direction","sPv4.81 output","nP4.89 at_start","sPv4.99 safe"]],
+["mf2:i0:5.5","nP5.7 name","sPv5.13 horn","nP5.19 access","sPv5.27 rw","nP5.31 storage","sPv5.40 volatile","nP5.50 dangerous","bPv5.61 true","nP5.67 address",["m5.76","nP5.78 line","iPv5.84 6","nP5.87 direction","sPv5.98 output","nP5.106 at_start","sPv5.116 hold"]],
+["mf2:i0:6.5","nP6.7 name","sPv6.13 p1","nP6.17 access","sPv6.25 rw","nP6.29 storage","sPv6.38 volatile","nP6.48 address",["m6.57","nP6.59 line","iPv6.65 2","nP6.68 direction","sPv6.79 output","nP6.87 at_start","sPv6.97 hold"]],
+["mf2:i0:7.5","nP7.7 name","sPv7.13 t1","nP7.17 access","sPv7.25 rw","nP7.29 storage","sPv7.38 volatile","nP7.48 address",["m7.57","nP7.59 line","iPv7.65 3","nP7.68 direction","sPv7.79 output","nP7.87 at_start","sPv7.97 hold"]]
+]
+]
+]
+]
+],
+"nPf3:1.1 outputs",
+[
+"sf3:2.3",
+[
+"m6.5",
+"nP6.7 name",
+"sPv6.13 ps1.e",
+"nP6.20 area",
+"sPv6.26 ps1",
+"nP6.31 kind",
+"sPv6.37 single",
+"nP6.45 target",
+"sPv6.53 ps1.io.lamp",
+"nP6.66 no_feedback",
+"bPv6.79 true",
+"nP6.85 interlocks",
+[
+"s6.97"
+],
+"nP6.101 safe_state",
+"sPv6.113 off"
+],
+[
+"m12.5",
+"nP12.7 name",
+"sPv12.13 ps1.l",
+"nP12.20 area",
+"sPv12.26 ps1",
+"nP12.31 kind",
+"sPv12.37 single",
+"nP12.45 target",
+"sPv12.53 ps1.io.horn",
+"nP12.66 no_feedback",
+"bPv12.79 true",
+"nP12.85 interlocks",
+[
+"s12.97"
+],
+"nP12.101 safe_state",
+"sPv12.113 hold"
+],
+[
+"m13.5",
+"nP13.7 name",
+"sPv13.13 ps1.m",
+"nP13.20 area",
+"sPv13.26 ps1",
+"nP13.31 kind",
+"sPv13.37 pulse",
+"nP13.44 target",
+"sPv13.52 ps1.io.p1",
+"nP13.63 no_feedback",
+"bPv13.76 true",
+"nP13.82 interlocks",
+[
+"s13.94"
+],
+"nP13.98 safe_state",
+"sPv13.110 hold"
+],
+[
+"m14.5",
+"nP14.7 name",
+"sPv14.13 ps1.n",
+"nP14.20 area",
+"sPv14.26 ps1",
+"nP14.31 kind",
+"sPv14.37 trigger",
+"nP14.46 target",
+"sPv14.54 ps1.io.t1",
+"nP14.65 no_feedback",
+"bPv14.78 true",
+"nP14.84 interlocks",
+[
+"s14.96"
+],
+"nP14.100 safe_state",
+"sPv14.112 hold"
+]
+]
+]
+}

@@ -103,7 +103,7 @@ void check_one_round_trip(const ExpandedFile& file,
     SCOPED_TRACE(file.process);
     ExpandedLoadError error;
     const Result<ExpandedConfig> loaded =
-        load_expanded_config(file.text, {}, &error);
+        load_expanded_config(file.text, file.process, {}, &error);
     ASSERT_TRUE(loaded.ok()) << error.reason << " at " << error.offset;
     EXPECT_EQ(config_difference(loaded.value(), kept), "");
     const Result<std::string> again = write_expanded_config(loaded.value());

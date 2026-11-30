@@ -10,13 +10,21 @@
 #include "scada/conf/tree.h"
 #include "scada/conf/types.h"
 
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <new>
 #include <optional>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -67,6 +75,13 @@ constexpr std::size_t MAX_NODE_PREFIX = 64;
 constexpr std::size_t MIN_NODE_BYTES = 8;
 
 constexpr std::size_t HEX_ID_LENGTH = 64;
+// The bounds of a fail-safe entry (7.2, 7.4): a tag name, `after` up to
+// 10 minutes, the retry from 1 s to 60 s, 1 to 10 refusals.
+constexpr std::size_t MAX_OUTPUT_NAME = 127;
+constexpr std::uint64_t MAX_LOSS_AFTER_MS = 10ULL * 60 * 1000;
+constexpr std::uint64_t MIN_RETRY_MS = 1000;
+constexpr std::uint64_t MAX_RETRY_MS = 60'000;
+constexpr std::uint64_t MAX_REFUSALS = 10;
 // The longest key of the header, `format_version`, with room.
 constexpr std::size_t HEADER_KEY_BYTES = 16;
 constexpr std::size_t MAX_WRITER_BYTES = 256;
@@ -75,6 +90,10 @@ constexpr std::size_t MAX_SECRET_BYTES = 64;
 
 constexpr Status WRITE_REFUSED(StatusCode::INVALID_ARGUMENT,
                                "the expanded configuration cannot be written");
+constexpr Status WRITE_TOO_LARGE(StatusCode::OUT_OF_RANGE,
+                                 "the expanded file passes its size limit");
+constexpr Status NO_MEMORY(StatusCode::RESOURCE_EXHAUSTED,
+                           "no memory for the expanded configuration");
 constexpr Status NOT_EXPANDED(StatusCode::DATA_CORRUPT,
                               "the file is not an expanded configuration");
 constexpr Status OVER_LIMIT(StatusCode::OUT_OF_RANGE,
@@ -130,14 +149,6 @@ constexpr Status OTHER_VERSION(StatusCode::UNSUPPORTED,
            (with_release && text == "release");
 }
 
-[[nodiscard]] bool valid_fail_safe(const FailSafeActions& actions) {
-    return is_action(actions.on_shutdown, true) &&
-           is_action(actions.on_control_loss, true) &&
-           is_action(actions.on_generation_change, false) &&
-           (actions.control_loss_after.empty() ||
-            parse_duration_ms(actions.control_loss_after).has_value());
-}
-
 // A decimal without leading zeros, at most `max`.
 [[nodiscard]] std::optional<std::uint64_t> read_decimal(std::string_view text,
                                                         std::uint64_t max) {
@@ -154,12 +165,70 @@ constexpr Status OTHER_VERSION(StatusCode::UNSUPPORTED,
     return value;
 }
 
+// A duration of `text` from `low_ms` to `high_ms`.
+[[nodiscard]] bool duration_within(std::string_view text, std::uint64_t low_ms,
+                                   std::uint64_t high_ms) {
+    const std::optional<std::uint64_t> value = parse_duration_ms(text);
+    return value.has_value() && *value >= low_ms && *value <= high_ms;
+}
+
+// The rules of one fail-safe entry on its own (FailSafeActions; 7.2, 7.4):
+// the actions that exist; `after` from 0s to 10m, given for `safe` and
+// `release`; the retry from 1s to 60s and 1 to 10 refusals.
+[[nodiscard]] bool valid_fail_safe(const FailSafeActions& actions) {
+    if (actions.output.empty() || actions.output.size() > MAX_OUTPUT_NAME ||
+        !is_action(actions.on_shutdown, true) ||
+        !is_action(actions.on_control_loss, true) ||
+        !is_action(actions.on_generation_change, false)) {
+        return false;
+    }
+    const bool timed = actions.on_control_loss != "hold";
+    if ((timed || !actions.control_loss_after.empty()) &&
+        !duration_within(actions.control_loss_after, 0, MAX_LOSS_AFTER_MS)) {
+        return false;
+    }
+    const std::optional<std::uint64_t> refusals =
+        read_decimal(actions.failsafe_max_refusals, MAX_REFUSALS);
+    return duration_within(actions.failsafe_retry, MIN_RETRY_MS,
+                           MAX_RETRY_MS) &&
+           refusals.has_value() && *refusals >= 1;
+}
+
+// True if each entry of `fail_safe` belongs to the item of `outputs` at its
+// place, by its `name`, and `release` stands only on a setpoint (7.2): an
+// entry swapped, missing or extra, or a release of a switching output, is
+// refused. `outputs` is nothing when the root has no `outputs`.
+[[nodiscard]] bool pairs_with_outputs(
+    const Document& document, std::optional<NodeId> outputs,
+    std::span<const FailSafeActions> fail_safe) {
+    const std::span<const NodeId> items =
+        outputs ? document.items(*outputs) : std::span<const NodeId>();
+    if (items.size() != fail_safe.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        const std::optional<NodeId> name = document.find(items[i], "name");
+        const std::optional<NodeId> kind = document.find(items[i], "kind");
+        if (!name || !kind || document.text(*name) != fail_safe[i].output) {
+            return false;
+        }
+        const bool release = fail_safe[i].on_shutdown == "release" ||
+                             fail_safe[i].on_control_loss == "release";
+        if (release && document.text(*kind) != "setpoint") {
+            return false;
+        }
+    }
+    return true;
+}
+
 // --------------------------------------------------------------- writing
 
 class Encoder {
 public:
-    explicit Encoder(const ExpandedConfig& config)
-        : config_(&config), document_(&config.tree.document) {}
+    Encoder(const ExpandedConfig& config, std::size_t max_bytes)
+        : config_(&config),
+          document_(&config.tree.document),
+          max_bytes_(max_bytes) {}
 
     Result<std::string> run() {
         if (!check_header()) {
@@ -197,21 +266,27 @@ public:
         writer_.begin_array();
         for (const FailSafeActions& actions : config().fail_safe) {
             writer_.begin_array();
-            writer_.string(actions.on_shutdown);
-            writer_.string(actions.on_control_loss);
-            writer_.string(actions.control_loss_after);
-            writer_.string(actions.on_generation_change);
+            for (const std::string* field :
+                 {&actions.output, &actions.on_shutdown,
+                  &actions.on_control_loss, &actions.control_loss_after,
+                  &actions.on_generation_change, &actions.failsafe_retry,
+                  &actions.failsafe_max_refusals}) {
+                writer_.string(*field);
+            }
             writer_.end_array();
         }
         writer_.end_array();
         writer_.key("root");
         if (!write_node(document_->root(), NO_FILE, NO_INSTANCE, false, 1)) {
-            return WRITE_REFUSED;
+            return too_large_ ? WRITE_TOO_LARGE : WRITE_REFUSED;
         }
         writer_.end_object();
         Result<std::string> text = writer_.finish();
         if (!text.ok()) {
             return WRITE_REFUSED;
+        }
+        if (text.value().size() > max_bytes_) {
+            return WRITE_TOO_LARGE;
         }
         return text;
     }
@@ -260,9 +335,7 @@ private:
                         document_->entry_count(*outputs) == 0)) {
             return false;
         }
-        const std::size_t output_count =
-            outputs ? document_->entry_count(*outputs) : 0;
-        return output_count == config().fail_safe.size();
+        return pairs_with_outputs(*document_, outputs, config().fail_safe);
     }
 
     void write_counts() {
@@ -370,6 +443,12 @@ private:
         if (depth > EXPANDED_MAX_DEPTH) {
             return false;
         }
+        // The size is checked as the text grows, so that a file over its
+        // limit is never held whole (the review of #222).
+        if (writer_.size() > max_bytes_) {
+            too_large_ = true;
+            return false;
+        }
         if (config().tree.instance_of[node] != NO_INSTANCE &&
             config().tree.instance_of[node] >= config().tree.instances.size()) {
             return false;
@@ -413,6 +492,8 @@ private:
     }
     const ExpandedConfig* config_;
     const Document* document_;
+    std::size_t max_bytes_;
+    bool too_large_ = false;
     json::Writer writer_;
 };
 
@@ -453,9 +534,10 @@ struct Position {
 
 class Decoder {
 public:
-    Decoder(std::string_view text, const ExpandedFileLimits& limits,
-            ExpandedLoadError* error)
-        : reader_(text, reader_limits(limits)),
+    Decoder(std::string_view text, std::string_view process,
+            const ExpandedFileLimits& limits, ExpandedLoadError* error)
+        : expected_process_(process),
+          reader_(text, reader_limits(limits)),
           limits_(limits),
           error_(error),
           input_bytes_(text.size()) {}
@@ -476,7 +558,7 @@ public:
         if (!string_field("writer", config_.writer) ||
             config_.writer.size() > MAX_WRITER_BYTES ||
             !string_field("process", config_.process) ||
-            !is_process_name(config_.process) ||
+            !is_process_name(config_.process) || !own_process() ||
             !string_field("config_id", config_.config_id) ||
             !is_hex_id(config_.config_id) || !read_config_hash() ||
             !read_secrets() || !read_counts() || !read_files() ||
@@ -706,7 +788,9 @@ private:
         counts_ = counts;
         const Status reserved = builder_.reserve(nodes, text, items, entries);
         if (!reserved.ok()) {
-            return limit("no memory for the counts");
+            // Memory, not a limit of the file: RESOURCE_EXHAUSTED.
+            static_cast<void>(refuse(NO_MEMORY, "no memory for the counts"));
+            return false;
         }
         types_.reserve(nodes);
         instance_of_.reserve(nodes);
@@ -804,10 +888,12 @@ private:
                 return limit("more fail_safe entries than the limit");
             }
             FailSafeActions actions;
-            if (!string(actions.on_shutdown) ||
+            if (!string(actions.output) || !string(actions.on_shutdown) ||
                 !string(actions.on_control_loss) ||
                 !string(actions.control_loss_after) ||
                 !string(actions.on_generation_change) ||
+                !string(actions.failsafe_retry) ||
+                !string(actions.failsafe_max_refusals) ||
                 !expect(json::Token::END_ARRAY)) {
                 return false;
             }
@@ -1057,14 +1143,21 @@ private:
                          document.entry_count(*outputs) == 0))) {
             return reason("the root is not channels and outputs");
         }
-        const std::size_t output_count =
-            outputs ? document.entry_count(*outputs) : 0;
-        if (output_count != config_.fail_safe.size()) {
-            return reason("a fail_safe table of another length than outputs");
+        if (!pairs_with_outputs(document, outputs, config_.fail_safe)) {
+            return reason(
+                "a fail_safe table that does not pair with the outputs");
         }
         return true;
     }
 
+    // The file is of the process that loads it.
+    bool own_process() {
+        return config_.process == expected_process_ ||
+               reason("the file of process " + config_.process + ", not " +
+                      std::string(expected_process_));
+    }
+
+    std::string_view expected_process_;
     json::Reader reader_;
     ExpandedFileLimits limits_;
     ExpandedLoadError* error_;
@@ -1100,14 +1193,82 @@ ExpandedMeasure measure(const ExpandedConfig& config) {
                            .depth = measure_depth(document)};
 }
 
-Result<std::string> write_expanded_config(const ExpandedConfig& config) {
-    return Encoder(config).run();
+Result<std::string> write_expanded_config(const ExpandedConfig& config,
+                                          std::size_t max_bytes) {
+    // The containers allocate; no exception leaves the library.
+    try {
+        return Encoder(config, max_bytes).run();
+    } catch (const std::bad_alloc&) {
+        return NO_MEMORY;
+    } catch (const std::length_error&) {
+        return NO_MEMORY;
+    }
 }
 
 Result<ExpandedConfig> load_expanded_config(std::string_view text,
+                                            std::string_view process,
                                             const ExpandedFileLimits& limits,
                                             ExpandedLoadError* error) {
-    return Decoder(text, limits, error).run();
+    try {
+        return Decoder(text, process, limits, error).run();
+    } catch (const std::bad_alloc&) {
+        return NO_MEMORY;
+    } catch (const std::length_error&) {
+        return NO_MEMORY;
+    }
+}
+
+Result<ExpandedConfig> read_expanded_file(int descriptor,
+                                          std::string_view process,
+                                          const ExpandedFileLimits& limits,
+                                          ExpandedLoadError* error) {
+    struct stat info {};
+    if (::fstat(descriptor, &info) != 0) {
+        return Status(StatusCode::IO_ERROR, "the expanded file cannot be read");
+    }
+    if (!S_ISREG(info.st_mode)) {
+        return Status(StatusCode::FAILED_PRECONDITION,
+                      "the expanded file is not a regular file");
+    }
+    if (info.st_size < 0 ||
+        static_cast<std::uint64_t>(info.st_size) > limits.bytes) {
+        return OVER_LIMIT;
+    }
+    try {
+        std::string text(static_cast<std::size_t>(info.st_size), '\0');
+        const std::span<char> whole(text);
+        std::size_t done = 0;
+        while (done < whole.size()) {
+            const std::span<char> rest = whole.subspan(done);
+            const ssize_t got = ::pread(descriptor, rest.data(), rest.size(),
+                                        static_cast<off_t>(done));
+            if (got < 0 && errno == EINTR) {
+                continue;
+            }
+            if (got <= 0) {
+                return Status(StatusCode::IO_ERROR,
+                              "the expanded file cannot be read in full");
+            }
+            done += static_cast<std::size_t>(got);
+        }
+        // A byte past the size that fstat gave: the file grew while it was
+        // read, and what was read is not the file.
+        char extra = 0;
+        ssize_t more = -1;
+        while (more < 0) {
+            more = ::pread(descriptor, &extra, 1, static_cast<off_t>(done));
+            if (more < 0 && errno != EINTR) {
+                break;
+            }
+        }
+        if (more != 0) {
+            return Status(StatusCode::IO_ERROR,
+                          "the expanded file changed while it was read");
+        }
+        return load_expanded_config(text, process, limits, error);
+    } catch (const std::bad_alloc&) {
+        return NO_MEMORY;
+    }
 }
 
 }  // namespace scada::conf
