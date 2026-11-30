@@ -266,7 +266,14 @@ them and the outputs whose target is a point of one of them, every node
 with its text, style, type, file, line, column and device instance, and
 each output's fail-safe actions and fail-safe retry from
 `fail_safe_actions`, the one place that resolves them, an entry per output
-with its name. `Validation::expanded_files` holds their texts, and
+with its name, and its area's authority (`local_blocks_auto` and the
+local panel, resolved, an entry per output); the sources of the process's
+command queues, from the tag set's queues; and the process's settings of
+system.yaml
+(`process_settings`: the generation change limit, its own
+`control_attach_grace`, `realtime.cpus`, and for `io` its
+`io_priority`), each as written or by its default from
+`include/scada/conf/defaults.h`, the one list of the contract's defaults. `Validation::expanded_files` holds their texts, and
 `Validation::config_id` the tree's `config_id` (12.8, `config_id.h`). A
 file over the limits of 13.3 is CF-1016 at system.yaml. The check modes of
 the protocols, the rest of stage 7, are not run yet (#102).
@@ -277,13 +284,16 @@ encoding). The writer stops at the size limit as it writes.
 file over a limit, cut short, of another format or format version
 (`UNSUPPORTED`), of another process, outside the encoding in any field, or
 with a fail-safe entry outside the rules of 7.2 and 7.4 or of another
-output; memory it cannot have is `RESOURCE_EXHAUSTED`, and no exception
+output, or without `authority`, `sources` or `process_settings`, or with
+one of them outside its form; memory it cannot have is `RESOURCE_EXHAUSTED`, and no exception
 leaves it. `read_expanded_file` is the one read path of a driver: a
 regular file open on a descriptor, its size checked before it is read. A tree that 1.3
-accepts never passes the node or depth limit: a node is a node of the
-configuration, which comes from the expanded tree (at most 4,000,000) or an
-outputs file (at most 4,000,000 with the tree), and the schemas bound a
-point to 12 levels. The size limit of 64 MiB can be passed (CF-1016).
+accepts never passes the depth limit (the schemas bound a point to 12
+levels), nor the node limit: a node is a node of the configuration, from the
+expanded tree (at most 4,000,000), or from an outputs file or enums.yaml
+(at most 4,000,000 with the rest of the tree), each at most once, as the
+tables of enums.yaml a process names are one section of its file (13.3). A file
+over the node or size limit (64 MiB) is CF-1016 at validation.
 Memory of the loader at the limits (`ctest --preset perf -R
 expanded-loader`, x86-64, release flags): see D-192.
 

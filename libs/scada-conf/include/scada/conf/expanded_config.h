@@ -41,8 +41,10 @@ extern const std::string_view EXPANDED_WRITER;
 // (`files`, `instances`, `outputs`), and no count of the header reserves
 // more than the file's size allows.
 // Every node of a file is a node of the expanded tree (at most 4,000,000,
-// D-114) or of an outputs file (at most 4,000,000 with the tree, 1.3), so a
-// tree that 1.3 accepts never passes `nodes`. The schemas bound a point to
+// D-114), or of an outputs file or enums.yaml (at most 4,000,000 with the
+// rest of the tree, 1.3), each at most once: the process's tables of
+// enums.yaml are in one section, not copied per device (13.3). So a tree
+// that 1.3 accepts never passes `nodes`, and the schemas bound a point to
 // 12 levels in the file, so neither does it pass `depth` (D-192).
 inline constexpr std::size_t EXPANDED_MAX_BYTES = std::size_t{64} << 20U;
 inline constexpr std::size_t EXPANDED_MAX_NODES = 8'000'000;
@@ -52,6 +54,14 @@ inline constexpr std::size_t EXPANDED_MAX_KEY_BYTES = 64;
 inline constexpr std::size_t EXPANDED_MAX_FILES = 20'000;
 inline constexpr std::size_t EXPANDED_MAX_INSTANCES = 10'000;
 inline constexpr std::size_t EXPANDED_MAX_OUTPUTS = 250'000;
+// The CPUs of `process_settings`: the entries of one sequence (1.3).
+inline constexpr std::size_t EXPANDED_MAX_CPUS = 65'536;
+// The queue sources of a process: its command queues, at most 126 (tag
+// database contract 8.4; CF-1004).
+inline constexpr std::size_t EXPANDED_MAX_SOURCES = 126;
+// A queue source: `cmd`, or a task's short name T(task) of 12 bytes at most
+// (12.3).
+inline constexpr std::size_t EXPANDED_MAX_SOURCE_BYTES = 12;
 
 struct ExpandedFileLimits {
     std::size_t bytes = EXPANDED_MAX_BYTES;
@@ -94,6 +104,67 @@ struct FailSafeActions {
                            const FailSafeActions&) = default;
 };
 
+// The area authority of one output (7.1), for the driver framework's check
+// 6 (driver interface contract 8.2): resolved from the output's area, the
+// default of `local_blocks_auto` included, so that a driver defaults none
+// of it. `output` and `area` name the output and its area.
+struct OutputAuthority {
+    std::string output;
+    std::string area;
+    // "true" or "false": the area's `authority.local_blocks_auto`.
+    std::string local_blocks_auto;
+    // The area's `authority.local_panel.input`, a tag name, or empty when
+    // the area has no local panel; "true" needs one (CF-718).
+    std::string panel_input;
+    // "true" or "false", the value of `panel_input` that means local;
+    // empty exactly when `panel_input` is.
+    std::string panel_active;
+    // Where the area is named in areas.yaml, so that a driver places a
+    // refusal of the authority on the area; its file is in the file table.
+    Location at;
+
+    friend bool operator==(const OutputAuthority&,
+                           const OutputAuthority&) = default;
+};
+
+// The settings of `system.yaml` that a process acts on (13.3), resolved:
+// each as written in the tree, or its default (`scada/conf/defaults.h`) when
+// the tree does not give it, as text like every other value, so that a
+// driver defaults none of them itself.
+struct ProcessSettings {
+    // `data_plane.generation_change_limit`: a duration from 1s to 60s.
+    std::string generation_change_limit;
+    // `data_plane.processes.<process>.control_attach_grace`: a duration
+    // from 0s to 600s.
+    std::string control_attach_grace;
+    // `realtime.cpus`: CPU numbers from 0 to 4095, as written, in their
+    // order; none when the tree gives none.
+    std::vector<std::string> cpus;
+    // `realtime.io_priority`, from 2 to 98: for the process `io` only, and
+    // always there for it.
+    std::optional<std::string> io_priority;
+
+    // The same values read and checked from the text by
+    // `resolve_process_settings`, which the writer's caller and the loader
+    // run, so that a driver parses none of the text itself (a hex CPU read
+    // wrongly would pin a real-time thread to another CPU): durations in
+    // nanoseconds, the CPU numbers in their order, the priority.
+    std::int64_t generation_change_limit_ns = 0;
+    std::int64_t control_attach_grace_ns = 0;
+    std::vector<std::uint32_t> cpu_numbers;
+    std::optional<std::int64_t> io_priority_value;
+
+    friend bool operator==(const ProcessSettings&,
+                           const ProcessSettings&) = default;
+};
+
+// Checks the text of `settings` for the process `process` (each value in
+// its key's range, section 3; `io_priority` for `io` and no other) and sets
+// the parsed values from it. False, with `settings` unchanged, for a text
+// outside its form.
+[[nodiscard]] bool resolve_process_settings(ProcessSettings& settings,
+                                            std::string_view process);
+
 // One expanded file in memory.
 struct ExpandedConfig {
     std::string process;
@@ -121,6 +192,16 @@ struct ExpandedConfig {
     ExpandedTree tree;
     // The fail-safe actions of each item of `outputs`, in its order.
     std::vector<FailSafeActions> fail_safe;
+    // The area authority of each item of `outputs`, in its order.
+    std::vector<OutputAuthority> authority;
+    // The sources of the process's command queues (12.3): `cmd` first when
+    // `cmd.<protocol>.cmd` exists, then T(task) of each control task that
+    // drives one of its outputs, sorted by their bytes, each once. Empty: no
+    // command queue, so no command thread.
+    std::vector<std::string> sources;
+    // Required in format 1, as `authority` and `sources` are: a file
+    // without them is refused (13.3).
+    ProcessSettings process_settings;
 };
 
 // The number of nodes and the depth of `config`, the measures of `nodes`
@@ -135,11 +216,15 @@ struct ExpandedMeasure {
 // Fails with INVALID_ARGUMENT when `config` is not one this type can read
 // back: a text that is not UTF-8 or holds U+0000, a position outside the
 // file table, an instance outside its table, a fail-safe table that does
-// not pair with `outputs` by name or holds an action the loader refuses, a
-// field of the wrong form; with OUT_OF_RANGE as soon as the text would
-// pass `max_bytes`, so that no more than that is ever held; with
-// RESOURCE_EXHAUSTED when memory runs out. The node and depth limits are
-// not checked here: `scada-conf` compares `measure` with them first.
+// not pair with `outputs` by name or holds an action the loader refuses,
+// process settings outside their ranges or with `io_priority` given for a
+// process other than `io` or missing for `io`, an authority table that does
+// not pair with `outputs` by name and area or holds a value outside its
+// form, sources outside their form or order, a field of the wrong form; with
+// OUT_OF_RANGE as soon as the text would pass `max_bytes`, so that no more than
+// that is ever held; with RESOURCE_EXHAUSTED when memory runs out. The node and
+// depth limits are not checked here: `scada-conf` compares `measure` with them
+// first.
 [[nodiscard]] Result<std::string> write_expanded_config(
     const ExpandedConfig& config, std::size_t max_bytes = EXPANDED_MAX_BYTES);
 

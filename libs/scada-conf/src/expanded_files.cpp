@@ -3,13 +3,16 @@
 #include "output_rules.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/conf/defaults.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/conf/node.h"
 #include "scada/conf/references.h"
+#include "scada/conf/scalar.h"
 #include "scada/conf/tree.h"
 #include "scada/conf/types.h"
+#include "scada/tag/tag_set.h"
 #include "tag_names.h"
 #include "tree_reader.h"
 
@@ -132,6 +135,19 @@ public:
         return builder_.begin_sequence(*where).ok();
     }
 
+    // As above, for a map of the tree that its own nodes follow: its type
+    // and instance are noted as `copy` notes them.
+    [[nodiscard]] bool begin_map(const Document& document,
+                                 const ScalarTypes& types, NodeId node,
+                                 bool expanded) {
+        const std::optional<SourcePosition> where = position(document, node);
+        if (!where) {
+            return false;
+        }
+        note(document, types, node, expanded);
+        return builder_.begin_map(*where).ok();
+    }
+
     [[nodiscard]] bool end_map() { return builder_.end_map().ok(); }
     [[nodiscard]] bool end_sequence() { return builder_.end_sequence().ok(); }
 
@@ -155,6 +171,12 @@ public:
                             .computed = {},
                             .from_defaults = {},
                             .max_tags = ExpandedTree::DEFAULT_MAX_TAGS};
+    }
+
+    // Puts `path` in the copy's file table, if it is not there: a file that
+    // a table beside the nodes names (the areas of `authority`).
+    [[nodiscard]] bool keep_file(const std::string& path) {
+        return file_index(path).has_value();
     }
 
 private:
@@ -297,11 +319,273 @@ std::map<std::string, std::vector<Output>, std::less<>> outputs_by_process(
     return std::nullopt;
 }
 
+// The authority of an area (7.1) as the expanded file carries it.
+// The sources of the command queues of `process` (12.3): the last part of
+// each `cmd.<protocol>.<source>` queue it consumes, `cmd` first, the
+// tasks' short names after it in byte order.
+[[nodiscard]] std::vector<std::string> sources_of(
+    std::span<const scada::tag::QueueDefinition> queues,
+    std::string_view process) {
+    bool from_cmd = false;
+    std::set<std::string, std::less<>> tasks;
+    for (const scada::tag::QueueDefinition& queue : queues) {
+        if (queue.consumer != process || !queue.name.starts_with("cmd.")) {
+            continue;
+        }
+        std::string source = queue.name.substr(queue.name.rfind('.') + 1);
+        if (source == "cmd") {
+            from_cmd = true;
+        } else {
+            tasks.insert(std::move(source));
+        }
+    }
+    std::vector<std::string> out;
+    if (from_cmd) {
+        out.emplace_back("cmd");
+    }
+    out.insert(out.end(), tasks.begin(), tasks.end());
+    return out;
+}
+
+constexpr Status UNREADABLE_SETTING{
+    StatusCode::INTERNAL,
+    "a setting of system.yaml that validation did not refuse is out of its "
+    "range"};
+
+// The settings of system.yaml that `process` acts on (13.3), each as
+// written or by its default (defaults.h). Validation has checked their
+// forms and ranges; a tree without system.yaml gives every default.
+[[nodiscard]] Result<ProcessSettings> process_settings_of(
+    std::span<const CheckedFile> files, std::string_view process) {
+    const bool is_io = process == "io";
+    ProcessSettings settings{
+        .generation_change_limit =
+            std::string(defaults::GENERATION_CHANGE_LIMIT),
+        .control_attach_grace = std::string(defaults::CONTROL_ATTACH_GRACE),
+        .cpus = {},
+        .io_priority =
+            is_io ? std::optional<std::string>(defaults::IO_PRIORITY_TEXT)
+                  : std::nullopt,
+        .generation_change_limit_ns = 0,
+        .control_attach_grace_ns = 0,
+        .cpu_numbers = {},
+        .io_priority_value = std::nullopt};
+    for (const CheckedFile& file : files) {
+        if (file.source->path_class.type != FileType::SYSTEM) {
+            continue;
+        }
+        const Document& document = *file.document;
+        const Reader reader(document);
+        const auto take = [&](std::optional<NodeId> map, std::string_view key,
+                              std::string& out) {
+            if (const std::optional<NodeId> value =
+                    map ? reader.scalar(*map, key) : std::nullopt) {
+                out = std::string(document.text(*value));
+            }
+        };
+        const std::optional<NodeId> data_plane =
+            reader.child(document.root(), "data_plane");
+        take(data_plane, "generation_change_limit",
+             settings.generation_change_limit);
+        const std::optional<NodeId> processes =
+            data_plane ? reader.child(*data_plane, "processes") : std::nullopt;
+        take(processes ? reader.child(*processes, process) : std::nullopt,
+             "control_attach_grace", settings.control_attach_grace);
+        const std::optional<NodeId> realtime =
+            reader.child(document.root(), "realtime");
+        if (realtime) {
+            for (const NodeId cpu : reader.items(*realtime, "cpus")) {
+                settings.cpus.emplace_back(document.text(cpu));
+            }
+        }
+        if (is_io) {
+            std::string priority(defaults::IO_PRIORITY_TEXT);
+            take(realtime, "io_priority", priority);
+            settings.io_priority = std::move(priority);
+        }
+    }
+    if (!resolve_process_settings(settings, process)) {
+        return UNREADABLE_SETTING;
+    }
+    return settings;
+}
+
 // The expanded configuration of `process`, which runs the channels of
 // `protocol`.
+// The process-level parts of one expanded file, made before its copy.
+// A table of enums.yaml (5.5): the file, its root `enums` entry, and the
+// table's entry in it.
+struct EnumTable {
+    const CheckedFile* file = nullptr;
+    Entry enums;  // the root's `enums` key and map
+    Entry table;  // `<name>: <map>`
+};
+
+using EnumTables = std::map<std::string, EnumTable, std::less<>>;
+
+// The tables of enums.yaml by name.
+[[nodiscard]] EnumTables enum_tables(std::span<const CheckedFile> files) {
+    EnumTables out;
+    for (const CheckedFile& file : files) {
+        if (file.source->path_class.type != FileType::ENUMS) {
+            continue;
+        }
+        const Document& document = *file.document;
+        for (const Entry& root : document.entries(document.root())) {
+            if (document.text(root.key) != "enums" ||
+                document.kind(root.value) != NodeKind::MAP) {
+                continue;
+            }
+            for (const Entry& table : document.entries(root.value)) {
+                out.try_emplace(
+                    std::string(document.text(table.key)),
+                    EnumTable{.file = &file, .enums = root, .table = table});
+            }
+        }
+    }
+    return out;
+}
+
+struct ProcessParts {
+    std::span<const CheckedFile> files;
+    std::span<const scada::tag::QueueDefinition> queues;
+    const AreaAuthorities* areas = nullptr;
+    const EnumTables* enums = nullptr;
+};
+
+// The names of enumerations that the points of `device` name (a scalar
+// `enum` anywhere below it, its own `enums` aside), into `names`.
+void named_enums(const Document& document, NodeId device,
+                 std::set<std::string, std::less<>>& names) {
+    std::vector<NodeId> stack{device};
+    while (!stack.empty()) {
+        const NodeId node = stack.back();
+        stack.pop_back();
+        if (document.kind(node) == NodeKind::SEQUENCE) {
+            for (const NodeId item : document.items(node)) {
+                stack.push_back(item);
+            }
+            continue;
+        }
+        if (document.kind(node) != NodeKind::MAP) {
+            continue;
+        }
+        for (const Entry& entry : document.entries(node)) {
+            const std::string_view key = document.text(entry.key);
+            if (key == "enum" &&
+                document.kind(entry.value) == NodeKind::SCALAR) {
+                names.emplace(document.text(entry.value));
+            } else if (node != device || key != "enums") {
+                stack.push_back(entry.value);
+            }
+        }
+    }
+}
+
+// The tables of enums.yaml that the points of `channel`'s devices name and
+// their device's own `enums` lacks (5.5: a name resolves in the device's
+// `enums` first, then in enums.yaml), into `names`. False for a name in
+// neither place, which validation refuses (CF-310).
+[[nodiscard]] bool process_enums(const Document& document, NodeId channel,
+                                 const EnumTables& tables,
+                                 std::set<std::string, std::less<>>& names) {
+    const std::optional<NodeId> devices = document.find(channel, "devices");
+    if (!devices || document.kind(*devices) != NodeKind::SEQUENCE) {
+        return true;
+    }
+    for (const NodeId device : document.items(*devices)) {
+        std::set<std::string, std::less<>> named;
+        named_enums(document, device, named);
+        const std::optional<NodeId> own = document.find(device, "enums");
+        for (const std::string& name : named) {
+            if (own && document.kind(*own) == NodeKind::MAP &&
+                document.find(*own, name)) {
+                continue;
+            }
+            if (!tables.contains(name)) {
+                return false;
+            }
+            names.insert(name);
+        }
+    }
+    return true;
+}
+
+// Copies the tables of `names` from enums.yaml as entries of the map being
+// copied.
+[[nodiscard]] bool copy_tables(Copier& copier,
+                               const std::set<std::string, std::less<>>& names,
+                               const EnumTables& tables) {
+    for (const std::string& name : names) {
+        const EnumTable& table = tables.find(name)->second;
+        const CheckedFile& file = *table.file;
+        if (!copier.copy_key(*file.document, *file.types, table.table.key,
+                             false) ||
+            !copier.copy(*file.document, *file.types, table.table.value,
+                         false)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The process's section of enumerations (13.3): the root's `enums`, each
+// table of `names` once, in byte order, with the key and map of enums.yaml's
+// root `enums` standing for the section.
+[[nodiscard]] bool copy_process_enums(
+    Copier& copier, const std::set<std::string, std::less<>>& names,
+    const EnumTables& tables) {
+    const EnumTable& first = tables.find(*names.begin())->second;
+    const CheckedFile& file = *first.file;
+    return copier.copy_key(*file.document, *file.types, first.enums.key,
+                           false) &&
+           copier.begin_map(*file.document, *file.types, first.enums.value,
+                            false) &&
+           copy_tables(copier, names, tables) && copier.end_map();
+}
+
+// The outputs of the process, each with its fail-safe actions and its
+// authority, appended to the root map being copied.
+[[nodiscard]] Status copy_outputs(Copier& copier,
+                                  std::span<const Output> outputs,
+                                  const ProcessParts& parts,
+                                  std::vector<FailSafeActions>& fail_safe,
+                                  std::vector<OutputAuthority>& authority) {
+    if (outputs.empty()) {
+        return {};
+    }
+    // The `outputs` key and sequence of the first outputs file stand for
+    // the outputs of every file.
+    const Document& first = *outputs.front().file->document;
+    const std::optional<Entry> entry = root_entry(first, "outputs");
+    if (!entry ||
+        !copier.copy_key(first, *outputs.front().file->types, entry->key,
+                         false) ||
+        !copier.begin_sequence(first, entry->value)) {
+        return COPY_FAILED;
+    }
+    for (const Output& output : outputs) {
+        if (!copier.copy(*output.file->document, *output.file->types,
+                         output.node, false)) {
+            return COPY_FAILED;
+        }
+        fail_safe.push_back(output.fail_safe);
+        const Reader reader(*output.file->document);
+        Result<OutputAuthority> resolved =
+            output_authority(output.fail_safe.output,
+                             reader.text_of(output.node, "area"), *parts.areas);
+        if (!resolved.ok()) {
+            return resolved.status();
+        }
+        authority.push_back(std::move(resolved).value());
+    }
+    return copier.end_sequence() ? Status() : COPY_FAILED;
+}
+
 Result<ExpandedConfig> build_one(const ExpandedTree& tree,
                                  std::string_view protocol,
                                  std::span<const Output> outputs,
+                                 const ProcessParts& parts,
                                  const ExpandedHeader& header) {
     const Document& document = tree.document;
     const std::optional<Entry> channels = root_entry(document, "channels");
@@ -315,9 +599,11 @@ Result<ExpandedConfig> build_one(const ExpandedTree& tree,
         return COPY_FAILED;
     }
     const Reader reader(document);
+    std::set<std::string, std::less<>> enums;
     for (const NodeId channel : document.items(channels->value)) {
         if (reader.text_of(channel, "protocol") == protocol &&
-            !copier.copy(document, tree.types, channel, true)) {
+            (!copier.copy(document, tree.types, channel, true) ||
+             !process_enums(document, channel, *parts.enums, enums))) {
             return COPY_FAILED;
         }
     }
@@ -325,42 +611,44 @@ Result<ExpandedConfig> build_one(const ExpandedTree& tree,
         return COPY_FAILED;
     }
     std::vector<FailSafeActions> fail_safe;
-    if (!outputs.empty()) {
-        // The `outputs` key and sequence of the first outputs file stand
-        // for the outputs of every file.
-        const Document& first = *outputs.front().file->document;
-        const std::optional<Entry> entry = root_entry(first, "outputs");
-        if (!entry ||
-            !copier.copy_key(first, *outputs.front().file->types, entry->key,
-                             false) ||
-            !copier.begin_sequence(first, entry->value)) {
-            return COPY_FAILED;
-        }
-        for (const Output& output : outputs) {
-            if (!copier.copy(*output.file->document, *output.file->types,
-                             output.node, false)) {
-                return COPY_FAILED;
-            }
-            fail_safe.push_back(output.fail_safe);
-        }
-        if (!copier.end_sequence()) {
-            return COPY_FAILED;
-        }
+    std::vector<OutputAuthority> authority;
+    if (const Status status =
+            copy_outputs(copier, outputs, parts, fail_safe, authority);
+        !status.ok()) {
+        return status;
+    }
+    if (!enums.empty() && !copy_process_enums(copier, enums, *parts.enums)) {
+        return COPY_FAILED;
     }
     if (!copier.end_map()) {
         return COPY_FAILED;
+    }
+    for (const OutputAuthority& entry : authority) {
+        if (!copier.keep_file(entry.at.file)) {
+            return COPY_FAILED;
+        }
     }
     std::optional<ExpandedTree> copied = copier.finish();
     if (!copied) {
         return COPY_FAILED;
     }
-    return ExpandedConfig{.process = process_of(protocol),
+    std::string process = process_of(protocol);
+    Result<ProcessSettings> settings =
+        process_settings_of(parts.files, process);
+    if (!settings.ok()) {
+        return settings.status();
+    }
+    std::vector<std::string> sources = sources_of(parts.queues, process);
+    return ExpandedConfig{.process = std::move(process),
                           .writer = header.writer,
                           .config_id = header.config_id,
                           .config_hash = header.config_hash,
                           .secrets = {},
                           .tree = std::move(*copied),
-                          .fail_safe = std::move(fail_safe)};
+                          .fail_safe = std::move(fail_safe),
+                          .authority = std::move(authority),
+                          .sources = std::move(sources),
+                          .process_settings = std::move(settings).value()};
 }
 
 // The location of the root of system.yaml, where CF-1016 stands.
@@ -375,9 +663,100 @@ Result<ExpandedConfig> build_one(const ExpandedTree& tree,
 
 }  // namespace
 
+namespace {
+
+constexpr Status UNREADABLE_BOOLEAN{
+    StatusCode::INTERNAL,
+    "an area's authority holds a boolean that validation did not refuse"};
+constexpr Status UNKNOWN_AREA{
+    StatusCode::INTERNAL,
+    "an output names an area that validation did not refuse"};
+
+// A boolean of the tree as "true" or "false"; nothing for another text.
+[[nodiscard]] std::optional<std::string> bool_text(std::string_view text) {
+    const std::optional<bool> value = parse_boolean(text);
+    if (!value) {
+        return std::nullopt;
+    }
+    return std::string(*value ? "true" : "false");
+}
+
+}  // namespace
+
+Result<AreaAuthorities> area_authorities(
+    std::span<const Document* const> areas) {
+    AreaAuthorities out;
+    for (const Document* document : areas) {
+        const Reader reader(*document);
+        for (const Entry& area : reader.entries(document->root(), "areas")) {
+            AreaAuthority authority{
+                .local_blocks_auto = std::string(defaults::LOCAL_BLOCKS_AUTO),
+                .panel_input = {},
+                .panel_active = {},
+                .at = document->location(area.key)};
+            const std::optional<NodeId> map =
+                reader.child(area.value, "authority");
+            if (const std::optional<NodeId> blocks =
+                    map ? reader.scalar(*map, "local_blocks_auto")
+                        : std::nullopt) {
+                std::optional<std::string> text =
+                    bool_text(document->text(*blocks));
+                if (!text) {
+                    return UNREADABLE_BOOLEAN;
+                }
+                authority.local_blocks_auto = std::move(*text);
+            }
+            if (const std::optional<NodeId> panel =
+                    map ? reader.child(*map, "local_panel") : std::nullopt) {
+                std::optional<std::string> active =
+                    bool_text(reader.text_of(*panel, "active"));
+                if (!active) {
+                    return UNREADABLE_BOOLEAN;
+                }
+                authority.panel_input = reader.text_of(*panel, "input");
+                authority.panel_active = std::move(*active);
+            }
+            out.insert_or_assign(std::string(document->text(area.key)),
+                                 std::move(authority));
+        }
+    }
+    return out;
+}
+
+Result<OutputAuthority> output_authority(std::string output,
+                                         std::string_view area,
+                                         const AreaAuthorities& areas) {
+    const auto found = areas.find(area);
+    if (found == areas.end()) {
+        return UNKNOWN_AREA;
+    }
+    return OutputAuthority{.output = std::move(output),
+                           .area = std::string(area),
+                           .local_blocks_auto = found->second.local_blocks_auto,
+                           .panel_input = found->second.panel_input,
+                           .panel_active = found->second.panel_active,
+                           .at = found->second.at};
+}
+
 Result<std::vector<ExpandedConfig>> build_expanded_configs(
     const TagNames& tags, const ExpandedTree& tree,
-    std::span<const CheckedFile> files, const ExpandedHeader& header) {
+    std::span<const CheckedFile> files,
+    std::span<const scada::tag::QueueDefinition> queues,
+    const ExpandedHeader& header) {
+    std::vector<const Document*> areas_files;
+    for (const CheckedFile& file : files) {
+        if (file.source->path_class.type == FileType::AREAS) {
+            areas_files.push_back(file.document);
+        }
+    }
+    const Result<AreaAuthorities> resolved = area_authorities(areas_files);
+    if (!resolved.ok()) {
+        return resolved.status();
+    }
+    const AreaAuthorities& areas = resolved.value();
+    const EnumTables enums = enum_tables(files);
+    const ProcessParts parts{
+        .files = files, .queues = queues, .areas = &areas, .enums = &enums};
     std::set<std::string, std::less<>> protocols;
     const Reader reader(tree.document);
     for (const NodeId channel :
@@ -391,7 +770,8 @@ Result<std::vector<ExpandedConfig>> build_expanded_configs(
         const std::span<const Output> own =
             found == outputs.end() ? std::span<const Output>()
                                    : std::span<const Output>(found->second);
-        Result<ExpandedConfig> config = build_one(tree, protocol, own, header);
+        Result<ExpandedConfig> config =
+            build_one(tree, protocol, own, parts, header);
         if (!config.ok()) {
             return config.status();
         }

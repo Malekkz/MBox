@@ -2,9 +2,9 @@
 #define SCADA_CONF_DEFAULTS_H
 
 // The defaults of the configuration keys that the validator and the drivers
-// both read (configuration schemas contract 4.1, 4.6, 4.7, 4.10, 7.2, A.1;
-// decision D-185): one place for each, so that a tree validated with a
-// default runs with the same one. Header only, constants only: it adds no
+// both read (configuration schemas contract 3, 4.1, 4.6, 4.7, 4.10, 7.1,
+// 7.2, A.1; decision D-185): one place for each, so that a tree validated with
+// a default runs with the same one. Header only, constants only: it adds no
 // code to a driver that includes it.
 //
 // A test pins each value to the number in the contract's text, so that a
@@ -74,6 +74,28 @@ inline constexpr std::int64_t FEEDBACK_TIMEOUT_NS = 10 * SECOND;
 // the validator resolves them, D-192, and a driver reads the result).
 inline constexpr std::string_view FAILSAFE_RETRY = "5s";
 inline constexpr std::string_view FAILSAFE_MAX_REFUSALS = "3";
+
+// --- Area (7.1) ------------------------------------------------------------
+
+// `authority.local_blocks_auto`, in the form the expanded file carries it
+// (13.3; the validator resolves it per output, and a driver reads the
+// result).
+inline constexpr std::string_view LOCAL_BLOCKS_AUTO = "false";
+
+// --- Process settings (3), in the form the expanded file carries them ----
+
+// `data_plane.generation_change_limit`: the time limit of a coordinated
+// restart (reference 5.5).
+inline constexpr std::string_view GENERATION_CHANGE_LIMIT = "5s";
+// `data_plane.processes.<process>.control_attach_grace` (driver interface
+// contract 8.13.2).
+inline constexpr std::string_view CONTROL_ATTACH_GRACE = "60s";
+// `realtime.io_priority`: the `SCHED_FIFO` priority of the `scada-io` scan
+// thread, above every control task (9.1; CF-906 compares with it). As a
+// number for the validator and as text for the expanded file.
+inline constexpr std::int64_t IO_PRIORITY = 95;
+inline constexpr std::string_view IO_PRIORITY_TEXT = "95";
+// `realtime.cpus` has no default: none means no CPU isolation.
 
 // --- System and Modbus (4.1, A.1), read by the validator -----------------
 

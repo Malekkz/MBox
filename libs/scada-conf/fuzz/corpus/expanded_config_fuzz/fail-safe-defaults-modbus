@@ -10,6 +10,9 @@
 "files":["areas.yaml","drivers/modbus/line1.yaml","templates/meter_b.yaml","outputs/ps1.yaml"],
 "instances":[["1","7","11"]],
 "fail_safe":[["ps1.a","hold","safe","30s","hold","5s","3"],["ps1.b","hold","hold","","hold","5s","3"],["ps1.c","hold","hold","","hold","5s","3"],["ps1.d","hold","hold","","hold","5s","3"],["ps1.f","hold","hold","","hold","5s","3"],["ps1.h","hold","safe","30s","hold","5s","3"],["ps1.j","hold","safe","30s","hold","5s","3"],["ps1.i","hold","safe","30s","safe","5s","3"],["ps1.k","release","safe","10s","hold","10s","5"],["ps1.g","hold","safe","30s","hold","5s","3"]],
+"authority":[{"output":"ps1.a","area":"ps1","local_blocks_auto":"false","panel_input":"","panel_active":"","at":"0:1.1"},{"output":"ps1.b","area":"ps1","local_blocks_auto":"false","panel_input":"","panel_active":"","at":"0:1.1"},{"output":"ps1.c","area":"ps1","local_blocks_auto":"false","panel_input":"","panel_active":"","at":"0:1.1"},{"output":"ps1.d","area":"ps1","local_blocks_auto":"false","panel_input":"","panel_active":"","at":"0:1.1"},{"output":"ps1.f","area":"ps1","local_blocks_auto":"false","panel_input":"","panel_active":"","at":"0:1.1"},{"output":"ps1.h","area":"ps1","local_blocks_auto":"false","panel_input":"","panel_active":"","at":"0:1.1"},{"output":"ps1.j","area":"ps1","local_blocks_auto":"false","panel_input":"","panel_active":"","at":"0:1.1"},{"output":"ps1.i","area":"ps1","local_blocks_auto":"false","panel_input":"","panel_active":"","at":"0:1.1"},{"output":"ps1.k","area":"ps1","local_blocks_auto":"false","panel_input":"","panel_active":"","at":"0:1.1"},{"output":"ps1.g","area":"ps1","local_blocks_auto":"false","panel_input":"","panel_active":"","at":"0:1.1"}],
+"sources":["cmd"],
+"process_settings":{"generation_change_limit":"5s","control_attach_grace":"60s","cpus":[]},
 "root":[
 "mf0:1.1",
 "nP1.1 channels",
