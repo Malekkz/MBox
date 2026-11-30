@@ -110,10 +110,10 @@ void check_request_ids(const RecordWords& words) {
     const std::uint64_t position_b = word(2) & scada::tag::MAX_REQUEST_SEQ;
     const std::uint64_t id_a = scada::tag::request_id_of(queue_a, position_a);
     const std::uint64_t id_b = scada::tag::request_id_of(queue_b, position_b);
-    const auto splits = [](std::uint64_t id, std::size_t queue,
+    const auto splits = [](std::uint64_t request_id, std::size_t queue,
                            std::uint64_t position) {
-        return (id >> scada::tag::REQUEST_ID_SEQ_BITS) == queue + 1U &&
-               (id & scada::tag::MAX_REQUEST_SEQ) == position;
+        return (request_id >> scada::tag::REQUEST_ID_SEQ_BITS) == queue + 1U &&
+               (request_id & scada::tag::MAX_REQUEST_SEQ) == position;
     };
     if (id_a == 0 || id_b == 0 || !splits(id_a, queue_a, position_a) ||
         !splits(id_b, queue_b, position_b) ||

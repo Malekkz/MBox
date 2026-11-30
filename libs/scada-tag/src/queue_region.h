@@ -16,6 +16,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 
 namespace scada::tag {
@@ -74,7 +75,9 @@ SCADA_RT [[nodiscard]] constexpr std::uint64_t request_id_of(
     return ((std::uint64_t{queue_id} + 1U) << REQUEST_ID_SEQ_BITS) | position;
 }
 // The largest queue id, counted from 1, fits the bits above the position.
-static_assert(MAX_QUEUES <= (std::uint64_t{1} << (64U - REQUEST_ID_SEQ_BITS)));
+static_assert(MAX_QUEUES <=
+              (std::uint64_t{1} << (std::numeric_limits<std::uint64_t>::digits -
+                                    REQUEST_ID_SEQ_BITS)));
 
 // True if a queue of `capacity` records is broken by the range rule of
 // section 9.2, judged by a reader that is neither of its two sides while

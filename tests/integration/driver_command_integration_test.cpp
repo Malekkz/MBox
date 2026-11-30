@@ -1344,9 +1344,6 @@ TEST_F(Commands, ASelectThenItsOperateWritesOnce) {
     if (!made.has_value()) {
         FAIL() << "no simulator, driver, requester or selection";
     }
-    // Issue #228 (D-200): the SELECT is the first request of queue 0, whose
-    // id was 0 in layout version 1, and no OPERATE could name it.
-    EXPECT_EQ(made->selection, FIRST_ID_OF_QUEUE_ZERO);
     Requester& requester = *made->running.requester;
     const scada_write_request named =
         operate(made->target, 42, made->selection);
@@ -1355,6 +1352,21 @@ TEST_F(Commands, ASelectThenItsOperateWritesOnce) {
     EXPECT_EQ(writes(made->running.sim, 1U), 1U);
     EXPECT_TRUE(
         answered(requester, named, SCADA_RESULT_REJECTED, NOT_SELECTED));
+    EXPECT_EQ(writes(made->running.sim, 1U), 1U) << made->running.sim.out();
+    EXPECT_TRUE(stops_cleanly(made->running.driver));
+}
+
+TEST_F(Commands, TheFirstRequestOfQueueZeroIsASelectThatCanBeOperated) {
+    // Issue #228 (D-200): the SELECT is the first request of queue 0, whose
+    // id was 0 in layout version 1, and no OPERATE could name it.
+    std::optional<Selected> made = run_selected({"--sbo"});
+    if (!made.has_value()) {
+        FAIL() << "no simulator, driver, requester or selection";
+    }
+    EXPECT_EQ(made->selection, FIRST_ID_OF_QUEUE_ZERO);
+    EXPECT_TRUE(answered(*made->running.requester,
+                         operate(made->target, 42, made->selection),
+                         SCADA_RESULT_OK, 0));
     EXPECT_EQ(writes(made->running.sim, 1U), 1U) << made->running.sim.out();
     EXPECT_TRUE(stops_cleanly(made->running.driver));
 }

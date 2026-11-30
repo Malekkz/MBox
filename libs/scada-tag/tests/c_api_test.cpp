@@ -605,6 +605,48 @@ TEST_F(CApi, ARequestIsPostedThroughTheCInterface) {
     scada_queue_close(out);
 }
 
+// An operator's request `operation` for tag handle 1 of `cmd.io.web`, with
+// the value BOOL 1 unless it is a CANCEL, which carries none.
+scada_write_request operator_command(std::uint8_t operation) {
+    constexpr std::uint32_t OPERATOR_ID = 7;
+    scada_write_request request{};
+    request.target_handle = 1;
+    request.operation = operation;
+    request.source = SCADA_SOURCE_OPERATOR;
+    request.user_id = OPERATOR_ID;
+    if (operation != SCADA_OP_CANCEL) {
+        request.value_type = SCADA_TYPE_BOOL;
+        request.value = 1;
+    }
+    request.expiry_mono_ns =
+        scada::monotonic_ns() + (std::int64_t{SCADA_REQUEST_LIFETIME_MAX_MS} *
+                                 NANOSECONDS_PER_MILLISECOND);
+    return request;
+}
+
+// `out` posts `request`, and `reader` takes it as `got`.
+::testing::AssertionResult posted_and_taken(scada_queue* out,
+                                            scada_queue* reader,
+                                            const scada_write_request& request,
+                                            scada_write_request& got) {
+    if (const int code = scada_queue_post(out, &request, sizeof(request));
+        code != SCADA_OK) {
+        return ::testing::AssertionFailure() << "post refused: " << code;
+    }
+    if (const int code =
+            scada_queue_next(reader, &got, sizeof(got), WAIT_LIMIT_MS);
+        code != SCADA_OK) {
+        return ::testing::AssertionFailure() << "not taken: " << code;
+    }
+    if (got.operation != request.operation ||
+        got.select_request_id != request.select_request_id) {
+        return ::testing::AssertionFailure()
+               << "took operation " << int{got.operation} << " naming "
+               << got.select_request_id;
+    }
+    return ::testing::AssertionSuccess();
+}
+
 // Issue #228: the first request of queue 0 is a SELECT, and an OPERATE and
 // a CANCEL can name it. With the id (queue_id << 48) | position of layout
 // version 1 its id was 0, the select_request_id that names no SELECT, and
@@ -620,39 +662,17 @@ TEST_F(CApi, TheFirstSelectOfQueueZeroCanBeOperatedAndCancelled) {
     scada_queue* reader = nullptr;
     ASSERT_EQ(scada_queue_open(web.get(), "cmd.io.web", &out), SCADA_OK);
     ASSERT_EQ(scada_queue_open(driver.get(), "cmd.io.web", &reader), SCADA_OK);
-    constexpr std::uint32_t OPERATOR_ID = 7;
-    const auto command = [](std::uint8_t operation) {
-        scada_write_request request{};
-        request.target_handle = 1;
-        request.operation = operation;
-        request.source = SCADA_SOURCE_OPERATOR;
-        request.user_id = OPERATOR_ID;
-        if (operation != SCADA_OP_CANCEL) {
-            request.value_type = SCADA_TYPE_BOOL;
-            request.value = 1;
-        }
-        request.expiry_mono_ns = scada::monotonic_ns() +
-                                 (std::int64_t{SCADA_REQUEST_LIFETIME_MAX_MS} *
-                                  NANOSECONDS_PER_MILLISECOND);
-        return request;
-    };
-    const scada_write_request select = command(SCADA_OP_SELECT);
-    ASSERT_EQ(scada_queue_post(out, &select, sizeof(select)), SCADA_OK);
     scada_write_request got{};
-    ASSERT_EQ(scada_queue_next(reader, &got, sizeof(got), WAIT_LIMIT_MS),
-              SCADA_OK);
-    ASSERT_EQ(got.operation, SCADA_OP_SELECT);
+    ASSERT_TRUE(
+        posted_and_taken(out, reader, operator_command(SCADA_OP_SELECT), got));
     const std::uint64_t selection = got.request_id;
     EXPECT_NE(selection, 0U);
-    for (const std::uint8_t operation : {SCADA_OP_OPERATE, SCADA_OP_CANCEL}) {
-        scada_write_request naming = command(operation);
-        naming.select_request_id = selection;
-        ASSERT_EQ(scada_queue_post(out, &naming, sizeof(naming)), SCADA_OK);
-        ASSERT_EQ(scada_queue_next(reader, &got, sizeof(got), WAIT_LIMIT_MS),
-                  SCADA_OK);
-        EXPECT_EQ(got.operation, operation);
-        EXPECT_EQ(got.select_request_id, selection);
-    }
+    scada_write_request operate = operator_command(SCADA_OP_OPERATE);
+    operate.select_request_id = selection;
+    EXPECT_TRUE(posted_and_taken(out, reader, operate, got));
+    scada_write_request cancel = operator_command(SCADA_OP_CANCEL);
+    cancel.select_request_id = selection;
+    EXPECT_TRUE(posted_and_taken(out, reader, cancel, got));
     scada_queue_close(reader);
     scada_queue_close(out);
 }
