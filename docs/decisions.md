@@ -3804,6 +3804,17 @@ Consequences: no behaviour changes; every existing validation and driver test pa
 - **What comes beside the file**: only the process's `sources`, until the load at start (8a-3) reads the file's own (0.11). The outputs' area authority and the process settings, which 0.11 adds to the file (`ExpandedConfig::authority`, `::process_settings`), are read by the slices that use them (8a-2c, 8a-3): the compile has no stand-in for them.
 - **The test protocol's `configure`** binds a subset of the Modbus addresses of Annex A: `table`, `register`, `type` or `bit`, and an address of encodings only (`write: { on, off }`, bound to its `on` register). The compile's tests can then use the expanded files that `scada-conf`'s corpus pins, the files validation itself wrote, with no validator linked into the driver's tests.
 
+**The review of #233** (the committee: SCADA, C++ and systems):
+- **Required keys are refused, never defaulted**: a written poll group without `period` or `priority` (CF-642; a default would have been the fastest period, or the highest priority); a writable point (`rw`, `wo`) without `storage` (CF-642; it protects device flash, CF-619); an unknown `storage` or `access` (CF-641).
+- **An `nvm` point that gives one member of `write_limits`** takes the other from the nvm default (`defaults.h`: 1 h, 10 a day), never "no limit" (the lead's ruling). CS 4.7 gives the default for an `nvm` point that gives no `write_limits` and says nothing of one member; a volatile point's missing member is no limit.
+- **The ranges are the validator's** (libscada-conf's schemas), each edge tested. `write_limits.min_interval` is 1 ms with no upper bound; it had been 0 to 1 day, which would have refused at run time a tree validation accepts.
+- **Second-line refusals**: a bit name taken by another bit or point of the device (CF-416 in validation); bits on a floating or string word.
+- **Where refusals stand**: a refusal of the plan stands at the device, not at the file's root. `DriverConfig` gains the expanded tree, so that a protocol's refusal stands where validation places it, at the device instance with the template's line in a note (`expanded_diagnostic`). Every index into the compiled channels, devices and points is checked against its size after the protocol's `configure`.
+- **A protocol refusal stops the compile** even when `configure` returns OK: any error it added refuses the file.
+- **The start's heartbeat** during tag resolution counts the bit tags as well as the point tags.
+- **`scada-driver-process-integration-test`** is one CTest test per suite (`scada_add_test(... SUITES ...)`), with `.others` running any suite not named. Together they took 248 to 256 s against the 300 s an integration test has, so the one test failed under load; each suite now has the limit to itself, and the limit is unchanged.
+- **The build-and-test jobs' limit** is 40 minutes (D-198).
+
 Consequences (8a-2a):
 - `compile_test.cpp`:
   - the corpus power meter, with every default checked against `defaults.h`;
@@ -3814,6 +3825,9 @@ Consequences (8a-2a):
   - the result is marked partial.
 - `driver_test.cpp`: `Driver.APartialCompileFailsTheStartBeforeTheAttach`. Removing the start's check, or the mark, fails a test.
 - The process test `DriverProcess.EachNamedBitWritesItsOwnTag`: three bits of one word, one with the point's own tag off. Removing the bit writes, or writing bit 0 for every bit, fails it.
+- `DriverProcess.ABitHasItsWordsQualityAndTime`: a substituted word's bit is UNCERTAIN with SUBSTITUTED and has the word's source time. Writing a bit GOOD, or without its source time, fails it.
+- `compile_keys_test.cpp` (the review of #233): every range edge against the validator's numbers; each required key refused; nvm limits by default and with one member; a volatile point without limits; a `wo` point in no poll group; `keepalive: off`; `value_type`; `invert` of a point and of a bit; the unsigned boundary of the derived type (UINT64 only at 64 bits); a bit name taken twice or by a point; bits on a float word; the test protocol's binding of each table, a bit, the raw types, the transports, the unit, and an address of encodings only, and its refusals; its own status when it refuses; a protocol that refuses but says OK (the compile stops); a plan refusal at the device; the compiled configuration read after the file is freed (meaningful under ASan). `compile_test.cpp`: a protocol refusal at the instance with the template's note.
+- Mutants of each fix above, of the test protocol's eight binding and refusal paths, and of the instance placement are each killed.
 - `scada-drv-test` gains `--bit N NAME` and `--tag-false`.
 
 ## D-190: The libraries of #102, and scada-tagd never links libscada-conf

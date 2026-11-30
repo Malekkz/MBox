@@ -12,6 +12,7 @@
 #include "scada/common/realtime.h"
 #include "scada/common/status.h"
 #include "scada/conf/diagnostic.h"
+#include "scada/conf/expand.h"
 #include "scada/conf/node.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/exchange.h"
@@ -105,6 +106,11 @@ struct PointCaps {
 struct DriverConfig {
     const conf::Document* document = nullptr;  // never null when passed
     conf::NodeId root = 0;
+    // The expanded tree that holds `document`, so that a refusal stands
+    // where validation places it (`conf::expanded_diagnostic`: at the
+    // device instance, with the template's line in a note). Never null
+    // when the compile step passes it.
+    const conf::ExpandedTree* tree = nullptr;
 };
 
 // Where `configure` reports what it refuses, each with a location and a CS

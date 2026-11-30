@@ -16,6 +16,7 @@
 
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/conf/expand.h"
 #include "scada/conf/node.h"
 #include "scada/conf/read.h"
 #include "scada/driver/compiled.h"
@@ -70,8 +71,9 @@ constexpr std::array<RawType, 9> RAW_TYPES{{
 
 class Binder {
 public:
-    Binder(const Document& document, ConfigErrors& errors)
-        : document_(&document), errors_(&errors) {}
+    Binder(const Document& document, const conf::ExpandedTree* tree,
+           ConfigErrors& errors)
+        : document_(&document), tree_(tree), errors_(&errors) {}
 
     [[nodiscard]] bool ok() const noexcept { return ok_; }
 
@@ -92,9 +94,16 @@ public:
         return document_->text(*node);
     }
 
+    // At the device instance, as validation places it, when the tree is
+    // given; else at the node.
     void refuse(NodeId node, const std::string& message) {
         ok_ = false;
-        errors_->error(CF_ADDRESS, document_->location(node), message);
+        if (tree_ != nullptr) {
+            errors_->add(
+                conf::expanded_diagnostic(*tree_, CF_ADDRESS, node, message));
+        } else {
+            errors_->error(CF_ADDRESS, document_->location(node), message);
+        }
     }
 
     static void channel(std::string_view type, CompiledChannel& out) {
@@ -214,6 +223,7 @@ private:
     }
 
     const Document* document_;
+    const conf::ExpandedTree* tree_;
     ConfigErrors* errors_;
     bool ok_ = true;
 };
@@ -223,7 +233,7 @@ private:
 Status TestProtocol::configure(const DriverConfig& config, CompiledConfig& out,
                                ConfigErrors& errors) const noexcept {
     const Document& document = *config.document;
-    Binder binder(document, errors);
+    Binder binder(document, config.tree, errors);
     const std::optional<NodeId> channels =
         binder.child(config.root, "channels");
     if (!channels) {
@@ -231,6 +241,10 @@ Status TestProtocol::configure(const DriverConfig& config, CompiledConfig& out,
     }
     std::size_t channel_index = 0;
     for (const NodeId item : document.items(*channels)) {
+        if (channel_index >= out.channels.size()) {
+            binder.refuse(item, "the file has more channels than compiled");
+            break;
+        }
         CompiledChannel& channel = out.channels[channel_index++];
         if (const std::optional<NodeId> keys = binder.child(item, "channel")) {
             Binder::channel(binder.text(*keys, "type"), channel);
@@ -241,6 +255,10 @@ Status TestProtocol::configure(const DriverConfig& config, CompiledConfig& out,
         }
         std::size_t device_index = 0;
         for (const NodeId device_node : document.items(*devices)) {
+            if (device_index >= channel.devices.size()) {
+                binder.refuse(device_node, "more devices than compiled");
+                break;
+            }
             CompiledDevice& device = channel.devices[device_index++];
             binder.device(device_node, device);
             const std::optional<NodeId> points =
@@ -250,6 +268,10 @@ Status TestProtocol::configure(const DriverConfig& config, CompiledConfig& out,
             }
             std::size_t point_index = 0;
             for (const NodeId point_node : document.items(*points)) {
+                if (point_index >= device.points.size()) {
+                    binder.refuse(point_node, "more points than compiled");
+                    break;
+                }
                 binder.point(point_node, device.points[point_index++]);
             }
         }

@@ -186,6 +186,57 @@ TEST_F(DriverProcess, EachNamedBitWritesItsOwnTag) {
     EXPECT_TRUE(stops_cleanly(*driver));
 }
 
+// A bit carries the word's quality, flags and source time (D-185): with
+// the word substituted (UNCERTAIN, SUBSTITUTED), so is each bit, and its
+// source time is the word's own.
+bool substituted(const scada_value& value) {
+    return value.quality == SCADA_QUALITY_UNCERTAIN &&
+           (value.quality_flags & SCADA_FLAG_SUBSTITUTED) != 0;
+}
+
+// A BOOL with the word's source time and its LOCAL_TIME flag.
+::testing::AssertionResult has_the_words_time(const scada_value& bit,
+                                              const scada_value& word) {
+    if (bit.type != SCADA_TYPE_BOOL) {
+        return ::testing::AssertionFailure() << "the bit is not a BOOL";
+    }
+    if (bit.source_time_ns != word.source_time_ns) {
+        return ::testing::AssertionFailure()
+               << "source time " << bit.source_time_ns << ", the word's "
+               << word.source_time_ns;
+    }
+    if ((bit.quality_flags & SCADA_FLAG_LOCAL_TIME) !=
+        (word.quality_flags & SCADA_FLAG_LOCAL_TIME)) {
+        return ::testing::AssertionFailure() << "LOCAL_TIME differs";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+TEST_F(DriverProcess, ABitHasItsWordsQualityAndTime) {
+    start_tagd({{.name = "line1", .tags = {"d1.v"}, .bool_tags = {"d1.low"}}});
+    auto sim = start_sim({"--set", "1", "0", "0", "32773"});
+    if (!sim.has_value()) {
+        FAIL() << "no simulator";
+    }
+    std::vector<std::string> args =
+        joined(tcp_channel("line1", port_of(*sim)), device("d1", 1, "0"));
+    args.insert(args.end(),
+                {"--bit", "0", "low", "--substitute", "32773", "7"});
+    auto driver = start_driver(args);
+    if (!driver.has_value()) {
+        FAIL() << "no driver";
+    }
+    observe();
+    const std::uint32_t word = handle("d1.v");
+    const std::uint32_t bit = handle("d1.low");
+    EXPECT_TRUE(eventually(word, substituted));
+    EXPECT_TRUE(eventually(bit, substituted));
+    const scada_value word_value = read(word);
+    const scada_value bit_value = read(bit);
+    EXPECT_TRUE(has_the_words_time(bit_value, word_value));
+    EXPECT_TRUE(stops_cleanly(*driver));
+}
+
 TEST_F(DriverProcess, AKilledDriverIsOwnerDownAndItsRestartKeepsTheValue) {
     // Review M4 and M6: a kill leaves the tag with its value and OWNER_DOWN
     // (asserted, not masked out); a restart with the peer gone writes it

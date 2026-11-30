@@ -1,5 +1,6 @@
 scada_add_test(scada-driver-unit-test KIND unit
   SOURCES
+    compile_keys_test.cpp
     compile_test.cpp
     failure_test.cpp
     golden_samples_test.cpp

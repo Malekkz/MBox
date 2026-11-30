@@ -377,6 +377,35 @@ TEST(Compile, AValueOutOfRangeIsRefusedWhereItIs) {
     EXPECT_NE(text.find("`retries`"), std::string::npos) << text;
 }
 
+// A protocol's refusal stands where validation places it (the committee
+// on #233, item 3): at the device instance, with the template's line in a
+// note. The power meter's first address names a table with the same
+// number of bytes, so the header's counts still hold.
+TEST(Compile, AProtocolRefusalStandsAtTheInstance) {
+    std::string text = corpus_file("s3-valid-power-meter");
+    const std::string table = R"("sPv6.23 holding")";
+    const std::size_t found = text.find(table);
+    ASSERT_NE(found, std::string::npos) << "the corpus file changed";
+    text.replace(found, table.size(), R"("sPv6.23 holdinx")");
+    Result<conf::ExpandedConfig> loaded =
+        conf::load_expanded_config(text, "drv-modbus");
+    ASSERT_TRUE(loaded.ok()) << loaded.status().message();
+    const test::TestProtocol protocol;
+    CompiledConfig compiled;
+    conf::Diagnostics errors;
+    EXPECT_FALSE(compile_config(CompileSource{.file = &loaded.value()},
+                                protocol, compiled, errors)
+                     .ok());
+    const std::string lines = all_errors(errors);
+    // The instance's `name` in the channel file, then the template's line.
+    EXPECT_NE(lines.find("drivers/modbus/meters.yaml:3:"), std::string::npos)
+        << lines;
+    EXPECT_NE(lines.find("error CF-650"), std::string::npos) << lines;
+    EXPECT_NE(lines.find("from template templates/meter_a.yaml:6:"),
+              std::string::npos)
+        << lines;
+}
+
 // The compile leaves `out` as it was when it refuses.
 TEST(Compile, NoFileIsRefusedAndOutIsUntouched) {
     const test::TestProtocol protocol;

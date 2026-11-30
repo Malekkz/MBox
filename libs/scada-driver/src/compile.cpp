@@ -22,8 +22,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <limits>
 #include <new>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -203,10 +206,22 @@ void compile_poll_groups(Reader& reader, NodeId channel, CompiledChannel& out) {
     for (const conf::Entry& entry : reader.document().entries(*groups)) {
         CompiledPollGroup group{
             .name = std::string(reader.document().text(entry.key))};
+        // Both keys are required (4.6): never a default.
+        const std::optional<NodeId> period =
+            reader.child(entry.value, "period");
+        const std::optional<NodeId> priority =
+            reader.child(entry.value, "priority");
+        if (!period || !priority) {
+            reader.refuse(
+                FRAMEWORK_REFUSAL_MISSING, entry.key,
+                "poll group " + group.name + " needs a period and a priority");
+            continue;
+        }
         group.period_ns =
-            reader.duration(entry.value, "period", PERIOD.lo, PERIOD);
+            reader.duration_at(*period, "period", PERIOD).value_or(PERIOD.lo);
         group.priority = static_cast<std::uint8_t>(
-            reader.integer(entry.value, "priority", PRIORITY.lo, PRIORITY));
+            reader.integer_at(*priority, "priority", PRIORITY)
+                .value_or(PRIORITY.lo));
         out.poll_groups.push_back(std::move(group));
     }
 }
@@ -307,14 +322,45 @@ std::optional<std::uint32_t> group_index(const CompiledChannel& channel,
     return std::nullopt;
 }
 
-Access access_of(std::optional<std::string_view> text) {
+// `access` (4.7): `ro` when not given; another word is refused.
+Access access_of(Reader& reader, NodeId point) {
+    const std::optional<NodeId> node = reader.child(point, "access");
+    if (!node) {
+        return Access::RO;
+    }
+    const std::string_view text = reader.document().text(*node);
     if (text == "rw") {
         return Access::RW;
     }
     if (text == "wo") {
         return Access::WO;
     }
+    if (text != "ro") {
+        reader.refuse(FRAMEWORK_REFUSAL_VALUE, *node,
+                      "`access` is ro, rw or wo");
+    }
     return Access::RO;
+}
+
+// `storage` (4.7): required for a writable point (CF-619), never a
+// default, because a wrong `volatile` would let writes wear out flash.
+bool storage_nvm(Reader& reader, NodeId point, Access access,
+                 const std::string& name) {
+    const std::optional<NodeId> node = reader.child(point, "storage");
+    if (!node) {
+        if (access != Access::RO) {
+            reader.refuse(FRAMEWORK_REFUSAL_MISSING, point,
+                          "writable point " + name + " needs a storage");
+        }
+        return false;
+    }
+    const std::string_view text = reader.document().text(*node);
+    if (text != "volatile" && text != "nvm") {
+        reader.refuse(FRAMEWORK_REFUSAL_VALUE, *node,
+                      "`storage` is volatile or nvm");
+        return false;
+    }
+    return text == "nvm";
 }
 
 void compile_write_limits(Reader& reader, NodeId point, bool nvm,
@@ -328,17 +374,22 @@ void compile_write_limits(Reader& reader, NodeId point, bool nvm,
         }
         return;
     }
-    out.min_interval_ns =
-        reader.duration(*limits, "min_interval", 0, Range{.lo = 0, .hi = DAY});
+    // A member an `nvm` point leaves out is the nvm default, never "no
+    // limit" (the lead's ruling, D-185); 0 for a volatile one.
+    out.min_interval_ns = reader.duration(
+        *limits, "min_interval", nvm ? defaults::NVM_WRITE_MIN_INTERVAL_NS : 0,
+        Range{.lo = MILLISECOND,
+              .hi = std::numeric_limits<std::int64_t>::max()});
     out.max_per_day = static_cast<std::uint64_t>(reader.integer(
-        *limits, "max_per_day", 0, Range{.lo = 0, .hi = MAX_WRITES_PER_DAY}));
+        *limits, "max_per_day", nvm ? defaults::NVM_WRITE_MAX_PER_DAY : 0,
+        Range{.lo = 0, .hi = MAX_WRITES_PER_DAY}));
 }
 
 void compile_point_keys(Reader& reader, NodeId point,
                         const CompiledChannel& channel, CompiledPoint& out) {
     out.name = reader.name(point, "a point");
-    out.access = access_of(reader.text(point, "access"));
-    out.nvm = reader.text(point, "storage") == "nvm";
+    out.access = access_of(reader, point);
+    out.nvm = storage_nvm(reader, point, out.access, out.name);
     out.dangerous = reader.boolean(point, "dangerous", false);
     out.rules.invert = reader.boolean(point, "invert", false);
     out.rules.has_tag = reader.boolean(point, "tag", true);
@@ -462,60 +513,106 @@ tag::TagType derived_type(const PointRules& rules) {
     return tag::TagType::INT64;
 }
 
-// After the protocol's `configure`, in the order of the file.
-void compile_tag_types(Reader& reader, NodeId root, CompiledConfig& out) {
-    const Document& document = reader.document();
-    const std::optional<NodeId> channels = reader.child(root, "channels");
-    if (!channels) {
+// The tag type of one point, after the protocol's `configure`: its
+// `value_type`, else derived from the raw kind.
+void compile_tag_type(Reader& reader, NodeId point_node, PointRules& rules) {
+    rules.tag_type = derived_type(rules);
+    const std::optional<NodeId> given = reader.child(point_node, "value_type");
+    if (!given) {
         return;
     }
-    std::size_t channel_index = 0;
-    for (const NodeId item : document.items(*channels)) {
-        CompiledChannel& channel = out.channels[channel_index++];
-        std::size_t device_index = 0;
-        for (const NodeId device_node : reader.items(item, "devices")) {
-            CompiledDevice& device = channel.devices[device_index++];
-            std::size_t point_index = 0;
-            for (const NodeId point_node :
-                 reader.items(device_node, "points")) {
-                CompiledPoint& point = device.points[point_index++];
-                point.rules.tag_type = derived_type(point.rules);
-                const std::optional<NodeId> given =
-                    reader.child(point_node, "value_type");
-                if (!given) {
-                    continue;
-                }
-                const std::optional<tag::TagType> type =
-                    value_type_of(reader.text(point_node, "value_type")
-                                      .value_or(std::string_view()));
-                if (!type) {
-                    reader.refuse(FRAMEWORK_REFUSAL_VALUE, *given,
-                                  "`value_type` is not a type of 4.7");
-                    continue;
-                }
-                point.rules.tag_type = *type;
-            }
+    const std::optional<tag::TagType> type = value_type_of(
+        reader.text(point_node, "value_type").value_or(std::string_view()));
+    if (!type) {
+        reader.refuse(FRAMEWORK_REFUSAL_VALUE, *given,
+                      "`value_type` is not a type of 4.7");
+        return;
+    }
+    rules.tag_type = *type;
+}
+
+// Bits (5.4) need an integer word, and their names, with the device's
+// points, are unique (CF-416): a second line behind validation.
+void check_bits(Reader& reader, NodeId point_node, const PointRules& rules,
+                std::set<std::string, std::less<>>& names) {
+    const std::optional<NodeId> bits = reader.child(point_node, "bits");
+    if (!bits) {
+        return;
+    }
+    if (rules.raw_kind == RawKind::FLOAT || rules.raw_kind == RawKind::STRING) {
+        reader.refuse(FRAMEWORK_REFUSAL_VALUE, *bits,
+                      "bits need an integer raw type");
+    }
+    const std::span<const conf::Entry> entries =
+        reader.document().entries(*bits);
+    for (std::size_t index = 0;
+         index < entries.size() && index < rules.bits.size(); ++index) {
+        if (!names.insert(rules.bits[index].name).second) {
+            reader.refuse(FRAMEWORK_REFUSAL_VALUE, entries[index].value,
+                          "the name " + rules.bits[index].name +
+                              " is taken by another point or bit");
         }
     }
 }
 
-// Plans every device (6.3): one empty list per poll group of its channel.
-bool plan_devices(const FrameProtocol& protocol, CompiledConfig& out,
-                  Reader& reader, NodeId root) {
-    for (CompiledChannel& channel : out.channels) {
-        for (CompiledDevice& device : channel.devices) {
-            device.plan.by_group.assign(channel.poll_groups.size(), {});
-            const Status planned =
-                protocol.plan(device, device.read_rules, device.plan);
-            if (!planned.ok()) {
-                reader.refuse(FRAMEWORK_REFUSAL_VALUE, root,
-                              "device " + device.name + " cannot be planned: " +
-                                  std::string(planned.message()));
-                return false;
+// The device's points after the protocol's `configure`, then its plan
+// (6.3), with one empty list per poll group of its channel. A refusal of
+// the plan stands at the device.
+void compile_device_after(Reader& reader, const FrameProtocol& protocol,
+                          NodeId device_node, std::size_t groups,
+                          CompiledDevice& device) {
+    std::set<std::string, std::less<>> names;
+    for (const CompiledPoint& point : device.points) {
+        names.insert(point.name);
+    }
+    std::size_t point_index = 0;
+    for (const NodeId point_node : reader.items(device_node, "points")) {
+        if (point_index >= device.points.size()) {
+            reader.refuse(FRAMEWORK_REFUSAL_VALUE, point_node,
+                          "the protocol changed the device's points");
+            return;
+        }
+        PointRules& rules = device.points[point_index++].rules;
+        compile_tag_type(reader, point_node, rules);
+        check_bits(reader, point_node, rules, names);
+    }
+    if (!reader.ok()) {
+        return;
+    }
+    device.plan.by_group.assign(groups, {});
+    const Status planned =
+        protocol.plan(device, device.read_rules, device.plan);
+    if (!planned.ok()) {
+        reader.refuse(FRAMEWORK_REFUSAL_VALUE, device_node,
+                      "device " + device.name + " cannot be planned: " +
+                          std::string(planned.message()));
+    }
+}
+
+// After the protocol's `configure`, in the order of the file; every index
+// into `out` is checked, as the protocol may have changed its sizes.
+void compile_after_configure(Reader& reader, const FrameProtocol& protocol,
+                             NodeId root, CompiledConfig& out) {
+    std::size_t channel_index = 0;
+    for (const NodeId item : reader.items(root, "channels")) {
+        if (channel_index >= out.channels.size()) {
+            reader.refuse(FRAMEWORK_REFUSAL_VALUE, item,
+                          "the protocol changed the channels");
+            return;
+        }
+        CompiledChannel& channel = out.channels[channel_index++];
+        std::size_t device_index = 0;
+        for (const NodeId device_node : reader.items(item, "devices")) {
+            if (device_index >= channel.devices.size()) {
+                reader.refuse(FRAMEWORK_REFUSAL_VALUE, device_node,
+                              "the protocol changed the devices");
+                return;
             }
+            compile_device_after(reader, protocol, device_node,
+                                 channel.poll_groups.size(),
+                                 channel.devices[device_index++]);
         }
     }
-    return true;
 }
 
 Status compile_all(const CompileSource& source, const FrameProtocol& protocol,
@@ -534,13 +631,18 @@ Status compile_all(const CompileSource& source, const FrameProtocol& protocol,
     if (!reader.ok()) {
         return {StatusCode::INVALID_ARGUMENT, "the file is refused"};
     }
+    const std::size_t before = errors.error_count();
     const Status configured = protocol.configure(
-        DriverConfig{.document = &tree.document, .root = root}, built, errors);
-    if (!configured.ok()) {
-        return configured;
+        DriverConfig{.document = &tree.document, .root = root, .tree = &tree},
+        built, errors);
+    // A protocol refusal stops the compile, also when `configure` says OK.
+    if (!configured.ok() || errors.error_count() != before) {
+        return configured.ok() ? Status{StatusCode::INVALID_ARGUMENT,
+                                        "the protocol refused the file"}
+                               : configured;
     }
-    compile_tag_types(reader, root, built);
-    if (!reader.ok() || !plan_devices(protocol, built, reader, root)) {
+    compile_after_configure(reader, protocol, root, built);
+    if (!reader.ok()) {
         return {StatusCode::INVALID_ARGUMENT, "the file is refused"};
     }
     out = std::move(built);

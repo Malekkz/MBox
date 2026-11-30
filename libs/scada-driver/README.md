@@ -476,7 +476,9 @@ until reload; every other signal has its default.
   loop and the discard limit are unit tests (`connections_test.cpp`). A pseudo-terminal has no bit rate or
   parity (7.2): line timing is tested on the target board (#41). Every wait
   is on a condition with a time-out; nothing sleeps.
-- `scada-driver-process-integration-test` (in `tests/integration`) runs
+- `scada-driver-process-integration-test` (in `tests/integration`; one
+  CTest test per suite, `scada-driver-process-integration-test.<suite>`,
+  and `.others` for any suite not listed) runs
   scada-tagd, the simulator and `scada-drv-test` as processes, with a
   listener standing in for the service manager, and reads the tags through
   the C interface (`driver_fixture.h`). `driver_integration_test.cpp`: the

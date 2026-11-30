@@ -440,6 +440,13 @@ private:
     [[nodiscard]] Status resolve(const CompiledChannel& channel,
                                  std::optional<std::uint16_t> owner,
                                  PointHandles& out) noexcept;
+    // The bit tags of one point, counted towards the heartbeat as `count`.
+    [[nodiscard]] Status resolve_bits(const CompiledChannel& channel,
+                                      std::optional<std::uint16_t> owner,
+                                      const CompiledDevice& device,
+                                      const CompiledPoint& point,
+                                      std::size_t& count,
+                                      PointHandles& out) noexcept;
     // One tag of the channel: it exists, has `type` and the channel's owner.
     [[nodiscard]] Status resolve_owned(const CompiledChannel& channel,
                                        std::optional<std::uint16_t> owner,
@@ -762,19 +769,10 @@ Status Driver::Impl::resolve(const CompiledChannel& channel,
             if (++count % HEARTBEAT_EVERY_TAGS == 0) {
                 (void)beat();  // a retiring generation is seen by the loop
             }
-            out.bit_first.push_back(out.bits.size());
-            for (const BitRule& bit : point.rules.bits) {
-                std::uint32_t handle = SCADA_INVALID_HANDLE;
-                if (!bit.name.empty()) {
-                    // CS 5.4: a bit's tag is `<device>.<name>`, a BOOL.
-                    const Status found = resolve_owned(
-                        channel, owner, device.name + "." + bit.name,
-                        tag::TagType::BOOL, handle);
-                    if (!found.ok()) {
-                        return found;
-                    }
-                }
-                out.bits.push_back(handle);
+            const Status bits =
+                resolve_bits(channel, owner, device, point, count, out);
+            if (!bits.ok()) {
+                return bits;
             }
             std::uint32_t handle = SCADA_INVALID_HANDLE;
             if (point.rules.has_tag) {
@@ -787,6 +785,33 @@ Status Driver::Impl::resolve(const CompiledChannel& channel,
             }
             out.handles.push_back(handle);
         }
+    }
+    return {};
+}
+
+Status Driver::Impl::resolve_bits(const CompiledChannel& channel,
+                                  std::optional<std::uint16_t> owner,
+                                  const CompiledDevice& device,
+                                  const CompiledPoint& point,
+                                  std::size_t& count,
+                                  PointHandles& out) noexcept {
+    out.bit_first.push_back(out.bits.size());
+    for (const BitRule& bit : point.rules.bits) {
+        // A bit's tag is resolved like a point's: it counts too.
+        if (++count % HEARTBEAT_EVERY_TAGS == 0) {
+            (void)beat();
+        }
+        std::uint32_t handle = SCADA_INVALID_HANDLE;
+        if (!bit.name.empty()) {
+            // CS 5.4: a bit's tag is `<device>.<name>`, a BOOL.
+            const Status found =
+                resolve_owned(channel, owner, device.name + "." + bit.name,
+                              tag::TagType::BOOL, handle);
+            if (!found.ok()) {
+                return found;
+            }
+        }
+        out.bits.push_back(handle);
     }
     return {};
 }
