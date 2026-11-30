@@ -104,7 +104,8 @@ nothing.
   sent is always counted. A restart starts a new count, so a driver in a
   crash loop may make `max_per_day` writes in each life (8.9). `max_per_day`
   is at most 100,000.
-- A READ_NOW takes checks 2 and 8 only.
+- A READ_NOW takes checks 2 and 8 only; check 2 also refuses a point a
+  READ_NOW cannot read (D-183).
 
 Selections come with slice 7: until then operators see NOT_SUPPORTED on
 every SELECT to an sbo output, and an OPERATE is NOT_SELECTED.
@@ -119,12 +120,22 @@ The command thread (D-151) runs when the configuration names sources
 - The worker executes the order (D-180, D-181): it sends the output's list
   of writes in order, each once, with nothing to the unit in between,
   after checking that the device is RUNNING with the epoch check 8 read
-  and that the request has not expired, and posts its result. A READ_NOW
-  is answered REJECTED NOT_SUPPORTED until slice 6b-3. A write that may
+  and that the request has not expired, and posts its result. A write that may
   still arrive closes a TCP connection before its result is posted; on a
   serial line the late bytes are discarded and the line's quiet time
   kept. A write's answer counts as a valid answer, and its time-out
   toward the device's demotion, as a read's do.
+- A READ_NOW (8.14, D-183) reads its point once, at the head of the
+  orders, by a planned request with no side effect, no exclusive range and
+  outside every chain (or that request's split form); a point no such
+  request reads, and a `wo` point, are NOT_SUPPORTED. It is answered OK
+  when the device answered (the tag says what it read), TIMEOUT
+  NO_RESPONSE when it did not, REJECTED BUSY when the device was busy,
+  and is never retried. On a demoted device it is sent at once as a probe
+  (time-out at most 1 s), at most one per physical unit in 10 s; a valid
+  answer recovers the device. At most one READ_NOW of a point is queued.
+  It counts toward demotion but not in the run of time-outs that closes a
+  connection.
 - From a write's first byte to its answer or deadline, the stop does not
   abandon it and a close of the connection is a reset (SO_LINGER 0). At
   the stop, an order not started is answered ABORTED NOT_STARTED and never
