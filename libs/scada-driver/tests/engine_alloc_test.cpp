@@ -372,6 +372,36 @@ public:
         run(20);
     }
 
+    // One READ_NOW round of `kind` (8.14): a read of d1, a probe of d2 (not
+    // RUNNING: a probe, or BUSY within 10 s), a moved epoch, an expiry at
+    // the add, and two of one point at once (the second BUSY).
+    void read_round(std::uint64_t kind) {
+        EngineOrder order = next_order();
+        order.read_now = true;
+        switch (kind % 5) {
+            case 1:
+                order.device = 1;
+                break;
+            case 2:
+                order.epoch = 1;
+                break;
+            case 3:
+                order.expiry_ns = clock.now_ns;
+                break;
+            case 4: {
+                engine.add_order(order);
+                order = next_order();
+                order.read_now = true;
+                break;
+            }
+            default:
+                break;
+        }
+        engine.add_order(order);
+        settle();
+        run(20);
+    }
+
     CompiledChannel channel = two_devices();
     StepClock clock;
     FixedTransport transport{clock};
@@ -420,6 +450,29 @@ TEST(EngineAllocation, TheWritePathAllocatesNothingOnAnyOfItsEnds) {
     EXPECT_EQ(bench.host.settled, bench.ticket);
     EXPECT_EQ(allocations.load() - before, 0U);
     expect_every_path(bench.host);
+}
+
+TEST(EngineAllocation, TheReadNowPathAllocatesNothing) {
+    // PR 219, item 9: READ_NOW on each of its ends, after the start.
+    Bench bench;
+    ASSERT_TRUE(bench.engine.status().ok());
+    bench.run(1'000);
+    ASSERT_EQ(bench.engine.failures().state(0), DeviceStatus::RUNNING);
+    constexpr std::uint64_t ROUNDS = 5'000;
+    const std::uint64_t before = allocations.load();
+    armed.store(true);
+    for (std::uint64_t round = 0; round < ROUNDS; ++round) {
+        bench.read_round(round);
+    }
+    armed.store(false);
+    EXPECT_EQ(bench.host.settled, bench.ticket);
+    EXPECT_EQ(allocations.load() - before, 0U);
+    for (const Reason reason :
+         {Reason::NONE, Reason::BUSY, Reason::DEVICE_UNAVAILABLE,
+          Reason::EXPIRED_BEFORE_SEND}) {
+        EXPECT_GT(bench.host.count(reason), 100U)
+            << static_cast<unsigned>(reason);
+    }
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers,misc-non-private-member-variables-in-classes)
