@@ -1,0 +1,18 @@
+# process_settings in the expanded files (13.3; test 21): system.yaml
+# gives each setting, so that each file carries it as written: the
+# generation change limit, each process's own control_attach_grace, the
+# CPUs (one in hex, kept as written), and io_priority in io's file only.
+# The tree is s5-valid-fail-safe-defaults' with this system.yaml. Invented.
+outputs/ps1.yaml:2:95: CW-712
+outputs/ps1.yaml:3:95: CW-712
+outputs/ps1.yaml:4:99: CW-712
+outputs/ps1.yaml:6:97: CW-712
+outputs/ps1.yaml:7:95: CW-712
+outputs/ps1.yaml:7:132: CW-721
+outputs/ps1.yaml:8:95: CW-712
+outputs/ps1.yaml:9:95: CW-712
+outputs/ps1.yaml:10:95: CW-712
+outputs/ps1.yaml:12:97: CW-712
+outputs/ps1.yaml:13:94: CW-712
+outputs/ps1.yaml:14:96: CW-712
+outputs/ps1.yaml:15:96: CW-712

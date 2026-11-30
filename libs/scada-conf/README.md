@@ -266,7 +266,11 @@ them and the outputs whose target is a point of one of them, every node
 with its text, style, type, file, line, column and device instance, and
 each output's fail-safe actions and fail-safe retry from
 `fail_safe_actions`, the one place that resolves them, an entry per output
-with its name. `Validation::expanded_files` holds their texts, and
+with its name; and the process's settings of system.yaml
+(`process_settings`: the generation change limit, its own
+`control_attach_grace`, `realtime.cpus`, and for `io` its
+`io_priority`), each as written or by its default from
+`include/scada/conf/defaults.h`, the one list of the contract's defaults. `Validation::expanded_files` holds their texts, and
 `Validation::config_id` the tree's `config_id` (12.8, `config_id.h`). A
 file over the limits of 13.3 is CF-1016 at system.yaml. The check modes of
 the protocols, the rest of stage 7, are not run yet (#102).
@@ -277,7 +281,8 @@ encoding). The writer stops at the size limit as it writes.
 file over a limit, cut short, of another format or format version
 (`UNSUPPORTED`), of another process, outside the encoding in any field, or
 with a fail-safe entry outside the rules of 7.2 and 7.4 or of another
-output; memory it cannot have is `RESOURCE_EXHAUSTED`, and no exception
+output, or without `process_settings` or with a setting outside its
+range; memory it cannot have is `RESOURCE_EXHAUSTED`, and no exception
 leaves it. `read_expanded_file` is the one read path of a driver: a
 regular file open on a descriptor, its size checked before it is read. A tree that 1.3
 accepts never passes the node or depth limit: a node is a node of the

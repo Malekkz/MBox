@@ -1347,12 +1347,209 @@ TEST(ExpandedWriter, RefusesWhatCannotBeReadBack) {
         [](ExpandedConfig& config) {
             config.fail_safe.at(0).failsafe_retry = "0s";
         },
+        // Process settings out of range, or io without its priority.
+        [](ExpandedConfig& config) {
+            config.process_settings.generation_change_limit = "0s";
+        },
+        [](ExpandedConfig& config) {
+            config.process_settings.control_attach_grace.clear();
+        },
+        [](ExpandedConfig& config) { config.process_settings.cpus = {"4096"}; },
+        [](ExpandedConfig& config) {
+            config.process_settings.cpus.assign(EXPANDED_MAX_CPUS + 1, "0");
+        },
+        [](ExpandedConfig& config) {
+            config.process_settings.io_priority.reset();
+        },
     };
     for (const auto& change : changes) {
         ExpandedConfig config = *local;
         change(config);
         EXPECT_FALSE(write_expanded_config(config).ok());
     }
+}
+
+// ------------------------------------------------------- process settings
+
+// The settings of system.yaml a process acts on (13.3), with the defaults
+// of defaults.h when the tree gives none: io alone has io_priority.
+TEST(ExpandedFiles, ProcessSettingsTakeTheirDefaults) {
+    const Expanded expanded = expanded_of(test_tree());
+    const ExpandedConfig* remote = config_of(expanded, "drv-modbus");
+    const ExpandedConfig* local = config_of(expanded, "io");
+    ASSERT_NE(remote, nullptr);
+    ASSERT_NE(local, nullptr);
+    EXPECT_EQ(remote->process_settings,
+              (ProcessSettings{.generation_change_limit = "5s",
+                               .control_attach_grace = "60s",
+                               .cpus = {},
+                               .io_priority = std::nullopt}));
+    EXPECT_EQ(local->process_settings,
+              (ProcessSettings{.generation_change_limit = "5s",
+                               .control_attach_grace = "60s",
+                               .cpus = {},
+                               .io_priority = "95"}));
+}
+
+// Each file of `expanded` read back carries the settings in memory.
+void expect_settings_read_back(const Expanded& expanded) {
+    for (const ExpandedFile& file : expanded.files) {
+        const Result<ExpandedConfig> loaded =
+            load_expanded_config(file.text, file.process);
+        const ExpandedConfig* kept = config_of(expanded, file.process);
+        if (!loaded.ok() || kept == nullptr) {
+            ADD_FAILURE() << file.process << " does not read back";
+            continue;
+        }
+        EXPECT_EQ(loaded.value().process_settings, kept->process_settings);
+    }
+}
+
+// Each as written, each process with its own control_attach_grace, a CPU
+// in hex kept as written.
+TEST(ExpandedFiles, ProcessSettingsAreAsWritten) {
+    Files files = test_tree();
+    files["system.yaml"] =
+        std::string(SYSTEM) +
+        "data_plane:\n  generation_change_limit: 2500ms\n"
+        "  processes:\n    drv-modbus: { control_attach_grace: 10m }\n"
+        "    io: { control_attach_grace: 0s }\n"
+        "realtime: { cpus: [1, 0x2], io_priority: 80 }\n";
+    const Expanded expanded = expanded_of(files);
+    const ExpandedConfig* remote = config_of(expanded, "drv-modbus");
+    const ExpandedConfig* local = config_of(expanded, "io");
+    ASSERT_NE(remote, nullptr);
+    ASSERT_NE(local, nullptr);
+    EXPECT_EQ(remote->process_settings,
+              (ProcessSettings{.generation_change_limit = "2500ms",
+                               .control_attach_grace = "10m",
+                               .cpus = {"1", "0x2"},
+                               .io_priority = std::nullopt}));
+    EXPECT_EQ(local->process_settings,
+              (ProcessSettings{.generation_change_limit = "2500ms",
+                               .control_attach_grace = "0s",
+                               .cpus = {"1", "0x2"},
+                               .io_priority = "80"}));
+    expect_settings_read_back(expanded);
+}
+
+// The section of small_file(), the file of io.
+constexpr std::string_view IO_SETTINGS =
+    R"("process_settings":{"generation_change_limit":"5s",)"
+    R"("control_attach_grace":"60s","cpus":[],"io_priority":"95"},)";
+
+// The section with these values; no `io_priority` when `priority` is
+// empty.
+std::string settings_with(std::string_view limit, std::string_view grace,
+                          std::string_view cpus, std::string_view priority) {
+    std::string out = R"("process_settings":{"generation_change_limit":")" +
+                      std::string(limit) + R"(","control_attach_grace":")" +
+                      std::string(grace) + R"(","cpus":[)" + std::string(cpus) +
+                      "]";
+    if (!priority.empty()) {
+        out += R"(,"io_priority":")" + std::string(priority) + "\"";
+    }
+    return out + "},";
+}
+
+// Test 21: a format-1 file without process_settings is refused.
+TEST(ExpandedLoader, RefusesAFileWithoutProcessSettings) {
+    const std::string text = small_file();
+    ASSERT_EQ(refusal(text), StatusCode::OK);
+    EXPECT_EQ(refusal(changed(text, IO_SETTINGS, "")),
+              StatusCode::DATA_CORRUPT);
+    // Its keys are those of the encoding, in its order.
+    EXPECT_EQ(refusal(changed(text, IO_SETTINGS, R"("process_settings":{},)")),
+              StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(
+        refusal(changed(
+            text, IO_SETTINGS,
+            R"("process_settings":{"control_attach_grace":"60s",)"
+            R"("generation_change_limit":"5s","cpus":[],"io_priority":"95"},)")),
+        StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(
+        refusal(changed(text, IO_SETTINGS,
+                        settings_with("5s", "60s", "", "95") + R"("x":"1",)")),
+        StatusCode::DATA_CORRUPT);
+}
+
+TEST(ExpandedLoader, ProcessSettingsAtEachEdge) {
+    const std::string text = small_file();
+    for (const std::string& accepted : {
+             settings_with("1s", "0s", "", "2"),
+             settings_with("60s", "600s", R"("0","4095","0xFFF")", "98"),
+             settings_with("1000ms", "10m", R"("3","3")", "95"),
+         }) {
+        EXPECT_EQ(refusal(changed(text, IO_SETTINGS, accepted)), StatusCode::OK)
+            << accepted;
+    }
+}
+
+TEST(ExpandedLoader, ProcessSettingsOnePastEachEdge) {
+    const std::string text = small_file();
+    for (const std::string& refused : {
+             settings_with("999ms", "60s", "", "95"),
+             settings_with("61s", "60s", "", "95"),
+             settings_with("", "60s", "", "95"),
+             settings_with("5", "60s", "", "95"),
+             settings_with("5s", "601s", "", "95"),
+             settings_with("5s", "-1s", "", "95"),
+             settings_with("5s", "60s", R"("4096")", "95"),
+             settings_with("5s", "60s", R"("-1")", "95"),
+             settings_with("5s", "60s", R"("x")", "95"),
+             settings_with("5s", "60s", R"("")", "95"),
+             settings_with("5s", "60s", "", "1"),
+             settings_with("5s", "60s", "", "99"),
+             settings_with("5s", "60s", "", "9x"),
+             // io without its priority.
+             settings_with("5s", "60s", "", ""),
+         }) {
+        EXPECT_EQ(refusal(changed(text, IO_SETTINGS, refused)),
+                  StatusCode::DATA_CORRUPT)
+            << refused;
+    }
+    // A CPU that is not a string.
+    EXPECT_EQ(refusal(changed(text, IO_SETTINGS,
+                              settings_with("5s", "60s", "[]", "95"))),
+              StatusCode::DATA_CORRUPT);
+}
+
+// io_priority belongs to io's file alone.
+TEST(ExpandedLoader, RefusesAnIoPriorityInADriversFile) {
+    const Expanded expanded = expanded_of(test_tree());
+    ASSERT_TRUE(expanded.ok);
+    const ExpandedFile* remote = nullptr;
+    for (const ExpandedFile& file : expanded.files) {
+        if (file.process == "drv-modbus") {
+            remote = &file;
+        }
+    }
+    ASSERT_NE(remote, nullptr);
+    constexpr std::string_view OWN =
+        R"("control_attach_grace":"60s","cpus":[]})";
+    ASSERT_TRUE(load_expanded_config(remote->text, "drv-modbus").ok());
+    const Result<ExpandedConfig> loaded = load_expanded_config(
+        changed(
+            remote->text, OWN,
+            R"("control_attach_grace":"60s","cpus":[],"io_priority":"95"})"),
+        "drv-modbus");
+    EXPECT_EQ(loaded.status().code(), StatusCode::DATA_CORRUPT);
+}
+
+// The CPUs are the entries of one sequence at most (1.3).
+TEST(ExpandedLoader, CpusAtTheirLimitAndOnePast) {
+    const std::string text = small_file();
+    std::string cpus;
+    for (std::size_t i = 0; i < EXPANDED_MAX_CPUS; ++i) {
+        cpus += i == 0 ? R"("0")" : R"(,"0")";
+    }
+    EXPECT_EQ(refusal(changed(text, IO_SETTINGS,
+                              settings_with("5s", "60s", cpus, "95"))),
+              StatusCode::OK);
+    cpus += R"(,"0")";
+    EXPECT_EQ(refusal(changed(text, IO_SETTINGS,
+                              settings_with("5s", "60s", cpus, "95"))),
+              StatusCode::OUT_OF_RANGE);
 }
 
 // The writer stops at its size limit, the limit the loader reads (13.3).

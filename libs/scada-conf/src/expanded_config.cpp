@@ -36,8 +36,10 @@
 //   format, format_version, writer, process, config_id, config_hash (a
 //   string, or null offline), secrets [names], counts [nodes, text bytes,
 //   sequence items, map entries], files [paths], instances [[file, line,
-//   column]], fail_safe [[on_shutdown, on_control_loss, after,
-//   on_generation_change]], root <node>
+//   column]], fail_safe [[output, on_shutdown, on_control_loss, after,
+//   on_generation_change, failsafe_retry, failsafe_max_refusals]],
+//   process_settings {generation_change_limit, control_attach_grace, cpus
+//   [numbers], io_priority (for `io` only)}, root <node>
 //
 // Every value is a string. A node:
 //   scalar or key   "<type><style>[v]<position> <text>"
@@ -82,8 +84,20 @@ constexpr std::uint64_t MAX_LOSS_AFTER_MS = 10ULL * 60 * 1000;
 constexpr std::uint64_t MIN_RETRY_MS = 1000;
 constexpr std::uint64_t MAX_RETRY_MS = 60'000;
 constexpr std::uint64_t MAX_REFUSALS = 10;
-// The longest key of the header, `format_version`, with room.
-constexpr std::size_t HEADER_KEY_BYTES = 16;
+// The bounds of `process_settings` (section 3): the generation change
+// limit from 1 s to 60 s, the attach grace from 0 s to 600 s, CPU numbers
+// up to 4095, the I/O priority from 2 to 98.
+constexpr std::uint64_t MIN_GENERATION_CHANGE_MS = 1000;
+constexpr std::uint64_t MAX_GENERATION_CHANGE_MS = 60'000;
+constexpr std::uint64_t MAX_ATTACH_GRACE_MS = 600'000;
+constexpr std::int64_t MAX_CPU = 4095;
+constexpr std::int64_t MIN_IO_PRIORITY = 2;
+constexpr std::int64_t MAX_IO_PRIORITY = 98;
+// The process whose settings carry `io_priority`.
+constexpr std::string_view IO_PROCESS = "io";
+// The longest key of the header, `generation_change_limit` (23 bytes), with
+// room.
+constexpr std::size_t HEADER_KEY_BYTES = 24;
 constexpr std::size_t MAX_WRITER_BYTES = 256;
 constexpr std::size_t MAX_PROCESS_BYTES = 31;
 // The digits of a uint32_t in decimal, at most.
@@ -196,6 +210,38 @@ constexpr Status OTHER_VERSION(StatusCode::UNSUPPORTED,
            refusals.has_value() && *refusals >= 1;
 }
 
+// An integer of the schema's form (`read_integer`) from `low` to `high`.
+[[nodiscard]] bool integer_within(std::string_view text, std::int64_t low,
+                                  std::int64_t high) {
+    const std::optional<Integer> value = parse_integer(text);
+    const std::optional<std::int64_t> number =
+        value ? as_int64(*value) : std::nullopt;
+    return number.has_value() && *number >= low && *number <= high;
+}
+
+// The rules of `process_settings` (ProcessSettings; section 3, 13.3): each
+// value in its key's range, and `io_priority` for the process `io` and
+// for no other.
+[[nodiscard]] bool valid_process_settings(const ProcessSettings& settings,
+                                          std::string_view process) {
+    if (!duration_within(settings.generation_change_limit,
+                         MIN_GENERATION_CHANGE_MS, MAX_GENERATION_CHANGE_MS) ||
+        !duration_within(settings.control_attach_grace, 0,
+                         MAX_ATTACH_GRACE_MS) ||
+        settings.cpus.size() > EXPANDED_MAX_CPUS ||
+        settings.io_priority.has_value() != (process == IO_PROCESS)) {
+        return false;
+    }
+    if (settings.io_priority.has_value() &&
+        !integer_within(*settings.io_priority, MIN_IO_PRIORITY,
+                        MAX_IO_PRIORITY)) {
+        return false;
+    }
+    return std::ranges::all_of(settings.cpus, [](const std::string& cpu) {
+        return integer_within(cpu, 0, MAX_CPU);
+    });
+}
+
 // True if each entry of `fail_safe` belongs to the item of `outputs` at its
 // place, by its `name`, and `release` stands only on a setpoint (7.2): an
 // entry swapped, missing or extra, or a release of a switching output, is
@@ -278,6 +324,7 @@ public:
             writer_.end_array();
         }
         writer_.end_array();
+        write_process_settings();
         writer_.key("root");
         if (!write_node(document_->root(), NO_FILE, NO_INSTANCE, false, 1)) {
             return too_large_ ? WRITE_TOO_LARGE : WRITE_REFUSED;
@@ -301,6 +348,24 @@ private:
         writer_.string(value);
     }
 
+    void write_process_settings() {
+        const ProcessSettings& settings = config().process_settings;
+        writer_.key("process_settings");
+        writer_.begin_object(false);
+        field("generation_change_limit", settings.generation_change_limit);
+        field("control_attach_grace", settings.control_attach_grace);
+        writer_.key("cpus");
+        writer_.begin_array();
+        for (const std::string& cpu : settings.cpus) {
+            writer_.string(cpu);
+        }
+        writer_.end_array();
+        if (settings.io_priority) {
+            field("io_priority", *settings.io_priority);
+        }
+        writer_.end_object();
+    }
+
     // The fields the loader checks, so that what is written reads back.
     [[nodiscard]] bool check_header() const {
         const ExpandedConfig& whole = config();
@@ -322,6 +387,9 @@ private:
             if (!valid_fail_safe(actions)) {
                 return false;
             }
+        }
+        if (!valid_process_settings(whole.process_settings, whole.process)) {
+            return false;
         }
         for (const std::string& file : document_->files()) {
             if (!classify_path(file, false)) {
@@ -583,7 +651,8 @@ public:
             !string_field("config_id", config_.config_id) ||
             !is_hex_id(config_.config_id) || !read_config_hash() ||
             !read_secrets() || !read_counts() || !read_files() ||
-            !read_instances() || !read_fail_safe() || !key("root")) {
+            !read_instances() || !read_fail_safe() ||
+            !read_process_settings() || !key("root")) {
             return failure();
         }
         Result<Document> document = read_document();
@@ -611,7 +680,8 @@ public:
                                  .computed = {},
                                  .from_defaults = {},
                                  .max_tags = ExpandedTree::DEFAULT_MAX_TAGS},
-            .fail_safe = std::move(config_.fail_safe)};
+            .fail_safe = std::move(config_.fail_safe),
+            .process_settings = std::move(config_.process_settings)};
     }
 
 private:
@@ -925,6 +995,53 @@ private:
         }
     }
 
+    // Required in format 1 (13.3): a file without it is outside the
+    // encoding. `io_priority` closes the object for `io` only.
+    bool read_process_settings() {
+        ProcessSettings& settings = config_.process_settings;
+        if (!key("process_settings") || !expect(json::Token::BEGIN_OBJECT) ||
+            !string_field("generation_change_limit",
+                          settings.generation_change_limit) ||
+            !string_field("control_attach_grace",
+                          settings.control_attach_grace) ||
+            !key("cpus") || !expect(json::Token::BEGIN_ARRAY)) {
+            return false;
+        }
+        while (true) {
+            const std::optional<json::Token> token = next();
+            if (!token) {
+                return false;
+            }
+            if (*token == json::Token::END_ARRAY) {
+                break;
+            }
+            if (*token != json::Token::STRING) {
+                return reason("bad cpus entry");
+            }
+            if (settings.cpus.size() >= EXPANDED_MAX_CPUS) {
+                return limit("more cpus than the limit");
+            }
+            settings.cpus.emplace_back(reader_.text());
+        }
+        const std::optional<json::Token> token = next();
+        if (!token) {
+            return false;
+        }
+        if (*token == json::Token::KEY && reader_.text() == "io_priority") {
+            std::string priority;
+            if (!string(priority) || !expect(json::Token::END_OBJECT)) {
+                return false;
+            }
+            settings.io_priority = std::move(priority);
+        } else if (*token != json::Token::END_OBJECT) {
+            return reason("bad process_settings");
+        }
+        if (!valid_process_settings(settings, config_.process)) {
+            return reason("bad process_settings");
+        }
+        return true;
+    }
+
     // `[f<file>:][i<instance>:|i-:]<line>.<column>` at the start of `text`,
     // inheriting from `parent`; the rest of `text` after it.
     bool read_position(std::string_view& text, const Position& parent,
@@ -1192,6 +1309,7 @@ private:
         std::vector<std::string> secrets;
         std::vector<Location> instances;
         std::vector<FailSafeActions> fail_safe;
+        ProcessSettings process_settings;
     };
     Fields config_;
     DocumentBuilder builder_;

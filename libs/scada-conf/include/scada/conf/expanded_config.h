@@ -52,6 +52,8 @@ inline constexpr std::size_t EXPANDED_MAX_KEY_BYTES = 64;
 inline constexpr std::size_t EXPANDED_MAX_FILES = 20'000;
 inline constexpr std::size_t EXPANDED_MAX_INSTANCES = 10'000;
 inline constexpr std::size_t EXPANDED_MAX_OUTPUTS = 250'000;
+// The CPUs of `process_settings`: the entries of one sequence (1.3).
+inline constexpr std::size_t EXPANDED_MAX_CPUS = 65'536;
 
 struct ExpandedFileLimits {
     std::size_t bytes = EXPANDED_MAX_BYTES;
@@ -94,6 +96,27 @@ struct FailSafeActions {
                            const FailSafeActions&) = default;
 };
 
+// The settings of `system.yaml` that a process acts on (13.3), resolved:
+// each as written in the tree, or its default (`scada/conf/defaults.h`) when
+// the tree does not give it, as text like every other value, so that a
+// driver defaults none of them itself.
+struct ProcessSettings {
+    // `data_plane.generation_change_limit`: a duration from 1s to 60s.
+    std::string generation_change_limit;
+    // `data_plane.processes.<process>.control_attach_grace`: a duration
+    // from 0s to 600s.
+    std::string control_attach_grace;
+    // `realtime.cpus`: CPU numbers from 0 to 4095, as written, in their
+    // order; none when the tree gives none.
+    std::vector<std::string> cpus;
+    // `realtime.io_priority`, from 2 to 98: for the process `io` only, and
+    // always there for it.
+    std::optional<std::string> io_priority;
+
+    friend bool operator==(const ProcessSettings&,
+                           const ProcessSettings&) = default;
+};
+
 // One expanded file in memory.
 struct ExpandedConfig {
     std::string process;
@@ -121,6 +144,8 @@ struct ExpandedConfig {
     ExpandedTree tree;
     // The fail-safe actions of each item of `outputs`, in its order.
     std::vector<FailSafeActions> fail_safe;
+    // Required in format 1: a file without it is refused (13.3).
+    ProcessSettings process_settings;
 };
 
 // The number of nodes and the depth of `config`, the measures of `nodes`
@@ -135,11 +160,13 @@ struct ExpandedMeasure {
 // Fails with INVALID_ARGUMENT when `config` is not one this type can read
 // back: a text that is not UTF-8 or holds U+0000, a position outside the
 // file table, an instance outside its table, a fail-safe table that does
-// not pair with `outputs` by name or holds an action the loader refuses, a
-// field of the wrong form; with OUT_OF_RANGE as soon as the text would
-// pass `max_bytes`, so that no more than that is ever held; with
-// RESOURCE_EXHAUSTED when memory runs out. The node and depth limits are
-// not checked here: `scada-conf` compares `measure` with them first.
+// not pair with `outputs` by name or holds an action the loader refuses,
+// process settings outside their ranges or with `io_priority` given for a
+// process other than `io` or missing for `io`, a field of the wrong form; with
+// OUT_OF_RANGE as soon as the text would pass `max_bytes`, so that no more than
+// that is ever held; with RESOURCE_EXHAUSTED when memory runs out. The node and
+// depth limits are not checked here: `scada-conf` compares `measure` with them
+// first.
 [[nodiscard]] Result<std::string> write_expanded_config(
     const ExpandedConfig& config, std::size_t max_bytes = EXPANDED_MAX_BYTES);
 

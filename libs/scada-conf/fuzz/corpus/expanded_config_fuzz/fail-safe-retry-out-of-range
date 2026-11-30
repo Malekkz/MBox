@@ -10,6 +10,7 @@
 "files":["areas.yaml","drivers/io/local.yaml","templates/io_b.yaml","outputs/ps1.yaml"],
 "instances":[["1","3","13"]],
 "fail_safe":[["ps1.e","safe","safe","0s","hold","61s","11"],["ps1.l","hold","hold","","hold","5s","3"],["ps1.m","hold","hold","","hold","5s","3"],["ps1.n","hold","hold","","hold","5s","3"]],
+"process_settings":{"generation_change_limit":"5s","control_attach_grace":"60s","cpus":[],"io_priority":"95"},
 "root":[
 "mf0:1.1",
 "nP1.1 channels",

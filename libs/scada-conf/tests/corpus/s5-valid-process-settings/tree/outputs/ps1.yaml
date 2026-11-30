@@ -1,0 +1,15 @@
+outputs:
+  - { name: ps1.a, area: ps1, kind: single, target: ps1.m1.c1, no_feedback: true, interlocks: [], safe_state: off }
+  - { name: ps1.b, area: ps1, kind: single, target: ps1.m1.c2, no_feedback: true, interlocks: [], safe_state: hold }
+  - { name: ps1.c, area: ps1, kind: single, target: ps1.m1.danger, no_feedback: true, interlocks: [], safe_state: hold }
+  - { name: ps1.d, area: ps1, kind: setpoint, target: ps1.m1.sp, no_feedback: true, safe_state: { value: 0 } }
+  - { name: ps1.e, area: ps1, kind: single, target: ps1.io.lamp, no_feedback: true, interlocks: [], safe_state: off }
+  - { name: ps1.f, area: ps1, kind: single, target: ps1.m1.c3, no_feedback: true, interlocks: [], safe_state: on, on_control_loss: { action: hold } }
+  - { name: ps1.h, area: ps1, kind: single, target: ps1.m1.c4, no_feedback: true, interlocks: [], safe_state: on }
+  - { name: ps1.j, area: ps1, kind: single, target: ps1.m1.c6, no_feedback: true, interlocks: [], on_only: true, safe_state: on }
+  - { name: ps1.i, area: ps1, kind: single, target: ps1.m1.c5, no_feedback: true, interlocks: [], safe_state: off, on_generation_change: safe }
+  - { name: ps1.k, area: ps1, kind: setpoint, target: ps1.m1.sp3, no_feedback: true, safe_state: { value: 0 }, limits: { release: { value: 1 } }, on_shutdown: release, on_control_loss: { action: safe, after: 10s }, failsafe_retry: 10s, failsafe_max_refusals: 5 }
+  - { name: ps1.l, area: ps1, kind: single, target: ps1.io.horn, no_feedback: true, interlocks: [], safe_state: hold }
+  - { name: ps1.m, area: ps1, kind: pulse, target: ps1.io.p1, no_feedback: true, interlocks: [], safe_state: hold }
+  - { name: ps1.n, area: ps1, kind: trigger, target: ps1.io.t1, no_feedback: true, interlocks: [], safe_state: hold }
+  - { name: ps1.g, area: ps1, kind: double, target: ps1.m1.brk, no_feedback: true, interlocks: { on: [], off: [] }, safe_state: off }

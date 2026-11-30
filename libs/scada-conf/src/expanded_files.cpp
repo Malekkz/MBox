@@ -3,6 +3,7 @@
 #include "output_rules.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/conf/defaults.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
 #include "scada/conf/expanded_config.h"
@@ -297,11 +298,63 @@ std::map<std::string, std::vector<Output>, std::less<>> outputs_by_process(
     return std::nullopt;
 }
 
+// The settings of system.yaml that `process` acts on (13.3), each as
+// written or by its default (defaults.h). Validation has checked their
+// forms and ranges; a tree without system.yaml gives every default.
+[[nodiscard]] ProcessSettings process_settings_of(
+    std::span<const CheckedFile> files, std::string_view process) {
+    const bool is_io = process == "io";
+    ProcessSettings settings{
+        .generation_change_limit =
+            std::string(defaults::GENERATION_CHANGE_LIMIT),
+        .control_attach_grace = std::string(defaults::CONTROL_ATTACH_GRACE),
+        .cpus = {},
+        .io_priority =
+            is_io ? std::optional<std::string>(defaults::IO_PRIORITY_TEXT)
+                  : std::nullopt};
+    for (const CheckedFile& file : files) {
+        if (file.source->path_class.type != FileType::SYSTEM) {
+            continue;
+        }
+        const Document& document = *file.document;
+        const Reader reader(document);
+        const auto take = [&](std::optional<NodeId> map, std::string_view key,
+                              std::string& out) {
+            if (const std::optional<NodeId> value =
+                    map ? reader.scalar(*map, key) : std::nullopt) {
+                out = std::string(document.text(*value));
+            }
+        };
+        const std::optional<NodeId> data_plane =
+            reader.child(document.root(), "data_plane");
+        take(data_plane, "generation_change_limit",
+             settings.generation_change_limit);
+        const std::optional<NodeId> processes =
+            data_plane ? reader.child(*data_plane, "processes") : std::nullopt;
+        take(processes ? reader.child(*processes, process) : std::nullopt,
+             "control_attach_grace", settings.control_attach_grace);
+        const std::optional<NodeId> realtime =
+            reader.child(document.root(), "realtime");
+        if (realtime) {
+            for (const NodeId cpu : reader.items(*realtime, "cpus")) {
+                settings.cpus.emplace_back(document.text(cpu));
+            }
+        }
+        if (is_io) {
+            std::string priority(defaults::IO_PRIORITY_TEXT);
+            take(realtime, "io_priority", priority);
+            settings.io_priority = std::move(priority);
+        }
+    }
+    return settings;
+}
+
 // The expanded configuration of `process`, which runs the channels of
 // `protocol`.
 Result<ExpandedConfig> build_one(const ExpandedTree& tree,
                                  std::string_view protocol,
                                  std::span<const Output> outputs,
+                                 std::span<const CheckedFile> files,
                                  const ExpandedHeader& header) {
     const Document& document = tree.document;
     const std::optional<Entry> channels = root_entry(document, "channels");
@@ -354,13 +407,16 @@ Result<ExpandedConfig> build_one(const ExpandedTree& tree,
     if (!copied) {
         return COPY_FAILED;
     }
-    return ExpandedConfig{.process = process_of(protocol),
+    std::string process = process_of(protocol);
+    ProcessSettings settings = process_settings_of(files, process);
+    return ExpandedConfig{.process = std::move(process),
                           .writer = header.writer,
                           .config_id = header.config_id,
                           .config_hash = header.config_hash,
                           .secrets = {},
                           .tree = std::move(*copied),
-                          .fail_safe = std::move(fail_safe)};
+                          .fail_safe = std::move(fail_safe),
+                          .process_settings = std::move(settings)};
 }
 
 // The location of the root of system.yaml, where CF-1016 stands.
@@ -391,7 +447,8 @@ Result<std::vector<ExpandedConfig>> build_expanded_configs(
         const std::span<const Output> own =
             found == outputs.end() ? std::span<const Output>()
                                    : std::span<const Output>(found->second);
-        Result<ExpandedConfig> config = build_one(tree, protocol, own, header);
+        Result<ExpandedConfig> config =
+            build_one(tree, protocol, own, files, header);
         if (!config.ok()) {
             return config.status();
         }

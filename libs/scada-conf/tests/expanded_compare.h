@@ -111,6 +111,9 @@ inline std::string config_difference(const ExpandedConfig& left,
     if (left.fail_safe != right.fail_safe) {
         return "fail_safe";
     }
+    if (left.process_settings != right.process_settings) {
+        return "process_settings";
+    }
     if (std::string tables =
             compare_detail::table_difference(left.tree, right.tree);
         !tables.empty()) {
