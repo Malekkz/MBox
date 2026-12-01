@@ -75,6 +75,11 @@ constexpr std::size_t MAX_POINT_NAME = conf::MAX_TAG_NAME - 3;
 constexpr std::size_t DATA_LIMIT = std::size_t{512} << MIB_BITS;
 // What the run may use at its peak, in KiB.
 constexpr std::int64_t PEAK_LIMIT_KIB = std::int64_t{480} << 10U;
+// A running driver's peak with its engines built, against its own measured
+// budget (the lead's ruling on 8a-2c-1): 487 MiB on the worst tree, gated
+// at 560 MiB, about 15 % above. The check child's gate is CS 13.1's; no
+// limit binds a running driver, and #105 sizes the unit's from this.
+constexpr std::int64_t START_PEAK_LIMIT_KIB = std::int64_t{560} << 10U;
 constexpr std::size_t HEX_ID_DIGITS = 64;
 constexpr std::size_t READ_BLOCK = 256;
 constexpr int DEVICE_UNIT_BASE = 1;
@@ -612,8 +617,7 @@ TEST(CompileMemory, TheWorstValidTreeFitsTheCheckModesLimit) {
     EXPECT_EQ(measured.points,
               static_cast<std::int64_t>(points_at_the_node_limit()));
     EXPECT_LE(measured.peak_kib, PEAK_LIMIT_KIB);
-    // The peak with the engines built is reported, not asserted: whether
-    // the gate holds at a driver's start is open (D-185, 8a-2c-1).
+    EXPECT_LE(measured.engine_peak_kib, START_PEAK_LIMIT_KIB);
 }
 
 // The output-dense tree (the committee on the 8a-2c plan, Q5): outputs
@@ -642,8 +646,7 @@ TEST(CompileMemory, TheOutputDenseTreeFitsTheCheckModesLimit) {
                     conf::MAX_EXPANDED_NODES ||
                 outputs_file(next).size() > conf::EXPANDED_MAX_BYTES - ROOM);
     EXPECT_LE(measured.peak_kib, PEAK_LIMIT_KIB);
-    // The peak with the engines built is reported, not asserted: whether
-    // the gate holds at a driver's start is open (D-185, 8a-2c-1).
+    EXPECT_LE(measured.engine_peak_kib, START_PEAK_LIMIT_KIB);
 }
 
 }  // namespace

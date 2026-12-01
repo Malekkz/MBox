@@ -592,6 +592,9 @@ public:
         ConfigErrors& errors) const noexcept override {
         ++configured_;
         const Status inner = inner_.configure(config, out, errors);
+        if (drop_outputs_ && inner.ok()) {
+            out.channels.at(0).devices.at(0).outputs.clear();
+        }
         if (add_point_ && inner.ok()) {
             out.channels.at(0).devices.at(0).points.emplace_back().name =
                 "added";
@@ -637,6 +640,7 @@ public:
     void refuse_plans() { planned_ = false; }
     void fail_silently() { silent_failure_ = true; }
     void add_a_point() { add_point_ = true; }
+    void drop_the_outputs() { drop_outputs_ = true; }
     [[nodiscard]] int configured() const { return configured_; }
 
 private:
@@ -644,6 +648,7 @@ private:
     bool planned_ = true;
     bool silent_failure_ = false;
     bool add_point_ = false;
+    bool drop_outputs_ = false;
     mutable int configured_ = 0;
 };
 
@@ -714,6 +719,24 @@ TEST(CompileKeys, ARefusedOutputNeverReachesConfigure) {
                       "d1.none, no_feedback: true }\n");
     EXPECT_TRUE(refused_with(refused, "CF-644")) << joined(refused.errors);
     EXPECT_EQ(protocol.configured(), 1);
+}
+
+// A protocol that drops the outputs the framework placed: refused at the
+// output, never compiled in part.
+TEST(CompileKeys, AProtocolThatChangesTheOutputsIsRefused) {
+    SaysOk protocol;
+    protocol.drop_the_outputs();
+    const Compiled compiled = compile_with(
+        protocol,
+        tree("", "",
+             "{ name: p, access: rw, storage: volatile, address: "
+             "{ table: coil, register: 1 } }") +
+            "outputs:\n  - { name: o, area: a, kind: single, target: d1.p, "
+            "no_feedback: true }\n");
+    EXPECT_TRUE(refused_with(compiled, "CF-641")) << joined(compiled.errors);
+    EXPECT_NE(joined(compiled.errors).find("changed the outputs"),
+              std::string::npos)
+        << joined(compiled.errors);
 }
 
 // The test protocol's own `configure` says what it refused: not OK.
