@@ -1,0 +1,724 @@
+#include "scada/conf/validation_child.h"
+
+#include "scada/common/fd.h"
+#include "scada/common/result.h"
+#include "scada/common/sha256.h"
+#include "scada/common/status.h"
+#include "scada/conf/check_output.h"
+#include "scada/conf/config_id.h"
+#include "scada/conf/diagnostic.h"
+#include "scada/conf/expanded_config.h"
+#include "scada/conf/names.h"
+#include "scada/conf/node.h"
+#include "scada/conf/tag_set.h"
+#include "scada/conf/tag_set_names.h"
+#include "scada/conf/tree.h"
+#include "scada/conf/validate.h"
+#include "scada/conf/validation_stream.h"
+#include "scada/confchild/check_user.h"
+#include "scada/confchild/child.h"
+#include "scada/tag/tag_set.h"
+#include "scada/tag/tag_set_json.h"
+#include "validation_child_internal.h"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <new>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace scada::conf {
+
+namespace {
+
+constexpr std::uint16_t CF_CHECK_FAILED = 1012;
+constexpr std::string_view SERVICE_PREFIX = "scada-";
+constexpr std::string_view DRIVER_PREFIX = "drv-";
+constexpr std::string_view CMD_PREFIX = "cmd.";
+constexpr std::string_view CMD_SOURCE = "cmd";
+// 12.2: the processes always in the tag set; those of channels are the
+// others.
+constexpr std::array<std::string_view, 7> ALWAYS = {
+    "tagd", "control", "cmd", "alarm", "hist", "api", "audit"};
+// The built-in protocols (section 1: Annexes A and B).
+constexpr std::array<std::string_view, 2> PROTOCOLS = {"io", "modbus"};
+constexpr std::size_t MAX_UID_DIGITS = 10;
+constexpr unsigned DECIMAL = 10;
+
+constexpr std::uint64_t MIB = std::uint64_t{1} << 20U;
+constexpr std::uint64_t KIB = std::uint64_t{1} << 10U;
+// D-205: placeholders until measured.
+constexpr std::uint64_t CHILD_DATA_BYTES = 2048 * MIB;
+constexpr std::uint64_t CHILD_CPU_SECONDS = 120;
+constexpr std::uint64_t CHILD_OPEN_FILES = 16;
+constexpr std::chrono::seconds CHILD_WALL{300};
+constexpr std::size_t CHILD_ERROR_BYTES = 64 * KIB;
+// 13.1: the child is the first the kernel kills on a small unit.
+constexpr int CHILD_OOM_SCORE = 1000;
+
+// --- The child -------------------------------------------------------------
+
+Status write_all(int fd, std::string_view bytes) {
+    while (!bytes.empty()) {
+        const ssize_t wrote = ::write(fd, bytes.data(), bytes.size());
+        if (wrote < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return {StatusCode::IO_ERROR, "the stream could not be written"};
+        }
+        bytes.remove_prefix(static_cast<std::size_t>(wrote));
+    }
+    return {};
+}
+
+Status write_part(int fd, PartKind kind, std::string_view name,
+                  std::string_view text) {
+    if (Status status = write_all(fd, part_header(kind, name, text.size()));
+        !status.ok()) {
+        return status;
+    }
+    return write_all(fd, text);
+}
+
+std::optional<std::uint32_t> uid_of(std::string_view text) {
+    if (text.empty() || text.size() > MAX_UID_DIGITS ||
+        (text.size() > 1 && text.front() == '0') ||
+        !std::ranges::all_of(
+            text, [](char chr) { return chr >= '0' && chr <= '9'; })) {
+        return std::nullopt;
+    }
+    std::uint64_t value = 0;
+    for (const char chr : text) {
+        value = value * DECIMAL + static_cast<std::uint64_t>(chr - '0');
+    }
+    if (value > scada::tag::MAX_UID) {
+        return std::nullopt;
+    }
+    return static_cast<std::uint32_t>(value);
+}
+
+// The users the arguments give, by user name; nothing for an argument
+// outside its form.
+std::optional<std::map<std::string, std::uint32_t, std::less<>>> users_of(
+    std::span<const std::string> arguments) {
+    const std::vector<std::string> processes = unit_processes();
+    std::map<std::string, std::uint32_t, std::less<>> users;
+    for (const std::string& argument : arguments) {
+        const std::size_t equals = argument.find('=');
+        if (equals == std::string::npos) {
+            return std::nullopt;
+        }
+        const std::string_view process =
+            std::string_view(argument).substr(0, equals);
+        const std::optional<std::uint32_t> uid =
+            uid_of(std::string_view(argument).substr(equals + 1));
+        if (!uid || std::ranges::find(processes, process) == processes.end() ||
+            !users.emplace(std::string(SERVICE_PREFIX) + std::string(process),
+                           *uid)
+                 .second) {
+            return std::nullopt;
+        }
+    }
+    return users;
+}
+
+ChildExit write_accepted(const Validation& validation,
+                         const std::string& report, int out_fd) {
+    if (!validation.tag_set || !validation.tag_set->config_hash ||
+        !validation.config_id) {
+        return {.status = 2, .message = "no tag set or config_id"};
+    }
+    std::string detail;
+    const Result<std::string> tag_set =
+        tag_set_file(*validation.tag_set, detail);
+    if (!tag_set.ok()) {
+        return {.status = 2, .message = "tag-set.json: " + detail};
+    }
+    const std::string config_hash = hex_text(*validation.tag_set->config_hash);
+    const Result<std::string> names = write_tag_set_names(TagSetNames{
+        .config_hash = config_hash, .names = validation.tag_set->names});
+    if (!names.ok()) {
+        return {.status = 2,
+                .message = "tag-set-names.json: " +
+                           std::string(names.status().message())};
+    }
+    std::vector<const ExpandedFile*> expanded;
+    for (const ExpandedFile& file : validation.expanded_files) {
+        expanded.push_back(&file);
+    }
+    std::ranges::sort(expanded, {}, &ExpandedFile::process);
+    Status status = write_part(out_fd, PartKind::REPORT, {}, report);
+    const auto then = [&](PartKind kind, std::string_view name,
+                          std::string_view text) {
+        if (status.ok()) {
+            status = write_part(out_fd, kind, name, text);
+        }
+    };
+    then(PartKind::IDS, {},
+         ids_part(hex_text(*validation.config_id), config_hash));
+    then(PartKind::TAG_SET, {}, tag_set.value());
+    then(PartKind::NAMES, {}, names.value());
+    for (const ExpandedFile* file : expanded) {
+        then(PartKind::EXPANDED, file->process, file->text);
+    }
+    if (status.ok()) {
+        status = write_all(out_fd, END_MARK);
+    }
+    if (!status.ok()) {
+        return {.status = 2, .message = std::string(status.message())};
+    }
+    return {.status = 0, .message = {}};
+}
+
+// --- Root ------------------------------------------------------------------
+
+Location system_location() {
+    return Location{.file = "system.yaml", .line = 1, .column = 1};
+}
+
+// The result with CF-1012 alone (13.1, configuration schemas 0.14).
+ChildValidation could_not_run(std::string_view reason) {
+    Diagnostics diagnostics;
+    diagnostics.error(CF_CHECK_FAILED, system_location(),
+                      "validation could not run: " + std::string(reason));
+    ChildValidation out;
+    diagnostics.move_into(out.report);
+    return out;
+}
+
+Result<confchild::ChildTarget> child_target(const ChildValidationSetup& setup,
+                                            std::string& refused) {
+    const Result<confchild::CallerCredentials> caller =
+        confchild::caller_credentials();
+    if (!caller.ok()) {
+        return caller.status();
+    }
+    const confchild::Drop drop = confchild::drop_for(caller.value());
+    if (drop == confchild::Drop::CALLER_TEST_BUILD) {
+        if (!setup.allow_test_build) {
+            return Status(StatusCode::FAILED_PRECONDITION,
+                          "scada-conf validation must run as root");
+        }
+        return confchild::ChildTarget{
+            .drop = drop,
+            .user = {.uid = caller.value().real_uid,
+                     .gid = caller.value().real_gid}};
+    }
+    const confchild::SystemUserDirectory system;
+    const confchild::UserDirectory& users =
+        setup.check_users != nullptr ? *setup.check_users : system;
+    const Result<confchild::ChildUser> user =
+        confchild::look_up_check_user(users, refused);
+    if (!user.ok()) {
+        return user.status();
+    }
+    return confchild::ChildTarget{.drop = drop, .user = user.value()};
+}
+
+// Reads the file `name` of `dir`, at most `limit` bytes, not following a
+// link. Nothing if it is missing or larger.
+Result<std::string> read_part_file(int dir, const std::string& name,
+                                   std::size_t limit) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
+    const Fd file(::openat(dir, name.c_str(),
+                           O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY));
+    if (!file.valid()) {
+        return Status(StatusCode::IO_ERROR,
+                      "a file of the validation could not be read");
+    }
+    struct stat status {};
+    if (::fstat(file.get(), &status) != 0 || !S_ISREG(status.st_mode) ||
+        static_cast<std::uint64_t>(status.st_size) > limit) {
+        return Status(StatusCode::IO_ERROR,
+                      "a file of the validation could not be read");
+    }
+    std::string text(static_cast<std::size_t>(status.st_size), '\0');
+    std::size_t done = 0;
+    while (done < text.size()) {
+        const ssize_t got =
+            ::read(file.get(), text.data() + done, text.size() - done);
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        if (got <= 0) {
+            return Status(StatusCode::IO_ERROR,
+                          "a file of the validation could not be read");
+        }
+        done += static_cast<std::size_t>(got);
+    }
+    return text;
+}
+
+// The checks of root on what the child sent (B1 of the review of 102c-5).
+class CrossCheck {
+public:
+    CrossCheck(const ChildValidationSetup& setup,
+               const std::map<std::string, std::uint32_t, std::less<>>& uids,
+               const ReceivedStream& received, std::string root_config_id)
+        : setup_(&setup),
+          uids_(&uids),
+          received_(&received),
+          config_id_(std::move(root_config_id)) {}
+
+    // Empty if every check passed; otherwise why one did not. An error
+    // for root's own failure.
+    Result<std::string> run(std::vector<ReceivedExpanded>& expanded) {
+        if (!received_->has_ids) {
+            return std::string("its stream has no ids for an accepted tree");
+        }
+        if (received_->config_id != config_id_) {
+            return std::string(
+                "its config_id is not that of the staged tree");
+        }
+        Result<std::string> problem = tag_set();
+        if (!problem.ok() || !problem.value().empty()) {
+            return problem;
+        }
+        problem = names();
+        if (!problem.ok() || !problem.value().empty()) {
+            return problem;
+        }
+        return expanded_files(expanded);
+    }
+
+private:
+    Result<std::string> tag_set() {
+        Result<std::string> text =
+            read_part_file(setup_->out_dir, "tag-set.json", MAX_TAG_SET_PART);
+        if (!text.ok()) {
+            return text.status();
+        }
+        std::string detail;
+        Result<scada::tag::TagSet> parsed =
+            scada::tag::parse_tag_set_json(text.value(), detail);
+        if (!parsed.ok()) {
+            return "its tag-set.json was refused: " + detail;
+        }
+        // The text goes before the next part is read: the peak is one part.
+        text = std::string();
+        tag_set_ = std::move(parsed).value();
+        const Result<scada::tag::ConfigHash> hash =
+            scada::tag::config_hash(tag_set_, detail);
+        if (!hash.ok() || hex_text(hash.value()) != received_->config_hash) {
+            return std::string(
+                "the config_hash of its tag-set.json is not the one it gave");
+        }
+        for (const scada::tag::ProcessDefinition& process :
+             tag_set_.processes) {
+            const auto uid =
+                uids_->find(std::string(SERVICE_PREFIX) + process.name);
+            if (uid == uids_->end() || uid->second != process.uid) {
+                return "the uid of process " + process.name +
+                       " in its tag-set.json is not the unit's";
+            }
+        }
+        return std::string();
+    }
+
+    Result<std::string> names() {
+        const Result<std::string> text = read_part_file(
+            setup_->out_dir, "tag-set-names.json", MAX_NAMES_PART);
+        if (!text.ok()) {
+            return text.status();
+        }
+        std::string detail;
+        const Result<TagSetNames> parsed =
+            parse_tag_set_names(text.value(), detail);
+        if (!parsed.ok()) {
+            return "its tag-set-names.json was refused: " + detail;
+        }
+        const TagSetNames& names = parsed.value();
+        if (names.config_hash != received_->config_hash) {
+            return std::string(
+                "the config_hash of its tag-set-names.json is not the one "
+                "it gave");
+        }
+        // Each owner and queue exactly once, and nothing else (Q6).
+        std::size_t found = 0;
+        const auto has = [&](const std::string& name) {
+            ++found;
+            return names.names.contains(name);
+        };
+        for (const scada::tag::OwnerDefinition& owner : tag_set_.owners) {
+            if (!has(owner.name)) {
+                return "its tag-set-names.json does not name owner " +
+                       owner.name;
+            }
+        }
+        for (const scada::tag::QueueDefinition& queue : tag_set_.queues) {
+            if (!has(queue.name)) {
+                return "its tag-set-names.json does not name queue " +
+                       queue.name;
+            }
+        }
+        if (found != names.names.size()) {
+            return std::string(
+                "its tag-set-names.json names what is no owner or queue of "
+                "the tag set");
+        }
+        return std::string();
+    }
+
+    // The sources of the command queues of `process` (12.3): `cmd` first,
+    // then the others in byte order, each once.
+    [[nodiscard]] std::vector<std::string> sources_of(
+        std::string_view process) const {
+        std::set<std::string> sources;
+        bool cmd = false;
+        for (const scada::tag::QueueDefinition& queue : tag_set_.queues) {
+            if (queue.consumer != process ||
+                !queue.name.starts_with(CMD_PREFIX)) {
+                continue;
+            }
+            const std::string source = queue.name.substr(
+                queue.name.rfind('.') + 1);
+            if (source == CMD_SOURCE) {
+                cmd = true;
+            } else {
+                sources.insert(source);
+            }
+        }
+        std::vector<std::string> out;
+        if (cmd) {
+            out.emplace_back(CMD_SOURCE);
+        }
+        out.insert(out.end(), sources.begin(), sources.end());
+        return out;
+    }
+
+    Result<std::string> expanded_files(std::vector<ReceivedExpanded>& out) {
+        // The processes that load an expanded file: those of the tag set's
+        // channels, all but the ones always in it.
+        std::vector<std::string> wanted;
+        for (const scada::tag::ProcessDefinition& process :
+             tag_set_.processes) {
+            if (std::ranges::find(ALWAYS, process.name) == ALWAYS.end()) {
+                wanted.push_back(process.name);
+            }
+        }
+        std::ranges::sort(wanted);
+        if (wanted != received_->expanded) {
+            return std::string(
+                "its expanded files are not those of the tag set's "
+                "processes");
+        }
+        std::map<std::string_view, std::string_view> owner_process;
+        for (const scada::tag::OwnerDefinition& owner : tag_set_.owners) {
+            owner_process.emplace(owner.name, owner.process);
+        }
+        std::map<std::string_view, std::string_view> tag_owner;
+        for (const scada::tag::TagDefinition& tag : tag_set_.tags) {
+            tag_owner.emplace(tag.name, tag.owner);
+        }
+        for (const std::string& process : wanted) {
+            Result<std::string> problem =
+                expanded_file(process, owner_process, tag_owner, out);
+            if (!problem.ok() || !problem.value().empty()) {
+                return problem;
+            }
+        }
+        return std::string();
+    }
+
+    Result<std::string> expanded_file(
+        const std::string& process,
+        const std::map<std::string_view, std::string_view>& owner_process,
+        const std::map<std::string_view, std::string_view>& tag_owner,
+        std::vector<ReceivedExpanded>& out) {
+        const std::string path = "expanded/" + process + ".json";
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
+        const Fd file(::openat(setup_->out_dir, path.c_str(),
+                               O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY));
+        if (!file.valid()) {
+            return Status(StatusCode::IO_ERROR,
+                          "a file of the validation could not be read");
+        }
+        ExpandedLoadError error;
+        const Result<ExpandedConfig> loaded =
+            read_expanded_file(file.get(), process, {}, &error);
+        if (!loaded.ok()) {
+            return "its expanded file of " + process +
+                   " was refused: " + error.reason;
+        }
+        const ExpandedConfig& config = loaded.value();
+        if (config.config_id != config_id_ ||
+            config.config_hash != received_->config_hash) {
+            return "the config_id or config_hash of its expanded file of " +
+                   process + " is not the tree's";
+        }
+        if (config.sources != sources_of(process)) {
+            return "the sources of its expanded file of " + process +
+                   " are not the command queues of the tag set";
+        }
+        const Document& document = config.tree.document;
+        if (const std::optional<NodeId> outputs =
+                document.find(document.root(), "outputs")) {
+            for (const NodeId output : document.items(*outputs)) {
+                const std::optional<NodeId> target =
+                    document.find(output, "target");
+                const auto owner = target ? tag_owner.find(document.text(*target))
+                                          : tag_owner.end();
+                const auto owned = owner == tag_owner.end()
+                                       ? owner_process.end()
+                                       : owner_process.find(owner->second);
+                if (owned == owner_process.end() || owned->second != process) {
+                    return "an output target of its expanded file of " +
+                           process + " is not a tag of that process";
+                }
+            }
+        }
+        for (const OutputAuthority& authority : config.authority) {
+            if (!authority.panel_input.empty() &&
+                !tag_owner.contains(authority.panel_input)) {
+                return "a panel input of its expanded file of " + process +
+                       " is not a tag";
+            }
+            const auto [area, added] = areas_.emplace(
+                authority.area,
+                std::array<std::string, 3>{authority.local_blocks_auto,
+                                           authority.panel_input,
+                                           authority.panel_active});
+            if (!added &&
+                area->second != std::array<std::string, 3>{
+                                    authority.local_blocks_auto,
+                                    authority.panel_input,
+                                    authority.panel_active}) {
+                return "area " + authority.area +
+                       " has another authority in another place";
+            }
+        }
+        const std::span<const std::string> files = document.files();
+        out.push_back(ReceivedExpanded{
+            .process = process,
+            .files = std::vector<std::string>(files.begin(), files.end())});
+        return std::string();
+    }
+
+    const ChildValidationSetup* setup_;
+    const std::map<std::string, std::uint32_t, std::less<>>* uids_;
+    const ReceivedStream* received_;
+    std::string config_id_;
+    scada::tag::TagSet tag_set_;
+    // The authority of each area, as the first file gave it.
+    std::map<std::string, std::array<std::string, 3>, std::less<>> areas_;
+};
+
+// The places a report may name: the files root's stage 1 kept or refused,
+// and system.yaml.
+std::vector<std::string> places_of(const TreeDigest& digest,
+                                   const Report& stage_one) {
+    std::set<std::string> places(digest.files.begin(), digest.files.end());
+    places.emplace("system.yaml");
+    for (const auto* list : {&stage_one.errors, &stage_one.warnings}) {
+        for (const Diagnostic& diagnostic : *list) {
+            places.insert(diagnostic.location.file);
+        }
+    }
+    return {places.begin(), places.end()};
+}
+
+}  // namespace
+
+std::vector<std::string> unit_processes() {
+    std::vector<std::string> out(ALWAYS.begin(), ALWAYS.end());
+    for (const std::string_view protocol : PROTOCOLS) {
+        out.push_back(protocol == "io"
+                          ? std::string(protocol)
+                          : std::string(DRIVER_PREFIX) + std::string(protocol));
+    }
+    std::ranges::sort(out);
+    return out;
+}
+
+ChildExit validation_child_main(std::span<const std::string> arguments,
+                                int tree_fd, int out_fd) {
+    try {
+        std::optional<std::map<std::string, std::uint32_t, std::less<>>>
+            users = users_of(arguments);
+        if (!users) {
+            return {.status = 2,
+                    .message = "an argument is not <process>=<uid> of a "
+                               "process of the unit, or is given twice"};
+        }
+        const FixedUidLookup lookup(std::move(*users));
+        Result<Validation> validation =
+            validate_and_expand(tree_fd, Users::on_unit(lookup));
+        if (!validation.ok()) {
+            return {.status = 2,
+                    .message = std::string(validation.status().message())};
+        }
+        const std::string report =
+            validation_report_lines(validation.value().report);
+        if (passed(validation.value().report)) {
+            return write_accepted(validation.value(), report, out_fd);
+        }
+        Status status = write_part(out_fd, PartKind::REPORT, {}, report);
+        if (status.ok()) {
+            status = write_all(out_fd, END_MARK);
+        }
+        if (!status.ok()) {
+            return {.status = 2, .message = std::string(status.message())};
+        }
+        return {.status = 1, .message = {}};
+    } catch (const std::bad_alloc&) {
+        return {.status = 2, .message = "no memory"};
+    }
+}
+
+confchild::ChildLimits validation_child_limits() noexcept {
+    confchild::ChildLimits limits{.data_bytes = CHILD_DATA_BYTES,
+                                  .cpu_seconds = CHILD_CPU_SECONDS,
+                                  .open_files = CHILD_OPEN_FILES,
+                                  .file_bytes = 0,
+                                  .wall = CHILD_WALL};
+#if defined(SCADA_CHECK_NO_DATA_LIMIT)
+    // A sanitizer reserves address space beyond any useful bound (13.1).
+    limits.data_bytes = 0;
+#endif
+    return limits;
+}
+
+Result<ChildValidation> validate_in_child(const ChildValidationSetup& setup) {
+    return validate_in_child_with(
+        setup, [](const confchild::ChildSpec& spec,
+                  const confchild::ChildTarget& target) {
+            return confchild::run_child(spec, target);
+        });
+}
+
+Result<ChildValidation> validate_in_child_with(
+    const ChildValidationSetup& setup, const ChildRunner& run) {
+    try {
+        if (setup.held_lock == nullptr || !setup.held_lock->held() ||
+            setup.users == nullptr || setup.out_dir < 0) {
+            return Status(StatusCode::INVALID_ARGUMENT,
+                          "validation needs the host lock held, the users "
+                          "and the directory of the version");
+        }
+        std::string refused;
+        const Result<confchild::ChildTarget> target =
+            child_target(setup, refused);
+        if (!target.ok()) {
+            if (!refused.empty()) {
+                return could_not_run(refused);
+            }
+            return target.status();
+        }
+        // Root's lookup, given to the child and checked against what it
+        // returns (Q1).
+        std::map<std::string, std::uint32_t, std::less<>> uids;
+        std::vector<std::string> arguments{"--validate-child"};
+        const std::vector<std::string> processes = unit_processes();
+        for (const std::string& process : processes) {
+            const std::string user = std::string(SERVICE_PREFIX) + process;
+            const Result<std::optional<std::uint32_t>> uid =
+                setup.users->uid_of(user);
+            if (!uid.ok()) {
+                return uid.status();
+            }
+            if (uid.value()) {
+                uids.emplace(user, *uid.value());
+                arguments.push_back(process + "=" +
+                                    std::to_string(*uid.value()));
+            }
+        }
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+        const Fd staging(::open(setup.staging.c_str(),
+                                O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+                                    O_CLOEXEC));
+        if (!staging.valid()) {
+            return Status(StatusCode::NOT_FOUND,
+                          "staging/ could not be opened");
+        }
+        // Root's own config_id and places, streamed: the child's are not
+        // taken on trust (Q2, Q3).
+        Diagnostics stage_one;
+        const Result<TreeDigest> digest =
+            digest_tree(staging.get(), stage_one, setup.scan_limits);
+        if (!digest.ok()) {
+            return digest.status();
+        }
+        Report root_report;
+        stage_one.move_into(root_report);
+        const std::vector<std::string> places =
+            places_of(digest.value(), root_report);
+
+        StreamReceiver receiver(setup.out_dir, processes);
+        confchild::ChildSpec spec;
+        spec.executable = setup.executable.string();
+        spec.arguments = std::move(arguments);
+        spec.input = staging.get();
+        spec.limits = setup.limits;
+        spec.output_limit = max_stream_bytes(processes.size());
+        spec.output_sink = [&receiver](std::string_view chunk) {
+            return receiver.take(chunk);
+        };
+        spec.error_limit = CHILD_ERROR_BYTES;
+        spec.held_lock = setup.held_lock;
+        spec.oom_score_adj = CHILD_OOM_SCORE;
+        const Result<confchild::ChildOutcome> outcome =
+            run(spec, target.value());
+        if (!outcome.ok()) {
+            return outcome.status();
+        }
+        if (!receiver.failure().ok()) {
+            return receiver.failure();
+        }
+        const confchild::ChildOutcome& ended = outcome.value();
+        if (ended.ending == confchild::Ending::OUTPUT_REFUSED) {
+            return could_not_run("its output was refused: " +
+                                 receiver.refusal());
+        }
+        if (ended.ending != confchild::Ending::EXITED ||
+            (ended.code != 0 && ended.code != 1)) {
+            return could_not_run(confchild::describe(ended, spec.limits));
+        }
+        if (!receiver.complete()) {
+            return could_not_run("its output ended before its end mark");
+        }
+        const ReceivedStream& received = receiver.received();
+        ReportParse report =
+            parse_validation_report(received.report, ended.code, places);
+        if (!report.ok) {
+            return could_not_run("its report was refused: " + report.reason);
+        }
+        ChildValidation result;
+        result.config_id = hex_text(digest.value().config_id);
+        if (ended.code == 1) {
+            result.report = std::move(report.report);
+            return result;
+        }
+        CrossCheck check(setup, uids, received, result.config_id);
+        const Result<std::string> problem = check.run(result.expanded);
+        if (!problem.ok()) {
+            return problem.status();
+        }
+        if (!problem.value().empty()) {
+            return could_not_run(problem.value());
+        }
+        result.report = std::move(report.report);
+        result.config_hash = received.config_hash;
+        result.accepted = true;
+        return result;
+    } catch (const std::bad_alloc&) {
+        return Status(StatusCode::RESOURCE_EXHAUSTED, "no memory");
+    }
+}
+
+}  // namespace scada::conf
