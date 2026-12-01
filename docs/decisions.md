@@ -4398,15 +4398,20 @@ Decision:
   - `drv-<protocol>` for each built-in protocol other than `io`.
 
   It passes the uids it found as arguments. The child builds a fixed lookup from them and never reads the user database. A process without a user gets no argument, and the tree gets CF-1005 if it needs that process.
-- **The stream** (`validation_stream.h`). Parts, each a header line and then its bytes:
-  - `part report <n>`: always, and first.
-  - `part ids <n>`: `config_id\t<hex>\nconfig_hash\t<hex>\n`.
-  - `part tag-set <n>`.
-  - `part names <n>`.
-  - `part expanded <process> <n>`: one per expanded file, in byte order of the process.
+- **The stream** (`validation_stream.h`). Parts, each a header line and then its bytes. An accepted tree sends:
+  - `part ids <n>`: `config_id\t<hex>\nconfig_hash\t<hex>\n`;
+  - `part tag-set <n>`;
+  - `part names <n>`;
+  - `part expanded <process> <n>`: one per expanded file, in byte order of the process;
+  - `part report <n>`, last;
   - `end`, the end mark.
 
-  `<n>` is decimal, `0` or without a leading zero, at most the part's bound. A header is at most 64 bytes. A refused tree sends only the report and the end mark.
+  A refused tree, or one the child could not validate, sends only the report and the end mark. `<n>` is decimal, `0` or without a leading zero, at most the part's bound. A header is at most 64 bytes.
+- **One expanded file at a time** (the review of PR 250, item 5). The report comes last because it is final only once every expanded file is known to be within its limits (CF-1016 is the last error stage 7 can give). Stage 7 works in two passes in the child (`StageSevenHooks::on_file`):
+  1. Each process's configuration is built and written, up to its 64 MiB, to check its limits, and let go.
+  2. If none failed, the tree is accepted, as nothing after stage 7 gives an error. The child sends ids, the tag set and the names. Each process's file is then built and written again, sent, and let go.
+
+  So the child holds at most one expanded configuration and one text at a time, at the cost of building each twice. Before, it held every configuration and every text together. Root's offline and in-process callers keep the one-pass form, which keeps the texts for stage 7's checks.
 - **The bounds:**
 
   | Part | Bound | Source |
@@ -4449,14 +4454,21 @@ Decision:
      - each area has one authority in every file.
 
   Root's peak is the largest part. Any failure is CF-1012.
+
+  The review of PR 250 added:
+  - **S1.** An error of root's own stage 1 refuses the tree, whatever the child says. An exit 0 then is CF-1012 `it accepted a tree whose stage 1 root refuses: {root's first error}`.
+  - **S3.** Each expanded file's `files` table names only files root's stage 1 kept.
+  - **S4.** An exit 1 whose stream carries ids or file parts is CF-1012 `its stream carries files for a refused tree`, not a refusal.
 - **CF-1012** (owner approved; contract 0.14). `validation could not run: {reason}` at `system.yaml` 1:1, alone in the report. `{reason}` is:
-  - `describe()`'s words for how the child ended (exit 2 and any status but 0 and 1 included);
+  - `describe()`'s words for how the child ended (exit 2 and any status but 0 and 1 included), followed by `; its standard error is in the log` once the child has started, as a check child's CF-1012 is (13.1). `ChildValidation::errors` carries that standard error, up to 64 KiB and made safe to log, for the caller to log;
   - `its output was refused: {why}`;
   - `its output ended before its end mark`;
   - `its report was refused: {why}`;
   - or the check that failed.
 
   Root's own failures are errors, not CF-1012: a lock not held, a uid lookup that failed, `staging/` that cannot be opened, a file it cannot write.
+- **A validation without a commit** (the review of PR 250, item 6) uses no version number and writes nothing in the store. `validate_only_in_child` makes a private temporary directory with `mkdtemp` (mode 0700, root's) outside the store, by default in the system's temporary directory. The files go there, and the directory is removed with them on every path, failures included. Only a commit gives the version's `<n>.tmp`.
+- **For the commit (102d) and recovery (102e)** (the review of PR 250, item 7). The streamed files are mode 0600 in directories of mode 0700, root's. The commit must give the version 13.2's modes before `active` points at it: owner root, group `scada`, files 0640, directories 2750. Otherwise the services cannot read their files. A `<n>.tmp` that a killed run left is removed by `--recover`, as any other is.
 - **The host lock.** The caller takes it once, for validation and the checks after it, and passes it as `held_lock` to both. The validation child has ended before any check child starts.
 - **`staging/`.** Root opens it `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and gives it to the child as descriptor 3. The child reads it through that descriptor only (`scan_tree(int)`, `validate_and_expand(int)`). It is not confined beyond that.
 - **The child's limits** (Q4; proposed, for the lead's ruling):
@@ -4496,7 +4508,7 @@ Risk (decision 3, stated plainly, as the review of 102c-5 asked):
   - So a child taken over through a parser bug by a crafted tree could get a configuration committed that validation would refuse, its fail-safe and authority content included.
   - This is bounded by C-1: only root stages a tree.
   - It will be bounded further by archive signatures in phase 10.
-- **What the set check of expanded files misses.** A protocol whose channels all lack points has an expanded file and a process with no owner. The set check compares against the tag set's processes, so it catches such a file only through the process.
+- **What the set check of expanded files misses.** Root checks the set of expanded files against the processes in the tag set. A protocol gets a process in the tag set as soon as it has a channel. Its channel gets an owner only if it has points. So a protocol whose channels all have no points has an expanded file and a process, but no owner, and root cannot tell such a file from a correct one by its owners. It still checks that the file's process is in the tag set.
 
 Tests:
 - `TreeScan.ADigest*`:
