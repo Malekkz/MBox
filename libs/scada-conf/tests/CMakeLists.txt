@@ -31,6 +31,7 @@ scada_add_test(scada-conf-unit-test KIND unit
     schema_test.cpp
     tree_scan_test.cpp
     tag_set_names_test.cpp
+    validation_stream_test.cpp
     yaml_test.cpp
   DEPENDS scada::conf scada::test-support)
 # Stage 6, the tag set (#101): trees of more than 1,000 tasks and channels
