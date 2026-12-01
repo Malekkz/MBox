@@ -33,9 +33,11 @@
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -292,6 +294,59 @@ TEST(Child, OutputPastItsLimitKillsTheChild) {
     EXPECT_EQ(outcome.output.size(), MIB);
 }
 
+// The validation child's parts are streamed to files (13.1): output handed
+// to a sink is all of it, in order, and none of it is kept.
+TEST(Child, OutputHandedToASinkIsNotKept) {
+    ChildSpec spec = probe({"flood", std::to_string(MIB)});
+    spec.output_limit = MIB;
+    std::string sunk;
+    std::size_t calls = 0;
+    spec.output_sink = [&](std::string_view chunk) {
+        ++calls;
+        sunk += chunk;
+        return true;
+    };
+    const ChildOutcome outcome = run(spec);
+    EXPECT_EQ(outcome.ending, Ending::EXITED);
+    EXPECT_EQ(outcome.output, "");
+    EXPECT_EQ(outcome.output_bytes, MIB);
+    EXPECT_EQ(sunk, std::string(MIB, 'x'));
+    EXPECT_GT(calls, 1U);
+}
+
+TEST(Child, OutputPastItsLimitIsNotHandedToTheSink) {
+    ChildSpec spec = probe({"flood", std::to_string(MIB + 1)});
+    spec.output_limit = MIB;
+    std::size_t sunk = 0;
+    spec.output_sink = [&](std::string_view chunk) {
+        sunk += chunk.size();
+        return true;
+    };
+    const ChildOutcome outcome = run(spec);
+    EXPECT_EQ(outcome.ending, Ending::OUTPUT_OVER);
+    EXPECT_LE(sunk, MIB);
+    EXPECT_GT(outcome.output_bytes, MIB);
+}
+
+// A sink that refuses ends the child at once, also one that would write on.
+TEST(Child, ASinkThatRefusesEndsTheChild) {
+    ChildSpec spec = probe({"flood-forever"});
+    constexpr std::chrono::seconds LONG_WALL{20};
+    spec.limits.wall = LONG_WALL;
+    spec.output_limit = std::numeric_limits<std::size_t>::max();
+    std::size_t calls = 0;
+    spec.output_sink = [&](std::string_view) {
+        ++calls;
+        return calls < 3;
+    };
+    const auto start = std::chrono::steady_clock::now();
+    const ChildOutcome outcome = run(spec);
+    EXPECT_EQ(outcome.ending, Ending::OUTPUT_REFUSED);
+    EXPECT_EQ(calls, 3U);
+    EXPECT_LT(std::chrono::steady_clock::now() - start,
+              std::chrono::seconds(10));
+}
+
 TEST(Child, ErrorsPastTheirLimitAreCutAndTheChildRuns) {
     constexpr std::size_t LIMIT = std::size_t{64} << 10U;
     ChildSpec spec = probe({"flood-errors", std::to_string(2 * LIMIT)});
@@ -404,9 +459,11 @@ TEST(Child, EachEndingIsDescribed) {
     EXPECT_EQ(describe(outcome, limits),
               "it ran past its wall-clock limit of 30 s");
     outcome.ending = Ending::OUTPUT_OVER;
-    outcome.output = std::string(4, 'x');
+    outcome.output_bytes = 5;
     EXPECT_EQ(describe(outcome, limits),
               "it wrote more than 4 bytes to its standard output");
+    outcome.ending = Ending::OUTPUT_REFUSED;
+    EXPECT_EQ(describe(outcome, limits), "its output was refused");
     outcome.ending = Ending::NOT_STARTED;
     outcome.step = SetupStep::UID;
     outcome.error_number = EPERM;

@@ -3,9 +3,12 @@
 
 #include "scada/common/fd.h"
 #include "scada/common/result.h"
+#include "scada/common/sha256.h"
 #include "scada/common/status.h"
+#include "scada/conf/config_id.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/tree.h"
+#include "tree_internal.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -18,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <ranges>
@@ -127,11 +131,49 @@ Status read_at_most(const Fd& file, std::size_t most, std::string& content) {
     return {};
 }
 
+// Reads `file` to its end or until more than `most` bytes are read, handing
+// each chunk to `take`; the bytes read.
+template <typename Take>
+Result<std::size_t> read_chunks(const Fd& file, std::size_t most, Take take) {
+    std::string chunk(READ_CHUNK, '\0');
+    std::size_t total = 0;
+    while (total <= most) {
+        const ssize_t got = read(file.get(), chunk.data(), chunk.size());
+        if (got < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return io_failure(errno);
+        }
+        if (got == 0) {
+            break;
+        }
+        const auto bytes = static_cast<std::size_t>(got);
+        take(std::string_view(chunk).substr(0, bytes));
+        total += bytes;
+    }
+    return total;
+}
+
+// A file stage 1 kept without its bytes (`digest_tree`): what the second
+// pass checks it reopened.
+struct SeenFile {
+    std::string path;
+    dev_t device = 0;
+    ino_t inode = 0;
+    std::size_t size = 0;
+};
+
 class Scanner {
 public:
-    // `diagnostics` is borrowed for the life of the scanner.
-    Scanner(Diagnostics& diagnostics, const ScanLimits& limits)
-        : diagnostics_(&diagnostics), limits_(limits) {}
+    // `diagnostics` is borrowed for the life of the scanner. Without
+    // `keep_content`, files are read to check their size but only their
+    // identity is kept (`seen`).
+    Scanner(Diagnostics& diagnostics, const ScanLimits& limits,
+            bool keep_content = true)
+        : diagnostics_(&diagnostics),
+          limits_(limits),
+          keep_content_(keep_content) {}
 
     // Reads the whole tree below `root_fd`.
     Status run(Fd root_fd) {
@@ -159,6 +201,10 @@ public:
     }
 
     [[nodiscard]] Tree take_tree() { return std::move(tree_); }
+    [[nodiscard]] std::vector<SeenFile> take_seen() {
+        std::ranges::sort(seen_, {}, &SeenFile::path);
+        return std::move(seen_);
+    }
 
 private:
     void refuse(std::string path) {
@@ -315,7 +361,50 @@ private:
                                                 .path = std::move(path)});
             return {};
         }
+        if (!keep_content_) {
+            return count_file_bytes(opened, after, std::move(path),
+                                    path_class->type);
+        }
         return read_file(opened, std::move(path), std::move(*path_class));
+    }
+
+    // Checks a file's size limits as `read_file` does, by reading it, and
+    // keeps its identity instead of its bytes.
+    Status count_file_bytes(const Fd& file, const struct stat& status,
+                            std::string path, FileType type) {
+        const std::size_t limit =
+            limits_.max_file_bytes.value_or(file_size_limit(type));
+        const Result<std::size_t> size =
+            read_chunks(file, limit, [](std::string_view) {});
+        if (!size.ok()) {
+            return size.status();
+        }
+        if (!within_limits(path, size.value(), limit)) {
+            return {};
+        }
+        seen_.push_back(SeenFile{.path = std::move(path),
+                                 .device = status.st_dev,
+                                 .inode = status.st_ino,
+                                 .size = size.value()});
+        return {};
+    }
+
+    // False, with the limit reported, if a file of `size` bytes passes its
+    // own limit or the tree's; counts it toward the tree otherwise.
+    bool within_limits(std::string& path, std::size_t size,
+                       std::size_t limit) {
+        if (size > limit) {
+            diagnostics_->error(
+                CF_LIMIT, at(std::move(path)),
+                "the file exceeds its limit of " + size_text(limit));
+            return false;
+        }
+        if (size > limits_.max_tree_bytes - tree_bytes_) {
+            tree_limit(std::move(path), size_text(limits_.max_tree_bytes));
+            return false;
+        }
+        tree_bytes_ += size;
+        return true;
     }
 
     Status read_file(const Fd& file, std::string path, PathClass path_class) {
@@ -328,17 +417,9 @@ private:
         if (!status.ok()) {
             return status;
         }
-        if (content.size() > limit) {
-            diagnostics_->error(
-                CF_LIMIT, at(std::move(path)),
-                "the file exceeds its limit of " + size_text(limit));
+        if (!within_limits(path, content.size(), limit)) {
             return {};
         }
-        if (content.size() > limits_.max_tree_bytes - tree_bytes_) {
-            tree_limit(std::move(path), size_text(limits_.max_tree_bytes));
-            return {};
-        }
-        tree_bytes_ += content.size();
         tree_.files.push_back(TreeFile{.path = std::move(path),
                                        .path_class = std::move(path_class),
                                        .content = std::move(content)});
@@ -347,13 +428,84 @@ private:
 
     Diagnostics* diagnostics_;
     ScanLimits limits_;
+    bool keep_content_;
     Tree tree_;
+    std::vector<SeenFile> seen_;
     std::size_t entries_read_ = 0;
     std::size_t files_ = 0;
     std::size_t tree_bytes_ = 0;
     bool system_seen_ = false;
     bool stopped_ = false;
 };
+
+// A copy of the directory `dir`, so that the caller keeps `dir`.
+Result<Fd> root_copy(int dir) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): fcntl has no other form
+    Fd root_fd(fcntl(dir, F_DUPFD_CLOEXEC, 0));
+    if (!root_fd.valid()) {
+        return io_failure(errno);
+    }
+    struct stat status {};
+    if (fstat(root_fd.get(), &status) != 0) {
+        return io_failure(errno);
+    }
+    if (!S_ISDIR(status.st_mode)) {
+        return io_failure(ENOTDIR);
+    }
+    return root_fd;
+}
+
+Status tree_changed() {
+    return {StatusCode::IO_ERROR,
+            "the configuration tree changed while it was read"};
+}
+
+// Opens the file `seen` again below `dir`, one component at a time without
+// following links, and feeds it to `stream` if it is still the file the scan
+// read, with as many bytes.
+Status hash_again(int dir, const SeenFile& seen, ConfigIdStream& stream) {
+    constexpr int DIRECTORY_FLAGS =
+        O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY;
+    constexpr int FILE_FLAGS =
+        O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NOCTTY | O_NONBLOCK;
+    Fd parent;
+    std::string_view rest = seen.path;
+    for (std::size_t slash = rest.find('/'); slash != std::string_view::npos;
+         slash = rest.find('/')) {
+        Fd next = open_at(parent.valid() ? parent.get() : dir,
+                          std::string(rest.substr(0, slash)), DIRECTORY_FLAGS);
+        if (!next.valid()) {
+            return errno == ELOOP || errno == ENOTDIR || errno == ENOENT
+                       ? tree_changed()
+                       : io_failure(errno);
+        }
+        parent = std::move(next);
+        rest.remove_prefix(slash + 1);
+    }
+    const Fd file = open_at(parent.valid() ? parent.get() : dir,
+                            std::string(rest), FILE_FLAGS);
+    if (!file.valid()) {
+        return errno == ELOOP || errno == ENOENT ? tree_changed()
+                                                 : io_failure(errno);
+    }
+    struct stat status {};
+    if (fstat(file.get(), &status) != 0) {
+        return io_failure(errno);
+    }
+    if (!S_ISREG(status.st_mode) || status.st_dev != seen.device ||
+        status.st_ino != seen.inode) {
+        return tree_changed();
+    }
+    stream.begin_file(seen.path, seen.size);
+    const Result<std::size_t> size =
+        read_chunks(file, seen.size, [&stream](std::string_view chunk) {
+            stream.update(chunk);
+        });
+    if (!size.ok()) {
+        return size.status();
+    }
+    return size.value() == seen.size ? Status{} : tree_changed();
+}
 
 }  // namespace
 
@@ -375,24 +527,51 @@ Result<Tree> scan_tree(const std::filesystem::path& root,
 
 Result<Tree> scan_tree(int dir, Diagnostics& diagnostics,
                        const ScanLimits& limits) {
-    // A copy, so that the caller keeps `dir`.
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): fcntl has no other form
-    Fd root_fd(fcntl(dir, F_DUPFD_CLOEXEC, 0));
-    if (!root_fd.valid()) {
-        return io_failure(errno);
-    }
-    struct stat status {};
-    if (fstat(root_fd.get(), &status) != 0) {
-        return io_failure(errno);
-    }
-    if (!S_ISDIR(status.st_mode)) {
-        return io_failure(ENOTDIR);
+    Result<Fd> root_fd = root_copy(dir);
+    if (!root_fd.ok()) {
+        return root_fd.status();
     }
     Scanner scanner(diagnostics, limits);
-    if (const Status scanned = scanner.run(std::move(root_fd)); !scanned.ok()) {
+    if (const Status scanned = scanner.run(std::move(root_fd).value());
+        !scanned.ok()) {
         return scanned;
     }
     return scanner.take_tree();
+}
+
+Result<TreeDigest> digest_tree(int dir, Diagnostics& diagnostics,
+                               const ScanLimits& limits) {
+    return digest_tree_with(dir, diagnostics, limits, [] {});
+}
+
+Result<TreeDigest> digest_tree_with(
+    int dir, Diagnostics& diagnostics, const ScanLimits& limits,
+    const std::function<void()>& between_passes) {
+    Result<Fd> root_fd = root_copy(dir);
+    if (!root_fd.ok()) {
+        return root_fd.status();
+    }
+    Scanner scanner(diagnostics, limits, /*keep_content=*/false);
+    if (const Status scanned = scanner.run(std::move(root_fd).value());
+        !scanned.ok()) {
+        return scanned;
+    }
+    // Byte order of the paths, which the depth-first scan does not give:
+    // `drivers/a-b/` comes before `drivers/a/`.
+    const std::vector<SeenFile> seen = scanner.take_seen();
+    between_passes();
+    ConfigIdStream stream;
+    TreeDigest digest;
+    digest.files.reserve(seen.size());
+    for (const SeenFile& file : seen) {
+        if (const Status status = hash_again(dir, file, stream);
+            !status.ok()) {
+            return status;
+        }
+        digest.files.push_back(file.path);
+    }
+    digest.config_id = stream.finish();
+    return digest;
 }
 
 }  // namespace scada::conf

@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <new>
 #include <string>
@@ -517,6 +518,7 @@ public:
     Watch(const ChildSpec& spec, pid_t pid, Fd pidfd, Fd out, Fd err,
           std::chrono::steady_clock::time_point deadline)
         : output_limit_(spec.output_limit),
+          output_sink_(&spec.output_sink),
           error_limit_(spec.error_limit),
           pid_(pid),
           pidfd_(std::move(pidfd)),
@@ -548,7 +550,12 @@ public:
                 kill_group();
                 break;
             }
-            take(fds[0], out_, outcome.output, output_limit_, true, outcome);
+            if (*output_sink_) {
+                sink_output(fds[0], outcome);
+            } else {
+                take(fds[0], out_, outcome.output, output_limit_, true,
+                     outcome);
+            }
             take(fds[1], err_, outcome.errors, error_limit_, false, outcome);
             if (!exited && fds[2].revents != 0) {
                 exited = true;
@@ -585,6 +592,42 @@ private:
         ::kill(pid_, SIGKILL);
     }
 
+    void end_output(Ending why) {
+        kill_group();
+        if (killed_ == Ending::EXITED) {
+            killed_ = why;
+        }
+        out_.reset();
+    }
+
+    // Standard output handed to the sink as it is read.
+    void sink_output(const pollfd& ready, ChildOutcome& outcome) {
+        if (!out_.valid() || ready.revents == 0) {
+            return;
+        }
+        std::array<char, READ_BLOCK> buffer{};
+        const ssize_t count = ::read(out_.get(), buffer.data(), buffer.size());
+        if (count < 0) {
+            if (errno != EINTR && errno != EAGAIN) {
+                out_.reset();
+            }
+            return;
+        }
+        if (count == 0) {
+            out_.reset();
+            return;
+        }
+        const auto size = static_cast<std::size_t>(count);
+        outcome.output_bytes += size;
+        if (outcome.output_bytes > output_limit_) {
+            end_output(Ending::OUTPUT_OVER);
+            return;
+        }
+        if (!(*output_sink_)(std::string_view(buffer.data(), size))) {
+            end_output(Ending::OUTPUT_REFUSED);
+        }
+    }
+
     void take(const pollfd& ready, Fd& stream, std::string& kept,
               std::size_t limit, bool is_output, ChildOutcome& outcome) {
         if (!stream.valid() || ready.revents == 0) {
@@ -592,12 +635,11 @@ private:
         }
         bool over = false;
         const bool done = read_some(stream.get(), kept, limit, over);
+        if (is_output) {
+            outcome.output_bytes = kept.size() + (over ? 1 : 0);
+        }
         if (over && is_output) {
-            kill_group();
-            if (killed_ == Ending::EXITED) {
-                killed_ = Ending::OUTPUT_OVER;
-            }
-            stream.reset();
+            end_output(Ending::OUTPUT_OVER);
             return;
         }
         if (over) {
@@ -609,6 +651,7 @@ private:
     }
 
     std::size_t output_limit_;
+    const std::function<bool(std::string_view)>* output_sink_;
     std::size_t error_limit_;
     pid_t pid_;
     Fd pidfd_;
@@ -862,8 +905,10 @@ std::string describe(const ChildOutcome& outcome, const ChildLimits& limits) {
                    seconds(limits.wall);
         case Ending::OUTPUT_OVER:
             return "it wrote more than " +
-                   std::to_string(outcome.output.size()) +
+                   std::to_string(outcome.output_bytes - 1) +
                    " bytes to its standard output";
+        case Ending::OUTPUT_REFUSED:
+            return {"its output was refused"};
         case Ending::SIGNALED:
             break;
         case Ending::EXITED:

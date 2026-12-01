@@ -1,9 +1,11 @@
 #include "scada/common/fd.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/conf/config_id.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/tree.h"
 #include "scada/test/temp_directory.h"
+#include "tree_internal.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -17,6 +19,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <ios>
 #include <optional>
 #include <string>
@@ -170,6 +173,118 @@ TEST_F(TreeScan, ADirectoryDescriptorReadsTheSameTree) {
     const Fd file(::open(system_file.c_str(), O_RDONLY | O_CLOEXEC));
     Diagnostics diagnostics;
     EXPECT_EQ(scan_tree(file.get(), diagnostics).status().code(),
+              StatusCode::NOT_FOUND);
+}
+
+// The digest of the tree open on `dir`, with the formatted errors of its
+// stage 1 in `lines`.
+Result<TreeDigest> digest_through(
+    int dir, Lines& lines, const ScanLimits& limits = {},
+    const std::function<void()>& between_passes = [] {}) {
+    Diagnostics diagnostics;
+    Result<TreeDigest> digest =
+        digest_tree_with(dir, diagnostics, limits, between_passes);
+    Report report;
+    diagnostics.move_into(report);
+    for (const Diagnostic& diagnostic : report.errors) {
+        lines.push_back(format(diagnostic));
+    }
+    return digest;
+}
+
+Fd open_directory(const fs::path& path) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    return Fd(::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+}
+
+// Root computes config_id from the staged tree without holding it (13.1):
+// the same problems, the same kept files and the id of the tree that
+// `scan_tree` reads, also for files larger than a read.
+TEST_F(TreeScan, ADigestIsTheIdOfTheTreeTheScanReads) {
+    constexpr std::size_t LARGE = 200 * 1024 + 3;
+    write("system.yaml", "a: 1\n");
+    write_size("tags/large.yaml", LARGE);
+    write("tags/a_b.yaml", "x");
+    write("tags/a.yaml", "y");
+    write("drivers/modbus/line1.yaml", "c");
+    write("drivers/io/line1.yaml", "");
+    write("notes.txt", "");
+    write_size("control/big.st", MAX_STRUCTURED_TEXT_BYTES + 1);
+    fs::create_symlink("a.yaml", root() / "tags" / "link.yaml");
+    const Lines scanned = scan();
+    ASSERT_EQ(scanned.size(), 3U) << ::testing::PrintToString(scanned);
+    const Fd dir = open_directory(root());
+    ASSERT_TRUE(dir.valid());
+    Lines lines;
+    const Result<TreeDigest> digest = digest_through(dir.get(), lines);
+    ASSERT_TRUE(digest.ok()) << digest.status().message();
+    EXPECT_EQ(lines, scanned);
+    EXPECT_EQ(digest.value().files, paths());
+    EXPECT_EQ(digest.value().config_id, config_id(tree()));
+}
+
+TEST_F(TreeScan, ADigestKeepsTheTreeLimits) {
+    write_size("system.yaml", SYSTEM_BYTES);
+    write_size("tags/a.yaml", FIRST_TAGS_BYTES);
+    write_size("tags/b.yaml", 1);
+    ScanLimits limits;
+    limits.max_tree_bytes = SMALL_TREE_BYTES;
+    const Lines scanned = scan(limits);
+    ASSERT_EQ(scanned.size(), 1U);
+    const Fd dir = open_directory(root());
+    Lines lines;
+    const Result<TreeDigest> digest = digest_through(dir.get(), lines, limits);
+    ASSERT_TRUE(digest.ok());
+    EXPECT_EQ(lines, scanned);
+    EXPECT_EQ(digest.value().files, paths());
+    EXPECT_EQ(digest.value().config_id, config_id(tree()));
+}
+
+// A file replaced, grown, shrunk or turned into a link between the passes
+// is not hashed in place of the one stage 1 read.
+TEST_F(TreeScan, ADigestFailsWhenTheTreeChangesBetweenThePasses) {
+    const std::vector<std::pair<std::string, std::function<void()>>> changes{
+        {"replaced",
+         [this] {
+             write("tags/new.yaml", "b");
+             fs::rename(root() / "tags" / "new.yaml",
+                        root() / "tags" / "a.yaml");
+         }},
+        {"grown", [this] { write("tags/a.yaml", "aa"); }},
+        {"shrunk", [this] { write("tags/a.yaml", ""); }},
+        {"removed", [this] { fs::remove(root() / "tags" / "a.yaml"); }},
+        {"a link",
+         [this] {
+             fs::rename(root() / "tags", base() / "elsewhere");
+             fs::create_directory_symlink(base() / "elsewhere",
+                                          root() / "tags");
+         }},
+    };
+    for (const auto& [name, change] : changes) {
+        SCOPED_TRACE(name);
+        fs::remove_all(root());
+        fs::remove_all(base() / "elsewhere");
+        fs::create_directory(root());
+        write("system.yaml", "");
+        write("tags/a.yaml", "a");
+        const Fd dir = open_directory(root());
+        Lines lines;
+        const Result<TreeDigest> digest =
+            digest_through(dir.get(), lines, {}, change);
+        ASSERT_FALSE(digest.ok());
+        EXPECT_EQ(digest.status().code(), StatusCode::IO_ERROR);
+        EXPECT_EQ(digest.status().message(),
+                  "the configuration tree changed while it was read");
+    }
+}
+
+TEST_F(TreeScan, ADigestOfAFileIsNotFound) {
+    write("system.yaml", "");
+    const std::string system_file = (root() / "system.yaml").string();
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd file(::open(system_file.c_str(), O_RDONLY | O_CLOEXEC));
+    Diagnostics diagnostics;
+    EXPECT_EQ(digest_tree(file.get(), diagnostics).status().code(),
               StatusCode::NOT_FOUND);
 }
 

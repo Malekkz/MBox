@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -131,6 +132,13 @@ struct ChildSpec {
     // Standard output is kept up to this many bytes, at least 1; one more
     // ends the child (Ending::OUTPUT_OVER).
     std::size_t output_limit = 0;
+    // If set, standard output is handed to it as it is read, in chunks of
+    // at most 16 KiB, instead of being kept in ChildOutcome::output, so that
+    // a large output is never held (the validation child's parts, 13.1);
+    // `output_limit` still bounds it in total. False from it ends the child
+    // (Ending::OUTPUT_REFUSED) and nothing more is handed to it; the caller
+    // keeps its own reason. It runs on the calling thread.
+    std::function<bool(std::string_view)> output_sink;
     // Standard error is kept up to this many bytes and the rest read and
     // dropped, for the caller's log; it is never parsed (13.1). What is
     // kept is made safe to log: see ChildOutcome::errors.
@@ -199,6 +207,7 @@ enum class Ending : unsigned char {
     SIGNALED,     // `code` is the signal (SIGKILL for RLIMIT_CPU's hard end)
     TIMED_OUT,    // killed after `limits.wall`, before or after exec
     OUTPUT_OVER,  // killed after more than `output_limit` bytes of output
+    OUTPUT_REFUSED,  // killed after `output_sink` refused its output
     NOT_STARTED,  // a set-up step failed; `step` and `error_number` say which
 };
 
@@ -211,6 +220,9 @@ struct ChildOutcome {
     // The child's user and system CPU time (wait4).
     std::chrono::microseconds cpu_time{0};
     std::string output;
+    // Bytes of standard output read, kept or handed to `output_sink`, up to
+    // `output_limit` (one read more for OUTPUT_OVER).
+    std::uint64_t output_bytes = 0;
     // Standard error, up to `error_limit` bytes, with every byte that is
     // not printable ASCII written `\xHH` and a backslash `\\`: control
     // characters and terminal escapes cannot reach a log (one line, no
@@ -223,7 +235,8 @@ struct ChildOutcome {
 // How `outcome` ended, in words for CF-1012 (13.1; the table in the
 // library's README): "it exceeded its CPU limit of 10 s", "it tried to
 // write a file", "it ran past its wall-clock limit of 30 s", "it wrote
-// more than 1048576 bytes to its standard output", "it could not start:
+// more than 1048576 bytes to its standard output", "its output was
+// refused" (the caller's sink), "it could not start:
 // setuid (Operation not permitted)", "it could not start: another check is
 // running" (the host lock), "it ended by signal 11", "it exited with
 // status 127". A caller reports CF-1012 for any end but exits 0, 1
