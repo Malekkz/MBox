@@ -64,11 +64,38 @@ inline std::optional<conf::ExpandedConfig> expanded_of(std::string_view yaml) {
     // One authority entry per output, as the writer gives them (CS 13.3):
     // area `a`, which blocks nothing and has no panel.
     std::vector<conf::OutputAuthority> authority;
+    // One fail-safe entry per output, as the writer resolves them (CS 7.2,
+    // 13.3): each key as the output gives it, else `hold` (a remote output
+    // whose safe_state is hold), a retry of 5s and 3 refusals.
+    std::vector<conf::FailSafeActions> fail_safe;
+    const auto text_at = [&document](conf::NodeId map, std::string_view key,
+                                     std::string_view fallback) {
+        const std::optional<conf::NodeId> node = document->find(map, key);
+        return std::string(node && document->kind(*node) ==
+                                       conf::NodeKind::SCALAR
+                               ? document->text(*node)
+                               : fallback);
+    };
     if (const std::optional<conf::NodeId> outputs =
             document->find(document->root(), "outputs")) {
         for (const conf::NodeId output : document->items(*outputs)) {
             const std::optional<conf::NodeId> name =
                 document->find(output, "name");
+            const std::optional<conf::NodeId> control_loss =
+                document->find(output, "on_control_loss");
+            fail_safe.push_back(conf::FailSafeActions{
+                .output = name ? std::string(document->text(*name)) : "",
+                .on_shutdown = text_at(output, "on_shutdown", "hold"),
+                .on_control_loss =
+                    control_loss ? text_at(*control_loss, "action", "hold")
+                                 : "hold",
+                .control_loss_after =
+                    control_loss ? text_at(*control_loss, "after", "") : "",
+                .on_generation_change =
+                    text_at(output, "on_generation_change", "hold"),
+                .failsafe_retry = text_at(output, "failsafe_retry", "5s"),
+                .failsafe_max_refusals =
+                    text_at(output, "failsafe_max_refusals", "3")});
             authority.push_back(conf::OutputAuthority{
                 .output = name ? std::string(document->text(*name)) : "",
                 .area = "a",
@@ -90,7 +117,7 @@ inline std::optional<conf::ExpandedConfig> expanded_of(std::string_view yaml) {
                                    .instances = {},
                                    .computed = {},
                                    .from_defaults = {}},
-        .fail_safe = {},
+        .fail_safe = std::move(fail_safe),
         .authority = std::move(authority),
         .sources = {},
         .process_settings = {}};

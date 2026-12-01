@@ -22,6 +22,7 @@ scada_add_test(scada-conf-unit-test KIND unit
     references_test.cpp
     rules_test.cpp
     scalar_test.cpp
+    scaling_vectors_test.cpp
     runtime_expressions_test.cpp
     tag_names_test.cpp
     tag_rules_test.cpp
@@ -138,6 +139,12 @@ scada_add_test(scada-conf-task-rules-memory-perf-test KIND perf
 scada_add_test(scada-conf-task-rules-patterns-memory-perf-test KIND perf
   SOURCES task_rules_patterns_memory_perf_test.cpp
   DEPENDS scada::conf scada::test-support)
+
+# The driver framework's shared golden vectors (driver interface contract
+# 5.1), whose `write` lines survives_scaling must agree with (the committee
+# on the 8a-2c plan; D-185).
+target_compile_definitions(scada-conf-unit-test PRIVATE
+  "SCADA_SHARED_DRIVER_VECTORS=\"${PROJECT_SOURCE_DIR}/libs/scada-driver/tests/golden/driver-vectors.txt\"")
 
 # Which data limit the build sets for a check child (D-203), for
 # check_run_test.

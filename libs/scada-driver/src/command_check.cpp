@@ -26,9 +26,6 @@ constexpr std::uint32_t RAW_MAX = 0xFFFF;
 constexpr int REASON_SHIFT = 16;
 constexpr std::int64_t DAY_NS = 86'400'000'000'000;
 constexpr double NS_PER_S = 1e9;
-// A double's values (8.3): 1 open (off), 2 closed (on).
-constexpr std::int64_t DOUBLE_OPEN = 1;
-constexpr std::int64_t DOUBLE_CLOSED = 2;
 
 constexpr Answer rejected(Reason reason) noexcept {
     return Answer{.status = SCADA_RESULT_REJECTED, .reason = reason};
@@ -198,20 +195,6 @@ bool kind_allows(const TagValue& value, const CompiledOutput& output) noexcept {
     return false;
 }
 
-WriteRules write_rules(const CompiledPoint& point,
-                       const CompiledOutput& output) noexcept {
-    return WriteRules{
-        .tag_type = point.rules.tag_type,
-        .raw_kind =
-            output.write_type ? output.write_type->kind : point.rules.raw_kind,
-        .raw_width =
-            output.write_type ? output.write_type->width : output.raw_width,
-        .invert = point.rules.invert,
-        .scale = point.rules.scale ? &*point.rules.scale : nullptr,
-        .enum_codes = point.rules.enum_codes,
-        .has_enum = point.rules.has_enum,
-    };
-}
 
 // Check 4: of the tag's type, finite, one of the kind's values, within the
 // limits and, for AUTO and REMOTE, the rate, convertible to raw (a
@@ -484,9 +467,14 @@ CheckOutcome check_write(const scada_write_request& request,
                          std::int64_t now_ns,
                          const SelectionVerdict& verdict) noexcept {
     const CompiledOutput& output = *target.output;
-    // 3: the operation against the kind and control model.
+    // 3: the operation against the kind and control model, then R-22: no
+    // write and no selection on an output whose fail-safe or refresh is
+    // not carried out yet; CANCEL follows its own rules.
     if (!allowed_operation(request, output)) {
         return answer(rejected(Reason::WRONG_CONTROL_MODEL));
+    }
+    if (request.operation != SCADA_OP_CANCEL && commands_held_by_r22(output)) {
+        return answer(rejected(Reason::NOT_SUPPORTED));
     }
     // 4: the value (a CANCEL carries none).
     CheckOutcome order{.order = true};
@@ -598,6 +586,55 @@ OrderChoice order_choice(const CompiledOutput& output,
             return OrderChoice{.list = OrderList::ON};
     }
     return OrderChoice{.list = on_value ? OrderList::ON : OrderList::OFF};
+}
+
+bool has_list(const CompiledOutput& output, OrderList list) noexcept {
+    switch (list) {
+        case OrderList::VALUE:
+            return output.value.size > 0;
+        case OrderList::ON:
+            return output.on.size > 0;
+        case OrderList::OFF:
+            return output.off.size > 0;
+    }
+    return false;
+}
+
+std::optional<OrderChoice> fixed_order(const CompiledPoint& point,
+                                       const CompiledOutput& output,
+                                       const TagValue& value) noexcept {
+    if (value.type != point.rules.tag_type || !kind_allows(value, output)) {
+        return std::nullopt;
+    }
+    RawValue converted{};
+    if (sends_converted_value(output)) {
+        const std::optional<WriteValue> raw =
+            to_raw_value(write_rules(point, output), value);
+        if (!raw) {
+            return std::nullopt;
+        }
+        converted = raw->raw;
+    }
+    const OrderChoice choice = order_choice(output, value, converted);
+    if (!has_list(output, choice.list)) {
+        return std::nullopt;
+    }
+    return choice;
+}
+
+WriteRules write_rules(const CompiledPoint& point,
+                       const CompiledOutput& output) noexcept {
+    return WriteRules{
+        .tag_type = point.rules.tag_type,
+        .raw_kind =
+            output.write_type ? output.write_type->kind : point.rules.raw_kind,
+        .raw_width =
+            output.write_type ? output.write_type->width : output.raw_width,
+        .invert = point.rules.invert,
+        .scale = point.rules.scale ? &*point.rules.scale : nullptr,
+        .enum_codes = point.rules.enum_codes,
+        .has_enum = point.rules.has_enum,
+    };
 }
 
 }  // namespace scada::driver

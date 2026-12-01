@@ -3,6 +3,7 @@
 // request with its status and reason; decision D-150).
 
 #include "scada/driver/command_check.h"
+#include "hold_fail_safe.h"
 
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
@@ -116,16 +117,19 @@ struct Rig {
                            .kind = OutputKind::SETPOINT,
                            .limits = OutputLimits{.min = float64_value(0.0),
                                                   .max = float64_value(100.0)},
-                           .raw_width = 16};
+                           .raw_width = 16,
+                           .fail_safe = test::HOLD_FAIL_SAFE};
         single = CompiledOutput{.name = "pump.run_cmd",
                                 .point = 1,
                                 .kind = OutputKind::SINGLE,
-                                .raw_width = 1};
+                                .raw_width = 1,
+                                .fail_safe = test::HOLD_FAIL_SAFE};
         breaker_cmd = CompiledOutput{.name = "cb.cmd",
                                      .point = 2,
                                      .kind = OutputKind::DOUBLE,
                                      .model = ControlModel::SBO,
-                                     .raw_width = 16};
+                                     .raw_width = 16,
+                                     .fail_safe = test::HOLD_FAIL_SAFE};
     }
 
     [[nodiscard]] CheckTarget target(
@@ -334,7 +338,8 @@ TEST(CommandCheck, Check4AnIntegerLimitIsComparedExactly) {
         .kind = OutputKind::SETPOINT,
         .limits = OutputLimits{.min = std::nullopt,
                                .max = uint64_value(9007199254740992U)},
-        .raw_width = 64};
+        .raw_width = 64,
+        .fail_safe = test::HOLD_FAIL_SAFE};
     const std::uint64_t two_53 = 9007199254740992U;
     EXPECT_TRUE(check_request(with(SCADA_OP_DIRECT, SCADA_TYPE_UINT64, two_53),
                               rig.target(output), rig.reads, NOW)
@@ -677,6 +682,86 @@ scada_write_request naming(std::uint8_t operation, std::uint64_t value = 2) {
              operation == SCADA_OP_CANCEL ? 0 : value);
     request.select_request_id = 5;
     return request;
+}
+
+// R-22 (DI 8.13, interim): an output whose `on_shutdown` or
+// `on_generation_change` is not `hold`, or that has a `refresh`, refuses
+// DIRECT, SELECT and OPERATE at check 3 with REJECTED NOT_SUPPORTED;
+// `on_control_loss` alone does not. An output whose fail-safe data is not
+// compiled refuses them too (fail closed).
+TEST(CommandCheck, Check3R22RefusesWritesAndSelectionsOnOutputsItHolds) {
+    struct Case {
+        const char* what;
+        OutputFailSafe fail_safe;
+        bool refused;
+    };
+    OutputFailSafe shutdown = test::HOLD_FAIL_SAFE;
+    shutdown.on_shutdown = FailSafeAction::SAFE;
+    OutputFailSafe release = test::HOLD_FAIL_SAFE;
+    release.on_shutdown = FailSafeAction::RELEASE;
+    OutputFailSafe generation = test::HOLD_FAIL_SAFE;
+    generation.on_generation_change = FailSafeAction::SAFE;
+    OutputFailSafe refreshed = test::HOLD_FAIL_SAFE;
+    refreshed.refresh_ns = SECOND;
+    OutputFailSafe control_loss = test::HOLD_FAIL_SAFE;
+    control_loss.on_control_loss = FailSafeAction::SAFE;
+    for (const Case& each : {
+             Case{"on_shutdown safe", shutdown, true},
+             Case{"on_shutdown release", release, true},
+             Case{"on_generation_change safe", generation, true},
+             Case{"refresh", refreshed, true},
+             Case{"not compiled", OutputFailSafe{}, true},
+             Case{"on_control_loss safe", control_loss, false},
+             Case{"hold", test::HOLD_FAIL_SAFE, false},
+         }) {
+        Rig rig;
+        rig.breaker_cmd.fail_safe = each.fail_safe;
+        rig.setpoint.fail_safe = each.fail_safe;
+        const CheckOutcome direct = check_request(
+            direct_float(1.0), rig.target(rig.setpoint), rig.reads, NOW);
+        const CheckOutcome select =
+            check_request(with(SCADA_OP_SELECT, SCADA_TYPE_INT64, 2),
+                          rig.target(rig.breaker_cmd), rig.reads, NOW);
+        CheckTarget selected = rig.target(rig.breaker_cmd);
+        selected.selection = held_breaker();
+        const CheckOutcome operate =
+            check_request(naming(SCADA_OP_OPERATE), selected, rig.reads, NOW);
+        for (const CheckOutcome* outcome : {&direct, &select, &operate}) {
+            if (each.refused) {
+                EXPECT_EQ(outcome->answer, rejected(Reason::NOT_SUPPORTED))
+                    << each.what;
+                EXPECT_FALSE(outcome->order) << each.what;
+                EXPECT_FALSE(outcome->select) << each.what;
+            } else {
+                EXPECT_NE(outcome->answer, rejected(Reason::NOT_SUPPORTED))
+                    << each.what;
+            }
+        }
+        if (!each.refused) {
+            EXPECT_TRUE(direct.order) << each.what;
+            EXPECT_TRUE(select.select) << each.what;
+            EXPECT_TRUE(operate.order) << each.what;
+        }
+    }
+}
+
+// R-22 leaves CANCEL to its own rules (with no selection possible, OK
+// NOTHING_TO_CANCEL) and READ_NOW unaffected.
+TEST(CommandCheck, Check3R22LeavesCancelAndReadNow) {
+    Rig rig;
+    rig.breaker_cmd.fail_safe.on_shutdown = FailSafeAction::SAFE;
+    rig.setpoint.fail_safe.on_shutdown = FailSafeAction::SAFE;
+    EXPECT_EQ(check_request(with(SCADA_OP_CANCEL, 0, 0),
+                            rig.target(rig.breaker_cmd), rig.reads, NOW)
+                  .answer,
+              (Answer{.status = SCADA_RESULT_OK,
+                      .reason = Reason::NOTHING_TO_CANCEL}));
+    CheckTarget level = rig.target(rig.setpoint);
+    level.point = &rig.device.points[3];
+    level.read_now = read_now_request(rig.device.plan, 3);
+    EXPECT_TRUE(
+        check_request(with(SCADA_OP_READ_NOW, 0, 0), level, rig.reads, NOW)
+            .order);
 }
 
 TEST(CommandCheck, Check7AnOperateThatNamesTheSelectionIsAnOrderAndEndsIt) {
@@ -1081,7 +1166,8 @@ CompiledOutput integer_setpoint(Rig& rig, tag::TagType type,
                           .point = 2,
                           .kind = OutputKind::SETPOINT,
                           .limits = std::move(limits),
-                          .raw_width = 64};
+                          .raw_width = 64,
+                          .fail_safe = test::HOLD_FAIL_SAFE};
 }
 
 bool accepts_int(Rig& rig, const CompiledOutput& output, std::int64_t value) {
@@ -1494,6 +1580,38 @@ OrderList list_of(OutputKind kind, const TagValue& value) {
     CompiledOutput output{.name = "o", .kind = kind};
     output.on = one_step();
     return order_choice(output, value, CONVERTED).list;
+}
+
+// The order a configured value sends (the fail-safe data, DI 8.13): one of
+// the kind's values only, on a list the output has.
+TEST(FixedOrder, AConfiguredValueSendsOnlyAListTheOutputHas) {
+    CompiledPoint point;
+    point.rules.tag_type = tag::TagType::BOOL;
+    point.rules.raw_kind = RawKind::BOOL;
+    CompiledOutput output{.name = "o", .kind = OutputKind::SINGLE};
+    output.on = one_step();
+    // On is sent by its list; off has none.
+    EXPECT_EQ(fixed_order(point, output, bool_value(true))
+                  .value_or(OrderChoice{.list = OrderList::VALUE})
+                  .list,
+              OrderList::ON);
+    EXPECT_FALSE(fixed_order(point, output, bool_value(false)).has_value());
+    EXPECT_FALSE(has_list(output, OrderList::OFF));
+    EXPECT_FALSE(has_list(output, OrderList::VALUE));
+    output.off = one_step();
+    EXPECT_TRUE(has_list(output, OrderList::OFF));
+    EXPECT_EQ(fixed_order(point, output, bool_value(false))
+                  .value_or(OrderChoice{})
+                  .list,
+              OrderList::OFF);
+    // Not one of the kind's values: an on-only single has no off, and a
+    // value of another type is none.
+    output.on_only = true;
+    EXPECT_FALSE(fixed_order(point, output, bool_value(false)).has_value());
+    EXPECT_FALSE(fixed_order(point, output, int64_value(1)).has_value());
+    // A value not of the target's tag type is none, though the kind takes it.
+    point.rules.tag_type = tag::TagType::INT64;
+    EXPECT_FALSE(fixed_order(point, output, bool_value(true)).has_value());
 }
 
 TEST(OrderChoice, ASingleAndADoubleSendTheirOnOrOffList) {

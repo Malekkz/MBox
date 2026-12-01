@@ -80,6 +80,13 @@ rules pulses_saturate tag=uint64 counter=9999:saturate:accept
 rules breaker tag=int64 double_point=10:1,20:2,30:0
 rules temp_substitute tag=float64 gain=0.1 substitute=0x8000:float64:0xBFF0000000000000
 rules temp_keep tag=float64 gain=0.1 keep_last=0x7FFF max_age=10
+rules int_gain2 tag=int64 gain_i=2
+rules int_offset1 tag=int64 offset_i=1
+rules int_gain_neg tag=int64 gain_i=-2
+rules half_gain tag=float64 gain=0.5
+rules offset_plus1 tag=float64 offset=1
+rules offset_minus1 tag=float64 offset=-1
+rules uint_offset_neg tag=uint64 offset_i=-1
 
 # --- Samples: markers on the pattern (step 1) -------------------------------
 
@@ -132,6 +139,38 @@ write float_target raw_type=float:32 value=float64:0x3FB999999999999A -> raw=0x3
 write float_target raw_type=float:32 value=float64:0x7FF8000000000000 -> refused
 write float_target raw_type=float:32 value=float64:0x48078287F49C4A1D -> refused
 write flag_inverted raw_type=bool:1 value=bool:1 -> raw=0x0 written=bool:1
+# The inverse scaling at its edges, the cases of validation's
+# survives_scaling (configuration schemas 7.2; the committee on the 8a-2c
+# plan): libscada-conf's scada-conf-unit-test runs every `write` line of a
+# scaling-only rule through survives_scaling, which must accept exactly
+# the values written here and refuse the others.
+# Exact integers: (v - offset) / gain must divide and fit.
+write int_gain2 raw_type=signed:16 value=int64:10 -> raw=0x0005 written=int64:10
+write int_gain2 raw_type=signed:16 value=int64:11 -> refused
+write int_offset1 raw_type=signed:16 value=int64:-32767 -> raw=0x8000 written=int64:-32767
+write int_offset1 raw_type=signed:16 value=int64:-32768 -> refused
+write plain_int raw_type=unsigned:16 value=int64:70000 -> refused
+write plain_int raw_type=unsigned:16 value=int64:65535 -> raw=0xFFFF written=int64:65535
+write int_gain_neg raw_type=unsigned:16 value=int64:-10 -> raw=0x0005 written=int64:-10
+write int_gain_neg raw_type=unsigned:16 value=int64:10 -> refused
+write int_gain_neg raw_type=signed:16 value=int64:10 -> raw=0xFFFB written=int64:10
+# A UINT64 target with a negative offset: v - offset past 2^63 - 1 is not
+# refused (the review of #185, S2); past 2^64 - 1 it is.
+write uint_offset_neg raw_type=unsigned:64 value=uint64:18446744073709551614 -> raw=0xFFFFFFFFFFFFFFFF written=uint64:18446744073709551614
+write uint_offset_neg raw_type=unsigned:64 value=uint64:18446744073709551615 -> refused
+# binary64, rounded half away from zero: 6553.5 x 10 is 65535; 6553.55 x 10
+# is 65535.5, which rounds to 65536, outside uint16.
+write tenths raw_type=unsigned:16 value=float64:0x40B9998000000000 -> raw=0xFFFF written=float64:0x40B9998000000000
+write tenths raw_type=unsigned:16 value=float64:0x40B9998CCCCCCCCD -> refused
+# -0.5 rounds to -1, outside uint16; -0.4 rounds to 0.
+write float_target raw_type=unsigned:16 value=float64:0xBFE0000000000000 -> refused
+write float_target raw_type=unsigned:16 value=float64:0xBFD999999999999A -> raw=0x0000 written=float64:0x0000000000000000
+# 1e40 is outside float32.
+write float_target raw_type=float:32 value=float64:0x483D6329F1C35CA5 -> refused
+write half_gain raw_type=unsigned:16 value=float64:0x4029000000000000 -> raw=0x0019 written=float64:0x4029000000000000
+# 0.5 - 1 is -0.5, which rounds to -1; 0.5 + 1 is 1.5, which rounds to 2.
+write offset_plus1 raw_type=unsigned:16 value=float64:0x3FE0000000000000 -> refused
+write offset_minus1 raw_type=unsigned:16 value=float64:0x3FE0000000000000 -> raw=0x0002 written=float64:0x3FF0000000000000
 
 # --- Companions (5.5), times (5.8), counters and double points (5.4),
 # --- substitute and keep_last (5.3) ----------------------------------------

@@ -3985,6 +3985,29 @@ Consequences (8a-2c-1):
 - `plan_test.cpp`: the read-now table against `read_now_request` on 2,000 random plans.
 - Mutants of each rule are killed.
 
+**Slice 8a-2c-2: the outputs' fail-safe data, R-22 and the shared scaling vectors** (configuration schemas 7.2, 7.4, 13.3; driver interface contract 0.9, 8.2 check 3, 8.12, 8.13, R-22; the committee's answers to the 8a-2c plan). Review by a person: command handling and fail-safe output behaviour.
+- **Fail-safe data per output** (`OutputFailSafe`, `compile_outputs.cpp`):
+  - the entry of the expanded file's fail-safe table at the output's place in `outputs`, which must name it (CF-641 when the table is missing, short or misnamed);
+  - the actions `on_shutdown`, `on_control_loss` with its `after`, and `on_generation_change`, then `failsafe_retry` and `failsafe_max_refusals`;
+  - each entry checked again against 7.2: words, `release` not on a generation change, `after` from 0 s to 10 min and given for `safe` and `release`, the retry from 1 s to 60 s, the refusals from 1 to 10;
+  - `refresh`, a setpoint's period from 1 s to 1 d;
+  - `safe_state`, required (CF-642 when absent, as CF-710): `off` and `on` for a single and a double, `{ value }` or `{ raw }` for a setpoint, `hold`;
+  - `limits.release`, `{ value }` or `{ raw }`.
+- **Nothing defaults to hold** (the committee): `FailSafeAction::NOT_COMPILED` is every action's state until the compile pairs the output with its entry. An output whose data is not compiled refuses every command under R-22 below, so an output built without the compile (the test tool's, tests') must say `hold` itself (`tests/hold_fail_safe.h`; `scada-drv-test --output` outputs hold in every case, D-150).
+- **The orders of `safe` and `release`** are computed as a request's (`fixed_order`): one of the kind's values (`on_only` refuses off), `write_rules` and `to_raw_value` when the output sends a converted value (`invert` and the raw width included), then `order_choice`; the order is kept in the request's form (`OrderChoice`: the list, and the raw value its VALUE steps carry). `{ raw }` is the pattern as it stands in the target's raw width; a negative pattern is its two's complement in that width (CS 2.3). `limits` (`min`, `max`, `ranges`, `rate`) are not applied: they judge requests, and validation checks the configured values against them.
+- **CF-643**: an action whose order cannot be sent is refused at `safe_state` or at the output: `safe` when the safe state's list is empty (an off on an on-only single), its value does not convert (outside the raw type) or its pattern does not fit the raw width; `release` without `limits.release`, or with one that cannot be sent. A safe state or release that no action uses is not refused, and has no order.
+- **R-22 at check 3** (`commands_held_by_r22`): an output whose `on_shutdown` or `on_generation_change` is not `hold`, or that has a `refresh`, or whose fail-safe data is not compiled, refuses DIRECT, SELECT and OPERATE with REJECTED `NOT_SUPPORTED`, after the control model's check (a CANCEL on a direct output stays WRONG_CONTROL_MODEL). CANCEL keeps its rules (OK `NOTHING_TO_CANCEL` with no selection possible), READ_NOW is not a write and is unaffected. `on_control_loss` alone does not hold commands. R-22's start log is 8a-3's.
+- **`CompiledConfig::partial`** is no longer set: every part of the file is compiled. The driver still runs no file before 8a-3.
+- **The shared scaling vectors** (the committee): validation's `survives_scaling` and the driver's `to_raw_value` run one set of golden vectors, the `write` lines of `libs/scada-driver/tests/golden/driver-vectors.txt`, the file already shared with #105, #106 and the simulators (DI 5.1). The driver's test checks each raw pattern and read-back value; `scada-conf-unit-test` (`ScalingVectors.*`) runs every `write` line of a rule that is a scaling alone and whose value validation can write as text (a binary64 as its shortest fixed decimal), and requires that validation accept exactly the values the driver writes. Lines it cannot run (a bool, a NaN value) are counted, and at least 30 must run. 19 lines were added from validation's own cases: integer division and its overflow, a negative gain, a UINT64 target with a negative offset, half-way rounding, the uint16 and float32 bounds and the sign of an offset.
+- **Memory**: the output-dense tree's check child peaks at 439 MiB (420 MiB before), under the 480 MiB gate; the coil tree is unchanged at 402 MiB, and 487 MiB with the engines.
+- **Waits for #102's configuration schemas 0.13** (PR 245): the compile's health matching bounded by CF-617's limit of 16 rules a point.
+
+Consequences (8a-2c-2):
+- `compile_outputs_test.cpp`: `TheFailSafeDataOfAnOutput` (actions, delay, retry, refusals, an inverted coil's safe order, hold), `TheSafeAndReleaseOrders` (a double's lists, `{ value }`, `{ raw }` and a negative raw, `limits.release`, `refresh`), `AnActionThatCannotBeSentIsRefused` (CF-643, and the same orders unused accepted), `FailSafeKeysTheContractRefusesAreRefusedAgain`, `TheFailSafeTablePairsByName` (each refused entry and the edges accepted).
+- `command_check_test.cpp`: `Check3R22RefusesWritesAndSelectionsOnOutputsItHolds`, `Check3R22LeavesCancelAndReadNow`, `FixedOrder.AConfiguredValueSendsOnlyAListTheOutputHas`.
+- `scada-conf-unit-test`: `ScalingVectors.ValidationAcceptsExactlyWhatTheDriverWrites`.
+- Mutants: 23 of the fail-safe compile, 6 of R-22, 6 of `fixed_order` and `has_list`, and 3 of `survives_scaling` against the shared vectors, each killed by a named test.
+
 ## D-190: The libraries of #102, and scada-tagd never links libscada-conf
 Date: 2026-11-29
 Phase / issue: 2, #102 (P2-05)

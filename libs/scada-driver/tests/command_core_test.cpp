@@ -6,6 +6,7 @@
 
 #include "../src/command_core.h"
 #include "../src/command_link.h"
+#include "hold_fail_safe.h"
 
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
@@ -140,7 +141,8 @@ CompiledConfig make_config(std::size_t capacity, WriteLimits limits) {
                        .kind = OutputKind::SETPOINT,
                        .limits = OutputLimits{.min = float64_value(0.0),
                                               .max = float64_value(100.0)},
-                       .raw_width = 16});
+                       .raw_width = 16,
+                       .fail_safe = test::HOLD_FAIL_SAFE});
     channel.devices.push_back(std::move(device));
     CompiledConfig config;
     config.channels.push_back(std::move(channel));

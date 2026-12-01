@@ -6,6 +6,7 @@
 #include "scada/driver/driver.h"
 #include "../src/tag_writer.h"
 #include "channel_builder.h"
+#include "hold_fail_safe.h"
 #include "scada/common/fd.h"
 #include "scada/common/log.h"
 #include "scada/common/status.h"
@@ -106,8 +107,10 @@ TEST(Driver, ADisabledDeviceAndSaturationLeaveTheStallLimitSane) {
 // `b` with a setpoint whose list has `steps` writes of `units` values.
 CompiledChannel with_list(std::uint8_t steps, std::uint64_t units) {
     CompiledChannel channel = two_devices(SECOND, SECOND);
-    CompiledOutput output{
-        .name = "b.out", .point = 0, .kind = OutputKind::SETPOINT};
+    CompiledOutput output{.name = "b.out",
+                          .point = 0,
+                          .kind = OutputKind::SETPOINT,
+                          .fail_safe = test::HOLD_FAIL_SAFE};
     for (std::uint8_t step = 0; step < steps; ++step) {
         *std::next(output.value.steps.begin(), step) =
             WriteStep{.unit_id = 2, .first = step, .count = units};
@@ -200,7 +203,10 @@ CompiledConfig with_output(OutputKind kind, bool bit, bool encoded) {
     auto binding = std::make_unique<TestPoint>();
     binding->bit = bit;
     point.protocol = std::move(binding);
-    CompiledOutput output{.name = "o", .point = 0, .kind = kind};
+    CompiledOutput output{.name = "o",
+                          .point = 0,
+                          .kind = kind,
+                          .fail_safe = test::HOLD_FAIL_SAFE};
     output.value.size = 1;
     if (encoded) {
         output.on.size = 1;

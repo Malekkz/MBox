@@ -1,4 +1,5 @@
 #include "drv_test_support.h"
+#include "hold_fail_safe.h"
 
 #include "scada/common/log.h"
 #include "scada/common/status.h"
@@ -535,6 +536,9 @@ private:
             return false;
         }
         made.kind = found->second;
+        // The tool's outputs hold in every case and have no refresh (D-150):
+        // they take commands under R-22.
+        made.fail_safe = HOLD_FAIL_SAFE;
         made.on_only =
             made.kind == OutputKind::PULSE || made.kind == OutputKind::TRIGGER;
         made.point = static_cast<std::uint32_t>(device.points.size() - 1);

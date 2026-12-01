@@ -715,13 +715,13 @@ TEST(CompileKeys, ARefusedOutputNeverReachesConfigure) {
         "outputs:\n";
     const Compiled placed = compile_with(
         protocol, yaml +
-                      "  - { name: o, area: a, kind: single, target: d1.p, "
+                      "  - { name: o, area: a, safe_state: hold, kind: single, target: d1.p, "
                       "no_feedback: true }\n");
     EXPECT_TRUE(placed.status.ok()) << joined(placed.errors);
     EXPECT_EQ(protocol.configured(), 1);
     const Compiled refused = compile_with(
         protocol, yaml +
-                      "  - { name: o, area: a, kind: single, target: "
+                      "  - { name: o, area: a, safe_state: hold, kind: single, target: "
                       "d1.none, no_feedback: true }\n");
     EXPECT_TRUE(refused_with(refused, "CF-644")) << joined(refused.errors);
     EXPECT_EQ(protocol.configured(), 1);
@@ -737,7 +737,7 @@ TEST(CompileKeys, AProtocolThatChangesTheOutputsIsRefused) {
         tree("", "",
              "{ name: p, access: rw, storage: volatile, address: "
              "{ table: coil, register: 1 } }") +
-            "outputs:\n  - { name: o, area: a, kind: single, target: d1.p, "
+            "outputs:\n  - { name: o, area: a, safe_state: hold, kind: single, target: d1.p, "
             "no_feedback: true }\n");
     EXPECT_TRUE(refused_with(compiled, "CF-641")) << joined(compiled.errors);
     EXPECT_NE(joined(compiled.errors).find("changed the outputs"),
