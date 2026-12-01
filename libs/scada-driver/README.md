@@ -250,10 +250,16 @@ longest group's period without a restart. When each rule is wrong:
   (CF-113 past it). A local device time takes its zone table from a
   `ZoneSource` the caller gives, so the compile reads no file.
   `device_time: { trust: synced }` is taken as configured: nothing checks
-  that the device's clock is synchronized. The
-  outputs come with slice 8a-2c; until then the result is marked partial
-  and the driver refuses to start on it. The driver calls it from slice
-  8a-3 on.
+  that the device's clock is synchronized. Each output of the file is
+  placed on its target point before the protocol's `configure`, which
+  compiles its lists of writes; after it, its limits (in the target's
+  type), feedback (read back only when on one device of the same channel)
+  and area authority are compiled. The outputs' fail-safe data comes with
+  slice 8a-2c-2; until then the result is marked partial and the driver
+  refuses to start on it. The driver calls it from slice 8a-3 on.
+- A `single` output without `on` and `off` encodings writes its state
+  with the target's `invert` applied and in the target's raw width (CS
+  4.7). An encoding is written as configured.
 - Each named bit of a point (CS 5.4) has its own BOOL tag
   `<device>.<name>`, written with the point's value, its quality, flags
   and time, also when the point has `tag: false`.

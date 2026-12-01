@@ -3945,6 +3945,39 @@ For the review of #242, it also covers:
 
 Mutants of the zone cache, the address points' order, `applies_to`, the device time and each word check are each killed, and so are mutants of each fix for the review of #242.
 
+**Slice 8a-2c-1: the outputs' command data** (configuration schemas 7.1, 7.2, 13.3; driver interface contract 8; the committee's answers to the 8a-2c plan, 2026-12-01). Review by a person: command handling.
+- **A single is written with its target's `invert`** (blocking, found by the committee on main): a `single` output with neither an `on` nor an `off` list sent 1 or 0 in one bit, without the target's `invert` (CS 4.7: applied on read and on write) and in one bit even on a register. Check 4 now converts the state through `write_rules` and `to_raw_value`, as it converts a setpoint's value (`sends_converted_value`): the point's `invert` and its raw width apply. The other write paths were checked: an encoding (`values`, `on` and `off`, `value`, `mask`) is stated per commanded value (CS A.5), so `invert` does not change which list or pattern is sent; a double and a step are INT64, which `invert` does not touch; a setpoint already took `to_raw_value`. **Interim:** a point with both `invert: true` and an encoding writes the encoding as written. The contract does not settle the order, so the question is on #136 (comment 7302758173: refuse the combination, the encoding stands, or invert first).
+- **Placement, before `configure`** (`compile_outputs.cpp`, `place_outputs`): each item of the file's `outputs`, in its order, becomes a `CompiledOutput` of its target's device, with its target point, `kind` (`latch` as `single`), `on_only` (default true for a trigger and a pulse), control model (`sbo`) and `select_timeout` (1 s to 60 s). A target is found by tag name without copying every name: devices by name, and a device's point names, sorted on first use, as views into the compiled names. Each dot of a tag name is tried as the end of the device's name, since a device name may hold dots. The points the framework added for identity checks are no tags. A target that names no point is refused with CF-644; one another output has is refused with CF-641 (CF-703); a missing `kind` or `target` with CF-642. The compile stops before `configure` when anything was refused, so a refused output never reaches it.
+- **The lists of writes** stay the protocol's (D-180). The test protocol now compiles them from the target's address (CS A.5): the converted value at the point's units (none for a bit of a register), `on` and `off` encodings, `values`, and a fixed `value`.
+- **After `configure`** (`compile_outputs`):
+  - the target must be `rw` or `wo` (CF-702), of the kind's type (BOOL for a single, a pulse and a trigger, INT64 for a double and a step, not STRING for a setpoint), and with no `exponent_from` (CF-708); a refusal stands at `target`;
+  - `raw_width` is the point's;
+  - `limits`: `min`, `max` and `ranges` in the target's tag type, compared exactly (PR 193 M1; a UINT64 bound is kept whole); `rate` positive, and refused on a `wo` target (CF-724). `release` is 8a-2c-2's;
+  - `feedback`: a tag, `{ on, off }`, or `{ tag, within, settle }` (`settle` at least 1 ms); `no_feedback` none. The read-back (8.10) needs every feedback tag on one device of this channel. Feedback on another channel, on two devices or on no point of this file gives no read-back, and waits for its own poll. `within` and `feedback_timeout` are `scada-cmd`'s (Q4);
+  - the area authority from the `authority` table (CS 13.3), at the output's place in `outputs` and naming it, or the output is refused.
+- **The protocol changed the outputs**: an output whose place no longer exists after `configure` is refused at the output.
+- **Memory** (Q5): the perf test measures a second worst tree, as many outputs as a valid file holds, each on its own writable coil (28 nodes a pair). The 64 MiB file binds first, at 123,411 outputs: VmPeak 420 MiB in the check child, under the 480 MiB gate. The coil tree stays at VmPeak 401 MiB.
+- **Driver start** (Q5, `build_writes`): building one engine per channel after the compile found that the engine and the command core asked `read_now_request` once per point, each call scanning every request of the device (and, for a chain's last, its group's list): quadratic, about 100 s for the coil tree. `read_now_requests` gives each point's request in one pass, linear in the plan; the engines build in under a second. **Open:** with the engines built, the coil tree's VmPeak is 487 MiB, the engines adding about 140 MiB beside the compiled configuration: above the 480 MiB gate, below 512 MiB. Whether the gate holds at a driver's start, where the check mode builds no engine, is asked of the lead. The perf test measures and reports it, and asserts the check child's peak only.
+- **Recorded for later slices** (the committee's answers to the 8a-2c plan): fail-safe triggers and refreshes will be orders from the command thread, through selections, the rate limiter and D-184's duties; the `on_shutdown` stop budget is sized from the write deadlines; feedback on another channel waits for its own poll.
+- **Still partial**: the fail-safe data (8a-2c-2). `CompiledConfig::partial` stays set.
+
+Consequences (8a-2c-1):
+- `compile_outputs_test.cpp`:
+  - placement;
+  - each kind and its `on_only`;
+  - `sbo` and `select_timeout`;
+  - limits in the target's type, an exact UINT64 bound;
+  - the feedback forms, including on another channel and on two devices;
+  - the second-line refusals;
+  - `rate` on a `wo` target and an `exponent_from` target;
+  - an identity point as a target;
+  - the authority paired by name;
+  - the lists the test protocol compiles.
+- `compile_keys_test.cpp`: `ARefusedOutputNeverReachesConfigure`.
+- `command_check_test.cpp`: the invert and the register width of a single.
+- `plan_test.cpp`: the read-now table against `read_now_request` on 2,000 random plans.
+- Mutants of each rule are killed.
+
 ## D-190: The libraries of #102, and scada-tagd never links libscada-conf
 Date: 2026-11-29
 Phase / issue: 2, #102 (P2-05)
