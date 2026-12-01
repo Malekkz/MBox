@@ -1144,7 +1144,11 @@ sent to the device. Every check runs for every source.
 | 8 | Device state (3.5): `DISABLED`, `MISMATCH`, `DEMOTED`, `REFUSING`, and `INITIALISING` before its identity check has passed (R-12; a `READ_NOW` on a demoted device is a probe instead, 8.14) | Command | REJECTED, `CONFIG_MISMATCH` (disabled, mismatch) or `DEVICE_UNAVAILABLE` (demoted, refusing) |
 | 9 | Write rate limits (8.9) | Command | REJECTED, `RATE_LIMITED` |
 | 10 | The order queue to the worker has room | Command | REJECTED, `BUSY` |
-| 11 | When the worker starts the order: the connection is up; `expiry_mono_ns` checked on the worker's clock right before the first byte (TD 9.2) | Worker | REJECTED, `COMM_FAIL` (nothing sent); EXPIRED |
+| 11 | When the worker starts the order: the connection is up; `expiry_mono_ns` checked on the worker's clock right before the first byte (TD 9.2); for AUTO, check 6 again right before the first byte, never between the steps of a list (R-21) | Worker | REJECTED, `COMM_FAIL` (nothing sent); EXPIRED; NOT_AUTHORISED, `LOCAL_AUTHORITY` (nothing sent) |
+
+**An output whose fail-safe cannot run yet** (R-22, until the slices that
+carry out 8.13 and 8.12): every command to it is refused REJECTED,
+`NOT_SUPPORTED`, with nothing sent (8.13, "Interim").
 
 **Check 5, source against mode** (decision D-92). The mode tag of the
 output (owned by `scada-cmd`; coding 1 AUTO, 2 MANUAL, 3 REMOTE, agreed with
@@ -1514,6 +1518,12 @@ setpoints stop. The framework refreshes them:
   OWNER_DOWN; the generation is the refreshed request's; the driver has not
   restarted; the device is usable. The request tag need not hold the
   refreshed value: after a refused request it holds the refused value.
+- **Check 6 before each AUTO refresh** (R-20, an erratum to match R-16):
+  before the first write of each refresh of an AUTO request, the area's
+  local-panel input is checked as check 6 checks it (the same predicate),
+  never between the steps of a list. When it fails, the refresh ends:
+  `<output>.refresh` reads 2 and the end's record is posted. It does not
+  resume by itself.
 - **A new request for the output, and the refresh:**
 
 | The new request | The refresh afterwards | `<output>.refresh` |
@@ -1561,6 +1571,16 @@ it. Keys: `on_shutdown: hold | safe | release`, `on_control_loss: {
 action, after }`, `on_generation_change: hold | safe` (output keys),
 `failsafe_retry` and `failsafe_max_refusals` (output keys),
 `control_attach_grace` (per process, CS `data_plane.processes`).
+
+**Interim, until the slices that carry out 8.13 and 8.12** (R-22, ruled by
+the product owner on 2026-12-01). The driver loads every tree validation
+accepts and reads every point. An output whose `on_shutdown` or
+`on_generation_change` is not `hold`, or that has a `refresh`, refuses
+every command with REJECTED `NOT_SUPPORTED` and nothing sent; the affected
+outputs are logged once at the start. `on_control_loss` is accepted and
+logged at the start as "not acted on until phase 6" (control lost needs
+`scada-control`). The compile and the check mode do not refuse these trees.
+The rule ends output by output as the behaviour it guards is carried out.
 
 #### 8.13.1 Cases and defaults
 
@@ -2032,6 +2052,7 @@ reference 5.5.
 | Poll period or priority; device timeout, retries, pacing, keep-alive; scaling; markers; `max_age`; read rules | Live | At the next boundary; selections kept |
 | A device's addresses, encoding or identity (a site map that keeps the tag set) | Live, that device | It goes `INITIALISING`; its points NOT_INIT until read; its selections end |
 | An output's encoding, limits, select model, timeout, refresh, rate limits, fail-safe keys | Live, that output | Its selection and refresh end |
+| An output's area authority (`local_blocks_auto`, the panel input or its `active` value; CS 7.1, 13.3) | Live, that output; AUTO only | Only what the new entry would refuse is ended: an AUTO order or refresh that check 6 would refuse under it. Each thread takes the new entry at its own boundary. A new panel input tag is resolved before the swap and fails closed until it reads GOOD (R-23) |
 | A channel's address, port, serial settings | Live, that channel | It reconnects; its selections end |
 | A device or channel enabled or disabled | Live, that device or channel | Disabled: selections end, it disconnects, its points are written BAD with NOT_INIT and `state` 0; enabled: `CONNECTING`. Its tags exist either way |
 | Points, devices or channels added or removed; a tag type changed | Generation change | Section 9 |
@@ -2542,6 +2563,15 @@ A later ruling, on 2026-11-29 (#104, D-182):
 | --- | --- | --- | --- | --- | --- |
 | R-19 | 8.8, annex A | A gateway's 0x0B ("gateway target device failed to respond") on a write | TIMEOUT `NO_RESPONSE`: outcome unknown, not retried, awaits its readback, counts toward demotion, no close; 0x0A stays REJECTED `COMM_FAIL`; reads unchanged | The gateway forwarded the request: the write may have been carried out, and a retry can operate the output twice | REJECTED `COMM_FAIL` ("may retry") for both |
 
+Rulings of 2026-12-01 (#104, the DI 0.9 questions; D-199):
+
+| Id | Section | Question | Ruling | Reason | Not taken |
+| --- | --- | --- | --- | --- | --- |
+| R-20 | 8.12 | A refresh of an AUTO request while the panel is local | Check 6 runs before each AUTO refresh's first write, never between a list's steps; on failure the refresh ends (`<output>.refresh` 2, the end's record posted) and does not resume by itself | An erratum: R-16 refuses AUTO while local, and a refresh is AUTO's write | Refresh on, as the request was accepted |
+| R-21 | 8.2 | An AUTO order queued before the panel went local | Check 6 again right before the first byte, as check 11 checks the expiry, never between a list's steps; on failure NOT_AUTHORISED `LOCAL_AUTHORITY`, nothing sent | Local control wins the moment it is taken | Execute what check 6 passed when it was taken |
+| R-22 | 8.13, 8.12 | Outputs whose fail-safe the driver cannot carry out yet | Load every valid tree and read everything; an output with `on_shutdown` or `on_generation_change` other than `hold`, or with `refresh`, refuses every command (REJECTED `NOT_SUPPORTED`, nothing sent), logged once at start; `on_control_loss` accepted, logged "not acted on until phase 6"; compile and check mode refuse nothing | Never run a configured safety action as `hold`, without refusing trees validation accepts | Refuse such trees at start |
+| R-23 | 12 | A reload that changes an output's area authority | End only what the new entry would refuse; AUTO only; each thread takes the new entry at its own boundary; a new panel input is resolved before the swap and fails closed until GOOD | The smallest change that stays fail closed | End every selection and order of the output |
+
 Shared with CS and recorded there: O-1 (a fail-safe action does not wait
 for its audit record, 8.13.5), O-4 (the real-time tier in phase 2 and the
 reading of the real-time rules for an I/O scan, 2.5), O-7 (literal
@@ -2609,7 +2639,7 @@ match, so these are no longer differences from the reference in force.
 | 0.6 | 2026-11-23 | With configuration schemas 0.6 (#100): an integer target takes no `divide_by` above 1, no decimal `gain` or `offset`, and no `exponent_from` (CS 4.7, CF-517; `divide_by: 1` is integer), so the integer path of 8.4 covers no `scale` and integer `gain` and `offset` only. Migration: none (no implementation yet). |
 | 0.7 | 2026-11-26 | Issue #154 (P2-15, D-145), with tag database contract 1.1 (#151): the header and TD cite 1.1; 5.2 and R-6 no longer wait for 1.1: a driver writes a configured substitute UNCERTAIN with SUBSTITUTED, the flag stays on every write that keeps that value and does not pass to a dependent point through a companion, and row 4 no longer lists SUBSTITUTED; 2.5 no longer names TD 1.1 for the wake-only form of #116. Migration: a consumer that took SUBSTITUTED from a driver as "entered by a person" uses the journal record (TD 1.1 migration note); nothing read the flag from a driver before. A value forced at the device is room only, not built: no protocol carries a value with a mark yet (#136). |
 | 0.8 | 2026-11-29 | Ruling R-19 of the product owner (#104, D-182): a gateway's 0x0B on a write is TIMEOUT `NO_RESPONSE`, not REJECTED `COMM_FAIL`; 0x0A on a write and every gateway answer to a read are unchanged. 2.2 adds the decode kind `TARGET_SILENT` (forwarded, no answer) beside `UNREACHABLE` (not forwarded); 7.4, 8.8 and annex A say so; test 46. Migration: a protocol maps 0x0B (or its own "forwarded, no answer") to `TARGET_SILENT` instead of `UNREACHABLE`; a requester that retried a REJECTED `COMM_FAIL` after a 0x0B now gets TIMEOUT `NO_RESPONSE` and reads the feedback first. No protocol of the project decodes a gateway answer yet (the Modbus drivers are #105 and #106); `libscada-driver` and the test protocol follow in the same slice (#104, PR 214). |
-| 0.9 | 2026-11-30 | With configuration schemas 0.11 (#102, approved by the product owner): 17.1 lists the codes of the framework's compile in the block CS 10.6 reserves, CF-641 (a value out of range or not allowed), CF-642 (a missing key the framework does not default), CF-643 (a fail-safe entry its output cannot carry out) and CF-644 (a reference not on this driver), each placed as validation places it; CF-645 to CF-649 and CW-641 to CW-649 stay reserved (#104, D-199). Migration: none. No key, default, validation code or `config_hash` changes, and no tree validation accepts is refused by them; no driver reads the expanded file before slice 8a-3 of #104. |
+| 0.9 | 2026-11-30 | With configuration schemas 0.11 (#102, approved by the product owner): 17.1 lists the codes of the framework's compile in the block CS 10.6 reserves, CF-641 (a value out of range or not allowed), CF-642 (a missing key the framework does not default), CF-643 (a fail-safe entry its output cannot carry out) and CF-644 (a reference not on this driver), each placed as validation places it; CF-645 to CF-649 and CW-641 to CW-649 stay reserved (#104, D-199). Rulings of the product owner of 2026-12-01 (R-20 to R-23): check 6 before each AUTO refresh's first write, ending the refresh on failure (8.12, an erratum to match R-16); check 6 again for an AUTO order right before its first byte (8.2 check 11); outputs whose fail-safe cannot run yet refuse every command and are logged at start, and no tree is refused for them (8.13, 8.2); a reload that changes an output's area authority ends only what the new entry would refuse (12). Migration: no key, default, validation code or `config_hash` changes, and no tree validation accepts is refused. A requester sees two new refusals: NOT_AUTHORISED `LOCAL_AUTHORITY` for an AUTO order whose panel went local while it was queued, and REJECTED `NOT_SUPPORTED` for a command to an output of R-22 until its fail-safe is carried out. A refreshed AUTO setpoint stops refreshing (`<output>.refresh` 2) when its panel goes local, and an operator writes it again. In `libscada-driver`: R-22's refusal comes with slice 8a-2c-2 of #104 (the outputs' fail-safe data) and its start log with 8a-3 (the load at start); R-21 with a slice of the command path after 8a-2c-2; R-20 with the refresh slice (8.12); R-23 with the reload slice. No driver reads the expanded file before 8a-3. |
 | 0.4 | 2026-11-23 | Third pass of the committee on 0.3. The fail-safe state machine (8.13.1 to 8.13.5): the definition of control lost with its grace (`control_attach_grace`), what ends a condition (a mode change, an accepted request, control back), states and `<output>.failsafe`, a writer restart, which checks of 8.2 a fail-safe write passes, repeats with back-off, refusals and budgets (`failsafe_max_refusals`), the journal; removed outputs and slow writers at a generation change (O-18); tests 37 and 38 row by row. The run of consecutive timeouts as one determinate rule (7.3); a reconnect within `connect_timeout`; `TCP_USER_TIMEOUT` from the loss rule; a broken frame on `tcp` closes; a wrong unit id on `rtu_over_tcp` is dropped. `DecodeResult` with read-side kinds; the transaction id in a per-attempt record; run-time objects in the object table. Check 8 refuses a device before its identity check. Inverse scaling cites CS 7.2. Rulings R-18, O-18 to O-20; consequences of R-11, R-16, R-17. Tests 40 to 43. Migration: none |
 | 0.3 | 2026-11-23 | Delta check of 0.2 by the committee. Consecutive timeouts close a connection only when they span every live unit; a close the driver makes itself keeps tags and states; `rtu_over_tcp` read timeouts do not close; a side-effect read timeout closes (7.3, R-15). Two-stage timeout with a margin of 3.5 characters or 20 ms (7.1). Transaction ids per connection; `EncodeResult`, `FrameState`, `DecodeResult` defined; IEC 104 and DNP3 stated as room (2.2). Outcome-queue admission rule (2.4). Stall rule: waits capped, connect counted (2.6). Run-time state kept across a reload (3.2, 12). Non-finite values BAD with OUT_OF_RANGE; `keep_last` UNCERTAIN and STALE then BAD; health point as CS (5). Command kinds with target types and safe actions; master-timed pulses refused (8.3, O-16). Exact integer conversion (8.4). Local-panel input for `local_blocks_auto` (8.2, R-16). Fail-safe actions repeated until confirmed, `<output>.failsafe`; warning for remote switching outputs left at `hold` (8.13, R-11, O-12). `READ_NOW` as a probe on a demoted device (8.14, R-12). Apply as CS 13; a driver without a channel idles (10). A logger thread writes the journal (11.3). Local I/O: helper channels by bus, AO reserved, `hold` keeps direction, the stop step's scope and what it promises (13). Tests 35 to 39; the #108 composition is CS's. One ruling id across both contracts (18). Migration: none; no code depends on 0.2 |
 | 0.2 | 2026-11-22 | Committee review of 0.1 (C++, SCADA and Linux reviewers). The protocol interface is one request per call, the framework owns the exchange (2.2, D-93). Keys, defaults and codes are CS's; this contract cites them. Real-time tier in phase 2 is `scada-io` only; the `SCADA_RT` check stated as it is; allocation and system-call tests (2.5). Request queues per process and source, as reference 5.1. Watchdog ends the process (2.6). Reload builds aside and swaps (3.2). Raw pattern after byte and word order; non-finite values; exponent and integer arithmetic; counters (5). Side effects on register ranges (6.6). Timeout defined, frame time, serial lines, TCP rules: abortive close on a write timeout, consecutive timeouts, idle close, back-off, literal addresses (7). Command kinds, value conversion, selection on mode change, DIRECT on a selected output, `local_blocks_auto`, demoted devices refused, results retried, rate count at the first byte, refresh setpoint only and visible, one fail-safe table, fail-safe without waiting for audit (8). Process start and stop (10). Logging (11.3). Local I/O (13). Simulators and conformance tests extended; a composition for #108 (14, 15). Replayed events deferred (5.9). Decisions D-82 to D-99. Migration: none; no code depends on 0.1 |
