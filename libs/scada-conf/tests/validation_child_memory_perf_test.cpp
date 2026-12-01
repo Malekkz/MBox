@@ -5,7 +5,9 @@
 // and the child's memory counted together against the gate. Not in a
 // sanitizer build: a data limit is set. Invented names only.
 
+#include "applies_to_tree.h"
 #include "expand_cases.h"
+#include "health_patterns_tree.h"
 #include "peak_memory.h"
 #include "scada/common/fd.h"
 #include "scada/common/result.h"
@@ -32,6 +34,7 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace scada::conf {
 namespace {
@@ -72,6 +75,43 @@ Files most_tags(std::size_t devices) {
          "      - { name: \"b{n}\", address: { table: holding, "
          "register: \"n + 32767\", type: uint16 } }\n"},
         {"drivers/modbus/line1.yaml", channel(list)},
+    };
+}
+
+// The most text: the systems reviewer's tree of PR 250 (D-114's measure).
+// One device of `points` points, each with 36 invalid values and a `high`
+// alarm whose `suppress_when` is an expression of about 4,044 bytes.
+Files most_text(std::size_t points) {
+    constexpr int FIRST_VALUE = 1000;
+    constexpr int VALUES = 36;
+    constexpr std::size_t EXPRESSION_BYTES = 4040;
+    std::string values = "[";
+    for (int i = 0; i < VALUES; ++i) {
+        values += (i == 0 ? "" : ", ") + std::to_string(FIRST_VALUE + i);
+    }
+    values += "]";
+    std::string expression;
+    while (expression.size() < EXPRESSION_BYTES) {
+        expression +=
+            (expression.empty() ? "" : " OR ") + std::string("(1 > 0)");
+    }
+    return {
+        {"system.yaml",
+         std::string(SYSTEM) + "limits: { max_tags: 1000000 }\n"},
+        {"areas.yaml", "areas:\n  ps1: { description: Station }\n"},
+        {"templates/meter_a.yaml",
+         "template: meter_a\nprotocol: modbus\nrepeat:\n"
+         "  - for: { n: \"1.." +
+             std::to_string(points) +
+             "\" }\n"
+             "    points:\n"
+             "      - { name: \"a{n}\", invalid_values: " +
+             values +
+             ", address: { table: holding, register: \"n - 1\", type: "
+             "uint16 }, alarms: [ { type: high, limit: 5, suppress_when: \"" +
+             expression + "\", priority: high, area: ps1 } ] }\n"},
+        {"drivers/modbus/line1.yaml",
+         channel("  - { name: ps1.m1, template: meter_a, unit_id: 1 }\n")},
     };
 }
 
@@ -197,7 +237,7 @@ void record(const Measured& got, std::size_t devices) {
 // the margins D-205 proposes.
 constexpr std::int64_t MAX_TOGETHER_KIB = std::int64_t{1024} * 1024;
 
-TEST(ValidationChildMemory, TheMostTags) {
+TEST(ValidationChildMostTags, IsAccepted) {
     const std::size_t devices = devices_from_environment(MOST_DEVICES);
     const confchild::ChildLimits limits = limits_from_environment();
     const Measured got = measure(most_tags(devices), limits);
@@ -210,13 +250,153 @@ TEST(ValidationChildMemory, TheMostTags) {
 
 // One device more passes the 4,000,000 nodes of the expanded tree: refused
 // with CF-113 within the limits, not killed (CF-1012).
-TEST(ValidationChildMemory, OneDeviceMoreIsRefusedWithinTheLimits) {
+TEST(ValidationChildOneDeviceMore, IsRefusedWithinTheLimits) {
     const Measured got =
         measure(most_tags(MOST_DEVICES + 1), validation_child_limits());
     record(got, MOST_DEVICES + 1);
     EXPECT_FALSE(got.accepted);
     EXPECT_EQ(got.first_error,
               "the expanded tree exceeds its limit of 4000000 nodes");
+}
+
+// The most text: the expanded file passes its 64 MiB and is CF-1016,
+// within the limits (the review of PR 250, item 5).
+TEST(ValidationChildMostText, IsRefusedWithinTheLimits) {
+    constexpr std::size_t POINTS = 62000;
+    const Measured got = measure(most_text(POINTS), limits_from_environment());
+    record(got, POINTS);
+    EXPECT_FALSE(got.accepted);
+    EXPECT_EQ(got.first_error,
+              "process drv-modbus: the expanded configuration has more than "
+              "67108864 bytes, the limit is 67108864");
+    EXPECT_LE(got.child_peak_kib + got.root_peak_kib, MAX_TOGETHER_KIB);
+}
+
+// --- The budgets of the stages, each at its edge (D-114, D-116, D-117,
+// D-120, D-204; the review of PR 250, item 5). Each is the worst tree of its
+// budget that the decisions measured; one tree that met every budget at once
+// is not measured (D-205).
+
+// A result within the limits: the child ended as it should, its verdict
+// given, never CF-1012; root's and the child's peaks within the gate.
+void expect_within_limits(const Measured& got) {
+    EXPECT_FALSE(got.first_error.starts_with("validation could not run"))
+        << got.first_error;
+    EXPECT_LE(got.child_peak_kib + got.root_peak_kib, MAX_TOGETHER_KIB);
+}
+
+// `count` instances of meter_a, each with `more` after its unit id.
+std::string meter_instances(std::size_t count, std::string_view more = {}) {
+    std::string devices;
+    for (std::size_t unit = 1; unit <= count; ++unit) {
+        devices += "  - { name: ps1.m" + std::to_string(unit) +
+                   ", template: meter_a, unit_id: " + std::to_string(unit) +
+                   std::string(more) + " }\n";
+    }
+    return channel(devices);
+}
+
+Files with_system(Files files) {
+    files.emplace("system.yaml",
+                  std::string(SYSTEM) + "limits: { max_tags: 1000000 }\n");
+    files.emplace("areas.yaml", "areas:\n  ps1: { description: Station }\n");
+    return files;
+}
+
+// G1 (D-114): a `when` of 4,096 bytes of additions over 65,536 values, in
+// 30 instances: the expression budget runs out (CF-113).
+TEST(ValidationChildExpressionBudget, IsWithinTheLimits) {
+    constexpr std::size_t VALUES = 65536;
+    constexpr std::size_t INSTANCES = 30;
+    constexpr std::size_t WHEN_BYTES = 4096;
+    constexpr std::string_view TERM = " + 1";
+    constexpr std::string_view END = " > 0";
+    std::string when = "n";
+    while (when.size() + TERM.size() + END.size() <= WHEN_BYTES) {
+        when += TERM;
+    }
+    when += END;
+    const std::string meter =
+        "template: meter_a\nprotocol: modbus\nrepeat:\n  - for: { n: \"1.." +
+        std::to_string(VALUES) + "\" }\n    when: \"" + when +
+        "\"\n    points:\n      - { name: \"p{n}\", address: { table: "
+        "holding, register: 1, type: uint16 } }\n";
+    const Measured got = measure(with_system({{"templates/meter_a.yaml", meter},
+                                              {"drivers/modbus/line1.yaml",
+                                               meter_instances(INSTANCES)}}),
+                                 limits_from_environment());
+    record(got, INSTANCES);
+    expect_within_limits(got);
+}
+
+// The work of written points (D-114): 61 instances of a template of 65,536
+// written points that each keep one (`only`), just under the budget.
+TEST(ValidationChildWrittenPoints, IsWithinTheLimits) {
+    constexpr std::size_t POINTS = 65536;
+    constexpr std::size_t INSTANCES = 61;
+    std::string meter = "template: meter_a\nprotocol: modbus\npoints:\n";
+    for (std::size_t point = 0; point < POINTS; ++point) {
+        meter +=
+            "  - { name: p" + std::to_string(point) +
+            ", address: { table: holding, register: " + std::to_string(point) +
+            ", type: uint16 } }\n";
+    }
+    const Measured got =
+        measure(with_system({{"templates/meter_a.yaml", meter},
+                             {"drivers/modbus/line1.yaml",
+                              meter_instances(INSTANCES, ", only: [p0]")}}),
+                limits_from_environment());
+    record(got, INSTANCES);
+    expect_within_limits(got);
+}
+
+// The run-time patterns (D-117): 45,000 tags and 2,350 patterns that each
+// match every one of them, 9.93e9 of the 1e10 units.
+TEST(ValidationChildRunTimePatterns, IsWithinTheLimits) {
+    constexpr std::size_t TAGS = 45000;
+    constexpr std::size_t PATTERNS = 2350;
+    std::string internal = "tags:\n";
+    for (std::size_t i = 0; i < TAGS; ++i) {
+        internal += "  - { name: r.i" + std::to_string(i) +
+                    ", type: internal, value_type: int64 }\n";
+    }
+    std::string virtuals = "tags:\n";
+    for (std::size_t i = 1; i <= PATTERNS; ++i) {
+        virtuals += "  - { name: u.j" + std::to_string(i) +
+                    R"x(, type: virtual, expr: "count_good(\"r.i)x" +
+                    std::string(i, '*') + R"x(\")" })x" + "\n";
+    }
+    const Measured got = measure(
+        with_system({{"tags/r.yaml", internal}, {"tags/u.yaml", virtuals}}),
+        limits_from_environment());
+    record(got, PATTERNS);
+    expect_within_limits(got);
+}
+
+// The `applies_to` patterns of CF-311 (D-116): the budget runs out.
+TEST(ValidationChildAppliesToPatterns, IsWithinTheLimits) {
+    constexpr std::size_t POINTS = 20000;
+    constexpr std::size_t RULES = 1000;
+    const Measured got = measure(
+        with_system(
+            {{"templates/meter_a.yaml", applies_to_meter(POINTS, RULES)},
+             {"drivers/modbus/line1.yaml", one_device()}}),
+        limits_from_environment());
+    record(got, RULES);
+    expect_within_limits(got);
+}
+
+// The health rules' patterns (D-120, D-204): the budget runs out.
+TEST(ValidationChildHealthPatterns, IsWithinTheLimits) {
+    constexpr std::size_t POINTS = 20000;
+    constexpr std::size_t RULES = 1000;
+    const Measured got = measure(
+        with_system(
+            {{"templates/meter_a.yaml", health_patterns_meter(POINTS, RULES)},
+             {"drivers/modbus/line1.yaml", one_device()}}),
+        limits_from_environment());
+    record(got, RULES);
+    expect_within_limits(got);
 }
 
 }  // namespace

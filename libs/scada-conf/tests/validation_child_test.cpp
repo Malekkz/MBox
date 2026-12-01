@@ -635,33 +635,33 @@ TEST_F(ValidationChild, TheReportComesAfterTheFiles) {
 TEST_F(ValidationChild, AValidationWithoutACommitLeavesNothing) {
     const fs::path parent = out().parent_path() / "private";
     fs::create_directory(parent);
-    std::optional<fs::path> made;
+    std::string made;
     const ChildRunner inner = in_process({});
     const auto watching = [&](const confchild::ChildSpec& spec,
                               const confchild::ChildTarget& target) {
-        // The directory exists while the child runs, root's alone.
+        // The directory exists while the child runs.
         for (const fs::directory_entry& entry :
              fs::directory_iterator(parent)) {
-            made = entry.path();
+            made = entry.path().filename().string();
         }
         return inner(spec, target);
     };
     const Result<ChildValidation> accepted = validate_only(parent, watching);
     ASSERT_TRUE(accepted.ok()) << accepted.status().message();
     EXPECT_TRUE(accepted.value().accepted);
-    ASSERT_TRUE(made.has_value());
-    EXPECT_TRUE(made.value_or(fs::path())
-                    .filename()
-                    .string()
-                    .starts_with("scada-validate-"));
+    EXPECT_TRUE(made.starts_with("scada-validate-")) << made;
     EXPECT_TRUE(fs::is_empty(parent));
     EXPECT_FALSE(fs::exists(out()));
+}
 
-    // Refused, and failed: removed too.
+// Refused, and failed: removed too.
+TEST_F(ValidationChild, ARefusedOrFailedValidationLeavesNothing) {
+    const fs::path parent = out().parent_path() / "private";
+    fs::create_directory(parent);
     Files files = valid_tree();
     files.emplace("notes.txt", "");
     write_tree(files);
-    EXPECT_TRUE(validate_only(parent, inner).ok());
+    EXPECT_TRUE(validate_only(parent, in_process({})).ok());
     EXPECT_TRUE(fs::is_empty(parent));
     const Result<ChildValidation> failed =
         validate_only(parent,

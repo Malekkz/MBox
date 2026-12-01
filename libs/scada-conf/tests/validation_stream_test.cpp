@@ -225,7 +225,7 @@ TEST_F(ValidationStream, EveryBreakOfTheFormIsRefused) {
     const std::string files =
         part(PartKind::TAG_SET, "t") + part(PartKind::NAMES, "n");
     const std::string head = ids + files;
-    const std::string io = part(PartKind::EXPANDED, "", "io");
+    const std::string io_part = part(PartKind::EXPANDED, "", "io");
     const std::vector<std::pair<std::string, std::string>> cases{
         {std::string(END_MARK), "the end mark before the report"},
         {ids + ids, "a part ids out of its place"},
@@ -237,11 +237,11 @@ TEST_F(ValidationStream, EveryBreakOfTheFormIsRefused) {
         {ids + part(PartKind::TAG_SET, "t") + report,
          "a part report out of its place"},
         {head + std::string(END_MARK), "the end mark before the report"},
-        {io, "a part expanded out of its place"},
-        {head + report + io, "a part expanded out of its place"},
-        {head + io + part(PartKind::EXPANDED, "", "drv-modbus"),
+        {io_part, "a part expanded out of its place"},
+        {head + report + io_part, "a part expanded out of its place"},
+        {head + io_part + part(PartKind::EXPANDED, "", "drv-modbus"),
          "a part expanded out of its place"},
-        {head + io + io, "a part expanded out of its place"},
+        {head + io_part + io_part, "a part expanded out of its place"},
         {head + part(PartKind::EXPANDED, "", "../io"),
          "an expanded part of a process that is not one of the unit's: "
          "../io"},

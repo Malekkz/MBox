@@ -241,6 +241,9 @@ Status stream_stage7_files(const TagNames& tags, const ExpandedTree& expanded,
                            const StageSevenHooks& stage7,
                            const ExpandedHeader& header,
                            Validation& validation) {
+    if (!validation.tag_set) {
+        return {StatusCode::INTERNAL, "stage 7 without a tag set"};
+    }
     Result<ExpandedBuilder> builder = ExpandedBuilder::create(
         tags, expanded, checked, validation.tag_set->tag_set.queues, header);
     if (!builder.ok()) {
@@ -249,7 +252,12 @@ Status stream_stage7_files(const TagNames& tags, const ExpandedTree& expanded,
     // Each file once, for its limits; its text goes at once.
     Diagnostics limits;
     for (const std::string& process : builder.value().processes()) {
-        const Result<ExpandedConfig> config = builder.value().build(process);
+        const Result<ExpandedConfig> config =
+            builder.value().build(process, stage7.limits.bytes);
+        if (!config.ok() && text_over_limit(config.status())) {
+            refuse_text(process, stage7.limits, checked, limits);
+            continue;
+        }
         if (!config.ok()) {
             return config.status();
         }
@@ -282,15 +290,16 @@ Status stream_stage7_files(const TagNames& tags, const ExpandedTree& expanded,
         if (!text.ok()) {
             return text.status();
         }
-        if (!text.value()) {
-            return Status(StatusCode::INTERNAL,
-                          "an expanded file passed its limits once only");
+        std::optional<std::string>& written = text.value();
+        if (!written) {
+            return {StatusCode::INTERNAL,
+                    "an expanded file passed its limits once only"};
         }
         const std::span<const std::string> names =
             config.value().tree.document.files();
         if (Status status = stage7.on_file(ExpandedFile{
                 .process = process,
-                .text = std::move(*text.value()),
+                .text = std::move(*written),
                 .files = std::vector<std::string>(names.begin(), names.end())});
             !status.ok()) {
             return status;

@@ -22,6 +22,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace {
@@ -63,16 +64,34 @@ void names(std::string_view text) {
     }
 }
 
-// One directory for the whole run, emptied after each input.
-const fs::path& directory() {
-    static const fs::path MADE = [] {
+// One directory for the whole run, emptied after each input and removed
+// at the end of the run, so that no run leaves anything behind.
+class RunDirectory {
+public:
+    RunDirectory() {
         std::string pattern =
             (fs::temp_directory_path() / "scada-stream-fuzz-XXXXXX").string();
         require(::mkdtemp(pattern.data()) != nullptr,
-                "a property of the readers failed");
-        return fs::path(pattern);
-    }();
-    return MADE;
+                "no temporary directory for the fuzz run");
+        path_ = pattern;
+    }
+    RunDirectory(const RunDirectory&) = delete;
+    RunDirectory& operator=(const RunDirectory&) = delete;
+    RunDirectory(RunDirectory&&) = delete;
+    RunDirectory& operator=(RunDirectory&&) = delete;
+    ~RunDirectory() {
+        std::error_code ignored;
+        fs::remove_all(path_, ignored);
+    }
+    [[nodiscard]] const fs::path& path() const noexcept { return path_; }
+
+private:
+    fs::path path_;
+};
+
+const fs::path& directory() {
+    static const RunDirectory MADE;
+    return MADE.path();
 }
 
 void stream(std::string_view text, std::size_t chunk) {

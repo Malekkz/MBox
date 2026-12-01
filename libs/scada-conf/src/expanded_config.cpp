@@ -462,6 +462,13 @@ public:
         if (!check_header()) {
             return WRITE_REFUSED;
         }
+        // The text is checked against `max_bytes_` before each node, and a
+        // node adds at most a scalar of 64 KiB, escaped: with this room the
+        // buffer is never copied into a larger one on the way to the limit
+        // (the systems review of PR 250, #222 S3), so a file over its limit
+        // holds at most the limit and the margin.
+        constexpr std::size_t MARGIN = std::size_t{1} << 20U;
+        writer_.reserve(std::min(max_bytes_, EXPANDED_MAX_BYTES) + MARGIN);
         writer_.begin_object(true);
         field("format", EXPANDED_FORMAT);
         field("format_version", EXPANDED_FORMAT_VERSION);
@@ -526,6 +533,8 @@ public:
         if (text.value().size() > max_bytes_) {
             return WRITE_TOO_LARGE;
         }
+        // A caller that keeps the text keeps its size, not the room.
+        text.value().shrink_to_fit();
         return text;
     }
 

@@ -6,17 +6,20 @@
 #include "scada/conf/check_output.h"
 #include "scada/conf/config_id.h"
 #include "scada/conf/diagnostic.h"
+#include "scada/conf/expand.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/conf/node.h"
+#include "scada/conf/schema.h"
 #include "scada/conf/tag_set.h"
 #include "scada/conf/tag_set_names.h"
-#include "scada/conf/schema.h"
+#include "scada/conf/tree.h"
 #include "scada/conf/validate.h"
 #include "scada/conf/validation_stream.h"
 #include "scada/confchild/check_user.h"
 #include "scada/confchild/child.h"
 #include "scada/tag/tag_set.h"
 #include "scada/tag/tag_set_json.h"
+#include "tag_set_builder.h"
 #include "validate_internal.h"
 #include "validation_child_internal.h"
 
@@ -33,6 +36,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <new>
@@ -41,6 +45,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -66,8 +71,9 @@ constexpr unsigned DECIMAL = 10;
 
 constexpr std::uint64_t MIB = std::uint64_t{1} << 20U;
 constexpr std::uint64_t KIB = std::uint64_t{1} << 10U;
-// D-205: the largest tree of 1.3 needs 577 to 640 MiB of data on x86-64;
-// twice that. CPU and wall clock: 42.5 s and 53.6 s measured.
+// D-205, for the lead's ruling: the worst tree measured (the most text)
+// needs 897 to 960 MiB of data on x86-64, release; every budget's worst tree
+// takes at most 11.3 s of CPU, their sum about 38 s.
 constexpr std::uint64_t CHILD_DATA_BYTES = 1280 * MIB;
 constexpr std::uint64_t CHILD_CPU_SECONDS = 120;
 constexpr std::uint64_t CHILD_OPEN_FILES = 16;
@@ -164,7 +170,8 @@ Status write_tag_set_parts(const Validation& validation, int out_fd,
     const Result<std::string> names = write_tag_set_names(TagSetNames{
         .config_hash = config_hash, .names = validation.tag_set->names});
     if (!names.ok()) {
-        message = "tag-set-names.json: " + std::string(names.status().message());
+        message =
+            "tag-set-names.json: " + std::string(names.status().message());
         return names.status();
     }
     Status status =
@@ -471,9 +478,34 @@ private:
                        " names a file that is not in the tree";
             }
         }
-        if (const std::optional<NodeId> outputs =
-                document.find(document.root(), "outputs")) {
-            for (const NodeId output : document.items(*outputs)) {
+        if (!targets_are_own(document, process, owner_process, tag_owner)) {
+            return "an output target of its expanded file of " + process +
+                   " is not a tag of that process";
+        }
+        std::string problem = authority_problem(config, process, tag_owner);
+        if (!problem.empty()) {
+            return problem;
+        }
+        const std::span<const std::string> files = document.files();
+        out.push_back(ReceivedExpanded{
+            .process = process,
+            .files = std::vector<std::string>(files.begin(), files.end())});
+        return std::string();
+    }
+
+    // True if every output target of `document` is a tag of an owner of
+    // `process`.
+    [[nodiscard]] static bool targets_are_own(
+        const Document& document, std::string_view process,
+        const std::map<std::string_view, std::string_view>& owner_process,
+        const std::map<std::string_view, std::string_view>& tag_owner) {
+        const std::optional<NodeId> outputs =
+            document.find(document.root(), "outputs");
+        if (!outputs) {
+            return true;
+        }
+        return std::ranges::all_of(
+            document.items(*outputs), [&](const NodeId output) {
                 const std::optional<NodeId> target =
                     document.find(output, "target");
                 const auto owner = target
@@ -482,36 +514,31 @@ private:
                 const auto owned = owner == tag_owner.end()
                                        ? owner_process.end()
                                        : owner_process.find(owner->second);
-                if (owned == owner_process.end() || owned->second != process) {
-                    return "an output target of its expanded file of " +
-                           process + " is not a tag of that process";
-                }
-            }
-        }
+                return owned != owner_process.end() && owned->second == process;
+            });
+    }
+
+    // Why the authority of `config` is wrong, or empty: a panel input that
+    // is no tag, an area with another authority than in an earlier file.
+    std::string authority_problem(
+        const ExpandedConfig& config, std::string_view process,
+        const std::map<std::string_view, std::string_view>& tag_owner) {
         for (const OutputAuthority& authority : config.authority) {
             if (!authority.panel_input.empty() &&
                 !tag_owner.contains(authority.panel_input)) {
-                return "a panel input of its expanded file of " + process +
-                       " is not a tag";
+                return "a panel input of its expanded file of " +
+                       std::string(process) + " is not a tag";
             }
-            const auto [area, added] = areas_.emplace(
-                authority.area,
-                std::array<std::string, 3>{authority.local_blocks_auto,
-                                           authority.panel_input,
-                                           authority.panel_active});
-            if (!added && area->second != std::array<std::string, 3>{
-                                              authority.local_blocks_auto,
-                                              authority.panel_input,
-                                              authority.panel_active}) {
+            const std::array<std::string, 3> values{authority.local_blocks_auto,
+                                                    authority.panel_input,
+                                                    authority.panel_active};
+            const auto [area, added] = areas_.emplace(authority.area, values);
+            if (!added && area->second != values) {
                 return "area " + authority.area +
                        " has another authority in another place";
             }
         }
-        const std::span<const std::string> files = document.files();
-        out.push_back(ReceivedExpanded{
-            .process = process,
-            .files = std::vector<std::string>(files.begin(), files.end())});
-        return std::string();
+        return {};
     }
 
     const ChildValidationSetup* setup_;
@@ -536,6 +563,83 @@ std::vector<std::string> places_of(const TreeDigest& digest,
         }
     }
     return {places.begin(), places.end()};
+}
+
+// What root has of a child that ended, for `judge`.
+struct ChildRun {
+    const confchild::ChildOutcome* ended = nullptr;
+    const confchild::ChildLimits* limits = nullptr;
+    const StreamReceiver* receiver = nullptr;
+    const std::vector<std::string>* places = nullptr;
+    const Report* root_report = nullptr;
+    const TreeDigest* digest = nullptr;
+    const std::map<std::string, std::uint32_t, std::less<>>* uids = nullptr;
+};
+
+// Why the child's end or stream is refused before its files are read, or
+// empty (13.1; the review of 102c-5, S1 and S4).
+std::string end_problem(const ChildRun& run) {
+    const confchild::ChildOutcome& ended = *run.ended;
+    if (ended.ending == confchild::Ending::OUTPUT_REFUSED) {
+        return "its output was refused: " + run.receiver->refusal();
+    }
+    if (ended.ending != confchild::Ending::EXITED ||
+        (ended.code != 0 && ended.code != 1)) {
+        // As a check child's (13.1): where to look next.
+        const bool started = ended.ending != confchild::Ending::NOT_STARTED;
+        return confchild::describe(ended, *run.limits) +
+               std::string(started ? SEE_LOG : std::string_view());
+    }
+    if (!run.receiver->complete()) {
+        return "its output ended before its end mark";
+    }
+    const ReceivedStream& received = run.receiver->received();
+    if (ended.code == 1 && (received.has_ids || received.has_tag_set ||
+                            received.has_names || !received.expanded.empty())) {
+        return "its stream carries files for a refused tree";
+    }
+    return {};
+}
+
+// The result of a child that ended: refused, could not run, or accepted
+// once every check of root's passed.
+Result<ChildValidation> judge(const ChildValidationSetup& setup,
+                              const ChildRun& run) {
+    if (const std::string problem = end_problem(run); !problem.empty()) {
+        return could_not_run(problem);
+    }
+    const int code = run.ended->code;
+    const ReceivedStream& received = run.receiver->received();
+    ReportParse report =
+        parse_validation_report(received.report, code, *run.places);
+    if (!report.ok) {
+        return could_not_run("its report was refused: " + report.reason);
+    }
+    // Root's own stage 1 refuses what it found, whatever the child says
+    // (the review of 102c-5, S1).
+    if (code == 0 && run.root_report->error_count > 0) {
+        return could_not_run("it accepted a tree whose stage 1 root refuses: " +
+                             format(run.root_report->errors.front()));
+    }
+    ChildValidation result;
+    result.config_id = hex_text(run.digest->config_id);
+    if (code == 1) {
+        result.report = std::move(report.report);
+        return result;
+    }
+    CrossCheck check(setup, *run.uids, received, result.config_id,
+                     run.digest->files);
+    const Result<std::string> problem = check.run(result.expanded);
+    if (!problem.ok()) {
+        return problem.status();
+    }
+    if (!problem.value().empty()) {
+        return could_not_run(problem.value());
+    }
+    result.report = std::move(report.report);
+    result.config_hash = received.config_hash;
+    result.accepted = true;
+    return result;
 }
 
 }  // namespace
@@ -573,18 +677,18 @@ ChildExit validation_child_main(std::span<const std::string> arguments,
             files_sent = true;
             return write_tag_set_parts(accepted, out_fd, message);
         };
-        stage7.on_file = [&](ExpandedFile&& file) {
-            const Status status = write_part(out_fd, PartKind::EXPANDED,
-                                             file.process, file.text);
+        stage7.on_file = [&](const ExpandedFile& file) {
+            const Status status =
+                write_part(out_fd, PartKind::EXPANDED, file.process, file.text);
             if (!status.ok()) {
                 message = std::string(status.message());
             }
             return status;
         };
         const Result<Validation> validation = validate_and_expand_with(
-            TreeSource{.path = nullptr, .dir = tree_fd},
-            Users::on_unit(lookup), ScanLimits{}, ExpandLimits{},
-            SchemaSet::builtin(), StageSixHooks{}, stage7);
+            TreeSource{.path = nullptr, .dir = tree_fd}, Users::on_unit(lookup),
+            ScanLimits{}, ExpandLimits{}, SchemaSet::builtin(), StageSixHooks{},
+            stage7);
         if (!validation.ok()) {
             return {.status = 2,
                     .message = message.empty()
@@ -596,9 +700,9 @@ ChildExit validation_child_main(std::span<const std::string> arguments,
             return {.status = 2,
                     .message = "the tree was accepted without its files"};
         }
-        Status status = write_part(
-            out_fd, PartKind::REPORT, {},
-            validation_report_lines(validation.value().report));
+        Status status =
+            write_part(out_fd, PartKind::REPORT, {},
+                       validation_report_lines(validation.value().report));
         if (status.ok()) {
             status = write_all(out_fd, END_MARK);
         }
@@ -632,6 +736,28 @@ Result<ChildValidation> validate_in_child(const ChildValidationSetup& setup) {
                                   });
 }
 
+namespace {
+
+// A directory removed with what it holds when this goes; remove_all follows
+// no link.
+class RemovedTree {
+public:
+    explicit RemovedTree(std::filesystem::path path) : path_(std::move(path)) {}
+    RemovedTree(const RemovedTree&) = delete;
+    RemovedTree& operator=(const RemovedTree&) = delete;
+    RemovedTree(RemovedTree&&) = delete;
+    RemovedTree& operator=(RemovedTree&&) = delete;
+    ~RemovedTree() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path_, ignored);
+    }
+
+private:
+    std::filesystem::path path_;
+};
+
+}  // namespace
+
 Result<ChildValidation> validate_only_in_child(
     const ChildValidationSetup& setup, const std::filesystem::path& parent) {
     return validate_only_in_child_with(
@@ -652,18 +778,7 @@ Result<ChildValidation> validate_only_in_child_with(
     }
     // Removed with what it holds however this returns; it holds only the
     // files of the stream, and remove_all follows no link.
-    struct Remove {
-        explicit Remove(std::filesystem::path made) : path(std::move(made)) {}
-        Remove(const Remove&) = delete;
-        Remove& operator=(const Remove&) = delete;
-        Remove(Remove&&) = delete;
-        Remove& operator=(Remove&&) = delete;
-        ~Remove() {
-            std::error_code ignored;
-            std::filesystem::remove_all(path, ignored);
-        }
-        std::filesystem::path path;
-    } const remove(made);
+    const RemovedTree remove(made);
     constexpr int FLAGS = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
     const Fd dir(::open(made.c_str(), FLAGS));
@@ -753,67 +868,19 @@ Result<ChildValidation> validate_in_child_with(
         if (!receiver.failure().ok()) {
             return receiver.failure();
         }
-        const confchild::ChildOutcome& ended = outcome.value();
-        // Its standard error, made safe to log, goes with every result.
-        const auto with_errors = [&ended](ChildValidation result) {
-            result.errors = ended.errors;
-            return result;
-        };
-        const bool started = ended.ending != confchild::Ending::NOT_STARTED;
-        if (ended.ending == confchild::Ending::OUTPUT_REFUSED) {
-            return with_errors(could_not_run("its output was refused: " +
-                                             receiver.refusal()));
+        const ChildRun run_of{.ended = &outcome.value(),
+                              .limits = &spec.limits,
+                              .receiver = &receiver,
+                              .places = &places,
+                              .root_report = &root_report,
+                              .digest = &digest.value(),
+                              .uids = &uids};
+        Result<ChildValidation> judged = judge(setup, run_of);
+        if (judged.ok()) {
+            // Its standard error, made safe to log, goes with every result.
+            judged.value().errors = outcome.value().errors;
         }
-        if (ended.ending != confchild::Ending::EXITED ||
-            (ended.code != 0 && ended.code != 1)) {
-            // As a check child's (13.1): where to look next.
-            return with_errors(could_not_run(
-                confchild::describe(ended, spec.limits) +
-                std::string(started ? SEE_LOG : std::string_view())));
-        }
-        if (!receiver.complete()) {
-            return with_errors(
-                could_not_run("its output ended before its end mark"));
-        }
-        const ReceivedStream& received = receiver.received();
-        if (ended.code == 1 &&
-            (received.has_ids || received.has_tag_set || received.has_names ||
-             !received.expanded.empty())) {
-            return with_errors(
-                could_not_run("its stream carries files for a refused tree"));
-        }
-        ReportParse report =
-            parse_validation_report(received.report, ended.code, places);
-        if (!report.ok) {
-            return with_errors(
-                could_not_run("its report was refused: " + report.reason));
-        }
-        // Root's own stage 1 refuses what it found, whatever the child says
-        // (the review of 102c-5, S1).
-        if (ended.code == 0 && root_report.error_count > 0) {
-            return with_errors(could_not_run(
-                "it accepted a tree whose stage 1 root refuses: " +
-                format(root_report.errors.front())));
-        }
-        ChildValidation result;
-        result.config_id = hex_text(digest.value().config_id);
-        if (ended.code == 1) {
-            result.report = std::move(report.report);
-            return with_errors(std::move(result));
-        }
-        CrossCheck check(setup, uids, received, result.config_id,
-                         digest.value().files);
-        const Result<std::string> problem = check.run(result.expanded);
-        if (!problem.ok()) {
-            return problem.status();
-        }
-        if (!problem.value().empty()) {
-            return with_errors(could_not_run(problem.value()));
-        }
-        result.report = std::move(report.report);
-        result.config_hash = received.config_hash;
-        result.accepted = true;
-        return with_errors(std::move(result));
+        return judged;
     } catch (const std::bad_alloc&) {
         return Status(StatusCode::RESOURCE_EXHAUSTED, "no memory");
     }

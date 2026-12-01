@@ -170,7 +170,7 @@ TEST_F(ValidationChildProcess, AChildPastItsWallClockIsCF1012) {
     ASSERT_EQ(result.value().report.errors.size(), 1U);
     EXPECT_EQ(result.value().report.errors.front().message,
               "validation could not run: it ran past its wall-clock limit of "
-              "0 s");
+              "0 s; its standard error is in the log");
 }
 
 }  // namespace

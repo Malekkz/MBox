@@ -256,19 +256,19 @@ bool StreamReceiver::start_part(PartKind kind, std::string_view name,
     bool in_place = false;
     switch (kind) {
         case PartKind::REPORT:
-            in_place = !seen_report_ &&
-                       (!received_.has_ids || received_.has_names);
+            in_place =
+                !seen_report_ && (!received_.has_ids || received_.has_names);
             break;
         case PartKind::IDS:
             in_place = !seen_report_ && !received_.has_ids;
             break;
         case PartKind::TAG_SET:
-            in_place = !seen_report_ && received_.has_ids &&
-                       !received_.has_tag_set;
+            in_place =
+                !seen_report_ && received_.has_ids && !received_.has_tag_set;
             break;
         case PartKind::NAMES:
-            in_place = !seen_report_ && received_.has_tag_set &&
-                       !received_.has_names;
+            in_place =
+                !seen_report_ && received_.has_tag_set && !received_.has_names;
             break;
         case PartKind::EXPANDED:
             in_place = !seen_report_ && received_.has_names &&

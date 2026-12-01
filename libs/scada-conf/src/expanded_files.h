@@ -13,6 +13,7 @@
 #include "tag_names.h"
 
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -86,8 +87,12 @@ public:
         return processes_;
     }
     // The configuration of `process`, one of `processes()`; as
-    // build_expanded_configs gives it.
-    [[nodiscard]] Result<ExpandedConfig> build(std::string_view process) const;
+    // build_expanded_configs gives it. When the text of its scalars alone
+    // passes `max_text`, nothing is copied and the status is one that
+    // `text_over_limit` recognises: its file would pass the limit.
+    [[nodiscard]] Result<ExpandedConfig> build(
+        std::string_view process,
+        std::size_t max_text = std::numeric_limits<std::size_t>::max()) const;
 
 private:
     struct Shared;
@@ -96,6 +101,14 @@ private:
     std::shared_ptr<const Shared> shared_;
     std::vector<std::string> processes_;
 };
+
+// True if `status` is ExpandedBuilder::build's for a text over its limit.
+[[nodiscard]] bool text_over_limit(const Status& status) noexcept;
+
+// CF-1016 for a file of `process` over `limits.bytes`, as the writer gives
+// it.
+void refuse_text(std::string_view process, const ExpandedFileLimits& limits,
+                 std::span<const CheckedFile> files, Diagnostics& diagnostics);
 
 // Writes `config` and checks it against `limits`, as write_expanded_files
 // does for each: the text, or nothing with CF-1016 in `diagnostics`.

@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <span>
@@ -50,6 +51,39 @@ struct Output {
     NodeId node = 0;
     FailSafeActions fail_safe;
 };
+
+// What a copy adds to a Document, for DocumentBuilder::reserve.
+struct CopySize {
+    std::size_t nodes = 0;
+    std::size_t text = 0;
+    std::size_t items = 0;
+    std::size_t entries = 0;
+};
+
+// Adds the subtree at `node` of `document` to `size`.
+// NOLINTNEXTLINE(misc-no-recursion): bounded by the depth of a validated tree, 12 levels (D-192)
+void measure_subtree(const Document& document, NodeId node, CopySize& size) {
+    ++size.nodes;
+    switch (document.kind(node)) {
+        case NodeKind::SCALAR:
+            size.text += document.text(node).size();
+            return;
+        case NodeKind::MAP:
+            for (const Entry& entry : document.entries(node)) {
+                ++size.entries;
+                ++size.nodes;
+                size.text += document.text(entry.key).size();
+                measure_subtree(document, entry.value, size);
+            }
+            return;
+        case NodeKind::SEQUENCE:
+            for (const NodeId item : document.items(node)) {
+                ++size.items;
+                measure_subtree(document, item, size);
+            }
+            return;
+    }
+}
 
 // Copies nodes of the tree's Documents into one new Document, keeping each
 // node's text, style, type, position (its file renumbered) and instance
@@ -150,6 +184,16 @@ public:
 
     [[nodiscard]] bool end_map() { return builder_.end_map().ok(); }
     [[nodiscard]] bool end_sequence() { return builder_.end_sequence().ok(); }
+
+    // Room for a copy of `size`, so that its arrays are never copied into
+    // larger ones as they grow: doubling held up to twice the copy while it
+    // was made (the systems review of PR 250).
+    [[nodiscard]] bool reserve(const CopySize& size) {
+        types_.reserve(size.nodes);
+        instance_of_.reserve(size.nodes);
+        return builder_.reserve(size.nodes, size.text, size.items, size.entries)
+            .ok();
+    }
 
     // The tree of the copy, once every collection is ended.
     [[nodiscard]] std::optional<ExpandedTree> finish() {
@@ -582,23 +626,83 @@ void named_enums(const Document& document, NodeId device,
     return copier.end_sequence() ? Status() : COPY_FAILED;
 }
 
+// What the copy of `protocol`'s configuration will hold, measured first:
+// the root, the protocol's channels (in `channels`), the process's outputs
+// and the enumeration tables they name, and the keys and sequences that hold
+// them. Nothing for a channel whose enumerations cannot be found.
+std::optional<CopySize> measure_copy(const Document& document, NodeId channels,
+                                     std::string_view protocol,
+                                     std::span<const Output> outputs,
+                                     const ProcessParts& parts) {
+    // The frame (the root, `channels`, `outputs`, `enums` and their keys)
+    // with room to spare: one byte short, and the text would be copied into
+    // a buffer twice its size at the very end.
+    constexpr std::size_t FRAME_NODES = 16;
+    constexpr std::size_t FRAME_TEXT = 256;
+    constexpr std::size_t FRAME_ENTRIES = 8;
+    CopySize size{.nodes = FRAME_NODES,
+                  .text = FRAME_TEXT,
+                  .items = 0,
+                  .entries = FRAME_ENTRIES};
+    const Reader reader(document);
+    std::set<std::string, std::less<>> named;
+    for (const NodeId channel : document.items(channels)) {
+        if (reader.text_of(channel, "protocol") == protocol) {
+            ++size.items;
+            measure_subtree(document, channel, size);
+            if (!process_enums(document, channel, *parts.enums, named)) {
+                return std::nullopt;
+            }
+        }
+    }
+    for (const Output& output : outputs) {
+        ++size.items;
+        measure_subtree(*output.file->document, output.node, size);
+    }
+    for (const std::string& name : named) {
+        const EnumTable& table = parts.enums->find(name)->second;
+        ++size.entries;
+        measure_subtree(*table.file->document, table.table.value, size);
+    }
+    return size;
+}
+
+// TEXT_OVER_LIMIT from build_one: the scalars to copy hold more text than
+// `max_text`, so the file, which writes each, is over its limit.
+constexpr Status TEXT_OVER_LIMIT{StatusCode::OUT_OF_RANGE,
+                                 "the expanded configuration's text is over "
+                                 "its limit"};
+
 Result<ExpandedConfig> build_one(const ExpandedTree& tree,
                                  std::string_view protocol,
                                  std::span<const Output> outputs,
                                  const ProcessParts& parts,
-                                 const ExpandedHeader& header) {
+                                 const ExpandedHeader& header,
+                                 std::size_t max_text) {
     const Document& document = tree.document;
     const std::optional<Entry> channels = root_entry(document, "channels");
     if (!channels) {
         return COPY_FAILED;
     }
+    const Reader reader(document);
+    const std::optional<CopySize> size =
+        measure_copy(document, channels->value, protocol, outputs, parts);
+    if (!size) {
+        return COPY_FAILED;
+    }
+    // The written file holds the text of every scalar at least once (13.3,
+    // D-192: an escape only lengthens it), so this much text is over the
+    // limit before anything is copied (the systems review of PR 250).
+    if (size->text > max_text) {
+        return TEXT_OVER_LIMIT;
+    }
     Copier copier(tree);
-    if (!copier.begin_map(document, document.root()) ||
+    if (!copier.reserve(*size) ||
+        !copier.begin_map(document, document.root()) ||
         !copier.copy_key(document, tree.types, channels->key, false) ||
         !copier.begin_sequence(document, channels->value)) {
         return COPY_FAILED;
     }
-    const Reader reader(document);
     std::set<std::string, std::less<>> enums;
     for (const NodeId channel : document.items(channels->value)) {
         if (reader.text_of(channel, "protocol") == protocol &&
@@ -790,7 +894,8 @@ Result<ExpandedBuilder> ExpandedBuilder::create(
     return ExpandedBuilder(std::move(shared));
 }
 
-Result<ExpandedConfig> ExpandedBuilder::build(std::string_view process) const {
+Result<ExpandedConfig> ExpandedBuilder::build(std::string_view process,
+                                              std::size_t max_text) const {
     const auto protocol = shared_->protocol_of.find(process);
     if (protocol == shared_->protocol_of.end()) {
         return Status(StatusCode::INTERNAL, "no such process to expand");
@@ -805,7 +910,7 @@ Result<ExpandedConfig> ExpandedBuilder::build(std::string_view process) const {
             ? std::span<const Output>()
             : std::span<const Output>(found->second);
     return build_one(*shared_->tree, protocol->second, own, parts,
-                     *shared_->header);
+                     *shared_->header, max_text);
 }
 
 Result<std::vector<ExpandedConfig>> build_expanded_configs(
@@ -828,6 +933,21 @@ Result<std::vector<ExpandedConfig>> build_expanded_configs(
         out.push_back(std::move(config).value());
     }
     return out;
+}
+
+bool text_over_limit(const Status& status) noexcept {
+    return status.code() == TEXT_OVER_LIMIT.code() &&
+           status.message() == TEXT_OVER_LIMIT.message();
+}
+
+void refuse_text(std::string_view process, const ExpandedFileLimits& limits,
+                 std::span<const CheckedFile> files, Diagnostics& diagnostics) {
+    diagnostics.error(CF_EXPANDED_LIMIT, system_location(files),
+                      "process " + std::string(process) +
+                          ": the expanded configuration has more than " +
+                          std::to_string(limits.bytes) +
+                          " bytes, the limit is " +
+                          std::to_string(limits.bytes));
 }
 
 Result<std::optional<std::string>> write_expanded_file(
@@ -894,9 +1014,9 @@ Result<std::vector<ExpandedText>> write_expanded_files(
         if (!text.ok()) {
             return text.status();
         }
-        if (text.value()) {
+        if (std::optional<std::string>& written = text.value(); written) {
             out.push_back(ExpandedText{.process = config.process,
-                                       .text = std::move(*text.value())});
+                                       .text = std::move(*written)});
         }
     }
     return out;

@@ -238,13 +238,26 @@ if(SCADA_SANITIZER STREQUAL "")
     PROPERTIES RESOURCE_LOCK scada-check-user)
 
   # The child's limits on the largest trees of 1.3, measured (Q4, D-205).
+  # One process per tree: a peak is the whole process's (ru_maxrss).
+  set(validation_child_trees ValidationChildMostTags
+    ValidationChildOneDeviceMore ValidationChildMostText
+    ValidationChildExpressionBudget ValidationChildWrittenPoints
+    ValidationChildRunTimePatterns ValidationChildAppliesToPatterns
+    ValidationChildHealthPatterns)
   scada_add_test(scada-conf-validation-child-memory-perf-test KIND perf
     SOURCES validation_child_memory_perf_test.cpp
     DEPENDS scada::conf scada::test-support
-    ENVIRONMENT "SCADA_CONF_EXECUTABLE=$<TARGET_FILE:scada-conf>")
+    ENVIRONMENT "SCADA_CONF_EXECUTABLE=$<TARGET_FILE:scada-conf>"
+    SUITES ${validation_child_trees})
   target_include_directories(scada-conf-validation-child-memory-perf-test
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
   add_dependencies(scada-conf-validation-child-memory-perf-test scada-conf)
-  set_tests_properties(scada-conf-validation-child-memory-perf-test
+  set(validation_child_memory_tests
+    scada-conf-validation-child-memory-perf-test.others)
+  foreach(tree IN LISTS validation_child_trees)
+    list(APPEND validation_child_memory_tests
+      scada-conf-validation-child-memory-perf-test.${tree})
+  endforeach()
+  set_tests_properties(${validation_child_memory_tests}
     PROPERTIES RESOURCE_LOCK scada-check-user)
 endif()
