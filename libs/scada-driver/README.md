@@ -250,7 +250,13 @@ longest group's period without a restart. When each rule is wrong:
   per device and against the names with its literal prefix, within
   validation's matching budget (CF-113 past it). At most 16 health rules
   apply to one point (CF-617): past that the device is refused before any
-  rule is placed. A local device time takes its zone table from a
+  rule is placed. Every point a rule names counts toward the 16, the
+  write-only points and the health points included, as validation counts
+  them, although a health point takes no rule. A rule without
+  `applies_to` is refused, never read as `all`. Each device holds its
+  health rules once, and each point a view of its own uses of them
+  (`PointHealth`, 16 bytes; a use 4 bytes), so 16 rules on every point of
+  the worst valid tree stay within the check mode's memory. A local device time takes its zone table from a
   `ZoneSource` the caller gives, so the compile reads no file.
   `device_time: { trust: synced }` is taken as configured: nothing checks
   that the device's clock is synchronized. Each output of the file is

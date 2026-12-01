@@ -4024,10 +4024,28 @@ Consequences (8a-2c-2):
 - **Removed as redundant**: a separate skip of a pattern repeated within one rule (the memo already makes it free; a mutant removing it survived every budget test), and clearing the memo per device (the compiler is built per device).
 - **CF-644 for a pattern that matches no point** comes from the match itself: a pattern whose literal prefix no name has compares nothing and spends no budget. A pattern skipped because its rule already has every point, or after CF-617, is not checked: validation's CF-311 checks it.
 - `CompileRules.HealthPatternsShareValidationsBudget` now counts the work of `fan` alone for `f*` (`status` has not the prefix).
+- **A rule without `applies_to` is refused** (CF-642), never taken as `all`: the template schema requires the key (4.9), so this is a second line, and a default the contract does not give would widen a rule silently.
+- **Each rule once per device** (the review of PR 248, systems: a copy of each rule per point, about 96 bytes, ran the check child of the coil tree with 16 `all` rules a device out of memory):
+  - `CompiledDevice::health` holds a `HealthTable`: the device's rules once each, and one block of uses, point after point and on each point in the order of the rules. Behind a `unique_ptr`, so that the points' view survives a move of the device.
+  - A use (`HealthUse`) is 4 bytes: the rule's index (24 bits; a device has fewer rules than the tree's 4,000,000 nodes, a `static_assert`) and the companion slot of its health point (8 bits).
+  - A point holds `PointHealth`, 16 bytes: the table, the first use and the count (at most 16). It replaces the per-point vector of rules, so every point is 8 bytes smaller than before this slice.
+  - The compile counts each point's uses first, then fills the block, then adds each point's missing health points to its companions with one allocation.
+  - `validate_point_rules` checks that the view lies in its table, that each rule index is in the table and each slot in `companions`; the run time (`health_mark`) checks the same and fails closed. Those run-time checks are behind validation's and cannot be reached through `Point` (mutants of them survive, as for #181's checked indexes).
+- **Memory** (`scada-driver-compile-memory-perf-test`, perf preset, x86-64, VmPeak):
+
+  | Tree | Check child (gate 480 MiB) | Driver start with the engines (gate 560 MiB) |
+  |---|---|---|
+  | Coil tree | 398.2 MiB | 483.9 MiB |
+  | Health tree: the coil tree with 16 `all` rules a device, each on its own health point, so every other point holds 16 rules and 16 companions | 457.3 MiB (501.5 MiB with a list of uses per point) | 468.9 MiB |
+  | Output-dense tree | 437.7 MiB | 437.7 MiB |
+
+  The health tree's 59 MiB over the coil tree are its points' 16 companions (64 bytes and an allocation a point; `companions` is the processing's, unchanged) and 16 uses (64 bytes a point, in the device's block).
 
 Consequences (health limit):
 - `compile_health_limit_test.cpp`: 16 rules (8 `all`, 4 names, 4 patterns) pass and a 17th is refused at its `applies_to`; a point named many times by one rule counts once; the refusal names the point that goes over, not one at exactly 16; 20 `all` rules are one refusal; a write-only point and a health point count; with budgets of one pass, 2,000 copies of a pattern, 2,000 patterns after `*`, one pattern in 16 rules; `a*` over 3 `a` points and 200 others costs three names; no pattern is matched after the refusal, even with no budget; the memo belongs to one device.
 - Mutants of the count, the limit, the point named, `all`, the memo, the stop when full, the placement through the sorted table, the name's place and the refusal, each killed by a named test.
+- `compile_health_differential_test.cpp`: 300 random devices from a fixed seed (2 to 12 points, 1 to 24 rules of `all`, names, patterns made from names and patterns that match nothing), each written as a template for `validate_and_expand` and as the expanded file for the compile. Both must accept, or both refuse, and on CF-617 name the same point at the same rule; the one difference allowed is CF-311 for a pattern the compile skips because its rule already holds every point. About 2.7 s. The seed gives 97 accepted, 64 with CF-617 and 57 skipped patterns; mutants of the limit, the point named, `all`'s count, the order of the names and the stop when full each fail it.
+- `CompileRules.EachPointViewsItsOwnHealthUses`, `PointRules.HealthUsesViewTheirPartOfTheTable`, `SampleProcessing.AHealthRuleReadsItsOwnCompanion` and the refused views (outside the table, no table, a rule the table lacks): mutants of the view's first use, the slot, the rule index, the count and the bounds each killed. The sort of a rule's targets was removed: with the uses placed point by point it changed nothing (a surviving mutant).
 
 ## D-190: The libraries of #102, and scada-tagd never links libscada-conf
 Date: 2026-11-29

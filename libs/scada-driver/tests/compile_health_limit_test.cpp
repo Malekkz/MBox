@@ -112,8 +112,8 @@ TEST(CompileHealthLimit, SixteenRulesOnAPointAndTheSeventeenthIsRefused) {
     const std::string points = points_of({"a1", "a2", "b1"});
     const Compiled sixteen = compile_yaml(one_device(points, health(rules)));
     ASSERT_TRUE(sixteen.status.ok()) << joined(sixteen.errors);
-    EXPECT_EQ(point_named(sixteen, "a1").rules.health.size(), LIMIT);
-    EXPECT_EQ(point_named(sixteen, "b1").rules.health.size(), ALL_RULES);
+    EXPECT_EQ(point_named(sixteen, "a1").rules.health.count, LIMIT);
+    EXPECT_EQ(point_named(sixteen, "b1").rules.health.count, ALL_RULES);
     rules.emplace_back("[\"a?\"]");
     EXPECT_TRUE(
         refused_617(compile_yaml(one_device(points, health(rules))), "a1"));
@@ -125,8 +125,8 @@ TEST(CompileHealthLimit, APointNamedManyTimesByOneRuleCountsOnce) {
         one_device(points_of({"a1", "a2"}),
                    health(repeated(R"([a1, a1, "a*", "a?", "a1*"])", LIMIT))));
     ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
-    EXPECT_EQ(point_named(compiled, "a1").rules.health.size(), LIMIT);
-    EXPECT_EQ(point_named(compiled, "a2").rules.health.size(), LIMIT);
+    EXPECT_EQ(point_named(compiled, "a1").rules.health.count, LIMIT);
+    EXPECT_EQ(point_named(compiled, "a2").rules.health.count, LIMIT);
 }
 
 // The refusal names the first point that goes over, not one that has
@@ -200,7 +200,7 @@ TEST(CompileHealthLimit, OnePatternInManyRulesCostsOnePass) {
                                 health(repeated("[\"a*\"]", LIMIT))),
                      nullptr, one_pass("a*", {"h", "a1", "a2", "b1"}));
     ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
-    EXPECT_EQ(point_named(compiled, "a2").rules.health.size(), LIMIT);
+    EXPECT_EQ(point_named(compiled, "a2").rules.health.count, LIMIT);
 }
 
 // Only the names with the pattern's literal prefix are compared: `a*` on
@@ -218,8 +218,8 @@ TEST(CompileHealthLimit, OnlyNamesWithThePrefixAreCompared) {
     const Compiled compiled = compile_yaml(
         one_device(points_of(names), health({"[\"a*\"]"})), nullptr, work);
     ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
-    EXPECT_EQ(point_named(compiled, "a3").rules.health.size(), 1U);
-    EXPECT_TRUE(point_named(compiled, "z7").rules.health.empty());
+    EXPECT_EQ(point_named(compiled, "a3").rules.health.count, 1U);
+    EXPECT_EQ(point_named(compiled, "z7").rules.health.count, 0U);
 }
 
 // After the device's CF-617 nothing more is resolved: a pattern after it
@@ -246,9 +246,9 @@ TEST(CompileHealthLimit, ThePatternMemoBelongsToOneDevice) {
         points_of({"a1", "a2", "p9"});
     const Compiled compiled = compile_yaml(yaml);
     ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
-    EXPECT_EQ(point_named(compiled, "p1").rules.health.size(), 1U);
-    EXPECT_EQ(point_named(compiled, "p9", 1).rules.health.size(), 1U);
-    EXPECT_TRUE(point_named(compiled, "a2", 1).rules.health.empty());
+    EXPECT_EQ(point_named(compiled, "p1").rules.health.count, 1U);
+    EXPECT_EQ(point_named(compiled, "p9", 1).rules.health.count, 1U);
+    EXPECT_EQ(point_named(compiled, "a2", 1).rules.health.count, 0U);
 }
 
 }  // namespace

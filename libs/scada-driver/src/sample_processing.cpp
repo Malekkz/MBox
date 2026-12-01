@@ -346,9 +346,22 @@ QualityMark quality_from_rules(const Work& work) noexcept {
 // Step 6: the device's `health` rules that apply to the point (CS 4.9).
 QualityMark health_mark(const Work& work) noexcept {
     QualityMark mark = GOOD_MARK;
-    for (const HealthRule& rule : work.rules->health) {
+    const PointHealth& health = work.rules->health;
+    const std::span<const HealthUse> uses = health_uses(health);
+    // validate_point_rules refuses rules outside their table first; they
+    // are checked all the same, and fail closed (#181: no unchecked index
+    // in real-time code).
+    if (uses.size() != health.count) {
+        return bad(0);
+    }
+    for (const HealthUse& use : uses) {
+        if (use.rule() >= health.table->rules.size()) {
+            mark = worse(mark, bad(0));
+            continue;
+        }
+        const HealthRule& rule = health.table->rules[use.rule()];
         const CompanionInput companion =
-            companion_at(work.companions, rule.companion);
+            companion_at(work.companions, use.companion());
         bool good = false;
         if (companion.outcome == Outcome::VALUE &&
             companion.mark.quality != Quality::BAD && !companion.stale) {

@@ -16,8 +16,10 @@
 
 namespace scada::conf {
 
-// True if `name` matches `pattern`, the whole of both. Linear in their
-// lengths times the number of `*` retried, with no allocation.
+// True if `name` matches `pattern`, the whole of both; any text is a
+// valid pattern, and one without `*` or `?` matches only itself. Linear in
+// their lengths times the number of `*` retried, with no allocation.
+// Public: validation and a driver's compile step call it alike.
 [[nodiscard]] bool matches_name_pattern(std::string_view pattern,
                                         std::string_view name);
 
@@ -29,6 +31,7 @@ namespace scada::conf {
                                         std::uint64_t& steps);
 
 // True if `text` holds `*` or `?`, so that it is a pattern and not a name.
+// Any text; no allocation.
 [[nodiscard]] bool is_name_pattern(std::string_view text) noexcept;
 
 // 1.3, 4.9: the most health rules that may apply to one point (CF-617; the
@@ -36,12 +39,16 @@ namespace scada::conf {
 // step count them the same way.
 inline constexpr std::size_t MAX_HEALTH_RULES_PER_POINT = 16;
 
-// The places in `names`, sorted, of the names `pattern` (2.5) matches, in
-// order (D-204). Only the names that start with the pattern's literal
-// prefix, the text before its first `*` or `?`, can match, so only they are
-// compared: a binary search finds their range. Each name compared adds
-// RUN_TIME_NAME_WORK (expand.h) and the matcher's steps to `work`; nothing
-// if `work` reaches `limit` before a name is compared. Shared by
+// The places in `names` of the names `pattern` (2.5) matches, ascending
+// (D-204). `names` must be sorted ascending (std::less on string_view);
+// unsorted, some matches are missed. Only the names that start with the
+// pattern's literal prefix, the text before its first `*` or `?`, can
+// match, so only they are compared: a binary search finds their range, and
+// a pattern whose prefix no name has costs nothing and gives an empty
+// list. Each name compared adds RUN_TIME_NAME_WORK (expand.h) and the
+// matcher's steps to `work`. Nothing (no list) when `work` reaches `limit`
+// before a name is to be compared; `work` then holds what was spent, which
+// may pass `limit` by one name's work. Allocates the list. Shared by
 // validation's resolution of `applies_to` and a driver's compile step.
 [[nodiscard]] std::optional<std::vector<std::size_t>> match_sorted_names(
     std::string_view pattern, std::span<const std::string_view> names,

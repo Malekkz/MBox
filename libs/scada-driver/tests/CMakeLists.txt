@@ -1,5 +1,6 @@
 scada_add_test(scada-driver-unit-test KIND unit
   SOURCES
+    compile_health_differential_test.cpp
     compile_health_limit_test.cpp
     compile_keys_test.cpp
     compile_outputs_test.cpp
@@ -47,7 +48,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     tzif_test.cpp
     zone_file_test.cpp
     zone_table_test.cpp
-  DEPENDS scada::driver)
+  DEPENDS scada::driver scada::test-support)
 # The compile step's tests read the expanded files that scada-conf's corpus
 # pins (D-185).
 target_compile_definitions(scada-driver-unit-test PRIVATE

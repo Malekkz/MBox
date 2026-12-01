@@ -24,6 +24,7 @@
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
 #include "scada/conf/expanded_config.h"
+#include "scada/conf/name_pattern.h"
 #include "scada/conf/names.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compile.h"
@@ -168,17 +169,22 @@ private:
     bool first_ = true;
 };
 
-// One coil point, `{ name, address: { table: coil, register } }`: 9 nodes,
-// the densest valid point. Its name is padded with `pad` letters.
-void point(Root& root, std::size_t index, std::size_t pad) {
+// The name of point `index`, padded with `pad` letters.
+std::string point_name(std::size_t index, std::size_t pad) {
     std::string name = "p" + std::to_string(index);
     if (pad > 0) {
         name += '_';
         name.append(std::min(pad, MAX_POINT_NAME - name.size()), 'x');
     }
+    return name;
+}
+
+// One coil point, `{ name, address: { table: coil, register } }`: 9 nodes,
+// the densest valid point. Its name is padded with `pad` letters.
+void point(Root& root, std::size_t index, std::size_t pad) {
     root.begin_map(2);
     root.key("name");
-    root.scalar('s', name);
+    root.scalar('s', point_name(index, pad));
     root.key("address");
     root.begin_map(2);
     root.key("table");
@@ -189,13 +195,21 @@ void point(Root& root, std::size_t index, std::size_t pad) {
     root.end();
 }
 
+// The nodes a device's `health` key adds with `rules` rules, each
+// `{ point, good_when, applies_to: all }` (7 nodes).
+constexpr std::size_t HEALTH_RULE_NODES = 7;
+constexpr std::size_t health_nodes(std::size_t rules) {
+    return rules == 0 ? 0 : 2 + (rules * HEALTH_RULE_NODES);
+}
+
 // The points the node limit allows: 9 nodes each, after the file's and
-// each device's own nodes.
-std::size_t points_at_the_node_limit() {
+// each device's own nodes, with `rules` health rules a device.
+std::size_t points_at_the_node_limit(std::size_t rules = 0) {
     std::size_t points = 0;
     for (std::size_t devices = 1;; ++devices) {
         const std::size_t room =
-            conf::MAX_EXPANDED_NODES - FILE_NODES - devices * DEVICE_NODES;
+            conf::MAX_EXPANDED_NODES - FILE_NODES -
+            (devices * (DEVICE_NODES + health_nodes(rules)));
         points = room / POINT_NODES;
         if (points <= devices * POINTS_PER_DEVICE) {
             return points;
@@ -204,8 +218,10 @@ std::size_t points_at_the_node_limit() {
 }
 
 // The root of the file: one channel, the points in devices of 65,536 on
-// registers 0 up, each name padded with `pad` letters.
-Root root_of(std::size_t points, std::size_t pad) {
+// registers 0 up, each name padded with `pad` letters; with `rules`, each
+// device has that many health rules, rule k on health point k, each
+// applying to `all` (CS 4.9).
+Root root_of(std::size_t points, std::size_t pad, std::size_t rules = 0) {
     Root root;
     root.text().reserve(conf::EXPANDED_MAX_BYTES);
     root.begin_map(1);
@@ -229,11 +245,27 @@ Root root_of(std::size_t points, std::size_t pad) {
     std::size_t devices = 0;
     for (std::size_t first = 0; first < points; first += POINTS_PER_DEVICE) {
         const std::size_t count = std::min(POINTS_PER_DEVICE, points - first);
-        root.begin_map(3);
+        root.begin_map(rules == 0 ? 3 : 4);
         root.key("name");
         root.scalar('s', "d" + std::to_string(devices));
         root.key("unit_id");
         root.scalar('i', std::to_string(DEVICE_UNIT_BASE + devices));
+        if (rules > 0) {
+            root.key("health");
+            root.begin_sequence();
+            for (std::size_t rule = 0; rule < rules; ++rule) {
+                root.begin_map(3);
+                root.key("point");
+                root.scalar('s', point_name(rule, pad));
+                root.key("good_when");
+                root.scalar('i', "1");
+                root.key("applies_to");
+                root.scalar('s', "all");
+                root.end();
+            }
+            root.add_items(rules);
+            root.end();
+        }
         root.key("points");
         root.begin_sequence();
         for (std::size_t index = 0; index < count; ++index) {
@@ -281,6 +313,24 @@ std::string worst_file() {
     const std::size_t spare = conf::EXPANDED_MAX_BYTES - ROOM - plain;
     const std::size_t pad = spare / points > 1 ? spare / points - 1 : 0;
     Root root = root_of(points, pad);
+    return file_of(root, "", "");
+}
+
+// The health tree (the review of PR 248): the coil tree with 16 health
+// rules a device, each on its own health point and applying to `all`, so
+// that every other point carries the most rules a point may (CF-617) and
+// 16 companions. The points the node limit leaves, their names padded to
+// the file's 64 MiB, the rules' `point` names with them.
+std::string health_file() {
+    constexpr std::size_t RULES = conf::MAX_HEALTH_RULES_PER_POINT;
+    const std::size_t points = points_at_the_node_limit(RULES);
+    const std::size_t devices =
+        (points + POINTS_PER_DEVICE - 1) / POINTS_PER_DEVICE;
+    const std::size_t plain = root_of(points, 0, RULES).text().size();
+    const std::size_t spare = conf::EXPANDED_MAX_BYTES - ROOM - plain;
+    const std::size_t names = points + (devices * RULES);
+    const std::size_t pad = spare / names > 1 ? (spare / names) - 1 : 0;
+    Root root = root_of(points, pad, RULES);
     return file_of(root, "", "");
 }
 
@@ -640,6 +690,26 @@ TEST(CompileMemory, TheWorstValidTreeFitsTheCheckModesLimit) {
               static_cast<std::int64_t>(points_at_the_node_limit()));
     EXPECT_LE(measured.peak_kib, PEAK_LIMIT_KIB);
     expect_start_within_budget(worst_file);
+}
+
+// The health tree: every point but the health points under 16 rules.
+TEST(CompileMemory, TheHealthTreeFitsTheCheckModesLimit) {
+    const Measured measured = measure_in_child(DATA_LIMIT, health_file, false);
+    report(measured);
+    ASSERT_EQ(measured.done, 1) << "the load and compile did not finish "
+                                   "under RLIMIT_DATA of 512 MiB";
+    EXPECT_LE(measured.nodes,
+              static_cast<std::int64_t>(conf::MAX_EXPANDED_NODES));
+    EXPECT_LE(measured.bytes,
+              static_cast<std::int64_t>(conf::EXPANDED_MAX_BYTES));
+    EXPECT_GT(measured.bytes,
+              static_cast<std::int64_t>(conf::EXPANDED_MAX_BYTES -
+                                        (std::size_t{1} << MIB_BITS)));
+    EXPECT_EQ(measured.points,
+              static_cast<std::int64_t>(
+                  points_at_the_node_limit(conf::MAX_HEALTH_RULES_PER_POINT)));
+    EXPECT_LE(measured.peak_kib, PEAK_LIMIT_KIB);
+    expect_start_within_budget(health_file);
 }
 
 // The output-dense tree (the committee on the 8a-2c plan, Q5): outputs

@@ -8,6 +8,7 @@
 #include "compile_reader.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/conf/expand.h"
 #include "scada/conf/name_pattern.h"
 #include "scada/conf/node.h"
 #include "scada/conf/read.h"
@@ -948,12 +949,19 @@ public:
         if (!scopes) {
             return;
         }
+        // Each rule once, on the device.
+        device_->health = std::make_unique<HealthTable>();
+        std::vector<ParsedRule> parsed;
         for (std::size_t number = 0; number < health_rules.size(); ++number) {
             const std::optional<RuleScope>& scope = (*scopes)[number];
             if (scope) {
-                place_rule(health_rules[number], *scope, health_points);
+                parse_rule(health_rules[number], *scope, parsed);
             }
         }
+        if (!reader_->ok()) {
+            return;
+        }
+        place_uses(parsed, health_points);
     }
 
 private:
@@ -1294,10 +1302,21 @@ private:
         return &matched_.emplace(pattern, *std::move(found)).first->second;
     }
 
-    // Places health rule `item` on each point of `scope` that is no health
-    // point, with the health point a companion.
-    void place_rule(NodeId item, const RuleScope& scope,
-                    const std::vector<bool>& health_points) {
+    // A health rule read once: its node, health point, place among the
+    // device's rules and the points it applies to. The rules are read in
+    // order and kept only together, so a rule's `number` is also its place
+    // in the list of parsed rules.
+    struct ParsedRule {
+        NodeId item;
+        std::uint32_t health_point = 0;
+        std::uint32_t number = 0;
+        const RuleScope* scope = nullptr;
+    };
+
+    // Reads health rule `item` into the device's rules; nothing on a
+    // refusal.
+    void parse_rule(NodeId item, const RuleScope& scope,
+                    std::vector<ParsedRule>& parsed) {
         const std::optional<NodeId> named = reader_->child(item, "point");
         const std::optional<std::uint32_t> index =
             named ? point_index(*named) : std::nullopt;
@@ -1313,42 +1332,117 @@ private:
         if (!good_when(item, rule)) {
             return;
         }
-        const auto place_on = [&](std::uint32_t target) {
-            if (health_points[target]) {
-                return true;
-            }
-            PointRules& rules = device_->points[target].rules;
-            const std::optional<std::uint8_t> companion =
-                slot(item, rules, *index);
-            if (!companion) {
-                return false;
-            }
-            HealthRule placed = rule;
-            placed.companion = *companion;
-            rules.health.push_back(std::move(placed));
-            return true;
-        };
+        // Each rule is a node of the expanded tree: fewer than
+        // MAX_HEALTH_RULE_INDEX.
+        static_assert(conf::MAX_EXPANDED_NODES < MAX_HEALTH_RULE_INDEX);
+        parsed.push_back(ParsedRule{
+            .item = item,
+            .health_point = *index,
+            .number = static_cast<std::uint32_t>(device_->health->rules.size()),
+            .scope = &scope});
+        device_->health->rules.push_back(std::move(rule));
+    }
+
+    // Calls `use(target)` for each point of `scope` that is no health
+    // point; stops at the first false. The order does not matter: each
+    // point's uses are in the order of the rules (place_uses).
+    template <typename Use>
+    bool each_target(const RuleScope& scope,
+                     const std::vector<bool>& health_points, Use use) {
         if (scope.all) {
             for (std::uint32_t target = 0; target < point_at_.size();
                  ++target) {
-                if (!place_on(target)) {
-                    return;
+                if (!health_points[target] && !use(target)) {
+                    return false;
                 }
             }
-            return;
+            return true;
         }
-        // In the order of the file, as before.
-        std::vector<std::uint32_t> targets;
-        targets.reserve(scope.places.size());
         for (const std::size_t place : scope.places) {
-            targets.push_back(point_at_[place]);
-        }
-        std::ranges::sort(targets);
-        for (const std::uint32_t target : targets) {
-            if (!place_on(target)) {
-                return;
+            const std::uint32_t target = point_at_[place];
+            if (!health_points[target] && !use(target)) {
+                return false;
             }
         }
+        return true;
+    }
+
+    // The uses of the rules, in one block on the device, point after point
+    // and on each point in the order of the rules, with each health point
+    // a companion of the points its rule applies to. Counted first, and
+    // the companions added point by point with one allocation each, so
+    // that the worst valid tree stays within the check mode's memory (the
+    // review of PR 248).
+    void place_uses(const std::vector<ParsedRule>& parsed,
+                    const std::vector<bool>& health_points) {
+        const std::size_t points = point_at_.size();
+        std::vector<std::uint32_t> count(points, 0);
+        for (const ParsedRule& rule : parsed) {
+            each_target(*rule.scope, health_points, [&](std::uint32_t target) {
+                ++count[target];
+                return true;
+            });
+        }
+        std::vector<std::uint32_t> next(points, 0);
+        std::size_t total = 0;
+        for (std::size_t target = 0; target < points; ++target) {
+            next[target] = static_cast<std::uint32_t>(total);
+            total += count[target];
+        }
+        std::vector<HealthUse>& uses = device_->health->uses;
+        uses.assign(total, HealthUse{});
+        for (const ParsedRule& rule : parsed) {
+            each_target(*rule.scope, health_points, [&](std::uint32_t target) {
+                uses[next[target]++] = HealthUse(rule.number, 0);
+                return true;
+            });
+        }
+        // `next` now holds where each point's uses end.
+        const std::span<HealthUse> all_uses = uses;
+        for (std::size_t target = 0; target < points; ++target) {
+            const std::uint32_t first = next[target] - count[target];
+            PointRules& rules = device_->points[target].rules;
+            if (!companions_of(parsed, all_uses.subspan(first, count[target]),
+                               rules)) {
+                return;
+            }
+            // At most MAX_HEALTH_RULES_PER_POINT (CF-617, resolve_all).
+            rules.health =
+                PointHealth{.table = device_->health.get(),
+                            .first = first,
+                            .count = static_cast<std::uint8_t>(count[target])};
+        }
+    }
+
+    // Gives each of a point's uses `mine` the slot of its rule's health
+    // point, adding the health points the point lacks in one allocation.
+    bool companions_of(const std::vector<ParsedRule>& parsed,
+                       std::span<HealthUse> mine, PointRules& rules) {
+        const auto health_point = [&](std::size_t place) {
+            return parsed[mine[place].rule()].health_point;
+        };
+        std::size_t added = 0;
+        for (std::size_t place = 0; place < mine.size(); ++place) {
+            const std::uint32_t wanted = health_point(place);
+            const bool earlier =
+                std::ranges::find(rules.companions, wanted) !=
+                    rules.companions.end() ||
+                std::ranges::any_of(mine.first(place), [&](HealthUse use) {
+                    return parsed[use.rule()].health_point == wanted;
+                });
+            added += earlier ? 0 : 1;
+        }
+        rules.companions.reserve(rules.companions.size() + added);
+        for (std::size_t place = 0; place < mine.size(); ++place) {
+            const ParsedRule& rule = parsed[mine[place].rule()];
+            const std::optional<std::uint8_t> companion =
+                slot(rule.item, rules, rule.health_point);
+            if (!companion) {
+                return false;
+            }
+            mine[place] = HealthUse(rule.number, *companion);
+        }
+        return true;
     }
 
     static std::optional<tag::TagType> value_type_of(std::string_view text) {
