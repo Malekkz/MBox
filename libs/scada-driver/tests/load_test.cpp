@@ -325,9 +325,15 @@ TEST(DirectoryZones, NoZoneReadIsTheDigestOfNothing) {
 }
 
 // One directory for the running driver and its check mode (S2): the
-// build's, whatever TZDIR says.
+// build's, whatever TZDIR says (the amendment of D-185 in 8a-3a).
 TEST(DirectoryZones, TheZoneDirectoryIsTheBuilds) {
     EXPECT_EQ(zone_directory(), std::string_view(SCADA_ZONEINFO_DIR));
+    // NOLINTBEGIN(concurrency-mt-unsafe): the unit tests run on one thread
+    ::setenv("TZDIR", "/another/zoneinfo", 1);
+    const std::string_view with_tzdir = zone_directory();
+    ::unsetenv("TZDIR");
+    // NOLINTEND(concurrency-mt-unsafe)
+    EXPECT_EQ(with_tzdir, std::string_view(SCADA_ZONEINFO_DIR));
 }
 
 // B1: whether `active` holds the process's file, before any attach.

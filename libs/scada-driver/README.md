@@ -408,13 +408,14 @@ longest group's period without a restart. When each rule is wrong:
 ## Zone files
 
 Device local times are converted with the unit's compiled zone files
-(TZif): the directory named by the environment variable `TZDIR`, else the
-one the CMake option `SCADA_ZONEINFO_DIR` sets (default
-`/usr/share/zoneinfo`); either must be an absolute path. A target image must
-carry them there. They are read when a configuration is compiled.
-`TZDIR` is for development and tests only: the shipped units never set it,
-and a unit that sets it reads other zones than the check mode, which runs
-with an empty environment (D-185).
+(TZif) in the directory the CMake option `SCADA_ZONEINFO_DIR` sets (default
+`/usr/share/zoneinfo`, an absolute path). A target image must carry them
+there. They are read when a configuration is loaded. The driver and its
+check mode read this directory only, never `TZDIR`, so that the check and
+the run read the same files (D-185, 8a-3a). To run against another zone
+database in development, configure a build with `-DSCADA_ZONEINFO_DIR=...`.
+`ZoneTable::build`, which the driver's load does not use, still honours
+`TZDIR` first.
 
 - A zone name is an IANA name; `localtime`, `posixrules` and names under
   `posix/` or `right/` are refused.
