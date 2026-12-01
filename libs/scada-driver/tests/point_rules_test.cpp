@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <vector>
 
 namespace scada::driver {
@@ -25,6 +26,22 @@ constexpr std::uint8_t MISSING_SLOT = 9;
 constexpr std::uint64_t DIVIDE_BY_10 = 10;
 constexpr double HALF = 0.5;
 
+// A field rule used on companion slot 1, then on slot 0 with an unsorted
+// `good_when`, then a rule the table does not hold, then on MISSING_SLOT.
+const HealthTable& health() {
+    static const HealthTable TABLE{
+        .rules = {HealthRule{
+                      .has_field = true, .lo = 0, .hi = 1, .good = {1, 2}},
+                  HealthRule{.good = {2, 1}}},
+        .uses = {HealthUse(0, 1), HealthUse(1, 0), HealthUse(2, 0),
+                 HealthUse(0, MISSING_SLOT)}};
+    return TABLE;
+}
+constexpr std::uint32_t UNSORTED_USE = 1;
+constexpr std::uint32_t NO_RULE_USE = 2;
+constexpr std::uint32_t NO_SLOT_USE = 3;
+constexpr std::uint8_t ALL_USES = 4;
+
 PointRules valid() {
     PointRules rules;
     rules.tag_type = TagType::FLOAT64;
@@ -37,6 +54,7 @@ PointRules valid() {
         .hi = 3,
         .entries = {{.key = 0, .mark = {}}, {.key = 1, .mark = {}}}});
     rules.bits = {BitRule{.bit = 0}, BitRule{.bit = MAX_BIT_NUMBER}};
+    rules.health = PointHealth{.table = &health(), .first = 0, .count = 1};
     return rules;
 }
 
@@ -83,6 +101,41 @@ TEST(PointRules, FloatingRawTypeOnAnIntegerValueTypeIsRefused) {
     EXPECT_TRUE(validate_point_rules(floating).ok());
 }
 
+// The uses `count` from `first` in health()'s table.
+std::span<const HealthUse> view(std::uint32_t first, std::uint8_t count) {
+    return health_uses(
+        PointHealth{.table = &health(), .first = first, .count = count});
+}
+
+// A point views `count` uses from `first`, up to the end of its table.
+TEST(PointRules, HealthUsesViewTheirPartOfTheTable) {
+    EXPECT_EQ(view(0, ALL_USES).size(), ALL_USES);
+    ASSERT_EQ(view(NO_SLOT_USE, 1).size(), 1U);
+    EXPECT_EQ(view(NO_SLOT_USE, 1)[0], HealthUse(0, MISSING_SLOT));
+    EXPECT_EQ(view(1, ALL_USES - 1).size(), ALL_USES - 1U);
+}
+
+// None past the table's end, and none without a table.
+TEST(PointRules, NoHealthUsesPastTheirTable) {
+    EXPECT_TRUE(view(1, ALL_USES).empty());
+    EXPECT_TRUE(view(ALL_USES, 1).empty());
+    EXPECT_TRUE(view(ALL_USES + 1, 0).empty());
+    EXPECT_TRUE(health_uses(PointHealth{.table = nullptr, .count = 1}).empty());
+}
+
+// The rule and slot of a use, each across its whole range.
+TEST(PointRules, AHealthUseHoldsItsRuleAndSlot) {
+    constexpr auto LAST_RULE =
+        static_cast<std::uint16_t>(MAX_HEALTH_RULES_PER_DEVICE - 1);
+    constexpr auto LAST_SLOT = static_cast<CompanionSlot>(MAX_COMPANIONS - 1);
+    const HealthUse last(LAST_RULE, LAST_SLOT);
+    EXPECT_EQ(last.rule(), LAST_RULE);
+    EXPECT_EQ(last.companion(), LAST_SLOT);
+    const HealthUse first(0, LAST_SLOT);
+    EXPECT_EQ(first.rule(), 0U);
+    EXPECT_EQ(first.companion(), LAST_SLOT);
+}
+
 TEST(PointRules, EachFaultIsRefused) {
     const std::vector<std::function<void(PointRules&)>> faults{
         [](PointRules& rules) {
@@ -99,9 +152,13 @@ TEST(PointRules, EachFaultIsRefused) {
         [](PointRules& rules) { rules.quality_rules[0].entries[1].key = 0; },
         [](PointRules& rules) { rules.bits[1].bit = MAX_BIT_NUMBER + 1; },
         [](PointRules& rules) { rules.bits.resize(MAX_POINT_BITS + 1); },
-        [](PointRules& rules) {
-            rules.health.push_back(HealthRule{.companion = 0, .good = {2, 1}});
-        },
+        [](PointRules& rules) { rules.health.first = UNSORTED_USE; },
+        [](PointRules& rules) { rules.health.first = NO_RULE_USE; },
+        [](PointRules& rules) { rules.health.first = NO_SLOT_USE; },
+        // Uses outside the table, and none.
+        [](PointRules& rules) { rules.health.first = ALL_USES; },
+        [](PointRules& rules) { rules.health.count = ALL_USES + 1; },
+        [](PointRules& rules) { rules.health.table = nullptr; },
         [](PointRules& rules) {
             rules.double_point = DoublePointRule{
                 .states = {{1, DoublePoint::OPEN}, {1, DoublePoint::CLOSED}}};

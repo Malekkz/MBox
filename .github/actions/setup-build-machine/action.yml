@@ -191,6 +191,27 @@ runs:
         test -f "${PREFIX}/share/herdtools7/herd/aarch64.cat"
         echo "${PREFIX}/bin" >> "${GITHUB_PATH}"
 
+    # The archives the configure downloads, googletest's (docs/decisions.md,
+    # D-206; issue #247), kept between runs under a key of the files that
+    # pin their version and hash. With a hit the configure finds the
+    # archive with its hash and contacts no release host; without one it
+    # downloads it, with retries, into this directory, and the cache keeps
+    # it. The configure checks the hash either way.
+    - name: Find the download cache
+      id: downloads
+      shell: bash
+      run: |
+        dir="${RUNNER_TEMP}/scada-downloads"
+        mkdir -p "${dir}"
+        echo "dir=${dir}" >> "${GITHUB_OUTPUT}"
+        echo "SCADA_DOWNLOAD_DIR=${dir}" >> "${GITHUB_ENV}"
+
+    - name: Restore the downloads from the cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.downloads.outputs.dir }}
+        key: scada-downloads-${{ hashFiles('cmake/ScadaTesting.cmake', 'third-party/dependencies.json') }}
+
     - name: Tool versions
       shell: bash
       run: |

@@ -46,16 +46,6 @@ namespace scada::conf {
 // the files of the tree, for the templates of the instances.
 // `pattern_work` bounds the matching of the health rules' patterns
 // (`ExpandLimits::health_pattern_work`).
-// The places in `names`, sorted, of the names `pattern` (2.5) matches, in
-// order (D-204). Only the names that start with the pattern's literal
-// prefix, the text before its first `*` or `?`, can match, so only they are
-// compared: a binary search finds their range. Each name compared adds
-// RUN_TIME_NAME_WORK and the matcher's steps to `work`; nothing if `work`
-// reaches `limit` before a name is compared.
-[[nodiscard]] std::optional<std::vector<std::size_t>> match_sorted_names(
-    std::string_view pattern, std::span<const std::string_view> names,
-    std::uint64_t& work, std::uint64_t limit);
-
 void check_point_rules(const ExpandedTree& tree,
                        std::span<const CheckedFile> files,
                        Diagnostics& diagnostics,

@@ -157,3 +157,26 @@ scada_add_link_case(linked-nested
 # An expression it cannot read fails closed, whatever it names.
 scada_add_link_case(unreadable-expression LINK "@<@<CONFIG:Debug>:base>"
   EXPECT_ERROR "link check cannot read")
+
+# Tests of ScadaDownload.cmake (D-206): a download checked by its hash, a
+# file already there kept or replaced (and reported), the failures, a URL
+# that never answers and a file of another hash, after their attempts,
+# leaving nothing behind, two downloads into one file at once, and the
+# disconnected mode.
+function(scada_add_download_case name)
+  add_test(NAME download-${name}
+    COMMAND "${CMAKE_COMMAND}"
+      "-DMODULE_DIR=${PROJECT_SOURCE_DIR}/cmake"
+      "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/download-${name}"
+      "-DCASE=${name}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/run_download_case.cmake")
+  set_tests_properties(download-${name} PROPERTIES LABELS unit TIMEOUT 60)
+endfunction()
+
+scada_add_download_case(ok)
+scada_add_download_case(kept)
+scada_add_download_case(replaced)
+scada_add_download_case(missing)
+scada_add_download_case(wrong)
+scada_add_download_case(concurrent)
+scada_add_download_case(disconnected)

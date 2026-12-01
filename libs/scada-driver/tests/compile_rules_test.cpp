@@ -2,6 +2,7 @@
 // D-185), on fixtures written as YAML.
 
 #include "compile_fixture.h"
+#include "sample_helpers.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/diagnostic.h"
@@ -12,16 +13,20 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/identity.h"
 #include "scada/driver/point_rules.h"
+#include "scada/driver/raw_value.h"
+#include "scada/driver/sample_processing.h"
 #include "scada/driver/zone_table.h"
 #include "scada/tag/types.h"
 #include "test_protocol.h"
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -519,22 +524,134 @@ TEST(CompileRules, WhatTheSchemasRefuseIsRefusedAgain) {
     }
 }
 
-// More than 255 companions (a companion's slot is a byte).
-TEST(CompileRules, MoreThan255CompanionsAreRefused) {
+// Point `p` with a `quality_from` rule on each of `companions` points
+// `q0`, `q1`, ..., then those points, and `device_keys`.
+std::string many_companions(std::size_t companions,
+                            std::string_view device_keys = {}) {
     std::string points;
     std::string rules;
-    for (int index = 0; index < 256; ++index) {
+    for (std::size_t index = 0; index < companions; ++index) {
         const std::string name = "q" + std::to_string(index);
-        points += point(name, "");
+        // A coil, so that 65,536 of them stay within a file's 8 MiB.
+        points += point(name, "", "address: { table: coil, register: 1 }");
         rules += (index == 0 ? "" : ", ") + std::string("{ point: ") + name +
                  ", bit: 0, map: { 1: bad } }";
     }
+    return one_device(point("p", "quality_from: [ " + rules + " ]") + points,
+                      device_keys);
+}
+
+// The contract bounds a point's companions only by its device's points
+// (CS 1.3, 4.7; the review of PR 248): 300 `quality_from` companions and
+// a health point after them are compiled, the health point at slot 300,
+// past what a byte holds. Before, more than 255 were refused.
+TEST(CompileRules, CompanionsPastAByteAreCompiled) {
+    constexpr std::size_t QUALITY = 300;
     const Compiled compiled = compile_yaml(
-        one_device(point("p", "quality_from: [ " + rules + " ]") + points));
-    EXPECT_FALSE(compiled.status.ok());
-    EXPECT_NE(joined(compiled.errors).find("more than 255 companions"),
-              std::string::npos)
-        << joined(compiled.errors);
+        many_companions(
+            QUALITY,
+            "        health:\n"
+            "          - { point: h, good_when: 1, applies_to: [p] }\n"
+            "          - { point: q299, good_when: 1, applies_to: [p] "
+            "}\n") +
+        point("h", ""));
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    const PointRules* rules = rules_of(compiled, 0);
+    ASSERT_NE(rules, nullptr);
+    ASSERT_EQ(rules->companions.size(), QUALITY + 1);
+    ASSERT_EQ(rules->quality_rules.size(), QUALITY);
+    EXPECT_EQ(rules->quality_rules.back().companion, QUALITY - 1);
+    const std::span<const HealthUse> uses = health_uses(rules->health);
+    ASSERT_EQ(uses.size(), 2U);
+    EXPECT_EQ(uses[0].companion(), QUALITY);
+    EXPECT_EQ(rules->companions.at(uses[0].companion()), QUALITY + 1);
+    // `q299`, already a companion, keeps its slot.
+    EXPECT_EQ(uses[1].companion(), QUALITY - 1);
+    EXPECT_TRUE(validate_point_rules(*rules).ok());
+}
+
+// A `quality_from` list over `q0` to `q{count - 1}`, backwards if asked.
+std::string quality_over(std::size_t count, bool backwards) {
+    std::string rules;
+    for (std::size_t index = 0; index < count; ++index) {
+        const std::size_t named = backwards ? count - 1 - index : index;
+        rules += (index == 0 ? "" : ", ") + std::string("{ point: q") +
+                 std::to_string(named) + ", bit: 0, map: { 1: bad } }";
+    }
+    return "quality_from: [ " + rules + " ]";
+}
+
+// The slot of point `place`'s one health use, and the device index of its
+// companion there.
+std::pair<CompanionSlot, std::uint32_t> health_slot(const Compiled& compiled,
+                                                    std::size_t place) {
+    const PointRules* rules = rules_of(compiled, place);
+    if (rules == nullptr || health_uses(rules->health).size() != 1) {
+        ADD_FAILURE() << "point " << place << " has not one health use";
+        return {};
+    }
+    const CompanionSlot slot = health_uses(rules->health)[0].companion();
+    return {slot, rules->companions.at(slot)};
+}
+
+// A companion of a quality rule that a health rule reuses keeps its slot,
+// here 1, and at run time that companion's value marks the point, not
+// slot 0's (the review of PR 248, mutant E11).
+TEST(CompileRules, AHealthRuleReusesAQualityCompanionsSlot) {
+    const Compiled compiled = compile_yaml(one_device(
+        point("p",
+              "quality_from: [ { point: s1, bit: 0, map: { 0: good, 1: "
+              "good } }, { point: s2, bit: 0, map: { 0: good, 1: good "
+              "} } ]") +
+            point("s1", "") + point("s2", ""),
+        "        health:\n"
+        "          - { point: s2, good_when: 1, applies_to: [p] }\n"));
+    const PointRules* rules = rules_of(compiled, 0);
+    ASSERT_NE(rules, nullptr);
+    ASSERT_EQ(rules->companions, (std::vector<std::uint32_t>{1, 2}));
+    const std::span<const HealthUse> uses = health_uses(rules->health);
+    ASSERT_EQ(uses.size(), 1U);
+    EXPECT_EQ(uses[0].companion(), 1U);
+    // Raw values of s1 and s2, and the quality of p's value 5.
+    const auto quality = [&](std::uint64_t first, std::uint64_t second) {
+        constexpr unsigned WIDTH = 16;
+        const std::array<CompanionInput, 2> companions{
+            CompanionInput{.outcome = Outcome::VALUE,
+                           .raw = raw_unsigned(first, WIDTH)},
+            CompanionInput{.outcome = Outcome::VALUE,
+                           .raw = raw_unsigned(second, WIDTH)}};
+        PointState state = test::fresh_state(*rules);
+        return test::processed(
+                   *rules, state,
+                   RawSample{.outcome = Outcome::VALUE,
+                             .raw = raw_unsigned(5, WIDTH)},
+                   companions,
+                   SampleTimes{.receive_time_ns = 1, .receive_mono_ns = 1})
+            .tag.quality;
+    };
+    EXPECT_EQ(quality(0, 1), tag::Quality::GOOD);
+    EXPECT_EQ(quality(1, 0), tag::Quality::BAD);
+}
+
+// Two points of many companions each, in other orders: each point's
+// slots are its own, not the first point's (the map of known_slot).
+TEST(CompileRules, EachPointWithManyCompanionsHasItsOwnSlots) {
+    constexpr std::size_t COMPANIONS = 40;
+    std::string points;
+    for (std::size_t index = 0; index < COMPANIONS; ++index) {
+        points += point("q" + std::to_string(index), "",
+                        "address: { table: coil, register: 1 }");
+    }
+    const Compiled compiled = compile_yaml(one_device(
+        point("p1", quality_over(COMPANIONS, false)) +
+            point("p2", quality_over(COMPANIONS, true)) + points,
+        "        health:\n"
+        "          - { point: q0, good_when: 1, applies_to: [p1, p2] }\n"));
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    // `q0` is device point 2: slot 0 of p1, slot 39 of p2.
+    EXPECT_EQ(health_slot(compiled, 0), std::pair(CompanionSlot{0}, 2U));
+    EXPECT_EQ(health_slot(compiled, 1),
+              std::pair(CompanionSlot{COMPANIONS - 1}, 2U));
 }
 
 // --- Survivors (item 4)
@@ -724,9 +841,10 @@ TEST(CompileRules, AnUnknownRestartRuleIsRefused) {
 
 // The health rule of the fixture below on one of its flow points.
 void expect_status_health(const PointRules& rules) {
-    ASSERT_EQ(rules.health.size(), 1U);
-    const HealthRule& rule = rules.health[0];
-    EXPECT_EQ(rules.companions.at(rule.companion), 0U);
+    ASSERT_EQ(health_uses(rules.health).size(), 1U);
+    const HealthUse& use = health_uses(rules.health)[0];
+    const HealthRule& rule = rules.health.table->rules.at(use.rule());
+    EXPECT_EQ(rules.companions.at(use.companion()), 0U);
     EXPECT_TRUE(rule.has_field && rule.lo == 0 && rule.hi == 1);
     EXPECT_EQ(rule.good, (std::vector<std::int64_t>{0, 2}));
     EXPECT_TRUE(rule.comm_fail);
@@ -742,10 +860,27 @@ TEST(CompileRules, AHealthRuleOnThePointsItAppliesTo) {
         " 0] }, applies_to: [\"flow_*\"], comm_fail: true }\n"));
     ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
     const CompiledDevice& device = compiled.config.channels.at(0).devices.at(0);
-    EXPECT_TRUE(device.points[0].rules.health.empty());
-    EXPECT_TRUE(device.points[3].rules.health.empty());
+    EXPECT_EQ(device.points[0].rules.health.count, 0U);
+    EXPECT_EQ(device.points[3].rules.health.count, 0U);
     expect_status_health(device.points[1].rules);
     expect_status_health(device.points[2].rules);
+}
+
+// One copy of the rule, on the device, that both points name (the review
+// of PR 248: no copy per point).
+TEST(CompileRules, AHealthRuleIsHeldOnceByItsDevice) {
+    const Compiled compiled = compile_yaml(one_device(
+        point("status", "tag: false") + point("flow_a", "") +
+            point("flow_b", ""),
+        "        health:\n"
+        "          - { point: status, good_when: 1, applies_to: all }\n"));
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    const CompiledDevice& device = compiled.config.channels.at(0).devices.at(0);
+    ASSERT_NE(device.health, nullptr);
+    EXPECT_EQ(device.health->rules.size(), 1U);
+    EXPECT_EQ(device.health->uses.size(), 2U);
+    EXPECT_EQ(device.points[1].rules.health.table, device.health.get());
+    EXPECT_EQ(device.points[2].rules.health.table, device.health.get());
 }
 
 // --- device_time (4.6)
@@ -853,6 +988,46 @@ TEST(CompileRules, RulesProcessingCannotRunAreRefusedAtThePoint) {
 
 // --- The committee's review of #242 ------------------------------------------
 
+// Each point views its own uses of the device's rules, in the order of
+// the rules, each with the slot of its own health point (the review of
+// PR 248: one block of uses for the device, a view per point).
+// The good value of the rule of a point's use `place`, and the device
+// index of its health point.
+std::pair<std::int64_t, std::uint32_t> use_of(const CompiledDevice& device,
+                                              const PointRules& rules,
+                                              std::size_t place) {
+    const HealthUse use = health_uses(rules.health)[place];
+    return {device.health->rules.at(use.rule()).good.at(0),
+            rules.companions.at(use.companion())};
+}
+
+TEST(CompileRules, EachPointViewsItsOwnHealthUses) {
+    const Compiled compiled = compile_yaml(one_device(
+        point("h1", "") + point("h2", "") + point("a", "") + point("b", ""),
+        "        health:\n"
+        "          - { point: h1, good_when: 1, applies_to: [b] }\n"
+        "          - { point: h2, good_when: 2, applies_to: [a] }\n"
+        "          - { point: h1, good_when: 3, applies_to: all }\n"));
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    const CompiledDevice& device = compiled.config.channels.at(0).devices.at(0);
+    ASSERT_NE(device.health, nullptr);
+    ASSERT_EQ(device.health->rules.size(), 3U);
+    EXPECT_EQ(device.health->uses.size(), 4U);
+    const PointRules& on_a = device.points[2].rules;
+    ASSERT_EQ(health_uses(on_a.health).size(), 2U);
+    EXPECT_EQ(use_of(device, on_a, 0), std::pair(std::int64_t{2}, 1U));
+    EXPECT_EQ(use_of(device, on_a, 1), std::pair(std::int64_t{3}, 0U));
+    EXPECT_EQ(on_a.companions, (std::vector<std::uint32_t>{1, 0}));
+    const PointRules& on_b = device.points[3].rules;
+    ASSERT_EQ(health_uses(on_b.health).size(), 2U);
+    EXPECT_EQ(use_of(device, on_b, 0), std::pair(std::int64_t{1}, 0U));
+    EXPECT_EQ(use_of(device, on_b, 1), std::pair(std::int64_t{3}, 0U));
+    // `b` takes h1 once, for both its rules.
+    EXPECT_EQ(on_b.companions, std::vector<std::uint32_t>{0});
+    EXPECT_TRUE(validate_point_rules(on_a).ok());
+    EXPECT_TRUE(validate_point_rules(on_b).ok());
+}
+
 // A health rule never applies to a health point (the lead's ruling): with
 // `all`, every point of the device but the health points takes the rule,
 // so no health point is its own companion and no ring is refused.
@@ -866,16 +1041,18 @@ TEST(CompileRules, AHealthRuleNeverAppliesToAHealthPoint) {
         "          - { point: fault, good_when: [0], applies_to: all }\n"));
     ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
     const CompiledDevice& device = compiled.config.channels.at(0).devices.at(0);
-    EXPECT_TRUE(device.points[0].rules.health.empty());
+    EXPECT_EQ(device.points[0].rules.health.count, 0U);
     EXPECT_TRUE(device.points[0].rules.companions.empty());
-    EXPECT_TRUE(device.points[1].rules.health.empty());
+    EXPECT_EQ(device.points[1].rules.health.count, 0U);
     EXPECT_TRUE(device.points[1].rules.companions.empty());
     const PointRules& flow = device.points[2].rules;
-    ASSERT_EQ(flow.health.size(), 2U);
-    EXPECT_EQ(flow.companions.at(flow.health[0].companion), 0U);
-    EXPECT_TRUE(flow.health[0].comm_fail);
-    EXPECT_EQ(flow.companions.at(flow.health[1].companion), 1U);
-    EXPECT_FALSE(flow.health[1].comm_fail);
+    const std::span<const HealthUse> uses = health_uses(flow.health);
+    ASSERT_EQ(uses.size(), 2U);
+    ASSERT_EQ(device.health->rules.size(), 2U);
+    EXPECT_EQ(flow.companions.at(uses[0].companion()), 0U);
+    EXPECT_TRUE(device.health->rules[uses[0].rule()].comm_fail);
+    EXPECT_EQ(flow.companions.at(uses[1].companion()), 1U);
+    EXPECT_FALSE(device.health->rules[uses[1].rule()].comm_fail);
 }
 
 // Listed by name or by pattern, a health point takes no health rule
@@ -889,9 +1066,9 @@ TEST(CompileRules, AListedHealthPointTakesNoHealthRule) {
         "          - { point: st_b, good_when: 1, applies_to: [st_a] }\n"));
     ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
     const CompiledDevice& device = compiled.config.channels.at(0).devices.at(0);
-    EXPECT_TRUE(device.points[0].rules.health.empty());
-    EXPECT_TRUE(device.points[1].rules.health.empty());
-    EXPECT_EQ(device.points[2].rules.health.size(), 1U);
+    EXPECT_EQ(device.points[0].rules.health.count, 0U);
+    EXPECT_EQ(device.points[1].rules.health.count, 0U);
+    EXPECT_EQ(device.points[2].rules.health.count, 1U);
 }
 
 // `applies_to` is required (template.schema.json): a rule without it is
@@ -917,9 +1094,9 @@ TEST(CompileRules, AppliesToTakesNamePatterns) {
                    " [\"inv*.power\"] }\n"));
     ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
     const CompiledDevice& device = compiled.config.channels.at(0).devices.at(0);
-    EXPECT_EQ(device.points[1].rules.health.size(), 1U);
-    EXPECT_TRUE(device.points[2].rules.health.empty());
-    EXPECT_EQ(device.points[3].rules.health.size(), 1U);
+    EXPECT_EQ(device.points[1].rules.health.count, 1U);
+    EXPECT_EQ(device.points[2].rules.health.count, 0U);
+    EXPECT_EQ(device.points[3].rules.health.count, 1U);
 }
 
 // A pattern that matches no point (CF-311 at validation) is refused again
@@ -938,24 +1115,22 @@ TEST(CompileRules, APatternThatMatchesNoPointIsRefused) {
 
 // The patterns of one compile share validation's budget (D-120): 32 units
 // a name compared and one a step of the matcher, checked before each
-// comparison as validation checks it. `f*` against `status`, `flow`, `fan`
-// fits a budget one unit above the work of its first two comparisons, and
-// is CF-113 at exactly that work. Past it, CF-113 once, however many
-// patterns follow.
+// comparison as validation checks it, and only the names with the
+// pattern's literal prefix are compared (D-204). `f*` against `status`,
+// `flow`, `fan` compares `fan` and `flow`: it fits a budget one unit above
+// the work of comparing `fan`, and is CF-113 at exactly that work. Past
+// it, CF-113 once, however many patterns follow.
 TEST(CompileRules, HealthPatternsShareValidationsBudget) {
-    std::uint64_t first_two = 0;
-    for (const std::string_view name : {"status", "flow"}) {
-        std::uint64_t steps = 0;
-        static_cast<void>(conf::matches_name_pattern("f*", name, steps));
-        first_two += conf::RUN_TIME_NAME_WORK + steps;
-    }
+    std::uint64_t steps = 0;
+    static_cast<void>(conf::matches_name_pattern("f*", "fan", steps));
+    const std::uint64_t fan_work = conf::RUN_TIME_NAME_WORK + steps;
     const std::string yaml = one_device(
         point("status", "") + point("flow", "") + point("fan", ""),
         "        health:\n"
         "          - { point: status, good_when: 1, applies_to: [\"f*\"] }\n");
-    const Compiled within = compile_yaml(yaml, nullptr, first_two + 1);
+    const Compiled within = compile_yaml(yaml, nullptr, fan_work + 1);
     EXPECT_TRUE(within.status.ok()) << joined(within.errors);
-    const Compiled past = compile_yaml(yaml, nullptr, first_two);
+    const Compiled past = compile_yaml(yaml, nullptr, fan_work);
     EXPECT_FALSE(past.status.ok());
     EXPECT_NE(joined(past.errors).find("CF-113"), std::string::npos)
         << joined(past.errors);
@@ -970,9 +1145,9 @@ TEST(CompileRules, HealthPatternsShareValidationsBudget) {
     EXPECT_NE(refused.errors[0].find("CF-113"), std::string::npos);
 }
 
-// The check that a pattern matches some point does validation's own work
-// (the names by name, to the first match) and spends none of the budget:
-// with no budget left, a pattern that matches nothing is still CF-644.
+// A pattern whose literal prefix no point's name has compares no name and
+// spends none of the budget (D-204): with no budget left, it is still
+// CF-644, as validation finds it.
 TEST(CompileRules, TheNoMatchCheckSpendsNoBudget) {
     const Compiled compiled = compile_yaml(
         one_device(point("status", "") + point("flow", ""),
@@ -1127,8 +1302,8 @@ TEST(CompileRules, AppliesToTakesPlainNames) {
         "          - { point: status, good_when: 1, applies_to: [flow] }\n"));
     ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
     const CompiledDevice& device = compiled.config.channels.at(0).devices.at(0);
-    EXPECT_EQ(device.points[1].rules.health.size(), 1U);
-    EXPECT_TRUE(device.points[2].rules.health.empty());
+    EXPECT_EQ(device.points[1].rules.health.count, 1U);
+    EXPECT_EQ(device.points[2].rules.health.count, 0U);
 }
 
 // `applies_to` is `all` or a list (template.schema.json): a single name

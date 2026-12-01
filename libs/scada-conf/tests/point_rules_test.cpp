@@ -2,7 +2,6 @@
 // (configuration schemas contract 4.6 to 4.9 and 5.3; decision D-120;
 // slice 7d-1 of #100).
 
-#include "point_rules.h"
 #include "expand_cases.h"
 #include "scada/conf/expand.h"
 #include "scada/conf/name_pattern.h"

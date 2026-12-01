@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace scada::driver {
@@ -17,7 +18,7 @@ Status refused(StaticString what) noexcept {
     return {StatusCode::INVALID_ARGUMENT, what};
 }
 
-bool slot_ok(const PointRules& rules, std::uint8_t slot) noexcept {
+bool slot_ok(const PointRules& rules, CompanionSlot slot) noexcept {
     return slot < rules.companions.size();
 }
 
@@ -67,9 +68,17 @@ Status validate_references(const PointRules& rules) noexcept {
             return refused("quality rule not valid");
         }
     }
-    for (const HealthRule& rule : rules.health) {
-        if (!slot_ok(rules, rule.companion) ||
-            !field_ok(rule.has_field, rule.lo, rule.hi) ||
+    const std::span<const HealthUse> uses = health_uses(rules.health);
+    if (uses.size() != rules.health.count) {
+        return refused("health rules outside their table");
+    }
+    for (const HealthUse& use : uses) {
+        if (use.rule() >= rules.health.table->rules.size() ||
+            !slot_ok(rules, use.companion())) {
+            return refused("health rule not valid");
+        }
+        const HealthRule& rule = rules.health.table->rules[use.rule()];
+        if (!field_ok(rule.has_field, rule.lo, rule.hi) ||
             !strictly_sorted(rule.good,
                              [](std::int64_t value) { return value; })) {
             return refused("health rule not valid");
@@ -85,6 +94,17 @@ Status validate_references(const PointRules& rules) noexcept {
 }
 
 }  // namespace
+
+std::span<const HealthUse> health_uses(const PointHealth& health) noexcept {
+    if (health.count == 0 || health.table == nullptr) {
+        return {};
+    }
+    const std::span<const HealthUse> all = health.table->uses;
+    if (health.first > all.size() || health.count > all.size() - health.first) {
+        return {};
+    }
+    return all.subspan(health.first, health.count);
+}
 
 Status validate_point_rules(const PointRules& rules) noexcept {
     if (const Status status = validate_references(rules); !status.ok()) {

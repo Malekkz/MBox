@@ -290,6 +290,10 @@ struct CompiledDevice {
     std::vector<IdentityCheck> identify{};
     bool refuse_on_mismatch = true;
     std::vector<RestartRule> restart_indication{};
+    // The device's `health` rules (CS 4.9) and their uses, which each
+    // point's `rules.health` names; behind a pointer, so that the points'
+    // view of it survives a move of the device.
+    std::unique_ptr<HealthTable> health{};
     // NOLINTEND(readability-redundant-member-init)
     std::vector<CompiledPoint> points;
     // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
