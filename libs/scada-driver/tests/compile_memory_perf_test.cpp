@@ -1,21 +1,27 @@
-// The memory of the load and compile of the worst valid file (the lead's
-// ruling for #104, D-185): the largest expanded file CF-1016 lets through.
-// Templates make its 64 MiB bound reachable before its 8,000,000 nodes
-// (CS 13.3), so the file is filled with the smallest points to just below
-// 64 MiB, in devices of 65,536 points (the most of one template, CF-414).
-// A driver's check mode holds it under its RLIMIT_DATA of 512 MiB (CS
-// 13.1). In a child process under that limit, the file is made in memory,
-// loaded, its text freed, and compiled with the test protocol, which frees
-// the loaded file before it plans, as the driver does at start; the child
-// reports VmPeak, VmHWM and VmData from /proc/self/status. A peak above
-// 480 MiB fails the run; the rest of 512 MiB is the margin, and the room
-// below 480 MiB is the budget of the outputs (8a-2c) and the check mode.
+// The memory of the load and compile of the worst valid tree (the lead's
+// ruling for #104, D-185). The points come from the expanded tree, which
+// CF-113 caps at 4,000,000 nodes (CS 1.3; D-114); the densest valid point
+// is a coil with no type, `{ name, address: { table, register } }`, 9
+// nodes. So the file holds as many such points as the node limit allows,
+// in devices of 65,536 (the most of one template, CF-414): about 444,000.
+// Their names are then padded within the 127 bytes of a tag name, so that
+// the file also reaches its 64 MiB (CS 13.3): every name a heap string, and
+// the most text the Document can hold. A driver's check mode holds it
+// under its RLIMIT_DATA of 512 MiB (CS 13.1). In a child process under that
+// limit, the file is made in memory, loaded, its text freed, and compiled
+// with the test protocol, which frees the loaded file before it plans, as
+// the driver does at start; the child reports VmPeak, VmHWM and VmData
+// from /proc/self/status. A peak above 480 MiB fails the run; the rest of
+// 512 MiB is the margin, and the room below 480 MiB is the budget of the
+// outputs (8a-2c) and the check mode.
 // A performance test, with release flags; not built under the sanitizers.
 
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/diagnostic.h"
+#include "scada/conf/expand.h"
 #include "scada/conf/expanded_config.h"
+#include "scada/conf/names.h"
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
 #include "test_protocol.h"
@@ -27,6 +33,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -45,11 +52,17 @@ namespace {
 
 constexpr unsigned MIB_BITS = 20;
 constexpr std::size_t POINTS_PER_DEVICE = 65'536;
-// Room left in the file for its header, the last point and the closing
-// brackets: more than they take.
+// Room left in the file for its header and the closing brackets: more than
+// they take.
 constexpr std::size_t ROOM = 2048;
-// At least this many points fit (about 430,000).
-constexpr std::int64_t AT_LEAST_POINTS = 420'000;
+// The nodes of one coil point, of one device beside its points, and of the
+// file beside its devices (the root map, the channel and its keys).
+constexpr std::size_t POINT_NODES = 9;
+constexpr std::size_t DEVICE_NODES = 7;
+constexpr std::size_t FILE_NODES = 17;
+// A device name `d<n>` and a point name `p<n>_<padding>` within the 127
+// bytes of a tag name `d<n>.p<n>_...` (CS 1.3).
+constexpr std::size_t MAX_POINT_NAME = conf::MAX_TAG_NAME - 3;
 constexpr std::size_t DATA_LIMIT = std::size_t{512} << MIB_BITS;
 // What the run may use at its peak, in KiB.
 constexpr std::int64_t PEAK_LIMIT_KIB = std::int64_t{480} << 10U;
@@ -135,47 +148,44 @@ private:
     bool first_ = true;
 };
 
-// One point: `{ name, address: { table, register, type } }`, 11 nodes.
-void point(Root& root, std::size_t index) {
+// One coil point, `{ name, address: { table: coil, register } }`: 9 nodes,
+// the densest valid point. Its name is padded with `pad` letters.
+void point(Root& root, std::size_t index, std::size_t pad) {
+    std::string name = "p" + std::to_string(index);
+    if (pad > 0) {
+        name += '_';
+        name.append(std::min(pad, MAX_POINT_NAME - name.size()), 'x');
+    }
     root.begin_map(2);
     root.key("name");
-    root.scalar('s', "p" + std::to_string(index));
+    root.scalar('s', name);
     root.key("address");
-    root.begin_map(3);
+    root.begin_map(2);
     root.key("table");
-    root.scalar('s', "holding");
+    root.scalar('s', "coil");
     root.key("register");
     root.scalar('i', std::to_string(index));
-    root.key("type");
-    root.scalar('s', "uint16");
     root.end();
     root.end();
 }
 
-// One device of up to 65,536 points on registers 0 up, as many as fit
-// below `limit` bytes of root text. Returns its points.
-std::size_t device(Root& root, std::size_t number, std::size_t limit) {
-    root.begin_map(3);
-    root.key("name");
-    root.scalar('s', "d" + std::to_string(number));
-    root.key("unit_id");
-    root.scalar('i', std::to_string(DEVICE_UNIT_BASE + number));
-    root.key("points");
-    root.begin_sequence();
+// The points the node limit allows: 9 nodes each, after the file's and
+// each device's own nodes.
+std::size_t points_at_the_node_limit() {
     std::size_t points = 0;
-    while (points < POINTS_PER_DEVICE && root.text().size() < limit) {
-        point(root, points);
-        ++points;
+    for (std::size_t devices = 1;; ++devices) {
+        const std::size_t room =
+            conf::MAX_EXPANDED_NODES - FILE_NODES - devices * DEVICE_NODES;
+        points = room / POINT_NODES;
+        if (points <= devices * POINTS_PER_DEVICE) {
+            return points;
+        }
     }
-    root.add_items(points);
-    root.end();
-    root.end();
-    return points;
 }
 
-// The worst valid file for `drv-modbus`: one channel with as many devices
-// of the smallest points as fit below 64 MiB (EXPANDED_MAX_BYTES).
-std::string worst_file() {
+// The root of the file: one channel, the points in devices of 65,536 on
+// registers 0 up, each name padded with `pad` letters.
+Root root_of(std::size_t points, std::size_t pad) {
     Root root;
     root.text().reserve(conf::EXPANDED_MAX_BYTES);
     root.begin_map(1);
@@ -196,10 +206,22 @@ std::string worst_file() {
     root.end();
     root.key("devices");
     root.begin_sequence();
-    const std::size_t limit = conf::EXPANDED_MAX_BYTES - ROOM;
     std::size_t devices = 0;
-    while (root.text().size() < limit) {
-        device(root, devices, limit);
+    for (std::size_t first = 0; first < points; first += POINTS_PER_DEVICE) {
+        const std::size_t count = std::min(POINTS_PER_DEVICE, points - first);
+        root.begin_map(3);
+        root.key("name");
+        root.scalar('s', "d" + std::to_string(devices));
+        root.key("unit_id");
+        root.scalar('i', std::to_string(DEVICE_UNIT_BASE + devices));
+        root.key("points");
+        root.begin_sequence();
+        for (std::size_t index = 0; index < count; ++index) {
+            point(root, index, pad);
+        }
+        root.add_items(count);
+        root.end();
+        root.end();
         ++devices;
     }
     root.add_items(devices);
@@ -207,6 +229,18 @@ std::string worst_file() {
     root.end();
     root.end();
     root.end();
+    return root;
+}
+
+// The worst valid file for `drv-modbus`: the most coil points the node
+// limit allows, their names padded so that the file reaches 64 MiB.
+std::string worst_file() {
+    const std::size_t points = points_at_the_node_limit();
+    const std::size_t plain = root_of(points, 0).text().size();
+    // Each letter of padding adds a byte; the first adds two (`_x`).
+    const std::size_t spare = conf::EXPANDED_MAX_BYTES - ROOM - plain;
+    const std::size_t pad = spare / points > 1 ? spare / points - 1 : 0;
+    Root root = root_of(points, pad);
     std::string file =
         R"({"format":"scada-expanded","format_version":"1",)"
         R"("writer":"test","process":"drv-modbus","config_id":")" +
@@ -369,16 +403,25 @@ void report(const Measured& measured) {
               << " ms\n";
 }
 
-TEST(CompileMemory, TheWorstValidFileFitsTheCheckModesLimit) {
+TEST(CompileMemory, TheWorstValidTreeFitsTheCheckModesLimit) {
     const Measured measured = measure_in_child(DATA_LIMIT);
     report(measured);
     ASSERT_EQ(measured.done, 1) << "the load and compile did not finish "
                                    "under RLIMIT_DATA of 512 MiB";
+    // Within validation's limits, and at them: the tree's nodes (CF-113)
+    // and the file's bytes (CF-1016).
+    EXPECT_LE(measured.nodes,
+              static_cast<std::int64_t>(conf::MAX_EXPANDED_NODES));
+    EXPECT_GT(measured.nodes,
+              static_cast<std::int64_t>(conf::MAX_EXPANDED_NODES - POINT_NODES -
+                                        DEVICE_NODES));
     EXPECT_LE(measured.bytes,
               static_cast<std::int64_t>(conf::EXPANDED_MAX_BYTES));
     EXPECT_GT(measured.bytes,
-              static_cast<std::int64_t>(conf::EXPANDED_MAX_BYTES - ROOM));
-    EXPECT_GE(measured.points, AT_LEAST_POINTS);
+              static_cast<std::int64_t>(conf::EXPANDED_MAX_BYTES -
+                                        (std::size_t{1} << MIB_BITS)));
+    EXPECT_EQ(measured.points,
+              static_cast<std::int64_t>(points_at_the_node_limit()));
     EXPECT_LE(measured.peak_kib, PEAK_LIMIT_KIB);
 }
 

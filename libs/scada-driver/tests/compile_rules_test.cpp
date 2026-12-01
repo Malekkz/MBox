@@ -420,8 +420,28 @@ TEST(CompileRules, ARingIsRefusedAtAPointOfTheRing) {
     ASSERT_EQ(compiled.errors.size(), 1U) << joined(compiled.errors);
     EXPECT_NE(compiled.errors[0].find("c1.yaml:10:"), std::string::npos)
         << compiled.errors[0];
-    EXPECT_NE(compiled.errors[0].find("point b"), std::string::npos)
+    EXPECT_NE(compiled.errors[0].find("point b:"), std::string::npos)
         << compiled.errors[0];
+    // The partner: C names B and closes the ring.
+    EXPECT_NE(compiled.errors[0].find("with point c"), std::string::npos)
+        << compiled.errors[0];
+}
+
+// Every ring of a device is reported, not only the first.
+TEST(CompileRules, EachRingIsReported) {
+    const Compiled compiled = compile_yaml(one_device(
+        point("a", "source_time_from: b") + point("b", "source_time_from: a") +
+        point("c", "") + point("d", "source_time_from: d")));
+    EXPECT_FALSE(compiled.status.ok());
+    ASSERT_EQ(compiled.errors.size(), 2U) << joined(compiled.errors);
+    EXPECT_NE(compiled.errors[0].find("point a: its companions form a ring "
+                                      "with point b"),
+              std::string::npos)
+        << compiled.errors[0];
+    EXPECT_NE(compiled.errors[1].find("point d: its companions form a ring "
+                                      "with point d"),
+              std::string::npos)
+        << compiled.errors[1];
 }
 
 // A `wo` double point is never read: it needs no `states` (as validation).

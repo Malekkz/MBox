@@ -821,7 +821,8 @@ private:
 
 // A point that is its own companion, or a ring of companions (A takes its
 // exponent from B, B its quality from A): refused at a point of the ring,
-// the first the walk meets twice, in the order of the file. Sample processing
+// the one the walk meets twice, naming the point that closes the ring.
+// Each ring is reported, in the order of the file. Sample processing
 // needs each companion's value before the point's.
 void check_companion_rings(Reader& reader, std::span<const NodeId> nodes,
                            const CompiledDevice& device) {
@@ -850,13 +851,17 @@ void check_companion_rings(Reader& reader, std::span<const NodeId> nodes,
             }
             if (marks[target] == Mark::OPEN) {
                 // `target` is open, so it is on the walk's path and in the
-                // ring (A -> B -> C -> B is refused at B, not at A).
+                // ring (A -> B -> C -> B is refused at B, not at A), and
+                // `point` names it: the partner. Every ring is reported;
+                // the walk goes on past it.
                 const std::size_t member =
                     target < nodes.size() ? target : start;
                 reader.refuse(FRAMEWORK_REFUSAL_VALUE, nodes[member],
                               "point " + device.points[member].name +
-                                  ": its companions form a ring");
-                return;
+                                  ": its companions form a ring with "
+                                  "point " +
+                                  device.points[point].name);
+                continue;
             }
             marks[target] = Mark::OPEN;
             stack.emplace_back(target, 0);
