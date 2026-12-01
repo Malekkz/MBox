@@ -100,18 +100,20 @@ std::uint64_t one_pass(std::string_view pattern,
 // 16 rules on a point pass, `all`, names and patterns counted alike; the
 // 17th is refused (CF-617) at its `applies_to`, naming the point.
 TEST(CompileHealthLimit, SixteenRulesOnAPointAndTheSeventeenthIsRefused) {
-    std::vector<std::string> rules = repeated("all", 8);
-    for (const std::string& each : repeated("[a1]", 4)) {
+    constexpr std::size_t ALL_RULES = 8;
+    constexpr std::size_t EACH_FORM = 4;
+    std::vector<std::string> rules = repeated("all", ALL_RULES);
+    for (const std::string& each : repeated("[a1]", EACH_FORM)) {
         rules.push_back(each);
     }
-    for (const std::string& each : repeated("[\"a*\"]", 4)) {
+    for (const std::string& each : repeated(R"(["a*"])", EACH_FORM)) {
         rules.push_back(each);
     }
     const std::string points = points_of({"a1", "a2", "b1"});
     const Compiled sixteen = compile_yaml(one_device(points, health(rules)));
     ASSERT_TRUE(sixteen.status.ok()) << joined(sixteen.errors);
     EXPECT_EQ(point_named(sixteen, "a1").rules.health.size(), LIMIT);
-    EXPECT_EQ(point_named(sixteen, "b1").rules.health.size(), 8U);
+    EXPECT_EQ(point_named(sixteen, "b1").rules.health.size(), ALL_RULES);
     rules.emplace_back("[\"a?\"]");
     EXPECT_TRUE(
         refused_617(compile_yaml(one_device(points, health(rules))), "a1"));
@@ -119,9 +121,9 @@ TEST(CompileHealthLimit, SixteenRulesOnAPointAndTheSeventeenthIsRefused) {
 
 // A point named many times by one rule (a name and patterns) counts once.
 TEST(CompileHealthLimit, APointNamedManyTimesByOneRuleCountsOnce) {
-    const Compiled compiled = compile_yaml(one_device(
-        points_of({"a1", "a2"}),
-        health(repeated("[a1, a1, \"a*\", \"a?\", \"a1*\"]", LIMIT))));
+    const Compiled compiled = compile_yaml(
+        one_device(points_of({"a1", "a2"}),
+                   health(repeated(R"([a1, a1, "a*", "a?", "a1*"])", LIMIT))));
     ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
     EXPECT_EQ(point_named(compiled, "a1").rules.health.size(), LIMIT);
     EXPECT_EQ(point_named(compiled, "a2").rules.health.size(), LIMIT);

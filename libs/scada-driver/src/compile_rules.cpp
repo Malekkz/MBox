@@ -8,7 +8,6 @@
 #include "compile_reader.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
-#include "scada/conf/expand.h"
 #include "scada/conf/name_pattern.h"
 #include "scada/conf/node.h"
 #include "scada/conf/read.h"
@@ -1184,11 +1183,12 @@ private:
     // that more than MAX_HEALTH_RULES_PER_POINT rules apply to.
     void too_many_rules(NodeId item, std::span<const std::size_t> named,
                         std::size_t all_rules) {
-        const NodeId at = reader_->child(item, "applies_to").value_or(item);
+        const NodeId place_at =
+            reader_->child(item, "applies_to").value_or(item);
         for (std::size_t place = 0; place < named.size(); ++place) {
             if (all_rules + named[place] > conf::MAX_HEALTH_RULES_PER_POINT) {
                 reader_->refuse(
-                    FRAMEWORK_REFUSAL_VALUE, at,
+                    FRAMEWORK_REFUSAL_VALUE, place_at,
                     "point \"" + std::string(by_name_[place]) +
                         "\": more than " +
                         std::to_string(conf::MAX_HEALTH_RULES_PER_POINT) +
