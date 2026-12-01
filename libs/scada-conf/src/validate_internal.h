@@ -30,6 +30,13 @@ struct StageSevenHooks {
     std::vector<ExpandedConfig>* keep = nullptr;
 };
 
+// Where stage 1 reads the tree: a path, or a directory descriptor that
+// stays the caller's (the validation child, configuration schemas 13.1).
+struct TreeSource {
+    const std::filesystem::path* path = nullptr;
+    int dir = -1;
+};
+
 // As `validate_and_expand`; the checks of a merged point find the rules of
 // a computed value in `stage5_schemas` (stage 3 always reads the built-in
 // set), stage 6 makes short names with `hooks`, and stage 7 follows
@@ -39,6 +46,10 @@ struct StageSevenHooks {
     const ScanLimits& limits, const ExpandLimits& expand_limits,
     const SchemaSet& stage5_schemas, const StageSixHooks& hooks = {},
     const StageSevenHooks& stage7 = {});
+[[nodiscard]] Result<Validation> validate_and_expand_with(
+    const TreeSource& source, const Users& users, const ScanLimits& limits,
+    const ExpandLimits& expand_limits, const SchemaSet& stage5_schemas,
+    const StageSixHooks& hooks = {}, const StageSevenHooks& stage7 = {});
 
 }  // namespace scada::conf
 

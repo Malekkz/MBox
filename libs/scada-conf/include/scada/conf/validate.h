@@ -115,6 +115,13 @@ struct Validation {
     const std::filesystem::path& root, const Users& users,
     const ScanLimits& limits = {}, const ExpandLimits& expand_limits = {});
 
+// As above, for the tree whose root is the directory open on `dir`, which
+// stays the caller's (`scan_tree` of a descriptor): the validation child
+// reads the staged tree through the descriptor it is given (13.1).
+[[nodiscard]] Result<Validation> validate_and_expand(
+    int dir, const Users& users, const ScanLimits& limits = {},
+    const ExpandLimits& expand_limits = {});
+
 }  // namespace scada::conf
 
 #endif  // SCADA_CONF_VALIDATE_H

@@ -1,16 +1,20 @@
+#include "scada/common/fd.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/tree.h"
 #include "scada/test/temp_directory.h"
 
+#include <fcntl.h>
 #include <gtest/gtest.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <array>
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
@@ -119,6 +123,40 @@ TEST_F(TreeScan, ReadsEveryFileOfTheTreeInPathOrder) {
     ASSERT_EQ(tree().files.size(), 5U);
     EXPECT_EQ(tree().files.at(2).content, "a: 1\n");
     EXPECT_EQ(tree().files.at(1).path_class.protocol, "modbus");
+}
+
+// The validation child reads the staged tree only through a directory
+// descriptor it is given (13.1): the same files, in the same order, as the
+// scan of the path, also after the caller has read the directory; the
+// descriptor stays the caller's. A descriptor of a file fails.
+TEST_F(TreeScan, ADirectoryDescriptorReadsTheSameTree) {
+    write("system.yaml", "a: 1\n");
+    write("tags/b.yaml", "b");
+    write("drivers/modbus/line1.yaml", "c");
+    EXPECT_EQ(scan(), Lines{});
+    const Lines by_path = paths();
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd dir(::open(root().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    ASSERT_TRUE(dir.valid());
+    // Moves the descriptor's position to its end, as a caller's read would.
+    std::array<char, 4096> entries{};
+    while (::syscall(SYS_getdents64, dir.get(), entries.data(),
+                     entries.size()) > 0) {
+    }
+    Diagnostics diagnostics;
+    Result<Tree> scanned = scan_tree(dir.get(), diagnostics);
+    ASSERT_TRUE(scanned.ok()) << scanned.status().message();
+    Lines by_descriptor;
+    for (const TreeFile& file : scanned.value().files) {
+        by_descriptor.push_back(file.path);
+    }
+    EXPECT_EQ(by_descriptor, by_path);
+    EXPECT_EQ(::fcntl(dir.get(), F_GETFD), FD_CLOEXEC);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd file(
+        ::open((root() / "system.yaml").c_str(), O_RDONLY | O_CLOEXEC));
+    EXPECT_EQ(scan_tree(file.get(), diagnostics).status().code(),
+              StatusCode::NOT_FOUND);
 }
 
 TEST_F(TreeScan, AnEmptyFileIsRead) {

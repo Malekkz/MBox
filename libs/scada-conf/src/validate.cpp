@@ -359,21 +359,28 @@ Result<Validation> validate_and_expand(const std::filesystem::path& root,
                                     SchemaSet::builtin());
 }
 
+Result<Validation> validate_and_expand(int dir, const Users& users,
+                                       const ScanLimits& limits,
+                                       const ExpandLimits& expand_limits) {
+    return validate_and_expand_with(TreeSource{.path = nullptr, .dir = dir},
+                                    users, limits, expand_limits,
+                                    SchemaSet::builtin());
+}
+
 namespace {
 
 // `validate_and_expand_with`, which may throw when memory runs out: the YAML
 // parser and the containers of every stage allocate as they go.
-Result<Validation> validate_unguarded(const std::filesystem::path& root,
-                                      const Users& users,
-                                      const ScanLimits& limits,
-                                      const ExpandLimits& expand_limits,
-                                      const SchemaSet& stage5_schemas,
-                                      const StageSixHooks& hooks,
-                                      const StageSevenHooks& stage7) {
+Result<Validation> validate_unguarded(
+    const TreeSource& source, const Users& users, const ScanLimits& limits,
+    const ExpandLimits& expand_limits, const SchemaSet& stage5_schemas,
+    const StageSixHooks& hooks, const StageSevenHooks& stage7) {
     Validation validation;
     Report& report = validation.report;
     Diagnostics stage1;
-    Result<Tree> tree = scan_tree(root, stage1, limits);
+    Result<Tree> tree = source.path != nullptr
+                            ? scan_tree(*source.path, stage1, limits)
+                            : scan_tree(source.dir, stage1, limits);
     if (!tree.ok()) {
         return tree.status();
     }
@@ -473,11 +480,20 @@ Result<Validation> validate_and_expand_with(const std::filesystem::path& root,
                                             const SchemaSet& stage5_schemas,
                                             const StageSixHooks& hooks,
                                             const StageSevenHooks& stage7) {
+    return validate_and_expand_with(TreeSource{.path = &root, .dir = -1}, users,
+                                    limits, expand_limits, stage5_schemas,
+                                    hooks, stage7);
+}
+
+Result<Validation> validate_and_expand_with(
+    const TreeSource& source, const Users& users, const ScanLimits& limits,
+    const ExpandLimits& expand_limits, const SchemaSet& stage5_schemas,
+    const StageSixHooks& hooks, const StageSevenHooks& stage7) {
     // No exception leaves the library (coding standard): memory that runs
     // out in any stage, the YAML parser's included, is RESOURCE_EXHAUSTED,
     // and what was made is freed on the way out.
     try {
-        return validate_unguarded(root, users, limits, expand_limits,
+        return validate_unguarded(source, users, limits, expand_limits,
                                   stage5_schemas, hooks, stage7);
     } catch (const std::bad_alloc&) {
         return Status(StatusCode::RESOURCE_EXHAUSTED,

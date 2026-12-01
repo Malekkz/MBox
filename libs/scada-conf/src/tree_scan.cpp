@@ -206,6 +206,10 @@ private:
             const Fd unowned(copy);
             return io_failure(error);
         }
+        // The copy shares its position with the descriptor it came from,
+        // which a caller's root directory may have moved (`scan_tree` of a
+        // descriptor): from the start.
+        rewinddir(stream.get());
         while (true) {
             errno = 0;
             // NOLINTNEXTLINE(concurrency-mt-unsafe): the stream belongs to this call alone; readdir is safe on separate streams
@@ -365,6 +369,28 @@ Result<Tree> scan_tree(const std::filesystem::path& root,
     Scanner scanner(diagnostics, limits);
     if (const Status status = scanner.run(std::move(root_fd)); !status.ok()) {
         return status;
+    }
+    return scanner.take_tree();
+}
+
+Result<Tree> scan_tree(int dir, Diagnostics& diagnostics,
+                       const ScanLimits& limits) {
+    // A copy, so that the caller keeps `dir`.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): fcntl has no other form
+    Fd root_fd(fcntl(dir, F_DUPFD_CLOEXEC, 0));
+    if (!root_fd.valid()) {
+        return io_failure(errno);
+    }
+    struct stat status {};
+    if (fstat(root_fd.get(), &status) != 0) {
+        return io_failure(errno);
+    }
+    if (!S_ISDIR(status.st_mode)) {
+        return io_failure(ENOTDIR);
+    }
+    Scanner scanner(diagnostics, limits);
+    if (const Status scanned = scanner.run(std::move(root_fd)); !scanned.ok()) {
+        return scanned;
     }
     return scanner.take_tree();
 }
