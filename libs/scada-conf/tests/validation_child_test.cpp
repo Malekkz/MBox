@@ -4,6 +4,7 @@
 // the tests that change it check each of root's checks (B1, B2).
 // Invented names only.
 
+#include "scada/conf/validation_child.h"
 #include "expand_cases.h"
 #include "scada/common/fd.h"
 #include "scada/common/result.h"
@@ -15,7 +16,6 @@
 #include "scada/conf/tag_set.h"
 #include "scada/conf/tag_set_names.h"
 #include "scada/conf/tree.h"
-#include "scada/conf/validation_child.h"
 #include "scada/conf/validation_stream.h"
 #include "scada/confchild/check_user.h"
 #include "scada/confchild/child.h"
@@ -308,25 +308,24 @@ TEST_F(ValidationChild, ARefusedTreeGivesItsReportAndNoFile) {
     EXPECT_FALSE(result.value().accepted);
     ASSERT_EQ(result.value().report.errors.size(), 1U);
     EXPECT_EQ(result.value().report.errors.front().code, 101);
-    EXPECT_EQ(result.value().report.errors.front().location.file,
-              "notes.txt");
+    EXPECT_EQ(result.value().report.errors.front().location.file, "notes.txt");
     EXPECT_TRUE(fs::is_empty(out()));
 }
 
 // The uids are root's (Q1): a child that uses others is caught.
 TEST_F(ValidationChild, AUidOtherThanRootsIsCaught) {
-    EXPECT_EQ(could_not_run(Change{
-                  .arguments =
-                      [](std::vector<std::string>& arguments) {
-                          for (std::string& argument : arguments) {
-                              if (argument.starts_with("io=")) {
-                                  argument = "io=4242";
-                              }
-                          }
-                      },
-                  .stream = {},
-                  .exit_status = std::nullopt}),
-              "the uid of process io in its tag-set.json is not the unit's");
+    EXPECT_EQ(
+        could_not_run(Change{.arguments =
+                                 [](std::vector<std::string>& arguments) {
+                                     for (std::string& argument : arguments) {
+                                         if (argument.starts_with("io=")) {
+                                             argument = "io=4242";
+                                         }
+                                     }
+                                 },
+                             .stream = {},
+                             .exit_status = std::nullopt}),
+        "the uid of process io in its tag-set.json is not the unit's");
 }
 
 // config_id is root's own (Q3).
@@ -338,17 +337,14 @@ TEST_F(ValidationChild, AnotherConfigIdIsCaught) {
               })),
               "its config_id is not that of the staged tree");
     // The same id in the expanded file alone.
-    EXPECT_EQ(could_not_run(change_expanded("io",
-                                            [](std::string& text) {
-                                                const std::size_t at =
-                                                    text.find("\"config_id\"");
-                                                ASSERT_NE(at,
-                                                          std::string::npos);
-                                                const std::size_t value =
-                                                    text.find('"', at + 12) + 1;
-                                                text.replace(value, 64,
-                                                             std::string(64, '0'));
-                                            })),
+    EXPECT_EQ(could_not_run(change_expanded(
+                  "io",
+                  [](std::string& text) {
+                      const std::size_t at = text.find("\"config_id\"");
+                      ASSERT_NE(at, std::string::npos);
+                      const std::size_t value = text.find('"', at + 12) + 1;
+                      text.replace(value, 64, std::string(64, '0'));
+                  })),
               "the config_id or config_hash of its expanded file of io is "
               "not the tree's");
 }
@@ -378,9 +374,8 @@ TEST_F(ValidationChild, TheNamesAreCheckedBothWays) {
             part->text = text.value();
         });
     };
-    EXPECT_EQ(could_not_run(names_change([](TagSetNames& names) {
-                  names.names.erase("io");
-              })),
+    EXPECT_EQ(could_not_run(names_change(
+                  [](TagSetNames& names) { names.names.erase("io"); })),
               "its tag-set-names.json does not name owner io");
     EXPECT_EQ(could_not_run(names_change([](TagSetNames& names) {
                   names.names.emplace(
@@ -428,10 +423,10 @@ TEST_F(ValidationChild, AnAreaHasOneAuthority) {
                   [](std::string& text) {
                       // A panel the other file does not have, which the
                       // loader takes: the input is a tag of the tree.
-                      replace_first(text,
-                                    "\"panel_input\":\"\",\"panel_active\":\"\"",
-                                    "\"panel_input\":\"ps1.m1.c1\","
-                                    "\"panel_active\":\"true\"");
+                      replace_first(
+                          text, "\"panel_input\":\"\",\"panel_active\":\"\"",
+                          "\"panel_input\":\"ps1.m1.c1\","
+                          "\"panel_active\":\"true\"");
                   })),
               "area ps1 has another authority in another place");
 }
@@ -455,29 +450,26 @@ TEST_F(ValidationChild, TheReportIsRootsToCheck) {
               "its report was refused: line 1: a file that is not in the "
               "tree");
     // Exit 0 with an error, exit 1 without one.
-    reason = could_not_run(Change{.arguments = {},
-                                  .stream = {},
-                                  .exit_status = 0});
+    reason =
+        could_not_run(Change{.arguments = {}, .stream = {}, .exit_status = 0});
     EXPECT_TRUE(reason.starts_with("its report was refused: ")) << reason;
     write_tree(valid_tree());
-    reason = could_not_run(Change{.arguments = {},
-                                  .stream = {},
-                                  .exit_status = 1});
+    reason =
+        could_not_run(Change{.arguments = {}, .stream = {}, .exit_status = 1});
     EXPECT_TRUE(reason.starts_with("its report was refused: ")) << reason;
 }
 
 TEST_F(ValidationChild, AnyOtherEndIsCF1012) {
-    EXPECT_EQ(could_not_run(
-                  Change{.arguments = {}, .stream = {}, .exit_status = 2}),
-              "it exited with status 2");
-    EXPECT_EQ(could_not_run(
-                  Change{.arguments = {}, .stream = {}, .exit_status = 3}),
-              "it exited with status 3");
+    EXPECT_EQ(
+        could_not_run(Change{.arguments = {}, .stream = {}, .exit_status = 2}),
+        "it exited with status 2");
+    EXPECT_EQ(
+        could_not_run(Change{.arguments = {}, .stream = {}, .exit_status = 3}),
+        "it exited with status 3");
     EXPECT_EQ(could_not_run(change_parts([](Parts& /*parts*/) {}, false)),
               "its output ended before its end mark");
-    EXPECT_EQ(could_not_run(change_parts([](Parts& parts) {
-                  parts.at(1).kind = "id";
-              })),
+    EXPECT_EQ(could_not_run(
+                  change_parts([](Parts& parts) { parts.at(1).kind = "id"; })),
               "its output was refused: a part of an unknown kind: id");
     EXPECT_EQ(could_not_run(change_parts([](Parts& parts) {
                   find_part(parts, "expanded", "io")->name = "../io";
@@ -564,10 +556,9 @@ TEST_F(ValidationChild, RootsOwnFailuresAreErrors) {
 
 TEST(ValidationChildProcesses, TheUnitsProcesses) {
     const std::vector<std::string> processes = unit_processes();
-    EXPECT_EQ(processes,
-              (std::vector<std::string>{"alarm", "api", "audit", "cmd",
-                                        "control", "drv-modbus", "hist", "io",
-                                        "tagd"}));
+    EXPECT_EQ(processes, (std::vector<std::string>{
+                             "alarm", "api", "audit", "cmd", "control",
+                             "drv-modbus", "hist", "io", "tagd"}));
     for (const std::string& process : processes) {
         EXPECT_TRUE(is_process_name(process)) << process;
     }

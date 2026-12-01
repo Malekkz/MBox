@@ -64,8 +64,7 @@ bool is_hash(std::string_view text) noexcept {
 // Why an entry is not one the file may hold; nullptr if it may.
 const char* entry_problem(std::string_view name,
                           const GeneratedName& entry) noexcept {
-    if (!scada::tag::is_valid_name(name,
-                                   scada::tag::MAX_SHORT_NAME_LENGTH)) {
+    if (!scada::tag::is_valid_name(name, scada::tag::MAX_SHORT_NAME_LENGTH)) {
         return "a name outside the names of the tag database";
     }
     bool of_ok = false;
@@ -98,8 +97,7 @@ public:
 
     Result<TagSetNames> run() {
         TagSetNames out;
-        if (!expect(json::Token::BEGIN_OBJECT) ||
-            !member("format", FORMAT) ||
+        if (!expect(json::Token::BEGIN_OBJECT) || !member("format", FORMAT) ||
             !member("format_version", FORMAT_VERSION) ||
             !expect_key("config_hash") || !expect(json::Token::STRING)) {
             return failure();
@@ -221,8 +219,8 @@ private:
             return false;
         }
         if (reader_.text() != value) {
-            static_cast<void>(refuse(std::string(key) + " is not " +
-                                     std::string(value)));
+            static_cast<void>(
+                refuse(std::string(key) + " is not " + std::string(value)));
             return false;
         }
         return true;
@@ -245,8 +243,7 @@ private:
 }  // namespace
 
 Result<std::string> write_tag_set_names(const TagSetNames& names) {
-    if (!is_hash(names.config_hash) ||
-        names.names.size() > MAX_TAG_SET_NAMES) {
+    if (!is_hash(names.config_hash) || names.names.size() > MAX_TAG_SET_NAMES) {
         return Status(StatusCode::INVALID_ARGUMENT,
                       "a config_hash or a number of names the file may not "
                       "hold");

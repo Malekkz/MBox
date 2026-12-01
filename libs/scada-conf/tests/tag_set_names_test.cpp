@@ -1,10 +1,10 @@
 // `tag-set-names.json` (configuration schemas 12.3, 13.2; decision D-205):
 // its writer, and its reader of outside input. Invented names only.
 
+#include "scada/conf/tag_set_names.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/tag_set.h"
-#include "scada/conf/tag_set_names.h"
 
 #include <gtest/gtest.h>
 
@@ -21,21 +21,20 @@ const std::string HASH(64, 'a');
 TagSetNames small_names() {
     TagSetNames names;
     names.config_hash = HASH;
-    names.names.emplace(
-        "control", GeneratedName{.kind = GeneratedKind::PROCESS,
-                                 .of = "control",
-                                 .protocol = {}});
-    names.names.emplace(
-        "drv-modbus.line1", GeneratedName{.kind = GeneratedKind::CHANNEL,
-                                          .of = "line1",
-                                          .protocol = "modbus"});
-    names.names.emplace("io.scan", GeneratedName{.kind = GeneratedKind::SCAN,
-                                                 .of = "io",
+    names.names.emplace("control", GeneratedName{.kind = GeneratedKind::PROCESS,
+                                                 .of = "control",
                                                  .protocol = {}});
+    names.names.emplace("drv-modbus.line1",
+                        GeneratedName{.kind = GeneratedKind::CHANNEL,
+                                      .of = "line1",
+                                      .protocol = "modbus"});
     names.names.emplace(
-        "cmd.modbus.pumps", GeneratedName{.kind = GeneratedKind::TASK,
-                                          .of = "pumps",
-                                          .protocol = "modbus"});
+        "io.scan",
+        GeneratedName{.kind = GeneratedKind::SCAN, .of = "io", .protocol = {}});
+    names.names.emplace(
+        "cmd.modbus.pumps",
+        GeneratedName{
+            .kind = GeneratedKind::TASK, .of = "pumps", .protocol = "modbus"});
     return names;
 }
 
@@ -115,10 +114,10 @@ TEST(TagSetNames, TheLargestMapFitsItsBound) {
     ASSERT_TRUE(read.ok()) << read.status().message();
     EXPECT_EQ(read.value().names.size(), MAX_TAG_SET_NAMES);
 
-    names.names.emplace("one.more",
-                        GeneratedName{.kind = GeneratedKind::CHANNEL,
-                                      .of = of,
-                                      .protocol = {}});
+    names.names.emplace(
+        "one.more",
+        GeneratedName{
+            .kind = GeneratedKind::CHANNEL, .of = of, .protocol = {}});
     EXPECT_EQ(write_tag_set_names(names).status().code(),
               StatusCode::INVALID_ARGUMENT);
     std::string over = text.value();

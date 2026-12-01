@@ -48,14 +48,18 @@ void names(std::string_view text) {
     const scada::Result<scada::conf::TagSetNames> again =
         scada::conf::parse_tag_set_names(written.value(), detail);
     require(again.ok(), "a property of the readers failed");
-    require(again.value().config_hash == parsed.value().config_hash, "a property of the readers failed");
-    require(again.value().names.size() == parsed.value().names.size(), "a property of the readers failed");
+    require(again.value().config_hash == parsed.value().config_hash,
+            "a property of the readers failed");
+    require(again.value().names.size() == parsed.value().names.size(),
+            "a property of the readers failed");
     for (const auto& [name, entry] : parsed.value().names) {
         const auto found = again.value().names.find(name);
-        require(found != again.value().names.end(), "a property of the readers failed");
+        require(found != again.value().names.end(),
+                "a property of the readers failed");
         require(found->second.kind == entry.kind &&
-                     found->second.of == entry.of &&
-                     found->second.protocol == entry.protocol, "a property of the readers failed");
+                    found->second.of == entry.of &&
+                    found->second.protocol == entry.protocol,
+                "a property of the readers failed");
     }
 }
 
@@ -64,7 +68,8 @@ const fs::path& directory() {
     static const fs::path made = [] {
         std::string pattern =
             (fs::temp_directory_path() / "scada-stream-fuzz-XXXXXX").string();
-        require(::mkdtemp(pattern.data()) != nullptr, "a property of the readers failed");
+        require(::mkdtemp(pattern.data()) != nullptr,
+                "a property of the readers failed");
         return fs::path(pattern);
     }();
     return made;
@@ -87,9 +92,11 @@ void stream(std::string_view text, std::size_t chunk) {
             taken = receiver.take(next);
         }
         require(receiver.failure().ok(), "a property of the readers failed");
-        require(!receiver.complete() || receiver.refusal().empty(), "a property of the readers failed");
+        require(!receiver.complete() || receiver.refusal().empty(),
+                "a property of the readers failed");
         for (const std::string& process : receiver.received().expanded) {
-            require(process == "drv-modbus" || process == "io", "a property of the readers failed");
+            require(process == "drv-modbus" || process == "io",
+                    "a property of the readers failed");
         }
     }
     ::close(dir);
@@ -99,8 +106,9 @@ void stream(std::string_view text, std::size_t chunk) {
         const std::string name =
             fs::relative(entry.path(), out).generic_string();
         require(name == "tag-set.json" || name == "tag-set-names.json" ||
-                     name == "expanded" || name == "expanded/io.json" ||
-                     name == "expanded/drv-modbus.json", "a property of the readers failed");
+                    name == "expanded" || name == "expanded/io.json" ||
+                    name == "expanded/drv-modbus.json",
+                "a property of the readers failed");
     }
 }
 

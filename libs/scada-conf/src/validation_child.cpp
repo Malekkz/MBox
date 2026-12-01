@@ -130,8 +130,9 @@ std::optional<std::map<std::string, std::uint32_t, std::less<>>> users_of(
         const std::optional<std::uint32_t> uid =
             uid_of(std::string_view(argument).substr(equals + 1));
         if (!uid || std::ranges::find(processes, process) == processes.end() ||
-            !users.emplace(std::string(SERVICE_PREFIX) + std::string(process),
-                           *uid)
+            !users
+                 .emplace(std::string(SERVICE_PREFIX) + std::string(process),
+                          *uid)
                  .second) {
             return std::nullopt;
         }
@@ -216,10 +217,9 @@ Result<confchild::ChildTarget> child_target(const ChildValidationSetup& setup,
             return Status(StatusCode::FAILED_PRECONDITION,
                           "scada-conf validation must run as root");
         }
-        return confchild::ChildTarget{
-            .drop = drop,
-            .user = {.uid = caller.value().real_uid,
-                     .gid = caller.value().real_gid}};
+        return confchild::ChildTarget{.drop = drop,
+                                      .user = {.uid = caller.value().real_uid,
+                                               .gid = caller.value().real_gid}};
     }
     const confchild::SystemUserDirectory system;
     const confchild::UserDirectory& users =
@@ -284,8 +284,7 @@ public:
             return std::string("its stream has no ids for an accepted tree");
         }
         if (received_->config_id != config_id_) {
-            return std::string(
-                "its config_id is not that of the staged tree");
+            return std::string("its config_id is not that of the staged tree");
         }
         Result<std::string> problem = tag_set();
         if (!problem.ok() || !problem.value().empty()) {
@@ -387,8 +386,8 @@ private:
                 !queue.name.starts_with(CMD_PREFIX)) {
                 continue;
             }
-            const std::string source = queue.name.substr(
-                queue.name.rfind('.') + 1);
+            const std::string source =
+                queue.name.substr(queue.name.rfind('.') + 1);
             if (source == CMD_SOURCE) {
                 cmd = true;
             } else {
@@ -473,8 +472,9 @@ private:
             for (const NodeId output : document.items(*outputs)) {
                 const std::optional<NodeId> target =
                     document.find(output, "target");
-                const auto owner = target ? tag_owner.find(document.text(*target))
-                                          : tag_owner.end();
+                const auto owner = target
+                                       ? tag_owner.find(document.text(*target))
+                                       : tag_owner.end();
                 const auto owned = owner == tag_owner.end()
                                        ? owner_process.end()
                                        : owner_process.find(owner->second);
@@ -495,11 +495,10 @@ private:
                 std::array<std::string, 3>{authority.local_blocks_auto,
                                            authority.panel_input,
                                            authority.panel_active});
-            if (!added &&
-                area->second != std::array<std::string, 3>{
-                                    authority.local_blocks_auto,
-                                    authority.panel_input,
-                                    authority.panel_active}) {
+            if (!added && area->second != std::array<std::string, 3>{
+                                              authority.local_blocks_auto,
+                                              authority.panel_input,
+                                              authority.panel_active}) {
                 return "area " + authority.area +
                        " has another authority in another place";
             }
@@ -550,12 +549,13 @@ std::vector<std::string> unit_processes() {
 ChildExit validation_child_main(std::span<const std::string> arguments,
                                 int tree_fd, int out_fd) {
     try {
-        std::optional<std::map<std::string, std::uint32_t, std::less<>>>
-            users = users_of(arguments);
+        std::optional<std::map<std::string, std::uint32_t, std::less<>>> users =
+            users_of(arguments);
         if (!users) {
             return {.status = 2,
-                    .message = "an argument is not <process>=<uid> of a "
-                               "process of the unit, or is given twice"};
+                    .message =
+                        "an argument is not <process>=<uid> of a "
+                        "process of the unit, or is given twice"};
         }
         const FixedUidLookup lookup(std::move(*users));
         Result<Validation> validation =
@@ -596,11 +596,11 @@ confchild::ChildLimits validation_child_limits() noexcept {
 }
 
 Result<ChildValidation> validate_in_child(const ChildValidationSetup& setup) {
-    return validate_in_child_with(
-        setup, [](const confchild::ChildSpec& spec,
-                  const confchild::ChildTarget& target) {
-            return confchild::run_child(spec, target);
-        });
+    return validate_in_child_with(setup,
+                                  [](const confchild::ChildSpec& spec,
+                                     const confchild::ChildTarget& target) {
+                                      return confchild::run_child(spec, target);
+                                  });
 }
 
 Result<ChildValidation> validate_in_child_with(
@@ -640,9 +640,9 @@ Result<ChildValidation> validate_in_child_with(
             }
         }
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-        const Fd staging(::open(setup.staging.c_str(),
-                                O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
-                                    O_CLOEXEC));
+        const Fd staging(::open(setup.staging.c_str(), O_RDONLY | O_DIRECTORY |
+                                                           O_NOFOLLOW |
+                                                           O_CLOEXEC));
         if (!staging.valid()) {
             return Status(StatusCode::NOT_FOUND,
                           "staging/ could not be opened");

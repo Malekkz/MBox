@@ -391,8 +391,7 @@ private:
 
     // False, with the limit reported, if a file of `size` bytes passes its
     // own limit or the tree's; counts it toward the tree otherwise.
-    bool within_limits(std::string& path, std::size_t size,
-                       std::size_t limit) {
+    bool within_limits(std::string& path, std::size_t size, std::size_t limit) {
         if (size > limit) {
             diagnostics_->error(
                 CF_LIMIT, at(std::move(path)),
@@ -497,10 +496,9 @@ Status hash_again(int dir, const SeenFile& seen, ConfigIdStream& stream) {
         return tree_changed();
     }
     stream.begin_file(seen.path, seen.size);
-    const Result<std::size_t> size =
-        read_chunks(file, seen.size, [&stream](std::string_view chunk) {
-            stream.update(chunk);
-        });
+    const Result<std::size_t> size = read_chunks(
+        file, seen.size,
+        [&stream](std::string_view chunk) { stream.update(chunk); });
     if (!size.ok()) {
         return size.status();
     }
@@ -564,8 +562,7 @@ Result<TreeDigest> digest_tree_with(
     TreeDigest digest;
     digest.files.reserve(seen.size());
     for (const SeenFile& file : seen) {
-        if (const Status status = hash_again(dir, file, stream);
-            !status.ok()) {
+        if (const Status status = hash_again(dir, file, stream); !status.ok()) {
             return status;
         }
         digest.files.push_back(file.path);

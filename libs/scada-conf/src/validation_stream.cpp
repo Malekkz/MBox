@@ -78,8 +78,8 @@ std::string escaped(std::string_view text) {
 std::optional<std::size_t> size_of(std::string_view text, std::size_t bound) {
     if (text.empty() || text.size() > MAX_SIZE_DIGITS ||
         (text.size() > 1 && text.front() == '0') ||
-        !std::ranges::all_of(text,
-                             [](char chr) { return chr >= '0' && chr <= '9'; })) {
+        !std::ranges::all_of(
+            text, [](char chr) { return chr >= '0' && chr <= '9'; })) {
         return std::nullopt;
     }
     std::size_t value = 0;
@@ -118,10 +118,10 @@ Status write_failure(int error) {
 }  // namespace
 
 std::size_t max_stream_bytes(std::size_t processes) noexcept {
-    return MAX_PART_HEADER + MAX_REPORT_PART + MAX_PART_HEADER +
-           MAX_IDS_PART + MAX_PART_HEADER + MAX_TAG_SET_PART +
-           MAX_PART_HEADER + MAX_NAMES_PART +
-           processes * (MAX_PART_HEADER + MAX_EXPANDED_PART) + END_MARK.size();
+    return MAX_PART_HEADER + MAX_REPORT_PART + MAX_PART_HEADER + MAX_IDS_PART +
+           MAX_PART_HEADER + MAX_TAG_SET_PART + MAX_PART_HEADER +
+           MAX_NAMES_PART + processes * (MAX_PART_HEADER + MAX_EXPANDED_PART) +
+           END_MARK.size();
 }
 
 std::string part_header(PartKind kind, std::string_view name,
@@ -138,8 +138,7 @@ std::string part_header(PartKind kind, std::string_view name,
     return out;
 }
 
-std::string ids_part(std::string_view config_id,
-                     std::string_view config_hash) {
+std::string ids_part(std::string_view config_id, std::string_view config_hash) {
     std::string out(CONFIG_ID);
     out += config_id;
     out += '\n';
@@ -167,9 +166,9 @@ bool StreamReceiver::take(std::string_view chunk) {
                 break;
             case State::HEADER: {
                 const std::size_t line_end = chunk.find('\n');
-                const std::size_t take =
-                    line_end == std::string_view::npos ? chunk.size()
-                                                       : line_end + 1;
+                const std::size_t take = line_end == std::string_view::npos
+                                             ? chunk.size()
+                                             : line_end + 1;
                 if (header_.size() + take > MAX_PART_HEADER) {
                     return refuse("a header longer than " +
                                   std::to_string(MAX_PART_HEADER) + " bytes");
@@ -263,9 +262,9 @@ bool StreamReceiver::start_part(PartKind kind, std::string_view name,
             in_place = received_.has_tag_set && !received_.has_names;
             break;
         case PartKind::EXPANDED:
-            in_place = received_.has_names &&
-                       (received_.expanded.empty() ||
-                        received_.expanded.back() < name);
+            in_place =
+                received_.has_names && (received_.expanded.empty() ||
+                                        received_.expanded.back() < name);
             break;
     }
     if (!in_place) {
@@ -292,18 +291,19 @@ bool StreamReceiver::start_part(PartKind kind, std::string_view name,
             break;
         case PartKind::EXPANDED: {
             if (std::ranges::find(processes_, name) == processes_.end()) {
-                return refuse("an expanded part of a process that is not one "
-                              "of the unit's: " +
-                              escaped(name));
+                return refuse(
+                    "an expanded part of a process that is not one "
+                    "of the unit's: " +
+                    escaped(name));
             }
             if (!expanded_dir_.valid()) {
                 if (::mkdirat(out_dir_, "expanded", DIRECTORY_MODE) != 0) {
                     return fail(write_failure(errno));
                 }
                 // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
-                expanded_dir_ = Fd(::openat(
-                    out_dir_, "expanded",
-                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+                expanded_dir_ = Fd(
+                    ::openat(out_dir_, "expanded",
+                             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
                 if (!expanded_dir_.valid()) {
                     return fail(write_failure(errno));
                 }
@@ -332,7 +332,8 @@ bool StreamReceiver::body(std::string_view& chunk) {
     if (file_.valid()) {
         std::string_view rest = bytes;
         while (!rest.empty()) {
-            const ssize_t wrote = ::write(file_.get(), rest.data(), rest.size());
+            const ssize_t wrote =
+                ::write(file_.get(), rest.data(), rest.size());
             if (wrote < 0) {
                 if (errno == EINTR) {
                     continue;
@@ -357,15 +358,15 @@ bool StreamReceiver::finish_part() {
             const std::string_view text = text_;
             const std::size_t id_end = text.find('\n');
             const std::string_view first = text.substr(0, id_end);
-            const std::string_view second =
-                id_end == std::string_view::npos ? std::string_view{}
-                                                 : text.substr(id_end + 1);
+            const std::string_view second = id_end == std::string_view::npos
+                                                ? std::string_view{}
+                                                : text.substr(id_end + 1);
             if (!first.starts_with(CONFIG_ID) ||
                 !second.starts_with(CONFIG_HASH) || !second.ends_with('\n') ||
                 !is_hash(first.substr(CONFIG_ID.size())) ||
-                !is_hash(second.substr(
-                    CONFIG_HASH.size(),
-                    second.size() - CONFIG_HASH.size() - 1))) {
+                !is_hash(
+                    second.substr(CONFIG_HASH.size(),
+                                  second.size() - CONFIG_HASH.size() - 1))) {
                 return refuse("an ids part outside its form");
             }
             received_.config_id = std::string(first.substr(CONFIG_ID.size()));

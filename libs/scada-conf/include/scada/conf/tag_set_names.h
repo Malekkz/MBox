@@ -43,8 +43,7 @@ struct TagSetNames {
 // with a line per name, in byte order. INVALID_ARGUMENT for anything
 // `parse_tag_set_names` would refuse, so that no file is written that its
 // reader refuses.
-[[nodiscard]] Result<std::string> write_tag_set_names(
-    const TagSetNames& names);
+[[nodiscard]] Result<std::string> write_tag_set_names(const TagSetNames& names);
 
 // Reads the file, as outside input: at most MAX_TAG_SET_NAMES_BYTES, the
 // members in the order above and nothing else, at most MAX_TAG_SET_NAMES

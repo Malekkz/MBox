@@ -203,10 +203,10 @@ enum class SetupStep : unsigned char {
 
 // How the child ended.
 enum class Ending : unsigned char {
-    EXITED,       // `code` is its exit status
-    SIGNALED,     // `code` is the signal (SIGKILL for RLIMIT_CPU's hard end)
-    TIMED_OUT,    // killed after `limits.wall`, before or after exec
-    OUTPUT_OVER,  // killed after more than `output_limit` bytes of output
+    EXITED,          // `code` is its exit status
+    SIGNALED,        // `code` is the signal (SIGKILL for RLIMIT_CPU's hard end)
+    TIMED_OUT,       // killed after `limits.wall`, before or after exec
+    OUTPUT_OVER,     // killed after more than `output_limit` bytes of output
     OUTPUT_REFUSED,  // killed after `output_sink` refused its output
     NOT_STARTED,  // a set-up step failed; `step` and `error_number` say which
 };

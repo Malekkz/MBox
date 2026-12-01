@@ -2,9 +2,9 @@
 // D-205): root's receiver takes it as outside input, refuses it at the first
 // byte out of its form, and writes each file part to a file of its own.
 
+#include "scada/conf/validation_stream.h"
 #include "scada/common/fd.h"
 #include "scada/common/status.h"
-#include "scada/conf/validation_stream.h"
 #include "scada/test/temp_directory.h"
 
 #include <fcntl.h>
@@ -106,8 +106,8 @@ mode_t mode_of(const fs::path& path) {
 // In chunks of any size, from one byte up, the same parts and files.
 TEST_F(ValidationStream, AWholeStreamInChunksOfAnySize) {
     const std::string stream = accepted();
-    for (const std::size_t chunk : {std::size_t{1}, std::size_t{2},
-                                    std::size_t{7}, stream.size()}) {
+    for (const std::size_t chunk :
+         {std::size_t{1}, std::size_t{2}, std::size_t{7}, stream.size()}) {
         SCOPED_TRACE(chunk);
         fs::remove_all(out());
         fs::create_directory(out());
@@ -160,23 +160,25 @@ TEST_F(ValidationStream, AStreamCutShortIsNotComplete) {
 // Each part's bound, by one byte: the bound itself passes the header.
 TEST_F(ValidationStream, EachBoundByOneByte) {
     const std::vector<std::pair<std::string, std::size_t>> kinds{
-        {"report", MAX_REPORT_PART},  {"ids", MAX_IDS_PART},
-        {"tag-set", MAX_TAG_SET_PART}, {"names", MAX_NAMES_PART},
+        {"report", MAX_REPORT_PART},
+        {"ids", MAX_IDS_PART},
+        {"tag-set", MAX_TAG_SET_PART},
+        {"names", MAX_NAMES_PART},
         {"expanded io", MAX_EXPANDED_PART}};
     for (const auto& [kind, bound] : kinds) {
         SCOPED_TRACE(kind);
         StreamReceiver at_bound(dir(), PROCESSES);
         // Out of place but within its bound: refused for its place, not its
         // size, except the report, which is in place.
-        static_cast<void>(at_bound.take("part " + kind + " " +
-                                        std::to_string(bound) + "\n"));
+        static_cast<void>(
+            at_bound.take("part " + kind + " " + std::to_string(bound) + "\n"));
         EXPECT_EQ(at_bound.refusal().find("bound"), std::string::npos)
             << at_bound.refusal();
-        const std::string over = refusal_of("part " + kind + " " +
-                                            std::to_string(bound + 1) + "\n");
-        EXPECT_NE(over.find("up to its bound of " + std::to_string(bound) +
-                            " bytes"),
-                  std::string::npos)
+        const std::string over =
+            refusal_of("part " + kind + " " + std::to_string(bound + 1) + "\n");
+        EXPECT_NE(
+            over.find("up to its bound of " + std::to_string(bound) + " bytes"),
+            std::string::npos)
             << over;
     }
     EXPECT_EQ(max_stream_bytes(2),
@@ -188,8 +190,8 @@ TEST_F(ValidationStream, EachBoundByOneByte) {
 TEST_F(ValidationStream, EveryBreakOfTheFormIsRefused) {
     const std::string report = part(PartKind::REPORT, "");
     const std::string ids = part(PartKind::IDS, ids_part(ID, HASH));
-    const std::string files = part(PartKind::TAG_SET, "t") +
-                              part(PartKind::NAMES, "n");
+    const std::string files =
+        part(PartKind::TAG_SET, "t") + part(PartKind::NAMES, "n");
     const std::string head = report + ids + files;
     const std::vector<std::pair<std::string, std::string>> cases{
         {std::string(END_MARK), "the end mark before the report"},
@@ -216,20 +218,24 @@ TEST_F(ValidationStream, EveryBreakOfTheFormIsRefused) {
          "an expanded part of a process that is not one of the unit's: "
          "drv-other"},
         {report + std::string(END_MARK) + "x", "bytes after the end mark"},
-        {"part report 01\n", "a part report with a size that is not a number "
-                             "up to its bound of 1048576 bytes: 01"},
-        {"part report -1\n", "a part report with a size that is not a number "
-                             "up to its bound of 1048576 bytes: -1"},
-        {"part report 1 \n", "a part report with a size that is not a number "
-                             "up to its bound of 1048576 bytes: 1 "},
+        {"part report 01\n",
+         "a part report with a size that is not a number "
+         "up to its bound of 1048576 bytes: 01"},
+        {"part report -1\n",
+         "a part report with a size that is not a number "
+         "up to its bound of 1048576 bytes: -1"},
+        {"part report 1 \n",
+         "a part report with a size that is not a number "
+         "up to its bound of 1048576 bytes: 1 "},
         {"part report 99999999999999999999999\n",
          "a part report with a size that is not a number up to its bound of "
          "1048576 bytes: 99999999999999999999999"},
         {"part reports 1\n", "a part of an unknown kind: reports"},
         {"part report\n", "a header without a size: part report"},
         {"Part report 0\n", "a header that is not a part: Part report 0"},
-        {"part report 0\r\n", "a part report with a size that is not a number "
-                              "up to its bound of 1048576 bytes: 0\\x0d"},
+        {"part report 0\r\n",
+         "a part report with a size that is not a number "
+         "up to its bound of 1048576 bytes: 0\\x0d"},
         {"end \n", "a header that is not a part: end "},
         {std::string(MAX_PART_HEADER + 1, 'p'),
          "a header longer than 64 bytes"},

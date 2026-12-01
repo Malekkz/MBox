@@ -33,6 +33,5 @@ It is not run by hand: `validate_in_child` (libscada-conf) runs it.
 
 ```
 ctest --preset dev -R 'scada-conf-validation-child'
-sudo ctest --preset root -R 'scada-conf-validation-child'
 ctest --preset perf -R 'scada-conf-validation-child-memory'
 ```

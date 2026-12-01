@@ -64,7 +64,9 @@ void ConfigIdStream::update(std::string_view content) noexcept {
     bytes(content);
 }
 
-Sha256Digest ConfigIdStream::finish() noexcept { return sha_.finish(); }
+Sha256Digest ConfigIdStream::finish() noexcept {
+    return sha_.finish();
+}
 
 void ConfigIdStream::text(std::string_view value) noexcept {
     // Stage 1 bounds a path far below 4 GiB (1.3).

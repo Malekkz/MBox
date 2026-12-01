@@ -112,8 +112,8 @@ Measured measure(const Files& files, const confchild::ChildLimits& limits) {
     write_tree(base / "staging", files);
     fs::create_directory(base / "1.tmp");
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-    const Fd out_dir(::open((base / "1.tmp").c_str(),
-                            O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    const Fd out_dir(
+        ::open((base / "1.tmp").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     const Result<std::string> lock_file = confchild::test_build_lock_file();
     EXPECT_TRUE(lock_file.ok());
     Result<confchild::HostLock> lock = confchild::take_host_lock(
@@ -175,7 +175,8 @@ constexpr std::size_t MOST_DEVICES = 5;
 
 void record(const Measured& got, std::size_t devices) {
     ::testing::Test::RecordProperty("devices", std::to_string(devices));
-    ::testing::Test::RecordProperty("wall_ms", std::to_string(got.wall.count()));
+    ::testing::Test::RecordProperty("wall_ms",
+                                    std::to_string(got.wall.count()));
     ::testing::Test::RecordProperty(
         "child_cpu_ms", std::to_string(got.child_cpu.count() / 1000));
     ::testing::Test::RecordProperty("child_peak_rss_kib",
