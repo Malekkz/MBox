@@ -217,6 +217,37 @@ protected:
                   "gen-1 is not reused: " + std::string(note));
     }
 
+    // gen-1, its header given layout version `version`, is not reused by
+    // the next start, which builds gen-2 and makes it current and RUNNING
+    // (section 11.1, step 2).
+    [[nodiscard]] ::testing::AssertionResult rebuilt_over_layout(
+        std::uint32_t version) {
+        { const std::unique_ptr<GenerationHost> first = started(); }
+        {
+            const MappedRegion header = map_header(1);
+            if (!header.valid()) {
+                return ::testing::AssertionFailure() << "no gen-1 header";
+            }
+            shared_at<RegionHeader>(header.bytes(), 0).layout_version = version;
+        }
+        const std::unique_ptr<GenerationHost> host = started();
+        if (host == nullptr) {
+            return ::testing::AssertionFailure() << "the second start failed";
+        }
+        const bool rebuilt =
+            !host->reused() && host->generation() == 2U &&
+            current_target() == "gen-2" &&
+            state_of(map_header(2)) == to_raw(GenerationState::RUNNING);
+        if (!rebuilt || host->notes().empty() ||
+            !host->notes().front().starts_with("gen-1 is not reused: ")) {
+            return ::testing::AssertionFailure()
+                   << "generation " << host->generation() << ", current "
+                   << current_target() << ", first note: "
+                   << (host->notes().empty() ? "none" : host->notes().front());
+        }
+        return ::testing::AssertionSuccess();
+    }
+
     // The `down` field of every entry of the process table of `header`.
     [[nodiscard]] static std::vector<std::uint32_t> down_flags(
         const MappedRegion& header) {
@@ -664,6 +695,20 @@ TEST_F(Host, GenerationWithADamagedHeaderIsNotReused) {
     // The first name field of the owner table.
     expect_not_reused_after(sizeof(RegionHeader) + sizeof(GlobalHeader),
                             "its header is not the one this tag set builds");
+}
+
+// Section 11.1, step 2, and issue #228: a generation of another layout
+// version is never reused; the start builds the next one.
+TEST_F(Host, GenerationOfAnEarlierLayoutVersionIsNotReused) {
+    // Left by the build before an upgrade.
+    constexpr std::uint32_t EARLIER = 1;
+    static_assert(EARLIER < LAYOUT_VERSION);
+    EXPECT_TRUE(rebuilt_over_layout(EARLIER));
+}
+
+TEST_F(Host, GenerationOfALaterLayoutVersionIsNotReused) {
+    // Left by a newer build before a rollback: an old build meets it.
+    EXPECT_TRUE(rebuilt_over_layout(LAYOUT_VERSION + 1));
 }
 
 TEST_F(Host, DirectoriesLeftByACrashWhileBuildingAreRemoved) {

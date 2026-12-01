@@ -19,9 +19,9 @@ inline constexpr std::uint32_t INVALID_HANDLE = 0xFFFF'FFFFU;
 inline constexpr std::uint32_t HANDLE_OWNER_BITS = 10;
 inline constexpr std::uint32_t HANDLE_SLOT_BITS = 22;
 
-// Limits of layout version 1 (section 14). Each is one less than its bit
-// field could count, so that no tag can have the bit pattern of
-// INVALID_HANDLE.
+// Limits of layout version 1, unchanged in layout version 2 (section 14). Each
+// is one less than its bit field could count, so that no tag can have the bit
+// pattern of INVALID_HANDLE.
 inline constexpr std::uint32_t MAX_OWNERS = 1023;
 inline constexpr std::uint32_t MAX_TAGS_PER_OWNER = 4'194'303;
 

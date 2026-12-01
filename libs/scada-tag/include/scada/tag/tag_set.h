@@ -26,7 +26,8 @@
 
 namespace scada::tag {
 
-// Limits of layout version 1 (contract, sections 1 and 14). MAX_OWNERS and
+// Limits of layout version 1, unchanged in layout version 2 (contract,
+// sections 1, 14 and 14.2). MAX_OWNERS and
 // MAX_TAGS_PER_OWNER are in handle.h.
 inline constexpr std::size_t MAX_TAGS = 1'000'000;
 inline constexpr std::size_t MAX_PROCESSES = 1024;

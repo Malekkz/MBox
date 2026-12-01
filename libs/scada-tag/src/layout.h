@@ -79,7 +79,9 @@ template <std::size_t Count>
 
 // "SCADARGN" read as a little-endian integer.
 inline constexpr std::uint64_t REGION_MAGIC = 0x4E47'5241'4441'4353U;
-inline constexpr std::uint32_t LAYOUT_VERSION = 1;
+// Version 2 differs from 1 only in the request id encoding (issue #228,
+// decision D-200).
+inline constexpr std::uint32_t LAYOUT_VERSION = 2;
 
 // `RegionHeader.queue_id` of a region that is not a queue.
 inline constexpr std::uint16_t NO_QUEUE_ID = 0xFFFFU;
@@ -499,7 +501,7 @@ static_assert(all_hold(EVENT_RECORD_CHECKS));
 
 // Record of a queue of kind CMD (section 9.4).
 struct WriteRequest {
-    std::uint64_t request_id = 0;  // (queue_id << 48) | write_seq
+    std::uint64_t request_id = 0;  // ((queue_id + 1) << 48) | write_seq
     std::uint32_t target_handle = 0;
     std::uint8_t operation = 0;   // WriteOperation
     std::uint8_t source = 0;      // WriteSource

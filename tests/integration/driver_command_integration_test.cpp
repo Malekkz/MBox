@@ -51,6 +51,9 @@ constexpr std::int32_t DEVICE_FAULT = 31 << REASON_SHIFT;
 constexpr std::int32_t NOT_SELECTED = 13 << REASON_SHIFT;
 constexpr std::uint32_t RESULTS = 1024;  // a result queue's records
 constexpr std::int64_t ABOVE_MAX = 101;  // check 4 refuses it (`--max 100`)
+// The id of the first request of `cmd.test.cmd`, queue 0 of the tag set
+// (queue ids in name order): ((0 + 1) << 48) | 0 (TD 9.4, layout version 2).
+constexpr std::uint64_t FIRST_ID_OF_QUEUE_ZERO = std::uint64_t{1} << 48U;
 
 // d1 on unit 1 with its point `v`, the target of the setpoint `out1`
 // (at most 100), whose mode tag `out1.mode` and the panel input
@@ -417,16 +420,9 @@ protected:
     }
     // An operator's SELECT of `value` on `target`, answered OK; its request
     // id, which its OPERATE names. Nothing when it was not answered OK.
-    // The first request of queue 0 has the id 0 (TD 9: `(queue_id << 48) |
-    // position`), which no OPERATE can name: `select_request_id` 0 means
-    // none, and the library refuses it. A READ_NOW goes first, so that the
-    // SELECT's id is not 0, until #228 fixes the contract (D-184).
     static std::optional<std::uint64_t> selected(Requester& requester,
                                                  std::uint32_t target,
                                                  std::int64_t value) {
-        if (!answered(requester, read_now(target), SCADA_RESULT_OK, 0)) {
-            return std::nullopt;
-        }
         scada_write_request select = direct(target, value);
         select.operation = SCADA_OP_SELECT;
         if (requester.post(0, select) != SCADA_OK) {
@@ -1356,6 +1352,21 @@ TEST_F(Commands, ASelectThenItsOperateWritesOnce) {
     EXPECT_EQ(writes(made->running.sim, 1U), 1U);
     EXPECT_TRUE(
         answered(requester, named, SCADA_RESULT_REJECTED, NOT_SELECTED));
+    EXPECT_EQ(writes(made->running.sim, 1U), 1U) << made->running.sim.out();
+    EXPECT_TRUE(stops_cleanly(made->running.driver));
+}
+
+TEST_F(Commands, TheFirstRequestOfQueueZeroIsASelectThatCanBeOperated) {
+    // Issue #228 (D-200): the SELECT is the first request of queue 0, whose
+    // id was 0 in layout version 1, and no OPERATE could name it.
+    std::optional<Selected> made = run_selected({"--sbo"});
+    if (!made.has_value()) {
+        FAIL() << "no simulator, driver, requester or selection";
+    }
+    EXPECT_EQ(made->selection, FIRST_ID_OF_QUEUE_ZERO);
+    EXPECT_TRUE(answered(*made->running.requester,
+                         operate(made->target, 42, made->selection),
+                         SCADA_RESULT_OK, 0));
     EXPECT_EQ(writes(made->running.sim, 1U), 1U) << made->running.sim.out();
     EXPECT_TRUE(stops_cleanly(made->running.driver));
 }
