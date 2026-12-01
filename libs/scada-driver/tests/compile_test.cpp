@@ -242,12 +242,33 @@ TEST(Compile, ThePowerMeterWithItsDefaults) {
     expect_fields(fields);
 }
 
+// The corpus's enumerations (s5-valid-enums-from-file): point `state`
+// names `meter_state`, which only the file's root `enums` holds (copied
+// from enums.yaml); `mode` names `local_mode` of its device's own `enums`.
+TEST(Compile, TheCorpusEnumerationsResolve) {
+    const std::optional<conf::ExpandedConfig> file =
+        load("s5-valid-enums-from-file");
+    if (!file) {
+        FAIL();
+    }
+    CompiledConfig compiled;
+    ASSERT_TRUE(compiled_into(*file, compiled));
+    const std::vector<CompiledPoint>& points =
+        compiled.channels.at(0).devices.at(0).points;
+    ASSERT_GE(points.size(), 7U);
+    EXPECT_EQ(points[5].name, "state");
+    EXPECT_EQ(points[5].rules.enum_codes, (std::vector<std::int64_t>{0, 1, 3}));
+    EXPECT_EQ(points[6].name, "mode");
+    EXPECT_EQ(points[6].rules.enum_codes, (std::vector<std::int64_t>{0, 1}));
+}
+
 // Every Modbus expanded file the corpus pins compiles: what validation
 // accepted, the driver accepts (D-185).
 TEST(Compile, EveryPinnedModbusFileCompiles) {
     for (const char* name :
          {"s3-valid-power-meter", "s5-valid-contract-examples",
-          "s5-valid-fail-safe-defaults"}) {
+          "s5-valid-fail-safe-defaults", "s5-valid-enums-from-file",
+          "s5-valid-process-settings"}) {
         const std::optional<conf::ExpandedConfig> file = load(name);
         if (!file) {
             ADD_FAILURE() << name;

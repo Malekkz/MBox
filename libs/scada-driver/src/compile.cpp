@@ -5,20 +5,19 @@
 
 #include "scada/driver/compile.h"
 
-#include "scada/common/result.h"
+#include "compile_reader.h"
+#include "compile_rules.h"
 #include "scada/common/status.h"
 #include "scada/conf/defaults.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/conf/node.h"
-#include "scada/conf/read.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/point_rules.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
-#include "scada/tag/types.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -40,13 +39,8 @@ namespace defaults = conf::defaults;
 using conf::Document;
 using conf::NodeId;
 using conf::NodeKind;
-
-// A key's range as the contract states it (4.6, 4.7); validation refused a
-// value outside it already, so a refusal here is a second line.
-struct Range {
-    std::int64_t lo;
-    std::int64_t hi;
-};
+using detail::Range;
+using detail::Reader;
 
 constexpr std::int64_t MILLISECOND = defaults::MILLISECOND;
 constexpr std::int64_t SECOND = defaults::SECOND;
@@ -70,125 +64,6 @@ constexpr Range KEEPALIVE{.lo = SECOND, .hi = HOUR};
 constexpr Range MAX_AGE{.lo = 10 * MILLISECOND, .hi = DAY};
 constexpr std::int64_t MAX_VALUES_PER_REQUEST = 65'535;
 constexpr Range CONNECT_TIMEOUT{.lo = 100 * MILLISECOND, .hi = 60 * SECOND};
-
-// Reads the framework's keys of one expanded tree, refusing a value it
-// cannot take with its place (`expanded_diagnostic`).
-class Reader {
-public:
-    Reader(const conf::ExpandedTree& tree, conf::Diagnostics& errors)
-        : tree_(&tree), document_(&tree.document), errors_(&errors) {}
-
-    [[nodiscard]] bool ok() const noexcept { return ok_; }
-    [[nodiscard]] const Document& document() const noexcept {
-        return *document_;
-    }
-
-    void refuse(std::uint16_t code, NodeId node, std::string message) {
-        ok_ = false;
-        errors_->add(
-            conf::expanded_diagnostic(*tree_, code, node, std::move(message)));
-    }
-
-    [[nodiscard]] std::optional<NodeId> child(NodeId map,
-                                              std::string_view key) const {
-        if (document_->kind(map) != NodeKind::MAP) {
-            return std::nullopt;
-        }
-        return document_->find(map, key);
-    }
-
-    // The items of the sequence at `key`; none if there is no sequence.
-    [[nodiscard]] std::span<const NodeId> items(NodeId map,
-                                                std::string_view key) const {
-        const std::optional<NodeId> node = child(map, key);
-        if (!node || document_->kind(*node) != NodeKind::SEQUENCE) {
-            return {};
-        }
-        return document_->items(*node);
-    }
-
-    // The text of the scalar at `key`, or nothing.
-    [[nodiscard]] std::optional<std::string_view> text(
-        NodeId map, std::string_view key) const {
-        const std::optional<NodeId> node = child(map, key);
-        if (!node || document_->kind(*node) != NodeKind::SCALAR) {
-            return std::nullopt;
-        }
-        return document_->text(*node);
-    }
-
-    // A required name.
-    std::string name(NodeId map, std::string_view what) {
-        const std::optional<std::string_view> found = text(map, "name");
-        if (!found || found->empty()) {
-            refuse(FRAMEWORK_REFUSAL_MISSING, map,
-                   std::string(what) + " has no name");
-            return {};
-        }
-        return std::string(*found);
-    }
-
-    std::int64_t duration(NodeId map, std::string_view key,
-                          std::int64_t fallback, Range range) {
-        const std::optional<NodeId> node = child(map, key);
-        if (!node) {
-            return fallback;
-        }
-        return duration_at(*node, key, range).value_or(fallback);
-    }
-
-    std::optional<std::int64_t> duration_at(NodeId node, std::string_view key,
-                                            Range range) {
-        const Result<std::int64_t> read =
-            conf::to_duration_ns(*document_, node);
-        if (!read.ok() || read.value() < range.lo || read.value() > range.hi) {
-            refuse(FRAMEWORK_REFUSAL_VALUE, node,
-                   "`" + std::string(key) + "` is not a duration in range");
-            return std::nullopt;
-        }
-        return read.value();
-    }
-
-    std::int64_t integer(NodeId map, std::string_view key,
-                         std::int64_t fallback, Range range) {
-        const std::optional<NodeId> node = child(map, key);
-        if (!node) {
-            return fallback;
-        }
-        return integer_at(*node, key, range).value_or(fallback);
-    }
-
-    std::optional<std::int64_t> integer_at(NodeId node, std::string_view key,
-                                           Range range) {
-        const Result<std::int64_t> read = conf::to_int64(*document_, node);
-        if (!read.ok() || read.value() < range.lo || read.value() > range.hi) {
-            refuse(FRAMEWORK_REFUSAL_VALUE, node,
-                   "`" + std::string(key) + "` is not an integer in range");
-            return std::nullopt;
-        }
-        return read.value();
-    }
-
-    bool boolean(NodeId map, std::string_view key, bool fallback) {
-        const std::optional<NodeId> node = child(map, key);
-        if (!node) {
-            return fallback;
-        }
-        const Result<bool> read = conf::to_bool(*document_, *node);
-        if (!read.ok()) {
-            refuse(FRAMEWORK_REFUSAL_VALUE, *node,
-                   "`" + std::string(key) + "` is not true or false");
-            return fallback;
-        }
-        return read.value();
-    }
-
-private:
-    const conf::ExpandedTree* tree_;
-    const Document* document_;
-    conf::Diagnostics* errors_;
-    bool ok_ = true;
-};
 
 // --- Channels ------------------------------------------------------------
 
@@ -458,77 +333,14 @@ void compile_common(Reader& reader, NodeId root, CompiledConfig& out) {
         for (const NodeId device_node : document.items(*devices)) {
             CompiledDevice& device = channel.devices.emplace_back();
             compile_device_keys(reader, device_node, device);
-            const std::optional<NodeId> points =
-                reader.child(device_node, "points");
-            if (!points) {
-                continue;
-            }
-            for (const NodeId point_node : document.items(*points)) {
+            for (const NodeId point_node :
+                 reader.items(device_node, "points")) {
                 CompiledPoint& point = device.points.emplace_back();
                 compile_point_keys(reader, point_node, channel, point);
                 compile_bits(reader, point_node, point.rules);
             }
         }
     }
-}
-
-// The tag type of each point (CS 4.7): `value_type` when given; otherwise
-// derived from the raw kind the protocol's `configure` set. The derivation
-// from `scale`, `exponent_from`, `kind` and `enum` comes with the rules
-// pass (D-185); until then a point with one of them gives its `value_type`.
-std::optional<tag::TagType> value_type_of(std::string_view text) {
-    if (text == "bool") {
-        return tag::TagType::BOOL;
-    }
-    if (text == "int64") {
-        return tag::TagType::INT64;
-    }
-    if (text == "uint64") {
-        return tag::TagType::UINT64;
-    }
-    if (text == "float64") {
-        return tag::TagType::FLOAT64;
-    }
-    if (text == "string") {
-        return tag::TagType::STRING;
-    }
-    return std::nullopt;
-}
-
-tag::TagType derived_type(const PointRules& rules) {
-    switch (rules.raw_kind) {
-        case RawKind::BOOL:
-            return tag::TagType::BOOL;
-        case RawKind::FLOAT:
-            return tag::TagType::FLOAT64;
-        case RawKind::STRING:
-            return tag::TagType::STRING;
-        case RawKind::UNSIGNED:
-            return rules.raw_width == RAW_MAX_WIDTH ? tag::TagType::UINT64
-                                                    : tag::TagType::INT64;
-        case RawKind::SIGNED:
-        case RawKind::TIME:
-            break;
-    }
-    return tag::TagType::INT64;
-}
-
-// The tag type of one point, after the protocol's `configure`: its
-// `value_type`, else derived from the raw kind.
-void compile_tag_type(Reader& reader, NodeId point_node, PointRules& rules) {
-    rules.tag_type = derived_type(rules);
-    const std::optional<NodeId> given = reader.child(point_node, "value_type");
-    if (!given) {
-        return;
-    }
-    const std::optional<tag::TagType> type = value_type_of(
-        reader.text(point_node, "value_type").value_or(std::string_view()));
-    if (!type) {
-        reader.refuse(FRAMEWORK_REFUSAL_VALUE, *given,
-                      "`value_type` is not a type of 4.7");
-        return;
-    }
-    rules.tag_type = *type;
 }
 
 // Bits (5.4) need an integer word, and their names, with the device's
@@ -555,7 +367,8 @@ void check_bits(Reader& reader, NodeId point_node, const PointRules& rules,
     }
 }
 
-// The device's points after the protocol's `configure`, then its plan
+// The device's points after the protocol's `configure`, its rules, then
+// its plan
 // (6.3), with one empty list per poll group of its channel. A refusal of
 // the plan stands at the device.
 void compile_device_after(Reader& reader, const FrameProtocol& protocol,
@@ -572,10 +385,12 @@ void compile_device_after(Reader& reader, const FrameProtocol& protocol,
                           "the protocol changed the device's points");
             return;
         }
-        PointRules& rules = device.points[point_index++].rules;
-        compile_tag_type(reader, point_node, rules);
-        check_bits(reader, point_node, rules, names);
+        check_bits(reader, point_node, device.points[point_index++].rules,
+                   names);
     }
+    // The rules pass (compile_rules.cpp): the tag type and every point
+    // rule, in the order of the file.
+    detail::compile_device_rules(reader, device_node, device);
     if (!reader.ok()) {
         return;
     }

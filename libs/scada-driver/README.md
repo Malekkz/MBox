@@ -240,10 +240,13 @@ longest group's period without a restart. When each rule is wrong:
   `configure` reads its own binding; then each device is planned. A value
   it cannot take is refused at its file, line and column, as validation
   places it (CF-641 to CF-644, provisional). It is pure and allocates;
-  nothing compiled points into the file. In this slice it compiles the
-  framework keys, the bits and the tag type. The point rules of 4.7 to
-  4.9 and the outputs come with slices 8a-2b and 8a-2c, and the driver
-  calls it from slice 8a-3 on.
+  nothing compiled points into the file. It compiles the framework keys,
+  the bits and the point rules of 4.7 and 5.3 to 5.5 (scaling and the
+  derived tag type, markers, counters, double points, enumerations,
+  quality rules), and checks each point with `validate_point_rules`. The
+  device-level rules come with slice 8a-2b-2 and the outputs with 8a-2c;
+  until then the result is marked partial and the driver refuses to start
+  on it. The driver calls it from slice 8a-3 on.
 - Each named bit of a point (CS 5.4) has its own BOOL tag
   `<device>.<name>`, written with the point's value, its quality, flags
   and time, also when the point has `tag: false`.
@@ -415,6 +418,10 @@ the generation retires (the reason on standard error), 2 on a bad command
 line, 3 when a protocol call ran on the wrong thread. SIGHUP is ignored
 until reload; every other signal has its default.
 
+- `scada-driver-compile-memory-perf-test` (`ctest --preset perf`, release
+  flags only) loads and compiles 327,680 points (five full templates) in a
+  child under RLIMIT_DATA 512 MiB, and fails above a peak of 480 MiB. An
+  interim target: the worst valid file is the 64 MiB one (D-185).
 - The golden vectors are in `tests/golden/driver-vectors.txt`, a data file
   that the protocols and their simulators share (its header gives the
   format); `tests/golden_vectors_test.cpp` runs them. They compare value
