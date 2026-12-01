@@ -44,6 +44,14 @@ public:
         return *document_;
     }
 
+    // The diagnostic a refusal at `node` would add, placed as validation
+    // places it; for a refusal decided after the file is freed.
+    [[nodiscard]] conf::Diagnostic diagnostic(std::uint16_t code, NodeId node,
+                                              std::string message) const {
+        return conf::expanded_diagnostic(*tree_, code, node,
+                                         std::move(message));
+    }
+
     void refuse(std::uint16_t code, NodeId node, std::string message) {
         ok_ = false;
         errors_->add(

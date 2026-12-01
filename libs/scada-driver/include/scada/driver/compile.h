@@ -24,6 +24,7 @@
 #include "scada/driver/protocol.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -54,6 +55,16 @@ inline constexpr std::uint16_t FRAMEWORK_REFUSAL_TARGET = 644;
 // file the check mode accepted is a fault of this build. RESOURCE_EXHAUSTED
 // when memory runs out; nothing else is thrown or returned.
 [[nodiscard]] Status compile_config(const CompileSource& source,
+                                    const FrameProtocol& protocol,
+                                    CompiledConfig& out,
+                                    conf::Diagnostics& errors) noexcept;
+
+// As above, and the file is freed as soon as the compile no longer reads
+// it, before the devices are planned, so that the Document and the whole
+// compiled configuration are never held at once (the memory of the check
+// mode and of the start, D-185). `file` is freed whatever the outcome.
+[[nodiscard]] Status compile_config(std::unique_ptr<conf::ExpandedConfig> file,
+                                    const std::vector<std::string>& sources,
                                     const FrameProtocol& protocol,
                                     CompiledConfig& out,
                                     conf::Diagnostics& errors) noexcept;

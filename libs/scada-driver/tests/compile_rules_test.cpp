@@ -387,6 +387,63 @@ TEST(CompileRules, ADoublePointOfAFieldOrAnIntegerNeedsStates) {
     }
 }
 
+// A.2: three bits (`on`, `off`, `fault`) are a bit shape and take the
+// identity; `parts` are an integer and need `states`.
+TEST(CompileRules, TheStatesRuleByAddressShape) {
+    const Compiled three_bits = compile_yaml(one_device(point(
+        "p", "kind: double_point",
+        "address: { on: { table: holding, register: 60, bit: 4 }, off: { "
+        "table: holding, register: 60, bit: 5 }, fault: { table: holding, "
+        "register: 60, bit: 6 } }")));
+    const PointRules* rules = rules_of(three_bits, 0);
+    ASSERT_NE(rules, nullptr);
+    if (!rules->double_point.has_value()) {
+        FAIL() << "no double point";
+    }
+    EXPECT_EQ(rules->double_point->states.size(), 4U);
+    const Compiled parts = compile_yaml(one_device(point(
+        "p", "kind: double_point",
+        "address: { table: holding, parts: [ { register: 31 }, { register: "
+        "30 } ], type: uint32 }")));
+    EXPECT_FALSE(parts.status.ok());
+    EXPECT_NE(joined(parts.errors).find("CF-642"), std::string::npos)
+        << joined(parts.errors);
+}
+
+// A ring is refused at a point of the ring: A -> B -> C -> B at B, the
+// fixture's line 10 (A on line 9), never at A, which is outside the ring.
+TEST(CompileRules, ARingIsRefusedAtAPointOfTheRing) {
+    const Compiled compiled = compile_yaml(one_device(
+        point("a", "source_time_from: b") + point("b", "source_time_from: c") +
+        point("c", "source_time_from: b")));
+    EXPECT_FALSE(compiled.status.ok());
+    ASSERT_EQ(compiled.errors.size(), 1U) << joined(compiled.errors);
+    EXPECT_NE(compiled.errors[0].find("c1.yaml:10:"), std::string::npos)
+        << compiled.errors[0];
+    EXPECT_NE(compiled.errors[0].find("point b:"), std::string::npos)
+        << compiled.errors[0];
+    // The partner: C names B and closes the ring.
+    EXPECT_NE(compiled.errors[0].find("with point c"), std::string::npos)
+        << compiled.errors[0];
+}
+
+// Every ring of a device is reported, not only the first.
+TEST(CompileRules, EachRingIsReported) {
+    const Compiled compiled = compile_yaml(one_device(
+        point("a", "source_time_from: b") + point("b", "source_time_from: a") +
+        point("c", "") + point("d", "source_time_from: d")));
+    EXPECT_FALSE(compiled.status.ok());
+    ASSERT_EQ(compiled.errors.size(), 2U) << joined(compiled.errors);
+    EXPECT_NE(compiled.errors[0].find("point a: its companions form a ring "
+                                      "with point b"),
+              std::string::npos)
+        << compiled.errors[0];
+    EXPECT_NE(compiled.errors[1].find("point d: its companions form a ring "
+                                      "with point d"),
+              std::string::npos)
+        << compiled.errors[1];
+}
+
 // A `wo` double point is never read: it needs no `states` (as validation).
 TEST(CompileRules, AWriteOnlyDoublePointNeedsNoStates) {
     const Compiled compiled = compile_yaml(one_device(point(
