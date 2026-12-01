@@ -1,0 +1,564 @@
+// The compile step (driver interface contract 2.1, 3.1, 17; D-185): the
+// framework's pass over the common keys of the expanded file. Review by a
+// person: the outputs and their fail-safe actions are what the driver acts
+// on.
+
+#include "scada/driver/compile.h"
+
+#include "compile_reader.h"
+#include "compile_rules.h"
+#include "scada/common/status.h"
+#include "scada/conf/defaults.h"
+#include "scada/conf/diagnostic.h"
+#include "scada/conf/expand.h"
+#include "scada/conf/expanded_config.h"
+#include "scada/conf/node.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/failure.h"
+#include "scada/driver/point_rules.h"
+#include "scada/driver/protocol.h"
+#include "scada/driver/raw_value.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <new>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace scada::driver {
+
+namespace {
+
+namespace defaults = conf::defaults;
+using conf::Document;
+using conf::NodeId;
+using conf::NodeKind;
+using detail::Range;
+using detail::Reader;
+
+constexpr std::int64_t MILLISECOND = defaults::MILLISECOND;
+constexpr std::int64_t SECOND = defaults::SECOND;
+constexpr std::int64_t MINUTE = 60 * SECOND;
+constexpr std::int64_t HOUR = 60 * MINUTE;
+constexpr std::int64_t DAY = 24 * HOUR;
+
+constexpr Range PERIOD{.lo = 10 * MILLISECOND, .hi = DAY};
+constexpr Range PRIORITY{.lo = 1, .hi = 16};
+constexpr Range PACING{.lo = 0, .hi = 60 * SECOND};
+constexpr Range RECONNECT{.lo = 100 * MILLISECOND, .hi = 10 * MINUTE};
+constexpr Range PENDING_WRITES{.lo = 1, .hi = 256};
+constexpr Range LOST_AFTER{.lo = 1, .hi = 10};
+constexpr Range TIMEOUT{.lo = 10 * MILLISECOND, .hi = 60 * SECOND};
+constexpr Range PER_VALUE{.lo = 0, .hi = 10 * SECOND};
+constexpr Range RETRIES{.lo = 0, .hi = 10};
+constexpr Range DEMOTE{.lo = 1, .hi = 100};
+constexpr Range BACKOFF{.lo = SECOND, .hi = HOUR};
+constexpr Range GRACE{.lo = 0, .hi = 10 * MINUTE};
+constexpr Range KEEPALIVE{.lo = SECOND, .hi = HOUR};
+constexpr Range MAX_AGE{.lo = 10 * MILLISECOND, .hi = DAY};
+constexpr std::int64_t MAX_VALUES_PER_REQUEST = 65'535;
+constexpr Range CONNECT_TIMEOUT{.lo = 100 * MILLISECOND, .hi = 60 * SECOND};
+
+// --- Channels ------------------------------------------------------------
+
+void compile_poll_groups(Reader& reader, NodeId channel, CompiledChannel& out) {
+    const std::optional<NodeId> groups = reader.child(channel, "poll_groups");
+    if (!groups) {
+        for (const defaults::PollGroup& group : defaults::POLL_GROUPS) {
+            out.poll_groups.push_back(CompiledPollGroup{
+                .name = std::string(group.name),
+                .period_ns = group.period_ns,
+                .priority = static_cast<std::uint8_t>(group.priority)});
+        }
+        return;
+    }
+    for (const conf::Entry& entry : reader.document().entries(*groups)) {
+        CompiledPollGroup group{
+            .name = std::string(reader.document().text(entry.key))};
+        // Both keys are required (4.6): never a default.
+        const std::optional<NodeId> period =
+            reader.child(entry.value, "period");
+        const std::optional<NodeId> priority =
+            reader.child(entry.value, "priority");
+        if (!period || !priority) {
+            reader.refuse(
+                FRAMEWORK_REFUSAL_MISSING, entry.key,
+                "poll group " + group.name + " needs a period and a priority");
+            continue;
+        }
+        group.period_ns =
+            reader.duration_at(*period, "period", PERIOD).value_or(PERIOD.lo);
+        group.priority = static_cast<std::uint8_t>(
+            reader.integer_at(*priority, "priority", PRIORITY)
+                .value_or(PRIORITY.lo));
+        out.poll_groups.push_back(std::move(group));
+    }
+}
+
+void compile_channel_keys(Reader& reader, NodeId channel,
+                          CompiledChannel& out) {
+    out.name = reader.name(channel, "a channel");
+    out.enabled = reader.boolean(channel, "enabled", defaults::ENABLED);
+    compile_poll_groups(reader, channel, out);
+    out.pacing.min_request_interval_ns =
+        reader.duration(channel, "min_request_interval",
+                        defaults::MIN_REQUEST_INTERVAL_NS, PACING);
+    out.pacing.min_write_interval_ns = reader.duration(
+        channel, "min_write_interval", defaults::MIN_WRITE_INTERVAL_NS, PACING);
+    if (const std::optional<NodeId> reconnect =
+            reader.child(channel, "reconnect")) {
+        out.connection.reconnect_min_ns = reader.duration(
+            *reconnect, "min", defaults::RECONNECT_MIN_NS, RECONNECT);
+        out.connection.reconnect_max_ns = reader.duration(
+            *reconnect, "max", defaults::RECONNECT_MAX_NS, RECONNECT);
+        if (out.connection.reconnect_max_ns < out.connection.reconnect_min_ns) {
+            reader.refuse(FRAMEWORK_REFUSAL_VALUE, *reconnect,
+                          "`reconnect.max` is below `reconnect.min`");
+        }
+    }
+    out.connection.lost_after_timeouts = static_cast<std::uint32_t>(
+        reader.integer(channel, "lost_after_timeouts",
+                       defaults::LOST_AFTER_TIMEOUTS, LOST_AFTER));
+    out.connection.connect_timeout_ns =
+        reader.duration(channel, "connect_timeout",
+                        defaults::CONNECT_TIMEOUT_NS, CONNECT_TIMEOUT);
+    out.max_pending_writes = static_cast<std::size_t>(
+        reader.integer(channel, "max_pending_writes",
+                       defaults::MAX_PENDING_WRITES, PENDING_WRITES));
+}
+
+// --- Devices -------------------------------------------------------------
+
+void compile_failure_keys(Reader& reader, NodeId device, FailureRules& out) {
+    out.timeout_ns =
+        reader.duration(device, "timeout", defaults::TIMEOUT_NS, TIMEOUT);
+    // `write_timeout` defaults to the device's `timeout` (4.6).
+    out.write_timeout_ns =
+        reader.duration(device, "write_timeout", out.timeout_ns, TIMEOUT);
+    out.write_timeout_per_value_ns =
+        reader.duration(device, "write_timeout_per_value",
+                        defaults::WRITE_TIMEOUT_PER_VALUE_NS, PER_VALUE);
+    out.retries = static_cast<std::uint8_t>(
+        reader.integer(device, "retries", defaults::RETRIES, RETRIES));
+    out.busy_retries = static_cast<std::uint8_t>(reader.integer(
+        device, "busy_retries", defaults::BUSY_RETRIES, RETRIES));
+    out.demote_after = static_cast<std::uint8_t>(
+        reader.integer(device, "demote_after", defaults::DEMOTE_AFTER, DEMOTE));
+    out.backoff_ns =
+        reader.duration(device, "backoff", defaults::BACKOFF_NS, BACKOFF);
+    out.backoff_max_ns = reader.duration(device, "backoff_max",
+                                         defaults::BACKOFF_MAX_NS, BACKOFF);
+    out.startup_grace_ns = reader.duration(device, "startup_grace",
+                                           defaults::STARTUP_GRACE_NS, GRACE);
+}
+
+void compile_device_keys(Reader& reader, NodeId device, CompiledDevice& out) {
+    out.name = reader.name(device, "a device");
+    out.enabled = reader.boolean(device, "enabled", defaults::ENABLED);
+    compile_failure_keys(reader, device, out.failure);
+    out.pacing.min_request_interval_ns =
+        reader.duration(device, "min_request_interval",
+                        defaults::MIN_REQUEST_INTERVAL_NS, PACING);
+    out.pacing.min_write_interval_ns = reader.duration(
+        device, "min_write_interval", defaults::MIN_WRITE_INTERVAL_NS, PACING);
+    // `keepalive`: a duration or `off`, the default (4.6).
+    if (const std::optional<NodeId> keepalive =
+            reader.child(device, "keepalive")) {
+        if (reader.text(device, "keepalive") != "off") {
+            out.keepalive_ns =
+                reader.duration_at(*keepalive, "keepalive", KEEPALIVE)
+                    .value_or(0);
+        }
+    }
+    // `on_mismatch`: `refuse` unless the file says `warn` (4.8).
+    out.refuse_on_mismatch = reader.text(device, "on_mismatch") != "warn";
+    // `max_values_per_request`: the protocol's limit when not given (4.6);
+    // 0 in ReadRules is no limit of the framework's own.
+    out.read_rules.max_values = static_cast<std::uint32_t>(
+        reader.integer(device, "max_values_per_request", 0,
+                       Range{.lo = 1, .hi = MAX_VALUES_PER_REQUEST}));
+}
+
+// --- Points --------------------------------------------------------------
+
+std::optional<std::uint32_t> group_index(const CompiledChannel& channel,
+                                         std::string_view name) {
+    for (std::size_t index = 0; index < channel.poll_groups.size(); ++index) {
+        if (channel.poll_groups[index].name == name) {
+            return static_cast<std::uint32_t>(index);
+        }
+    }
+    return std::nullopt;
+}
+
+// `access` (4.7): `ro` when not given; another word is refused.
+Access access_of(Reader& reader, NodeId point) {
+    const std::optional<NodeId> node = reader.child(point, "access");
+    if (!node) {
+        return Access::RO;
+    }
+    const std::string_view text = reader.document().text(*node);
+    if (text == "rw") {
+        return Access::RW;
+    }
+    if (text == "wo") {
+        return Access::WO;
+    }
+    if (text != "ro") {
+        reader.refuse(FRAMEWORK_REFUSAL_VALUE, *node,
+                      "`access` is ro, rw or wo");
+    }
+    return Access::RO;
+}
+
+// `storage` (4.7): required for a writable point (CF-619), never a
+// default, because a wrong `volatile` would let writes wear out flash.
+bool storage_nvm(Reader& reader, NodeId point, Access access,
+                 const std::string& name) {
+    const std::optional<NodeId> node = reader.child(point, "storage");
+    if (!node) {
+        if (access != Access::RO) {
+            reader.refuse(FRAMEWORK_REFUSAL_MISSING, point,
+                          "writable point " + name + " needs a storage");
+        }
+        return false;
+    }
+    const std::string_view text = reader.document().text(*node);
+    if (text != "volatile" && text != "nvm") {
+        reader.refuse(FRAMEWORK_REFUSAL_VALUE, *node,
+                      "`storage` is volatile or nvm");
+        return false;
+    }
+    return text == "nvm";
+}
+
+void compile_write_limits(Reader& reader, NodeId point, bool nvm,
+                          WriteLimits& out) {
+    const std::optional<NodeId> limits = reader.child(point, "write_limits");
+    if (!limits) {
+        if (nvm) {
+            out.min_interval_ns = defaults::NVM_WRITE_MIN_INTERVAL_NS;
+            out.max_per_day =
+                static_cast<std::uint64_t>(defaults::NVM_WRITE_MAX_PER_DAY);
+        }
+        return;
+    }
+    // A member an `nvm` point leaves out is the nvm default, never "no
+    // limit" (the lead's ruling, D-185); 0 for a volatile one.
+    out.min_interval_ns = reader.duration(
+        *limits, "min_interval", nvm ? defaults::NVM_WRITE_MIN_INTERVAL_NS : 0,
+        Range{.lo = MILLISECOND,
+              .hi = std::numeric_limits<std::int64_t>::max()});
+    out.max_per_day = static_cast<std::uint64_t>(reader.integer(
+        *limits, "max_per_day", nvm ? defaults::NVM_WRITE_MAX_PER_DAY : 0,
+        Range{.lo = 0, .hi = MAX_WRITES_PER_DAY}));
+}
+
+void compile_point_keys(Reader& reader, NodeId point,
+                        const CompiledChannel& channel, CompiledPoint& out) {
+    out.name = reader.name(point, "a point");
+    out.access = access_of(reader, point);
+    out.nvm = storage_nvm(reader, point, out.access, out.name);
+    out.dangerous = reader.boolean(point, "dangerous", false);
+    out.rules.invert = reader.boolean(point, "invert", false);
+    out.rules.has_tag = reader.boolean(point, "tag", true);
+    compile_write_limits(reader, point, out.nvm, out.write_limits);
+    if (out.access == Access::WO) {
+        return;  // never read: no poll group, no max_age (4.7, CF-614)
+    }
+    const std::string_view group =
+        reader.text(point, "poll_group").value_or(defaults::POLL_GROUP);
+    out.poll_group = group_index(channel, group);
+    if (!out.poll_group) {
+        reader.refuse(FRAMEWORK_REFUSAL_TARGET,
+                      reader.child(point, "poll_group").value_or(point),
+                      "the poll group of point " + out.name +
+                          " is not one of its channel");
+        return;
+    }
+    const std::int64_t period = channel.poll_groups[*out.poll_group].period_ns;
+    out.rules.max_age_ns = reader.duration(
+        point, "max_age", defaults::MAX_AGE_PERIODS * period, MAX_AGE);
+}
+
+// `bits` (5.4): a bit number to a name or to `{ name, invert, ... }`; the
+// tag of each is `<device>.<name>`.
+void compile_bits(Reader& reader, NodeId point, PointRules& out) {
+    const std::optional<NodeId> bits = reader.child(point, "bits");
+    if (!bits) {
+        return;
+    }
+    const Document& document = reader.document();
+    for (const conf::Entry& entry : document.entries(*bits)) {
+        const std::optional<std::int64_t> number = reader.integer_at(
+            entry.key, "bits", Range{.lo = 0, .hi = MAX_BIT_NUMBER});
+        BitRule bit{.bit = static_cast<std::uint8_t>(number.value_or(0))};
+        if (document.kind(entry.value) == NodeKind::SCALAR) {
+            bit.name = std::string(document.text(entry.value));
+        } else {
+            bit.name = reader.name(entry.value, "a bit");
+            bit.invert = reader.boolean(entry.value, "invert", false);
+        }
+        out.bits.push_back(std::move(bit));
+    }
+}
+
+// After the file's points, one point per `identify` check that reads an
+// `address` (CS 4.8; D-147): no tag, no poll group; the protocol binds it.
+void add_identity_points(Reader& reader, NodeId device_node,
+                         CompiledDevice& device) {
+    std::size_t check = 0;
+    for (const NodeId item : reader.items(device_node, "identify")) {
+        if (reader.child(item, "address")) {
+            CompiledPoint& point = device.points.emplace_back();
+            point.name = "#identify." + std::to_string(check);
+            point.rules.has_tag = false;
+        }
+        ++check;
+    }
+}
+
+// The framework's pass: every channel, device and point in the order of
+// the file, so that the protocol's `configure` meets the same objects.
+void compile_common(Reader& reader, NodeId root, CompiledConfig& out) {
+    const Document& document = reader.document();
+    const std::optional<NodeId> channels = reader.child(root, "channels");
+    if (!channels) {
+        return;  // a driver with no channel (13.7)
+    }
+    for (const NodeId item : document.items(*channels)) {
+        CompiledChannel& channel = out.channels.emplace_back();
+        const std::optional<NodeId> keys = reader.child(item, "channel");
+        if (!keys) {
+            reader.refuse(FRAMEWORK_REFUSAL_MISSING, item,
+                          "a channel file has no `channel`");
+            continue;
+        }
+        compile_channel_keys(reader, *keys, channel);
+        const std::optional<NodeId> devices = reader.child(item, "devices");
+        if (!devices) {
+            continue;
+        }
+        for (const NodeId device_node : document.items(*devices)) {
+            CompiledDevice& device = channel.devices.emplace_back();
+            compile_device_keys(reader, device_node, device);
+            for (const NodeId point_node :
+                 reader.items(device_node, "points")) {
+                CompiledPoint& point = device.points.emplace_back();
+                compile_point_keys(reader, point_node, channel, point);
+                compile_bits(reader, point_node, point.rules);
+            }
+            add_identity_points(reader, device_node, device);
+        }
+    }
+}
+
+// Bits (5.4) need an integer word, and their names, with the device's
+// points, are unique (CF-416): a second line behind validation.
+void check_bits(Reader& reader, NodeId point_node, const PointRules& rules,
+                std::set<std::string, std::less<>>& names) {
+    const std::optional<NodeId> bits = reader.child(point_node, "bits");
+    if (!bits) {
+        return;
+    }
+    if (rules.raw_kind == RawKind::FLOAT || rules.raw_kind == RawKind::STRING) {
+        reader.refuse(FRAMEWORK_REFUSAL_VALUE, *bits,
+                      "bits need an integer raw type");
+    }
+    const std::span<const conf::Entry> entries =
+        reader.document().entries(*bits);
+    for (std::size_t index = 0;
+         index < entries.size() && index < rules.bits.size(); ++index) {
+        if (!names.insert(rules.bits[index].name).second) {
+            reader.refuse(FRAMEWORK_REFUSAL_VALUE, entries[index].value,
+                          "the name " + rules.bits[index].name +
+                              " is taken by another point or bit");
+        }
+    }
+}
+
+// The device's points after the protocol's `configure`, then its rules.
+void compile_device_after(Reader& reader, NodeId device_node,
+                          detail::RulesContext& context,
+                          CompiledDevice& device) {
+    std::set<std::string, std::less<>> names;
+    for (const CompiledPoint& point : device.points) {
+        names.insert(point.name);
+    }
+    std::size_t point_index = 0;
+    for (const NodeId point_node : reader.items(device_node, "points")) {
+        if (point_index >= device.points.size()) {
+            reader.refuse(FRAMEWORK_REFUSAL_VALUE, point_node,
+                          "the protocol changed the device's points");
+            return;
+        }
+        check_bits(reader, point_node, device.points[point_index++].rules,
+                   names);
+    }
+    // The rules pass (compile_rules.cpp): the tag type and every point
+    // rule, in the order of the file.
+    detail::compile_device_rules(reader, device_node, device, context);
+}
+
+// A device to plan once the file may be freed: where a refusal of its
+// plan stands (at the device), and its channel's number of poll groups.
+struct ToPlan {
+    CompiledDevice* device;
+    std::size_t groups;
+    conf::Diagnostic place;
+};
+
+// After the protocol's `configure`, in the order of the file; every index
+// into `out` is checked, as the protocol may have changed its sizes. The
+// devices are planned later, without the file.
+std::vector<ToPlan> compile_after_configure(Reader& reader, NodeId root,
+                                            const CompileSource& settings,
+                                            CompiledConfig& out) {
+    detail::RulesContext context{
+        .source = settings.zones,
+        .owned = &out.zones,
+        .max_pattern_work = settings.health_pattern_work};
+    std::vector<ToPlan> plans;
+    std::size_t channel_index = 0;
+    for (const NodeId item : reader.items(root, "channels")) {
+        if (channel_index >= out.channels.size()) {
+            reader.refuse(FRAMEWORK_REFUSAL_VALUE, item,
+                          "the protocol changed the channels");
+            return plans;
+        }
+        CompiledChannel& channel = out.channels[channel_index++];
+        std::size_t device_index = 0;
+        for (const NodeId device_node : reader.items(item, "devices")) {
+            if (device_index >= channel.devices.size()) {
+                reader.refuse(FRAMEWORK_REFUSAL_VALUE, device_node,
+                              "the protocol changed the devices");
+                return plans;
+            }
+            CompiledDevice& device = channel.devices[device_index++];
+            compile_device_after(reader, device_node, context, device);
+            plans.push_back(
+                ToPlan{.device = &device,
+                       .groups = channel.poll_groups.size(),
+                       .place = reader.diagnostic(FRAMEWORK_REFUSAL_VALUE,
+                                                  device_node, std::string())});
+        }
+    }
+    return plans;
+}
+
+// Plans each device (6.3), with one empty list per poll group of its
+// channel; a refusal stands at the device. The plan keeps only what it
+// uses: its requests, one per part of each split form, are most of a
+// device's compiled memory.
+bool plan_devices(const FrameProtocol& protocol, std::vector<ToPlan>& plans,
+                  conf::Diagnostics& errors) {
+    bool planned_all = true;
+    for (ToPlan& each : plans) {
+        CompiledDevice& device = *each.device;
+        device.plan.by_group.assign(each.groups, {});
+        const Status planned =
+            protocol.plan(device, device.read_rules, device.plan);
+        if (!planned.ok()) {
+            each.place.message =
+                "device " + device.name +
+                " cannot be planned: " + std::string(planned.message());
+            errors.add(std::move(each.place));
+            planned_all = false;
+            continue;
+        }
+        device.plan.requests.shrink_to_fit();
+    }
+    return planned_all;
+}
+
+// The compile of `file` with the sources and zones of `settings` (whose
+// own `file` is not read). `owner`, when given, holds `file` and is freed
+// once nothing more is read from it, before the devices are planned, so
+// that the Document and the compiled points are not held at once.
+Status compile_all(const conf::ExpandedConfig& file,
+                   const CompileSource& settings,
+                   std::unique_ptr<conf::ExpandedConfig>* owner,
+                   const FrameProtocol& protocol, CompiledConfig& out,
+                   conf::Diagnostics& errors) {
+    const conf::ExpandedTree& tree = file.tree;
+    Reader reader(tree, errors);
+    const NodeId root = tree.document.root();
+    CompiledConfig built;
+    compile_common(reader, root, built);
+    built.sources = settings.sources;
+    // The point rules and the outputs are not compiled yet (8a-2b, 8a-2c).
+    built.partial = true;
+    if (!reader.ok()) {
+        return {StatusCode::INVALID_ARGUMENT, "the file is refused"};
+    }
+    const std::size_t before = errors.error_count();
+    const Status configured = protocol.configure(
+        DriverConfig{.document = &tree.document, .root = root, .tree = &tree},
+        built, errors);
+    // A protocol refusal stops the compile, also when `configure` says OK.
+    if (!configured.ok() || errors.error_count() != before) {
+        return configured.ok() ? Status{StatusCode::INVALID_ARGUMENT,
+                                        "the protocol refused the file"}
+                               : configured;
+    }
+    std::vector<ToPlan> plans =
+        compile_after_configure(reader, root, settings, built);
+    if (!reader.ok()) {
+        return {StatusCode::INVALID_ARGUMENT, "the file is refused"};
+    }
+    // Nothing below reads the file: `tree`, `root` and `reader` are not
+    // used again.
+    if (owner != nullptr) {
+        owner->reset();
+    }
+    if (!plan_devices(protocol, plans, errors)) {
+        return {StatusCode::INVALID_ARGUMENT, "the file is refused"};
+    }
+    out = std::move(built);
+    return {};
+}
+
+}  // namespace
+
+Status compile_config(const CompileSource& source,
+                      const FrameProtocol& protocol, CompiledConfig& out,
+                      conf::Diagnostics& errors) noexcept {
+    if (source.file == nullptr) {
+        return {StatusCode::INVALID_ARGUMENT, "no expanded file"};
+    }
+    try {
+        return compile_all(*source.file, source, nullptr, protocol, out,
+                           errors);
+    } catch (const std::bad_alloc&) {
+        return {StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
+    }
+}
+
+Status compile_config(std::unique_ptr<conf::ExpandedConfig> file,
+                      const CompileSource& settings,
+                      const FrameProtocol& protocol, CompiledConfig& out,
+                      conf::Diagnostics& errors) noexcept {
+    if (file == nullptr) {
+        return {StatusCode::INVALID_ARGUMENT, "no expanded file"};
+    }
+    if (settings.file != nullptr) {
+        return {StatusCode::INVALID_ARGUMENT,
+                "the file is given both owned and in the settings"};
+    }
+    try {
+        const conf::ExpandedConfig& held = *file;
+        return compile_all(held, settings, &file, protocol, out, errors);
+    } catch (const std::bad_alloc&) {
+        return {StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
+    }
+}
+
+}  // namespace scada::driver

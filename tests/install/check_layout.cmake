@@ -32,6 +32,8 @@ expect_file("usr/share/doc/scada/licence-report.md")
 expect_file("usr/share/doc/scada/sbom.cdx.json")
 
 expect_file("${SYSUSERSDIR}/scada.conf")
+# The user of the children of scada-conf (configuration schemas 13.1).
+expect_file("${SYSUSERSDIR}/scada-check.conf")
 if(NOT UNITS)
   message(SEND_ERROR "no service units are installed")
 endif()

@@ -56,6 +56,10 @@ TEST(Names, PollGroupsProtocolsUnitsAndProcesses) {
     EXPECT_TRUE(is_process_name("tagd"));
     EXPECT_TRUE(is_process_name("drv-modbus"));
     EXPECT_FALSE(is_process_name("drv-"));
+    // The protocol `io` runs as the process `io` (12.2).
+    EXPECT_TRUE(is_process_name("io"));
+    EXPECT_FALSE(is_process_name("drv-io"));
+    EXPECT_TRUE(is_process_name("drv-iox"));
     EXPECT_FALSE(is_process_name("web"));
 }
 

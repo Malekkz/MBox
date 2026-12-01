@@ -10,6 +10,8 @@ scada_add_library(scada-driver
   SOURCES
     src/channel_engine.cpp
     src/channel_engine_identity.cpp
+    src/compile.cpp
+    src/compile_rules.cpp
     src/diagnostics.cpp
     src/driver.cpp
     src/event_log.cpp

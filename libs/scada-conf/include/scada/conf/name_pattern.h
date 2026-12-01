@@ -1,10 +1,11 @@
-#ifndef SCADA_CONF_SRC_NAME_PATTERN_H
-#define SCADA_CONF_SRC_NAME_PATTERN_H
+#ifndef SCADA_CONF_NAME_PATTERN_H
+#define SCADA_CONF_NAME_PATTERN_H
 
 // Name patterns (configuration schemas contract 2.5): `*` matches any
 // characters within one segment, `?` exactly one character of a segment.
-// Shared by the points a health rule applies to (stage 4) and the patterns
-// of aggregates in run-time expressions (stage 5, D-117).
+// Shared by the points a health rule applies to (stage 4), the patterns
+// of aggregates in run-time expressions (stage 5, D-117), and the driver's
+// compile step, which resolves `applies_to` the same way (D-185).
 
 #include <cstdint>
 #include <string_view>
@@ -28,4 +29,4 @@ namespace scada::conf {
 
 }  // namespace scada::conf
 
-#endif  // SCADA_CONF_SRC_NAME_PATTERN_H
+#endif  // SCADA_CONF_NAME_PATTERN_H

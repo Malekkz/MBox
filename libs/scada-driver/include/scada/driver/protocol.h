@@ -21,6 +21,10 @@
 #include <cstdint>
 #include <span>
 
+namespace scada::conf {
+struct ExpandedTree;  // scada/conf/expand.h: only a pointer is passed here
+}  // namespace scada::conf
+
 namespace scada::driver {
 
 // What encode returns.
@@ -105,6 +109,11 @@ struct PointCaps {
 struct DriverConfig {
     const conf::Document* document = nullptr;  // never null when passed
     conf::NodeId root = 0;
+    // The expanded tree that holds `document`, so that a refusal stands
+    // where validation places it (`conf::expanded_diagnostic`: at the
+    // device instance, with the template's line in a note). Never null
+    // when the compile step passes it.
+    const conf::ExpandedTree* tree = nullptr;
 };
 
 // Where `configure` reports what it refuses, each with a location and a CS
@@ -133,6 +142,13 @@ public:
     // every binding and compiles it into `out`, built aside: the running
     // configuration is not touched. Errors go to `errors`, each with file,
     // line and a CS code.
+    //
+    // `out` holds what the framework compiled from the same file (D-185):
+    // `channels[i].devices[j].points[k]` is the k-th point of the j-th
+    // device of the i-th item of the file's `channels`. After a device's
+    // points come, in order, one point per item of its `identify` that
+    // gives an `address` (CS 4.8; D-147): no tag, no poll group, read only
+    // by the identity check. The protocol binds each from that address.
     [[nodiscard]] virtual Status configure(
         const DriverConfig& config, CompiledConfig& out,
         ConfigErrors& errors) const noexcept = 0;

@@ -124,12 +124,6 @@ std::size_t request_length(std::span<const std::byte> header) noexcept {
     return REQUEST_BYTES + (2 * get(header, COUNT_AT, 2));
 }
 
-Status TestProtocol::configure(const DriverConfig& /*config*/,
-                               CompiledConfig& /*out*/,
-                               ConfigErrors& /*errors*/) const noexcept {
-    return {StatusCode::UNSUPPORTED, "the test protocol is compiled in code"};
-}
-
 DeviceCaps TestProtocol::device_caps(
     const CompiledDevice& /*device*/) const noexcept {
     return DeviceCaps{.max_read_units = MAX_UNITS,

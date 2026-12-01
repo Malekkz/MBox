@@ -300,7 +300,11 @@ scada_add_test(scada-driver-process-integration-test KIND integration
   ENVIRONMENT
     "SCADA_TAGD_COMMAND=${tagd_command}"
     "SCADA_DRV_TEST_COMMAND=${drv_test_command}"
-    "SCADA_DRIVER_TEST_SIM_COMMAND=${driver_sim_command}")
+    "SCADA_DRIVER_TEST_SIM_COMMAND=${driver_sim_command}"
+  # One CTest test per suite: together they take 250 s of the 300 s an
+  # integration test has (the committee on #233, D-185).
+  SUITES DriverProcess RestoredTag SystemTags HungChannel Identity
+    RefusedJournal UnitRestarts Commands TagWriterTest)
 add_dependencies(scada-driver-process-integration-test
   scada-tagd scada-drv-test scada-driver-test-sim)
 # The TagWriter of a worker, tested in this process (its header is the

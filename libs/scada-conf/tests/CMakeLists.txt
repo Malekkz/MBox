@@ -122,6 +122,14 @@ if(SCADA_SANITIZER STREQUAL "")
     SOURCES expanded_loader_memory_perf_test.cpp
     DEPENDS scada::conf scada::test-support)
 endif()
+# Validation under a data limit is RESOURCE_EXHAUSTED, not an exception
+# (102c-2): each run in a child process with its own RLIMIT_DATA, so only
+# without a sanitizer, as above.
+if(SCADA_SANITIZER STREQUAL "")
+  scada_add_test(scada-conf-validate-memory-test KIND unit
+    SOURCES validate_memory_test.cpp
+    DEPENDS scada::conf scada::test-support)
+endif()
 scada_add_test(scada-conf-task-rules-memory-perf-test KIND perf
   SOURCES task_rules_memory_perf_test.cpp
   DEPENDS scada::conf scada::test-support)

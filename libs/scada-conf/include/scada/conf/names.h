@@ -41,7 +41,8 @@ constexpr std::size_t MAX_HOST_NAME = 253;
 [[nodiscard]] bool is_unit_id(std::string_view text) noexcept;
 
 // A process name of the tag set (section 12.2): `tagd`, `control`, `cmd`,
-// `alarm`, `hist`, `api`, `audit`, `io`, or `drv-<protocol>`.
+// `alarm`, `hist`, `api`, `audit`, `io`, or `drv-<protocol>` for a protocol
+// other than `io`, whose process is `io`.
 [[nodiscard]] bool is_process_name(std::string_view text) noexcept;
 
 // Free text (2.1): UTF-8 without control characters (C0, DEL, C1). The

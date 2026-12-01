@@ -1,6 +1,7 @@
 # Parts of the staged tree that belong to no single component.
 
-install(FILES sysusers.d/scada.conf DESTINATION "${SCADA_INSTALL_SYSUSERSDIR}")
+install(FILES sysusers.d/scada.conf sysusers.d/scada-check.conf
+  DESTINATION "${SCADA_INSTALL_SYSUSERSDIR}")
 
 # The directories of reference 4.4 that are on disk. They are installed empty
 # and owned by root; each is handed to its service's user by the issue that

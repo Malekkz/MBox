@@ -1,0 +1,475 @@
+// run_child with real children (configuration schemas 13.1): the limits,
+// the descriptors, the environment, the process group and its kill, and
+// every way a child ends. As root the child drops to nobody; otherwise it
+// is a test build and runs as the caller.
+
+#include "scada/confchild/child.h"
+#include "child_testing.h"
+#include "probe_support.h"
+#include "scada/common/fd.h"
+#include "scada/common/result.h"
+#include "scada/common/status.h"
+#include "scada/confchild/check_user.h"
+
+#include <gtest/gtest.h>
+
+#include <fcntl.h>
+#include <signal.h>  // NOLINT(modernize-deprecated-headers): POSIX signal functions are declared here, not in <csignal>
+#include <sys/types.h>
+#include <unistd.h>
+#if defined(SCADA_CONFCHILD_TEST_SANITIZER)
+#include <sys/resource.h>
+#endif
+
+#include <bit>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <ios>
+#include <map>
+#include <string>
+
+namespace scada::confchild {
+namespace {
+
+#if defined(SCADA_CONFCHILD_TEST_SANITIZER)
+// RLIM_INFINITY, which the C library defines with a C-style cast.
+constexpr rlim_t UNLIMITED = ~rlim_t{0};
+#endif
+
+using test::probe;
+using test::report_of;
+using test::test_target;
+
+constexpr std::uint64_t MIB = std::uint64_t{1} << 20U;
+
+ChildOutcome run(const ChildSpec& spec) {
+    const Result<ChildOutcome> outcome = run_child(spec, test_target());
+    if (!outcome.ok()) {
+        ADD_FAILURE() << outcome.status().message();
+        return {};
+    }
+    return outcome.value();
+}
+
+// A file with `text`, open read-only, for the child's input.
+Fd input_with(const std::string& text) {
+    const std::filesystem::path path =
+        std::filesystem::temp_directory_path() /
+        ("scada-confchild-input-" + std::to_string(::getpid()));
+    std::ofstream(path, std::ios::binary) << text;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    Fd opened(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
+    std::filesystem::remove(path);
+    return opened;
+}
+
+#if !defined(SCADA_CONFCHILD_NO_DATA_LIMIT)
+constexpr std::uint64_t TEST_DATA = 256 * MIB;
+#endif
+// Above every descriptor the child places, so that only close_range can
+// remove it.
+constexpr int STRAY_FD = 20;
+
+// /dev/null at descriptor `lowest` or above, not close-on-exec: a
+// descriptor of the parent that must not reach the child.
+Fd stray_at(int lowest) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd opened(::open("/dev/null", O_RDONLY | O_CLOEXEC));
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): fcntl has no other form
+    return Fd(::fcntl(opened.get(), F_DUPFD, lowest));
+}
+constexpr std::uint64_t TEST_CPU_SECONDS = 5;
+
+// The probe's report, run with an input and limits of its own, and a stray
+// descriptor in the parent that is not close-on-exec, which must not reach
+// the child.
+std::map<std::string, std::string> report_with_input() {
+    const Fd input = input_with("the expanded file");
+    const Fd stray = stray_at(STRAY_FD);
+    EXPECT_TRUE(stray.valid());
+    ChildSpec spec = probe({"report"});
+    spec.input = input.get();
+#if !defined(SCADA_CONFCHILD_NO_DATA_LIMIT)
+    spec.limits.data_bytes = TEST_DATA;
+#endif
+    spec.limits.cpu_seconds = TEST_CPU_SECONDS;
+    spec.limits.open_files = DEFAULT_OPEN_FILES;
+    const ChildOutcome outcome = run(spec);
+    EXPECT_EQ(outcome.ending, Ending::EXITED) << to_string(outcome.step);
+    EXPECT_EQ(outcome.code, 0) << outcome.errors;
+    return report_of(outcome.output);
+}
+
+TEST(Child, TheChildIsItsUser) {
+    std::map<std::string, std::string> report = report_with_input();
+    const ChildTarget target = test_target();
+    const std::string uid = std::to_string(target.user.uid);
+    const std::string gid = std::to_string(target.user.gid);
+    EXPECT_EQ(report["uids"], uid + ":" + uid + ":" + uid);
+    EXPECT_EQ(report["gids"], gid + ":" + gid + ":" + gid);
+    if (target.drop == Drop::TO_CHECK_USER) {
+        EXPECT_EQ(report["groups"], "0");
+    }
+}
+
+TEST(Child, TheChildHoldsNoPrivilege) {
+    std::map<std::string, std::string> report = report_with_input();
+    EXPECT_EQ(report["capabilities"], "0:0:0");
+    EXPECT_EQ(report["raise_data"], "refused");
+    EXPECT_EQ(report["setuid0"], "refused");
+}
+
+TEST(Child, TheChildHasItsLimits) {
+    std::map<std::string, std::string> report = report_with_input();
+    EXPECT_EQ(report["core"], "0:0");
+    EXPECT_EQ(report["fsize"], "0:0");
+    EXPECT_EQ(report["nofile"], "16:16");
+    EXPECT_EQ(report["cpu"], "5:5");
+#if !defined(SCADA_CONFCHILD_NO_DATA_LIMIT)
+    EXPECT_EQ(report["data"],
+              std::to_string(TEST_DATA) + ":" + std::to_string(TEST_DATA));
+#endif
+}
+
+TEST(Child, TheChildHasItsDescriptorsAndNothingElse) {
+    std::map<std::string, std::string> report = report_with_input();
+    EXPECT_EQ(report["descriptors"], "0,1,2,3");
+    EXPECT_EQ(report["input"], "ro:the expanded file");
+    EXPECT_EQ(report["environment"], "0");
+    // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
+    EXPECT_EQ(report["death"], std::to_string(SIGKILL));
+    EXPECT_EQ(report["nnp"], "1");
+    EXPECT_EQ(report["group_leader"], "1");
+}
+
+// Puts a descriptor of the parent, not close-on-exec, at INPUT_FD for the
+// life of the object, and puts back what was there.
+class ParentDescriptorThree {
+public:
+    ParentDescriptorThree()
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): fcntl has no other form
+        : saved_(::fcntl(INPUT_FD, F_DUPFD_CLOEXEC, STRAY_FD)) {
+        const Fd stray = stray_at(STRAY_FD);
+        placed_ = stray.valid() && ::dup2(stray.get(), INPUT_FD) == INPUT_FD;
+    }
+    ~ParentDescriptorThree() {
+        if (saved_.valid()) {
+            ::dup2(saved_.get(), INPUT_FD);
+        } else {
+            ::close(INPUT_FD);
+        }
+    }
+    ParentDescriptorThree(const ParentDescriptorThree&) = delete;
+    ParentDescriptorThree& operator=(const ParentDescriptorThree&) = delete;
+    ParentDescriptorThree(ParentDescriptorThree&&) = delete;
+    ParentDescriptorThree& operator=(ParentDescriptorThree&&) = delete;
+
+    [[nodiscard]] bool placed() const { return placed_; }
+
+private:
+    Fd saved_;
+    bool placed_ = false;
+};
+
+TEST(Child, WithoutAnInputDescriptorThreeIsClosed) {
+    const ParentDescriptorThree three;
+    ASSERT_TRUE(three.placed());
+    const ChildOutcome outcome = run(probe({"report"}));
+    ASSERT_EQ(outcome.ending, Ending::EXITED);
+    const std::map<std::string, std::string> report = report_of(outcome.output);
+    EXPECT_EQ(report.at("descriptors"), "0,1,2");
+    EXPECT_EQ(report.at("input"), "none");
+}
+
+// A sanitizer build sets no data limit (13.1).
+// No data limit is a sanitizer build's setting alone (13.1).
+#if defined(SCADA_CONFCHILD_TEST_SANITIZER)
+TEST(Child, ADataLimitOfZeroSetsNoneInASanitizerBuild) {
+    ChildSpec spec = probe({"report"});
+    spec.limits.data_bytes = 0;
+    const ChildOutcome outcome = run(spec);
+    ASSERT_EQ(outcome.ending, Ending::EXITED);
+    rlimit own{};
+    ASSERT_EQ(::getrlimit(RLIMIT_DATA, &own), 0);
+    const auto text = [](rlim_t value) {
+        return value == UNLIMITED ? std::string("inf") : std::to_string(value);
+    };
+    // The caller's own limit, inherited, not one of its own.
+    EXPECT_EQ(report_of(outcome.output).at("data"),
+              text(own.rlim_cur) + ":" + text(own.rlim_max));
+}
+#else
+TEST(Child, ADataLimitOfZeroIsRefused) {
+    ChildSpec spec = probe({"report"});
+    spec.limits.data_bytes = 0;
+    EXPECT_EQ(run_child(spec, test_target()).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+}
+#endif
+
+TEST(Child, AnExitStatusIsReported) {
+    for (const int code : {0, 1, 2, 42}) {
+        const ChildOutcome outcome = run(probe({"exit", std::to_string(code)}));
+        EXPECT_EQ(outcome.ending, Ending::EXITED);
+        EXPECT_EQ(outcome.code, code);
+    }
+}
+
+TEST(Child, ACrashIsASignal) {
+    const ChildOutcome outcome = run(probe({"abort"}));
+    EXPECT_EQ(outcome.ending, Ending::SIGNALED);
+    EXPECT_EQ(outcome.code, SIGABRT);
+}
+
+TEST(Child, TheCpuLimitEndsAChildThatSpins) {
+    ChildSpec spec = probe({"spin"});
+    spec.limits.cpu_seconds = 1;
+    const ChildOutcome outcome = run(spec);
+    EXPECT_GE(outcome.cpu_time, std::chrono::milliseconds(900));
+    EXPECT_EQ(describe(outcome, spec.limits),
+              "it exceeded its CPU limit of 1 s");
+    EXPECT_EQ(outcome.ending, Ending::SIGNALED);
+    // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
+    EXPECT_TRUE(outcome.code == SIGXCPU || outcome.code == SIGKILL)
+        << outcome.code;
+}
+
+TEST(Child, TheWallClockLimitKillsAChildThatWaits) {
+    ChildSpec spec = probe({"sleep"});
+    constexpr std::chrono::milliseconds SHORT_WALL{300};
+    spec.limits.wall = SHORT_WALL;
+    const auto start = std::chrono::steady_clock::now();
+    const ChildOutcome outcome = run(spec);
+    EXPECT_EQ(outcome.ending, Ending::TIMED_OUT);
+    EXPECT_LT(std::chrono::steady_clock::now() - start,
+              std::chrono::seconds(5));
+}
+
+// Not under a sanitizer, whose shadow memory a data limit would refuse, nor
+// under qemu-user, which does not apply it.
+#if !defined(SCADA_CONFCHILD_NO_DATA_LIMIT)
+TEST(Child, TheDataLimitStopsAnAllocation) {
+    ChildSpec spec = probe({"allocate"});
+    constexpr std::uint64_t SMALL_DATA = 64 * MIB;
+    spec.limits.data_bytes = SMALL_DATA;
+    const ChildOutcome outcome = run(spec);
+    EXPECT_EQ(outcome.ending, Ending::EXITED);
+    EXPECT_EQ(outcome.code, 3);
+}
+#endif
+
+TEST(Child, OutputUpToItsLimitIsKept) {
+    ChildSpec spec = probe({"flood", std::to_string(MIB)});
+    spec.output_limit = MIB;
+    const ChildOutcome outcome = run(spec);
+    EXPECT_EQ(outcome.ending, Ending::EXITED);
+    EXPECT_EQ(outcome.output.size(), MIB);
+}
+
+TEST(Child, OutputPastItsLimitKillsTheChild) {
+    ChildSpec spec = probe({"flood", std::to_string(MIB + 1)});
+    spec.output_limit = MIB;
+    const ChildOutcome outcome = run(spec);
+    EXPECT_EQ(outcome.ending, Ending::OUTPUT_OVER);
+    EXPECT_EQ(outcome.output.size(), MIB);
+}
+
+TEST(Child, ErrorsPastTheirLimitAreCutAndTheChildRuns) {
+    constexpr std::size_t LIMIT = std::size_t{64} << 10U;
+    ChildSpec spec = probe({"flood-errors", std::to_string(2 * LIMIT)});
+    spec.error_limit = LIMIT;
+    const ChildOutcome outcome = run(spec);
+    EXPECT_EQ(outcome.ending, Ending::EXITED);
+    EXPECT_EQ(outcome.code, 0);
+    EXPECT_EQ(outcome.errors.size(), LIMIT);
+    EXPECT_TRUE(outcome.errors_cut);
+}
+
+// RLIMIT_NPROC 1 (13.1): the child starts no process, so nothing of it
+// can leave its group and outlive run_child.
+TEST(Child, TheChildStartsNoProcess) {
+    const ChildOutcome forked = run(probe({"fork"}));
+    EXPECT_EQ(forked.ending, Ending::EXITED);
+    EXPECT_EQ(forked.output, "fork=refused\n");
+    EXPECT_EQ(report_of(run(probe({"report"})).output).at("nproc"), "1:1");
+}
+
+// The output limit kills a child that would write on: one that ignores
+// SIGPIPE stops only by the kill, well before the wall-clock limit.
+TEST(Child, TheOutputLimitKillsAChildThatIgnoresSigpipe) {
+    ChildSpec spec = probe({"flood-forever"});
+    constexpr std::chrono::seconds LONG_WALL{20};
+    spec.limits.wall = LONG_WALL;
+    const auto start = std::chrono::steady_clock::now();
+    const ChildOutcome outcome = run(spec);
+    EXPECT_EQ(outcome.ending, Ending::OUTPUT_OVER);
+    EXPECT_EQ(outcome.output.size(), spec.output_limit);
+    EXPECT_LT(std::chrono::steady_clock::now() - start,
+              std::chrono::seconds(10));
+}
+
+// A child stuck before exec is killed at the wall-clock limit: the wait
+// for its set-up report has the deadline too.
+TEST(Child, AChildStuckBeforeExecIsKilledAtTheDeadline) {
+    ChildSpec spec = probe({"report"});
+    constexpr std::chrono::milliseconds SHORT_WALL{300};
+    spec.limits.wall = SHORT_WALL;
+    const auto start = std::chrono::steady_clock::now();
+    const Result<ChildOutcome> outcome = testing::run_child_with_faults(
+        spec, test_target(), testing::Faults{.hang_before_exec = true});
+    ASSERT_TRUE(outcome.ok());
+    EXPECT_EQ(outcome.value().ending, Ending::TIMED_OUT);
+    EXPECT_TRUE(outcome.value().output.empty());
+    EXPECT_LT(std::chrono::steady_clock::now() - start,
+              std::chrono::seconds(5));
+}
+
+// The caller's ignored and blocked signals and its directory do not reach
+// the child.
+TEST(Child, SignalsAndTheDirectoryAreReset) {
+    sigset_t block;
+    sigemptyset(&block);
+    sigaddset(&block, SIGUSR1);
+    sigset_t saved;
+    ASSERT_EQ(::pthread_sigmask(SIG_BLOCK, &block, &saved), 0);
+    struct sigaction ignore {};
+    // SIG_IGN, which the C library defines with a C-style cast: the
+    // handler whose value is 1.
+    ignore.sa_handler = std::bit_cast<sighandler_t>(std::uintptr_t{1});
+    struct sigaction old_pipe {};
+    ASSERT_EQ(::sigaction(SIGPIPE, &ignore, &old_pipe), 0);
+    const ChildOutcome outcome = run(probe({"report"}));
+    ::sigaction(SIGPIPE, &old_pipe, nullptr);
+    ::pthread_sigmask(SIG_SETMASK, &saved, nullptr);
+    ASSERT_EQ(outcome.ending, Ending::EXITED);
+    std::map<std::string, std::string> report = report_of(outcome.output);
+    EXPECT_EQ(report["blocked"], "0");
+    EXPECT_EQ(report["ignored"], "0");
+    EXPECT_EQ(report["cwd"], "/");
+}
+
+// Standard error reaches a log as one line with no control character or
+// terminal escape.
+TEST(Child, StandardErrorIsMadeSafeToLog) {
+    const ChildOutcome outcome = run(probe({"escape"}));
+    EXPECT_EQ(outcome.ending, Ending::EXITED);
+    EXPECT_EQ(outcome.errors, "\\x1b[31mred\\x0a\\x07\\\\");
+}
+
+// How a child ended, in the words of CF-1012.
+TEST(Child, EachEndingIsDescribed) {
+    constexpr std::uint64_t CPU_SECONDS = 10;
+    constexpr std::chrono::seconds WALL{30};
+    constexpr std::chrono::milliseconds NINE_TENTHS{9'000};
+    constexpr std::chrono::milliseconds UNDER_NINE_TENTHS{8'999};
+    constexpr int EXEC_FAILED = 127;
+    ChildLimits limits;
+    limits.cpu_seconds = CPU_SECONDS;
+    limits.wall = WALL;
+    ChildOutcome outcome;
+    outcome.ending = Ending::SIGNALED;
+    outcome.code = SIGXCPU;
+    EXPECT_EQ(describe(outcome, limits), "it exceeded its CPU limit of 10 s");
+    outcome.code = SIGKILL;
+    outcome.cpu_time = std::chrono::seconds(CPU_SECONDS);
+    EXPECT_EQ(describe(outcome, limits), "it exceeded its CPU limit of 10 s");
+    // Accounting by ticks can report a little less than the limit.
+    outcome.cpu_time = NINE_TENTHS;
+    EXPECT_EQ(describe(outcome, limits), "it exceeded its CPU limit of 10 s");
+    outcome.cpu_time = UNDER_NINE_TENTHS;
+    EXPECT_EQ(describe(outcome, limits), "it ended by signal 9");
+    outcome.code = SIGXFSZ;
+    EXPECT_EQ(describe(outcome, limits), "it tried to write a file");
+    outcome.code = SIGSEGV;
+    EXPECT_EQ(describe(outcome, limits), "it ended by signal 11");
+    outcome.ending = Ending::TIMED_OUT;
+    EXPECT_EQ(describe(outcome, limits),
+              "it ran past its wall-clock limit of 30 s");
+    outcome.ending = Ending::OUTPUT_OVER;
+    outcome.output = std::string(4, 'x');
+    EXPECT_EQ(describe(outcome, limits),
+              "it wrote more than 4 bytes to its standard output");
+    outcome.ending = Ending::NOT_STARTED;
+    outcome.step = SetupStep::UID;
+    outcome.error_number = EPERM;
+    EXPECT_EQ(describe(outcome, limits),
+              "it could not start: setuid (Operation not permitted)");
+    outcome.ending = Ending::EXITED;
+    outcome.code = EXEC_FAILED;
+    EXPECT_EQ(describe(outcome, limits), "it exited with status 127");
+}
+
+TEST(Child, AFailedStepIsReportedAndNothingRuns) {
+    ChildSpec missing = probe({"report"});
+    missing.executable = "/nonexistent/scada-drv-x";
+    missing.arguments = {"--check"};
+    ChildOutcome outcome = run(missing);
+    EXPECT_EQ(outcome.ending, Ending::NOT_STARTED);
+    EXPECT_EQ(outcome.step, SetupStep::EXEC);
+    EXPECT_EQ(outcome.error_number, ENOENT);
+
+    // More open files than the kernel allows anyone.
+    ChildSpec too_many = probe({"report"});
+    constexpr std::uint64_t PAST_ANY_LIMIT = std::uint64_t{1} << 40U;
+    too_many.limits.open_files = PAST_ANY_LIMIT;
+    outcome = run(too_many);
+    EXPECT_EQ(outcome.ending, Ending::NOT_STARTED);
+    EXPECT_EQ(outcome.step, SetupStep::LIMITS);
+}
+
+// The verification fails closed: a child that is not the user it should
+// be never runs, and uid 0 is never accepted.
+TEST(Child, AChildThatIsNotItsUserDoesNotRun) {
+    ChildTarget target = test_target();
+    target.drop = Drop::CALLER_TEST_BUILD;
+    target.user.uid = 0;
+    const Result<ChildOutcome> outcome = run_child(probe({"report"}), target);
+    ASSERT_TRUE(outcome.ok());
+    EXPECT_EQ(outcome.value().ending, Ending::NOT_STARTED);
+    EXPECT_EQ(outcome.value().step, SetupStep::VERIFY_UIDS);
+    EXPECT_TRUE(outcome.value().output.empty());
+}
+
+// A child whose uid is not its target's never runs, whatever the target.
+TEST(Child, AChildOfAnotherUidDoesNotRun) {
+    // As root a test build keeps uid 0, not nobody's; otherwise the caller's
+    // uid is not one more than itself.
+    const uid_t other = ::getuid() == 0 ? test::NOBODY_UID : ::getuid() + 1;
+    const Result<ChildOutcome> outcome = run_child(
+        probe({"report"}), {.drop = Drop::CALLER_TEST_BUILD,
+                            .user = {.uid = other, .gid = ::getgid()}});
+    ASSERT_TRUE(outcome.ok());
+    EXPECT_EQ(outcome.value().ending, Ending::NOT_STARTED);
+    EXPECT_EQ(outcome.value().step, SetupStep::VERIFY_UIDS);
+}
+
+TEST(Child, ASpecOutsideItsRangesIsRefused) {
+    ChildSpec relative = probe({"report"});
+    relative.executable = "scada-drv-x";
+    EXPECT_EQ(run_child(relative, test_target()).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+    ChildSpec no_cpu = probe({"report"});
+    no_cpu.limits.cpu_seconds = 0;
+    EXPECT_EQ(run_child(no_cpu, test_target()).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+    ChildSpec few_files = probe({"report"});
+    few_files.limits.open_files = 4;
+    EXPECT_EQ(run_child(few_files, test_target()).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+    ChildSpec bad_input = probe({"report"});
+    bad_input.input = -2;
+    EXPECT_EQ(run_child(bad_input, test_target()).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+    ChildSpec no_output = probe({"report"});
+    no_output.output_limit = 0;
+    EXPECT_EQ(run_child(no_output, test_target()).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+}
+
+}  // namespace
+}  // namespace scada::confchild

@@ -233,6 +233,30 @@ longest group's period without a restart. When each rule is wrong:
 
 ## What it does
 
+- `compile_config` (`compile.h`, D-185) compiles the expanded file of the
+  driver's process (configuration schemas 13.3) into the `CompiledConfig`
+  the workers run. It reads the common keys of every channel, device,
+  point and bit, each default from `scada/conf/defaults.h`; the protocol's
+  `configure` reads its own binding; then each device is planned. A value
+  it cannot take is refused at its file, line and column, as validation
+  places it (CF-641 to CF-644, provisional). It is pure and allocates;
+  nothing compiled points into the file. It compiles the framework keys,
+  the bits, the point and device rules of 4.6 to 4.9 and 5.3 to 5.5 (scaling and the
+  derived tag type, markers, counters, double points, enumerations,
+  quality, health, identity, restart, device time) and checks each point
+  with `validate_point_rules`. A health rule never applies to a health
+  point, and its `applies_to` names and name patterns (CS 2.5) resolve
+  as validation resolves them, within validation's matching budget
+  (CF-113 past it). A local device time takes its zone table from a
+  `ZoneSource` the caller gives, so the compile reads no file.
+  `device_time: { trust: synced }` is taken as configured: nothing checks
+  that the device's clock is synchronized. The
+  outputs come with slice 8a-2c; until then the result is marked partial
+  and the driver refuses to start on it. The driver calls it from slice
+  8a-3 on.
+- Each named bit of a point (CS 5.4) has its own BOOL tag
+  `<device>.<name>`, written with the point's value, its quality, flags
+  and time, also when the point has `tag: false`.
 - `process_sample` takes one raw sample of a point (an outcome, the raw
   pattern and number), the point's rules and run-time state, and the
   samples of its companions in the same poll with the quality their own
@@ -343,6 +367,9 @@ Device local times are converted with the unit's compiled zone files
 one the CMake option `SCADA_ZONEINFO_DIR` sets (default
 `/usr/share/zoneinfo`); either must be an absolute path. A target image must
 carry them there. They are read when a configuration is compiled.
+`TZDIR` is for development and tests only: the shipped units never set it,
+and a unit that sets it reads other zones than the check mode, which runs
+with an empty environment (D-185).
 
 - A zone name is an IANA name; `localtime`, `posixrules` and names under
   `posix/` or `right/` are refused.
@@ -401,6 +428,12 @@ the generation retires (the reason on standard error), 2 on a bad command
 line, 3 when a protocol call ran on the wrong thread. SIGHUP is ignored
 until reload; every other signal has its default.
 
+- `scada-driver-compile-memory-perf-test` (`ctest --preset perf`, release
+  flags only) loads and compiles the worst valid tree, the most coil
+  points (444,437) the 4,000,000 nodes of CF-113 allow, their names padded
+  to a 64 MiB file, in a child under RLIMIT_DATA 512 MiB, and fails above a
+  peak of 480 MiB (D-185). The compile frees the file before
+  it plans (`compile_config` with a `std::unique_ptr`).
 - The golden vectors are in `tests/golden/driver-vectors.txt`, a data file
   that the protocols and their simulators share (its header gives the
   format); `tests/golden_vectors_test.cpp` runs them. They compare value
@@ -462,7 +495,9 @@ until reload; every other signal has its default.
   loop and the discard limit are unit tests (`connections_test.cpp`). A pseudo-terminal has no bit rate or
   parity (7.2): line timing is tested on the target board (#41). Every wait
   is on a condition with a time-out; nothing sleeps.
-- `scada-driver-process-integration-test` (in `tests/integration`) runs
+- `scada-driver-process-integration-test` (in `tests/integration`; one
+  CTest test per suite, `scada-driver-process-integration-test.<suite>`,
+  and `.others` for any suite not listed) runs
   scada-tagd, the simulator and `scada-drv-test` as processes, with a
   listener standing in for the service manager, and reads the tags through
   the C interface (`driver_fixture.h`). `driver_integration_test.cpp`: the
