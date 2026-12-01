@@ -52,8 +52,10 @@ in the child takes down the child, not the caller. It links
   at a time on the host (before Linux 5.17 a second child of the user at
   once fails at exec): a second call in the process waits for the first (a
   mutex), and then every caller takes an exclusive `flock` on
-  `spec.host_lock` (`HOST_LOCK_FILE`, `/run/scada/check.lock`, in
-  `scada-conf`) before the fork and holds it until the child is reaped. The
+  `spec.host_lock` (`HOST_LOCK_FILE`, `/run/scada/check.lock`, as root;
+  `test_build_lock_file()` in a test build) before the fork and holds it
+  until the child is reaped. A caller may take it itself with
+  `take_host_lock` and hold it around work of its own (`spec.held_lock`). The
   file is made 0600; one that is not a regular file of the caller with no
   group or other permission is refused, so that no other user can hold it.
   The wait for it is bounded by `spec.lock_wait` (60 s by default); past

@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -104,21 +105,27 @@ protected:
             return {};
         }
         const Directory directory(user);
-        // The host lock of the tests, as libscada-confchild's use.
-        ProcessCheckRunner runner(
-            {.executables = base_ / "bin",
-             .check_dir = check_dir(),
-             .users = &directory,
-             .host_lock =
-                 (fs::temp_directory_path() /
-                  ("scada-check-test-" + std::to_string(::geteuid()) + ".lock"))
-                     .string()});
-        EXPECT_FALSE(runner.test_build());
-        run_checks(validation.value(), runner, false);
+        // The host lock in a directory of the test, made by `create` (the
+        // review of #240), so that the test never takes HOST_LOCK_FILE.
+        Result<std::unique_ptr<ProcessCheckRunner>> runner =
+            ProcessCheckRunner::create({.executables = base_ / "bin",
+                                        .check_dir = check_dir(),
+                                        .users = &directory,
+                                        .host_lock = lock_file().string()});
+        EXPECT_TRUE(runner.ok()) << runner.status().message();
+        if (!runner.ok()) {
+            return {};
+        }
+        EXPECT_FALSE(runner.value()->test_build());
+        run_checks(validation.value(), *runner.value(), false);
         return validation.value().report;
     }
 
     [[nodiscard]] fs::path check_dir() const { return base_ / "check"; }
+    // In a directory `create` makes, as it makes `/run/scada`.
+    [[nodiscard]] fs::path lock_file() const {
+        return base_ / "run" / "check.lock";
+    }
 
 private:
     std::optional<test::TempDirectory> temp_ =
@@ -151,6 +158,23 @@ TEST_F(CheckRunRoot, TheCheckDirectoryIsRootsWithTheCheckGroup) {
     EXPECT_EQ(status.st_gid, NOBODY_GID);
     EXPECT_EQ(status.st_mode & ALLPERMS, S_ISGID | S_IRWXU | S_IRGRP | S_IXGRP);
     EXPECT_TRUE(fs::is_empty(check_dir()));
+}
+
+// As root, the directory of the host lock is made if missing: 0755, root's,
+// whatever the umask (the review of #240; `/run/scada`).
+TEST_F(CheckRunRoot, TheDirectoryOfTheHostLockIsMade) {
+    const mode_t before = ::umask(S_IRWXG | S_IRWXO);
+    EXPECT_TRUE(passed(
+        checked(confchild::ChildUser{.uid = NOBODY_UID, .gid = NOBODY_GID})));
+    ::umask(before);
+    struct stat status {};
+    ASSERT_EQ(::stat(lock_file().parent_path().c_str(), &status), 0);
+    EXPECT_EQ(status.st_uid, 0U);
+    EXPECT_EQ(status.st_gid, 0U);
+    EXPECT_EQ(status.st_mode & ALLPERMS,
+              S_IRWXU | S_IRGRP | S_IXGRP | S_IROTH | S_IXOTH);
+    ASSERT_EQ(::stat(lock_file().c_str(), &status), 0);
+    EXPECT_EQ(status.st_mode & ALLPERMS, S_IRUSR | S_IWUSR);
 }
 
 TEST_F(CheckRunRoot, ARefusedCheckUserRunsNoChecker) {

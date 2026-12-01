@@ -9,6 +9,7 @@
 #include "expand_cases.h"
 #include "scada/common/fd.h"
 #include "scada/common/result.h"
+#include "scada/common/status.h"
 #include "scada/conf/check_output.h"
 #include "scada/conf/check_run.h"
 #include "scada/conf/diagnostic.h"
@@ -32,6 +33,7 @@
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -83,13 +85,19 @@ void write_tree(const fs::path& root, std::string_view mode) {
            "unit_id: 1 }\n";
 }
 
-// The host lock of the tests: the file libscada-confchild's tests use, one
-// per user, shared by every test process of the user as HOST_LOCK_FILE is
-// on a unit.
+// The host lock of the tests: a test build's own (libscada-confchild),
+// given as the root lock too, so that a run as root (sudo ctest) takes the
+// same file and never HOST_LOCK_FILE.
 std::string test_lock_file() {
-    return (fs::temp_directory_path() /
-            ("scada-check-test-" + std::to_string(::geteuid()) + ".lock"))
-        .string();
+    return confchild::test_build_lock_file();
+}
+
+// This boot's id, as the runner names its files with it.
+std::string this_boot() {
+    std::ifstream file("/proc/sys/kernel/random/boot_id");
+    std::string text;
+    std::getline(file, text);
+    return text;
 }
 
 // True for the wait status of a process that exited 0.
@@ -99,7 +107,8 @@ bool exited_zero(int status) {
 
 // The name of the first check file of a runner in this process.
 std::string first_file_name() {
-    return "drv-modbus." + std::to_string(::getpid()) + ".1.json";
+    return "drv-modbus." + this_boot() + "." + std::to_string(::getpid()) +
+           ".1.json";
 }
 
 // The test checker as CTest gives it.
@@ -147,13 +156,19 @@ protected:
                     ? std::string()
                     : format(validation.value().report.errors.front()));
         EXPECT_EQ(validation.value().expanded_files.size(), 1U);
-        ProcessCheckRunner runner(
-            {.executables = installed ? base_ / "bin" : base_ / "none",
-             .check_dir = check_dir(),
-             .users = &users_,
-             .host_lock = test_lock_file(),
-             .lock_wait = lock_wait});
-        run_checks(validation.value(), runner, offline);
+        Result<std::unique_ptr<ProcessCheckRunner>> runner =
+            ProcessCheckRunner::create(
+                {.executables = installed ? base_ / "bin" : base_ / "none",
+                 .check_dir = check_dir(),
+                 .users = &users_,
+                 .host_lock = test_lock_file(),
+                 .lock_wait = lock_wait,
+                 .allow_test_build = true});
+        EXPECT_TRUE(runner.ok()) << runner.status().message();
+        if (!runner.ok()) {
+            return {};
+        }
+        run_checks(validation.value(), *runner.value(), offline);
         return validation.value().report;
     }
 
@@ -380,6 +395,87 @@ TEST_F(CheckRunProcess, AHostLockHeldElsewhereIsCf1012) {
               std::string::npos);
     std::error_code error;
     EXPECT_TRUE(fs::is_empty(check_dir(), error));
+}
+
+// A pid that no longer runs: a child of this test, reaped.
+pid_t gone_pid() {
+    const pid_t child = ::fork();
+    if (child == 0) {
+        ::_exit(0);
+    }
+    int status = 0;
+    static_cast<void>(::waitpid(child, &status, 0));
+    return child;
+}
+
+// Under the host lock, before a check, the files of runs that are gone are
+// removed (the review of #240): another boot's, and a pid of this boot
+// that no longer runs. A live run's file, a directory and another name are
+// kept.
+TEST_F(CheckRunProcess, TheFilesOfRunsThatAreGoneAreRemoved) {
+    fs::create_directories(check_dir());
+    const std::string boot = this_boot();
+    // Pid 1 runs as long as the system does.
+    const std::vector<std::string> removed = {
+        "drv-modbus." + boot + "." + std::to_string(gone_pid()) + ".3.json",
+        "drv-modbus.00000000-0000-0000-0000-000000000000." +
+            std::to_string(::getpid()) + ".4.json"};
+    const std::vector<std::string> kept = {"drv-modbus." + boot + ".1.5.json",
+                                           "notes.txt"};
+    const std::string directory = "drv-modbus." + boot + ".1.6.json.d";
+    for (const std::vector<std::string>* names : {&removed, &kept}) {
+        for (const std::string& name : *names) {
+            std::ofstream(check_dir() / name) << "x";
+        }
+    }
+    fs::create_directory(check_dir() / directory);
+    EXPECT_TRUE(passed(checked("accept")));
+    for (const std::string& name : removed) {
+        EXPECT_FALSE(fs::exists(check_dir() / name)) << name;
+    }
+    for (const std::string& name : kept) {
+        EXPECT_TRUE(fs::exists(check_dir() / name)) << name;
+    }
+    EXPECT_TRUE(fs::is_directory(check_dir() / directory));
+}
+
+// A caller that is not root may run the checks as itself only where a test
+// build is allowed; elsewhere `create` refuses it once, before any check
+// (the review of #240). Root runs them dropped either way.
+TEST(CheckRunCaller, ANonRootCallerNeedsATestBuild) {
+    EXPECT_TRUE(
+        caller_may_check(confchild::Drop::CALLER_TEST_BUILD, true).ok());
+    const Status refused =
+        caller_may_check(confchild::Drop::CALLER_TEST_BUILD, false);
+    EXPECT_EQ(refused.code(), StatusCode::FAILED_PRECONDITION);
+    EXPECT_EQ(refused.message(),
+              "scada-conf validation with checks must run as root");
+    EXPECT_TRUE(caller_may_check(confchild::Drop::TO_CHECK_USER, false).ok());
+}
+
+// `create` as this caller, without a test build: refused if it is not
+// root, before any check.
+TEST(CheckRunCaller, CreateRefusesANonRootCallerWithoutATestBuild) {
+    const Result<std::unique_ptr<ProcessCheckRunner>> runner =
+        ProcessCheckRunner::create({.executables = "/nonexistent",
+                                    .check_dir = "/nonexistent/check",
+                                    .users = nullptr,
+                                    .host_lock = test_lock_file(),
+                                    .allow_test_build = false});
+    if (::geteuid() == 0) {
+        EXPECT_TRUE(runner.ok()) << runner.status().message();
+    } else {
+        EXPECT_EQ(runner.status().code(), StatusCode::FAILED_PRECONDITION);
+    }
+}
+
+// A test build takes its own lock file, never HOST_LOCK_FILE (the review
+// of #240): the file exists, the caller's, after a check.
+TEST_F(CheckRunProcess, ATestBuildTakesItsOwnLock) {
+    EXPECT_TRUE(passed(checked("accept")));
+    struct stat status {};
+    ASSERT_EQ(::stat(confchild::test_build_lock_file().c_str(), &status), 0);
+    EXPECT_EQ(status.st_uid, ::geteuid());
 }
 
 }  // namespace

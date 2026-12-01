@@ -8,6 +8,7 @@
 // driver that is not installed.
 
 #include "scada/common/result.h"
+#include "scada/common/status.h"
 #include "scada/conf/check_output.h"
 #include "scada/conf/validate.h"
 #include "scada/confchild/check_user.h"
@@ -106,17 +107,33 @@ struct ProcessCheckSetup {
     // to mode 2750, owner root, group `scada-check` before every check,
     // whatever the umask (13.2; owner and group are left in a test build).
     // A link in its place is refused. Each check's file has a name of its
-    // own, `<process>.<pid>.<n>.json` with n counting this runner's checks
-    // from 1, mode 0400, and is removed when the check ends, however it
-    // ends; `scada-conf --recover` removes what a process that died left.
+    // own, `<process>.<boot>.<pid>.<n>.json` (the boot id, this process, n
+    // counting this runner's checks from 1), mode 0400, and is removed when
+    // the check ends, however it ends. Under the host lock, before each
+    // check, the files of a process that is gone (another boot's, or a pid
+    // that no longer runs) are removed; `scada-conf --recover` empties the
+    // directory at boot.
     std::filesystem::path check_dir;
     // The user database the check user is looked up in; the system's when
     // null. A test gives its own.
     const confchild::UserDirectory* users = nullptr;
-    // The host-wide lock of the check children (libscada-confchild).
+    // The host-wide lock of the check children (libscada-confchild), as
+    // root: its directory is made, mode 0755, owner root, if it is missing
+    // (`/run/scada`, which tmpfiles also makes). A test build uses
+    // `confchild::test_build_lock_file()` instead.
     std::string host_lock = std::string(confchild::HOST_LOCK_FILE);
     std::chrono::milliseconds lock_wait = confchild::DEFAULT_LOCK_WAIT;
+    // Whether a caller that is not root may run the checks as itself (13.1,
+    // "A test build"): the tests, and a `scada-conf` not built for release.
+    // Otherwise such a caller is refused before any check (`create`).
+    bool allow_test_build = false;
 };
+
+// FAILED_PRECONDITION "scada-conf validation with checks must run as root"
+// for a caller that would run the checks as itself (`drop`
+// CALLER_TEST_BUILD) where a test build is not allowed; OK otherwise.
+[[nodiscard]] Status caller_may_check(confchild::Drop drop,
+                                      bool allow_test_build) noexcept;
 
 // A runner that runs each check as a child of this process, dropped to
 // `scada-check` (libscada-confchild): the user is looked up once here, and
@@ -127,8 +144,17 @@ struct ProcessCheckSetup {
 // read-only on a file of mode 0400, so the checker can neither write it
 // through descriptor 3 nor open it again for writing.
 class ProcessCheckRunner final : public CheckRunner {
+    struct Made {};
+
 public:
-    explicit ProcessCheckRunner(ProcessCheckSetup setup);
+    // The runner, or why no check may run at all, refused once and up
+    // front rather than as CF-1012 per protocol: `caller_may_check`; an
+    // error reading the caller's credentials; IO_ERROR if the directory of
+    // the host lock cannot be made.
+    [[nodiscard]] static Result<std::unique_ptr<ProcessCheckRunner>> create(
+        ProcessCheckSetup setup);
+    // For `create` only.
+    ProcessCheckRunner(ProcessCheckSetup setup, Made /*unused*/);
     ~ProcessCheckRunner() override;
     ProcessCheckRunner(const ProcessCheckRunner&) = delete;
     ProcessCheckRunner& operator=(const ProcessCheckRunner&) = delete;

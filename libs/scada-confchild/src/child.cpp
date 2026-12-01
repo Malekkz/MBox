@@ -29,9 +29,9 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <mutex>
 #include <new>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -320,6 +320,68 @@ struct Pipe {
     return Pipe{.read_end = Fd(ends[0]), .write_end = Fd(ends[1])};
 }
 
+// The pause between two tries of the host lock: short beside the wait,
+// long beside a try.
+constexpr std::chrono::milliseconds LOCK_RETRY{20};
+// What `lock_file` gives for a file that others could hold.
+constexpr int NOT_PRIVATE = -1;
+
+// Opens and locks `path` into `held`, waiting up to `wait`: 0, NOT_PRIVATE,
+// EWOULDBLOCK past the wait, or the errno of the call that failed.
+// flock(2) has no timed form, so the wait tries again every LOCK_RETRY.
+[[nodiscard]] int lock_file(const std::string& path,
+                            std::chrono::milliseconds wait, Fd& held) {
+    // Read-only is enough for flock, and O_NOFOLLOW refuses a link.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    held = Fd(::open(path.c_str(),
+                     O_RDONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NOCTTY,
+                     S_IRUSR | S_IWUSR));
+    if (!held.valid()) {
+        return errno;
+    }
+    // A file another user owns, or may open, could be held by that user to
+    // stop every check on the host.
+    struct stat status {};
+    constexpr mode_t OTHERS = S_IRWXG | S_IRWXO;
+    if (::fstat(held.get(), &status) != 0 || !S_ISREG(status.st_mode) ||
+        status.st_uid != ::geteuid() || (status.st_mode & OTHERS) != 0) {
+        held.reset();
+        return NOT_PRIVATE;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + wait;
+    while (::flock(held.get(), LOCK_EX | LOCK_NB) != 0) {
+        if (errno == EINTR) {
+            continue;
+        }
+        const int error = errno;
+        const auto left = deadline - std::chrono::steady_clock::now();
+        if (error != EWOULDBLOCK ||
+            left <= std::chrono::steady_clock::duration::zero()) {
+            held.reset();
+            return error;
+        }
+        std::this_thread::sleep_for(
+            std::min<std::chrono::steady_clock::duration>(left, LOCK_RETRY));
+    }
+    return 0;
+}
+
+// A child that did not start because of the host lock: `error_number`
+// EWOULDBLOCK for one held elsewhere past the wait, 0 for a file others
+// could hold.
+[[nodiscard]] ChildOutcome lock_refused(int error_number) {
+    ChildOutcome outcome;
+    outcome.ending = Ending::NOT_STARTED;
+    outcome.step = SetupStep::HOST_LOCK;
+    outcome.error_number = error_number == NOT_PRIVATE ? 0 : error_number;
+    return outcome;
+}
+
+[[nodiscard]] bool valid_lock_path(const std::string& path) {
+    return !path.empty() && path.front() == '/' &&
+           path.find('\0') == std::string::npos;
+}
+
 [[nodiscard]] Status check_spec(const ChildSpec& spec) {
     const ChildLimits& limits = spec.limits;
     constexpr std::uint64_t MIN_OPEN_FILES = REPORT_FD + 1;
@@ -328,10 +390,10 @@ struct Pipe {
         return {StatusCode::INVALID_ARGUMENT,
                 "the executable is not an absolute path"};
     }
-    if (spec.host_lock.empty() || spec.host_lock.front() != '/' ||
-        spec.host_lock.find('\0') != std::string::npos) {
+    if (spec.held_lock != nullptr ? !spec.held_lock->held()
+                                  : !valid_lock_path(spec.host_lock)) {
         return {StatusCode::INVALID_ARGUMENT,
-                "the host lock is not an absolute path"};
+                "the host lock is neither held nor an absolute path"};
     }
     if (spec.lock_wait.count() < 0) {
         return {StatusCode::INVALID_ARGUMENT, "the lock wait is negative"};
@@ -792,6 +854,35 @@ std::string describe(const ChildOutcome& outcome, const ChildLimits& limits) {
     return "it ended by signal " + std::to_string(outcome.code);
 }
 
+Result<HostLock> take_host_lock(const std::string& path,
+                                std::chrono::milliseconds wait) {
+    if (!valid_lock_path(path) || wait.count() < 0) {
+        return Status(StatusCode::INVALID_ARGUMENT,
+                      "the host lock is not an absolute path, or the wait is "
+                      "negative");
+    }
+    Fd file;
+    switch (lock_file(path, wait, file)) {
+        case 0:
+            return HostLock(std::move(file));
+        case EWOULDBLOCK:
+            return Status(StatusCode::UNAVAILABLE, "another check is running");
+        case NOT_PRIVATE:
+            return Status(StatusCode::FAILED_PRECONDITION,
+                          "the host lock file is not a private file of the "
+                          "caller");
+        default:
+            return Status(StatusCode::IO_ERROR,
+                          "the host lock could not be opened or locked");
+    }
+}
+
+std::string test_build_lock_file() {
+    return (std::filesystem::temp_directory_path() /
+            ("scada-check-test-" + std::to_string(::geteuid()) + ".lock"))
+        .string();
+}
+
 Result<ChildOutcome> run_child(const ChildSpec& spec,
                                const ChildTarget& target) {
     return testing::run_child_with_faults(spec, target, testing::Faults{});
@@ -805,59 +896,6 @@ namespace {
 std::mutex& one_child_at_a_time() {
     static std::mutex lock;
     return lock;
-}
-
-// A child that did not start because of the host lock.
-[[nodiscard]] ChildOutcome lock_refused(int error_number) {
-    ChildOutcome outcome;
-    outcome.ending = Ending::NOT_STARTED;
-    outcome.step = SetupStep::HOST_LOCK;
-    outcome.error_number = error_number;
-    return outcome;
-}
-
-// The pause between two tries of the host lock: short beside the wait,
-// long beside a try.
-constexpr std::chrono::milliseconds LOCK_RETRY{20};
-
-// Takes the host lock of `spec` (13.1) into `held`, waiting up to
-// `spec.lock_wait`; a refusal as the outcome to return. flock(2) has no
-// timed form, so the wait tries again every LOCK_RETRY. The lock goes with
-// the descriptor, so with this process if it dies.
-[[nodiscard]] std::optional<ChildOutcome> take_host_lock(const ChildSpec& spec,
-                                                         Fd& held) {
-    // Read-only is enough for flock, and O_NOFOLLOW refuses a link.
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-    held = Fd(::open(spec.host_lock.c_str(),
-                     O_RDONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NOCTTY,
-                     S_IRUSR | S_IWUSR));
-    if (!held.valid()) {
-        return lock_refused(errno);
-    }
-    // A file another user owns, or may open, could be held by that user to
-    // stop every check on the host.
-    struct stat status {};
-    constexpr mode_t OTHERS = S_IRWXG | S_IRWXO;
-    if (::fstat(held.get(), &status) != 0 || !S_ISREG(status.st_mode) ||
-        status.st_uid != ::geteuid() || (status.st_mode & OTHERS) != 0) {
-        return lock_refused(0);
-    }
-    const auto deadline = std::chrono::steady_clock::now() + spec.lock_wait;
-    while (::flock(held.get(), LOCK_EX | LOCK_NB) != 0) {
-        if (errno == EINTR) {
-            continue;
-        }
-        if (errno != EWOULDBLOCK) {
-            return lock_refused(errno);
-        }
-        const auto left = deadline - std::chrono::steady_clock::now();
-        if (left <= std::chrono::steady_clock::duration::zero()) {
-            return lock_refused(EWOULDBLOCK);
-        }
-        std::this_thread::sleep_for(
-            std::min<std::chrono::steady_clock::duration>(left, LOCK_RETRY));
-    }
-    return std::nullopt;
 }
 
 }  // namespace
@@ -875,9 +913,12 @@ Result<ChildOutcome> run_child_with_faults(const ChildSpec& spec,
         // the file; then the host. Both are held until the child is reaped.
         const std::scoped_lock one(one_child_at_a_time());
         Fd host_lock;
-        if (std::optional<ChildOutcome> refused =
-                take_host_lock(spec, host_lock)) {
-            return *std::move(refused);
+        if (spec.held_lock == nullptr) {
+            if (const int error =
+                    lock_file(spec.host_lock, spec.lock_wait, host_lock);
+                error != 0) {
+                return lock_refused(error);
+            }
         }
         return run_unguarded(spec, target, faults);
     } catch (const std::bad_alloc&) {

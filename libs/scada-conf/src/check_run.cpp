@@ -9,16 +9,22 @@
 #include "scada/confchild/check_user.h"
 #include "scada/confchild/child.h"
 
+#include <dirent.h>
 #include <fcntl.h>
+#include <signal.h>  // NOLINT(modernize-deprecated-headers): kill is declared here, not in <csignal>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <new>
 #include <optional>
@@ -26,6 +32,7 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace scada::conf {
 namespace {
@@ -139,42 +146,66 @@ CheckLimits check_limits() noexcept {
     return limits;
 }
 
+Status caller_may_check(confchild::Drop drop, bool allow_test_build) noexcept {
+    if (drop == confchild::Drop::CALLER_TEST_BUILD && !allow_test_build) {
+        return {StatusCode::FAILED_PRECONDITION,
+                "scada-conf validation with checks must run as root"};
+    }
+    return {};
+}
+
 namespace {
 
-// Who the children run as, or why none may run.
-struct Chosen {
-    confchild::ChildTarget target;
-    std::optional<std::string> refused;
-};
+// The mode of the host lock's directory when it is made: `/run/scada`'s
+// (13.2: `d /run/scada 0755 root root -`).
+constexpr mode_t LOCK_DIR_MODE =
+    S_IRWXU | S_IRGRP | S_IXGRP | S_IROTH | S_IXOTH;
+// The boot id: its file, and its form (36 characters, hex digits and
+// dashes).
+constexpr const char* BOOT_ID_FILE = "/proc/sys/kernel/random/boot_id";
+constexpr std::size_t BOOT_ID_BYTES = 36;
+// The id of a boot that cannot be read: every file then has the same, and
+// only the pid tells a live run from a dead one.
+constexpr std::string_view UNKNOWN_BOOT = "unknown";
+// The most entries of `check/` one sweep looks at: one per process that
+// died, which a unit does not reach between two boots.
+constexpr std::size_t MAX_SWEPT_ENTRIES = 4096;
 
-Chosen choose_target(const ProcessCheckSetup& setup) {
-    Chosen chosen;
-    const Result<confchild::CallerCredentials> caller =
-        confchild::caller_credentials();
-    if (!caller.ok()) {
-        chosen.refused = std::string(caller.status().message());
-        return chosen;
+// The directory of the host lock `path`, made as root if missing, mode
+// LOCK_DIR_MODE whatever the umask; left as it is if it exists (tmpfiles
+// sets it at boot).
+[[nodiscard]] Status make_lock_dir(const std::string& path) {
+    const std::filesystem::path dir = std::filesystem::path(path).parent_path();
+    if (::mkdir(dir.c_str(), LOCK_DIR_MODE) != 0) {
+        return errno == EEXIST
+                   ? Status()
+                   : Status(StatusCode::IO_ERROR,
+                            "the directory of the host lock could not be made");
     }
-    if (confchild::drop_for(caller.value()) ==
-        confchild::Drop::CALLER_TEST_BUILD) {
-        chosen.target = {.drop = confchild::Drop::CALLER_TEST_BUILD,
-                         .user = {.uid = caller.value().real_uid,
-                                  .gid = caller.value().real_gid}};
-        return chosen;
+    // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd made(
+        ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    // NOLINTEND(cppcoreguidelines-pro-type-vararg)
+    if (!made.valid() || ::fchown(made.get(), 0, 0) != 0 ||
+        ::fchmod(made.get(), LOCK_DIR_MODE) != 0) {
+        return {StatusCode::IO_ERROR,
+                "the directory of the host lock could not be made"};
     }
-    const confchild::SystemUserDirectory system;
-    const confchild::UserDirectory& users =
-        setup.users != nullptr ? *setup.users : system;
-    std::string reason;
-    const Result<confchild::ChildUser> user =
-        confchild::look_up_check_user(users, reason);
-    if (!user.ok()) {
-        chosen.refused = reason;
-        return chosen;
-    }
-    chosen.target = {.drop = confchild::Drop::TO_CHECK_USER,
-                     .user = user.value()};
-    return chosen;
+    return {};
+}
+
+// This boot's id, or UNKNOWN_BOOT.
+[[nodiscard]] std::string boot_id() {
+    std::ifstream file(BOOT_ID_FILE);
+    std::string text;
+    std::getline(file, text);
+    const bool valid =
+        text.size() == BOOT_ID_BYTES &&
+        std::all_of(text.begin(), text.end(), [](char character) {
+            return (character >= '0' && character <= '9') ||
+                   (character >= 'a' && character <= 'f') || character == '-';
+        });
+    return valid ? text : std::string(UNKNOWN_BOOT);
 }
 
 }  // namespace
@@ -184,17 +215,65 @@ struct ProcessCheckRunner::State {
     confchild::ChildTarget target;
     // Set when the check user is refused: no checker runs.
     std::optional<std::string> refused;
+    // The host lock this runner takes: the setup's as root, the test
+    // build's own otherwise.
+    std::string lock_file;
+    std::string boot;
     std::string last_errors;
     // The checks this runner started, for the names of their files.
     std::uint64_t runs = 0;
 };
 
-ProcessCheckRunner::ProcessCheckRunner(ProcessCheckSetup setup)
+Result<std::unique_ptr<ProcessCheckRunner>> ProcessCheckRunner::create(
+    ProcessCheckSetup setup) {
+    try {
+        const Result<confchild::CallerCredentials> caller =
+            confchild::caller_credentials();
+        if (!caller.ok()) {
+            return caller.status();
+        }
+        const confchild::Drop drop = confchild::drop_for(caller.value());
+        if (const Status allowed =
+                caller_may_check(drop, setup.allow_test_build);
+            !allowed.ok()) {
+            return allowed;
+        }
+        auto runner =
+            std::make_unique<ProcessCheckRunner>(std::move(setup), Made{});
+        State& state = *runner->state_;
+        state.boot = boot_id();
+        if (drop == confchild::Drop::CALLER_TEST_BUILD) {
+            state.target = {.drop = drop,
+                            .user = {.uid = caller.value().real_uid,
+                                     .gid = caller.value().real_gid}};
+            state.lock_file = confchild::test_build_lock_file();
+            return runner;
+        }
+        state.lock_file = state.setup.host_lock;
+        if (const Status made = make_lock_dir(state.lock_file); !made.ok()) {
+            return made;
+        }
+        const confchild::SystemUserDirectory system;
+        const confchild::UserDirectory& users =
+            state.setup.users != nullptr ? *state.setup.users : system;
+        std::string reason;
+        const Result<confchild::ChildUser> user =
+            confchild::look_up_check_user(users, reason);
+        if (!user.ok()) {
+            // Per protocol, as 13.1 says: CF-1012 with the reason.
+            state.refused = reason;
+            return runner;
+        }
+        state.target = {.drop = drop, .user = user.value()};
+        return runner;
+    } catch (const std::bad_alloc&) {
+        return Status(StatusCode::RESOURCE_EXHAUSTED, "no memory");
+    }
+}
+
+ProcessCheckRunner::ProcessCheckRunner(ProcessCheckSetup setup, Made /*unused*/)
     : state_(std::make_unique<State>()) {
-    Chosen chosen = choose_target(setup);
     state_->setup = std::move(setup);
-    state_->target = chosen.target;
-    state_->refused = std::move(chosen.refused);
 }
 
 ProcessCheckRunner::~ProcessCheckRunner() = default;
@@ -321,6 +400,82 @@ private:
     return readable;
 }
 
+// The boot and the pid of a check file's name,
+// `<process>.<boot>.<pid>.<n>.json`; nothing for another name.
+struct FileOwner {
+    std::string_view boot;
+    pid_t pid = 0;
+};
+[[nodiscard]] std::optional<FileOwner> owner_of(std::string_view name) {
+    constexpr std::string_view SUFFIX = ".json";
+    if (!name.ends_with(SUFFIX)) {
+        return std::nullopt;
+    }
+    name.remove_suffix(SUFFIX.size());
+    // From the end: n, the pid, the boot; the process before them.
+    std::array<std::string_view, 3> parts{};
+    for (std::string_view& part : parts) {
+        const std::size_t dot = name.rfind('.');
+        if (dot == std::string_view::npos || dot == 0) {
+            return std::nullopt;
+        }
+        part = name.substr(dot + 1);
+        name = name.substr(0, dot);
+    }
+    FileOwner owner{.boot = parts[2], .pid = 0};
+    const std::string_view pid = parts[1];
+    const auto [end, error] =
+        std::from_chars(pid.data(), pid.data() + pid.size(), owner.pid);
+    if (error != std::errc() || end != pid.data() + pid.size() ||
+        owner.pid <= 0) {
+        return std::nullopt;
+    }
+    return owner;
+}
+
+// Removes the check files of runs that are gone (the review of #240):
+// another boot's, or one whose pid no longer runs (kill(pid, 0) gives
+// ESRCH; the boot id in the name keeps a pid used again after a reboot
+// from passing for the old one). Called under the host lock, so no run can
+// start between the test and the removal; a run of this boot that is alive
+// keeps its file. A name not of this form is left for `--recover`.
+void sweep_dead_runs(int dir, std::string_view boot) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): fcntl has no other form
+    const int copy = ::fcntl(dir, F_DUPFD_CLOEXEC, 0);
+    if (copy < 0) {
+        return;
+    }
+    DIR* const stream = ::fdopendir(copy);
+    if (stream == nullptr) {
+        static_cast<void>(::close(copy));
+        return;
+    }
+    ::rewinddir(stream);
+    std::vector<std::string> dead;
+    for (std::size_t seen = 0; seen < MAX_SWEPT_ENTRIES; ++seen) {
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): the stream belongs to this call alone; readdir is safe on separate streams
+        const dirent* entry = ::readdir(stream);
+        if (entry == nullptr) {
+            break;
+        }
+        const std::string_view name(static_cast<const char*>(entry->d_name));
+        const std::optional<FileOwner> owner = owner_of(name);
+        if (!owner) {
+            continue;
+        }
+        if (owner->boot != boot ||
+            (::kill(owner->pid, 0) != 0 && errno == ESRCH)) {
+            dead.emplace_back(name);
+        }
+    }
+    static_cast<void>(::closedir(stream));
+    for (const std::string& name : dead) {
+        // A directory of that name is not removed (unlinkat without
+        // AT_REMOVEDIR).
+        static_cast<void>(::unlinkat(dir, name.c_str(), 0));
+    }
+}
+
 [[nodiscard]] CheckRun failed(std::string reason, bool started = false) {
     CheckRun run;
     run.kind = CheckRun::Kind::FAILED;
@@ -354,10 +509,20 @@ CheckRun ProcessCheckRunner::run(const CheckRequest& request) {
         if (!dir.ok()) {
             return failed(std::string(dir.status().message()));
         }
+        // The host lock, from before the sweep and the file until the file
+        // is removed: declared before the file, it goes after it.
+        const Result<confchild::HostLock> lock =
+            confchild::take_host_lock(state.lock_file, state.setup.lock_wait);
+        if (!lock.ok()) {
+            return failed("it could not start: " +
+                          std::string(lock.status().message()));
+        }
+        sweep_dead_runs(dir.value().get(), state.boot);
         // A name of its own: another `scada-conf` on the host may check the
-        // same process at the same time (13.1).
+        // same process (13.1).
         ++state.runs;
         const std::string file_name = std::string(request.process) + "." +
+                                      state.boot + "." +
                                       std::to_string(::getpid()) + "." +
                                       std::to_string(state.runs) + ".json";
         const Fd out = create_check_file(dir.value().get(), file_name);
@@ -382,8 +547,7 @@ CheckRun ProcessCheckRunner::run(const CheckRequest& request) {
                        .wall = std::chrono::seconds(limits.wall_seconds)};
         spec.output_limit = static_cast<std::size_t>(limits.output_bytes);
         spec.error_limit = static_cast<std::size_t>(limits.error_bytes);
-        spec.host_lock = state.setup.host_lock;
-        spec.lock_wait = state.setup.lock_wait;
+        spec.held_lock = &lock.value();
         const Result<confchild::ChildOutcome> outcome =
             confchild::run_child(spec, state.target);
         if (!outcome.ok()) {

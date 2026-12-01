@@ -291,8 +291,12 @@ time on the host, under the host lock of libscada-confchild; one that
 cannot take it in 60 s is CF-1012 "another check is running". The
 expanded file is written to `check/` (mode 2750, root, group
 `scada-check`, set before each check) under a name of its own per check,
-`<process>.<pid>.<n>.json`, mode 0400, given to the child read-only as
-descriptor 3, and removed when the check ends, however it ends. A CF-1012
+`<process>.<boot id>.<pid>.<n>.json`, mode 0400, given to the child
+read-only as descriptor 3, and removed when the check ends, however it
+ends; under the host lock, the files of runs that are gone are removed
+first. `ProcessCheckRunner::create` refuses, once, a caller that is not
+root unless the setup allows a test build, and makes `/run/scada` as root
+if it is missing. A CF-1012
 for a check that started ends with "; its standard error is in the log"
 (`last_errors()` gives it to the caller to log).
 

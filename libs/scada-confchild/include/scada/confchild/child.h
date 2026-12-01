@@ -14,6 +14,7 @@
 // that forks: call `run_child` from a thread that outlives the child (it
 // does, as `run_child` waits for it).
 
+#include "scada/common/fd.h"
 #include "scada/common/result.h"
 #include "scada/confchild/check_user.h"
 
@@ -22,6 +23,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace scada::confchild {
@@ -53,6 +55,38 @@ inline constexpr std::string_view HOST_LOCK_FILE = "/run/scada/check.lock";
 // SetupStep::HOST_LOCK: past one child's wall-clock limit of 30 s (13.1)
 // and the store lock's wait of 60 s (13.2).
 inline constexpr std::chrono::milliseconds DEFAULT_LOCK_WAIT{60'000};
+
+// The host lock, held: from `take_host_lock` until it goes. Move-only.
+class HostLock {
+public:
+    HostLock() = default;
+    // True if it holds the lock.
+    [[nodiscard]] bool held() const noexcept { return file_.valid(); }
+
+private:
+    friend Result<HostLock> take_host_lock(const std::string& path,
+                                           std::chrono::milliseconds wait);
+    explicit HostLock(Fd file) : file_(std::move(file)) {}
+    Fd file_;
+};
+
+// Takes the host lock `path` (13.1): opens it O_RDONLY | O_CREAT |
+// O_NOFOLLOW | O_CLOEXEC with mode 0600, refuses a file that is not a
+// regular file of the caller with no group or other permission, and takes
+// an exclusive flock(2), trying again every 20 ms for up to `wait`.
+// UNAVAILABLE "another check is running" past the wait; FAILED_PRECONDITION
+// for a file others could hold; IO_ERROR if it cannot be opened or locked;
+// INVALID_ARGUMENT for a relative path or a negative wait. The lock goes
+// with the descriptor, so with the process if it dies.
+[[nodiscard]] Result<HostLock> take_host_lock(const std::string& path,
+                                              std::chrono::milliseconds wait);
+
+// The host lock of a test build (13.1, "A test build"): a file of the
+// caller's own in the system's temporary directory,
+// `scada-check-test-<euid>.lock`, shared by every test build of that user,
+// so that its children too run one at a time. Never HOST_LOCK_FILE, which
+// is root's.
+[[nodiscard]] std::string test_build_lock_file();
 
 // The resource limits of a child, each set with its soft limit equal to its
 // hard limit, and RLIMIT_CORE 0 always (13.1 step 2).
@@ -93,10 +127,15 @@ struct ChildSpec {
     // dropped, for the caller's log; it is never parsed (13.1). What is
     // kept is made safe to log: see ChildOutcome::errors.
     std::size_t error_limit = 0;
-    // The host-wide lock file, an absolute path: HOST_LOCK_FILE but in a
-    // test, which gives a file of its own. Held, with flock(2), from before
-    // the fork until the child is reaped.
+    // The host-wide lock file, an absolute path: HOST_LOCK_FILE as root,
+    // `test_build_lock_file()` in a test build. Held, with flock(2), from
+    // before the fork until the child is reaped. Not used, and may be
+    // empty, when `held_lock` is given.
     std::string host_lock;
+    // A host lock the caller took and holds across the child, and around
+    // work of its own before and after (the files of stage 7's checks):
+    // run_child then takes none. It must be held.
+    const HostLock* held_lock = nullptr;
     // How long to wait for the lock, from 0 (try once).
     std::chrono::milliseconds lock_wait = DEFAULT_LOCK_WAIT;
 };

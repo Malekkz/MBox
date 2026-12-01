@@ -525,6 +525,29 @@ TEST(Child, AHostLockHeldElsewhereIsWaitedForThenRefused) {
     EXPECT_EQ(run(spec).ending, Ending::EXITED);
 }
 
+// The lock taken by the caller: `run_child` takes none while the caller
+// holds it across the child, and a second taker waits for it to go.
+TEST(Child, ALockTheCallerHoldsCoversItsChildren) {
+    const std::string path = test_build_lock_file();
+    Result<HostLock> lock = take_host_lock(path, test::TEST_WALL);
+    ASSERT_TRUE(lock.ok()) << lock.status().message();
+    ASSERT_TRUE(lock.value().held());
+    ChildSpec spec = probe({"report"});
+    spec.host_lock.clear();
+    spec.held_lock = &lock.value();
+    EXPECT_EQ(run(spec).ending, Ending::EXITED);
+    EXPECT_EQ(
+        take_host_lock(path, std::chrono::milliseconds(50)).status().code(),
+        StatusCode::UNAVAILABLE);
+    lock = HostLock();
+    EXPECT_TRUE(take_host_lock(path, std::chrono::milliseconds(0)).ok());
+    // A lock that is not held is refused.
+    const HostLock none;
+    spec.held_lock = &none;
+    EXPECT_EQ(run_child(spec, test_target()).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+}
+
 // A lock file that another user could open, and so hold, or a link, is
 // refused: no child starts.
 TEST(Child, AHostLockFileOthersCouldHoldIsRefused) {
@@ -548,6 +571,13 @@ TEST(Child, AHostLockFileOthersCouldHoldIsRefused) {
         EXPECT_EQ(refused.step, SetupStep::HOST_LOCK) << path;
         EXPECT_NE(describe(refused, spec.limits),
                   "it could not start: another check is running");
+        // A file others could hold, or a link that O_NOFOLLOW refuses.
+        EXPECT_EQ(take_host_lock(path.string(), std::chrono::milliseconds(0))
+                      .status()
+                      .code(),
+                  path == link ? StatusCode::IO_ERROR
+                               : StatusCode::FAILED_PRECONDITION)
+            << path;
     }
     std::filesystem::remove_all(dir);
 }
