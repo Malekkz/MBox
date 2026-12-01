@@ -7,8 +7,14 @@
 # The archive is downloaded at configure time and checked against the hash
 # below. To build without network access, unpack the same release somewhere
 # and pass -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=<directory>.
+#
+# The download is scada_download's, with retries from the release URL, and
+# FetchContent unpacks the downloaded file: a GitHub release asset can
+# answer a single attempt with an expired redirect (HTTP 618), which
+# failed whole CI jobs before any code built (D-205).
 
 include(FetchContent)
+include(ScadaDownload)
 
 if(POLICY CMP0135)
   # Give extracted files the time of extraction, not the time in the archive.
@@ -19,9 +25,20 @@ endif()
 # the bill of materials cannot name another one. The hash below belongs to it.
 scada_dependency_version(SCADA_GOOGLETEST_VERSION googletest)
 
+set(scada_gtest_sha256
+  65fab701d9829d38cb77c14acdc431d2108bfdbf8979e40eb8ae567edf10b27c)
+set(scada_gtest_archive
+  "${CMAKE_BINARY_DIR}/_downloads/googletest-${SCADA_GOOGLETEST_VERSION}.tar.gz")
+if(NOT FETCHCONTENT_SOURCE_DIR_GOOGLETEST)
+  scada_download(
+    URL "https://github.com/google/googletest/releases/download/v${SCADA_GOOGLETEST_VERSION}/googletest-${SCADA_GOOGLETEST_VERSION}.tar.gz"
+    FILE "${scada_gtest_archive}"
+    SHA256 ${scada_gtest_sha256})
+endif()
+
 FetchContent_Declare(googletest
-  URL "https://github.com/google/googletest/releases/download/v${SCADA_GOOGLETEST_VERSION}/googletest-${SCADA_GOOGLETEST_VERSION}.tar.gz"
-  URL_HASH SHA256=65fab701d9829d38cb77c14acdc431d2108bfdbf8979e40eb8ae567edf10b27c)
+  URL "${scada_gtest_archive}"
+  URL_HASH SHA256=${scada_gtest_sha256})
 
 set(BUILD_GMOCK OFF CACHE BOOL "GoogleMock is not used" FORCE)
 set(INSTALL_GTEST OFF CACHE BOOL "Test code is not installed" FORCE)
