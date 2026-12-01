@@ -21,7 +21,6 @@
 #include "loopback.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
-#include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/conf/name_pattern.h"
@@ -30,7 +29,6 @@
 #include "scada/confstore/records.h"
 #include "scada/confstore/store.h"
 #include "scada/driver/channel_engine.h"
-#include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/load.h"
 #include "scada/test/temp_directory.h"
@@ -508,22 +506,22 @@ struct Measured {
 // The store the children load from: a version 1 with the file made, as
 // `scada-conf` commits it (CS 13.2), in a directory of the test's own.
 const std::string& store_root() {
-    static const std::optional<scada::test::TempDirectory> directory =
+    static const std::optional<scada::test::TempDirectory> DIRECTORY =
         scada::test::TempDirectory::create("scada-driver-memory-");
-    static const std::string root =
-        directory.has_value() ? directory->path().string() : std::string();
-    return root;
+    static const std::string ROOT =
+        DIRECTORY.has_value() ? DIRECTORY->path().string() : std::string();
+    return ROOT;
 }
 
 // The nodes the file's header counts (CS 13.3, `counts`: nodes first).
 std::int64_t header_nodes(std::string_view text) {
     constexpr std::string_view MARK = R"("counts":[")";
-    const std::size_t at = text.find(MARK);
-    if (at == std::string_view::npos) {
+    const std::size_t found = text.find(MARK);
+    if (found == std::string_view::npos) {
         return -1;
     }
     std::int64_t nodes = 0;
-    for (std::size_t place = at + MARK.size();
+    for (std::size_t place = found + MARK.size();
          place < text.size() && text[place] >= '0' && text[place] <= '9';
          ++place) {
         constexpr std::int64_t DECIMAL = 10;
@@ -597,8 +595,8 @@ Measured load_and_compile(std::string (*make)(), bool build_engines) {
         const test::TestProtocol protocol;
         const DirectoryZones zones{std::string(zone_directory())};
         const auto start = std::chrono::steady_clock::now();
-        Loaded loaded = load_generation(store.value(), "drv-modbus",
-                                        CONFIG_HASH, protocol, zones);
+        const Loaded loaded = load_generation(store.value(), "drv-modbus",
+                                              CONFIG_HASH, protocol, zones);
         measured.load_ms = milliseconds_since(start);
         if (loaded.outcome != LoadOutcome::LOADED) {
             std::cerr << "load: " << loaded.reason << "\n";
