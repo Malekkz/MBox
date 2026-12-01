@@ -26,9 +26,14 @@
 #include "scada/conf/expanded_config.h"
 #include "scada/conf/name_pattern.h"
 #include "scada/conf/names.h"
+#include "scada/confstore/layout.h"
+#include "scada/confstore/records.h"
+#include "scada/confstore/store.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/load.h"
+#include "scada/test/temp_directory.h"
 #include "sim_transport.h"
 #include "test_protocol.h"
 
@@ -44,13 +49,16 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <new>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -88,6 +96,9 @@ constexpr std::int64_t START_PEAK_LIMIT_KIB = std::int64_t{560} << 10U;
 // run that grows without end fails instead of taking the machine.
 constexpr std::size_t START_DATA_LIMIT = std::size_t{1024} << MIB_BITS;
 constexpr std::size_t HEX_ID_DIGITS = 64;
+// The generation of the file made: its `config_hash`, and the version's.
+constexpr std::string_view CONFIG_HASH =
+    "1111111111111111111111111111111111111111111111111111111111111111";
 constexpr std::size_t READ_BLOCK = 256;
 constexpr int DEVICE_UNIT_BASE = 1;
 
@@ -291,8 +302,9 @@ std::string file_of(Root& root, const std::string& fail_safe,
     std::string file =
         R"({"format":"scada-expanded","format_version":"1",)"
         R"("writer":"test","process":"drv-modbus","config_id":")" +
-        std::string(HEX_ID_DIGITS, 'a') +
-        R"(","config_hash":null,"secrets":[],"counts":[)" + root.counts() +
+        std::string(HEX_ID_DIGITS, 'a') + R"(","config_hash":")" +
+        std::string(CONFIG_HASH) + R"(","secrets":[],"counts":[)" +
+        root.counts() +
         R"(],"files":["drivers/modbus/a.yaml"],"instances":[],)"
         R"("fail_safe":[)" +
         fail_safe + R"(],"authority":[)" + authority +
@@ -479,19 +491,80 @@ struct Measured {
     std::int64_t nodes = -1;
     std::int64_t points = -1;
     std::int64_t outputs = -1;
-    std::int64_t data_after_load_kib = -1;
+    std::int64_t data_before_load_kib = -1;
     std::int64_t data_after_kib = -1;
     std::int64_t peak_kib = -1;
     std::int64_t hwm_kib = -1;
     // After the channel engines are built, as at the driver's start: their
     // read and write requests (build_writes) beside the compiled file.
     std::int64_t engine_peak_kib = -1;
+    // The load: the file read, checked and compiled (load_generation).
     std::int64_t load_ms = -1;
-    std::int64_t compile_ms = -1;
     // 1 when the file loaded and compiled; 0 when not; -2 when memory
     // ran out while the file was made.
     std::int64_t done = 0;
 };
+
+// The store the children load from: a version 1 with the file made, as
+// `scada-conf` commits it (CS 13.2), in a directory of the test's own.
+const std::string& store_root() {
+    static const std::optional<scada::test::TempDirectory> directory =
+        scada::test::TempDirectory::create("scada-driver-memory-");
+    static const std::string root =
+        directory.has_value() ? directory->path().string() : std::string();
+    return root;
+}
+
+// The nodes the file's header counts (CS 13.3, `counts`: nodes first).
+std::int64_t header_nodes(std::string_view text) {
+    constexpr std::string_view MARK = R"("counts":[")";
+    const std::size_t at = text.find(MARK);
+    if (at == std::string_view::npos) {
+        return -1;
+    }
+    std::int64_t nodes = 0;
+    for (std::size_t place = at + MARK.size();
+         place < text.size() && text[place] >= '0' && text[place] <= '9';
+         ++place) {
+        constexpr std::int64_t DECIMAL = 10;
+        nodes = (nodes * DECIMAL) + (text[place] - '0');
+    }
+    return nodes;
+}
+
+// Writes `text` as the expanded file of `drv-modbus` in version 1, its
+// meta.json, and `active`, replacing what an earlier child wrote.
+bool write_store(const std::string& text) {
+    namespace fs = std::filesystem;
+    const fs::path root = store_root();
+    const fs::path version = root / "versions" / confstore::version_name(1);
+    std::error_code error;
+    fs::create_directories(version / "expanded", error);
+    confstore::Meta meta;
+    meta.version = 1;
+    meta.author = {0, "root"};
+    meta.config_id = std::string(HEX_ID_DIGITS, 'a');
+    meta.config_hash = std::string(CONFIG_HASH);
+    meta.expanded_format = "1";
+    const Result<std::string> meta_text = confstore::write_meta(meta);
+    if (root.empty() || error || !meta_text.ok()) {
+        std::cerr << "no store\n";
+        return false;
+    }
+    std::ofstream(version / "meta.json", std::ios::binary | std::ios::trunc)
+        << meta_text.value();
+    std::ofstream file(version / confstore::expanded_file_path("drv-modbus"),
+                       std::ios::binary | std::ios::trunc);
+    file << text;
+    file.close();
+    if (!file) {
+        std::cerr << "the expanded file cannot be written\n";
+        return false;
+    }
+    fs::remove(root / "active", error);
+    fs::create_symlink(confstore::link_target(1), root / "active", error);
+    return !error;
+}
 
 std::int64_t milliseconds_since(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -506,33 +579,32 @@ Measured load_and_compile(std::string (*make)(), bool build_engines) {
     try {
         std::string text = make();
         measured.bytes = static_cast<std::int64_t>(text.size());
-        auto start = std::chrono::steady_clock::now();
-        Result<conf::ExpandedConfig> loaded =
-            conf::load_expanded_config(text, "drv-modbus");
-        measured.load_ms = milliseconds_since(start);
-        // The driver frees the file's text once it is loaded.
+        measured.nodes = header_nodes(text);
+        // The file goes into a version of a store and its text is freed;
+        // the load reads it back as the driver's start does (8a-3; the
+        // review of 8a-3, S3): through read_expanded_file, its text freed
+        // before the compile, which frees the file before it plans.
+        if (!write_store(text)) {
+            return measured;
+        }
         std::string().swap(text);
-        if (!loaded.ok()) {
-            std::cerr << "load: " << loaded.status().message() << "\n";
+        measured.data_before_load_kib = status_kib("VmData");
+        Result<confstore::Store> store = confstore::Store::open(store_root());
+        if (!store.ok()) {
+            std::cerr << "store: " << store.status().message() << "\n";
             return measured;
         }
-        measured.nodes =
-            static_cast<std::int64_t>(loaded.value().tree.document.size());
-        measured.data_after_load_kib = status_kib("VmData");
-        auto file =
-            std::make_unique<conf::ExpandedConfig>(std::move(loaded.value()));
         const test::TestProtocol protocol;
-        CompiledConfig compiled;
-        conf::Diagnostics errors;
-        start = std::chrono::steady_clock::now();
-        // The compile frees the file before it plans (D-185).
-        const Status status =
-            compile_config(std::move(file), {}, protocol, compiled, errors);
-        measured.compile_ms = milliseconds_since(start);
-        if (!status.ok()) {
-            std::cerr << "compile: " << status.message() << "\n";
+        const DirectoryZones zones{std::string(zone_directory())};
+        const auto start = std::chrono::steady_clock::now();
+        Loaded loaded = load_generation(store.value(), "drv-modbus",
+                                        CONFIG_HASH, protocol, zones);
+        measured.load_ms = milliseconds_since(start);
+        if (loaded.outcome != LoadOutcome::LOADED) {
+            std::cerr << "load: " << loaded.reason << "\n";
             return measured;
         }
+        const CompiledConfig& compiled = *loaded.config;
         std::size_t points = 0;
         std::size_t outputs = 0;
         for (const CompiledChannel& channel : compiled.channels) {
@@ -579,9 +651,9 @@ std::string line_of(const Measured& measured) {
     std::string line;
     for (const std::int64_t value :
          {measured.bytes, measured.nodes, measured.points, measured.outputs,
-          measured.data_after_load_kib, measured.data_after_kib,
+          measured.data_before_load_kib, measured.data_after_kib,
           measured.peak_kib, measured.hwm_kib, measured.engine_peak_kib,
-          measured.load_ms, measured.compile_ms, measured.done}) {
+          measured.load_ms, measured.done}) {
         line += std::to_string(value) + " ";
     }
     line += "\n";
@@ -593,6 +665,11 @@ std::string line_of(const Measured& measured) {
 // `data_limit`.
 Measured measure_in_child(std::size_t data_limit, std::string (*make)(),
                           bool build_engines) {
+    // The store's directory is the parent's, made before the fork, so that
+    // it is removed once, when the test ends (a child leaves by _exit).
+    if (store_root().empty()) {
+        return {};
+    }
     std::array<int, 2> pipe_ends{-1, -1};
     if (::pipe(pipe_ends.data()) != 0) {
         return {};
@@ -627,37 +704,35 @@ Measured measure_in_child(std::size_t data_limit, std::string (*make)(),
     Measured measured;
     std::istringstream values(out);
     values >> measured.bytes >> measured.nodes >> measured.points >>
-        measured.outputs >> measured.data_after_load_kib >>
+        measured.outputs >> measured.data_before_load_kib >>
         measured.data_after_kib >> measured.peak_kib >> measured.hwm_kib >>
-        measured.engine_peak_kib >> measured.load_ms >> measured.compile_ms >>
-        measured.done;
+        measured.engine_peak_kib >> measured.load_ms >> measured.done;
     return measured;
 }
 
 void report(const Measured& measured) {
-    for (const auto& [name, value] :
-         {std::pair<const char*, std::int64_t>{"bytes", measured.bytes},
-          {"nodes", measured.nodes},
-          {"points", measured.points},
-          {"outputs", measured.outputs},
-          {"vm_data_after_load_kib", measured.data_after_load_kib},
-          {"vm_data_after_kib", measured.data_after_kib},
-          {"vm_peak_kib", measured.peak_kib},
-          {"vm_hwm_kib", measured.hwm_kib},
-          {"vm_peak_with_engines_kib", measured.engine_peak_kib},
-          {"load_ms", measured.load_ms},
-          {"compile_ms", measured.compile_ms}}) {
+    for (const auto& [name, value] : {
+             std::pair<const char*, std::int64_t>{"bytes", measured.bytes},
+             {"nodes", measured.nodes},
+             {"points", measured.points},
+             {"outputs", measured.outputs},
+             {"vm_data_before_load_kib", measured.data_before_load_kib},
+             {"vm_data_after_kib", measured.data_after_kib},
+             {"vm_peak_kib", measured.peak_kib},
+             {"vm_hwm_kib", measured.hwm_kib},
+             {"vm_peak_with_engines_kib", measured.engine_peak_kib},
+             {"load_ms", measured.load_ms},
+         }) {
         ::testing::Test::RecordProperty(name, std::to_string(value));
     }
     std::cout << "bytes " << measured.bytes << ", nodes " << measured.nodes
               << ", points " << measured.points << ", outputs "
               << measured.outputs << ", VmData after load "
-              << measured.data_after_load_kib << " KiB, after compile "
+              << measured.data_before_load_kib << " KiB, after compile "
               << measured.data_after_kib << " KiB, VmPeak " << measured.peak_kib
               << " KiB, VmHWM " << measured.hwm_kib
               << " KiB, VmPeak with the engines " << measured.engine_peak_kib
-              << " KiB, load " << measured.load_ms << " ms, compile "
-              << measured.compile_ms << " ms\n";
+              << " KiB, load and compile " << measured.load_ms << " ms\n";
 }
 
 // A driver's start with the engines built, in its own child: the peak

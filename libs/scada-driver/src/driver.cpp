@@ -1497,14 +1497,6 @@ void Driver::Impl::drain_logs() noexcept {
 }
 
 Status Driver::Impl::start() noexcept {
-    // A partial compile never runs (D-185): its outputs and point rules
-    // are missing, not empty.
-    if (config_->partial) {
-        return fail_start({StatusCode::FAILED_PRECONDITION,
-                           "the configuration is compiled in part"},
-                          "the configuration is compiled in part: its point "
-                          "rules and outputs are not compiled yet");
-    }
     // Before anything is attached or started (D-181).
     const CompiledOutput* refused = nullptr;
     Status status = check_writable_outputs(*config_, *protocol_, &refused);

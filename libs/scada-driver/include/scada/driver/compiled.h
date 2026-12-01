@@ -364,16 +364,17 @@ struct CompiledConfig {
     // --source` (D-151).
     // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
     std::vector<std::string> sources{};
-    // Set by a compile step that does not yet compile every part of the
-    // file (slices 8a-2a to 8a-2c-1; D-185); the compile of 8a-2c-2 on
-    // compiles every part and leaves it clear. A driver refuses to start
-    // on it, so a partial compile never runs.
-    bool partial = false;
     // The zone tables the points' `device_time` rules point to (D-185),
     // one per zone named; owned here so that they live as long as the
     // rules.
     // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
     std::vector<std::unique_ptr<ZoneTable>> zones{};
+    // The `config_id` and `config_hash` of the file loaded (CS 12.7, 12.8),
+    // lower-case hex; empty for a configuration built in code (8a-3).
+    // NOLINTBEGIN(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs them where a designated initializer leaves the member out
+    std::string config_id{};
+    std::string config_hash{};
+    // NOLINTEND(readability-redundant-member-init)
 };
 
 }  // namespace scada::driver

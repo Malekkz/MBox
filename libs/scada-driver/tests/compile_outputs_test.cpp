@@ -569,7 +569,6 @@ TEST(CompileOutputs, TheFailSafeDataOfAnOutput) {
             "          - { name: inverted, access: rw, storage: volatile, "
             "invert: true, address: { table: coil, register: 9 } }\n"));
     ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
-    EXPECT_FALSE(compiled.config.partial);
     const std::vector<CompiledOutput>& outputs = device_of(compiled).outputs;
     ASSERT_EQ(outputs.size(), 3U);
     const OutputFailSafe& first = outputs[0].fail_safe;

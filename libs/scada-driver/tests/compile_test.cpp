@@ -231,8 +231,6 @@ TEST(Compile, ThePowerMeterWithItsDefaults) {
         {"plan groups", static_cast<std::int64_t>(device.plan.by_group.size()),
          static_cast<std::int64_t>(channel.poll_groups.size())},
         {"planned", flag(device.plan.requests.empty()), 0},
-        // Every part compiled (8a-2c-2 on; D-185).
-        {"partial", flag(compiled.partial), 0},
     };
     for (const std::vector<Field>& more :
          {channel_defaults(channel), device_defaults(device),

@@ -4057,6 +4057,38 @@ Consequences (health limit):
 - **Test entries and time limits** (systems, the review of PR 248): under TSan the driver's unit tests took 61 s alone, over their 60 s limit. The differential test is `scada-driver-health-differential-test`, 300 devices, or the seed's first 60 under the sanitizers (`SCADA_TEST_SANITIZER`), which still reach every outcome (24 accepted, 10 CF-617, 10 skipped patterns). The trees of 65,536 entries are `scada-driver-compile-bounds-test`, one CTest test for the two of 65,536 companions (`.CompanionBounds`) and one for the rest (`.others`), each with a limit of 120 s. The unit tests are one CTest test for `ChannelEngine`, their longest suite, and one for the others (`scada_add_test`'s `SUITES`), each keeping the 60 s limit. Under TSan with `-j 4`: `unit-test.ChannelEngine` 22.9 s, `unit-test.others` 17.7 s, differential 3.7 s, `compile-bounds-test.others` 20.2 s, `.CompanionBounds` 49.9 s.
 - `CompileRules.AHealthRuleReusesAQualityCompanionsSlot` (a health rule on the second of two quality companions: slot 1, and that companion's value marks the point) kills mutant E11, the searched path giving slot 0. `CompanionBounds.AHealthPointPastWhatASlotHoldsIsRefused` (65,535 quality companions, then a health point) covers the health path's refusal (E03). A mutant that goes on after that refusal survives: `slot` has already refused the device, with the same one error.
 
+**8a-3a: the loader** (DI 10; CS 13.3, 13.5; the committee's answers on #104, Q1 to Q6, B1 to B3). The library part of the load at start. The driver's start does not use it before 8a-3b.
+- **`load_generation`** (`load.h`):
+  - picks the version of the generation with `Store::version_for_generation` (13.5, failing closed) and opens its directory once;
+  - reads `expanded/<process>.json` beneath that directory (`openat`, `O_NOFOLLOW`) through `read_expanded_file` (D-192), whose text is freed before the compile (S3);
+  - checks that `meta.json` and the file carry the same `config_id` and the generation's `config_hash`;
+  - compiles with the form that frees the file before it plans (D-185), with the file's own `sources`.
+- **Outcomes and the `config_id` that `config_state` 2 goes with** (Q3):
+  - LOADED;
+  - NO_MATCH: no version up to `active` carries the hash. There is no version and no `config_id`;
+  - DAMAGED: the version's `meta.json` or file is missing or refused, or the two disagree. The version and its `meta.json`'s `config_id`, when that was read;
+  - REFUSED: the compile refused the file, a fault of the build (CS 13.1; DI 12). The version and the file's `config_id`, with the compile's first 20 errors.
+- **Zones** (Q4, S2): `DirectoryZones` reads each zone through the bounded reader (`read_zone_file_beneath`, D-130, D-173) and builds the table as `ZoneTable::build` does. The directory is `zone_directory()`, the build's `SCADA_ZONEINFO_DIR`, for the running driver and its check mode alike; TZDIR is not read here. The start log gives the directory and a SHA-256 of the zone files read: each name, a NUL, its length in 8 bytes, its bytes, by name in byte order.
+- **The start log** (`start_log`, `refused_record`; DI 8.13 interim, 11.3; Q3). Each record has a MESSAGE_ID:
+  - `driver-config-loaded`: CONFIG_ID, CONFIG_HASH, VERSION, CHANNELS, OUTPUTS, ZONE_DIR, ZONE_SHA256;
+  - `driver-output-held`, one per output whose commands R-22 refuses: OUTPUT, TARGET (`<device>.<point>`), RULE (from `on_shutdown`, `on_generation_change`, `refresh`, in that order) and ACTION (`on_shutdown: safe, refresh: 10s`). It says that the driver refuses the commands under the interim rule R-22 until fail-safe actions exist, and that the device is not asked. An output without compiled fail-safe data reads `not_compiled`;
+  - `driver-control-loss-not-acted`, one per output whose `on_control_loss` is not `hold`: OUTPUT, ACTION, AFTER, "not acted on until phase 6";
+  - each kind of output record is capped at 64, then one line (`driver-output-held-more`, `driver-control-loss-more`) gives the COUNT of the rest;
+  - `driver-config-refused`: CASE (`no_matching_version`, `damaged_version`, `compile_refused`), CONFIG_ID, VERSION, CONFIG_HASH, REASON, and an ERROR per kept error.
+- `active_has_file` tells whether `active`'s version holds the process's file, before any attach (B1). `config_id_tag` gives the `config_id` system tag: the first 16 hex digits, 64 bits.
+- `CompiledConfig` gains `config_id` and `config_hash`. Its `partial` flag and the start's refusal of it are removed: since 8a-2c-2 every part is compiled.
+- libscada-driver links libscada-confstore (D-190: nothing forbids it).
+- **Memory, through the real path** (S3): `scada-driver-compile-memory-perf-test` writes the generated file into a store, frees its text, and loads it with `load_generation`. VmPeak:
+  - coil tree: 398.4 MiB in the check child, 484.1 MiB at start with the engines;
+  - health tree: 457.5 MiB and 469.1 MiB;
+  - output-dense tree: 437.9 MiB and 437.9 MiB.
+
+  These are within 0.2 MiB of the figures loaded from text, and the 480 and 560 MiB gates stay. The memory of an attached tag database is measured with the driver's start (8a-3b).
+
+Consequences (8a-3a):
+- `load_test.cpp` covers each outcome against a store in a temporary directory, with files written by `write_expanded_config`: the active version, an older generation's own version, no match, a version without the file, `config_id` and hash mismatches, a file the reader refuses, and a compile refusal. It also covers a zone read from a directory and its digest, `active_has_file`, `config_id_tag`, and the start log's records, fields and caps.
+- Not yet: the driver's start (8a-3b) takes the generation's hash from the header, loads on the loader thread, writes `config_id` and `config_state`, and logs these records.
+
 ## D-190: The libraries of #102, and scada-tagd never links libscada-conf
 Date: 2026-11-29
 Phase / issue: 2, #102 (P2-05)
