@@ -12,8 +12,10 @@
 #include <linux/prctl.h>
 #include <poll.h>
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): POSIX signal functions are declared here, not in <csignal>
+#include <sys/file.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -29,9 +31,11 @@
 #include <cstdint>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -323,6 +327,14 @@ struct Pipe {
         spec.executable.find('\0') != std::string::npos) {
         return {StatusCode::INVALID_ARGUMENT,
                 "the executable is not an absolute path"};
+    }
+    if (spec.host_lock.empty() || spec.host_lock.front() != '/' ||
+        spec.host_lock.find('\0') != std::string::npos) {
+        return {StatusCode::INVALID_ARGUMENT,
+                "the host lock is not an absolute path"};
+    }
+    if (spec.lock_wait.count() < 0) {
+        return {StatusCode::INVALID_ARGUMENT, "the lock wait is negative"};
     }
     if (spec.input < -1) {
         return {StatusCode::INVALID_ARGUMENT, "the input is invalid"};
@@ -682,6 +694,8 @@ const char* to_string(SetupStep step) noexcept {
     switch (step) {
         case SetupStep::NONE:
             return "none";
+        case SetupStep::HOST_LOCK:
+            return "host lock";
         case SetupStep::PROCESS_GROUP:
             return "setpgid";
         case SetupStep::SIGNALS:
@@ -731,6 +745,10 @@ std::string describe(const ChildOutcome& outcome, const ChildLimits& limits) {
     };
     switch (outcome.ending) {
         case Ending::NOT_STARTED:
+            if (outcome.step == SetupStep::HOST_LOCK &&
+                outcome.error_number == EWOULDBLOCK) {
+                return {"it could not start: another check is running"};
+            }
             return std::string("it could not start: ") +
                    to_string(outcome.step) +
                    (outcome.error_number != 0
@@ -789,6 +807,59 @@ std::mutex& one_child_at_a_time() {
     return lock;
 }
 
+// A child that did not start because of the host lock.
+[[nodiscard]] ChildOutcome lock_refused(int error_number) {
+    ChildOutcome outcome;
+    outcome.ending = Ending::NOT_STARTED;
+    outcome.step = SetupStep::HOST_LOCK;
+    outcome.error_number = error_number;
+    return outcome;
+}
+
+// The pause between two tries of the host lock: short beside the wait,
+// long beside a try.
+constexpr std::chrono::milliseconds LOCK_RETRY{20};
+
+// Takes the host lock of `spec` (13.1) into `held`, waiting up to
+// `spec.lock_wait`; a refusal as the outcome to return. flock(2) has no
+// timed form, so the wait tries again every LOCK_RETRY. The lock goes with
+// the descriptor, so with this process if it dies.
+[[nodiscard]] std::optional<ChildOutcome> take_host_lock(const ChildSpec& spec,
+                                                         Fd& held) {
+    // Read-only is enough for flock, and O_NOFOLLOW refuses a link.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    held = Fd(::open(spec.host_lock.c_str(),
+                     O_RDONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NOCTTY,
+                     S_IRUSR | S_IWUSR));
+    if (!held.valid()) {
+        return lock_refused(errno);
+    }
+    // A file another user owns, or may open, could be held by that user to
+    // stop every check on the host.
+    struct stat status {};
+    constexpr mode_t OTHERS = S_IRWXG | S_IRWXO;
+    if (::fstat(held.get(), &status) != 0 || !S_ISREG(status.st_mode) ||
+        status.st_uid != ::geteuid() || (status.st_mode & OTHERS) != 0) {
+        return lock_refused(0);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + spec.lock_wait;
+    while (::flock(held.get(), LOCK_EX | LOCK_NB) != 0) {
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno != EWOULDBLOCK) {
+            return lock_refused(errno);
+        }
+        const auto left = deadline - std::chrono::steady_clock::now();
+        if (left <= std::chrono::steady_clock::duration::zero()) {
+            return lock_refused(EWOULDBLOCK);
+        }
+        std::this_thread::sleep_for(
+            std::min<std::chrono::steady_clock::duration>(left, LOCK_RETRY));
+    }
+    return std::nullopt;
+}
+
 }  // namespace
 
 namespace testing {
@@ -797,7 +868,17 @@ Result<ChildOutcome> run_child_with_faults(const ChildSpec& spec,
                                            const ChildTarget& target,
                                            const Faults& faults) {
     try {
+        if (const Status status = check_spec(spec); !status.ok()) {
+            return status;
+        }
+        // The process first, so that its own threads do not take turns at
+        // the file; then the host. Both are held until the child is reaped.
         const std::scoped_lock one(one_child_at_a_time());
+        Fd host_lock;
+        if (std::optional<ChildOutcome> refused =
+                take_host_lock(spec, host_lock)) {
+            return *std::move(refused);
+        }
         return run_unguarded(spec, target, faults);
     } catch (const std::bad_alloc&) {
         return Status(StatusCode::RESOURCE_EXHAUSTED,

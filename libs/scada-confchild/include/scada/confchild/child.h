@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace scada::confchild {
@@ -39,6 +40,19 @@ inline constexpr std::uint64_t CHILD_PROCESSES = 1;
 // limit that a caller sets for its own work.
 inline constexpr std::uint64_t DEFAULT_OPEN_FILES = 16;
 inline constexpr std::chrono::milliseconds DEFAULT_WALL{1'000};
+
+// The host-wide lock of the check children (13.1): one file, so that every
+// `scada-conf` on the host, a commit, an offline validation and a boot-time
+// oneshot alike, runs one child at a time. RLIMIT_NPROC 1 counts every
+// process of `scada-check` on the host, not only those of one caller.
+// `/run/scada` is root's, 0755 (13.2); the file is made 0600 by the first
+// caller, and a file that is not a regular file of the caller with no
+// group or other permission is refused, so no other user can hold it.
+inline constexpr std::string_view HOST_LOCK_FILE = "/run/scada/check.lock";
+// How long a child waits for the host lock before it is NOT_STARTED with
+// SetupStep::HOST_LOCK: past one child's wall-clock limit of 30 s (13.1)
+// and the store lock's wait of 60 s (13.2).
+inline constexpr std::chrono::milliseconds DEFAULT_LOCK_WAIT{60'000};
 
 // The resource limits of a child, each set with its soft limit equal to its
 // hard limit, and RLIMIT_CORE 0 always (13.1 step 2).
@@ -79,6 +93,12 @@ struct ChildSpec {
     // dropped, for the caller's log; it is never parsed (13.1). What is
     // kept is made safe to log: see ChildOutcome::errors.
     std::size_t error_limit = 0;
+    // The host-wide lock file, an absolute path: HOST_LOCK_FILE but in a
+    // test, which gives a file of its own. Held, with flock(2), from before
+    // the fork until the child is reaped.
+    std::string host_lock;
+    // How long to wait for the lock, from 0 (try once).
+    std::chrono::milliseconds lock_wait = DEFAULT_LOCK_WAIT;
 };
 
 // The user of the child and how it gets it.
@@ -93,6 +113,10 @@ struct ChildTarget {
 // failed. The child exits before exec at the first that fails.
 enum class SetupStep : unsigned char {
     NONE,
+    // Before the fork: the host lock was held by another check past
+    // `lock_wait` (EWOULDBLOCK), or its file could not be opened or is not
+    // a private regular file of the caller (error 0).
+    HOST_LOCK,
     DESCRIPTORS,    // the standard streams, INPUT_FD, close_range (step 1)
     PROCESS_GROUP,  // setpgid
     SIGNALS,        // the signal mask emptied, every disposition default
@@ -147,15 +171,17 @@ struct ChildOutcome {
 // library's README): "it exceeded its CPU limit of 10 s", "it tried to
 // write a file", "it ran past its wall-clock limit of 30 s", "it wrote
 // more than 1048576 bytes to its standard output", "it could not start:
-// setuid (Operation not permitted)", "it ended by signal 11", "it exited
-// with status 127". A caller reports CF-1012 for any end but exits 0, 1
+// setuid (Operation not permitted)", "it could not start: another check is
+// running" (the host lock), "it ended by signal 11", "it exited with
+// status 127". A caller reports CF-1012 for any end but exits 0, 1
 // and 2 of the program it ran, and for exit 2, never a refusal of the tree.
 [[nodiscard]] std::string describe(const ChildOutcome& outcome,
                                    const ChildLimits& limits);
 
 // Starts `spec` as `target`, waits for it to end, and returns how it ended
 // with what it wrote. Calls run one at a time across the process (a second
-// waits for the first): RLIMIT_NPROC 1 counts the processes of a user. Between
+// waits for the first) and across the host (`spec.host_lock`, a bounded
+// wait): RLIMIT_NPROC 1 counts the processes of a user. Between
 // fork and exec the child, in this order: puts /dev/null, the pipes and
 // `spec.input` on 0 to 3 and closes every other descriptor (close_range; the
 // descriptor that reports a failed set-up closes at exec); makes itself a
@@ -175,11 +201,11 @@ struct ChildOutcome {
 // signal mask, sets every signal's disposition to default and changes to
 // `/`; its limits include RLIMIT_NPROC CHILD_PROCESSES.
 //
-// INVALID_ARGUMENT for a relative executable, a negative input other than
-// -1, an output limit of 0, no data limit outside a sanitizer build, or
-// limits outside their ranges; IO_ERROR or RESOURCE_EXHAUSTED if the
-// pipes or the process cannot be made. A child that fails is an outcome,
-// not an error.
+// INVALID_ARGUMENT for a relative executable or lock file, a negative lock
+// wait, a negative input other than -1, an output limit of 0, no data limit
+// outside a sanitizer build, or limits outside their ranges; IO_ERROR or
+// RESOURCE_EXHAUSTED if the pipes or the process cannot be made. A child that
+// fails is an outcome, not an error.
 [[nodiscard]] Result<ChildOutcome> run_child(const ChildSpec& spec,
                                              const ChildTarget& target);
 

@@ -48,9 +48,16 @@ in the child takes down the child, not the caller. It links
   (`wait4`).
 - RLIMIT_NPROC 1: the child starts no process, so nothing it starts can
   call `setsid`, leave the group and run on with fresh budgets. RLIMIT_NPROC
-  counts the processes of a user, so `run_child` runs the children of the
-  process one at a time: a second call waits for the first (before Linux
-  5.17 a second child of the user at once fails at exec).
+  counts the processes of a user on the host, so `run_child` runs one child
+  at a time on the host (before Linux 5.17 a second child of the user at
+  once fails at exec): a second call in the process waits for the first (a
+  mutex), and then every caller takes an exclusive `flock` on
+  `spec.host_lock` (`HOST_LOCK_FILE`, `/run/scada/check.lock`, in
+  `scada-conf`) before the fork and holds it until the child is reaped. The
+  file is made 0600; one that is not a regular file of the caller with no
+  group or other permission is refused, so that no other user can hold it.
+  The wait for it is bounded by `spec.lock_wait` (60 s by default); past
+  it the child is `NOT_STARTED` at `SetupStep::HOST_LOCK` (D-203).
 - `describe(outcome, limits)` puts how a child ended in the words of
   CF-1012 (slice 102c-4):
 
@@ -60,6 +67,7 @@ in the child takes down the child, not the caller. It links
   | SIGXFSZ | it tried to write a file |
   | The wall-clock limit, before or after exec | it ran past its wall-clock limit of N s |
   | More output than its limit | it wrote more than N bytes to its standard output |
+  | The host lock held by another past the wait | it could not start: another check is running |
   | A set-up step failed | it could not start: <step> (<errno text>) |
   | Out of memory | as the program ends: a signal (SIGABRT from an uncaught `std::bad_alloc`, SIGSEGV) or an exit status |
   | Another signal | it ended by signal N |
@@ -96,7 +104,12 @@ sudo ctest --preset root -R scada-confchild    # the drop to a real user
 - `scada-confchild-test`: real children of `scada-confchild-probe`, which
   reports its uids, gids, groups, capabilities, limits, descriptors,
   environment, parent-death signal, no-new-privileges flag, process group
-  and input, or misbehaves on request. Run as root, the child drops to
+  and input, or misbehaves on request. Two threads, and two processes (the
+  test and a fork) on one lock file, run their children one after the
+  other; a lock held elsewhere is waited for and then refused; a lock file
+  others may open, or a link, is refused. The tests share one lock file
+  per user in the temporary directory, with libscada-conf's tests of
+  stage 7. Run as root, the child drops to
   nobody (65534); otherwise it runs as the caller. The data-limit checks
   are built only where a data limit can hold: not under a sanitizer, and
   not in a cross build run under qemu-user, which does not apply a guest's

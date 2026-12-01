@@ -166,6 +166,14 @@ scada_add_test(scada-tag-observer-users-test KIND integration
   DEPENDS scada::tag)
 set_tests_properties(scada-tag-observer-users-test PROPERTIES LABELS root)
 
+# These two run processes as nobody (65534), the user the root tests of
+# stage 7 drop their check children to under RLIMIT_NPROC 1, which counts
+# every process of the user on the host: never in parallel with them
+# (ctest -j; D-202, D-203).
+set_tests_properties(scada-conf-tagd-users-root-test
+  scada-tag-observer-users-test
+  PROPERTIES RESOURCE_LOCK scada-check-user)
+
 # Conformance test 11, second part, on a file system that is really full: a
 # small tmpfs mounted in a mount namespace of the test. Mounting needs root,
 # so it has the label `root`, as the test above.

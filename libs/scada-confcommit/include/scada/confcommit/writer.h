@@ -176,8 +176,9 @@ struct CommitOutcome {
 
 // What `recover` did, for the log.
 struct RecoveryReport {
-    // `.tmp` and `.del` entries removed, and stale `apply.json.tmp` or
-    // `active.tmp`.
+    // `.tmp` and `.del` entries removed, stale `apply.json.tmp` or
+    // `active.tmp`, and after a boot what checks left in `check/`, as
+    // `check/<name>`.
     std::vector<std::string> removed_entries;
     // Versions whose `started` entry had no result, now recorded `not
     // applied` and removed if they never became active.
@@ -200,7 +201,10 @@ struct RecoveryReport {
 // `apply.json` that cannot be read, or a missing one beside a history with
 // a result entry, stops it with an error and it deletes nothing; a history
 // that cannot be read stops it too, after it has finished a switch back
-// from `apply.json` alone (D-196). `now_ms` stamps the records it writes;
+// from `apply.json` alone (D-196). With `after_boot`, it empties `check/`
+// (13.1): a check's file there outlives its check only if the process died,
+// and after a boot no check is running yet. `now_ms` stamps the records it
+// writes;
 // `after_boot` marks its results "after restart" (13.5).
 [[nodiscard]] Result<RecoveryReport> recover(const confstore::Store& store,
                                              const confstore::StoreLock& lock,

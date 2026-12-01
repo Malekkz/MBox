@@ -7,6 +7,7 @@
 // tree's channel (tests/checker/test_checker_main.cpp).
 
 #include "expand_cases.h"
+#include "scada/common/fd.h"
 #include "scada/common/result.h"
 #include "scada/conf/check_output.h"
 #include "scada/conf/check_run.h"
@@ -14,12 +15,19 @@
 #include "scada/conf/tag_set.h"
 #include "scada/conf/validate.h"
 #include "scada/confchild/check_user.h"
+#include "scada/confchild/child.h"
 #include "scada/test/temp_directory.h"
 
 #include <gtest/gtest.h>
 
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -75,6 +83,25 @@ void write_tree(const fs::path& root, std::string_view mode) {
            "unit_id: 1 }\n";
 }
 
+// The host lock of the tests: the file libscada-confchild's tests use, one
+// per user, shared by every test process of the user as HOST_LOCK_FILE is
+// on a unit.
+std::string test_lock_file() {
+    return (fs::temp_directory_path() /
+            ("scada-check-test-" + std::to_string(::geteuid()) + ".lock"))
+        .string();
+}
+
+// True for the wait status of a process that exited 0.
+bool exited_zero(int status) {
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+// The name of the first check file of a runner in this process.
+std::string first_file_name() {
+    return "drv-modbus." + std::to_string(::getpid()) + ".1.json";
+}
+
 // The test checker as CTest gives it.
 fs::path checker() {
     // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
@@ -101,10 +128,14 @@ protected:
     }
 
     // The report of the tree whose channel is `mode`, checked.
-    Report checked(std::string_view mode, bool installed = true,
-                   bool offline = false) {
+    Report checked(
+        std::string_view mode, bool installed = true, bool offline = false,
+        std::chrono::milliseconds lock_wait = confchild::DEFAULT_LOCK_WAIT) {
         const fs::path root = base_ / std::string(mode);
-        write_tree(root, mode);
+        std::error_code error;
+        if (!fs::exists(root, error)) {
+            write_tree(root, mode);
+        }
         Result<Validation> validation =
             validate_and_expand(root, Users::offline());
         EXPECT_TRUE(validation.ok());
@@ -119,12 +150,31 @@ protected:
         ProcessCheckRunner runner(
             {.executables = installed ? base_ / "bin" : base_ / "none",
              .check_dir = check_dir(),
-             .users = &users_});
+             .users = &users_,
+             .host_lock = test_lock_file(),
+             .lock_wait = lock_wait});
         run_checks(validation.value(), runner, offline);
         return validation.value().report;
     }
 
+    // The report of `mode` checked here while a forked process checks it
+    // too; `other` is the fork's wait status, -1 if it did not run.
+    Report checked_twice_at_once(std::string_view mode, int& other) {
+        other = -1;
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+            // The fork reports through its exit status only.
+            ::_exit(passed(checked(mode)) ? 0 : 1);
+        }
+        Report report = checked(mode);
+        if (pid > 0 && ::waitpid(pid, &other, 0) != pid) {
+            other = -1;
+        }
+        return report;
+    }
+
     [[nodiscard]] fs::path check_dir() const { return base_ / "check"; }
+    [[nodiscard]] const fs::path& base() const { return base_; }
 
 private:
     std::optional<test::TempDirectory> temp_ =
@@ -196,6 +246,7 @@ TEST_F(CheckRunProcess, DiagnosticsNotWrittenAreCounted) {
 // Test 22: a check that crashes, exits 2 or breaks its format is CF-1012,
 // and the caller keeps running.
 TEST_F(CheckRunProcess, ACheckThatFailsIsCf1012) {
+    expect_cf1012(checked("crash"), "its standard error is in the log");
     expect_cf1012(checked("crash"), "it ended by signal 6");
     expect_cf1012(checked("exit2"), "exited with status 2");
     expect_cf1012(checked("status3"), "exited with status 3");
@@ -224,10 +275,109 @@ TEST_F(CheckRunProcess, ADriverNotInstalled) {
 }
 
 // The file of a check is written to the private directory and removed
-// after it (13.1).
+// after it (13.1), however the check ends.
 TEST_F(CheckRunProcess, TheCheckedFileIsRemoved) {
     EXPECT_TRUE(passed(checked("accept")));
     EXPECT_TRUE(passed(checked("accept")));
+    std::error_code error;
+    EXPECT_TRUE(fs::is_empty(check_dir(), error));
+    EXPECT_FALSE(passed(checked("crash")));
+    EXPECT_FALSE(passed(checked("refuse")));
+    EXPECT_FALSE(passed(checked("flood")));
+    EXPECT_TRUE(fs::is_empty(check_dir(), error));
+}
+
+// `check/` has 13.2's mode 2750 whatever the umask, made or found.
+TEST_F(CheckRunProcess, TheCheckDirectoryHasItsModeWhateverTheUmask) {
+    const mode_t before = ::umask(0);
+    EXPECT_TRUE(passed(checked("accept")));
+    ::umask(before);
+    constexpr mode_t MODE = S_ISGID | S_IRWXU | S_IRGRP | S_IXGRP;
+    struct stat status {};
+    ASSERT_EQ(::stat(check_dir().c_str(), &status), 0);
+    EXPECT_EQ(status.st_mode & ALLPERMS, MODE);
+    fs::permissions(check_dir(), fs::perms::all);
+    EXPECT_TRUE(passed(checked("accept")));
+    ASSERT_EQ(::stat(check_dir().c_str(), &status), 0);
+    EXPECT_EQ(status.st_mode & ALLPERMS, MODE);
+}
+
+// A link planted at the name of a check's file is removed as a name and
+// never followed: the file it points to is not written.
+TEST_F(CheckRunProcess, ALinkAtTheNameOfTheFileIsNotFollowed) {
+    fs::create_directories(check_dir());
+    const fs::path target = base() / "target";
+    std::ofstream(target) << "kept";
+    fs::create_symlink(target, check_dir() / first_file_name());
+    EXPECT_TRUE(passed(checked("accept")));
+    std::ifstream kept(target);
+    std::string text;
+    std::getline(kept, text);
+    EXPECT_EQ(text, "kept");
+    std::error_code error;
+    EXPECT_TRUE(fs::is_empty(check_dir(), error));
+}
+
+// A directory at the name of a check's file is CF-1012, and is left.
+TEST_F(CheckRunProcess, ADirectoryAtTheNameOfTheFileIsCf1012) {
+    fs::create_directories(check_dir() / first_file_name() / "inner");
+    expect_cf1012(checked("accept"), "the file to check could not be created");
+    EXPECT_TRUE(fs::is_directory(check_dir() / first_file_name() / "inner"));
+}
+
+// A link in the place of `check/` is refused, not followed.
+TEST_F(CheckRunProcess, ALinkInThePlaceOfTheCheckDirectoryIsCf1012) {
+    const fs::path elsewhere = base() / "elsewhere";
+    fs::create_directories(elsewhere);
+    fs::create_directory_symlink(elsewhere, check_dir());
+    expect_cf1012(checked("accept"), "the check directory is not a directory");
+    std::error_code error;
+    EXPECT_TRUE(fs::is_empty(elsewhere, error));
+}
+
+// Descriptor 3 is read-only, and its file cannot be opened again for
+// writing (RLIMIT_FSIZE 0 does not stop a write within the file's size).
+TEST_F(CheckRunProcess, TheInputCannotBeWritten) {
+    const Report report = checked("rewrite");
+    EXPECT_TRUE(passed(report))
+        << (report.errors.empty() ? std::string()
+                                  : format(report.errors.front()));
+}
+
+// Two processes check at once on one `check/` (13.1, the host lock): each
+// file has its name, the children run one at a time, both pass.
+TEST_F(CheckRunProcess, TwoProcessesCheckAtOnceOnOneDirectory) {
+    // The tree first, so that the two do not write it at once.
+    EXPECT_TRUE(passed(checked("accept")));
+    constexpr std::chrono::milliseconds LINGER{300};
+    write_tree(base() / "linger", "linger");
+    const auto start = std::chrono::steady_clock::now();
+    int other = -1;
+    const Report report = checked_twice_at_once("linger", other);
+    EXPECT_GE(std::chrono::steady_clock::now() - start, 2 * LINGER);
+    EXPECT_TRUE(passed(report));
+    EXPECT_TRUE(exited_zero(other)) << other;
+    std::error_code error;
+    EXPECT_TRUE(fs::is_empty(check_dir(), error));
+}
+
+// A check that cannot take the host lock in time is CF-1012 "another check
+// is running", not a fault of the driver.
+TEST_F(CheckRunProcess, AHostLockHeldElsewhereIsCf1012) {
+    constexpr std::chrono::milliseconds WAIT{200};
+    const std::string path = test_lock_file();
+    // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd held(
+        ::open(path.c_str(), O_RDONLY | O_CREAT | O_CLOEXEC, S_IRUSR));
+    // NOLINTEND(cppcoreguidelines-pro-type-vararg)
+    ASSERT_TRUE(held.valid());
+    ASSERT_EQ(::flock(held.get(), LOCK_EX), 0);
+    const Report report = checked("accept", true, false, WAIT);
+    expect_cf1012(report,
+                  "protocol modbus: the check could not run: it could not "
+                  "start: another check is running");
+    EXPECT_EQ(only_error(report).message.find("standard error"),
+              std::string::npos);
     std::error_code error;
     EXPECT_TRUE(fs::is_empty(check_dir(), error));
 }

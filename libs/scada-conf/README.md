@@ -286,7 +286,15 @@ exited 2 or broke the line form is CF-1012. A driver that is not installed
 is CW-1013 offline and CF-1012 on the unit. `ProcessCheckRunner` runs each
 check as a child dropped to `scada-check` (libscada-confchild), with the
 limits of `check_limits()`: 13.1's, fixed by the build (no data limit
-under a sanitizer, a file limit under ThreadSanitizer only).
+under a sanitizer; `RLIMIT_FSIZE` 0 in every build). One child runs at a
+time on the host, under the host lock of libscada-confchild; one that
+cannot take it in 60 s is CF-1012 "another check is running". The
+expanded file is written to `check/` (mode 2750, root, group
+`scada-check`, set before each check) under a name of its own per check,
+`<process>.<pid>.<n>.json`, mode 0400, given to the child read-only as
+descriptor 3, and removed when the check ends, however it ends. A CF-1012
+for a check that started ends with "; its standard error is in the log"
+(`last_errors()` gives it to the caller to log).
 
 The expanded file is one strings-only JSON object (D-192 gives the
 encoding). The writer stops at the size limit as it writes.

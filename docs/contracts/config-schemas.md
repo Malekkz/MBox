@@ -2564,25 +2564,43 @@ scada-drv-<protocol> --check <expanded-file>      (and scada-io --check)
   If any step fails, the child exits before `exec`, and the caller reports
   CF-1012 for that protocol: a checker never runs as root. Its inputs come
   only through descriptors the parent opened: the expanded file as
-  descriptor 3, read-only, not as a path; standard input is `/dev/null`;
+  descriptor 3, read-only, not as a path, on a file of mode 0400, so that
+  the check can neither write it through descriptor 3 nor open it again
+  for writing (`RLIMIT_FSIZE` 0 refuses a write too); standard input is `/dev/null`;
   standard output and standard error are the parent's pipes; the child
   opens no path of the store. The executable is named by its absolute path
   in the install tree. The check child's limits: `RLIMIT_FSIZE` 0 (it can
   grow no file), `RLIMIT_NOFILE` 16, `RLIMIT_DATA` 512 MiB,
   `RLIMIT_CPU` 10 s and `RLIMIT_NPROC` 1, so that it starts no process
   of its own, and none that could leave its process group and outlive the
-  kill; `scada-conf` runs the checks one at a time; it runs in a process group of its own, which
+  kill. `RLIMIT_NPROC` counts every process of `scada-check` on the host,
+  so the children run one at a time on the host, not only within one
+  `scada-conf`: from before the fork until the child is reaped, the parent
+  holds an exclusive `flock` on `/run/scada/check.lock` (made by the first
+  caller, mode 0600, root's; a file that is not a regular file of the
+  caller with no group or other permission is refused, so that no other
+  user can hold it), and a commit, an offline validation and a boot-time
+  oneshot therefore never start two children at once. A child that waits
+  for the lock more than 60 s is not started, and the caller reports
+  CF-1012 "it could not start: another check is running", not a fault of
+  the driver. The check child runs in a process group of its own, which
   `scada-conf` kills with `SIGKILL` after 30 s of wall-clock time, so that a
   loaded unit does not refuse a valid tree; the environment is empty.
   Standard error is read up to 64 KiB into the log of `scada-conf` and never
-  parsed. The child attaches to nothing and the check mode opens no port,
-  socket, GPIO or IIO file and reads no secret; its system calls are traced
-  in test 22. Test 22 checks each of these.
+  parsed; a CF-1012 for a check that started ends with "; its standard
+  error is in the log", which points the operator there. The child
+  attaches to nothing and the check mode opens no port, socket, GPIO or
+  IIO file and reads no secret. Test 22 checks each of these; tracing the
+  system calls of a real check mode, to show that it opens no socket or
+  device, is a test of that driver's check mode (#104 for the first),
+  since a test checker opens none (D-203).
 - **The validation child.** `scadactl config` validates an untrusted tree
   (stages 1 to 6) in a child of its own too, so that a tree that exhausts
-  memory fails the command and nothing else. It drops to `scada-check` by
-  the same steps and with the same rules for descriptors; only those are
-  shared with the check child, and `RLIMIT_NPROC` 1 as well. Its other
+  memory fails the command and nothing else. It ends before the check
+  children start: stage 7 runs in the parent, on the expanded files the
+  validation child returned. It drops to `scada-check` by the same steps
+  and with the same rules for descriptors; only those are shared with the
+  check child, and `RLIMIT_NPROC` 1 and the host lock above as well. Its other
   resource limits are its own, recorded
   with measured figures in `docs/decisions.md` by #102, not the check
   child's 512 MiB, 10 s and 30 s. Its input is the staged tree: `staging/`
@@ -2620,7 +2638,9 @@ scada-drv-<protocol> --check <expanded-file>      (and scada-io --check)
 - **The line form of its output.** UTF-8 lines, each ending in a line feed,
   of tab-separated fields:
   - `<code>\t<file>\t<line>\t<column>\t<message>`: a diagnostic. `code` is
-    `CF-NNN` or `CW-NNN`; `message` is not empty.
+    `CF-NNN` or `CW-NNN`, with NNN from 650 to 699 (the protocol's codes,
+    listed in its annex) or from 641 to 649 (the shared driver
+    framework's, 10.6); `message` is not empty.
   - `note\t<kind>\t<file>\t<line>\t<column>\t<detail>`: a note of the
     diagnostic before it (section 1.4, "from <kind> <file>:<line>:<column>
     (<detail>)"); `kind` is not empty, `detail` may be. A note comes after a
@@ -2652,9 +2672,14 @@ scada-drv-<protocol> --check <expanded-file>      (and scada-io --check)
   after exit 0. CF-1012 and CW-1013 stand at `system.yaml` line 1,
   column 1.
 - **The files it checks.** Stage 7 writes the expanded files, with the
-  `config_hash` of stage 6, to a private directory of `scada-conf`
-  (`/var/lib/scada/conf/check/`, removed after the check) and runs each
-  check there; commit step 1 writes the same bytes into the version. The
+  `config_hash` of stage 6, to a private directory of `scada-conf`,
+  `/var/lib/scada/conf/check/` (mode 2750, owner root, group
+  `scada-check`, set before each check whatever the umask; a link in its
+  place is refused), each check's file under a name of its own,
+  `<process>.<pid>.<n>.json`, so that two `scada-conf` processes never
+  share one, mode 0400, and removed when its check ends, however it ends
+  (what a process that died left, `scada-conf --recover` removes at boot);
+  it runs each check on that file; commit step 1 writes the same bytes into the version. The
   check therefore reads exactly the bytes the driver will read.
 - The address-space and time limits are build settings (#102): 512 MiB and
   10 s of CPU in a release build; the sanitizer builds set no data limit,
@@ -2717,6 +2742,7 @@ scada-drv-<protocol> --check <expanded-file>      (and scada-io --check)
   history, history.1                the record of commits, appended only (below)
   lock                              held by the one `scadactl config` or `scada-conf` oneshot that runs
   staging/                          the staged tree being edited (reference 12.4)
+  check/                            the files of stage 7's checks while they run (13.1)
 ```
 
 - **Where the active tree lives.** The root file system is read-only
@@ -2823,7 +2849,9 @@ scada-drv-<protocol> --check <expanded-file>      (and scada-io --check)
 Ownership and modes: everything under `/var/lib/scada/conf/` belongs to
 root, group `scada`; directories `2750`, files `0640`; the group never
 writes. Two entries differ: `lock` is root's alone (`0600`), and
-`staging/` and what it holds have group `scada-check` (above). The package creates the root of the store with the tmpfiles line
+`staging/` and what it holds have group `scada-check` (above), and so
+does `check/`, whose files are root's, mode 0400, each only while its
+check runs (13.1). The package creates the root of the store with the tmpfiles line
 `d /var/lib/scada/conf 2750 root scada -`. Nothing is readable by other
 users: the tree holds the network layout of the site. Every service is in
 group `scada` and reads; only root, through `scadactl config` and the
@@ -3397,7 +3425,12 @@ order of section 1.4. The tests run on x86-64 and ARM64.
     gives the same codes and locations as the corpus; a check that crashes,
     exceeds 10 s, passes its memory limit of 512 MiB or exits 2 is CF-1012
     and the tree is not committed, and the caller keeps running; the system
-    calls of the check mode (traced) open no socket and no device. Run as
+    calls of a protocol's real check mode (traced, with that driver's
+    tests: #104 for the first) open no socket and no device; two
+    processes checking at once on one `check/` run their children one at a
+    time, and one that cannot take the host lock in time is CF-1012
+    "another check is running"; the checker can neither write descriptor 3
+    nor open its file again for writing. Run as
     root (`ctest --preset root`): the child's real, effective and saved uid
     are `scada-check`'s and not 0, so are its gids, it has no supplementary
     group and no capability, an attempt to raise `RLIMIT_DATA` fails, and a
@@ -3609,7 +3642,7 @@ the reference finds it.
 | 0.9 | 2026-11-29 | Tag database contract 1.2 (#89, D-171): the header cites 1.2; 5.2 says that the age `retain_max_age` judges is the downtime of the owner's process, and, with the CW-510 row, ties the effect of the key to the service that passes the bounds (#101), since the library part is implemented. Review of PR 209: 5.2 gives the range `5m` to `3650d` with CF-204, as `scada-conf` has refused a bound below 5 minutes since slice 7f of #100, and the error bound of the age as tag database contract 12 states it; the message of CW-510 names the owning service, not #89. Migration: none. No key or default changes; the message of CW-510 changes. |
 | 0.10 | 2026-11-30 | Rulings of the product owner on #102 (section 15.1, C-1 to C-4, C-3 as amended the same day) and the lead's errata from the #102 committee and its review of 0.10: who `scada-conf` is in phase 2 (13): root only through `scadactl config`, no service, socket or configuring group, the author the real uid, and two boot oneshots, `scada-conf --recover` (the store, before the services) and `scada-conf --observe` (the reports, after `scada-tagd`), with the power-cut table naming which does each row; commit step 3 `fsync`s `/var/lib/scada/conf/` between the rename of `apply.json` and that of `active` (13.4, an erratum: POSIX does not order two renames); the switch back after a refused G2 in the same order, with state `reverting` (13.5); start-time recovery from `apply.json` and the `.tmp` and `.del` names, never from "newer than active"; retention by way of `<k>.del`, a refused version kept until it falls out of `conf.keep_versions`, version numbers never reused (13.2); the history: a `started` entry before the link moves and one result entry per version, its framing, rotation and origins, the record until `scada-audit` (13.2); a `started` apply whose holder is gone finished by the next command, `APPLY_IN_PROGRESS` only while another holds the lock (13.4); the store lock, 0600 root, close-on-exec, a 60 s wait (13.2); `staging/` 0750 root:`scada-check` and `stage` refusing symbolic and hard links (13.2); "not installed" from a build-time list, fixed at commit, shown and stored (13.6); the check child and the validation child drop to the user `scada-check` before `exec`, with the checks before the fork, the order of steps, the checks after it, a test build's skip, each child's limits (512 MiB for the check child) and the remaining risk (13.1); the oneshots' units and order (13); every power-cut row from commit step 1 to the switch back, the cut after step 2 included (13.4, 13.5); `scada-tagd`'s refusal record when no generation exists, in `/run/scada/tagd/` (13.5); `staging/` group `scada-check`; recovery that never deletes on an unreadable `apply.json`; the start of `--observe`'s 30 s and its exit status; `process_settings` in the expanded file, format 1 (13.3); `limits.rate` on a `wo` target refused by validation, new code CF-724 (7.2, 10.7); tests 16, 21 and 22 extended; differences 25, 27 to 29. **Migration:** a tree with `limits.rate` on an output whose target is `wo` is refused from 0.10 on (CF-724); no such tree is deployed, since no driver writes a `wo` target before #136. No other tree changes: no other key, default, code or `config_hash` changes. Store layout: `history` and `lock` are new files beside the versions, and the store is owned by root, group `scada`, instead of the `scada-conf` user; no unit has a version store yet (#102 builds the first), so nothing on disk moves. Expanded file: `process_settings` joins format 1 as a required section, so `format_version` stays 1. This holds because no driver reads the expanded file before 0.10: the writer and loader merged with #222 lack the section and are used by tests only, and slice 102c adds it to both before #104 and #107 read the file; from then on, a reader refuses a format-1 file without `process_settings`. The check of CF-724 is #136's, not #102's. |
 | 0.11 | 2026-11-30 | Approved by the product owner on #102 (2026-11-30): the expanded file carries what the driver framework needs, resolved, so that a driver defaults none of it (13.3): each output's area authority for check 6, in a table `authority` beside the outputs (7.1); the sources of the process's command queues, `sources`, in the order 12.3 now fixes; and `process_settings` as 0.10 gave it, with its ranges and `io_priority` for `io` only. All three are required parts of format 1. The file is self-contained for enumerations: the tables of `enums.yaml` that its points name stand once in a root section `enums`, and the loader refuses a name found neither there nor in the device's `enums`. CF-641 to CF-649 and CW-641 to CW-649 reserved for the shared driver framework, a second line behind validation (10.6). Test 21 extended. **Migration:** no tree changes: no key, default, code of validation or `config_hash` changes. Expanded file: `authority` and `sources` join format 1 as required parts beside `process_settings`, and the root map may have `enums` after `outputs`, so `format_version` stays 1. This holds because no driver reads the expanded file before 0.11: the writer and loader merged with #222 lack all three and are used by tests only, and slice 102c-1 of #102 adds them to both before #104 and #107 read the file; from then on, a reader refuses a format-1 file without them. No unit has a committed version yet (#102 builds the store), so no stored file is rewritten. |
-| 0.12 | 2026-11-30 | The output of a protocol's check mode (13.1) is a line form of tab-separated fields with notes, a final `more` line, escapes for C0, DEL and C1 control characters, and every error before every warning; its file must be one of the expanded file's `files` table; exit 2 covers an expanded file that does not load. This replaces the reference to the format of `scadactl config validate --json`. The check child and the validation child get `RLIMIT_NPROC` 1, and the children run one at a time. No program built with a sanitizer runs as a check child; the sanitizer builds test stage 7 with a checker built without one. CF-1012 and CW-1013 stand at `system.yaml` 1:1. Agreed with #104 (the check mode, slice 8a-4) and ruled by the lead on #102, slice 102c-4 (D-203). **Migration:** no tree, key, default, code or file format changes. No check mode wrote output before 0.12: the first is #104's, which follows this text. |
+| 0.12 | 2026-11-30 | The output of a protocol's check mode (13.1) is a line form of tab-separated fields with notes, a final `more` line, escapes for C0, DEL and C1 control characters, and every error before every warning; its file must be one of the expanded file's `files` table; exit 2 covers an expanded file that does not load. This replaces the reference to the format of `scadactl config validate --json`. The check child and the validation child get `RLIMIT_NPROC` 1, and the children run one at a time on the host, under an exclusive `flock` on `/run/scada/check.lock` with a wait of 60 s, after which a child is not started and CF-1012 says "another check is running". The validation child ends before the check children start. The check's codes are named: CF/CW-650 to 699 of the protocol's annex and 641 to 649 of the framework. The expanded file reaches the check as descriptor 3 on a file of mode 0400. `check/` is mode 2750, root, group `scada-check`, with a file of its own per check, removed however the check ends, and emptied by `scada-conf --recover` at boot. A CF-1012 for a check that started points to its standard error in the log. The trace of a check mode's system calls in test 22 belongs to the driver's check mode. No program built with a sanitizer runs as a check child; the sanitizer builds test stage 7 with a checker built without one. CF-1012 and CW-1013 stand at `system.yaml` 1:1. Agreed with #104 (the check mode, slice 8a-4) and ruled by the lead on #102, slice 102c-4 (D-203). **Migration:** no tree, key, default, code or file format changes. No check mode wrote output before 0.12: the first is #104's, which follows this text. `check/` and `/run/scada/check.lock` are new; no unit has either before #102. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with

@@ -42,6 +42,16 @@ inline constexpr std::uint64_t TEST_DATA_LIMIT = 0;
 inline constexpr std::uint64_t TEST_DATA_LIMIT = std::uint64_t{4} << 30U;
 #endif
 
+// The host lock of the tests (13.1): one file per user in the system's
+// temporary directory, shared by every test process of that user, as
+// HOST_LOCK_FILE is by every `scada-conf` on a unit. libscada-conf's tests
+// of stage 7 use the same file.
+inline std::string test_lock_file() {
+    return (std::filesystem::temp_directory_path() /
+            ("scada-check-test-" + std::to_string(::geteuid()) + ".lock"))
+        .string();
+}
+
 // `name` if it holds a `/`, else its first match in PATH.
 inline std::string absolute(const std::string& name) {
     if (name.find('/') != std::string::npos) {
@@ -139,6 +149,7 @@ inline ChildSpec probe(const std::vector<std::string>& arguments) {
     spec.limits.data_bytes = TEST_DATA_LIMIT;
     spec.output_limit = TEST_OUTPUT_LIMIT;
     spec.error_limit = TEST_ERROR_LIMIT;
+    spec.host_lock = test_lock_file();
     return spec;
 }
 

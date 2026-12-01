@@ -129,6 +129,52 @@ TEST_F(RecoverTest, LeftoversAreRemoved) {
     EXPECT_FALSE(fs::exists(root() / "apply.json.tmp"));
 }
 
+// What checks that died left in `check/` (13.1) is removed after a boot, a
+// link as a name, never followed, and a directory with what it holds;
+// before anything was ever committed too.
+TEST_F(RecoverTest, StaleCheckFilesAreRemoved) {
+    const fs::path check = root() / "check";
+    fs::create_directory(check);
+    std::ofstream(check / "drv-modbus.4242.1.json") << "x";
+    const fs::path outside = root() / "outside";
+    std::ofstream(outside) << "kept";
+    fs::create_symlink(outside, check / "drv-modbus.4242.2.json");
+    fs::create_directory(check / "scada-drv-modbus");
+    std::ofstream(check / "scada-drv-modbus" / "inner") << "x";
+    const Result<RecoveryReport> report = run();
+    ASSERT_TRUE(report.ok()) << report.status().message();
+    EXPECT_EQ(report.value().removed_entries.size(), 3U);
+    EXPECT_TRUE(fs::is_empty(check));
+    EXPECT_EQ(test_support::file_text(outside), "kept");
+}
+
+// The recovery a commit runs first (not after a boot) leaves `check/`
+// alone: an offline validation may be checking.
+TEST_F(RecoverTest, ARecoveryNotAfterABootLeavesTheCheckFiles) {
+    const fs::path check = root() / "check";
+    fs::create_directory(check);
+    std::ofstream(check / "drv-modbus.4242.1.json") << "x";
+    const Result<RecoveryReport> report =
+        recover(store(), lock(), NOW_MS, owner(), false);
+    ASSERT_TRUE(report.ok()) << report.status().message();
+    EXPECT_TRUE(report.value().removed_entries.empty());
+    EXPECT_TRUE(fs::exists(check / "drv-modbus.4242.1.json"));
+}
+
+// A link in the place of `check/` is removed as a name, never followed.
+TEST_F(RecoverTest, ALinkInThePlaceOfTheCheckDirectoryIsRemoved) {
+    const fs::path outside = root() / "outside";
+    fs::create_directory(outside);
+    std::ofstream(outside / "kept") << "kept";
+    fs::create_directory_symlink(outside, root() / "check");
+    const Result<RecoveryReport> report = run();
+    ASSERT_TRUE(report.ok()) << report.status().message();
+    EXPECT_EQ(report.value().removed_entries,
+              std::vector<std::string>{"check"});
+    EXPECT_FALSE(fs::exists(fs::symlink_status(root() / "check")));
+    EXPECT_EQ(test_support::file_text(outside / "kept"), "kept");
+}
+
 TEST_F(RecoverTest, AStartedVersionThatActiveDoesNotNameIsNotApplied) {
     commit_ok(sample_request());
     mark_applied(1);

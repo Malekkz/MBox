@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -103,9 +104,15 @@ protected:
             return {};
         }
         const Directory directory(user);
-        ProcessCheckRunner runner({.executables = base_ / "bin",
-                                   .check_dir = check_dir(),
-                                   .users = &directory});
+        // The host lock of the tests, as libscada-confchild's use.
+        ProcessCheckRunner runner(
+            {.executables = base_ / "bin",
+             .check_dir = check_dir(),
+             .users = &directory,
+             .host_lock =
+                 (fs::temp_directory_path() /
+                  ("scada-check-test-" + std::to_string(::geteuid()) + ".lock"))
+                     .string()});
         EXPECT_FALSE(runner.test_build());
         run_checks(validation.value(), runner, false);
         return validation.value().report;
@@ -131,6 +138,19 @@ TEST_F(CheckRunRoot, TheCheckRunsAsTheCheckUser) {
         }
     }
     EXPECT_TRUE(found);
+}
+
+// `check/` is root's, group the check user's, mode 2750 (13.2), and empty
+// after the check.
+TEST_F(CheckRunRoot, TheCheckDirectoryIsRootsWithTheCheckGroup) {
+    EXPECT_TRUE(passed(
+        checked(confchild::ChildUser{.uid = NOBODY_UID, .gid = NOBODY_GID})));
+    struct stat status {};
+    ASSERT_EQ(::stat(check_dir().c_str(), &status), 0);
+    EXPECT_EQ(status.st_uid, 0U);
+    EXPECT_EQ(status.st_gid, NOBODY_GID);
+    EXPECT_EQ(status.st_mode & ALLPERMS, S_ISGID | S_IRWXU | S_IRGRP | S_IXGRP);
+    EXPECT_TRUE(fs::is_empty(check_dir()));
 }
 
 TEST_F(CheckRunRoot, ARefusedCheckUserRunsNoChecker) {

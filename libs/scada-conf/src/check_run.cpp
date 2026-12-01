@@ -52,11 +52,15 @@ constexpr std::string_view DRIVER_PREFIX = "drv-";
     return Location{.file = "system.yaml", .line = 1, .column = 1};
 }
 
+// What CF-1012 adds when a checker ran: where to look next (13.1).
+constexpr std::string_view SEE_LOG = "; its standard error is in the log";
+
 void check_failed(Diagnostics& diagnostics, std::string_view process,
-                  std::string_view reason) {
+                  std::string_view reason, bool started = false) {
     diagnostics.error(CF_CHECK_FAILED, system_location(),
                       "protocol " + std::string(protocol_of(process)) +
-                          ": the check could not run: " + std::string(reason));
+                          ": the check could not run: " + std::string(reason) +
+                          std::string(started ? SEE_LOG : std::string_view()));
 }
 
 // The diagnostics of one check, into `diagnostics`.
@@ -75,7 +79,7 @@ void take_run(const CheckRun& run, const ExpandedFile& file, bool offline,
             }
             return;
         case CheckRun::Kind::FAILED:
-            check_failed(diagnostics, file.process, run.reason);
+            check_failed(diagnostics, file.process, run.reason, run.started);
             return;
         case CheckRun::Kind::RAN:
             break;
@@ -83,16 +87,16 @@ void take_run(const CheckRun& run, const ExpandedFile& file, bool offline,
     // Exit 2 (could not run) and any other status but 0 and 1, whatever
     // was written.
     if (run.exit_status != 0 && run.exit_status != 1) {
-        check_failed(
-            diagnostics, file.process,
-            "it exited with status " + std::to_string(run.exit_status));
+        check_failed(diagnostics, file.process,
+                     "it exited with status " + std::to_string(run.exit_status),
+                     run.started);
         return;
     }
     CheckParse parse =
         parse_check_output(run.output, run.exit_status, file.files);
     if (!parse.ok) {
         check_failed(diagnostics, file.process,
-                     "its output is refused: " + parse.reason);
+                     "its output is refused: " + parse.reason, run.started);
         return;
     }
     for (Diagnostic& diagnostic : parse.output.diagnostics) {
@@ -181,6 +185,8 @@ struct ProcessCheckRunner::State {
     // Set when the check user is refused: no checker runs.
     std::optional<std::string> refused;
     std::string last_errors;
+    // The checks this runner started, for the names of their files.
+    std::uint64_t runs = 0;
 };
 
 ProcessCheckRunner::ProcessCheckRunner(ProcessCheckSetup setup)
@@ -204,18 +210,91 @@ const std::string& ProcessCheckRunner::last_errors() const noexcept {
 
 namespace {
 
-// `text` in a new file `path`, open read-only for the child; the file is
-// removed by the caller after the check.
-[[nodiscard]] Result<Fd> write_check_file(const std::filesystem::path& path,
-                                          std::string_view text) {
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-    const Fd out(::open(path.c_str(),
-                        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
-                        S_IRUSR | S_IWUSR));
-    if (!out.valid()) {
+// 13.2's mode of a directory beside the versions that `scada-check` may
+// read: rwxr-s---.
+constexpr mode_t CHECK_DIR_MODE = S_ISGID | S_IRWXU | S_IRGRP | S_IXGRP;
+
+// The check directory, made if missing and set to CHECK_DIR_MODE, owner
+// root and group `scada-check` (but in a test build), whatever the umask; a
+// link or another kind of file in its place is refused.
+[[nodiscard]] Result<Fd> open_check_dir(const std::filesystem::path& path,
+                                        const confchild::ChildTarget& target) {
+    const std::filesystem::path parent_path =
+        path.has_parent_path() ? path.parent_path() : ".";
+    // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd parent(
+        ::open(parent_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    // NOLINTEND(cppcoreguidelines-pro-type-vararg)
+    const std::string name = path.filename().string();
+    if (!parent.valid() || name.empty()) {
         return Status(StatusCode::IO_ERROR,
-                      "the file to check could not be created");
+                      "the check directory could not be opened");
     }
+    if (::mkdirat(parent.get(), name.c_str(), CHECK_DIR_MODE) != 0 &&
+        errno != EEXIST) {
+        return Status(StatusCode::IO_ERROR,
+                      "the check directory could not be made");
+    }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
+    Fd dir(::openat(parent.get(), name.c_str(),
+                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (!dir.valid()) {
+        return Status(StatusCode::IO_ERROR,
+                      "the check directory is not a directory");
+    }
+    struct stat status {};
+    if (::fstat(dir.get(), &status) != 0 || status.st_uid != ::geteuid()) {
+        return Status(StatusCode::IO_ERROR,
+                      "the check directory is not this process's");
+    }
+    // Owner and group before the mode: chown clears the set-group-id bit.
+    if (target.drop == confchild::Drop::TO_CHECK_USER &&
+        ::fchown(dir.get(), 0, target.user.gid) != 0) {
+        return Status(StatusCode::IO_ERROR,
+                      "the check directory's owner could not be set");
+    }
+    if (::fchmod(dir.get(), CHECK_DIR_MODE) != 0) {
+        return Status(StatusCode::IO_ERROR,
+                      "the check directory's mode could not be set");
+    }
+    return dir;
+}
+
+// A check's file in the check directory, removed when this goes, on every
+// path out of the check.
+class CheckFile {
+public:
+    CheckFile(int dir, std::string name) : dir_(dir), name_(std::move(name)) {}
+    ~CheckFile() { ::unlinkat(dir_, name_.c_str(), 0); }
+    CheckFile(const CheckFile&) = delete;
+    CheckFile& operator=(const CheckFile&) = delete;
+    CheckFile(CheckFile&&) = delete;
+    CheckFile& operator=(CheckFile&&) = delete;
+
+private:
+    int dir_;
+    std::string name_;
+};
+
+// Creates `name` in `dir` for writing, mode 0400. A name already there is
+// what a process with this pid left: a file or a link is removed first (a
+// link is never followed), anything else refused.
+[[nodiscard]] Fd create_check_file(int dir, const std::string& name) {
+    constexpr int FLAGS = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
+    Fd out(::openat(dir, name.c_str(), FLAGS, S_IRUSR));
+    if (!out.valid() && errno == EEXIST &&
+        ::unlinkat(dir, name.c_str(), 0) == 0) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
+        out = Fd(::openat(dir, name.c_str(), FLAGS, S_IRUSR));
+    }
+    return out;
+}
+
+// `text` written to `out`, and the same file opened read-only for the
+// child (a file of mode 0400: the owner may read it).
+[[nodiscard]] Result<Fd> fill_check_file(int dir, const std::string& name,
+                                         const Fd& out, std::string_view text) {
     std::size_t done = 0;
     while (done < text.size()) {
         const ssize_t written =
@@ -229,19 +308,24 @@ namespace {
         }
         done += static_cast<std::size_t>(written);
     }
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-    Fd readable(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
-    if (!readable.valid()) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
+    Fd readable(::openat(dir, name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    struct stat written {};
+    struct stat opened {};
+    if (!readable.valid() || ::fstat(out.get(), &written) != 0 ||
+        ::fstat(readable.get(), &opened) != 0 ||
+        written.st_dev != opened.st_dev || written.st_ino != opened.st_ino) {
         return Status(StatusCode::IO_ERROR,
                       "the file to check could not be opened");
     }
     return readable;
 }
 
-[[nodiscard]] CheckRun failed(std::string reason) {
+[[nodiscard]] CheckRun failed(std::string reason, bool started = false) {
     CheckRun run;
     run.kind = CheckRun::Kind::FAILED;
     run.reason = std::move(reason);
+    run.started = started;
     return run;
 }
 
@@ -265,11 +349,24 @@ CheckRun ProcessCheckRunner::run(const CheckRequest& request) {
             run.kind = CheckRun::Kind::NOT_INSTALLED;
             return run;
         }
-        std::filesystem::create_directories(state.setup.check_dir, error);
-        const std::filesystem::path path =
-            state.setup.check_dir / (std::string(request.process) + ".json");
-        std::filesystem::remove(path, error);
-        Result<Fd> input = write_check_file(path, request.text);
+        const Result<Fd> dir =
+            open_check_dir(state.setup.check_dir, state.target);
+        if (!dir.ok()) {
+            return failed(std::string(dir.status().message()));
+        }
+        // A name of its own: another `scada-conf` on the host may check the
+        // same process at the same time (13.1).
+        ++state.runs;
+        const std::string file_name = std::string(request.process) + "." +
+                                      std::to_string(::getpid()) + "." +
+                                      std::to_string(state.runs) + ".json";
+        const Fd out = create_check_file(dir.value().get(), file_name);
+        if (!out.valid()) {
+            return failed("the file to check could not be created");
+        }
+        const CheckFile removed(dir.value().get(), file_name);
+        const Result<Fd> input =
+            fill_check_file(dir.value().get(), file_name, out, request.text);
         if (!input.ok()) {
             return failed(std::string(input.status().message()));
         }
@@ -285,26 +382,30 @@ CheckRun ProcessCheckRunner::run(const CheckRequest& request) {
                        .wall = std::chrono::seconds(limits.wall_seconds)};
         spec.output_limit = static_cast<std::size_t>(limits.output_bytes);
         spec.error_limit = static_cast<std::size_t>(limits.error_bytes);
+        spec.host_lock = state.setup.host_lock;
+        spec.lock_wait = state.setup.lock_wait;
         const Result<confchild::ChildOutcome> outcome =
             confchild::run_child(spec, state.target);
-        std::filesystem::remove(path, error);
         if (!outcome.ok()) {
             return failed(std::string(outcome.status().message()));
         }
         state.last_errors = outcome.value().errors;
+        // A child that never reached exec wrote nothing to its standard
+        // error.
+        const bool started =
+            outcome.value().ending != confchild::Ending::NOT_STARTED;
         if (outcome.value().ending != confchild::Ending::EXITED) {
-            return failed(confchild::describe(outcome.value(), spec.limits));
+            return failed(confchild::describe(outcome.value(), spec.limits),
+                          started);
         }
         CheckRun run;
         run.kind = CheckRun::Kind::RAN;
         run.exit_status = outcome.value().code;
         run.output = outcome.value().output;
+        run.started = true;
         return run;
     } catch (const std::bad_alloc&) {
-        CheckRun run;
-        run.kind = CheckRun::Kind::FAILED;
-        run.reason = "no memory";
-        return run;
+        return failed("no memory");
     }
 }
 

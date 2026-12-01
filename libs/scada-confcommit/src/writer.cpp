@@ -613,6 +613,55 @@ Status remove_leftovers(const Store& store, FileOps& ops, int versions,
     return {};
 }
 
+// The most entries `check/` holds that recovery removes: one per check that
+// died, which a unit does not reach; more is not a check directory.
+constexpr std::size_t MAX_CHECK_ENTRIES = 4096;
+
+// Empties `check/` of what checks that died left (13.1): each entry is
+// removed as a name, a directory with what it holds, nothing followed.
+Status clear_check_dir(const Store& store, FileOps& ops,
+                       RecoveryReport& report) {
+    const std::string name(confstore::CHECK_DIR);
+    // A link or a file in its place is removed as a name: the runner
+    // refuses it, and the next check makes the directory again.
+    struct stat info {};
+    if (::fstatat(store.descriptor(), name.c_str(), &info,
+                  AT_SYMLINK_NOFOLLOW) == 0 &&
+        !S_ISDIR(info.st_mode)) {
+        if (const int error = ops.remove(store.descriptor(), name, false);
+            error != 0) {
+            return detail::status_of(error, "an entry cannot be removed");
+        }
+        report.removed_entries.push_back(name);
+        return {};
+    }
+    Result<Fd> check = detail::open_directory(ops, store.descriptor(), name);
+    if (!check.ok()) {
+        return check.status().code() == StatusCode::NOT_FOUND ? Status()
+                                                              : check.status();
+    }
+    const Result<std::vector<std::string>> names =
+        detail::list_names(check.value().get(), MAX_CHECK_ENTRIES);
+    if (!names.ok()) {
+        return names.status();
+    }
+    for (const std::string& entry : names.value()) {
+        bool removed = false;
+        if (const Status status =
+                remove_if_there(ops, check.value().get(), entry, removed);
+            !status.ok()) {
+            return status;
+        }
+        if (removed) {
+            std::string removed_name = name;
+            removed_name += '/';
+            removed_name += entry;
+            report.removed_entries.push_back(std::move(removed_name));
+        }
+    }
+    return {};
+}
+
 // The state `apply.json` leaves to recovery (13.4, 13.5): a switch back
 // to finish, or a version `started` that `active` does not name.
 Status finish_apply(const Store& store, const confstore::StoreLock& lock,
@@ -716,6 +765,15 @@ Result<RecoveryReport> recover_unguarded(const Store& store,
         });
     if (!apply.value().has_value() && any_result) {
         return NO_APPLY_BESIDE_RESULTS;
+    }
+    // Only after a boot, when no check can be running: the recovery a
+    // commit runs first leaves `check/` alone, as an offline validation,
+    // which takes no store lock, may be checking at that moment.
+    if (stamp.after_boot) {
+        if (const Status status = clear_check_dir(store, ops, report);
+            !status.ok()) {
+            return status;
+        }
     }
     Result<Fd> versions = detail::open_directory(
         ops, store.descriptor(), std::string(confstore::VERSIONS_DIR));

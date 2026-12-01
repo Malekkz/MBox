@@ -11,7 +11,9 @@
 #include "scada/conf/check_output.h"
 #include "scada/conf/validate.h"
 #include "scada/confchild/check_user.h"
+#include "scada/confchild/child.h"
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -46,6 +48,9 @@ struct CheckRun {
     int exit_status = 0;
     std::string output;
     std::string reason;
+    // True if a checker was started, so that its standard error is in the
+    // caller's log: CF-1012 then says so.
+    bool started = false;
 };
 
 // Runs one check; the process runner below runs it as a dropped child.
@@ -68,7 +73,8 @@ public:
 //   diagnostics; the `more` it counted as errors after exit 1 and warnings
 //   after exit 0;
 // - exit 2, any other status, FAILED, or output outside the format:
-//   CF-1012 `protocol {name}: the check could not run: {reason}`;
+//   CF-1012 `protocol {name}: the check could not run: {reason}`, followed
+//   by `; its standard error is in the log` when a checker was started;
 // - NOT_INSTALLED: offline, CW-1013 `protocol {name}: not checked (driver
 //   not installed)`; on the unit, CF-1012, as a commit always runs stage 7.
 // Every protocol is checked, whatever another gave. Does nothing for a
@@ -96,11 +102,20 @@ struct ProcessCheckSetup {
     // that of `io` runs `<dir>/scada-io --check`.
     std::filesystem::path executables;
     // The private directory of `scada-conf` the files are written to for
-    // the check, removed after it (13.1: `/var/lib/scada/conf/check/`).
+    // the check (13.1: `/var/lib/scada/conf/check/`). Made if missing; set
+    // to mode 2750, owner root, group `scada-check` before every check,
+    // whatever the umask (13.2; owner and group are left in a test build).
+    // A link in its place is refused. Each check's file has a name of its
+    // own, `<process>.<pid>.<n>.json` with n counting this runner's checks
+    // from 1, mode 0400, and is removed when the check ends, however it
+    // ends; `scada-conf --recover` removes what a process that died left.
     std::filesystem::path check_dir;
     // The user database the check user is looked up in; the system's when
     // null. A test gives its own.
     const confchild::UserDirectory* users = nullptr;
+    // The host-wide lock of the check children (libscada-confchild).
+    std::string host_lock = std::string(confchild::HOST_LOCK_FILE);
+    std::chrono::milliseconds lock_wait = confchild::DEFAULT_LOCK_WAIT;
 };
 
 // A runner that runs each check as a child of this process, dropped to
@@ -108,7 +123,9 @@ struct ProcessCheckSetup {
 // a refusal makes every check FAILED with its reason, so that no checker
 // runs. A caller that is not root runs it as itself (the test build); the
 // runner logs nothing itself, and `test_build()` tells the caller to log
-// it. The expanded file reaches the child as descriptor 3, read-only.
+// it. The expanded file reaches the child as descriptor 3, opened
+// read-only on a file of mode 0400, so the checker can neither write it
+// through descriptor 3 nor open it again for writing.
 class ProcessCheckRunner final : public CheckRunner {
 public:
     explicit ProcessCheckRunner(ProcessCheckSetup setup);

@@ -15,7 +15,9 @@ service (`scada-conf --recover`). Decision D-196.
   - `apply_retention` and `remove_version` remove old versions by way of
     `<n>.del`;
   - `recover` finishes what a power cut, a kill or a failed command left,
-    from `versions/` and from the history; `commit` runs it first;
+    from `versions/` and from the history, and, after a boot, empties `check/`
+    of what stage 7's checks left when their process died; `commit` runs it
+    first;
   - `read_tree` reads a version's tree back for a rollback.
 - `file_ops.h`: the calls that change the disk, behind an interface, so
   that the tests stop a commit or a recovery after any one of them.
