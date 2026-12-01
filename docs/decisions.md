@@ -4001,3 +4001,14 @@ Decision:
 - **The workaround goes:** the process tests of #104 no longer post a READ_NOW before each SELECT; D-184's limitation points here.
 Reason: the smallest change that makes id 0 impossible: one function, no protocol step and no structure.
 Consequences: `Queues.ARequestWithAnIdThatIsNotItsOwnIsPassedOverWhenTaken` and `Queues.ARequestWithAnIdThatIsNotItsOwnIsCountedInvalidByTheDrain` (a layout-1 id and another queue's id, each passed over and counted invalid; each fails when its check is removed), `CApi.TheFirstSelectOfQueueZeroCanBeOperatedAndCancelled` (fails on layout version 1: the OPERATE is refused `SCADA_E_INVALID`), `Commands.TheFirstRequestOfQueueZeroIsASelectThatCanBeOperated` (the SELECT is queue 0's first request, id `1 << 48`, and its OPERATE writes), `Host.GenerationOfAnEarlierLayoutVersionIsNotReused` and `Host.GenerationOfALaterLayoutVersionIsNotReused`, the layout-version tests of `Attach` and `CApi` for an earlier and a later version, and the fuzz target `queue_record_fuzz`, which checks that ids are never 0 and are unique across queues.
+
+## D-201: Validation that runs out of memory returns RESOURCE_EXHAUSTED
+Date: 2026-11-30
+Phase / issue: 2, #102 (P2-05, slice 102c-2)
+Status: accepted (queued for 102c by the lead in the review of #227)
+
+Context: the YAML parser and the containers of stages 1 to 7 allocate as they go. Under a data limit, as the validation child of 13.1 will run, `std::bad_alloc` (or `std::length_error` for a size past what a container holds) left `validate_tree` and `validate_and_expand` as an exception, which the coding standard forbids across a library boundary, and which would end the caller.
+Decision: `validate_and_expand_with`, the one path of both public entries, runs the stages inside a `try` and returns RESOURCE_EXHAUSTED ("validation ran out of memory") for `std::bad_alloc` and `std::length_error`; what the stages made is freed as the exception unwinds. No other exception is caught: none is thrown by design, and one would be a defect to see.
+Tests: `scada-conf-validate-memory-test` (built only without a sanitizer, as it sets RLIMIT_DATA): a valid tree whose enums.yaml holds five tables of 40,000 codes is validated in a child process with RLIMIT_DATA at its VmData plus 24 MiB; `validate_tree` and `validate_and_expand` each return RESOURCE_EXHAUSTED and the child exits normally, and without the limit the tree is valid. Without the `try`, the child ends by `std::terminate` and both tests fail.
+Also in 102c-2: `is_process_name` refuses `drv-io` (the protocol `io` runs as the process `io`, 12.2), as libscada-confstore already does; the schema's process keys (`data_plane.processes`, CF-212) and the expanded file's loader follow it.
+

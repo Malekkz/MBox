@@ -30,8 +30,10 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <new>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -347,13 +349,17 @@ Result<Validation> validate_and_expand(const std::filesystem::path& root,
                                     SchemaSet::builtin());
 }
 
-Result<Validation> validate_and_expand_with(const std::filesystem::path& root,
-                                            const Users& users,
-                                            const ScanLimits& limits,
-                                            const ExpandLimits& expand_limits,
-                                            const SchemaSet& stage5_schemas,
-                                            const StageSixHooks& hooks,
-                                            const StageSevenHooks& stage7) {
+namespace {
+
+// `validate_and_expand_with`, which may throw when memory runs out: the YAML
+// parser and the containers of every stage allocate as they go.
+Result<Validation> validate_unguarded(const std::filesystem::path& root,
+                                      const Users& users,
+                                      const ScanLimits& limits,
+                                      const ExpandLimits& expand_limits,
+                                      const SchemaSet& stage5_schemas,
+                                      const StageSixHooks& hooks,
+                                      const StageSevenHooks& stage7) {
     Validation validation;
     Report& report = validation.report;
     Diagnostics stage1;
@@ -446,6 +452,30 @@ Result<Validation> validate_and_expand_with(const std::filesystem::path& root,
         validation.expanded_files.clear();
     }
     return validation;
+}
+
+}  // namespace
+
+Result<Validation> validate_and_expand_with(const std::filesystem::path& root,
+                                            const Users& users,
+                                            const ScanLimits& limits,
+                                            const ExpandLimits& expand_limits,
+                                            const SchemaSet& stage5_schemas,
+                                            const StageSixHooks& hooks,
+                                            const StageSevenHooks& stage7) {
+    // No exception leaves the library (coding standard): memory that runs
+    // out in any stage, the YAML parser's included, is RESOURCE_EXHAUSTED,
+    // and what was made is freed on the way out.
+    try {
+        return validate_unguarded(root, users, limits, expand_limits,
+                                  stage5_schemas, hooks, stage7);
+    } catch (const std::bad_alloc&) {
+        return Status(StatusCode::RESOURCE_EXHAUSTED,
+                      "validation ran out of memory");
+    } catch (const std::length_error&) {
+        return Status(StatusCode::RESOURCE_EXHAUSTED,
+                      "validation ran out of memory");
+    }
 }
 
 }  // namespace scada::conf
