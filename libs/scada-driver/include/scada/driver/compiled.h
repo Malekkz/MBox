@@ -77,6 +77,10 @@ struct CompiledPoint {
     std::optional<std::uint32_t> poll_group;
     PointRules rules;
     WriteLimits write_limits{};
+    // `storage: nvm` and `dangerous` (CS 4.7, 7.2): carried; the compile
+    // gives an `nvm` point its default `write_limits` (D-185).
+    bool nvm = false;
+    bool dangerous = false;
     std::unique_ptr<ProtocolData> protocol;
 };
 
@@ -246,6 +250,10 @@ struct CompiledDevice {
     std::vector<CompiledPoint> points;
     // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
     std::vector<CompiledOutput> outputs{};
+    // The read rules `plan` takes (6.3): `max_values_per_request` from the
+    // framework, the protocol's limits and ranges from its `configure`.
+    // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
+    ReadRules read_rules{};
     ReadPlan plan;
     std::unique_ptr<ProtocolData> protocol;
 };
@@ -308,6 +316,10 @@ struct CompiledConfig {
     // --source` (D-151).
     // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
     std::vector<std::string> sources{};
+    // Set by a compile step that does not yet compile every part of the
+    // file (slices 8a-2a and 8a-2b: no point rules or outputs; D-185). A
+    // driver refuses to start on it, so a partial compile never runs.
+    bool partial = false;
 };
 
 }  // namespace scada::driver

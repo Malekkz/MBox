@@ -73,9 +73,9 @@ struct TestPoint final : ProtocolData {
 
 class TestProtocol final : public FrameProtocol {
 public:
-    // The test protocol is compiled in code by the tests; its `configure`
-    // from a configuration tree arrives with the framework's own compile
-    // step (slice 8). Returns UNSUPPORTED.
+    // Binds the Modbus addresses of a subset of Annex A
+    // (`test_protocol_configure.cpp`), for the compile step's tests; most
+    // tests build their configuration in code instead.
     [[nodiscard]] Status configure(
         const DriverConfig& config, CompiledConfig& out,
         ConfigErrors& errors) const noexcept override;

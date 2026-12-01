@@ -1,0 +1,127 @@
+#ifndef SCADA_DRIVER_TESTS_COMPILE_FIXTURE_H
+#define SCADA_DRIVER_TESTS_COMPILE_FIXTURE_H
+
+// Expanded files for the compile step's tests, written as YAML: the text
+// is parsed with libscada-conf's parser into the Document of an
+// ExpandedConfig, every node outside a device instance, so that a
+// diagnostic stands at its own line. The tests of rules that no file of the
+// corpus holds use it; the corpus's pinned files are read by
+// compile_test.cpp.
+
+#include "scada/common/status.h"
+#include "scada/conf/diagnostic.h"
+#include "scada/conf/expand.h"
+#include "scada/conf/expanded_config.h"
+#include "scada/conf/node.h"
+#include "scada/conf/types.h"
+#include "scada/conf/yaml.h"
+#include "scada/driver/compile.h"
+#include "scada/driver/compiled.h"
+#include "test_protocol.h"
+
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace scada::driver::test {
+
+// One channel `c1` of type tcp with one device `d1` (unit 1) whose points
+// are `points`, the YAML of a list item each, indented by six spaces.
+inline std::string one_device(std::string_view points,
+                              std::string_view device_keys = {}) {
+    std::string text =
+        "channels:\n"
+        "  - protocol: modbus\n"
+        "    file: drivers/modbus/c1.yaml\n"
+        "    channel: { name: c1, type: tcp }\n"
+        "    devices:\n"
+        "      - name: d1\n"
+        "        unit_id: 1\n";
+    text += device_keys;
+    text += "        points:\n";
+    text += points;
+    return text;
+}
+
+// The ExpandedConfig of `yaml`, or nothing (a failure is added).
+inline std::optional<conf::ExpandedConfig> expanded_of(std::string_view yaml) {
+    conf::Diagnostics diagnostics;
+    std::optional<conf::Document> document =
+        conf::parse_yaml(yaml, "drivers/modbus/c1.yaml", diagnostics);
+    if (!document) {
+        ADD_FAILURE() << "the fixture's YAML does not parse";
+        return std::nullopt;
+    }
+    conf::ScalarTypes types(*document);
+    std::vector<std::uint32_t> instance_of(document->size(),
+                                           conf::ExpandedTree::NO_INSTANCE);
+    return conf::ExpandedConfig{
+        .process = "drv-modbus",
+        .writer = "test",
+        .config_id = {},
+        .config_hash = std::nullopt,
+        .secrets = {},
+        .tree = conf::ExpandedTree{.document = std::move(*document),
+                                   .types = std::move(types),
+                                   .instance_of = std::move(instance_of),
+                                   .instances = {},
+                                   .computed = {},
+                                   .from_defaults = {}},
+        .fail_safe = {},
+        .authority = {},
+        .sources = {},
+        .process_settings = {}};
+}
+
+// The diagnostics of `errors` as formatted lines.
+inline std::vector<std::string> lines_of(conf::Diagnostics& errors) {
+    conf::Report report;
+    errors.move_into(report);
+    std::vector<std::string> lines;
+    lines.reserve(report.errors.size());
+    for (const conf::Diagnostic& error : report.errors) {
+        lines.push_back(conf::format(error));
+    }
+    return lines;
+}
+
+// The result of compiling a fixture with the test protocol.
+struct Compiled {
+    Status status;
+    CompiledConfig config;
+    std::vector<std::string> errors;
+};
+
+inline Compiled compile_yaml(std::string_view yaml) {
+    Compiled out;
+    const std::optional<conf::ExpandedConfig> file = expanded_of(yaml);
+    if (!file) {
+        out.status = {StatusCode::INVALID_ARGUMENT, "no fixture"};
+        return out;
+    }
+    const TestProtocol protocol;
+    conf::Diagnostics errors;
+    out.status = compile_config(CompileSource{.file = &*file}, protocol,
+                                out.config, errors);
+    out.errors = lines_of(errors);
+    return out;
+}
+
+// All lines of `errors`, for a failure message.
+inline std::string joined(const std::vector<std::string>& errors) {
+    std::ostringstream out;
+    for (const std::string& line : errors) {
+        out << line << "\n";
+    }
+    return out.str();
+}
+
+}  // namespace scada::driver::test
+
+#endif  // SCADA_DRIVER_TESTS_COMPILE_FIXTURE_H

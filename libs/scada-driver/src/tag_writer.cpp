@@ -15,6 +15,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -173,21 +174,35 @@ void TagWriter::publish_idle(const CompiledChannel& channel) noexcept {
     }
 }
 
-std::uint32_t TagWriter::handle(std::uint32_t device,
-                                std::uint32_t point) const noexcept {
+std::optional<std::size_t> TagWriter::index(
+    std::uint32_t device, std::uint32_t point) const noexcept {
     if (device >= handles_.first.size()) {
-        return SCADA_INVALID_HANDLE;
+        return std::nullopt;
     }
-    const std::size_t index = handles_.first[device] + point;
+    const std::size_t slot = handles_.first[device] + point;
     const std::size_t end = device + 1 < handles_.first.size()
                                 ? handles_.first[device + 1]
                                 : handles_.handles.size();
-    return index < end ? handles_.handles[index] : SCADA_INVALID_HANDLE;
+    if (slot >= end) {
+        return std::nullopt;
+    }
+    return slot;
+}
+
+std::uint32_t TagWriter::handle(std::uint32_t device,
+                                std::uint32_t point) const noexcept {
+    const std::optional<std::size_t> slot = index(device, point);
+    return slot ? handles_.handles[*slot] : SCADA_INVALID_HANDLE;
 }
 
 void TagWriter::write_point(std::uint32_t device, std::uint32_t point,
                             const ProcessedSample& sample) noexcept {
-    const std::uint32_t target = handle(device, point);
+    const std::optional<std::size_t> slot = index(device, point);
+    if (!slot) {
+        return;
+    }
+    write_bits(*slot, sample);
+    const std::uint32_t target = handles_.handles[*slot];
     if (!sample.write_tag || target == SCADA_INVALID_HANDLE) {
         return;  // a point without a tag (`tag: false`)
     }
@@ -213,7 +228,32 @@ void TagWriter::write_point(std::uint32_t device, std::uint32_t point,
         std::copy_n(write.value.text.data(), text.length, text.text.data());
         return;
     }
-    const scada_value value = to_scada_value(write);
+    write_value(target, to_scada_value(write));
+}
+
+void TagWriter::write_bits(std::size_t point,
+                           const ProcessedSample& sample) noexcept {
+    if (sample.bit_count == 0 || point >= handles_.bit_first.size()) {
+        return;
+    }
+    const std::size_t first = handles_.bit_first[point];
+    const std::size_t end = point + 1 < handles_.bit_first.size()
+                                ? handles_.bit_first[point + 1]
+                                : handles_.bits.size();
+    for (std::size_t bit = 0; bit < sample.bit_count && first + bit < end;
+         ++bit) {
+        const std::uint32_t target = handles_.bits[first + bit];
+        if (target == SCADA_INVALID_HANDLE) {
+            continue;
+        }
+        TagWrite write = sample.tag;
+        write.value = bool_value(((sample.bit_values >> bit) & 1U) != 0);
+        write_value(target, to_scada_value(write));
+    }
+}
+
+void TagWriter::write_value(std::uint32_t target,
+                            const scada_value& value) noexcept {
     if (scada_tag_write(ctx_, target, &value) == SCADA_OK) {
         written_ = true;
     } else {

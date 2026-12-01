@@ -47,7 +47,8 @@ function(scada_add_executable name)
 endfunction()
 
 # scada_add_test(<name> KIND <unit|integration|perf> SOURCES <files...>
-#                [DEPENDS <targets...>] [ENVIRONMENT <NAME=value...>])
+#                [DEPENDS <targets...>] [ENVIRONMENT <NAME=value...>]
+#                [SUITES <suite...>])
 #
 # Creates a GoogleTest executable and registers it with CTest as one test,
 # labelled with its kind. It is not installed. The framework supplies main().
@@ -55,8 +56,15 @@ endfunction()
 # The executable is one CTest test, not one per test case, so that the test
 # list does not have to be read out of the binary at build time; that would
 # not work for a cross build without an emulator.
+#
+# SUITES registers instead one CTest test per suite named, `<name>.<suite>`
+# running `--gtest_filter=<suite>.*`, and `<name>.others` running every
+# suite not named, so that a suite added later is never left out. Each has
+# the kind's own limit: for an executable whose suites together take most
+# of it (decision D-185, the committee on #233).
 function(scada_add_test name)
-  cmake_parse_arguments(PARSE_ARGV 1 arg "" "KIND" "SOURCES;DEPENDS;ENVIRONMENT")
+  cmake_parse_arguments(PARSE_ARGV 1 arg "" "KIND"
+    "SOURCES;DEPENDS;ENVIRONMENT;SUITES")
   if(arg_UNPARSED_ARGUMENTS OR NOT arg_SOURCES)
     message(FATAL_ERROR "scada_add_test(${name}): bad arguments")
   endif()
@@ -76,8 +84,27 @@ function(scada_add_test name)
   add_executable(${name} ${arg_SOURCES})
   target_link_libraries(${name} PRIVATE ${arg_DEPENDS} GTest::gtest_main)
   scada_target_defaults(${name})
-  add_test(NAME ${name} COMMAND ${name})
-  set_tests_properties(${name} PROPERTIES
+  if(NOT arg_SUITES)
+    add_test(NAME ${name} COMMAND ${name})
+    set_tests_properties(${name} PROPERTIES
+      LABELS ${arg_KIND}
+      TIMEOUT ${timeout}
+      ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};${arg_ENVIRONMENT}")
+    return()
+  endif()
+  set(named "")
+  foreach(suite IN LISTS arg_SUITES)
+    add_test(NAME ${name}.${suite}
+      COMMAND ${name} --gtest_filter=${suite}.*)
+    set_tests_properties(${name}.${suite} PROPERTIES
+      LABELS ${arg_KIND}
+      TIMEOUT ${timeout}
+      ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};${arg_ENVIRONMENT}")
+    list(APPEND named "${suite}.*")
+  endforeach()
+  list(JOIN named ":" excluded)
+  add_test(NAME ${name}.others COMMAND ${name} --gtest_filter=-${excluded})
+  set_tests_properties(${name}.others PROPERTIES
     LABELS ${arg_KIND}
     TIMEOUT ${timeout}
     ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};${arg_ENVIRONMENT}")

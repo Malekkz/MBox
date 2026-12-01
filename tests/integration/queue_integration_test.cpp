@@ -59,6 +59,14 @@ constexpr std::chrono::milliseconds RETRY_PAUSE{10};
 constexpr std::int64_t REQUEST_LIFETIME_NS = 30'000'000'000;
 constexpr std::uint64_t PAYLOAD_FACTOR = 0x9E37'79B9'7F4A'7C15U;
 constexpr unsigned BITS_PER_BYTE = 8;
+
+// The request id of position `position` of `cmd.io.web`, queue 0 of the tag
+// set (queue ids in name order): ((0 + 1) << 48) | position (TD 9.4, layout
+// version 2).
+constexpr std::uint64_t cmd_io_web_id(std::uint64_t position) {
+    constexpr unsigned POSITION_BITS = 48;
+    return (std::uint64_t{1} << POSITION_BITS) | position;
+}
 constexpr std::size_t PAYLOAD_BYTES = 8;
 // How often the consumer of the long test writes its heartbeat, in records.
 constexpr std::uint64_t BEAT_EVERY = 4096;
@@ -665,7 +673,8 @@ TEST_F(QueueProcesses, Conformance16RedeliveryAfterAConsumerIsKilled) {
                                            direct_request()) != SCADA_OK) {
         return ::testing::AssertionFailure() << "the first post failed";
     }
-    if (const ::testing::AssertionResult took = prints(holder, "took 0\n");
+    if (const ::testing::AssertionResult took =
+            prints(holder, "took " + std::to_string(cmd_io_web_id(0)) + "\n");
         !took) {
         return took;
     }
@@ -693,7 +702,7 @@ TEST_F(QueueProcesses, Conformance16RedeliveryAfterAConsumerIsKilled) {
         return ::testing::AssertionFailure() << driver.out();
     }
     if (const ::testing::AssertionResult aborted =
-            answers(results, 1, SCADA_RESULT_ABORTED);
+            answers(results, cmd_io_web_id(1), SCADA_RESULT_ABORTED);
         !aborted) {
         return aborted;
     }
@@ -702,7 +711,7 @@ TEST_F(QueueProcesses, Conformance16RedeliveryAfterAConsumerIsKilled) {
         return ::testing::AssertionFailure() << "the third post failed";
     }
     if (const ::testing::AssertionResult done =
-            answers(results, 2, SCADA_RESULT_OK);
+            answers(results, cmd_io_web_id(2), SCADA_RESULT_OK);
         !done) {
         return done;
     }
@@ -737,7 +746,7 @@ TEST_F(QueueProcesses, Conformance17ARequestIsNeverExecutedTwice) {
         restarted_driver_answers(web, requests.get(), results.get(), *driver));
     EXPECT_TRUE(stops_cleanly(*driver));
     EXPECT_EQ(numbers_after(driver->out(), "took "),
-              std::vector<std::uint64_t>{2});
+              std::vector<std::uint64_t>{cmd_io_web_id(2)});
     stop(*tagd);
 }
 
