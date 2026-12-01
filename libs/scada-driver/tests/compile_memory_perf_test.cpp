@@ -16,14 +16,17 @@
 // outputs (8a-2c) and the check mode.
 // A performance test, with release flags; not built under the sanitizers.
 
+#include "loopback.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/conf/names.h"
+#include "scada/driver/channel_engine.h"
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
+#include "sim_transport.h"
 #include "test_protocol.h"
 
 #include <gtest/gtest.h>
@@ -46,6 +49,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace scada::driver {
 namespace {
@@ -417,6 +421,9 @@ struct Measured {
     std::int64_t data_after_kib = -1;
     std::int64_t peak_kib = -1;
     std::int64_t hwm_kib = -1;
+    // After the channel engines are built, as at the driver's start: their
+    // read and write requests (build_writes) beside the compiled file.
+    std::int64_t engine_peak_kib = -1;
     std::int64_t load_ms = -1;
     std::int64_t compile_ms = -1;
     // 1 when the file loaded and compiled; 0 when not; -2 when memory
@@ -477,6 +484,24 @@ Measured load_and_compile(std::string (*make)()) {
         measured.data_after_kib = status_kib("VmData");
         measured.peak_kib = status_kib("VmPeak");
         measured.hwm_kib = status_kib("VmHWM");
+        // The driver's start builds one engine per channel from the
+        // compiled file (8a-3); each builds its requests at once.
+        test::SimBus bus;
+        test::SimClock clock;
+        test::SimTransport transport(bus, clock, 0);
+        test::RecordingTags tags;
+        std::vector<std::unique_ptr<ChannelEngine>> engines;
+        engines.reserve(compiled.channels.size());
+        for (const CompiledChannel& channel : compiled.channels) {
+            engines.push_back(std::make_unique<ChannelEngine>(
+                channel, protocol, transport, clock, tags));
+            if (!engines.back()->status().ok()) {
+                std::cerr << "engine: " << engines.back()->status().message()
+                          << "\n";
+                return measured;
+            }
+        }
+        measured.engine_peak_kib = status_kib("VmPeak");
         measured.done = 1;
     } catch (const std::bad_alloc&) {
         measured.done = -2;
@@ -489,8 +514,8 @@ std::string line_of(const Measured& measured) {
     for (const std::int64_t value :
          {measured.bytes, measured.nodes, measured.points, measured.outputs,
           measured.data_after_load_kib, measured.data_after_kib,
-          measured.peak_kib, measured.hwm_kib, measured.load_ms,
-          measured.compile_ms, measured.done}) {
+          measured.peak_kib, measured.hwm_kib, measured.engine_peak_kib,
+          measured.load_ms, measured.compile_ms, measured.done}) {
         line += std::to_string(value) + " ";
     }
     line += "\n";
@@ -536,7 +561,8 @@ Measured measure_in_child(std::size_t data_limit, std::string (*make)()) {
     values >> measured.bytes >> measured.nodes >> measured.points >>
         measured.outputs >> measured.data_after_load_kib >>
         measured.data_after_kib >> measured.peak_kib >> measured.hwm_kib >>
-        measured.load_ms >> measured.compile_ms >> measured.done;
+        measured.engine_peak_kib >> measured.load_ms >> measured.compile_ms >>
+        measured.done;
     return measured;
 }
 
@@ -550,6 +576,7 @@ void report(const Measured& measured) {
           {"vm_data_after_kib", measured.data_after_kib},
           {"vm_peak_kib", measured.peak_kib},
           {"vm_hwm_kib", measured.hwm_kib},
+          {"vm_peak_with_engines_kib", measured.engine_peak_kib},
           {"load_ms", measured.load_ms},
           {"compile_ms", measured.compile_ms}}) {
         ::testing::Test::RecordProperty(name, std::to_string(value));
@@ -559,9 +586,10 @@ void report(const Measured& measured) {
               << measured.outputs << ", VmData after load "
               << measured.data_after_load_kib << " KiB, after compile "
               << measured.data_after_kib << " KiB, VmPeak " << measured.peak_kib
-              << " KiB, VmHWM " << measured.hwm_kib << " KiB, load "
-              << measured.load_ms << " ms, compile " << measured.compile_ms
-              << " ms\n";
+              << " KiB, VmHWM " << measured.hwm_kib
+              << " KiB, VmPeak with the engines " << measured.engine_peak_kib
+              << " KiB, load " << measured.load_ms << " ms, compile "
+              << measured.compile_ms << " ms\n";
 }
 
 TEST(CompileMemory, TheWorstValidTreeFitsTheCheckModesLimit) {
@@ -584,6 +612,8 @@ TEST(CompileMemory, TheWorstValidTreeFitsTheCheckModesLimit) {
     EXPECT_EQ(measured.points,
               static_cast<std::int64_t>(points_at_the_node_limit()));
     EXPECT_LE(measured.peak_kib, PEAK_LIMIT_KIB);
+    // The peak with the engines built is reported, not asserted: whether
+    // the gate holds at a driver's start is open (D-185, 8a-2c-1).
 }
 
 // The output-dense tree (the committee on the 8a-2c plan, Q5): outputs
@@ -612,6 +642,8 @@ TEST(CompileMemory, TheOutputDenseTreeFitsTheCheckModesLimit) {
                     conf::MAX_EXPANDED_NODES ||
                 outputs_file(next).size() > conf::EXPANDED_MAX_BYTES - ROOM);
     EXPECT_LE(measured.peak_kib, PEAK_LIMIT_KIB);
+    // The peak with the engines built is reported, not asserted: whether
+    // the gate holds at a driver's start is open (D-185, 8a-2c-1).
 }
 
 }  // namespace
