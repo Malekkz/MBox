@@ -592,8 +592,20 @@ anything, and there are no lazy caches.
 - `include/scada/conf/expanded_config.h`: `ExpandedConfig`, its writer and
   its loader, the expanded file of contract 13.3, for `scada-conf` and the
   drivers.
-- `include/scada/conf/config_id.h`: `config_id` of a tree (12.8) and
-  `hex_text`.
+- `include/scada/conf/config_id.h`: `config_id` of a tree (12.8),
+  `ConfigIdStream`, `digest_tree` (stage 1 of a directory with its
+  `config_id`, without holding the tree) and `hex_text`.
+- `include/scada/conf/validation_child.h`: the validation child of 13.1
+  (D-205). `validation_child_main` is the child, which `scada-conf
+  --validate-child` runs. `validate_in_child` is root's side: it runs the
+  child on `staging/` as `scada-check` with the held host lock, writes the
+  version's files from its stream, and re-checks what it sent. Anything
+  wrong is CF-1012 `validation could not run: {reason}`.
+- `include/scada/conf/validation_stream.h`: the child's stream (the report,
+  ids, `tag-set.json`, `tag-set-names.json`, the expanded files, each
+  bounded) and `StreamReceiver`, root's reader of it.
+- `include/scada/conf/tag_set_names.h`: `tag-set-names.json` (12.3), its
+  writer and strict reader (D-205).
 - `include/scada/conf/references.h`: `check_references`, the part of stage 5
   that needs no point tags.
 - `include/scada/conf/types.h`: `ScalarType` and `ScalarTypes`, the types
@@ -668,8 +680,9 @@ ctest --preset dev -R 'scada-conf|_fuzz-corpus'
   same code and column, and build the same tree; its seeds are the cases
   of conformance test 11 and the limits),
   `scalar_fuzz` (the scalar forms against a second writing of their
-  grammars) and `tree_fuzz` (`validate_tree` over small trees seeded with
-  the corpus).
+  grammars), `tree_fuzz` (`validate_tree` over small trees seeded with
+  the corpus) and `validation_stream_fuzz` (root's receiver of the
+  validation child's stream, and the reader of `tag-set-names.json`).
   `yaml_fuzz` checks that a parse gives a document or exactly one error
   inside the input, that no limit is exceeded, that every node lies inside
   the input, and that a document written back in the subset parses to the
@@ -695,6 +708,15 @@ ctest --preset dev -R 'scada-conf|_fuzz-corpus'
   `tests/limits_past_test.cpp` (`scada-conf-limits-past-test`), apart
   from the one at N, so that each has its own time limit (#190); both
   build their tree with `tests/point_limit_tree.h`.
+- `tests/validation_child_test.cpp`: the validation child's code
+  in-process, the way the sanitizer builds test it, and each of root's
+  checks, by changing what the child sends.
+  `tests/validation_child_process_test.cpp`
+  (`scada-conf-validation-child-test`, no sanitizer) runs the real
+  `scada-conf --validate-child`; as root it runs as nobody.
+  `tests/validation_child_memory_perf_test.cpp` (perf) is the gate of the
+  child's limits on the largest tree of 1.3. To measure by hand, set
+  `SCADA_VALIDATION_DEVICES` and `SCADA_VALIDATION_DATA_MIB`.
 - `tests/config_eval_test.cpp`: the values of configuration expressions and
   the failures that are CF-410.
 - `tests/references_test.cpp`: each check of stage 5 on a whole tree.
