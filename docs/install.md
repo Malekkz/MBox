@@ -8,6 +8,10 @@ The test machine needs 64-bit Linux with systemd 250 or newer, the same
 architecture as the build, and a C++ runtime library at least as new as the
 one of the build machine. All commands on the test machine run as root.
 
+A configuration commit needs about 1 GiB of free memory: validation runs in
+a child process, and the child's and `scada-conf`'s peaks together reach
+897 MiB on the largest tree the limits allow (decision D-205).
+
 ## 1. Build the staged tree
 
 On the build machine:

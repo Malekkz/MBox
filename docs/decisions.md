@@ -4516,7 +4516,7 @@ Decision:
 
     What could not combine: the `applies_to` patterns' worst shape matches nothing, which is CF-311, so it cannot be in an accepted tree. The most tags cannot either: its 5 devices take most of the 4,000,000 nodes of the expanded tree, which the others need. The budgets share three limits: the 256 MiB of the tree, drv-modbus's 64 MiB file and the 4,000,000 points and repeat values. So each part is smaller than its tree alone.
   - **The gate's margin.** The every-budget tree's child and root peaks together are 897 MiB, 88% of the 1 GiB gate. Any later stage that holds more data must measure this tree again.
-  - **CPU.** Most of these two trees' CPU is the expression lexer and parser: 65% of instructions in one file's run (callgrind), much of it in the reserved-word lookup. A faster parser is not part of this slice; the lead opens a separate issue for it.
+  - **CPU.** Most of these two trees' CPU is the expression lexer and parser: 65% of instructions in one file's run (callgrind), much of it in the reserved-word lookup. A faster parser is not part of this slice: #253.
   - **ARM64** (the perf job of PR 250 at `fed2e82`, `ubuntu-24.04-arm`, perf preset, release flags; child CPU, then child and root peaks):
 
     | Tree | x86-64 CI | ARM64 CI | ARM64 peaks |
@@ -4535,8 +4535,8 @@ Decision:
 - **The gate:** that perf test, on both architectures, requires:
   - each tree to give its own verdict within `validation_child_limits()`, never CF-1012;
   - the child's and root's peaks together to be at most 1 GiB for every tree;
-  - for the most tags, the child's CPU to be at most half its limit and the wall time at most a quarter of its limit;
-  - the most text accepted and every budget at once to be accepted.
+  - for the most tags, the most text accepted and every budget at once (the systems re-check of the delta, item 2): the tree accepted, the child's CPU at most half its limit and the wall time at most a quarter of its limit;
+  - every budget at once is run three times, each held to the above, and the slowest child CPU is printed (`slowest_child_cpu_ms`): one run's time varies by about 1.3×, so the CPU limit is set from the slowest of three ARM64 runs (item 1).
 - **The sanitizer builds** (Q5). The child's code runs in-process there, through `validate_in_child_with`, whose runner calls `validation_child_main` on a memory file and hands its stream to root's sink in 16 KiB chunks. The real-child integration test and the perf test are built only without a sanitizer.
 
 Risk (decision 3, stated plainly, as the review of 102c-5 asked):
@@ -4600,6 +4600,8 @@ Tests:
 
 Consequences:
 - 102d commits from the files in `<n>.tmp`, in place of the strings of `CommitRequest`.
+- The help text of `scadactl config validate` and of the commit (102d, 102e) says that a hostile tree can hold the host lock for up to the wall-clock limit before it is refused, and gives that limit (the systems re-check of the delta, item 3). Neither command exists in this slice.
+- A commit needs about 1 GiB of free memory: the child's and root's peaks together reach 897 MiB on the every-budget tree. `docs/install.md` says so (item 4).
 - 102d runs stage 7 on the expanded files there, under the same held lock.
 
 ## D-206: The googletest download retries from its release URL

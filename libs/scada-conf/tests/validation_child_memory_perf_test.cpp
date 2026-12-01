@@ -349,6 +349,17 @@ void expect_within_limits(const Measured& got) {
     EXPECT_LE(got.child_peak_kib + got.root_peak_kib, MAX_TOGETHER_KIB);
 }
 
+// An accepted tree within the margins of the gate (the systems re-check of
+// PR 250's delta, item 2): the child's CPU at most half its limit and the
+// wall time at most a quarter of its limit, as for the most tags.
+void expect_accepted_within_margins(const Measured& got,
+                                    const confchild::ChildLimits& limits) {
+    EXPECT_TRUE(got.accepted) << got.first_error;
+    expect_within_limits(got);
+    EXPECT_LE(got.child_cpu, std::chrono::seconds(limits.cpu_seconds) / 2);
+    EXPECT_LE(got.wall, limits.wall / 4);
+}
+
 // `count` instances of meter_a, each with `more` after its unit id.
 std::string meter_instances(std::size_t count, std::string_view more = {}) {
     std::string devices;
@@ -496,15 +507,15 @@ TEST(ValidationChildHealthPatterns, IsWithinTheLimits) {
 TEST(ValidationChildMostAcceptedText, IsAccepted) {
     constexpr std::size_t POINTS = 13340;
     const Files files = most_text(POINTS);
+    const confchild::ChildLimits limits = limits_from_environment();
     const Measured got = measure(
         [&files](const fs::path& staging) {
             write_tree(staging, files);
             write_virtual_text(staging);
         },
-        limits_from_environment());
+        limits);
     record(got, POINTS);
-    EXPECT_TRUE(got.accepted) << got.first_error;
-    expect_within_limits(got);
+    expect_accepted_within_margins(got, limits);
 }
 
 // The worst shape of every budget in one accepted tree, each just under its
@@ -557,15 +568,25 @@ TEST(ValidationChildEveryBudget, IsAccepted) {
     files.emplace("templates/meter_w.yaml", written_meter("meter_w"));
     files.emplace("templates/meter_h.yaml", std::move(health));
     files.emplace("drivers/modbus/line1.yaml", channel(devices));
-    const Measured got = measure(
-        [&files](const fs::path& staging) {
-            write_tree(staging, files);
-            write_virtual_text(staging);
-        },
-        limits_from_environment());
-    record(got, WRITTEN);
-    EXPECT_TRUE(got.accepted) << got.first_error;
-    expect_within_limits(got);
+    // Three runs: the CPU limit is set from the slowest on ARM64, as one
+    // run's time varies by about 1.3x (the systems re-check, item 1).
+    constexpr int RUNS = 3;
+    const confchild::ChildLimits limits = limits_from_environment();
+    std::chrono::microseconds slowest{0};
+    for (int run = 0; run < RUNS; ++run) {
+        const Measured got = measure(
+            [&files](const fs::path& staging) {
+                write_tree(staging, files);
+                write_virtual_text(staging);
+            },
+            limits);
+        record(got, WRITTEN);
+        expect_accepted_within_margins(got, limits);
+        slowest = std::max(slowest, got.child_cpu);
+    }
+    ::testing::Test::RecordProperty(
+        "slowest_child_cpu_ms", std::to_string(slowest.count() / US_PER_MS));
+    std::cout << "slowest_child_cpu_ms " << slowest.count() / US_PER_MS << '\n';
 }
 
 }  // namespace
