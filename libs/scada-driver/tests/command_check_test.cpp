@@ -395,10 +395,10 @@ SingleWrite single_write(Rig& rig, bool state) {
 TEST(CommandCheck, Check4ASingleIsWrittenWithTheTargetsInvert) {
     Rig rig;
     rig.device.points[1].rules.invert = true;
-    const SingleWrite on = single_write(rig, true);
-    EXPECT_EQ(on.choice.list, OrderList::VALUE);
-    EXPECT_EQ(on.choice.pattern, 0U);
-    EXPECT_EQ(on.choice.width, 1U);
+    const SingleWrite closed = single_write(rig, true);
+    EXPECT_EQ(closed.choice.list, OrderList::VALUE);
+    EXPECT_EQ(closed.choice.pattern, 0U);
+    EXPECT_EQ(closed.choice.width, 1U);
     EXPECT_EQ(single_write(rig, false).choice.pattern, 1U);
     rig.device.points[1].rules.invert = false;
     EXPECT_EQ(single_write(rig, true).choice.pattern, 1U);
@@ -410,10 +410,10 @@ TEST(CommandCheck, Check4ASingleOnARegisterIsWrittenInItsWidth) {
     Rig rig;
     rig.device.points[1].rules.raw_kind = RawKind::UNSIGNED;
     rig.single.raw_width = 16;
-    const SingleWrite on = single_write(rig, true);
-    EXPECT_EQ(on.raw.width, 16U);
-    EXPECT_EQ(on.choice.pattern, 1U);
-    EXPECT_EQ(on.choice.width, 16U);
+    const SingleWrite closed = single_write(rig, true);
+    EXPECT_EQ(closed.raw.width, 16U);
+    EXPECT_EQ(closed.choice.pattern, 1U);
+    EXPECT_EQ(closed.choice.width, 16U);
 }
 
 TEST(CommandCheck, Check4OnOnlyRefusesOff) {
