@@ -811,6 +811,60 @@ std::optional<std::uint32_t> read_now_request(const ReadPlan& plan,
     return std::nullopt;
 }
 
+namespace {
+
+// Marks in `excluded` each request that follows a `chained` one in its own
+// group's list: a chain's last, as `in_chain` finds it.
+void mark_chains_last(const ReadPlan& plan, std::vector<bool>& excluded) {
+    const std::size_t count = plan.requests.size();
+    for (const std::vector<std::uint32_t>& list : plan.by_group) {
+        for (std::size_t at = 1; at < list.size(); ++at) {
+            if (list[at] < count && list[at - 1] < count &&
+                plan.requests[list[at - 1]].chained &&
+                plan.requests[list[at]].poll_group < plan.by_group.size() &&
+                &plan.by_group[plan.requests[list[at]].poll_group] == &list) {
+                excluded[list[at]] = true;
+            }
+        }
+    }
+}
+
+}  // namespace
+
+std::vector<std::uint32_t> read_now_requests(const ReadPlan& plan,
+                                             std::size_t points) {
+    const std::size_t count = plan.requests.size();
+    // Requests that are a split form of another, or part of a chain (as
+    // `in_chain` decides it, the request after a `chained` one in its
+    // group's list included), each marked once.
+    std::vector<bool> excluded(count, false);
+    for (std::size_t index = 0; index < count; ++index) {
+        const Request& request = plan.requests[index];
+        if (request.chain_member || request.chained) {
+            excluded[index] = true;
+        }
+        for (const std::uint32_t split : request.split) {
+            if (split < count) {
+                excluded[split] = true;
+            }
+        }
+    }
+    mark_chains_last(plan, excluded);
+    std::vector<std::uint32_t> first(points, NO_READ_NOW);
+    for (std::size_t index = 0; index < count; ++index) {
+        const Request& request = plan.requests[index];
+        if (request.side_effect || request.exclusive || excluded[index]) {
+            continue;
+        }
+        for (const std::uint32_t point : request.points) {
+            if (point < points && first[point] == NO_READ_NOW) {
+                first[point] = static_cast<std::uint32_t>(index);
+            }
+        }
+    }
+    return first;
+}
+
 Status plan_blocks(const std::vector<PlanPoint>& points, const ReadRules& rules,
                    std::uint32_t poll_groups, ReadPlan& out) {
     const std::vector<ReadRange> merged = merged_ranges(rules);

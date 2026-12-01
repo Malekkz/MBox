@@ -30,9 +30,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <optional>
 #include <span>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace scada::driver::detail {
@@ -413,6 +415,11 @@ private:
     ReadOnce once_;  // over the reads given
     ResultPort* results_;
     std::unordered_map<std::uint32_t, TargetRef> targets_;
+    // `read_now_requests` of each device a target names, built at the
+    // start by `add_target`.
+    std::map<std::pair<std::uint32_t, std::uint32_t>,
+             std::vector<std::uint32_t>>
+        read_now_tables_;
     // Per channel, per device: where its points and outputs start.
     std::vector<std::vector<std::size_t>> first_point_;
     std::vector<std::vector<std::size_t>> first_output_;
