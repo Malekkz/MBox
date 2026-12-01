@@ -11,7 +11,7 @@
 # The download is scada_download's, with retries from the release URL, and
 # FetchContent unpacks the downloaded file: a GitHub release asset can
 # answer a single attempt with an expired redirect (HTTP 618), which
-# failed whole CI jobs before any code built (D-205). The archive goes to
+# failed whole CI jobs before any code built (D-206). The archive goes to
 # <build>/_downloads, or to the directory the environment variable
 # SCADA_DOWNLOAD_DIR names: CI caches that directory between runs (#247),
 # and an archive already there with the hash is used without a download.
