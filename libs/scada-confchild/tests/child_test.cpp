@@ -245,9 +245,15 @@ TEST(Child, TheCpuLimitEndsAChildThatSpins) {
     ChildSpec spec = probe({"spin"});
     spec.limits.cpu_seconds = CPU_SECONDS;
     const ChildOutcome outcome = run(spec);
-    EXPECT_GE(outcome.cpu_time + MARGIN, std::chrono::seconds(CPU_SECONDS));
+    // How it ended, on any failure: a child that could not start (another
+    // process of the user at once, RLIMIT_NPROC 1) is not a CPU margin.
+    const std::string ended = describe(outcome, spec.limits) + " (step error " +
+                              std::to_string(outcome.error_number) + ")";
+    EXPECT_GE(outcome.cpu_time + MARGIN, std::chrono::seconds(CPU_SECONDS))
+        << ended;
     EXPECT_EQ(describe(outcome, spec.limits),
-              "it exceeded its CPU limit of 3 s");
+              "it exceeded its CPU limit of 3 s")
+        << ended;
     EXPECT_EQ(outcome.ending, Ending::SIGNALED);
     // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
     EXPECT_TRUE(outcome.code == SIGXCPU || outcome.code == SIGKILL)

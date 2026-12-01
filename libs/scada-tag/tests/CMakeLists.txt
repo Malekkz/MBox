@@ -41,7 +41,11 @@ target_include_directories(scada-tag-limits-test
 
 # A limit for a hung binary, not a bound: about 35 s unloaded, most of it
 # fixed waits of tests, and more under load (decision D-56).
-set_tests_properties(scada-tag-unit-test PROPERTIES TIMEOUT 120)
+# observe_as_nobody runs a process as nobody, as libscada-confchild's tests
+# run their children: with RLIMIT_NPROC 1 on those children, never at the
+# same time (the systems review of PR 250).
+set_tests_properties(scada-tag-unit-test PROPERTIES TIMEOUT 120
+  RESOURCE_LOCK scada-check-user)
 # The headers in src/ are private to the library.
 target_include_directories(scada-tag-unit-test
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")

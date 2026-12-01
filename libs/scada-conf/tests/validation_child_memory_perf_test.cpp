@@ -12,7 +12,9 @@
 #include "scada/common/fd.h"
 #include "scada/common/result.h"
 #include "scada/conf/diagnostic.h"
+#include "scada/conf/expression.h"
 #include "scada/conf/tag_set.h"
+#include "scada/conf/tree.h"
 #include "scada/conf/validation_child.h"
 #include "scada/confchild/child.h"
 #include "scada/test/temp_directory.h"
@@ -25,16 +27,19 @@
 #include <sys/resource.h>
 #include <sys/wait.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace scada::conf {
 namespace {
@@ -78,10 +83,10 @@ Files most_tags(std::size_t devices) {
     };
 }
 
-// The most text: the systems reviewer's tree of PR 250 (D-114's measure).
-// One device of `points` points, each with 36 invalid values and a `high`
-// alarm whose `suppress_when` is an expression of about 4,044 bytes.
-Files most_text(std::size_t points) {
+// The systems reviewer's template of PR 250 (D-114's measure): `points`
+// points, each with 36 invalid values and a `high` alarm whose
+// `suppress_when` is an expression of about 4,044 bytes.
+std::string text_meter(std::size_t points) {
     constexpr int FIRST_VALUE = 1000;
     constexpr int VALUES = 36;
     constexpr std::size_t EXPRESSION_BYTES = 4040;
@@ -95,31 +100,79 @@ Files most_text(std::size_t points) {
         expression +=
             (expression.empty() ? "" : " OR ") + std::string("(1 > 0)");
     }
+    return "template: meter_a\nprotocol: modbus\nrepeat:\n"
+           "  - for: { n: \"1.." +
+           std::to_string(points) +
+           "\" }\n"
+           "    points:\n"
+           "      - { name: \"a{n}\", invalid_values: " +
+           values +
+           ", address: { table: holding, register: \"n - 1\", type: "
+           "uint16 }, alarms: [ { type: high, limit: 5, suppress_when: \"" +
+           expression + "\", priority: high, area: ps1 } ] }\n";
+}
+
+// The most text: one device of text_meter(`points`).
+Files most_text(std::size_t points) {
     return {
         {"system.yaml",
          std::string(SYSTEM) + "limits: { max_tags: 1000000 }\n"},
         {"areas.yaml", "areas:\n  ps1: { description: Station }\n"},
-        {"templates/meter_a.yaml",
-         "template: meter_a\nprotocol: modbus\nrepeat:\n"
-         "  - for: { n: \"1.." +
-             std::to_string(points) +
-             "\" }\n"
-             "    points:\n"
-             "      - { name: \"a{n}\", invalid_values: " +
-             values +
-             ", address: { table: holding, register: \"n - 1\", type: "
-             "uint16 }, alarms: [ { type: high, limit: 5, suppress_when: \"" +
-             expression + "\", priority: high, area: ps1 } ] }\n"},
+        {"templates/meter_a.yaml", text_meter(points)},
         {"drivers/modbus/line1.yaml",
          channel("  - { name: ps1.m1, template: meter_a, unit_id: 1 }\n")},
     };
 }
 
+void write_file(const fs::path& full, std::string_view content) {
+    fs::create_directories(full.parent_path());
+    std::ofstream(full, std::ios::binary) << content;
+}
+
 void write_tree(const fs::path& root, const Files& files) {
     for (const auto& [path, content] : files) {
-        const fs::path full = root / path;
-        fs::create_directories(full.parent_path());
-        std::ofstream(full, std::ios::binary) << content;
+        write_file(root / path, content);
+    }
+}
+
+// Files of virtual tags, each just under MAX_FILE_BYTES, of expressions
+// just under MAX_EXPRESSION_BYTES, until `staging` holds just under
+// MAX_TREE_BYTES (1.3): the most text a tree carries. Written one file at
+// a time, so that root's peak does not hold the tree.
+void write_virtual_text(const fs::path& staging) {
+    constexpr std::string_view TERM = " OR (1 > 0)";
+    std::string expression = "(1 > 0)";
+    while (expression.size() + TERM.size() <= MAX_EXPRESSION_BYTES) {
+        expression += TERM;
+    }
+    std::uintmax_t used = 0;
+    for (const fs::directory_entry& entry :
+         fs::recursive_directory_iterator(staging)) {
+        if (entry.is_regular_file()) {
+            used += entry.file_size();
+        }
+    }
+    constexpr std::string_view HEAD = "tags:\n";
+    for (std::size_t file = 0; used + HEAD.size() < MAX_TREE_BYTES; ++file) {
+        const std::uintmax_t room =
+            std::min<std::uintmax_t>(MAX_FILE_BYTES, MAX_TREE_BYTES - used);
+        std::string text(HEAD);
+        for (std::size_t tag = 0;; ++tag) {
+            const std::string line = "  - { name: v" + std::to_string(file) +
+                                     ".t" + std::to_string(tag) +
+                                     ", type: virtual, expr: \"" + expression +
+                                     "\" }\n";
+            if (text.size() + line.size() > room) {
+                break;
+            }
+            text += line;
+        }
+        if (text.size() == HEAD.size()) {
+            break;
+        }
+        write_file(staging / "tags" / ("v" + std::to_string(file) + ".yaml"),
+                   text);
+        used += text.size();
     }
 }
 
@@ -132,8 +185,13 @@ struct Measured {
     std::int64_t root_peak_kib = -1;
 };
 
-// Runs the child on `files` with `limits`, as root's side runs it.
-Measured measure(const Files& files, const confchild::ChildLimits& limits) {
+// Writes a tree into the staging directory it is given.
+using TreeWriter = std::function<void(const fs::path&)>;
+
+// Runs the child on the tree `write` writes, with `limits`, as root's side
+// runs it.
+Measured measure(const TreeWriter& write,
+                 const confchild::ChildLimits& limits) {
     Measured out;
     std::optional<test::TempDirectory> temp =
         test::TempDirectory::create("scada-conf-validation-perf-");
@@ -147,7 +205,7 @@ Measured measure(const Files& files, const confchild::ChildLimits& limits) {
                               fs::perms::others_exec);
     fs::create_directories(base / "bin");
     fs::copy_file(executable(), base / "bin" / "scada-conf");
-    write_tree(base / "staging", files);
+    write(base / "staging");
     const fs::path version = base / "1.tmp";
     fs::create_directory(version);
     constexpr int FLAGS = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
@@ -195,6 +253,12 @@ Measured measure(const Files& files, const confchild::ChildLimits& limits) {
         }
     }
     return out;
+}
+
+Measured measure(const Files& files, const confchild::ChildLimits& limits) {
+    return measure(
+        [&files](const fs::path& staging) { write_tree(staging, files); },
+        limits);
 }
 
 // A data limit in MiB for a measurement by hand; the build's otherwise.
@@ -303,24 +367,33 @@ Files with_system(Files files) {
     return files;
 }
 
+// G1's template (D-114): a repeat over `values` values with a `when` of
+// additions just under 4,096 bytes; true for every value with `keeps_all`,
+// else for n = 1 only.
+std::string g1_meter(std::string_view name, std::size_t values,
+                     bool keeps_all) {
+    constexpr std::string_view TERM = " + 1";
+    constexpr std::size_t END_BYTES = 8;  // " < " and the sum
+    std::string when = "n";
+    std::size_t terms = 0;
+    while (when.size() + TERM.size() + END_BYTES <= MAX_EXPRESSION_BYTES) {
+        when += TERM;
+        ++terms;
+    }
+    when += keeps_all ? std::string(" > 0") : " < " + std::to_string(terms + 2);
+    return "template: " + std::string(name) +
+           "\nprotocol: modbus\nrepeat:\n  - for: { n: \"1.." +
+           std::to_string(values) + "\" }\n    when: \"" + when +
+           "\"\n    points:\n      - { name: \"p{n}\", address: { table: "
+           "holding, register: 1, type: uint16 } }\n";
+}
+
 // G1 (D-114): a `when` of 4,096 bytes of additions over 65,536 values, in
 // 30 instances: the expression budget runs out (CF-113).
 TEST(ValidationChildExpressionBudget, IsWithinTheLimits) {
     constexpr std::size_t VALUES = 65536;
     constexpr std::size_t INSTANCES = 30;
-    constexpr std::size_t WHEN_BYTES = 4096;
-    constexpr std::string_view TERM = " + 1";
-    constexpr std::string_view END = " > 0";
-    std::string when = "n";
-    while (when.size() + TERM.size() + END.size() <= WHEN_BYTES) {
-        when += TERM;
-    }
-    when += END;
-    const std::string meter =
-        "template: meter_a\nprotocol: modbus\nrepeat:\n  - for: { n: \"1.." +
-        std::to_string(VALUES) + "\" }\n    when: \"" + when +
-        "\"\n    points:\n      - { name: \"p{n}\", address: { table: "
-        "holding, register: 1, type: uint16 } }\n";
+    const std::string meter = g1_meter("meter_a", VALUES, true);
     const Measured got = measure(with_system({{"templates/meter_a.yaml", meter},
                                               {"drivers/modbus/line1.yaml",
                                                meter_instances(INSTANCES)}}),
@@ -329,18 +402,25 @@ TEST(ValidationChildExpressionBudget, IsWithinTheLimits) {
     expect_within_limits(got);
 }
 
-// The work of written points (D-114): 61 instances of a template of 65,536
-// written points that each keep one (`only`), just under the budget.
-TEST(ValidationChildWrittenPoints, IsWithinTheLimits) {
+// A template of 65,536 written points, `p0` and on.
+std::string written_meter(std::string_view name) {
     constexpr std::size_t POINTS = 65536;
-    constexpr std::size_t INSTANCES = 61;
-    std::string meter = "template: meter_a\nprotocol: modbus\npoints:\n";
+    std::string meter =
+        "template: " + std::string(name) + "\nprotocol: modbus\npoints:\n";
     for (std::size_t point = 0; point < POINTS; ++point) {
         meter +=
             "  - { name: p" + std::to_string(point) +
             ", address: { table: holding, register: " + std::to_string(point) +
             ", type: uint16 } }\n";
     }
+    return meter;
+}
+
+// The work of written points (D-114): 61 instances of a template of 65,536
+// written points that each keep one (`only`), just under the budget.
+TEST(ValidationChildWrittenPoints, IsWithinTheLimits) {
+    constexpr std::size_t INSTANCES = 61;
+    const std::string meter = written_meter("meter_a");
     const Measured got =
         measure(with_system({{"templates/meter_a.yaml", meter},
                              {"drivers/modbus/line1.yaml",
@@ -352,23 +432,29 @@ TEST(ValidationChildWrittenPoints, IsWithinTheLimits) {
 
 // The run-time patterns (D-117): 45,000 tags and 2,350 patterns that each
 // match every one of them, 9.93e9 of the 1e10 units.
-TEST(ValidationChildRunTimePatterns, IsWithinTheLimits) {
-    constexpr std::size_t TAGS = 45000;
-    constexpr std::size_t PATTERNS = 2350;
+// The run-time patterns' tags: `tags` internal tags `r.i0` and on, and
+// `patterns` virtual tags, the i-th reading `r.i` and i `*`.
+Files run_time_pattern_tags(std::size_t tags, std::size_t patterns) {
     std::string internal = "tags:\n";
-    for (std::size_t i = 0; i < TAGS; ++i) {
+    for (std::size_t i = 0; i < tags; ++i) {
         internal += "  - { name: r.i" + std::to_string(i) +
                     ", type: internal, value_type: int64 }\n";
     }
     std::string virtuals = "tags:\n";
-    for (std::size_t i = 1; i <= PATTERNS; ++i) {
+    for (std::size_t i = 1; i <= patterns; ++i) {
         virtuals += "  - { name: u.j" + std::to_string(i) +
                     R"x(, type: virtual, expr: "count_good(\"r.i)x" +
                     std::string(i, '*') + R"x(\")" })x" + "\n";
     }
-    const Measured got = measure(
-        with_system({{"tags/r.yaml", internal}, {"tags/u.yaml", virtuals}}),
-        limits_from_environment());
+    return {{"tags/r.yaml", internal}, {"tags/u.yaml", virtuals}};
+}
+
+TEST(ValidationChildRunTimePatterns, IsWithinTheLimits) {
+    constexpr std::size_t TAGS = 45000;
+    constexpr std::size_t PATTERNS = 2350;
+    const Measured got =
+        measure(with_system(run_time_pattern_tags(TAGS, PATTERNS)),
+                limits_from_environment());
     record(got, PATTERNS);
     expect_within_limits(got);
 }
@@ -396,6 +482,89 @@ TEST(ValidationChildHealthPatterns, IsWithinTheLimits) {
              {"drivers/modbus/line1.yaml", one_device()}}),
         limits_from_environment());
     record(got, RULES);
+    expect_within_limits(got);
+}
+
+// --- The most text, and every budget at once (the delta review of PR
+// 250, items 2 and 3) -------------------------------------------------------
+
+// The most text a tree that is accepted carries: the most of the reviewer's
+// points that drv-modbus's 64 MiB file holds (13,365 is CF-1016), and the
+// rest of the 256 MiB of the tree in virtual tags of expressions just under
+// 4,096 bytes, each file just under 8 MiB. Each virtual tag's expression is
+// parsed when it is needed and not held for the whole graph (D-205).
+TEST(ValidationChildMostAcceptedText, IsAccepted) {
+    constexpr std::size_t POINTS = 13340;
+    const Files files = most_text(POINTS);
+    const Measured got = measure(
+        [&files](const fs::path& staging) {
+            write_tree(staging, files);
+            write_virtual_text(staging);
+        },
+        limits_from_environment());
+    record(got, POINTS);
+    EXPECT_TRUE(got.accepted) << got.first_error;
+    expect_within_limits(got);
+}
+
+// The worst shape of every budget in one accepted tree, each just under its
+// edge given the others (found by trial; D-205):
+// - 12,200 of the reviewer's points: 12,300 pass drv-modbus's 64 MiB with
+//   the other devices' points;
+// - G1 in one instance over 60,000 values, kept for n = 1 only: 2,047
+//   nodes a value, 122.8 million of the 128 million evaluated nodes;
+// - 58 instances of 65,536 written points: 59 pass the 4,000,000 points
+//   and repeat values made;
+// - 29 health rules' patterns over 20,000 points: 30 pass the 1e9 units;
+// - 625 run-time patterns over 45,000 internal tags: 628 pass the 1e10
+//   units with the other tags of the tree;
+// - virtual tags of long expressions in the rest of the 256 MiB.
+// The `applies_to` patterns' worst shape cannot be in it: its patterns match
+// nothing, CF-311. Nor can the most tags: its 5 devices take most of the
+// 4,000,000 nodes of the expanded tree.
+TEST(ValidationChildEveryBudget, IsAccepted) {
+    constexpr std::size_t TEXT_POINTS = 12200;
+    constexpr std::size_t G1_VALUES = 60000;
+    constexpr std::size_t WRITTEN = 58;
+    constexpr std::size_t HEALTH_POINTS = 20000;
+    constexpr std::size_t HEALTH_RULES = 29;
+    constexpr std::size_t TAGS = 45000;
+    constexpr std::size_t PATTERNS = 625;
+    std::string health =
+        health_patterns_meter(HEALTH_POINTS, HEALTH_RULES, false);
+    constexpr std::string_view NAME = "template: meter_a";
+    health.replace(0, NAME.size(), "template: meter_h");
+    std::size_t unit = 1;
+    std::string devices;
+    const auto device = [&devices, &unit](std::string_view name,
+                                          std::string_view meter,
+                                          std::string_view more) {
+        devices += "  - { name: " + std::string(name) +
+                   ", template: " + std::string(meter) +
+                   ", unit_id: " + std::to_string(unit++) + std::string(more) +
+                   " }\n";
+    };
+    device("ps1.m1", "meter_a", "");
+    device("ps1.g1", "meter_g", "");
+    for (std::size_t i = 1; i <= WRITTEN; ++i) {
+        device("ps1.w" + std::to_string(i), "meter_w", ", only: [p0]");
+    }
+    device("ps1.h1", "meter_h", "");
+    Files files = with_system(run_time_pattern_tags(TAGS, PATTERNS));
+    files.emplace("templates/meter_a.yaml", text_meter(TEXT_POINTS));
+    files.emplace("templates/meter_g.yaml",
+                  g1_meter("meter_g", G1_VALUES, false));
+    files.emplace("templates/meter_w.yaml", written_meter("meter_w"));
+    files.emplace("templates/meter_h.yaml", std::move(health));
+    files.emplace("drivers/modbus/line1.yaml", channel(devices));
+    const Measured got = measure(
+        [&files](const fs::path& staging) {
+            write_tree(staging, files);
+            write_virtual_text(staging);
+        },
+        limits_from_environment());
+    record(got, WRITTEN);
+    EXPECT_TRUE(got.accepted) << got.first_error;
     expect_within_limits(got);
 }
 

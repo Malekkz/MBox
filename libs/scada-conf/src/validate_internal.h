@@ -16,6 +16,7 @@
 
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -40,6 +41,10 @@ struct StageSevenHooks {
     // stays empty.
     std::function<Status(const Validation&)> before_files;
     std::function<Status(ExpandedFile&&)> on_file;
+    // The limits of the second pass, if not `limits`: a test of the guard
+    // for a file that passed its limits in the first pass and not in the
+    // second, which the same input never gives.
+    std::optional<ExpandedFileLimits> second_pass_limits;
 };
 
 // Where stage 1 reads the tree: a path, or a directory descriptor that

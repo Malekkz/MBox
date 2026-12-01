@@ -26,4 +26,8 @@ add_dependencies(scada-confstore-lock-test scada-confstore-lock-holder)
 scada_add_test(scada-confstore-lock-root-test KIND integration
   SOURCES lock_root_test.cpp
   DEPENDS scada::confstore scada::test-support)
-set_tests_properties(scada-confstore-lock-root-test PROPERTIES LABELS root)
+# It runs a process as nobody: never at the same time as the tests whose
+# children run as nobody under RLIMIT_NPROC 1 (the systems review of
+# PR 250).
+set_tests_properties(scada-confstore-lock-root-test PROPERTIES LABELS root
+  RESOURCE_LOCK scada-check-user)

@@ -11,6 +11,7 @@
 #include "scada/common/status.h"
 #include "scada/conf/config_id.h"
 #include "scada/conf/diagnostic.h"
+#include "scada/conf/expanded_config.h"
 #include "scada/conf/names.h"
 #include "scada/conf/tag_set.h"
 #include "scada/conf/tag_set_names.h"
@@ -554,7 +555,8 @@ TEST_F(ValidationChild, ARefusalWithFilesIsCF1012) {
     EXPECT_EQ(
         could_not_run(Change{
             .arguments = {}, .stream = {}, .exit_status = 1, .errors = {}}),
-        "its stream carries files for a refused tree");
+        "its stream carries files for a refused tree; its standard error is "
+        "in the log");
 }
 
 // S2: the config_hash of the names file and of an expanded file.
@@ -692,6 +694,80 @@ TEST_F(ValidationChild, ATemporaryDirectoryIsPrivate) {
     EXPECT_EQ(mode, fs::perms::owner_all);
     EXPECT_EQ(validate_only(parent / "missing", inner).status().code(),
               StatusCode::IO_ERROR);
+}
+
+// The child with stage 7's limits given, on staging/: its exit and its
+// stream.
+struct ChildRunResult {
+    ChildExit ended;
+    std::string stream;
+};
+
+ChildRunResult run_child_mode(
+    const fs::path& staging, const ExpandedFileLimits& limits,
+    const std::optional<ExpandedFileLimits>& second_pass = std::nullopt) {
+    std::vector<std::string> arguments;
+    for (const auto& [user, uid] : unit_users()) {
+        arguments.push_back(user.substr(std::string_view("scada-").size()) +
+                            "=" + std::to_string(uid));
+    }
+    constexpr int FLAGS = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd tree(::open(staging.c_str(), FLAGS));
+    const Fd memory(::memfd_create("stream", MFD_CLOEXEC));
+    ChildRunResult out{
+        .ended = validation_child_main_with(arguments, tree.get(), memory.get(),
+                                            limits, second_pass),
+        .stream = {}};
+    ::lseek(memory.get(), 0, SEEK_SET);
+    std::string buffer(CHUNK, '\0');
+    for (ssize_t got = 0;
+         (got = ::read(memory.get(), buffer.data(), buffer.size())) > 0;) {
+        out.stream.append(buffer.data(), static_cast<std::size_t>(got));
+    }
+    return out;
+}
+
+// The review of PR 250's delta: a tree over stage 7's limits, through child
+// mode, is refused with CF-1016, streams no file and exits 1. A node limit
+// of 1 beside the byte limit tells the builder's early refusal (its scalars
+// alone pass the bytes, so nothing is copied) from the writer's, which
+// checks the nodes first.
+TEST_F(ValidationChild, AnOverLimitTreeInChildModeIsRefusedAndSendsNoFile) {
+    ExpandedFileLimits limits;
+    constexpr std::size_t FEW_BYTES = 16;
+    limits.bytes = FEW_BYTES;
+    limits.nodes = 1;
+    const ChildRunResult got = run_child_mode(staging(), limits);
+    EXPECT_EQ(got.ended.status, 1) << got.ended.message;
+    std::vector<std::string> kinds;
+    for (const Part& part : parts_of(got.stream)) {
+        kinds.push_back(part.kind);
+    }
+    EXPECT_EQ(kinds, std::vector<std::string>{"report"});
+    for (const std::string_view process : {"drv-modbus", "io"}) {
+        EXPECT_NE(got.stream.find("CF-1016\tsystem.yaml\t1\t1\tprocess " +
+                                  std::string(process) +
+                                  ": the expanded configuration has more "
+                                  "than 16 bytes, the limit is 16"),
+                  std::string::npos)
+            << process << "\n"
+            << got.stream;
+    }
+}
+
+// The guard of the second pass: a file that passed its limits in the first
+// pass and not in the second is the child's failure (exit 2), never a file
+// sent short.
+TEST_F(ValidationChild, AFileThatFailsOnlyTheSecondPassIsAFailure) {
+    ExpandedFileLimits tighter;
+    constexpr std::size_t FEW_BYTES = 16;
+    tighter.bytes = FEW_BYTES;
+    const ChildRunResult got =
+        run_child_mode(staging(), ExpandedFileLimits{}, tighter);
+    EXPECT_EQ(got.ended.status, 2);
+    EXPECT_EQ(got.ended.message,
+              "an expanded file passed its limits once only");
 }
 
 TEST_F(ValidationChild, AnArgumentOutsideItsFormEndsTheChildWithTwo) {

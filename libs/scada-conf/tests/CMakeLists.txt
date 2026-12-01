@@ -243,7 +243,8 @@ if(SCADA_SANITIZER STREQUAL "")
     ValidationChildOneDeviceMore ValidationChildMostText
     ValidationChildExpressionBudget ValidationChildWrittenPoints
     ValidationChildRunTimePatterns ValidationChildAppliesToPatterns
-    ValidationChildHealthPatterns)
+    ValidationChildHealthPatterns ValidationChildMostAcceptedText
+    ValidationChildEveryBudget)
   scada_add_test(scada-conf-validation-child-memory-perf-test KIND perf
     SOURCES validation_child_memory_perf_test.cpp
     DEPENDS scada::conf scada::test-support

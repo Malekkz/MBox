@@ -596,7 +596,8 @@ std::string end_problem(const ChildRun& run) {
     const ReceivedStream& received = run.receiver->received();
     if (ended.code == 1 && (received.has_ids || received.has_tag_set ||
                             received.has_names || !received.expanded.empty())) {
-        return "its stream carries files for a refused tree";
+        return "its stream carries files for a refused tree" +
+               std::string(SEE_LOG);
     }
     return {};
 }
@@ -657,6 +658,14 @@ std::vector<std::string> unit_processes() {
 
 ChildExit validation_child_main(std::span<const std::string> arguments,
                                 int tree_fd, int out_fd) {
+    return validation_child_main_with(arguments, tree_fd, out_fd,
+                                      ExpandedFileLimits{});
+}
+
+ChildExit validation_child_main_with(
+    std::span<const std::string> arguments, int tree_fd, int out_fd,
+    const ExpandedFileLimits& limits,
+    const std::optional<ExpandedFileLimits>& second_pass_limits) {
     try {
         std::optional<std::map<std::string, std::uint32_t, std::less<>>> users =
             users_of(arguments);
@@ -673,6 +682,8 @@ ChildExit validation_child_main(std::span<const std::string> arguments,
         std::string message;
         bool files_sent = false;
         StageSevenHooks stage7;
+        stage7.limits = limits;
+        stage7.second_pass_limits = second_pass_limits;
         stage7.before_files = [&](const Validation& accepted) {
             files_sent = true;
             return write_tag_set_parts(accepted, out_fd, message);

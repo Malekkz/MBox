@@ -285,8 +285,9 @@ Status stream_stage7_files(const TagNames& tags, const ExpandedTree& expanded,
             return config.status();
         }
         Diagnostics again;
-        Result<std::optional<std::string>> text =
-            write_expanded_file(config.value(), stage7.limits, checked, again);
+        Result<std::optional<std::string>> text = write_expanded_file(
+            config.value(), stage7.second_pass_limits.value_or(stage7.limits),
+            checked, again);
         if (!text.ok()) {
             return text.status();
         }

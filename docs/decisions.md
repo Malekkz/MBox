@@ -4458,7 +4458,7 @@ Decision:
   The review of PR 250 added:
   - **S1.** An error of root's own stage 1 refuses the tree, whatever the child says. An exit 0 then is CF-1012 `it accepted a tree whose stage 1 root refuses: {root's first error}`.
   - **S3.** Each expanded file's `files` table names only files root's stage 1 kept.
-  - **S4.** An exit 1 whose stream carries ids or file parts is CF-1012 `its stream carries files for a refused tree`, not a refusal.
+  - **S4.** An exit 1 whose stream carries ids or file parts is CF-1012 `its stream carries files for a refused tree; its standard error is in the log`, not a refusal (the delta review of PR 250, item 5: the child has started, so its standard error is kept, as for any other end of a child that started).
 - **CF-1012** (owner approved; contract 0.14). `validation could not run: {reason}` at `system.yaml` 1:1, alone in the report. `{reason}` is:
   - `describe()`'s words for how the child ended (exit 2 and any status but 0 and 1 included), followed by `; its standard error is in the log` once the child has started, as a check child's CF-1012 is (13.1). `ChildValidation::errors` carries that standard error, up to 64 KiB and made safe to log, for the caller to log;
   - `its output was refused: {why}`;
@@ -4476,8 +4476,8 @@ Decision:
   | Limit | Proposed | Basis |
   |---|---|---|
   | RLIMIT_DATA | 1,280 MiB | 1.33× the worst tree's need (897 to 960 MiB, the most text) |
-  | RLIMIT_CPU | 120 s | about 3× the sum of every budget's worst tree (38 s) on x86-64, for ARM64 and a combined tree |
-  | Wall clock | 300 s | 2.5× the CPU limit |
+  | RLIMIT_CPU | 120 s in the build until the ruling; to be proposed at 3× the ARM64 sum of the gate's trees | the systems reviewer's rule (delta review of PR 250) |
+  | Wall clock | 300 s in the build until the ruling; at least 2× the CPU limit | the same |
   | Open files | 16 | |
   | File size | 0 | |
 
@@ -4496,18 +4496,46 @@ Decision:
   | Run-time patterns (D-117): 45,000 tags, 2,350 patterns matching all | CF-113, pattern budget | 9.6 s | 9.6 s | 37 MiB | 23 MiB |
   | `applies_to` patterns (D-116) | CF-113, pattern budget | 1.1 s | 1.1 s | 83 MiB | 11 MiB |
   | Health rules' patterns (D-120, D-204) | CF-113, pattern budget | 1.4 s | 1.4 s | 86 MiB | 11 MiB |
+  | The most text accepted (below) | accepted | 50.1 s | 48.2 s | 650 MiB | 166 MiB |
+  | Every budget at once (below) | accepted | 71.2 s | 68.9 s | 707 MiB | 190 MiB |
 
   - **The data limits the two largest need.** The most tags: above 576 MiB, at most 640 MiB. The most text: above 896 MiB, at most 960 MiB; below that the child runs out of memory (exit 2, so CF-1012 instead of CF-1016).
   - **Before the fixes of this review**, the most-text tree peaked at 1.10 GiB and needed more than 1,152 MiB. Three changes brought it to 843 MiB:
     1. Stage 7 gives the child one file at a time.
     2. The writer of the expanded file reserves its limit and a margin, so the text no longer doubles past 64 MiB.
     3. The copy of the expanded tree for a process is measured first and its arrays reserved exactly, so they no longer double either. For this tree the copy is not made at all: its scalars hold more than 64 MiB of text, so the file certainly passes its limit (CF-1016) before anything is copied.
-  - **The combined tree is not measured.** One tree that met every budget at its edge would take about the sum of the budgets' CPU, 38 s here; the CPU limit covers that sum with room for ARM64. Its memory would not be more than the largest single tree plus what the stages keep. That is not "only the largest single one": the expanded tree and the tag names live from stage 4 to stage 7, and stage 5 keeps its bounded summaries (D-117) while stage 6 builds the tag set. The most-text tree already holds an expanded tree near its 256 MiB text limit, and the other trees' peaks are at most 214 MiB. The data limit's third to spare covers that sum; the measured trees do not prove it.
-  - **ARM64:** the figures come from the perf job of PR 250 (`ubuntu-24.04-arm`, perf preset, release flags) and are added here before the ruling.
+  - **The most text accepted** (the delta review of PR 250, item 2): the most of the reviewer's points that drv-modbus's 64 MiB holds, 13,340 (13,365 is CF-1016). The rest of the 256 MiB of the tree is virtual tags, each with an expression just under 4,096 bytes, in files just under 8 MiB (about 65,000 tags).
+  - **Stage 5 held every parsed expression of the graph** (found with that tree). The graph of virtual tags and interlocks (D-117) kept each vertex's parsed expression for the whole pass. A 4 KiB expression parses to about 180 KB: each node owns a string and a vector. A tree with 16,577 such tags peaked at 2,713 MiB in-process (x86-64, release), 87% of it in the expression parser (massif). A valid tree of 256 MiB would have needed several GiB, and the child would have ended at its data limit with CF-1012. Now the expression is parsed once to find its inputs and dropped, and parsed again in the order of the components, where typing and the export of inputs (D-125) share that one parse. The same 16,577 tags take 448 MiB, at the cost of about 2 s more CPU (10.8 s to 12.8 s). Without the change, the gate's most-text-accepted tree ends at 1,113 MiB with CF-1012 (exit 2).
+  - **Every budget at once** (item 3): one accepted tree, each budget just under its edge given the others, found by trial:
+    - 12,200 of the reviewer's points (12,300 pass drv-modbus's 64 MiB with the other devices' points);
+    - G1 in one instance over 60,000 values, kept for n = 1 only: 2,047 nodes a value, 122.8 million of the 128 million evaluated nodes;
+    - 58 instances of 65,536 written points, `only` one each (59 pass the 4,000,000 points and repeat values);
+    - 29 health rules' patterns over 20,000 points (30 pass the 1e9 units);
+    - 625 run-time patterns over 45,000 internal tags (628 pass the 1e10 units, with the other tags of the tree);
+    - virtual tags of long expressions in the rest of the 256 MiB.
+
+    What could not combine: the `applies_to` patterns' worst shape matches nothing, which is CF-311, so it cannot be in an accepted tree. The most tags cannot either: its 5 devices take most of the 4,000,000 nodes of the expanded tree, which the others need. The budgets share three limits: the 256 MiB of the tree, drv-modbus's 64 MiB file and the 4,000,000 points and repeat values. So each part is smaller than its tree alone.
+  - **CPU.** Most of these two trees' CPU is the expression lexer and parser: 65% of instructions in one file's run (callgrind), much of it in the reserved-word lookup. A faster parser is not part of this slice.
+  - **ARM64** (the perf job of PR 250 at `fed2e82`, `ubuntu-24.04-arm`, perf preset, release flags; child CPU, then child and root peaks):
+
+    | Tree | x86-64 CI | ARM64 CI | ARM64 peaks |
+    |---|---|---|---|
+    | The most tags | 4.2 s | 4.8 s | 499 + 247 MiB |
+    | One device more | 1.2 s | 1.3 s | 296 + 4 MiB |
+    | The most text (CF-1016) | 2.0 s | 2.1 s | 842 + 5 MiB |
+    | G1 | 4.1 s | 6.9 s | 132 + 5 MiB |
+    | Written points | 6.5 s | 6.9 s | 214 + 21 MiB |
+    | Run-time patterns | 8.4 s | 10.6 s | 36 + 23 MiB |
+    | `applies_to` patterns | 1.0 s | 1.0 s | 82 + 10 MiB |
+    | Health rules' patterns | 1.2 s | 1.2 s | 85 + 11 MiB |
+    | Sum | 28.6 s | 34.8 s | |
+
+    The CI runners take about 0.75× this container's time on x86-64, and ARM64 takes 1.0 to 1.7× x86-64. The two new trees' ARM64 figures come from the perf job of the push that adds them, and the CPU and wall limits are proposed from the sum then.
 - **The gate:** that perf test, on both architectures, requires:
   - each tree to give its own verdict within `validation_child_limits()`, never CF-1012;
   - the child's and root's peaks together to be at most 1 GiB for every tree;
-  - for the most tags, the child's CPU to be at most half its limit and the wall time at most a quarter of its limit.
+  - for the most tags, the child's CPU to be at most half its limit and the wall time at most a quarter of its limit;
+  - the most text accepted and every budget at once to be accepted.
 - **The sanitizer builds** (Q5). The child's code runs in-process there, through `validate_in_child_with`, whose runner calls `validation_child_main` on a memory file and hands its stream to root's sink in 16 KiB chunks. The real-child integration test and the perf test are built only without a sanitizer.
 
 Risk (decision 3, stated plainly, as the review of 102c-5 asked):
@@ -4538,7 +4566,7 @@ Tests:
   - each bound by one byte;
   - 31 breaks of the form refused, each with its reason, the order of an accepted tree (the report last) and of a refused one (the report alone) among them;
   - a file already there, and a link, are not written through.
-- `ValidationChild.*` (in-process, every build; 28 tests): an accepted tree, a refused tree, the spec root gives the child, a link at `staging/`, the stream's order (the files first, the report last), and each check of root's, by changing what the child sends:
+- `ValidationChild.*` (in-process, every build; 30 tests): an accepted tree, a refused tree, the spec root gives the child, a link at `staging/`, the stream's order (the files first, the report last), and each check of root's, by changing what the child sends:
   - a uid;
   - `config_id`, in the ids and in an expanded file;
   - `config_hash`, in the ids, in the names and in an expanded file (S2);
@@ -4556,7 +4584,8 @@ Tests:
   - an exit 1 whose stream carries files (S4);
   - exit 2 and 3, with the pointer to the log, and the child's standard error kept;
   - a stream cut short;
-  - a part refused.
+  - a part refused;
+  - child mode (`validation_child_main_with`, small limits): a tree over its limits is CF-1016 in a report alone, with no expanded part, and exit 1; a file that passes its limits in the first pass only is a failure, exit 2 (the delta review, item 1). Four changes each fail it: the refusal forced off, pass 1's CF-1016 dropped, the guard of the second pass skipped, and the builder's early end at its text limit removed.
 
   Each check of S1 to S4 and S2's three was disabled in turn, and its test failed.
 - A validation without a commit (item 6): accepted, refused, and with a failed child, the private directory is gone afterwards and nothing is written to the version's directory; the directory is mode 0700 while the child runs; a parent that does not exist is IO_ERROR.
@@ -4565,7 +4594,8 @@ Tests:
   - a child out of memory: a 7 MiB file under an 8 MiB data limit gives CF-1012;
   - the wall-clock limit.
 - `validation_stream_fuzz`: the receiver, cut at every chunk size, writes nothing but its own files. The names reader round-trips. 1.9 million runs in 3 minutes, clean; after the new order, 1.1 million runs in 1 minute, clean. A run removes its temporary directory at its end.
-- `ValidationChildMemory`: the eight trees of the table above, each in a process of its own.
+- `ValidationChildMemory`: the ten trees of the table above, each in a process of its own.
+- The tests that become nobody share the lock `scada-check-user`, so their processes do not count together against nobody's RLIMIT_NPROC: the validation child's, confchild's, the tag library's `observe_as_nobody` and confstore's lock test as root. Confchild's CPU-limit test prints `describe()` and the error number when it fails.
 
 Consequences:
 - 102d commits from the files in `<n>.tmp`, in place of the strings of `CommitRequest`.
