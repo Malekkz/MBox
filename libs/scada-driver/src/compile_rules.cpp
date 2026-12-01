@@ -820,9 +820,9 @@ private:
 }  // namespace
 
 // A point that is its own companion, or a ring of companions (A takes its
-// exponent from B, B its quality from A): refused at the first point of
-// the ring met, in the order of the file. Sample processing needs each
-// companion's value before the point's.
+// exponent from B, B its quality from A): refused at a point of the ring,
+// the first the walk meets twice, in the order of the file. Sample processing
+// needs each companion's value before the point's.
 void check_companion_rings(Reader& reader, std::span<const NodeId> nodes,
                            const CompiledDevice& device) {
     enum class Mark : std::uint8_t { NEW, OPEN, DONE };
@@ -849,11 +849,13 @@ void check_companion_rings(Reader& reader, std::span<const NodeId> nodes,
                 continue;
             }
             if (marks[target] == Mark::OPEN) {
-                reader.refuse(FRAMEWORK_REFUSAL_VALUE, nodes[start],
-                              "point " + device.points[start].name +
-                                  ": its companions form a ring with "
-                                  "point " +
-                                  device.points[target].name);
+                // `target` is open, so it is on the walk's path and in the
+                // ring (A -> B -> C -> B is refused at B, not at A).
+                const std::size_t member =
+                    target < nodes.size() ? target : start;
+                reader.refuse(FRAMEWORK_REFUSAL_VALUE, nodes[member],
+                              "point " + device.points[member].name +
+                                  ": its companions form a ring");
                 return;
             }
             marks[target] = Mark::OPEN;

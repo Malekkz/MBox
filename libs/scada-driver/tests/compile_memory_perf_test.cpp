@@ -1,14 +1,15 @@
-// The memory of the load and compile of a large valid tree (the lead's
-// ruling for #104, D-185): five devices of 65,536 points each (CS 1.3, the
-// most points of one template, CF-414), 327,680 points within the 4,000,000
-// nodes of a tree. A driver's check mode holds them under its RLIMIT_DATA
-// of 512 MiB (CS 13.1). In a child process under that limit, the expanded
-// file is made in memory, loaded, its text freed, and compiled with the
-// test protocol, as the driver does at start; the child reports VmPeak,
-// VmHWM and VmData from /proc/self/status. A regression above 480 MiB
-// fails the run. 327,680 points is an interim target (D-185): the worst
-// valid file is the 64 MiB one, about 430,000 points; a PR before the
-// outputs (8a-2c) retargets this test to it.
+// The memory of the load and compile of the worst valid file (the lead's
+// ruling for #104, D-185): the largest expanded file CF-1016 lets through.
+// Templates make its 64 MiB bound reachable before its 8,000,000 nodes
+// (CS 13.3), so the file is filled with the smallest points to just below
+// 64 MiB, in devices of 65,536 points (the most of one template, CF-414).
+// A driver's check mode holds it under its RLIMIT_DATA of 512 MiB (CS
+// 13.1). In a child process under that limit, the file is made in memory,
+// loaded, its text freed, and compiled with the test protocol, which frees
+// the loaded file before it plans, as the driver does at start; the child
+// reports VmPeak, VmHWM and VmData from /proc/self/status. A peak above
+// 480 MiB fails the run; the rest of 512 MiB is the margin, and the room
+// below 480 MiB is the budget of the outputs (8a-2c) and the check mode.
 // A performance test, with release flags; not built under the sanitizers.
 
 #include "scada/common/result.h"
@@ -32,6 +33,7 @@
 #include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <new>
 #include <sstream>
 #include <string>
@@ -42,16 +44,18 @@ namespace scada::driver {
 namespace {
 
 constexpr unsigned MIB_BITS = 20;
-constexpr std::size_t DEVICES = 5;
 constexpr std::size_t POINTS_PER_DEVICE = 65'536;
+// Room left in the file for its header, the last point and the closing
+// brackets: more than they take.
+constexpr std::size_t ROOM = 2048;
+// At least this many points fit (about 430,000).
+constexpr std::int64_t AT_LEAST_POINTS = 420'000;
 constexpr std::size_t DATA_LIMIT = std::size_t{512} << MIB_BITS;
 // What the run may use at its peak, in KiB.
 constexpr std::int64_t PEAK_LIMIT_KIB = std::int64_t{480} << 10U;
 constexpr std::size_t HEX_ID_DIGITS = 64;
 constexpr std::size_t READ_BLOCK = 256;
 constexpr int DEVICE_UNIT_BASE = 1;
-// The file is about 47 MiB.
-constexpr std::size_t FILE_RESERVE = std::size_t{48} << MIB_BITS;
 
 // A field of /proc/self/status in KiB, or -1.
 std::int64_t status_kib(std::string_view field) {
@@ -90,10 +94,9 @@ public:
         begin('m');
         entries_ += entries;
     }
-    void begin_sequence(std::size_t items) {
-        begin('s');
-        items_ += items;
-    }
+    void begin_sequence() { begin('s'); }
+    // The items of a sequence, counted once it is complete.
+    void add_items(std::size_t items) { items_ += items; }
     void end() {
         out_ += ']';
         first_ = false;
@@ -149,14 +152,36 @@ void point(Root& root, std::size_t index) {
     root.end();
 }
 
-// The worst valid tree's expanded file for `drv-modbus`: one channel, five
-// devices, each of 65,536 points on registers 0 to 65,535.
+// One device of up to 65,536 points on registers 0 up, as many as fit
+// below `limit` bytes of root text. Returns its points.
+std::size_t device(Root& root, std::size_t number, std::size_t limit) {
+    root.begin_map(3);
+    root.key("name");
+    root.scalar('s', "d" + std::to_string(number));
+    root.key("unit_id");
+    root.scalar('i', std::to_string(DEVICE_UNIT_BASE + number));
+    root.key("points");
+    root.begin_sequence();
+    std::size_t points = 0;
+    while (points < POINTS_PER_DEVICE && root.text().size() < limit) {
+        point(root, points);
+        ++points;
+    }
+    root.add_items(points);
+    root.end();
+    root.end();
+    return points;
+}
+
+// The worst valid file for `drv-modbus`: one channel with as many devices
+// of the smallest points as fit below 64 MiB (EXPANDED_MAX_BYTES).
 std::string worst_file() {
     Root root;
-    root.text().reserve(FILE_RESERVE);
+    root.text().reserve(conf::EXPANDED_MAX_BYTES);
     root.begin_map(1);
     root.key("channels");
-    root.begin_sequence(1);
+    root.begin_sequence();
+    root.add_items(1);
     root.begin_map(4);
     root.key("protocol");
     root.scalar('s', "modbus");
@@ -170,21 +195,14 @@ std::string worst_file() {
     root.scalar('s', "tcp");
     root.end();
     root.key("devices");
-    root.begin_sequence(DEVICES);
-    for (std::size_t device = 0; device < DEVICES; ++device) {
-        root.begin_map(3);
-        root.key("name");
-        root.scalar('s', "d" + std::to_string(device));
-        root.key("unit_id");
-        root.scalar('i', std::to_string(DEVICE_UNIT_BASE + device));
-        root.key("points");
-        root.begin_sequence(POINTS_PER_DEVICE);
-        for (std::size_t index = 0; index < POINTS_PER_DEVICE; ++index) {
-            point(root, index);
-        }
-        root.end();
-        root.end();
+    root.begin_sequence();
+    const std::size_t limit = conf::EXPANDED_MAX_BYTES - ROOM;
+    std::size_t devices = 0;
+    while (root.text().size() < limit) {
+        device(root, devices, limit);
+        ++devices;
     }
+    root.add_items(devices);
     root.end();
     root.end();
     root.end();
@@ -243,12 +261,15 @@ Measured load_and_compile() {
         measured.nodes =
             static_cast<std::int64_t>(loaded.value().tree.document.size());
         measured.data_after_load_kib = status_kib("VmData");
+        auto file =
+            std::make_unique<conf::ExpandedConfig>(std::move(loaded.value()));
         const test::TestProtocol protocol;
         CompiledConfig compiled;
         conf::Diagnostics errors;
         start = std::chrono::steady_clock::now();
-        const Status status = compile_config(
-            CompileSource{.file = &loaded.value()}, protocol, compiled, errors);
+        // The compile frees the file before it plans (D-185).
+        const Status status =
+            compile_config(std::move(file), {}, protocol, compiled, errors);
         measured.compile_ms = milliseconds_since(start);
         if (!status.ok()) {
             std::cerr << "compile: " << status.message() << "\n";
@@ -348,13 +369,16 @@ void report(const Measured& measured) {
               << " ms\n";
 }
 
-TEST(CompileMemory, FiveFullTemplatesFitTheCheckModesLimit) {
+TEST(CompileMemory, TheWorstValidFileFitsTheCheckModesLimit) {
     const Measured measured = measure_in_child(DATA_LIMIT);
     report(measured);
     ASSERT_EQ(measured.done, 1) << "the load and compile did not finish "
                                    "under RLIMIT_DATA of 512 MiB";
-    EXPECT_EQ(measured.points,
-              static_cast<std::int64_t>(DEVICES * POINTS_PER_DEVICE));
+    EXPECT_LE(measured.bytes,
+              static_cast<std::int64_t>(conf::EXPANDED_MAX_BYTES));
+    EXPECT_GT(measured.bytes,
+              static_cast<std::int64_t>(conf::EXPANDED_MAX_BYTES - ROOM));
+    EXPECT_GE(measured.points, AT_LEAST_POINTS);
     EXPECT_LE(measured.peak_kib, PEAK_LIMIT_KIB);
 }
 
