@@ -752,8 +752,9 @@ TEST(Child, ASpecOutsideItsRangesIsRefused) {
     oom_low.oom_score_adj = -1;
     EXPECT_EQ(run_child(oom_low, test_target()).status().code(),
               StatusCode::INVALID_ARGUMENT);
+    constexpr int PAST_HIGHEST = 1001;
     ChildSpec oom_high = probe({"report"});
-    oom_high.oom_score_adj = 1001;
+    oom_high.oom_score_adj = PAST_HIGHEST;
     EXPECT_EQ(run_child(oom_high, test_target()).status().code(),
               StatusCode::INVALID_ARGUMENT);
     ChildSpec negative_wait = probe({"report"});

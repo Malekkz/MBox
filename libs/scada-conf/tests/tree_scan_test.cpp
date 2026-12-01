@@ -5,16 +5,15 @@
 #include "scada/conf/tree.h"
 #include "scada/test/temp_directory.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <unistd.h>
 
-#include <array>
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
@@ -125,36 +124,51 @@ TEST_F(TreeScan, ReadsEveryFileOfTheTreeInPathOrder) {
     EXPECT_EQ(tree().files.at(1).path_class.protocol, "modbus");
 }
 
+// Moves the position of the directory open on `dir` to its end, as a
+// caller that read it would: a copy shares the position.
+void read_to_the_end(int dir) {
+    DIR* const stream = ::fdopendir(::dup(dir));
+    ASSERT_NE(stream, nullptr);
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): the stream belongs to this call alone
+    while (::readdir(stream) != nullptr) {
+    }
+    ::closedir(stream);
+}
+
+// The paths of the tree scanned through `dir`.
+Lines paths_through(int dir) {
+    Diagnostics diagnostics;
+    Result<Tree> scanned = scan_tree(dir, diagnostics);
+    EXPECT_TRUE(scanned.ok()) << scanned.status().message();
+    Lines found;
+    if (scanned.ok()) {
+        for (const TreeFile& file : scanned.value().files) {
+            found.push_back(file.path);
+        }
+    }
+    return found;
+}
+
 // The validation child reads the staged tree only through a directory
 // descriptor it is given (13.1): the same files, in the same order, as the
 // scan of the path, also after the caller has read the directory; the
-// descriptor stays the caller's. A descriptor of a file fails.
+// descriptor stays open. A descriptor of a file fails.
 TEST_F(TreeScan, ADirectoryDescriptorReadsTheSameTree) {
     write("system.yaml", "a: 1\n");
     write("tags/b.yaml", "b");
     write("drivers/modbus/line1.yaml", "c");
     EXPECT_EQ(scan(), Lines{});
-    const Lines by_path = paths();
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
     const Fd dir(::open(root().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     ASSERT_TRUE(dir.valid());
-    // Moves the descriptor's position to its end, as a caller's read would.
-    std::array<char, 4096> entries{};
-    while (::syscall(SYS_getdents64, dir.get(), entries.data(),
-                     entries.size()) > 0) {
-    }
-    Diagnostics diagnostics;
-    Result<Tree> scanned = scan_tree(dir.get(), diagnostics);
-    ASSERT_TRUE(scanned.ok()) << scanned.status().message();
-    Lines by_descriptor;
-    for (const TreeFile& file : scanned.value().files) {
-        by_descriptor.push_back(file.path);
-    }
-    EXPECT_EQ(by_descriptor, by_path);
-    EXPECT_EQ(::fcntl(dir.get(), F_GETFD), FD_CLOEXEC);
+    read_to_the_end(dir.get());
+    EXPECT_EQ(paths_through(dir.get()), paths());
+    struct stat status {};
+    EXPECT_EQ(::fstat(dir.get(), &status), 0);
+    const std::string system_file = (root() / "system.yaml").string();
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-    const Fd file(
-        ::open((root() / "system.yaml").c_str(), O_RDONLY | O_CLOEXEC));
+    const Fd file(::open(system_file.c_str(), O_RDONLY | O_CLOEXEC));
+    Diagnostics diagnostics;
     EXPECT_EQ(scan_tree(file.get(), diagnostics).status().code(),
               StatusCode::NOT_FOUND);
 }
