@@ -931,7 +931,11 @@ public:
     // health rule never applies to a health point, its own or another's
     // (the lead's ruling on #242): its own would be its own companion and
     // hold itself BAD, and the ring check would refuse what validation
-    // accepts.
+    // accepts. Each rule's `applies_to` is first resolved and counted as
+    // validation resolves it (D-204, #136): past MAX_HEALTH_RULES_PER_POINT
+    // rules on one point the device is refused (CF-617) before any rule is
+    // placed, so the rules a point holds, and the work to place them, are
+    // bounded as validation bounds them.
     void health(std::size_t file_points) {
         const std::span<const NodeId> health_rules = list_of("health");
         if (health_rules.empty()) {
@@ -940,40 +944,15 @@ public:
         const std::vector<bool> health_points =
             health_points_of(health_rules, file_points);
         sort_names(file_points);
-        std::vector<bool> targets;
-        for (const NodeId item : health_rules) {
-            const std::optional<NodeId> named = reader_->child(item, "point");
-            const std::optional<std::uint32_t> index =
-                named ? point_index(*named) : std::nullopt;
-            if (!index) {
-                if (!named) {
-                    reader_->refuse(FRAMEWORK_REFUSAL_MISSING, item,
-                                    "a health rule names no point");
-                }
-                continue;
-            }
-            const std::uint32_t health_point = *index;
-            HealthRule rule;
-            rule.comm_fail = reader_->boolean(item, "comm_fail", false);
-            if (!good_when(item, rule)) {
-                continue;
-            }
-            if (!applies_to(item, file_points, targets)) {
-                continue;
-            }
-            for (std::size_t target = 0; target < file_points; ++target) {
-                if (!targets[target] || health_points[target]) {
-                    continue;
-                }
-                PointRules& rules = device_->points[target].rules;
-                const std::optional<std::uint8_t> companion =
-                    slot(item, rules, health_point);
-                if (!companion) {
-                    break;
-                }
-                HealthRule placed = rule;
-                placed.companion = *companion;
-                rules.health.push_back(std::move(placed));
+        const std::optional<std::vector<std::optional<RuleScope>>> scopes =
+            resolve_all(health_rules);
+        if (!scopes) {
+            return;
+        }
+        for (std::size_t number = 0; number < health_rules.size(); ++number) {
+            const std::optional<RuleScope>& scope = (*scopes)[number];
+            if (scope) {
+                place_rule(health_rules[number], *scope, health_points);
             }
         }
     }
@@ -997,13 +976,23 @@ private:
         return marked;
     }
 
-    // The file's point names in validation's order (by name), for CF-644.
+    // The file's point names in validation's order (by name), and each
+    // point's place in it.
     void sort_names(std::size_t file_points) {
-        by_name_.clear();
+        std::vector<std::uint32_t> order(file_points);
         for (std::size_t index = 0; index < file_points; ++index) {
-            by_name_.emplace_back(device_->points[index].name);
+            order[index] = static_cast<std::uint32_t>(index);
         }
-        std::ranges::sort(by_name_);
+        std::ranges::sort(order, std::less<>{}, [this](std::uint32_t index) {
+            return std::string_view(device_->points[index].name);
+        });
+        by_name_.clear();
+        point_at_ = order;
+        place_of_.assign(file_points, 0);
+        for (std::size_t place = 0; place < order.size(); ++place) {
+            by_name_.emplace_back(device_->points[order[place]].name);
+            place_of_[order[place]] = place;
+        }
     }
 
     // The items of the device's list at `key`; a key in another form is
@@ -1150,90 +1139,216 @@ private:
         return true;
     }
 
+    // The points of one health rule (4.9), as validation resolves them
+    // (D-204): `all`, or the places in `by_name_` of the points it names,
+    // each once.
+    struct RuleScope {
+        bool all = false;
+        std::vector<std::size_t> places;
+    };
+
+    // Resolves and counts each rule's points, as validation does (D-204):
+    // `all` once per rule beside a count per point, so that it costs O(1).
+    // Past MAX_HEALTH_RULES_PER_POINT rules on one point, CF-617 at the
+    // `applies_to` of the rule one too many, for the first such point by
+    // name, and nothing is placed. A rule refused otherwise has no scope.
+    std::optional<std::vector<std::optional<RuleScope>>> resolve_all(
+        std::span<const NodeId> rules) {
+        std::vector<std::size_t> named(by_name_.size(), 0);
+        std::vector<std::size_t> last_rule(by_name_.size(), 0);
+        std::size_t all_rules = 0;
+        std::size_t most_named = 0;
+        std::vector<std::optional<RuleScope>> scopes;
+        scopes.reserve(rules.size());
+        for (std::size_t number = 1; number <= rules.size(); ++number) {
+            const NodeId item = rules[number - 1];
+            std::optional<RuleScope> scope = resolve(item, number, last_rule);
+            if (scope) {
+                if (scope->all) {
+                    ++all_rules;
+                }
+                for (const std::size_t place : scope->places) {
+                    most_named = std::max(most_named, ++named[place]);
+                }
+                if (all_rules + most_named > conf::MAX_HEALTH_RULES_PER_POINT) {
+                    too_many_rules(item, named, all_rules);
+                    return std::nullopt;
+                }
+            }
+            scopes.push_back(std::move(scope));
+        }
+        return scopes;
+    }
+
+    // CF-617 at the rule's `applies_to`, naming the first point by name
+    // that more than MAX_HEALTH_RULES_PER_POINT rules apply to.
+    void too_many_rules(NodeId item, std::span<const std::size_t> named,
+                        std::size_t all_rules) {
+        const NodeId at = reader_->child(item, "applies_to").value_or(item);
+        for (std::size_t place = 0; place < named.size(); ++place) {
+            if (all_rules + named[place] > conf::MAX_HEALTH_RULES_PER_POINT) {
+                reader_->refuse(
+                    FRAMEWORK_REFUSAL_VALUE, at,
+                    "point \"" + std::string(by_name_[place]) +
+                        "\": more than " +
+                        std::to_string(conf::MAX_HEALTH_RULES_PER_POINT) +
+                        " health rules apply to it (CF-617)");
+                return;
+            }
+        }
+    }
+
     // `applies_to` (4.9), required: `all`, or point names and name
-    // patterns (2.5: `*` within one segment), each resolved as validation
-    // resolves it. `targets` marks the file's points it names.
-    bool applies_to(NodeId item, std::size_t file_points,
-                    std::vector<bool>& targets) {
+    // patterns (2.5), resolved as validation resolves them (D-204): a name
+    // is one look-up; a pattern is matched once per device, against the
+    // names with its literal prefix (`match_sorted_names`), within the
+    // compile's budget of matching work (D-120: past it, CF-113 once); a
+    // pattern given again, in this rule or another, is the memo's, and
+    // none is matched once the rule has every point. `last_rule` holds, for
+    // each place, the number of the last rule that took it.
+    std::optional<RuleScope> resolve(NodeId item, std::size_t number,
+                                     std::vector<std::size_t>& last_rule) {
         const std::optional<NodeId> node = reader_->child(item, "applies_to");
         if (!node) {
             reader_->refuse(FRAMEWORK_REFUSAL_MISSING, item,
                             "a health rule has no applies_to");
-            return false;
+            return std::nullopt;
         }
-        targets.assign(file_points, false);
+        RuleScope scope;
         const NodeKind kind = document().kind(*node);
         if (kind == NodeKind::SCALAR && document().text(*node) == "all") {
-            targets.assign(file_points, true);
-            return true;
+            scope.all = true;
+            return scope;
         }
         if (kind != NodeKind::SEQUENCE) {
             reader_->refuse(FRAMEWORK_REFUSAL_VALUE, *node,
                             "`applies_to` is `all` or a list of names");
-            return false;
+            return std::nullopt;
         }
+        const auto take = [&](std::size_t place) {
+            if (last_rule[place] != number) {
+                last_rule[place] = number;
+                scope.places.push_back(place);
+            }
+        };
         for (const NodeId entry : document().items(*node)) {
             if (document().kind(entry) != NodeKind::SCALAR) {
                 reader_->refuse(FRAMEWORK_REFUSAL_VALUE, entry,
                                 "an `applies_to` entry is not a name");
-                return false;
+                return std::nullopt;
             }
             const std::string_view text = document().text(entry);
-            if (conf::is_name_pattern(text)) {
-                if (!matches(entry, text, targets)) {
-                    return false;
+            if (!conf::is_name_pattern(text)) {
+                const std::optional<std::uint32_t> index = point_index(entry);
+                if (!index) {
+                    return std::nullopt;
+                }
+                if (*index < place_of_.size()) {
+                    take(place_of_[*index]);
                 }
                 continue;
             }
-            const std::optional<std::uint32_t> index = point_index(entry);
-            if (!index) {
-                return false;
+            if (scope.places.size() == by_name_.size()) {
+                continue;  // nothing left to add
             }
-            if (*index < file_points) {
-                targets[*index] = true;
+            const std::vector<std::size_t>* matched = match(entry, text);
+            if (matched == nullptr) {
+                return std::nullopt;
+            }
+            for (const std::size_t place : *matched) {
+                take(place);
             }
         }
-        return true;
+        return scope;
     }
 
-    // Marks the file's points that `pattern` matches. One that matches none
-    // is refused (CF-311 at validation): the names are walked in
-    // validation's order, by name, to the first match, so this check does
-    // validation's own work and never refuses a tree it accepts. The
-    // marking of one compile is bounded as validation bounds its matching
-    // (D-120): past the budget, CF-113 once. That budget can refuse a tree
-    // validation accepts (D-185; the question on #104).
-    bool matches(NodeId entry, std::string_view pattern,
-                 std::vector<bool>& targets) {
-        if (std::ranges::none_of(by_name_, [pattern](std::string_view name) {
-                return conf::matches_name_pattern(pattern, name);
-            })) {
+    // The places `pattern` matches, matched once per device (`matched_`).
+    // None when it matches no point (CF-311 at validation; here refused
+    // again) or the budget runs out first (CF-113 once).
+    const std::vector<std::size_t>* match(NodeId entry,
+                                          std::string_view pattern) {
+        const auto known = matched_.find(pattern);
+        if (known != matched_.end()) {
+            return &known->second;
+        }
+        if (context_->over_budget) {
+            return nullptr;
+        }
+        std::optional<std::vector<std::size_t>> found =
+            conf::match_sorted_names(pattern, by_name_, context_->pattern_work,
+                                     context_->max_pattern_work);
+        if (!found) {
+            context_->over_budget = true;
+            reader_->refuse(
+                CF_SIZE_LIMIT, entry,
+                "the pattern matching of health rules exceeds its limit of " +
+                    std::to_string(context_->max_pattern_work) + " units");
+            return nullptr;
+        }
+        if (found->empty()) {
             reader_->refuse(
                 FRAMEWORK_REFUSAL_TARGET, entry,
                 "pattern \"" + std::string(pattern) + "\" matches no point");
-            return false;
+            return nullptr;
         }
-        if (context_->over_budget) {
-            return false;
+        return &matched_.emplace(pattern, *std::move(found)).first->second;
+    }
+
+    // Places health rule `item` on each point of `scope` that is no health
+    // point, with the health point a companion.
+    void place_rule(NodeId item, const RuleScope& scope,
+                    const std::vector<bool>& health_points) {
+        const std::optional<NodeId> named = reader_->child(item, "point");
+        const std::optional<std::uint32_t> index =
+            named ? point_index(*named) : std::nullopt;
+        if (!index) {
+            if (!named) {
+                reader_->refuse(FRAMEWORK_REFUSAL_MISSING, item,
+                                "a health rule names no point");
+            }
+            return;
         }
-        for (std::size_t target = 0; target < targets.size(); ++target) {
-            if (context_->pattern_work >= context_->max_pattern_work) {
-                context_->over_budget = true;
-                reader_->refuse(
-                    CF_SIZE_LIMIT, entry,
-                    "the pattern matching of health rules exceeds its "
-                    "limit of " +
-                        std::to_string(context_->max_pattern_work) + " units");
+        HealthRule rule;
+        rule.comm_fail = reader_->boolean(item, "comm_fail", false);
+        if (!good_when(item, rule)) {
+            return;
+        }
+        const auto place_on = [&](std::uint32_t target) {
+            if (health_points[target]) {
+                return true;
+            }
+            PointRules& rules = device_->points[target].rules;
+            const std::optional<std::uint8_t> companion =
+                slot(item, rules, *index);
+            if (!companion) {
                 return false;
             }
-            std::uint64_t steps = 0;
-            if (conf::matches_name_pattern(
-                    pattern, device_->points[target].name, steps)) {
-                targets[target] = true;
+            HealthRule placed = rule;
+            placed.companion = *companion;
+            rules.health.push_back(std::move(placed));
+            return true;
+        };
+        if (scope.all) {
+            for (std::uint32_t target = 0; target < point_at_.size();
+                 ++target) {
+                if (!place_on(target)) {
+                    return;
+                }
             }
-            context_->pattern_work += conf::RUN_TIME_NAME_WORK + steps;
+            return;
         }
-        return true;
+        // In the order of the file, as before.
+        std::vector<std::uint32_t> targets;
+        targets.reserve(scope.places.size());
+        for (const std::size_t place : scope.places) {
+            targets.push_back(point_at_[place]);
+        }
+        std::ranges::sort(targets);
+        for (const std::uint32_t target : targets) {
+            if (!place_on(target)) {
+                return;
+            }
+        }
     }
 
     static std::optional<tag::TagType> value_type_of(std::string_view text) {
@@ -1260,8 +1375,14 @@ private:
     CompiledDevice* device_;
     RulesContext* context_;
     Names names_;
-    // The file's point names in validation's order, for CF-644.
+    // The file's point names in validation's order (by name), the point at
+    // each place, and each point's place.
     std::vector<std::string_view> by_name_;
+    std::vector<std::uint32_t> point_at_;
+    std::vector<std::size_t> place_of_;
+    // The places each pattern of the device's health rules matches (D-204):
+    // one compiler per device, so the memo is the device's.
+    std::map<std::string_view, std::vector<std::size_t>, std::less<>> matched_;
     DeviceTimeRule device_time_{};
 };
 

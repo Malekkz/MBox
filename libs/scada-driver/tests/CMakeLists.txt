@@ -1,5 +1,6 @@
 scada_add_test(scada-driver-unit-test KIND unit
   SOURCES
+    compile_health_limit_test.cpp
     compile_keys_test.cpp
     compile_outputs_test.cpp
     compile_rules_test.cpp

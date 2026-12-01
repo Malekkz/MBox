@@ -4011,6 +4011,24 @@ Consequences (8a-2c-2):
 - The committee on PR 246: `FailSafeKeysTheContractRefusesAreRefusedAgain` gains `refresh` with `sbo` and on an `nvm` target; `ARawValueTakesTheWriteTypesWidth` (a `{ raw }` safe and release value on a register read as uint16 and written as uint32; the test protocol now compiles `write.type`, CS A.5); each fails with its check removed (A15 included).
 - Mutants: 23 of the fail-safe compile, 6 of R-22, 6 of `fixed_order` and `has_list`, and 3 of `survives_scaling` against the shared vectors, each killed by a named test.
 
+**The health limit and `applies_to` as validation resolves it** (configuration schemas 0.13, 1.3, 4.9; D-204; the item on #136 that a driver resolves `applies_to` the same way). Not a part of the review by a person: no command, fail-safe or authority behaviour changes.
+- **One matcher.** `match_sorted_names` (the literal-prefix narrowing of D-204) and `MAX_HEALTH_RULES_PER_POINT` (16) move from validation's private `point_rules` to the public `scada/conf/name_pattern.h`, so that validation and the compile run the same code and the same limit. Validation's behaviour is unchanged.
+- **Resolve, count, then place** (`compile_rules.cpp`): each rule's `applies_to` is resolved to its set first, as validation resolves it:
+  - `all` counted once per rule beside a count per point, so O(1);
+  - a name one look-up;
+  - a pattern matched once per device (the memo, one compiler per device) against the names with its literal prefix, within the compile's budget of matching work (D-120, CF-113 past it, as before);
+  - no pattern matched once the rule has every point;
+  - a point named twice by one rule counted once.
+  Every point a rule names counts, the write-only points and the health points included, as validation counts them; a health point still takes no rule (the lead's ruling on #242).
+- **CF-617, second line**: past 16 rules on one point, the device is refused at the `applies_to` of the rule one too many, naming the first point by name that goes over (CF-641 with CF-617's text), and nothing more is resolved or placed: no pattern after it is matched. So the rules a point holds are at most 16 and the compile's work to place them at most 16 a point, the bound validation proved.
+- **Removed as redundant**: a separate skip of a pattern repeated within one rule (the memo already makes it free; a mutant removing it survived every budget test), and clearing the memo per device (the compiler is built per device).
+- **CF-644 for a pattern that matches no point** comes from the match itself: a pattern whose literal prefix no name has compares nothing and spends no budget. A pattern skipped because its rule already has every point, or after CF-617, is not checked: validation's CF-311 checks it.
+- `CompileRules.HealthPatternsShareValidationsBudget` now counts the work of `fan` alone for `f*` (`status` has not the prefix).
+
+Consequences (health limit):
+- `compile_health_limit_test.cpp`: 16 rules (8 `all`, 4 names, 4 patterns) pass and a 17th is refused at its `applies_to`; a point named many times by one rule counts once; the refusal names the point that goes over, not one at exactly 16; 20 `all` rules are one refusal; a write-only point and a health point count; with budgets of one pass, 2,000 copies of a pattern, 2,000 patterns after `*`, one pattern in 16 rules; `a*` over 3 `a` points and 200 others costs three names; no pattern is matched after the refusal, even with no budget; the memo belongs to one device.
+- Mutants of the count, the limit, the point named, `all`, the memo, the stop when full, the placement through the sorted table, the name's place and the refusal, each killed by a named test.
+
 ## D-190: The libraries of #102, and scada-tagd never links libscada-conf
 Date: 2026-11-29
 Phase / issue: 2, #102 (P2-05)

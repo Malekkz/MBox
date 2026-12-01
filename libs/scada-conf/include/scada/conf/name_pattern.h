@@ -7,8 +7,12 @@
 // of aggregates in run-time expressions (stage 5, D-117), and the driver's
 // compile step, which resolves `applies_to` the same way (D-185).
 
+#include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <span>
 #include <string_view>
+#include <vector>
 
 namespace scada::conf {
 
@@ -26,6 +30,22 @@ namespace scada::conf {
 
 // True if `text` holds `*` or `?`, so that it is a pattern and not a name.
 [[nodiscard]] bool is_name_pattern(std::string_view text) noexcept;
+
+// 1.3, 4.9: the most health rules that may apply to one point (CF-617; the
+// owner's ruling of 2026-12-01, D-204). Validation and a driver's compile
+// step count them the same way.
+inline constexpr std::size_t MAX_HEALTH_RULES_PER_POINT = 16;
+
+// The places in `names`, sorted, of the names `pattern` (2.5) matches, in
+// order (D-204). Only the names that start with the pattern's literal
+// prefix, the text before its first `*` or `?`, can match, so only they are
+// compared: a binary search finds their range. Each name compared adds
+// RUN_TIME_NAME_WORK (expand.h) and the matcher's steps to `work`; nothing
+// if `work` reaches `limit` before a name is compared. Shared by
+// validation's resolution of `applies_to` and a driver's compile step.
+[[nodiscard]] std::optional<std::vector<std::size_t>> match_sorted_names(
+    std::string_view pattern, std::span<const std::string_view> names,
+    std::uint64_t& work, std::uint64_t limit);
 
 }  // namespace scada::conf
 

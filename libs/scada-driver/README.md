@@ -246,8 +246,11 @@ longest group's period without a restart. When each rule is wrong:
   quality, health, identity, restart, device time) and checks each point
   with `validate_point_rules`. A health rule never applies to a health
   point, and its `applies_to` names and name patterns (CS 2.5) resolve
-  as validation resolves them, within validation's matching budget
-  (CF-113 past it). A local device time takes its zone table from a
+  as validation resolves them (D-204): the same matcher, each pattern once
+  per device and against the names with its literal prefix, within
+  validation's matching budget (CF-113 past it). At most 16 health rules
+  apply to one point (CF-617): past that the device is refused before any
+  rule is placed. A local device time takes its zone table from a
   `ZoneSource` the caller gives, so the compile reads no file.
   `device_time: { trust: synced }` is taken as configured: nothing checks
   that the device's clock is synchronized. Each output of the file is

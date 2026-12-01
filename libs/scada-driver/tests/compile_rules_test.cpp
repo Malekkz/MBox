@@ -938,24 +938,22 @@ TEST(CompileRules, APatternThatMatchesNoPointIsRefused) {
 
 // The patterns of one compile share validation's budget (D-120): 32 units
 // a name compared and one a step of the matcher, checked before each
-// comparison as validation checks it. `f*` against `status`, `flow`, `fan`
-// fits a budget one unit above the work of its first two comparisons, and
-// is CF-113 at exactly that work. Past it, CF-113 once, however many
-// patterns follow.
+// comparison as validation checks it, and only the names with the
+// pattern's literal prefix are compared (D-204). `f*` against `status`,
+// `flow`, `fan` compares `fan` and `flow`: it fits a budget one unit above
+// the work of comparing `fan`, and is CF-113 at exactly that work. Past
+// it, CF-113 once, however many patterns follow.
 TEST(CompileRules, HealthPatternsShareValidationsBudget) {
-    std::uint64_t first_two = 0;
-    for (const std::string_view name : {"status", "flow"}) {
-        std::uint64_t steps = 0;
-        static_cast<void>(conf::matches_name_pattern("f*", name, steps));
-        first_two += conf::RUN_TIME_NAME_WORK + steps;
-    }
+    std::uint64_t steps = 0;
+    static_cast<void>(conf::matches_name_pattern("f*", "fan", steps));
+    const std::uint64_t fan_work = conf::RUN_TIME_NAME_WORK + steps;
     const std::string yaml = one_device(
         point("status", "") + point("flow", "") + point("fan", ""),
         "        health:\n"
         "          - { point: status, good_when: 1, applies_to: [\"f*\"] }\n");
-    const Compiled within = compile_yaml(yaml, nullptr, first_two + 1);
+    const Compiled within = compile_yaml(yaml, nullptr, fan_work + 1);
     EXPECT_TRUE(within.status.ok()) << joined(within.errors);
-    const Compiled past = compile_yaml(yaml, nullptr, first_two);
+    const Compiled past = compile_yaml(yaml, nullptr, fan_work);
     EXPECT_FALSE(past.status.ok());
     EXPECT_NE(joined(past.errors).find("CF-113"), std::string::npos)
         << joined(past.errors);
@@ -970,9 +968,9 @@ TEST(CompileRules, HealthPatternsShareValidationsBudget) {
     EXPECT_NE(refused.errors[0].find("CF-113"), std::string::npos);
 }
 
-// The check that a pattern matches some point does validation's own work
-// (the names by name, to the first match) and spends none of the budget:
-// with no budget left, a pattern that matches nothing is still CF-644.
+// A pattern whose literal prefix no point's name has compares no name and
+// spends none of the budget (D-204): with no budget left, it is still
+// CF-644, as validation finds it.
 TEST(CompileRules, TheNoMatchCheckSpendsNoBudget) {
     const Compiled compiled = compile_yaml(
         one_device(point("status", "") + point("flow", ""),
