@@ -173,21 +173,47 @@ confchild::ChildLimits limits_from_environment() {
 // 4,000,000 nodes of the expanded tree (1.3).
 constexpr std::size_t MOST_DEVICES = 5;
 
-TEST(ValidationChildMemory, TheMostTags) {
-    const std::size_t devices = devices_from_environment(MOST_DEVICES);
-    const Measured got = measure(most_tags(devices), limits_from_environment());
-    RecordProperty("devices", std::to_string(devices));
-    RecordProperty("wall_ms", std::to_string(got.wall.count()));
-    RecordProperty("child_cpu_ms",
-                   std::to_string(got.child_cpu.count() / 1000));
-    RecordProperty("child_peak_rss_kib", std::to_string(got.child_peak_kib));
-    RecordProperty("root_peak_rss_kib", std::to_string(got.root_peak_kib));
+void record(const Measured& got, std::size_t devices) {
+    ::testing::Test::RecordProperty("devices", std::to_string(devices));
+    ::testing::Test::RecordProperty("wall_ms", std::to_string(got.wall.count()));
+    ::testing::Test::RecordProperty(
+        "child_cpu_ms", std::to_string(got.child_cpu.count() / 1000));
+    ::testing::Test::RecordProperty("child_peak_rss_kib",
+                                    std::to_string(got.child_peak_kib));
+    ::testing::Test::RecordProperty("root_peak_rss_kib",
+                                    std::to_string(got.root_peak_kib));
     std::cout << "devices " << devices << " accepted " << got.accepted
               << " wall_ms " << got.wall.count() << " child_cpu_ms "
               << got.child_cpu.count() / 1000 << " child_peak_rss_kib "
               << got.child_peak_kib << " root_peak_rss_kib "
               << got.root_peak_kib << " error " << got.first_error << '\n';
+}
+
+// The gate (Q4): root's and the child's peaks together, x86-64's 738 MiB
+// and room; CPU and wall clock within half and a quarter of the limits,
+// the margins D-205 proposes.
+constexpr std::int64_t MAX_TOGETHER_KIB = std::int64_t{1024} * 1024;
+
+TEST(ValidationChildMemory, TheMostTags) {
+    const std::size_t devices = devices_from_environment(MOST_DEVICES);
+    const confchild::ChildLimits limits = limits_from_environment();
+    const Measured got = measure(most_tags(devices), limits);
+    record(got, devices);
     EXPECT_TRUE(got.accepted) << got.first_error;
+    EXPECT_LE(got.child_peak_kib + got.root_peak_kib, MAX_TOGETHER_KIB);
+    EXPECT_LE(got.child_cpu, std::chrono::seconds(limits.cpu_seconds) / 2);
+    EXPECT_LE(got.wall, limits.wall / 4);
+}
+
+// One device more passes the 4,000,000 nodes of the expanded tree: refused
+// with CF-113 within the limits, not killed (CF-1012).
+TEST(ValidationChildMemory, OneDeviceMoreIsRefusedWithinTheLimits) {
+    const Measured got =
+        measure(most_tags(MOST_DEVICES + 1), validation_child_limits());
+    record(got, MOST_DEVICES + 1);
+    EXPECT_FALSE(got.accepted);
+    EXPECT_EQ(got.first_error,
+              "the expanded tree exceeds its limit of 4000000 nodes");
 }
 
 }  // namespace

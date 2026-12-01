@@ -62,8 +62,9 @@ constexpr unsigned DECIMAL = 10;
 
 constexpr std::uint64_t MIB = std::uint64_t{1} << 20U;
 constexpr std::uint64_t KIB = std::uint64_t{1} << 10U;
-// D-205: placeholders until measured.
-constexpr std::uint64_t CHILD_DATA_BYTES = 2048 * MIB;
+// D-205: the largest tree of 1.3 needs 577 to 640 MiB of data on x86-64;
+// twice that. CPU and wall clock: 42.5 s and 53.6 s measured.
+constexpr std::uint64_t CHILD_DATA_BYTES = 1280 * MIB;
 constexpr std::uint64_t CHILD_CPU_SECONDS = 120;
 constexpr std::uint64_t CHILD_OPEN_FILES = 16;
 constexpr std::chrono::seconds CHILD_WALL{300};
