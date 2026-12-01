@@ -5,10 +5,12 @@
 
 #include "scada/driver/load.h"
 #include "compile_fixture.h"
+#include "scada/common/log.h"
 #include "scada/common/result.h"
 #include "scada/common/sha256.h"
 #include "scada/common/status.h"
 #include "scada/conf/expanded_config.h"
+#include "scada/conf/names.h"
 #include "scada/confstore/layout.h"
 #include "scada/confstore/records.h"
 #include "scada/confstore/store.h"
@@ -20,12 +22,14 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -71,6 +75,44 @@ void write_text(const fs::path& path, std::string_view text) {
     out << text;
     ASSERT_TRUE(out.good()) << path;
 }
+
+std::string field(const StartRecord& record, std::string_view name) {
+    for (const auto& [key, value] : record.fields) {
+        if (key == name) {
+            return value;
+        }
+    }
+    return "<none>";
+}
+
+// TZDIR as the caller had it, back after the test (the review of PR 252,
+// N1).
+class KeepTzdir {
+public:
+    KeepTzdir() {
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): the unit tests run on one thread
+        const char* value = std::getenv("TZDIR");
+        if (value != nullptr) {
+            saved_ = value;
+        }
+    }
+    ~KeepTzdir() {
+        // NOLINTBEGIN(concurrency-mt-unsafe): the unit tests run on one thread
+        if (saved_) {
+            ::setenv("TZDIR", saved_->c_str(), 1);
+        } else {
+            ::unsetenv("TZDIR");
+        }
+        // NOLINTEND(concurrency-mt-unsafe)
+    }
+    KeepTzdir(const KeepTzdir&) = delete;
+    KeepTzdir& operator=(const KeepTzdir&) = delete;
+    KeepTzdir(KeepTzdir&&) = delete;
+    KeepTzdir& operator=(KeepTzdir&&) = delete;
+
+private:
+    std::optional<std::string> saved_;
+};
 
 // The expanded file of `yaml` with `config_id` and `config_hash`, as
 // `scada-conf` writes it.
@@ -199,7 +241,7 @@ TEST_F(LoadStore, NoVersionOfTheGenerationIsNoMatch) {
     EXPECT_EQ(loaded.version, 0U);
     EXPECT_TRUE(loaded.config_id.empty());
     EXPECT_EQ(
-        refused_record(loaded).fields.at(1),
+        refused_records(loaded).at(0).fields.at(1),
         (std::pair<std::string, std::string>{"CASE", "no_matching_version"}));
 }
 
@@ -243,7 +285,61 @@ TEST_F(LoadStore, AFileTheReaderRefusesIsDamaged) {
     EXPECT_EQ(loaded.outcome, LoadOutcome::DAMAGED);
     EXPECT_NE(loaded.reason.find("refused at byte"), std::string::npos)
         << loaded.reason;
-    EXPECT_EQ(refused_record(loaded).fields.at(1).second, "damaged_version");
+    EXPECT_EQ(refused_records(loaded).at(0).fields.at(1).second,
+              "damaged_version");
+}
+
+// A link at the file's path is never followed: the version is damaged
+// (the review of PR 252, S3).
+TEST_F(LoadStore, ALinkAtTheFileIsDamaged) {
+    add_version(1, ID_A, HASH_1,
+                expanded_text(test::one_device(ONE_POINT), ID_A, HASH_1));
+    const fs::path dir = root() / "versions" / confstore::version_name(1);
+    fs::rename(dir / confstore::expanded_file_path(PROCESS),
+               dir / "expanded" / "real.json");
+    fs::create_symlink("real.json",
+                       dir / confstore::expanded_file_path(PROCESS));
+    set_active(1);
+    const Loaded loaded = load(HASH_1);
+    EXPECT_EQ(loaded.outcome, LoadOutcome::DAMAGED);
+    EXPECT_EQ(loaded.config, nullptr);
+    EXPECT_EQ(loaded.version, 1U);
+    EXPECT_NE(loaded.reason.find("cannot be opened"), std::string::npos)
+        << loaded.reason;
+    const Result<bool> has = active_has_file(store(), PROCESS);
+    EXPECT_EQ(has.status().code(), StatusCode::DATA_CORRUPT);
+}
+
+// `active` naming a version that is not there (the store says UNAVAILABLE)
+// is a damaged load naming that version, never "no matching version" (S3).
+TEST_F(LoadStore, AnActiveVersionThatIsGoneIsDamaged) {
+    add_version(1, ID_A, HASH_1,
+                expanded_text(test::one_device(ONE_POINT), ID_A, HASH_1));
+    set_active(2);
+    const Loaded loaded = load(HASH_1);
+    EXPECT_EQ(loaded.outcome, LoadOutcome::DAMAGED) << loaded.reason;
+    EXPECT_EQ(loaded.version, 2U);
+}
+
+// A meta.json that cannot be read makes the version damaged, and the store
+// fails closed: no older version is taken instead (CS 13.5; S3).
+TEST_F(LoadStore, ABrokenMetaIsDamaged) {
+    add_version(1, ID_A, HASH_1,
+                expanded_text(test::one_device(ONE_POINT), ID_A, HASH_1));
+    add_version(2, ID_B, HASH_2,
+                expanded_text(test::one_device(ONE_POINT), ID_B, HASH_2));
+    write_text(root() / "versions" / confstore::version_name(2) / "meta.json",
+               R"({"version": 2, "config_id": )");
+    set_active(2);
+    const Loaded loaded = load(HASH_1);
+    EXPECT_EQ(loaded.outcome, LoadOutcome::DAMAGED);
+    EXPECT_EQ(loaded.config, nullptr);
+    EXPECT_EQ(loaded.version, 2U);
+    EXPECT_TRUE(loaded.config_id.empty());
+    const std::vector<StartRecord> records = refused_records(loaded);
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_EQ(records[0].level, LogLevel::ERROR);
+    EXPECT_EQ(records[0].fields.at(1).second, "damaged_version");
 }
 
 // The compile refuses a zone the directory does not hold: REFUSED, with
@@ -260,11 +356,79 @@ TEST_F(LoadStore, ACompileRefusalIsRefused) {
     EXPECT_EQ(loaded.outcome, LoadOutcome::REFUSED);
     EXPECT_EQ(loaded.config_id, ID_A);
     EXPECT_EQ(loaded.version, 1U);
-    ASSERT_FALSE(loaded.errors.empty());
-    EXPECT_EQ(loaded.reason, loaded.errors.front());
-    const StartRecord record = refused_record(loaded);
-    EXPECT_EQ(record.fields.at(1).second, "compile_refused");
-    EXPECT_EQ(record.fields.back().first, "ERROR");
+    ASSERT_EQ(loaded.errors.size(), 1U);
+    EXPECT_EQ(loaded.error_count, 1U);
+    EXPECT_EQ(loaded.reason, "the compile refused the file with 1 errors");
+    const std::vector<StartRecord> records = refused_records(loaded);
+    ASSERT_EQ(records.size(), 2U);
+    EXPECT_EQ(records[0].fields.at(1).second, "compile_refused");
+    EXPECT_EQ(records[1].level, LogLevel::ERROR);
+    EXPECT_EQ(records[1].message, loaded.errors.front());
+    EXPECT_NE(records[1].message.find("Nowhere/Zone"), std::string::npos);
+}
+
+// `count` devices, each with a local time in a zone no directory holds: one
+// compile error each.
+std::string devices_in_no_zone(std::size_t count) {
+    constexpr std::string_view LOCAL =
+        "        device_time: { zone: local, tz: Nowhere/Zone, trust: "
+        "synced }\n";
+    std::string yaml = test::one_device(ONE_POINT, LOCAL);
+    for (std::size_t device = 2; device <= count; ++device) {
+        yaml += "      - name: d" + std::to_string(device) +
+                "\n        unit_id: " + std::to_string(device) + "\n";
+        yaml += LOCAL;
+        yaml += "        points:\n";
+        yaml += ONE_POINT;
+    }
+    return yaml;
+}
+
+// `driver-config-refused-error` number `index` of ID_A, with `text`.
+::testing::AssertionResult is_error_record(const StartRecord& record,
+                                           std::size_t index,
+                                           const std::string& text) {
+    if (field(record, "MESSAGE_ID") != "driver-config-refused-error" ||
+        field(record, "CONFIG_ID") != ID_A ||
+        field(record, "INDEX") != std::to_string(index) ||
+        record.message != text || record.level != LogLevel::ERROR ||
+        !fits_logger(record)) {
+        return ::testing::AssertionFailure()
+               << "record " << index << ": " << record.message;
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// Each record after the first is `driver-config-refused-error` of the
+// matching error, numbered from 1.
+::testing::AssertionResult are_error_records(
+    const std::vector<StartRecord>& records,
+    const std::vector<std::string>& errors) {
+    for (std::size_t index = 1; index < records.size(); ++index) {
+        const ::testing::AssertionResult one =
+            is_error_record(records[index], index, errors.at(index - 1));
+        if (!one) {
+            return one;
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// More errors than are kept: the first MAX_LOAD_ERRORS, each a record of
+// its own, and the count of all (S1, S3).
+TEST_F(LoadStore, MoreThanTwentyErrorsKeepTwenty) {
+    constexpr std::size_t DEVICES = MAX_LOAD_ERRORS + 5;
+    add_version(1, ID_A, HASH_1,
+                expanded_text(devices_in_no_zone(DEVICES), ID_A, HASH_1));
+    set_active(1);
+    const Loaded loaded = load(HASH_1);
+    ASSERT_EQ(loaded.outcome, LoadOutcome::REFUSED) << loaded.reason;
+    EXPECT_EQ(loaded.errors.size(), MAX_LOAD_ERRORS);
+    EXPECT_EQ(loaded.error_count, DEVICES);
+    const std::vector<StartRecord> records = refused_records(loaded);
+    ASSERT_EQ(records.size(), 1 + MAX_LOAD_ERRORS);
+    EXPECT_EQ(field(records[0], "ERRORS"), std::to_string(DEVICES));
+    EXPECT_TRUE(are_error_records(records, loaded.errors));
 }
 
 // A local device time takes its table from the zone directory, through the
@@ -327,13 +491,59 @@ TEST(DirectoryZones, NoZoneReadIsTheDigestOfNothing) {
 // One directory for the running driver and its check mode (S2): the
 // build's, whatever TZDIR says (the amendment of D-185 in 8a-3a).
 TEST(DirectoryZones, TheZoneDirectoryIsTheBuilds) {
+    const KeepTzdir keep;
     EXPECT_EQ(zone_directory(), std::string_view(SCADA_ZONEINFO_DIR));
-    // NOLINTBEGIN(concurrency-mt-unsafe): the unit tests run on one thread
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): the unit tests run on one thread
     ::setenv("TZDIR", "/another/zoneinfo", 1);
-    const std::string_view with_tzdir = zone_directory();
-    ::unsetenv("TZDIR");
-    // NOLINTEND(concurrency-mt-unsafe)
-    EXPECT_EQ(with_tzdir, std::string_view(SCADA_ZONEINFO_DIR));
+    EXPECT_EQ(zone_directory(), std::string_view(SCADA_ZONEINFO_DIR));
+}
+
+// A zone file of UTC alone, as text.
+std::string utc_zone_file() {
+    const std::vector<std::byte> tzif = test::build_tzif(
+        test::TzifSpec{.transitions = {}, .type_of = {}, .offsets = {0}});
+    std::string bytes;
+    for (const std::byte byte : tzif) {
+        bytes += static_cast<char>(std::to_integer<unsigned char>(byte));
+    }
+    return bytes;
+}
+
+// Through a whole load: with TZDIR naming a directory whose zone file
+// differs, the start record digests the build directory's file (N1).
+TEST_F(LoadStore, ALoadReadsTheBuildsZonesWhateverTzdirSays) {
+    constexpr std::string_view ZONE = "Europe/Berlin";
+    const DirectoryZones build{std::string(zone_directory())};
+    ASSERT_TRUE(build.zone(ZONE).ok())
+        << "the build's zone directory has no " << ZONE;
+    const fs::path other = root() / "zones";
+    fs::create_directories(other / "Europe");
+    write_text(other / "Europe" / "Berlin", utc_zone_file());
+    const DirectoryZones other_zones(other.string());
+    ASSERT_TRUE(other_zones.zone(ZONE).ok());
+    ASSERT_NE(other_zones.digest(), build.digest());
+    add_version(1, ID_A, HASH_1,
+                expanded_text(test::one_device(ONE_POINT,
+                                               "        device_time: { zone: "
+                                               "local, tz: Europe/Berlin, "
+                                               "trust: synced }\n"),
+                              ID_A, HASH_1));
+    set_active(1);
+    const KeepTzdir keep;
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): the unit tests run on one thread
+    ::setenv("TZDIR", other.c_str(), 1);
+    // As the start makes it.
+    const DirectoryZones zones{std::string(zone_directory())};
+    const Loaded loaded = load(HASH_1, zones);
+    ASSERT_EQ(loaded.outcome, LoadOutcome::LOADED) << loaded.reason;
+    const std::vector<StartRecord> records =
+        start_log(*loaded.config,
+                  LoadContext{.version = loaded.version,
+                              .zone_directory = std::string(zone_directory()),
+                              .zone_digest = zones.digest()});
+    EXPECT_EQ(field(records.at(0), "ZONE_SHA256"), build.digest());
+    EXPECT_EQ(field(records.at(0), "ZONE_DIR"), SCADA_ZONEINFO_DIR);
+    EXPECT_TRUE(fits_logger(records.at(0)));
 }
 
 // B1: whether `active` holds the process's file, before any attach.
@@ -351,6 +561,17 @@ TEST_F(LoadStore, ActiveTellsWhetherTheProcessHasAFile) {
     const Result<bool> with = active_has_file(store(), PROCESS);
     ASSERT_TRUE(with.ok());
     EXPECT_TRUE(with.value());
+}
+
+// Something other than a file at the path is a damaged version, never "no
+// file, so idle" (the review of PR 252, S2).
+TEST_F(LoadStore, ADirectoryAtTheFileIsDamagedNotIdle) {
+    add_version(1, ID_A, HASH_1, std::nullopt);
+    fs::create_directory(root() / "versions" / confstore::version_name(1) /
+                         confstore::expanded_file_path(PROCESS));
+    set_active(1);
+    EXPECT_EQ(active_has_file(store(), PROCESS).status().code(),
+              StatusCode::DATA_CORRUPT);
 }
 
 TEST(ConfigIdTag, TheFirstSixtyFourBits) {
@@ -392,15 +613,6 @@ CompiledConfig config_of(std::vector<CompiledOutput> outputs) {
 const OutputFailSafe HOLDS{.on_shutdown = FailSafeAction::HOLD,
                            .on_control_loss = FailSafeAction::HOLD,
                            .on_generation_change = FailSafeAction::HOLD};
-
-std::string field(const StartRecord& record, std::string_view name) {
-    for (const auto& [key, value] : record.fields) {
-        if (key == name) {
-            return value;
-        }
-    }
-    return "<none>";
-}
 
 // The loaded record first; then each output R-22 holds, naming the rules
 // and actions, and saying the driver refuses (Q3); then on_control_loss.
@@ -449,35 +661,160 @@ TEST(StartLog, TheLoadedRecordAndTheOutputsR22Holds) {
               std::string::npos);
 }
 
-// Fail-safe data not compiled holds the output too, and says so.
-TEST(StartLog, AnOutputWithoutFailSafeDataIsHeld) {
-    const CompiledConfig config = config_of({output_with("o1", {})});
-    const std::vector<StartRecord> records = start_log(config, {});
-    ASSERT_EQ(records.size(), 3U);
-    EXPECT_EQ(field(records[1], "RULE"), "on_shutdown,on_generation_change");
-    EXPECT_EQ(field(records[1], "ACTION"),
-              "on_shutdown: not_compiled, on_generation_change: not_compiled");
-    EXPECT_EQ(field(records[2], "ACTION"), "not_compiled");
-}
-
-// Past MAX_OUTPUT_RECORDS of a kind, one line counts the rest.
-TEST(StartLog, OutputRecordsAreCapped) {
+// Never DEBUG: the loaded record is a notice, held outputs and unacted
+// losses are warnings, their summaries too (SCADA's note on PR 252).
+TEST(StartLog, TheLevelsOfTheRecords) {
     OutputFailSafe both = HOLDS;
-    both.refresh_ns = TEN_SECONDS_NS;
-    both.on_control_loss = FailSafeAction::RELEASE;
-    std::vector<CompiledOutput> outputs;
-    constexpr std::size_t MORE = 6;
-    for (std::size_t index = 0; index < MAX_OUTPUT_RECORDS + MORE; ++index) {
-        outputs.push_back(output_with("o" + std::to_string(index), both));
-    }
+    both.on_shutdown = FailSafeAction::SAFE;
+    both.on_control_loss = FailSafeAction::SAFE;
+    std::vector<CompiledOutput> outputs(MAX_OUTPUT_RECORDS + 1,
+                                        output_with("o", both));
     const std::vector<StartRecord> records =
         start_log(config_of(std::move(outputs)), {});
     ASSERT_EQ(records.size(), 1 + ((MAX_OUTPUT_RECORDS + 1) * 2));
-    const StartRecord& held_more = records.at(1 + MAX_OUTPUT_RECORDS);
-    EXPECT_EQ(field(held_more, "MESSAGE_ID"), "driver-output-held-more");
-    EXPECT_EQ(field(held_more, "COUNT"), std::to_string(MORE));
-    EXPECT_EQ(field(records.back(), "MESSAGE_ID"), "driver-control-loss-more");
-    EXPECT_EQ(field(records.back(), "COUNT"), std::to_string(MORE));
+    EXPECT_EQ(records.front().level, LogLevel::NOTICE);
+    const auto warnings = std::count_if(
+        records.begin(), records.end(), [](const StartRecord& record) {
+            return record.level == LogLevel::WARNING;
+        });
+    EXPECT_EQ(static_cast<std::size_t>(warnings), records.size() - 1);
+}
+
+// The start log at the longest names the configuration allows and the
+// longest durations, with both summaries.
+std::vector<StartRecord> longest_start_log() {
+    const std::string output(conf::MAX_TAG_NAME - std::string(".mode").size(),
+                             'o');
+    OutputFailSafe all = HOLDS;
+    all.on_shutdown = FailSafeAction::RELEASE;
+    all.on_generation_change = FailSafeAction::RELEASE;
+    constexpr std::int64_t LONGEST = std::numeric_limits<std::int64_t>::max();
+    all.refresh_ns = LONGEST;
+    all.on_control_loss = FailSafeAction::RELEASE;
+    all.control_loss_after_ns = LONGEST;
+    OutputFailSafe not_compiled{};
+    not_compiled.refresh_ns = LONGEST;
+    std::vector<CompiledOutput> outputs(MAX_OUTPUT_RECORDS + 1,
+                                        output_with(output, all));
+    outputs.push_back(output_with(output, not_compiled));
+    CompiledConfig config = config_of(std::move(outputs));
+    CompiledDevice& device = config.channels.at(0).devices.at(0);
+    device.name = std::string(conf::MAX_DEVICE_NAME, 'd');
+    device.points.at(0).name =
+        std::string(conf::MAX_TAG_NAME - conf::MAX_DEVICE_NAME - 1, 'p');
+    return start_log(
+        config,
+        LoadContext{.version = std::numeric_limits<VersionNumber>::max(),
+                    .zone_directory = std::string(zone_directory()),
+                    .zone_digest = std::string(DIGEST_HEX, 'f')});
+}
+
+// A refusal with a reason longer than a message, an error in three parts,
+// one longer than MAX_ERROR_PARTS parts, and a short one.
+Loaded long_refusal() {
+    Loaded refused;
+    refused.outcome = LoadOutcome::REFUSED;
+    refused.config_id = ID_A;
+    refused.config_hash = HASH_1;
+    refused.version = std::numeric_limits<VersionNumber>::max();
+    refused.reason = std::string(LOG_MAX_MESSAGE_BYTES * 2, 'r');
+    refused.errors = {
+        std::string(LOG_MAX_MESSAGE_BYTES * 2 + 1, 'e'),
+        std::string(LOG_MAX_MESSAGE_BYTES * MAX_ERROR_PARTS * 2, 'x'), "short"};
+    refused.error_count = refused.errors.size();
+    return refused;
+}
+
+// The longest names the configuration allows, and long errors, still fit
+// the Logger: what a field cannot hold the message names whole (S1).
+TEST(StartLog, EveryRecordFitsTheLogger) {
+    std::vector<StartRecord> records = longest_start_log();
+    EXPECT_EQ(records.size(), 1 + ((MAX_OUTPUT_RECORDS + 1) * 2));
+    const std::vector<StartRecord> refusal = refused_records(long_refusal());
+    records.insert(records.end(), refusal.begin(), refusal.end());
+    for (const StartRecord& record : records) {
+        EXPECT_TRUE(fits_logger(record))
+            << field(record, "MESSAGE_ID") << ": " << record.message;
+    }
+}
+
+// The first error in three parts, the second cut at MAX_ERROR_PARTS, the
+// reason cut to fit its message, all at ERROR.
+TEST(StartLog, LongErrorsAreSplitIntoParts) {
+    const Loaded refused = long_refusal();
+    const std::vector<StartRecord> refusal = refused_records(refused);
+    ASSERT_EQ(refusal.size(), 1 + 3 + MAX_ERROR_PARTS + 1);
+    EXPECT_EQ(field(refusal[0], "REASON").size(),
+              LOG_MAX_MESSAGE_BYTES -
+                  std::string_view("configuration refused: ").size());
+    EXPECT_EQ(field(refusal[1], "PART"), "1/3");
+    EXPECT_EQ(field(refusal[3], "PART"), "3/3");
+    EXPECT_EQ(refusal[1].message + refusal[2].message + refusal[3].message,
+              refused.errors[0]);
+    EXPECT_EQ(field(refusal[4], "INDEX"), "2");
+    EXPECT_EQ(field(refusal[4], "PART"),
+              "1/" + std::to_string(MAX_ERROR_PARTS));
+    EXPECT_EQ(field(refusal.back(), "PART"), "<none>");
+    EXPECT_EQ(refusal.back().message, "short");
+    EXPECT_TRUE(std::all_of(refusal.begin(), refusal.end(),
+                            [](const StartRecord& record) {
+                                return record.level == LogLevel::ERROR;
+                            }));
+}
+
+// A multi-byte character is never split.
+TEST(StartLog, AnErrorIsSplitAtCharacters) {
+    Loaded refused;
+    refused.outcome = LoadOutcome::REFUSED;
+    std::string text(LOG_MAX_MESSAGE_BYTES - 1, 'a');
+    text += "\u00e9tat";  // two bytes across the boundary
+    refused.errors = {text};
+    refused.error_count = 1;
+    const std::vector<StartRecord> records = refused_records(refused);
+    ASSERT_EQ(records.size(), 3U);
+    EXPECT_EQ(records[1].message, std::string(LOG_MAX_MESSAGE_BYTES - 1, 'a'));
+    EXPECT_EQ(records[2].message, "\u00e9tat");
+}
+
+// A record that fits.
+StartRecord fitting() {
+    return StartRecord{.level = LogLevel::NOTICE,
+                       .message = "m",
+                       .fields = {{"MESSAGE_ID", "x"}}};
+}
+
+// What the Logger would omit or cut, and that the message does not carry,
+// does not fit.
+TEST(StartLog, AMessageLongerThanTheLoggerDoesNotFit) {
+    EXPECT_TRUE(fits_logger(fitting()));
+    StartRecord record = fitting();
+    record.message = std::string(LOG_MAX_MESSAGE_BYTES, 'm');
+    EXPECT_TRUE(fits_logger(record));
+    record.message += 'm';
+    EXPECT_FALSE(fits_logger(record));
+}
+
+TEST(StartLog, TooManyFieldsOrABadKeyDoNotFit) {
+    StartRecord record = fitting();
+    record.fields.resize(LOG_MAX_FIELDS, {"KEY", "v"});
+    EXPECT_TRUE(fits_logger(record));
+    record.fields.emplace_back("KEY", "v");
+    EXPECT_FALSE(fits_logger(record));
+    record = fitting();
+    record.fields.emplace_back("key", "v");
+    EXPECT_FALSE(fits_logger(record));
+}
+
+TEST(StartLog, ALongValueFitsOnlyWhenTheMessageNamesIt) {
+    StartRecord record = fitting();
+    const std::string long_value(LOG_MAX_VALUE_BYTES + 1, 'v');
+    record.fields.emplace_back("LONG", long_value);
+    EXPECT_FALSE(fits_logger(record));
+    record.message = "named whole: " + long_value;
+    EXPECT_TRUE(fits_logger(record));
+    record.fields.back().second.pop_back();
+    record.message = "m";
+    EXPECT_TRUE(fits_logger(record));
 }
 
 }  // namespace

@@ -3,6 +3,7 @@
 #include "scada/driver/load.h"
 
 #include "scada/common/fd.h"
+#include "scada/common/log.h"
 #include "scada/common/result.h"
 #include "scada/common/sha256.h"
 #include "scada/common/status.h"
@@ -20,6 +21,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -46,6 +48,27 @@ constexpr std::size_t LENGTH_BYTES = 8;
 constexpr std::uint8_t LOW_NIBBLE = 0x0FU;
 constexpr std::uint64_t BYTE_MASK = 0xFFU;
 constexpr std::uint8_t DECIMAL_DIGITS = 10;
+constexpr unsigned char UTF8_CONTINUATION_MASK = 0xC0U;
+constexpr unsigned char UTF8_CONTINUATION = 0x80U;
+
+// The start record gives the zone directory as a field whole (S1).
+static_assert(std::string_view(SCADA_ZONEINFO_DIR).size() <=
+                  LOG_MAX_VALUE_BYTES,
+              "SCADA_ZONEINFO_DIR is longer than a log field holds");
+
+// The length of the longest start of `text` of at most `limit` bytes that
+// ends on a character boundary.
+std::size_t cut_at_character(std::string_view text, std::size_t limit) {
+    if (text.size() <= limit) {
+        return text.size();
+    }
+    std::size_t end = limit;
+    while (end > 0 && (static_cast<unsigned char>(text[end]) &
+                       UTF8_CONTINUATION_MASK) == UTF8_CONTINUATION) {
+        --end;
+    }
+    return end;
+}
 
 std::string hex(std::span<const std::uint8_t> bytes) {
     constexpr std::string_view DIGITS = "0123456789abcdef";
@@ -121,10 +144,13 @@ Fd open_file(const confstore::Version& version, std::string_view process,
     return Fd(descriptor);
 }
 
-// The compile's errors, as validation places them, at most MAX_LOAD_ERRORS.
-std::vector<std::string> error_lines(conf::Diagnostics& diagnostics) {
+// The compile's errors, as validation places them, at most MAX_LOAD_ERRORS;
+// `count` is how many there were.
+std::vector<std::string> error_lines(conf::Diagnostics& diagnostics,
+                                     std::size_t& count) {
     conf::Report report;
     diagnostics.move_into(report);
+    count = report.errors.size();
     std::vector<std::string> lines;
     for (const conf::Diagnostic& error : report.errors) {
         if (lines.size() == MAX_LOAD_ERRORS) {
@@ -201,10 +227,12 @@ Loaded load(const confstore::Store& store, std::string_view process,
     const Status compiled = compile_config(std::move(file), settings, protocol,
                                            *config, diagnostics);
     if (!compiled.ok()) {
-        out.errors = error_lines(diagnostics);
+        out.errors = error_lines(diagnostics, out.error_count);
         std::string reason = out.errors.empty()
                                  ? std::string(compiled.message())
-                                 : out.errors.front();
+                                 : "the compile refused the file with " +
+                                       std::to_string(out.error_count) +
+                                       " errors";
         return ending(std::move(out), LoadOutcome::REFUSED, std::move(reason));
     }
     config->config_id = out.config_id;
@@ -265,6 +293,7 @@ public:
         }
         if (more_ > 0) {
             out.push_back(StartRecord{
+                .level = LogLevel::WARNING,
                 .message =
                     "and " + std::to_string(more_) + std::string(more_text),
                 .fields = {{"MESSAGE_ID", std::string(more_id)},
@@ -284,6 +313,7 @@ StartRecord held_record(const CompiledDevice& device,
     auto [rules, actions] = held_by(output.fail_safe);
     const std::string target = target_of(device, output);
     return StartRecord{
+        .level = LogLevel::WARNING,
         .message = "the driver refuses commands to output " + output.name +
                    " (target " + target +
                    ") under the interim rule R-22 until fail-safe actions "
@@ -301,6 +331,7 @@ StartRecord loss_record(const CompiledOutput& output) {
     const std::string after =
         duration_text(output.fail_safe.control_loss_after_ns);
     return StartRecord{
+        .level = LogLevel::WARNING,
         .message = "output " + output.name + ": on_control_loss " + action +
                    " after " + after + " is not acted on until phase 6",
         .fields = {{"MESSAGE_ID", "driver-control-loss-not-acted"},
@@ -384,7 +415,12 @@ Result<bool> active_has_file(const confstore::Store& store,
         return Status(StatusCode::IO_ERROR,
                       "the expanded file cannot be examined");
     }
-    return S_ISREG(info.st_mode);
+    if (!S_ISREG(info.st_mode)) {
+        return Status(StatusCode::DATA_CORRUPT,
+                      "the expanded file of the active version is not a "
+                      "regular file");
+    }
+    return true;
 }
 
 std::optional<std::uint64_t> config_id_tag(
@@ -427,6 +463,7 @@ std::vector<StartRecord> start_log(const CompiledConfig& config,
     }
     std::vector<StartRecord> records;
     records.push_back(StartRecord{
+        .level = LogLevel::NOTICE,
         .message = "configuration loaded",
         .fields = {{"MESSAGE_ID", "driver-config-loaded"},
                    {"CONFIG_ID", config.config_id},
@@ -443,24 +480,71 @@ std::vector<StartRecord> start_log(const CompiledConfig& config,
     return records;
 }
 
-StartRecord refused_record(const Loaded& loaded) {
+std::vector<StartRecord> refused_records(const Loaded& loaded) {
     std::string_view which = "damaged_version";
     if (loaded.outcome == LoadOutcome::NO_MATCH) {
         which = "no_matching_version";
     } else if (loaded.outcome == LoadOutcome::REFUSED) {
         which = "compile_refused";
     }
-    StartRecord record{.message = "configuration refused: " + loaded.reason,
-                       .fields = {{"MESSAGE_ID", "driver-config-refused"},
-                                  {"CASE", std::string(which)},
-                                  {"CONFIG_ID", loaded.config_id},
-                                  {"VERSION", std::to_string(loaded.version)},
-                                  {"CONFIG_HASH", loaded.config_hash},
-                                  {"REASON", loaded.reason}}};
+    constexpr std::string_view PREFIX = "configuration refused: ";
+    const std::string_view reason(
+        loaded.reason.data(),
+        cut_at_character(loaded.reason, LOG_MAX_MESSAGE_BYTES - PREFIX.size()));
+    std::vector<StartRecord> records;
+    records.push_back(StartRecord{
+        .level = LogLevel::ERROR,
+        .message = std::string(PREFIX) + std::string(reason),
+        .fields = {{"MESSAGE_ID", "driver-config-refused"},
+                   {"CASE", std::string(which)},
+                   {"CONFIG_ID", loaded.config_id},
+                   {"VERSION", std::to_string(loaded.version)},
+                   {"CONFIG_HASH", loaded.config_hash},
+                   {"REASON", std::string(reason)},
+                   {"ERRORS", std::to_string(loaded.error_count)}}});
+    std::size_t index = 0;
     for (const std::string& error : loaded.errors) {
-        record.fields.emplace_back("ERROR", error);
+        ++index;
+        std::vector<std::string_view> parts;
+        std::string_view rest = error;
+        while (!rest.empty() && parts.size() < MAX_ERROR_PARTS) {
+            const std::size_t length =
+                cut_at_character(rest, LOG_MAX_MESSAGE_BYTES);
+            parts.push_back(rest.substr(0, length));
+            rest.remove_prefix(length);
+        }
+        if (parts.empty()) {
+            parts.emplace_back();
+        }
+        for (std::size_t part = 0; part < parts.size(); ++part) {
+            StartRecord record{
+                .level = LogLevel::ERROR,
+                .message = std::string(parts[part]),
+                .fields = {{"MESSAGE_ID", "driver-config-refused-error"},
+                           {"CONFIG_ID", loaded.config_id},
+                           {"INDEX", std::to_string(index)}}};
+            if (parts.size() > 1) {
+                record.fields.emplace_back("PART",
+                                           std::to_string(part + 1) + "/" +
+                                               std::to_string(parts.size()));
+            }
+            records.push_back(std::move(record));
+        }
     }
-    return record;
+    return records;
+}
+
+bool fits_logger(const StartRecord& record) noexcept {
+    if (record.message.size() > LOG_MAX_MESSAGE_BYTES ||
+        record.fields.size() > LOG_MAX_FIELDS) {
+        return false;
+    }
+    return std::ranges::all_of(record.fields, [&](const auto& field) {
+        const auto& [key, value] = field;
+        return is_valid_log_key(key) &&
+               (value.size() <= LOG_MAX_VALUE_BYTES ||
+                record.message.find(value) != std::string::npos);
+    });
 }
 
 }  // namespace scada::driver

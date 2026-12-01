@@ -286,10 +286,14 @@ longest group's period without a restart. When each rule is wrong:
     `SCADA_ZONEINFO_DIR`), read through the bounded reader.
 
   It ends LOADED, NO_MATCH, DAMAGED or REFUSED. `start_log` and
-  `refused_record` give the start log's records (D-185, 8a-3a):
-  `driver-config-loaded`, one `driver-output-held` per output whose
-  commands R-22 refuses (the driver refuses them, not the device),
-  `driver-control-loss-not-acted`, and `driver-config-refused`. The
+  `refused_records` give the start log's records (D-185, 8a-3a):
+  `driver-config-loaded` (NOTICE), one `driver-output-held` per output
+  whose commands R-22 refuses (WARNING; the driver refuses them, not the
+  device), `driver-control-loss-not-acted` (WARNING), and
+  `driver-config-refused` with one `driver-config-refused-error` per
+  compile error, up to 20 (ERROR). Every record fits the Logger's limits
+  (`fits_logger`). A link or a directory where `active`'s expanded file
+  should be is a damaged version, not a process without a channel. The
   driver's start uses it from slice 8a-3b on.
 - Until phase 5 and 6 carry out refreshes and fail-safe actions (R-22,
   DI 8.13): an output whose `on_shutdown` or `on_generation_change` is

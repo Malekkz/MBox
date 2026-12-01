@@ -9,6 +9,7 @@
 // directory. Not real-time: it reads files and allocates, on the loader
 // thread.
 
+#include "scada/common/log.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/confstore/store.h"
@@ -97,8 +98,9 @@ struct Loaded {
     // gives the first error.
     std::string reason;
     // REFUSED: the compile's errors, at most MAX_LOAD_ERRORS, each placed
-    // as validation places it.
+    // as validation places it, and how many there were in all.
     std::vector<std::string> errors;
+    std::size_t error_count = 0;
 };
 
 // The most compile errors a refused load keeps for the log.
@@ -122,7 +124,11 @@ inline constexpr std::size_t MAX_LOAD_ERRORS = 20;
 // Whether the version `active` names holds `expanded/<process>.json`: a
 // process without one has no channel and is in no generation's process
 // table (CS 13.3, 13.7; the review of 8a-3, B1). NOT_FOUND when there is no
-// `active`; the store's errors otherwise.
+// `active`; DATA_CORRUPT when something other than a regular file is at the
+// file's path (a link, a directory): a damaged version, which the start
+// reports as `driver-config-refused`, CASE `damaged_version`, at ERROR, and
+// never takes for "no file" (the review of PR 252, S2); the store's errors
+// otherwise.
 [[nodiscard]] Result<bool> active_has_file(const confstore::Store& store,
                                            std::string_view process);
 
@@ -132,9 +138,10 @@ inline constexpr std::size_t MAX_LOAD_ERRORS = 20;
 [[nodiscard]] std::optional<std::uint64_t> config_id_tag(
     std::string_view config_id) noexcept;
 
-// One record of the start log: its message and its fields, MESSAGE_ID
-// first.
+// One record of the start log: its severity, its message and its fields,
+// MESSAGE_ID first. Every record fits the Logger (`fits_logger`).
 struct StartRecord {
+    LogLevel level = LogLevel::NOTICE;
     std::string message;
     std::vector<std::pair<std::string, std::string>> fields;
 };
@@ -152,23 +159,40 @@ inline constexpr std::size_t MAX_OUTPUT_RECORDS = 64;
 
 // The start log of a loaded configuration (DI 8.13 interim, 10, 11.3;
 // D-185; the review of 8a-3, Q3, Q4):
-//   driver-config-loaded           CONFIG_ID, CONFIG_HASH, VERSION,
+//   driver-config-loaded           NOTICE: CONFIG_ID, CONFIG_HASH, VERSION,
 //                                  CHANNELS, OUTPUTS, ZONE_DIR, ZONE_SHA256;
-//   driver-output-held             one per output whose commands R-22
-//                                  refuses: OUTPUT, TARGET, RULE, ACTION;
-//   driver-control-loss-not-acted  one per output whose `on_control_loss`
-//                                  is not `hold`: OUTPUT, ACTION, AFTER;
+//   driver-output-held             WARNING, one per output whose commands
+//                                  R-22 refuses: OUTPUT, TARGET, RULE,
+//                                  ACTION;
+//   driver-control-loss-not-acted  WARNING, one per output whose
+//                                  `on_control_loss` is not `hold`: OUTPUT,
+//                                  ACTION, AFTER;
 // each kind of output record capped at MAX_OUTPUT_RECORDS, with a summary
-// (`driver-output-held-more`, `driver-control-loss-more`: COUNT) for the
-// rest.
+// (`driver-output-held-more`, `driver-control-loss-more`: COUNT, WARNING)
+// for the rest. OUTPUT and TARGET can be longer than a field holds; the
+// message names them whole.
 [[nodiscard]] std::vector<StartRecord> start_log(const CompiledConfig& config,
                                                  const LoadContext& context);
 
-// The record of a load that ended without a configuration
-// (`driver-config-refused`): CASE (`no_matching_version`,
-// `damaged_version`, `compile_refused`), CONFIG_ID, VERSION, CONFIG_HASH,
-// REASON, and ERROR for each kept compile error.
-[[nodiscard]] StartRecord refused_record(const Loaded& loaded);
+// The most records one compile error is split into when its text is
+// longer than a message holds; the rest of a longer one is cut.
+inline constexpr std::size_t MAX_ERROR_PARTS = 8;
+
+// The records of a load that ended without a configuration, all at ERROR
+// (the review of PR 252, S1): first `driver-config-refused` with CASE
+// (`no_matching_version`, `damaged_version`, `compile_refused`), CONFIG_ID,
+// VERSION, CONFIG_HASH, REASON (whole in the message) and ERRORS (how many
+// the compile gave); then one `driver-config-refused-error` per kept error,
+// CONFIG_ID and INDEX (from 1), its full text the message. A text longer
+// than a message is split at character boundaries into at most
+// MAX_ERROR_PARTS records, each with PART (`2/3`).
+[[nodiscard]] std::vector<StartRecord> refused_records(const Loaded& loaded);
+
+// Whether the Logger takes `record` without omitting or cutting anything
+// that is not also in the message: at most LOG_MAX_FIELDS fields, each key
+// valid (`is_valid_log_key`), the message at most LOG_MAX_MESSAGE_BYTES, and
+// each value at most LOG_MAX_VALUE_BYTES or found whole in the message.
+[[nodiscard]] bool fits_logger(const StartRecord& record) noexcept;
 
 // The words of RULE in `driver-output-held`, in this order: the rules of
 // R-22 (DI 8.13 interim).
