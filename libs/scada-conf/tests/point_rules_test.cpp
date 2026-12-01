@@ -704,6 +704,53 @@ TEST(PointRules, ThePointNamedIsTheFirstOverSixteen) {
         << errors.front();
 }
 
+// The pattern memo belongs to one device (the review of #245): its places
+// index that device's names. A device of eleven points, then one of two,
+// both with the rule `[ "p*" ]`: the second must take its own `p0` and
+// `p1`, whose poll group is not the health point's (CF-612), and never the
+// first device's places, which pass its points (out of bounds under the
+// library's assertions and the address sanitizer).
+TEST(PointRules, ThePatternMemoBelongsToOneDevice) {
+    std::string big = "template: big\nprotocol: modbus\npoints:\n";
+    constexpr int BIG_POINTS = 10;
+    for (int i = 0; i < BIG_POINTS; ++i) {
+        big +=
+            "  - { name: p" + std::to_string(i) +
+            ", address: { table: holding, register: " + std::to_string(i + 1) +
+            ", type: uint16 } }\n";
+    }
+    big +=
+        "  - { name: h, address: { table: holding, register: 100, type: "
+        "uint16 } }\n"
+        "health:\n  - { point: h, good_when: 0, applies_to: [ \"p*\" ] }\n";
+    const std::string small =
+        "template: small\nprotocol: modbus\npoints:\n"
+        "  - { name: h, poll_group: fast, address: { table: holding, "
+        "register: 1, type: uint16 } }\n"
+        "  - { name: p0, address: { table: holding, register: 2, type: "
+        "uint16 } }\n"
+        "  - { name: p1, address: { table: holding, register: 3, type: "
+        "uint16 } }\n"
+        "health:\n  - { point: h, good_when: 0, applies_to: [ \"p*\" ] }\n";
+    Lines errors;
+    for (const std::string& line :
+         expand({{"templates/big.yaml", big},
+                 {"templates/small.yaml", small},
+                 {"drivers/modbus/line1.yaml",
+                  channel("  - { name: ps1.big, template: big, unit_id: 1 }\n"
+                          "  - { name: ps1.small, template: small, unit_id: "
+                          "2 }\n")}})) {
+        if (line.find(": error ") != std::string::npos) {
+            errors.push_back(line);
+        }
+    }
+    ASSERT_EQ(errors.size(), 1U);
+    EXPECT_NE(errors.front().find("error CF-612: point \"p0\": \"h\" must be "
+                                  "in poll group \"normal\""),
+              std::string::npos)
+        << errors.front();
+}
+
 // A point named more than once by one rule counts once.
 TEST(PointRules, APointNamedTwiceByOneRuleCountsOnce) {
     EXPECT_EQ(errors_of(ruled_meter(

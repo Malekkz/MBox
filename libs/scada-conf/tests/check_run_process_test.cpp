@@ -94,7 +94,9 @@ public:
     explicit LockRemover(std::string path) : path_(std::move(path)) {}
     ~LockRemover() {
         std::error_code error;
-        fs::remove(path_, error);
+        // The file stays: unlinking a lock another process may be about
+        // to take would let two hold "the" lock at once (the review of
+        // #245). Its directory goes only if it is empty.
         // The fallback directory too, if it is now empty (the review of
         // #245); never $XDG_RUNTIME_DIR.
         if (path_.parent_path().filename().string().starts_with(

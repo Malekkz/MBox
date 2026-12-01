@@ -45,17 +45,20 @@ inline constexpr std::uint64_t TEST_DATA_LIMIT = 0;
 inline constexpr std::uint64_t TEST_DATA_LIMIT = std::uint64_t{4} << 30U;
 #endif
 
-// Removes the test build's lock file when the test process ends, and its
-// directory if it is the fallback one and now empty, so that the tests
-// leave nothing behind (the reviews of #240 and #245). The test processes
-// that share it run one at a time (the CTest resource lock
+// Removes the directory of the test build's lock when the test process
+// ends, if it is the fallback one and empty. The lock file itself stays:
+// unlinking a lock that another test process may be about to take would
+// let two processes hold "the" lock at once (the review of #245). The test
+// processes that share it run one at a time (the CTest resource lock
 // `scada-check-user`); a fork that ends with _exit runs no destructor.
 class LockRemover {
 public:
     explicit LockRemover(std::string path) : path_(std::move(path)) {}
     ~LockRemover() {
         std::error_code error;
-        std::filesystem::remove(path_, error);
+        // The file stays: unlinking a lock another process may be about
+        // to take would let two hold "the" lock at once (the review of
+        // #245). Its directory goes only if it is empty.
         const std::filesystem::path dir = path_.parent_path();
         if (dir.filename().string().starts_with("scada-check-")) {
             std::filesystem::remove(dir, error);  // only if empty

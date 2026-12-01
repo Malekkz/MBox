@@ -148,8 +148,9 @@ protected:
             Remover(Remover&&) = delete;
             Remover& operator=(Remover&&) = delete;
             ~Remover() {
+                // The file stays (the review of #245): unlinking a lock
+                // another process may take would let two hold it at once.
                 std::error_code error;
-                fs::remove(path_, error);
                 fs::remove(path_.parent_path(), error);  // only if empty
             }
 
