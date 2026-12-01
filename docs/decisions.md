@@ -4622,3 +4622,7 @@ Consequences:
   - `disconnected`: with `FETCHCONTENT_FULLY_DISCONNECTED`, a missing file stops with the reason and a file there is used.
   Removing the hash check, the retries, the partial file's own name, the disconnected check or the status line each makes a case fail. The scripts set the project's CMake policies, as a configure does.
 - Checked by hand against a local server that redirects `/release` to a signed URL answering 618 on its first token: the second attempt asks `/release` again, gets a new token and the file.
+- **Follow-up** (#247, found on PR 250): `missing`, `wrong` and `replaced` matched their patterns against the child's output as CMake printed it. CMake wraps a message at about 80 columns, so whether a phrase such as `in 3 attempts:` stayed on one line depended on how long the paths in the message were. That is the length of the build tree's path: with `/home/user/MBox/build/dev`, "in" and "3 attempts:" fell on two lines and both failure cases failed.
+  - The cases now make every run of whitespace one space (`flatten`) before matching. `ScadaDownload.cmake` is unchanged.
+  - All seven cases pass with work directories of 37, 81, 122, 145 and 179 bytes.
+  - `missing` and `wrong` still fail when the download is made to succeed, and with a pattern that does not match.
