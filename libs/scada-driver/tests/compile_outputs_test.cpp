@@ -74,9 +74,10 @@ bool refused_with(const Compiled& compiled, const std::string& code,
 }
 
 TEST(CompileOutputs, AnOutputIsPlacedOnItsTarget) {
-    const Compiled compiled = compile_yaml(with_outputs(
-        "  - { name: pump.run_cmd, area: a, kind: single, target: d1.run, "
-        "feedback: d1.state, interlocks: [] }\n"));
+    const Compiled compiled = compile_yaml(
+        with_outputs("  - { name: pump.run_cmd, area: a, safe_state: hold, "
+                     "kind: single, target: d1.run, "
+                     "feedback: d1.state, interlocks: [] }\n"));
     ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
     const CompiledDevice& device = device_of(compiled);
     ASSERT_EQ(device.outputs.size(), 1U);
@@ -108,7 +109,7 @@ TEST(CompileOutputs, EachKindAndItsOnOnlyDefault) {
           Case{"pulse", "d1.reset", OutputKind::PULSE, true},
           Case{"setpoint", "d1.speed", OutputKind::SETPOINT, false}}) {
         const Compiled compiled = compile_yaml(with_outputs(
-            "  - { name: o, area: a, kind: " + each.kind +
+            "  - { name: o, area: a, safe_state: hold, kind: " + each.kind +
                 ", target: " + each.target + ", no_feedback: true }\n",
             std::string(POINTS) + ENCODED));
         ASSERT_TRUE(compiled.status.ok()) << each.kind << "\n"
@@ -120,17 +121,19 @@ TEST(CompileOutputs, EachKindAndItsOnOnlyDefault) {
 }
 
 TEST(CompileOutputs, AGivenOnOnlyIsKept) {
-    const Compiled given = compile_yaml(with_outputs(
-        "  - { name: o, area: a, kind: single, on_only: true, target: d1.run, "
-        "no_feedback: true }\n"));
+    const Compiled given = compile_yaml(
+        with_outputs("  - { name: o, area: a, safe_state: hold, kind: single, "
+                     "on_only: true, target: d1.run, "
+                     "no_feedback: true }\n"));
     ASSERT_TRUE(given.status.ok()) << joined(given.errors);
     EXPECT_TRUE(device_of(given).outputs.at(0).on_only);
 }
 
 TEST(CompileOutputs, SelectBeforeOperateAndItsTimeout) {
-    const Compiled compiled = compile_yaml(with_outputs(
-        "  - { name: o, area: a, kind: single, target: d1.run, sbo: true, "
-        "select_timeout: 5s, no_feedback: true }\n"));
+    const Compiled compiled =
+        compile_yaml(with_outputs("  - { name: o, area: a, safe_state: hold, "
+                                  "kind: single, target: d1.run, sbo: true, "
+                                  "select_timeout: 5s, no_feedback: true }\n"));
     ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
     const CompiledOutput& output = device_of(compiled).outputs.at(0);
     EXPECT_EQ(output.model, ControlModel::SBO);
@@ -139,7 +142,8 @@ TEST(CompileOutputs, SelectBeforeOperateAndItsTimeout) {
 
 TEST(CompileOutputs, LimitsInTheTargetsType) {
     const Compiled compiled = compile_yaml(with_outputs(
-        "  - { name: o, area: a, kind: setpoint, target: d1.speed, "
+        "  - { name: o, area: a, safe_state: hold, kind: setpoint, target: "
+        "d1.speed, "
         "no_feedback: true, limits: { min: 0, max: 100.5, ranges: [[0, 10], "
         "[20, 30]], rate: 5 } }\n"));
     ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
@@ -159,7 +163,8 @@ TEST(CompileOutputs, LimitsInTheTargetsType) {
 // A UINT64 bound is kept exactly, never rounded to a double (PR 193 M1).
 TEST(CompileOutputs, AnIntegerBoundIsExact) {
     const Compiled compiled = compile_yaml(with_outputs(
-        "  - { name: o, area: a, kind: setpoint, target: d1.count, "
+        "  - { name: o, area: a, safe_state: hold, kind: setpoint, target: "
+        "d1.count, "
         "no_feedback: true, limits: { min: 0, max: 18446744073709551615 } "
         "}\n"));
     ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
@@ -180,15 +185,18 @@ TEST(CompileOutputs, TheFeedbackForms) {
         "          - { name: on_fb, address: { table: coil, register: 1 } }\n"
         "          - { name: off_fb, address: { table: coil, register: 2 } "
         "}\n";
-    const Compiled compiled = compile_yaml(
-        one_device(POINTS) + second_device +
-        "outputs:\n"
-        "  - { name: a1, area: a, kind: single, target: d1.run, feedback: "
-        "d1.state }\n"
-        "  - { name: a2, area: a, kind: setpoint, target: d1.speed, feedback: "
-        "{ tag: d1.speed, within: 1, settle: 2s } }\n"
-        "  - { name: a3, area: a, kind: setpoint, target: d1.count, "
-        "no_feedback: true }\n");
+    const Compiled compiled =
+        compile_yaml(one_device(POINTS) + second_device +
+                     "outputs:\n"
+                     "  - { name: a1, area: a, safe_state: hold, kind: single, "
+                     "target: d1.run, feedback: "
+                     "d1.state }\n"
+                     "  - { name: a2, area: a, safe_state: hold, kind: "
+                     "setpoint, target: d1.speed, feedback: "
+                     "{ tag: d1.speed, within: 1, settle: 2s } }\n"
+                     "  - { name: a3, area: a, safe_state: hold, kind: "
+                     "setpoint, target: d1.count, "
+                     "no_feedback: true }\n");
     ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
     const std::vector<CompiledOutput>& outputs = device_of(compiled).outputs;
     ASSERT_EQ(outputs.size(), 3U);
@@ -200,15 +208,18 @@ TEST(CompileOutputs, TheFeedbackForms) {
     EXPECT_EQ(outputs[1].settle_ns, 2 * SECOND_NS);
     EXPECT_EQ(outputs[2].feedback_count, 0U);
 
-    const Compiled two = compile_yaml(
-        one_device(POINTS) + second_device +
-        "outputs:\n"
-        "  - { name: b1, area: a, kind: single, target: d1.run, feedback: "
-        "{ on: d2.on_fb, off: d2.off_fb } }\n"
-        "  - { name: b2, area: a, kind: setpoint, target: d1.speed, feedback: "
-        "elsewhere.speed }\n"
-        "  - { name: b3, area: a, kind: setpoint, target: d1.count, feedback: "
-        "{ on: d2.on_fb, off: d1.state } }\n");
+    const Compiled two =
+        compile_yaml(one_device(POINTS) + second_device +
+                     "outputs:\n"
+                     "  - { name: b1, area: a, safe_state: hold, kind: single, "
+                     "target: d1.run, feedback: "
+                     "{ on: d2.on_fb, off: d2.off_fb } }\n"
+                     "  - { name: b2, area: a, safe_state: hold, kind: "
+                     "setpoint, target: d1.speed, feedback: "
+                     "elsewhere.speed }\n"
+                     "  - { name: b3, area: a, safe_state: hold, kind: "
+                     "setpoint, target: d1.count, feedback: "
+                     "{ on: d2.on_fb, off: d1.state } }\n");
     ASSERT_TRUE(two.status.ok()) << joined(two.errors);
     const std::vector<CompiledOutput>& others = device_of(two).outputs;
     ASSERT_EQ(others.size(), 3U);
@@ -230,35 +241,46 @@ TEST(CompileOutputs, WhatTheContractRefusesIsRefusedAgain) {
         std::string text;
     };
     for (const Case& each : {
-             Case{"  - { name: o, area: a, kind: single, target: d1.nothing, "
+             Case{"  - { name: o, area: a, safe_state: hold, kind: single, "
+                  "target: d1.nothing, "
                   "no_feedback: true }\n",
                   "CF-644", "d1.nothing"},
-             Case{"  - { name: o, area: a, kind: single, target: d1.state, "
+             Case{"  - { name: o, area: a, safe_state: hold, kind: single, "
+                  "target: d1.state, "
                   "no_feedback: true }\n",
                   "CF-641", "not rw or wo"},
-             Case{"  - { name: o, area: a, kind: single, target: d1.speed, "
+             Case{"  - { name: o, area: a, safe_state: hold, kind: single, "
+                  "target: d1.speed, "
                   "no_feedback: true }\n",
                   "CF-641", "does not fit"},
-             Case{"  - { name: o, area: a, kind: toggle, target: d1.run, "
+             Case{"  - { name: o, area: a, safe_state: hold, kind: toggle, "
+                  "target: d1.run, "
                   "no_feedback: true }\n",
                   "CF-641", "kind is"},
-             Case{"  - { name: o, area: a, target: d1.run, no_feedback: true "
+             Case{"  - { name: o, area: a, safe_state: hold, target: d1.run, "
+                  "no_feedback: true "
                   "}\n",
                   "CF-642", "no kind"},
-             Case{"  - { name: o, area: a, kind: single, no_feedback: true }\n",
+             Case{"  - { name: o, area: a, safe_state: hold, kind: single, "
+                  "no_feedback: true }\n",
                   "CF-642", "no target"},
-             Case{"  - { name: o, area: a, kind: single, target: d1.run, "
+             Case{"  - { name: o, area: a, safe_state: hold, kind: single, "
+                  "target: d1.run, "
                   "no_feedback: true }\n"
-                  "  - { name: p, area: a, kind: single, target: d1.run, "
+                  "  - { name: p, area: a, safe_state: hold, kind: single, "
+                  "target: d1.run, "
                   "no_feedback: true }\n",
                   "CF-641", "another output's"},
-             Case{"  - { name: o, area: a, kind: single, target: d1.run, "
+             Case{"  - { name: o, area: a, safe_state: hold, kind: single, "
+                  "target: d1.run, "
                   "sbo: true, select_timeout: 61s, no_feedback: true }\n",
                   "CF-641", "select_timeout"},
-             Case{"  - { name: o, area: a, kind: setpoint, target: d1.speed, "
+             Case{"  - { name: o, area: a, safe_state: hold, kind: setpoint, "
+                  "target: d1.speed, "
                   "no_feedback: true, limits: { rate: 0 } }\n",
                   "CF-641", "positive"},
-             Case{"  - { name: o, area: a, kind: setpoint, target: d1.count, "
+             Case{"  - { name: o, area: a, safe_state: hold, kind: setpoint, "
+                  "target: d1.count, "
                   "no_feedback: true, limits: { max: -1 } }\n",
                   "CF-641", "not of the point's type"},
          }) {
@@ -272,14 +294,16 @@ TEST(CompileOutputs, WhatTheContractRefusesIsRefusedAgain) {
 // target is not writable (CF-708).
 TEST(CompileOutputs, ARateOnAWriteOnlyTargetAndAnExponentAreRefused) {
     const Compiled rated = compile_yaml(with_outputs(
-        "  - { name: o, area: a, kind: setpoint, target: d1.w, no_feedback: "
+        "  - { name: o, area: a, safe_state: hold, kind: setpoint, target: "
+        "d1.w, no_feedback: "
         "true, limits: { rate: 1 } }\n",
         "          - { name: w, access: wo, storage: volatile, address: "
         "{ table: holding, register: 1, type: uint16 } }\n"));
     EXPECT_TRUE(refused_with(rated, "CF-641", "CF-724"))
         << joined(rated.errors);
     const Compiled exponent = compile_yaml(with_outputs(
-        "  - { name: o, area: a, kind: setpoint, target: d1.p, no_feedback: "
+        "  - { name: o, area: a, safe_state: hold, kind: setpoint, target: "
+        "d1.p, no_feedback: "
         "true }\n",
         "          - { name: e, address: { table: holding, register: 1, type: "
         "int16 } }\n"
@@ -304,7 +328,8 @@ TEST(CompileOutputs, FeedbackOnAnotherChannelHasNoReadBack) {
         "        points:\n"
         "          - { name: fb, address: { table: coil, register: 1 } }\n"
         "outputs:\n"
-        "  - { name: o, area: a, kind: single, target: d1.run, feedback: "
+        "  - { name: o, area: a, safe_state: hold, kind: single, target: "
+        "d1.run, feedback: "
         "e1.fb }\n");
     ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
     EXPECT_EQ(device_of(compiled).outputs.at(0).feedback_count, 0U);
@@ -318,7 +343,8 @@ TEST(CompileOutputs, AnIdentityPointIsNoTarget) {
                    "          - { address: { table: input, register: 100, "
                    "type: uint16 }, equals: 1 }\n") +
         "outputs:\n"
-        "  - { name: o, area: a, kind: setpoint, target: d1.#identify.0, "
+        "  - { name: o, area: a, safe_state: hold, kind: setpoint, target: "
+        "d1.#identify.0, "
         "no_feedback: true }\n");
     EXPECT_TRUE(refused_with(compiled, "CF-644", "#identify.0"))
         << joined(compiled.errors);
@@ -328,18 +354,23 @@ TEST(CompileOutputs, AnIdentityPointIsNoTarget) {
 // address (D-180; CS A.5), as a protocol's `configure` does: the value at
 // the point's units, `on` and `off` encodings, `values`, a fixed `value`.
 TEST(CompileOutputs, TheProtocolCompilesTheListsOfWrites) {
-    const Compiled compiled = compile_yaml(with_outputs(
-        "  - { name: a, area: a, kind: single, target: d1.run, no_feedback: "
-        "true }\n"
-        "  - { name: b, area: a, kind: setpoint, target: d1.speed, "
-        "no_feedback: true }\n"
-        "  - { name: c, area: a, kind: double, target: d1.cb, no_feedback: "
-        "true }\n"
-        "  - { name: d, area: a, kind: trigger, target: d1.reset, "
-        "no_feedback: true }\n"
-        "  - { name: e, area: a, kind: single, target: d1.mode, no_feedback: "
-        "true }\n",
-        std::string(POINTS) + ENCODED));
+    const Compiled compiled =
+        compile_yaml(with_outputs("  - { name: a, area: a, safe_state: hold, "
+                                  "kind: single, target: d1.run, no_feedback: "
+                                  "true }\n"
+                                  "  - { name: b, area: a, safe_state: hold, "
+                                  "kind: setpoint, target: d1.speed, "
+                                  "no_feedback: true }\n"
+                                  "  - { name: c, area: a, safe_state: hold, "
+                                  "kind: double, target: d1.cb, no_feedback: "
+                                  "true }\n"
+                                  "  - { name: d, area: a, safe_state: hold, "
+                                  "kind: trigger, target: d1.reset, "
+                                  "no_feedback: true }\n"
+                                  "  - { name: e, area: a, safe_state: hold, "
+                                  "kind: single, target: d1.mode, no_feedback: "
+                                  "true }\n",
+                                  std::string(POINTS) + ENCODED));
     ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
     const std::vector<CompiledOutput>& outputs = device_of(compiled).outputs;
     ASSERT_EQ(outputs.size(), 5U);
@@ -362,11 +393,14 @@ TEST(CompileOutputs, TheProtocolCompilesTheListsOfWrites) {
 // refused at check 4 (CS 7.2, A.5).
 TEST(CompileOutputs, ASingleEncodedForOnAloneIsOnOnly) {
     const Compiled compiled = compile_yaml(with_outputs(
-        "  - { name: a, area: a, kind: single, target: d1.opener, "
+        "  - { name: a, area: a, safe_state: hold, kind: single, target: "
+        "d1.opener, "
         "no_feedback: true }\n"
-        "  - { name: b, area: a, kind: single, target: d1.starter, "
+        "  - { name: b, area: a, safe_state: hold, kind: single, target: "
+        "d1.starter, "
         "no_feedback: true }\n"
-        "  - { name: c, area: a, kind: single, target: d1.mode, "
+        "  - { name: c, area: a, safe_state: hold, kind: single, target: "
+        "d1.mode, "
         "no_feedback: true }\n",
         std::string(POINTS) + ENCODED +
             "          - { name: opener, access: wo, storage: volatile, "
@@ -403,23 +437,29 @@ TEST(CompileOutputs, AKindWithoutTheWritesItNeedsIsRefused) {
     };
     for (const Case& each : {
              // Only an `off` list: nothing for on.
-             Case{"  - { name: o, area: a, kind: single, target: d1.closer, "
+             Case{"  - { name: o, area: a, safe_state: hold, kind: single, "
+                  "target: d1.closer, "
                   "no_feedback: true }\n",
                   "no on writes"},
              // A bit of a register, written alone, has no list (8.4).
-             Case{"  - { name: o, area: a, kind: single, target: d1.flag, "
+             Case{"  - { name: o, area: a, safe_state: hold, kind: single, "
+                  "target: d1.flag, "
                   "no_feedback: true }\n",
                   "no on writes"},
-             Case{"  - { name: o, area: a, kind: setpoint, target: d1.flag, "
+             Case{"  - { name: o, area: a, safe_state: hold, kind: setpoint, "
+                  "target: d1.flag, "
                   "no_feedback: true }\n",
                   "no value writes"},
-             Case{"  - { name: o, area: a, kind: pulse, target: d1.run, "
+             Case{"  - { name: o, area: a, safe_state: hold, kind: pulse, "
+                  "target: d1.run, "
                   "no_feedback: true }\n",
                   "no on writes"},
-             Case{"  - { name: o, area: a, kind: trigger, target: d1.run, "
+             Case{"  - { name: o, area: a, safe_state: hold, kind: trigger, "
+                  "target: d1.run, "
                   "no_feedback: true }\n",
                   "no on writes"},
-             Case{"  - { name: o, area: a, kind: double, target: d1.half, "
+             Case{"  - { name: o, area: a, safe_state: hold, kind: double, "
+                  "target: d1.half, "
                   "no_feedback: true }\n",
                   "no off writes"},
          }) {
@@ -429,10 +469,11 @@ TEST(CompileOutputs, AKindWithoutTheWritesItNeedsIsRefused) {
             << each.outputs << joined(compiled.errors);
     }
     // An on-only double needs no off.
-    const Compiled on_only = compile_yaml(with_outputs(
-        "  - { name: o, area: a, kind: double, on_only: true, target: "
-        "d1.half, no_feedback: true }\n",
-        points));
+    const Compiled on_only =
+        compile_yaml(with_outputs("  - { name: o, area: a, safe_state: hold, "
+                                  "kind: double, on_only: true, target: "
+                                  "d1.half, no_feedback: true }\n",
+                                  points));
     EXPECT_TRUE(on_only.status.ok()) << joined(on_only.errors);
 }
 
@@ -440,9 +481,11 @@ TEST(CompileOutputs, AKindWithoutTheWritesItNeedsIsRefused) {
 // trigger's by default.
 TEST(CompileOutputs, AnOnOnlyOutputWithAnOffValueIsRefused) {
     for (const std::string& output : {
-             std::string("  - { name: o, area: a, kind: single, on_only: "
+             std::string("  - { name: o, area: a, safe_state: hold, kind: "
+                         "single, on_only: "
                          "true, target: d1.mode, no_feedback: true }\n"),
-             std::string("  - { name: o, area: a, kind: pulse, target: "
+             std::string("  - { name: o, area: a, safe_state: hold, kind: "
+                         "pulse, target: "
                          "d1.mode, no_feedback: true }\n"),
          }) {
         const Compiled compiled =
@@ -457,16 +500,19 @@ TEST(CompileOutputs, AnOnOnlyOutputWithAnOffValueIsRefused) {
 TEST(CompileOutputs, BoundsOutOfOrderAreRefused) {
     EXPECT_TRUE(refused_with(
         compile_yaml(with_outputs(
-            "  - { name: o, area: a, kind: setpoint, target: d1.speed, "
+            "  - { name: o, area: a, safe_state: hold, kind: setpoint, target: "
+            "d1.speed, "
             "no_feedback: true, limits: { min: 10, max: 9.9 } }\n")),
         "CF-641", "below `min`"));
     EXPECT_TRUE(refused_with(
         compile_yaml(with_outputs(
-            "  - { name: o, area: a, kind: setpoint, target: d1.speed, "
+            "  - { name: o, area: a, safe_state: hold, kind: setpoint, target: "
+            "d1.speed, "
             "no_feedback: true, limits: { ranges: [[0, 1], [5, 4]] } }\n")),
         "CF-641", "below its lo"));
     const Compiled equal = compile_yaml(with_outputs(
-        "  - { name: o, area: a, kind: setpoint, target: d1.count, "
+        "  - { name: o, area: a, safe_state: hold, kind: setpoint, target: "
+        "d1.count, "
         "no_feedback: true, limits: { min: 18446744073709551615, max: "
         "18446744073709551615, ranges: [[3, 3]] } }\n"));
     EXPECT_TRUE(equal.status.ok()) << joined(equal.errors);
@@ -481,12 +527,14 @@ TEST(CompileOutputs, FeedbackOnBitTagsReadsBackTheirWord) {
         "30, type: uint16 }, bits: { 0: closed, 1: open } }\n"
         "          - { name: other, tag: false, address: { table: holding, "
         "register: 31, type: uint16 }, bits: { 2: tripped } }\n";
-    const Compiled compiled = compile_yaml(with_outputs(
-        "  - { name: a, area: a, kind: single, target: d1.run, feedback: { "
-        "on: d1.closed, off: d1.open } }\n"
-        "  - { name: b, area: a, kind: setpoint, target: d1.count, feedback: "
-        "d1.tripped }\n",
-        points));
+    const Compiled compiled =
+        compile_yaml(with_outputs("  - { name: a, area: a, safe_state: hold, "
+                                  "kind: single, target: d1.run, feedback: { "
+                                  "on: d1.closed, off: d1.open } }\n"
+                                  "  - { name: b, area: a, safe_state: hold, "
+                                  "kind: setpoint, target: d1.count, feedback: "
+                                  "d1.tripped }\n",
+                                  points));
     ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
     const std::vector<CompiledOutput>& outputs = device_of(compiled).outputs;
     ASSERT_EQ(outputs.size(), 2U);
@@ -497,19 +545,333 @@ TEST(CompileOutputs, FeedbackOnBitTagsReadsBackTheirWord) {
     EXPECT_EQ(outputs[1].feedback_points[0], 5U);
 
     EXPECT_TRUE(refused_with(
-        compile_yaml(with_outputs(
-            "  - { name: o, area: a, kind: single, target: d1.closed, "
-            "no_feedback: true }\n",
-            points)),
+        compile_yaml(with_outputs("  - { name: o, area: a, safe_state: hold, "
+                                  "kind: single, target: d1.closed, "
+                                  "no_feedback: true }\n",
+                                  points)),
         "CF-644", "d1.closed"));
+}
+
+// The fail-safe data (CS 7.2, 7.4; DI 8.13): the actions of the table's
+// entry, the delay, retry and refusals, and the order `safe` sends,
+// computed as a request's: an inverted coil's off writes 1.
+TEST(CompileOutputs, TheFailSafeDataOfAnOutput) {
+    const Compiled compiled = compile_yaml(with_outputs(
+        "  - { name: a, area: a, safe_state: off, kind: single, target: "
+        "d1.run, no_feedback: true, on_shutdown: safe, on_control_loss: { "
+        "action: safe, after: 30s }, failsafe_retry: 2s, "
+        "failsafe_max_refusals: 7 }\n"
+        "  - { name: b, area: a, safe_state: on, kind: single, target: "
+        "d1.inverted, no_feedback: true, on_generation_change: safe }\n"
+        "  - { name: c, area: a, safe_state: hold, kind: setpoint, target: "
+        "d1.speed, no_feedback: true }\n",
+        std::string(POINTS) +
+            "          - { name: inverted, access: rw, storage: volatile, "
+            "invert: true, address: { table: coil, register: 9 } }\n"));
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    EXPECT_FALSE(compiled.config.partial);
+    const std::vector<CompiledOutput>& outputs = device_of(compiled).outputs;
+    ASSERT_EQ(outputs.size(), 3U);
+    const OutputFailSafe& first = outputs[0].fail_safe;
+    EXPECT_EQ(first.on_shutdown, FailSafeAction::SAFE);
+    EXPECT_EQ(first.on_control_loss, FailSafeAction::SAFE);
+    EXPECT_EQ(first.on_generation_change, FailSafeAction::HOLD);
+    EXPECT_EQ(first.control_loss_after_ns, 30 * SECOND_NS);
+    EXPECT_EQ(first.retry_ns, 2 * SECOND_NS);
+    EXPECT_EQ(first.max_refusals, 7U);
+    ASSERT_TRUE(first.safe.has_value());
+    EXPECT_EQ(first.safe.value_or(OrderChoice{}).list, OrderList::VALUE);
+    EXPECT_EQ(first.safe.value_or(OrderChoice{.pattern = 9}).pattern, 0U);
+    EXPECT_EQ(first.safe.value_or(OrderChoice{}).width, 1U);
+    EXPECT_FALSE(first.release.has_value());
+    // On an inverted coil, on writes the device's 0 (CS 4.7).
+    const OutputFailSafe& second = outputs[1].fail_safe;
+    EXPECT_EQ(second.on_generation_change, FailSafeAction::SAFE);
+    EXPECT_EQ(second.safe.value_or(OrderChoice{.pattern = 9}).pattern, 0U);
+    // A safe_state of hold has no order; every action holds.
+    const OutputFailSafe& third = outputs[2].fail_safe;
+    EXPECT_FALSE(third.safe.has_value());
+    EXPECT_EQ(third.on_shutdown, FailSafeAction::HOLD);
+    EXPECT_EQ(third.on_control_loss, FailSafeAction::HOLD);
+    EXPECT_EQ(third.retry_ns, 5 * SECOND_NS);
+    EXPECT_EQ(third.max_refusals, 3U);
+    EXPECT_EQ(third.refresh_ns, 0);
+}
+
+// Each safe_state form: a double's on and off are its lists; a setpoint's
+// `{ value }` is scaled as a request's, `{ raw }` written as it stands in
+// the raw width (a negative pattern as its two's complement);
+// `limits.release` the same; `refresh` a setpoint's period.
+TEST(CompileOutputs, TheSafeAndReleaseOrders) {
+    const Compiled compiled = compile_yaml(with_outputs(
+        "  - { name: a, area: a, safe_state: on, kind: double, target: d1.cb, "
+        "no_feedback: true }\n"
+        "  - { name: b, area: a, safe_state: off, kind: double, target: "
+        "d1.cb2, no_feedback: true }\n"
+        "  - { name: c, area: a, safe_state: { value: 12.3 }, kind: setpoint, "
+        "target: d1.speed, no_feedback: true, refresh: 10s, limits: { "
+        "release: { raw: -1 } } }\n"
+        "  - { name: d, area: a, safe_state: { raw: 0xFFFF }, kind: setpoint, "
+        "target: d1.level, no_feedback: true, limits: { release: { value: 7 "
+        "} } }\n",
+        std::string(POINTS) + ENCODED +
+            "          - { name: cb2, access: wo, storage: volatile, address: "
+            "{ write: { on: { table: holding, register: 14, value: 1 }, off: "
+            "{ table: holding, register: 15, value: 1 } } } }\n"
+            "          - { name: level, access: rw, storage: volatile, "
+            "address: { table: holding, register: 16, type: uint16 } }\n"));
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    const std::vector<CompiledOutput>& outputs = device_of(compiled).outputs;
+    ASSERT_EQ(outputs.size(), 4U);
+    EXPECT_EQ(outputs[0].fail_safe.safe.value_or(OrderChoice{}).list,
+              OrderList::ON);
+    EXPECT_EQ(outputs[1].fail_safe.safe.value_or(OrderChoice{}).list,
+              OrderList::OFF);
+    const OutputFailSafe& third = outputs[2].fail_safe;
+    EXPECT_EQ(third.safe.value_or(OrderChoice{}).pattern, 123U);
+    EXPECT_EQ(third.safe.value_or(OrderChoice{}).width, 16U);
+    EXPECT_EQ(third.release.value_or(OrderChoice{}).pattern, 0xFFFFU);
+    EXPECT_EQ(third.refresh_ns, 10 * SECOND_NS);
+    const OutputFailSafe& fourth = outputs[3].fail_safe;
+    EXPECT_EQ(fourth.safe.value_or(OrderChoice{}).pattern, 0xFFFFU);
+    EXPECT_EQ(fourth.safe.value_or(OrderChoice{}).list, OrderList::VALUE);
+    EXPECT_EQ(fourth.release.value_or(OrderChoice{}).pattern, 7U);
+}
+
+// An action whose order cannot be sent is refused (CF-643): `safe` with an
+// off the output cannot write (an on-only single), a raw pattern outside
+// the raw width, a value outside the raw type, `release` with no
+// `limits.release`. The same orders unused are no refusal.
+TEST(CompileOutputs, AnActionThatCannotBeSentIsRefused) {
+    const std::string points =
+        std::string(POINTS) + ENCODED +
+        "          - { name: opener, access: wo, storage: volatile, address: "
+        "{ table: coil, register: 20, write: { on: { table: holding, "
+        "register: 20, value: 1 } } } }\n"
+        "          - { name: level, access: rw, storage: volatile, address: "
+        "{ table: holding, register: 16, type: uint16 } }\n";
+    for (const std::string& output : {
+             std::string("  - { name: o, area: a, safe_state: off, kind: "
+                         "single, target: d1.opener, no_feedback: true, "
+                         "on_shutdown: safe }\n"),
+             // A given on_only: the single has its value list, but no off.
+             std::string("  - { name: o, area: a, safe_state: off, kind: "
+                         "single, on_only: true, target: d1.run, "
+                         "no_feedback: true, on_shutdown: safe }\n"),
+             std::string("  - { name: o, area: a, safe_state: { raw: "
+                         "0x10000 }, kind: setpoint, target: d1.level, "
+                         "no_feedback: true, on_generation_change: safe }\n"),
+             std::string("  - { name: o, area: a, safe_state: { value: -1 }, "
+                         "kind: setpoint, target: d1.level, no_feedback: "
+                         "true, on_control_loss: { action: safe, after: 0s } "
+                         "}\n"),
+             std::string("  - { name: o, area: a, safe_state: hold, kind: "
+                         "setpoint, target: d1.level, no_feedback: true, "
+                         "on_shutdown: release }\n"),
+             std::string("  - { name: o, area: a, safe_state: hold, kind: "
+                         "setpoint, target: d1.level, no_feedback: true, "
+                         "on_shutdown: release, limits: { release: { raw: "
+                         "-32769 } } }\n"),
+         }) {
+        const Compiled compiled = compile_yaml(with_outputs(output, points));
+        EXPECT_TRUE(refused_with(compiled, "CF-643", "cannot send"))
+            << output << joined(compiled.errors);
+    }
+    const Compiled unused = compile_yaml(with_outputs(
+        "  - { name: o, area: a, safe_state: off, kind: single, target: "
+        "d1.opener, no_feedback: true }\n",
+        points));
+    ASSERT_TRUE(unused.status.ok()) << joined(unused.errors);
+    EXPECT_FALSE(device_of(unused).outputs.at(0).fail_safe.safe.has_value());
+}
+
+// What the contract refuses of the fail-safe keys is refused again: a
+// safe_state of another kind's form, none at all, `refresh` on a kind
+// other than a setpoint or out of range.
+TEST(CompileOutputs, FailSafeKeysTheContractRefusesAreRefusedAgain) {
+    struct Case {
+        std::string outputs;
+        std::string code;
+        std::string text;
+    };
+    for (const Case& each : {
+             Case{"  - { name: o, area: a, safe_state: off, kind: setpoint, "
+                  "target: d1.speed, no_feedback: true }\n",
+                  "CF-641", "a single's or a double's"},
+             Case{"  - { name: o, area: a, safe_state: { value: 1 }, kind: "
+                  "single, target: d1.run, no_feedback: true }\n",
+                  "CF-641", "{ value } or { raw }"},
+             Case{"  - { name: o, area: a, safe_state: { value: 1, raw: 1 }, "
+                  "kind: setpoint, target: d1.speed, no_feedback: true }\n",
+                  "CF-641", "{ value } or { raw }"},
+             Case{"  - { name: o, area: a, safe_state: shut, kind: single, "
+                  "target: d1.run, no_feedback: true }\n",
+                  "CF-641", "a safe_state is"},
+             Case{"  - { name: o, area: a, kind: single, target: d1.run, "
+                  "no_feedback: true }\n",
+                  "CF-642", "needs a safe_state"},
+             Case{"  - { name: o, area: a, safe_state: hold, kind: single, "
+                  "target: d1.run, no_feedback: true, refresh: 10s }\n",
+                  "CF-641", "for a setpoint"},
+             // CF-714: a refresh never acts on a selected output (D-184),
+             // nor writes non-volatile memory cyclically.
+             Case{"  - { name: o, area: a, safe_state: hold, kind: setpoint, "
+                  "target: d1.speed, no_feedback: true, sbo: true, refresh: "
+                  "10s }\n",
+                  "CF-641", "not for an sbo output"},
+             Case{"  - { name: o, area: a, safe_state: hold, kind: setpoint, "
+                  "target: d1.stored, no_feedback: true, refresh: 10s }\n",
+                  "CF-641", "not for an nvm target"},
+             Case{"  - { name: o, area: a, safe_state: hold, kind: setpoint, "
+                  "target: d1.speed, no_feedback: true, refresh: 500ms }\n",
+                  "CF-641", "refresh"},
+             Case{"  - { name: o, area: a, safe_state: hold, kind: setpoint, "
+                  "target: d1.speed, no_feedback: true, refresh: 2d }\n",
+                  "CF-641", "refresh"},
+         }) {
+        const Compiled compiled = compile_yaml(with_outputs(
+            each.outputs,
+            std::string(POINTS) +
+                "          - { name: stored, access: rw, storage: nvm, "
+                "address: { table: holding, register: 41, type: uint16 } }\n"));
+        EXPECT_TRUE(refused_with(compiled, each.code, each.text))
+            << each.outputs << joined(compiled.errors);
+    }
+    // The same refresh on a direct output of a volatile target is accepted.
+    const Compiled refreshed = compile_yaml(with_outputs(
+        "  - { name: o, area: a, safe_state: hold, kind: setpoint, target: "
+        "d1.speed, no_feedback: true, refresh: 10s }\n"));
+    EXPECT_TRUE(refreshed.status.ok()) << joined(refreshed.errors);
+}
+
+// A `{ raw }` safe or release value is written in the raw width of the
+// output's `write.type` when it differs from the type read (8.4): a 32-bit
+// pattern on a register read as uint16 and written as uint32.
+TEST(CompileOutputs, ARawValueTakesTheWriteTypesWidth) {
+    const Compiled compiled = compile_yaml(with_outputs(
+        "  - { name: o, area: a, safe_state: { raw: 0x10000 }, kind: setpoint, "
+        "target: d1.wide, no_feedback: true, on_shutdown: safe, "
+        "on_control_loss: { action: release, after: 0s }, limits: { release: "
+        "{ raw: 0x12345 } } }\n",
+        std::string(POINTS) +
+            "          - { name: wide, access: rw, storage: volatile, address: "
+            "{ table: holding, register: 40, type: uint16, write: { type: "
+            "uint32 } } }\n"));
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    const CompiledOutput& output = device_of(compiled).outputs.at(0);
+    ASSERT_TRUE(output.write_type.has_value());
+    EXPECT_EQ(output.write_type.value_or(WriteType{}).width, 32U);
+    EXPECT_EQ(output.value.steps[0].count, 2U);
+    EXPECT_EQ(output.fail_safe.safe.value_or(OrderChoice{}).pattern, 0x10000U);
+    EXPECT_EQ(output.fail_safe.safe.value_or(OrderChoice{}).width, 32U);
+    EXPECT_EQ(output.fail_safe.release.value_or(OrderChoice{}).pattern,
+              0x12345U);
+    EXPECT_EQ(output.fail_safe.release.value_or(OrderChoice{}).width, 32U);
+}
+
+// The fail-safe table pairs with `outputs` by name, entry by entry: a
+// missing, short or misnamed table is refused, and so is an entry outside
+// the contract. Nothing defaults to hold (the committee on the 8a-2c plan).
+TEST(CompileOutputs, TheFailSafeTablePairsByName) {
+    const std::string yaml = with_outputs(
+        "  - { name: o, area: a, safe_state: off, kind: single, target: "
+        "d1.run, no_feedback: true }\n");
+    const auto refusal = [](conf::ExpandedConfig& file) {
+        const test::TestProtocol protocol;
+        CompiledConfig out;
+        conf::Diagnostics errors;
+        const bool accepted =
+            compile_config(CompileSource{.file = &file}, protocol, out, errors)
+                .ok();
+        return accepted ? std::string("accepted")
+                        : joined(test::lines_of(errors));
+    };
+    std::optional<conf::ExpandedConfig> file = test::expanded_of(yaml);
+    if (!file) {
+        FAIL();
+    }
+    EXPECT_EQ(refusal(*file), "accepted");
+    const conf::FailSafeActions good = file->fail_safe.at(0);
+    struct Case {
+        const char* what;
+        std::vector<conf::FailSafeActions> table;
+        const char* text;
+    };
+    const auto changed = [&good](auto change) {
+        conf::FailSafeActions entry = good;
+        change(entry);
+        return std::vector<conf::FailSafeActions>{entry};
+    };
+    for (const Case& each : {
+             Case{"empty", {}, "does not pair"},
+             Case{"misnamed",
+                  changed([](auto& entry) { entry.output = "other"; }),
+                  "does not pair"},
+             Case{"release on a generation change", changed([](auto& entry) {
+                      entry.on_generation_change = "release";
+                  }),
+                  "outside the contract"},
+             Case{"an unknown action",
+                  changed([](auto& entry) { entry.on_shutdown = "stop"; }),
+                  "outside the contract"},
+             Case{"safe without its delay", changed([](auto& entry) {
+                      entry.on_control_loss = "safe";
+                      entry.control_loss_after = "";
+                  }),
+                  "outside the contract"},
+             Case{"a delay past 10m", changed([](auto& entry) {
+                      entry.on_control_loss = "safe";
+                      entry.control_loss_after = "11m";
+                  }),
+                  "outside the contract"},
+             Case{"a retry of 0s",
+                  changed([](auto& entry) { entry.failsafe_retry = "0s"; }),
+                  "outside the contract"},
+             Case{"a retry past 60s",
+                  changed([](auto& entry) { entry.failsafe_retry = "61s"; }),
+                  "outside the contract"},
+             Case{"11 refusals", changed([](auto& entry) {
+                      entry.failsafe_max_refusals = "11";
+                  }),
+                  "outside the contract"},
+             Case{"0 refusals", changed([](auto& entry) {
+                      entry.failsafe_max_refusals = "0";
+                  }),
+                  "outside the contract"},
+             Case{"refusals not a number", changed([](auto& entry) {
+                      entry.failsafe_max_refusals = "3x";
+                  }),
+                  "outside the contract"},
+         }) {
+        file->fail_safe = each.table;
+        const std::string lines = refusal(*file);
+        EXPECT_NE(lines.find(each.text), std::string::npos)
+            << each.what << ": " << lines;
+    }
+    // The edges are accepted.
+    file->fail_safe = changed([](auto& entry) {
+        entry.on_control_loss = "safe";
+        entry.control_loss_after = "10m";
+        entry.failsafe_retry = "60s";
+        entry.failsafe_max_refusals = "10";
+    });
+    EXPECT_EQ(refusal(*file), "accepted");
+    file->fail_safe = changed([](auto& entry) {
+        entry.on_control_loss = "hold";
+        entry.control_loss_after = "0s";
+        entry.failsafe_retry = "1s";
+        entry.failsafe_max_refusals = "1";
+    });
+    EXPECT_EQ(refusal(*file), "accepted");
 }
 
 // The area authority comes from the `authority` table (CS 13.3), which
 // must pair with `outputs` by name.
 TEST(CompileOutputs, TheAreaAuthorityPairsByName) {
-    std::optional<conf::ExpandedConfig> file = test::expanded_of(with_outputs(
-        "  - { name: o, area: a, kind: single, target: d1.run, no_feedback: "
-        "true }\n"));
+    std::optional<conf::ExpandedConfig> file = test::expanded_of(
+        with_outputs("  - { name: o, area: a, safe_state: hold, kind: single, "
+                     "target: d1.run, no_feedback: "
+                     "true }\n"));
     if (!file) {
         FAIL();
     }

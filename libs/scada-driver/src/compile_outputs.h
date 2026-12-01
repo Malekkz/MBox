@@ -39,12 +39,15 @@ std::vector<OutputPlace> place_outputs(Reader& reader, conf::NodeId root,
                                        CompiledConfig& out);
 
 // After `configure`: the command data of each placed output: its raw
-// width, `limits`, `feedback` and the area authority of `authority` (CS
-// 13.3), which must pair with `outputs` by name. A target or a value the
-// contract refuses is refused again at its place (a second line behind
-// validation).
+// width, `limits`, `feedback`, the area authority of `authority` and the
+// fail-safe data of `fail_safe` (CS 13.3), both of which must pair with
+// `outputs` by name, with `refresh` and the orders of `safe_state` and
+// `limits.release`. A target or a value the contract refuses is refused
+// again at its place (a second line behind validation); an action whose
+// order cannot be sent is CF-643.
 void compile_outputs(Reader& reader, std::span<const OutputPlace> places,
                      std::span<const conf::OutputAuthority> authority,
+                     std::span<const conf::FailSafeActions> fail_safe,
                      CompiledConfig& out);
 
 }  // namespace scada::driver::detail

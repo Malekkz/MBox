@@ -499,8 +499,6 @@ Status compile_all(const conf::ExpandedConfig& file,
     const std::vector<detail::OutputPlace> outputs =
         detail::place_outputs(reader, root, built);
     built.sources = settings.sources;
-    // The fail-safe data of the outputs is not compiled yet (8a-2c-2).
-    built.partial = true;
     if (!reader.ok()) {
         return {StatusCode::INVALID_ARGUMENT, "the file is refused"};
     }
@@ -516,7 +514,8 @@ Status compile_all(const conf::ExpandedConfig& file,
     }
     std::vector<ToPlan> plans =
         compile_after_configure(reader, root, settings, built);
-    detail::compile_outputs(reader, outputs, file.authority, built);
+    detail::compile_outputs(reader, outputs, file.authority, file.fail_safe,
+                            built);
     if (!reader.ok()) {
         return {StatusCode::INVALID_ARGUMENT, "the file is refused"};
     }

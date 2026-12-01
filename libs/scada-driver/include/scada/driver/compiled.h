@@ -162,6 +162,48 @@ struct WriteList {
 // Which of an output's lists an order sends (8.3; CompiledOutput).
 enum class OrderList : std::uint8_t { VALUE = 1, ON, OFF };
 
+// What an order sends: one of the output's lists, and the raw value its
+// VALUE steps carry (`order_choice`, command_check.h).
+struct OrderChoice {
+    OrderList list = OrderList::VALUE;
+    std::uint64_t pattern = 0;
+    std::uint8_t width = 0;
+};
+
+// A fail-safe action (CS 7.2, 7.4; DI 8.13). NOT_COMPILED until the compile
+// pairs the output with its entry of the expanded file's fail-safe table:
+// nothing defaults to `hold` (the committee on the 8a-2c plan), and an
+// output whose actions are not compiled refuses every command (R-22).
+enum class FailSafeAction : std::uint8_t {
+    NOT_COMPILED = 0,
+    HOLD,
+    SAFE,
+    RELEASE,
+};
+
+// The fail-safe data of an output (CS 7.2, 7.4; DI 8.12, 8.13): its
+// actions, as the expanded file resolved them, and the orders `safe` and
+// `release` send, computed as a request's are (`fixed_order`: write_rules,
+// to_raw_value and order_choice, `invert` included). `safe` is set when the
+// `safe_state` is not `hold`, `release` when the output has
+// `limits.release`; an action whose order cannot be sent is refused at
+// compile (CF-643). `refresh_ns`: CS `refresh`, 0 for none. Carried out
+// from phase 5 and 6 (8.12, 8.13); until then R-22 refuses commands on
+// the outputs they would act on.
+struct OutputFailSafe {
+    FailSafeAction on_shutdown = FailSafeAction::NOT_COMPILED;
+    FailSafeAction on_control_loss = FailSafeAction::NOT_COMPILED;
+    FailSafeAction on_generation_change = FailSafeAction::NOT_COMPILED;
+    std::int64_t control_loss_after_ns = 0;
+    std::int64_t retry_ns = 0;
+    std::uint8_t max_refusals = 0;
+    // NOLINTBEGIN(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs them where a designated initializer leaves the member out
+    std::optional<OrderChoice> safe{};
+    std::optional<OrderChoice> release{};
+    // NOLINTEND(readability-redundant-member-init)
+    std::int64_t refresh_ns = 0;
+};
+
 // The most writes per day a point may allow (PR 193 S2; on #136): the
 // limiter keeps one time per write it allows in a day.
 inline constexpr std::uint32_t MAX_WRITES_PER_DAY = 100'000;
@@ -214,6 +256,7 @@ struct CompiledOutput {
     bool local_blocks_auto = false;
     std::string panel_input{};
     bool panel_active = true;
+    OutputFailSafe fail_safe{};
     // NOLINTEND(readability-redundant-member-init)
 };
 
@@ -318,8 +361,9 @@ struct CompiledConfig {
     // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
     std::vector<std::string> sources{};
     // Set by a compile step that does not yet compile every part of the
-    // file (slices 8a-2a and 8a-2b: no point rules or outputs; D-185). A
-    // driver refuses to start on it, so a partial compile never runs.
+    // file (slices 8a-2a to 8a-2c-1; D-185); the compile of 8a-2c-2 on
+    // compiles every part and leaves it clear. A driver refuses to start
+    // on it, so a partial compile never runs.
     bool partial = false;
     // The zone tables the points' `device_time` rules point to (D-185),
     // one per zone named; owned here so that they live as long as the

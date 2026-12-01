@@ -259,9 +259,17 @@ longest group's period without a restart. When each rule is wrong:
   of writes it needs is refused at compile: a setpoint's value, a
   single's on, a double's or a step's on and off, a pulse's or a
   trigger's on. A single with an `on` list and no `off` list is on-only,
-  and an on-only output with an `off` list is refused (CF-707). The outputs' fail-safe data comes with
-  slice 8a-2c-2; until then the result is marked partial and the driver
-  refuses to start on it. The driver calls it from slice 8a-3 on.
+  and an on-only output with an `off` list is refused (CF-707). Each
+  output's fail-safe data is the entry of the expanded file's fail-safe
+  table that names it, with `refresh` and the orders its `safe_state`
+  and `limits.release` send, computed as a request's; an action whose
+  order cannot be sent is refused (CF-643). The driver calls the compile
+  from slice 8a-3 on.
+- Until phase 5 and 6 carry out refreshes and fail-safe actions (R-22,
+  DI 8.13): an output whose `on_shutdown` or `on_generation_change` is
+  not `hold`, or that has a `refresh`, refuses DIRECT, SELECT and
+  OPERATE at check 3 with REJECTED `NOT_SUPPORTED`. CANCEL and READ_NOW
+  are unaffected.
 - A `single` output without `on` and `off` encodings writes its state
   with the target's `invert` applied and in the target's raw width (CS
   4.7). An encoding is written as configured.

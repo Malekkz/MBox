@@ -4,8 +4,12 @@
 #include "compile_outputs.h"
 
 #include "compile_reader.h"
+#include "scada/common/result.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/conf/node.h"
+#include "scada/conf/read.h"
+#include "scada/conf/scalar.h"
+#include "scada/driver/command_check.h"
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/identity.h"
@@ -14,6 +18,7 @@
 #include "scada/tag/types.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -24,6 +29,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -38,6 +44,15 @@ constexpr std::int64_t MILLISECOND_NS = 1'000'000;
 constexpr Range SELECT_TIMEOUT_RANGE{.lo = SECOND_NS, .hi = 60 * SECOND_NS};
 constexpr Range SETTLE_RANGE{.lo = MILLISECOND_NS,
                              .hi = std::numeric_limits<std::int64_t>::max()};
+// CS 7.2: `refresh` from 1 s to 1 d; `on_control_loss.after` from 0 s to
+// 10 min; `failsafe_retry` from 1 s to 60 s; `failsafe_max_refusals` from
+// 1 to 10.
+constexpr std::int64_t DAY_NS = 86'400 * SECOND_NS;
+constexpr Range REFRESH_RANGE{.lo = SECOND_NS, .hi = DAY_NS};
+constexpr Range AFTER_RANGE{.lo = 0, .hi = 600 * SECOND_NS};
+constexpr Range RETRY_RANGE{.lo = SECOND_NS, .hi = 60 * SECOND_NS};
+constexpr Range REFUSALS_RANGE{.lo = 1, .hi = 10};
+constexpr std::uint8_t PATTERN_BITS = 64;
 
 // A point of the file by its tag name, `<device>.<point>`, or the point
 // that holds a named bit (`<device>.<bit>`, CS 5.4).
@@ -134,6 +149,81 @@ bool in_order(const TagValue& low, const TagValue& high) {
     return compare_values(low, high) != ValueOrder::GREATER;
 }
 
+// A fail-safe action word of the expanded file's table (CS 7.2):
+// `release` only where `with_release`.
+std::optional<FailSafeAction> action_of(std::string_view word,
+                                        bool with_release) {
+    if (word == "hold") {
+        return FailSafeAction::HOLD;
+    }
+    if (word == "safe") {
+        return FailSafeAction::SAFE;
+    }
+    if (word == "release" && with_release) {
+        return FailSafeAction::RELEASE;
+    }
+    return std::nullopt;
+}
+
+// A duration of the table in nanoseconds, within `range`.
+std::optional<std::int64_t> table_duration(std::string_view text, Range range) {
+    const std::optional<std::uint64_t> millis = conf::parse_duration_ms(text);
+    if (!millis ||
+        *millis > static_cast<std::uint64_t>(range.hi / MILLISECOND_NS)) {
+        return std::nullopt;
+    }
+    const auto nanos = static_cast<std::int64_t>(*millis) * MILLISECOND_NS;
+    if (nanos < range.lo) {
+        return std::nullopt;
+    }
+    return nanos;
+}
+
+// The actions of a fail-safe entry, its delay, retry and refusals; nothing
+// when any is outside the contract (the loader already refuses them: a
+// second line).
+std::optional<OutputFailSafe> actions_of(const conf::FailSafeActions& entry) {
+    const std::optional<FailSafeAction> shutdown =
+        action_of(entry.on_shutdown, true);
+    const std::optional<FailSafeAction> control_loss =
+        action_of(entry.on_control_loss, true);
+    const std::optional<FailSafeAction> generation =
+        action_of(entry.on_generation_change, false);
+    const std::optional<std::int64_t> retry =
+        table_duration(entry.failsafe_retry, RETRY_RANGE);
+    std::int64_t refusals = 0;
+    const std::string_view count = entry.failsafe_max_refusals;
+    const auto [end, error] =
+        std::from_chars(count.data(), count.data() + count.size(), refusals);
+    if (!shutdown || !control_loss || !generation || !retry ||
+        error != std::errc{} || end != count.data() + count.size() ||
+        refusals < REFUSALS_RANGE.lo || refusals > REFUSALS_RANGE.hi) {
+        return std::nullopt;
+    }
+    std::int64_t after = 0;
+    if (!entry.control_loss_after.empty()) {
+        const std::optional<std::int64_t> given =
+            table_duration(entry.control_loss_after, AFTER_RANGE);
+        if (!given) {
+            return std::nullopt;
+        }
+        after = *given;
+    } else if (*control_loss != FailSafeAction::HOLD) {
+        return std::nullopt;  // `safe` and `release` give their delay
+    }
+    return OutputFailSafe{.on_shutdown = *shutdown,
+                          .on_control_loss = *control_loss,
+                          .on_generation_change = *generation,
+                          .control_loss_after_ns = after,
+                          .retry_ns = *retry,
+                          .max_refusals = static_cast<std::uint8_t>(refusals)};
+}
+
+bool uses(const OutputFailSafe& data, FailSafeAction action) {
+    return data.on_shutdown == action || data.on_control_loss == action ||
+           data.on_generation_change == action;
+}
+
 std::optional<OutputKind> kind_of(std::string_view word) {
     if (word == "single" || word == "latch") {
         return OutputKind::SINGLE;  // `latch` behaves as `single` (CS 7.2)
@@ -224,7 +314,8 @@ public:
     }
 
     void compile(std::span<const OutputPlace> places,
-                 std::span<const conf::OutputAuthority> authority) {
+                 std::span<const conf::OutputAuthority> authority,
+                 std::span<const conf::FailSafeActions> fail_safe) {
         for (const OutputPlace& place : places) {
             CompiledOutput* output = placed(place);
             if (output == nullptr) {
@@ -245,6 +336,7 @@ public:
             limits(place.node, *output, point);
             feedback(place, *output);
             area(place, authority, *output);
+            fail_safe_of(place, fail_safe, point, *output);
         }
     }
 
@@ -516,6 +608,194 @@ private:
         output.panel_active = entry.panel_active != "false";
     }
 
+    // The fail-safe data (CS 7.2, 7.4; DI 8.12, 8.13): the entry of the
+    // fail-safe table at the output's place in `outputs`, which must name
+    // it; `refresh`; and the orders of `safe_state` and `limits.release`,
+    // computed as a request's (`fixed_order`). An action whose order
+    // cannot be sent is refused (CF-643). On any refusal the data stays
+    // NOT_COMPILED.
+    void fail_safe_of(const OutputPlace& place,
+                      std::span<const conf::FailSafeActions> table,
+                      const CompiledPoint& point, CompiledOutput& output) {
+        if (place.item >= table.size() ||
+            table[place.item].output != output.name) {
+            reader_->refuse(
+                FRAMEWORK_REFUSAL_VALUE, place.node,
+                "the fail-safe table does not pair with output " + output.name);
+            return;
+        }
+        std::optional<OutputFailSafe> made = actions_of(table[place.item]);
+        if (!made) {
+            reader_->refuse(FRAMEWORK_REFUSAL_VALUE, place.node,
+                            "the fail-safe entry of output " + output.name +
+                                " is outside the contract");
+            return;
+        }
+        if (const std::optional<conf::NodeId> refresh =
+                reader_->child(place.node, "refresh")) {
+            // CF-714: a setpoint's only, never with `sbo` (a refresh never
+            // acts on a selected output, D-184) nor on an `nvm` target.
+            if (output.kind != OutputKind::SETPOINT) {
+                reader_->refuse(FRAMEWORK_REFUSAL_VALUE, *refresh,
+                                "`refresh` is for a setpoint (CF-714)");
+                return;
+            }
+            if (output.model == ControlModel::SBO) {
+                reader_->refuse(FRAMEWORK_REFUSAL_VALUE, *refresh,
+                                "`refresh` is not for an sbo output (CF-714)");
+                return;
+            }
+            if (point.nvm) {
+                reader_->refuse(FRAMEWORK_REFUSAL_VALUE, *refresh,
+                                "`refresh` is not for an nvm target (CF-714)");
+                return;
+            }
+            const std::optional<std::int64_t> period =
+                reader_->duration_at(*refresh, "refresh", REFRESH_RANGE);
+            if (!period) {
+                return;
+            }
+            made->refresh_ns = *period;
+        }
+        const std::optional<conf::NodeId> safe_state =
+            reader_->child(place.node, "safe_state");
+        if (!safe_state) {
+            reader_->refuse(
+                FRAMEWORK_REFUSAL_MISSING, place.node,
+                "output " + output.name + " needs a safe_state (CF-710)");
+            return;
+        }
+        bool readable = true;
+        made->safe = safe_order(*safe_state, point, output, readable);
+        if (const std::optional<conf::NodeId> limits =
+                reader_->child(place.node, "limits")) {
+            if (const std::optional<conf::NodeId> release =
+                    reader_->child(*limits, "release")) {
+                made->release =
+                    fixed_value_order(*release, point, output, readable);
+            }
+        }
+        if (!readable) {
+            return;
+        }
+        if (uses(*made, FailSafeAction::SAFE) && !made->safe) {
+            reader_->refuse(FRAMEWORK_REFUSAL_FAIL_SAFE, *safe_state,
+                            "output " + output.name +
+                                " cannot send its safe_state (CF-643)");
+            return;
+        }
+        if (uses(*made, FailSafeAction::RELEASE) && !made->release) {
+            reader_->refuse(FRAMEWORK_REFUSAL_FAIL_SAFE, place.node,
+                            "output " + output.name +
+                                " cannot send its release value (CF-643)");
+            return;
+        }
+        output.fail_safe = *made;
+    }
+
+    // The order of a `safe_state`: none for `hold`; `off` and `on` for a
+    // single (false, true) and a double (1 open, 2 closed); `{ value }` or
+    // `{ raw }` for a setpoint. A form of another kind clears `readable`.
+    std::optional<OrderChoice> safe_order(conf::NodeId node,
+                                          const CompiledPoint& point,
+                                          const CompiledOutput& output,
+                                          bool& readable) {
+        const conf::Document& document = reader_->document();
+        if (document.kind(node) != NodeKind::SCALAR) {
+            return fixed_value_order(node, point, output, readable);
+        }
+        const std::string_view word = document.text(node);
+        if (word == "hold") {
+            return std::nullopt;
+        }
+        const bool turned_on = word == "on";
+        if (!turned_on && word != "off") {
+            readable = false;
+            reader_->refuse(FRAMEWORK_REFUSAL_VALUE, node,
+                            "a safe_state is off, on, hold, { value } or "
+                            "{ raw }");
+            return std::nullopt;
+        }
+        if (output.kind == OutputKind::SINGLE) {
+            return fixed_order(point, output, bool_value(turned_on));
+        }
+        if (output.kind == OutputKind::DOUBLE) {
+            return fixed_order(
+                point, output,
+                int64_value(turned_on ? DOUBLE_CLOSED : DOUBLE_OPEN));
+        }
+        readable = false;
+        reader_->refuse(FRAMEWORK_REFUSAL_VALUE, node,
+                        "off and on are a single's or a double's safe_state");
+        return std::nullopt;
+    }
+
+    // The order of `{ value }` (in engineering units, converted as a
+    // request's) or `{ raw }` (the pattern as it stands, in the target's
+    // raw width), a setpoint's only. An order that cannot be sent is none;
+    // a form of another kind clears `readable`.
+    std::optional<OrderChoice> fixed_value_order(conf::NodeId node,
+                                                 const CompiledPoint& point,
+                                                 const CompiledOutput& output,
+                                                 bool& readable) {
+        const std::optional<conf::NodeId> value = reader_->child(node, "value");
+        const std::optional<conf::NodeId> raw = reader_->child(node, "raw");
+        if (output.kind != OutputKind::SETPOINT ||
+            value.has_value() == raw.has_value()) {
+            readable = false;
+            reader_->refuse(FRAMEWORK_REFUSAL_VALUE, node,
+                            "a setpoint's safe or release value is "
+                            "{ value } or { raw }");
+            return std::nullopt;
+        }
+        if (value) {
+            const std::optional<TagValue> engineering =
+                reader_->value_at(*value, point.rules.tag_type);
+            if (!engineering) {
+                readable = false;
+                return std::nullopt;
+            }
+            return fixed_order(point, output, *engineering);
+        }
+        const std::uint8_t width = write_rules(point, output).raw_width;
+        const std::optional<std::uint64_t> pattern = raw_pattern(*raw, width);
+        if (!pattern || !has_list(output, OrderList::VALUE)) {
+            return std::nullopt;
+        }
+        return OrderChoice{
+            .list = OrderList::VALUE, .pattern = *pattern, .width = width};
+    }
+
+    // A raw pattern (CS 2.3) that fits `width`: 0 to 2^w - 1, or a negative
+    // value of at least -2^(w-1), as its two's complement in w bits.
+    std::optional<std::uint64_t> raw_pattern(conf::NodeId node,
+                                             std::uint8_t width) {
+        if (width == 0 || width > PATTERN_BITS) {
+            return std::nullopt;
+        }
+        const conf::Document& document = reader_->document();
+        const std::uint64_t mask = width == PATTERN_BITS
+                                       ? ~std::uint64_t{0}
+                                       : (std::uint64_t{1} << width) - 1U;
+        if (const Result<std::uint64_t> whole = conf::to_uint64(document, node);
+            whole.ok()) {
+            return whole.value() <= mask
+                       ? std::optional<std::uint64_t>{whole.value()}
+                       : std::nullopt;
+        }
+        const Result<std::int64_t> negative = conf::to_int64(document, node);
+        if (!negative.ok() || negative.value() >= 0) {
+            return std::nullopt;
+        }
+        const std::int64_t lowest =
+            width == PATTERN_BITS ? std::numeric_limits<std::int64_t>::min()
+                                  : -(std::int64_t{1} << (width - 1U));
+        if (negative.value() < lowest) {
+            return std::nullopt;
+        }
+        return static_cast<std::uint64_t>(negative.value()) & mask;
+    }
+
     Reader* reader_;
     CompiledConfig* out_;
     TagPlaces tags_;
@@ -530,8 +810,9 @@ std::vector<OutputPlace> place_outputs(Reader& reader, conf::NodeId root,
 
 void compile_outputs(Reader& reader, std::span<const OutputPlace> places,
                      std::span<const conf::OutputAuthority> authority,
+                     std::span<const conf::FailSafeActions> fail_safe,
                      CompiledConfig& out) {
-    OutputCompiler(reader, out).compile(places, authority);
+    OutputCompiler(reader, out).compile(places, authority, fail_safe);
 }
 
 }  // namespace scada::driver::detail

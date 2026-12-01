@@ -282,6 +282,16 @@ struct CheckOutcome {
                                          CommandReads& reads,
                                          std::int64_t now_ns) noexcept;
 
+// The rules that convert a request's value for `output` on its target
+// `point` (8.4): the point's tag type, `invert` and scaling, and the raw
+// type of the output's `write.type`, else of the point.
+[[nodiscard]] WriteRules write_rules(const CompiledPoint& point,
+                                     const CompiledOutput& output) noexcept;
+
+// The codes of a double's request (CS 7.2): 1 off or open, 2 on or closed.
+inline constexpr std::int64_t DOUBLE_OPEN = 1;
+inline constexpr std::int64_t DOUBLE_CLOSED = 2;
+
 // What an order of `output` sends for a request that passed check 4 with
 // `requested` (and, for a setpoint, its conversion `converted`; DI 8.3,
 // 8.4; D-180, D-181): the list, and the raw value its VALUE steps carry.
@@ -294,12 +304,7 @@ struct CheckOutcome {
 // (closed), `off` for 1 (open). A step: `on` to raise (+1), `off` to lower
 // (-1). A pulse and a trigger: `on`. Their lists carry fixed patterns; a list
 // the output does not have is refused NOT_SUPPORTED when the worker takes the
-// order.
-struct OrderChoice {
-    OrderList list = OrderList::VALUE;
-    std::uint64_t pattern = 0;
-    std::uint8_t width = 0;
-};
+// order. (OrderChoice is in compiled.h, which the fail-safe data uses.)
 // True when an order of `output` carries the target's converted raw value
 // (8.4): a setpoint, and a single with neither an `on` nor an `off` list.
 [[nodiscard]] constexpr bool sends_converted_value(
@@ -312,6 +317,34 @@ struct OrderChoice {
 [[nodiscard]] OrderChoice order_choice(const CompiledOutput& output,
                                        const TagValue& requested,
                                        const RawValue& converted) noexcept;
+
+// The order a request of `value` on `output` (its target `point`) would
+// send, as checks 4 and the order choice compute it: one of the kind's
+// values (`on_only` refuses off), converted with `write_rules` and
+// to_raw_value when the output sends a converted value, then
+// `order_choice`. Nothing when the value is refused or the chosen list is
+// empty. Limits and the rate are not applied: the compile uses it for
+// `safe_state` and `limits.release` (DI 8.13; the committee on the 8a-2c
+// plan), which are configuration, not requests.
+[[nodiscard]] std::optional<OrderChoice> fixed_order(
+    const CompiledPoint& point, const CompiledOutput& output,
+    const TagValue& value) noexcept;
+
+// The list of `output` that `list` names is not empty.
+[[nodiscard]] bool has_list(const CompiledOutput& output,
+                            OrderList list) noexcept;
+
+// R-22 (DI 8.13, interim until phase 5 and 6 carry out 8.12 and 8.13): an
+// output whose `on_shutdown` or `on_generation_change` is not `hold`, or
+// that has a `refresh`, refuses DIRECT, SELECT and OPERATE at check 3 with
+// REJECTED NOT_SUPPORTED. An output whose fail-safe data is not compiled
+// refuses them too (fail closed).
+[[nodiscard]] constexpr bool commands_held_by_r22(
+    const CompiledOutput& output) noexcept {
+    return output.fail_safe.on_shutdown != FailSafeAction::HOLD ||
+           output.fail_safe.on_generation_change != FailSafeAction::HOLD ||
+           output.fail_safe.refresh_ns > 0;
+}
 
 }  // namespace scada::driver
 
