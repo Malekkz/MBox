@@ -47,7 +47,11 @@ scada_add_test(scada-driver-unit-test KIND unit
     tzif_test.cpp
     zone_file_test.cpp
     zone_table_test.cpp
-  DEPENDS scada::driver)
+  DEPENDS scada::driver
+  # One CTest test for ChannelEngine, the longest suite (23 s of 37 s under
+  # TSan), and one for the others, so that each stays well within the 60 s
+  # limit under load (the review of PR 248).
+  SUITES ChannelEngine)
 # The compile step's tests read the expanded files that scada-conf's corpus
 # pins (D-185).
 target_compile_definitions(scada-driver-unit-test PRIVATE
@@ -88,15 +92,18 @@ if(NOT SCADA_SANITIZER STREQUAL "")
     SCADA_TEST_SANITIZER)
 endif()
 # The compile at the edges of the contract and past them: trees of 65,536
-# entries (the review of PR 248). About 40 s under the thread sanitizer,
-# so a test and a time limit of their own.
+# entries (the review of PR 248). About 70 s under the thread sanitizer and
+# load, so a program of its own, a CTest test for the companions' trees and
+# one for the rest, each with a limit of 120 s.
 scada_add_test(scada-driver-compile-bounds-test KIND unit
   SOURCES
     compile_bounds_test.cpp
     test_protocol.cpp
     test_protocol_configure.cpp
-  DEPENDS scada::driver)
-set_tests_properties(scada-driver-compile-bounds-test PROPERTIES TIMEOUT 120)
+  DEPENDS scada::driver
+  SUITES CompanionBounds)
+set_tests_properties(scada-driver-compile-bounds-test.CompanionBounds
+  scada-driver-compile-bounds-test.others PROPERTIES TIMEOUT 120)
 scada_add_test(scada-driver-plan-property-test KIND unit
   SOURCES plan_property_test.cpp
   DEPENDS scada::driver)

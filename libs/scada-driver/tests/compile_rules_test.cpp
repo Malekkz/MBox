@@ -2,6 +2,7 @@
 // D-185), on fixtures written as YAML.
 
 #include "compile_fixture.h"
+#include "sample_helpers.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/diagnostic.h"
@@ -12,12 +13,15 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/identity.h"
 #include "scada/driver/point_rules.h"
+#include "scada/driver/raw_value.h"
+#include "scada/driver/sample_processing.h"
 #include "scada/driver/zone_table.h"
 #include "scada/tag/types.h"
 #include "test_protocol.h"
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -588,6 +592,45 @@ std::pair<CompanionSlot, std::uint32_t> health_slot(const Compiled& compiled,
     }
     const CompanionSlot slot = health_uses(rules->health)[0].companion();
     return {slot, rules->companions.at(slot)};
+}
+
+// A companion of a quality rule that a health rule reuses keeps its slot,
+// here 1, and at run time that companion's value marks the point, not
+// slot 0's (the review of PR 248, mutant E11).
+TEST(CompileRules, AHealthRuleReusesAQualityCompanionsSlot) {
+    const Compiled compiled = compile_yaml(one_device(
+        point("p",
+              "quality_from: [ { point: s1, bit: 0, map: { 0: good, 1: "
+              "good } }, { point: s2, bit: 0, map: { 0: good, 1: good "
+              "} } ]") +
+            point("s1", "") + point("s2", ""),
+        "        health:\n"
+        "          - { point: s2, good_when: 1, applies_to: [p] }\n"));
+    const PointRules* rules = rules_of(compiled, 0);
+    ASSERT_NE(rules, nullptr);
+    ASSERT_EQ(rules->companions, (std::vector<std::uint32_t>{1, 2}));
+    const std::span<const HealthUse> uses = health_uses(rules->health);
+    ASSERT_EQ(uses.size(), 1U);
+    EXPECT_EQ(uses[0].companion(), 1U);
+    // Raw values of s1 and s2, and the quality of p's value 5.
+    const auto quality = [&](std::uint64_t first, std::uint64_t second) {
+        constexpr unsigned WIDTH = 16;
+        const std::array<CompanionInput, 2> companions{
+            CompanionInput{.outcome = Outcome::VALUE,
+                           .raw = raw_unsigned(first, WIDTH)},
+            CompanionInput{.outcome = Outcome::VALUE,
+                           .raw = raw_unsigned(second, WIDTH)}};
+        PointState state = test::fresh_state(*rules);
+        return test::processed(
+                   *rules, state,
+                   RawSample{.outcome = Outcome::VALUE,
+                             .raw = raw_unsigned(5, WIDTH)},
+                   companions,
+                   SampleTimes{.receive_time_ns = 1, .receive_mono_ns = 1})
+            .tag.quality;
+    };
+    EXPECT_EQ(quality(0, 1), tag::Quality::GOOD);
+    EXPECT_EQ(quality(1, 0), tag::Quality::BAD);
 }
 
 // Two points of many companions each, in other orders: each point's

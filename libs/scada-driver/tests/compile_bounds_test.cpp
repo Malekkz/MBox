@@ -2,7 +2,9 @@
 // review of PR 248): 65,536 health rules on a device, and its second lines
 // past what validation writes, parsed as the expanded file's loader parses
 // (no bound on the entries of one sequence). Trees of 65,536 entries, so a
-// test of its own: under the thread sanitizer they take about 40 s.
+// test of its own, one CTest test for the two trees of 65,536 companions
+// (CompanionBounds) and one for the rest: under the thread sanitizer and
+// load, about 45 s and 25 s.
 
 #include "compile_fixture.h"
 #include "scada/conf/expand.h"
@@ -34,8 +36,11 @@ constexpr std::string_view HOLDING_U16 =
     "address: { table: holding, register: 1, type: uint16 }";
 
 // Point `p` with a `quality_from` rule on each of `companions` coils `q0`,
-// `q1`, ..., then those coils: 65,536 of them stay within a file's 8 MiB.
-std::string many_companions(std::size_t companions) {
+// `q1`, ..., then those coils and `more` points, with `device_keys`:
+// 65,536 of them stay within a file's 8 MiB.
+std::string many_companions(std::size_t companions,
+                            const std::string& more = {},
+                            std::string_view device_keys = {}) {
     std::string points;
     std::string rules;
     for (std::size_t index = 0; index < companions; ++index) {
@@ -46,7 +51,8 @@ std::string many_companions(std::size_t companions) {
     }
     return one_device(point("p", std::string(HOLDING_U16) +
                                      ", quality_from: [ " + rules + " ]") +
-                      points);
+                          points + more,
+                      device_keys);
 }
 
 // 65,536 health rules, the most one sequence holds (CS 1.3), are
@@ -80,7 +86,7 @@ TEST(CompileBounds, AsManyHealthRulesAsASequenceHoldsAreCompiled) {
 // Past 65,535 companions a slot no longer fits: refused, which only a
 // device of more than 65,536 points reaches, and validation refuses those
 // (CF-414).
-TEST(CompileBounds, MoreCompanionsThanASlotHoldsAreRefused) {
+TEST(CompanionBounds, MoreCompanionsThanASlotHoldsAreRefused) {
     const Compiled compiled =
         compile_yaml(many_companions(MAX_COMPANIONS + 1), nullptr,
                      conf::MAX_HEALTH_PATTERN_WORK, test::loader_limits());
@@ -88,6 +94,22 @@ TEST(CompileBounds, MoreCompanionsThanASlotHoldsAreRefused) {
     EXPECT_NE(joined(compiled.errors).find("more than 65535 companions"),
               std::string::npos)
         << joined(compiled.errors);
+}
+
+// The same refusal on a health rule's path: 65,535 quality companions,
+// then a health point that would be the 65,536th (mutant E03).
+TEST(CompanionBounds, AHealthPointPastWhatASlotHoldsIsRefused) {
+    const Compiled compiled = compile_yaml(
+        many_companions(MAX_COMPANIONS, point("h", HOLDING_U16),
+                        "        health:\n"
+                        "          - { point: h, good_when: 1, applies_to: "
+                        "[p] }\n"),
+        nullptr, conf::MAX_HEALTH_PATTERN_WORK, test::loader_limits());
+    EXPECT_FALSE(compiled.status.ok());
+    EXPECT_NE(joined(compiled.errors).find("more than 65535 companions"),
+              std::string::npos)
+        << joined(compiled.errors);
+    EXPECT_EQ(compiled.errors.size(), 1U);
 }
 
 // A device's place for a rule is 16 bits: past 65,536 rules, which
