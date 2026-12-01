@@ -713,6 +713,15 @@ TEST(CompileOutputs, FailSafeKeysTheContractRefusesAreRefusedAgain) {
              Case{"  - { name: o, area: a, safe_state: hold, kind: single, "
                   "target: d1.run, no_feedback: true, refresh: 10s }\n",
                   "CF-641", "for a setpoint"},
+             // CF-714: a refresh never acts on a selected output (D-184),
+             // nor writes non-volatile memory cyclically.
+             Case{"  - { name: o, area: a, safe_state: hold, kind: setpoint, "
+                  "target: d1.speed, no_feedback: true, sbo: true, refresh: "
+                  "10s }\n",
+                  "CF-641", "not for an sbo output"},
+             Case{"  - { name: o, area: a, safe_state: hold, kind: setpoint, "
+                  "target: d1.stored, no_feedback: true, refresh: 10s }\n",
+                  "CF-641", "not for an nvm target"},
              Case{"  - { name: o, area: a, safe_state: hold, kind: setpoint, "
                   "target: d1.speed, no_feedback: true, refresh: 500ms }\n",
                   "CF-641", "refresh"},
@@ -720,10 +729,44 @@ TEST(CompileOutputs, FailSafeKeysTheContractRefusesAreRefusedAgain) {
                   "target: d1.speed, no_feedback: true, refresh: 2d }\n",
                   "CF-641", "refresh"},
          }) {
-        const Compiled compiled = compile_yaml(with_outputs(each.outputs));
+        const Compiled compiled = compile_yaml(with_outputs(
+            each.outputs,
+            std::string(POINTS) +
+                "          - { name: stored, access: rw, storage: nvm, "
+                "address: { table: holding, register: 41, type: uint16 } }\n"));
         EXPECT_TRUE(refused_with(compiled, each.code, each.text))
             << each.outputs << joined(compiled.errors);
     }
+    // The same refresh on a direct output of a volatile target is accepted.
+    const Compiled refreshed = compile_yaml(with_outputs(
+        "  - { name: o, area: a, safe_state: hold, kind: setpoint, target: "
+        "d1.speed, no_feedback: true, refresh: 10s }\n"));
+    EXPECT_TRUE(refreshed.status.ok()) << joined(refreshed.errors);
+}
+
+// A `{ raw }` safe or release value is written in the raw width of the
+// output's `write.type` when it differs from the type read (8.4): a 32-bit
+// pattern on a register read as uint16 and written as uint32.
+TEST(CompileOutputs, ARawValueTakesTheWriteTypesWidth) {
+    const Compiled compiled = compile_yaml(with_outputs(
+        "  - { name: o, area: a, safe_state: { raw: 0x10000 }, kind: setpoint, "
+        "target: d1.wide, no_feedback: true, on_shutdown: safe, "
+        "on_control_loss: { action: release, after: 0s }, limits: { release: "
+        "{ raw: 0x12345 } } }\n",
+        std::string(POINTS) +
+            "          - { name: wide, access: rw, storage: volatile, address: "
+            "{ table: holding, register: 40, type: uint16, write: { type: "
+            "uint32 } } }\n"));
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    const CompiledOutput& output = device_of(compiled).outputs.at(0);
+    ASSERT_TRUE(output.write_type.has_value());
+    EXPECT_EQ(output.write_type.value_or(WriteType{}).width, 32U);
+    EXPECT_EQ(output.value.steps[0].count, 2U);
+    EXPECT_EQ(output.fail_safe.safe.value_or(OrderChoice{}).pattern, 0x10000U);
+    EXPECT_EQ(output.fail_safe.safe.value_or(OrderChoice{}).width, 32U);
+    EXPECT_EQ(output.fail_safe.release.value_or(OrderChoice{}).pattern,
+              0x12345U);
+    EXPECT_EQ(output.fail_safe.release.value_or(OrderChoice{}).width, 32U);
 }
 
 // The fail-safe table pairs with `outputs` by name, entry by entry: a

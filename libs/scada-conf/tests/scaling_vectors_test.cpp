@@ -5,7 +5,8 @@
 // file (libs/scada-driver/tests/golden/driver-vectors.txt, whose header
 // states the format). This test runs every `write` line whose rule is a
 // scaling alone (`tag`, `gain`, `offset`, `gain_i`, `offset_i`,
-// `divide_by`) and whose value validation can write as text: validation
+// `divide_by`), or a BOOL point's (`invert` too), and whose value
+// validation can write as text: validation
 // must accept exactly the values the driver writes, and refuse the values
 // it refuses. A line of either kind that does not parse fails the test.
 
@@ -57,13 +58,16 @@ std::vector<std::string> words_of(std::string text) {
 // key other than a scaling's (a marker, an enumeration, `invert`, ...) or
 // a tag that is no number.
 std::optional<ScalingRule> scaling_of(const std::vector<std::string>& fields) {
-    static const std::set<std::string> NUMBER_TAGS{"int64", "uint64",
-                                                   "float64"};
+    static const std::set<std::string> TAGS{"int64", "uint64", "float64",
+                                            "bool"};
     ScalingRule rule;
     for (std::size_t index = 2; index < fields.size(); ++index) {
         const std::string& field = fields[index];
         const std::size_t equals = field.find('=');
         if (equals == std::string::npos) {
+            if (field == "invert") {
+                continue;  // a BOOL point's, which no scaling touches
+            }
             return std::nullopt;
         }
         const std::string key = field.substr(0, equals);
@@ -80,13 +84,13 @@ std::optional<ScalingRule> scaling_of(const std::vector<std::string>& fields) {
             return std::nullopt;
         }
     }
-    if (!NUMBER_TAGS.contains(rule.tag)) {
+    if (!TAGS.contains(rule.tag)) {
         return std::nullopt;
     }
     return rule;
 }
 
-// The raw type's name (2.3) of `<kind>:<width>`; nothing for bool.
+// The raw type's name (2.3) of `<kind>:<width>`.
 std::optional<std::string> raw_name(std::string_view text) {
     const std::size_t colon = text.find(':');
     if (colon == std::string_view::npos) {
@@ -102,6 +106,9 @@ std::optional<std::string> raw_name(std::string_view text) {
     }
     if (kind == "float") {
         return "float" + width;
+    }
+    if (kind == "bool") {
+        return "bool";
     }
     return std::nullopt;
 }
@@ -119,6 +126,9 @@ std::optional<std::string> value_text(std::string_view value) {
     const std::string_view payload = value.substr(colon + 1);
     if (type == "int64" || type == "uint64") {
         return std::string(payload);
+    }
+    if (type == "bool") {
+        return payload == "1" ? "true" : "false";
     }
     if (type != "float64" || !payload.starts_with("0x")) {
         return std::nullopt;
@@ -181,7 +191,7 @@ void run_write(const ScalingRule& rule, const std::vector<std::string>& fields,
     const std::optional<std::string> raw = raw_name(raw_type);
     const std::optional<std::string> text = value_text(value);
     if (!raw || !text) {
-        ++counts.skipped;  // a bool, or a value no text gives
+        ++counts.skipped;  // a value no text gives
         return;
     }
     const bool written = fields[arrow + 1] != "refused";
@@ -225,9 +235,9 @@ TEST(ScalingVectors, ValidationAcceptsExactlyWhatTheDriverWrites) {
         }
         run_write(*scaling, fields, line, counts);
     }
-    // The file holds at least the 30 lines this test was written against;
+    // The file holds at least the 31 lines this test was written against;
     // fewer means lines are skipped silently.
-    constexpr int AT_LEAST = 30;
+    constexpr int AT_LEAST = 31;
     EXPECT_GE(counts.run, AT_LEAST) << "skipped " << counts.skipped;
 }
 

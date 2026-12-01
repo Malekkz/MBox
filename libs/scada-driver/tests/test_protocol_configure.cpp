@@ -191,7 +191,9 @@ public:
     // The lists of writes of `output` (D-180) from its target's address
     // (A.5): its `on` and `off` encodings, its `values`, a fixed `value`,
     // or else the converted value at the point's own units, which a bit
-    // of a register cannot take alone (8.4).
+    // of a register cannot take alone (8.4). `write.type` gives the raw
+    // type written when it differs from the type read (the output's
+    // `write_type`), and the converted value is then written in its width.
     void writes(NodeId point_node, const CompiledPoint& point,
                 std::uint32_t unit, CompiledOutput& output) {
         const auto* bound =
@@ -205,6 +207,10 @@ public:
             if (!bound->bit) {
                 output.value = one_step(*bound, unit, 0, false);
             }
+            return;
+        }
+        if (child(*write, "type") &&
+            !write_type(*write, *bound, unit, output)) {
             return;
         }
         if (const std::optional<NodeId> on_side = child(*write, "on")) {
@@ -226,6 +232,29 @@ public:
     }
 
 private:
+    // `write.type`: the raw type written (A.5), and the value written in
+    // its width, over as many registers as it takes.
+    bool write_type(NodeId write, const TestPoint& bound, std::uint32_t unit,
+                    CompiledOutput& output) {
+        const std::string_view name = text(write, "type");
+        for (const RawType& type : RAW_TYPES) {
+            if (type.name == name && type.kind != RawKind::BOOL &&
+                bound.space > 1 && !bound.bit) {
+                output.write_type =
+                    WriteType{.kind = type.kind, .width = type.width};
+                TestPoint wide;
+                wide.space = bound.space;
+                wide.first = bound.first;
+                wide.count = static_cast<std::uint8_t>(type.width / UNIT_BITS);
+                output.value = one_step(wide, unit, 0, false);
+                return true;
+            }
+        }
+        refuse(write, "the test protocol writes no raw type \"" +
+                          std::string(name) + "\" here");
+        return false;
+    }
+
     // A list of one write at `place`: the order's value, or `fixed` as it
     // stands, in the units' width (a coil one bit, a register 16).
     static WriteList one_step(const TestPoint& place, std::uint32_t unit,

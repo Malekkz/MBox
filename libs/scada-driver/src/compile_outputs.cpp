@@ -633,9 +633,21 @@ private:
         }
         if (const std::optional<conf::NodeId> refresh =
                 reader_->child(place.node, "refresh")) {
+            // CF-714: a setpoint's only, never with `sbo` (a refresh never
+            // acts on a selected output, D-184) nor on an `nvm` target.
             if (output.kind != OutputKind::SETPOINT) {
                 reader_->refuse(FRAMEWORK_REFUSAL_VALUE, *refresh,
                                 "`refresh` is for a setpoint (CF-714)");
+                return;
+            }
+            if (output.model == ControlModel::SBO) {
+                reader_->refuse(FRAMEWORK_REFUSAL_VALUE, *refresh,
+                                "`refresh` is not for an sbo output (CF-714)");
+                return;
+            }
+            if (point.nvm) {
+                reader_->refuse(FRAMEWORK_REFUSAL_VALUE, *refresh,
+                                "`refresh` is not for an nvm target (CF-714)");
                 return;
             }
             const std::optional<std::int64_t> period =
