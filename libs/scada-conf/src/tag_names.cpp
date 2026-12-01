@@ -4,11 +4,11 @@
 #include "tag_names.h"
 
 #include "grouped_errors.h"
-#include "name_pattern.h"
 #include "output_rules.h"
 #include "point_types.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
+#include "scada/conf/name_pattern.h"
 #include "scada/conf/node.h"
 #include "scada/conf/references.h"
 #include "scada/conf/scalar.h"

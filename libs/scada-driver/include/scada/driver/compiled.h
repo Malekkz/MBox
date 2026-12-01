@@ -18,6 +18,7 @@
 #include "scada/driver/raw_value.h"
 #include "scada/driver/tag_value.h"
 #include "scada/driver/timing.h"
+#include "scada/driver/zone_table.h"
 
 #include <array>
 #include <cstdint>
@@ -320,6 +321,11 @@ struct CompiledConfig {
     // file (slices 8a-2a and 8a-2b: no point rules or outputs; D-185). A
     // driver refuses to start on it, so a partial compile never runs.
     bool partial = false;
+    // The zone tables the points' `device_time` rules point to (D-185),
+    // one per zone named; owned here so that they live as long as the
+    // rules.
+    // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
+    std::vector<std::unique_ptr<ZoneTable>> zones{};
 };
 
 }  // namespace scada::driver

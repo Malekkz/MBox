@@ -17,18 +17,40 @@
 // Pure: no I/O, no thread, no clock. Allocates. Nothing compiled points into
 // the file's Document, which the caller may free once this returns.
 
+#include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/diagnostic.h"
+#include "scada/conf/expand.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/protocol.h"
+#include "scada/driver/zone_table.h"
 
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace scada::driver {
+
+// Where the compile finds the table of a time zone a device's
+// `device_time` names (CS 4.6, `zone: local` with `tz`): the zone files are
+// read by the caller, so that the compile stays pure. At start and in the
+// check mode, the zone directory (`ZoneTable::build`); in tests, a fake.
+class ZoneSource {
+public:
+    ZoneSource() = default;
+    virtual ~ZoneSource() = default;
+    ZoneSource(const ZoneSource&) = delete;
+    ZoneSource& operator=(const ZoneSource&) = delete;
+    ZoneSource(ZoneSource&&) = delete;
+    ZoneSource& operator=(ZoneSource&&) = delete;
+
+    // The table of the IANA zone `name`, or why there is none.
+    [[nodiscard]] virtual Result<ZoneTable> zone(
+        std::string_view name) const noexcept = 0;
+};
 
 // What the compile reads. `file` is borrowed. `sources` (CS 12.3) comes
 // beside the file until the load at start (8a-3) reads the file's own
@@ -38,6 +60,13 @@ struct CompileSource {
     const conf::ExpandedConfig* file = nullptr;
     // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
     std::vector<std::string> sources{};
+    // The zones of `device_time: { zone: local }`; none: such a device is
+    // refused (CF-641 at its `tz`).
+    const ZoneSource* zones = nullptr;
+    // The work of matching health rules' `applies_to` name patterns in one
+    // compile, counted as validation counts it (D-120): past it CF-113
+    // refuses the file. Tests lower it.
+    std::uint64_t health_pattern_work = conf::MAX_HEALTH_PATTERN_WORK;
 };
 
 // The framework's own refusals (D-185), in the block CS 0.11 reserves for
@@ -63,8 +92,10 @@ inline constexpr std::uint16_t FRAMEWORK_REFUSAL_TARGET = 644;
 // it, before the devices are planned, so that the Document and the whole
 // compiled configuration are never held at once (the memory of the check
 // mode and of the start, D-185). `file` is freed whatever the outcome.
+// The sources and zones are those of `settings`, whose own `file` must be
+// null (INVALID_ARGUMENT otherwise).
 [[nodiscard]] Status compile_config(std::unique_ptr<conf::ExpandedConfig> file,
-                                    const std::vector<std::string>& sources,
+                                    const CompileSource& settings,
                                     const FrameProtocol& protocol,
                                     CompiledConfig& out,
                                     conf::Diagnostics& errors) noexcept;

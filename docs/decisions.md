@@ -3879,12 +3879,71 @@ Consequences (8a-2a):
   | yes | no | 401 MiB | 371 MiB |
   | yes | yes | 401 MiB (VmHWM 391 MiB; load 0.8 s, compile 1.4 s) | 338 MiB |
 
-  - **The file is freed before the devices are planned.** The Document of the worst tree takes about 148 MiB (VmData after the load) and the compiled points about 190 MiB (`CompiledPoint` is 448 bytes, and each padded name a heap string besides), so the peak is the two together. `compile_config` has a second form that takes the file by `std::unique_ptr` and frees it once the rules pass is done. Planning needs no file. A plan refusal still stands at its device, because its place is taken while the file is there. Nothing compiled points into the file (`TheCompiledConfigOutlivesTheFile`). The driver at start (8a-3) and the check mode (8a-4) use this form.
+  - **The file is freed before the devices are planned.** The Document of the worst tree takes about 148 MiB (VmData after the load) and the compiled points about 190 MiB (`CompiledPoint` is 448 bytes, and each padded name a heap string besides), so the peak is the two together. `compile_config` has a second form that takes the file by `std::unique_ptr` and frees it once the rules pass is done. It reads the sources, the zones and the pattern budget from a `CompileSource` whose own `file` is null, as the first form reads them (merged with 8a-2b-2). Planning needs no file. A plan refusal still stands at its device, because its place is taken while the file is there. Nothing compiled points into the file (`TheCompiledConfigOutlivesTheFile`). The driver at start (8a-3) and the check mode (8a-4) use this form.
   - **The plan keeps only what it uses.** A device's plan holds a request for each part of each split form, one per point for points that are not adjacent, in a vector of twice the size it uses. The compile shrinks it to its size. That is 33 MiB less held at run time, though it does not lower the peak.
   - **The budget left** for the outputs (8a-2c) and the check mode (8a-4): 79 MiB below the 480 MiB gate at the peak, and 32 MiB more to the 512 MiB limit. Outputs take nodes and bytes of the same tree, so each one displaces points rather than adding to them. A smaller `CompiledPoint` (rare rules boxed apart; an estimate, not measured: about 250 bytes less a point, about 106 MiB on this tree) is held in reserve for when the budget runs short.
   - The ring refusal stands at a point of the ring (A → B → C → B at B), names the point that closes it, and every ring of a device is reported; the states rule is tested for three bits (the identity) and for `parts` (refused) (the re-checks of #239 and #241).
 
 Consequences (8a-2b): `compile_rules_test.cpp` on fixtures written as YAML (`compile_fixture.h`, parsed with libscada-conf's parser): the derived type in eleven cases, integer and `divide_by` scalings, the exponent and its companion, a companion that is no point (CF-644 at its line), `raw_range`, quality rules (field, map sorted, flags, `self`, no `default`), a flag a configuration cannot give, the time companion, markers with their actions, `nan`, a pattern wider than its type, invalid values by raw type, counters as written and by default, double points with `states`, of two bits by default (the identity), of a field or an integer without `states` (refused), `wo` without `states`, a code given twice (refused), enumerations inline, of the device and of the file's root `enums` (the device's first), a name in neither (refused), the corpus's `s5-valid-enums-from-file` (one table from each place), a scaling an integer type cannot take (refused at the point), each second-line refusal above, a signed raw type taking its own list of the map, a float substitute, `on_decrease: reset`, and a time taking no marker from the map. Every pinned corpus file still compiles. Mutants of the derived type (integer scaling, UINT64), `on_invalid`, the final check, the root `enums` ignored, the root before the device, and one for each fix of the review of #239 (a code given twice dropped, `states` never or always needed, a `wo` point needing `states`, the identity default, each word check, the width of `counter.limit`, `gain` with `divide_by`, rings ignored, a signed type taking the `uint` list, the key `time`, `on_invalid` read only with markers) are each killed.
+
+**Slice 8a-2b-2: the device-level rules** (configuration schemas 4.6, 4.8, 4.9; the lead's cut of 8a-2b):
+- **Where**: in the rules pass (`compile_rules.cpp`). The device's `device_time` comes before its points; `identify`, `restart_indication` and `health` come after them, and the final `validate_point_rules` check after those.
+- **Identity checks** (4.8; D-147):
+  - a check on an `address` reads a point the framework adds after the device's points, named `#identify.<n>`, with no tag and in no poll group. No point name can hold `#` (CS 2.1), so a file point named `identify.0` is never taken for it (the committee's review of #242);
+  - the protocol's `configure` binds it from that address, a convention now written on `FrameProtocol::configure`;
+  - expected values are of the point's type, and each check passes `validate_identity_check`.
+- **Restart indications** (4.9): `decreases`, `changes` or `{ equals }`, each passing `validate_restart_rule`. Another word or map is refused (CF-641), never read as `decreases`.
+- **Health** (4.9):
+  - each rule is placed on every point of the file its `applies_to` names, with the health point as a companion;
+  - `applies_to` is required (`template.schema.json`; CS 4.9 gives no default): a rule without it is refused (CF-642), not read as `all`;
+  - **a health rule never applies to a health point**, its own or another rule's, whether named by `all`, by name or by pattern (the lead's ruling on the review of #242). Applied to its own point, the rule made the point its own companion: the ring check refused a file validation accepts, and at run time the point would have held itself BAD after the device recovered. `all` is every point of the device's file except its health points;
+  - names are resolved as validation resolves them, and patterns are 2.5 **name** patterns, `*` within one segment (`conf::matches_name_pattern`, now in `libscada-conf`'s public headers). The first version used the identity checks' text matcher, whose `*` crosses `.`, so `inv*.power` took `inv1.dc.power`, which validation does not (found while fixing the review of #242);
+  - a pattern that matches no point of the device is refused again (CF-644), behind validation's CF-311 (CS 2.5). It is not a warning, because the contract refuses it. It is matched against all the device's points, health points included, as validation matches it: the names are walked in validation's order, by name, to the first match. This check therefore does validation's own work, spends none of the budget below, and never refuses a tree validation accepts (the lead's ruling);
+  - the patterns of one compile share one budget of matching work, counted as validation counts it (D-120: 32 units per name compared, one per matcher step, checked before each comparison, `CompileSource::health_pattern_work`, default 1,000,000,000). Past it, CF-113 is given once and the file is refused. Validation stops at a pattern's first match outside the health point's group, but the compile must mark every point a pattern matches. So with the same budget, the compile can refuse a tree that validation accepts: about 2e9 units, for example 1,000 patterns over 65,536 points. **This is a known gap, held open for a contract question** (issue #104, comment 7300287973). The lead's rule is that the compile never refuses a tree validation accepts, and the contract does not bound health rules: one device of 65,536 points and 65,536 rules, each `applies_to: all` on one shared health point (about 460,000 rule nodes), gives 4.3e9 compiled health rules (about 200 GB), and as many rule evaluations per scan. The question proposes a limit on the health rules that apply to one point, checked at stage 5 with the same resolution and budget the compile uses (option A, recommended). Until it is answered, the budget stays as it is. No running system meets the gap: the compile is still marked partial and the driver does not call it. The memory gate of #241 is the worst valid tree *without* this blow-up, and stays so until the limit exists;
+  - `good_when` is a value, a list, or `{ field, equals }`, sorted. A value that is not an integer is refused (CF-641).
+- **A list in another form**: `identify`, `restart_indication` or `health` written as anything but a list is refused (CF-641), never read as an empty list. A device that should be identity-checked must never run unchecked (the review of #242).
+- **The device's points must be the file's, then one per address check.** Any other count after the protocol's `configure` is refused at the device (CF-641). Before, a point the protocol added was compiled as an identity point, and the checks of a missing one were skipped (the review of #242).
+- **Device time** (4.6; the zone source approved by the lead):
+  - `zone` is `utc` (the default) or `local`, `trust` `unknown` (the default) or `synced`; another word is refused (CF-641), never read as the default (as #239's review ruled for the point keys);
+  - `device_time: { zone: local, tz }` needs a zone table, which is read from the zone directory, so the compile asks a `ZoneSource` the caller gives (`CompileSource::zones`) once per name and stays pure;
+  - the `CompiledConfig` owns the tables (`zones`), so they live as long as the rules that point to them;
+  - with no source, or for a zone it cannot give, CF-641 at `tz`. A zone that cannot be read is asked for once, like one that can: the failure is kept, and every device naming the zone is refused at its own `tz` (the review of #242);
+  - `trust: synced` is taken as configured. The compile cannot check that a device's clock is synchronized, and the driver does not check it at run time either. A device marked `synced` whose clock drifts gives wrong source times with good quality;
+  - **TZDIR is a development and test override only.** The shipped units never set it. Setting it on a unit makes run time read other zone files than the check mode's child, which runs with an empty environment and reads SCADA_ZONEINFO_DIR (CS 13.1), so the check would no longer stand for the run;
+  - the tests give a fake. 8a-3 and the check mode give the zone directory, whose files are outside input: the real source reads them only through the existing bounded reader (`zone_file.h`, PR 220, through `ZoneTable::build`), never a new one;
+  - a device's rule applies to its points and to their companions. A `device_time` given in an address is not compiled yet (the protocol's part, with #105's Modbus addresses).
+- **Still partial**: the outputs (8a-2c). `CompiledConfig::partial` stays set.
+
+Consequences (8a-2b-2): `compile_rules_test.cpp` covers:
+- identity checks on a point and on an address;
+- two address checks reading two points;
+- a reversed range (refused);
+- restart indications;
+- health on the points it applies to;
+- a local device time owned by the configuration and asked once;
+- one zone of two devices asked once;
+- an unknown zone (refused at its name);
+- `device_time` and restart words outside their sets (refused).
+
+For the review of #242, it also covers:
+- a health rule never applied to a health point, by `all` (two health points), by name or by pattern;
+- `applies_to` missing (refused);
+- name patterns (`inv*.power` not taking `inv1.dc.power`);
+- a pattern that matches nothing (refused), also with no budget left (`TheNoMatchCheckSpendsNoBudget`);
+- the shared budget at its exact edge, and CF-113 given once;
+- the three lists written as maps (refused);
+- a `good_when` that is not an integer;
+- an identity pattern's text;
+- a check with no point or address;
+- a restart rule its point cannot take;
+- `zone: local` with no `tz`;
+- an address check's point taking the device time;
+- an unreadable zone asked for once and refused at each device;
+- a file point named `identify.0`.
+
+`AProtocolThatAddsAPointIsRefused` (`compile_keys_test.cpp`) covers the count check.
+
+Mutants of the zone cache, the address points' order, `applies_to`, the device time and each word check are each killed, and so are mutants of each fix for the review of #242.
 
 ## D-190: The libraries of #102, and scada-tagd never links libscada-conf
 Date: 2026-11-29

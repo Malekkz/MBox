@@ -142,6 +142,13 @@ public:
     // every binding and compiles it into `out`, built aside: the running
     // configuration is not touched. Errors go to `errors`, each with file,
     // line and a CS code.
+    //
+    // `out` holds what the framework compiled from the same file (D-185):
+    // `channels[i].devices[j].points[k]` is the k-th point of the j-th
+    // device of the i-th item of the file's `channels`. After a device's
+    // points come, in order, one point per item of its `identify` that
+    // gives an `address` (CS 4.8; D-147): no tag, no poll group, read only
+    // by the identity check. The protocol binds each from that address.
     [[nodiscard]] virtual Status configure(
         const DriverConfig& config, CompiledConfig& out,
         ConfigErrors& errors) const noexcept = 0;

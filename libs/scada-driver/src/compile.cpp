@@ -311,6 +311,21 @@ void compile_bits(Reader& reader, NodeId point, PointRules& out) {
     }
 }
 
+// After the file's points, one point per `identify` check that reads an
+// `address` (CS 4.8; D-147): no tag, no poll group; the protocol binds it.
+void add_identity_points(Reader& reader, NodeId device_node,
+                         CompiledDevice& device) {
+    std::size_t check = 0;
+    for (const NodeId item : reader.items(device_node, "identify")) {
+        if (reader.child(item, "address")) {
+            CompiledPoint& point = device.points.emplace_back();
+            point.name = "#identify." + std::to_string(check);
+            point.rules.has_tag = false;
+        }
+        ++check;
+    }
+}
+
 // The framework's pass: every channel, device and point in the order of
 // the file, so that the protocol's `configure` meets the same objects.
 void compile_common(Reader& reader, NodeId root, CompiledConfig& out) {
@@ -341,6 +356,7 @@ void compile_common(Reader& reader, NodeId root, CompiledConfig& out) {
                 compile_point_keys(reader, point_node, channel, point);
                 compile_bits(reader, point_node, point.rules);
             }
+            add_identity_points(reader, device_node, device);
         }
     }
 }
@@ -371,6 +387,7 @@ void check_bits(Reader& reader, NodeId point_node, const PointRules& rules,
 
 // The device's points after the protocol's `configure`, then its rules.
 void compile_device_after(Reader& reader, NodeId device_node,
+                          detail::RulesContext& context,
                           CompiledDevice& device) {
     std::set<std::string, std::less<>> names;
     for (const CompiledPoint& point : device.points) {
@@ -388,7 +405,7 @@ void compile_device_after(Reader& reader, NodeId device_node,
     }
     // The rules pass (compile_rules.cpp): the tag type and every point
     // rule, in the order of the file.
-    detail::compile_device_rules(reader, device_node, device);
+    detail::compile_device_rules(reader, device_node, device, context);
 }
 
 // A device to plan once the file may be freed: where a refusal of its
@@ -403,7 +420,12 @@ struct ToPlan {
 // into `out` is checked, as the protocol may have changed its sizes. The
 // devices are planned later, without the file.
 std::vector<ToPlan> compile_after_configure(Reader& reader, NodeId root,
+                                            const CompileSource& settings,
                                             CompiledConfig& out) {
+    detail::RulesContext context{
+        .source = settings.zones,
+        .owned = &out.zones,
+        .max_pattern_work = settings.health_pattern_work};
     std::vector<ToPlan> plans;
     std::size_t channel_index = 0;
     for (const NodeId item : reader.items(root, "channels")) {
@@ -421,7 +443,7 @@ std::vector<ToPlan> compile_after_configure(Reader& reader, NodeId root,
                 return plans;
             }
             CompiledDevice& device = channel.devices[device_index++];
-            compile_device_after(reader, device_node, device);
+            compile_device_after(reader, device_node, context, device);
             plans.push_back(
                 ToPlan{.device = &device,
                        .groups = channel.poll_groups.size(),
@@ -457,11 +479,12 @@ bool plan_devices(const FrameProtocol& protocol, std::vector<ToPlan>& plans,
     return planned_all;
 }
 
-// The compile of `file`. `owner`, when given, holds `file` and is freed
+// The compile of `file` with the sources and zones of `settings` (whose
+// own `file` is not read). `owner`, when given, holds `file` and is freed
 // once nothing more is read from it, before the devices are planned, so
 // that the Document and the compiled points are not held at once.
 Status compile_all(const conf::ExpandedConfig& file,
-                   const std::vector<std::string>& sources,
+                   const CompileSource& settings,
                    std::unique_ptr<conf::ExpandedConfig>* owner,
                    const FrameProtocol& protocol, CompiledConfig& out,
                    conf::Diagnostics& errors) {
@@ -470,7 +493,7 @@ Status compile_all(const conf::ExpandedConfig& file,
     const NodeId root = tree.document.root();
     CompiledConfig built;
     compile_common(reader, root, built);
-    built.sources = sources;
+    built.sources = settings.sources;
     // The point rules and the outputs are not compiled yet (8a-2b, 8a-2c).
     built.partial = true;
     if (!reader.ok()) {
@@ -486,7 +509,8 @@ Status compile_all(const conf::ExpandedConfig& file,
                                         "the protocol refused the file"}
                                : configured;
     }
-    std::vector<ToPlan> plans = compile_after_configure(reader, root, built);
+    std::vector<ToPlan> plans =
+        compile_after_configure(reader, root, settings, built);
     if (!reader.ok()) {
         return {StatusCode::INVALID_ARGUMENT, "the file is refused"};
     }
@@ -511,7 +535,7 @@ Status compile_config(const CompileSource& source,
         return {StatusCode::INVALID_ARGUMENT, "no expanded file"};
     }
     try {
-        return compile_all(*source.file, source.sources, nullptr, protocol, out,
+        return compile_all(*source.file, source, nullptr, protocol, out,
                            errors);
     } catch (const std::bad_alloc&) {
         return {StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
@@ -519,15 +543,19 @@ Status compile_config(const CompileSource& source,
 }
 
 Status compile_config(std::unique_ptr<conf::ExpandedConfig> file,
-                      const std::vector<std::string>& sources,
+                      const CompileSource& settings,
                       const FrameProtocol& protocol, CompiledConfig& out,
                       conf::Diagnostics& errors) noexcept {
     if (file == nullptr) {
         return {StatusCode::INVALID_ARGUMENT, "no expanded file"};
     }
+    if (settings.file != nullptr) {
+        return {StatusCode::INVALID_ARGUMENT,
+                "the file is given both owned and in the settings"};
+    }
     try {
         const conf::ExpandedConfig& held = *file;
-        return compile_all(held, sources, &file, protocol, out, errors);
+        return compile_all(held, settings, &file, protocol, out, errors);
     } catch (const std::bad_alloc&) {
         return {StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
     }

@@ -1,6 +1,6 @@
 #include "expression_types.h"
 
-#include "name_pattern.h"
+#include "scada/conf/name_pattern.h"
 
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expression.h"
