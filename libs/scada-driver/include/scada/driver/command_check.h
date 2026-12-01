@@ -287,15 +287,28 @@ struct CheckOutcome {
 // 8.4; D-180, D-181): the list, and the raw value its VALUE steps carry.
 // A setpoint: `value`, with the converted raw value. A single: `on` for
 // true and `off` for false when the output has either list, otherwise
-// `value` carrying 1 or 0 in one bit. A double: `on` for 2 (closed), `off`
-// for 1 (open). A step: `on` to raise (+1), `off` to lower (-1). A pulse
-// and a trigger: `on`. Their lists carry fixed patterns; a list the output
-// does not have is refused NOT_SUPPORTED when the worker takes the order.
+// `value` with the converted raw value: the state with the point's
+// `invert` applied, in the point's raw width (`sends_converted_value`).
+// An encoding is written as configured: CS A.5 states it per commanded
+// value, so `invert` does not change which list is sent. A double: `on` for 2
+// (closed), `off` for 1 (open). A step: `on` to raise (+1), `off` to lower
+// (-1). A pulse and a trigger: `on`. Their lists carry fixed patterns; a list
+// the output does not have is refused NOT_SUPPORTED when the worker takes the
+// order.
 struct OrderChoice {
     OrderList list = OrderList::VALUE;
     std::uint64_t pattern = 0;
     std::uint8_t width = 0;
 };
+// True when an order of `output` carries the target's converted raw value
+// (8.4): a setpoint, and a single with neither an `on` nor an `off` list.
+[[nodiscard]] constexpr bool sends_converted_value(
+    const CompiledOutput& output) noexcept {
+    return output.kind == OutputKind::SETPOINT ||
+           (output.kind == OutputKind::SINGLE && output.on.size == 0 &&
+            output.off.size == 0);
+}
+
 [[nodiscard]] OrderChoice order_choice(const CompiledOutput& output,
                                        const TagValue& requested,
                                        const RawValue& converted) noexcept;

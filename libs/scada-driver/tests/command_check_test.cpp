@@ -374,6 +374,48 @@ TEST(CommandCheck, Check4ADoubleTakesOneOrTwo) {
               rejected(Reason::INVALID_VALUE));
 }
 
+// The raw value an AUTO request of `state` to the rig's single gives,
+// and what its order sends.
+struct SingleWrite {
+    RawValue raw;
+    OrderChoice choice;
+};
+SingleWrite single_write(Rig& rig, bool state) {
+    const CheckOutcome outcome =
+        auto_direct(rig, rig.single, SCADA_TYPE_BOOL, state ? 1 : 0);
+    EXPECT_TRUE(outcome.order);
+    return SingleWrite{.raw = outcome.value.raw,
+                       .choice = order_choice(rig.single, outcome.requested,
+                                              outcome.value.raw)};
+}
+
+// CS 4.7: `invert` applies on write. An operator's ON to an inverted
+// point writes the device's 0 (the committee on the 8a-2c plan: the
+// state was written without it).
+TEST(CommandCheck, Check4ASingleIsWrittenWithTheTargetsInvert) {
+    Rig rig;
+    rig.device.points[1].rules.invert = true;
+    const SingleWrite on = single_write(rig, true);
+    EXPECT_EQ(on.choice.list, OrderList::VALUE);
+    EXPECT_EQ(on.choice.pattern, 0U);
+    EXPECT_EQ(on.choice.width, 1U);
+    EXPECT_EQ(single_write(rig, false).choice.pattern, 1U);
+    rig.device.points[1].rules.invert = false;
+    EXPECT_EQ(single_write(rig, true).choice.pattern, 1U);
+    EXPECT_EQ(single_write(rig, false).choice.pattern, 0U);
+}
+
+// A single on a register writes the register's raw width, not one bit.
+TEST(CommandCheck, Check4ASingleOnARegisterIsWrittenInItsWidth) {
+    Rig rig;
+    rig.device.points[1].rules.raw_kind = RawKind::UNSIGNED;
+    rig.single.raw_width = 16;
+    const SingleWrite on = single_write(rig, true);
+    EXPECT_EQ(on.raw.width, 16U);
+    EXPECT_EQ(on.choice.pattern, 1U);
+    EXPECT_EQ(on.choice.width, 16U);
+}
+
 TEST(CommandCheck, Check4OnOnlyRefusesOff) {
     Rig rig;
     EXPECT_TRUE(auto_direct(rig, rig.single, SCADA_TYPE_BOOL, 0).order);
@@ -1435,14 +1477,15 @@ TEST(OrderChoice, ASetpointSendsItsValueWithTheConvertedRawValue) {
     EXPECT_EQ(choice.width, 16U);
 }
 
-TEST(OrderChoice, ASingleWithoutEncodingsSendsItsValueInOneBit) {
+// A single without encodings sends the converted raw value check 4 gave
+// (the target's invert and raw width applied), never a bare 1 or 0.
+TEST(OrderChoice, ASingleWithoutEncodingsSendsItsConvertedValue) {
     const CompiledOutput output{.name = "o", .kind = OutputKind::SINGLE};
     const OrderChoice closed =
         order_choice(output, bool_value(true), CONVERTED);
     EXPECT_EQ(closed.list, OrderList::VALUE);
-    EXPECT_EQ(closed.pattern, 1U);
-    EXPECT_EQ(closed.width, 1U);
-    EXPECT_EQ(order_choice(output, bool_value(false), CONVERTED).pattern, 0U);
+    EXPECT_EQ(closed.pattern, 123U);
+    EXPECT_EQ(closed.width, 16U);
 }
 
 // The list an order of an output of `kind` with encodings sends for
