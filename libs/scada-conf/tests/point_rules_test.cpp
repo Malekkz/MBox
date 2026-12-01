@@ -2,13 +2,23 @@
 // (configuration schemas contract 4.6 to 4.9 and 5.3; decision D-120;
 // slice 7d-1 of #100).
 
+#include "point_rules.h"
 #include "expand_cases.h"
+#include "scada/conf/expand.h"
+#include "scada/conf/name_pattern.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <random>
+#include <set>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace scada::conf {
 namespace {
@@ -628,6 +638,216 @@ TEST(PointRules, KeepLastOnAWriteOnlyPoint) {
                               "on_invalid: keep_last, address: { table: "
                               "holding, register: 1, type: uint16 } }\n")),
               Lines{});
+}
+
+// --- CF-617: at most 16 health rules apply to one point (D-204) ----------
+
+// Points a, b and h, all in `normal`, and the health rules given, one a
+// line from line 9: the 17th is on line 25.
+std::string ruled_meter(const std::vector<std::string>& applies_to) {
+    std::string rules = "health:\n";
+    for (const std::string& scope : applies_to) {
+        rules += "  - { point: h, good_when: 0, applies_to: " + scope + " }\n";
+    }
+    return meter(
+        "  - { name: a, address: { table: holding, register: 1, type: "
+        "uint16 } }\n"
+        "  - { name: b, address: { table: holding, register: 2, type: "
+        "uint16 } }\n"
+        "  - { name: h, address: { table: holding, register: 3, type: "
+        "uint16 } }\n",
+        rules);
+}
+
+// The limit of 4.9, and the rules of each kind of the test below.
+constexpr std::size_t HEALTH_RULE_LIMIT = 16;
+constexpr std::size_t ALL_RULES = 8;
+constexpr std::size_t RULES_OF_EACH = 4;
+
+// `count` copies of `scope`.
+std::vector<std::string> times(std::size_t count, const std::string& scope) {
+    return std::vector<std::string>(count, scope);
+}
+
+// `all`, names and patterns count alike: 16 rules on `a` pass, and the
+// 17th is CF-617 at its `applies_to`, for the first such point by name.
+TEST(PointRules, SixteenHealthRulesOnAPointPassAndSeventeenDoNot) {
+    std::vector<std::string> sixteen = times(ALL_RULES, "all");
+    for (const std::string& scope : times(RULES_OF_EACH, "[ a ]")) {
+        sixteen.push_back(scope);
+    }
+    for (const std::string& scope : times(RULES_OF_EACH, "[ \"a*\" ]")) {
+        sixteen.push_back(scope);
+    }
+    EXPECT_EQ(errors_of(ruled_meter(sixteen)), Lines{});
+    std::vector<std::string> seventeen = sixteen;
+    seventeen.emplace_back("[ \"?\" ]");
+    EXPECT_EQ(
+        errors_of(ruled_meter(seventeen)),
+        (Lines{"drivers/modbus/line1.yaml:7:11: error CF-617: point "
+               "\"a\": more than 16 health rules apply to it\n"
+               "  from template templates/meter_a.yaml:25:43 (point a)"}));
+}
+
+// The point named is the first by name that goes over 16, not one that
+// has exactly 16: `a` has 16 rules, `b` reaches 17 (the review of #245).
+TEST(PointRules, ThePointNamedIsTheFirstOverSixteen) {
+    std::vector<std::string> rules = times(HEALTH_RULE_LIMIT, "[ a ]");
+    for (const std::string& scope : times(HEALTH_RULE_LIMIT + 1, "[ b ]")) {
+        rules.push_back(scope);
+    }
+    const Lines errors = errors_of(ruled_meter(rules));
+    ASSERT_EQ(errors.size(), 1U);
+    EXPECT_NE(errors.front().find("error CF-617: point \"b\": more than 16 "
+                                  "health rules apply to it"),
+              std::string::npos)
+        << errors.front();
+}
+
+// The pattern memo belongs to one device (the review of #245): its places
+// index that device's names. A device of eleven points, then one of two,
+// both with the rule `[ "p*" ]`: the second must take its own `p0` and
+// `p1`, whose poll group is not the health point's (CF-612), and never the
+// first device's places, which pass its points (out of bounds under the
+// library's assertions and the address sanitizer).
+TEST(PointRules, ThePatternMemoBelongsToOneDevice) {
+    std::string big = "template: big\nprotocol: modbus\npoints:\n";
+    constexpr int BIG_POINTS = 10;
+    for (int i = 0; i < BIG_POINTS; ++i) {
+        big +=
+            "  - { name: p" + std::to_string(i) +
+            ", address: { table: holding, register: " + std::to_string(i + 1) +
+            ", type: uint16 } }\n";
+    }
+    big +=
+        "  - { name: h, address: { table: holding, register: 100, type: "
+        "uint16 } }\n"
+        "health:\n  - { point: h, good_when: 0, applies_to: [ \"p*\" ] }\n";
+    const std::string small =
+        "template: small\nprotocol: modbus\npoints:\n"
+        "  - { name: h, poll_group: fast, address: { table: holding, "
+        "register: 1, type: uint16 } }\n"
+        "  - { name: p0, address: { table: holding, register: 2, type: "
+        "uint16 } }\n"
+        "  - { name: p1, address: { table: holding, register: 3, type: "
+        "uint16 } }\n"
+        "health:\n  - { point: h, good_when: 0, applies_to: [ \"p*\" ] }\n";
+    Lines errors;
+    for (const std::string& line :
+         expand({{"templates/big.yaml", big},
+                 {"templates/small.yaml", small},
+                 {"drivers/modbus/line1.yaml",
+                  channel("  - { name: ps1.big, template: big, unit_id: 1 }\n"
+                          "  - { name: ps1.small, template: small, unit_id: "
+                          "2 }\n")}})) {
+        if (line.find(": error ") != std::string::npos) {
+            errors.push_back(line);
+        }
+    }
+    ASSERT_EQ(errors.size(), 1U);
+    EXPECT_NE(errors.front().find("error CF-612: point \"p0\": \"h\" must be "
+                                  "in poll group \"normal\""),
+              std::string::npos)
+        << errors.front();
+}
+
+// A point named more than once by one rule counts once.
+TEST(PointRules, APointNamedTwiceByOneRuleCountsOnce) {
+    EXPECT_EQ(errors_of(ruled_meter(
+                  times(HEALTH_RULE_LIMIT, "[ a, a, \"a*\", \"?\", \"a*\" ]"))),
+              Lines{});
+}
+
+// Once per device, at the 17th rule, however many follow.
+TEST(PointRules, TooManyHealthRulesIsOneErrorPerDevice) {
+    EXPECT_EQ(
+        errors_of(ruled_meter(times(HEALTH_RULE_LIMIT + 4, "all"))),
+        (Lines{"drivers/modbus/line1.yaml:7:11: error CF-617: point "
+               "\"a\": more than 16 health rules apply to it\n"
+               "  from template templates/meter_a.yaml:25:43 (point a)"}));
+}
+
+// A rule applies to the points it names whatever their access: a `wo`
+// point counts too.
+TEST(PointRules, HealthRulesCountOnAWriteOnlyPoint) {
+    std::string rules = "health:\n";
+    for (std::size_t rule = 0; rule <= HEALTH_RULE_LIMIT; ++rule) {
+        rules += "  - { point: h, good_when: 0, applies_to: [ w ] }\n";
+    }
+    const Lines errors = errors_of(
+        meter("  - { name: h, address: { table: holding, register: 1, type: "
+              "uint16 } }\n"
+              "  - { name: w, access: wo, storage: volatile, address: { table: "
+              "holding, register: 2, type: uint16 } }\n",
+              rules));
+    ASSERT_EQ(errors.size(), 1U);
+    EXPECT_NE(errors.front().find("error CF-617: point \"w\": more than 16 "
+                                  "health rules apply to it"),
+              std::string::npos)
+        << errors.front();
+}
+
+// A random text of 1 to `longest` characters of `chars`.
+std::string random_text(std::mt19937& random, std::string_view chars,
+                        int longest) {
+    std::uniform_int_distribution<int> length(1, longest);
+    std::uniform_int_distribution<std::size_t> pick(0, chars.size() - 1);
+    std::string made;
+    for (int i = length(random); i > 0; --i) {
+        made.push_back(chars[pick(random)]);
+    }
+    return made;
+}
+
+// The places of the names `pattern` matches, every name compared, and the
+// work that takes.
+std::vector<std::size_t> full_scan(std::string_view pattern,
+                                   std::span<const std::string_view> names,
+                                   std::uint64_t& work) {
+    std::vector<std::size_t> found;
+    for (std::size_t index = 0; index < names.size(); ++index) {
+        std::uint64_t steps = 0;
+        if (matches_name_pattern(pattern, names[index], steps)) {
+            found.push_back(index);
+        }
+        work += RUN_TIME_NAME_WORK + steps;
+    }
+    return found;
+}
+
+// Prefix narrowing gives the same points as matching every name (D-204):
+// random sorted names and random patterns over a small alphabet with
+// segments, `*` and `?`, against a full scan with the same matcher; and it
+// never compares more names than the full scan. Deterministic: a fixed
+// seed, as tests must be.
+TEST(PointRules, PrefixNarrowingMatchesAsAFullScan) {
+    constexpr unsigned SEED = 245;
+    constexpr int ROUNDS = 300;
+    constexpr int MAX_NAMES = 60;
+    constexpr int MAX_NAME_LENGTH = 6;
+    constexpr int MAX_PATTERN_LENGTH = 5;
+    // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): a fixed seed, so that the test is deterministic
+    std::mt19937 random(SEED);
+    std::uniform_int_distribution<int> count(1, MAX_NAMES);
+    for (int round = 0; round < ROUNDS; ++round) {
+        std::set<std::string> unique;
+        for (int i = count(random); i > 0; --i) {
+            unique.insert(random_text(random, "ab1.", MAX_NAME_LENGTH));
+        }
+        const std::vector<std::string> owned(unique.begin(), unique.end());
+        const std::vector<std::string_view> names(owned.begin(), owned.end());
+        const std::string pattern =
+            random_text(random, "ab1.*?", MAX_PATTERN_LENGTH);
+        std::uint64_t full_work = 0;
+        const std::vector<std::size_t> full =
+            full_scan(pattern, names, full_work);
+        std::uint64_t work = 0;
+        const std::optional<std::vector<std::size_t>> narrowed =
+            match_sorted_names(pattern, names, work, UINT64_MAX);
+        ASSERT_TRUE(narrowed.has_value());
+        EXPECT_EQ(*narrowed, full) << pattern;
+        EXPECT_LE(work, full_work) << pattern;
+    }
 }
 
 }  // namespace

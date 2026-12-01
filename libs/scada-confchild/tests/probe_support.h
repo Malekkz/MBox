@@ -4,6 +4,7 @@
 // What the tests of run_child share: the probe's command from CTest, the
 // target the test runs it as, and the probe's report as a map.
 
+#include "scada/common/result.h"
 #include "scada/confchild/check_user.h"
 #include "scada/confchild/child.h"
 
@@ -16,10 +17,12 @@
 #include <cstdlib>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace scada::confchild::test {
@@ -41,6 +44,77 @@ inline constexpr std::uint64_t TEST_DATA_LIMIT = 0;
 #else
 inline constexpr std::uint64_t TEST_DATA_LIMIT = std::uint64_t{4} << 30U;
 #endif
+
+// Removes the directory of the test build's lock when the test process
+// ends, if it is the fallback one and empty. The lock file itself stays:
+// unlinking a lock that another test process may be about to take would
+// let two processes hold "the" lock at once (the review of #245). The test
+// processes that share it run one at a time (the CTest resource lock
+// `scada-check-user`); a fork that ends with _exit runs no destructor.
+class LockRemover {
+public:
+    explicit LockRemover(std::string path) : path_(std::move(path)) {}
+    ~LockRemover() {
+        std::error_code error;
+        // The file stays: unlinking a lock another process may be about
+        // to take would let two hold "the" lock at once (the review of
+        // #245). Its directory goes only if it is empty.
+        const std::filesystem::path dir = path_.parent_path();
+        if (dir.filename().string().starts_with("scada-check-")) {
+            std::filesystem::remove(dir, error);  // only if empty
+        }
+    }
+    LockRemover(const LockRemover&) = delete;
+    LockRemover& operator=(const LockRemover&) = delete;
+    LockRemover(LockRemover&&) = delete;
+    LockRemover& operator=(LockRemover&&) = delete;
+
+private:
+    std::filesystem::path path_;
+};
+
+// The test build's lock file (empty if it has no safe directory, which
+// run_child then refuses), removed when the process ends. As root too:
+// every root test takes this one fixed file (the review of #245).
+inline std::string test_lock_file() {
+    const Result<std::string> lock = test_build_lock_file();
+    if (!lock.ok()) {
+        return {};
+    }
+    static const LockRemover REMOVER(lock.value());
+    return lock.value();
+}
+
+// Sets an environment variable for one test and puts it back after.
+class EnvironmentGuard {
+public:
+    EnvironmentGuard(const char* name, const char* value) : name_(name) {
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): the test runs alone; nothing else reads it now
+        const char* old = std::getenv(name);
+        if (old != nullptr) {
+            old_ = old;
+        }
+        set(value);
+    }
+    ~EnvironmentGuard() { set(old_ ? old_->c_str() : nullptr); }
+    EnvironmentGuard(const EnvironmentGuard&) = delete;
+    EnvironmentGuard& operator=(const EnvironmentGuard&) = delete;
+    EnvironmentGuard(EnvironmentGuard&&) = delete;
+    EnvironmentGuard& operator=(EnvironmentGuard&&) = delete;
+
+private:
+    void set(const char* value) {
+        if (value == nullptr) {
+            // NOLINTNEXTLINE(concurrency-mt-unsafe): the test runs alone
+            ::unsetenv(name_);
+        } else {
+            // NOLINTNEXTLINE(concurrency-mt-unsafe): the test runs alone
+            ::setenv(name_, value, 1);
+        }
+    }
+    const char* name_;
+    std::optional<std::string> old_;
+};
 
 // `name` if it holds a `/`, else its first match in PATH.
 inline std::string absolute(const std::string& name) {
@@ -139,7 +213,7 @@ inline ChildSpec probe(const std::vector<std::string>& arguments) {
     spec.limits.data_bytes = TEST_DATA_LIMIT;
     spec.output_limit = TEST_OUTPUT_LIMIT;
     spec.error_limit = TEST_ERROR_LIMIT;
-    spec.host_lock = test_build_lock_file();
+    spec.host_lock = test_lock_file();
     return spec;
 }
 

@@ -7,7 +7,6 @@
 // tree's channel (tests/checker/test_checker_main.cpp).
 
 #include "expand_cases.h"
-#include "scada/common/fd.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/check_output.h"
@@ -22,7 +21,6 @@
 #include <gtest/gtest.h>
 
 #include <fcntl.h>
-#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -38,6 +36,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace scada::conf {
@@ -88,8 +87,39 @@ void write_tree(const fs::path& root, std::string_view mode) {
 // The host lock of the tests: a test build's own (libscada-confchild),
 // given as the root lock too, so that a run as root (sudo ctest) takes the
 // same file and never HOST_LOCK_FILE.
+// Removed when the test process ends (the systems re-check of #240); the
+// test processes that share it run one at a time (CTest's resource lock).
+class LockRemover {
+public:
+    explicit LockRemover(std::string path) : path_(std::move(path)) {}
+    ~LockRemover() {
+        std::error_code error;
+        // The file stays: unlinking a lock another process may be about
+        // to take would let two hold "the" lock at once (the review of
+        // #245). Its directory goes only if it is empty.
+        // The fallback directory too, if it is now empty (the review of
+        // #245); never $XDG_RUNTIME_DIR.
+        if (path_.parent_path().filename().string().starts_with(
+                "scada-check-")) {
+            fs::remove(path_.parent_path(), error);
+        }
+    }
+    LockRemover(const LockRemover&) = delete;
+    LockRemover& operator=(const LockRemover&) = delete;
+    LockRemover(LockRemover&&) = delete;
+    LockRemover& operator=(LockRemover&&) = delete;
+
+private:
+    fs::path path_;
+};
+
 std::string test_lock_file() {
-    return confchild::test_build_lock_file();
+    const Result<std::string> lock = confchild::test_build_lock_file();
+    if (!lock.ok()) {
+        return {};
+    }
+    static const LockRemover REMOVER(lock.value());
+    return lock.value();
 }
 
 // This boot's id, as the runner names its files with it.
@@ -380,13 +410,11 @@ TEST_F(CheckRunProcess, TwoProcessesCheckAtOnceOnOneDirectory) {
 // is running", not a fault of the driver.
 TEST_F(CheckRunProcess, AHostLockHeldElsewhereIsCf1012) {
     constexpr std::chrono::milliseconds WAIT{200};
-    const std::string path = test_lock_file();
-    // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): open has no other form
-    const Fd held(
-        ::open(path.c_str(), O_RDONLY | O_CREAT | O_CLOEXEC, S_IRUSR));
-    // NOLINTEND(cppcoreguidelines-pro-type-vararg)
-    ASSERT_TRUE(held.valid());
-    ASSERT_EQ(::flock(held.get(), LOCK_EX), 0);
+    // Held here through a descriptor of its own, as by another process,
+    // waiting a bound for a test process that may hold it for a moment.
+    const Result<confchild::HostLock> held =
+        confchild::take_host_lock(test_lock_file(), std::chrono::seconds(1));
+    ASSERT_TRUE(held.ok()) << held.status().message();
     const Report report = checked("accept", true, false, WAIT);
     expect_cf1012(report,
                   "protocol modbus: the check could not run: it could not "
@@ -474,7 +502,7 @@ TEST(CheckRunCaller, CreateRefusesANonRootCallerWithoutATestBuild) {
 TEST_F(CheckRunProcess, ATestBuildTakesItsOwnLock) {
     EXPECT_TRUE(passed(checked("accept")));
     struct stat status {};
-    ASSERT_EQ(::stat(confchild::test_build_lock_file().c_str(), &status), 0);
+    ASSERT_EQ(::stat(test_lock_file().c_str(), &status), 0);
     EXPECT_EQ(status.st_uid, ::geteuid());
 }
 

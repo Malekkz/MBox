@@ -9,8 +9,12 @@
 #include "scada/conf/expand.h"
 #include "scada/conf/references.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
+#include <string_view>
+#include <vector>
 
 namespace scada::conf {
 
@@ -27,18 +31,31 @@ namespace scada::conf {
 //   the point or an override gives, not a `defaults` map, and that is not
 //   `none` or an empty list;
 // - CF-616 for an identity check on a point that is not read;
+// - CF-617 once per device when more than 16 health rules apply to one
+//   point (D-204);
 // - CF-618 for a device that uses a bit, a field or `bits` anywhere (its
 //   points, health rules, identity checks) and has no `bit_order`, once;
 // - CF-619 for an `rw` or `wo` point without `storage`;
 // - CF-640 for `keep_last` (in `on_invalid` or an invalid value's
 //   `action`) on a read point that gives no `max_age`.
-// The patterns of health rules share a budget of matching work; those past
-// it are not checked: CF-113 refuses the tree.
+// Each health rule's `applies_to` is resolved in full, each pattern against
+// every point of the device; the patterns share a budget of matching work,
+// those past it are not matched, and CF-113 refuses the tree.
 // An error of a template's point is at its instance, with the template
 // note, and one cause at many instances is one error (D-114). `files` are
 // the files of the tree, for the templates of the instances.
 // `pattern_work` bounds the matching of the health rules' patterns
 // (`ExpandLimits::health_pattern_work`).
+// The places in `names`, sorted, of the names `pattern` (2.5) matches, in
+// order (D-204). Only the names that start with the pattern's literal
+// prefix, the text before its first `*` or `?`, can match, so only they are
+// compared: a binary search finds their range. Each name compared adds
+// RUN_TIME_NAME_WORK and the matcher's steps to `work`; nothing if `work`
+// reaches `limit` before a name is compared.
+[[nodiscard]] std::optional<std::vector<std::size_t>> match_sorted_names(
+    std::string_view pattern, std::span<const std::string_view> names,
+    std::uint64_t& work, std::uint64_t limit);
+
 void check_point_rules(const ExpandedTree& tree,
                        std::span<const CheckedFile> files,
                        Diagnostics& diagnostics,

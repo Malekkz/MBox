@@ -111,7 +111,7 @@ inline constexpr std::uint64_t MAX_RUN_TIME_PATTERN_WORK = 10'000'000'000;
 // (D-116; #176); past it CF-113 refuses the tree.
 inline constexpr std::uint64_t MAX_APPLIES_TO_PATTERN_WORK = 1'000'000'000;
 // The work of matching the patterns of health rules' `applies_to` at stage
-// 5, counted as for run-time patterns (D-120; M4 of the review of #174);
+// 5, counted as for run-time patterns (contract 1.3; D-120, D-204);
 // past it CF-113 refuses the tree.
 inline constexpr std::uint64_t MAX_HEALTH_PATTERN_WORK = 1'000'000'000;
 

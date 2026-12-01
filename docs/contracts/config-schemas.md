@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.12 |
+| Contract version | 0.13 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -225,6 +225,7 @@ Exceeding one is CF-113, naming the limit.
 | An expression (configuration or run time) | 4,096 bytes, depth 32 |
 | A range of `repeat` | 65,536 values, checked before it is iterated |
 | Points of one template after expansion | 65,536 (CF-414) |
+| Health rules that apply to one point (section 4.9) | 16 (CF-617) |
 | Tags of the expanded tree | `limits.max_tags`; expansion stops when it is passed (CF-1001) |
 | Errors and warnings reported | The first 1,000 of each, then a count |
 
@@ -933,6 +934,16 @@ device that reports a fault of its own. The health point must be in the same
 poll group as the points it applies to, and is read first in the scan
 (CF-612). A health point that is itself BAD, or older than its `max_age`,
 counts as "not good".
+
+At most 16 health rules may apply to any one point (ruled by the product
+owner, 2026-12-01), so that the rules a driver compiles per point stay
+bounded. A rule applies to the points its `applies_to` names, whatever
+their access or poll group, the write-only points and the health point
+itself included: `all` to every point of the device, a name to that point,
+a pattern to every point of the device it matches. A point that one rule
+names more than once counts once. A 17th rule for a point is CF-617, once
+per device, at the `applies_to` of that rule, for the first point by name
+that it takes past 16.
 
 `restart_indication` is a list of `{ point, rule }`, where `rule` is
 `decreases` (a run-time or uptime counter going back), `changes` (an identity
@@ -2031,6 +2042,7 @@ runtime diagnostics only.
 | CF-614 | A `wo` point in a poll group or with alarms or logging | `point {name} is write-only and cannot be read` |
 | CF-615 | A device function not in the device's supported set (Annex A) | `point {name} needs function {fn}, which device {device} does not support` |
 | CF-616 | An identity check on a point that is not read | `identity check {n} of {device}: point {point} is not read` |
+| CF-617 | More than 16 health rules apply to one point (section 4.9) | `point {name}: more than 16 health rules apply to it` |
 | CF-618 | A bit, a field or `bits` in a template without `bit_order` | `template {name} uses bits and needs bit_order` |
 | CF-619 | A writable point without `storage` | `point {name} is writable and needs storage: volatile or nvm` |
 | CF-620 | Two channels on one serial device path | `channels {a} and {b} use {device}` |
@@ -2582,8 +2594,15 @@ scada-drv-<protocol> --check <expanded-file>      (and scada-io --check)
   user can hold it), and a commit, an offline validation and a boot-time
   oneshot therefore never start two children at once. `/run/scada` is made
   at boot by the tmpfiles line of 13.2, and by `scada-conf` itself, as
-  root, mode 0755, owner root, if it is missing. A stage-7 check holds the
-  lock from before its file is written until the file is removed. A child that waits
+  root, mode 0755, owner root, if it is missing; one that exists must be a
+  directory of root's that no group or other user may write, or
+  `scada-conf` refuses before any check. A stage-7 check holds the lock
+  from before its file is written until the file is removed. `check/` and
+  the lock are in one mount namespace: every `scada-conf` on the unit sees
+  the same `/run/scada` and `/var/lib/scada/conf`, so that the lock covers
+  every check's file and the pid in a file's name is one the sweep below
+  can test (a unit file that gives `scada-conf` a private `/run` or a pid
+  namespace of its own would break both). A child that waits
   for the lock more than 60 s is not started, and the caller reports
   CF-1012 "it could not start: another check is running", not a fault of
   the driver. The check child runs in a process group of its own, which
@@ -2627,9 +2646,13 @@ scada-drv-<protocol> --check <expanded-file>      (and scada-io --check)
   empty. A root caller, or one holding any capability, always drops and
   fails closed if it cannot; no build setting or option turns the drop
   off. The other steps run in every build, step 6 verifying the caller's
-  uid and gids instead. A test build takes a host lock of its own, a file
-  of the caller's in the system's temporary directory, never
-  `/run/scada/check.lock`. A test build is allowed only to the tests and
+  uid and gids instead. A test build takes a host lock of its own, never
+  `/run/scada/check.lock`: `scada-check-test.lock` in `$XDG_RUNTIME_DIR`
+  if that is a directory of the caller's that no one else may write, else
+  in `scada-check-<uid>`, a directory of the system's temporary directory
+  made mode 0700 and refused if it is not the caller's alone, so that no
+  other user can make or hold it first. The file stays where it is, as
+  unlinking a lock another process may be taking would let two hold it. A test build is allowed only to the tests and
   to a `scada-conf` not built for release: a release `scada-conf` run by
   a caller that is not root refuses before it checks anything, once, with
   "scada-conf validation with checks must run as root" (C-1: root only),
@@ -3659,6 +3682,7 @@ the reference finds it.
 | 0.10 | 2026-11-30 | Rulings of the product owner on #102 (section 15.1, C-1 to C-4, C-3 as amended the same day) and the lead's errata from the #102 committee and its review of 0.10: who `scada-conf` is in phase 2 (13): root only through `scadactl config`, no service, socket or configuring group, the author the real uid, and two boot oneshots, `scada-conf --recover` (the store, before the services) and `scada-conf --observe` (the reports, after `scada-tagd`), with the power-cut table naming which does each row; commit step 3 `fsync`s `/var/lib/scada/conf/` between the rename of `apply.json` and that of `active` (13.4, an erratum: POSIX does not order two renames); the switch back after a refused G2 in the same order, with state `reverting` (13.5); start-time recovery from `apply.json` and the `.tmp` and `.del` names, never from "newer than active"; retention by way of `<k>.del`, a refused version kept until it falls out of `conf.keep_versions`, version numbers never reused (13.2); the history: a `started` entry before the link moves and one result entry per version, its framing, rotation and origins, the record until `scada-audit` (13.2); a `started` apply whose holder is gone finished by the next command, `APPLY_IN_PROGRESS` only while another holds the lock (13.4); the store lock, 0600 root, close-on-exec, a 60 s wait (13.2); `staging/` 0750 root:`scada-check` and `stage` refusing symbolic and hard links (13.2); "not installed" from a build-time list, fixed at commit, shown and stored (13.6); the check child and the validation child drop to the user `scada-check` before `exec`, with the checks before the fork, the order of steps, the checks after it, a test build's skip, each child's limits (512 MiB for the check child) and the remaining risk (13.1); the oneshots' units and order (13); every power-cut row from commit step 1 to the switch back, the cut after step 2 included (13.4, 13.5); `scada-tagd`'s refusal record when no generation exists, in `/run/scada/tagd/` (13.5); `staging/` group `scada-check`; recovery that never deletes on an unreadable `apply.json`; the start of `--observe`'s 30 s and its exit status; `process_settings` in the expanded file, format 1 (13.3); `limits.rate` on a `wo` target refused by validation, new code CF-724 (7.2, 10.7); tests 16, 21 and 22 extended; differences 25, 27 to 29. **Migration:** a tree with `limits.rate` on an output whose target is `wo` is refused from 0.10 on (CF-724); no such tree is deployed, since no driver writes a `wo` target before #136. No other tree changes: no other key, default, code or `config_hash` changes. Store layout: `history` and `lock` are new files beside the versions, and the store is owned by root, group `scada`, instead of the `scada-conf` user; no unit has a version store yet (#102 builds the first), so nothing on disk moves. Expanded file: `process_settings` joins format 1 as a required section, so `format_version` stays 1. This holds because no driver reads the expanded file before 0.10: the writer and loader merged with #222 lack the section and are used by tests only, and slice 102c adds it to both before #104 and #107 read the file; from then on, a reader refuses a format-1 file without `process_settings`. The check of CF-724 is #136's, not #102's. |
 | 0.11 | 2026-11-30 | Approved by the product owner on #102 (2026-11-30): the expanded file carries what the driver framework needs, resolved, so that a driver defaults none of it (13.3): each output's area authority for check 6, in a table `authority` beside the outputs (7.1); the sources of the process's command queues, `sources`, in the order 12.3 now fixes; and `process_settings` as 0.10 gave it, with its ranges and `io_priority` for `io` only. All three are required parts of format 1. The file is self-contained for enumerations: the tables of `enums.yaml` that its points name stand once in a root section `enums`, and the loader refuses a name found neither there nor in the device's `enums`. CF-641 to CF-649 and CW-641 to CW-649 reserved for the shared driver framework, a second line behind validation (10.6). Test 21 extended. **Migration:** no tree changes: no key, default, code of validation or `config_hash` changes. Expanded file: `authority` and `sources` join format 1 as required parts beside `process_settings`, and the root map may have `enums` after `outputs`, so `format_version` stays 1. This holds because no driver reads the expanded file before 0.11: the writer and loader merged with #222 lack all three and are used by tests only, and slice 102c-1 of #102 adds them to both before #104 and #107 read the file; from then on, a reader refuses a format-1 file without them. No unit has a committed version yet (#102 builds the store), so no stored file is rewritten. |
 | 0.12 | 2026-11-30 | The output of a protocol's check mode (13.1) is a line form of tab-separated fields with notes, a final `more` line, escapes for C0, DEL and C1 control characters, and every error before every warning; its file must be one of the expanded file's `files` table; exit 2 covers an expanded file that does not load. This replaces the reference to the format of `scadactl config validate --json`. The check child and the validation child get `RLIMIT_NPROC` 1, and the children run one at a time on the host, under an exclusive `flock` on `/run/scada/check.lock` with a wait of 60 s, after which a child is not started and CF-1012 says "another check is running". The validation child ends before the check children start. The check's codes are named: CF/CW-650 to 699 of the protocol's annex and 641 to 649 of the framework. The expanded file reaches the check as descriptor 3 on a file of mode 0400. `/run/scada` is made at boot by tmpfiles and, if missing, by `scada-conf` as root; a test build takes a lock of its own, and a release `scada-conf` run by a caller that is not root refuses once, before any check. `check/` is mode 2750, root, group `scada-check`, with a file of its own per check (`<process>.<boot id>.<pid>.<n>.json`), removed however the check ends; under the host lock the files of runs that are gone are removed before each check, and `scada-conf --recover` empties `check/` at boot. A CF-1012 for a check that started points to its standard error in the log. The trace of a check mode's system calls in test 22 belongs to the driver's check mode. No program built with a sanitizer runs as a check child; the sanitizer builds test stage 7 with a checker built without one. CF-1012 and CW-1013 stand at `system.yaml` 1:1. Agreed with #104 (the check mode, slice 8a-4) and ruled by the lead on #102, slice 102c-4 (D-203). **Migration:** no tree, key, default, code or file format changes. No check mode wrote output before 0.12: the first is #104's, which follows this text. `check/` and `/run/scada/check.lock` are new; no unit has either before #102. |
+| 0.13 | 2026-12-01 | At most 16 health rules may apply to one point (1.3, 4.9; new code CF-617), ruled by the product owner on 2026-12-01: without it, a valid tree could make a driver's compile of its health rules need about 200 GB (65,536 rules over 65,536 points, #104's figures). 4.9 states what counts toward the 16: every point a rule's `applies_to` names, write-only points and the health point included, each once per rule; CF-617 stands once per device at the `applies_to` of the rule that is one too many, for the first point by name it takes past 16. From the systems re-check of #240 (13.1, D-203): an existing `/run/scada` must be root's with no group or other write, or `scada-conf` refuses before any check; a test build's lock is in `$XDG_RUNTIME_DIR` or a 0700 directory of the caller's, not a name in the temporary directory another user could make first; `check/` and the host lock are in one mount namespace. **Migration:** a tree in which more than 16 health rules apply to one point is refused from 0.13 on (CF-617); none is deployed, as no unit has a version store before #102. Validation now resolves every health rule's `applies_to` in full, under its work bound of 1,000,000,000 units (an implementation bound, D-120, D-204); 0.12 charged nothing for patterns over points the health point serves. A pattern is compared only with the points its literal prefix (the text before its first `*` or `?`) selects. So a tree that 0.12 accepted is refused from 0.13 on with CF-113 when its patterns, distinct within a device, whose literal prefix selects many of the device's points need more than that bound. A pattern starting with `*` or `?` selects them all, as does `ps1_*_alarm` on a device whose points all start with `ps1_`. That is roughly 400 such patterns on a device of 65,536 points (375 on the 65,535 points of D-204's test). The product owner chose this on 2026-12-01 (#102). That CF-113 reads `the pattern matching of health rules exceeds its limit of {limit} units`, where 0.12 read `the pattern matching of health rules' poll groups exceeds its limit of {limit} units`. No other key, default, code or file format changes. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
