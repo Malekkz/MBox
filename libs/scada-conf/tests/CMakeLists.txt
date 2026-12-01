@@ -220,3 +220,20 @@ add_dependencies(scada-conf-check-run-root-test scada-conf-test-checker)
 # parallel with them (RLIMIT_NPROC 1, D-202).
 set_tests_properties(scada-conf-check-run-test scada-conf-check-run-root-test
   PROPERTIES RESOURCE_LOCK scada-check-user)
+
+# The validation child as a real child, `scada-conf --validate-child` (13.1;
+# D-205). Not in a sanitizer build, where its code runs in-process instead
+# (the review of 102c-5, Q5). As root (sudo ctest --preset root) it drops
+# to nobody, so it shares the check user's lock with the tests above.
+if(SCADA_SANITIZER STREQUAL "")
+  scada_add_test(scada-conf-validation-child-test KIND integration
+    SOURCES validation_child_process_test.cpp
+    DEPENDS scada::conf scada::test-support
+    ENVIRONMENT "SCADA_CONF_EXECUTABLE=$<TARGET_FILE:scada-conf>")
+  # tag_set_cases.h reaches the stage 6 builder.
+  target_include_directories(scada-conf-validation-child-test
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+  add_dependencies(scada-conf-validation-child-test scada-conf)
+  set_tests_properties(scada-conf-validation-child-test
+    PROPERTIES RESOURCE_LOCK scada-check-user)
+endif()

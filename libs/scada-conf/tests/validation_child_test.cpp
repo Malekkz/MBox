@@ -21,6 +21,7 @@
 #include "scada/confchild/child.h"
 #include "scada/test/temp_directory.h"
 #include "tag_set_cases.h"
+#include "validation_child_cases.h"
 #include "validation_child_internal.h"
 
 #include <fcntl.h>
@@ -50,58 +51,7 @@ namespace {
 
 namespace fs = std::filesystem;
 
-constexpr uid_t NOBODY_UID = 65534;
-constexpr gid_t NOBODY_GID = 65534;
 constexpr std::size_t CHUNK = std::size_t{16} << 10U;
-
-// A database whose scada-check is nobody, as root.
-class NobodyDirectory final : public confchild::UserDirectory {
-public:
-    [[nodiscard]] Result<std::optional<confchild::ChildUser>> user(
-        std::string_view name) const override {
-        if (name != confchild::CHECK_USER) {
-            return std::optional<confchild::ChildUser>{};
-        }
-        return std::optional<confchild::ChildUser>{
-            confchild::ChildUser{.uid = NOBODY_UID, .gid = NOBODY_GID}};
-    }
-    [[nodiscard]] Result<std::optional<gid_t>> group(
-        std::string_view /*name*/) const override {
-        return std::optional<gid_t>{};
-    }
-};
-
-constexpr std::string_view METER =
-    "template: meter_b\nprotocol: modbus\npoints:\n"
-    "  - { name: c1, access: rw, storage: volatile, address: { table: coil, "
-    "register: 10 } }\n";
-constexpr std::string_view IO_TEMPLATE =
-    "template: io_b\nprotocol: io\npoints:\n"
-    "  - { name: lamp, access: rw, storage: volatile, address: { line: 1, "
-    "direction: output, at_start: safe } }\n";
-constexpr std::string_view IO_CHANNEL =
-    "channel: { name: local, backend: gpio, chip: gpiochip0 }\n"
-    "devices:\n  - { name: ps1.io, template: io_b }\n";
-constexpr std::string_view OUTPUTS =
-    "outputs:\n"
-    "  - { name: ps1.a, area: ps1, kind: single, target: ps1.m1.c1, "
-    "no_feedback: true, interlocks: [], safe_state: off }\n"
-    "  - { name: ps1.e, area: ps1, kind: single, target: ps1.io.lamp, "
-    "no_feedback: true, interlocks: [], safe_state: off }\n";
-
-// A tree of two processes with an output each, in one area.
-Files valid_tree() {
-    return {
-        {"system.yaml", std::string(SYSTEM)},
-        {"areas.yaml", "areas:\n  ps1: { description: Station }\n"},
-        {"templates/meter_b.yaml", std::string(METER)},
-        {"drivers/modbus/line1.yaml",
-         channel("  - name: ps1.m1\n    template: meter_b\n    unit_id: 1\n")},
-        {"templates/io_b.yaml", std::string(IO_TEMPLATE)},
-        {"drivers/io/local.yaml", std::string(IO_CHANNEL)},
-        {"outputs/ps1.yaml", std::string(OUTPUTS)},
-    };
-}
 
 // One part of a stream, for the tests that change what the child sends.
 struct Part {
