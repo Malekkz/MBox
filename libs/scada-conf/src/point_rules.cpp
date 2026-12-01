@@ -47,9 +47,6 @@ constexpr std::uint16_t CF_NO_STATES = 613;
 constexpr std::uint16_t CF_WRITE_ONLY_READ = 614;
 constexpr std::uint16_t CF_IDENTITY_NOT_READ = 616;
 constexpr std::uint16_t CF_HEALTH_RULES_PER_POINT = 617;
-// 1.3, 4.9: the most health rules that may apply to one point (the owner's
-// ruling of 2026-12-01, D-204).
-constexpr std::size_t MAX_HEALTH_RULES_PER_POINT = 16;
 constexpr std::uint16_t CF_NO_BIT_ORDER = 618;
 constexpr std::uint16_t CF_NO_STORAGE = 619;
 constexpr std::uint16_t CF_KEEP_LAST_NO_MAX_AGE = 640;
@@ -815,27 +812,6 @@ private:
 };
 
 }  // namespace
-
-std::optional<std::vector<std::size_t>> match_sorted_names(
-    std::string_view pattern, std::span<const std::string_view> names,
-    std::uint64_t& work, std::uint64_t limit) {
-    const std::string_view prefix =
-        pattern.substr(0, pattern.find_first_of("*?"));
-    std::vector<std::size_t> found;
-    for (auto name = std::lower_bound(names.begin(), names.end(), prefix);
-         name != names.end() && name->starts_with(prefix); ++name) {
-        if (work >= limit) {
-            return std::nullopt;
-        }
-        std::uint64_t steps = 0;
-        const bool hit = matches_name_pattern(pattern, *name, steps);
-        work += RUN_TIME_NAME_WORK + steps;
-        if (hit) {
-            found.push_back(static_cast<std::size_t>(name - names.begin()));
-        }
-    }
-    return found;
-}
 
 void check_point_rules(const ExpandedTree& tree,
                        std::span<const CheckedFile> files,

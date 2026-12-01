@@ -242,7 +242,7 @@ bool marker_matches(const InvalidMarker& marker, const RawValue& raw) noexcept {
 }
 
 CompanionInput companion_at(std::span<const CompanionInput> companions,
-                            std::uint8_t slot) noexcept {
+                            CompanionSlot slot) noexcept {
     return slot < companions.size()
                ? companions[slot]
                : CompanionInput{.outcome = Outcome::COMM_FAIL};
@@ -291,7 +291,7 @@ QualityMark uncertain_companion(const CompanionInput& companion) noexcept {
 // read with a value that is not BAD; an UNCERTAIN one makes the value at
 // most UNCERTAIN (contract 5.5; decision D-131).
 std::optional<CompanionInput> usable_companion(Work& work,
-                                               std::uint8_t slot) noexcept {
+                                               CompanionSlot slot) noexcept {
     const CompanionInput companion = companion_at(work.companions, slot);
     if (companion.outcome != Outcome::VALUE ||
         companion.mark.quality == Quality::BAD) {
@@ -346,9 +346,22 @@ QualityMark quality_from_rules(const Work& work) noexcept {
 // Step 6: the device's `health` rules that apply to the point (CS 4.9).
 QualityMark health_mark(const Work& work) noexcept {
     QualityMark mark = GOOD_MARK;
-    for (const HealthRule& rule : work.rules->health) {
+    const PointHealth& health = work.rules->health;
+    const std::span<const HealthUse> uses = health_uses(health);
+    // validate_point_rules refuses rules outside their table first; they
+    // are checked all the same, and fail closed (#181: no unchecked index
+    // in real-time code).
+    if (uses.size() != health.count) {
+        return bad(0);
+    }
+    for (const HealthUse& use : uses) {
+        if (use.rule() >= health.table->rules.size()) {
+            mark = worse(mark, bad(0));
+            continue;
+        }
+        const HealthRule& rule = health.table->rules[use.rule()];
         const CompanionInput companion =
-            companion_at(work.companions, rule.companion);
+            companion_at(work.companions, use.companion());
         bool good = false;
         if (companion.outcome == Outcome::VALUE &&
             companion.mark.quality != Quality::BAD && !companion.stale) {

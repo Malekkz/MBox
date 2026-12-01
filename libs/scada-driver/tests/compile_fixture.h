@@ -49,13 +49,27 @@ inline std::string one_device(std::string_view points,
     return text;
 }
 
+// Limits as the expanded file's loader has them: nodes only, no bound on
+// the entries of one sequence (CS 13.3), for the compile's second lines
+// past what validation writes.
+inline conf::ParseLimits loader_limits() {
+    return conf::ParseLimits{.max_nodes = conf::EXPANDED_MAX_NODES,
+                             .max_entries = conf::EXPANDED_MAX_NODES};
+}
+
 // The ExpandedConfig of `yaml`, or nothing (a failure is added).
-inline std::optional<conf::ExpandedConfig> expanded_of(std::string_view yaml) {
+inline std::optional<conf::ExpandedConfig> expanded_of(
+    std::string_view yaml, const conf::ParseLimits& limits = {}) {
     conf::Diagnostics diagnostics;
     std::optional<conf::Document> document =
-        conf::parse_yaml(yaml, "drivers/modbus/c1.yaml", diagnostics);
+        conf::parse_yaml(yaml, "drivers/modbus/c1.yaml", diagnostics, limits);
     if (!document) {
-        ADD_FAILURE() << "the fixture's YAML does not parse";
+        conf::Report report;
+        diagnostics.move_into(report);
+        ADD_FAILURE() << "the fixture's YAML does not parse: "
+                      << (report.errors.empty()
+                              ? std::string()
+                              : conf::format(report.errors.front()));
         return std::nullopt;
     }
     conf::ScalarTypes types(*document);
@@ -144,9 +158,10 @@ struct Compiled {
 
 inline Compiled compile_yaml(
     std::string_view yaml, const ZoneSource* zones = nullptr,
-    std::uint64_t health_pattern_work = conf::MAX_HEALTH_PATTERN_WORK) {
+    std::uint64_t health_pattern_work = conf::MAX_HEALTH_PATTERN_WORK,
+    const conf::ParseLimits& limits = {}) {
     Compiled out;
-    const std::optional<conf::ExpandedConfig> file = expanded_of(yaml);
+    const std::optional<conf::ExpandedConfig> file = expanded_of(yaml, limits);
     if (!file) {
         out.status = {StatusCode::INVALID_ARGUMENT, "no fixture"};
         return out;

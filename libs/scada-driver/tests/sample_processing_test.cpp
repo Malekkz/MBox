@@ -30,6 +30,27 @@ using tag::Quality;
 using tag::QualityFlag;
 using tag::TagType;
 
+constexpr std::uint8_t NO_SUCH_SLOT = 5;
+
+// The health rule most tests' points name, `good_when: 1` with
+// `comm_fail`, used on companion slot 0, then on slot NO_SUCH_SLOT, then
+// as a rule the table does not hold; it outlives every point, as a
+// device's table does (PointRules::health).
+const HealthTable& online_is_one() {
+    static const HealthTable TABLE{
+        .rules = {HealthRule{.good = {1}, .comm_fail = true}},
+        .uses = {HealthUse(0, 0), HealthUse(0, NO_SUCH_SLOT), HealthUse(1, 0)}};
+    return TABLE;
+}
+constexpr std::uint32_t USE_ON_SLOT_0 = 0;
+constexpr std::uint32_t USE_ON_NO_SLOT = 1;
+constexpr std::uint32_t USE_OF_NO_RULE = 2;
+
+void add_online_rule(PointRules& rules) {
+    rules.health = PointHealth{
+        .table = &online_is_one(), .first = USE_ON_SLOT_0, .count = 1};
+}
+
 constexpr std::int64_t SECOND = 1'000'000'000;
 constexpr std::int64_t RECEIVE_NS = 1'800'000'000 * SECOND;
 
@@ -344,11 +365,10 @@ struct RefusedKind {
     void (*refuse)(PointRules&);
 };
 
-constexpr std::uint8_t NO_SUCH_SLOT = 5;
 constexpr std::uint8_t BIT_64 = 64;
 constexpr double HALF = 0.5;
 
-constexpr std::array<RefusedKind, 17> REFUSED_KINDS{{
+constexpr std::array<RefusedKind, 19> REFUSED_KINDS{{
     {"exponent companion slot",
      [](PointRules& rules) {
          rules.exponent = ExponentRule{.companion = NO_SUCH_SLOT};
@@ -362,7 +382,18 @@ constexpr std::array<RefusedKind, 17> REFUSED_KINDS{{
      }},
     {"health rule slot",
      [](PointRules& rules) {
-         rules.health = {HealthRule{.companion = NO_SUCH_SLOT, .good = {}}};
+         rules.health = PointHealth{
+             .table = &online_is_one(), .first = USE_ON_NO_SLOT, .count = 1};
+     }},
+    {"health rule index",
+     [](PointRules& rules) {
+         rules.health = PointHealth{
+             .table = &online_is_one(), .first = USE_OF_NO_RULE, .count = 1};
+     }},
+    {"health uses outside their table",
+     [](PointRules& rules) {
+         rules.health = PointHealth{
+             .table = &online_is_one(), .first = USE_OF_NO_RULE, .count = 2};
      }},
     {"bit number",
      [](PointRules& rules) { rules.bits = {BitRule{.bit = BIT_64}}; }},
@@ -760,8 +791,7 @@ TEST(SampleProcessing, FailedCompanionMakesTheDependentBad) {
 TEST(SampleProcessing, HealthRuleWithCommFail) {
     PointRules rules = int_rules();
     rules.companions = {4};
-    rules.health.push_back(
-        HealthRule{.companion = 0, .good = {1}, .comm_fail = true});
+    add_online_rule(rules);
     Point point(rules);
     const CompanionInput online{.outcome = Outcome::VALUE,
                                 .raw = raw_unsigned(1, 16)};
@@ -1040,8 +1070,7 @@ PointRules gateway_rules(InvalidAction action) {
     rules.tag_type = TagType::FLOAT64;
     rules.max_age_ns = MAX_AGE_S * SECOND;
     rules.companions = {COMPANION_INDEX, COMPANION_INDEX + 1};
-    rules.health.push_back(
-        HealthRule{.companion = 0, .good = {1}, .comm_fail = true});
+    add_online_rule(rules);
     rules.markers.push_back(InvalidMarker{
         .any_nan = true, .action = action, .substitute = float64_value(0.0)});
     return rules;
@@ -1125,7 +1154,7 @@ TEST(SampleProcessing, QualityFromAppliesToKeepLast) {
     // A status word that says "fault" while the raw value is the marker:
     // BAD, not the held value UNCERTAIN.
     PointRules rules = gateway_rules(InvalidAction::KEEP_LAST);
-    rules.health.clear();
+    rules.health = {};
     rules.quality_rules.push_back(
         QualityRule{.companion = 1, .entries = {{.key = 0, .mark = {}}}});
     Point point(rules);
@@ -1242,11 +1271,11 @@ TEST(SampleProcessing, SixtyFourBitFieldWithTheTopBitSetMatchesNoKey) {
 TEST(SampleProcessing, HealthRuleWithAField) {
     PointRules rules = int_rules();
     rules.companions = {COMPANION_INDEX};
-    rules.health.push_back(HealthRule{.companion = 0,
-                                      .has_field = true,
-                                      .lo = FIELD_4,
-                                      .hi = FIELD_5,
-                                      .good = {2}});
+    static const HealthTable FIELD_RULE{
+        .rules = {HealthRule{
+            .has_field = true, .lo = FIELD_4, .hi = FIELD_5, .good = {2}}},
+        .uses = {HealthUse(0, 0)}};
+    rules.health = PointHealth{.table = &FIELD_RULE, .first = 0, .count = 1};
     Point point(rules);
     const CompanionInput good{.outcome = Outcome::VALUE,
                               .raw = raw_unsigned(0b10'0000, INT16)};
@@ -1362,11 +1391,74 @@ TEST(SampleProcessing, AnUncertainCompanionDegradesAQualityRule) {
     EXPECT_EQ(write.value.i, 2);
 }
 
+// A health rule reads its own companion's slot: here slot 1, with the
+// companion in slot 0 good.
+TEST(SampleProcessing, AHealthRuleReadsItsOwnCompanion) {
+    PointRules rules = int_rules();
+    rules.companions = {COMPANION_INDEX, COMPANION_INDEX + 1};
+    static const HealthTable ON_SLOT_1{
+        .rules = {HealthRule{.good = {1}, .comm_fail = true}},
+        .uses = {HealthUse(0, 1)}};
+    rules.health = PointHealth{.table = &ON_SLOT_1, .first = 0, .count = 1};
+    Point point(rules);
+    const auto pair = [](std::uint64_t first, std::uint64_t second) {
+        return std::array<CompanionInput, 2>{
+            CompanionInput{.outcome = Outcome::VALUE,
+                           .raw = raw_unsigned(first, INT16)},
+            CompanionInput{.outcome = Outcome::VALUE,
+                           .raw = raw_unsigned(second, INT16)}};
+    };
+    EXPECT_EQ(point.value(5, SECOND, pair(1, 0)).tag.quality, Quality::BAD);
+    EXPECT_EQ(point.value(5, SECOND, pair(0, 1)).tag.quality, Quality::GOOD);
+}
+
+// A health rule's companion past what a byte holds (the review of
+// PR 248): slot 299 of 300.
+TEST(SampleProcessing, AHealthRuleReadsACompanionPastAByte) {
+    constexpr std::size_t COMPANIONS = 300;
+    constexpr CompanionSlot LAST = COMPANIONS - 1;
+    PointRules rules = int_rules();
+    rules.companions.assign(COMPANIONS, COMPANION_INDEX);
+    static const HealthTable ON_SLOT_299{
+        .rules = {HealthRule{.good = {1}, .comm_fail = true}},
+        .uses = {HealthUse(0, LAST)}};
+    rules.health = PointHealth{.table = &ON_SLOT_299, .first = 0, .count = 1};
+    Point point(rules);
+    std::vector<CompanionInput> inputs(
+        COMPANIONS, CompanionInput{.outcome = Outcome::VALUE,
+                                   .raw = raw_unsigned(1, INT16)});
+    EXPECT_EQ(point.value(5, SECOND, inputs).tag.quality, Quality::GOOD);
+    inputs.back().raw = raw_unsigned(0, INT16);
+    EXPECT_EQ(point.value(5, SECOND, inputs).tag.quality, Quality::BAD);
+    inputs.back().raw = raw_unsigned(1, INT16);
+    // The slot a byte would keep of 299.
+    constexpr std::size_t BYTE_VALUES = 256;
+    inputs[LAST % BYTE_VALUES].raw = raw_unsigned(0, INT16);
+    EXPECT_EQ(point.value(5, SECOND, inputs).tag.quality, Quality::GOOD);
+}
+
+// Each use reads its own rule: rule 1 here, good on 2, where rule 0 is
+// good on 1.
+TEST(SampleProcessing, AHealthUseReadsItsOwnRule) {
+    PointRules rules = int_rules();
+    rules.companions = {COMPANION_INDEX};
+    static const HealthTable TWO_RULES{
+        .rules = {HealthRule{.good = {1}}, HealthRule{.good = {2}}},
+        .uses = {HealthUse(1, 0)}};
+    rules.health = PointHealth{.table = &TWO_RULES, .first = 0, .count = 1};
+    Point point(rules);
+    const auto with = [](std::uint64_t value) {
+        return std::array<CompanionInput, 1>{CompanionInput{
+            .outcome = Outcome::VALUE, .raw = raw_unsigned(value, INT16)}};
+    };
+    EXPECT_EQ(point.value(5, SECOND, with(2)).tag.quality, Quality::GOOD);
+    EXPECT_EQ(point.value(5, SECOND, with(1)).tag.quality, Quality::BAD);
+}
+
 TEST(SampleProcessing, AnUncertainCompanionDegradesAHealthRule) {
     PointRules rules = int_rules();
     rules.companions = {COMPANION_INDEX};
-    rules.health.push_back(
-        HealthRule{.companion = 0, .good = {1}, .comm_fail = true});
+    add_online_rule(rules);
     Point point(rules);
     const CompanionInput uncertain{
         .outcome = Outcome::VALUE,

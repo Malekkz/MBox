@@ -1,8 +1,14 @@
 #include "scada/conf/name_pattern.h"
 
+#include "scada/conf/expand.h"
+
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <span>
 #include <string_view>
+#include <vector>
 
 namespace scada::conf {
 
@@ -42,6 +48,27 @@ bool matches_name_pattern(std::string_view pattern, std::string_view name,
 
 bool is_name_pattern(std::string_view text) noexcept {
     return text.find_first_of("*?") != std::string_view::npos;
+}
+
+std::optional<std::vector<std::size_t>> match_sorted_names(
+    std::string_view pattern, std::span<const std::string_view> names,
+    std::uint64_t& work, std::uint64_t limit) {
+    const std::string_view prefix =
+        pattern.substr(0, pattern.find_first_of("*?"));
+    std::vector<std::size_t> found;
+    for (auto name = std::lower_bound(names.begin(), names.end(), prefix);
+         name != names.end() && name->starts_with(prefix); ++name) {
+        if (work >= limit) {
+            return std::nullopt;
+        }
+        std::uint64_t steps = 0;
+        const bool hit = matches_name_pattern(pattern, *name, steps);
+        work += RUN_TIME_NAME_WORK + steps;
+        if (hit) {
+            found.push_back(static_cast<std::size_t>(name - names.begin()));
+        }
+    }
+    return found;
 }
 
 }  // namespace scada::conf
