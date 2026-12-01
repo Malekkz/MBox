@@ -37,10 +37,10 @@ constexpr std::uint8_t NO_SUCH_SLOT = 5;
 // as a rule the table does not hold; it outlives every point, as a
 // device's table does (PointRules::health).
 const HealthTable& online_is_one() {
-    static const HealthTable table{
+    static const HealthTable TABLE{
         .rules = {HealthRule{.good = {1}, .comm_fail = true}},
         .uses = {HealthUse(0, 0), HealthUse(0, NO_SUCH_SLOT), HealthUse(1, 0)}};
-    return table;
+    return TABLE;
 }
 constexpr std::uint32_t USE_ON_SLOT_0 = 0;
 constexpr std::uint32_t USE_ON_NO_SLOT = 1;
@@ -1271,11 +1271,11 @@ TEST(SampleProcessing, SixtyFourBitFieldWithTheTopBitSetMatchesNoKey) {
 TEST(SampleProcessing, HealthRuleWithAField) {
     PointRules rules = int_rules();
     rules.companions = {COMPANION_INDEX};
-    static const HealthTable field_rule{
+    static const HealthTable FIELD_RULE{
         .rules = {HealthRule{
             .has_field = true, .lo = FIELD_4, .hi = FIELD_5, .good = {2}}},
         .uses = {HealthUse(0, 0)}};
-    rules.health = PointHealth{.table = &field_rule, .first = 0, .count = 1};
+    rules.health = PointHealth{.table = &FIELD_RULE, .first = 0, .count = 1};
     Point point(rules);
     const CompanionInput good{.outcome = Outcome::VALUE,
                               .raw = raw_unsigned(0b10'0000, INT16)};
@@ -1396,10 +1396,10 @@ TEST(SampleProcessing, AnUncertainCompanionDegradesAQualityRule) {
 TEST(SampleProcessing, AHealthRuleReadsItsOwnCompanion) {
     PointRules rules = int_rules();
     rules.companions = {COMPANION_INDEX, COMPANION_INDEX + 1};
-    static const HealthTable table{
+    static const HealthTable ON_SLOT_1{
         .rules = {HealthRule{.good = {1}, .comm_fail = true}},
         .uses = {HealthUse(0, 1)}};
-    rules.health = PointHealth{.table = &table, .first = 0, .count = 1};
+    rules.health = PointHealth{.table = &ON_SLOT_1, .first = 0, .count = 1};
     Point point(rules);
     const auto pair = [](std::uint64_t first, std::uint64_t second) {
         return std::array<CompanionInput, 2>{

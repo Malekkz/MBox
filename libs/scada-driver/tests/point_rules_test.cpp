@@ -9,10 +9,10 @@
 
 #include <gtest/gtest.h>
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <vector>
 
 namespace scada::driver {
@@ -29,13 +29,13 @@ constexpr double HALF = 0.5;
 // A field rule used on companion slot 1, then on slot 0 with an unsorted
 // `good_when`, then a rule the table does not hold, then on MISSING_SLOT.
 const HealthTable& health() {
-    static const HealthTable table{
+    static const HealthTable TABLE{
         .rules = {HealthRule{
                       .has_field = true, .lo = 0, .hi = 1, .good = {1, 2}},
                   HealthRule{.good = {2, 1}}},
         .uses = {HealthUse(0, 1), HealthUse(1, 0), HealthUse(2, 0),
                  HealthUse(0, MISSING_SLOT)}};
-    return table;
+    return TABLE;
 }
 constexpr std::uint32_t UNSORTED_USE = 1;
 constexpr std::uint32_t NO_RULE_USE = 2;
@@ -101,22 +101,30 @@ TEST(PointRules, FloatingRawTypeOnAnIntegerValueTypeIsRefused) {
     EXPECT_TRUE(validate_point_rules(floating).ok());
 }
 
-// A point views `count` uses from `first`, and none past its table.
+// The uses `count` from `first` in health()'s table.
+std::span<const HealthUse> view(std::uint32_t first, std::uint8_t count) {
+    return health_uses(
+        PointHealth{.table = &health(), .first = first, .count = count});
+}
+
+// A point views `count` uses from `first`, up to the end of its table.
 TEST(PointRules, HealthUsesViewTheirPartOfTheTable) {
-    const HealthTable& table = health();
-    const auto view = [&](std::uint32_t first, std::uint8_t count) {
-        return health_uses(
-            PointHealth{.table = &table, .first = first, .count = count});
-    };
     EXPECT_EQ(view(0, ALL_USES).size(), ALL_USES);
     ASSERT_EQ(view(NO_SLOT_USE, 1).size(), 1U);
     EXPECT_EQ(view(NO_SLOT_USE, 1)[0], HealthUse(0, MISSING_SLOT));
     EXPECT_EQ(view(1, ALL_USES - 1).size(), ALL_USES - 1U);
+}
+
+// None past the table's end, and none without a table.
+TEST(PointRules, NoHealthUsesPastTheirTable) {
     EXPECT_TRUE(view(1, ALL_USES).empty());
     EXPECT_TRUE(view(ALL_USES, 1).empty());
     EXPECT_TRUE(view(ALL_USES + 1, 0).empty());
     EXPECT_TRUE(health_uses(PointHealth{.table = nullptr, .count = 1}).empty());
-    // The rule and slot of a use, across the whole range of a rule.
+}
+
+// The rule and slot of a use, across the whole range of a rule.
+TEST(PointRules, AHealthUseHoldsItsRuleAndSlot) {
     const HealthUse last(MAX_HEALTH_RULE_INDEX - 1, MISSING_SLOT);
     EXPECT_EQ(last.rule(), MAX_HEALTH_RULE_INDEX - 1);
     EXPECT_EQ(last.companion(), MISSING_SLOT);

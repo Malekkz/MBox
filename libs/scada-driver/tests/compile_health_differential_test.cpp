@@ -12,6 +12,7 @@
 #include "compile_fixture.h"
 #include "scada/common/result.h"
 #include "scada/conf/diagnostic.h"
+#include "scada/conf/tag_set.h"
 #include "scada/conf/validate.h"
 #include "scada/test/temp_directory.h"
 
@@ -116,7 +117,7 @@ std::string pattern_of(Random& random, const std::string& name) {
 }
 
 std::string no_match(Random& random) {
-    return std::string(NO_MATCH[random.below(NO_MATCH.size())]);
+    return std::string(NO_MATCH.at(random.below(NO_MATCH.size())));
 }
 
 Device random_device(Random& random) {
@@ -125,7 +126,7 @@ Device random_device(Random& random) {
         MIN_POINTS + random.below(MAX_POINTS - MIN_POINTS + 1);
     std::set<std::string> names;
     while (names.size() < points) {
-        names.insert(std::string(PREFIXES[random.below(PREFIXES.size())]) +
+        names.insert(std::string(PREFIXES.at(random.below(PREFIXES.size()))) +
                      std::to_string(random.below(DIGITS)));
     }
     device.points.assign(names.begin(), names.end());
@@ -160,22 +161,33 @@ Device random_device(Random& random) {
     return device;
 }
 
-// `*` any run of characters, `?` one (CS 1.4), for the test's model.
+// `*` any run of characters, `?` one (CS 2.5), for the test's model: the
+// usual walk that goes back to the last `*` on a mismatch.
 bool matches(std::string_view pattern, std::string_view name) {
-    if (pattern.empty()) {
-        return name.empty();
-    }
-    if (pattern.front() == '*') {
-        for (std::size_t skip = 0; skip <= name.size(); ++skip) {
-            if (matches(pattern.substr(1), name.substr(skip))) {
-                return true;
-            }
+    std::size_t at_pattern = 0;
+    std::size_t at_name = 0;
+    std::size_t star = std::string_view::npos;
+    std::size_t star_name = 0;
+    while (at_name < name.size()) {
+        if (at_pattern < pattern.size() &&
+            (pattern[at_pattern] == '?' ||
+             pattern[at_pattern] == name[at_name])) {
+            ++at_pattern;
+            ++at_name;
+        } else if (at_pattern < pattern.size() && pattern[at_pattern] == '*') {
+            star = at_pattern++;
+            star_name = at_name;
+        } else if (star != std::string_view::npos) {
+            at_pattern = star + 1;
+            at_name = ++star_name;
+        } else {
+            return false;
         }
-        return false;
     }
-    return !name.empty() &&
-           (pattern.front() == '?' || pattern.front() == name.front()) &&
-           matches(pattern.substr(1), name.substr(1));
+    while (at_pattern < pattern.size() && pattern[at_pattern] == '*') {
+        ++at_pattern;
+    }
+    return at_pattern == pattern.size();
 }
 
 bool matches_any(const Device& device, std::string_view pattern) {
@@ -301,11 +313,11 @@ std::optional<std::string> quoted_point(const std::string& line) {
 // The line number after `file:` in `line`.
 std::optional<std::size_t> line_in(const std::string& line,
                                    std::string_view file) {
-    const std::size_t at = line.find(std::string(file) + ":");
-    if (at == std::string::npos) {
+    const std::size_t found = line.find(std::string(file) + ":");
+    if (found == std::string::npos) {
         return std::nullopt;
     }
-    const std::size_t from = at + file.size() + 1;
+    const std::size_t from = found + file.size() + 1;
     std::size_t end = from;
     while (end < line.size() && line[end] >= '0' && line[end] <= '9') {
         ++end;
@@ -321,9 +333,9 @@ void note_617(Answer& answer, const std::string& line, std::string_view file,
         return;
     }
     answer.point_617 = quoted_point(line);
-    const std::optional<std::size_t> at = line_in(line, file);
-    if (at && *at >= first_rule_line) {
-        answer.rule_617 = *at - first_rule_line;
+    const std::optional<std::size_t> number = line_in(line, file);
+    if (number && *number >= first_rule_line) {
+        answer.rule_617 = *number - first_rule_line;
     }
 }
 
@@ -384,47 +396,64 @@ std::string described(const Device& device) {
     return text;
 }
 
-TEST(CompileHealthDifferential, ValidationAndTheCompileAgree) {
-    Random random(SEED);
+// What the cases reached, so that the test can show it covers each
+// outcome.
+struct Reached {
     int refused = 0;
     int over_16 = 0;
     int skipped = 0;
+};
+
+// Validation refused what the compile accepted: only for patterns the
+// compile skips, each CF-311.
+void expect_only_skipped(const Answer& expected, const Unmatched& unmatched) {
+    EXPECT_EQ(unmatched.matched, 0U);
+    EXPECT_GT(unmatched.skipped, 0U);
+    EXPECT_EQ(expected.cf_311, expected.errors.size());
+}
+
+// The same CF-617, or none on both sides.
+void expect_same_617(const Answer& expected, const Answer& actual) {
+    EXPECT_EQ(actual.point_617, expected.point_617);
+    EXPECT_EQ(actual.rule_617, expected.rule_617);
+    EXPECT_EQ(expected.rule_617.has_value(), expected.point_617.has_value());
+}
+
+// One case: validation and the compile on `device` agree.
+void expect_agreement(const Device& device, Reached& reached) {
+    const Answer expected = validated(device);
+    const Answer actual = compiled(device);
+    const Unmatched unmatched = unmatched_patterns(device);
+    SCOPED_TRACE(described(device) + "validation:\n" +
+                 test::joined(expected.errors) + "compile:\n" +
+                 test::joined(actual.errors));
+    reached.refused += expected.accepted ? 0 : 1;
+    reached.over_16 += expected.point_617 ? 1 : 0;
+    if (!expected.accepted && actual.accepted) {
+        ++reached.skipped;
+        expect_only_skipped(expected, unmatched);
+        return;
+    }
+    ASSERT_EQ(actual.accepted, expected.accepted);
+    // A pattern that matches nothing is refused on both sides, and may
+    // come before CF-617 on one of them.
+    if (unmatched.matched == 0) {
+        expect_same_617(expected, actual);
+    }
+}
+
+TEST(CompileHealthDifferential, ValidationAndTheCompileAgree) {
+    Random random(SEED);
+    Reached reached;
     for (int number = 0; number < CASES; ++number) {
-        const Device device = random_device(random);
-        const Answer expected = validated(device);
-        const Answer actual = compiled(device);
-        const Unmatched unmatched = unmatched_patterns(device);
-        SCOPED_TRACE("case " + std::to_string(number) + "\n" +
-                     described(device) + "validation:\n" +
-                     test::joined(expected.errors) + "compile:\n" +
-                     test::joined(actual.errors));
-        refused += expected.accepted ? 0 : 1;
-        over_16 += expected.point_617 ? 1 : 0;
-        if (!expected.accepted && actual.accepted) {
-            // Only the patterns the compile skips, each CF-311.
-            ++skipped;
-            EXPECT_EQ(unmatched.matched, 0U);
-            EXPECT_GT(unmatched.skipped, 0U);
-            EXPECT_EQ(expected.cf_311, expected.errors.size());
-            continue;
-        }
-        ASSERT_EQ(actual.accepted, expected.accepted);
-        if (unmatched.matched > 0) {
-            // A pattern that matches nothing is refused on both sides, and
-            // may come before CF-617 on one of them.
-            continue;
-        }
-        EXPECT_EQ(actual.point_617, expected.point_617);
-        EXPECT_EQ(actual.rule_617, expected.rule_617);
-        if (expected.point_617) {
-            EXPECT_TRUE(expected.rule_617.has_value());
-        }
+        SCOPED_TRACE("case " + std::to_string(number));
+        expect_agreement(random_device(random), reached);
     }
     // The cases reach each outcome.
-    EXPECT_GT(refused, 0);
-    EXPECT_GT(over_16, 0);
-    EXPECT_GT(skipped, 0);
-    EXPECT_LT(refused, CASES);
+    EXPECT_GT(reached.refused, 0);
+    EXPECT_GT(reached.over_16, 0);
+    EXPECT_GT(reached.skipped, 0);
+    EXPECT_LT(reached.refused, CASES);
 }
 
 }  // namespace

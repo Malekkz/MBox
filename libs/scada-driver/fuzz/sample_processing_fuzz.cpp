@@ -212,12 +212,12 @@ PointRules rules_from(std::span<const std::uint8_t> header) {
                                   .flags = ALL_FLAGS}}}});
     }
     if (option(features, HEALTH)) {
-        static const scada::driver::HealthTable health{
+        static const scada::driver::HealthTable HEALTH_TABLE{
             .rules = {scada::driver::HealthRule{.good = {1},
                                                 .comm_fail = true}},
             .uses = {scada::driver::HealthUse(0, 1)}};
         rules.health = scada::driver::PointHealth{
-            .table = &health, .first = 0, .count = 1};
+            .table = &HEALTH_TABLE, .first = 0, .count = 1};
     }
     if (option(features, DOUBLE_POINT)) {
         using scada::driver::DoublePoint;

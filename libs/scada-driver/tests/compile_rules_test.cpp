@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -726,8 +727,7 @@ TEST(CompileRules, AnUnknownRestartRuleIsRefused) {
 void expect_status_health(const PointRules& rules) {
     ASSERT_EQ(health_uses(rules.health).size(), 1U);
     const HealthUse& use = health_uses(rules.health)[0];
-    ASSERT_LT(use.rule(), rules.health.table->rules.size());
-    const HealthRule& rule = rules.health.table->rules[use.rule()];
+    const HealthRule& rule = rules.health.table->rules.at(use.rule());
     EXPECT_EQ(rules.companions.at(use.companion()), 0U);
     EXPECT_TRUE(rule.has_field && rule.lo == 0 && rule.hi == 1);
     EXPECT_EQ(rule.good, (std::vector<std::int64_t>{0, 2}));
@@ -748,14 +748,23 @@ TEST(CompileRules, AHealthRuleOnThePointsItAppliesTo) {
     EXPECT_EQ(device.points[3].rules.health.count, 0U);
     expect_status_health(device.points[1].rules);
     expect_status_health(device.points[2].rules);
-    // One copy of the rule, on the device, that both points name (the
-    // review of PR 248: no copy per point).
+}
+
+// One copy of the rule, on the device, that both points name (the review
+// of PR 248: no copy per point).
+TEST(CompileRules, AHealthRuleIsHeldOnceByItsDevice) {
+    const Compiled compiled = compile_yaml(one_device(
+        point("status", "tag: false") + point("flow_a", "") +
+            point("flow_b", ""),
+        "        health:\n"
+        "          - { point: status, good_when: 1, applies_to: all }\n"));
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    const CompiledDevice& device = compiled.config.channels.at(0).devices.at(0);
     ASSERT_NE(device.health, nullptr);
     EXPECT_EQ(device.health->rules.size(), 1U);
     EXPECT_EQ(device.health->uses.size(), 2U);
-    for (const std::size_t flow : {1U, 2U}) {
-        EXPECT_EQ(device.points[flow].rules.health.table, device.health.get());
-    }
+    EXPECT_EQ(device.points[1].rules.health.table, device.health.get());
+    EXPECT_EQ(device.points[2].rules.health.table, device.health.get());
 }
 
 // --- device_time (4.6)
@@ -866,6 +875,16 @@ TEST(CompileRules, RulesProcessingCannotRunAreRefusedAtThePoint) {
 // Each point views its own uses of the device's rules, in the order of
 // the rules, each with the slot of its own health point (the review of
 // PR 248: one block of uses for the device, a view per point).
+// The good value of the rule of a point's use `place`, and the device
+// index of its health point.
+std::pair<std::int64_t, std::uint32_t> use_of(const CompiledDevice& device,
+                                              const PointRules& rules,
+                                              std::size_t place) {
+    const HealthUse use = health_uses(rules.health)[place];
+    return {device.health->rules.at(use.rule()).good.at(0),
+            rules.companions.at(use.companion())};
+}
+
 TEST(CompileRules, EachPointViewsItsOwnHealthUses) {
     const Compiled compiled = compile_yaml(one_device(
         point("h1", "") + point("h2", "") + point("a", "") + point("b", ""),
@@ -878,27 +897,19 @@ TEST(CompileRules, EachPointViewsItsOwnHealthUses) {
     ASSERT_NE(device.health, nullptr);
     ASSERT_EQ(device.health->rules.size(), 3U);
     EXPECT_EQ(device.health->uses.size(), 4U);
-    // The good value of a use's rule, and the point index of its health
-    // point.
-    const auto rule_of = [&](const PointRules& rules, std::size_t place) {
-        const HealthUse use = health_uses(rules.health)[place];
-        return std::pair(device.health->rules.at(use.rule()).good.at(0),
-                         rules.companions.at(use.companion()));
-    };
-    const PointRules& a = device.points[2].rules;
-    ASSERT_EQ(health_uses(a.health).size(), 2U);
-    EXPECT_EQ(rule_of(a, 0), std::pair(std::int64_t{2}, 1U));
-    EXPECT_EQ(rule_of(a, 1), std::pair(std::int64_t{3}, 0U));
-    const PointRules& b = device.points[3].rules;
-    ASSERT_EQ(health_uses(b.health).size(), 2U);
-    EXPECT_EQ(rule_of(b, 0), std::pair(std::int64_t{1}, 0U));
-    EXPECT_EQ(rule_of(b, 1), std::pair(std::int64_t{3}, 0U));
+    const PointRules& on_a = device.points[2].rules;
+    ASSERT_EQ(health_uses(on_a.health).size(), 2U);
+    EXPECT_EQ(use_of(device, on_a, 0), std::pair(std::int64_t{2}, 1U));
+    EXPECT_EQ(use_of(device, on_a, 1), std::pair(std::int64_t{3}, 0U));
+    EXPECT_EQ(on_a.companions, (std::vector<std::uint32_t>{1, 0}));
+    const PointRules& on_b = device.points[3].rules;
+    ASSERT_EQ(health_uses(on_b.health).size(), 2U);
+    EXPECT_EQ(use_of(device, on_b, 0), std::pair(std::int64_t{1}, 0U));
+    EXPECT_EQ(use_of(device, on_b, 1), std::pair(std::int64_t{3}, 0U));
     // `b` takes h1 once, for both its rules.
-    EXPECT_EQ(b.companions, std::vector<std::uint32_t>{0});
-    EXPECT_EQ(a.companions, (std::vector<std::uint32_t>{1, 0}));
-    for (const CompiledPoint& each : device.points) {
-        EXPECT_TRUE(validate_point_rules(each.rules).ok()) << each.name;
-    }
+    EXPECT_EQ(on_b.companions, std::vector<std::uint32_t>{0});
+    EXPECT_TRUE(validate_point_rules(on_a).ok());
+    EXPECT_TRUE(validate_point_rules(on_b).ok());
 }
 
 // A health rule never applies to a health point (the lead's ruling): with

@@ -30,6 +30,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -1349,22 +1350,18 @@ private:
     template <typename Use>
     bool each_target(const RuleScope& scope,
                      const std::vector<bool>& health_points, Use use) {
+        const auto each = [&](std::uint32_t target) {
+            return health_points[target] || use(target);
+        };
         if (scope.all) {
-            for (std::uint32_t target = 0; target < point_at_.size();
-                 ++target) {
-                if (!health_points[target] && !use(target)) {
-                    return false;
-                }
-            }
-            return true;
+            return std::ranges::all_of(
+                std::views::iota(std::uint32_t{0},
+                                 static_cast<std::uint32_t>(point_at_.size())),
+                each);
         }
-        for (const std::size_t place : scope.places) {
-            const std::uint32_t target = point_at_[place];
-            if (!health_points[target] && !use(target)) {
-                return false;
-            }
-        }
-        return true;
+        return std::ranges::all_of(scope.places, [&](std::size_t place) {
+            return each(point_at_[place]);
+        });
     }
 
     // The uses of the rules, in one block on the device, point after point
@@ -1433,14 +1430,14 @@ private:
             added += earlier ? 0 : 1;
         }
         rules.companions.reserve(rules.companions.size() + added);
-        for (std::size_t place = 0; place < mine.size(); ++place) {
-            const ParsedRule& rule = parsed[mine[place].rule()];
+        for (HealthUse& use : mine) {
+            const ParsedRule& rule = parsed[use.rule()];
             const std::optional<std::uint8_t> companion =
                 slot(rule.item, rules, rule.health_point);
             if (!companion) {
                 return false;
             }
-            mine[place] = HealthUse(rule.number, *companion);
+            use = HealthUse(rule.number, *companion);
         }
         return true;
     }

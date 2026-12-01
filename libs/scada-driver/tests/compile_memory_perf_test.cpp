@@ -328,7 +328,8 @@ std::string health_file() {
         (points + POINTS_PER_DEVICE - 1) / POINTS_PER_DEVICE;
     const std::size_t plain = root_of(points, 0, RULES).text().size();
     const std::size_t spare = conf::EXPANDED_MAX_BYTES - ROOM - plain;
-    const std::size_t names = points + (devices * RULES);
+    const std::size_t names =
+        std::max<std::size_t>(1, points + (devices * RULES));
     const std::size_t pad = spare / names > 1 ? (spare / names) - 1 : 0;
     Root root = root_of(points, pad, RULES);
     return file_of(root, "", "");
