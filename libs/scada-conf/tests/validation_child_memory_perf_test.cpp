@@ -158,10 +158,24 @@ Measured measure(const Files& files, const confchild::ChildLimits& limits) {
     return out;
 }
 
+// A data limit in MiB for a measurement by hand; the build's otherwise.
+confchild::ChildLimits limits_from_environment() {
+    confchild::ChildLimits limits = validation_child_limits();
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
+    const char* text = std::getenv("SCADA_VALIDATION_DATA_MIB");
+    if (text != nullptr) {
+        limits.data_bytes = std::uint64_t{std::stoul(text)} << 20U;
+    }
+    return limits;
+}
+
+// The largest tree of this shape that validates: a sixth device passes the
+// 4,000,000 nodes of the expanded tree (1.3).
+constexpr std::size_t MOST_DEVICES = 5;
+
 TEST(ValidationChildMemory, TheMostTags) {
-    const std::size_t devices = devices_from_environment(15);
-    const Measured got =
-        measure(most_tags(devices), validation_child_limits());
+    const std::size_t devices = devices_from_environment(MOST_DEVICES);
+    const Measured got = measure(most_tags(devices), limits_from_environment());
     RecordProperty("devices", std::to_string(devices));
     RecordProperty("wall_ms", std::to_string(got.wall.count()));
     RecordProperty("child_cpu_ms",
