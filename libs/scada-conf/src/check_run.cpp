@@ -171,12 +171,30 @@ constexpr std::string_view UNKNOWN_BOOT = "unknown";
 // died, which a unit does not reach between two boots.
 constexpr std::size_t MAX_SWEPT_ENTRIES = 4096;
 
+// Why the directory `dir` of the host lock is refused, from its `lstat`.
+[[nodiscard]] std::string lock_dir_refused(const std::string& dir, bool read,
+                                           const struct stat& status) {
+    if (!read) {
+        return dir + " cannot be read";
+    }
+    if (!S_ISDIR(status.st_mode)) {
+        return dir + " is not a directory (a link is not followed)";
+    }
+    constexpr unsigned OCTAL = 8;
+    const auto mode = static_cast<unsigned>(status.st_mode & ALLPERMS);
+    return dir + " belongs to uid " + std::to_string(status.st_uid) +
+           " with mode 0" + std::to_string(mode / (OCTAL * OCTAL)) +
+           std::to_string(mode / OCTAL % OCTAL) + std::to_string(mode % OCTAL) +
+           "; it must be root's, with no group or other write";
+}
+
 // The directory of the host lock `path`, made as root if missing, mode
 // LOCK_DIR_MODE whatever the umask. One that exists (tmpfiles makes it at
 // boot) must be a directory of root's that no group or other user may
 // write, or another user could replace the lock file (the systems re-check
 // of #240).
-[[nodiscard]] Status make_lock_dir(const std::string& path) {
+[[nodiscard]] Status make_lock_dir(const std::string& path,
+                                   std::string* reason) {
     const std::filesystem::path dir = std::filesystem::path(path).parent_path();
     if (::mkdir(dir.c_str(), LOCK_DIR_MODE) != 0) {
         if (errno != EEXIST) {
@@ -184,8 +202,12 @@ constexpr std::size_t MAX_SWEPT_ENTRIES = 4096;
                     "the directory of the host lock could not be made"};
         }
         struct stat status {};
-        if (::lstat(dir.c_str(), &status) != 0 || !S_ISDIR(status.st_mode) ||
-            status.st_uid != 0 || (status.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        const bool read = ::lstat(dir.c_str(), &status) == 0;
+        if (!read || !S_ISDIR(status.st_mode) || status.st_uid != 0 ||
+            (status.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+            if (reason != nullptr) {
+                *reason = lock_dir_refused(dir.string(), read, status);
+            }
             return {StatusCode::FAILED_PRECONDITION,
                     "the directory of the host lock is not root's alone"};
         }
@@ -234,7 +256,7 @@ struct ProcessCheckRunner::State {
 };
 
 Result<std::unique_ptr<ProcessCheckRunner>> ProcessCheckRunner::create(
-    ProcessCheckSetup setup) {
+    ProcessCheckSetup setup, std::string* reason) {
     try {
         const Result<confchild::CallerCredentials> caller =
             confchild::caller_credentials();
@@ -255,7 +277,7 @@ Result<std::unique_ptr<ProcessCheckRunner>> ProcessCheckRunner::create(
             state.target = {.drop = drop,
                             .user = {.uid = caller.value().real_uid,
                                      .gid = caller.value().real_gid}};
-            Result<std::string> lock = confchild::test_build_lock_file();
+            Result<std::string> lock = confchild::test_build_lock_file(reason);
             if (!lock.ok()) {
                 return lock.status();
             }
@@ -263,18 +285,19 @@ Result<std::unique_ptr<ProcessCheckRunner>> ProcessCheckRunner::create(
             return runner;
         }
         state.lock_file = state.setup.host_lock;
-        if (const Status made = make_lock_dir(state.lock_file); !made.ok()) {
+        if (const Status made = make_lock_dir(state.lock_file, reason);
+            !made.ok()) {
             return made;
         }
         const confchild::SystemUserDirectory system;
         const confchild::UserDirectory& users =
             state.setup.users != nullptr ? *state.setup.users : system;
-        std::string reason;
+        std::string user_refused;
         const Result<confchild::ChildUser> user =
-            confchild::look_up_check_user(users, reason);
+            confchild::look_up_check_user(users, user_refused);
         if (!user.ok()) {
             // Per protocol, as 13.1 says: CF-1012 with the reason.
-            state.refused = reason;
+            state.refused = user_refused;
             return runner;
         }
         state.target = {.drop = drop, .user = user.value()};

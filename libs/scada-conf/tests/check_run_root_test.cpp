@@ -13,6 +13,7 @@
 #include "scada/conf/tag_set.h"
 #include "scada/conf/validate.h"
 #include "scada/confchild/check_user.h"
+#include "scada/confchild/child.h"
 #include "scada/test/temp_directory.h"
 
 #include <gtest/gtest.h>
@@ -29,6 +30,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <utility>
 
 namespace scada::conf {
 namespace {
@@ -106,13 +109,13 @@ protected:
             return {};
         }
         const Directory directory(user);
-        // The host lock in a directory of the test, made by `create` (the
-        // review of #240), so that the test never takes HOST_LOCK_FILE.
+        // One fixed lock for every root test (the review of #245): the
+        // test build's file of root, never HOST_LOCK_FILE.
         Result<std::unique_ptr<ProcessCheckRunner>> runner =
             ProcessCheckRunner::create({.executables = base_ / "bin",
                                         .check_dir = check_dir(),
                                         .users = &directory,
-                                        .host_lock = lock_file().string()});
+                                        .host_lock = shared_lock()});
         EXPECT_TRUE(runner.ok()) << runner.status().message();
         if (!runner.ok()) {
             return {};
@@ -124,9 +127,37 @@ protected:
 
     [[nodiscard]] fs::path check_dir() const { return base_ / "check"; }
     [[nodiscard]] const fs::path& base() const { return base_; }
-    // In a directory `create` makes, as it makes `/run/scada`.
+    // In a directory `create` makes, as it makes `/run/scada`; for the tests
+    // of that directory only, which run no check.
     [[nodiscard]] fs::path lock_file() const {
         return base_ / "run" / "check.lock";
+    }
+
+    // The one lock file of the root tests, removed with its directory when
+    // the process ends.
+    static std::string shared_lock() {
+        const Result<std::string> lock = confchild::test_build_lock_file();
+        if (!lock.ok()) {
+            return {};
+        }
+        class Remover {
+        public:
+            explicit Remover(fs::path lock) : path_(std::move(lock)) {}
+            Remover(const Remover&) = delete;
+            Remover& operator=(const Remover&) = delete;
+            Remover(Remover&&) = delete;
+            Remover& operator=(Remover&&) = delete;
+            ~Remover() {
+                std::error_code error;
+                fs::remove(path_, error);
+                fs::remove(path_.parent_path(), error);  // only if empty
+            }
+
+        private:
+            fs::path path_;
+        };
+        static const Remover REMOVER(lock.value());
+        return lock.value();
     }
 
 private:
@@ -165,45 +196,95 @@ TEST_F(CheckRunRoot, TheCheckDirectoryIsRootsWithTheCheckGroup) {
 // As root, the directory of the host lock is made if missing: 0755, root's,
 // whatever the umask (the review of #240; `/run/scada`).
 TEST_F(CheckRunRoot, TheDirectoryOfTheHostLockIsMade) {
+    const Directory directory(
+        confchild::ChildUser{.uid = NOBODY_UID, .gid = NOBODY_GID});
     const mode_t before = ::umask(S_IRWXG | S_IRWXO);
-    EXPECT_TRUE(passed(
-        checked(confchild::ChildUser{.uid = NOBODY_UID, .gid = NOBODY_GID})));
+    const Result<std::unique_ptr<ProcessCheckRunner>> runner =
+        ProcessCheckRunner::create({.executables = base() / "bin",
+                                    .check_dir = check_dir(),
+                                    .users = &directory,
+                                    .host_lock = lock_file().string()});
     ::umask(before);
+    ASSERT_TRUE(runner.ok()) << runner.status().message();
     struct stat status {};
     ASSERT_EQ(::stat(lock_file().parent_path().c_str(), &status), 0);
     EXPECT_EQ(status.st_uid, 0U);
     EXPECT_EQ(status.st_gid, 0U);
     EXPECT_EQ(status.st_mode & ALLPERMS,
               S_IRWXU | S_IRGRP | S_IXGRP | S_IROTH | S_IXOTH);
-    ASSERT_EQ(::stat(lock_file().c_str(), &status), 0);
-    EXPECT_EQ(status.st_mode & ALLPERMS, S_IRUSR | S_IWUSR);
 }
 
 // An existing directory of the host lock must be root's alone: one that
-// another user may write, or of another owner, is refused before any check
-// (the systems re-check of #240).
-TEST_F(CheckRunRoot, ALockDirectoryOthersMayWriteIsRefused) {
-    const fs::path dir = lock_file().parent_path();
-    fs::create_directories(dir);
-    const Directory directory(
-        confchild::ChildUser{.uid = NOBODY_UID, .gid = NOBODY_GID});
-    const auto refused = [&] {
+// another user may write, of another owner, or a link is refused before
+// any check, with a reason that names it (the systems re-check of #240,
+// the review of #245).
+class CheckRunLockDir : public CheckRunRoot {
+protected:
+    void SetUp() override {
+        CheckRunRoot::SetUp();
+        fs::create_directories(dir());
+        fs::permissions(dir(), ROOT_ONLY);
+    }
+    [[nodiscard]] fs::path dir() const { return lock_file().parent_path(); }
+    // The code of `create`, and its reason in `reason_`.
+    StatusCode created() {
+        reason_.clear();
         return ProcessCheckRunner::create({.executables = base() / "bin",
                                            .check_dir = check_dir(),
-                                           .users = &directory,
-                                           .host_lock = lock_file().string()})
+                                           .users = &directory_,
+                                           .host_lock = lock_file().string()},
+                                          &reason_)
             .status()
             .code();
-    };
-    fs::permissions(dir, fs::perms::all);
-    EXPECT_EQ(refused(), StatusCode::FAILED_PRECONDITION);
-    fs::permissions(dir, fs::perms::owner_all | fs::perms::group_read |
-                             fs::perms::group_exec | fs::perms::others_read |
-                             fs::perms::others_exec);
-    ASSERT_EQ(::chown(dir.c_str(), NOBODY_UID, 0), 0);
-    EXPECT_EQ(refused(), StatusCode::FAILED_PRECONDITION);
-    ASSERT_EQ(::chown(dir.c_str(), 0, 0), 0);
-    EXPECT_EQ(refused(), StatusCode::OK);
+    }
+    [[nodiscard]] const std::string& reason() const { return reason_; }
+
+    static constexpr fs::perms ROOT_ONLY =
+        fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec |
+        fs::perms::others_read | fs::perms::others_exec;
+
+private:
+    Directory directory_{
+        confchild::ChildUser{.uid = NOBODY_UID, .gid = NOBODY_GID}};
+    std::string reason_;
+};
+
+TEST_F(CheckRunLockDir, RootsAloneIsAccepted) {
+    EXPECT_EQ(created(), StatusCode::OK);
+}
+
+TEST_F(CheckRunLockDir, GroupWriteAloneIsRefused) {
+    fs::permissions(dir(), ROOT_ONLY | fs::perms::group_write);
+    EXPECT_EQ(created(), StatusCode::FAILED_PRECONDITION);
+    EXPECT_EQ(reason(), dir().string() +
+                            " belongs to uid 0 with mode 0775; it must be "
+                            "root's, with no group or other write");
+}
+
+TEST_F(CheckRunLockDir, OtherWriteAloneIsRefused) {
+    fs::permissions(dir(), ROOT_ONLY | fs::perms::others_write);
+    EXPECT_EQ(created(), StatusCode::FAILED_PRECONDITION);
+    EXPECT_EQ(reason(), dir().string() +
+                            " belongs to uid 0 with mode 0757; it must be "
+                            "root's, with no group or other write");
+}
+
+TEST_F(CheckRunLockDir, AnotherOwnerIsRefused) {
+    ASSERT_EQ(::chown(dir().c_str(), NOBODY_UID, 0), 0);
+    EXPECT_EQ(created(), StatusCode::FAILED_PRECONDITION);
+    EXPECT_EQ(reason(), dir().string() +
+                            " belongs to uid 65534 with mode 0755; it must be "
+                            "root's, with no group or other write");
+}
+
+// A link to a directory that would pass is not followed.
+TEST_F(CheckRunLockDir, ALinkIsRefused) {
+    const fs::path real = base() / "real-run";
+    fs::rename(dir(), real);
+    fs::create_directory_symlink(real, dir());
+    EXPECT_EQ(created(), StatusCode::FAILED_PRECONDITION);
+    EXPECT_EQ(reason(),
+              dir().string() + " is not a directory (a link is not followed)");
 }
 
 TEST_F(CheckRunRoot, ARefusedCheckUserRunsNoChecker) {

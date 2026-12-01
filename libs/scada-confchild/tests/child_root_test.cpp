@@ -9,6 +9,7 @@
 #include "child_testing.h"
 #include "probe_support.h"
 #include "scada/common/result.h"
+#include "scada/common/status.h"
 #include "scada/confchild/check_user.h"
 #include "scada/confchild/child.h"
 
@@ -25,6 +26,7 @@
 
 #include <array>
 #include <csignal>
+#include <filesystem>
 #include <map>
 #include <string>
 
@@ -179,6 +181,30 @@ TEST_F(ChildRoot, ARootTestBuildNeverRuns) {
     ASSERT_TRUE(outcome.ok());
     EXPECT_EQ(outcome.value().ending, Ending::NOT_STARTED);
     EXPECT_EQ(outcome.value().step, SetupStep::VERIFY_UIDS);
+}
+
+// The fallback directory of a test build's lock, made beforehand by another
+// user, is refused, and the reason names it and its owner (the review of
+// #245).
+TEST(ChildRootLock, AFallbackLockDirectoryOfAnotherUserIsRefused) {
+    namespace fs = std::filesystem;
+    const fs::path base =
+        fs::temp_directory_path() /
+        ("scada-confchild-owner-" + std::to_string(::getpid()));
+    const fs::path dir = base / ("scada-check-" + std::to_string(::geteuid()));
+    fs::create_directories(dir);
+    fs::permissions(dir, fs::perms::owner_all);
+    ASSERT_EQ(::chown(dir.c_str(), test::NOBODY_UID, test::NOBODY_GID), 0);
+    {
+        const std::string base_text = base.string();
+        const test::EnvironmentGuard tmp("TMPDIR", base_text.c_str());
+        const test::EnvironmentGuard xdg("XDG_RUNTIME_DIR", nullptr);
+        std::string reason;
+        EXPECT_EQ(test_build_lock_file(&reason).status().code(),
+                  StatusCode::FAILED_PRECONDITION);
+        EXPECT_EQ(reason, dir.string() + " belongs to uid 65534, not 0");
+    }
+    fs::remove_all(base);
 }
 
 }  // namespace

@@ -681,6 +681,21 @@ TEST(PointRules, SixteenHealthRulesOnAPointPassAndSeventeenDoNot) {
                "  from template templates/meter_a.yaml:25:43 (point a)"}));
 }
 
+// The point named is the first by name that goes over 16, not one that
+// has exactly 16: `a` has 16 rules, `b` reaches 17 (the review of #245).
+TEST(PointRules, ThePointNamedIsTheFirstOverSixteen) {
+    std::vector<std::string> rules = times(HEALTH_RULE_LIMIT, "[ a ]");
+    for (const std::string& scope : times(HEALTH_RULE_LIMIT + 1, "[ b ]")) {
+        rules.push_back(scope);
+    }
+    const Lines errors = errors_of(ruled_meter(rules));
+    ASSERT_EQ(errors.size(), 1U);
+    EXPECT_NE(errors.front().find("error CF-617: point \"b\": more than 16 "
+                                  "health rules apply to it"),
+              std::string::npos)
+        << errors.front();
+}
+
 // A point named more than once by one rule counts once.
 TEST(PointRules, APointNamedTwiceByOneRuleCountsOnce) {
     EXPECT_EQ(errors_of(ruled_meter(

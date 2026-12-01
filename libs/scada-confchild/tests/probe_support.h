@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -44,9 +45,10 @@ inline constexpr std::uint64_t TEST_DATA_LIMIT = 0;
 inline constexpr std::uint64_t TEST_DATA_LIMIT = std::uint64_t{4} << 30U;
 #endif
 
-// Removes the test build's lock file when the test process ends, so that
-// the tests leave nothing behind (the systems re-check of #240). The test
-// processes that share it run one at a time (the CTest resource lock
+// Removes the test build's lock file when the test process ends, and its
+// directory if it is the fallback one and now empty, so that the tests
+// leave nothing behind (the reviews of #240 and #245). The test processes
+// that share it run one at a time (the CTest resource lock
 // `scada-check-user`); a fork that ends with _exit runs no destructor.
 class LockRemover {
 public:
@@ -54,6 +56,10 @@ public:
     ~LockRemover() {
         std::error_code error;
         std::filesystem::remove(path_, error);
+        const std::filesystem::path dir = path_.parent_path();
+        if (dir.filename().string().starts_with("scada-check-")) {
+            std::filesystem::remove(dir, error);  // only if empty
+        }
     }
     LockRemover(const LockRemover&) = delete;
     LockRemover& operator=(const LockRemover&) = delete;
@@ -61,11 +67,12 @@ public:
     LockRemover& operator=(LockRemover&&) = delete;
 
 private:
-    std::string path_;
+    std::filesystem::path path_;
 };
 
 // The test build's lock file (empty if it has no safe directory, which
-// run_child then refuses), removed when the process ends.
+// run_child then refuses), removed when the process ends. As root too:
+// every root test takes this one fixed file (the review of #245).
 inline std::string test_lock_file() {
     const Result<std::string> lock = test_build_lock_file();
     if (!lock.ok()) {
@@ -74,6 +81,37 @@ inline std::string test_lock_file() {
     static const LockRemover REMOVER(lock.value());
     return lock.value();
 }
+
+// Sets an environment variable for one test and puts it back after.
+class EnvironmentGuard {
+public:
+    EnvironmentGuard(const char* name, const char* value) : name_(name) {
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): the test runs alone; nothing else reads it now
+        const char* old = std::getenv(name);
+        if (old != nullptr) {
+            old_ = old;
+        }
+        set(value);
+    }
+    ~EnvironmentGuard() { set(old_ ? old_->c_str() : nullptr); }
+    EnvironmentGuard(const EnvironmentGuard&) = delete;
+    EnvironmentGuard& operator=(const EnvironmentGuard&) = delete;
+    EnvironmentGuard(EnvironmentGuard&&) = delete;
+    EnvironmentGuard& operator=(EnvironmentGuard&&) = delete;
+
+private:
+    void set(const char* value) {
+        if (value == nullptr) {
+            // NOLINTNEXTLINE(concurrency-mt-unsafe): the test runs alone
+            ::unsetenv(name_);
+        } else {
+            // NOLINTNEXTLINE(concurrency-mt-unsafe): the test runs alone
+            ::setenv(name_, value, 1);
+        }
+    }
+    const char* name_;
+    std::optional<std::string> old_;
+};
 
 // `name` if it holds a `/`, else its first match in PATH.
 inline std::string absolute(const std::string& name) {

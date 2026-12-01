@@ -151,10 +151,12 @@ class ProcessCheckRunner final : public CheckRunner {
 public:
     // The runner, or why no check may run at all, refused once and up
     // front rather than as CF-1012 per protocol: `caller_may_check`; an
-    // error reading the caller's credentials; IO_ERROR if the directory of
-    // the host lock cannot be made.
+    // error reading the caller's credentials; FAILED_PRECONDITION for a
+    // directory of the host lock that others could use, with `reason` (if
+    // given) naming the directory and its owner or mode; IO_ERROR if it
+    // cannot be made.
     [[nodiscard]] static Result<std::unique_ptr<ProcessCheckRunner>> create(
-        ProcessCheckSetup setup);
+        ProcessCheckSetup setup, std::string* reason = nullptr);
     // For `create` only.
     ProcessCheckRunner(ProcessCheckSetup setup, Made /*unused*/);
     ~ProcessCheckRunner() override;

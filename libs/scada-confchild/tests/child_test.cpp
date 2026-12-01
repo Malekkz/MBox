@@ -15,7 +15,6 @@
 
 #include <fcntl.h>
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): POSIX signal functions are declared here, not in <csignal>
-#include <sys/file.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -37,7 +36,9 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <thread>
+#include <utility>
 
 namespace scada::confchild {
 namespace {
@@ -475,8 +476,8 @@ TEST(Child, ChildrenRunOneAtATime) {
 // Children run one at a time across the host too (the host lock, 13.1):
 // this process and a second one, forked, each start a child that lingers
 // 300 ms on the one lock file, and take at least 600 ms between them. Run
-// as root, a second child of nobody at once would also fail at exec before
-// Linux 5.17.
+// as root, a second child of nobody at once would also fail: its execve
+// gives EAGAIN under RLIMIT_NPROC 1, on every kernel.
 TEST(Child, TwoProcessesRunOneAtATime) {
     constexpr int LINGER_MS = 300;
     const ChildSpec spec = probe({"linger", std::to_string(LINGER_MS)});
@@ -500,13 +501,16 @@ TEST(Child, TwoProcessesRunOneAtATime) {
     EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
 }
 
-// The lock file, opened and locked here as another process would hold it.
-Fd held_lock(const std::string& path) {
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-    Fd file(::open(path.c_str(), O_RDONLY | O_CREAT | O_CLOEXEC, S_IRUSR));
-    EXPECT_TRUE(file.valid());
-    EXPECT_EQ(::flock(file.get(), LOCK_EX), 0);
-    return file;
+// How long a test waits for the shared test lock, which another test
+// process may hold for a moment (the review of #245): a bound, never 0.
+constexpr std::chrono::seconds SHARED_LOCK_WAIT{1};
+
+// The lock taken here, through its own descriptor, as another process
+// would hold it; an empty lock if it was not free within SHARED_LOCK_WAIT.
+HostLock held_lock(const std::string& path) {
+    Result<HostLock> lock = take_host_lock(path, SHARED_LOCK_WAIT);
+    EXPECT_TRUE(lock.ok()) << lock.status().message();
+    return lock.ok() ? std::move(lock).value() : HostLock();
 }
 
 // A child that cannot take the host lock waits, bounded, and does not
@@ -515,7 +519,7 @@ TEST(Child, AHostLockHeldElsewhereIsWaitedForThenRefused) {
     constexpr std::chrono::milliseconds WAIT{200};
     ChildSpec spec = probe({"report"});
     spec.lock_wait = WAIT;
-    Fd lock = held_lock(spec.host_lock);
+    HostLock lock = held_lock(spec.host_lock);
     const auto start = std::chrono::steady_clock::now();
     const ChildOutcome refused = run(spec);
     EXPECT_GE(std::chrono::steady_clock::now() - start, WAIT);
@@ -523,7 +527,7 @@ TEST(Child, AHostLockHeldElsewhereIsWaitedForThenRefused) {
     EXPECT_EQ(refused.step, SetupStep::HOST_LOCK);
     EXPECT_EQ(describe(refused, spec.limits),
               "it could not start: another check is running");
-    lock.reset();
+    lock = HostLock();
     EXPECT_EQ(run(spec).ending, Ending::EXITED);
 }
 
@@ -542,7 +546,7 @@ TEST(Child, ALockTheCallerHoldsCoversItsChildren) {
         take_host_lock(path, std::chrono::milliseconds(50)).status().code(),
         StatusCode::UNAVAILABLE);
     lock = HostLock();
-    EXPECT_TRUE(take_host_lock(path, std::chrono::milliseconds(0)).ok());
+    EXPECT_TRUE(take_host_lock(path, SHARED_LOCK_WAIT).ok());
     // A lock that is not held is refused.
     const HostLock none;
     spec.held_lock = &none;
@@ -550,77 +554,119 @@ TEST(Child, ALockTheCallerHoldsCoversItsChildren) {
               StatusCode::INVALID_ARGUMENT);
 }
 
-// Sets an environment variable for one test and puts it back after.
-class EnvironmentGuard {
+// The test build's lock (the systems re-check of #240, the review of
+// #245): in $XDG_RUNTIME_DIR when it is an absolute path to a directory of
+// the caller's that no one else may write; else in a 0700 directory of the
+// caller's in the temporary directory, made if missing, and refused if
+// another may use it. Each test has a temporary directory of its own
+// (TMPDIR) and no $XDG_RUNTIME_DIR unless it sets one.
+class TestBuildLock : public ::testing::Test {
 public:
-    EnvironmentGuard(const char* name, const char* value) : name_(name) {
-        // NOLINTNEXTLINE(concurrency-mt-unsafe): the test runs alone; nothing else reads it now
-        const char* old = std::getenv(name);
-        if (old != nullptr) {
-            old_ = old;
-        }
-        set(value);
+    TestBuildLock()
+        : base_(std::filesystem::temp_directory_path() /
+                ("scada-confchild-xdg-" + std::to_string(::getpid()))),
+          base_tmp_((base_ / "tmp").string()) {
+        std::filesystem::create_directories(base_ / "tmp");
+        private_dir(base_ / "runtime");
+        tmp_.emplace("TMPDIR", base_tmp_.c_str());
+        xdg_.emplace("XDG_RUNTIME_DIR", nullptr);
     }
-    ~EnvironmentGuard() { set(old_ ? old_->c_str() : nullptr); }
-    EnvironmentGuard(const EnvironmentGuard&) = delete;
-    EnvironmentGuard& operator=(const EnvironmentGuard&) = delete;
-    EnvironmentGuard(EnvironmentGuard&&) = delete;
-    EnvironmentGuard& operator=(EnvironmentGuard&&) = delete;
+    ~TestBuildLock() override {
+        xdg_.reset();
+        tmp_.reset();
+        std::error_code error;
+        std::filesystem::remove_all(base_, error);
+    }
+    TestBuildLock(const TestBuildLock&) = delete;
+    TestBuildLock& operator=(const TestBuildLock&) = delete;
+    TestBuildLock(TestBuildLock&&) = delete;
+    TestBuildLock& operator=(TestBuildLock&&) = delete;
+
+protected:
+    static void private_dir(const std::filesystem::path& dir) {
+        std::filesystem::create_directories(dir);
+        std::filesystem::permissions(dir, std::filesystem::perms::owner_all);
+    }
+    // The fallback directory and its lock file.
+    [[nodiscard]] std::filesystem::path fallback_dir() const {
+        return base_ / "tmp" / ("scada-check-" + std::to_string(::geteuid()));
+    }
+    [[nodiscard]] std::string fallback() const {
+        return (fallback_dir() / "scada-check-test.lock").string();
+    }
+    [[nodiscard]] const std::filesystem::path& base() const { return base_; }
 
 private:
-    void set(const char* value) {
-        if (value == nullptr) {
-            // NOLINTNEXTLINE(concurrency-mt-unsafe): the test runs alone
-            ::unsetenv(name_);
-        } else {
-            // NOLINTNEXTLINE(concurrency-mt-unsafe): the test runs alone
-            ::setenv(name_, value, 1);
-        }
-    }
-    const char* name_;
-    std::optional<std::string> old_;
+    std::filesystem::path base_;
+    std::string base_tmp_;
+    std::optional<test::EnvironmentGuard> tmp_;
+    std::optional<test::EnvironmentGuard> xdg_;
 };
 
-// The test build's lock (the systems re-check of #240): in $XDG_RUNTIME_DIR
-// when it is the caller's and no one else may write it; else in a 0700
-// directory of the caller's in the temporary directory, made if missing,
-// and refused if another may enter it.
-TEST(Child, TheTestBuildsLockIsInADirectoryOfTheCallersAlone) {
-    namespace fs = std::filesystem;
-    const fs::path base = fs::temp_directory_path() /
-                          ("scada-confchild-xdg-" + std::to_string(::getpid()));
-    fs::create_directories(base / "tmp");
-    fs::create_directories(base / "runtime");
-    fs::permissions(base / "runtime", fs::perms::owner_all);
-    const std::string base_tmp = (base / "tmp").string();
-    {
-        const EnvironmentGuard tmp("TMPDIR", base_tmp.c_str());
-        const EnvironmentGuard xdg("XDG_RUNTIME_DIR", nullptr);
-        const fs::path dir =
-            base / "tmp" / ("scada-check-" + std::to_string(::geteuid()));
-        const Result<std::string> fallback = test_build_lock_file();
-        ASSERT_TRUE(fallback.ok()) << fallback.status().message();
-        EXPECT_EQ(fallback.value(), (dir / "scada-check-test.lock").string());
-        EXPECT_EQ(fs::status(dir).permissions(), fs::perms::owner_all);
-        // A directory another user may enter is refused.
-        fs::permissions(dir, fs::perms::owner_all | fs::perms::group_read |
-                                 fs::perms::group_exec);
-        EXPECT_EQ(test_build_lock_file().status().code(),
-                  StatusCode::FAILED_PRECONDITION);
-        fs::permissions(dir, fs::perms::owner_all);
-        // $XDG_RUNTIME_DIR first, when only the caller may write it.
-        const std::string runtime = (base / "runtime").string();
-        const EnvironmentGuard own("XDG_RUNTIME_DIR", runtime.c_str());
-        const Result<std::string> in_runtime = test_build_lock_file();
-        ASSERT_TRUE(in_runtime.ok());
-        EXPECT_EQ(in_runtime.value(),
-                  (base / "runtime" / "scada-check-test.lock").string());
-        fs::permissions(base / "runtime", fs::perms::all);
-        const Result<std::string> shared = test_build_lock_file();
-        ASSERT_TRUE(shared.ok());
-        EXPECT_EQ(shared.value(), fallback.value());
+TEST_F(TestBuildLock, TheFallbackIsAPrivateDirectory) {
+    const Result<std::string> lock = test_build_lock_file();
+    ASSERT_TRUE(lock.ok()) << lock.status().message();
+    EXPECT_EQ(lock.value(), fallback());
+    EXPECT_EQ(std::filesystem::status(fallback_dir()).permissions(),
+              std::filesystem::perms::owner_all);
+    // One another user may enter is refused.
+    std::filesystem::permissions(
+        fallback_dir(),
+        std::filesystem::perms::group_read | std::filesystem::perms::group_exec,
+        std::filesystem::perm_options::add);
+    std::string reason;
+    EXPECT_EQ(test_build_lock_file(&reason).status().code(),
+              StatusCode::FAILED_PRECONDITION);
+    EXPECT_EQ(reason,
+              fallback_dir().string() + " has mode 0750, which others may use");
+}
+
+TEST_F(TestBuildLock, ThePrivateRuntimeDirectoryComesFirst) {
+    const std::string runtime = (base() / "runtime").string();
+    const test::EnvironmentGuard xdg("XDG_RUNTIME_DIR", runtime.c_str());
+    const Result<std::string> lock = test_build_lock_file();
+    ASSERT_TRUE(lock.ok());
+    EXPECT_EQ(lock.value(),
+              (base() / "runtime" / "scada-check-test.lock").string());
+}
+
+// Group write alone, other write alone: the fallback instead.
+TEST_F(TestBuildLock, ARuntimeDirectoryOthersMayWriteIsSkipped) {
+    const std::string runtime = (base() / "runtime").string();
+    const test::EnvironmentGuard xdg("XDG_RUNTIME_DIR", runtime.c_str());
+    for (const std::filesystem::perms open_to :
+         {std::filesystem::perms::group_write,
+          std::filesystem::perms::others_write}) {
+        std::filesystem::permissions(
+            base() / "runtime", std::filesystem::perms::owner_all | open_to);
+        EXPECT_EQ(test_build_lock_file().value(), fallback());
     }
-    fs::remove_all(base);
+}
+
+// Not even where it names a private directory from the working directory.
+TEST_F(TestBuildLock, ARelativeRuntimeDirectoryIsSkipped) {
+    const std::filesystem::path before = std::filesystem::current_path();
+    std::filesystem::current_path(base());
+    const test::EnvironmentGuard xdg("XDG_RUNTIME_DIR", "runtime");
+    const Result<std::string> lock = test_build_lock_file();
+    std::filesystem::current_path(before);
+    EXPECT_EQ(lock.value(), fallback());
+}
+
+// A link to a private directory, as $XDG_RUNTIME_DIR or as the fallback,
+// is not followed.
+TEST_F(TestBuildLock, LinksAreNotFollowed) {
+    const std::filesystem::path real = base() / "real";
+    private_dir(real);
+    std::filesystem::create_directory_symlink(real, base() / "runtime-link");
+    const std::string link = (base() / "runtime-link").string();
+    const test::EnvironmentGuard xdg("XDG_RUNTIME_DIR", link.c_str());
+    std::filesystem::create_directory_symlink(real, fallback_dir());
+    std::string reason;
+    EXPECT_EQ(test_build_lock_file(&reason).status().code(),
+              StatusCode::FAILED_PRECONDITION);
+    EXPECT_EQ(reason, fallback_dir().string() +
+                          " is not a directory (a link is not followed)");
 }
 
 // A lock file that another user could open, and so hold, or a link, is

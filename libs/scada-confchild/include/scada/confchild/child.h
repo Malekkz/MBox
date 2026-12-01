@@ -89,8 +89,11 @@ private:
 // absolute path, and a directory of the caller's without group or other
 // write; else `scada-check-<euid>` in the system's temporary directory,
 // made 0700 if missing. FAILED_PRECONDITION if that directory exists and is
-// not the caller's, mode 0700, or is a link; IO_ERROR if it cannot be made.
-[[nodiscard]] Result<std::string> test_build_lock_file();
+// not the caller's, mode 0700, or is a link, with `reason` (if given) set to
+// what is wrong, naming the directory and its owner or mode; IO_ERROR if it
+// cannot be made.
+[[nodiscard]] Result<std::string> test_build_lock_file(
+    std::string* reason = nullptr);
 
 // The resource limits of a child, each set with its soft limit equal to its
 // hard limit, and RLIMIT_CORE 0 always (13.1 step 2).

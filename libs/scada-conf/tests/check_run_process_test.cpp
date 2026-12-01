@@ -7,7 +7,6 @@
 // tree's channel (tests/checker/test_checker_main.cpp).
 
 #include "expand_cases.h"
-#include "scada/common/fd.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/check_output.h"
@@ -22,7 +21,6 @@
 #include <gtest/gtest.h>
 
 #include <fcntl.h>
-#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -97,6 +95,12 @@ public:
     ~LockRemover() {
         std::error_code error;
         fs::remove(path_, error);
+        // The fallback directory too, if it is now empty (the review of
+        // #245); never $XDG_RUNTIME_DIR.
+        if (path_.parent_path().filename().string().starts_with(
+                "scada-check-")) {
+            fs::remove(path_.parent_path(), error);
+        }
     }
     LockRemover(const LockRemover&) = delete;
     LockRemover& operator=(const LockRemover&) = delete;
@@ -104,7 +108,7 @@ public:
     LockRemover& operator=(LockRemover&&) = delete;
 
 private:
-    std::string path_;
+    fs::path path_;
 };
 
 std::string test_lock_file() {
@@ -404,13 +408,11 @@ TEST_F(CheckRunProcess, TwoProcessesCheckAtOnceOnOneDirectory) {
 // is running", not a fault of the driver.
 TEST_F(CheckRunProcess, AHostLockHeldElsewhereIsCf1012) {
     constexpr std::chrono::milliseconds WAIT{200};
-    const std::string path = test_lock_file();
-    // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): open has no other form
-    const Fd held(
-        ::open(path.c_str(), O_RDONLY | O_CREAT | O_CLOEXEC, S_IRUSR));
-    // NOLINTEND(cppcoreguidelines-pro-type-vararg)
-    ASSERT_TRUE(held.valid());
-    ASSERT_EQ(::flock(held.get(), LOCK_EX), 0);
+    // Held here through a descriptor of its own, as by another process,
+    // waiting a bound for a test process that may hold it for a moment.
+    const Result<confchild::HostLock> held =
+        confchild::take_host_lock(test_lock_file(), std::chrono::seconds(1));
+    ASSERT_TRUE(held.ok()) << held.status().message();
     const Report report = checked("accept", true, false, WAIT);
     expect_cf1012(report,
                   "protocol modbus: the check could not run: it could not "

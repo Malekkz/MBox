@@ -880,28 +880,44 @@ Result<HostLock> take_host_lock(const std::string& path,
 
 namespace {
 
-// True if `dir` is a directory, not a link, of the caller's, that no one
-// else may write (and, with `private_only`, read or enter).
-[[nodiscard]] bool callers_own_directory(const std::string& dir,
-                                         bool private_only) {
+// Why `dir` is not a directory, not a link, of the caller's, that no one
+// else may write (and, with `private_only`, read or enter); empty if it is.
+[[nodiscard]] std::string not_callers_own(const std::string& dir,
+                                          bool private_only) {
     struct stat status {};
-    if (::lstat(dir.c_str(), &status) != 0 || !S_ISDIR(status.st_mode) ||
-        status.st_uid != ::geteuid()) {
-        return false;
+    if (::lstat(dir.c_str(), &status) != 0) {
+        return dir + " cannot be read";
+    }
+    if (!S_ISDIR(status.st_mode)) {
+        return dir + " is not a directory (a link is not followed)";
+    }
+    if (status.st_uid != ::geteuid()) {
+        return dir + " belongs to uid " + std::to_string(status.st_uid) +
+               ", not " + std::to_string(::geteuid());
     }
     const mode_t others = private_only ? (S_IRWXG | S_IRWXO)
                                        : static_cast<mode_t>(S_IWGRP | S_IWOTH);
-    return (status.st_mode & others) == 0;
+    if ((status.st_mode & others) != 0) {
+        constexpr int OCTAL = 8;
+        std::string mode;
+        for (mode_t bits = status.st_mode & ALLPERMS; bits != 0;
+             bits /= OCTAL) {
+            mode.insert(mode.begin(), static_cast<char>('0' + bits % OCTAL));
+        }
+        return dir + " has mode 0" + mode + ", which others may " +
+               (private_only ? "use" : "write");
+    }
+    return {};
 }
 
 }  // namespace
 
-Result<std::string> test_build_lock_file() {
+Result<std::string> test_build_lock_file(std::string* reason) {
     constexpr std::string_view NAME = "scada-check-test.lock";
     // NOLINTNEXTLINE(concurrency-mt-unsafe): read once; nothing in the library sets the environment
     const char* variable = std::getenv("XDG_RUNTIME_DIR");
     const std::string runtime = variable == nullptr ? "" : variable;
-    if (runtime.starts_with('/') && callers_own_directory(runtime, false)) {
+    if (runtime.starts_with('/') && not_callers_own(runtime, false).empty()) {
         return (std::filesystem::path(runtime) / NAME).string();
     }
     const std::string dir = (std::filesystem::temp_directory_path() /
@@ -912,7 +928,10 @@ Result<std::string> test_build_lock_file() {
                       "the directory of the test build's lock could not be "
                       "made");
     }
-    if (!callers_own_directory(dir, true)) {
+    if (std::string why = not_callers_own(dir, true); !why.empty()) {
+        if (reason != nullptr) {
+            *reason = std::move(why);
+        }
         return Status(StatusCode::FAILED_PRECONDITION,
                       "the directory of the test build's lock is not the "
                       "caller's alone");
@@ -929,7 +948,10 @@ namespace {
 
 // The process-wide singleton that runs the children one at a time:
 // RLIMIT_NPROC counts the processes of a user, so a second child of the
-// same user at once would be refused (at exec before Linux 5.17).
+// same user at once is refused on every kernel: its setuid succeeds and
+// marks it over the limit, and its execve then fails with EAGAIN (seen on
+// Linux 6.18 with strace; the review of #245). The host lock does the same
+// across processes.
 std::mutex& one_child_at_a_time() {
     static std::mutex lock;
     return lock;
