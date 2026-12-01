@@ -4332,3 +4332,164 @@ Tests:
   - the served tree: 0.43 to 0.58 s (bound 2 s);
   - the residual bound: the test works out with the matcher how many leading-wildcard patterns fit the default budget (375) and validates 375 (no error) and 376 (CF-113), 3.7 s for both.
 Consequences: a tree with more than 16 rules on a point is refused from 0.13 on, and a tree past the residual bound is refused with CF-113 (migration note in the change log). D-120's B-D1 property, that served points cost nothing, gives way to resolution in full.
+
+## D-205: The validation child: its stream, root's checks of it, and its limits
+Date: 2026-12-01
+Phase / issue: 2, #102 (P2-05, slice 102c-5); configuration schemas 0.14
+Status: proposed. The committee's answers and the lead's rulings on the plan are recorded on #102 (2026-12-01). The CF-1012 wording was approved by the product owner on 2026-12-01. **The limits below wait for the lead's ruling before the merge.**
+
+Context: configuration schemas 13.1 runs stages 1 to 6 of an untrusted tree in a child of `scada-conf`, as `scada-check` (owner decision 3 as amended), under limits of its own. A tree that exhausts memory, or trips a parser bug, takes down the child and not the caller. The contract left the following to #102:
+- the stream from the child to root;
+- the bound of `tag-set-names.json`;
+- how root takes the child's output;
+- the child's limits, measured.
+
+Decision:
+- **The executable.** `scada-conf --validate-child <process>=<uid> ...` is installed in libexec (`usr/lib/scada`). `main()` only parses its arguments; the work is `validation_child_main` in libscada-conf. Any other argument exits 2. The other modes of `scada-conf` come in 102d and 102e.
+- **The uids** (Q1). Root looks up `scada-<process>` for each process of `unit_processes()`:
+  - those always in a tag set (12.2);
+  - `io`;
+  - `drv-<protocol>` for each built-in protocol other than `io`.
+
+  It passes the uids it found as arguments. The child builds a fixed lookup from them and never reads the user database. A process without a user gets no argument, and the tree gets CF-1005 if it needs that process.
+- **The stream** (`validation_stream.h`). Parts, each a header line and then its bytes:
+  - `part report <n>`: always, and first.
+  - `part ids <n>`: `config_id\t<hex>\nconfig_hash\t<hex>\n`.
+  - `part tag-set <n>`.
+  - `part names <n>`.
+  - `part expanded <process> <n>`: one per expanded file, in byte order of the process.
+  - `end`, the end mark.
+
+  `<n>` is decimal, `0` or without a leading zero, at most the part's bound. A header is at most 64 bytes. A refused tree sends only the report and the end mark.
+- **The bounds:**
+
+  | Part | Bound | Source |
+  |---|---|---|
+  | report | 1 MiB | a check's output (13.1) |
+  | ids | 256 bytes | |
+  | tag set | 320 MiB | its reader |
+  | names | 1 MiB | its reader, below |
+  | each expanded file | 64 MiB | 13.3 |
+
+  The whole stream is bounded by their sum for the 9 processes of `unit_processes()`, about 913 MiB, and `run_child`'s output limit is set to it.
+- **`tag-set-names.json`** (Q6; 12.3, 13.2). Strings-only JSON (D-191):
+  - The form: `{"format":"scada-tag-set-names","format_version":"1","config_hash":"<64 hex>","names":{"<name>":{"kind":"process|channel|task|scan","of":"<of>","protocol":"<p>"}, ...}}`.
+  - One line per name, the members in this order and no others, the names in byte order.
+  - At most 5,119 names: 1,023 owners and 4,096 queues (tag database contract 14).
+  - Each name is a tag-database name of at most 31 bytes.
+  - `of` is a process name for `process`, `io` for `scan`, and an identifier of 2.1 otherwise.
+  - The protocol is empty, or a protocol name.
+  - The largest such file is 599,123 bytes (117 bytes a line), so the bound is 1 MiB. `TagSetNames.TheLargestMapFitsItsBound` writes it and reads it.
+  - The writer refuses what the reader would refuse.
+- **Root's receiver** (B2, memory):
+  - Root writes each file part as it arrives, never holding a part whole. The files go into the directory the caller gives: the version's `<n>.tmp` (13.2), which recovery already removes, so there is no layout change.
+  - The files are `tag-set.json`, `tag-set-names.json` and `expanded/<process>.json`. Each is opened `openat(O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC)`, mode 0600, and `expanded/` is made 0700.
+  - An expanded part is written only if its process is one of root's own `unit_processes()`.
+  - The stream is refused at its first byte out of form. A file already there is root's own failure (ALREADY_EXISTS), not the child's.
+  - The commit (102d) uses these exact bytes, sets their owner and mode, and `fsync`s them with the version.
+- **Root's checks** (Q2, Q3, B1, `validate_in_child`). Root's own stage 1 runs over `staging/` as a stream (`digest_tree`): one pass scans it and keeps only paths, inodes and sizes; a second pass reads each file again in byte order of path, component by component, without following links, and hashes it. A file that is no longer the one the scan read fails the run. Then, in order:
+  1. The report, through the strict line parser (D-203's, in its report mode), with root's places: the files its stage 1 kept or refused, and `system.yaml`. The parser also checks that the exit status agrees with the report.
+  2. `config_id`, against root's own.
+  3. `tag-set.json`, read back by the tag library's reader:
+     - its `config_hash` is recomputed and compared with the child's;
+     - the uid of each process is compared with root's lookup.
+  4. `tag-set-names.json`, read back. Every owner and queue appears in it exactly once, and it holds nothing else. Its `config_hash` must be the child's.
+  5. The expanded files: their set must be exactly the tag set's processes other than those always in it (12.2: a channel's protocol adds its process). Each file must also pass these checks:
+     - it is read back by its loader;
+     - its `config_id` and `config_hash` are the tree's;
+     - its `sources` are the command queues of the tag set that its process consumes, `cmd` first;
+     - each output target is a tag of an owner of that process;
+     - each panel input is a tag;
+     - each area has one authority in every file.
+
+  Root's peak is the largest part. Any failure is CF-1012.
+- **CF-1012** (owner approved; contract 0.14). `validation could not run: {reason}` at `system.yaml` 1:1, alone in the report. `{reason}` is:
+  - `describe()`'s words for how the child ended (exit 2 and any status but 0 and 1 included);
+  - `its output was refused: {why}`;
+  - `its output ended before its end mark`;
+  - `its report was refused: {why}`;
+  - or the check that failed.
+
+  Root's own failures are errors, not CF-1012: a lock not held, a uid lookup that failed, `staging/` that cannot be opened, a file it cannot write.
+- **The host lock.** The caller takes it once, for validation and the checks after it, and passes it as `held_lock` to both. The validation child has ended before any check child starts.
+- **`staging/`.** Root opens it `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and gives it to the child as descriptor 3. The child reads it through that descriptor only (`scan_tree(int)`, `validate_and_expand(int)`). It is not confined beyond that.
+- **The child's limits** (Q4; proposed, for the lead's ruling):
+
+  | Limit | Proposed | Basis |
+  |---|---|---|
+  | RLIMIT_DATA | 1,280 MiB | twice the measured need |
+  | RLIMIT_CPU | 120 s | 2.8× the measured time |
+  | Wall clock | 300 s | 5.6× the measured time |
+  | Open files | 16 | |
+  | File size | 0 | |
+
+  - `oom_score_adj` is 1000, so that on a small unit the kernel kills the child before any control process.
+  - A sanitizer build sets no data limit (13.1).
+- **Measured on x86-64** (dev build, this container), with `ValidationChildMemory` (`scada-conf-validation-child-memory-perf-test`). The largest tree 1.3 allows is the most tags: a template of 65,536 points (CF-414), with `max_tags` 1,000,000.
+  - The limit that binds is the 4,000,000 nodes of the expanded tree. 5 devices (327,680 points) validate; a 6th device is CF-113 at expansion.
+  - The 5-device tree:
+    - 53.0 to 53.6 s wall, 42.2 to 42.8 s of the child's CPU;
+    - the child's peak RSS is 489 MiB, root's 249 MiB, 738 MiB together;
+    - the data limit it needs is above 576 MiB and at most 640 MiB: at 512 and 576 MiB the child runs out of memory at about 38 s (exit 2, so CF-1012), and at 640 MiB it is accepted.
+  - The refusals past the edge (6, 7, 8, 11 and 15 devices) take 12.5 to 13 s, with the child at a peak of 296 to 300 MiB, well within the limits.
+  - Fewer devices: 1 device takes 11.6 s with the child at 142 MiB; 4 devices take 43.7 s with the child at 415 MiB.
+  - **ARM64:** the figures come from the perf job of the pull request (`ubuntu-24.04-arm`) and are added here before the ruling. The CPU limit is set so that ARM64 too stays within half of it.
+- **The gate:** that perf test, on both architectures, requires all of these:
+  - the largest tree is accepted under `validation_child_limits()`;
+  - the child's and root's peaks together are at most 1 GiB;
+  - the child's CPU is at most half its limit, and the wall time at most a quarter of its limit;
+  - one device more is refused with CF-113, not CF-1012.
+- **The sanitizer builds** (Q5). The child's code runs in-process there, through `validate_in_child_with`, whose runner calls `validation_child_main` on a memory file and hands its stream to root's sink in 16 KiB chunks. The real-child integration test and the perf test are built only without a sanitizer.
+
+Risk (decision 3, stated plainly, as the review of 102c-5 asked):
+- **What the child can reach.** The child has no sandbox: no Landlock, namespaces or seccomp.
+  - As `scada-check` it can read any world-readable file and open sockets.
+  - `staging/` is root's with group `scada-check`, and the store's other entries are closed to that user.
+  - It has no other confinement.
+- **What root cannot re-check (B1).** Root re-checks only the cheap invariants above. It cannot re-check validation's verdict, or the content of the expanded files beyond them (the fail-safe actions, the authority of each output, the channel settings), without running validation again.
+  - So a child taken over through a parser bug by a crafted tree could get a configuration committed that validation would refuse, its fail-safe and authority content included.
+  - This is bounded by C-1: only root stages a tree.
+  - It will be bounded further by archive signatures in phase 10.
+- **What the set check of expanded files misses.** A protocol whose channels all lack points has an expanded file and a process with no owner. The set check compares against the tag set's processes, so it catches such a file only through the process.
+
+Tests:
+- `TreeScan.ADigest*`:
+  - the digest equals `config_id(scan_tree(...))`, with the same diagnostics and files, also for a file larger than one read;
+  - the tree limits are the same;
+  - a file replaced, grown, shrunk, removed or turned into a link between the two passes fails.
+- `Child.Output*Sink*`, `Child.ASinkThatRefusesEndsTheChild`:
+  - output handed to a sink is all of it, in order, and none of it is kept;
+  - the output limit holds;
+  - a refusal ends a child that would write on.
+- `TagSetNames.*`: the form, the round trip, the largest map within its bound and one name more refused, the bound checked before reading, and 18 changes the reader refuses.
+- `ValidationStream.*`:
+  - any chunk size, from one byte up;
+  - a refused tree;
+  - every cut of a stream is incomplete;
+  - each bound by one byte;
+  - 27 breaks of the form refused, each with its reason;
+  - a file already there, and a link, are not written through.
+- `ValidationChild.*` (in-process, every build): an accepted tree, a refused tree, the spec root gives the child, a link at `staging/`, and each check of root's, by changing what the child sends:
+  - a uid;
+  - `config_id`, in the ids and in an expanded file;
+  - `config_hash`;
+  - the names, both ways;
+  - an expanded file missing;
+  - `sources`;
+  - an output target of another process;
+  - an area with two authorities;
+  - a file its loader refuses;
+  - a report with a place outside the tree;
+  - the exit status against the report;
+  - exit 2 and 3;
+  - a stream cut short;
+  - a part refused.
+- `ValidationChildProcess.*` (a real child, no sanitizer; as root it runs as nobody, and the tree's parent is root's 0700, so the child reaches it only through descriptor 3):
+  - accepted and refused trees;
+  - a child out of memory: a 7 MiB file under an 8 MiB data limit gives CF-1012;
+  - the wall-clock limit.
+- `validation_stream_fuzz`: the receiver, cut at every chunk size, writes nothing but its own files. The names reader round-trips. 1.9 million runs in 3 minutes, clean.
+
+Consequences:
+- 102d commits from the files in `<n>.tmp`, in place of the strings of `CommitRequest`.
+- 102d runs stage 7 on the expanded files there, under the same held lock.
