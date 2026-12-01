@@ -572,30 +572,30 @@ TEST(CompileOutputs, TheFailSafeDataOfAnOutput) {
     EXPECT_FALSE(compiled.config.partial);
     const std::vector<CompiledOutput>& outputs = device_of(compiled).outputs;
     ASSERT_EQ(outputs.size(), 3U);
-    const OutputFailSafe& a = outputs[0].fail_safe;
-    EXPECT_EQ(a.on_shutdown, FailSafeAction::SAFE);
-    EXPECT_EQ(a.on_control_loss, FailSafeAction::SAFE);
-    EXPECT_EQ(a.on_generation_change, FailSafeAction::HOLD);
-    EXPECT_EQ(a.control_loss_after_ns, 30 * SECOND_NS);
-    EXPECT_EQ(a.retry_ns, 2 * SECOND_NS);
-    EXPECT_EQ(a.max_refusals, 7U);
-    ASSERT_TRUE(a.safe.has_value());
-    EXPECT_EQ(a.safe.value_or(OrderChoice{}).list, OrderList::VALUE);
-    EXPECT_EQ(a.safe.value_or(OrderChoice{.pattern = 9}).pattern, 0U);
-    EXPECT_EQ(a.safe.value_or(OrderChoice{}).width, 1U);
-    EXPECT_FALSE(a.release.has_value());
+    const OutputFailSafe& first = outputs[0].fail_safe;
+    EXPECT_EQ(first.on_shutdown, FailSafeAction::SAFE);
+    EXPECT_EQ(first.on_control_loss, FailSafeAction::SAFE);
+    EXPECT_EQ(first.on_generation_change, FailSafeAction::HOLD);
+    EXPECT_EQ(first.control_loss_after_ns, 30 * SECOND_NS);
+    EXPECT_EQ(first.retry_ns, 2 * SECOND_NS);
+    EXPECT_EQ(first.max_refusals, 7U);
+    ASSERT_TRUE(first.safe.has_value());
+    EXPECT_EQ(first.safe.value_or(OrderChoice{}).list, OrderList::VALUE);
+    EXPECT_EQ(first.safe.value_or(OrderChoice{.pattern = 9}).pattern, 0U);
+    EXPECT_EQ(first.safe.value_or(OrderChoice{}).width, 1U);
+    EXPECT_FALSE(first.release.has_value());
     // On an inverted coil, on writes the device's 0 (CS 4.7).
-    const OutputFailSafe& b = outputs[1].fail_safe;
-    EXPECT_EQ(b.on_generation_change, FailSafeAction::SAFE);
-    EXPECT_EQ(b.safe.value_or(OrderChoice{.pattern = 9}).pattern, 0U);
+    const OutputFailSafe& second = outputs[1].fail_safe;
+    EXPECT_EQ(second.on_generation_change, FailSafeAction::SAFE);
+    EXPECT_EQ(second.safe.value_or(OrderChoice{.pattern = 9}).pattern, 0U);
     // A safe_state of hold has no order; every action holds.
-    const OutputFailSafe& c = outputs[2].fail_safe;
-    EXPECT_FALSE(c.safe.has_value());
-    EXPECT_EQ(c.on_shutdown, FailSafeAction::HOLD);
-    EXPECT_EQ(c.on_control_loss, FailSafeAction::HOLD);
-    EXPECT_EQ(c.retry_ns, 5 * SECOND_NS);
-    EXPECT_EQ(c.max_refusals, 3U);
-    EXPECT_EQ(c.refresh_ns, 0);
+    const OutputFailSafe& third = outputs[2].fail_safe;
+    EXPECT_FALSE(third.safe.has_value());
+    EXPECT_EQ(third.on_shutdown, FailSafeAction::HOLD);
+    EXPECT_EQ(third.on_control_loss, FailSafeAction::HOLD);
+    EXPECT_EQ(third.retry_ns, 5 * SECOND_NS);
+    EXPECT_EQ(third.max_refusals, 3U);
+    EXPECT_EQ(third.refresh_ns, 0);
 }
 
 // Each safe_state form: a double's on and off are its lists; a setpoint's
@@ -627,15 +627,15 @@ TEST(CompileOutputs, TheSafeAndReleaseOrders) {
               OrderList::ON);
     EXPECT_EQ(outputs[1].fail_safe.safe.value_or(OrderChoice{}).list,
               OrderList::OFF);
-    const OutputFailSafe& c = outputs[2].fail_safe;
-    EXPECT_EQ(c.safe.value_or(OrderChoice{}).pattern, 123U);
-    EXPECT_EQ(c.safe.value_or(OrderChoice{}).width, 16U);
-    EXPECT_EQ(c.release.value_or(OrderChoice{}).pattern, 0xFFFFU);
-    EXPECT_EQ(c.refresh_ns, 10 * SECOND_NS);
-    const OutputFailSafe& d = outputs[3].fail_safe;
-    EXPECT_EQ(d.safe.value_or(OrderChoice{}).pattern, 0xFFFFU);
-    EXPECT_EQ(d.safe.value_or(OrderChoice{}).list, OrderList::VALUE);
-    EXPECT_EQ(d.release.value_or(OrderChoice{}).pattern, 7U);
+    const OutputFailSafe& third = outputs[2].fail_safe;
+    EXPECT_EQ(third.safe.value_or(OrderChoice{}).pattern, 123U);
+    EXPECT_EQ(third.safe.value_or(OrderChoice{}).width, 16U);
+    EXPECT_EQ(third.release.value_or(OrderChoice{}).pattern, 0xFFFFU);
+    EXPECT_EQ(third.refresh_ns, 10 * SECOND_NS);
+    const OutputFailSafe& fourth = outputs[3].fail_safe;
+    EXPECT_EQ(fourth.safe.value_or(OrderChoice{}).pattern, 0xFFFFU);
+    EXPECT_EQ(fourth.safe.value_or(OrderChoice{}).list, OrderList::VALUE);
+    EXPECT_EQ(fourth.release.value_or(OrderChoice{}).pattern, 7U);
 }
 
 // An action whose order cannot be sent is refused (CF-643): `safe` with an
@@ -737,10 +737,11 @@ TEST(CompileOutputs, TheFailSafeTablePairsByName) {
         const test::TestProtocol protocol;
         CompiledConfig out;
         conf::Diagnostics errors;
-        const bool ok =
+        const bool accepted =
             compile_config(CompileSource{.file = &file}, protocol, out, errors)
                 .ok();
-        return ok ? std::string("accepted") : joined(test::lines_of(errors));
+        return accepted ? std::string("accepted")
+                        : joined(test::lines_of(errors));
     };
     std::optional<conf::ExpandedConfig> file = test::expanded_of(yaml);
     if (!file) {

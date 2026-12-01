@@ -29,6 +29,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -166,15 +167,16 @@ std::optional<FailSafeAction> action_of(std::string_view word,
 
 // A duration of the table in nanoseconds, within `range`.
 std::optional<std::int64_t> table_duration(std::string_view text, Range range) {
-    const std::optional<std::uint64_t> ms = conf::parse_duration_ms(text);
-    if (!ms || *ms > static_cast<std::uint64_t>(range.hi / MILLISECOND_NS)) {
+    const std::optional<std::uint64_t> millis = conf::parse_duration_ms(text);
+    if (!millis ||
+        *millis > static_cast<std::uint64_t>(range.hi / MILLISECOND_NS)) {
         return std::nullopt;
     }
-    const auto ns = static_cast<std::int64_t>(*ms) * MILLISECOND_NS;
-    if (ns < range.lo) {
+    const auto nanos = static_cast<std::int64_t>(*millis) * MILLISECOND_NS;
+    if (nanos < range.lo) {
         return std::nullopt;
     }
-    return ns;
+    return nanos;
 }
 
 // The actions of a fail-safe entry, its delay, retry and refusals; nothing
@@ -694,8 +696,8 @@ private:
         if (word == "hold") {
             return std::nullopt;
         }
-        const bool on = word == "on";
-        if (!on && word != "off") {
+        const bool turned_on = word == "on";
+        if (!turned_on && word != "off") {
             readable = false;
             reader_->refuse(FRAMEWORK_REFUSAL_VALUE, node,
                             "a safe_state is off, on, hold, { value } or "
@@ -703,11 +705,12 @@ private:
             return std::nullopt;
         }
         if (output.kind == OutputKind::SINGLE) {
-            return fixed_order(point, output, bool_value(on));
+            return fixed_order(point, output, bool_value(turned_on));
         }
         if (output.kind == OutputKind::DOUBLE) {
-            return fixed_order(point, output,
-                               int64_value(on ? DOUBLE_CLOSED : DOUBLE_OPEN));
+            return fixed_order(
+                point, output,
+                int64_value(turned_on ? DOUBLE_CLOSED : DOUBLE_OPEN));
         }
         readable = false;
         reader_->refuse(FRAMEWORK_REFUSAL_VALUE, node,

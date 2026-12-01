@@ -195,7 +195,6 @@ bool kind_allows(const TagValue& value, const CompiledOutput& output) noexcept {
     return false;
 }
 
-
 // Check 4: of the tag's type, finite, one of the kind's values, within the
 // limits and, for AUTO and REMOTE, the rate, convertible to raw (a
 // setpoint; the other kinds are sent by their encodings, 8.3, 8.5).

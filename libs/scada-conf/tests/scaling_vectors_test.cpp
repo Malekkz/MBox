@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -135,7 +136,7 @@ std::optional<std::string> value_text(std::string_view value) {
     }
     constexpr std::size_t MOST_DIGITS = 400;
     std::string text(MOST_DIGITS, '\0');
-    const auto written = std::to_chars(text.data(), text.data() + text.size(),
+    const auto written = std::to_chars(text.data(), std::to_address(text.end()),
                                        number, std::chars_format::fixed);
     if (written.ec != std::errc{}) {
         return std::nullopt;
@@ -217,11 +218,12 @@ TEST(ScalingVectors, ValidationAcceptsExactlyWhatTheDriverWrites) {
             ADD_FAILURE() << "line " << line << " names no rule";
             continue;
         }
-        if (!rule->second) {
+        const std::optional<ScalingRule>& scaling = rule->second;
+        if (!scaling) {
             ++counts.skipped;  // not a scaling alone
             continue;
         }
-        run_write(*rule->second, fields, line, counts);
+        run_write(*scaling, fields, line, counts);
     }
     // The file holds at least the 30 lines this test was written against;
     // fewer means lines are skipped silently.

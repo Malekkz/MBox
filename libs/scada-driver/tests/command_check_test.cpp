@@ -689,59 +689,78 @@ scada_write_request naming(std::uint8_t operation, std::uint64_t value = 2) {
 // DIRECT, SELECT and OPERATE at check 3 with REJECTED NOT_SUPPORTED;
 // `on_control_loss` alone does not. An output whose fail-safe data is not
 // compiled refuses them too (fail closed).
+// A DIRECT on the setpoint, a SELECT and an OPERATE of a live selection on
+// the breaker, both with `fail_safe`.
+struct R22Outcomes {
+    CheckOutcome direct;
+    CheckOutcome select;
+    CheckOutcome operate;
+};
+
+R22Outcomes r22_outcomes(const OutputFailSafe& fail_safe) {
+    Rig rig;
+    rig.breaker_cmd.fail_safe = fail_safe;
+    rig.setpoint.fail_safe = fail_safe;
+    R22Outcomes outcomes{
+        .direct = check_request(direct_float(1.0), rig.target(rig.setpoint),
+                                rig.reads, NOW),
+        .select = check_request(with(SCADA_OP_SELECT, SCADA_TYPE_INT64, 2),
+                                rig.target(rig.breaker_cmd), rig.reads, NOW),
+        .operate = {}};
+    CheckTarget selected = rig.target(rig.breaker_cmd);
+    selected.selection = held_breaker();
+    outcomes.operate =
+        check_request(naming(SCADA_OP_OPERATE), selected, rig.reads, NOW);
+    return outcomes;
+}
+
+OutputFailSafe holding_but(void (*change)(OutputFailSafe&)) {
+    OutputFailSafe made = test::HOLD_FAIL_SAFE;
+    change(made);
+    return made;
+}
+
+// REJECTED NOT_SUPPORTED, with no order and no selection.
+bool refused_by_r22(const CheckOutcome& outcome) {
+    return outcome.answer == rejected(Reason::NOT_SUPPORTED) &&
+           !outcome.order && !outcome.select;
+}
+
 TEST(CommandCheck, Check3R22RefusesWritesAndSelectionsOnOutputsItHolds) {
-    struct Case {
-        const char* what;
-        OutputFailSafe fail_safe;
-        bool refused;
-    };
-    OutputFailSafe shutdown = test::HOLD_FAIL_SAFE;
-    shutdown.on_shutdown = FailSafeAction::SAFE;
-    OutputFailSafe release = test::HOLD_FAIL_SAFE;
-    release.on_shutdown = FailSafeAction::RELEASE;
-    OutputFailSafe generation = test::HOLD_FAIL_SAFE;
-    generation.on_generation_change = FailSafeAction::SAFE;
-    OutputFailSafe refreshed = test::HOLD_FAIL_SAFE;
-    refreshed.refresh_ns = SECOND;
-    OutputFailSafe control_loss = test::HOLD_FAIL_SAFE;
-    control_loss.on_control_loss = FailSafeAction::SAFE;
-    for (const Case& each : {
-             Case{"on_shutdown safe", shutdown, true},
-             Case{"on_shutdown release", release, true},
-             Case{"on_generation_change safe", generation, true},
-             Case{"refresh", refreshed, true},
-             Case{"not compiled", OutputFailSafe{}, true},
-             Case{"on_control_loss safe", control_loss, false},
-             Case{"hold", test::HOLD_FAIL_SAFE, false},
+    for (const OutputFailSafe& held : {
+             holding_but([](OutputFailSafe& data) {
+                 data.on_shutdown = FailSafeAction::SAFE;
+             }),
+             holding_but([](OutputFailSafe& data) {
+                 data.on_shutdown = FailSafeAction::RELEASE;
+             }),
+             holding_but([](OutputFailSafe& data) {
+                 data.on_generation_change = FailSafeAction::SAFE;
+             }),
+             holding_but(
+                 [](OutputFailSafe& data) { data.refresh_ns = SECOND; }),
+             OutputFailSafe{},  // not compiled
          }) {
-        Rig rig;
-        rig.breaker_cmd.fail_safe = each.fail_safe;
-        rig.setpoint.fail_safe = each.fail_safe;
-        const CheckOutcome direct = check_request(
-            direct_float(1.0), rig.target(rig.setpoint), rig.reads, NOW);
-        const CheckOutcome select =
-            check_request(with(SCADA_OP_SELECT, SCADA_TYPE_INT64, 2),
-                          rig.target(rig.breaker_cmd), rig.reads, NOW);
-        CheckTarget selected = rig.target(rig.breaker_cmd);
-        selected.selection = held_breaker();
-        const CheckOutcome operate =
-            check_request(naming(SCADA_OP_OPERATE), selected, rig.reads, NOW);
-        for (const CheckOutcome* outcome : {&direct, &select, &operate}) {
-            if (each.refused) {
-                EXPECT_EQ(outcome->answer, rejected(Reason::NOT_SUPPORTED))
-                    << each.what;
-                EXPECT_FALSE(outcome->order) << each.what;
-                EXPECT_FALSE(outcome->select) << each.what;
-            } else {
-                EXPECT_NE(outcome->answer, rejected(Reason::NOT_SUPPORTED))
-                    << each.what;
-            }
-        }
-        if (!each.refused) {
-            EXPECT_TRUE(direct.order) << each.what;
-            EXPECT_TRUE(select.select) << each.what;
-            EXPECT_TRUE(operate.order) << each.what;
-        }
+        const R22Outcomes outcomes = r22_outcomes(held);
+        EXPECT_TRUE(refused_by_r22(outcomes.direct));
+        EXPECT_TRUE(refused_by_r22(outcomes.select));
+        EXPECT_TRUE(refused_by_r22(outcomes.operate));
+    }
+}
+
+// `on_control_loss` alone, and an output that holds in every case, take
+// commands.
+TEST(CommandCheck, Check3R22LeavesOutputsThatHoldOnStopAndGeneration) {
+    for (const OutputFailSafe& taking : {
+             holding_but([](OutputFailSafe& data) {
+                 data.on_control_loss = FailSafeAction::SAFE;
+             }),
+             test::HOLD_FAIL_SAFE,
+         }) {
+        const R22Outcomes outcomes = r22_outcomes(taking);
+        EXPECT_TRUE(outcomes.direct.order);
+        EXPECT_TRUE(outcomes.select.select);
+        EXPECT_TRUE(outcomes.operate.order);
     }
 }
 
