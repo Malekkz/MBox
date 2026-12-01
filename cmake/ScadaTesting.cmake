@@ -11,7 +11,10 @@
 # The download is scada_download's, with retries from the release URL, and
 # FetchContent unpacks the downloaded file: a GitHub release asset can
 # answer a single attempt with an expired redirect (HTTP 618), which
-# failed whole CI jobs before any code built (D-205).
+# failed whole CI jobs before any code built (D-205). The archive goes to
+# <build>/_downloads, or to the directory the environment variable
+# SCADA_DOWNLOAD_DIR names: CI caches that directory between runs (#247),
+# and an archive already there with the hash is used without a download.
 
 include(FetchContent)
 include(ScadaDownload)
@@ -27,8 +30,12 @@ scada_dependency_version(SCADA_GOOGLETEST_VERSION googletest)
 
 set(scada_gtest_sha256
   65fab701d9829d38cb77c14acdc431d2108bfdbf8979e40eb8ae567edf10b27c)
+set(scada_download_dir "${CMAKE_BINARY_DIR}/_downloads")
+if(NOT "$ENV{SCADA_DOWNLOAD_DIR}" STREQUAL "")
+  set(scada_download_dir "$ENV{SCADA_DOWNLOAD_DIR}")
+endif()
 set(scada_gtest_archive
-  "${CMAKE_BINARY_DIR}/_downloads/googletest-${SCADA_GOOGLETEST_VERSION}.tar.gz")
+  "${scada_download_dir}/googletest-${SCADA_GOOGLETEST_VERSION}.tar.gz")
 if(NOT FETCHCONTENT_SOURCE_DIR_GOOGLETEST)
   scada_download(
     URL "https://github.com/google/googletest/releases/download/v${SCADA_GOOGLETEST_VERSION}/googletest-${SCADA_GOOGLETEST_VERSION}.tar.gz"

@@ -4335,15 +4335,16 @@ Consequences: a tree with more than 16 rules on a point is refused from 0.13 on,
 
 ## D-205: The googletest download retries from its release URL
 Date: 2026-12-01
-Phase / issue: 2, CI (found on PRs 246 and 248)
+Phase / issue: 2, #247 (CI; found on PRs 245, 246 and 248)
 Status: proposed
 
 Context: `FetchContent` downloaded googletest's release archive from github.com once, at configure time. A GitHub release asset redirects to a signed URL whose token expires; an expired one answers with the non-standard HTTP status 618. CMake's download already treats any status of 400 or above as a failure (curl's error 22), so the configure stopped. Whole CI jobs (`build and test (ARM64)`, `perf (ARM64)`, `check (tidy 3 of 4)`) failed before any code built, and passed when re-run.
 Decision:
 - `scada_download` (`cmake/ScadaDownload.cmake`) downloads a file of a known SHA-256, retrying from its original URL, never from a redirect it gave, so that each attempt gets a fresh token. Up to 5 attempts, 2 s apart and doubling (2, 4, 8, 16 s). A file already there with the hash is kept and nothing is downloaded; one with another hash is replaced. Each attempt writes `FILE.part` and renames it only once the hash matches, so an interrupted download never leaves a file that looks complete. After the last attempt the configure stops, listing each attempt's error.
-- `ScadaTesting.cmake` downloads googletest with it into `<build>/_downloads/` and gives `FetchContent` the local file, with the same hash. `-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST` still builds without network access, and then nothing is downloaded.
+- `ScadaTesting.cmake` downloads googletest with it into `<build>/_downloads/`, or into the directory the environment variable `SCADA_DOWNLOAD_DIR` names, and gives `FetchContent` the local file, with the same hash.
+- **The CI cache** (issue #247): the shared action `setup-build-machine` sets `SCADA_DOWNLOAD_DIR` to a directory of the runner and restores it with `actions/cache`, keyed on `cmake/ScadaTesting.cmake` and `third-party/dependencies.json`, which pin the version and the hash. With a hit the configure finds the archive with its hash and contacts no release host; without one it downloads it, with the retries, and the cache keeps it at the job's end. The hash is checked either way. Every job of `pipeline.yml` and `measurements.yml` uses that action. `-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST` still builds without network access, and then nothing is downloaded.
 - No new dependency, and the archive and its hash are unchanged.
-Reason: the failure is GitHub's, transient and recognisable, and a new request to the release URL is the remedy; a retry in the build itself covers every CI job and every local configure, where a retry in the workflow would cover only CI.
+Reason: the failure is GitHub's, transient and recognisable, and a new request to the release URL is the remedy; a retry in the build itself covers every CI job and every local configure, where a retry in the workflow would cover only CI. The cache removes the download from most CI jobs altogether; the retry covers a miss. A developer's build is unchanged but for the retries.
 Consequences:
 - `download-*` (`cmake/tests/`, label `unit`), with `file://` URLs and no network: a download checked by its hash; a file already there kept, and one with another hash replaced; a URL that never answers fails after its 3 attempts, and a file of another hash after its 2, each leaving no file and no partial file behind. Removing the hash check, the removal of the partial file, the retries or the check of a file already there each makes a case fail. The scripts set the project's CMake policies, as a configure does.
 - Checked by hand against a local server that redirects `/release` to a signed URL answering 618 on its first token: the second attempt asks `/release` again, gets a new token and the file.
