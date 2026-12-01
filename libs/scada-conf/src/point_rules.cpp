@@ -192,6 +192,7 @@ private:
         first_read_ = {};
         first_other_group_ = {};
         names_.clear();
+        matched_.clear();
         names_.reserve(points_.size());
         for (auto& [point_name, point] : points_) {
             point.index = names_.size();
@@ -585,7 +586,8 @@ private:
                 continue;
             }
             const NodeId scope_node = *applies_to;
-            const RuleScope scope = resolve_rule(scope_node, number, last_rule);
+            const RuleScope scope =
+                resolve_rule(scope_node, number, last_rule, !limit_given);
             if (scope.all) {
                 ++all_rules;
             }
@@ -678,14 +680,17 @@ private:
     // The points `applies_to` of rule `number` names (4.9: `all`, or listed
     // names and patterns), each once: `last_rule` holds, for each point,
     // the number of the last rule that took it. A name is one look-up. A
-    // pattern is matched against every point of the device, and the
-    // patterns of a run do at most `max_pattern_work_` of matching work in
-    // all, counted as D-117 counts it; the pattern the budget runs out in,
-    // and those after it, are not matched, and CF-113 refuses the tree
-    // (D-120). A pattern given twice in one rule is matched once, and none
-    // is matched once the rule has every point (D-204).
+    // pattern is matched once per device (`matched_`), against the points
+    // with its literal prefix (`match_sorted_names`); the patterns of a run
+    // do at most `max_pattern_work_` of matching work in all, counted as
+    // D-117 counts it, and the pattern the budget runs out in, and those
+    // after it, are not matched: CF-113 refuses the tree (D-120). A pattern
+    // given twice in one rule is taken once, none is matched once the rule
+    // has every point, and none once the device has a CF-617, which refuses
+    // the tree anyway (D-204).
     [[nodiscard]] RuleScope resolve_rule(NodeId applies_to, std::size_t number,
-                                         std::vector<std::size_t>& last_rule) {
+                                         std::vector<std::size_t>& last_rule,
+                                         bool match_patterns) {
         RuleScope scope;
         if (expanded_.document().kind(applies_to) == NodeKind::SCALAR) {
             scope.all = text(applies_to) == "all";
@@ -710,11 +715,13 @@ private:
                 }
                 continue;
             }
-            if (over_budget_ || scope.points.size() == names_.size() ||
+            if (!match_patterns || over_budget_ ||
+                scope.points.size() == names_.size() ||
                 !patterns.insert(listed).second) {
                 continue;  // refused already, or nothing left to add
             }
-            if (!match_all(listed, take)) {
+            const std::vector<std::size_t>* matched = match(listed);
+            if (matched == nullptr) {
                 // A budget that runs out is CF-113, once, at the first
                 // pattern not matched (the lead's ruling on the review of
                 // #179; contract 1.3).
@@ -724,29 +731,29 @@ private:
                       "limit of " +
                           std::to_string(max_pattern_work_) + " units",
                       "health");
+                continue;
+            }
+            for (const std::size_t index : *matched) {
+                take(index);
             }
         }
         return scope;
     }
 
-    // Gives `take` the place of every point `pattern` matches; false, with
-    // only some given, when the budget runs out first. Every name compared
-    // is counted.
-    template <typename Take>
-    [[nodiscard]] bool match_all(std::string_view pattern, const Take& take) {
-        for (std::size_t index = 0; index < names_.size(); ++index) {
-            if (pattern_work_ >= max_pattern_work_) {
-                return false;
-            }
-            std::uint64_t steps = 0;
-            const bool hit =
-                matches_name_pattern(pattern, names_[index], steps);
-            pattern_work_ += RUN_TIME_NAME_WORK + steps;
-            if (hit) {
-                take(index);
-            }
+    // The points `pattern` matches, matched once per device; null when the
+    // budget runs out first.
+    [[nodiscard]] const std::vector<std::size_t>* match(
+        std::string_view pattern) {
+        const auto known = matched_.find(pattern);
+        if (known != matched_.end()) {
+            return &known->second;
         }
-        return true;
+        std::optional<std::vector<std::size_t>> found = match_sorted_names(
+            pattern, names_, pattern_work_, max_pattern_work_);
+        if (!found) {
+            return nullptr;
+        }
+        return &matched_.emplace(pattern, *std::move(found)).first->second;
     }
 
     // CF-616: an identity check on a point reads it.
@@ -795,6 +802,9 @@ private:
     std::map<std::string_view, Point, std::less<>> points_;
     // The names of `points_`, in order: a point's `index` is its place.
     std::vector<std::string_view> names_;
+    // The points each pattern of the device's health rules matches, as
+    // places in `names_` (D-204).
+    std::map<std::string_view, std::vector<std::size_t>, std::less<>> matched_;
     // The first read point by name, and the first read point after it in
     // another poll group than its own; empty if none.
     std::string_view first_read_;
@@ -805,6 +815,27 @@ private:
 };
 
 }  // namespace
+
+std::optional<std::vector<std::size_t>> match_sorted_names(
+    std::string_view pattern, std::span<const std::string_view> names,
+    std::uint64_t& work, std::uint64_t limit) {
+    const std::string_view prefix =
+        pattern.substr(0, pattern.find_first_of("*?"));
+    std::vector<std::size_t> found;
+    for (auto name = std::lower_bound(names.begin(), names.end(), prefix);
+         name != names.end() && name->starts_with(prefix); ++name) {
+        if (work >= limit) {
+            return std::nullopt;
+        }
+        std::uint64_t steps = 0;
+        const bool hit = matches_name_pattern(pattern, *name, steps);
+        work += RUN_TIME_NAME_WORK + steps;
+        if (hit) {
+            found.push_back(static_cast<std::size_t>(name - names.begin()));
+        }
+    }
+    return found;
+}
 
 void check_point_rules(const ExpandedTree& tree,
                        std::span<const CheckedFile> files,

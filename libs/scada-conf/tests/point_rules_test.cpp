@@ -2,12 +2,20 @@
 // (configuration schemas contract 4.6 to 4.9 and 5.3; decision D-120;
 // slice 7d-1 of #100).
 
+#include "point_rules.h"
 #include "expand_cases.h"
+#include "scada/conf/expand.h"
+#include "scada/conf/name_pattern.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <random>
+#include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -730,6 +738,69 @@ TEST(PointRules, HealthRulesCountOnAWriteOnlyPoint) {
                                   "health rules apply to it"),
               std::string::npos)
         << errors.front();
+}
+
+// A random text of 1 to `longest` characters of `chars`.
+std::string random_text(std::mt19937& random, std::string_view chars,
+                        int longest) {
+    std::uniform_int_distribution<int> length(1, longest);
+    std::uniform_int_distribution<std::size_t> pick(0, chars.size() - 1);
+    std::string made;
+    for (int i = length(random); i > 0; --i) {
+        made.push_back(chars[pick(random)]);
+    }
+    return made;
+}
+
+// The places of the names `pattern` matches, every name compared, and the
+// work that takes.
+std::vector<std::size_t> full_scan(std::string_view pattern,
+                                   std::span<const std::string_view> names,
+                                   std::uint64_t& work) {
+    std::vector<std::size_t> found;
+    for (std::size_t index = 0; index < names.size(); ++index) {
+        std::uint64_t steps = 0;
+        if (matches_name_pattern(pattern, names[index], steps)) {
+            found.push_back(index);
+        }
+        work += RUN_TIME_NAME_WORK + steps;
+    }
+    return found;
+}
+
+// Prefix narrowing gives the same points as matching every name (D-204):
+// random sorted names and random patterns over a small alphabet with
+// segments, `*` and `?`, against a full scan with the same matcher; and it
+// never compares more names than the full scan. Deterministic: a fixed
+// seed, as tests must be.
+TEST(PointRules, PrefixNarrowingMatchesAsAFullScan) {
+    constexpr unsigned SEED = 245;
+    constexpr int ROUNDS = 300;
+    constexpr int MAX_NAMES = 60;
+    constexpr int MAX_NAME_LENGTH = 6;
+    constexpr int MAX_PATTERN_LENGTH = 5;
+    // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): a fixed seed, so that the test is deterministic
+    std::mt19937 random(SEED);
+    std::uniform_int_distribution<int> count(1, MAX_NAMES);
+    for (int round = 0; round < ROUNDS; ++round) {
+        std::set<std::string> unique;
+        for (int i = count(random); i > 0; --i) {
+            unique.insert(random_text(random, "ab1.", MAX_NAME_LENGTH));
+        }
+        const std::vector<std::string> owned(unique.begin(), unique.end());
+        const std::vector<std::string_view> names(owned.begin(), owned.end());
+        const std::string pattern =
+            random_text(random, "ab1.*?", MAX_PATTERN_LENGTH);
+        std::uint64_t full_work = 0;
+        const std::vector<std::size_t> full =
+            full_scan(pattern, names, full_work);
+        std::uint64_t work = 0;
+        const std::optional<std::vector<std::size_t>> narrowed =
+            match_sorted_names(pattern, names, work, UINT64_MAX);
+        ASSERT_TRUE(narrowed.has_value());
+        EXPECT_EQ(*narrowed, full) << pattern;
+        EXPECT_LE(work, full_work) << pattern;
+    }
 }
 
 }  // namespace

@@ -199,9 +199,10 @@ more than 16 health rules apply to one point (0.13, D-204); CF-618 for a device 
 a bit or a field anywhere without `bit_order`, once per device; CF-619 for
 an `rw` or `wo` point without `storage`; CF-640 for `keep_last` on a read
 point that gives no `max_age`. Each health rule's `applies_to` is resolved
-in full, every pattern against every point of the device, and the
-patterns share a budget of matching work (D-120, D-204), used by CF-612
-and CF-617 alike.
+in full, each distinct pattern once per device and only against the
+points that start with its literal prefix, and the patterns share a
+budget of matching work (D-120, D-204), used by CF-612 and CF-617 alike;
+no pattern is matched after a device's first CF-617.
 
 Then stage 5 checks the Modbus addresses of each channel
 (`src/modbus_rules.cpp`, D-122), with registers taken after the device's

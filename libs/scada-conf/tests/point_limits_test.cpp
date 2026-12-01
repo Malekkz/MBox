@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace scada::conf {
 namespace {
@@ -96,6 +97,80 @@ TEST(PointLimits, NoPatternIsMatchedOnceTheRuleHasEveryPoint) {
                              limits)
                   .error_count,
               1U);
+}
+
+// meter_a with points `p0` to `p<points-1>` and `h`, all in `normal`,
+// and the health rules given, one `applies_to` each.
+std::string ruled(std::size_t points, const std::vector<std::string>& scopes) {
+    std::string meter = "template: meter_a\nprotocol: modbus\npoints:\n";
+    for (std::size_t i = 0; i < points; ++i) {
+        meter +=
+            "  - { name: p" + std::to_string(i) +
+            ", address: { table: holding, register: " + std::to_string(i + 1) +
+            ", type: uint16 } }\n";
+    }
+    meter +=
+        "  - { name: h, address: { table: holding, register: 60001, type: "
+        "uint16 } }\nhealth:\n";
+    for (const std::string& scope : scopes) {
+        meter += "  - { point: h, good_when: 0, applies_to: " + scope + " }\n";
+    }
+    return meter;
+}
+
+constexpr std::size_t RULE_LIMIT = 16;
+
+// A pattern in many rules is matched once per device (D-204): 16 rules of
+// one leading-wildcard pattern cost one pass, within a budget of about
+// one.
+TEST(PointLimits, APatternInManyRulesIsMatchedOnce) {
+    ExpandLimits limits;
+    limits.health_pattern_work = ONE_PASS_BUDGET;
+    const Expanded expanded = expand_limited(
+        {{"templates/meter_a.yaml",
+          ruled(SERVED_POINTS,
+                std::vector<std::string>(RULE_LIMIT, "[ \"*7\" ]"))},
+         {"drivers/modbus/line1.yaml", one_device()}},
+        limits);
+    EXPECT_EQ(expanded.error_count, 0U)
+        << (expanded.lines.empty() ? std::string() : expanded.lines.front());
+}
+
+// No pattern is matched after the device's first CF-617, which refuses the
+// tree anyway (D-204): 17 `all` rules, then a pattern that a budget of
+// almost nothing could not match. Only CF-617, no CF-113.
+TEST(PointLimits, NoPatternIsMatchedAfterTheFirstCf617) {
+    std::vector<std::string> scopes(RULE_LIMIT + 1, "all");
+    scopes.emplace_back("[ \"*7\" ]");
+    ExpandLimits limits;
+    limits.health_pattern_work = 1;
+    const Expanded expanded = expand_limited(
+        {{"templates/meter_a.yaml", ruled(SERVED_POINTS, scopes)},
+         {"drivers/modbus/line1.yaml", one_device()}},
+        limits);
+    ASSERT_EQ(expanded.lines.size(), 1U);
+    EXPECT_NE(expanded.lines.front().find("error CF-617"), std::string::npos)
+        << expanded.lines.front();
+}
+
+// A pattern is compared only with the names of its literal prefix
+// (D-204): a thousand distinct one-point patterns `p1000*` to `p1999*`, one
+// rule each, cost about a thousand names, within a budget of about one
+// pass, where a full scan per pattern would cost a thousand passes.
+TEST(PointLimits, APatternIsComparedOnlyWithItsPrefix) {
+    constexpr std::size_t FIRST = 1000;
+    std::vector<std::string> scopes;
+    for (std::size_t i = FIRST; i < SERVED_POINTS; ++i) {
+        scopes.push_back("[ \"p" + std::to_string(i) + "*\" ]");
+    }
+    ExpandLimits limits;
+    limits.health_pattern_work = ONE_PASS_BUDGET;
+    const Expanded expanded = expand_limited(
+        {{"templates/meter_a.yaml", ruled(SERVED_POINTS, scopes)},
+         {"drivers/modbus/line1.yaml", one_device()}},
+        limits);
+    EXPECT_EQ(expanded.error_count, 0U)
+        << (expanded.lines.empty() ? std::string() : expanded.lines.front());
 }
 
 }  // namespace
