@@ -8,6 +8,7 @@
 #include "scada/conf/node.h"
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/identity.h"
 #include "scada/driver/point_rules.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/types.h"
@@ -38,11 +39,13 @@ constexpr Range SELECT_TIMEOUT_RANGE{.lo = SECOND_NS, .hi = 60 * SECOND_NS};
 constexpr Range SETTLE_RANGE{.lo = MILLISECOND_NS,
                              .hi = std::numeric_limits<std::int64_t>::max()};
 
-// A point of the file by its tag name, `<device>.<point>`.
+// A point of the file by its tag name, `<device>.<point>`, or the point
+// that holds a named bit (`<device>.<bit>`, CS 5.4).
 struct TagPlace {
     std::size_t channel = 0;
     std::size_t device = 0;
     std::uint32_t point = 0;
+    bool bit = false;
 };
 
 // The file's points by tag name, without a copy of every name: devices by
@@ -50,7 +53,8 @@ struct TagPlace {
 // as views into the compiled names (the memory of the worst tree, D-185).
 // A device name may hold dots (CS 2.1), so each dot of a tag name is tried
 // as the end of the device's. The points the framework added for identity
-// checks (`#identify.<n>`) are not tags.
+// checks (`#identify.<n>`) are not tags; a named bit is a tag of the
+// point that holds it.
 class TagPlaces {
 public:
     explicit TagPlaces(const CompiledConfig& out) : out_(&out) {
@@ -78,8 +82,10 @@ public:
             const auto found = std::ranges::lower_bound(
                 points, name, std::less<>{}, &Named::name);
             if (found != points.end() && found->name == name) {
-                return TagPlace{
-                    .channel = channel, .device = index, .point = found->point};
+                return TagPlace{.channel = channel,
+                                .device = index,
+                                .point = found->point,
+                                .bit = found->bit};
             }
         }
         return std::nullopt;
@@ -89,6 +95,7 @@ private:
     struct Named {
         std::string_view name;
         std::uint32_t point = 0;
+        bool bit = false;
     };
 
     const std::vector<Named>& points_of(std::size_t channel,
@@ -100,10 +107,14 @@ private:
                 out_->channels[channel].devices[device].points;
             entry->second.reserve(points.size());
             for (std::size_t point = 0; point < points.size(); ++point) {
+                const auto index = static_cast<std::uint32_t>(point);
                 if (points[point].rules.has_tag) {
                     entry->second.push_back(
-                        Named{.name = points[point].name,
-                              .point = static_cast<std::uint32_t>(point)});
+                        Named{.name = points[point].name, .point = index});
+                }
+                for (const BitRule& bit : points[point].rules.bits) {
+                    entry->second.push_back(
+                        Named{.name = bit.name, .point = index, .bit = true});
                 }
             }
             std::ranges::sort(entry->second, std::less<>{}, &Named::name);
@@ -116,6 +127,12 @@ private:
         devices_;
     std::map<std::pair<std::size_t, std::size_t>, std::vector<Named>> indexed_;
 };
+
+// `low` is not above `high`. A NaN bound is left to the check, which
+// refuses every value against it (fail closed).
+bool in_order(const TagValue& low, const TagValue& high) {
+    return compare_values(low, high) != ValueOrder::GREATER;
+}
 
 std::optional<OutputKind> kind_of(std::string_view word) {
     if (word == "single" || word == "latch") {
@@ -220,7 +237,8 @@ public:
                 return;
             }
             const CompiledPoint& point = device.points[output->point];
-            if (!target_writable(place.node, *output, point)) {
+            if (!target_writable(place.node, *output, point) ||
+                !lists_fit(place.node, *output)) {
                 continue;
             }
             output->raw_width = point.rules.raw_width;
@@ -241,10 +259,11 @@ private:
         }
         const std::string_view name = reader_->document().text(*target);
         const std::optional<TagPlace> found = tags_.find(name);
-        if (!found) {
+        if (!found || found->bit) {
             reader_->refuse(FRAMEWORK_REFUSAL_TARGET, *target,
                             "no point of this driver is named \"" +
                                 std::string(name) + "\"");
+            return std::nullopt;
         }
         return found;
     }
@@ -314,6 +333,54 @@ private:
         return true;
     }
 
+    // The lists of writes the output's kind needs (8.3, D-180), which the
+    // protocol's `configure` compiled: `value` for a setpoint; for a single
+    // `value`, or `on` (with `off` too, else the single is on-only); `on`
+    // and, unless on-only, `off` for a double and a step; `on` for a pulse
+    // and a trigger. An on-only output has no off value (CF-707).
+    bool lists_fit(conf::NodeId node, CompiledOutput& output) {
+        const bool has_value = output.value.size > 0;
+        const bool has_on = output.on.size > 0;
+        const bool has_off = output.off.size > 0;
+        std::string_view missing;
+        switch (output.kind) {
+            case OutputKind::SETPOINT:
+                missing = has_value ? "" : "value";
+                break;
+            case OutputKind::SINGLE:
+                if (!has_value && !has_on) {
+                    missing = "on";
+                } else if (has_on && !has_off) {
+                    output.on_only = true;  // an encoding of on alone
+                }
+                break;
+            case OutputKind::DOUBLE:
+            case OutputKind::STEP:
+                if (!has_on) {
+                    missing = "on";
+                } else if (!has_off && !output.on_only) {
+                    missing = "off";
+                }
+                break;
+            case OutputKind::PULSE:
+            case OutputKind::TRIGGER:
+                missing = has_on ? "" : "on";
+                break;
+        }
+        if (!missing.empty()) {
+            reader_->refuse(FRAMEWORK_REFUSAL_VALUE, node,
+                            "the protocol compiled no " + std::string(missing) +
+                                " writes for output " + output.name);
+            return false;
+        }
+        if (output.on_only && has_off) {
+            reader_->refuse(FRAMEWORK_REFUSAL_VALUE, node,
+                            "output " + output.name + " is on-only (CF-707)");
+            return false;
+        }
+        return true;
+    }
+
     // `limits` (CS 7.2): `min`, `max` and `ranges` in the target's type,
     // compared exactly (PR 193 M1); `rate`, which a `wo` target cannot
     // take (CF-724). `release` is the fail-safe slice's (8a-2c-2).
@@ -332,6 +399,11 @@ private:
         if (const std::optional<conf::NodeId> max =
                 reader_->child(*limits, "max")) {
             output.limits.max = reader_->value_at(*max, type);
+            if (output.limits.min && output.limits.max &&
+                !in_order(*output.limits.min, *output.limits.max)) {
+                reader_->refuse(FRAMEWORK_REFUSAL_VALUE, *max,
+                                "`max` is below `min`");
+            }
         }
         for (const conf::NodeId range : reader_->items(*limits, "ranges")) {
             const std::span<const conf::NodeId> ends =
@@ -345,7 +417,10 @@ private:
                 reader_->value_at(ends[0], type);
             const std::optional<TagValue> high =
                 reader_->value_at(ends[1], type);
-            if (low && high) {
+            if (low && high && !in_order(*low, *high)) {
+                reader_->refuse(FRAMEWORK_REFUSAL_VALUE, range,
+                                "a range's hi is below its lo");
+            } else if (low && high) {
                 output.limits.ranges.push_back(
                     ValueRange{.lo = *low, .hi = *high});
             }
@@ -409,7 +484,10 @@ private:
                 return;  // not all on one device of this channel: none
             }
             device = found->device;
-            output.feedback_points.at(count++) = found->point;
+            // Two bits of one word are one point to read back.
+            if (count == 0 || output.feedback_points.at(0) != found->point) {
+                output.feedback_points.at(count++) = found->point;
+            }
         }
         if (!device) {
             return;

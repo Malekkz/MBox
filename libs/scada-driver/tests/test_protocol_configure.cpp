@@ -311,8 +311,11 @@ private:
         return true;
     }
 
+    // The raw type of a register address: `type`, `uint16` when the
+    // address gives none (CS A.1).
     bool raw_type(NodeId address, TestPoint& binding, PointRules& rules) {
-        const std::string_view name = text(address, "type");
+        const std::string_view name =
+            child(address, "type") ? text(address, "type") : "uint16";
         if (name == "string") {
             return string_type(address, binding, rules);
         }

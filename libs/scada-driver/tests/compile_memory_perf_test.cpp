@@ -13,7 +13,9 @@
 // the driver does at start; the child reports VmPeak, VmHWM and VmData
 // from /proc/self/status. A peak above 480 MiB fails the run; the rest of
 // 512 MiB is the margin, and the room below 480 MiB is the budget of the
-// outputs (8a-2c) and the check mode.
+// outputs (8a-2c) and the check mode. A second child, under a data limit
+// above the driver's start budget, also builds the channel engines, as the
+// driver's start does, and is held to that budget (560 MiB).
 // A performance test, with release flags; not built under the sanitizers.
 
 #include "loopback.h"
@@ -80,6 +82,10 @@ constexpr std::int64_t PEAK_LIMIT_KIB = std::int64_t{480} << 10U;
 // at 560 MiB, about 15 % above. The check child's gate is CS 13.1's; no
 // limit binds a running driver, and #105 sizes the unit's from this.
 constexpr std::int64_t START_PEAK_LIMIT_KIB = std::int64_t{560} << 10U;
+// The start child's RLIMIT_DATA: above the start budget, so the budget is
+// what the test asserts and not what the kernel refuses, and bounded, so a
+// run that grows without end fails instead of taking the machine.
+constexpr std::size_t START_DATA_LIMIT = std::size_t{1024} << MIB_BITS;
 constexpr std::size_t HEX_ID_DIGITS = 64;
 constexpr std::size_t READ_BLOCK = 256;
 constexpr int DEVICE_UNIT_BASE = 1;
@@ -443,8 +449,8 @@ std::int64_t milliseconds_since(std::chrono::steady_clock::time_point start) {
 }
 
 // In the child: make the file with `make`, load it, free the text,
-// compile; measure.
-Measured load_and_compile(std::string (*make)()) {
+// compile, and with `build_engines` build the channel engines; measure.
+Measured load_and_compile(std::string (*make)(), bool build_engines) {
     Measured measured;
     try {
         std::string text = make();
@@ -489,6 +495,10 @@ Measured load_and_compile(std::string (*make)()) {
         measured.data_after_kib = status_kib("VmData");
         measured.peak_kib = status_kib("VmPeak");
         measured.hwm_kib = status_kib("VmHWM");
+        if (!build_engines) {
+            measured.done = 1;
+            return measured;
+        }
         // The driver's start builds one engine per channel from the
         // compiled file (8a-3); each builds its requests at once.
         test::SimBus bus;
@@ -527,9 +537,11 @@ std::string line_of(const Measured& measured) {
     return line;
 }
 
-// Runs the load and compile of the file `make` gives in a child under
-// RLIMIT_DATA `data_limit`.
-Measured measure_in_child(std::size_t data_limit, std::string (*make)()) {
+// Runs the load and compile of the file `make` gives, and with
+// `build_engines` the engines' build, in a child under RLIMIT_DATA
+// `data_limit`.
+Measured measure_in_child(std::size_t data_limit, std::string (*make)(),
+                          bool build_engines) {
     std::array<int, 2> pipe_ends{-1, -1};
     if (::pipe(pipe_ends.data()) != 0) {
         return {};
@@ -543,7 +555,7 @@ Measured measure_in_child(std::size_t data_limit, std::string (*make)()) {
             ::setrlimit(RLIMIT_DATA, &limit) != 0) {
             ::_exit(2);
         }
-        const std::string line = line_of(load_and_compile(make));
+        const std::string line = line_of(load_and_compile(make, build_engines));
         const ssize_t written = ::write(pipe_ends[1], line.data(), line.size());
         ::_exit(written == static_cast<ssize_t>(line.size()) ? 0 : 1);
     }
@@ -597,8 +609,18 @@ void report(const Measured& measured) {
               << measured.compile_ms << " ms\n";
 }
 
+// A driver's start with the engines built, in its own child: the peak
+// within the start budget (D-185).
+void expect_start_within_budget(std::string (*make)()) {
+    const Measured started = measure_in_child(START_DATA_LIMIT, make, true);
+    report(started);
+    ASSERT_EQ(started.done, 1) << "the load, compile and engines' build did "
+                                  "not finish";
+    EXPECT_LE(started.engine_peak_kib, START_PEAK_LIMIT_KIB);
+}
+
 TEST(CompileMemory, TheWorstValidTreeFitsTheCheckModesLimit) {
-    const Measured measured = measure_in_child(DATA_LIMIT, worst_file);
+    const Measured measured = measure_in_child(DATA_LIMIT, worst_file, false);
     report(measured);
     ASSERT_EQ(measured.done, 1) << "the load and compile did not finish "
                                    "under RLIMIT_DATA of 512 MiB";
@@ -617,14 +639,15 @@ TEST(CompileMemory, TheWorstValidTreeFitsTheCheckModesLimit) {
     EXPECT_EQ(measured.points,
               static_cast<std::int64_t>(points_at_the_node_limit()));
     EXPECT_LE(measured.peak_kib, PEAK_LIMIT_KIB);
-    EXPECT_LE(measured.engine_peak_kib, START_PEAK_LIMIT_KIB);
+    expect_start_within_budget(worst_file);
 }
 
 // The output-dense tree (the committee on the 8a-2c plan, Q5): outputs
 // take nodes and bytes of the same tree, so the most a valid file holds,
 // each on its own writable coil, is measured as the coil tree is.
 TEST(CompileMemory, TheOutputDenseTreeFitsTheCheckModesLimit) {
-    const Measured measured = measure_in_child(DATA_LIMIT, outputs_worst_file);
+    const Measured measured =
+        measure_in_child(DATA_LIMIT, outputs_worst_file, false);
     report(measured);
     ASSERT_EQ(measured.done, 1) << "the load and compile did not finish "
                                    "under RLIMIT_DATA of 512 MiB";
@@ -646,7 +669,7 @@ TEST(CompileMemory, TheOutputDenseTreeFitsTheCheckModesLimit) {
                     conf::MAX_EXPANDED_NODES ||
                 outputs_file(next).size() > conf::EXPANDED_MAX_BYTES - ROOM);
     EXPECT_LE(measured.peak_kib, PEAK_LIMIT_KIB);
-    EXPECT_LE(measured.engine_peak_kib, START_PEAK_LIMIT_KIB);
+    expect_start_within_budget(outputs_worst_file);
 }
 
 }  // namespace

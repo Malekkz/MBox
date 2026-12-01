@@ -253,8 +253,13 @@ longest group's period without a restart. When each rule is wrong:
   that the device's clock is synchronized. Each output of the file is
   placed on its target point before the protocol's `configure`, which
   compiles its lists of writes; after it, its limits (in the target's
-  type), feedback (read back only when on one device of the same channel)
-  and area authority are compiled. The outputs' fail-safe data comes with
+  type, `min` not above `max`), feedback (read back only when on one
+  device of the same channel; a bit tag reads back the word that holds
+  it) and area authority are compiled. An output whose kind lacks a list
+  of writes it needs is refused at compile: a setpoint's value, a
+  single's on, a double's or a step's on and off, a pulse's or a
+  trigger's on. A single with an `on` list and no `off` list is on-only,
+  and an on-only output with an `off` list is refused (CF-707). The outputs' fail-safe data comes with
   slice 8a-2c-2; until then the result is marked partial and the driver
   refuses to start on it. The driver calls it from slice 8a-3 on.
 - A `single` output without `on` and `off` encodings writes its state

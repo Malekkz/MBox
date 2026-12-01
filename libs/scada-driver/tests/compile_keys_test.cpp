@@ -531,6 +531,11 @@ TEST(CompileKeys, TheTestProtocolBindsEachAddress) {
          false, RawKind::FLOAT, 64},
         {"{ table: holding, register: 7, bit: 15 }", 3, 7, 1, true,
          RawKind::BOOL, 1},
+        // A register without `type` is `uint16` (CS A.1).
+        {"{ table: holding, register: 8 }", 3, 8, 1, false, RawKind::UNSIGNED,
+         16},
+        {"{ table: input, register: 9 }", 2, 9, 1, false, RawKind::UNSIGNED,
+         16},
         {"{ write: { on: { table: holding, register: 60, value: 1 }, off: { "
          "table: holding, register: 61, value: 1 } } }",
          3, 60, 1, false, RawKind::UNSIGNED, 16},
@@ -567,6 +572,7 @@ TEST(CompileKeys, TheTestProtocolRefusesWhatItCannotBind) {
              "{ table: holding, register: 65536, type: uint16 }",
              "{ table: holding, register: 1, bit: 16 }",
              "{ table: holding, register: 1, type: uint8 }",
+             "{ table: holding, register: 1, type: { name: uint16 } }",
              // `bool` is a coil's or a discrete input's, not a register's
              "{ table: holding, register: 1, type: bool }",
              "{ table: holding, register: 1, type: string }",

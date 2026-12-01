@@ -43,6 +43,19 @@ constexpr const char* POINTS =
     "          - { name: count, access: rw, storage: volatile, address: "
     "{ table: holding, register: 4, type: uint64 } }\n";
 
+// Write-only points whose addresses carry encodings (CS A.5): `cb` an
+// `on` and an `off`, `reset` a fixed `value`, `mode` `values` for both
+// states.
+constexpr const char* ENCODED =
+    "          - { name: cb, access: wo, storage: volatile, address: "
+    "{ write: { on: { table: holding, register: 10, value: 0xFF00 }, "
+    "off: { table: holding, register: 11, value: 0xFF00 } } } }\n"
+    "          - { name: reset, access: wo, storage: volatile, address: "
+    "{ table: coil, register: 12, write: { value: 1 } } }\n"
+    "          - { name: mode, access: wo, storage: volatile, address: "
+    "{ table: coil, register: 13, write: { values: { true: 0, false: "
+    "1 } } } }\n";
+
 // The fixture with `outputs`, each a line of the outputs list.
 std::string with_outputs(const std::string& outputs,
                          const std::string& points = POINTS) {
@@ -91,12 +104,13 @@ TEST(CompileOutputs, EachKindAndItsOnOnlyDefault) {
     for (const Case& each :
          {Case{"single", "d1.run", OutputKind::SINGLE, false},
           Case{"latch", "d1.run", OutputKind::SINGLE, false},
-          Case{"trigger", "d1.run", OutputKind::TRIGGER, true},
-          Case{"pulse", "d1.run", OutputKind::PULSE, true},
+          Case{"trigger", "d1.reset", OutputKind::TRIGGER, true},
+          Case{"pulse", "d1.reset", OutputKind::PULSE, true},
           Case{"setpoint", "d1.speed", OutputKind::SETPOINT, false}}) {
         const Compiled compiled = compile_yaml(with_outputs(
             "  - { name: o, area: a, kind: " + each.kind +
-            ", target: " + each.target + ", no_feedback: true }\n"));
+                ", target: " + each.target + ", no_feedback: true }\n",
+            std::string(POINTS) + ENCODED));
         ASSERT_TRUE(compiled.status.ok()) << each.kind << "\n"
                                           << joined(compiled.errors);
         const CompiledOutput& output = device_of(compiled).outputs.at(0);
@@ -325,16 +339,7 @@ TEST(CompileOutputs, TheProtocolCompilesTheListsOfWrites) {
         "no_feedback: true }\n"
         "  - { name: e, area: a, kind: single, target: d1.mode, no_feedback: "
         "true }\n",
-        std::string(POINTS) +
-            "          - { name: cb, access: wo, storage: volatile, address: "
-            "{ write: { on: { table: holding, register: 10, value: 0xFF00 }, "
-            "off: { table: holding, register: 11, value: 0xFF00 } } } }\n"
-            "          - { name: reset, access: wo, storage: volatile, "
-            "address: "
-            "{ table: coil, register: 12, write: { value: 1 } } }\n"
-            "          - { name: mode, access: wo, storage: volatile, address: "
-            "{ table: coil, register: 13, write: { values: { true: 0, false: "
-            "1 } } } }\n"));
+        std::string(POINTS) + ENCODED));
     ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
     const std::vector<CompiledOutput>& outputs = device_of(compiled).outputs;
     ASSERT_EQ(outputs.size(), 5U);
@@ -351,6 +356,152 @@ TEST(CompileOutputs, TheProtocolCompilesTheListsOfWrites) {
     EXPECT_EQ(outputs[3].on.steps[0].pattern, 1U);
     EXPECT_EQ(outputs[4].on.steps[0].pattern, 0U);
     EXPECT_EQ(outputs[4].off.steps[0].pattern, 1U);
+}
+
+// A single whose encodings give only its on state is on-only: its off is
+// refused at check 4 (CS 7.2, A.5).
+TEST(CompileOutputs, ASingleEncodedForOnAloneIsOnOnly) {
+    const Compiled compiled = compile_yaml(with_outputs(
+        "  - { name: a, area: a, kind: single, target: d1.opener, "
+        "no_feedback: true }\n"
+        "  - { name: b, area: a, kind: single, target: d1.starter, "
+        "no_feedback: true }\n"
+        "  - { name: c, area: a, kind: single, target: d1.mode, "
+        "no_feedback: true }\n",
+        std::string(POINTS) + ENCODED +
+            "          - { name: opener, access: wo, storage: volatile, "
+            "address: { table: coil, register: 20, write: { on: { table: "
+            "holding, register: 20, value: 1 } } } }\n"
+            "          - { name: starter, access: wo, storage: volatile, "
+            "address: { table: coil, register: 21, write: { values: { true: "
+            "1 } } } }\n"));
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    const std::vector<CompiledOutput>& outputs = device_of(compiled).outputs;
+    ASSERT_EQ(outputs.size(), 3U);
+    EXPECT_TRUE(outputs[0].on_only);
+    EXPECT_TRUE(outputs[1].on_only);
+    EXPECT_FALSE(outputs[2].on_only);  // both states encoded
+}
+
+// A list of writes the output's kind needs, which the protocol left empty,
+// is refused at compile, not at the first command.
+TEST(CompileOutputs, AKindWithoutTheWritesItNeedsIsRefused) {
+    const std::string points =
+        std::string(POINTS) + ENCODED +
+        "          - { name: closer, access: wo, storage: volatile, address: "
+        "{ table: coil, register: 20, write: { values: { false: 1 } } } }\n"
+        "          - { name: word, access: rw, storage: volatile, address: "
+        "{ table: holding, register: 21, type: uint16 } }\n"
+        "          - { name: flag, access: rw, storage: volatile, address: "
+        "{ table: holding, register: 22, bit: 3 } }\n"
+        "          - { name: half, access: wo, storage: volatile, "
+        "address: { write: { on: { table: holding, register: 23, value: 1 } "
+        "} } }\n";
+    struct Case {
+        std::string outputs;
+        std::string text;
+    };
+    for (const Case& each : {
+             // Only an `off` list: nothing for on.
+             Case{"  - { name: o, area: a, kind: single, target: d1.closer, "
+                  "no_feedback: true }\n",
+                  "no on writes"},
+             // A bit of a register, written alone, has no list (8.4).
+             Case{"  - { name: o, area: a, kind: single, target: d1.flag, "
+                  "no_feedback: true }\n",
+                  "no on writes"},
+             Case{"  - { name: o, area: a, kind: setpoint, target: d1.flag, "
+                  "no_feedback: true }\n",
+                  "no value writes"},
+             Case{"  - { name: o, area: a, kind: pulse, target: d1.run, "
+                  "no_feedback: true }\n",
+                  "no on writes"},
+             Case{"  - { name: o, area: a, kind: trigger, target: d1.run, "
+                  "no_feedback: true }\n",
+                  "no on writes"},
+             Case{"  - { name: o, area: a, kind: double, target: d1.half, "
+                  "no_feedback: true }\n",
+                  "no off writes"},
+         }) {
+        const Compiled compiled =
+            compile_yaml(with_outputs(each.outputs, points));
+        EXPECT_TRUE(refused_with(compiled, "CF-641", each.text))
+            << each.outputs << joined(compiled.errors);
+    }
+    // An on-only double needs no off.
+    const Compiled on_only = compile_yaml(with_outputs(
+        "  - { name: o, area: a, kind: double, on_only: true, target: "
+        "d1.half, no_feedback: true }\n",
+        points));
+    EXPECT_TRUE(on_only.status.ok()) << joined(on_only.errors);
+}
+
+// An on-only output has no off value (CF-707): given, or a pulse's and a
+// trigger's by default.
+TEST(CompileOutputs, AnOnOnlyOutputWithAnOffValueIsRefused) {
+    for (const std::string& output : {
+             std::string("  - { name: o, area: a, kind: single, on_only: "
+                         "true, target: d1.mode, no_feedback: true }\n"),
+             std::string("  - { name: o, area: a, kind: pulse, target: "
+                         "d1.mode, no_feedback: true }\n"),
+         }) {
+        const Compiled compiled =
+            compile_yaml(with_outputs(output, std::string(POINTS) + ENCODED));
+        EXPECT_TRUE(refused_with(compiled, "CF-641", "CF-707"))
+            << output << joined(compiled.errors);
+    }
+}
+
+// `min` above `max`, and a range whose `hi` is below its `lo`, are refused;
+// equal bounds are not.
+TEST(CompileOutputs, BoundsOutOfOrderAreRefused) {
+    EXPECT_TRUE(refused_with(
+        compile_yaml(with_outputs(
+            "  - { name: o, area: a, kind: setpoint, target: d1.speed, "
+            "no_feedback: true, limits: { min: 10, max: 9.9 } }\n")),
+        "CF-641", "below `min`"));
+    EXPECT_TRUE(refused_with(
+        compile_yaml(with_outputs(
+            "  - { name: o, area: a, kind: setpoint, target: d1.speed, "
+            "no_feedback: true, limits: { ranges: [[0, 1], [5, 4]] } }\n")),
+        "CF-641", "below its lo"));
+    const Compiled equal = compile_yaml(with_outputs(
+        "  - { name: o, area: a, kind: setpoint, target: d1.count, "
+        "no_feedback: true, limits: { min: 18446744073709551615, max: "
+        "18446744073709551615, ranges: [[3, 3]] } }\n"));
+    EXPECT_TRUE(equal.status.ok()) << joined(equal.errors);
+}
+
+// Feedback named by bit tags reads back the word that holds them (CS 5.4),
+// once; a bit tag is no target.
+TEST(CompileOutputs, FeedbackOnBitTagsReadsBackTheirWord) {
+    const std::string points =
+        std::string(POINTS) +
+        "          - { name: status, address: { table: holding, register: "
+        "30, type: uint16 }, bits: { 0: closed, 1: open } }\n"
+        "          - { name: other, tag: false, address: { table: holding, "
+        "register: 31, type: uint16 }, bits: { 2: tripped } }\n";
+    const Compiled compiled = compile_yaml(with_outputs(
+        "  - { name: a, area: a, kind: single, target: d1.run, feedback: { "
+        "on: d1.closed, off: d1.open } }\n"
+        "  - { name: b, area: a, kind: setpoint, target: d1.count, feedback: "
+        "d1.tripped }\n",
+        points));
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    const std::vector<CompiledOutput>& outputs = device_of(compiled).outputs;
+    ASSERT_EQ(outputs.size(), 2U);
+    EXPECT_EQ(outputs[0].feedback_count, 1U);
+    EXPECT_EQ(outputs[0].feedback_points[0], 4U);
+    EXPECT_FALSE(outputs[0].feedback_device.has_value());
+    EXPECT_EQ(outputs[1].feedback_count, 1U);
+    EXPECT_EQ(outputs[1].feedback_points[0], 5U);
+
+    EXPECT_TRUE(refused_with(
+        compile_yaml(with_outputs(
+            "  - { name: o, area: a, kind: single, target: d1.closed, "
+            "no_feedback: true }\n",
+            points)),
+        "CF-644", "d1.closed"));
 }
 
 // The area authority comes from the `authority` table (CS 13.3), which
