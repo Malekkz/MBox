@@ -12,6 +12,7 @@
 #include "scada/driver/tag_value.h"
 #include "scada/tag/types.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -43,31 +44,78 @@ struct TagPlace {
     std::size_t device = 0;
     std::uint32_t point = 0;
 };
-using TagPlaces = std::map<std::string, TagPlace, std::less<>>;
 
-// The file's points by tag name; the points the framework added for
-// identity checks (`#identify.<n>`) are not tags.
-TagPlaces tag_places(const CompiledConfig& out) {
-    TagPlaces places;
-    for (std::size_t channel = 0; channel < out.channels.size(); ++channel) {
-        const std::vector<CompiledDevice>& devices =
-            out.channels[channel].devices;
-        for (std::size_t device = 0; device < devices.size(); ++device) {
-            const std::vector<CompiledPoint>& points = devices[device].points;
-            for (std::size_t point = 0; point < points.size(); ++point) {
-                if (!points[point].rules.has_tag) {
-                    continue;
-                }
-                places.emplace(
-                    devices[device].name + "." + points[point].name,
-                    TagPlace{.channel = channel,
-                             .device = device,
-                             .point = static_cast<std::uint32_t>(point)});
+// The file's points by tag name, without a copy of every name: devices by
+// name, and the points of a device sorted by name once one is asked for,
+// as views into the compiled names (the memory of the worst tree, D-185).
+// A device name may hold dots (CS 2.1), so each dot of a tag name is tried
+// as the end of the device's. The points the framework added for identity
+// checks (`#identify.<n>`) are not tags.
+class TagPlaces {
+public:
+    explicit TagPlaces(const CompiledConfig& out) : out_(&out) {
+        for (std::size_t channel = 0; channel < out.channels.size();
+             ++channel) {
+            const std::vector<CompiledDevice>& devices =
+                out.channels[channel].devices;
+            for (std::size_t device = 0; device < devices.size(); ++device) {
+                devices_.emplace(devices[device].name,
+                                 std::pair{channel, device});
             }
         }
     }
-    return places;
-}
+
+    std::optional<TagPlace> find(std::string_view tag) {
+        for (std::size_t dot = tag.find('.'); dot != std::string_view::npos;
+             dot = tag.find('.', dot + 1)) {
+            const auto device = devices_.find(tag.substr(0, dot));
+            if (device == devices_.end()) {
+                continue;
+            }
+            const auto [channel, index] = device->second;
+            const std::vector<Named>& points = points_of(channel, index);
+            const std::string_view name = tag.substr(dot + 1);
+            const auto found = std::ranges::lower_bound(
+                points, name, std::less<>{}, &Named::name);
+            if (found != points.end() && found->name == name) {
+                return TagPlace{
+                    .channel = channel, .device = index, .point = found->point};
+            }
+        }
+        return std::nullopt;
+    }
+
+private:
+    struct Named {
+        std::string_view name;
+        std::uint32_t point = 0;
+    };
+
+    const std::vector<Named>& points_of(std::size_t channel,
+                                        std::size_t device) {
+        const auto [entry, made] =
+            indexed_.try_emplace(std::pair{channel, device});
+        if (made) {
+            const std::vector<CompiledPoint>& points =
+                out_->channels[channel].devices[device].points;
+            entry->second.reserve(points.size());
+            for (std::size_t point = 0; point < points.size(); ++point) {
+                if (points[point].rules.has_tag) {
+                    entry->second.push_back(
+                        Named{.name = points[point].name,
+                              .point = static_cast<std::uint32_t>(point)});
+                }
+            }
+            std::ranges::sort(entry->second, std::less<>{}, &Named::name);
+        }
+        return entry->second;
+    }
+
+    const CompiledConfig* out_;
+    std::map<std::string_view, std::pair<std::size_t, std::size_t>, std::less<>>
+        devices_;
+    std::map<std::pair<std::size_t, std::size_t>, std::vector<Named>> indexed_;
+};
 
 std::optional<OutputKind> kind_of(std::string_view word) {
     if (word == "single" || word == "latch") {
@@ -112,7 +160,7 @@ bool target_type_fits(OutputKind kind, tag::TagType type) {
 class OutputCompiler {
 public:
     OutputCompiler(Reader& reader, CompiledConfig& out)
-        : reader_(&reader), out_(&out), tags_(tag_places(out)) {}
+        : reader_(&reader), out_(&out), tags_(out) {}
 
     std::vector<OutputPlace> place(conf::NodeId root) {
         std::vector<OutputPlace> places;
@@ -192,14 +240,13 @@ private:
             return std::nullopt;
         }
         const std::string_view name = reader_->document().text(*target);
-        const auto found = tags_.find(name);
-        if (found == tags_.end()) {
+        const std::optional<TagPlace> found = tags_.find(name);
+        if (!found) {
             reader_->refuse(FRAMEWORK_REFUSAL_TARGET, *target,
                             "no point of this driver is named \"" +
                                 std::string(name) + "\"");
-            return std::nullopt;
         }
-        return found->second;
+        return found;
     }
 
     std::optional<OutputKind> kind_at(conf::NodeId node) {
@@ -353,16 +400,16 @@ private:
         std::optional<std::size_t> device;
         std::uint8_t count = 0;
         for (const conf::NodeId tag : tags) {
-            const auto found = reader_->document().kind(tag) == NodeKind::SCALAR
-                                   ? tags_.find(reader_->document().text(tag))
-                                   : tags_.end();
-            if (found == tags_.end() ||
-                found->second.channel != place.channel ||
-                (device && *device != found->second.device)) {
+            const std::optional<TagPlace> found =
+                reader_->document().kind(tag) == NodeKind::SCALAR
+                    ? tags_.find(reader_->document().text(tag))
+                    : std::nullopt;
+            if (!found || found->channel != place.channel ||
+                (device && *device != found->device)) {
                 return;  // not all on one device of this channel: none
             }
-            device = found->second.device;
-            output.feedback_points.at(count++) = found->second.point;
+            device = found->device;
+            output.feedback_points.at(count++) = found->point;
         }
         if (!device) {
             return;

@@ -60,6 +60,11 @@ constexpr std::size_t ROOM = 2048;
 constexpr std::size_t POINT_NODES = 9;
 constexpr std::size_t DEVICE_NODES = 7;
 constexpr std::size_t FILE_NODES = 17;
+// The output-dense file: its own nodes (the `outputs` key and list too),
+// and a writable coil (13) with its output (15) per pair.
+constexpr std::size_t OUTPUTS_FILE_NODES = FILE_NODES + 2;
+constexpr std::size_t PAIR_NODES = 28;
+constexpr std::size_t OUTPUT_KEYS = 7;
 // A device name `d<n>` and a point name `p<n>_<padding>` within the 127
 // bytes of a tag name `d<n>.p<n>_...` (CS 1.3).
 constexpr std::size_t MAX_POINT_NAME = conf::MAX_TAG_NAME - 3;
@@ -232,6 +237,26 @@ Root root_of(std::size_t points, std::size_t pad) {
     return root;
 }
 
+// The expanded file of `root`, with `fail_safe` and `authority` the
+// tables of its outputs (CS 13.3; D-192).
+std::string file_of(Root& root, const std::string& fail_safe,
+                    const std::string& authority) {
+    std::string file =
+        R"({"format":"scada-expanded","format_version":"1",)"
+        R"("writer":"test","process":"drv-modbus","config_id":")" +
+        std::string(HEX_ID_DIGITS, 'a') +
+        R"(","config_hash":null,"secrets":[],"counts":[)" + root.counts() +
+        R"(],"files":["drivers/modbus/a.yaml"],"instances":[],)"
+        R"("fail_safe":[)" +
+        fail_safe + R"(],"authority":[)" + authority +
+        R"(],"sources":[],)"
+        R"("process_settings":{"generation_change_limit":"5s",)"
+        R"("control_attach_grace":"60s","cpus":[]},"root":)";
+    file += root.text();
+    file += "}\n";
+    return file;
+}
+
 // The worst valid file for `drv-modbus`: the most coil points the node
 // limit allows, their names padded so that the file reaches 64 MiB.
 std::string worst_file() {
@@ -241,24 +266,153 @@ std::string worst_file() {
     const std::size_t spare = conf::EXPANDED_MAX_BYTES - ROOM - plain;
     const std::size_t pad = spare / points > 1 ? spare / points - 1 : 0;
     Root root = root_of(points, pad);
-    std::string file =
-        R"({"format":"scada-expanded","format_version":"1",)"
-        R"("writer":"test","process":"drv-modbus","config_id":")" +
-        std::string(HEX_ID_DIGITS, 'a') +
-        R"(","config_hash":null,"secrets":[],"counts":[)" + root.counts() +
-        R"(],"files":["drivers/modbus/a.yaml"],"instances":[],)"
-        R"("fail_safe":[],"authority":[],"sources":[],)"
-        R"("process_settings":{"generation_change_limit":"5s",)"
-        R"("control_attach_grace":"60s","cpus":[]},"root":)";
-    file += root.text();
-    file += "}\n";
-    return file;
+    return file_of(root, "", "");
+}
+
+// One writable coil, `{ name, access: rw, storage: volatile, address:
+// { table: coil, register } }`: 13 nodes, the smallest target.
+void target(Root& root, std::size_t index) {
+    root.begin_map(4);
+    root.key("name");
+    root.scalar('s', "p" + std::to_string(index));
+    root.key("access");
+    root.scalar('s', "rw");
+    root.key("storage");
+    root.scalar('s', "volatile");
+    root.key("address");
+    root.begin_map(2);
+    root.key("table");
+    root.scalar('s', "coil");
+    root.key("register");
+    root.scalar('i', std::to_string(index));
+    root.end();
+    root.end();
+}
+
+// One output on `device`'s coil `index`: `{ name, area, kind: single,
+// target, no_feedback: true, interlocks: [], safe_state: hold }`, 15
+// nodes, the smallest valid output (CS 7.2: `interlocks` and `safe_state`
+// are required for a single).
+void output(Root& root, std::size_t device, std::size_t index,
+            std::size_t number) {
+    root.begin_map(OUTPUT_KEYS);
+    root.key("name");
+    root.scalar('s', "o" + std::to_string(number));
+    root.key("area");
+    root.scalar('s', "a");
+    root.key("kind");
+    root.scalar('s', "single");
+    root.key("target");
+    root.scalar('s',
+                "d" + std::to_string(device) + ".p" + std::to_string(index));
+    root.key("no_feedback");
+    root.scalar('b', "true");
+    root.key("interlocks");
+    root.begin_sequence();
+    root.end();
+    root.key("safe_state");
+    root.scalar('s', "hold");
+    root.end();
+}
+
+// The file of `pairs` coil targets, each with its output, in devices of
+// 65,536, and the outputs' fail-safe and authority tables.
+std::string outputs_file(std::size_t pairs) {
+    Root root;
+    root.text().reserve(conf::EXPANDED_MAX_BYTES);
+    root.begin_map(2);
+    root.key("channels");
+    root.begin_sequence();
+    root.add_items(1);
+    root.begin_map(4);
+    root.key("protocol");
+    root.scalar('s', "modbus");
+    root.key("file");
+    root.scalar('s', "drivers/modbus/a.yaml");
+    root.key("channel");
+    root.begin_map(2);
+    root.key("name");
+    root.scalar('s', "c1");
+    root.key("type");
+    root.scalar('s', "tcp");
+    root.end();
+    root.key("devices");
+    root.begin_sequence();
+    std::size_t devices = 0;
+    for (std::size_t first = 0; first < pairs; first += POINTS_PER_DEVICE) {
+        const std::size_t count = std::min(POINTS_PER_DEVICE, pairs - first);
+        root.begin_map(3);
+        root.key("name");
+        root.scalar('s', "d" + std::to_string(devices));
+        root.key("unit_id");
+        root.scalar('i', std::to_string(DEVICE_UNIT_BASE + devices));
+        root.key("points");
+        root.begin_sequence();
+        for (std::size_t index = 0; index < count; ++index) {
+            target(root, index);
+        }
+        root.add_items(count);
+        root.end();
+        root.end();
+        ++devices;
+    }
+    root.add_items(devices);
+    root.end();
+    root.end();
+    root.end();
+    root.key("outputs");
+    root.begin_sequence();
+    std::string fail_safe;
+    std::string authority;
+    for (std::size_t number = 0; number < pairs; ++number) {
+        output(root, number / POINTS_PER_DEVICE, number % POINTS_PER_DEVICE,
+               number);
+        const std::string name = "o" + std::to_string(number);
+        fail_safe += (number == 0 ? "" : ",");
+        fail_safe += R"([")" + name + R"(","hold","hold","","hold","5s","3"])";
+        authority += (number == 0 ? "" : ",");
+        authority += R"({"output":")" + name +
+                     R"(","area":"a","local_blocks_auto":"false",)"
+                     R"("panel_input":"","panel_active":"","at":"0:1.1"})";
+    }
+    root.add_items(pairs);
+    root.end();
+    root.end();
+    return file_of(root, fail_safe, authority);
+}
+
+// The most pairs a valid file holds: within the node limit (28 nodes a
+// pair), the outputs' limit and the file's 64 MiB, whichever binds first.
+std::size_t pairs_at_the_limits() {
+    std::size_t low = 0;
+    std::size_t high = std::min(conf::EXPANDED_MAX_OUTPUTS,
+                                conf::MAX_EXPANDED_NODES / PAIR_NODES);
+    while (low < high) {
+        const std::size_t middle = low + (high - low + 1) / 2;
+        const std::size_t devices =
+            (middle + POINTS_PER_DEVICE - 1) / POINTS_PER_DEVICE;
+        const bool fits =
+            OUTPUTS_FILE_NODES + devices * DEVICE_NODES + middle * PAIR_NODES <=
+                conf::MAX_EXPANDED_NODES &&
+            outputs_file(middle).size() <= conf::EXPANDED_MAX_BYTES - ROOM;
+        if (fits) {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    return low;
+}
+
+std::string outputs_worst_file() {
+    return outputs_file(pairs_at_the_limits());
 }
 
 struct Measured {
     std::int64_t bytes = -1;
     std::int64_t nodes = -1;
     std::int64_t points = -1;
+    std::int64_t outputs = -1;
     std::int64_t data_after_load_kib = -1;
     std::int64_t data_after_kib = -1;
     std::int64_t peak_kib = -1;
@@ -276,11 +430,12 @@ std::int64_t milliseconds_since(std::chrono::steady_clock::time_point start) {
         .count();
 }
 
-// In the child: make, load, free the text, compile; measure.
-Measured load_and_compile() {
+// In the child: make the file with `make`, load it, free the text,
+// compile; measure.
+Measured load_and_compile(std::string (*make)()) {
     Measured measured;
     try {
-        std::string text = worst_file();
+        std::string text = make();
         measured.bytes = static_cast<std::int64_t>(text.size());
         auto start = std::chrono::steady_clock::now();
         Result<conf::ExpandedConfig> loaded =
@@ -310,12 +465,15 @@ Measured load_and_compile() {
             return measured;
         }
         std::size_t points = 0;
+        std::size_t outputs = 0;
         for (const CompiledChannel& channel : compiled.channels) {
             for (const CompiledDevice& device : channel.devices) {
                 points += device.points.size();
+                outputs += device.outputs.size();
             }
         }
         measured.points = static_cast<std::int64_t>(points);
+        measured.outputs = static_cast<std::int64_t>(outputs);
         measured.data_after_kib = status_kib("VmData");
         measured.peak_kib = status_kib("VmPeak");
         measured.hwm_kib = status_kib("VmHWM");
@@ -329,7 +487,7 @@ Measured load_and_compile() {
 std::string line_of(const Measured& measured) {
     std::string line;
     for (const std::int64_t value :
-         {measured.bytes, measured.nodes, measured.points,
+         {measured.bytes, measured.nodes, measured.points, measured.outputs,
           measured.data_after_load_kib, measured.data_after_kib,
           measured.peak_kib, measured.hwm_kib, measured.load_ms,
           measured.compile_ms, measured.done}) {
@@ -339,8 +497,9 @@ std::string line_of(const Measured& measured) {
     return line;
 }
 
-// Runs the load and compile in a child under RLIMIT_DATA `data_limit`.
-Measured measure_in_child(std::size_t data_limit) {
+// Runs the load and compile of the file `make` gives in a child under
+// RLIMIT_DATA `data_limit`.
+Measured measure_in_child(std::size_t data_limit, std::string (*make)()) {
     std::array<int, 2> pipe_ends{-1, -1};
     if (::pipe(pipe_ends.data()) != 0) {
         return {};
@@ -354,7 +513,7 @@ Measured measure_in_child(std::size_t data_limit) {
             ::setrlimit(RLIMIT_DATA, &limit) != 0) {
             ::_exit(2);
         }
-        const std::string line = line_of(load_and_compile());
+        const std::string line = line_of(load_and_compile(make));
         const ssize_t written = ::write(pipe_ends[1], line.data(), line.size());
         ::_exit(written == static_cast<ssize_t>(line.size()) ? 0 : 1);
     }
@@ -375,9 +534,9 @@ Measured measure_in_child(std::size_t data_limit) {
     Measured measured;
     std::istringstream values(out);
     values >> measured.bytes >> measured.nodes >> measured.points >>
-        measured.data_after_load_kib >> measured.data_after_kib >>
-        measured.peak_kib >> measured.hwm_kib >> measured.load_ms >>
-        measured.compile_ms >> measured.done;
+        measured.outputs >> measured.data_after_load_kib >>
+        measured.data_after_kib >> measured.peak_kib >> measured.hwm_kib >>
+        measured.load_ms >> measured.compile_ms >> measured.done;
     return measured;
 }
 
@@ -386,6 +545,7 @@ void report(const Measured& measured) {
          {std::pair<const char*, std::int64_t>{"bytes", measured.bytes},
           {"nodes", measured.nodes},
           {"points", measured.points},
+          {"outputs", measured.outputs},
           {"vm_data_after_load_kib", measured.data_after_load_kib},
           {"vm_data_after_kib", measured.data_after_kib},
           {"vm_peak_kib", measured.peak_kib},
@@ -395,7 +555,8 @@ void report(const Measured& measured) {
         ::testing::Test::RecordProperty(name, std::to_string(value));
     }
     std::cout << "bytes " << measured.bytes << ", nodes " << measured.nodes
-              << ", points " << measured.points << ", VmData after load "
+              << ", points " << measured.points << ", outputs "
+              << measured.outputs << ", VmData after load "
               << measured.data_after_load_kib << " KiB, after compile "
               << measured.data_after_kib << " KiB, VmPeak " << measured.peak_kib
               << " KiB, VmHWM " << measured.hwm_kib << " KiB, load "
@@ -404,7 +565,7 @@ void report(const Measured& measured) {
 }
 
 TEST(CompileMemory, TheWorstValidTreeFitsTheCheckModesLimit) {
-    const Measured measured = measure_in_child(DATA_LIMIT);
+    const Measured measured = measure_in_child(DATA_LIMIT, worst_file);
     report(measured);
     ASSERT_EQ(measured.done, 1) << "the load and compile did not finish "
                                    "under RLIMIT_DATA of 512 MiB";
@@ -422,6 +583,34 @@ TEST(CompileMemory, TheWorstValidTreeFitsTheCheckModesLimit) {
                                         (std::size_t{1} << MIB_BITS)));
     EXPECT_EQ(measured.points,
               static_cast<std::int64_t>(points_at_the_node_limit()));
+    EXPECT_LE(measured.peak_kib, PEAK_LIMIT_KIB);
+}
+
+// The output-dense tree (the committee on the 8a-2c plan, Q5): outputs
+// take nodes and bytes of the same tree, so the most a valid file holds,
+// each on its own writable coil, is measured as the coil tree is.
+TEST(CompileMemory, TheOutputDenseTreeFitsTheCheckModesLimit) {
+    const Measured measured = measure_in_child(DATA_LIMIT, outputs_worst_file);
+    report(measured);
+    ASSERT_EQ(measured.done, 1) << "the load and compile did not finish "
+                                   "under RLIMIT_DATA of 512 MiB";
+    const auto pairs = static_cast<std::int64_t>(pairs_at_the_limits());
+    EXPECT_EQ(measured.outputs, pairs);
+    EXPECT_EQ(measured.points, pairs);
+    EXPECT_LE(measured.nodes,
+              static_cast<std::int64_t>(conf::MAX_EXPANDED_NODES));
+    EXPECT_LE(measured.bytes,
+              static_cast<std::int64_t>(conf::EXPANDED_MAX_BYTES));
+    // At a limit: one more pair passes the nodes, the bytes or the
+    // outputs' count.
+    const auto next = static_cast<std::size_t>(pairs) + 1;
+    const std::size_t devices =
+        (next + POINTS_PER_DEVICE - 1) / POINTS_PER_DEVICE;
+    EXPECT_TRUE(next > conf::EXPANDED_MAX_OUTPUTS ||
+                OUTPUTS_FILE_NODES + devices * DEVICE_NODES +
+                        next * PAIR_NODES >
+                    conf::MAX_EXPANDED_NODES ||
+                outputs_file(next).size() > conf::EXPANDED_MAX_BYTES - ROOM);
     EXPECT_LE(measured.peak_kib, PEAK_LIMIT_KIB);
 }
 
