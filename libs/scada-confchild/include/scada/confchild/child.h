@@ -81,12 +81,16 @@ private:
 [[nodiscard]] Result<HostLock> take_host_lock(const std::string& path,
                                               std::chrono::milliseconds wait);
 
-// The host lock of a test build (13.1, "A test build"): a file of the
-// caller's own in the system's temporary directory,
-// `scada-check-test-<euid>.lock`, shared by every test build of that user,
-// so that its children too run one at a time. Never HOST_LOCK_FILE, which
-// is root's.
-[[nodiscard]] std::string test_build_lock_file();
+// The host lock of a test build (13.1, "A test build"), never
+// HOST_LOCK_FILE, which is root's: `scada-check-test.lock` in a directory
+// only the caller may write, so that no other user can make or hold it
+// first, shared by every test build of that user so that its children too
+// run one at a time. The directory is $XDG_RUNTIME_DIR if it is set, an
+// absolute path, and a directory of the caller's without group or other
+// write; else `scada-check-<euid>` in the system's temporary directory,
+// made 0700 if missing. FAILED_PRECONDITION if that directory exists and is
+// not the caller's, mode 0700, or is a link; IO_ERROR if it cannot be made.
+[[nodiscard]] Result<std::string> test_build_lock_file();
 
 // The resource limits of a child, each set with its soft limit equal to its
 // hard limit, and RLIMIT_CORE 0 always (13.1 step 2).

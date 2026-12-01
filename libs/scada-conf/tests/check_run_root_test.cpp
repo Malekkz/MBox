@@ -6,6 +6,7 @@
 
 #include "expand_cases.h"
 #include "scada/common/result.h"
+#include "scada/common/status.h"
 #include "scada/conf/check_output.h"
 #include "scada/conf/check_run.h"
 #include "scada/conf/diagnostic.h"
@@ -122,6 +123,7 @@ protected:
     }
 
     [[nodiscard]] fs::path check_dir() const { return base_ / "check"; }
+    [[nodiscard]] const fs::path& base() const { return base_; }
     // In a directory `create` makes, as it makes `/run/scada`.
     [[nodiscard]] fs::path lock_file() const {
         return base_ / "run" / "check.lock";
@@ -175,6 +177,33 @@ TEST_F(CheckRunRoot, TheDirectoryOfTheHostLockIsMade) {
               S_IRWXU | S_IRGRP | S_IXGRP | S_IROTH | S_IXOTH);
     ASSERT_EQ(::stat(lock_file().c_str(), &status), 0);
     EXPECT_EQ(status.st_mode & ALLPERMS, S_IRUSR | S_IWUSR);
+}
+
+// An existing directory of the host lock must be root's alone: one that
+// another user may write, or of another owner, is refused before any check
+// (the systems re-check of #240).
+TEST_F(CheckRunRoot, ALockDirectoryOthersMayWriteIsRefused) {
+    const fs::path dir = lock_file().parent_path();
+    fs::create_directories(dir);
+    const Directory directory(
+        confchild::ChildUser{.uid = NOBODY_UID, .gid = NOBODY_GID});
+    const auto refused = [&] {
+        return ProcessCheckRunner::create({.executables = base() / "bin",
+                                           .check_dir = check_dir(),
+                                           .users = &directory,
+                                           .host_lock = lock_file().string()})
+            .status()
+            .code();
+    };
+    fs::permissions(dir, fs::perms::all);
+    EXPECT_EQ(refused(), StatusCode::FAILED_PRECONDITION);
+    fs::permissions(dir, fs::perms::owner_all | fs::perms::group_read |
+                             fs::perms::group_exec | fs::perms::others_read |
+                             fs::perms::others_exec);
+    ASSERT_EQ(::chown(dir.c_str(), NOBODY_UID, 0), 0);
+    EXPECT_EQ(refused(), StatusCode::FAILED_PRECONDITION);
+    ASSERT_EQ(::chown(dir.c_str(), 0, 0), 0);
+    EXPECT_EQ(refused(), StatusCode::OK);
 }
 
 TEST_F(CheckRunRoot, ARefusedCheckUserRunsNoChecker) {

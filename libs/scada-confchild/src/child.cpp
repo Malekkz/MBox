@@ -29,6 +29,7 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <mutex>
 #include <new>
@@ -877,10 +878,46 @@ Result<HostLock> take_host_lock(const std::string& path,
     }
 }
 
-std::string test_build_lock_file() {
-    return (std::filesystem::temp_directory_path() /
-            ("scada-check-test-" + std::to_string(::geteuid()) + ".lock"))
-        .string();
+namespace {
+
+// True if `dir` is a directory, not a link, of the caller's, that no one
+// else may write (and, with `private_only`, read or enter).
+[[nodiscard]] bool callers_own_directory(const std::string& dir,
+                                         bool private_only) {
+    struct stat status {};
+    if (::lstat(dir.c_str(), &status) != 0 || !S_ISDIR(status.st_mode) ||
+        status.st_uid != ::geteuid()) {
+        return false;
+    }
+    const mode_t others = private_only ? (S_IRWXG | S_IRWXO)
+                                       : static_cast<mode_t>(S_IWGRP | S_IWOTH);
+    return (status.st_mode & others) == 0;
+}
+
+}  // namespace
+
+Result<std::string> test_build_lock_file() {
+    constexpr std::string_view NAME = "scada-check-test.lock";
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): read once; nothing in the library sets the environment
+    const char* variable = std::getenv("XDG_RUNTIME_DIR");
+    const std::string runtime = variable == nullptr ? "" : variable;
+    if (runtime.starts_with('/') && callers_own_directory(runtime, false)) {
+        return (std::filesystem::path(runtime) / NAME).string();
+    }
+    const std::string dir = (std::filesystem::temp_directory_path() /
+                             ("scada-check-" + std::to_string(::geteuid())))
+                                .string();
+    if (::mkdir(dir.c_str(), S_IRWXU) != 0 && errno != EEXIST) {
+        return Status(StatusCode::IO_ERROR,
+                      "the directory of the test build's lock could not be "
+                      "made");
+    }
+    if (!callers_own_directory(dir, true)) {
+        return Status(StatusCode::FAILED_PRECONDITION,
+                      "the directory of the test build's lock is not the "
+                      "caller's alone");
+    }
+    return (std::filesystem::path(dir) / NAME).string();
 }
 
 Result<ChildOutcome> run_child(const ChildSpec& spec,

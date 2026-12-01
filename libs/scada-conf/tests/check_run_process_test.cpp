@@ -38,6 +38,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace scada::conf {
@@ -88,8 +89,31 @@ void write_tree(const fs::path& root, std::string_view mode) {
 // The host lock of the tests: a test build's own (libscada-confchild),
 // given as the root lock too, so that a run as root (sudo ctest) takes the
 // same file and never HOST_LOCK_FILE.
+// Removed when the test process ends (the systems re-check of #240); the
+// test processes that share it run one at a time (CTest's resource lock).
+class LockRemover {
+public:
+    explicit LockRemover(std::string path) : path_(std::move(path)) {}
+    ~LockRemover() {
+        std::error_code error;
+        fs::remove(path_, error);
+    }
+    LockRemover(const LockRemover&) = delete;
+    LockRemover& operator=(const LockRemover&) = delete;
+    LockRemover(LockRemover&&) = delete;
+    LockRemover& operator=(LockRemover&&) = delete;
+
+private:
+    std::string path_;
+};
+
 std::string test_lock_file() {
-    return confchild::test_build_lock_file();
+    const Result<std::string> lock = confchild::test_build_lock_file();
+    if (!lock.ok()) {
+        return {};
+    }
+    static const LockRemover REMOVER(lock.value());
+    return lock.value();
 }
 
 // This boot's id, as the runner names its files with it.
@@ -474,7 +498,7 @@ TEST(CheckRunCaller, CreateRefusesANonRootCallerWithoutATestBuild) {
 TEST_F(CheckRunProcess, ATestBuildTakesItsOwnLock) {
     EXPECT_TRUE(passed(checked("accept")));
     struct stat status {};
-    ASSERT_EQ(::stat(confchild::test_build_lock_file().c_str(), &status), 0);
+    ASSERT_EQ(::stat(test_lock_file().c_str(), &status), 0);
     EXPECT_EQ(status.st_uid, ::geteuid());
 }
 

@@ -30,10 +30,12 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <ios>
 #include <map>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -528,7 +530,7 @@ TEST(Child, AHostLockHeldElsewhereIsWaitedForThenRefused) {
 // The lock taken by the caller: `run_child` takes none while the caller
 // holds it across the child, and a second taker waits for it to go.
 TEST(Child, ALockTheCallerHoldsCoversItsChildren) {
-    const std::string path = test_build_lock_file();
+    const std::string path = test::test_lock_file();
     Result<HostLock> lock = take_host_lock(path, test::TEST_WALL);
     ASSERT_TRUE(lock.ok()) << lock.status().message();
     ASSERT_TRUE(lock.value().held());
@@ -546,6 +548,79 @@ TEST(Child, ALockTheCallerHoldsCoversItsChildren) {
     spec.held_lock = &none;
     EXPECT_EQ(run_child(spec, test_target()).status().code(),
               StatusCode::INVALID_ARGUMENT);
+}
+
+// Sets an environment variable for one test and puts it back after.
+class EnvironmentGuard {
+public:
+    EnvironmentGuard(const char* name, const char* value) : name_(name) {
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): the test runs alone; nothing else reads it now
+        const char* old = std::getenv(name);
+        if (old != nullptr) {
+            old_ = old;
+        }
+        set(value);
+    }
+    ~EnvironmentGuard() { set(old_ ? old_->c_str() : nullptr); }
+    EnvironmentGuard(const EnvironmentGuard&) = delete;
+    EnvironmentGuard& operator=(const EnvironmentGuard&) = delete;
+    EnvironmentGuard(EnvironmentGuard&&) = delete;
+    EnvironmentGuard& operator=(EnvironmentGuard&&) = delete;
+
+private:
+    void set(const char* value) {
+        if (value == nullptr) {
+            // NOLINTNEXTLINE(concurrency-mt-unsafe): the test runs alone
+            ::unsetenv(name_);
+        } else {
+            // NOLINTNEXTLINE(concurrency-mt-unsafe): the test runs alone
+            ::setenv(name_, value, 1);
+        }
+    }
+    const char* name_;
+    std::optional<std::string> old_;
+};
+
+// The test build's lock (the systems re-check of #240): in $XDG_RUNTIME_DIR
+// when it is the caller's and no one else may write it; else in a 0700
+// directory of the caller's in the temporary directory, made if missing,
+// and refused if another may enter it.
+TEST(Child, TheTestBuildsLockIsInADirectoryOfTheCallersAlone) {
+    namespace fs = std::filesystem;
+    const fs::path base = fs::temp_directory_path() /
+                          ("scada-confchild-xdg-" + std::to_string(::getpid()));
+    fs::create_directories(base / "tmp");
+    fs::create_directories(base / "runtime");
+    fs::permissions(base / "runtime", fs::perms::owner_all);
+    const std::string base_tmp = (base / "tmp").string();
+    {
+        const EnvironmentGuard tmp("TMPDIR", base_tmp.c_str());
+        const EnvironmentGuard xdg("XDG_RUNTIME_DIR", nullptr);
+        const fs::path dir =
+            base / "tmp" / ("scada-check-" + std::to_string(::geteuid()));
+        const Result<std::string> fallback = test_build_lock_file();
+        ASSERT_TRUE(fallback.ok()) << fallback.status().message();
+        EXPECT_EQ(fallback.value(), (dir / "scada-check-test.lock").string());
+        EXPECT_EQ(fs::status(dir).permissions(), fs::perms::owner_all);
+        // A directory another user may enter is refused.
+        fs::permissions(dir, fs::perms::owner_all | fs::perms::group_read |
+                                 fs::perms::group_exec);
+        EXPECT_EQ(test_build_lock_file().status().code(),
+                  StatusCode::FAILED_PRECONDITION);
+        fs::permissions(dir, fs::perms::owner_all);
+        // $XDG_RUNTIME_DIR first, when only the caller may write it.
+        const std::string runtime = (base / "runtime").string();
+        const EnvironmentGuard own("XDG_RUNTIME_DIR", runtime.c_str());
+        const Result<std::string> in_runtime = test_build_lock_file();
+        ASSERT_TRUE(in_runtime.ok());
+        EXPECT_EQ(in_runtime.value(),
+                  (base / "runtime" / "scada-check-test.lock").string());
+        fs::permissions(base / "runtime", fs::perms::all);
+        const Result<std::string> shared = test_build_lock_file();
+        ASSERT_TRUE(shared.ok());
+        EXPECT_EQ(shared.value(), fallback.value());
+    }
+    fs::remove_all(base);
 }
 
 // A lock file that another user could open, and so hold, or a link, is

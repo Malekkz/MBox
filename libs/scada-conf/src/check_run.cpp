@@ -172,15 +172,24 @@ constexpr std::string_view UNKNOWN_BOOT = "unknown";
 constexpr std::size_t MAX_SWEPT_ENTRIES = 4096;
 
 // The directory of the host lock `path`, made as root if missing, mode
-// LOCK_DIR_MODE whatever the umask; left as it is if it exists (tmpfiles
-// sets it at boot).
+// LOCK_DIR_MODE whatever the umask. One that exists (tmpfiles makes it at
+// boot) must be a directory of root's that no group or other user may
+// write, or another user could replace the lock file (the systems re-check
+// of #240).
 [[nodiscard]] Status make_lock_dir(const std::string& path) {
     const std::filesystem::path dir = std::filesystem::path(path).parent_path();
     if (::mkdir(dir.c_str(), LOCK_DIR_MODE) != 0) {
-        return errno == EEXIST
-                   ? Status()
-                   : Status(StatusCode::IO_ERROR,
-                            "the directory of the host lock could not be made");
+        if (errno != EEXIST) {
+            return {StatusCode::IO_ERROR,
+                    "the directory of the host lock could not be made"};
+        }
+        struct stat status {};
+        if (::lstat(dir.c_str(), &status) != 0 || !S_ISDIR(status.st_mode) ||
+            status.st_uid != 0 || (status.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+            return {StatusCode::FAILED_PRECONDITION,
+                    "the directory of the host lock is not root's alone"};
+        }
+        return {};
     }
     // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): open has no other form
     const Fd made(
@@ -246,7 +255,11 @@ Result<std::unique_ptr<ProcessCheckRunner>> ProcessCheckRunner::create(
             state.target = {.drop = drop,
                             .user = {.uid = caller.value().real_uid,
                                      .gid = caller.value().real_gid}};
-            state.lock_file = confchild::test_build_lock_file();
+            Result<std::string> lock = confchild::test_build_lock_file();
+            if (!lock.ok()) {
+                return lock.status();
+            }
+            state.lock_file = std::move(lock).value();
             return runner;
         }
         state.lock_file = state.setup.host_lock;

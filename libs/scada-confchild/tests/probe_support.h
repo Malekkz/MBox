@@ -4,6 +4,7 @@
 // What the tests of run_child share: the probe's command from CTest, the
 // target the test runs it as, and the probe's report as a map.
 
+#include "scada/common/result.h"
 #include "scada/confchild/check_user.h"
 #include "scada/confchild/child.h"
 
@@ -20,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace scada::confchild::test {
@@ -41,6 +43,37 @@ inline constexpr std::uint64_t TEST_DATA_LIMIT = 0;
 #else
 inline constexpr std::uint64_t TEST_DATA_LIMIT = std::uint64_t{4} << 30U;
 #endif
+
+// Removes the test build's lock file when the test process ends, so that
+// the tests leave nothing behind (the systems re-check of #240). The test
+// processes that share it run one at a time (the CTest resource lock
+// `scada-check-user`); a fork that ends with _exit runs no destructor.
+class LockRemover {
+public:
+    explicit LockRemover(std::string path) : path_(std::move(path)) {}
+    ~LockRemover() {
+        std::error_code error;
+        std::filesystem::remove(path_, error);
+    }
+    LockRemover(const LockRemover&) = delete;
+    LockRemover& operator=(const LockRemover&) = delete;
+    LockRemover(LockRemover&&) = delete;
+    LockRemover& operator=(LockRemover&&) = delete;
+
+private:
+    std::string path_;
+};
+
+// The test build's lock file (empty if it has no safe directory, which
+// run_child then refuses), removed when the process ends.
+inline std::string test_lock_file() {
+    const Result<std::string> lock = test_build_lock_file();
+    if (!lock.ok()) {
+        return {};
+    }
+    static const LockRemover REMOVER(lock.value());
+    return lock.value();
+}
 
 // `name` if it holds a `/`, else its first match in PATH.
 inline std::string absolute(const std::string& name) {
@@ -139,7 +172,7 @@ inline ChildSpec probe(const std::vector<std::string>& arguments) {
     spec.limits.data_bytes = TEST_DATA_LIMIT;
     spec.output_limit = TEST_OUTPUT_LIMIT;
     spec.error_limit = TEST_ERROR_LIMIT;
-    spec.host_lock = test_build_lock_file();
+    spec.host_lock = test_lock_file();
     return spec;
 }
 
