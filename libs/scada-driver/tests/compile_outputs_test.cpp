@@ -310,6 +310,49 @@ TEST(CompileOutputs, AnIdentityPointIsNoTarget) {
         << joined(compiled.errors);
 }
 
+// The test protocol compiles the lists of writes from the target's
+// address (D-180; CS A.5), as a protocol's `configure` does: the value at
+// the point's units, `on` and `off` encodings, `values`, a fixed `value`.
+TEST(CompileOutputs, TheProtocolCompilesTheListsOfWrites) {
+    const Compiled compiled = compile_yaml(with_outputs(
+        "  - { name: a, area: a, kind: single, target: d1.run, no_feedback: "
+        "true }\n"
+        "  - { name: b, area: a, kind: setpoint, target: d1.speed, "
+        "no_feedback: true }\n"
+        "  - { name: c, area: a, kind: double, target: d1.cb, no_feedback: "
+        "true }\n"
+        "  - { name: d, area: a, kind: trigger, target: d1.reset, "
+        "no_feedback: true }\n"
+        "  - { name: e, area: a, kind: single, target: d1.mode, no_feedback: "
+        "true }\n",
+        std::string(POINTS) +
+            "          - { name: cb, access: wo, storage: volatile, address: "
+            "{ write: { on: { table: holding, register: 10, value: 0xFF00 }, "
+            "off: { table: holding, register: 11, value: 0xFF00 } } } }\n"
+            "          - { name: reset, access: wo, storage: volatile, "
+            "address: "
+            "{ table: coil, register: 12, write: { value: 1 } } }\n"
+            "          - { name: mode, access: wo, storage: volatile, address: "
+            "{ table: coil, register: 13, write: { values: { true: 0, false: "
+            "1 } } } }\n"));
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    const std::vector<CompiledOutput>& outputs = device_of(compiled).outputs;
+    ASSERT_EQ(outputs.size(), 5U);
+    EXPECT_EQ(outputs[0].value.size, 1U);
+    EXPECT_EQ(outputs[0].value.steps[0].carries, WriteStep::Carries::VALUE);
+    EXPECT_EQ(outputs[0].value.steps[0].width, 1U);
+    EXPECT_EQ(outputs[1].value.steps[0].width, 16U);
+    EXPECT_EQ(outputs[1].value.steps[0].first, 2U);
+    EXPECT_EQ(outputs[2].on.steps[0].first, 10U);
+    EXPECT_EQ(outputs[2].on.steps[0].pattern, 0xFF00U);
+    EXPECT_EQ(outputs[2].off.steps[0].first, 11U);
+    EXPECT_EQ(outputs[2].value.size, 0U);
+    EXPECT_EQ(outputs[3].on.steps[0].carries, WriteStep::Carries::FIXED);
+    EXPECT_EQ(outputs[3].on.steps[0].pattern, 1U);
+    EXPECT_EQ(outputs[4].on.steps[0].pattern, 0U);
+    EXPECT_EQ(outputs[4].off.steps[0].pattern, 1U);
+}
+
 // The area authority comes from the `authority` table (CS 13.3), which
 // must pair with `outputs` by name.
 TEST(CompileOutputs, TheAreaAuthorityPairsByName) {
