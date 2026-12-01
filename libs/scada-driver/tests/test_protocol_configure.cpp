@@ -203,7 +203,15 @@ private:
     }
 
     bool first(NodeId address, TestPoint& out) {
-        const std::optional<NodeId> node = child(address, "register");
+        std::optional<NodeId> node = child(address, "register");
+        if (!node) {
+            // `parts` (A.2): the register of the first, most significant.
+            const std::optional<NodeId> parts = child(address, "parts");
+            if (parts && document_->kind(*parts) == NodeKind::SEQUENCE &&
+                !document_->items(*parts).empty()) {
+                node = child(document_->items(*parts).front(), "register");
+            }
+        }
         if (!node) {
             refuse(address, "the address has no register");
             return false;

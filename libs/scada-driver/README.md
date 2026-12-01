@@ -421,9 +421,11 @@ line, 3 when a protocol call ran on the wrong thread. SIGHUP is ignored
 until reload; every other signal has its default.
 
 - `scada-driver-compile-memory-perf-test` (`ctest --preset perf`, release
-  flags only) loads and compiles 327,680 points (five full templates) in a
-  child under RLIMIT_DATA 512 MiB, and fails above a peak of 480 MiB. An
-  interim target: the worst valid file is the 64 MiB one (D-185).
+  flags only) loads and compiles the worst valid tree, the most coil
+  points (444,437) the 4,000,000 nodes of CF-113 allow, their names padded
+  to a 64 MiB file, in a child under RLIMIT_DATA 512 MiB, and fails above a
+  peak of 480 MiB (D-185). The compile frees the file before
+  it plans (`compile_config` with a `std::unique_ptr`).
 - The golden vectors are in `tests/golden/driver-vectors.txt`, a data file
   that the protocols and their simulators share (its header gives the
   format); `tests/golden_vectors_test.cpp` runs them. They compare value

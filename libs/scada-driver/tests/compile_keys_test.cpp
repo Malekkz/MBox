@@ -823,6 +823,101 @@ TEST(CompileKeys, TheCompiledConfigOutlivesTheFile) {
     }
 }
 
+// --- The compile that owns its file (D-185, the memory of the check mode)
+// ----
+
+// The file handed over is freed before the devices are planned; the result
+// is the same as the compile of a file the caller keeps.
+TEST(CompileKeys, AnOwnedFileGivesTheSameCompile) {
+    const Compiled kept = compile_yaml(long_named_tree());
+    ASSERT_TRUE(kept.status.ok()) << joined(kept.errors);
+    std::optional<conf::ExpandedConfig> parsed =
+        test::expanded_of(long_named_tree());
+    if (!parsed) {
+        FAIL();
+    }
+    const test::TestProtocol protocol;
+    CompiledConfig owned;
+    conf::Diagnostics errors;
+    const Status status = compile_config(
+        std::make_unique<conf::ExpandedConfig>(std::move(*parsed)),
+        CompileSource{.sources = {"cmd", "task1"}}, protocol, owned, errors);
+    ASSERT_TRUE(status.ok()) << status.message();
+    // The same, with the sources given.
+    std::string want = dump(kept.config);
+    want.insert(want.find(" partial "), " source cmd source task1");
+    EXPECT_EQ(dump(owned), want);
+}
+
+// A refusal of the plan, decided after the file is freed, still stands at
+// the device, with the place taken while the file was there.
+TEST(CompileKeys, APlanRefusalOfAnOwnedFileStandsAtTheDevice) {
+    SaysOk protocol;
+    protocol.refuse_plans();
+    std::optional<conf::ExpandedConfig> parsed =
+        test::expanded_of(tree("", "", PLAIN));
+    if (!parsed) {
+        FAIL();
+    }
+    CompiledConfig out;
+    conf::Diagnostics errors;
+    const Status status = compile_config(
+        std::make_unique<conf::ExpandedConfig>(std::move(*parsed)), {},
+        protocol, out, errors);
+    EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+    EXPECT_TRUE(out.channels.empty());
+    const std::vector<std::string> lines = test::lines_of(errors);
+    ASSERT_EQ(lines.size(), 1U) << joined(lines);
+    EXPECT_NE(lines[0].find("drivers/modbus/c1.yaml:6:"), std::string::npos)
+        << lines[0];
+    EXPECT_NE(lines[0].find("cannot be planned"), std::string::npos)
+        << lines[0];
+}
+
+// Every device is planned and each refusal is reported, not only the
+// first (two devices, two refusals, each at its own device).
+TEST(CompileKeys, EachPlanRefusalIsReported) {
+    SaysOk protocol;
+    protocol.refuse_plans();
+    std::string yaml = tree("", "", PLAIN);
+    yaml +=
+        "      - name: d2\n"
+        "        unit_id: 2\n"
+        "        points:\n"
+        "          - " +
+        std::string(PLAIN) + "\n";
+    const Compiled compiled = compile_with(protocol, yaml);
+    EXPECT_FALSE(compiled.status.ok());
+    ASSERT_EQ(compiled.errors.size(), 2U) << joined(compiled.errors);
+    EXPECT_NE(compiled.errors[0].find("device d1 "), std::string::npos)
+        << compiled.errors[0];
+    EXPECT_NE(compiled.errors[1].find("device d2 "), std::string::npos)
+        << compiled.errors[1];
+}
+
+TEST(CompileKeys, NoOwnedFileIsRefused) {
+    const test::TestProtocol protocol;
+    CompiledConfig out;
+    conf::Diagnostics errors;
+    EXPECT_EQ(compile_config(std::unique_ptr<conf::ExpandedConfig>(), {},
+                             protocol, out, errors)
+                  .code(),
+              StatusCode::INVALID_ARGUMENT);
+    // A file given twice, owned and in the settings, is refused too.
+    std::optional<conf::ExpandedConfig> parsed =
+        test::expanded_of(tree("", "", PLAIN));
+    if (!parsed) {
+        FAIL();
+    }
+    const conf::ExpandedConfig other = *parsed;
+    EXPECT_EQ(compile_config(
+                  std::make_unique<conf::ExpandedConfig>(std::move(*parsed)),
+                  CompileSource{.file = &other}, protocol, out, errors)
+                  .code(),
+              StatusCode::INVALID_ARGUMENT);
+    EXPECT_TRUE(out.channels.empty());
+}
+
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
 }  // namespace
