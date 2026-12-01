@@ -928,11 +928,13 @@ TEST(CompileKeys, NoOwnedFileIsRefused) {
         FAIL();
     }
     const conf::ExpandedConfig other = *parsed;
-    EXPECT_EQ(compile_config(
-                  std::make_unique<conf::ExpandedConfig>(std::move(*parsed)),
-                  CompileSource{.file = &other}, protocol, out, errors)
-                  .code(),
-              StatusCode::INVALID_ARGUMENT);
+    const Status twice = compile_config(
+        std::make_unique<conf::ExpandedConfig>(std::move(*parsed)),
+        CompileSource{.file = &other}, protocol, out, errors);
+    EXPECT_EQ(twice.code(), StatusCode::INVALID_ARGUMENT);
+    EXPECT_NE(twice.message().find("both owned and in the settings"),
+              std::string::npos)
+        << twice.message();
     EXPECT_TRUE(out.channels.empty());
 }
 

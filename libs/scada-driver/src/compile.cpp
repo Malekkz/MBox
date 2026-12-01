@@ -546,8 +546,12 @@ Status compile_config(std::unique_ptr<conf::ExpandedConfig> file,
                       const CompileSource& settings,
                       const FrameProtocol& protocol, CompiledConfig& out,
                       conf::Diagnostics& errors) noexcept {
-    if (file == nullptr || settings.file != nullptr) {
+    if (file == nullptr) {
         return {StatusCode::INVALID_ARGUMENT, "no expanded file"};
+    }
+    if (settings.file != nullptr) {
+        return {StatusCode::INVALID_ARGUMENT,
+                "the file is given both owned and in the settings"};
     }
     try {
         const conf::ExpandedConfig& held = *file;

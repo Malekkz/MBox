@@ -4,7 +4,9 @@
 #include "compile_fixture.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
+#include "scada/conf/expanded_config.h"
 #include "scada/conf/name_pattern.h"
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
@@ -12,13 +14,17 @@
 #include "scada/driver/point_rules.h"
 #include "scada/driver/zone_table.h"
 #include "scada/tag/types.h"
+#include "test_protocol.h"
 
 #include <gtest/gtest.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace scada::driver {
@@ -1111,6 +1117,55 @@ TEST(CompileRules, AnIdentityPointNameIsNoPointName) {
     EXPECT_NE(device.points[0].name, device.points[1].name);
     ASSERT_EQ(device.restart_indication.size(), 1U);
     EXPECT_EQ(device.restart_indication[0].point, 0U);
+}
+
+// Plain point names in `applies_to` take the rule; the others do not.
+TEST(CompileRules, AppliesToTakesPlainNames) {
+    const Compiled compiled = compile_yaml(one_device(
+        point("status", "") + point("flow", "") + point("temp", ""),
+        "        health:\n"
+        "          - { point: status, good_when: 1, applies_to: [flow] }\n"));
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    const CompiledDevice& device = compiled.config.channels.at(0).devices.at(0);
+    EXPECT_EQ(device.points[1].rules.health.size(), 1U);
+    EXPECT_TRUE(device.points[2].rules.health.empty());
+}
+
+// `applies_to` is `all` or a list (template.schema.json): a single name
+// is refused, never read as a list of one.
+TEST(CompileRules, AppliesToAsASingleNameIsRefused) {
+    const Compiled compiled = compile_yaml(
+        one_device(point("status", "") + point("flow", ""),
+                   "        health:\n"
+                   "          - { point: status, good_when: 1, applies_to:"
+                   " flow }\n"));
+    EXPECT_FALSE(compiled.status.ok());
+    ASSERT_EQ(compiled.errors.size(), 1U) << joined(compiled.errors);
+    EXPECT_NE(compiled.errors[0].find("CF-641"), std::string::npos);
+    EXPECT_NE(compiled.errors[0].find("applies_to"), std::string::npos);
+}
+
+// The form that owns the file takes the zones of its settings.
+TEST(CompileRules, AnOwnedFileTakesTheSettingsZones) {
+    const OneZone zones;
+    std::optional<conf::ExpandedConfig> parsed = test::expanded_of(one_device(
+        point("p", ""),
+        "        device_time: { zone: local, tz: Europe/Berlin }\n"));
+    if (!parsed) {
+        FAIL();
+    }
+    const test::TestProtocol protocol;
+    CompiledConfig out;
+    conf::Diagnostics errors;
+    const Status status = compile_config(
+        std::make_unique<conf::ExpandedConfig>(std::move(*parsed)),
+        CompileSource{.zones = &zones}, protocol, out, errors);
+    ASSERT_TRUE(status.ok()) << status.message();
+    EXPECT_EQ(zones.asked(), 1);
+    ASSERT_EQ(out.zones.size(), 1U);
+    EXPECT_EQ(
+        out.channels.at(0).devices.at(0).points.at(0).rules.device_time.zone,
+        out.zones[0].get());
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
