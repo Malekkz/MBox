@@ -5,9 +5,11 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <optional>
@@ -34,7 +36,7 @@ struct KindName {
     std::string_view name;
     std::size_t bound;
 };
-constexpr KindName KINDS[] = {
+constexpr std::array<KindName, 5> KINDS{{
     {.kind = PartKind::REPORT, .name = "report", .bound = MAX_REPORT_PART},
     {.kind = PartKind::IDS, .name = "ids", .bound = MAX_IDS_PART},
     {.kind = PartKind::TAG_SET, .name = "tag-set", .bound = MAX_TAG_SET_PART},
@@ -42,7 +44,7 @@ constexpr KindName KINDS[] = {
     {.kind = PartKind::EXPANDED,
      .name = "expanded",
      .bound = MAX_EXPANDED_PART},
-};
+}};
 
 const KindName& kind_name(PartKind kind) noexcept {
     for (const KindName& entry : KINDS) {
@@ -50,7 +52,7 @@ const KindName& kind_name(PartKind kind) noexcept {
             return entry;
         }
     }
-    return KINDS[0];
+    return KINDS.front();
 }
 
 // `text` with every byte that is not printable ASCII, and a backslash,
@@ -105,6 +107,12 @@ Fd open_new(int dir, const std::string& name) {
     return Fd(::openat(dir, name.c_str(),
                        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
                        FILE_MODE));
+}
+
+Fd open_expanded(int dir) {
+    constexpr int FLAGS = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
+    return Fd(::openat(dir, "expanded", FLAGS));
 }
 
 Status write_failure(int error) {
@@ -300,10 +308,7 @@ bool StreamReceiver::start_part(PartKind kind, std::string_view name,
                 if (::mkdirat(out_dir_, "expanded", DIRECTORY_MODE) != 0) {
                     return fail(write_failure(errno));
                 }
-                // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
-                expanded_dir_ = Fd(
-                    ::openat(out_dir_, "expanded",
-                             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+                expanded_dir_ = open_expanded(out_dir_);
                 if (!expanded_dir_.valid()) {
                     return fail(write_failure(errno));
                 }

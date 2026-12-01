@@ -65,14 +65,14 @@ void names(std::string_view text) {
 
 // One directory for the whole run, emptied after each input.
 const fs::path& directory() {
-    static const fs::path made = [] {
+    static const fs::path MADE = [] {
         std::string pattern =
             (fs::temp_directory_path() / "scada-stream-fuzz-XXXXXX").string();
         require(::mkdtemp(pattern.data()) != nullptr,
                 "a property of the readers failed");
         return fs::path(pattern);
     }();
-    return made;
+    return MADE;
 }
 
 void stream(std::string_view text, std::size_t chunk) {

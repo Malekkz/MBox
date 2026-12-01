@@ -12,15 +12,20 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace scada::conf {
 namespace {
 
-const std::string HASH(64, 'a');
+constexpr std::string_view HASH =
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+// The longest of each: a name and `of`, and a protocol (12.3, 2.1).
+constexpr std::size_t LONGEST_NAME = 31;
+constexpr std::size_t LONGEST_PROTOCOL = 10;
 
 TagSetNames small_names() {
     TagSetNames names;
-    names.config_hash = HASH;
+    names.config_hash = std::string(HASH);
     names.names.emplace("control", GeneratedName{.kind = GeneratedKind::PROCESS,
                                                  .of = "control",
                                                  .protocol = {}});
@@ -50,16 +55,15 @@ std::string detail_of(std::string_view text) {
     return detail;
 }
 
-void expect_equal(const TagSetNames& lhs, const TagSetNames& rhs) {
-    EXPECT_EQ(lhs.config_hash, rhs.config_hash);
-    ASSERT_EQ(lhs.names.size(), rhs.names.size());
-    for (const auto& [name, entry] : lhs.names) {
-        const auto found = rhs.names.find(name);
-        ASSERT_NE(found, rhs.names.end()) << name;
-        EXPECT_EQ(found->second.kind, entry.kind) << name;
-        EXPECT_EQ(found->second.of, entry.of) << name;
-        EXPECT_EQ(found->second.protocol, entry.protocol) << name;
+// The map as lines, `<name> <kind> <of> <protocol>`, to compare two.
+std::vector<std::string> lines_of(const TagSetNames& names) {
+    std::vector<std::string> out{names.config_hash};
+    for (const auto& [name, entry] : names.names) {
+        out.push_back(name + " " +
+                      std::to_string(static_cast<int>(entry.kind)) + " " +
+                      entry.of + " " + entry.protocol);
     }
+    return out;
 }
 
 TEST(TagSetNames, TheForm) {
@@ -69,7 +73,7 @@ TEST(TagSetNames, TheForm) {
               "{\n\"format\":\"scada-tag-set-names\",\n"
               "\"format_version\":\"1\",\n"
               "\"config_hash\":\"" +
-                  HASH +
+                  std::string(HASH) +
                   "\",\n"
                   "\"names\":{\n"
                   "\"cmd.modbus.pumps\":{\"kind\":\"task\",\"of\":\"pumps\","
@@ -90,22 +94,23 @@ TEST(TagSetNames, TheRoundTrip) {
     ASSERT_TRUE(text.ok());
     const Result<TagSetNames> read = parse(text.value());
     ASSERT_TRUE(read.ok()) << read.status().message();
-    expect_equal(read.value(), names);
+    EXPECT_EQ(lines_of(read.value()), lines_of(names));
 }
 
 // The bound of D-205: every owner and queue a tag set may have, each with
 // the longest name, `of` and protocol, fits; one name more is refused.
 TEST(TagSetNames, TheLargestMapFitsItsBound) {
     TagSetNames names;
-    names.config_hash = HASH;
-    const std::string of = "c" + std::string(30, 'x');
+    names.config_hash = std::string(HASH);
+    const std::string stands_for = "c" + std::string(LONGEST_NAME - 1, 'x');
     for (std::size_t i = 0; i < MAX_TAG_SET_NAMES; ++i) {
         std::string name = std::to_string(i);
-        name.insert(0, 31 - name.size(), 'n');
-        names.names.emplace(std::move(name),
-                            GeneratedName{.kind = GeneratedKind::CHANNEL,
-                                          .of = of,
-                                          .protocol = std::string(10, 'p')});
+        name.insert(0, LONGEST_NAME - name.size(), 'n');
+        names.names.emplace(
+            std::move(name),
+            GeneratedName{.kind = GeneratedKind::CHANNEL,
+                          .of = stands_for,
+                          .protocol = std::string(LONGEST_PROTOCOL, 'p')});
     }
     const Result<std::string> text = write_tag_set_names(names);
     ASSERT_TRUE(text.ok()) << text.status().message();
@@ -117,7 +122,7 @@ TEST(TagSetNames, TheLargestMapFitsItsBound) {
     names.names.emplace(
         "one.more",
         GeneratedName{
-            .kind = GeneratedKind::CHANNEL, .of = of, .protocol = {}});
+            .kind = GeneratedKind::CHANNEL, .of = stands_for, .protocol = {}});
     EXPECT_EQ(write_tag_set_names(names).status().code(),
               StatusCode::INVALID_ARGUMENT);
     std::string over = text.value();
@@ -134,44 +139,49 @@ TEST(TagSetNames, AFileOverItsBoundIsRefusedBeforeItIsRead) {
     EXPECT_EQ(parse(text).status().code(), StatusCode::OUT_OF_RANGE);
 }
 
+// `text` with its first `from` replaced by `with`.
+std::string changed(std::string text, std::string_view from,
+                    std::string_view with) {
+    const std::size_t place = text.find(from);
+    EXPECT_NE(place, std::string::npos) << from;
+    if (place != std::string::npos) {
+        text.replace(place, from.size(), with);
+    }
+    return text;
+}
+
 // Each change of a valid file that the reader must refuse.
 TEST(TagSetNames, TheReaderRefusesWhatTheWriterNeverWrites) {
     const Result<std::string> written = write_tag_set_names(small_names());
     ASSERT_TRUE(written.ok());
     const std::string& text = written.value();
-    const auto changed = [&](std::string_view from, std::string_view to) {
-        std::string out = text;
-        const std::size_t at = out.find(from);
-        EXPECT_NE(at, std::string::npos) << from;
-        out.replace(at, from.size(), to);
-        return out;
-    };
-    const std::string short_hash(63, 'a');
-    const std::string upper_hash(64, 'A');
-    const std::string long_name = "\"" + std::string(32, 'n') + "\"";
-    const std::pair<std::string_view, std::string_view> changes[] = {
+    const std::string short_hash(HASH.size() - 1, 'a');
+    const std::string upper_hash(HASH.size(), 'A');
+    const std::string long_name =
+        "\"" + std::string(LONGEST_NAME + 1, 'n') + "\"";
+    const std::vector<std::pair<std::string_view, std::string_view>> changes{
         {"scada-tag-set-names", "scada-tag-set"},
-        {"\"format_version\":\"1\"", "\"format_version\":\"2\""},
-        {"\"format\"", "\"form\""},
+        {R"("format_version":"1")", R"("format_version":"2")"},
+        {R"("format")", R"("form")"},
         {HASH, short_hash},
         {HASH, upper_hash},
-        {"\"kind\":\"task\"", "\"kind\":\"thread\""},
-        {"\"of\":\"pumps\"", "\"of\":\"Pumps\""},
-        {"\"of\":\"control\"", "\"of\":\"drv-io\""},
-        {"\"of\":\"io\"", "\"of\":\"drv-modbus\""},
-        {"\"protocol\":\"modbus\"}", "\"protocol\":\"mod-bus\"}"},
-        {"\"io.scan\"", "\"io.Scan\""},
-        {"\"io.scan\"", long_name},
-        {"\"io.scan\"", "\"control\""},
-        {"\"kind\":\"scan\",\"of\":\"io\"", "\"of\":\"io\",\"kind\":\"scan\""},
+        {R"("kind":"task")", R"("kind":"thread")"},
+        {R"("of":"pumps")", R"("of":"Pumps")"},
+        {R"("of":"control")", R"("of":"drv-io")"},
+        {R"("of":"io")", R"("of":"drv-modbus")"},
+        {R"("protocol":"modbus"})", R"("protocol":"mod-bus"})"},
+        {R"("io.scan")", R"("io.Scan")"},
+        {R"("io.scan")", long_name},
+        {R"("io.scan")", R"("control")"},
+        {R"("kind":"scan","of":"io")", R"("of":"io","kind":"scan")"},
         {"\"protocol\":\"\"}\n}", "\"protocol\":\"\",\"more\":\"\"}\n}"},
         {"}\n}\n", "},\"more\":\"\"\n}\n"},
-        {"\"io\",\"protocol\":\"\"", "\"io\",\"protocol\":null"},
-        {"\"names\":{", "\"names\":["},
+        {R"("io","protocol":"")", R"("io","protocol":null)"},
+        {R"("names":{)", R"("names":[)"},
     };
-    for (const auto& [from, to] : changes) {
-        SCOPED_TRACE(std::string(from) + " -> " + std::string(to));
-        const std::string bad = changed(from, to);
+    for (const auto& [from, with] : changes) {
+        SCOPED_TRACE(std::string(from) + " -> " + std::string(with));
+        const std::string bad = changed(text, from, with);
         EXPECT_FALSE(parse(bad).ok());
         EXPECT_FALSE(detail_of(bad).empty());
     }

@@ -10,14 +10,17 @@
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <ios>
 #include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace scada::conf {
@@ -25,9 +28,32 @@ namespace {
 
 namespace fs = std::filesystem;
 
-const std::string ID(64, '1');
-const std::string HASH(64, 'f');
-const std::vector<std::string> PROCESSES{"drv-modbus", "io"};
+constexpr std::string_view CONFIG_ID =
+    "1111111111111111111111111111111111111111111111111111111111111111";
+constexpr std::string_view CONFIG_HASH =
+    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+constexpr mode_t PERMISSION_BITS = 07777U;
+// Chunk sizes that cut headers and parts.
+constexpr std::size_t SMALL_CHUNK = 5;
+constexpr std::size_t LARGER_CHUNK = 64;
+
+// Root's processes in these tests; the receiver keeps a view of them.
+const std::vector<std::string>& processes() {
+    static const std::vector<std::string> LIST{"drv-modbus", "io"};
+    return LIST;
+}
+
+// The receiver, given `stream` in chunks of `chunk` bytes.
+void receive(StreamReceiver& receiver, std::string_view stream,
+             std::size_t chunk) {
+    while (!stream.empty()) {
+        const std::string_view next = stream.substr(0, chunk);
+        stream.remove_prefix(next.size());
+        if (!receiver.take(next)) {
+            return;
+        }
+    }
+}
 
 std::string part(PartKind kind, std::string_view text,
                  std::string_view name = {}) {
@@ -37,7 +63,7 @@ std::string part(PartKind kind, std::string_view text,
 // A whole stream of an accepted tree.
 std::string accepted() {
     return part(PartKind::REPORT, "note\tCW-100\tsystem.yaml\t1\t1\tx\n") +
-           part(PartKind::IDS, ids_part(ID, HASH)) +
+           part(PartKind::IDS, ids_part(CONFIG_ID, CONFIG_HASH)) +
            part(PartKind::TAG_SET, "{\"tag set\": 1}\n") +
            part(PartKind::NAMES, "{\"names\": 1}\n") +
            part(PartKind::EXPANDED, "drv", "drv-modbus") +
@@ -59,25 +85,13 @@ protected:
     [[nodiscard]] const fs::path& out() const { return out_; }
     [[nodiscard]] int dir() const { return dir_.get(); }
 
-    // The receiver, given `stream` in chunks of `chunk` bytes.
-    void receive(StreamReceiver& receiver, std::string_view stream,
-                 std::size_t chunk) {
-        while (!stream.empty()) {
-            const std::string_view next = stream.substr(0, chunk);
-            stream.remove_prefix(next.size());
-            if (!receiver.take(next)) {
-                return;
-            }
-        }
-    }
-
     // The refusal of `stream`, given whole.
     std::string refusal_of(std::string_view stream) {
         fs::remove_all(out_);
         fs::create_directory(out_);
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
         dir_ = Fd(::open(out_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-        StreamReceiver receiver(dir(), PROCESSES);
+        StreamReceiver receiver(dir(), processes());
         receive(receiver, stream, stream.size() + 1);
         EXPECT_FALSE(receiver.complete());
         EXPECT_TRUE(receiver.failure().ok());
@@ -92,15 +106,39 @@ private:
 };
 
 std::string read_file(const fs::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    return {std::istreambuf_iterator<char>(in),
+    std::ifstream file(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(file),
             std::istreambuf_iterator<char>()};
 }
 
 mode_t mode_of(const fs::path& path) {
     struct stat status {};
     EXPECT_EQ(::lstat(path.c_str(), &status), 0);
-    return status.st_mode & 07777U;
+    return status.st_mode & PERMISSION_BITS;
+}
+
+// The parts of `accepted()`, received whole.
+void expect_parts(const ReceivedStream& got) {
+    EXPECT_EQ(got.report, "note\tCW-100\tsystem.yaml\t1\t1\tx\n");
+    EXPECT_TRUE(got.has_ids && got.has_tag_set && got.has_names);
+    EXPECT_EQ(got.config_id, CONFIG_ID);
+    EXPECT_EQ(got.config_hash, CONFIG_HASH);
+    EXPECT_EQ(got.expanded, processes());
+}
+
+// The files of `accepted()`, received whole into `out`.
+void expect_files(const fs::path& out) {
+    EXPECT_EQ(read_file(out / "tag-set.json"), "{\"tag set\": 1}\n");
+    EXPECT_EQ(read_file(out / "tag-set-names.json"), "{\"names\": 1}\n");
+    EXPECT_EQ(read_file(out / "expanded" / "drv-modbus.json"), "drv");
+    EXPECT_EQ(read_file(out / "expanded" / "io.json"), "");
+}
+
+// Root's alone: the modes of those files.
+void expect_modes(const fs::path& out) {
+    EXPECT_EQ(mode_of(out / "tag-set.json"), 0600U);
+    EXPECT_EQ(mode_of(out / "expanded"), 0700U);
+    EXPECT_EQ(mode_of(out / "expanded" / "io.json"), 0600U);
 }
 
 // In chunks of any size, from one byte up, the same parts and files.
@@ -112,29 +150,17 @@ TEST_F(ValidationStream, AWholeStreamInChunksOfAnySize) {
         fs::remove_all(out());
         fs::create_directory(out());
         SetUp();
-        StreamReceiver receiver(dir(), PROCESSES);
+        StreamReceiver receiver(dir(), processes());
         receive(receiver, stream, chunk);
         ASSERT_TRUE(receiver.complete()) << receiver.refusal();
-        const ReceivedStream& got = receiver.received();
-        EXPECT_EQ(got.report, "note\tCW-100\tsystem.yaml\t1\t1\tx\n");
-        EXPECT_TRUE(got.has_ids);
-        EXPECT_EQ(got.config_id, ID);
-        EXPECT_EQ(got.config_hash, HASH);
-        EXPECT_TRUE(got.has_tag_set);
-        EXPECT_TRUE(got.has_names);
-        EXPECT_EQ(got.expanded, PROCESSES);
-        EXPECT_EQ(read_file(out() / "tag-set.json"), "{\"tag set\": 1}\n");
-        EXPECT_EQ(read_file(out() / "tag-set-names.json"), "{\"names\": 1}\n");
-        EXPECT_EQ(read_file(out() / "expanded" / "drv-modbus.json"), "drv");
-        EXPECT_EQ(read_file(out() / "expanded" / "io.json"), "");
-        EXPECT_EQ(mode_of(out() / "tag-set.json"), 0600U);
-        EXPECT_EQ(mode_of(out() / "expanded"), 0700U);
-        EXPECT_EQ(mode_of(out() / "expanded" / "io.json"), 0600U);
+        expect_parts(receiver.received());
+        expect_files(out());
+        expect_modes(out());
     }
 }
 
 TEST_F(ValidationStream, ARefusedTreeHasTheReportAndTheEndOnly) {
-    StreamReceiver receiver(dir(), PROCESSES);
+    StreamReceiver receiver(dir(), processes());
     receive(receiver,
             part(PartKind::REPORT, "error\tCF-101\ta.txt\t1\t1\tx\n") +
                 std::string(END_MARK),
@@ -150,7 +176,7 @@ TEST_F(ValidationStream, AStreamCutShortIsNotComplete) {
         fs::remove_all(out());
         fs::create_directory(out());
         SetUp();
-        StreamReceiver receiver(dir(), PROCESSES);
+        StreamReceiver receiver(dir(), processes());
         receive(receiver, std::string_view(stream).substr(0, size), size + 1);
         EXPECT_FALSE(receiver.complete()) << size;
         EXPECT_EQ(receiver.refusal(), "") << size;
@@ -167,7 +193,7 @@ TEST_F(ValidationStream, EachBoundByOneByte) {
         {"expanded io", MAX_EXPANDED_PART}};
     for (const auto& [kind, bound] : kinds) {
         SCOPED_TRACE(kind);
-        StreamReceiver at_bound(dir(), PROCESSES);
+        StreamReceiver at_bound(dir(), processes());
         // Out of place but within its bound: refused for its place, not its
         // size, except the report, which is in place.
         static_cast<void>(
@@ -189,7 +215,8 @@ TEST_F(ValidationStream, EachBoundByOneByte) {
 
 TEST_F(ValidationStream, EveryBreakOfTheFormIsRefused) {
     const std::string report = part(PartKind::REPORT, "");
-    const std::string ids = part(PartKind::IDS, ids_part(ID, HASH));
+    const std::string ids =
+        part(PartKind::IDS, ids_part(CONFIG_ID, CONFIG_HASH));
     const std::string files =
         part(PartKind::TAG_SET, "t") + part(PartKind::NAMES, "n");
     const std::string head = report + ids + files;
@@ -240,13 +267,17 @@ TEST_F(ValidationStream, EveryBreakOfTheFormIsRefused) {
         {std::string(MAX_PART_HEADER + 1, 'p'),
          "a header longer than 64 bytes"},
         {report + "part expanded 0\n", "an expanded part without a process"},
-        {report + part(PartKind::IDS, "config_id\t" + ID + "\n"),
+        {report +
+             part(PartKind::IDS, "config_id\t" + std::string(CONFIG_ID) + "\n"),
          "an ids part outside its form"},
-        {report + part(PartKind::IDS, ids_part(HASH, ID + "1")),
+        {report + part(PartKind::IDS,
+                       ids_part(CONFIG_HASH, std::string(CONFIG_ID) + "1")),
          "an ids part outside its form"},
-        {report + part(PartKind::IDS, ids_part(ID, std::string(64, 'F'))),
+        {report +
+             part(PartKind::IDS,
+                  ids_part(CONFIG_ID, std::string(CONFIG_HASH.size(), 'F'))),
          "an ids part outside its form"},
-        {report + part(PartKind::IDS, ids_part(ID, HASH) + "\n"),
+        {report + part(PartKind::IDS, ids_part(CONFIG_ID, CONFIG_HASH) + "\n"),
          "an ids part outside its form"},
     };
     for (const auto& [stream, reason] : cases) {
@@ -258,7 +289,7 @@ TEST_F(ValidationStream, EveryBreakOfTheFormIsRefused) {
 // A header exactly at its bound is taken.
 TEST_F(ValidationStream, AHeaderAtItsBound) {
     std::string header = "part report 0";
-    StreamReceiver receiver(dir(), PROCESSES);
+    StreamReceiver receiver(dir(), processes());
     // 63 bytes and the line feed: spaces make it not a valid size, so the
     // refusal is about the size, not the length.
     header.append(MAX_PART_HEADER - 1 - header.size(), ' ');
@@ -273,8 +304,8 @@ TEST_F(ValidationStream, AFileAlreadyThereIsRootsFailure) {
         std::ofstream existing(out() / "tag-set.json");
         existing << "kept";
     }
-    StreamReceiver receiver(dir(), PROCESSES);
-    receive(receiver, accepted(), 5);
+    StreamReceiver receiver(dir(), processes());
+    receive(receiver, accepted(), SMALL_CHUNK);
     EXPECT_FALSE(receiver.complete());
     EXPECT_EQ(receiver.refusal(), "");
     EXPECT_EQ(receiver.failure().code(), StatusCode::ALREADY_EXISTS);
@@ -284,8 +315,8 @@ TEST_F(ValidationStream, AFileAlreadyThereIsRootsFailure) {
 TEST_F(ValidationStream, ALinkIsNotFollowed) {
     fs::create_symlink(out().parent_path() / "elsewhere",
                        out() / "tag-set-names.json");
-    StreamReceiver receiver(dir(), PROCESSES);
-    receive(receiver, accepted(), 64);
+    StreamReceiver receiver(dir(), processes());
+    receive(receiver, accepted(), LARGER_CHUNK);
     EXPECT_FALSE(receiver.failure().ok());
     EXPECT_FALSE(fs::exists(out().parent_path() / "elsewhere"));
 }

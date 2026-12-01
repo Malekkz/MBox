@@ -5,6 +5,7 @@
 // root (sudo ctest), the child runs as nobody and reaches the tree only
 // through its descriptor 3. Invented names only.
 
+#include "expand_cases.h"
 #include "scada/common/fd.h"
 #include "scada/common/result.h"
 #include "scada/conf/diagnostic.h"
@@ -17,13 +18,13 @@
 
 #include <fcntl.h>
 #include <gtest/gtest.h>
-#include <unistd.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <ios>
 #include <optional>
 #include <string>
 #include <utility>
@@ -142,7 +143,9 @@ TEST_F(ValidationChildProcess, AChildOutOfMemoryIsCF1012) {
     Files files = valid_tree();
     std::string comment;
     while (comment.size() < LARGE) {
-        comment += "# " + std::string(77, 'x') + "\n";
+        // Lines of 80 bytes, as a person would write them.
+        constexpr std::size_t TEXT = 77;
+        comment += "# " + std::string(TEXT, 'x') + "\n";
     }
     files.emplace("tags/large.yaml", std::move(comment));
     write_tree(files);

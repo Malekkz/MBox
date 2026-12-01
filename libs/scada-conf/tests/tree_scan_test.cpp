@@ -176,20 +176,26 @@ TEST_F(TreeScan, ADirectoryDescriptorReadsTheSameTree) {
               StatusCode::NOT_FOUND);
 }
 
-// The digest of the tree open on `dir`, with the formatted errors of its
-// stage 1 in `lines`.
-Result<TreeDigest> digest_through(
-    int dir, Lines& lines, const ScanLimits& limits = {},
+// The digest of the tree open on `dir`, and the formatted errors of its
+// stage 1.
+struct Digested {
+    Result<TreeDigest> digest;
+    Lines lines;
+};
+
+Digested digest_through(
+    int dir, const ScanLimits& limits = {},
     const std::function<void()>& between_passes = [] {}) {
     Diagnostics diagnostics;
-    Result<TreeDigest> digest =
-        digest_tree_with(dir, diagnostics, limits, between_passes);
+    Digested out{
+        .digest = digest_tree_with(dir, diagnostics, limits, between_passes),
+        .lines = {}};
     Report report;
     diagnostics.move_into(report);
     for (const Diagnostic& diagnostic : report.errors) {
-        lines.push_back(format(diagnostic));
+        out.lines.push_back(format(diagnostic));
     }
-    return digest;
+    return out;
 }
 
 Fd open_directory(const fs::path& path) {
@@ -215,8 +221,7 @@ TEST_F(TreeScan, ADigestIsTheIdOfTheTreeTheScanReads) {
     ASSERT_EQ(scanned.size(), 3U) << ::testing::PrintToString(scanned);
     const Fd dir = open_directory(root());
     ASSERT_TRUE(dir.valid());
-    Lines lines;
-    const Result<TreeDigest> digest = digest_through(dir.get(), lines);
+    const auto [digest, lines] = digest_through(dir.get());
     ASSERT_TRUE(digest.ok()) << digest.status().message();
     EXPECT_EQ(lines, scanned);
     EXPECT_EQ(digest.value().files, paths());
@@ -227,13 +232,13 @@ TEST_F(TreeScan, ADigestKeepsTheTreeLimits) {
     write_size("system.yaml", SYSTEM_BYTES);
     write_size("tags/a.yaml", FIRST_TAGS_BYTES);
     write_size("tags/b.yaml", 1);
-    ScanLimits limits;
-    limits.max_tree_bytes = SMALL_TREE_BYTES;
+    const ScanLimits limits{.max_entries = MAX_TREE_FILES,
+                            .max_tree_bytes = SMALL_TREE_BYTES,
+                            .max_file_bytes = std::nullopt};
     const Lines scanned = scan(limits);
     ASSERT_EQ(scanned.size(), 1U);
     const Fd dir = open_directory(root());
-    Lines lines;
-    const Result<TreeDigest> digest = digest_through(dir.get(), lines, limits);
+    const auto [digest, lines] = digest_through(dir.get(), limits);
     ASSERT_TRUE(digest.ok());
     EXPECT_EQ(lines, scanned);
     EXPECT_EQ(digest.value().files, paths());
@@ -268,9 +273,8 @@ TEST_F(TreeScan, ADigestFailsWhenTheTreeChangesBetweenThePasses) {
         write("system.yaml", "");
         write("tags/a.yaml", "a");
         const Fd dir = open_directory(root());
-        Lines lines;
         const Result<TreeDigest> digest =
-            digest_through(dir.get(), lines, {}, change);
+            digest_through(dir.get(), {}, change).digest;
         ASSERT_FALSE(digest.ok());
         EXPECT_EQ(digest.status().code(), StatusCode::IO_ERROR);
         EXPECT_EQ(digest.status().message(),

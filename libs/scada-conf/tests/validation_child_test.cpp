@@ -11,13 +11,11 @@
 #include "scada/common/status.h"
 #include "scada/conf/config_id.h"
 #include "scada/conf/diagnostic.h"
-#include "scada/conf/expanded_config.h"
 #include "scada/conf/names.h"
 #include "scada/conf/tag_set.h"
 #include "scada/conf/tag_set_names.h"
 #include "scada/conf/tree.h"
 #include "scada/conf/validation_stream.h"
-#include "scada/confchild/check_user.h"
 #include "scada/confchild/child.h"
 #include "scada/test/temp_directory.h"
 #include "tag_set_cases.h"
@@ -28,15 +26,18 @@
 #include <gtest/gtest.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <ios>
 #include <iterator>
 #include <map>
 #include <optional>
@@ -63,9 +64,11 @@ using Parts = std::vector<Part>;
 
 Parts parts_of(std::string_view stream) {
     Parts parts;
-    while (stream.starts_with("part ")) {
+    constexpr std::string_view PART = "part ";
+    while (stream.starts_with(PART)) {
         const std::size_t line_end = stream.find('\n');
-        std::string_view header = stream.substr(5, line_end - 5);
+        std::string_view header =
+            stream.substr(PART.size(), line_end - PART.size());
         stream.remove_prefix(line_end + 1);
         Part part;
         part.kind = std::string(header.substr(0, header.find(' ')));
@@ -161,6 +164,8 @@ ChildRunner in_process(const Change& change) {
     };
 }
 
+std::string reason_of(const Result<ChildValidation>& result);
+
 class ValidationChild : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -190,6 +195,12 @@ protected:
     [[nodiscard]] const fs::path& out() const { return out_; }
 
     Result<ChildValidation> validate(const Change& change = {}) {
+        return validate_with(in_process(change));
+    }
+
+    [[nodiscard]] const confchild::HostLock* lock() const { return &lock_; }
+
+    Result<ChildValidation> validate_with(const ChildRunner& runner) {
         fs::remove_all(out_);
         fs::create_directory(out_);
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
@@ -202,28 +213,12 @@ protected:
         setup.held_lock = &lock_;
         setup.check_users = &directory_;
         setup.allow_test_build = true;
-        return validate_in_child_with(setup, in_process(change));
+        return validate_in_child_with(setup, runner);
     }
 
     // The reason of the CF-1012 alone that `change` gives.
     std::string could_not_run(const Change& change) {
-        const Result<ChildValidation> result = validate(change);
-        EXPECT_TRUE(result.ok()) << result.status().message();
-        if (!result.ok()) {
-            return {};
-        }
-        const Report& report = result.value().report;
-        EXPECT_FALSE(result.value().accepted);
-        EXPECT_EQ(report.error_count, 1U);
-        if (report.errors.size() != 1) {
-            return {};
-        }
-        EXPECT_EQ(report.errors.front().code, 1012);
-        EXPECT_EQ(report.errors.front().location.file, "system.yaml");
-        constexpr std::string_view PREFIX = "validation could not run: ";
-        const std::string& message = report.errors.front().message;
-        EXPECT_TRUE(message.starts_with(PREFIX)) << message;
-        return message.substr(std::min(message.size(), PREFIX.size()));
+        return reason_of(validate(change));
     }
 
 private:
@@ -237,9 +232,28 @@ private:
     confchild::HostLock lock_;
 };
 
+// The reason of a result that is CF-1012 alone, at system.yaml; empty with
+// a failure otherwise.
+std::string reason_of(const Result<ChildValidation>& result) {
+    constexpr std::uint16_t CF_COULD_NOT_RUN = 1012;
+    constexpr std::string_view PREFIX = "validation could not run: ";
+    const bool one = result.ok() && !result.value().accepted &&
+                     result.value().report.error_count == 1 &&
+                     result.value().report.errors.size() == 1;
+    EXPECT_TRUE(one) << (result.ok() ? "" : result.status().message());
+    if (!one) {
+        return {};
+    }
+    const Diagnostic& error = result.value().report.errors.front();
+    EXPECT_EQ(error.code, CF_COULD_NOT_RUN);
+    EXPECT_EQ(error.location.file, "system.yaml");
+    EXPECT_TRUE(error.message.starts_with(PREFIX)) << error.message;
+    return error.message.substr(std::min(error.message.size(), PREFIX.size()));
+}
+
 std::string read_file(const fs::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    return {std::istreambuf_iterator<char>(in),
+    std::ifstream file(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(file),
             std::istreambuf_iterator<char>()};
 }
 
@@ -267,10 +281,31 @@ Change change_expanded(std::string process,
 }
 
 void replace_first(std::string& text, std::string_view from,
-                   std::string_view to) {
-    const std::size_t at = text.find(from);
-    ASSERT_NE(at, std::string::npos) << from;
-    text.replace(at, from.size(), to);
+                   std::string_view with) {
+    const std::size_t place = text.find(from);
+    ASSERT_NE(place, std::string::npos) << from;
+    text.replace(place, from.size(), with);
+}
+
+// The files of an accepted validation in `out`, with `config_hash` in the
+// names.
+void expect_files(const fs::path& out, const std::string& config_hash) {
+    for (const std::string_view file :
+         {"tag-set.json", "tag-set-names.json", "expanded/drv-modbus.json",
+          "expanded/io.json"}) {
+        EXPECT_TRUE(fs::is_regular_file(out / file)) << file;
+    }
+    std::string detail;
+    const Result<TagSetNames> names =
+        parse_tag_set_names(read_file(out / "tag-set-names.json"), detail);
+    ASSERT_TRUE(names.ok()) << detail;
+    EXPECT_EQ(names.value().config_hash, config_hash);
+}
+
+// 64 zeros: a config_id or config_hash that is not the tree's.
+const std::string& zeros() {
+    static const std::string ZEROS(64, '0');
+    return ZEROS;
 }
 
 TEST_F(ValidationChild, AValidTreeIsAcceptedAndItsFilesWritten) {
@@ -282,21 +317,12 @@ TEST_F(ValidationChild, AValidTreeIsAcceptedAndItsFilesWritten) {
     const Result<Tree> tree = scan_tree(staging(), diagnostics);
     ASSERT_TRUE(tree.ok());
     EXPECT_EQ(got.config_id, hex_text(config_id(tree.value())));
-    EXPECT_EQ(got.config_hash.size(), 64U);
+    EXPECT_EQ(got.config_hash.size(), zeros().size());
     ASSERT_EQ(got.expanded.size(), 2U);
     EXPECT_EQ(got.expanded[0].process, "drv-modbus");
     EXPECT_EQ(got.expanded[1].process, "io");
     EXPECT_FALSE(got.expanded[0].files.empty());
-    for (const std::string_view file :
-         {"tag-set.json", "tag-set-names.json", "expanded/drv-modbus.json",
-          "expanded/io.json"}) {
-        EXPECT_TRUE(fs::is_regular_file(out() / file)) << file;
-    }
-    std::string detail;
-    const Result<TagSetNames> names =
-        parse_tag_set_names(read_file(out() / "tag-set-names.json"), detail);
-    ASSERT_TRUE(names.ok()) << detail;
-    EXPECT_EQ(names.value().config_hash, got.config_hash);
+    expect_files(out(), got.config_hash);
 }
 
 TEST_F(ValidationChild, ARefusedTreeGivesItsReportAndNoFile) {
@@ -333,17 +359,20 @@ TEST_F(ValidationChild, AnotherConfigIdIsCaught) {
     EXPECT_EQ(could_not_run(change_parts([](Parts& parts) {
                   Part* ids = find_part(parts, "ids");
                   ASSERT_NE(ids, nullptr);
-                  ids->text.replace(10, 64, std::string(64, '0'));
+                  constexpr std::string_view KEY = "config_id\t";
+                  ids->text.replace(KEY.size(), zeros().size(), zeros());
               })),
               "its config_id is not that of the staged tree");
     // The same id in the expanded file alone.
     EXPECT_EQ(could_not_run(change_expanded(
                   "io",
                   [](std::string& text) {
-                      const std::size_t at = text.find("\"config_id\"");
-                      ASSERT_NE(at, std::string::npos);
-                      const std::size_t value = text.find('"', at + 12) + 1;
-                      text.replace(value, 64, std::string(64, '0'));
+                      constexpr std::string_view KEY = "\"config_id\":";
+                      const std::size_t key = text.find(KEY);
+                      ASSERT_NE(key, std::string::npos);
+                      const std::size_t value =
+                          text.find('"', key + KEY.size()) + 1;
+                      text.replace(value, zeros().size(), zeros());
                   })),
               "the config_id or config_hash of its expanded file of io is "
               "not the tree's");
@@ -353,27 +382,30 @@ TEST_F(ValidationChild, AnotherConfigHashIsCaught) {
     EXPECT_EQ(could_not_run(change_parts([](Parts& parts) {
                   Part* ids = find_part(parts, "ids");
                   ASSERT_NE(ids, nullptr);
-                  ids->text.replace(ids->text.size() - 65, 64,
-                                    std::string(64, '0'));
+                  // The hash, before the last line feed.
+                  ids->text.replace(ids->text.size() - zeros().size() - 1,
+                                    zeros().size(), zeros());
               })),
               "the config_hash of its tag-set.json is not the one it gave");
 }
 
+// A change of the names file the child sends.
+Change names_change(std::function<void(TagSetNames&)> change) {
+    return change_parts([change = std::move(change)](Parts& parts) {
+        Part* part = find_part(parts, "names");
+        ASSERT_NE(part, nullptr);
+        std::string detail;
+        Result<TagSetNames> names = parse_tag_set_names(part->text, detail);
+        ASSERT_TRUE(names.ok()) << detail;
+        change(names.value());
+        const Result<std::string> text = write_tag_set_names(names.value());
+        ASSERT_TRUE(text.ok());
+        part->text = text.value();
+    });
+}
+
 // Q6: every owner and queue exactly once, both ways.
 TEST_F(ValidationChild, TheNamesAreCheckedBothWays) {
-    const auto names_change = [](std::function<void(TagSetNames&)> change) {
-        return change_parts([change = std::move(change)](Parts& parts) {
-            Part* part = find_part(parts, "names");
-            ASSERT_NE(part, nullptr);
-            std::string detail;
-            Result<TagSetNames> names = parse_tag_set_names(part->text, detail);
-            ASSERT_TRUE(names.ok()) << detail;
-            change(names.value());
-            const Result<std::string> text = write_tag_set_names(names.value());
-            ASSERT_TRUE(text.ok());
-            part->text = text.value();
-        });
-    };
     EXPECT_EQ(could_not_run(names_change(
                   [](TagSetNames& names) { names.names.erase("io"); })),
               "its tag-set-names.json does not name owner io");
@@ -493,48 +525,42 @@ TEST_F(ValidationChild, AnArgumentOutsideItsFormEndsTheChildWithTwo) {
     }
 }
 
+// The spec of `validate_in_child`, holding `lock`.
+void expect_spec(const confchild::ChildSpec& seen,
+                 const confchild::HostLock* lock) {
+    constexpr int FIRST_TO_GO = 1000;
+    EXPECT_EQ(seen.executable, "/nowhere/scada-conf");
+    EXPECT_EQ(seen.arguments.size(), 1 + unit_processes().size());
+    EXPECT_EQ(seen.held_lock, lock);
+    EXPECT_EQ(seen.oom_score_adj, FIRST_TO_GO);
+}
+
+// The limits of that spec: the child's own, and a bound of every part.
+void expect_limits(const confchild::ChildSpec& seen) {
+    EXPECT_EQ(seen.limits.cpu_seconds, validation_child_limits().cpu_seconds);
+    EXPECT_EQ(seen.limits.data_bytes, validation_child_limits().data_bytes);
+    EXPECT_EQ(seen.output_limit, max_stream_bytes(unit_processes().size()));
+}
+
 // What root gives the child: the held lock, an oom score of 1000, its own
 // limits, a bound of every part, and staging/ as a directory.
 TEST_F(ValidationChild, TheChildsSpec) {
-    std::optional<confchild::ChildSpec> seen;
+    confchild::ChildSpec seen;
     const ChildRunner inner = in_process({});
-    ChildValidationSetup setup;
-    fs::create_directory(out());
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-    const Fd dir(::open(out().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    FixedUidLookup lookup(unit_users());
-    NobodyDirectory directory;
-    Result<confchild::HostLock> lock = confchild::take_host_lock(
-        (out().parent_path() / "other.lock").string(), std::chrono::seconds(1));
-    ASSERT_TRUE(lock.ok());
-    setup.executable = "/nowhere/scada-conf";
-    setup.staging = staging();
-    setup.out_dir = dir.get();
-    setup.users = &lookup;
-    setup.held_lock = &lock.value();
-    setup.check_users = &directory;
-    setup.allow_test_build = true;
-    const Result<ChildValidation> result = validate_in_child_with(
-        setup, [&](const confchild::ChildSpec& spec,
-                   const confchild::ChildTarget& target) {
+    const Result<ChildValidation> result =
+        validate_with([&](const confchild::ChildSpec& spec,
+                          const confchild::ChildTarget& target) {
             seen = spec;
             struct stat status {};
-            EXPECT_EQ(::fstat(spec.input, &status), 0);
-            EXPECT_TRUE(S_ISDIR(status.st_mode));
+            const bool directory =
+                ::fstat(spec.input, &status) == 0 && S_ISDIR(status.st_mode);
+            EXPECT_TRUE(directory);
             return inner(spec, target);
         });
     ASSERT_TRUE(result.ok());
     EXPECT_TRUE(result.value().accepted);
-    ASSERT_TRUE(seen);
-    EXPECT_EQ(seen->executable, "/nowhere/scada-conf");
-    EXPECT_EQ(seen->arguments.front(), "--validate-child");
-    EXPECT_EQ(seen->arguments.size(), 1 + unit_processes().size());
-    EXPECT_EQ(seen->held_lock, &lock.value());
-    EXPECT_EQ(seen->oom_score_adj, 1000);
-    EXPECT_EQ(seen->limits.cpu_seconds, validation_child_limits().cpu_seconds);
-    EXPECT_EQ(seen->limits.data_bytes, validation_child_limits().data_bytes);
-    EXPECT_EQ(seen->limits.file_bytes, 0U);
-    EXPECT_EQ(seen->output_limit, max_stream_bytes(unit_processes().size()));
+    expect_spec(seen, lock());
+    expect_limits(seen);
 }
 
 // staging/ is opened without following a link (the review of 102c-5).

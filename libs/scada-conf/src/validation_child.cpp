@@ -2,17 +2,14 @@
 
 #include "scada/common/fd.h"
 #include "scada/common/result.h"
-#include "scada/common/sha256.h"
 #include "scada/common/status.h"
 #include "scada/conf/check_output.h"
 #include "scada/conf/config_id.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expanded_config.h"
-#include "scada/conf/names.h"
 #include "scada/conf/node.h"
 #include "scada/conf/tag_set.h"
 #include "scada/conf/tag_set_names.h"
-#include "scada/conf/tree.h"
 #include "scada/conf/validate.h"
 #include "scada/conf/validation_stream.h"
 #include "scada/confchild/check_user.h"
@@ -23,6 +20,7 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -74,9 +72,9 @@ constexpr int CHILD_OOM_SCORE = 1000;
 
 // --- The child -------------------------------------------------------------
 
-Status write_all(int fd, std::string_view bytes) {
+Status write_all(int out_fd, std::string_view bytes) {
     while (!bytes.empty()) {
-        const ssize_t wrote = ::write(fd, bytes.data(), bytes.size());
+        const ssize_t wrote = ::write(out_fd, bytes.data(), bytes.size());
         if (wrote < 0) {
             if (errno == EINTR) {
                 continue;
@@ -88,13 +86,13 @@ Status write_all(int fd, std::string_view bytes) {
     return {};
 }
 
-Status write_part(int fd, PartKind kind, std::string_view name,
+Status write_part(int out_fd, PartKind kind, std::string_view name,
                   std::string_view text) {
-    if (Status status = write_all(fd, part_header(kind, name, text.size()));
+    if (Status status = write_all(out_fd, part_header(kind, name, text.size()));
         !status.ok()) {
         return status;
     }
-    return write_all(fd, text);
+    return write_all(out_fd, text);
 }
 
 std::optional<std::uint32_t> uid_of(std::string_view text) {
@@ -161,6 +159,7 @@ ChildExit write_accepted(const Validation& validation,
                            std::string(names.status().message())};
     }
     std::vector<const ExpandedFile*> expanded;
+    expanded.reserve(validation.expanded_files.size());
     for (const ExpandedFile& file : validation.expanded_files) {
         expanded.push_back(&file);
     }
@@ -252,8 +251,8 @@ Result<std::string> read_part_file(int dir, const std::string& name,
     std::string text(static_cast<std::size_t>(status.st_size), '\0');
     std::size_t done = 0;
     while (done < text.size()) {
-        const ssize_t got =
-            ::read(file.get(), text.data() + done, text.size() - done);
+        const std::span<char> rest = std::span<char>(text).subspan(done);
+        const ssize_t got = ::read(file.get(), rest.data(), rest.size());
         if (got < 0 && errno == EINTR) {
             continue;
         }
@@ -633,10 +632,9 @@ Result<ChildValidation> validate_in_child_with(
             if (!uid.ok()) {
                 return uid.status();
             }
-            if (uid.value()) {
-                uids.emplace(user, *uid.value());
-                arguments.push_back(process + "=" +
-                                    std::to_string(*uid.value()));
+            if (const std::optional<std::uint32_t> found = uid.value()) {
+                uids.emplace(user, *found);
+                arguments.push_back(process + "=" + std::to_string(*found));
             }
         }
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form

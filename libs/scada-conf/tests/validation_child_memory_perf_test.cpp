@@ -22,7 +22,6 @@
 #include <gtest/gtest.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
-#include <unistd.h>
 
 #include <chrono>
 #include <cstddef>
@@ -33,7 +32,6 @@
 #include <iostream>
 #include <optional>
 #include <string>
-#include <utility>
 
 namespace scada::conf {
 namespace {
@@ -110,10 +108,11 @@ Measured measure(const Files& files, const confchild::ChildLimits& limits) {
     fs::create_directories(base / "bin");
     fs::copy_file(executable(), base / "bin" / "scada-conf");
     write_tree(base / "staging", files);
-    fs::create_directory(base / "1.tmp");
+    const fs::path version = base / "1.tmp";
+    fs::create_directory(version);
+    constexpr int FLAGS = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-    const Fd out_dir(
-        ::open((base / "1.tmp").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    const Fd out_dir(::open(version.c_str(), FLAGS));
     const Result<std::string> lock_file = confchild::test_build_lock_file();
     EXPECT_TRUE(lock_file.ok());
     Result<confchild::HostLock> lock = confchild::take_host_lock(
@@ -164,7 +163,8 @@ confchild::ChildLimits limits_from_environment() {
     // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
     const char* text = std::getenv("SCADA_VALIDATION_DATA_MIB");
     if (text != nullptr) {
-        limits.data_bytes = std::uint64_t{std::stoul(text)} << 20U;
+        constexpr unsigned MIB_SHIFT = 20;
+        limits.data_bytes = std::uint64_t{std::stoul(text)} << MIB_SHIFT;
     }
     return limits;
 }
@@ -173,19 +173,21 @@ confchild::ChildLimits limits_from_environment() {
 // 4,000,000 nodes of the expanded tree (1.3).
 constexpr std::size_t MOST_DEVICES = 5;
 
+constexpr std::int64_t US_PER_MS = 1000;
+
 void record(const Measured& got, std::size_t devices) {
     ::testing::Test::RecordProperty("devices", std::to_string(devices));
     ::testing::Test::RecordProperty("wall_ms",
                                     std::to_string(got.wall.count()));
     ::testing::Test::RecordProperty(
-        "child_cpu_ms", std::to_string(got.child_cpu.count() / 1000));
+        "child_cpu_ms", std::to_string(got.child_cpu.count() / US_PER_MS));
     ::testing::Test::RecordProperty("child_peak_rss_kib",
                                     std::to_string(got.child_peak_kib));
     ::testing::Test::RecordProperty("root_peak_rss_kib",
                                     std::to_string(got.root_peak_kib));
     std::cout << "devices " << devices << " accepted " << got.accepted
               << " wall_ms " << got.wall.count() << " child_cpu_ms "
-              << got.child_cpu.count() / 1000 << " child_peak_rss_kib "
+              << got.child_cpu.count() / US_PER_MS << " child_peak_rss_kib "
               << got.child_peak_kib << " root_peak_rss_kib "
               << got.root_peak_kib << " error " << got.first_error << '\n';
 }

@@ -459,7 +459,9 @@ TEST(Child, EachEndingIsDescribed) {
     EXPECT_EQ(describe(outcome, limits),
               "it ran past its wall-clock limit of 30 s");
     outcome.ending = Ending::OUTPUT_OVER;
-    outcome.output_bytes = 5;
+    // One byte past a limit of 4.
+    constexpr std::uint64_t PAST_FOUR = 5;
+    outcome.output_bytes = PAST_FOUR;
     EXPECT_EQ(describe(outcome, limits),
               "it wrote more than 4 bytes to its standard output");
     outcome.ending = Ending::OUTPUT_REFUSED;
