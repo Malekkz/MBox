@@ -4100,6 +4100,22 @@ Decision: `build-test`'s `timeout-minutes` is 40 (`.github/workflows/pipeline.ym
 Reason: the job's own time on main is 24 to 29 minutes, so its limit was within a runner's spread of being cut with no fault; 40 minutes leaves that spread while still ending a hung job.
 Consequences: a pull request's build and test can take up to 40 minutes before it reports. If the job comes near 40 minutes, the answer is to split it (dev and release in separate jobs), not a longer limit.
 
+## D-199: The framework's compile codes in the driver interface contract
+Date: 2026-12-01
+Phase / issue: 2, #104 (P2-07, PR #243)
+Status: accepted (CF-641 to CF-644 under the product owner's approval of configuration schemas 0.11; R-20 to R-23 ruled by the product owner on 2026-12-01). Review by a person: command handling, authority, fail-safe.
+
+- **Context:** configuration schemas 0.11 (#102) reserves CF-641 to CF-649 and CW-641 to CW-649 for the shared driver framework and leaves each code to the driver interface contract. The compile step of #104 (slice 8a-2a, D-185) emits CF-641 to CF-644.
+- **Decision:** driver interface 0.9 lists them in a new 17.1, with the case of each and its message: CF-641 a value out of range or not allowed, CF-642 a missing key the framework does not default, CF-643 a fail-safe entry its output cannot express (never the interim of R-22, which refuses no tree), CF-644 a reference not on this driver. A code is listed there, with a minor version, before the framework emits it; the rest of the block stays reserved.
+- **Consequence:** no tree changes. A refusal stands where validation places it. The lead ruled that the listing is covered by the product owner's approval of 0.11.
+- **The product owner's rulings of 2026-12-01**, also in 0.9 (R-20 to R-23):
+  - **R-20** (an erratum to match R-16): check 6 runs before each AUTO refresh's first write, never between a list's steps. On failure the refresh ends, `<output>.refresh` reads 2, the end's record is posted, and it does not resume by itself.
+  - **R-21**: check 6 runs again for an AUTO order right before its first byte, as check 11 checks the expiry, never between a list's steps. On failure NOT_AUTHORISED `LOCAL_AUTHORITY`, nothing sent.
+  - **R-22**: until the slices that carry out 8.13 and 8.12, the driver loads every valid tree and reads every point. On an output whose `on_shutdown` or `on_generation_change` is not `hold`, or that has a `refresh`, `DIRECT`, `SELECT` and `OPERATE` are refused at check 3 (REJECTED `NOT_SUPPORTED`, nothing sent), so no selection is made that no `OPERATE` could use; `CANCEL` follows its rules (OK `NOTHING_TO_CANCEL` with no selection possible); `READ_NOW` and the read-back are unaffected (the lead's ruling on the review). The affected outputs are logged once at start. `on_control_loss` is accepted and logged at start as "not acted on until phase 6". The compile and the check mode refuse none of these trees. This replaces the refusal rule proposed for 8a-2c-2 (Q1 of the 8a-2c plan).
+  - **R-23** (the reload row, committee item 6 on #233): a reload that changes an output's area authority ends, at the swap, the AUTO selections and refreshes the new entry would refuse; OPERATOR and REMOTE selections are unaffected. A queued AUTO order is not ended by the reload: R-21 checks it under the new entry at its first byte. Each thread takes the new entry at its own boundary. A new panel input tag is resolved before the swap and fails closed until it reads GOOD.
+- **Where the code lands** in `libscada-driver`: R-22's refusal with slice 8a-2c-2 (the outputs' fail-safe data) and its start log with 8a-3 (the load at start); R-21 with a slice of the command path after 8a-2c-2; R-20 with the refresh slice (8.12); R-23 with the reload slice. Each is review by a person.
+- The limit of health rules per point, also ruled on 2026-12-01, is configuration schemas' (its record is in #102's 0.13 pull request).
+
 ## D-200: A request id is never 0 (tag database 2.0, layout version 2)
 Date: 2026-11-30
 Phase / issue: 2, #228
