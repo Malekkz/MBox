@@ -611,66 +611,6 @@ TEST(CompileRules, EachPointWithManyCompanionsHasItsOwnSlots) {
               std::pair(CompanionSlot{COMPANIONS - 1}, 2U));
 }
 
-// 65,536 health rules, the most one sequence holds (CS 1.3), are
-// compiled: 16 on each of 4,096 points, the last at place 65,535.
-TEST(CompileRules, AsManyHealthRulesAsASequenceHoldsAreCompiled) {
-    constexpr std::size_t TARGETS =
-        MAX_HEALTH_RULES_PER_DEVICE / conf::MAX_HEALTH_RULES_PER_POINT;
-    std::string points = point("h", "");
-    for (std::size_t index = 0; index < TARGETS; ++index) {
-        points += point("q" + std::to_string(index), "",
-                        "address: { table: coil, register: 1 }");
-    }
-    std::string health = "        health:\n";
-    for (std::size_t rule = 0; rule < MAX_HEALTH_RULES_PER_DEVICE; ++rule) {
-        health += "          - { point: h, good_when: 1, applies_to: [q" +
-                  std::to_string(rule / conf::MAX_HEALTH_RULES_PER_POINT) +
-                  "] }\n";
-    }
-    const Compiled compiled =
-        compile_yaml(one_device(points, health), nullptr,
-                     conf::MAX_HEALTH_PATTERN_WORK, test::loader_limits());
-    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
-    const CompiledDevice& device = compiled.config.channels.at(0).devices.at(0);
-    ASSERT_NE(device.health, nullptr);
-    EXPECT_EQ(device.health->rules.size(), MAX_HEALTH_RULES_PER_DEVICE);
-    const std::span<const HealthUse> last =
-        health_uses(device.points.at(TARGETS).rules.health);
-    ASSERT_EQ(last.size(), conf::MAX_HEALTH_RULES_PER_POINT);
-    EXPECT_EQ(last.back().rule(), MAX_HEALTH_RULES_PER_DEVICE - 1);
-}
-
-// Past 65,535 companions a slot no longer fits: refused, which only a
-// device of more than 65,536 points reaches, and validation refuses those
-// (CF-414).
-TEST(CompileRules, MoreCompanionsThanASlotHoldsAreRefused) {
-    const Compiled compiled =
-        compile_yaml(many_companions(MAX_COMPANIONS + 1), nullptr,
-                     conf::MAX_HEALTH_PATTERN_WORK, test::loader_limits());
-    EXPECT_FALSE(compiled.status.ok());
-    EXPECT_NE(joined(compiled.errors).find("more than 65535 companions"),
-              std::string::npos)
-        << joined(compiled.errors);
-}
-
-// A device's place for a rule is 16 bits: past 65,536 rules, which
-// validation never writes (CS 1.3: one sequence), the device is refused
-// before any rule is resolved.
-TEST(CompileRules, MoreHealthRulesThanADeviceHoldsAreRefused) {
-    std::string health = "        health:\n";
-    for (std::size_t rule = 0; rule <= MAX_HEALTH_RULES_PER_DEVICE; ++rule) {
-        health += "          - { point: h, good_when: 1, applies_to: [p] }\n";
-    }
-    const Compiled compiled = compile_yaml(
-        one_device(point("h", "") + point("p", ""), health), nullptr,
-        conf::MAX_HEALTH_PATTERN_WORK, test::loader_limits());
-    EXPECT_FALSE(compiled.status.ok());
-    EXPECT_NE(joined(compiled.errors).find("more than 65536 health rules"),
-              std::string::npos)
-        << joined(compiled.errors).substr(0, 500);
-    EXPECT_EQ(compiled.errors.size(), 1U);
-}
-
 // --- Survivors (item 4)
 // ----------------------------------------------------------
 

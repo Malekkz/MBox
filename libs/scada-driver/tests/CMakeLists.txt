@@ -87,6 +87,16 @@ if(NOT SCADA_SANITIZER STREQUAL "")
   target_compile_definitions(scada-driver-health-differential-test PRIVATE
     SCADA_TEST_SANITIZER)
 endif()
+# The compile at the edges of the contract and past them: trees of 65,536
+# entries (the review of PR 248). About 40 s under the thread sanitizer,
+# so a test and a time limit of their own.
+scada_add_test(scada-driver-compile-bounds-test KIND unit
+  SOURCES
+    compile_bounds_test.cpp
+    test_protocol.cpp
+    test_protocol_configure.cpp
+  DEPENDS scada::driver)
+set_tests_properties(scada-driver-compile-bounds-test PROPERTIES TIMEOUT 120)
 scada_add_test(scada-driver-plan-property-test KIND unit
   SOURCES plan_property_test.cpp
   DEPENDS scada::driver)
