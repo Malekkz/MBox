@@ -12,8 +12,10 @@
 #include <linux/prctl.h>
 #include <poll.h>
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): POSIX signal functions are declared here, not in <csignal>
+#include <sys/file.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -27,10 +29,13 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <mutex>
 #include <new>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -315,6 +320,68 @@ struct Pipe {
     return Pipe{.read_end = Fd(ends[0]), .write_end = Fd(ends[1])};
 }
 
+// The pause between two tries of the host lock: short beside the wait,
+// long beside a try.
+constexpr std::chrono::milliseconds LOCK_RETRY{20};
+// What `lock_file` gives for a file that others could hold.
+constexpr int NOT_PRIVATE = -1;
+
+// Opens and locks `path` into `held`, waiting up to `wait`: 0, NOT_PRIVATE,
+// EWOULDBLOCK past the wait, or the errno of the call that failed.
+// flock(2) has no timed form, so the wait tries again every LOCK_RETRY.
+[[nodiscard]] int lock_file(const std::string& path,
+                            std::chrono::milliseconds wait, Fd& held) {
+    // Read-only is enough for flock, and O_NOFOLLOW refuses a link.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    held = Fd(::open(path.c_str(),
+                     O_RDONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NOCTTY,
+                     S_IRUSR | S_IWUSR));
+    if (!held.valid()) {
+        return errno;
+    }
+    // A file another user owns, or may open, could be held by that user to
+    // stop every check on the host.
+    struct stat status {};
+    constexpr mode_t OTHERS = S_IRWXG | S_IRWXO;
+    if (::fstat(held.get(), &status) != 0 || !S_ISREG(status.st_mode) ||
+        status.st_uid != ::geteuid() || (status.st_mode & OTHERS) != 0) {
+        held.reset();
+        return NOT_PRIVATE;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + wait;
+    while (::flock(held.get(), LOCK_EX | LOCK_NB) != 0) {
+        if (errno == EINTR) {
+            continue;
+        }
+        const int error = errno;
+        const auto left = deadline - std::chrono::steady_clock::now();
+        if (error != EWOULDBLOCK ||
+            left <= std::chrono::steady_clock::duration::zero()) {
+            held.reset();
+            return error;
+        }
+        std::this_thread::sleep_for(
+            std::min<std::chrono::steady_clock::duration>(left, LOCK_RETRY));
+    }
+    return 0;
+}
+
+// A child that did not start because of the host lock: `error_number`
+// EWOULDBLOCK for one held elsewhere past the wait, 0 for a file others
+// could hold.
+[[nodiscard]] ChildOutcome lock_refused(int error_number) {
+    ChildOutcome outcome;
+    outcome.ending = Ending::NOT_STARTED;
+    outcome.step = SetupStep::HOST_LOCK;
+    outcome.error_number = error_number == NOT_PRIVATE ? 0 : error_number;
+    return outcome;
+}
+
+[[nodiscard]] bool valid_lock_path(const std::string& path) {
+    return !path.empty() && path.front() == '/' &&
+           path.find('\0') == std::string::npos;
+}
+
 [[nodiscard]] Status check_spec(const ChildSpec& spec) {
     const ChildLimits& limits = spec.limits;
     constexpr std::uint64_t MIN_OPEN_FILES = REPORT_FD + 1;
@@ -322,6 +389,14 @@ struct Pipe {
         spec.executable.find('\0') != std::string::npos) {
         return {StatusCode::INVALID_ARGUMENT,
                 "the executable is not an absolute path"};
+    }
+    if (spec.held_lock != nullptr ? !spec.held_lock->held()
+                                  : !valid_lock_path(spec.host_lock)) {
+        return {StatusCode::INVALID_ARGUMENT,
+                "the host lock is neither held nor an absolute path"};
+    }
+    if (spec.lock_wait.count() < 0) {
+        return {StatusCode::INVALID_ARGUMENT, "the lock wait is negative"};
     }
     if (spec.input < -1) {
         return {StatusCode::INVALID_ARGUMENT, "the input is invalid"};
@@ -681,6 +756,8 @@ const char* to_string(SetupStep step) noexcept {
     switch (step) {
         case SetupStep::NONE:
             return "none";
+        case SetupStep::HOST_LOCK:
+            return "host lock";
         case SetupStep::PROCESS_GROUP:
             return "setpgid";
         case SetupStep::SIGNALS:
@@ -730,6 +807,10 @@ std::string describe(const ChildOutcome& outcome, const ChildLimits& limits) {
     };
     switch (outcome.ending) {
         case Ending::NOT_STARTED:
+            if (outcome.step == SetupStep::HOST_LOCK &&
+                outcome.error_number == EWOULDBLOCK) {
+                return {"it could not start: another check is running"};
+            }
             return std::string("it could not start: ") +
                    to_string(outcome.step) +
                    (outcome.error_number != 0
@@ -752,13 +833,14 @@ std::string describe(const ChildOutcome& outcome, const ChildLimits& limits) {
     }
     const std::chrono::seconds cpu_limit(limits.cpu_seconds);
     // With its soft limit equal to its hard one, RLIMIT_CPU ends a child
-    // with SIGKILL, and the CPU time `wait4` reports can fall a little
-    // short of the limit (accounting is by ticks): a SIGKILL the parent did
-    // not send, after 90 % of the limit, is the CPU limit's.
-    constexpr int TENTHS = 10;
-    constexpr int NINE_TENTHS = 9;
-    const bool near_cpu_limit =
-        outcome.cpu_time * TENTHS >= cpu_limit * NINE_TENTHS;
+    // with SIGKILL, and the CPU time `wait4` reports, scaled from tick
+    // samples, can fall short of the limit: 10 ms short alone, more than
+    // 50 ms short under a loaded machine (a parallel ctest). A SIGKILL the
+    // parent did not send within CPU_MARGIN of the limit is the CPU
+    // limit's; earlier, it is another's (an out-of-memory kill at 9 s of a
+    // 10 s limit, say).
+    constexpr std::chrono::milliseconds CPU_MARGIN{250};
+    const bool near_cpu_limit = outcome.cpu_time + CPU_MARGIN >= cpu_limit;
     // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
     if (outcome.code == SIGXCPU ||
         // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
@@ -772,10 +854,51 @@ std::string describe(const ChildOutcome& outcome, const ChildLimits& limits) {
     return "it ended by signal " + std::to_string(outcome.code);
 }
 
+Result<HostLock> take_host_lock(const std::string& path,
+                                std::chrono::milliseconds wait) {
+    if (!valid_lock_path(path) || wait.count() < 0) {
+        return Status(StatusCode::INVALID_ARGUMENT,
+                      "the host lock is not an absolute path, or the wait is "
+                      "negative");
+    }
+    Fd file;
+    switch (lock_file(path, wait, file)) {
+        case 0:
+            return HostLock(std::move(file));
+        case EWOULDBLOCK:
+            return Status(StatusCode::UNAVAILABLE, "another check is running");
+        case NOT_PRIVATE:
+            return Status(StatusCode::FAILED_PRECONDITION,
+                          "the host lock file is not a private file of the "
+                          "caller");
+        default:
+            return Status(StatusCode::IO_ERROR,
+                          "the host lock could not be opened or locked");
+    }
+}
+
+std::string test_build_lock_file() {
+    return (std::filesystem::temp_directory_path() /
+            ("scada-check-test-" + std::to_string(::geteuid()) + ".lock"))
+        .string();
+}
+
 Result<ChildOutcome> run_child(const ChildSpec& spec,
                                const ChildTarget& target) {
     return testing::run_child_with_faults(spec, target, testing::Faults{});
 }
+
+namespace {
+
+// The process-wide singleton that runs the children one at a time:
+// RLIMIT_NPROC counts the processes of a user, so a second child of the
+// same user at once would be refused (at exec before Linux 5.17).
+std::mutex& one_child_at_a_time() {
+    static std::mutex lock;
+    return lock;
+}
+
+}  // namespace
 
 namespace testing {
 
@@ -783,6 +906,20 @@ Result<ChildOutcome> run_child_with_faults(const ChildSpec& spec,
                                            const ChildTarget& target,
                                            const Faults& faults) {
     try {
+        if (const Status status = check_spec(spec); !status.ok()) {
+            return status;
+        }
+        // The process first, so that its own threads do not take turns at
+        // the file; then the host. Both are held until the child is reaped.
+        const std::scoped_lock one(one_child_at_a_time());
+        Fd host_lock;
+        if (spec.held_lock == nullptr) {
+            if (const int error =
+                    lock_file(spec.host_lock, spec.lock_wait, host_lock);
+                error != 0) {
+                return lock_refused(error);
+            }
+        }
         return run_unguarded(spec, target, faults);
     } catch (const std::bad_alloc&) {
         return Status(StatusCode::RESOURCE_EXHAUSTED,

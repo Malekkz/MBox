@@ -139,6 +139,7 @@ inline ChildSpec probe(const std::vector<std::string>& arguments) {
     spec.limits.data_bytes = TEST_DATA_LIMIT;
     spec.output_limit = TEST_OUTPUT_LIMIT;
     spec.error_limit = TEST_ERROR_LIMIT;
+    spec.host_lock = test_build_lock_file();
     return spec;
 }
 

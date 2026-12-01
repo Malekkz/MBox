@@ -15,12 +15,15 @@
 
 #include <fcntl.h>
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): POSIX signal functions are declared here, not in <csignal>
+#include <sys/file.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #if defined(SCADA_CONFCHILD_TEST_SANITIZER)
 #include <sys/resource.h>
 #endif
 
+#include <array>
 #include <bit>
 #include <cerrno>
 #include <chrono>
@@ -32,6 +35,7 @@
 #include <ios>
 #include <map>
 #include <string>
+#include <thread>
 
 namespace scada::confchild {
 namespace {
@@ -365,8 +369,8 @@ TEST(Child, StandardErrorIsMadeSafeToLog) {
 TEST(Child, EachEndingIsDescribed) {
     constexpr std::uint64_t CPU_SECONDS = 10;
     constexpr std::chrono::seconds WALL{30};
-    constexpr std::chrono::milliseconds NINE_TENTHS{9'000};
-    constexpr std::chrono::milliseconds UNDER_NINE_TENTHS{8'999};
+    constexpr std::chrono::milliseconds WITHIN_MARGIN{9'750};
+    constexpr std::chrono::milliseconds BEFORE_MARGIN{9'749};
     constexpr int EXEC_FAILED = 127;
     ChildLimits limits;
     limits.cpu_seconds = CPU_SECONDS;
@@ -379,9 +383,9 @@ TEST(Child, EachEndingIsDescribed) {
     outcome.cpu_time = std::chrono::seconds(CPU_SECONDS);
     EXPECT_EQ(describe(outcome, limits), "it exceeded its CPU limit of 10 s");
     // Accounting by ticks can report a little less than the limit.
-    outcome.cpu_time = NINE_TENTHS;
+    outcome.cpu_time = WITHIN_MARGIN;
     EXPECT_EQ(describe(outcome, limits), "it exceeded its CPU limit of 10 s");
-    outcome.cpu_time = UNDER_NINE_TENTHS;
+    outcome.cpu_time = BEFORE_MARGIN;
     EXPECT_EQ(describe(outcome, limits), "it ended by signal 9");
     outcome.code = SIGXFSZ;
     EXPECT_EQ(describe(outcome, limits), "it tried to write a file");
@@ -448,6 +452,136 @@ TEST(Child, AChildOfAnotherUidDoesNotRun) {
     EXPECT_EQ(outcome.value().step, SetupStep::VERIFY_UIDS);
 }
 
+// Children run one at a time across the process (RLIMIT_NPROC counts a
+// user's processes): two threads that each start a child that lingers
+// 300 ms take at least 600 ms between them.
+TEST(Child, ChildrenRunOneAtATime) {
+    constexpr int LINGER_MS = 300;
+    const ChildSpec spec = probe({"linger", std::to_string(LINGER_MS)});
+    std::array<ChildOutcome, 2> outcomes;
+    const auto start = std::chrono::steady_clock::now();
+    std::thread other([&] { outcomes[1] = run(spec); });
+    outcomes[0] = run(spec);
+    other.join();
+    EXPECT_GE(std::chrono::steady_clock::now() - start,
+              std::chrono::milliseconds(2 * LINGER_MS));
+    for (const ChildOutcome& outcome : outcomes) {
+        EXPECT_EQ(outcome.ending, Ending::EXITED) << to_string(outcome.step);
+    }
+}
+
+// Children run one at a time across the host too (the host lock, 13.1):
+// this process and a second one, forked, each start a child that lingers
+// 300 ms on the one lock file, and take at least 600 ms between them. Run
+// as root, a second child of nobody at once would also fail at exec before
+// Linux 5.17.
+TEST(Child, TwoProcessesRunOneAtATime) {
+    constexpr int LINGER_MS = 300;
+    const ChildSpec spec = probe({"linger", std::to_string(LINGER_MS)});
+    const auto start = std::chrono::steady_clock::now();
+    const pid_t other = ::fork();
+    ASSERT_GE(other, 0);
+    if (other == 0) {
+        const Result<ChildOutcome> outcome = run_child(spec, test_target());
+        // The forked test process reports through its exit status only.
+        ::_exit(outcome.ok() && outcome.value().ending == Ending::EXITED &&
+                        outcome.value().code == 0
+                    ? 0
+                    : 1);
+    }
+    const ChildOutcome mine = run(spec);
+    int status = 0;
+    ASSERT_EQ(::waitpid(other, &status, 0), other);
+    EXPECT_GE(std::chrono::steady_clock::now() - start,
+              std::chrono::milliseconds(2 * LINGER_MS));
+    EXPECT_EQ(mine.ending, Ending::EXITED) << to_string(mine.step);
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
+}
+
+// The lock file, opened and locked here as another process would hold it.
+Fd held_lock(const std::string& path) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    Fd file(::open(path.c_str(), O_RDONLY | O_CREAT | O_CLOEXEC, S_IRUSR));
+    EXPECT_TRUE(file.valid());
+    EXPECT_EQ(::flock(file.get(), LOCK_EX), 0);
+    return file;
+}
+
+// A child that cannot take the host lock waits, bounded, and does not
+// start: "another check is running", not a fault of the checker.
+TEST(Child, AHostLockHeldElsewhereIsWaitedForThenRefused) {
+    constexpr std::chrono::milliseconds WAIT{200};
+    ChildSpec spec = probe({"report"});
+    spec.lock_wait = WAIT;
+    Fd lock = held_lock(spec.host_lock);
+    const auto start = std::chrono::steady_clock::now();
+    const ChildOutcome refused = run(spec);
+    EXPECT_GE(std::chrono::steady_clock::now() - start, WAIT);
+    EXPECT_EQ(refused.ending, Ending::NOT_STARTED);
+    EXPECT_EQ(refused.step, SetupStep::HOST_LOCK);
+    EXPECT_EQ(describe(refused, spec.limits),
+              "it could not start: another check is running");
+    lock.reset();
+    EXPECT_EQ(run(spec).ending, Ending::EXITED);
+}
+
+// The lock taken by the caller: `run_child` takes none while the caller
+// holds it across the child, and a second taker waits for it to go.
+TEST(Child, ALockTheCallerHoldsCoversItsChildren) {
+    const std::string path = test_build_lock_file();
+    Result<HostLock> lock = take_host_lock(path, test::TEST_WALL);
+    ASSERT_TRUE(lock.ok()) << lock.status().message();
+    ASSERT_TRUE(lock.value().held());
+    ChildSpec spec = probe({"report"});
+    spec.host_lock.clear();
+    spec.held_lock = &lock.value();
+    EXPECT_EQ(run(spec).ending, Ending::EXITED);
+    EXPECT_EQ(
+        take_host_lock(path, std::chrono::milliseconds(50)).status().code(),
+        StatusCode::UNAVAILABLE);
+    lock = HostLock();
+    EXPECT_TRUE(take_host_lock(path, std::chrono::milliseconds(0)).ok());
+    // A lock that is not held is refused.
+    const HostLock none;
+    spec.held_lock = &none;
+    EXPECT_EQ(run_child(spec, test_target()).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+}
+
+// A lock file that another user could open, and so hold, or a link, is
+// refused: no child starts.
+TEST(Child, AHostLockFileOthersCouldHoldIsRefused) {
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() /
+        ("scada-confchild-lock-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    const std::filesystem::path open_file = dir / "open.lock";
+    std::ofstream(open_file) << "";
+    std::filesystem::permissions(open_file,
+                                 std::filesystem::perms::owner_read |
+                                     std::filesystem::perms::owner_write |
+                                     std::filesystem::perms::others_read);
+    const std::filesystem::path link = dir / "link.lock";
+    std::filesystem::create_symlink(open_file, link);
+    for (const std::filesystem::path& path : {open_file, link}) {
+        ChildSpec spec = probe({"report"});
+        spec.host_lock = path.string();
+        const ChildOutcome refused = run(spec);
+        EXPECT_EQ(refused.ending, Ending::NOT_STARTED) << path;
+        EXPECT_EQ(refused.step, SetupStep::HOST_LOCK) << path;
+        EXPECT_NE(describe(refused, spec.limits),
+                  "it could not start: another check is running");
+        // A file others could hold, or a link that O_NOFOLLOW refuses.
+        EXPECT_EQ(take_host_lock(path.string(), std::chrono::milliseconds(0))
+                      .status()
+                      .code(),
+                  path == link ? StatusCode::IO_ERROR
+                               : StatusCode::FAILED_PRECONDITION)
+            << path;
+    }
+    std::filesystem::remove_all(dir);
+}
+
 TEST(Child, ASpecOutsideItsRangesIsRefused) {
     ChildSpec relative = probe({"report"});
     relative.executable = "scada-drv-x";
@@ -468,6 +602,14 @@ TEST(Child, ASpecOutsideItsRangesIsRefused) {
     ChildSpec no_output = probe({"report"});
     no_output.output_limit = 0;
     EXPECT_EQ(run_child(no_output, test_target()).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+    ChildSpec relative_lock = probe({"report"});
+    relative_lock.host_lock = "check.lock";
+    EXPECT_EQ(run_child(relative_lock, test_target()).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+    ChildSpec negative_wait = probe({"report"});
+    negative_wait.lock_wait = std::chrono::milliseconds(-1);
+    EXPECT_EQ(run_child(negative_wait, test_target()).status().code(),
               StatusCode::INVALID_ARGUMENT);
 }
 

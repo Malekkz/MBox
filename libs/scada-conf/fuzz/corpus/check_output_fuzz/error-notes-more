@@ -1,0 +1,4 @@
+CF-650	drivers/modbus/line1.yaml	12	5	no block plan
+note	template	templates/meter.yaml	6	3	point flow
+CW-650	areas.yaml	2	3	slow
+more	7

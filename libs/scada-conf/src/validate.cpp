@@ -236,7 +236,7 @@ Status run_stage6(const TagNames& tags, const ExpandedTree& expanded,
 
 // The first part of stage 7 (D-192): the expanded file of each process,
 // into `validation`, CF-1016 into its report. The check modes of the
-// protocols are run on these files later (#102).
+// protocols are run on these files by `run_checks` (check_run.h).
 Status run_stage7_files(const TagNames& tags, const ExpandedTree& expanded,
                         std::span<const CheckedFile> checked,
                         const StageSevenHooks& stage7, Validation& validation) {
@@ -261,8 +261,18 @@ Status run_stage7_files(const TagNames& tags, const ExpandedTree& expanded,
         return texts.status();
     }
     for (ExpandedText& text : texts.value()) {
-        validation.expanded_files.push_back(ExpandedFile{
-            .process = std::move(text.process), .text = std::move(text.text)});
+        std::vector<std::string> files;
+        for (const ExpandedConfig& config : configs.value()) {
+            if (config.process == text.process) {
+                const std::span<const std::string> names =
+                    config.tree.document.files();
+                files.assign(names.begin(), names.end());
+            }
+        }
+        validation.expanded_files.push_back(
+            ExpandedFile{.process = std::move(text.process),
+                         .text = std::move(text.text),
+                         .files = std::move(files)});
     }
     if (stage7.keep != nullptr) {
         *stage7.keep = std::move(configs).value();

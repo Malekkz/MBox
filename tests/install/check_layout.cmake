@@ -66,6 +66,15 @@ if(EXISTS "${STAGE}/${TMPFILESDIR}/scada-tagd.conf")
   endif()
 endif()
 
+# /run/scada is made at boot as configuration schemas 13.2 says.
+expect_file("${TMPFILESDIR}/scada.conf")
+if(EXISTS "${STAGE}/${TMPFILESDIR}/scada.conf")
+  file(STRINGS "${STAGE}/${TMPFILESDIR}/scada.conf" run_lines REGEX "^[^#]")
+  if(NOT run_lines STREQUAL "d /run/scada 0755 root root -")
+    message(SEND_ERROR "scada.conf does not create /run/scada: ${run_lines}")
+  endif()
+endif()
+
 # scada-tagd may write the retain directory (contract, section 12).
 expect_file("${UNITDIR}/scada-tagd.service.d/retain.conf")
 if(EXISTS "${STAGE}/${UNITDIR}/scada-tagd.service.d/retain.conf")

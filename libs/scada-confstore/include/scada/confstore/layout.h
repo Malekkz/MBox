@@ -32,6 +32,9 @@ inline constexpr std::string_view HISTORY_FILE = "history";
 inline constexpr std::string_view HISTORY_OLD = "history.1";
 inline constexpr std::string_view LOCK_FILE = "lock";
 inline constexpr std::string_view STAGING_DIR = "staging";
+// The files of stage 7's checks while they run (13.1), one per check,
+// removed after it; what a process that died left, `--recover` removes.
+inline constexpr std::string_view CHECK_DIR = "check";
 
 // Entries of a version directory.
 inline constexpr std::string_view TREE_DIR = "tree";

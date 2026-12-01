@@ -134,6 +134,12 @@ public:
         error_count_ += count;
     }
 
+    // The same for warnings: those a protocol's check counted but did not
+    // write (13.1, `more`).
+    void count_unlisted_warnings(std::size_t count) noexcept {
+        warning_count_ += count;
+    }
+
     // How many errors and warnings were added, also those beyond the limit.
     [[nodiscard]] std::size_t error_count() const noexcept {
         return error_count_;

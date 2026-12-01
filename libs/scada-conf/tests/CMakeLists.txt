@@ -7,6 +7,8 @@ scada_add_test(scada-conf-unit-test KIND unit
     merged_points_test.cpp
     point_rules_test.cpp
     channel_rules_test.cpp
+    check_output_test.cpp
+    check_run_test.cpp
     output_rules_test.cpp
     output_values_test.cpp
     task_rules_test.cpp
@@ -136,3 +138,75 @@ scada_add_test(scada-conf-task-rules-memory-perf-test KIND perf
 scada_add_test(scada-conf-task-rules-patterns-memory-perf-test KIND perf
   SOURCES task_rules_patterns_memory_perf_test.cpp
   DEPENDS scada::conf scada::test-support)
+
+# Which data limit the build sets for a check child (D-203), for
+# check_run_test.
+if(NOT SCADA_SANITIZER STREQUAL "")
+  target_compile_definitions(scada-conf-unit-test PRIVATE SCADA_TEST_SANITIZER)
+endif()
+
+# A protocol check mode for the tests of stage 7 (13.1). Not installed. In
+# a sanitizer build no sanitized program runs as a check child (13.1, the
+# lead's ruling on #102): ThreadSanitizer's runtime writes a file as a
+# process starts (RLIMIT_FSIZE) and LeakSanitizer's starts a process at
+# exit (RLIMIT_NPROC 1). There the checker is built, without
+# instrumentation, from the few sources of the loader and the line writer
+# it uses, as the libraries it would link are instrumented (D-203).
+if(SCADA_SANITIZER STREQUAL "")
+  add_executable(scada-conf-test-checker checker/test_checker_main.cpp)
+  target_link_libraries(scada-conf-test-checker PRIVATE scada::conf)
+else()
+  set(conf_src "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+  set(common_src "${PROJECT_SOURCE_DIR}/libs/scada-common/src")
+  add_executable(scada-conf-test-checker
+    checker/test_checker_main.cpp
+    "${conf_src}/check_output.cpp"
+    "${conf_src}/diagnostic.cpp"
+    "${conf_src}/expanded_config.cpp"
+    "${conf_src}/names.cpp"
+    "${conf_src}/node.cpp"
+    "${conf_src}/path_class.cpp"
+    "${conf_src}/scalar.cpp"
+    "${conf_src}/utf8.cpp"
+    "${common_src}/fd.cpp"
+    "${common_src}/json_strings.cpp"
+    "${common_src}/panic.cpp"
+    "${common_src}/status.cpp")
+  target_include_directories(scada-conf-test-checker PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../include"
+    "${conf_src}"
+    "${PROJECT_SOURCE_DIR}/libs/scada-common/include"
+    "${PROJECT_SOURCE_DIR}/libs/scada-tag/include"
+    "${PROJECT_SOURCE_DIR}/libs/scada-confchild/include")
+  target_compile_definitions(scada-conf-test-checker PRIVATE
+    "SCADA_CONF_VERSION=\"${PROJECT_VERSION}\"")
+  target_compile_options(scada-conf-test-checker PRIVATE -fno-sanitize=all)
+  target_link_options(scada-conf-test-checker PRIVATE -fno-sanitize=all)
+endif()
+scada_target_defaults(scada-conf-test-checker)
+
+# Stage 7's check run with real children of the test checker (13.1,
+# conformance test 22 without a real driver).
+scada_add_test(scada-conf-check-run-test KIND integration
+  SOURCES check_run_process_test.cpp
+  DEPENDS scada::conf scada::test-support
+  ENVIRONMENT "SCADA_CONF_TEST_CHECKER=$<TARGET_FILE:scada-conf-test-checker>")
+add_dependencies(scada-conf-check-run-test scada-conf-test-checker)
+if(NOT SCADA_SANITIZER STREQUAL "")
+  target_compile_definitions(scada-conf-check-run-test PRIVATE
+    SCADA_TEST_SANITIZER)
+endif()
+
+# The same as root (sudo ctest --preset root): the check runs as the check
+# user, and a refused check user runs no checker (test 22).
+scada_add_test(scada-conf-check-run-root-test KIND integration
+  SOURCES check_run_root_test.cpp
+  DEPENDS scada::conf scada::test-support
+  ENVIRONMENT "SCADA_CONF_TEST_CHECKER=$<TARGET_FILE:scada-conf-test-checker>")
+set_tests_properties(scada-conf-check-run-root-test PROPERTIES LABELS root)
+add_dependencies(scada-conf-check-run-root-test scada-conf-test-checker)
+
+# They drop children to one user, as libscada-confchild's tests do; never in
+# parallel with them (RLIMIT_NPROC 1, D-202).
+set_tests_properties(scada-conf-check-run-test scada-conf-check-run-root-test
+  PROPERTIES RESOURCE_LOCK scada-check-user)

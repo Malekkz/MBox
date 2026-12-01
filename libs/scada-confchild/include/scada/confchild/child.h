@@ -14,6 +14,7 @@
 // that forks: call `run_child` from a thread that outlives the child (it
 // does, as `run_child` waits for it).
 
+#include "scada/common/fd.h"
 #include "scada/common/result.h"
 #include "scada/confchild/check_user.h"
 
@@ -21,6 +22,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace scada::confchild {
@@ -39,6 +42,51 @@ inline constexpr std::uint64_t CHILD_PROCESSES = 1;
 // limit that a caller sets for its own work.
 inline constexpr std::uint64_t DEFAULT_OPEN_FILES = 16;
 inline constexpr std::chrono::milliseconds DEFAULT_WALL{1'000};
+
+// The host-wide lock of the check children (13.1): one file, so that every
+// `scada-conf` on the host, a commit, an offline validation and a boot-time
+// oneshot alike, runs one child at a time. RLIMIT_NPROC 1 counts every
+// process of `scada-check` on the host, not only those of one caller.
+// `/run/scada` is root's, 0755 (13.2); the file is made 0600 by the first
+// caller, and a file that is not a regular file of the caller with no
+// group or other permission is refused, so no other user can hold it.
+inline constexpr std::string_view HOST_LOCK_FILE = "/run/scada/check.lock";
+// How long a child waits for the host lock before it is NOT_STARTED with
+// SetupStep::HOST_LOCK: past one child's wall-clock limit of 30 s (13.1)
+// and the store lock's wait of 60 s (13.2).
+inline constexpr std::chrono::milliseconds DEFAULT_LOCK_WAIT{60'000};
+
+// The host lock, held: from `take_host_lock` until it goes. Move-only.
+class HostLock {
+public:
+    HostLock() = default;
+    // True if it holds the lock.
+    [[nodiscard]] bool held() const noexcept { return file_.valid(); }
+
+private:
+    friend Result<HostLock> take_host_lock(const std::string& path,
+                                           std::chrono::milliseconds wait);
+    explicit HostLock(Fd file) : file_(std::move(file)) {}
+    Fd file_;
+};
+
+// Takes the host lock `path` (13.1): opens it O_RDONLY | O_CREAT |
+// O_NOFOLLOW | O_CLOEXEC with mode 0600, refuses a file that is not a
+// regular file of the caller with no group or other permission, and takes
+// an exclusive flock(2), trying again every 20 ms for up to `wait`.
+// UNAVAILABLE "another check is running" past the wait; FAILED_PRECONDITION
+// for a file others could hold; IO_ERROR if it cannot be opened or locked;
+// INVALID_ARGUMENT for a relative path or a negative wait. The lock goes
+// with the descriptor, so with the process if it dies.
+[[nodiscard]] Result<HostLock> take_host_lock(const std::string& path,
+                                              std::chrono::milliseconds wait);
+
+// The host lock of a test build (13.1, "A test build"): a file of the
+// caller's own in the system's temporary directory,
+// `scada-check-test-<euid>.lock`, shared by every test build of that user,
+// so that its children too run one at a time. Never HOST_LOCK_FILE, which
+// is root's.
+[[nodiscard]] std::string test_build_lock_file();
 
 // The resource limits of a child, each set with its soft limit equal to its
 // hard limit, and RLIMIT_CORE 0 always (13.1 step 2).
@@ -79,6 +127,17 @@ struct ChildSpec {
     // dropped, for the caller's log; it is never parsed (13.1). What is
     // kept is made safe to log: see ChildOutcome::errors.
     std::size_t error_limit = 0;
+    // The host-wide lock file, an absolute path: HOST_LOCK_FILE as root,
+    // `test_build_lock_file()` in a test build. Held, with flock(2), from
+    // before the fork until the child is reaped. Not used, and may be
+    // empty, when `held_lock` is given.
+    std::string host_lock;
+    // A host lock the caller took and holds across the child, and around
+    // work of its own before and after (the files of stage 7's checks):
+    // run_child then takes none. It must be held.
+    const HostLock* held_lock = nullptr;
+    // How long to wait for the lock, from 0 (try once).
+    std::chrono::milliseconds lock_wait = DEFAULT_LOCK_WAIT;
 };
 
 // The user of the child and how it gets it.
@@ -93,6 +152,10 @@ struct ChildTarget {
 // failed. The child exits before exec at the first that fails.
 enum class SetupStep : unsigned char {
     NONE,
+    // Before the fork: the host lock was held by another check past
+    // `lock_wait` (EWOULDBLOCK), or its file could not be opened or is not
+    // a private regular file of the caller (error 0).
+    HOST_LOCK,
     DESCRIPTORS,    // the standard streams, INPUT_FD, close_range (step 1)
     PROCESS_GROUP,  // setpgid
     SIGNALS,        // the signal mask emptied, every disposition default
@@ -147,25 +210,29 @@ struct ChildOutcome {
 // library's README): "it exceeded its CPU limit of 10 s", "it tried to
 // write a file", "it ran past its wall-clock limit of 30 s", "it wrote
 // more than 1048576 bytes to its standard output", "it could not start:
-// setuid (Operation not permitted)", "it ended by signal 11", "it exited
-// with status 127". A caller reports CF-1012 for any end but exits 0, 1
+// setuid (Operation not permitted)", "it could not start: another check is
+// running" (the host lock), "it ended by signal 11", "it exited with
+// status 127". A caller reports CF-1012 for any end but exits 0, 1
 // and 2 of the program it ran, and for exit 2, never a refusal of the tree.
 [[nodiscard]] std::string describe(const ChildOutcome& outcome,
                                    const ChildLimits& limits);
 
 // Starts `spec` as `target`, waits for it to end, and returns how it ended
-// with what it wrote. Between fork and exec the child, in this order: puts
-// /dev/null, the pipes and `spec.input` on 0 to 3 and closes every other
-// descriptor (close_range; the descriptor that reports a failed set-up
-// closes at exec); makes itself a process group; sets the limits; drops to
-// `target` (setgroups(0), setgid, setuid; skipped for CALLER_TEST_BUILD);
-// sets PR_SET_PDEATHSIG to SIGKILL and exits if its parent is no longer the
-// one that forked it; sets PR_SET_NO_NEW_PRIVS; verifies its real,
-// effective and saved uids and gids are `target.user`'s, that it has no
-// supplementary group (TO_CHECK_USER), no effective, permitted or ambient
-// capability, and that setuid(0) fails; and execs `spec.executable` with an
-// empty environment. The process group is killed when the child ends, at
-// the wall-clock limit, or when its output passes its limit.
+// with what it wrote. Calls run one at a time across the process (a second
+// waits for the first) and across the host (`spec.host_lock`, a bounded
+// wait): RLIMIT_NPROC 1 counts the processes of a user. Between
+// fork and exec the child, in this order: puts /dev/null, the pipes and
+// `spec.input` on 0 to 3 and closes every other descriptor (close_range; the
+// descriptor that reports a failed set-up closes at exec); makes itself a
+// process group; sets the limits; drops to `target` (setgroups(0), setgid,
+// setuid; skipped for CALLER_TEST_BUILD); sets PR_SET_PDEATHSIG to SIGKILL and
+// exits if its parent is no longer the one that forked it; sets
+// PR_SET_NO_NEW_PRIVS; verifies its real, effective and saved uids and gids are
+// `target.user`'s, that it has no supplementary group (TO_CHECK_USER), no
+// effective, permitted or ambient capability, and that setuid(0) fails; and
+// execs `spec.executable` with an empty environment. The process group is
+// killed when the child ends, at the wall-clock limit, or when its output
+// passes its limit.
 //
 // The wait for the set-up report, before exec, is bounded by the
 // wall-clock limit too: a child stuck before exec (a hung path) is killed
@@ -173,11 +240,11 @@ struct ChildOutcome {
 // signal mask, sets every signal's disposition to default and changes to
 // `/`; its limits include RLIMIT_NPROC CHILD_PROCESSES.
 //
-// INVALID_ARGUMENT for a relative executable, a negative input other than
-// -1, an output limit of 0, no data limit outside a sanitizer build, or
-// limits outside their ranges; IO_ERROR or RESOURCE_EXHAUSTED if the
-// pipes or the process cannot be made. A child that fails is an outcome,
-// not an error.
+// INVALID_ARGUMENT for a relative executable or lock file, a negative lock
+// wait, a negative input other than -1, an output limit of 0, no data limit
+// outside a sanitizer build, or limits outside their ranges; IO_ERROR or
+// RESOURCE_EXHAUSTED if the pipes or the process cannot be made. A child that
+// fails is an outcome, not an error.
 [[nodiscard]] Result<ChildOutcome> run_child(const ChildSpec& spec,
                                              const ChildTarget& target);
 
