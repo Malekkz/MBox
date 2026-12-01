@@ -148,3 +148,16 @@ if(NOT SCADA_SANITIZER)
       test_protocol_configure.cpp
     DEPENDS scada::driver)
 endif()
+
+# The memory of the load and compile of the worst valid tree under the
+# check mode's RLIMIT_DATA of 512 MiB (the lead's ruling, D-185): a child
+# process each run. Release flags only (`ctest --preset perf`); a
+# sanitizer's allocator would measure itself.
+if(SCADA_SANITIZER STREQUAL "")
+  scada_add_test(scada-driver-compile-memory-perf-test KIND perf
+    SOURCES
+      compile_memory_perf_test.cpp
+      test_protocol.cpp
+      test_protocol_configure.cpp
+    DEPENDS scada::driver)
+endif()

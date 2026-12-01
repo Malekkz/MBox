@@ -75,7 +75,12 @@ TEST(CompileRules, TheDerivedTagType) {
         {"a register bit", "",
          "address: { table: holding, register: 1, bit: 3 }",
          tag::TagType::BOOL},
-        {"a double point", "kind: double_point", HOLDING_U16,
+        {"a double point",
+         "kind: double_point, states: { 0: 0, 1: 1, 2: 2, 3: 3 }", HOLDING_U16,
+         tag::TagType::INT64},
+        // A.2: `epoch` and `datetime` are converted to INT64 ns UTC.
+        {"an epoch", "",
+         "address: { table: holding, register: 1, type: epoch }",
          tag::TagType::INT64},
         {"value_type wins", "value_type: float64", HOLDING_U16,
          tag::TagType::FLOAT64},
@@ -340,16 +345,175 @@ TEST(CompileRules, ADoublePointWithStates) {
     EXPECT_TRUE(validate_point_rules(*rules).ok());
 }
 
-// Without `states` the device gives the four codes itself (5.3).
-TEST(CompileRules, ADoublePointWithoutStates) {
+constexpr const char* TWO_BITS =
+    "address: { on: { table: holding, register: 60, bit: 4 }, off: { table: "
+    "holding, register: 60, bit: 5 } }";
+
+// A.2: the bit shapes without `states` take the identity, raw code n to
+// position n (off alone 1 open, on alone 2 closed).
+TEST(CompileRules, ADoublePointOfTwoBitsWithoutStates) {
     const Compiled compiled =
-        compile_yaml(one_device(point("bits", "kind: double_point")));
+        compile_yaml(one_device(point("bits", "kind: double_point", TWO_BITS)));
     const PointRules* rules = rules_of(compiled, 0);
     ASSERT_NE(rules, nullptr);
     if (!rules->double_point.has_value()) {
         FAIL() << "no double point";
     }
-    EXPECT_EQ(rules->double_point->states.size(), 4U);
+    std::vector<std::int64_t> raws;
+    std::vector<DoublePoint> codes;
+    for (const DoublePointRule::Entry& entry : rules->double_point->states) {
+        raws.push_back(entry.raw);
+        codes.push_back(entry.code);
+    }
+    EXPECT_EQ(raws, (std::vector<std::int64_t>{0, 1, 2, 3}));
+    EXPECT_EQ(codes, (std::vector<DoublePoint>{
+                         DoublePoint::INTERMEDIATE, DoublePoint::OPEN,
+                         DoublePoint::CLOSED, DoublePoint::BAD_STATE}));
+}
+
+// CS 5.3, CF-613: a field or an integer needs `states`; the identity
+// could show a closed breaker as open.
+TEST(CompileRules, ADoublePointOfAFieldOrAnIntegerNeedsStates) {
+    for (const char* address :
+         {HOLDING_U16,
+          "address: { table: holding, register: 61, type: uint16, field: [0, "
+          "1] }"}) {
+        const Compiled compiled =
+            compile_yaml(one_device(point("p", "kind: double_point", address)));
+        EXPECT_FALSE(compiled.status.ok()) << address;
+        EXPECT_NE(joined(compiled.errors).find("CF-642"), std::string::npos)
+            << address << "\n"
+            << joined(compiled.errors);
+    }
+}
+
+// A `wo` double point is never read: it needs no `states` (as validation).
+TEST(CompileRules, AWriteOnlyDoublePointNeedsNoStates) {
+    const Compiled compiled = compile_yaml(one_device(point(
+        "p", "kind: double_point, access: wo, storage: volatile",
+        "address: { write: { on: { table: holding, register: 60, value: 1 }, "
+        "off: { table: holding, register: 61, value: 1 } } }")));
+    EXPECT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    const Compiled integer = compile_yaml(one_device(
+        point("q", "kind: double_point, access: wo, storage: volatile")));
+    EXPECT_TRUE(integer.status.ok()) << joined(integer.errors);
+}
+
+// `1` and `0x1` are one code: refused at the second, never dropped.
+TEST(CompileRules, ADoublePointStateGivenTwiceIsRefused) {
+    const Compiled compiled = compile_yaml(one_device(
+        point("p", "kind: double_point, states: { 1: 1, 0x1: 2, 0: 0 }")));
+    EXPECT_FALSE(compiled.status.ok());
+    ASSERT_EQ(compiled.errors.size(), 1U) << joined(compiled.errors);
+    EXPECT_NE(compiled.errors[0].find("CF-641"), std::string::npos);
+}
+
+// --- Second-line refusals (the committee on #239, item 3)
+// ---------------------------
+
+struct Refusal {
+    std::string what;
+    std::string points;
+};
+
+TEST(CompileRules, WhatTheSchemasRefuseIsRefusedAgain) {
+    const std::string other = point("q", "");
+    const std::vector<Refusal> cases{
+        {"at_limit", point("p", "kind: counter, counter: { at_limit: clamp }")},
+        {"on_decrease",
+         point("p", "kind: counter, counter: { on_decrease: ignore }")},
+        {"direction",
+         point("p", "exponent_from: { point: q, direction: up }") + other},
+        {"on_invalid", point("p", "on_invalid: drop")},
+        {"limit beyond the raw width",
+         point("p", "kind: counter, counter: { limit: 65536 }")},
+        {"gain and divide_by", point("p", "scale: { gain: 2, divide_by: 10 }")},
+        {"divide_by 0", point("p", "scale: { divide_by: 0 }")},
+        {"a reversed field",
+         point("p",
+               "quality_from: [ { point: q, field: [3, 1], map: { 0: bad "
+               "} } ]") +
+             other},
+        {"a reversed raw_range", point("p", "raw_range: [10, 0]")},
+        {"a point naming itself", point("p", "source_time_from: p")},
+        {"a ring of companions",
+         point("p", "source_time_from: q") + point("q", "source_time_from: p")},
+    };
+    for (const Refusal& each : cases) {
+        const Compiled compiled = compile_yaml(one_device(each.points));
+        EXPECT_FALSE(compiled.status.ok()) << each.what;
+        EXPECT_NE(joined(compiled.errors).find("CF-641"), std::string::npos)
+            << each.what << "\n"
+            << joined(compiled.errors);
+    }
+}
+
+// More than 255 companions (a companion's slot is a byte).
+TEST(CompileRules, MoreThan255CompanionsAreRefused) {
+    std::string points;
+    std::string rules;
+    for (int index = 0; index < 256; ++index) {
+        const std::string name = "q" + std::to_string(index);
+        points += point(name, "");
+        rules += (index == 0 ? "" : ", ") + std::string("{ point: ") + name +
+                 ", bit: 0, map: { 1: bad } }";
+    }
+    const Compiled compiled = compile_yaml(
+        one_device(point("p", "quality_from: [ " + rules + " ]") + points));
+    EXPECT_FALSE(compiled.status.ok());
+    EXPECT_NE(joined(compiled.errors).find("more than 255 companions"),
+              std::string::npos)
+        << joined(compiled.errors);
+}
+
+// --- Survivors (item 4)
+// ----------------------------------------------------------
+
+// A signed raw type takes the `int` list of the map, never the `uint` one.
+TEST(CompileRules, ASignedRawTypeTakesItsOwnList) {
+    const Compiled compiled = compile_yaml(one_device(
+        point("p", "invalid_values: { int16: [-1], uint16: [0x1234] }",
+              "address: { table: holding, register: 1, type: int16 }")));
+    const PointRules* rules = rules_of(compiled, 0);
+    ASSERT_NE(rules, nullptr);
+    ASSERT_EQ(rules->markers.size(), 1U);
+    EXPECT_EQ(rules->markers[0].pattern, 0xFFFFU);
+}
+
+TEST(CompileRules, AFloatSubstitute) {
+    const Compiled compiled = compile_yaml(one_device(
+        point("p",
+              "invalid_values: [ { raw: nan, action: { substitute: 1.5 } "
+              "} ]",
+              "address: { table: holding, register: 1, type: float32 }")));
+    const PointRules* rules = rules_of(compiled, 0);
+    ASSERT_NE(rules, nullptr);
+    ASSERT_EQ(rules->markers.size(), 1U);
+    EXPECT_EQ(rules->markers[0].substitute.type, tag::TagType::FLOAT64);
+    EXPECT_EQ(rules->markers[0].substitute.f, 1.5);
+}
+
+TEST(CompileRules, ACounterThatResets) {
+    const Compiled compiled = compile_yaml(one_device(
+        point("c", "kind: counter, counter: { on_decrease: reset }")));
+    const PointRules* rules = rules_of(compiled, 0);
+    ASSERT_NE(rules, nullptr);
+    if (!rules->counter.has_value()) {
+        FAIL() << "no counter";
+    }
+    EXPECT_EQ(rules->counter->on_decrease, CounterRule::OnDecrease::RESET);
+}
+
+// A.2: an `epoch` or `datetime` is a time once decoded; no key of the map
+// form of `invalid_values` names it, so it takes none from the map.
+TEST(CompileRules, ATimeTakesNoMarkerFromTheMap) {
+    const Compiled compiled = compile_yaml(one_device(
+        point("t", "invalid_values: { uint32: [0], int32: [0], time: [0] }",
+              "address: { table: holding, register: 1, type: epoch }")));
+    const PointRules* rules = rules_of(compiled, 0);
+    ASSERT_NE(rules, nullptr);
+    EXPECT_TRUE(rules->markers.empty());
+    EXPECT_EQ(rules->tag_type, tag::TagType::INT64);
 }
 
 TEST(CompileRules, AnInlineEnumerationAndOneOfTheDevice) {

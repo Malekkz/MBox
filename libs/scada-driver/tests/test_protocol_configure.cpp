@@ -7,7 +7,8 @@
 // point's `address` `{ table, register, type }` or `{ table, register, bit }`
 // its space (coil 0, discrete 1, input 2, holding 3), its first unit, its
 // unit count (16 bits each) and its raw kind and width; an address of
-// encodings only (`write: { on, off }`) the register of `on`. The frames stay
+// encodings only (`write: { on, off }`), or the bits of a double point
+// (`{ on, off }`), the register of `on`. The frames stay
 // the test protocol's: it reads every point as an unsigned value of its units,
 // so a decode is right for the unsigned and bit kinds only. A `string`
 // address with a `length` binds a raw STRING of whole registers. Anything else
@@ -59,7 +60,7 @@ struct RawType {
     RawKind kind;
     std::uint8_t width;
 };
-constexpr std::array<RawType, 9> RAW_TYPES{{
+constexpr std::array<RawType, 10> RAW_TYPES{{
     {"bool", RawKind::BOOL, 1},
     {"int16", RawKind::SIGNED, 16},
     {"uint16", RawKind::UNSIGNED, 16},
@@ -69,6 +70,9 @@ constexpr std::array<RawType, 9> RAW_TYPES{{
     {"int64", RawKind::SIGNED, 64},
     {"uint64", RawKind::UNSIGNED, 64},
     {"float64", RawKind::FLOAT, 64},
+    // A.2's `epoch` of 32 bits, decoded to a time (its `width` and
+    // `resolution` are not read here).
+    {"epoch", RawKind::TIME, 32},
 }};
 
 class Binder {
@@ -146,6 +150,11 @@ public:
         if (!child(*address, "table")) {
             if (const std::optional<NodeId> write = child(*address, "write")) {
                 place = child(*write, "on").value_or(*write);
+            } else if (const std::optional<NodeId> on_bit =
+                           child(*address, "on")) {
+                // A double point of two or three bits (A.2): bound to the
+                // register of `on`.
+                place = *on_bit;
             }
         }
         if (!table(place, *binding) || !first(place, *binding)) {

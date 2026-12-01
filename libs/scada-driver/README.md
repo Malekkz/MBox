@@ -418,6 +418,10 @@ the generation retires (the reason on standard error), 2 on a bad command
 line, 3 when a protocol call ran on the wrong thread. SIGHUP is ignored
 until reload; every other signal has its default.
 
+- `scada-driver-compile-memory-perf-test` (`ctest --preset perf`, release
+  flags only) loads and compiles the worst valid file, 327,680 points, in a
+  child under RLIMIT_DATA 512 MiB, and fails above a peak of 480 MiB
+  (D-185).
 - The golden vectors are in `tests/golden/driver-vectors.txt`, a data file
   that the protocols and their simulators share (its header gives the
   format); `tests/golden_vectors_test.cpp` runs them. They compare value

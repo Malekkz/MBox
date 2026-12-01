@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <limits>
 #include <map>
 #include <optional>
@@ -68,6 +69,29 @@ private:
         return reader_->document();
     }
 
+    // The word at `key` of `map`, one of `words`; `fallback` when absent.
+    // Another word is refused at it (a second line behind the schemas).
+    std::optional<std::string_view> word(
+        NodeId map, std::string_view key,
+        std::initializer_list<std::string_view> words,
+        std::string_view fallback) {
+        const std::optional<NodeId> node = reader_->child(map, key);
+        if (!node) {
+            return fallback;
+        }
+        const std::string_view text = document().kind(*node) == NodeKind::SCALAR
+                                          ? document().text(*node)
+                                          : std::string_view();
+        for (const std::string_view allowed : words) {
+            if (text == allowed) {
+                return allowed;
+            }
+        }
+        reader_->refuse(FRAMEWORK_REFUSAL_VALUE, *node,
+                        "`" + std::string(key) + "` is not one of its words");
+        return std::nullopt;
+    }
+
     // The slot of the companion at `index` among `rules`' companions,
     // added when it is new.
     std::optional<std::uint8_t> slot(NodeId place, PointRules& rules,
@@ -107,6 +131,12 @@ private:
     void scale(NodeId point, PointRules& rules) {
         const std::optional<NodeId> node = reader_->child(point, "scale");
         if (!node) {
+            return;
+        }
+        if (reader_->child(*node, "gain") &&
+            reader_->child(*node, "divide_by")) {
+            reader_->refuse(FRAMEWORK_REFUSAL_VALUE, *node,
+                            "`scale` takes `gain` or `divide_by`, not both");
             return;
         }
         ScaleRule scale;
@@ -172,11 +202,12 @@ private:
                             "`exponent_from` names no point");
             return;
         }
+        const std::optional<std::string_view> direction =
+            word(*node, "direction", {"multiply", "divide"}, "multiply");
         const std::optional<std::uint8_t> slot = companion(*named, rules);
-        if (slot) {
-            rules.exponent = ExponentRule{
-                .companion = *slot,
-                .divide = reader_->text(*node, "direction") == "divide"};
+        if (slot && direction) {
+            rules.exponent = ExponentRule{.companion = *slot,
+                                          .divide = *direction == "divide"};
         }
     }
 
@@ -440,25 +471,26 @@ private:
             case RawKind::TIME:
                 break;
         }
-        return "time";
+        // `epoch` and `datetime` are converted to a time (A.2): the raw
+        // kind no longer says which, so no key of the map applies.
+        return {};
     }
 
     // `invalid_values`: a list of entries; a map from raw type to a list,
     // as `defaults` give it, of which the point's own raw type applies.
     void markers(NodeId point, PointRules& rules) {
+        // `on_invalid` is checked even when no marker uses it.
+        const std::optional<InvalidMarker> fallback = on_invalid(point, rules);
         std::optional<NodeId> node = reader_->child(point, "invalid_values");
-        if (!node) {
+        if (!node || !fallback) {
             return;
         }
         if (document().kind(*node) == NodeKind::MAP) {
-            node = reader_->child(*node, raw_type_name(rules));
+            const std::string name = raw_type_name(rules);
+            node = name.empty() ? std::nullopt : reader_->child(*node, name);
             if (!node) {
                 return;
             }
-        }
-        const std::optional<InvalidMarker> fallback = on_invalid(point, rules);
-        if (!fallback) {
-            return;
         }
         for (const NodeId item : document().items(*node)) {
             if (const std::optional<InvalidMarker> marker =
@@ -621,14 +653,24 @@ private:
                                     "`counter.limit` is not a whole number");
                     return;
                 }
+                if (read.value() > width_mask(rules.raw_width)) {
+                    reader_->refuse(FRAMEWORK_REFUSAL_VALUE, *limit,
+                                    "`counter.limit` is beyond the raw width");
+                    return;
+                }
                 rule.limit = read.value();
             }
-            rule.saturate = reader_->text(*node, "at_limit") == "saturate";
-            const std::string_view decrease =
-                reader_->text(*node, "on_decrease").value_or("accept");
-            if (decrease == "hold") {
+            const std::optional<std::string_view> at_limit =
+                word(*node, "at_limit", {"wrap", "saturate"}, "wrap");
+            const std::optional<std::string_view> decrease = word(
+                *node, "on_decrease", {"accept", "hold", "reset"}, "accept");
+            if (!at_limit || !decrease) {
+                return;
+            }
+            rule.saturate = *at_limit == "saturate";
+            if (*decrease == "hold") {
                 rule.on_decrease = CounterRule::OnDecrease::HOLD;
-            } else if (decrease == "reset") {
+            } else if (*decrease == "reset") {
                 rule.on_decrease = CounterRule::OnDecrease::RESET;
             }
         }
@@ -643,6 +685,15 @@ private:
         }
         DoublePointRule rule;
         const std::optional<NodeId> states = reader_->child(point, "states");
+        if (!states && needs_states(point)) {
+            // CS 5.3: the field and integer shapes need `states` (CF-613):
+            // devices code a position differently, and the identity could
+            // show a closed breaker as open.
+            reader_->refuse(FRAMEWORK_REFUSAL_MISSING, point,
+                            "a double point of a field or an integer needs "
+                            "`states`");
+            return;
+        }
         if (!states) {
             for (const DoublePoint code :
                  {DoublePoint::INTERMEDIATE, DoublePoint::OPEN,
@@ -659,13 +710,16 @@ private:
                 conf::to_int64(document(), entry.key);
             const std::optional<std::int64_t> code = reader_->integer_at(
                 entry.value, "states", Range{.lo = 0, .hi = 3});
-            if (!raw.ok() || !code ||
+            if (!code) {
+                return;
+            }
+            // `1` and `0x1` are one code: a second key is refused, never
+            // dropped with the rule.
+            if (!raw.ok() ||
                 !codes.emplace(raw.value(), static_cast<DoublePoint>(*code))
                      .second) {
-                if (!raw.ok()) {
-                    reader_->refuse(FRAMEWORK_REFUSAL_VALUE, entry.key,
-                                    "a state is not a distinct integer");
-                }
+                reader_->refuse(FRAMEWORK_REFUSAL_VALUE, entry.key,
+                                "a state is not a distinct integer");
                 return;
             }
         }
@@ -673,6 +727,22 @@ private:
             rule.states.push_back({.raw = raw, .code = code});
         }
         rules.double_point = std::move(rule);
+    }
+
+    // CS 5.3 and A.2, as validation reads them (CF-613): a double point
+    // that is read, whose address is a field or an integer (a `field`, a
+    // `register` or `parts`, and no `on`), needs `states`. The two- and
+    // three-bit and two-coil shapes take the identity; a `wo` point is
+    // never read.
+    [[nodiscard]] bool needs_states(NodeId point) const {
+        if (reader_->text(point, "access") == "wo") {
+            return false;
+        }
+        const std::optional<NodeId> address = reader_->child(point, "address");
+        return address && !reader_->child(*address, "on") &&
+               (reader_->child(*address, "field") ||
+                reader_->child(*address, "register") ||
+                reader_->child(*address, "parts"));
     }
 
     // A table named `name` in the `enums` map under `owner`, if any.
@@ -749,15 +819,64 @@ private:
 
 }  // namespace
 
+// A point that is its own companion, or a ring of companions (A takes its
+// exponent from B, B its quality from A): refused at the first point of
+// the ring met, in the order of the file. Sample processing needs each
+// companion's value before the point's.
+void check_companion_rings(Reader& reader, std::span<const NodeId> nodes,
+                           const CompiledDevice& device) {
+    enum class Mark : std::uint8_t { NEW, OPEN, DONE };
+    std::vector<Mark> marks(device.points.size(), Mark::NEW);
+    // Iterative depth-first walk: (point, next companion to visit).
+    std::vector<std::pair<std::size_t, std::size_t>> stack;
+    for (std::size_t start = 0; start < nodes.size(); ++start) {
+        if (marks[start] != Mark::NEW) {
+            continue;
+        }
+        stack.emplace_back(start, 0);
+        marks[start] = Mark::OPEN;
+        while (!stack.empty()) {
+            auto& [point, next] = stack.back();
+            const std::vector<std::uint32_t>& companions =
+                device.points[point].rules.companions;
+            if (next == companions.size()) {
+                marks[point] = Mark::DONE;
+                stack.pop_back();
+                continue;
+            }
+            const std::size_t target = companions[next++];
+            if (target >= marks.size() || marks[target] == Mark::DONE) {
+                continue;
+            }
+            if (marks[target] == Mark::OPEN) {
+                reader.refuse(FRAMEWORK_REFUSAL_VALUE, nodes[start],
+                              "point " + device.points[start].name +
+                                  ": its companions form a ring with "
+                                  "point " +
+                                  device.points[target].name);
+                return;
+            }
+            marks[target] = Mark::OPEN;
+            stack.emplace_back(target, 0);
+        }
+    }
+}
+
 void compile_device_rules(Reader& reader, NodeId node, CompiledDevice& device) {
     RulesCompiler rules(reader, node, device);
+    std::vector<NodeId> nodes;
     std::size_t index = 0;
     for (const NodeId point : reader.items(node, "points")) {
         if (index >= device.points.size()) {
             return;
         }
+        nodes.push_back(point);
         rules.point(point, device.points[index++]);
     }
+    if (!reader.ok()) {
+        return;
+    }
+    check_companion_rings(reader, nodes, device);
     // What sample processing would refuse (validate_point_rules) is
     // refused here, at the point (CF-504, CF-517 and the references).
     index = 0;
