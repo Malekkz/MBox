@@ -14,11 +14,12 @@ namespace scada::conf {
 // meter_a with `points` points named `x`, 59 `a` and a number, and `rules`
 // health rules whose pattern `*` + 40 `a` + `b` matches none of them, each
 // after about 2,600 steps per name. Only `w` + 40 `a` + `b` matches, a point
-// in the health point's group: it serves, so it is not compared, and as the
-// first name it keeps CF-311 (D-116, #176) cheap. After them, a rule that
-// lists the name `zz` and one with the pattern `z*`, both giving CF-612 when
-// checked: the first because a name is not budgeted, the second only before
-// the budget runs out.
+// in the health point's group: it serves, and as the first name it keeps
+// CF-311 (D-116, #176) cheap. Every pattern is matched against every point
+// (D-204), so `w` has a rule from each, and the 17th is CF-617. After them, a
+// rule that lists the name `zz` and one with the pattern `z*`, both giving
+// CF-612 when checked: the first because a name is not budgeted, the second
+// only before the budget runs out.
 inline std::string health_patterns_meter(std::size_t points,
                                          std::size_t rules) {
     constexpr std::size_t STEM = 59;     // `x` and 59 `a`
@@ -52,8 +53,9 @@ inline std::string health_patterns_meter(std::size_t points,
 
 // meter_a with `points` points `p0` to `p<n-1>` and the health point `h`,
 // all in `normal`, and one health rule that lists `points` patterns `p*`:
-// every point is served, so no pattern needs a match (B-D1 of the delta
-// check of #174). The tree is valid.
+// every point is served (B-D1 of the delta check of #174), and the pattern
+// is matched once, as a repeated pattern is skipped (D-204). The tree is
+// valid.
 inline std::string served_patterns_meter(std::size_t points) {
     std::string meter = "template: meter_a\nprotocol: modbus\npoints:\n";
     for (std::size_t i = 0; i < points; ++i) {
@@ -76,8 +78,19 @@ inline std::string served_patterns_meter(std::size_t points) {
 // the first pattern it does not check (the review of #179).
 inline std::string health_patterns_budget_error(std::uint64_t limit) {
     return "drivers/modbus/line1.yaml:7:11: error CF-113: the pattern "
-           "matching of health rules' poll groups exceeds its limit of " +
+           "matching of health rules exceeds its limit of " +
            std::to_string(limit) + " units";
+}
+
+// The CF-617 of `health_patterns_meter(points, rules)`, at its 17th rule,
+// when the budget lasts that far.
+inline std::string health_patterns_limit_error() {
+    // As in `health_patterns_meter`: `w`, 40 `a`, `b`. The rule's line in
+    // the template is not in the message.
+    constexpr std::size_t PATTERN = 40;
+    return "drivers/modbus/line1.yaml:7:11: error CF-617: point \"w" +
+           std::string(PATTERN, 'a') +
+           "b\": more than 16 health rules apply to it";
 }
 
 // The CF-612 of the `zz` rule of `health_patterns_meter(points, rules)`.

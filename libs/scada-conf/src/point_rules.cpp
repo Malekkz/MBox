@@ -14,6 +14,7 @@
 #include "scada/conf/tree.h"
 #include "tree_reader.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -45,6 +46,10 @@ constexpr std::uint16_t CF_COMPANION_GROUP = 612;
 constexpr std::uint16_t CF_NO_STATES = 613;
 constexpr std::uint16_t CF_WRITE_ONLY_READ = 614;
 constexpr std::uint16_t CF_IDENTITY_NOT_READ = 616;
+constexpr std::uint16_t CF_HEALTH_RULES_PER_POINT = 617;
+// 1.3, 4.9: the most health rules that may apply to one point (the owner's
+// ruling of 2026-12-01, D-204).
+constexpr std::size_t MAX_HEALTH_RULES_PER_POINT = 16;
 constexpr std::uint16_t CF_NO_BIT_ORDER = 618;
 constexpr std::uint16_t CF_NO_STORAGE = 619;
 constexpr std::uint16_t CF_KEEP_LAST_NO_MAX_AGE = 640;
@@ -77,6 +82,8 @@ constexpr std::array<std::string_view, 3> READ_KEYS = {"poll_group", "alarms",
 // A point of the device being checked.
 struct Point {
     NodeId node = 0;
+    // Its place in the device's points by name.
+    std::size_t index = 0;
     bool read = true;  // not `wo`
     // Its `poll_group`, or `normal`; a `wo` point is in none, whatever this
     // says (4.7). A view into the expanded tree, or a constant.
@@ -184,11 +191,11 @@ private:
         }
         first_read_ = {};
         first_other_group_ = {};
-        reads_by_group_.clear();
-        for (const auto& [point_name, point] : points_) {
-            if (point.read) {
-                reads_by_group_[point.group].push_back(point_name);
-            }
+        names_.clear();
+        names_.reserve(points_.size());
+        for (auto& [point_name, point] : points_) {
+            point.index = names_.size();
+            names_.push_back(point_name);
         }
         for (const auto& [point_name, point] : points_) {
             if (!point.read) {
@@ -544,54 +551,106 @@ private:
 
     // --- Device rules ------------------------------------------------------
 
+    // The points of one health rule, as `resolve_rule` finds them.
+    struct RuleScope {
+        // `applies_to: all`.
+        bool all = false;
+        // Otherwise the places in `names_` of the points it names, each
+        // once.
+        std::vector<std::size_t> points;
+    };
+
     // CF-612: a health point is in the poll group of every read point it
     // applies to; one error per rule, at the first such point by name.
+    // CF-617: at most MAX_HEALTH_RULES_PER_POINT rules apply to one point;
+    // once per device, at the rule that is one too many for a point, the
+    // first such point by name (1.3, 4.9; D-204). A rule applies to the
+    // points `applies_to` names, whatever their access or group: `all` to
+    // every point of the device, a name to its point, a pattern to every
+    // point it matches; a point named twice by one rule counts once.
     void check_health(NodeId device) {
+        // Rules that name each point, and those of `all`, kept apart, so
+        // that an `all` costs O(1) and not one count per point.
+        std::vector<std::size_t> named(names_.size(), 0);
+        std::vector<std::size_t> last_rule(names_.size(), 0);
+        std::size_t all_rules = 0;
+        std::size_t most_named = 0;
+        bool limit_given = false;
+        std::size_t number = 0;
         for (const NodeId rule : expanded_.items(device, "health")) {
-            const std::optional<NodeId> health =
-                expanded_.scalar(rule, "point");
-            if (!health) {
+            ++number;
+            const std::optional<NodeId> applies_to =
+                expanded_.child(rule, "applies_to");
+            if (!applies_to) {
                 continue;
             }
-            const auto found = points_.find(text(*health));
-            if (found == points_.end()) {
-                continue;  // CF-310 of the references (D-116)
+            const NodeId scope_node = *applies_to;
+            const RuleScope scope = resolve_rule(scope_node, number, last_rule);
+            if (scope.all) {
+                ++all_rules;
             }
-            const std::optional<std::string_view> offender =
-                first_unserved(rule, found->second);
-            if (!offender) {
-                continue;
+            for (const std::size_t index : scope.points) {
+                most_named = std::max(most_named, ++named[index]);
             }
-            const std::string_view group =
-                points_.find(*offender)->second.group;
-            point_name_ = *offender;
-            error(*health, CF_COMPANION_GROUP,
-                  "point " + quote_text(*offender) + ": " +
-                      quote_text(text(*health)) + " must be in poll group " +
-                      quote_text(group));
-            point_name_ = {};
+            if (!limit_given &&
+                all_rules + most_named > MAX_HEALTH_RULES_PER_POINT) {
+                limit_given = true;
+                too_many_rules(scope_node, named, all_rules);
+            }
+            check_health_group(rule, scope);
         }
     }
 
-    // The first read point by name that health rule `rule` applies to (4.9:
-    // `all`, or listed names and patterns) and that `health` does not serve:
-    // `health` is not read, or is in another group. `all` is O(1); a name
-    // is one look-up; the patterns of a run do at most
-    // `max_pattern_work_` of matching work in all, counted as D-117
-    // counts it, and a pattern the budget runs out in, and those after it,
-    // are not checked (D-120), so that their time stays bounded.
+    // CF-617 at `applies_to`, for the first point by name that more than
+    // MAX_HEALTH_RULES_PER_POINT rules apply to.
+    void too_many_rules(NodeId applies_to, std::span<const std::size_t> named,
+                        std::size_t all_rules) {
+        for (std::size_t index = 0; index < named.size(); ++index) {
+            if (all_rules + named[index] > MAX_HEALTH_RULES_PER_POINT) {
+                point_name_ = names_[index];
+                error(applies_to, CF_HEALTH_RULES_PER_POINT,
+                      "point " + quote_text(names_[index]) + ": more than " +
+                          std::to_string(MAX_HEALTH_RULES_PER_POINT) +
+                          " health rules apply to it");
+                point_name_ = {};
+                return;
+            }
+        }
+    }
+
+    // CF-612 for health rule `rule` of `scope`.
+    void check_health_group(NodeId rule, const RuleScope& scope) {
+        const std::optional<NodeId> health = expanded_.scalar(rule, "point");
+        if (!health) {
+            return;
+        }
+        const auto found = points_.find(text(*health));
+        if (found == points_.end()) {
+            return;  // CF-310 of the references (D-116)
+        }
+        const std::optional<std::string_view> offender =
+            first_unserved(scope, found->second);
+        if (!offender) {
+            return;
+        }
+        const std::string_view group = points_.find(*offender)->second.group;
+        point_name_ = *offender;
+        error(*health, CF_COMPANION_GROUP,
+              "point " + quote_text(*offender) + ": " +
+                  quote_text(text(*health)) + " must be in poll group " +
+                  quote_text(group));
+        point_name_ = {};
+    }
+
+    // The first read point by name of `scope` that `health` does not serve:
+    // `health` is not read, or is in another group. `all` is O(1).
     [[nodiscard]] std::optional<std::string_view> first_unserved(
-        NodeId rule, const Point& health) {
+        const RuleScope& scope, const Point& health) const {
         const auto serves = [&health](const Point& point) {
             return !point.read || (health.read && point.group == health.group);
         };
-        const std::optional<NodeId> applies_to =
-            expanded_.child(rule, "applies_to");
-        if (!applies_to) {
-            return std::nullopt;
-        }
-        if (expanded_.document().kind(*applies_to) == NodeKind::SCALAR) {
-            if (text(*applies_to) != "all" || first_read_.empty()) {
+        if (scope.all) {
+            if (first_read_.empty()) {
                 return std::nullopt;
             }
             // The first read point, or else the first in another group.
@@ -603,50 +662,42 @@ private:
             }
             return first_other_group_;
         }
-        return first_listed(*applies_to, health, serves);
-    }
-
-    // The first point by name that `pattern` matches and that `health` does
-    // not serve, or none; nothing when the budget runs out first. Walked
-    // only among the read points of the groups `health` does not serve,
-    // each in name order, and every visit counted, so that served points
-    // cost nothing and the time is the budget's (B-D1 of the delta check of
-    // #174).
-    [[nodiscard]] std::optional<std::optional<std::string_view>>
-    first_unserved_match(std::string_view pattern, const Point& health) {
-        std::optional<std::string_view> matched;
-        for (const auto& [group, names] : reads_by_group_) {
-            if (health.read && group == health.group) {
-                continue;
-            }
-            for (const std::string_view name : names) {
-                if (pattern_work_ >= max_pattern_work_) {
-                    return std::nullopt;
-                }
-                std::uint64_t steps = 0;
-                const bool hit = matches_name_pattern(pattern, name, steps);
-                pattern_work_ += RUN_TIME_NAME_WORK + steps;
-                if (hit) {
-                    if (!matched || name < *matched) {
-                        matched = name;
-                    }
-                    break;
-                }
+        std::optional<std::size_t> first;
+        for (const std::size_t index : scope.points) {
+            if ((!first || index < *first) &&
+                !serves(points_.find(names_[index])->second)) {
+                first = index;
             }
         }
-        return matched;
+        if (!first) {
+            return std::nullopt;
+        }
+        return names_[*first];
     }
 
-    // As `first_unserved`, for an `applies_to` list of names and patterns.
-    template <typename Serves>
-    [[nodiscard]] std::optional<std::string_view> first_listed(
-        NodeId applies_to, const Point& health, const Serves& serves) {
-        std::optional<std::string_view> first;
-        const auto consider = [&first](std::string_view name) {
-            if (!first || name < *first) {
-                first = name;
+    // The points `applies_to` of rule `number` names (4.9: `all`, or listed
+    // names and patterns), each once: `last_rule` holds, for each point,
+    // the number of the last rule that took it. A name is one look-up. A
+    // pattern is matched against every point of the device, and the
+    // patterns of a run do at most `max_pattern_work_` of matching work in
+    // all, counted as D-117 counts it; the pattern the budget runs out in,
+    // and those after it, are not matched, and CF-113 refuses the tree
+    // (D-120). A pattern given twice in one rule is matched once, and none
+    // is matched once the rule has every point (D-204).
+    [[nodiscard]] RuleScope resolve_rule(NodeId applies_to, std::size_t number,
+                                         std::vector<std::size_t>& last_rule) {
+        RuleScope scope;
+        if (expanded_.document().kind(applies_to) == NodeKind::SCALAR) {
+            scope.all = text(applies_to) == "all";
+            return scope;
+        }
+        const auto take = [&](std::size_t index) {
+            if (last_rule[index] != number) {
+                last_rule[index] = number;
+                scope.points.push_back(index);
             }
         };
+        std::set<std::string_view> patterns;
         for (const NodeId entry : expanded_.document().items(applies_to)) {
             if (expanded_.document().kind(entry) != NodeKind::SCALAR) {
                 continue;
@@ -654,31 +705,48 @@ private:
             const std::string_view listed = text(entry);
             if (!is_name_pattern(listed)) {
                 const auto point = points_.find(listed);
-                if (point != points_.end() && !serves(point->second)) {
-                    consider(point->first);
+                if (point != points_.end()) {
+                    take(point->second.index);
                 }
                 continue;
             }
-            if (over_budget_) {
-                continue;  // CF-113 is given: the tree is refused (D-120)
+            if (over_budget_ || scope.points.size() == names_.size() ||
+                !patterns.insert(listed).second) {
+                continue;  // refused already, or nothing left to add
             }
-            const std::optional<std::optional<std::string_view>> matched =
-                first_unserved_match(listed, health);
-            if (!matched) {
+            if (!match_all(listed, take)) {
                 // A budget that runs out is CF-113, once, at the first
-                // pattern not checked (the lead's ruling on the review of
+                // pattern not matched (the lead's ruling on the review of
                 // #179; contract 1.3).
                 over_budget_ = true;
                 error(entry, CF_SIZE_LIMIT,
-                      "the pattern matching of health rules' poll groups "
-                      "exceeds its limit of " +
+                      "the pattern matching of health rules exceeds its "
+                      "limit of " +
                           std::to_string(max_pattern_work_) + " units",
                       "health");
-            } else if (*matched) {
-                consider(**matched);
             }
         }
-        return first;
+        return scope;
+    }
+
+    // Gives `take` the place of every point `pattern` matches; false, with
+    // only some given, when the budget runs out first. Every name compared
+    // is counted.
+    template <typename Take>
+    [[nodiscard]] bool match_all(std::string_view pattern, const Take& take) {
+        for (std::size_t index = 0; index < names_.size(); ++index) {
+            if (pattern_work_ >= max_pattern_work_) {
+                return false;
+            }
+            std::uint64_t steps = 0;
+            const bool hit =
+                matches_name_pattern(pattern, names_[index], steps);
+            pattern_work_ += RUN_TIME_NAME_WORK + steps;
+            if (hit) {
+                take(index);
+            }
+        }
+        return true;
     }
 
     // CF-616: an identity check on a point reads it.
@@ -725,9 +793,8 @@ private:
     std::string_view device_;
     std::string_view point_name_;
     std::map<std::string_view, Point, std::less<>> points_;
-    // The read points of each poll group, in name order.
-    std::map<std::string_view, std::vector<std::string_view>, std::less<>>
-        reads_by_group_;
+    // The names of `points_`, in order: a point's `index` is its place.
+    std::vector<std::string_view> names_;
     // The first read point by name, and the first read point after it in
     // another poll group than its own; empty if none.
     std::string_view first_read_;

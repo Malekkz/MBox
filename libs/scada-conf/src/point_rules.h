@@ -27,13 +27,16 @@ namespace scada::conf {
 //   the point or an override gives, not a `defaults` map, and that is not
 //   `none` or an empty list;
 // - CF-616 for an identity check on a point that is not read;
+// - CF-617 once per device when more than 16 health rules apply to one
+//   point (D-204);
 // - CF-618 for a device that uses a bit, a field or `bits` anywhere (its
 //   points, health rules, identity checks) and has no `bit_order`, once;
 // - CF-619 for an `rw` or `wo` point without `storage`;
 // - CF-640 for `keep_last` (in `on_invalid` or an invalid value's
 //   `action`) on a read point that gives no `max_age`.
-// The patterns of health rules share a budget of matching work; those past
-// it are not checked: CF-113 refuses the tree.
+// Each health rule's `applies_to` is resolved in full, each pattern against
+// every point of the device; the patterns share a budget of matching work,
+// those past it are not matched, and CF-113 refuses the tree.
 // An error of a template's point is at its instance, with the template
 // note, and one cause at many instances is one error (D-114). `files` are
 // the files of the tree, for the templates of the instances.

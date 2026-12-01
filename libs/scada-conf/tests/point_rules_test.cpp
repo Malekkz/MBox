@@ -7,8 +7,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace scada::conf {
 namespace {
@@ -628,6 +630,91 @@ TEST(PointRules, KeepLastOnAWriteOnlyPoint) {
                               "on_invalid: keep_last, address: { table: "
                               "holding, register: 1, type: uint16 } }\n")),
               Lines{});
+}
+
+// --- CF-617: at most 16 health rules apply to one point (D-204) ----------
+
+// Points a, b and h, all in `normal`, and the health rules given, one a
+// line from line 9: the 17th is on line 25.
+std::string ruled_meter(const std::vector<std::string>& applies_to) {
+    std::string rules = "health:\n";
+    for (const std::string& scope : applies_to) {
+        rules += "  - { point: h, good_when: 0, applies_to: " + scope + " }\n";
+    }
+    return meter(
+        "  - { name: a, address: { table: holding, register: 1, type: "
+        "uint16 } }\n"
+        "  - { name: b, address: { table: holding, register: 2, type: "
+        "uint16 } }\n"
+        "  - { name: h, address: { table: holding, register: 3, type: "
+        "uint16 } }\n",
+        rules);
+}
+
+// The limit of 4.9, and the rules of each kind of the test below.
+constexpr std::size_t HEALTH_RULE_LIMIT = 16;
+constexpr std::size_t ALL_RULES = 8;
+constexpr std::size_t RULES_OF_EACH = 4;
+
+// `count` copies of `scope`.
+std::vector<std::string> times(std::size_t count, const std::string& scope) {
+    return std::vector<std::string>(count, scope);
+}
+
+// `all`, names and patterns count alike: 16 rules on `a` pass, and the
+// 17th is CF-617 at its `applies_to`, for the first such point by name.
+TEST(PointRules, SixteenHealthRulesOnAPointPassAndSeventeenDoNot) {
+    std::vector<std::string> sixteen = times(ALL_RULES, "all");
+    for (const std::string& scope : times(RULES_OF_EACH, "[ a ]")) {
+        sixteen.push_back(scope);
+    }
+    for (const std::string& scope : times(RULES_OF_EACH, "[ \"a*\" ]")) {
+        sixteen.push_back(scope);
+    }
+    EXPECT_EQ(errors_of(ruled_meter(sixteen)), Lines{});
+    std::vector<std::string> seventeen = sixteen;
+    seventeen.emplace_back("[ \"?\" ]");
+    EXPECT_EQ(
+        errors_of(ruled_meter(seventeen)),
+        (Lines{"drivers/modbus/line1.yaml:7:11: error CF-617: point "
+               "\"a\": more than 16 health rules apply to it\n"
+               "  from template templates/meter_a.yaml:25:43 (point a)"}));
+}
+
+// A point named more than once by one rule counts once.
+TEST(PointRules, APointNamedTwiceByOneRuleCountsOnce) {
+    EXPECT_EQ(errors_of(ruled_meter(
+                  times(HEALTH_RULE_LIMIT, "[ a, a, \"a*\", \"?\", \"a*\" ]"))),
+              Lines{});
+}
+
+// Once per device, at the 17th rule, however many follow.
+TEST(PointRules, TooManyHealthRulesIsOneErrorPerDevice) {
+    EXPECT_EQ(
+        errors_of(ruled_meter(times(HEALTH_RULE_LIMIT + 4, "all"))),
+        (Lines{"drivers/modbus/line1.yaml:7:11: error CF-617: point "
+               "\"a\": more than 16 health rules apply to it\n"
+               "  from template templates/meter_a.yaml:25:43 (point a)"}));
+}
+
+// A rule applies to the points it names whatever their access: a `wo`
+// point counts too.
+TEST(PointRules, HealthRulesCountOnAWriteOnlyPoint) {
+    std::string rules = "health:\n";
+    for (std::size_t rule = 0; rule <= HEALTH_RULE_LIMIT; ++rule) {
+        rules += "  - { point: h, good_when: 0, applies_to: [ w ] }\n";
+    }
+    const Lines errors = errors_of(
+        meter("  - { name: h, address: { table: holding, register: 1, type: "
+              "uint16 } }\n"
+              "  - { name: w, access: wo, storage: volatile, address: { table: "
+              "holding, register: 2, type: uint16 } }\n",
+              rules));
+    ASSERT_EQ(errors.size(), 1U);
+    EXPECT_NE(errors.front().find("error CF-617: point \"w\": more than 16 "
+                                  "health rules apply to it"),
+              std::string::npos)
+        << errors.front();
 }
 
 }  // namespace
