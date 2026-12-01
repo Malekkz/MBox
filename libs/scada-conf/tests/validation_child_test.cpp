@@ -38,10 +38,10 @@
 #include <fstream>
 #include <functional>
 #include <ios>
-#include <iterator>
 #include <map>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -252,9 +252,12 @@ std::string reason_of(const Result<ChildValidation>& result) {
 }
 
 std::string read_file(const fs::path& path) {
-    std::ifstream file(path, std::ios::binary);
-    return {std::istreambuf_iterator<char>(file),
-            std::istreambuf_iterator<char>()};
+    // Through a string stream: GCC's release build warns of a null
+    // dereference in istreambuf_iterator, a false positive.
+    const std::ifstream file(path, std::ios::binary);
+    std::ostringstream text;
+    text << file.rdbuf();
+    return text.str();
 }
 
 // A change of the stream, part by part.
