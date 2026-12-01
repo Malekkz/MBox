@@ -4515,7 +4515,8 @@ Decision:
     - virtual tags of long expressions in the rest of the 256 MiB.
 
     What could not combine: the `applies_to` patterns' worst shape matches nothing, which is CF-311, so it cannot be in an accepted tree. The most tags cannot either: its 5 devices take most of the 4,000,000 nodes of the expanded tree, which the others need. The budgets share three limits: the 256 MiB of the tree, drv-modbus's 64 MiB file and the 4,000,000 points and repeat values. So each part is smaller than its tree alone.
-  - **CPU.** Most of these two trees' CPU is the expression lexer and parser: 65% of instructions in one file's run (callgrind), much of it in the reserved-word lookup. A faster parser is not part of this slice.
+  - **The gate's margin.** The every-budget tree's child and root peaks together are 897 MiB, 88% of the 1 GiB gate. Any later stage that holds more data must measure this tree again.
+  - **CPU.** Most of these two trees' CPU is the expression lexer and parser: 65% of instructions in one file's run (callgrind), much of it in the reserved-word lookup. A faster parser is not part of this slice; the lead opens a separate issue for it.
   - **ARM64** (the perf job of PR 250 at `fed2e82`, `ubuntu-24.04-arm`, perf preset, release flags; child CPU, then child and root peaks):
 
     | Tree | x86-64 CI | ARM64 CI | ARM64 peaks |
