@@ -57,6 +57,8 @@ namespace scada::conf {
 // when a computed value's key has no rule in its schema, or a `oneOf` gives
 // it different rules, a defect of this software that the built-in schemas
 // do not have; a tree that is wrong is a report with errors, not a failure.
+// Memory that runs out in any stage, the YAML parser's included, is
+// RESOURCE_EXHAUSTED; no exception leaves it.
 [[nodiscard]] Result<Report> validate_tree(const std::filesystem::path& root,
                                            const Users& users,
                                            const ScanLimits& limits = {});

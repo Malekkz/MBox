@@ -361,6 +361,10 @@ TEST(BuiltinSchemas, SystemRefusals) {
     EXPECT_EQ(builtin("system.schema.json",
                       base + "data_plane: { processes: { web: {} } }\n"),
               Lines{"3:28 CF-212: \"web\" is not a valid process name"});
+    // The protocol `io` runs as the process `io`, never `drv-io` (12.2).
+    EXPECT_EQ(builtin("system.schema.json",
+                      base + "data_plane: { processes: { drv-io: {} } }\n"),
+              Lines{"3:28 CF-212: \"drv-io\" is not a valid process name"});
     EXPECT_EQ(builtin("system.schema.json",
                       base + "email: { server: mail, from: x, password: p }\n"),
               Lines{"3:43 CF-213: email.password must be a secret reference"});

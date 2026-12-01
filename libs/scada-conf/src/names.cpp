@@ -171,7 +171,13 @@ bool is_process_name(std::string_view text) noexcept {
             return true;
         }
     }
-    return text.starts_with("drv-") && is_protocol_name(text.substr(4));
+    // The protocol `io` is run by the process `io`, never `drv-io` (12.2).
+    constexpr std::string_view DRIVER_PREFIX = "drv-";
+    if (!text.starts_with(DRIVER_PREFIX)) {
+        return false;
+    }
+    const std::string_view protocol = text.substr(DRIVER_PREFIX.size());
+    return protocol != "io" && is_protocol_name(protocol);
 }
 
 bool is_free_text(std::string_view text) noexcept {

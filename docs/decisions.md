@@ -3765,7 +3765,7 @@ Decision:
   - The sweep reads one mode tag per live selection per wake (at least once a second): a few reads per wake with a handful of live selections, and none with none.
 - **`select_timeout`**: `CompiledOutput::select_timeout_ns`, CS `select_timeout` (1 s to 60 s, default 30 s); filled by the compile step (slice 8), until then by `scada-drv-test --select-timeout-ms`.
 
-Limitation, a request id of 0 (#228): TD 9 makes a request id `(queue_id << 48) | position`, so the first request of queue 0 has the id 0, which no OPERATE or CANCEL can name (`select_request_id` 0 means none, and the library refuses it). A SELECT that is that request is answered OK and can only time out. The cause is in the tag database contract, and #228 fixes it there with a version bump. The driver does nothing special: SELECT_FAILED means a device's refusal of its select (DI, reason 16) and would misstate the cause (the lead's ruling). The process tests post a READ_NOW before each SELECT.
+Limitation, a request id of 0 (#228): fixed by D-200 (tag database 2.0, layout version 2). The process tests no longer post a READ_NOW before each SELECT.
 
 Consequences:
 - Unit tests: `selection_test.cpp` (the tables of check 7 and of `lapse`, and `live`); `command_check_test.cpp` (a SELECT made, OPERATE and CANCEL naming it, Q2 at check 5, mismatches, rules 1 and 4, B2, Q1, check 8); `command_core_test.cpp` (SELECT then OPERATE as an order, rules 1 and 4, the timeout and its log, the live predicate before any sweep, mode change, owner down and restart, Q2 at check 3, a mismatch and the CANCEL, B2, the reload, the wait rounded up); `selection_log_test.cpp` (the record, no user, each cause, OPERATE and CANCEL not logged, the summary, the stop); `drv_test_support_test.cpp` (`--select-timeout-ms` and its range).
@@ -3788,6 +3788,48 @@ Decision:
 Reason: the lead's ruling (option a): one public table in libscada-conf that the validator and the drivers both read, rather than a copy in the driver kept equal by a test.
 
 Consequences: no behaviour changes; every existing validation and driver test passes unchanged. The compile step of slice 8a takes each default it applies from here, and its corpus tests check each defaulted field against this table.
+
+**Slice 8a-2a: the compile step's framework pass** (built to the lead's rulings Q1, Q2(a), Q5 and the format gaps on slice 8a):
+- **`compile_config`** (`scada/driver/compile.h`): the expanded file (13.3) to a `CompiledConfig`, built aside and moved into `out` only when everything passed, so a refusal leaves `out` as it was. Pure: no I/O, thread or clock. Nothing compiled points into the file's Document (every name is copied). An allocation failure is RESOURCE_EXHAUSTED; nothing is thrown. The same function will run at start and in the check mode (8a-3), so a file the check accepted is not refused at run time by the same build.
+- **Order**: the framework's pass reads the common keys of every channel, device, point and bit in the order of the file (`channels[i].devices[j].points[k]`), each default from `scada/conf/defaults.h`. Then the protocol's `configure` reads its binding of the same objects in the same order (transport, unit, address, raw kind and width, the device's read limits). Then each point's tag type is set. Then each device is planned, with one empty list per poll group of its channel.
+- **The keys of this slice**:
+  - channel: `name`, `enabled`, `poll_groups`, the pacing intervals, `reconnect`, `lost_after_timeouts`, `connect_timeout`, `max_pending_writes`;
+  - device: `name`, `enabled`, the failure keys of 4.6 (`write_timeout` defaulting to `timeout`), the pacing intervals, `keepalive` (`off` or a duration), `on_mismatch`, `max_values_per_request`;
+  - point: `name`, `access`, `storage`, `dangerous`, `invert`, `tag`, `write_limits` (the `nvm` default when not given), `poll_group` (`normal` by default; none for `wo`), `max_age` (three periods of its group by default), `value_type`, `bits`.
+- **The tag type** is the point's `value_type`, else derived from the raw kind: a bit or `bool` gives BOOL, a float FLOAT64, an unsigned 64-bit UINT64, any other integer INT64. The derivation from `scale`, `exponent_from`, `kind` and `enum` (4.7) comes with the rules pass (8a-2b).
+- **Bits** (Q1): a bit rule carries its name, and its tag is `<device>.<name>`, a BOOL. The start resolves it with the point tags, with the same type and owner checks. The tag writer writes it with the quality, flags and source time of the point's value, for a point with `tag: false` too.
+- **Refusals**: a value of the wrong form or outside the contract's range, a required key missing, or a poll group the channel does not have is refused at its place, as validation places it (`expanded_diagnostic`). Validation refuses these first, so this is a second line. The codes are in the block that config-schemas 0.11 reserves for the driver framework (CF-641 to CF-649; the owner's approval, written by #102): CF-641 a value, CF-642 a missing key, CF-643 a fail-safe entry its output cannot carry out, CF-644 a reference not on this driver. The driver interface contract is to list them (0.11 points there).
+- **Carried, not acted on yet**, each with the slice that acts on it: `storage` and `dangerous` (the outputs, 8a-2c); `max_values_per_request` reaches the planner now.
+- **Not yet compiled**, and so not yet run from a file: the point rules of 4.7 to 4.9 (8a-2b) and the outputs (8a-2c). Until 8a-2c, a tree's outputs are not compiled: they are missing, not empty. The driver does not call the compile before the load at start (8a-3). For the committee (the lead's note): nothing may treat a partial compile as complete. So `compile_config` marks its result `CompiledConfig::partial`, and the driver's start refuses such a configuration (FAILED_PRECONDITION) before it attaches or starts anything. 8a-2c removes the mark once the outputs are compiled.
+- **What comes beside the file**: only the process's `sources`, until the load at start (8a-3) reads the file's own (0.11). The outputs' area authority and the process settings, which 0.11 adds to the file (`ExpandedConfig::authority`, `::process_settings`), are read by the slices that use them (8a-2c, 8a-3): the compile has no stand-in for them.
+- **The test protocol's `configure`** binds a subset of the Modbus addresses of Annex A: `table`, `register`, `type` or `bit`, and an address of encodings only (`write: { on, off }`, bound to its `on` register). The compile's tests can then use the expanded files that `scada-conf`'s corpus pins, the files validation itself wrote, with no validator linked into the driver's tests.
+
+**The review of #233** (the committee: SCADA, C++ and systems):
+- **Required keys are refused, never defaulted**: a written poll group without `period` or `priority` (CF-642; a default would have been the fastest period, or the highest priority); a writable point (`rw`, `wo`) without `storage` (CF-642; it protects device flash, CF-619); an unknown `storage` or `access` (CF-641).
+- **An `nvm` point that gives one member of `write_limits`** takes the other from the nvm default (`defaults.h`: 1 h, 10 a day), never "no limit" (the lead's ruling). CS 4.7 gives the default for an `nvm` point that gives no `write_limits` and says nothing of one member; a volatile point's missing member is no limit.
+- **The ranges are the validator's** (libscada-conf's schemas), each edge tested. `write_limits.min_interval` is 1 ms with no upper bound; it had been 0 to 1 day, which would have refused at run time a tree validation accepts.
+- **Second-line refusals**: a bit name taken by another bit or point of the device (CF-416 in validation); bits on a floating or string word.
+- **Where refusals stand**: a refusal of the plan stands at the device, not at the file's root. `DriverConfig` gains the expanded tree, so that a protocol's refusal stands where validation places it, at the device instance with the template's line in a note (`expanded_diagnostic`). Every index into the compiled channels, devices and points is checked against its size after the protocol's `configure`.
+- **A protocol refusal stops the compile** even when `configure` returns OK: any error it added refuses the file.
+- **The start's heartbeat** during tag resolution counts the bit tags as well as the point tags.
+- **`scada-driver-process-integration-test`** is one CTest test per suite (`scada_add_test(... SUITES ...)`), with `.others` running any suite not named. Together they took 248 to 256 s against the 300 s an integration test has, so the one test failed under load; each suite now has the limit to itself, and the limit is unchanged.
+- **The build-and-test jobs' limit** is 40 minutes (D-198).
+
+Consequences (8a-2a):
+- `compile_test.cpp`:
+  - the corpus power meter, with every default checked against `defaults.h`;
+  - every pinned Modbus file of the corpus compiles;
+  - written device keys win over the table;
+  - a value out of range is CF-641 at its file, line and column, and nothing is compiled;
+  - no file is refused and `out` is untouched;
+  - the result is marked partial.
+- `driver_test.cpp`: `Driver.APartialCompileFailsTheStartBeforeTheAttach`. Removing the start's check, or the mark, fails a test.
+- The process test `DriverProcess.EachNamedBitWritesItsOwnTag`: three bits of one word, one with the point's own tag off. Removing the bit writes, or writing bit 0 for every bit, fails it.
+- `DriverProcess.ABitHasItsWordsQualityAndTime`: a substituted word's bit is UNCERTAIN with SUBSTITUTED and has the word's source time. Writing a bit GOOD, or without its source time, fails it.
+- `compile_keys_test.cpp` (the review of #233): every range edge against the validator's numbers; each required key refused; nvm limits by default and with one member; a volatile point without limits; a `wo` point in no poll group; `keepalive: off`; `value_type`; `invert` of a point and of a bit; the unsigned boundary of the derived type (UINT64 only at 64 bits); a bit name taken twice or by a point; bits on a float word; the test protocol's binding of each table, a bit, the raw types, the transports, the unit, and an address of encodings only, and its refusals; its own status when it refuses; a protocol that refuses but says OK (the compile stops); a plan refusal at the device; the compiled configuration read after the file is freed (meaningful under ASan). `compile_test.cpp`: a protocol refusal at the instance with the template's note.
+- Mutants of each fix above, of the test protocol's eight binding and refusal paths, and of the instance placement are each killed.
+- The re-check of #233: `AProtocolFailureWithoutADiagnosticStopsTheCompile` (a `configure` that fails and adds nothing); `TheCompiledConfigOutlivesTheFile` now compiles a file with written keys and long names, moves the only parsed copy into a `unique_ptr`, frees it (the Document and its text), and then reads every compiled field, compared with the same file compiled and kept; `ReconnectMembersAndTheirOrder`; `DangerousIsCarried`; `BitSixtyThreeIsTheLast`; `DevicePacingHasItsOwnDefault`; `BitsOfAStringWordAreRefused`; `bool` and a `string` without its `length` refused as register types. The test protocol binds `type: string` with `length` (1 to 15 bytes) as a raw STRING of whole registers, so that the framework's checks of a string word are reachable. `protocol.h` declares `conf::ExpandedTree` instead of including its header.
+- `scada-drv-test` gains `--bit N NAME` and `--tag-false`.
 
 ## D-190: The libraries of #102, and scada-tagd never links libscada-conf
 Date: 2026-11-29
@@ -3926,6 +3968,49 @@ Measured (GitHub Actions, `check (tidy N of 4)`, full lints):
 Decision: `check-tidy`'s `timeout-minutes` is 40 (`.github/workflows/pipeline.yml`). Nothing else changes: the same four shares, the same selection, the same checks; `check` still needs every share's record.
 Reason: the slowest finished share took 22.7 min and the cut ones were still linting; 40 minutes leaves room for the spread between runners while still ending a hung job.
 Consequences: a full lint can take up to 40 minutes before `check` reports. If shares come near 40 minutes, the answer is more shares (D-68's N), not a longer limit.
+
+## D-198: The build-and-test jobs' time limit is 40 minutes
+Date: 2026-11-30
+Phase / issue: 2, #104 (P2-07, PR #233)
+Status: accepted (the lead's ruling on #233: raise only the build-and-test job's `timeout-minutes` from 30 to 40, with the measured times; no test or step changes)
+
+Context: the `build-test` job builds and tests the dev and release presets and runs the `root` tests, on x86-64 and ARM64, with a limit of 30 minutes. It now takes nearly all of it. On #233 (run 46484416222), "build and test (x86-64)" was cancelled at 30.2 minutes. By then every test had passed (dev ctest, the dev `root` tests, the release build and release ctest, 118 of 118), and only the release `root` tests, about 44 s, were left.
+Measured (GitHub Actions, the six main runs before #233, x86-64 / ARM64, minutes):
+- run 46473359213: 24.0 / 25.9;
+- run 46457106557: 25.9 / 25.1;
+- run 46454719046: 24.1 / 25.1;
+- run 46417049651: 23.9 / 25.1;
+- run 46416998652: 29.2 / 25.1;
+- run 46389439864: 23.9 / 25.1.
+Decision: `build-test`'s `timeout-minutes` is 40 (`.github/workflows/pipeline.yml`). Nothing else changes: the same presets, steps and tests.
+Reason: the job's own time on main is 24 to 29 minutes, so its limit was within a runner's spread of being cut with no fault; 40 minutes leaves that spread while still ending a hung job.
+Consequences: a pull request's build and test can take up to 40 minutes before it reports. If the job comes near 40 minutes, the answer is to split it (dev and release in separate jobs), not a longer limit.
+
+## D-200: A request id is never 0 (tag database 2.0, layout version 2)
+Date: 2026-11-30
+Phase / issue: 2, #228
+Status: accepted (approved by the product owner on 2026-11-30 on the committee's rulings to Q1 to Q4 of the plan on #228). **Review by a person** (the shared-memory layout, command handling).
+
+Context: tag database 9.4 made a request id `(queue_id << 48) | position`, and positions start at 0, so the first request of queue 0 had the id 0. 9.4 and `request_valid` use `select_request_id` 0 for "no SELECT", so a SELECT that was that request was answered OK and no OPERATE or CANCEL could name it: the post was refused `SCADA_E_INVALID`, and only the selection's timeout ended it (D-184).
+Decision:
+- **The encoding** (option C): `request_id = ((queue_id + 1) << 48) | position`. It is never 0: a queue id is below 4,096 (TD 14), so `queue_id + 1` fits the 16 bits above the position, and ids of two queues of a generation never meet. Queue ids, positions, `write_seq`, cursors, the high-water mark, `base_seq` and its rule (9.1), the skipped, replaced and aborted counts, the 2^48 limit of a `cmd` queue and every size and offset are unchanged. One function makes the id (`request_id_of`, `queue_region.h`); the post sets it, and `Queue::poll` and the drain at attach compare a taken request's id with it.
+- **Rejected:** positions of request queues start at 1 (it changes the start of `write_seq`, the base rule's cursor 0, how cursors are set at attach, the skipped count and the drain logs: protocol steps of 9.1, 9.2 and 9.5); queue ids start at 1 in the queue table (the same ids, through the header, the cursor array and the tag-set builder); `select_request_id` 0 allowed for OPERATE and CANCEL (it weakens the check against a poster that leaves the field unset, which would then name queue 0's first SELECT).
+- **A layout version**, 1 to 2, and contract 2.0. The id is a field's meaning (TD introduction, level 1): the consumer computes the id again and passes over a request whose id is not its own, so mixed builds would lose every request. `LAYOUT_VERSION` is 2; a library refuses a region of the other version at attach with `SCADA_E_LAYOUT` (conformance test 12), and `scada-tagd` never reuses a generation of another layout version (11.1, step 2), on an upgrade and on a rollback alike. Layout version 2 differs from 1 only in the request id encoding (TD 14.2); the history of 1.x stays as it was, and what the contract states "for layout version 1" holds for 2.
+- **The migration note** (TD 18, 1.2 to 2.0): stop every scada service, or reboot, before installing; every service that links `libscada-tag` is replaced together with `scada-tagd`; a service of the old build that starts later fails at attach and exits; one left running keeps running its outputs on the orphaned generation until it is stopped, because `scada-tagd` cannot retire a generation of another layout version (#234, left to its own design); outputs follow `on_shutdown` at the stop, then `at_start`, the first-cycle rule and `control_attach_grace` at the start (the 5 s limit and `on_generation_change` need a retired generation and do not apply); a driver left running is two writers on a TCP device and leaves a serial line's outputs without a writer; the stop is a required step, enforced later by #234 or the installer; retained values carry over and nothing on disk changes.
+- **The rollback, run once** (2026-11-30, by hand, recorded here): this branch's `scada-tagd` built `gen-1` (layout version 2) in a temporary base directory and stopped; `scada-tagd` built from main (79fd5e8d, layout version 1) then started over it, logged `gen-1 is not reused: header has a region header that does not match` and `gen-1 could not be set to RETIRING: another layout`, built `gen-2` with layout version 1, made it `current` and stopped cleanly; this branch's `scada-tagd` then did the same over `gen-2` and built `gen-3` with layout version 2. That a library of layout version 1 refuses to attach to a region of layout version 2 is reasoned from main's code (`header_matches` and `read_header` compare the layout version for equality) and imitated by the tests that raise a header to layout version 3.
+- **The workaround goes:** the process tests of #104 no longer post a READ_NOW before each SELECT; D-184's limitation points here.
+Reason: the smallest change that makes id 0 impossible: one function, no protocol step and no structure.
+Consequences: `Queues.ARequestWithAnIdThatIsNotItsOwnIsPassedOverWhenTaken` and `Queues.ARequestWithAnIdThatIsNotItsOwnIsCountedInvalidByTheDrain` (a layout-1 id and another queue's id, each passed over and counted invalid; each fails when its check is removed), `CApi.TheFirstSelectOfQueueZeroCanBeOperatedAndCancelled` (fails on layout version 1: the OPERATE is refused `SCADA_E_INVALID`), `Commands.TheFirstRequestOfQueueZeroIsASelectThatCanBeOperated` (the SELECT is queue 0's first request, id `1 << 48`, and its OPERATE writes), `Host.GenerationOfAnEarlierLayoutVersionIsNotReused` and `Host.GenerationOfALaterLayoutVersionIsNotReused`, the layout-version tests of `Attach` and `CApi` for an earlier and a later version, and the fuzz target `queue_record_fuzz`, which checks that ids are never 0 and are unique across queues.
+
+## D-201: Validation that runs out of memory returns RESOURCE_EXHAUSTED
+Date: 2026-11-30
+Phase / issue: 2, #102 (P2-05, slice 102c-2)
+Status: accepted (queued for 102c by the lead in the review of #227)
+
+Context: the YAML parser and the containers of stages 1 to 7 allocate as they go. Under a data limit, as the validation child of 13.1 will run, `std::bad_alloc` (or `std::length_error` for a size past what a container holds) left `validate_tree` and `validate_and_expand` as an exception, which the coding standard forbids across a library boundary, and which would end the caller.
+Decision: `validate_and_expand_with`, the one path of both public entries, runs the stages inside a `try` and returns RESOURCE_EXHAUSTED ("validation ran out of memory") for `std::bad_alloc` and `std::length_error`; what the stages made is freed as the exception unwinds. No other exception is caught: none is thrown by design, and one would be a defect to see.
+Tests: `scada-conf-validate-memory-test` (built only without a sanitizer, as it sets RLIMIT_DATA): a valid tree whose enums.yaml holds five tables of 40,000 codes is validated in a child process with RLIMIT_DATA at its VmData plus 24 MiB; `validate_tree` and `validate_and_expand` each return RESOURCE_EXHAUSTED and the child exits normally, and without the limit the tree is valid. Without the `try`, the child ends by `std::terminate` and both tests fail.
+Also in 102c-2: `is_process_name` refuses `drv-io` (the protocol `io` runs as the process `io`, 12.2), as libscada-confstore already does; the schema's process keys (`data_plane.processes`, CF-212) and the expanded file's loader follow it.
 
 ## D-202: libscada-confchild runs the children of scada-conf
 Date: 2026-11-30

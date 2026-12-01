@@ -4,7 +4,7 @@
 | --- | --- |
 | Contract version | 0.8 |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests. Ruled by the product owner on 2026-11-23 (section 18; issue #99, P2-02) |
-| Implements | Reference architecture 1.2, sections 6, 8.1 and 14.4; tag database contract 1.1, sections 6, 6.3, 9 and 9.5 |
+| Implements | Reference architecture 1.2, sections 6, 8.1 and 14.4; tag database contract 2.0, sections 6, 6.3, 9 and 9.5 |
 | Owners of this contract | `libscada-driver`; every `scada-drv-<protocol>` and `scada-io` |
 | Meets | Configuration schemas contract (`config-schemas.md`, #98), at the points of section 17 |
 
@@ -40,8 +40,10 @@ Its findings are described here generically; every example is invented.
   code (CF-, CW-), in its table of shared keys (CS 4.10) and its section 10.
   This contract cites keys by name and defines behaviour only. Where this contract names a default, it is CS's default restated,
   and CS wins if the two differ.
-- **TD** is the tag database contract (`tag-database.md`), version 1.1. Its
-  layout version 1 is frozen (TD 14.1): nothing here changes a shared
+- **TD** is the tag database contract (`tag-database.md`), version 2.0. Its
+  layout version 2 is frozen (TD 14.1); it differs from layout version 1
+  only in the request id encoding (TD 14.2), and this contract uses request
+  ids only by comparing them: nothing here changes a shared
   structure, a stored enumeration, a quality flag or a limit that readers
   validate. Where the survey asked for one, this contract gives the
   workaround.

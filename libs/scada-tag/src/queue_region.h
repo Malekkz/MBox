@@ -11,10 +11,12 @@
 #include "layout.h"
 
 #include "scada/common/realtime.h"
+#include "scada/tag/tag_set.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 
 namespace scada::tag {
@@ -31,7 +33,7 @@ static_assert(sizeof(WriteRequest) % sizeof(std::uint64_t) == 0 &&
               sizeof(EventRecord) % sizeof(std::uint64_t) == 0);
 
 // The bits a CMD request id keeps of `write_seq`: request_id is
-// (queue_id << 48) | write_seq (section 9.4).
+// ((queue_id + 1) << 48) | write_seq (section 9.4).
 inline constexpr unsigned REQUEST_ID_SEQ_BITS = 48;
 inline constexpr std::uint64_t MAX_REQUEST_SEQ =
     (std::uint64_t{1} << REQUEST_ID_SEQ_BITS) - 1;
@@ -65,10 +67,19 @@ struct RecordWords {
 };
 
 // The request id of the record at `position` of the CMD queue `queue_id`.
+// The queue id is counted from 1 in the id, so that no id is 0, the value
+// of `select_request_id` that names no SELECT (issue #228, decision D-200).
+// `queue_id` is below MAX_QUEUES and `position` at most MAX_REQUEST_SEQ.
 SCADA_RT [[nodiscard]] constexpr std::uint64_t request_id_of(
     std::size_t queue_id, std::uint64_t position) noexcept {
-    return (std::uint64_t{queue_id} << REQUEST_ID_SEQ_BITS) | position;
+    return ((std::uint64_t{queue_id} + 1U) << REQUEST_ID_SEQ_BITS) | position;
 }
+// The largest queue id, counted from 1, is MAX_QUEUES. It must be below
+// 2^16, the first value the bits above the position cannot hold: at 65,536
+// it would wrap to 0, and that queue's first id would be 0 again.
+static_assert(MAX_QUEUES <
+              (std::uint64_t{1} << (std::numeric_limits<std::uint64_t>::digits -
+                                    REQUEST_ID_SEQ_BITS)));
 
 // True if a queue of `capacity` records is broken by the range rule of
 // section 9.2, judged by a reader that is neither of its two sides while

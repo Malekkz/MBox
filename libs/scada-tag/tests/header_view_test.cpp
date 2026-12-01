@@ -45,7 +45,8 @@ using scada::tag::testing::open_directory;
 constexpr std::uint64_t GENERATION = 7;
 constexpr std::size_t GLOBAL = sizeof(RegionHeader);
 // A layout version this library does not have.
-constexpr std::uint32_t OTHER_LAYOUT_VERSION = 2;
+// The layout version before this build's (issue #228).
+constexpr std::uint32_t OTHER_LAYOUT_VERSION = 1;
 // An offset that is not a multiple of 8.
 constexpr std::uint64_t ODD_OFFSET = 196;
 // The step between two offsets that are multiples of 8.

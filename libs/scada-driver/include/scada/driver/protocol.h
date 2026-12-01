@@ -21,6 +21,10 @@
 #include <cstdint>
 #include <span>
 
+namespace scada::conf {
+struct ExpandedTree;  // scada/conf/expand.h: only a pointer is passed here
+}  // namespace scada::conf
+
 namespace scada::driver {
 
 // What encode returns.
@@ -105,6 +109,11 @@ struct PointCaps {
 struct DriverConfig {
     const conf::Document* document = nullptr;  // never null when passed
     conf::NodeId root = 0;
+    // The expanded tree that holds `document`, so that a refusal stands
+    // where validation places it (`conf::expanded_diagnostic`: at the
+    // device instance, with the template's line in a note). Never null
+    // when the compile step passes it.
+    const conf::ExpandedTree* tree = nullptr;
 };
 
 // Where `configure` reports what it refuses, each with a location and a CS

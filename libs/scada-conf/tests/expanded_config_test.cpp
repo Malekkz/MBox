@@ -2015,6 +2015,54 @@ TEST(ExpandedLoader, AnAuthorityEntryNamesItsAreasPlace) {
     }
 }
 
+// A node's own place: its line and column count from 1, as an `at` does.
+// The first node of the root with each changed to 0 is refused, and with
+// each changed to 1 is read.
+TEST(ExpandedLoader, RefusesANodeAtLineOrColumnZero) {
+    const std::string text = small_file();
+    // The `channels` key: its place is the digits before its space.
+    const std::size_t token = text.find(" channels\"");
+    ASSERT_NE(token, std::string::npos);
+    const std::size_t dot = text.rfind('.', token);
+    std::size_t line = dot;
+    while (line > 0 && text[line - 1] >= '0' && text[line - 1] <= '9') {
+        --line;
+    }
+    ASSERT_LT(line, dot);
+    const auto with = [&](std::string_view new_line,
+                          std::string_view new_column) {
+        std::string other = text;
+        other.replace(dot + 1, token - dot - 1, new_column);
+        other.replace(line, dot - line, new_line);
+        return refusal(other);
+    };
+    EXPECT_EQ(with("1", "1"), StatusCode::OK);
+    EXPECT_EQ(with("0", "1"), StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(with("1", "0"), StatusCode::DATA_CORRUPT);
+}
+
+// The protocol `io` runs as the process `io` (12.2): a file of `drv-io`
+// is refused, whoever loads it.
+TEST(ExpandedLoader, RefusesAFileOfDrvIo) {
+    const Expanded expanded = expanded_of(test_tree());
+    ASSERT_TRUE(expanded.ok);
+    ASSERT_EQ(expanded.files.size(), 2U);
+    const std::string& text = expanded.files[0].text;
+    ASSERT_EQ(expanded.files[0].process, "drv-modbus");
+    constexpr std::string_view PROCESS = R"("process":"drv-modbus")";
+    ASSERT_NE(text.find(PROCESS), std::string::npos);
+    // The same file under another driver's name is read; under `drv-io`,
+    // not.
+    EXPECT_TRUE(load_expanded_config(
+                    changed(text, PROCESS, R"("process":"drv-iox")"), "drv-iox")
+                    .ok());
+    EXPECT_EQ(load_expanded_config(
+                  changed(text, PROCESS, R"("process":"drv-io")"), "drv-io")
+                  .status()
+                  .code(),
+              StatusCode::DATA_CORRUPT);
+}
+
 // Test 21: a format-1 file without either part is refused (0.11).
 TEST(ExpandedLoader, RefusesAFileWithoutAuthorityOrSources) {
     const std::string text = small_file();

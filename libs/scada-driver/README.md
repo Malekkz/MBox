@@ -233,6 +233,20 @@ longest group's period without a restart. When each rule is wrong:
 
 ## What it does
 
+- `compile_config` (`compile.h`, D-185) compiles the expanded file of the
+  driver's process (configuration schemas 13.3) into the `CompiledConfig`
+  the workers run. It reads the common keys of every channel, device,
+  point and bit, each default from `scada/conf/defaults.h`; the protocol's
+  `configure` reads its own binding; then each device is planned. A value
+  it cannot take is refused at its file, line and column, as validation
+  places it (CF-641 to CF-644, provisional). It is pure and allocates;
+  nothing compiled points into the file. In this slice it compiles the
+  framework keys, the bits and the tag type. The point rules of 4.7 to
+  4.9 and the outputs come with slices 8a-2b and 8a-2c, and the driver
+  calls it from slice 8a-3 on.
+- Each named bit of a point (CS 5.4) has its own BOOL tag
+  `<device>.<name>`, written with the point's value, its quality, flags
+  and time, also when the point has `tag: false`.
 - `process_sample` takes one raw sample of a point (an outcome, the raw
   pattern and number), the point's rules and run-time state, and the
   samples of its companions in the same poll with the quality their own
@@ -462,7 +476,9 @@ until reload; every other signal has its default.
   loop and the discard limit are unit tests (`connections_test.cpp`). A pseudo-terminal has no bit rate or
   parity (7.2): line timing is tested on the target board (#41). Every wait
   is on a condition with a time-out; nothing sleeps.
-- `scada-driver-process-integration-test` (in `tests/integration`) runs
+- `scada-driver-process-integration-test` (in `tests/integration`; one
+  CTest test per suite, `scada-driver-process-integration-test.<suite>`,
+  and `.others` for any suite not listed) runs
   scada-tagd, the simulator and `scada-drv-test` as processes, with a
   listener standing in for the service manager, and reads the tags through
   the C interface (`driver_fixture.h`). `driver_integration_test.cpp`: the
