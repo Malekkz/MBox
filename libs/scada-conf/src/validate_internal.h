@@ -15,6 +15,7 @@
 #include "tag_set_builder.h"
 
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,17 @@ struct StageSevenHooks {
     ExpandedFileLimits limits;
     std::string writer = std::string(EXPANDED_WRITER);
     std::vector<ExpandedConfig>* keep = nullptr;
+    // The validation child (13.1; the review of 102c-5): when `on_file` is
+    // set, no expanded file is kept and at most one is held. Each process's
+    // file is built and written once to check its limits (CF-1016) and let
+    // go. If none fails, the tree is accepted, as nothing after stage 7
+    // gives an error: `before_files` is called with the validation, whose
+    // tag set and config_id are then complete, and each file is built and
+    // written again, in byte order of the process, and handed to `on_file`.
+    // An error from either fails the validation. `Validation::expanded_files`
+    // stays empty.
+    std::function<Status(const Validation&)> before_files;
+    std::function<Status(ExpandedFile&&)> on_file;
 };
 
 // Where stage 1 reads the tree: a path, or a directory descriptor that

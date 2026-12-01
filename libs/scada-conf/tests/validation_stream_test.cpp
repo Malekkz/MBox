@@ -61,13 +61,15 @@ std::string part(PartKind kind, std::string_view text,
 }
 
 // A whole stream of an accepted tree.
+// The report last, after the files (D-205).
 std::string accepted() {
-    return part(PartKind::REPORT, "note\tCW-100\tsystem.yaml\t1\t1\tx\n") +
-           part(PartKind::IDS, ids_part(CONFIG_ID, CONFIG_HASH)) +
+    return part(PartKind::IDS, ids_part(CONFIG_ID, CONFIG_HASH)) +
            part(PartKind::TAG_SET, "{\"tag set\": 1}\n") +
            part(PartKind::NAMES, "{\"names\": 1}\n") +
            part(PartKind::EXPANDED, "drv", "drv-modbus") +
-           part(PartKind::EXPANDED, "", "io") + std::string(END_MARK);
+           part(PartKind::EXPANDED, "", "io") +
+           part(PartKind::REPORT, "note\tCW-100\tsystem.yaml\t1\t1\tx\n") +
+           std::string(END_MARK);
 }
 
 class ValidationStream : public ::testing::Test {
@@ -222,25 +224,24 @@ TEST_F(ValidationStream, EveryBreakOfTheFormIsRefused) {
         part(PartKind::IDS, ids_part(CONFIG_ID, CONFIG_HASH));
     const std::string files =
         part(PartKind::TAG_SET, "t") + part(PartKind::NAMES, "n");
-    const std::string head = report + ids + files;
+    const std::string head = ids + files;
+    const std::string io = part(PartKind::EXPANDED, "", "io");
     const std::vector<std::pair<std::string, std::string>> cases{
         {std::string(END_MARK), "the end mark before the report"},
-        {ids, "a part ids out of its place"},
+        {ids + ids, "a part ids out of its place"},
         {report + report, "a part report out of its place"},
-        {report + part(PartKind::TAG_SET, "t"),
-         "a part tag-set out of its place"},
-        {report + ids + part(PartKind::NAMES, "n"),
-         "a part names out of its place"},
-        {report + ids + std::string(END_MARK),
-         "the end mark before the tag set files"},
-        {report + part(PartKind::EXPANDED, "", "io"),
+        {part(PartKind::TAG_SET, "t"), "a part tag-set out of its place"},
+        {report + ids, "a part ids out of its place"},
+        {ids + part(PartKind::NAMES, "n"), "a part names out of its place"},
+        {ids + report, "a part report out of its place"},
+        {ids + part(PartKind::TAG_SET, "t") + report,
+         "a part report out of its place"},
+        {head + std::string(END_MARK), "the end mark before the report"},
+        {io, "a part expanded out of its place"},
+        {head + report + io, "a part expanded out of its place"},
+        {head + io + part(PartKind::EXPANDED, "", "drv-modbus"),
          "a part expanded out of its place"},
-        {head + part(PartKind::EXPANDED, "", "io") +
-             part(PartKind::EXPANDED, "", "drv-modbus"),
-         "a part expanded out of its place"},
-        {head + part(PartKind::EXPANDED, "", "io") +
-             part(PartKind::EXPANDED, "", "io"),
-         "a part expanded out of its place"},
+        {head + io + io, "a part expanded out of its place"},
         {head + part(PartKind::EXPANDED, "", "../io"),
          "an expanded part of a process that is not one of the unit's: "
          "../io"},
@@ -269,18 +270,16 @@ TEST_F(ValidationStream, EveryBreakOfTheFormIsRefused) {
         {"end \n", "a header that is not a part: end "},
         {std::string(MAX_PART_HEADER + 1, 'p'),
          "a header longer than 64 bytes"},
-        {report + "part expanded 0\n", "an expanded part without a process"},
-        {report +
-             part(PartKind::IDS, "config_id\t" + std::string(CONFIG_ID) + "\n"),
+        {head + "part expanded 0\n", "an expanded part without a process"},
+        {part(PartKind::IDS, "config_id\t" + std::string(CONFIG_ID) + "\n"),
          "an ids part outside its form"},
-        {report + part(PartKind::IDS,
-                       ids_part(CONFIG_HASH, std::string(CONFIG_ID) + "1")),
+        {part(PartKind::IDS,
+              ids_part(CONFIG_HASH, std::string(CONFIG_ID) + "1")),
          "an ids part outside its form"},
-        {report +
-             part(PartKind::IDS,
-                  ids_part(CONFIG_ID, std::string(CONFIG_HASH.size(), 'F'))),
+        {part(PartKind::IDS,
+              ids_part(CONFIG_ID, std::string(CONFIG_HASH.size(), 'F'))),
          "an ids part outside its form"},
-        {report + part(PartKind::IDS, ids_part(CONFIG_ID, CONFIG_HASH) + "\n"),
+        {part(PartKind::IDS, ids_part(CONFIG_ID, CONFIG_HASH) + "\n"),
          "an ids part outside its form"},
     };
     for (const auto& [stream, reason] : cases) {

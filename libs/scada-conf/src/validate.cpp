@@ -234,6 +234,71 @@ Status run_stage6(const TagNames& tags, const ExpandedTree& expanded,
     return {};
 }
 
+// Stage 7's files for the validation child (StageSevenHooks::on_file): one
+// at a time, never kept.
+Status stream_stage7_files(const TagNames& tags, const ExpandedTree& expanded,
+                           std::span<const CheckedFile> checked,
+                           const StageSevenHooks& stage7,
+                           const ExpandedHeader& header,
+                           Validation& validation) {
+    Result<ExpandedBuilder> builder = ExpandedBuilder::create(
+        tags, expanded, checked, validation.tag_set->tag_set.queues, header);
+    if (!builder.ok()) {
+        return builder.status();
+    }
+    // Each file once, for its limits; its text goes at once.
+    Diagnostics limits;
+    for (const std::string& process : builder.value().processes()) {
+        const Result<ExpandedConfig> config = builder.value().build(process);
+        if (!config.ok()) {
+            return config.status();
+        }
+        const Result<std::optional<std::string>> text =
+            write_expanded_file(config.value(), stage7.limits, checked, limits);
+        if (!text.ok()) {
+            return text.status();
+        }
+    }
+    const bool refused = limits.error_count() > 0;
+    limits.move_into(validation.report);
+    if (refused) {
+        return {};
+    }
+    if (stage7.before_files) {
+        if (Status status = stage7.before_files(validation); !status.ok()) {
+            return status;
+        }
+    }
+    // Again, each handed over as it is written. The same input gives the
+    // same file, so none can fail its limits now.
+    for (const std::string& process : builder.value().processes()) {
+        const Result<ExpandedConfig> config = builder.value().build(process);
+        if (!config.ok()) {
+            return config.status();
+        }
+        Diagnostics again;
+        Result<std::optional<std::string>> text =
+            write_expanded_file(config.value(), stage7.limits, checked, again);
+        if (!text.ok()) {
+            return text.status();
+        }
+        if (!text.value()) {
+            return Status(StatusCode::INTERNAL,
+                          "an expanded file passed its limits once only");
+        }
+        const std::span<const std::string> names =
+            config.value().tree.document.files();
+        if (Status status = stage7.on_file(ExpandedFile{
+                .process = process,
+                .text = std::move(*text.value()),
+                .files = std::vector<std::string>(names.begin(), names.end())});
+            !status.ok()) {
+            return status;
+        }
+    }
+    return {};
+}
+
 // The first part of stage 7 (D-192): the expanded file of each process,
 // into `validation`, CF-1016 into its report. The check modes of the
 // protocols are run on these files by `run_checks` (check_run.h).
@@ -248,6 +313,10 @@ Status run_stage7_files(const TagNames& tags, const ExpandedTree& expanded,
                           .config_hash = std::nullopt};
     if (validation.tag_set->config_hash) {
         header.config_hash = hex_text(*validation.tag_set->config_hash);
+    }
+    if (stage7.on_file) {
+        return stream_stage7_files(tags, expanded, checked, stage7, header,
+                                   validation);
     }
     Result<std::vector<ExpandedConfig>> configs = build_expanded_configs(
         tags, expanded, checked, validation.tag_set->tag_set.queues, header);

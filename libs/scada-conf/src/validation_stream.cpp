@@ -207,9 +207,6 @@ bool StreamReceiver::header_line(std::string_view line) {
         if (!seen_report_) {
             return refuse("the end mark before the report");
         }
-        if (received_.has_ids && !received_.has_names) {
-            return refuse("the end mark before the tag set files");
-        }
         state_ = State::ENDED;
         return true;
     }
@@ -253,26 +250,30 @@ bool StreamReceiver::header_line(std::string_view line) {
 
 bool StreamReceiver::start_part(PartKind kind, std::string_view name,
                                 std::size_t size) {
-    // Each part in its place: the report; then the end, or ids, tag-set,
-    // names and the expanded files in byte order of their process.
+    // Each part in its place: the report alone, for a refused tree; or ids,
+    // tag-set, names, the expanded files in byte order of their process, and
+    // the report last, for an accepted one. The end mark follows the report.
     bool in_place = false;
     switch (kind) {
         case PartKind::REPORT:
-            in_place = !seen_report_;
+            in_place = !seen_report_ &&
+                       (!received_.has_ids || received_.has_names);
             break;
         case PartKind::IDS:
-            in_place = seen_report_ && !received_.has_ids;
+            in_place = !seen_report_ && !received_.has_ids;
             break;
         case PartKind::TAG_SET:
-            in_place = received_.has_ids && !received_.has_tag_set;
+            in_place = !seen_report_ && received_.has_ids &&
+                       !received_.has_tag_set;
             break;
         case PartKind::NAMES:
-            in_place = received_.has_tag_set && !received_.has_names;
+            in_place = !seen_report_ && received_.has_tag_set &&
+                       !received_.has_names;
             break;
         case PartKind::EXPANDED:
-            in_place =
-                received_.has_names && (received_.expanded.empty() ||
-                                        received_.expanded.back() < name);
+            in_place = !seen_report_ && received_.has_names &&
+                       (received_.expanded.empty() ||
+                        received_.expanded.back() < name);
             break;
     }
     if (!in_place) {

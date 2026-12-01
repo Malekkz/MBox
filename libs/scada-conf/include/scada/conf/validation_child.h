@@ -98,6 +98,10 @@ struct ChildValidation {
     std::string config_hash;
     // The expanded files written, in byte order of the process.
     std::vector<ReceivedExpanded> expanded;
+    // The child's standard error, up to 64 KiB, made safe to log
+    // (confchild::ChildOutcome::errors): the caller logs it. A CF-1012 for a
+    // child that ran says so.
+    std::string errors;
 };
 
 // Runs the child on `staging/` and checks what it returns (the review of
@@ -114,6 +118,18 @@ struct ChildValidation {
 // lock not held, a lookup or a file that failed.
 [[nodiscard]] Result<ChildValidation> validate_in_child(
     const ChildValidationSetup& setup);
+
+// A validation that no commit follows (`scadactl config validate`; the
+// review of 102c-5): as `validate_in_child`, but the files go to a private
+// temporary directory below `parent`, made with mkdtemp (mode 0700, the
+// caller's) and removed with everything in it on every path, never to the
+// version store. So no version number is used and nothing is written in the
+// store. `setup.out_dir` is not used; the result's `expanded` names files
+// that are gone. IO_ERROR if the directory cannot be made.
+[[nodiscard]] Result<ChildValidation> validate_only_in_child(
+    const ChildValidationSetup& setup,
+    const std::filesystem::path& parent =
+        std::filesystem::temp_directory_path());
 
 }  // namespace scada::conf
 

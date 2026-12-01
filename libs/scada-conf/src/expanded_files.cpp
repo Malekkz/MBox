@@ -738,114 +738,166 @@ Result<OutputAuthority> output_authority(std::string output,
                            .at = found->second.at};
 }
 
-Result<std::vector<ExpandedConfig>> build_expanded_configs(
+// What every process's configuration shares.
+struct ExpandedBuilder::Shared {
+    const ExpandedTree* tree = nullptr;
+    const ExpandedHeader* header = nullptr;
+    AreaAuthorities areas;
+    EnumTables enums;
+    std::span<const CheckedFile> files;
+    std::span<const scada::tag::QueueDefinition> queues;
+    std::map<std::string, std::vector<Output>, std::less<>> outputs;
+    // The protocol of each process.
+    std::map<std::string, std::string, std::less<>> protocol_of;
+};
+
+ExpandedBuilder::ExpandedBuilder(std::shared_ptr<const Shared> shared)
+    : shared_(std::move(shared)) {
+    for (const auto& [process, protocol] : shared_->protocol_of) {
+        processes_.push_back(process);
+    }
+}
+
+Result<ExpandedBuilder> ExpandedBuilder::create(
     const TagNames& tags, const ExpandedTree& tree,
     std::span<const CheckedFile> files,
     std::span<const scada::tag::QueueDefinition> queues,
     const ExpandedHeader& header) {
+    auto shared = std::make_shared<Shared>();
     std::vector<const Document*> areas_files;
     for (const CheckedFile& file : files) {
         if (file.source->path_class.type == FileType::AREAS) {
             areas_files.push_back(file.document);
         }
     }
-    const Result<AreaAuthorities> resolved = area_authorities(areas_files);
+    Result<AreaAuthorities> resolved = area_authorities(areas_files);
     if (!resolved.ok()) {
         return resolved.status();
     }
-    const AreaAuthorities& areas = resolved.value();
-    const EnumTables enums = enum_tables(files);
-    const ProcessParts parts{
-        .files = files, .queues = queues, .areas = &areas, .enums = &enums};
-    std::set<std::string, std::less<>> protocols;
+    shared->tree = &tree;
+    shared->header = &header;
+    shared->areas = std::move(resolved).value();
+    shared->enums = enum_tables(files);
+    shared->files = files;
+    shared->queues = queues;
+    shared->outputs = outputs_by_process(tags, tree, files);
     const Reader reader(tree.document);
     for (const NodeId channel :
          reader.items(tree.document.root(), "channels")) {
-        protocols.emplace(reader.text_of(channel, "protocol"));
+        const std::string protocol(reader.text_of(channel, "protocol"));
+        shared->protocol_of.emplace(process_of(protocol), protocol);
     }
-    const auto outputs = outputs_by_process(tags, tree, files);
-    std::map<std::string, ExpandedConfig, std::less<>> by_process;
-    for (const std::string& protocol : protocols) {
-        const auto found = outputs.find(process_of(protocol));
-        const std::span<const Output> own =
-            found == outputs.end() ? std::span<const Output>()
-                                   : std::span<const Output>(found->second);
-        Result<ExpandedConfig> config =
-            build_one(tree, protocol, own, parts, header);
+    return ExpandedBuilder(std::move(shared));
+}
+
+Result<ExpandedConfig> ExpandedBuilder::build(std::string_view process) const {
+    const auto protocol = shared_->protocol_of.find(process);
+    if (protocol == shared_->protocol_of.end()) {
+        return Status(StatusCode::INTERNAL, "no such process to expand");
+    }
+    const ProcessParts parts{.files = shared_->files,
+                             .queues = shared_->queues,
+                             .areas = &shared_->areas,
+                             .enums = &shared_->enums};
+    const auto found = shared_->outputs.find(process);
+    const std::span<const Output> own =
+        found == shared_->outputs.end()
+            ? std::span<const Output>()
+            : std::span<const Output>(found->second);
+    return build_one(*shared_->tree, protocol->second, own, parts,
+                     *shared_->header);
+}
+
+Result<std::vector<ExpandedConfig>> build_expanded_configs(
+    const TagNames& tags, const ExpandedTree& tree,
+    std::span<const CheckedFile> files,
+    std::span<const scada::tag::QueueDefinition> queues,
+    const ExpandedHeader& header) {
+    Result<ExpandedBuilder> builder =
+        ExpandedBuilder::create(tags, tree, files, queues, header);
+    if (!builder.ok()) {
+        return builder.status();
+    }
+    std::vector<ExpandedConfig> out;
+    out.reserve(builder.value().processes().size());
+    for (const std::string& process : builder.value().processes()) {
+        Result<ExpandedConfig> config = builder.value().build(process);
         if (!config.ok()) {
             return config.status();
         }
-        std::string process = config.value().process;
-        by_process.emplace(std::move(process), std::move(config).value());
-    }
-    std::vector<ExpandedConfig> out;
-    out.reserve(by_process.size());
-    for (auto& [process, config] : by_process) {
-        out.push_back(std::move(config));
+        out.push_back(std::move(config).value());
     }
     return out;
+}
+
+Result<std::optional<std::string>> write_expanded_file(
+    const ExpandedConfig& config, const ExpandedFileLimits& limits,
+    std::span<const CheckedFile> files, Diagnostics& diagnostics) {
+    const auto refuse = [&](std::size_t n, std::string_view unit,
+                            std::size_t limit) {
+        diagnostics.error(CF_EXPANDED_LIMIT, system_location(files),
+                          "process " + config.process +
+                              ": the expanded configuration has " +
+                              std::to_string(n) + " " + std::string(unit) +
+                              ", the limit is " + std::to_string(limit));
+        return std::optional<std::string>();
+    };
+    const ExpandedMeasure size = measure(config);
+    if (size.nodes > limits.nodes) {
+        return refuse(size.nodes, "nodes", limits.nodes);
+    }
+    if (size.depth > limits.depth) {
+        return refuse(size.depth, "levels", limits.depth);
+    }
+    // The header's tables: no valid tree passes them (CF-1002 bounds the
+    // devices, CF-1001 the outputs, 1.3 the files), so these are guards that
+    // only a test reaches.
+    if (config.tree.document.files().size() > limits.files) {
+        return refuse(config.tree.document.files().size(), "files",
+                      limits.files);
+    }
+    if (config.tree.instances.size() > limits.instances) {
+        return refuse(config.tree.instances.size(), "instances",
+                      limits.instances);
+    }
+    if (config.fail_safe.size() > limits.outputs) {
+        return refuse(config.fail_safe.size(), "outputs", limits.outputs);
+    }
+    // Written up to the size limit and no further (13.3): the text of a file
+    // over it is never held whole.
+    Result<std::string> text = write_expanded_config(config, limits.bytes);
+    if (!text.ok() && text.status().code() == StatusCode::OUT_OF_RANGE) {
+        diagnostics.error(CF_EXPANDED_LIMIT, system_location(files),
+                          "process " + config.process +
+                              ": the expanded configuration has more than " +
+                              std::to_string(limits.bytes) +
+                              " bytes, the limit is " +
+                              std::to_string(limits.bytes));
+        return std::optional<std::string>();
+    }
+    if (!text.ok()) {
+        return text.status().code() == StatusCode::RESOURCE_EXHAUSTED
+                   ? text.status()
+                   : Status(StatusCode::INTERNAL,
+                            "an expanded configuration cannot be written");
+    }
+    return std::optional<std::string>(std::move(text).value());
 }
 
 Result<std::vector<ExpandedText>> write_expanded_files(
     std::span<const ExpandedConfig> configs, const ExpandedFileLimits& limits,
     std::span<const CheckedFile> files, Diagnostics& diagnostics) {
     std::vector<ExpandedText> out;
-    const auto refuse = [&](const ExpandedConfig& config, std::size_t n,
-                            std::string_view unit, std::size_t limit) {
-        diagnostics.error(CF_EXPANDED_LIMIT, system_location(files),
-                          "process " + config.process +
-                              ": the expanded configuration has " +
-                              std::to_string(n) + " " + std::string(unit) +
-                              ", the limit is " + std::to_string(limit));
-    };
     for (const ExpandedConfig& config : configs) {
-        const ExpandedMeasure size = measure(config);
-        if (size.nodes > limits.nodes) {
-            refuse(config, size.nodes, "nodes", limits.nodes);
-            continue;
-        }
-        if (size.depth > limits.depth) {
-            refuse(config, size.depth, "levels", limits.depth);
-            continue;
-        }
-        // The header's tables: no valid tree passes them (CF-1002 bounds
-        // the devices, CF-1001 the outputs, 1.3 the files), so these are
-        // guards that only a test reaches.
-        if (config.tree.document.files().size() > limits.files) {
-            refuse(config, config.tree.document.files().size(), "files",
-                   limits.files);
-            continue;
-        }
-        if (config.tree.instances.size() > limits.instances) {
-            refuse(config, config.tree.instances.size(), "instances",
-                   limits.instances);
-            continue;
-        }
-        if (config.fail_safe.size() > limits.outputs) {
-            refuse(config, config.fail_safe.size(), "outputs", limits.outputs);
-            continue;
-        }
-        // Written up to the size limit and no further (13.3): the text of
-        // a file over it is never held whole.
-        Result<std::string> text = write_expanded_config(config, limits.bytes);
-        if (!text.ok() && text.status().code() == StatusCode::OUT_OF_RANGE) {
-            diagnostics.error(CF_EXPANDED_LIMIT, system_location(files),
-                              "process " + config.process +
-                                  ": the expanded configuration has more "
-                                  "than " +
-                                  std::to_string(limits.bytes) +
-                                  " bytes, the limit is " +
-                                  std::to_string(limits.bytes));
-            continue;
-        }
+        Result<std::optional<std::string>> text =
+            write_expanded_file(config, limits, files, diagnostics);
         if (!text.ok()) {
-            return text.status().code() == StatusCode::RESOURCE_EXHAUSTED
-                       ? text.status()
-                       : Status(StatusCode::INTERNAL,
-                                "an expanded configuration cannot be written");
+            return text.status();
         }
-        out.push_back(ExpandedText{.process = config.process,
-                                   .text = std::move(text).value()});
+        if (text.value()) {
+            out.push_back(ExpandedText{.process = config.process,
+                                       .text = std::move(*text.value())});
+        }
     }
     return out;
 }

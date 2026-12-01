@@ -9,6 +9,7 @@
 #include "scada/conf/validation_child.h"
 #include "scada/confchild/child.h"
 
+#include <filesystem>
 #include <functional>
 
 namespace scada::conf {
@@ -18,6 +19,9 @@ using ChildRunner = std::function<Result<confchild::ChildOutcome>(
 
 [[nodiscard]] Result<ChildValidation> validate_in_child_with(
     const ChildValidationSetup& setup, const ChildRunner& run);
+[[nodiscard]] Result<ChildValidation> validate_only_in_child_with(
+    const ChildValidationSetup& setup, const std::filesystem::path& parent,
+    const ChildRunner& run);
 
 }  // namespace scada::conf
 

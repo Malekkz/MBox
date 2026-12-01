@@ -117,6 +117,7 @@ struct Change {
     std::function<void(std::vector<std::string>&)> arguments;
     std::function<void(std::string&)> stream;
     std::optional<int> exit_status;
+    std::string errors;
 };
 
 // Runs the child's code here, its stream through a memory file and then to
@@ -149,6 +150,7 @@ ChildRunner in_process(const Change& change) {
         confchild::ChildOutcome outcome;
         outcome.ending = confchild::Ending::EXITED;
         outcome.code = change.exit_status.value_or(ended.status);
+        outcome.errors = change.errors;
         std::string_view rest = stream;
         while (!rest.empty()) {
             const std::string_view chunk = rest.substr(0, CHUNK);
@@ -205,15 +207,26 @@ protected:
         fs::create_directory(out_);
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
         out_dir_ = Fd(::open(out_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        return validate_in_child_with(setup(out_dir_.get()), runner);
+    }
+
+    // A validation no commit follows, its temporary directory below
+    // `parent`.
+    Result<ChildValidation> validate_only(const fs::path& parent,
+                                          const ChildRunner& runner) {
+        return validate_only_in_child_with(setup(-1), parent, runner);
+    }
+
+    [[nodiscard]] ChildValidationSetup setup(int out_dir) const {
         ChildValidationSetup setup;
         setup.executable = "/nowhere/scada-conf";
         setup.staging = staging_;
-        setup.out_dir = out_dir_.get();
+        setup.out_dir = out_dir;
         setup.users = &lookup_;
         setup.held_lock = &lock_;
         setup.check_users = &directory_;
         setup.allow_test_build = true;
-        return validate_in_child_with(setup, runner);
+        return setup;
     }
 
     // The reason of the CF-1012 alone that `change` gives.
@@ -269,7 +282,8 @@ Change change_parts(std::function<void(Parts&)> change, bool end = true) {
                           change(parts);
                           stream = stream_of(parts, end);
                       },
-                  .exit_status = std::nullopt};
+                  .exit_status = std::nullopt,
+                  .errors = {}};
 }
 
 // A change of one expanded file's text.
@@ -353,7 +367,8 @@ TEST_F(ValidationChild, AUidOtherThanRootsIsCaught) {
                                      }
                                  },
                              .stream = {},
-                             .exit_status = std::nullopt}),
+                             .exit_status = std::nullopt,
+                             .errors = {}}),
         "the uid of process io in its tag-set.json is not the unit's");
 }
 
@@ -479,37 +494,204 @@ TEST_F(ValidationChild, TheReportIsRootsToCheck) {
     files.emplace("notes.txt", "");
     write_tree(files);
     std::string reason = could_not_run(change_parts([](Parts& parts) {
-        replace_first(parts.front().text, "notes.txt", "other.txt");
+        replace_first(find_part(parts, "report")->text, "notes.txt",
+                      "other.txt");
     }));
     EXPECT_EQ(reason,
               "its report was refused: line 1: a file that is not in the "
               "tree");
     // Exit 0 with an error, exit 1 without one.
-    reason =
-        could_not_run(Change{.arguments = {}, .stream = {}, .exit_status = 0});
+    reason = could_not_run(
+        Change{.arguments = {}, .stream = {}, .exit_status = 0, .errors = {}});
     EXPECT_TRUE(reason.starts_with("its report was refused: ")) << reason;
     write_tree(valid_tree());
-    reason =
-        could_not_run(Change{.arguments = {}, .stream = {}, .exit_status = 1});
+    reason = could_not_run(Change{
+        .arguments = {},
+        .stream = [](std::string& stream) { stream = "part report 0\nend\n"; },
+        .exit_status = 1,
+        .errors = {}});
     EXPECT_TRUE(reason.starts_with("its report was refused: ")) << reason;
 }
 
 TEST_F(ValidationChild, AnyOtherEndIsCF1012) {
     EXPECT_EQ(
-        could_not_run(Change{.arguments = {}, .stream = {}, .exit_status = 2}),
-        "it exited with status 2");
+        could_not_run(Change{
+            .arguments = {}, .stream = {}, .exit_status = 2, .errors = {}}),
+        "it exited with status 2; its standard error is in the log");
     EXPECT_EQ(
-        could_not_run(Change{.arguments = {}, .stream = {}, .exit_status = 3}),
-        "it exited with status 3");
+        could_not_run(Change{
+            .arguments = {}, .stream = {}, .exit_status = 3, .errors = {}}),
+        "it exited with status 3; its standard error is in the log");
     EXPECT_EQ(could_not_run(change_parts([](Parts& /*parts*/) {}, false)),
               "its output ended before its end mark");
-    EXPECT_EQ(could_not_run(
-                  change_parts([](Parts& parts) { parts.at(1).kind = "id"; })),
+    EXPECT_EQ(could_not_run(change_parts(
+                  [](Parts& parts) { find_part(parts, "ids")->kind = "id"; })),
               "its output was refused: a part of an unknown kind: id");
     EXPECT_EQ(could_not_run(change_parts([](Parts& parts) {
                   find_part(parts, "expanded", "io")->name = "../io";
               })),
               "its output was refused: a part expanded out of its place");
+}
+
+// S1: root's own stage 1 refuses what it found, whatever the child says.
+TEST_F(ValidationChild, RootsStageOneErrorsRefuseTheTree) {
+    Files files = valid_tree();
+    files.emplace("notes.txt", "");
+    write_tree(files);
+    const std::string reason = could_not_run(Change{
+        .arguments = {},
+        .stream = [](std::string& stream) { stream = "part report 0\nend\n"; },
+        .exit_status = 0,
+        .errors = {}});
+    EXPECT_EQ(reason,
+              "it accepted a tree whose stage 1 root refuses: notes.txt:1:1: "
+              "error CF-101: notes.txt is not a file of the configuration "
+              "tree");
+}
+
+// S4: a refused tree sends no file.
+TEST_F(ValidationChild, ARefusalWithFilesIsCF1012) {
+    EXPECT_EQ(
+        could_not_run(Change{
+            .arguments = {}, .stream = {}, .exit_status = 1, .errors = {}}),
+        "its stream carries files for a refused tree");
+}
+
+// S2: the config_hash of the names file and of an expanded file.
+TEST_F(ValidationChild, EachConfigHashIsChecked) {
+    EXPECT_EQ(could_not_run(names_change(
+                  [](TagSetNames& names) { names.config_hash = zeros(); })),
+              "the config_hash of its tag-set-names.json is not the one it "
+              "gave");
+    EXPECT_EQ(could_not_run(change_expanded(
+                  "io",
+                  [](std::string& text) {
+                      constexpr std::string_view KEY = "\"config_hash\":";
+                      const std::size_t key = text.find(KEY);
+                      ASSERT_NE(key, std::string::npos);
+                      const std::size_t value =
+                          text.find('"', key + KEY.size()) + 1;
+                      text.replace(value, zeros().size(), zeros());
+                  })),
+              "the config_id or config_hash of its expanded file of io is "
+              "not the tree's");
+}
+
+// S2: a panel input the loader takes but the tag set does not have.
+TEST_F(ValidationChild, APanelInputIsATag) {
+    EXPECT_EQ(could_not_run(change_expanded(
+                  "io",
+                  [](std::string& text) {
+                      replace_first(text,
+                                    R"("panel_input":"","panel_active":"")",
+                                    R"("panel_input":"ps1.nosuch",)"
+                                    R"("panel_active":"true")");
+                  })),
+              "a panel input of its expanded file of io is not a tag");
+}
+
+// S3: an expanded file names only files root scanned.
+TEST_F(ValidationChild, AnExpandedFileNamesOnlyFilesOfTheTree) {
+    EXPECT_EQ(could_not_run(change_expanded(
+                  "io",
+                  [](std::string& text) {
+                      replace_first(text, R"("outputs/ps1.yaml")",
+                                    R"("outputs/ps2.yaml")");
+                  })),
+              "its expanded file of io names a file that is not in the tree");
+}
+
+// The child's standard error goes with the result, for the caller's log.
+TEST_F(ValidationChild, TheChildsStandardErrorIsKept) {
+    const Result<ChildValidation> result = validate(Change{
+        .arguments = {}, .stream = {}, .exit_status = 2, .errors = "boom"});
+    ASSERT_TRUE(result.ok());
+    EXPECT_EQ(result.value().errors, "boom");
+}
+
+// An accepted tree's stream: the files first, the report last (D-205).
+TEST_F(ValidationChild, TheReportComesAfterTheFiles) {
+    std::vector<std::string> kinds;
+    const Result<ChildValidation> result = validate(
+        Change{.arguments = {},
+               .stream =
+                   [&kinds](std::string& stream) {
+                       for (const Part& part : parts_of(stream)) {
+                           kinds.push_back(part.kind + " " + part.name);
+                       }
+                   },
+               .exit_status = std::nullopt,
+               .errors = {}});
+    ASSERT_TRUE(result.ok());
+    EXPECT_TRUE(result.value().accepted);
+    EXPECT_EQ(kinds, (std::vector<std::string>{"ids ", "tag-set ", "names ",
+                                               "expanded drv-modbus",
+                                               "expanded io", "report "}));
+}
+
+// Item 6 of the review: a validation no commit follows writes only in a
+// private temporary directory, removed on every path; a commit's goes to the
+// version's directory (the tests above).
+TEST_F(ValidationChild, AValidationWithoutACommitLeavesNothing) {
+    const fs::path parent = out().parent_path() / "private";
+    fs::create_directory(parent);
+    std::optional<fs::path> made;
+    const ChildRunner inner = in_process({});
+    const auto watching = [&](const confchild::ChildSpec& spec,
+                              const confchild::ChildTarget& target) {
+        // The directory exists while the child runs, root's alone.
+        for (const fs::directory_entry& entry :
+             fs::directory_iterator(parent)) {
+            made = entry.path();
+        }
+        return inner(spec, target);
+    };
+    const Result<ChildValidation> accepted = validate_only(parent, watching);
+    ASSERT_TRUE(accepted.ok()) << accepted.status().message();
+    EXPECT_TRUE(accepted.value().accepted);
+    ASSERT_TRUE(made.has_value());
+    EXPECT_TRUE(made.value_or(fs::path())
+                    .filename()
+                    .string()
+                    .starts_with("scada-validate-"));
+    EXPECT_TRUE(fs::is_empty(parent));
+    EXPECT_FALSE(fs::exists(out()));
+
+    // Refused, and failed: removed too.
+    Files files = valid_tree();
+    files.emplace("notes.txt", "");
+    write_tree(files);
+    EXPECT_TRUE(validate_only(parent, inner).ok());
+    EXPECT_TRUE(fs::is_empty(parent));
+    const Result<ChildValidation> failed =
+        validate_only(parent,
+                      [](const confchild::ChildSpec& /*spec*/,
+                         const confchild::ChildTarget& /*target*/)
+                          -> Result<confchild::ChildOutcome> {
+                          return Status(StatusCode::IO_ERROR, "no child");
+                      });
+    EXPECT_EQ(failed.status().code(), StatusCode::IO_ERROR);
+    EXPECT_TRUE(fs::is_empty(parent));
+}
+
+TEST_F(ValidationChild, ATemporaryDirectoryIsPrivate) {
+    const fs::path parent = out().parent_path() / "private";
+    fs::create_directory(parent);
+    fs::perms mode = fs::perms::none;
+    const ChildRunner inner = in_process({});
+    const Result<ChildValidation> result =
+        validate_only(parent, [&](const confchild::ChildSpec& spec,
+                                  const confchild::ChildTarget& target) {
+            for (const fs::directory_entry& entry :
+                 fs::directory_iterator(parent)) {
+                mode = fs::symlink_status(entry.path()).permissions();
+            }
+            return inner(spec, target);
+        });
+    ASSERT_TRUE(result.ok());
+    EXPECT_EQ(mode, fs::perms::owner_all);
+    EXPECT_EQ(validate_only(parent / "missing", inner).status().code(),
+              StatusCode::IO_ERROR);
 }
 
 TEST_F(ValidationChild, AnArgumentOutsideItsFormEndsTheChildWithTwo) {

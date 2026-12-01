@@ -3,18 +3,22 @@
 
 // The stream the validation child writes to root through one pipe
 // (configuration schemas 13.1, "The validation child"; decision D-205):
-// framed parts, each with its own bound, then an end mark.
+// framed parts, each with its own bound, then an end mark. An accepted
+// tree:
 //
-//   part report <n>\n<n bytes>        always first: the report's lines
-//   part ids <n>\n<n bytes>           config_id and config_hash, accepted only
-//   part tag-set <n>\n<n bytes>       tag-set.json, accepted only
-//   part names <n>\n<n bytes>         tag-set-names.json, accepted only
+//   part ids <n>\n<n bytes>           config_id and config_hash
+//   part tag-set <n>\n<n bytes>       tag-set.json
+//   part names <n>\n<n bytes>         tag-set-names.json
 //   part expanded <process> <n>\n<n bytes>   each expanded file, in byte
-//                                     order of the process, accepted only
+//                                     order of the process
+//   part report <n>\n<n bytes>        the report's lines
 //   end\n
 //
-// `<n>` is decimal, `0` or without a leading zero. A refused tree, or one
-// the child could not validate, has the report and the end mark only. Root
+// The report comes last so that the child holds at most one expanded file:
+// each is sent as it is written. A refused tree, or one the child could not
+// validate, has the report and the end mark only.
+//
+// `<n>` is decimal, `0` or without a leading zero. Root
 // takes the stream as outside input: `StreamReceiver` refuses it at the
 // first byte out of this form, and writes each file part to a file of its
 // own as it arrives, so that no part is held whole.

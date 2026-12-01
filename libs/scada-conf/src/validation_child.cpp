@@ -10,18 +10,22 @@
 #include "scada/conf/node.h"
 #include "scada/conf/tag_set.h"
 #include "scada/conf/tag_set_names.h"
+#include "scada/conf/schema.h"
 #include "scada/conf/validate.h"
 #include "scada/conf/validation_stream.h"
 #include "scada/confchild/check_user.h"
 #include "scada/confchild/child.h"
 #include "scada/tag/tag_set.h"
 #include "scada/tag/tag_set_json.h"
+#include "validate_internal.h"
 #include "validation_child_internal.h"
 
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+#include <stdlib.h>  // NOLINT(modernize-deprecated-headers): mkdtemp is POSIX, declared here
 
 #include <algorithm>
 #include <array>
@@ -45,6 +49,8 @@ namespace scada::conf {
 namespace {
 
 constexpr std::uint16_t CF_CHECK_FAILED = 1012;
+// What CF-1012 adds when the child ran: where to look next (13.1).
+constexpr std::string_view SEE_LOG = "; its standard error is in the log";
 constexpr std::string_view SERVICE_PREFIX = "scada-";
 constexpr std::string_view DRIVER_PREFIX = "drv-";
 constexpr std::string_view CMD_PREFIX = "cmd.";
@@ -138,53 +144,42 @@ std::optional<std::map<std::string, std::uint32_t, std::less<>>> users_of(
     return users;
 }
 
-ChildExit write_accepted(const Validation& validation,
-                         const std::string& report, int out_fd) {
+// The parts before the expanded files, for an accepted tree: ids,
+// `tag-set.json` and `tag-set-names.json`. Why it failed in `message`.
+Status write_tag_set_parts(const Validation& validation, int out_fd,
+                           std::string& message) {
     if (!validation.tag_set || !validation.tag_set->config_hash ||
         !validation.config_id) {
-        return {.status = 2, .message = "no tag set or config_id"};
+        message = "no tag set or config_id";
+        return {StatusCode::INTERNAL, "no tag set or config_id"};
     }
     std::string detail;
     const Result<std::string> tag_set =
         tag_set_file(*validation.tag_set, detail);
     if (!tag_set.ok()) {
-        return {.status = 2, .message = "tag-set.json: " + detail};
+        message = "tag-set.json: " + detail;
+        return tag_set.status();
     }
     const std::string config_hash = hex_text(*validation.tag_set->config_hash);
     const Result<std::string> names = write_tag_set_names(TagSetNames{
         .config_hash = config_hash, .names = validation.tag_set->names});
     if (!names.ok()) {
-        return {.status = 2,
-                .message = "tag-set-names.json: " +
-                           std::string(names.status().message())};
+        message = "tag-set-names.json: " + std::string(names.status().message());
+        return names.status();
     }
-    std::vector<const ExpandedFile*> expanded;
-    expanded.reserve(validation.expanded_files.size());
-    for (const ExpandedFile& file : validation.expanded_files) {
-        expanded.push_back(&file);
-    }
-    std::ranges::sort(expanded, {}, &ExpandedFile::process);
-    Status status = write_part(out_fd, PartKind::REPORT, {}, report);
-    const auto then = [&](PartKind kind, std::string_view name,
-                          std::string_view text) {
-        if (status.ok()) {
-            status = write_part(out_fd, kind, name, text);
-        }
-    };
-    then(PartKind::IDS, {},
-         ids_part(hex_text(*validation.config_id), config_hash));
-    then(PartKind::TAG_SET, {}, tag_set.value());
-    then(PartKind::NAMES, {}, names.value());
-    for (const ExpandedFile* file : expanded) {
-        then(PartKind::EXPANDED, file->process, file->text);
+    Status status =
+        write_part(out_fd, PartKind::IDS, {},
+                   ids_part(hex_text(*validation.config_id), config_hash));
+    if (status.ok()) {
+        status = write_part(out_fd, PartKind::TAG_SET, {}, tag_set.value());
     }
     if (status.ok()) {
-        status = write_all(out_fd, END_MARK);
+        status = write_part(out_fd, PartKind::NAMES, {}, names.value());
     }
     if (!status.ok()) {
-        return {.status = 2, .message = std::string(status.message())};
+        message = std::string(status.message());
     }
-    return {.status = 0, .message = {}};
+    return status;
 }
 
 // --- Root ------------------------------------------------------------------
@@ -268,13 +263,16 @@ Result<std::string> read_part_file(int dir, const std::string& name,
 // The checks of root on what the child sent (B1 of the review of 102c-5).
 class CrossCheck {
 public:
+    // `tree_files` are the files root's stage 1 kept, in byte order.
     CrossCheck(const ChildValidationSetup& setup,
                const std::map<std::string, std::uint32_t, std::less<>>& uids,
-               const ReceivedStream& received, std::string root_config_id)
+               const ReceivedStream& received, std::string root_config_id,
+               std::span<const std::string> tree_files)
         : setup_(&setup),
           uids_(&uids),
           received_(&received),
-          config_id_(std::move(root_config_id)) {}
+          config_id_(std::move(root_config_id)),
+          tree_files_(tree_files) {}
 
     // Empty if every check passed; otherwise why one did not. An error
     // for root's own failure.
@@ -466,6 +464,13 @@ private:
                    " are not the command queues of the tag set";
         }
         const Document& document = config.tree.document;
+        // Its places are files root scanned itself (S3).
+        for (const std::string& name : document.files()) {
+            if (!std::ranges::binary_search(tree_files_, name)) {
+                return "its expanded file of " + process +
+                       " names a file that is not in the tree";
+            }
+        }
         if (const std::optional<NodeId> outputs =
                 document.find(document.root(), "outputs")) {
             for (const NodeId output : document.items(*outputs)) {
@@ -513,6 +518,7 @@ private:
     const std::map<std::string, std::uint32_t, std::less<>>* uids_;
     const ReceivedStream* received_;
     std::string config_id_;
+    std::span<const std::string> tree_files_;
     scada::tag::TagSet tag_set_;
     // The authority of each area, as the first file gave it.
     std::map<std::string, std::array<std::string, 3>, std::less<>> areas_;
@@ -557,25 +563,49 @@ ChildExit validation_child_main(std::span<const std::string> arguments,
                         "process of the unit, or is given twice"};
         }
         const FixedUidLookup lookup(std::move(*users));
-        Result<Validation> validation =
-            validate_and_expand(tree_fd, Users::on_unit(lookup));
+        // Stage 7 hands over each expanded file as it is written, after the
+        // tag set's parts, so that at most one is held; the report, final
+        // only after them, comes last (D-205).
+        std::string message;
+        bool files_sent = false;
+        StageSevenHooks stage7;
+        stage7.before_files = [&](const Validation& accepted) {
+            files_sent = true;
+            return write_tag_set_parts(accepted, out_fd, message);
+        };
+        stage7.on_file = [&](ExpandedFile&& file) {
+            const Status status = write_part(out_fd, PartKind::EXPANDED,
+                                             file.process, file.text);
+            if (!status.ok()) {
+                message = std::string(status.message());
+            }
+            return status;
+        };
+        const Result<Validation> validation = validate_and_expand_with(
+            TreeSource{.path = nullptr, .dir = tree_fd},
+            Users::on_unit(lookup), ScanLimits{}, ExpandLimits{},
+            SchemaSet::builtin(), StageSixHooks{}, stage7);
         if (!validation.ok()) {
             return {.status = 2,
-                    .message = std::string(validation.status().message())};
+                    .message = message.empty()
+                                   ? std::string(validation.status().message())
+                                   : message};
         }
-        const std::string report =
-            validation_report_lines(validation.value().report);
-        if (passed(validation.value().report)) {
-            return write_accepted(validation.value(), report, out_fd);
+        const bool accepted = passed(validation.value().report);
+        if (accepted != files_sent) {
+            return {.status = 2,
+                    .message = "the tree was accepted without its files"};
         }
-        Status status = write_part(out_fd, PartKind::REPORT, {}, report);
+        Status status = write_part(
+            out_fd, PartKind::REPORT, {},
+            validation_report_lines(validation.value().report));
         if (status.ok()) {
             status = write_all(out_fd, END_MARK);
         }
         if (!status.ok()) {
             return {.status = 2, .message = std::string(status.message())};
         }
-        return {.status = 1, .message = {}};
+        return {.status = accepted ? 0 : 1, .message = {}};
     } catch (const std::bad_alloc&) {
         return {.status = 2, .message = "no memory"};
     }
@@ -600,6 +630,50 @@ Result<ChildValidation> validate_in_child(const ChildValidationSetup& setup) {
                                      const confchild::ChildTarget& target) {
                                       return confchild::run_child(spec, target);
                                   });
+}
+
+Result<ChildValidation> validate_only_in_child(
+    const ChildValidationSetup& setup, const std::filesystem::path& parent) {
+    return validate_only_in_child_with(
+        setup, parent,
+        [](const confchild::ChildSpec& spec,
+           const confchild::ChildTarget& target) {
+            return confchild::run_child(spec, target);
+        });
+}
+
+Result<ChildValidation> validate_only_in_child_with(
+    const ChildValidationSetup& setup, const std::filesystem::path& parent,
+    const ChildRunner& run) {
+    std::string made = (parent / "scada-validate-XXXXXX").string();
+    if (::mkdtemp(made.data()) == nullptr) {
+        return Status(StatusCode::IO_ERROR,
+                      "a temporary directory could not be made");
+    }
+    // Removed with what it holds however this returns; it holds only the
+    // files of the stream, and remove_all follows no link.
+    struct Remove {
+        explicit Remove(std::filesystem::path made) : path(std::move(made)) {}
+        Remove(const Remove&) = delete;
+        Remove& operator=(const Remove&) = delete;
+        Remove(Remove&&) = delete;
+        Remove& operator=(Remove&&) = delete;
+        ~Remove() {
+            std::error_code ignored;
+            std::filesystem::remove_all(path, ignored);
+        }
+        std::filesystem::path path;
+    } const remove(made);
+    constexpr int FLAGS = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd dir(::open(made.c_str(), FLAGS));
+    if (!dir.valid()) {
+        return Status(StatusCode::IO_ERROR,
+                      "a temporary directory could not be opened");
+    }
+    ChildValidationSetup own = setup;
+    own.out_dir = dir.get();
+    return validate_in_child_with(own, run);
 }
 
 Result<ChildValidation> validate_in_child_with(
@@ -680,41 +754,66 @@ Result<ChildValidation> validate_in_child_with(
             return receiver.failure();
         }
         const confchild::ChildOutcome& ended = outcome.value();
+        // Its standard error, made safe to log, goes with every result.
+        const auto with_errors = [&ended](ChildValidation result) {
+            result.errors = ended.errors;
+            return result;
+        };
+        const bool started = ended.ending != confchild::Ending::NOT_STARTED;
         if (ended.ending == confchild::Ending::OUTPUT_REFUSED) {
-            return could_not_run("its output was refused: " +
-                                 receiver.refusal());
+            return with_errors(could_not_run("its output was refused: " +
+                                             receiver.refusal()));
         }
         if (ended.ending != confchild::Ending::EXITED ||
             (ended.code != 0 && ended.code != 1)) {
-            return could_not_run(confchild::describe(ended, spec.limits));
+            // As a check child's (13.1): where to look next.
+            return with_errors(could_not_run(
+                confchild::describe(ended, spec.limits) +
+                std::string(started ? SEE_LOG : std::string_view())));
         }
         if (!receiver.complete()) {
-            return could_not_run("its output ended before its end mark");
+            return with_errors(
+                could_not_run("its output ended before its end mark"));
         }
         const ReceivedStream& received = receiver.received();
+        if (ended.code == 1 &&
+            (received.has_ids || received.has_tag_set || received.has_names ||
+             !received.expanded.empty())) {
+            return with_errors(
+                could_not_run("its stream carries files for a refused tree"));
+        }
         ReportParse report =
             parse_validation_report(received.report, ended.code, places);
         if (!report.ok) {
-            return could_not_run("its report was refused: " + report.reason);
+            return with_errors(
+                could_not_run("its report was refused: " + report.reason));
+        }
+        // Root's own stage 1 refuses what it found, whatever the child says
+        // (the review of 102c-5, S1).
+        if (ended.code == 0 && root_report.error_count > 0) {
+            return with_errors(could_not_run(
+                "it accepted a tree whose stage 1 root refuses: " +
+                format(root_report.errors.front())));
         }
         ChildValidation result;
         result.config_id = hex_text(digest.value().config_id);
         if (ended.code == 1) {
             result.report = std::move(report.report);
-            return result;
+            return with_errors(std::move(result));
         }
-        CrossCheck check(setup, uids, received, result.config_id);
+        CrossCheck check(setup, uids, received, result.config_id,
+                         digest.value().files);
         const Result<std::string> problem = check.run(result.expanded);
         if (!problem.ok()) {
             return problem.status();
         }
         if (!problem.value().empty()) {
-            return could_not_run(problem.value());
+            return with_errors(could_not_run(problem.value()));
         }
         result.report = std::move(report.report);
         result.config_hash = received.config_hash;
         result.accepted = true;
-        return result;
+        return with_errors(std::move(result));
     } catch (const std::bad_alloc&) {
         return Status(StatusCode::RESOURCE_EXHAUSTED, "no memory");
     }
