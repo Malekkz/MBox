@@ -106,7 +106,8 @@ the whole of `validate_and_expand`):
   one (`only`), just under the work budget. These are the expansion's;
   the matching budgets of stage 5 add their own, each at its worst: about
   7 s for run-time patterns (D-117), 1.2 s for health rules' `applies_to`
-  names (CF-311, D-116) and 1.4 s for their poll groups (CF-612, D-120).
+  names (CF-311, D-116) and 1.4 s for their points (CF-612 and CF-617,
+  D-120, D-204).
   A budget that runs out is CF-113, and the tree is refused.
 
 A tree past a limit is refused within that: a `when` of 400 terms over
@@ -193,11 +194,14 @@ point's `max_age`, given or 3 periods of its poll group, below
 group or not read; CF-613 for a read Modbus double point of a field or an
 integer without `states`; CF-614 for `poll_group`, `alarms` or `logging`
 that a `wo` point or its override gives (not `defaults`, `none` or `[]`);
-CF-616 for an identity check on a `wo` point; CF-618 for a device that uses
+CF-616 for an identity check on a `wo` point; CF-617 once per device when
+more than 16 health rules apply to one point (0.13, D-204); CF-618 for a device that uses
 a bit or a field anywhere without `bit_order`, once per device; CF-619 for
 an `rw` or `wo` point without `storage`; CF-640 for `keep_last` on a read
-point that gives no `max_age`. The patterns of health rules share a budget
-of matching work (D-120).
+point that gives no `max_age`. Each health rule's `applies_to` is resolved
+in full, every pattern against every point of the device, and the
+patterns share a budget of matching work (D-120, D-204), used by CF-612
+and CF-617 alike.
 
 Then stage 5 checks the Modbus addresses of each channel
 (`src/modbus_rules.cpp`, D-122), with registers taken after the device's
@@ -409,6 +413,7 @@ that other parts name are listed too. Kept current by each slice of #100.
 | CF-614 | `src/point_rules.cpp` |
 | CF-615 | `src/modbus_rules.cpp` |
 | CF-616 | `src/point_rules.cpp` |
+| CF-617 | `src/point_rules.cpp` |
 | CF-618 | `src/point_rules.cpp` |
 | CF-619 | `src/point_rules.cpp` |
 | CF-620 | `src/channel_rules.cpp` |

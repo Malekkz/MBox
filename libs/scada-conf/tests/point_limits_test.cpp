@@ -54,5 +54,49 @@ TEST(PointLimits, HealthPatternsWithinTheirBudget) {
     EXPECT_NE(expanded.lines.back().find("point \"zz\""), std::string::npos);
 }
 
+// Room for about one pass over the 2,001 names of the served tree below
+// (32 units a name and a few steps), not for two.
+constexpr std::uint64_t ONE_PASS_BUDGET = 100'000;
+constexpr std::size_t SERVED_POINTS = 2000;
+
+// A pattern given many times in one rule is matched once (D-204): 2,000
+// `p*` cost one pass.
+TEST(PointLimits, ARepeatedPatternIsMatchedOnce) {
+    ExpandLimits limits;
+    limits.health_pattern_work = ONE_PASS_BUDGET;
+    const Expanded expanded = expand_limited(
+        {{"templates/meter_a.yaml", served_patterns_meter(SERVED_POINTS)},
+         {"drivers/modbus/line1.yaml", one_device()}},
+        limits);
+    EXPECT_EQ(expanded.error_count, 0U);
+}
+
+// No pattern is matched once the rule has every point (D-204): `*` takes
+// them all, and the 2,000 patterns after it cost nothing.
+TEST(PointLimits, NoPatternIsMatchedOnceTheRuleHasEveryPoint) {
+    std::string meter = served_patterns_meter(SERVED_POINTS);
+    // The rule's list: `*` first, then 2,000 other patterns.
+    const std::string list = "    applies_to:\n";
+    std::string patterns = list + "      - \"*\"\n";
+    for (std::size_t i = 0; i < SERVED_POINTS; ++i) {
+        patterns += "      - \"p" + std::to_string(i) + "*\"\n";
+    }
+    meter = meter.substr(0, meter.find(list)) + patterns;
+    ExpandLimits limits;
+    limits.health_pattern_work = ONE_PASS_BUDGET;
+    const Expanded expanded =
+        expand_limited({{"templates/meter_a.yaml", meter},
+                        {"drivers/modbus/line1.yaml", one_device()}},
+                       limits);
+    EXPECT_EQ(expanded.error_count, 0U);
+    // Without the shortcut the second pattern would pass the budget.
+    limits.health_pattern_work = ONE_PASS_BUDGET / 2;
+    EXPECT_EQ(expand_limited({{"templates/meter_a.yaml", meter},
+                              {"drivers/modbus/line1.yaml", one_device()}},
+                             limits)
+                  .error_count,
+              1U);
+}
+
 }  // namespace
 }  // namespace scada::conf
