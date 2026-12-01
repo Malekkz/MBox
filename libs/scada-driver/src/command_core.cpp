@@ -145,9 +145,20 @@ void CommandCore::add_target(std::uint32_t handle, TargetRef target) {
     // Once, at the start: never per READ_NOW (PR 219 S10).
     if (target.channel < config_->channels.size() &&
         target.device < config_->channels[target.channel].devices.size()) {
-        target.read_now = read_now_request(
-            config_->channels[target.channel].devices[target.device].plan,
-            target.point);
+        // One table per device, one pass over its plan (8a-2c-1): one call
+        // per target would be quadratic in the plan.
+        const CompiledDevice& device =
+            config_->channels[target.channel].devices[target.device];
+        auto [table, made] = read_now_tables_.try_emplace(
+            std::pair{target.channel, target.device});
+        if (made) {
+            table->second =
+                read_now_requests(device.plan, device.points.size());
+        }
+        target.read_now = target.point < table->second.size() &&
+                                  table->second[target.point] != NO_READ_NOW
+                              ? std::optional(table->second[target.point])
+                              : std::nullopt;
     }
     targets_.insert_or_assign(handle, target);
 }

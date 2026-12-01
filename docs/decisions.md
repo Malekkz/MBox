@@ -3945,6 +3945,46 @@ For the review of #242, it also covers:
 
 Mutants of the zone cache, the address points' order, `applies_to`, the device time and each word check are each killed, and so are mutants of each fix for the review of #242.
 
+**Slice 8a-2c-1: the outputs' command data** (configuration schemas 7.1, 7.2, 13.3; driver interface contract 8; the committee's answers to the 8a-2c plan, 2026-12-01). Review by a person: command handling.
+- **A single is written with its target's `invert`** (blocking, found by the committee on main): a `single` output with neither an `on` nor an `off` list sent 1 or 0 in one bit, without the target's `invert` (CS 4.7: applied on read and on write) and in one bit even on a register. Check 4 now converts the state through `write_rules` and `to_raw_value`, as it converts a setpoint's value (`sends_converted_value`): the point's `invert` and its raw width apply. The other write paths were checked: an encoding (`values`, `on` and `off`, `value`, `mask`) is stated per commanded value (CS A.5), so `invert` does not change which list or pattern is sent; a double and a step are INT64, which `invert` does not touch; a setpoint already took `to_raw_value`. **Interim:** a point with both `invert: true` and an encoding writes the encoding as written. The contract does not settle the order, so the question is on #136 (comment 7302758173: refuse the combination, the encoding stands, or invert first).
+- **Placement, before `configure`** (`compile_outputs.cpp`, `place_outputs`): each item of the file's `outputs`, in its order, becomes a `CompiledOutput` of its target's device, with its target point, `kind` (`latch` as `single`), `on_only` (default true for a trigger and a pulse), control model (`sbo`) and `select_timeout` (1 s to 60 s). A target is found by tag name without copying every name: devices by name, and a device's point names, sorted on first use, as views into the compiled names. Each dot of a tag name is tried as the end of the device's name, since a device name may hold dots. The points the framework added for identity checks are no tags. A target that names no point is refused with CF-644; one another output has is refused with CF-641 (CF-703); a missing `kind` or `target` with CF-642. The compile stops before `configure` when anything was refused, so a refused output never reaches it.
+- **The lists of writes** stay the protocol's (D-180). The test protocol now compiles them from the target's address (CS A.5): the converted value at the point's units (none for a bit of a register), `on` and `off` encodings, `values`, and a fixed `value`.
+- **After `configure`** (`compile_outputs`):
+  - the target must be `rw` or `wo` (CF-702), of the kind's type (BOOL for a single, a pulse and a trigger, INT64 for a double and a step, not STRING for a setpoint), and with no `exponent_from` (CF-708); a refusal stands at `target`;
+  - `raw_width` is the point's;
+  - `limits`: `min`, `max` and `ranges` in the target's tag type, compared exactly (PR 193 M1; a UINT64 bound is kept whole); `rate` positive, and refused on a `wo` target (CF-724). `release` is 8a-2c-2's;
+  - `feedback`: a tag, `{ on, off }`, or `{ tag, within, settle }` (`settle` at least 1 ms); `no_feedback` none. The read-back (8.10) needs every feedback tag on one device of this channel. Feedback on another channel, on two devices or on no point of this file gives no read-back, and waits for its own poll. `within` and `feedback_timeout` are `scada-cmd`'s (Q4);
+  - the area authority from the `authority` table (CS 13.3), at the output's place in `outputs` and naming it, or the output is refused.
+- **The protocol changed the outputs**: an output whose place no longer exists after `configure` is refused at the output.
+- **Memory** (Q5): the perf test measures a second worst tree, as many outputs as a valid file holds, each on its own writable coil (28 nodes a pair). The 64 MiB file binds first, at 123,411 outputs: VmPeak 420 MiB in the check child, under the 480 MiB gate. The coil tree stays at VmPeak 401 MiB.
+- **Driver start** (Q5, `build_writes`): building one engine per channel after the compile found that the engine and the command core asked `read_now_request` once per point, each call scanning every request of the device (and, for a chain's last, its group's list): quadratic, about 100 s for the coil tree. `read_now_requests` gives each point's request in one pass, linear in the plan; the engines build in under a second. With the engines built, the coil tree's VmPeak is 487 MiB (the engines add about 140 MiB beside the compiled configuration), the output-dense tree's 420 MiB. **The lead's ruling:** the 480/512 MiB gate is the check child's (CS 13.1's RLIMIT_DATA) and does not bind a running driver, which builds engines the check child never does; nothing in the contract or the reference sets a driver's memory limit. The perf test asserts the check child's peak at 480 MiB on both trees, under the check mode's RLIMIT_DATA of 512 MiB, and a driver's start against its own measured budget: 560 MiB on the worst tree, about 15 % above 487 MiB, so a regression fails. The start is measured in a second child that also builds the engines, under a data limit of 1 GiB, above the budget, so that the test asserts the budget instead of the kernel refusing memory at 512 MiB (the committee on PR 244, item 5). #105 sizes the driver unit's memory limit from it. Shrinking the engine's per-point state (about 300 bytes a point) is an option if a unit's memory requires it, not a need now.
+- **The committee on PR 244** (one push):
+  - *On-only from the encodings*: a `single` whose protocol compiled an `on` list and no `off` list (only an `on` encoding, a `values` with only the on state, a Modbus `mask` without `off`) is on-only, so check 4 refuses its off with INVALID_VALUE instead of a NOT_SUPPORTED from the worker.
+  - *The lists a kind needs*, refused at compile when the protocol left them empty (CF-641 at the output, before any command): `value` for a setpoint; `value` or `on` for a single (a single with only an `off` list, or a bit of a register with no encoding, is refused); `on`, and `off` unless on-only, for a double and a step; `on` for a pulse and a trigger (DI 8.3: "the `on` encoding, once"). An on-only output with an `off` list is refused (CF-707), whether `on_only` is given or a pulse's and a trigger's default.
+  - *Bounds in order*: `min` above `max`, and a range whose `hi` is below its `lo`, are refused; equal bounds are not. A NaN bound is left to check 4, which refuses every value against it (fail closed).
+  - *Feedback on bit tags*: a named bit (CS 5.4) is a tag of the point that holds it, so feedback `{ on: dev.closed, off: dev.open }` on two bits of one status word reads back that word, once. A bit tag is still no target (CF-644).
+  - *The test protocol* binds a holding or input address without `type` as `uint16` (CS A.1), as Modbus does; before, it refused it.
+- **Recorded for later slices** (the committee's answers to the 8a-2c plan): fail-safe triggers and refreshes will be orders from the command thread, through selections, the rate limiter and D-184's duties; the `on_shutdown` stop budget is sized from the write deadlines; feedback on another channel waits for its own poll.
+- **Still partial**: the fail-safe data (8a-2c-2). `CompiledConfig::partial` stays set.
+
+Consequences (8a-2c-1):
+- `compile_outputs_test.cpp`:
+  - placement;
+  - each kind and its `on_only`;
+  - `sbo` and `select_timeout`;
+  - limits in the target's type, an exact UINT64 bound;
+  - the feedback forms, including on another channel and on two devices;
+  - the second-line refusals;
+  - `rate` on a `wo` target and an `exponent_from` target;
+  - an identity point as a target;
+  - the authority paired by name;
+  - the lists the test protocol compiles.
+- `compile_keys_test.cpp`: `ARefusedOutputNeverReachesConfigure`; a register without `type` bound as `uint16`.
+- `compile_outputs_test.cpp`, for the committee on PR 244: `ASingleEncodedForOnAloneIsOnOnly`, `AKindWithoutTheWritesItNeedsIsRefused`, `AnOnOnlyOutputWithAnOffValueIsRefused`, `BoundsOutOfOrderAreRefused`, `FeedbackOnBitTagsReadsBackTheirWord`; 14 mutants of these rules, each killed.
+- `command_check_test.cpp`: the invert and the register width of a single.
+- `plan_test.cpp`: the read-now table against `read_now_request` on 2,000 random plans.
+- Mutants of each rule are killed.
+
 ## D-190: The libraries of #102, and scada-tagd never links libscada-conf
 Date: 2026-11-29
 Phase / issue: 2, #102 (P2-05)

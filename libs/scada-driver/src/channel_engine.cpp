@@ -254,11 +254,8 @@ ChannelEngine::ChannelEngine(const CompiledChannel& channel,
         device_points = std::max(device_points, device.points.size());
         run.chain.reserve(device.points.size());
         run.rests.resize(device.plan.requests.size());
-        run.read_now.reserve(device.points.size());
-        for (std::uint32_t point = 0; point < device.points.size(); ++point) {
-            run.read_now.push_back(
-                read_now_request(device.plan, point).value_or(NO_REQUEST));
-        }
+        // One pass over the plan, not one per point (8a-2c-1).
+        run.read_now = read_now_requests(device.plan, device.points.size());
         set_up_identity(static_cast<std::uint32_t>(index), now);
         run.published =
             device.enabled ? DeviceStatus::CONNECTING : DeviceStatus::DISABLED;

@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <random>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -99,6 +100,63 @@ TEST(Plan, AReadNowSendsAPlannedRequestThatChangesNothing) {
     EXPECT_TRUE(in_chain(plan, 3));
     EXPECT_FALSE(in_chain(plan, 1));
     EXPECT_FALSE(in_chain(plan, 99));
+}
+
+// A random plan of `requests` requests over `points` points: side effects,
+// exclusive ranges, chains by flag and by a `chained` predecessor, split
+// forms; each request mostly in its own group's list, some in another's,
+// or in none.
+ReadPlan random_plan(std::mt19937& engine, std::uint32_t points,
+                     std::uint32_t requests) {
+    const auto random = [&engine] {
+        return static_cast<std::uint32_t>(engine());
+    };
+    ReadPlan plan;
+    plan.by_group.assign(2, {});
+    for (std::uint32_t index = 0; index < requests; ++index) {
+        Request request;
+        request.poll_group = random() % 2;
+        for (std::uint32_t point = 0; point < points; ++point) {
+            if (random() % 4 == 0) {
+                request.points.push_back(point);
+            }
+        }
+        request.side_effect = random() % 8 == 0;
+        request.exclusive = random() % 8 == 0;
+        request.chained = random() % 6 == 0;
+        request.chain_member = random() % 8 == 0;
+        if (random() % 6 == 0) {
+            request.split.push_back(random() % (requests + 2));
+        }
+        if (random() % 5 != 0) {
+            const std::uint32_t listed =
+                random() % 4 == 0 ? 1 - request.poll_group : request.poll_group;
+            plan.by_group[listed].push_back(index);
+        }
+        plan.requests.push_back(std::move(request));
+    }
+    return plan;
+}
+
+// The table of every point (8a-2c-1) is `read_now_request` of each, on
+// random plans (a request listed in another group's list is no chain's
+// last).
+TEST(Plan, TheReadNowTableIsTheRequestOfEachPoint) {
+    // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): a fixed seed keeps the test deterministic
+    std::mt19937 engine(20261201);
+    constexpr std::uint32_t POINTS = 12;
+    constexpr std::uint32_t REQUESTS = 10;
+    for (int round = 0; round < 2000; ++round) {
+        const ReadPlan plan = random_plan(engine, POINTS, REQUESTS);
+        const std::vector<std::uint32_t> table =
+            read_now_requests(plan, POINTS);
+        ASSERT_EQ(table.size(), POINTS);
+        for (std::uint32_t point = 0; point < POINTS; ++point) {
+            ASSERT_EQ(table[point],
+                      read_now_request(plan, point).value_or(NO_READ_NOW))
+                << "round " << round << ", point " << point;
+        }
+    }
 }
 
 TEST(Plan, TheLastRequestOfAChainInNoPollGroupIsInTheChain) {

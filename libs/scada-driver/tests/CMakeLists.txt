@@ -1,6 +1,7 @@
 scada_add_test(scada-driver-unit-test KIND unit
   SOURCES
     compile_keys_test.cpp
+    compile_outputs_test.cpp
     compile_rules_test.cpp
     compile_test.cpp
     failure_test.cpp
@@ -157,6 +158,8 @@ if(SCADA_SANITIZER STREQUAL "")
   scada_add_test(scada-driver-compile-memory-perf-test KIND perf
     SOURCES
       compile_memory_perf_test.cpp
+      loopback.cpp
+      sim_transport.cpp
       test_protocol.cpp
       test_protocol_configure.cpp
     DEPENDS scada::driver)

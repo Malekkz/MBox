@@ -240,9 +240,13 @@ bool valid_value(const scada_write_request& request, const CheckTarget& target,
         return false;
     }
     outcome.requested = *value;
-    if (output.kind != OutputKind::SETPOINT) {
+    if (!sends_converted_value(output)) {
         return true;
     }
+    // The target's raw value (8.4): a setpoint's scaled value, or a
+    // single's state with the point's `invert` applied and in the point's
+    // raw width (CS 4.7: invert applies on write; a register is written
+    // whole, never as one bit).
     const std::optional<WriteValue> raw =
         to_raw_value(write_rules(point, output), *value);
     if (!raw) {
@@ -580,10 +584,10 @@ OrderChoice order_choice(const CompiledOutput& output,
                                .pattern = converted.pattern,
                                .width = converted.width};
         case OutputKind::SINGLE:
-            if (output.on.size == 0 && output.off.size == 0) {
+            if (sends_converted_value(output)) {
                 return OrderChoice{.list = OrderList::VALUE,
-                                   .pattern = on_value ? 1U : 0U,
-                                   .width = 1};
+                                   .pattern = converted.pattern,
+                                   .width = converted.width};
             }
             break;
         case OutputKind::DOUBLE:

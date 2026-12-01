@@ -531,6 +531,11 @@ TEST(CompileKeys, TheTestProtocolBindsEachAddress) {
          false, RawKind::FLOAT, 64},
         {"{ table: holding, register: 7, bit: 15 }", 3, 7, 1, true,
          RawKind::BOOL, 1},
+        // A register without `type` is `uint16` (CS A.1).
+        {"{ table: holding, register: 8 }", 3, 8, 1, false, RawKind::UNSIGNED,
+         16},
+        {"{ table: input, register: 9 }", 2, 9, 1, false, RawKind::UNSIGNED,
+         16},
         {"{ write: { on: { table: holding, register: 60, value: 1 }, off: { "
          "table: holding, register: 61, value: 1 } } }",
          3, 60, 1, false, RawKind::UNSIGNED, 16},
@@ -567,6 +572,7 @@ TEST(CompileKeys, TheTestProtocolRefusesWhatItCannotBind) {
              "{ table: holding, register: 65536, type: uint16 }",
              "{ table: holding, register: 1, bit: 16 }",
              "{ table: holding, register: 1, type: uint8 }",
+             "{ table: holding, register: 1, type: { name: uint16 } }",
              // `bool` is a coil's or a discrete input's, not a register's
              "{ table: holding, register: 1, type: bool }",
              "{ table: holding, register: 1, type: string }",
@@ -590,7 +596,11 @@ public:
     [[nodiscard]] Status configure(
         const DriverConfig& config, CompiledConfig& out,
         ConfigErrors& errors) const noexcept override {
+        ++configured_;
         const Status inner = inner_.configure(config, out, errors);
+        if (drop_outputs_ && inner.ok()) {
+            out.channels.at(0).devices.at(0).outputs.clear();
+        }
         if (add_point_ && inner.ok()) {
             out.channels.at(0).devices.at(0).points.emplace_back().name =
                 "added";
@@ -636,12 +646,16 @@ public:
     void refuse_plans() { planned_ = false; }
     void fail_silently() { silent_failure_ = true; }
     void add_a_point() { add_point_ = true; }
+    void drop_the_outputs() { drop_outputs_ = true; }
+    [[nodiscard]] int configured() const { return configured_; }
 
 private:
     test::TestProtocol inner_;
     bool planned_ = true;
     bool silent_failure_ = false;
     bool add_point_ = false;
+    bool drop_outputs_ = false;
+    mutable int configured_ = 0;
 };
 
 Compiled compile_with(const FrameProtocol& protocol, const std::string& yaml) {
@@ -686,6 +700,47 @@ TEST(CompileKeys, AProtocolThatAddsAPointIsRefused) {
     const Compiled compiled = compile_with(protocol, tree("", "", PLAIN));
     EXPECT_TRUE(refused_with(compiled, "CF-641")) << joined(compiled.errors);
     EXPECT_NE(joined(compiled.errors).find("changed the device's points"),
+              std::string::npos)
+        << joined(compiled.errors);
+}
+
+// A refused output never reaches `configure` (the committee on the 8a-2c
+// plan): the compile stops before it.
+TEST(CompileKeys, ARefusedOutputNeverReachesConfigure) {
+    const SaysOk protocol;
+    const std::string yaml =
+        tree("", "",
+             "{ name: p, access: rw, storage: volatile, address: "
+             "{ table: coil, register: 1 } }") +
+        "outputs:\n";
+    const Compiled placed = compile_with(
+        protocol, yaml +
+                      "  - { name: o, area: a, kind: single, target: d1.p, "
+                      "no_feedback: true }\n");
+    EXPECT_TRUE(placed.status.ok()) << joined(placed.errors);
+    EXPECT_EQ(protocol.configured(), 1);
+    const Compiled refused = compile_with(
+        protocol, yaml +
+                      "  - { name: o, area: a, kind: single, target: "
+                      "d1.none, no_feedback: true }\n");
+    EXPECT_TRUE(refused_with(refused, "CF-644")) << joined(refused.errors);
+    EXPECT_EQ(protocol.configured(), 1);
+}
+
+// A protocol that drops the outputs the framework placed: refused at the
+// output, never compiled in part.
+TEST(CompileKeys, AProtocolThatChangesTheOutputsIsRefused) {
+    SaysOk protocol;
+    protocol.drop_the_outputs();
+    const Compiled compiled = compile_with(
+        protocol,
+        tree("", "",
+             "{ name: p, access: rw, storage: volatile, address: "
+             "{ table: coil, register: 1 } }") +
+            "outputs:\n  - { name: o, area: a, kind: single, target: d1.p, "
+            "no_feedback: true }\n");
+    EXPECT_TRUE(refused_with(compiled, "CF-641")) << joined(compiled.errors);
+    EXPECT_NE(joined(compiled.errors).find("changed the outputs"),
               std::string::npos)
         << joined(compiled.errors);
 }

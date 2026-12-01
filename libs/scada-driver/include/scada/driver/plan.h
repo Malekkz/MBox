@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <vector>
@@ -164,6 +165,18 @@ struct ReadPlan {
 // exclusive request reads, or one of a chain. Never allocates.
 [[nodiscard]] std::optional<std::uint32_t> read_now_request(
     const ReadPlan& plan, std::uint32_t point) noexcept;
+
+// No request in `read_now_requests`.
+inline constexpr std::uint32_t NO_READ_NOW =
+    std::numeric_limits<std::uint32_t>::max();
+
+// `read_now_request` of each of the device's first `points` points, as one
+// pass over the plan (NO_READ_NOW for none): linear in the plan's size,
+// for the start, where one call per point would be quadratic in it (the
+// output-dense memory tree of 8a-2c-1: about 100 s for 65,536 points a
+// device). Allocates: not for real-time code.
+[[nodiscard]] std::vector<std::uint32_t> read_now_requests(const ReadPlan& plan,
+                                                           std::size_t points);
 
 // Plans the points of one device for `poll_groups` poll groups within
 // `rules` (6.3). An atomic range is read whole. All points of a side-effect

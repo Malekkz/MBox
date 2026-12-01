@@ -61,6 +61,23 @@ inline std::optional<conf::ExpandedConfig> expanded_of(std::string_view yaml) {
     conf::ScalarTypes types(*document);
     std::vector<std::uint32_t> instance_of(document->size(),
                                            conf::ExpandedTree::NO_INSTANCE);
+    // One authority entry per output, as the writer gives them (CS 13.3):
+    // area `a`, which blocks nothing and has no panel.
+    std::vector<conf::OutputAuthority> authority;
+    if (const std::optional<conf::NodeId> outputs =
+            document->find(document->root(), "outputs")) {
+        for (const conf::NodeId output : document->items(*outputs)) {
+            const std::optional<conf::NodeId> name =
+                document->find(output, "name");
+            authority.push_back(conf::OutputAuthority{
+                .output = name ? std::string(document->text(*name)) : "",
+                .area = "a",
+                .local_blocks_auto = "false",
+                .panel_input = {},
+                .panel_active = {},
+                .at = {}});
+        }
+    }
     return conf::ExpandedConfig{
         .process = "drv-modbus",
         .writer = "test",
@@ -74,7 +91,7 @@ inline std::optional<conf::ExpandedConfig> expanded_of(std::string_view yaml) {
                                    .computed = {},
                                    .from_defaults = {}},
         .fail_safe = {},
-        .authority = {},
+        .authority = std::move(authority),
         .sources = {},
         .process_settings = {}};
 }

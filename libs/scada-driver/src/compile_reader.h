@@ -11,6 +11,8 @@
 #include "scada/conf/node.h"
 #include "scada/conf/read.h"
 #include "scada/driver/compile.h"
+#include "scada/driver/tag_value.h"
+#include "scada/tag/types.h"
 
 #include <cstdint>
 #include <optional>
@@ -150,6 +152,56 @@ public:
             return fallback;
         }
         return read.value();
+    }
+
+    // A number as binary64: an integer form exactly when it fits int64,
+    // else the decimal; nothing when it is no number.
+    [[nodiscard]] std::optional<double> decimal_at(NodeId node) const {
+        if (conf::is_integer_form(*document_, node)) {
+            const Result<std::int64_t> whole = conf::to_int64(*document_, node);
+            if (whole.ok()) {
+                return static_cast<double>(whole.value());
+            }
+        }
+        const Result<double> read = conf::to_decimal(*document_, node);
+        return read.ok() ? std::optional<double>(read.value()) : std::nullopt;
+    }
+
+    // The scalar at `node` as a value of `type`, exactly (a bound is never
+    // rounded to a double unless the type is FLOAT64); refused otherwise.
+    std::optional<TagValue> value_at(NodeId node, tag::TagType type) {
+        switch (type) {
+            case tag::TagType::BOOL:
+                if (const Result<bool> read = conf::to_bool(*document_, node);
+                    read.ok()) {
+                    return bool_value(read.value());
+                }
+                break;
+            case tag::TagType::INT64:
+                if (const Result<std::int64_t> read =
+                        conf::to_int64(*document_, node);
+                    read.ok()) {
+                    return int64_value(read.value());
+                }
+                break;
+            case tag::TagType::UINT64:
+                if (const Result<std::uint64_t> read =
+                        conf::to_uint64(*document_, node);
+                    read.ok()) {
+                    return uint64_value(read.value());
+                }
+                break;
+            case tag::TagType::FLOAT64:
+                if (const std::optional<double> read = decimal_at(node)) {
+                    return float64_value(*read);
+                }
+                break;
+            case tag::TagType::STRING:
+                break;
+        }
+        refuse(FRAMEWORK_REFUSAL_VALUE, node,
+               "the value is not of the point's type");
+        return std::nullopt;
     }
 
 private:

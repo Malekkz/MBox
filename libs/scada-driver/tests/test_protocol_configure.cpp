@@ -188,7 +188,83 @@ public:
         out.protocol = std::move(binding);
     }
 
+    // The lists of writes of `output` (D-180) from its target's address
+    // (A.5): its `on` and `off` encodings, its `values`, a fixed `value`,
+    // or else the converted value at the point's own units, which a bit
+    // of a register cannot take alone (8.4).
+    void writes(NodeId point_node, const CompiledPoint& point,
+                std::uint32_t unit, CompiledOutput& output) {
+        const auto* bound =
+            dynamic_cast<const TestPoint*>(point.protocol.get());
+        const std::optional<NodeId> address = child(point_node, "address");
+        if (bound == nullptr || !address) {
+            return;
+        }
+        const std::optional<NodeId> write = child(*address, "write");
+        if (!write) {
+            if (!bound->bit) {
+                output.value = one_step(*bound, unit, 0, false);
+            }
+            return;
+        }
+        if (const std::optional<NodeId> on_side = child(*write, "on")) {
+            output.on = fixed_at(*on_side, unit);
+            if (const std::optional<NodeId> off = child(*write, "off")) {
+                output.off = fixed_at(*off, unit);
+            }
+        } else if (const std::optional<NodeId> fixed = child(*write, "value")) {
+            output.on = one_step(*bound, unit, pattern(*fixed), true);
+        } else if (const std::optional<NodeId> values =
+                       child(*write, "values")) {
+            for (const conf::Entry& entry : document_->entries(*values)) {
+                const std::string_view key = document_->text(entry.key);
+                const bool is_on = key == "true" || key == "2";
+                (is_on ? output.on : output.off) =
+                    one_step(*bound, unit, pattern(entry.value), true);
+            }
+        }
+    }
+
 private:
+    // A list of one write at `place`: the order's value, or `fixed` as it
+    // stands, in the units' width (a coil one bit, a register 16).
+    static WriteList one_step(const TestPoint& place, std::uint32_t unit,
+                              std::uint64_t fixed, bool is_fixed) {
+        WriteList list;
+        list.steps[0] =
+            WriteStep{.space = place.space,
+                      .unit_id = unit,
+                      .first = place.first,
+                      .count = place.count,
+                      .carries = is_fixed ? WriteStep::Carries::FIXED
+                                          : WriteStep::Carries::VALUE,
+                      .pattern = fixed,
+                      .width = static_cast<std::uint8_t>(
+                          place.space < 2 ? 1 : UNIT_BITS * place.count)};
+        list.size = 1;
+        return list;
+    }
+
+    // `{ table, register, value }` of an `on` or `off` encoding.
+    WriteList fixed_at(NodeId encoding, std::uint32_t unit) {
+        TestPoint place;
+        const std::optional<NodeId> value = child(encoding, "value");
+        if (!table(encoding, place) || !first(encoding, place) || !value) {
+            refuse(encoding, "an encoding is { table, register, value }");
+            return {};
+        }
+        return one_step(place, unit, pattern(*value), true);
+    }
+
+    std::uint64_t pattern(NodeId node) {
+        const Result<std::uint64_t> read = conf::to_uint64(*document_, node);
+        if (!read.ok()) {
+            refuse(node, "a write pattern is not a whole number");
+            return 0;
+        }
+        return read.value();
+    }
+
     bool table(NodeId address, TestPoint& out) {
         const std::string_view name = text(address, "table");
         for (const TableName& table : TABLES) {
@@ -235,8 +311,11 @@ private:
         return true;
     }
 
+    // The raw type of a register address: `type`, `uint16` when the
+    // address gives none (CS A.1).
     bool raw_type(NodeId address, TestPoint& binding, PointRules& rules) {
-        const std::string_view name = text(address, "type");
+        const std::string_view name =
+            child(address, "type") ? text(address, "type") : "uint16";
         if (name == "string") {
             return string_type(address, binding, rules);
         }
@@ -286,12 +365,20 @@ private:
 void bind_device(Binder& binder, NodeId device_node, CompiledDevice& device) {
     binder.device(device_node, device);
     std::size_t point_index = 0;
-    for (const NodeId point_node : binder.items(device_node, "points")) {
+    const std::span<const NodeId> points = binder.items(device_node, "points");
+    for (const NodeId point_node : points) {
         if (point_index >= device.points.size()) {
             binder.refuse(point_node, "more points than compiled");
             return;
         }
         binder.point(point_node, device.points[point_index++]);
+    }
+    // The outputs the framework placed on the file's points (D-185).
+    for (CompiledOutput& output : device.outputs) {
+        if (output.point < points.size()) {
+            binder.writes(points[output.point], device.points[output.point],
+                          device.unit, output);
+        }
     }
     for (const NodeId check : binder.items(device_node, "identify")) {
         if (binder.child(check, "address") &&

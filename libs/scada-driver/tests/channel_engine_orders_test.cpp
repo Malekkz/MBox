@@ -290,8 +290,10 @@ TEST(EngineOrders, ASetpointIsWrittenOnceWithTheOrdersValue) {
 std::optional<LoggedRequest> single_write(Rig& rig, std::uint64_t ticket,
                                           bool closed) {
     const CompiledOutput single{.name = "d1.out", .kind = OutputKind::SINGLE};
-    const OrderChoice choice =
-        order_choice(single, bool_value(closed), RawValue{});
+    const OrderChoice choice = order_choice(
+        single, bool_value(closed),
+        RawValue{
+            .kind = RawKind::BOOL, .width = 1, .pattern = closed ? 1U : 0U});
     EngineOrder order = rig.order(ticket, 0, choice.pattern);
     order.width = choice.width;
     order.list = choice.list;

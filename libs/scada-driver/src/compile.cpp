@@ -5,6 +5,7 @@
 
 #include "scada/driver/compile.h"
 
+#include "compile_outputs.h"
 #include "compile_reader.h"
 #include "compile_rules.h"
 #include "scada/common/status.h"
@@ -493,8 +494,12 @@ Status compile_all(const conf::ExpandedConfig& file,
     const NodeId root = tree.document.root();
     CompiledConfig built;
     compile_common(reader, root, built);
+    // Each output on its target before `configure`, which compiles its
+    // lists of writes (D-180); a refused output never reaches it.
+    const std::vector<detail::OutputPlace> outputs =
+        detail::place_outputs(reader, root, built);
     built.sources = settings.sources;
-    // The point rules and the outputs are not compiled yet (8a-2b, 8a-2c).
+    // The fail-safe data of the outputs is not compiled yet (8a-2c-2).
     built.partial = true;
     if (!reader.ok()) {
         return {StatusCode::INVALID_ARGUMENT, "the file is refused"};
@@ -511,6 +516,7 @@ Status compile_all(const conf::ExpandedConfig& file,
     }
     std::vector<ToPlan> plans =
         compile_after_configure(reader, root, settings, built);
+    detail::compile_outputs(reader, outputs, file.authority, built);
     if (!reader.ok()) {
         return {StatusCode::INVALID_ARGUMENT, "the file is refused"};
     }
