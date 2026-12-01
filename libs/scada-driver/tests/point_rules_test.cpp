@@ -123,11 +123,17 @@ TEST(PointRules, NoHealthUsesPastTheirTable) {
     EXPECT_TRUE(health_uses(PointHealth{.table = nullptr, .count = 1}).empty());
 }
 
-// The rule and slot of a use, across the whole range of a rule.
+// The rule and slot of a use, each across its whole range.
 TEST(PointRules, AHealthUseHoldsItsRuleAndSlot) {
-    const HealthUse last(MAX_HEALTH_RULE_INDEX - 1, MISSING_SLOT);
-    EXPECT_EQ(last.rule(), MAX_HEALTH_RULE_INDEX - 1);
-    EXPECT_EQ(last.companion(), MISSING_SLOT);
+    constexpr auto LAST_RULE =
+        static_cast<std::uint16_t>(MAX_HEALTH_RULES_PER_DEVICE - 1);
+    constexpr auto LAST_SLOT = static_cast<CompanionSlot>(MAX_COMPANIONS - 1);
+    const HealthUse last(LAST_RULE, LAST_SLOT);
+    EXPECT_EQ(last.rule(), LAST_RULE);
+    EXPECT_EQ(last.companion(), LAST_SLOT);
+    const HealthUse first(0, LAST_SLOT);
+    EXPECT_EQ(first.rule(), 0U);
+    EXPECT_EQ(first.companion(), LAST_SLOT);
 }
 
 TEST(PointRules, EachFaultIsRefused) {

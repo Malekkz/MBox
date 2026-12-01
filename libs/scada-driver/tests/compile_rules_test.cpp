@@ -520,22 +520,155 @@ TEST(CompileRules, WhatTheSchemasRefuseIsRefusedAgain) {
     }
 }
 
-// More than 255 companions (a companion's slot is a byte).
-TEST(CompileRules, MoreThan255CompanionsAreRefused) {
+// Point `p` with a `quality_from` rule on each of `companions` points
+// `q0`, `q1`, ..., then those points, and `device_keys`.
+std::string many_companions(std::size_t companions,
+                            std::string_view device_keys = {}) {
     std::string points;
     std::string rules;
-    for (int index = 0; index < 256; ++index) {
+    for (std::size_t index = 0; index < companions; ++index) {
         const std::string name = "q" + std::to_string(index);
-        points += point(name, "");
+        // A coil, so that 65,536 of them stay within a file's 8 MiB.
+        points += point(name, "", "address: { table: coil, register: 1 }");
         rules += (index == 0 ? "" : ", ") + std::string("{ point: ") + name +
                  ", bit: 0, map: { 1: bad } }";
     }
+    return one_device(point("p", "quality_from: [ " + rules + " ]") + points,
+                      device_keys);
+}
+
+// The contract bounds a point's companions only by its device's points
+// (CS 1.3, 4.7; the review of PR 248): 300 `quality_from` companions and
+// a health point after them are compiled, the health point at slot 300,
+// past what a byte holds. Before, more than 255 were refused.
+TEST(CompileRules, CompanionsPastAByteAreCompiled) {
+    constexpr std::size_t QUALITY = 300;
     const Compiled compiled = compile_yaml(
-        one_device(point("p", "quality_from: [ " + rules + " ]") + points));
+        many_companions(
+            QUALITY,
+            "        health:\n"
+            "          - { point: h, good_when: 1, applies_to: [p] }\n"
+            "          - { point: q299, good_when: 1, applies_to: [p] "
+            "}\n") +
+        point("h", ""));
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    const PointRules* rules = rules_of(compiled, 0);
+    ASSERT_NE(rules, nullptr);
+    ASSERT_EQ(rules->companions.size(), QUALITY + 1);
+    ASSERT_EQ(rules->quality_rules.size(), QUALITY);
+    EXPECT_EQ(rules->quality_rules.back().companion, QUALITY - 1);
+    const std::span<const HealthUse> uses = health_uses(rules->health);
+    ASSERT_EQ(uses.size(), 2U);
+    EXPECT_EQ(uses[0].companion(), QUALITY);
+    EXPECT_EQ(rules->companions.at(uses[0].companion()), QUALITY + 1);
+    // `q299`, already a companion, keeps its slot.
+    EXPECT_EQ(uses[1].companion(), QUALITY - 1);
+    EXPECT_TRUE(validate_point_rules(*rules).ok());
+}
+
+// A `quality_from` list over `q0` to `q{count - 1}`, backwards if asked.
+std::string quality_over(std::size_t count, bool backwards) {
+    std::string rules;
+    for (std::size_t index = 0; index < count; ++index) {
+        const std::size_t named = backwards ? count - 1 - index : index;
+        rules += (index == 0 ? "" : ", ") + std::string("{ point: q") +
+                 std::to_string(named) + ", bit: 0, map: { 1: bad } }";
+    }
+    return "quality_from: [ " + rules + " ]";
+}
+
+// The slot of point `place`'s one health use, and the device index of its
+// companion there.
+std::pair<CompanionSlot, std::uint32_t> health_slot(const Compiled& compiled,
+                                                    std::size_t place) {
+    const PointRules* rules = rules_of(compiled, place);
+    if (rules == nullptr || health_uses(rules->health).size() != 1) {
+        ADD_FAILURE() << "point " << place << " has not one health use";
+        return {};
+    }
+    const CompanionSlot slot = health_uses(rules->health)[0].companion();
+    return {slot, rules->companions.at(slot)};
+}
+
+// Two points of many companions each, in other orders: each point's
+// slots are its own, not the first point's (the map of known_slot).
+TEST(CompileRules, EachPointWithManyCompanionsHasItsOwnSlots) {
+    constexpr std::size_t COMPANIONS = 40;
+    std::string points;
+    for (std::size_t index = 0; index < COMPANIONS; ++index) {
+        points += point("q" + std::to_string(index), "",
+                        "address: { table: coil, register: 1 }");
+    }
+    const Compiled compiled = compile_yaml(one_device(
+        point("p1", quality_over(COMPANIONS, false)) +
+            point("p2", quality_over(COMPANIONS, true)) + points,
+        "        health:\n"
+        "          - { point: q0, good_when: 1, applies_to: [p1, p2] }\n"));
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    // `q0` is device point 2: slot 0 of p1, slot 39 of p2.
+    EXPECT_EQ(health_slot(compiled, 0), std::pair(CompanionSlot{0}, 2U));
+    EXPECT_EQ(health_slot(compiled, 1),
+              std::pair(CompanionSlot{COMPANIONS - 1}, 2U));
+}
+
+// 65,536 health rules, the most one sequence holds (CS 1.3), are
+// compiled: 16 on each of 4,096 points, the last at place 65,535.
+TEST(CompileRules, AsManyHealthRulesAsASequenceHoldsAreCompiled) {
+    constexpr std::size_t TARGETS =
+        MAX_HEALTH_RULES_PER_DEVICE / conf::MAX_HEALTH_RULES_PER_POINT;
+    std::string points = point("h", "");
+    for (std::size_t index = 0; index < TARGETS; ++index) {
+        points += point("q" + std::to_string(index), "",
+                        "address: { table: coil, register: 1 }");
+    }
+    std::string health = "        health:\n";
+    for (std::size_t rule = 0; rule < MAX_HEALTH_RULES_PER_DEVICE; ++rule) {
+        health += "          - { point: h, good_when: 1, applies_to: [q" +
+                  std::to_string(rule / conf::MAX_HEALTH_RULES_PER_POINT) +
+                  "] }\n";
+    }
+    const Compiled compiled =
+        compile_yaml(one_device(points, health), nullptr,
+                     conf::MAX_HEALTH_PATTERN_WORK, test::loader_limits());
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    const CompiledDevice& device = compiled.config.channels.at(0).devices.at(0);
+    ASSERT_NE(device.health, nullptr);
+    EXPECT_EQ(device.health->rules.size(), MAX_HEALTH_RULES_PER_DEVICE);
+    const std::span<const HealthUse> last =
+        health_uses(device.points.at(TARGETS).rules.health);
+    ASSERT_EQ(last.size(), conf::MAX_HEALTH_RULES_PER_POINT);
+    EXPECT_EQ(last.back().rule(), MAX_HEALTH_RULES_PER_DEVICE - 1);
+}
+
+// Past 65,535 companions a slot no longer fits: refused, which only a
+// device of more than 65,536 points reaches, and validation refuses those
+// (CF-414).
+TEST(CompileRules, MoreCompanionsThanASlotHoldsAreRefused) {
+    const Compiled compiled =
+        compile_yaml(many_companions(MAX_COMPANIONS + 1), nullptr,
+                     conf::MAX_HEALTH_PATTERN_WORK, test::loader_limits());
     EXPECT_FALSE(compiled.status.ok());
-    EXPECT_NE(joined(compiled.errors).find("more than 255 companions"),
+    EXPECT_NE(joined(compiled.errors).find("more than 65535 companions"),
               std::string::npos)
         << joined(compiled.errors);
+}
+
+// A device's place for a rule is 16 bits: past 65,536 rules, which
+// validation never writes (CS 1.3: one sequence), the device is refused
+// before any rule is resolved.
+TEST(CompileRules, MoreHealthRulesThanADeviceHoldsAreRefused) {
+    std::string health = "        health:\n";
+    for (std::size_t rule = 0; rule <= MAX_HEALTH_RULES_PER_DEVICE; ++rule) {
+        health += "          - { point: h, good_when: 1, applies_to: [p] }\n";
+    }
+    const Compiled compiled = compile_yaml(
+        one_device(point("h", "") + point("p", ""), health), nullptr,
+        conf::MAX_HEALTH_PATTERN_WORK, test::loader_limits());
+    EXPECT_FALSE(compiled.status.ok());
+    EXPECT_NE(joined(compiled.errors).find("more than 65536 health rules"),
+              std::string::npos)
+        << joined(compiled.errors).substr(0, 500);
+    EXPECT_EQ(compiled.errors.size(), 1U);
 }
 
 // --- Survivors (item 4)

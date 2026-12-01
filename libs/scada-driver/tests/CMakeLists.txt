@@ -1,6 +1,5 @@
 scada_add_test(scada-driver-unit-test KIND unit
   SOURCES
-    compile_health_differential_test.cpp
     compile_health_limit_test.cpp
     compile_keys_test.cpp
     compile_outputs_test.cpp
@@ -48,7 +47,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     tzif_test.cpp
     zone_file_test.cpp
     zone_table_test.cpp
-  DEPENDS scada::driver scada::test-support)
+  DEPENDS scada::driver)
 # The compile step's tests read the expanded files that scada-conf's corpus
 # pins (D-185).
 target_compile_definitions(scada-driver-unit-test PRIVATE
@@ -75,6 +74,19 @@ scada_add_test(scada-driver-engine-property-test KIND unit
   DEPENDS scada::driver)
 target_compile_options(scada-driver-engine-property-test
   PRIVATE -ffp-contract=off)
+# Validation against the compile on random devices (the review of PR 248):
+# a test of its own, apart from the unit tests' time limit. Under the
+# sanitizers it runs fewer devices of the same seed.
+scada_add_test(scada-driver-health-differential-test KIND unit
+  SOURCES
+    compile_health_differential_test.cpp
+    test_protocol.cpp
+    test_protocol_configure.cpp
+  DEPENDS scada::driver scada::test-support)
+if(NOT SCADA_SANITIZER STREQUAL "")
+  target_compile_definitions(scada-driver-health-differential-test PRIVATE
+    SCADA_TEST_SANITIZER)
+endif()
 scada_add_test(scada-driver-plan-property-test KIND unit
   SOURCES plan_property_test.cpp
   DEPENDS scada::driver)

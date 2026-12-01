@@ -81,10 +81,17 @@ struct InvalidMarker {
     TagValue substitute{};
 };
 
+// A place in PointRules::companions. The contract bounds a point's
+// companions only by its device's points: `quality_from` alone may name
+// every other point of a template of 65,536 (CS 1.3, 4.7; CF-414), so a
+// slot takes 16 bits (the review of PR 248).
+using CompanionSlot = std::uint16_t;
+inline constexpr std::size_t MAX_COMPANIONS = 65'535;
+
 // `exponent_from` (CS 4.7): the raw integer of a companion is a power of 10.
 struct ExponentRule {
-    std::uint8_t companion = 0;  // slot in PointRules::companions
-    bool divide = false;         // `direction: divide`
+    CompanionSlot companion = 0;  // slot in PointRules::companions
+    bool divide = false;          // `direction: divide`
 };
 
 // The lowest and highest exponent CS 4.7 allows.
@@ -153,10 +160,10 @@ struct QualityRule {
         std::int64_t key = 0;
         QualityMark mark;  // flags masked to CONFIG_FLAGS_MASK
     };
-    std::uint8_t companion = 0;  // slot; ignored when `self`
-    bool self = false;           // the point's own raw word
-    bool has_field = false;      // `bit` (lo == hi) or `field`
-    std::uint8_t lo = 0;         // lo <= hi <= MAX_BIT_NUMBER
+    CompanionSlot companion = 0;  // slot; ignored when `self`
+    bool self = false;            // the point's own raw word
+    bool has_field = false;       // `bit` (lo == hi) or `field`
+    std::uint8_t lo = 0;          // lo <= hi <= MAX_BIT_NUMBER
     std::uint8_t hi = 0;
     std::vector<Entry> entries;  // sorted by `key`, no duplicates
     // `default`; a map without one gives BAD for a value it does not list
@@ -177,33 +184,35 @@ struct HealthRule {
     bool comm_fail = false;
 };
 
-// A health rule that applies to a point: its place in the rules the
-// point's `health_rules` views, and the slot of its health point among the
-// point's companions, in 4 bytes, as up to 16 of them stand for every
-// point of the worst valid tree (CS 1.3, 4.9; CF-617; the review of
-// PR 248). A device holds fewer than MAX_HEALTH_RULE_INDEX rules: each
-// takes a node of the expanded tree, which has at most 4,000,000.
-inline constexpr std::uint32_t MAX_HEALTH_RULE_INDEX = 1U << 24U;
+// The most health rules a device holds: its `health` list is one
+// sequence, of at most 65,536 entries (CS 1.3). The compile refuses more,
+// which only a file validation did not write can hold.
+inline constexpr std::size_t MAX_HEALTH_RULES_PER_DEVICE = 65'536;
+
+// A health rule that applies to a point: its place among its device's
+// rules (16 bits, below MAX_HEALTH_RULES_PER_DEVICE) and the slot of its
+// health point among the point's companions (16 bits), in 4 bytes, as up
+// to 16 of them stand for every point of the worst valid tree (CS 1.3,
+// 4.9; CF-617; the review of PR 248).
 class HealthUse {
 public:
     constexpr HealthUse() noexcept = default;
-    // `rule` below MAX_HEALTH_RULE_INDEX; higher bits are dropped.
-    constexpr HealthUse(std::uint32_t rule, std::uint8_t companion) noexcept
-        : packed_((rule << COMPANION_BITS) | companion) {}
+    constexpr HealthUse(std::uint16_t rule, CompanionSlot companion) noexcept
+        : rule_(rule), companion_(companion) {}
 
-    [[nodiscard]] constexpr std::uint32_t rule() const noexcept {
-        return packed_ >> COMPANION_BITS;
+    [[nodiscard]] constexpr std::uint16_t rule() const noexcept {
+        return rule_;
     }
-    [[nodiscard]] constexpr std::uint8_t companion() const noexcept {
-        return static_cast<std::uint8_t>(packed_ & COMPANION_MASK);
+    [[nodiscard]] constexpr CompanionSlot companion() const noexcept {
+        return companion_;
     }
     friend constexpr bool operator==(HealthUse, HealthUse) noexcept = default;
 
 private:
-    static constexpr unsigned COMPANION_BITS = 8;
-    static constexpr std::uint32_t COMPANION_MASK = 0xFFU;
-    std::uint32_t packed_ = 0;
+    std::uint16_t rule_ = 0;
+    CompanionSlot companion_ = 0;
 };
+static_assert(sizeof(HealthUse) == 4);
 
 // A device's health rules, once each, and the uses of them, point after
 // point (CompiledDevice::health).
@@ -277,8 +286,8 @@ struct PointRules {
     std::vector<QualityRule> quality_rules;
     PointHealth health;  // the device's `health` rules on this point
     std::vector<BitRule> bits;
-    DeviceTimeRule device_time;                  // this point's own TIME values
-    std::optional<std::uint8_t> time_companion;  // `source_time_from`
+    DeviceTimeRule device_time;  // this point's own TIME values
+    std::optional<CompanionSlot> time_companion;  // `source_time_from`
     DeviceTimeRule companion_time;  // the companion's `device_time`
 
     // `max_age` in nanoseconds; 0 when the point has none.

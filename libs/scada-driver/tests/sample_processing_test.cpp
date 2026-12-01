@@ -1412,6 +1412,49 @@ TEST(SampleProcessing, AHealthRuleReadsItsOwnCompanion) {
     EXPECT_EQ(point.value(5, SECOND, pair(0, 1)).tag.quality, Quality::GOOD);
 }
 
+// A health rule's companion past what a byte holds (the review of
+// PR 248): slot 299 of 300.
+TEST(SampleProcessing, AHealthRuleReadsACompanionPastAByte) {
+    constexpr std::size_t COMPANIONS = 300;
+    constexpr CompanionSlot LAST = COMPANIONS - 1;
+    PointRules rules = int_rules();
+    rules.companions.assign(COMPANIONS, COMPANION_INDEX);
+    static const HealthTable ON_SLOT_299{
+        .rules = {HealthRule{.good = {1}, .comm_fail = true}},
+        .uses = {HealthUse(0, LAST)}};
+    rules.health = PointHealth{.table = &ON_SLOT_299, .first = 0, .count = 1};
+    Point point(rules);
+    std::vector<CompanionInput> inputs(
+        COMPANIONS, CompanionInput{.outcome = Outcome::VALUE,
+                                   .raw = raw_unsigned(1, INT16)});
+    EXPECT_EQ(point.value(5, SECOND, inputs).tag.quality, Quality::GOOD);
+    inputs.back().raw = raw_unsigned(0, INT16);
+    EXPECT_EQ(point.value(5, SECOND, inputs).tag.quality, Quality::BAD);
+    inputs.back().raw = raw_unsigned(1, INT16);
+    // The slot a byte would keep of 299.
+    constexpr std::size_t BYTE_VALUES = 256;
+    inputs[LAST % BYTE_VALUES].raw = raw_unsigned(0, INT16);
+    EXPECT_EQ(point.value(5, SECOND, inputs).tag.quality, Quality::GOOD);
+}
+
+// Each use reads its own rule: rule 1 here, good on 2, where rule 0 is
+// good on 1.
+TEST(SampleProcessing, AHealthUseReadsItsOwnRule) {
+    PointRules rules = int_rules();
+    rules.companions = {COMPANION_INDEX};
+    static const HealthTable TWO_RULES{
+        .rules = {HealthRule{.good = {1}}, HealthRule{.good = {2}}},
+        .uses = {HealthUse(1, 0)}};
+    rules.health = PointHealth{.table = &TWO_RULES, .first = 0, .count = 1};
+    Point point(rules);
+    const auto with = [](std::uint64_t value) {
+        return std::array<CompanionInput, 1>{CompanionInput{
+            .outcome = Outcome::VALUE, .raw = raw_unsigned(value, INT16)}};
+    };
+    EXPECT_EQ(point.value(5, SECOND, with(2)).tag.quality, Quality::GOOD);
+    EXPECT_EQ(point.value(5, SECOND, with(1)).tag.quality, Quality::BAD);
+}
+
 TEST(SampleProcessing, AnUncertainCompanionDegradesAHealthRule) {
     PointRules rules = int_rules();
     rules.companions = {COMPANION_INDEX};

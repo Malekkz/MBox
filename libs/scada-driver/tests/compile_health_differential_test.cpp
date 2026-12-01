@@ -39,7 +39,13 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr std::uint64_t SEED = 0x5ca1'ab1e'0248;
+// The first 60 devices of the seed reach every outcome too; the
+// sanitizers make each case about 12 times slower (the review of PR 248).
+#if defined(SCADA_TEST_SANITIZER)
+constexpr int CASES = 60;
+#else
 constexpr int CASES = 300;
+#endif
 constexpr std::size_t MIN_POINTS = 2;
 constexpr std::size_t MAX_POINTS = 12;
 constexpr std::size_t MAX_RULES = 24;

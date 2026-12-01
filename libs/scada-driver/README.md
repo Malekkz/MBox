@@ -255,7 +255,8 @@ longest group's period without a restart. When each rule is wrong:
   them, although a health point takes no rule. A rule without
   `applies_to` is refused, never read as `all`. Each device holds its
   health rules once, and each point a view of its own uses of them
-  (`PointHealth`, 16 bytes; a use 4 bytes), so 16 rules on every point of
+  (`PointHealth`, 16 bytes; a use 4 bytes, 16 bits for the rule and 16
+  for the companion's slot), so 16 rules on every point of
   the worst valid tree stay within the check mode's memory. A local device time takes its zone table from a
   `ZoneSource` the caller gives, so the compile reads no file.
   `device_time: { trust: synced }` is taken as configured: nothing checks

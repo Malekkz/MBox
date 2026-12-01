@@ -8,7 +8,6 @@
 #include "compile_reader.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
-#include "scada/conf/expand.h"
 #include "scada/conf/name_pattern.h"
 #include "scada/conf/node.h"
 #include "scada/conf/read.h"
@@ -26,7 +25,6 @@
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
-#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -34,6 +32,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -44,7 +43,8 @@ namespace {
 // The points of one device by name, for the keys that name a companion.
 using Names = std::map<std::string, std::uint32_t, std::less<>>;
 
-constexpr std::size_t MAX_COMPANIONS = std::numeric_limits<std::uint8_t>::max();
+// Up to this many companions, a point's list is searched for a slot.
+constexpr std::size_t SEARCHED_COMPANIONS = 32;
 
 // A limit of the tree's size or work was passed (CS 1.3), as validation
 // refuses its own matching budgets.
@@ -189,25 +189,56 @@ private:
     }
 
     // The slot of the companion at `index` among `rules`' companions,
-    // added when it is new.
-    std::optional<std::uint8_t> slot(NodeId place, PointRules& rules,
-                                     std::uint32_t index) {
-        for (std::size_t slot = 0; slot < rules.companions.size(); ++slot) {
-            if (rules.companions[slot] == index) {
-                return static_cast<std::uint8_t>(slot);
-            }
+    // added when it is new. Past MAX_COMPANIONS, which only a device of
+    // more than 65,536 points reaches (CF-414), refused.
+    // A short list is searched; a long one, which `quality_from` may make
+    // as long as the device has points, through a map of the point being
+    // compiled, so that 65,535 companions cost no 2 billion comparisons.
+    std::optional<CompanionSlot> slot(NodeId place, PointRules& rules,
+                                      std::uint32_t index) {
+        if (const std::optional<CompanionSlot> known =
+                known_slot(rules, index)) {
+            return known;
         }
         if (rules.companions.size() >= MAX_COMPANIONS) {
             reader_->refuse(FRAMEWORK_REFUSAL_VALUE, place,
-                            "a point has more than 255 companions");
+                            "a point has more than " +
+                                std::to_string(MAX_COMPANIONS) + " companions");
             return std::nullopt;
         }
+        const auto added = static_cast<CompanionSlot>(rules.companions.size());
         rules.companions.push_back(index);
-        return static_cast<std::uint8_t>(rules.companions.size() - 1);
+        if (slots_of_ == &rules) {
+            slot_at_.emplace(index, added);
+        }
+        return added;
+    }
+
+    // The slot `index` already has among `rules`' companions.
+    std::optional<CompanionSlot> known_slot(const PointRules& rules,
+                                            std::uint32_t index) {
+        if (rules.companions.size() <= SEARCHED_COMPANIONS) {
+            const auto found = std::ranges::find(rules.companions, index);
+            if (found == rules.companions.end()) {
+                return std::nullopt;
+            }
+            return static_cast<CompanionSlot>(found - rules.companions.begin());
+        }
+        if (slots_of_ != &rules || slot_at_.size() != rules.companions.size()) {
+            slots_of_ = &rules;
+            slot_at_.clear();
+            for (std::size_t slot = 0; slot < rules.companions.size(); ++slot) {
+                slot_at_.emplace(rules.companions[slot],
+                                 static_cast<CompanionSlot>(slot));
+            }
+        }
+        const auto found = slot_at_.find(index);
+        return found == slot_at_.end() ? std::nullopt
+                                       : std::optional(found->second);
     }
 
     // The companion named by the scalar at `node`: a point of the device.
-    std::optional<std::uint8_t> companion(NodeId node, PointRules& rules) {
+    std::optional<CompanionSlot> companion(NodeId node, PointRules& rules) {
         const std::string_view name = document().kind(node) == NodeKind::SCALAR
                                           ? document().text(node)
                                           : std::string_view();
@@ -300,7 +331,7 @@ private:
         }
         const std::optional<std::string_view> direction =
             word(*node, "direction", {"multiply", "divide"}, "multiply");
-        const std::optional<std::uint8_t> slot = companion(*named, rules);
+        const std::optional<CompanionSlot> slot = companion(*named, rules);
         if (slot && direction) {
             rules.exponent = ExponentRule{.companion = *slot,
                                           .divide = *direction == "divide"};
@@ -319,7 +350,7 @@ private:
             }
             if (reader_->text(item, "point") == "self") {
                 rule.self = true;
-            } else if (const std::optional<std::uint8_t> slot =
+            } else if (const std::optional<CompanionSlot> slot =
                            companion(*named, rules)) {
                 rule.companion = *slot;
             } else {
@@ -942,6 +973,18 @@ public:
         if (health_rules.empty()) {
             return;
         }
+        // A rule's place is 16 bits (HealthUse). Validation never writes
+        // more (CS 1.3: a sequence holds at most 65,536 entries); the
+        // loader bounds only the file's nodes, so more is refused here,
+        // before any rule is resolved.
+        if (health_rules.size() > MAX_HEALTH_RULES_PER_DEVICE) {
+            reader_->refuse(FRAMEWORK_REFUSAL_VALUE,
+                            health_rules[MAX_HEALTH_RULES_PER_DEVICE],
+                            "a device has more than " +
+                                std::to_string(MAX_HEALTH_RULES_PER_DEVICE) +
+                                " health rules");
+            return;
+        }
         const std::vector<bool> health_points =
             health_points_of(health_rules, file_points);
         sort_names(file_points);
@@ -1310,7 +1353,7 @@ private:
     struct ParsedRule {
         NodeId item;
         std::uint32_t health_point = 0;
-        std::uint32_t number = 0;
+        std::uint16_t number = 0;
         const RuleScope* scope = nullptr;
     };
 
@@ -1333,13 +1376,11 @@ private:
         if (!good_when(item, rule)) {
             return;
         }
-        // Each rule is a node of the expanded tree: fewer than
-        // MAX_HEALTH_RULE_INDEX.
-        static_assert(conf::MAX_EXPANDED_NODES < MAX_HEALTH_RULE_INDEX);
+        // Fewer than MAX_HEALTH_RULES_PER_DEVICE rules (health()).
         parsed.push_back(ParsedRule{
             .item = item,
             .health_point = *index,
-            .number = static_cast<std::uint32_t>(device_->health->rules.size()),
+            .number = static_cast<std::uint16_t>(device_->health->rules.size()),
             .scope = &scope});
         device_->health->rules.push_back(std::move(rule));
     }
@@ -1432,7 +1473,7 @@ private:
         rules.companions.reserve(rules.companions.size() + added);
         for (HealthUse& use : mine) {
             const ParsedRule& rule = parsed[use.rule()];
-            const std::optional<std::uint8_t> companion =
+            const std::optional<CompanionSlot> companion =
                 slot(rule.item, rules, rule.health_point);
             if (!companion) {
                 return false;
@@ -1466,6 +1507,10 @@ private:
     CompiledDevice* device_;
     RulesContext* context_;
     Names names_;
+    // The companions of the point `slots_of_`, by device index, once it has
+    // more than SEARCHED_COMPANIONS (known_slot).
+    const PointRules* slots_of_ = nullptr;
+    std::unordered_map<std::uint32_t, CompanionSlot> slot_at_;
     // The file's point names in validation's order (by name), the point at
     // each place, and each point's place.
     std::vector<std::string_view> by_name_;

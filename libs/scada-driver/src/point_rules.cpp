@@ -18,7 +18,7 @@ Status refused(StaticString what) noexcept {
     return {StatusCode::INVALID_ARGUMENT, what};
 }
 
-bool slot_ok(const PointRules& rules, std::uint8_t slot) noexcept {
+bool slot_ok(const PointRules& rules, CompanionSlot slot) noexcept {
     return slot < rules.companions.size();
 }
 

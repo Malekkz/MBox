@@ -242,7 +242,7 @@ bool marker_matches(const InvalidMarker& marker, const RawValue& raw) noexcept {
 }
 
 CompanionInput companion_at(std::span<const CompanionInput> companions,
-                            std::uint8_t slot) noexcept {
+                            CompanionSlot slot) noexcept {
     return slot < companions.size()
                ? companions[slot]
                : CompanionInput{.outcome = Outcome::COMM_FAIL};
@@ -291,7 +291,7 @@ QualityMark uncertain_companion(const CompanionInput& companion) noexcept {
 // read with a value that is not BAD; an UNCERTAIN one makes the value at
 // most UNCERTAIN (contract 5.5; decision D-131).
 std::optional<CompanionInput> usable_companion(Work& work,
-                                               std::uint8_t slot) noexcept {
+                                               CompanionSlot slot) noexcept {
     const CompanionInput companion = companion_at(work.companions, slot);
     if (companion.outcome != Outcome::VALUE ||
         companion.mark.quality == Quality::BAD) {
