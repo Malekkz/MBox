@@ -1,4 +1,4 @@
-// The memory of the load and compile of the worst valid tree (the lead's
+// The memory of the load and compile of a large valid tree (the lead's
 // ruling for #104, D-185): five devices of 65,536 points each (CS 1.3, the
 // most points of one template, CF-414), 327,680 points within the 4,000,000
 // nodes of a tree. A driver's check mode holds them under its RLIMIT_DATA
@@ -6,7 +6,9 @@
 // file is made in memory, loaded, its text freed, and compiled with the
 // test protocol, as the driver does at start; the child reports VmPeak,
 // VmHWM and VmData from /proc/self/status. A regression above 480 MiB
-// fails the run, which leaves room for the outputs and the check mode.
+// fails the run. 327,680 points is an interim target (D-185): the worst
+// valid file is the 64 MiB one, about 430,000 points; a PR before the
+// outputs (8a-2c) retargets this test to it.
 // A performance test, with release flags; not built under the sanitizers.
 
 #include "scada/common/result.h"
@@ -346,7 +348,7 @@ void report(const Measured& measured) {
               << " ms\n";
 }
 
-TEST(CompileMemory, TheWorstValidTreeFitsTheCheckModesLimit) {
+TEST(CompileMemory, FiveFullTemplatesFitTheCheckModesLimit) {
     const Measured measured = measure_in_child(DATA_LIMIT);
     report(measured);
     ASSERT_EQ(measured.done, 1) << "the load and compile did not finish "
