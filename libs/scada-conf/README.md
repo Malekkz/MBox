@@ -296,7 +296,10 @@ read-only as descriptor 3, and removed when the check ends, however it
 ends; under the host lock, the files of runs that are gone are removed
 first. `ProcessCheckRunner::create` refuses, once, a caller that is not
 root unless the setup allows a test build, and makes `/run/scada` as root
-if it is missing. A CF-1012
+if it is missing. `allow_test_build` is set by the tests, and by the
+`scada-conf` executable only from a compile-time constant that a release
+build cannot turn on, never from an option, an environment variable or a
+file (D-203). A CF-1012
 for a check that started ends with "; its standard error is in the log"
 (`last_errors()` gives it to the caller to log).
 

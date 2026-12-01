@@ -124,7 +124,9 @@ struct ProcessCheckSetup {
     std::string host_lock = std::string(confchild::HOST_LOCK_FILE);
     std::chrono::milliseconds lock_wait = confchild::DEFAULT_LOCK_WAIT;
     // Whether a caller that is not root may run the checks as itself (13.1,
-    // "A test build"): the tests, and a `scada-conf` not built for release.
+    // "A test build"): the tests, and a `scada-conf` not built for release,
+    // which sets it only from a compile-time constant a release build cannot
+    // turn on, never from an option, the environment or a file (D-203).
     // Otherwise such a caller is refused before any check (`create`).
     bool allow_test_build = false;
 };
