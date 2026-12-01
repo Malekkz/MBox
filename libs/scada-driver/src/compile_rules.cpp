@@ -8,6 +8,8 @@
 #include "compile_reader.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/conf/expand.h"
+#include "scada/conf/name_pattern.h"
 #include "scada/conf/node.h"
 #include "scada/conf/read.h"
 #include "scada/driver/compile.h"
@@ -16,7 +18,6 @@
 #include "scada/driver/point_rules.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/tag_value.h"
-#include "scada/driver/text_pattern.h"
 #include "scada/driver/zone_table.h"
 #include "scada/tag/types.h"
 
@@ -44,14 +45,18 @@ using Names = std::map<std::string, std::uint32_t, std::less<>>;
 
 constexpr std::size_t MAX_COMPANIONS = std::numeric_limits<std::uint8_t>::max();
 
+// A limit of the tree's size or work was passed (CS 1.3), as validation
+// refuses its own matching budgets.
+constexpr std::uint16_t CF_SIZE_LIMIT = 113;
+
 class RulesCompiler {
 public:
     RulesCompiler(Reader& reader, NodeId device_node, CompiledDevice& device,
-                  ZoneContext& zones)
+                  RulesContext& context)
         : reader_(&reader),
           device_node_(device_node),
           device_(&device),
-          zones_(&zones) {
+          context_(&context) {
         for (std::size_t index = 0; index < device.points.size(); ++index) {
             names_.emplace(device.points[index].name,
                            static_cast<std::uint32_t>(index));
@@ -90,31 +95,45 @@ public:
         }
     }
 
-    // The table of the zone named at `node`, asked once per name.
+    // The table of the zone named at `node`, asked once per name, read or
+    // not: a zone that cannot be read is refused at each device naming it.
     const ZoneTable* zone(NodeId node) {
         const std::string_view name = document().text(node);
-        if (const auto found = zones_->by_name.find(name);
-            found != zones_->by_name.end()) {
+        if (const auto found = context_->by_name.find(name);
+            found != context_->by_name.end()) {
             return found->second;
         }
-        if (zones_->source == nullptr || zones_->owned == nullptr) {
+        if (const auto failed = context_->unreadable.find(name);
+            failed != context_->unreadable.end()) {
+            refuse_zone(node, name, failed->second);
+            return nullptr;
+        }
+        if (context_->source == nullptr || context_->owned == nullptr) {
             reader_->refuse(FRAMEWORK_REFUSAL_VALUE, node,
                             "no zone tables are given to the compile");
             return nullptr;
         }
-        Result<ZoneTable> table = zones_->source->zone(name);
+        Result<ZoneTable> table = context_->source->zone(name);
         if (!table.ok()) {
-            reader_->refuse(FRAMEWORK_REFUSAL_VALUE, node,
-                            "the zone \"" + std::string(name) +
-                                "\" cannot be read: " +
-                                std::string(table.status().message()));
+            const auto kept =
+                context_->unreadable
+                    .emplace(std::string(name),
+                             std::string(table.status().message()))
+                    .first;
+            refuse_zone(node, name, kept->second);
             return nullptr;
         }
-        zones_->owned->push_back(
+        context_->owned->push_back(
             std::make_unique<ZoneTable>(std::move(table).value()));
-        const ZoneTable* kept = zones_->owned->back().get();
-        zones_->by_name.emplace(std::string(name), kept);
+        const ZoneTable* kept = context_->owned->back().get();
+        context_->by_name.emplace(std::string(name), kept);
         return kept;
+    }
+
+    void refuse_zone(NodeId node, std::string_view name, std::string_view why) {
+        reader_->refuse(FRAMEWORK_REFUSAL_VALUE, node,
+                        "the zone \"" + std::string(name) +
+                            "\" cannot be read: " + std::string(why));
     }
 
     // A point the file does not hold (an identity check's address): its
@@ -876,9 +895,11 @@ public:
     // whose point the framework added after the file's points.
     void identify(std::size_t file_points) {
         std::size_t next_address = file_points;
-        for (const NodeId item : reader_->items(device_node_, "identify")) {
+        for (const NodeId item : list_of("identify")) {
             std::optional<std::uint32_t> index;
             if (reader_->child(item, "address")) {
+                // As many as `add_identity_points` added: the caller
+                // checked the count.
                 index = static_cast<std::uint32_t>(next_address++);
             } else if (const std::optional<NodeId> named =
                            reader_->child(item, "point")) {
@@ -887,7 +908,7 @@ public:
                 reader_->refuse(FRAMEWORK_REFUSAL_MISSING, item,
                                 "an identity check has no point or address");
             }
-            if (!index || *index >= device_->points.size()) {
+            if (!index) {
                 continue;
             }
             if (std::optional<IdentityCheck> check =
@@ -899,8 +920,7 @@ public:
 
     // `restart_indication` (4.9): `{ point, rule }`.
     void restart() {
-        for (const NodeId item :
-             reader_->items(device_node_, "restart_indication")) {
+        for (const NodeId item : list_of("restart_indication")) {
             const std::optional<NodeId> named = reader_->child(item, "point");
             const std::optional<NodeId> rule_node =
                 reader_->child(item, "rule");
@@ -953,9 +973,21 @@ public:
     }
 
     // `health` (4.9): `{ point, good_when, applies_to, comm_fail }`, a rule
-    // on each point it applies to, with the health point a companion.
+    // on each point it applies to, with the health point a companion. A
+    // health rule never applies to a health point, its own or another's
+    // (the lead's ruling on #242): its own would be its own companion and
+    // hold itself BAD, and the ring check would refuse what validation
+    // accepts.
     void health(std::size_t file_points) {
-        for (const NodeId item : reader_->items(device_node_, "health")) {
+        const std::span<const NodeId> health_rules = list_of("health");
+        if (health_rules.empty()) {
+            return;
+        }
+        const std::vector<bool> health_points =
+            health_points_of(health_rules, file_points);
+        sort_names(file_points);
+        std::vector<bool> targets;
+        for (const NodeId item : health_rules) {
             const std::optional<NodeId> named = reader_->child(item, "point");
             const std::optional<std::uint32_t> index =
                 named ? point_index(*named) : std::nullopt;
@@ -972,8 +1004,11 @@ public:
             if (!good_when(item, rule)) {
                 continue;
             }
+            if (!applies_to(item, file_points, targets)) {
+                continue;
+            }
             for (std::size_t target = 0; target < file_points; ++target) {
-                if (!applies(item, device_->points[target].name)) {
+                if (!targets[target] || health_points[target]) {
                     continue;
                 }
                 PointRules& rules = device_->points[target].rules;
@@ -990,6 +1025,49 @@ public:
     }
 
 private:
+    // The file's points that some rule of `rules` names as its health
+    // point.
+    [[nodiscard]] std::vector<bool> health_points_of(
+        std::span<const NodeId> rules, std::size_t file_points) const {
+        std::vector<bool> marked(file_points, false);
+        for (const NodeId item : rules) {
+            const std::optional<NodeId> named = reader_->child(item, "point");
+            if (!named || document().kind(*named) != NodeKind::SCALAR) {
+                continue;
+            }
+            const auto found = names_.find(document().text(*named));
+            if (found != names_.end() && found->second < file_points) {
+                marked[found->second] = true;
+            }
+        }
+        return marked;
+    }
+
+    // The file's point names in validation's order (by name), for CF-644.
+    void sort_names(std::size_t file_points) {
+        by_name_.clear();
+        for (std::size_t index = 0; index < file_points; ++index) {
+            by_name_.emplace_back(device_->points[index].name);
+        }
+        std::ranges::sort(by_name_);
+    }
+
+    // The items of the device's list at `key`; a key in another form is
+    // refused, never read as an empty list (a device to be identity
+    // checked must not run unchecked).
+    std::span<const NodeId> list_of(std::string_view key) {
+        const std::optional<NodeId> node = reader_->child(device_node_, key);
+        if (!node) {
+            return {};
+        }
+        if (document().kind(*node) != NodeKind::SEQUENCE) {
+            reader_->refuse(FRAMEWORK_REFUSAL_VALUE, *node,
+                            "`" + std::string(key) + "` is not a list");
+            return {};
+        }
+        return document().items(*node);
+    }
+
     std::optional<std::uint32_t> point_index(NodeId node) {
         const std::string_view name = document().kind(node) == NodeKind::SCALAR
                                           ? document().text(node)
@@ -1118,17 +1196,90 @@ private:
         return true;
     }
 
-    // `applies_to`: `all`, or names and patterns (2.5).
-    [[nodiscard]] bool applies(NodeId item, std::string_view name) const {
+    // `applies_to` (4.9), required: `all`, or point names and name
+    // patterns (2.5: `*` within one segment), each resolved as validation
+    // resolves it. `targets` marks the file's points it names.
+    bool applies_to(NodeId item, std::size_t file_points,
+                    std::vector<bool>& targets) {
         const std::optional<NodeId> node = reader_->child(item, "applies_to");
-        if (!node || (document().kind(*node) == NodeKind::SCALAR &&
-                      document().text(*node) == "all")) {
+        if (!node) {
+            reader_->refuse(FRAMEWORK_REFUSAL_MISSING, item,
+                            "a health rule has no applies_to");
+            return false;
+        }
+        targets.assign(file_points, false);
+        const NodeKind kind = document().kind(*node);
+        if (kind == NodeKind::SCALAR && document().text(*node) == "all") {
+            targets.assign(file_points, true);
             return true;
         }
-        return std::ranges::any_of(
-            document().items(*node), [&](NodeId pattern) {
-                return text_matches(document().text(pattern), name);
-            });
+        if (kind != NodeKind::SEQUENCE) {
+            reader_->refuse(FRAMEWORK_REFUSAL_VALUE, *node,
+                            "`applies_to` is `all` or a list of names");
+            return false;
+        }
+        for (const NodeId entry : document().items(*node)) {
+            if (document().kind(entry) != NodeKind::SCALAR) {
+                reader_->refuse(FRAMEWORK_REFUSAL_VALUE, entry,
+                                "an `applies_to` entry is not a name");
+                return false;
+            }
+            const std::string_view text = document().text(entry);
+            if (conf::is_name_pattern(text)) {
+                if (!matches(entry, text, targets)) {
+                    return false;
+                }
+                continue;
+            }
+            const std::optional<std::uint32_t> index = point_index(entry);
+            if (!index) {
+                return false;
+            }
+            if (*index < file_points) {
+                targets[*index] = true;
+            }
+        }
+        return true;
+    }
+
+    // Marks the file's points that `pattern` matches. One that matches none
+    // is refused (CF-311 at validation): the names are walked in
+    // validation's order, by name, to the first match, so this check does
+    // validation's own work and never refuses a tree it accepts. The
+    // marking of one compile is bounded as validation bounds its matching
+    // (D-120): past the budget, CF-113 once. That budget can refuse a tree
+    // validation accepts (D-185; the question on #104).
+    bool matches(NodeId entry, std::string_view pattern,
+                 std::vector<bool>& targets) {
+        if (std::ranges::none_of(by_name_, [pattern](std::string_view name) {
+                return conf::matches_name_pattern(pattern, name);
+            })) {
+            reader_->refuse(
+                FRAMEWORK_REFUSAL_TARGET, entry,
+                "pattern \"" + std::string(pattern) + "\" matches no point");
+            return false;
+        }
+        if (context_->over_budget) {
+            return false;
+        }
+        for (std::size_t target = 0; target < targets.size(); ++target) {
+            if (context_->pattern_work >= context_->max_pattern_work) {
+                context_->over_budget = true;
+                reader_->refuse(
+                    CF_SIZE_LIMIT, entry,
+                    "the pattern matching of health rules exceeds its "
+                    "limit of " +
+                        std::to_string(context_->max_pattern_work) + " units");
+                return false;
+            }
+            std::uint64_t steps = 0;
+            if (conf::matches_name_pattern(
+                    pattern, device_->points[target].name, steps)) {
+                targets[target] = true;
+            }
+            context_->pattern_work += conf::RUN_TIME_NAME_WORK + steps;
+        }
+        return true;
     }
 
     static std::optional<tag::TagType> value_type_of(std::string_view text) {
@@ -1153,8 +1304,10 @@ private:
     Reader* reader_;
     NodeId device_node_;
     CompiledDevice* device_;
-    ZoneContext* zones_;
+    RulesContext* context_;
     Names names_;
+    // The file's point names in validation's order, for CF-644.
+    std::vector<std::string_view> by_name_;
     DeviceTimeRule device_time_{};
 };
 
@@ -1211,19 +1364,29 @@ void check_companion_rings(Reader& reader, std::span<const NodeId> nodes,
 }
 
 void compile_device_rules(Reader& reader, NodeId node, CompiledDevice& device,
-                          ZoneContext& zones) {
-    RulesCompiler rules(reader, node, device, zones);
+                          RulesContext& context) {
+    // The device's points are the file's, then one per identity check on
+    // an address (add_identity_points). Any other count is refused, never
+    // compiled in part: a rule must not be skipped silently.
+    const std::size_t file_points = reader.items(node, "points").size();
+    const std::span<const NodeId> checks = reader.items(node, "identify");
+    const auto addresses = static_cast<std::size_t>(
+        std::ranges::count_if(checks, [&reader](NodeId check) {
+            return reader.child(check, "address").has_value();
+        }));
+    if (device.points.size() != file_points + addresses) {
+        reader.refuse(FRAMEWORK_REFUSAL_VALUE, node,
+                      "the protocol changed the device's points");
+        return;
+    }
+    RulesCompiler rules(reader, node, device, context);
     rules.device_time();
     std::vector<NodeId> nodes;
     std::size_t index = 0;
     for (const NodeId point : reader.items(node, "points")) {
-        if (index >= device.points.size()) {
-            return;
-        }
         nodes.push_back(point);
         rules.point(point, device.points[index++]);
     }
-    const std::size_t file_points = index;
     for (; index < device.points.size(); ++index) {
         rules.synthesized(device.points[index]);
     }
@@ -1238,9 +1401,6 @@ void compile_device_rules(Reader& reader, NodeId node, CompiledDevice& device,
     // refused here, at the point (CF-504, CF-517 and the references).
     index = 0;
     for (const NodeId point : reader.items(node, "points")) {
-        if (index >= device.points.size()) {
-            break;
-        }
         const Status valid = validate_point_rules(device.points[index++].rules);
         if (!valid.ok()) {
             reader.refuse(FRAMEWORK_REFUSAL_VALUE, point,

@@ -244,8 +244,13 @@ longest group's period without a restart. When each rule is wrong:
   the bits, the point and device rules of 4.6 to 4.9 and 5.3 to 5.5 (scaling and the
   derived tag type, markers, counters, double points, enumerations,
   quality, health, identity, restart, device time) and checks each point
-  with `validate_point_rules`. A local device time takes its zone table
-  from a `ZoneSource` the caller gives, so the compile reads no file. The
+  with `validate_point_rules`. A health rule never applies to a health
+  point, and its `applies_to` names and name patterns (CS 2.5) resolve
+  as validation resolves them, within validation's matching budget
+  (CF-113 past it). A local device time takes its zone table from a
+  `ZoneSource` the caller gives, so the compile reads no file.
+  `device_time: { trust: synced }` is taken as configured: nothing checks
+  that the device's clock is synchronized. The
   outputs come with slice 8a-2c; until then the result is marked partial
   and the driver refuses to start on it. The driver calls it from slice
   8a-3 on.
@@ -362,6 +367,9 @@ Device local times are converted with the unit's compiled zone files
 one the CMake option `SCADA_ZONEINFO_DIR` sets (default
 `/usr/share/zoneinfo`); either must be an absolute path. A target image must
 carry them there. They are read when a configuration is compiled.
+`TZDIR` is for development and tests only: the shipped units never set it,
+and a unit that sets it reads other zones than the check mode, which runs
+with an empty environment (D-185).
 
 - A zone name is an IANA name; `localtime`, `posixrules` and names under
   `posix/` or `right/` are refused.

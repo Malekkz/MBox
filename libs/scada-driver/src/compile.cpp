@@ -319,7 +319,7 @@ void add_identity_points(Reader& reader, NodeId device_node,
     for (const NodeId item : reader.items(device_node, "identify")) {
         if (reader.child(item, "address")) {
             CompiledPoint& point = device.points.emplace_back();
-            point.name = "identify." + std::to_string(check);
+            point.name = "#identify." + std::to_string(check);
             point.rules.has_tag = false;
         }
         ++check;
@@ -387,7 +387,8 @@ void check_bits(Reader& reader, NodeId point_node, const PointRules& rules,
 
 // The device's points after the protocol's `configure`, then its rules.
 void compile_device_after(Reader& reader, NodeId device_node,
-                          detail::ZoneContext& zones, CompiledDevice& device) {
+                          detail::RulesContext& context,
+                          CompiledDevice& device) {
     std::set<std::string, std::less<>> names;
     for (const CompiledPoint& point : device.points) {
         names.insert(point.name);
@@ -404,7 +405,7 @@ void compile_device_after(Reader& reader, NodeId device_node,
     }
     // The rules pass (compile_rules.cpp): the tag type and every point
     // rule, in the order of the file.
-    detail::compile_device_rules(reader, device_node, device, zones);
+    detail::compile_device_rules(reader, device_node, device, context);
 }
 
 // A device to plan once the file may be freed: where a refusal of its
@@ -419,9 +420,12 @@ struct ToPlan {
 // into `out` is checked, as the protocol may have changed its sizes. The
 // devices are planned later, without the file.
 std::vector<ToPlan> compile_after_configure(Reader& reader, NodeId root,
-                                            const ZoneSource* zones,
+                                            const CompileSource& settings,
                                             CompiledConfig& out) {
-    detail::ZoneContext context{.source = zones, .owned = &out.zones};
+    detail::RulesContext context{
+        .source = settings.zones,
+        .owned = &out.zones,
+        .max_pattern_work = settings.health_pattern_work};
     std::vector<ToPlan> plans;
     std::size_t channel_index = 0;
     for (const NodeId item : reader.items(root, "channels")) {
@@ -506,7 +510,7 @@ Status compile_all(const conf::ExpandedConfig& file,
                                : configured;
     }
     std::vector<ToPlan> plans =
-        compile_after_configure(reader, root, settings.zones, built);
+        compile_after_configure(reader, root, settings, built);
     if (!reader.ok()) {
         return {StatusCode::INVALID_ARGUMENT, "the file is refused"};
     }

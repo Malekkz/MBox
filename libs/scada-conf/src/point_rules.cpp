@@ -4,10 +4,10 @@
 
 #include "point_rules.h"
 
-#include "name_pattern.h"
 #include "scada/conf/defaults.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
+#include "scada/conf/name_pattern.h"
 #include "scada/conf/node.h"
 #include "scada/conf/references.h"
 #include "scada/conf/scalar.h"

@@ -20,6 +20,7 @@
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/diagnostic.h"
+#include "scada/conf/expand.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/protocol.h"
@@ -62,6 +63,10 @@ struct CompileSource {
     // The zones of `device_time: { zone: local }`; none: such a device is
     // refused (CF-641 at its `tz`).
     const ZoneSource* zones = nullptr;
+    // The work of matching health rules' `applies_to` name patterns in one
+    // compile, counted as validation counts it (D-120): past it CF-113
+    // refuses the file. Tests lower it.
+    std::uint64_t health_pattern_work = conf::MAX_HEALTH_PATTERN_WORK;
 };
 
 // The framework's own refusals (D-185), in the block CS 0.11 reserves for

@@ -591,6 +591,10 @@ public:
         const DriverConfig& config, CompiledConfig& out,
         ConfigErrors& errors) const noexcept override {
         const Status inner = inner_.configure(config, out, errors);
+        if (add_point_ && inner.ok()) {
+            out.channels.at(0).devices.at(0).points.emplace_back().name =
+                "added";
+        }
         if (silent_failure_ && inner.ok()) {
             // Fails with no diagnostic: the compile must stop all the same.
             return {StatusCode::INVALID_ARGUMENT, "refused, unsaid"};
@@ -631,11 +635,13 @@ public:
     }
     void refuse_plans() { planned_ = false; }
     void fail_silently() { silent_failure_ = true; }
+    void add_a_point() { add_point_ = true; }
 
 private:
     test::TestProtocol inner_;
     bool planned_ = true;
     bool silent_failure_ = false;
+    bool add_point_ = false;
 };
 
 Compiled compile_with(const FrameProtocol& protocol, const std::string& yaml) {
@@ -670,6 +676,18 @@ TEST(CompileKeys, AProtocolFailureWithoutADiagnosticStopsTheCompile) {
     EXPECT_EQ(compiled.status.code(), StatusCode::INVALID_ARGUMENT);
     EXPECT_TRUE(compiled.errors.empty()) << joined(compiled.errors);
     EXPECT_TRUE(compiled.config.channels.empty());
+}
+
+// A protocol that adds a point the file does not hold (the committee's
+// review of #242, item 2): refused, never compiled as an identity point.
+TEST(CompileKeys, AProtocolThatAddsAPointIsRefused) {
+    SaysOk protocol;
+    protocol.add_a_point();
+    const Compiled compiled = compile_with(protocol, tree("", "", PLAIN));
+    EXPECT_TRUE(refused_with(compiled, "CF-641")) << joined(compiled.errors);
+    EXPECT_NE(joined(compiled.errors).find("changed the device's points"),
+              std::string::npos)
+        << joined(compiled.errors);
 }
 
 // The test protocol's own `configure` says what it refused: not OK.
