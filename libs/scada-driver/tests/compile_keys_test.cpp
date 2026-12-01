@@ -590,6 +590,7 @@ public:
     [[nodiscard]] Status configure(
         const DriverConfig& config, CompiledConfig& out,
         ConfigErrors& errors) const noexcept override {
+        ++configured_;
         const Status inner = inner_.configure(config, out, errors);
         if (add_point_ && inner.ok()) {
             out.channels.at(0).devices.at(0).points.emplace_back().name =
@@ -636,12 +637,14 @@ public:
     void refuse_plans() { planned_ = false; }
     void fail_silently() { silent_failure_ = true; }
     void add_a_point() { add_point_ = true; }
+    [[nodiscard]] int configured() const { return configured_; }
 
 private:
     test::TestProtocol inner_;
     bool planned_ = true;
     bool silent_failure_ = false;
     bool add_point_ = false;
+    mutable int configured_ = 0;
 };
 
 Compiled compile_with(const FrameProtocol& protocol, const std::string& yaml) {
@@ -688,6 +691,29 @@ TEST(CompileKeys, AProtocolThatAddsAPointIsRefused) {
     EXPECT_NE(joined(compiled.errors).find("changed the device's points"),
               std::string::npos)
         << joined(compiled.errors);
+}
+
+// A refused output never reaches `configure` (the committee on the 8a-2c
+// plan): the compile stops before it.
+TEST(CompileKeys, ARefusedOutputNeverReachesConfigure) {
+    const SaysOk protocol;
+    const std::string yaml =
+        tree("", "",
+             "{ name: p, access: rw, storage: volatile, address: "
+             "{ table: coil, register: 1 } }") +
+        "outputs:\n";
+    const Compiled placed = compile_with(
+        protocol, yaml +
+                      "  - { name: o, area: a, kind: single, target: d1.p, "
+                      "no_feedback: true }\n");
+    EXPECT_TRUE(placed.status.ok()) << joined(placed.errors);
+    EXPECT_EQ(protocol.configured(), 1);
+    const Compiled refused = compile_with(
+        protocol, yaml +
+                      "  - { name: o, area: a, kind: single, target: "
+                      "d1.none, no_feedback: true }\n");
+    EXPECT_TRUE(refused_with(refused, "CF-644")) << joined(refused.errors);
+    EXPECT_EQ(protocol.configured(), 1);
 }
 
 // The test protocol's own `configure` says what it refused: not OK.

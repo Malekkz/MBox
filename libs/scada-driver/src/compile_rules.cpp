@@ -473,9 +473,9 @@ private:
             return;
         }
         const std::optional<double> min =
-            ends.size() == 2 ? bound(ends[0]) : std::nullopt;
+            ends.size() == 2 ? reader_->decimal_at(ends[0]) : std::nullopt;
         const std::optional<double> max =
-            ends.size() == 2 ? bound(ends[1]) : std::nullopt;
+            ends.size() == 2 ? reader_->decimal_at(ends[1]) : std::nullopt;
         if (!min || !max || *min > *max) {
             reader_->refuse(FRAMEWORK_REFUSAL_VALUE, ends[0],
                             "`raw_range` is not [min, max]");
@@ -486,17 +486,6 @@ private:
 
     // A number of a range. `to_decimal` refuses 0 (CF-203 is for a
     // scaling), so a bound written as an integer is read as one.
-    [[nodiscard]] std::optional<double> bound(NodeId node) const {
-        if (conf::is_integer_form(document(), node)) {
-            const Result<std::int64_t> whole = conf::to_int64(document(), node);
-            if (whole.ok()) {
-                return static_cast<double>(whole.value());
-            }
-        }
-        const Result<double> read = conf::to_decimal(document(), node);
-        return read.ok() ? std::optional<double>(read.value()) : std::nullopt;
-    }
-
     // The tag type (4.7): `value_type` when given; otherwise derived.
     void tag_type(NodeId point, PointRules& rules) {
         rules.tag_type = derived(point, rules);
@@ -679,7 +668,7 @@ private:
         } else if (const std::optional<NodeId> value =
                        reader_->child(node, "substitute")) {
             const std::optional<TagValue> substitute =
-                value_of(*value, rules.tag_type);
+                reader_->value_at(*value, rules.tag_type);
             if (!substitute) {
                 return false;
             }
@@ -694,41 +683,6 @@ private:
 
     // A value of the tag's type (a substitute). A STRING point takes none:
     // its raw value never matches a marker (InvalidMarker).
-    std::optional<TagValue> value_of(NodeId node, tag::TagType type) {
-        switch (type) {
-            case tag::TagType::BOOL:
-                if (const Result<bool> read = conf::to_bool(document(), node);
-                    read.ok()) {
-                    return bool_value(read.value());
-                }
-                break;
-            case tag::TagType::INT64:
-                if (const Result<std::int64_t> read =
-                        conf::to_int64(document(), node);
-                    read.ok()) {
-                    return int64_value(read.value());
-                }
-                break;
-            case tag::TagType::UINT64:
-                if (const Result<std::uint64_t> read =
-                        conf::to_uint64(document(), node);
-                    read.ok()) {
-                    return uint64_value(read.value());
-                }
-                break;
-            case tag::TagType::FLOAT64:
-                if (const std::optional<double> read = bound(node)) {
-                    return float64_value(*read);
-                }
-                break;
-            case tag::TagType::STRING:
-                break;
-        }
-        reader_->refuse(FRAMEWORK_REFUSAL_VALUE, node,
-                        "the value is not of the point's type");
-        return std::nullopt;
-    }
-
     // --- Counters, double points, enumerations (5.3, 5.5) ---------------
 
     // `kind: counter` with `counter: { limit, at_limit, on_decrease }`.
@@ -1143,7 +1097,7 @@ private:
                             "the value is not a text");
             return std::nullopt;
         }
-        const std::optional<TagValue> value = value_of(node, type);
+        const std::optional<TagValue> value = reader_->value_at(node, type);
         if (!value) {
             return std::nullopt;
         }

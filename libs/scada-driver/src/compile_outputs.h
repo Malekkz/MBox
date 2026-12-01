@@ -1,0 +1,52 @@
+#ifndef SCADA_DRIVER_SRC_COMPILE_OUTPUTS_H
+#define SCADA_DRIVER_SRC_COMPILE_OUTPUTS_H
+
+// The compile step's outputs (configuration schemas 7.1, 7.2, 13.3; driver
+// interface contract 8; D-185, slice 8a-2c-1): each output of the file is
+// placed on its target point before the protocol's `configure`, which
+// compiles its lists of writes (D-180), and its command data is compiled
+// after it.
+
+#include "compile_reader.h"
+#include "scada/conf/expanded_config.h"
+#include "scada/conf/node.h"
+#include "scada/driver/compiled.h"
+
+#include <cstddef>
+#include <span>
+#include <vector>
+
+namespace scada::driver::detail {
+
+// Where an output of the file stands in the compiled configuration: its
+// node, the item's index in `outputs` (which indexes the authority and
+// fail-safe tables), and its place in `out`.
+struct OutputPlace {
+    conf::NodeId node = 0;
+    std::size_t item = 0;
+    std::size_t channel = 0;
+    std::size_t device = 0;
+    std::size_t output = 0;
+};
+
+// Before `configure`: each item of the file's `outputs`, in its order,
+// becomes a CompiledOutput of its target's device, with its target point,
+// `kind`, `on_only`, control model and `select_timeout`. A target that is
+// no point of this file, or that another output already has (CF-703), is
+// refused at `target`; nothing refused reaches `configure` (the caller
+// stops when `reader` refused).
+std::vector<OutputPlace> place_outputs(Reader& reader, conf::NodeId root,
+                                       CompiledConfig& out);
+
+// After `configure`: the command data of each placed output: its raw
+// width, `limits`, `feedback` and the area authority of `authority` (CS
+// 13.3), which must pair with `outputs` by name. A target or a value the
+// contract refuses is refused again at its place (a second line behind
+// validation).
+void compile_outputs(Reader& reader, std::span<const OutputPlace> places,
+                     std::span<const conf::OutputAuthority> authority,
+                     CompiledConfig& out);
+
+}  // namespace scada::driver::detail
+
+#endif  // SCADA_DRIVER_SRC_COMPILE_OUTPUTS_H
