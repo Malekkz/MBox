@@ -169,7 +169,8 @@ protected:
     // The report of the tree whose channel is `mode`, checked.
     Report checked(
         std::string_view mode, bool installed = true, bool offline = false,
-        std::chrono::milliseconds lock_wait = confchild::DEFAULT_LOCK_WAIT) {
+        std::chrono::milliseconds lock_wait = confchild::DEFAULT_LOCK_WAIT,
+        const confchild::HostLock* held_lock = nullptr) {
         const fs::path root = base_ / std::string(mode);
         std::error_code error;
         if (!fs::exists(root, error)) {
@@ -193,6 +194,7 @@ protected:
                  .users = &users_,
                  .host_lock = test_lock_file(),
                  .lock_wait = lock_wait,
+                 .held_lock = held_lock,
                  .allow_test_build = true});
         EXPECT_TRUE(runner.ok()) << runner.status().message();
         if (!runner.ok()) {
@@ -504,6 +506,22 @@ TEST_F(CheckRunProcess, ATestBuildTakesItsOwnLock) {
     struct stat status {};
     ASSERT_EQ(::stat(test_lock_file().c_str(), &status), 0);
     EXPECT_EQ(status.st_uid, ::geteuid());
+}
+
+// A lock the caller holds for validation and the checks covers every
+// check: the runner takes none, so a wait of 0 still passes, where taking
+// the lock a second time would refuse (the review of 102c-5). One that is
+// not held is refused.
+TEST_F(CheckRunProcess, ALockTheCallerHoldsCoversTheChecks) {
+    Result<confchild::HostLock> held =
+        confchild::take_host_lock(test_lock_file(), std::chrono::seconds(1));
+    ASSERT_TRUE(held.ok()) << held.status().message();
+    EXPECT_TRUE(passed(checked("accept", true, false,
+                               std::chrono::milliseconds(0), &held.value())));
+    const confchild::HostLock none;
+    expect_cf1012(
+        checked("accept", true, false, std::chrono::milliseconds(0), &none),
+        "the host lock is not held");
 }
 
 }  // namespace

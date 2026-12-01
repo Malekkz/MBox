@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -145,6 +146,11 @@ struct ChildSpec {
     const HostLock* held_lock = nullptr;
     // How long to wait for the lock, from 0 (try once).
     std::chrono::milliseconds lock_wait = DEFAULT_LOCK_WAIT;
+    // The child's /proc/self/oom_score_adj, 0 to 1000, written after its
+    // limits; nothing keeps the parent's. The validation child has 1000, so
+    // that on a small unit the kernel kills it before any control process
+    // (the review of 102c-5).
+    std::optional<int> oom_score_adj;
 };
 
 // The user of the child and how it gets it.
@@ -168,6 +174,7 @@ enum class SetupStep : unsigned char {
     SIGNALS,        // the signal mask emptied, every disposition default
     DIRECTORY,      // chdir("/")
     LIMITS,         // setrlimit (step 2)
+    OOM_SCORE,      // /proc/self/oom_score_adj
     GROUPS,         // setgroups (step 3)
     GID,            // setgid
     UID,            // setuid

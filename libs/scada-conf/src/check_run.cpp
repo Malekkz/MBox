@@ -547,11 +547,19 @@ CheckRun ProcessCheckRunner::run(const CheckRequest& request) {
         }
         // The host lock, from before the sweep and the file until the file
         // is removed: declared before the file, it goes after it.
-        const Result<confchild::HostLock> lock =
-            confchild::take_host_lock(state.lock_file, state.setup.lock_wait);
-        if (!lock.ok()) {
-            return failed("it could not start: " +
-                          std::string(lock.status().message()));
+        // Or the caller's, held across validation and the checks.
+        Result<confchild::HostLock> own_lock = confchild::HostLock();
+        const confchild::HostLock* lock = state.setup.held_lock;
+        if (lock == nullptr) {
+            own_lock = confchild::take_host_lock(state.lock_file,
+                                                 state.setup.lock_wait);
+            if (!own_lock.ok()) {
+                return failed("it could not start: " +
+                              std::string(own_lock.status().message()));
+            }
+            lock = &own_lock.value();
+        } else if (!lock->held()) {
+            return failed("it could not start: the host lock is not held");
         }
         sweep_dead_runs(dir.value().get(), state.boot);
         // A name of its own: another `scada-conf` on the host may check the
@@ -583,7 +591,7 @@ CheckRun ProcessCheckRunner::run(const CheckRequest& request) {
                        .wall = std::chrono::seconds(limits.wall_seconds)};
         spec.output_limit = static_cast<std::size_t>(limits.output_bytes);
         spec.error_limit = static_cast<std::size_t>(limits.error_bytes);
-        spec.held_lock = &lock.value();
+        spec.held_lock = lock;
         const Result<confchild::ChildOutcome> outcome =
             confchild::run_child(spec, state.target);
         if (!outcome.ok()) {

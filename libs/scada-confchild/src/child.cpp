@@ -73,6 +73,9 @@ struct Prepared {
     int report_fd = -1;
     pid_t parent = 0;
     const ChildLimits* limits = nullptr;
+    // The text of `ChildSpec::oom_score_adj`, or null to leave it.
+    const char* oom_score = nullptr;
+    std::size_t oom_score_bytes = 0;
     const ChildTarget* target = nullptr;
     const testing::Faults* faults = nullptr;
 };
@@ -271,6 +274,25 @@ void verify(const ChildTarget& target, const testing::Faults& faults) noexcept {
     }
 }
 
+// Writes the child's oom_score_adj, if one was given. Async-signal-safe.
+void set_oom_score(const Prepared& prepared) noexcept {
+    if (prepared.oom_score == nullptr) {
+        return;
+    }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const int file = ::open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+    if (file < 0) {
+        fail(SetupStep::OOM_SCORE, errno);
+    }
+    const ssize_t written =
+        ::write(file, prepared.oom_score, prepared.oom_score_bytes);
+    const int error = errno;
+    static_cast<void>(::close(file));
+    if (written != static_cast<ssize_t>(prepared.oom_score_bytes)) {
+        fail(SetupStep::OOM_SCORE, written < 0 ? error : EIO);
+    }
+}
+
 // The child, from the fork to exec. Async-signal-safe calls only.
 [[noreturn]] void become_child(const Prepared& prepared) noexcept {
     place_descriptors(prepared);
@@ -282,6 +304,7 @@ void verify(const ChildTarget& target, const testing::Faults& faults) noexcept {
         fail(SetupStep::DIRECTORY, errno);
     }
     set_limits(*prepared.limits);
+    set_oom_score(prepared);
     change_user(*prepared.target, *prepared.faults);
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,misc-include-cleaner): prctl has no other form; SIGKILL is from <csignal>, which the check does not map
     if (::prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0) {
@@ -398,6 +421,12 @@ constexpr int NOT_PRIVATE = -1;
     }
     if (spec.lock_wait.count() < 0) {
         return {StatusCode::INVALID_ARGUMENT, "the lock wait is negative"};
+    }
+    constexpr int MAX_OOM_SCORE_ADJ = 1000;
+    if (spec.oom_score_adj &&
+        (*spec.oom_score_adj < 0 || *spec.oom_score_adj > MAX_OOM_SCORE_ADJ)) {
+        return {StatusCode::INVALID_ARGUMENT,
+                "the oom score of the child is out of range"};
     }
     if (spec.input < -1) {
         return {StatusCode::INVALID_ARGUMENT, "the input is invalid"};
@@ -706,18 +735,24 @@ struct Pipes {
         return pipes.status();
     }
     Pipes& made = pipes.value();
-    const Prepared prepared{.executable = argv.strings.front().c_str(),
-                            .argv = argv.pointers.data(),
-                            .envp = argv.environment.data(),
-                            .null_fd = null_fd.get(),
-                            .out_fd = made.out.write_end.get(),
-                            .err_fd = made.err.write_end.get(),
-                            .input_fd = spec.input,
-                            .report_fd = made.report.write_end.get(),
-                            .parent = ::getpid(),
-                            .limits = &spec.limits,
-                            .target = &target,
-                            .faults = &faults};
+    const std::string oom_score = spec.oom_score_adj
+                                      ? std::to_string(*spec.oom_score_adj)
+                                      : std::string();
+    const Prepared prepared{
+        .executable = argv.strings.front().c_str(),
+        .argv = argv.pointers.data(),
+        .envp = argv.environment.data(),
+        .null_fd = null_fd.get(),
+        .out_fd = made.out.write_end.get(),
+        .err_fd = made.err.write_end.get(),
+        .input_fd = spec.input,
+        .report_fd = made.report.write_end.get(),
+        .parent = ::getpid(),
+        .limits = &spec.limits,
+        .oom_score = spec.oom_score_adj ? oom_score.c_str() : nullptr,
+        .oom_score_bytes = oom_score.size(),
+        .target = &target,
+        .faults = &faults};
     const auto deadline = std::chrono::steady_clock::now() + spec.limits.wall;
     const pid_t pid = ::fork();
     if (pid < 0) {
@@ -767,6 +802,8 @@ const char* to_string(SetupStep step) noexcept {
             return "chdir";
         case SetupStep::DESCRIPTORS:
             return "descriptors";
+        case SetupStep::OOM_SCORE:
+            return "oom score";
         case SetupStep::LIMITS:
             return "setrlimit";
         case SetupStep::GROUPS:

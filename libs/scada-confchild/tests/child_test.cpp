@@ -233,13 +233,19 @@ TEST(Child, ACrashIsASignal) {
     EXPECT_EQ(outcome.code, SIGABRT);
 }
 
+// A limit of 3 s, and the 250 ms margin `describe` gives: `wait4` scales
+// the CPU time from tick samples and can fall short of a 1 s limit by more
+// than 10 % on a loaded machine (896 ms against 900 ms, the review of
+// PR 246).
 TEST(Child, TheCpuLimitEndsAChildThatSpins) {
+    constexpr std::uint64_t CPU_SECONDS = 3;
+    constexpr std::chrono::milliseconds MARGIN{250};
     ChildSpec spec = probe({"spin"});
-    spec.limits.cpu_seconds = 1;
+    spec.limits.cpu_seconds = CPU_SECONDS;
     const ChildOutcome outcome = run(spec);
-    EXPECT_GE(outcome.cpu_time, std::chrono::milliseconds(900));
+    EXPECT_GE(outcome.cpu_time + MARGIN, std::chrono::seconds(CPU_SECONDS));
     EXPECT_EQ(describe(outcome, spec.limits),
-              "it exceeded its CPU limit of 1 s");
+              "it exceeded its CPU limit of 3 s");
     EXPECT_EQ(outcome.ending, Ending::SIGNALED);
     // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
     EXPECT_TRUE(outcome.code == SIGXCPU || outcome.code == SIGKILL)
@@ -703,6 +709,20 @@ TEST(Child, AHostLockFileOthersCouldHoldIsRefused) {
     std::filesystem::remove_all(dir);
 }
 
+// The child's oom_score_adj: 1000 when asked, for the validation child, so
+// that the kernel kills it before any control process (the review of
+// 102c-5); the parent's when not asked.
+TEST(Child, TheOomScoreIsSetWhenAsked) {
+    std::ifstream own("/proc/self/oom_score_adj");
+    std::string parent;
+    std::getline(own, parent);
+    EXPECT_EQ(report_of(run(probe({"report"})).output).at("oom"), parent);
+    constexpr int HIGHEST = 1000;
+    ChildSpec spec = probe({"report"});
+    spec.oom_score_adj = HIGHEST;
+    EXPECT_EQ(report_of(run(spec).output).at("oom"), "1000");
+}
+
 TEST(Child, ASpecOutsideItsRangesIsRefused) {
     ChildSpec relative = probe({"report"});
     relative.executable = "scada-drv-x";
@@ -727,6 +747,14 @@ TEST(Child, ASpecOutsideItsRangesIsRefused) {
     ChildSpec relative_lock = probe({"report"});
     relative_lock.host_lock = "check.lock";
     EXPECT_EQ(run_child(relative_lock, test_target()).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+    ChildSpec oom_low = probe({"report"});
+    oom_low.oom_score_adj = -1;
+    EXPECT_EQ(run_child(oom_low, test_target()).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+    ChildSpec oom_high = probe({"report"});
+    oom_high.oom_score_adj = 1001;
+    EXPECT_EQ(run_child(oom_high, test_target()).status().code(),
               StatusCode::INVALID_ARGUMENT);
     ChildSpec negative_wait = probe({"report"});
     negative_wait.lock_wait = std::chrono::milliseconds(-1);
