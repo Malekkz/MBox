@@ -236,4 +236,15 @@ if(SCADA_SANITIZER STREQUAL "")
   add_dependencies(scada-conf-validation-child-test scada-conf)
   set_tests_properties(scada-conf-validation-child-test
     PROPERTIES RESOURCE_LOCK scada-check-user)
+
+  # The child's limits on the largest trees of 1.3, measured (Q4, D-205).
+  scada_add_test(scada-conf-validation-child-memory-perf-test KIND perf
+    SOURCES validation_child_memory_perf_test.cpp
+    DEPENDS scada::conf scada::test-support
+    ENVIRONMENT "SCADA_CONF_EXECUTABLE=$<TARGET_FILE:scada-conf>")
+  target_include_directories(scada-conf-validation-child-memory-perf-test
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+  add_dependencies(scada-conf-validation-child-memory-perf-test scada-conf)
+  set_tests_properties(scada-conf-validation-child-memory-perf-test
+    PROPERTIES RESOURCE_LOCK scada-check-user)
 endif()
