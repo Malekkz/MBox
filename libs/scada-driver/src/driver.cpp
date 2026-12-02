@@ -347,7 +347,7 @@ public:
         // The command thread first (DI 10): bounded, it closes its queues
         // before the context is detached.
         command_.reset();
-        for (const std::unique_ptr<Worker>& worker : workers_) {
+        for (const std::unique_ptr<Worker>& worker : writers_) {
             worker->request_stop();
         }
         if (!all_joined()) {
@@ -355,7 +355,7 @@ public:
             // detached under it, nor its link to the command thread.
             // `main` ends the process at once (driver.h), so nothing is
             // leaked for long.
-            for (std::unique_ptr<Worker>& worker : workers_) {
+            for (std::unique_ptr<Worker>& worker : writers_) {
                 if (!worker->returned()) {
                     [[maybe_unused]] const Worker* left = worker.release();
                 }
@@ -366,6 +366,7 @@ public:
             return;
         }
         workers_.clear();
+        writers_.clear();
         if (ctx_ != nullptr) {
             scada_tag_detach(ctx_);
         }
@@ -379,7 +380,7 @@ public:
     RunEnd run(Status& failure) noexcept;
     [[nodiscard]] const std::string& detail() const noexcept { return detail_; }
     [[nodiscard]] bool joined() const noexcept {
-        return std::all_of(workers_.begin(), workers_.end(),
+        return std::all_of(writers_.begin(), writers_.end(),
                            [](const auto& worker) {
                                return !worker || worker->returned();
                            }) &&
@@ -432,7 +433,18 @@ private:
     // tag), checked to be this process's.
     [[nodiscard]] Status owner_of(const CompiledChannel& channel,
                                   std::optional<std::uint16_t>& owner) noexcept;
-    [[nodiscard]] Status make_workers() noexcept;
+    // The writer threads of the process's owners, started right after the
+    // attach (B3).
+    [[nodiscard]] Status make_writers() noexcept;
+    // Waits until every writer has written 9.1, with the heartbeat going.
+    [[nodiscard]] Status await_written() noexcept;
+    // Gives each channel of the loaded configuration to its owner's writer.
+    [[nodiscard]] Status assign_channels() noexcept;
+    // The writer of `owner`; for none, a new thread of a channel without a
+    // tag. Null if there is none, or it cannot start. Allocates.
+    [[nodiscard]] Worker* writer_of(std::optional<std::uint16_t> owner);
+    // "channel c", or the owner of a writer not given a channel, for a log.
+    [[nodiscard]] std::string name_of(const Worker& worker) const;
     // Every owner of this process is the owner of one channel.
     [[nodiscard]] Status every_owner_claimed(
         const std::map<std::uint16_t, const CompiledChannel*>&
@@ -535,11 +547,15 @@ private:
     scada_ctx* ctx_ = nullptr;
     // Before the workers, so that they are freed after them.
     std::vector<std::unique_ptr<detail::OrderLink>> links_;  // per channel
-    std::vector<std::unique_ptr<Worker>> workers_;
+    // One per owner of the process but the main thread's, started at the
+    // attach (B3), and one more per channel without a tag; they own the
+    // threads.
+    std::vector<std::unique_ptr<Worker>> writers_;
+    // The writers given a channel, in the order of the channels.
+    std::vector<Worker*> workers_;
     // After the workers: freed first, before them and the links.
     std::unique_ptr<detail::CommandThread> command_;
-    std::vector<std::optional<std::uint16_t>> owners_;  // per worker
-    std::optional<std::uint16_t> process_owner_;        // the main thread's
+    std::optional<std::uint16_t> process_owner_;  // the main thread's
     std::optional<detail::ProcessTags> process_tags_;
     // Per worker: the progress last seen and when it last moved.
     // After the settings, whose period it takes once they are valid.
@@ -676,11 +692,106 @@ Status Driver::Impl::every_owner_claimed(
     return {};
 }
 
-Status Driver::Impl::make_workers() noexcept {
-    // One worker per channel, disabled ones too: every tag has one writing
-    // thread (TD 13.2), which writes 9.1 before anything else (review M2,
-    // M6). Two channels on one owner would be two writers: refused before
-    // any thread starts (review M3).
+Status Driver::Impl::make_writers() noexcept {
+    // One writer per owner of the process but the main thread's, right
+    // after the attach and before any configuration is loaded: each writes
+    // 9.1 for its owner at once, so that no tag keeps a GOOD value of the
+    // previous life while the load runs or is refused (the review of 8a-3,
+    // B3; D-142 as amended by 8a-3b).
+    scada_status status{};
+    if (scada_tag_status(ctx_, &status) != SCADA_OK &&
+        status.owner_count == 0) {
+        return fail_start({StatusCode::UNAVAILABLE, "no tag status"},
+                          "the tag library gave no status");
+    }
+    try {
+        for (std::uint16_t owner = 0; owner < status.owner_count; ++owner) {
+            scada_owner_info_t info{};
+            if (scada_owner_info(ctx_, owner, &info) != SCADA_OK) {
+                return fail_start(
+                    {StatusCode::UNAVAILABLE, "no owner information"},
+                    "the tag library gave no information on owner " +
+                        std::to_string(owner));
+            }
+            if (info.owned == 0 || owner == process_owner_) {
+                continue;
+            }
+            writers_.push_back(std::make_unique<Worker>(ctx_, owner, *clock_));
+            const Status started = writers_.back()->start();
+            if (!started.ok()) {
+                return fail_start(started, "the writer of owner " +
+                                               text_of(info.name) + ": " +
+                                               std::string(started.message()));
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        return fail_start({StatusCode::RESOURCE_EXHAUSTED, "out of memory"},
+                          "no memory for the writer threads");
+    }
+    return {};
+}
+
+Status Driver::Impl::await_written() noexcept {
+    const std::int64_t limit = add(scada::monotonic_ns(), START_LIMIT_NS);
+    for (;;) {
+        bool waiting = false;
+        for (const std::unique_ptr<Worker>& writer : writers_) {
+            const Worker::Phase phase = writer->phase();
+            if (phase == Worker::Phase::FAILED) {
+                return fail_start(writer->failure(),
+                                  name_of(*writer) + ": " +
+                                      std::string(writer->failure().message()));
+            }
+            waiting = waiting || phase == Worker::Phase::STARTING;
+        }
+        if (!waiting) {
+            return {};
+        }
+        if (beat() != Beat::OK) {
+            return fail_start({StatusCode::UNAVAILABLE,
+                               "the heartbeat was refused at the start"},
+                              "the heartbeat was refused at the start");
+        }
+        if (scada::monotonic_ns() > limit) {
+            return fail_start({StatusCode::TIMEOUT, "9.1 was not written"},
+                              "the writers did not write 9.1 within 10 s");
+        }
+        pause_for(settings_.heartbeat_period_ns);
+    }
+}
+
+Worker* Driver::Impl::writer_of(std::optional<std::uint16_t> owner) {
+    if (owner.has_value()) {
+        const auto found = std::find_if(
+            writers_.begin(), writers_.end(),
+            [&](const auto& writer) { return writer->owner() == owner; });
+        return found == writers_.end() ? nullptr : found->get();
+    }
+    // A channel without a tag writes nothing at 9.1: a thread of its own.
+    writers_.push_back(std::make_unique<Worker>(ctx_, std::nullopt, *clock_));
+    if (!writers_.back()->start().ok()) {
+        return nullptr;
+    }
+    return writers_.back().get();
+}
+
+std::string Driver::Impl::name_of(const Worker& worker) const {
+    if (worker.assigned()) {
+        return "channel " + worker.channel().name;
+    }
+    scada_owner_info_t info{};
+    if (worker.owner().has_value() &&
+        scada_owner_info(ctx_, *worker.owner(), &info) == SCADA_OK) {
+        return "the writer of owner " + text_of(info.name);
+    }
+    return "a writer";
+}
+
+Status Driver::Impl::assign_channels() noexcept {
+    // Each channel to the writer of its owner, disabled ones too: every tag
+    // has one writing thread (TD 13.2), the one that wrote its 9.1. Two
+    // channels on one owner would be two writers: refused before either is
+    // given its channel (review M3).
     std::map<std::uint16_t, const CompiledChannel*> claimed;
     for (const CompiledChannel& channel : config_->channels) {
         std::optional<std::uint16_t> owner;
@@ -707,6 +818,16 @@ Status Driver::Impl::make_workers() noexcept {
                                       text_of(info.name));
             }
         }
+        Worker* worker = nullptr;
+        try {
+            worker = writer_of(owner);
+        } catch (const std::bad_alloc&) {
+            worker = nullptr;
+        }
+        if (worker == nullptr) {
+            return fail_start({StatusCode::UNAVAILABLE, "no writer thread"},
+                              "no writer thread for channel " + channel.name);
+        }
         std::unique_ptr<Transport> transport;
         if (channel.enabled) {
             // The factory is the caller's code: an exception from it ends
@@ -722,12 +843,12 @@ Status Driver::Impl::make_workers() noexcept {
                     "no transport for channel " + channel.name);
             }
         }
-        owners_.push_back(owner);
         stop_budget_ns_ =
             std::max(stop_budget_ns_, stop_budget_ns(channel, *protocol_));
-        workers_.push_back(std::make_unique<Worker>(
-            channel, *protocol_, std::move(transport), *clock_, ctx_, owner,
-            caps_of(channel, *protocol_), stall_limit_ns(channel, *protocol_)));
+        worker->assign(channel, *protocol_, std::move(transport),
+                       caps_of(channel, *protocol_),
+                       stall_limit_ns(channel, *protocol_));
+        workers_.push_back(worker);
     }
     Status every = every_owner_claimed(claimed);
     if (!every.ok()) {
@@ -747,12 +868,12 @@ Status Driver::Impl::make_workers() noexcept {
     if (!linked.ok()) {
         return linked;
     }
-    for (const std::unique_ptr<Worker>& worker : workers_) {
-        const Status started = worker->start();
-        if (!started.ok()) {
-            return fail_start(started, "channel " + worker->channel().name +
-                                           ": " +
-                                           std::string(started.message()));
+    for (Worker* worker : workers_) {
+        const Status prepared = worker->prepare();
+        if (!prepared.ok()) {
+            return fail_start(prepared, "channel " + worker->channel().name +
+                                            ": " +
+                                            std::string(prepared.message()));
         }
     }
     return {};
@@ -993,12 +1114,12 @@ Status Driver::Impl::begin_workers() noexcept {
     for (std::size_t index = 0; index < workers_.size(); ++index) {
         Worker& worker = *workers_[index];
         PointHandles handles;
-        Status resolved = resolve(worker.channel(), owners_[index], handles);
+        Status resolved = resolve(worker.channel(), worker.owner(), handles);
         if (!resolved.ok()) {
             return resolved;
         }
         SystemTagHandles system;
-        resolved = resolve_system(worker.channel(), owners_[index], system);
+        resolved = resolve_system(worker.channel(), worker.owner(), system);
         if (!resolved.ok()) {
             return resolved;
         }
@@ -1138,7 +1259,7 @@ Status Driver::Impl::await_running() noexcept {
     const std::int64_t limit = add(scada::monotonic_ns(), START_LIMIT_NS);
     for (;;) {
         bool waiting = false;
-        for (const std::unique_ptr<Worker>& worker : workers_) {
+        for (const Worker* worker : workers_) {
             const Worker::Phase phase = worker->phase();
             if (phase == Worker::Phase::FAILED) {
                 return fail_start(worker->failure(),
@@ -1210,7 +1331,7 @@ Driver::Impl::Beat Driver::Impl::beat() noexcept {
 
 Worker* Driver::Impl::stalled(std::int64_t now) noexcept {
     watched_.clear();  // keeps its capacity: one entry per worker
-    for (const std::unique_ptr<Worker>& worker : workers_) {
+    for (const Worker* worker : workers_) {
         watched_.push_back(detail::Watched{.progress = worker->progress(),
                                            .limit_ns = worker->stall_limit_ns(),
                                            .returned = worker->returned()});
@@ -1228,7 +1349,7 @@ Worker* Driver::Impl::stalled(std::int64_t now) noexcept {
             pauses_ = 0;
         }
     }
-    return stuck.has_value() ? workers_[*stuck].get() : nullptr;
+    return stuck.has_value() ? workers_[*stuck] : nullptr;
 }
 
 RunEnd Driver::Impl::after_stall(Worker& stalled) noexcept {
@@ -1245,7 +1366,7 @@ RunEnd Driver::Impl::after_stall(Worker& stalled) noexcept {
     // No heartbeat and no watchdog notification from here: the tags read
     // OWNER_DOWN, and the service manager restarts the process (2.6).
     std::int64_t grace = 0;
-    for (const std::unique_ptr<Worker>& worker : workers_) {
+    for (const std::unique_ptr<Worker>& worker : writers_) {
         if (worker.get() != &stalled) {
             worker->request_stop();
             grace = std::max(grace, worker->stall_limit_ns() / 3);
@@ -1256,7 +1377,7 @@ RunEnd Driver::Impl::after_stall(Worker& stalled) noexcept {
     for (;;) {
         std::size_t stopped = 0;
         bool waiting = false;
-        for (const std::unique_ptr<Worker>& worker : workers_) {
+        for (const std::unique_ptr<Worker>& worker : writers_) {
             if (worker.get() == &stalled) {
                 continue;
             }
@@ -1302,7 +1423,8 @@ RunEnd Driver::Impl::overrun(Worker& stuck, RunEnd end) noexcept {
     publish_counts();
     log(LogLevel::ERROR, "channel did not stop",
         {{"MESSAGE_ID", "driver-stop-overrun"},
-         {"CHANNEL", stuck.channel().name}});
+         {stuck.assigned() ? "CHANNEL" : "WRITER",
+          stuck.assigned() ? stuck.channel().name : name_of(stuck)}});
     if (logger_ != nullptr) {
         // A flush that times out loses only records.
         (void)logger_->flush(LOG_FLUSH_LIMIT);
@@ -1349,7 +1471,7 @@ RunEnd Driver::Impl::finish(RunEnd end) noexcept {
         // stop ends the run as a stall would (review M1).
         Worker* stuck = stalled(now);
         if (stuck == nullptr && now >= until) {
-            for (const std::unique_ptr<Worker>& worker : workers_) {
+            for (const std::unique_ptr<Worker>& worker : writers_) {
                 if (!worker->returned()) {
                     stuck = worker.get();
                     break;
@@ -1391,14 +1513,14 @@ bool Driver::Impl::signalled(std::int64_t until) noexcept {
 }
 
 void Driver::Impl::stop_all() noexcept {
-    for (const std::unique_ptr<Worker>& worker : workers_) {
+    for (const std::unique_ptr<Worker>& worker : writers_) {
         worker->request_stop();
     }
 }
 
 bool Driver::Impl::all_joined() noexcept {
     bool all = true;
-    for (const std::unique_ptr<Worker>& worker : workers_) {
+    for (const std::unique_ptr<Worker>& worker : writers_) {
         all = worker->join_if_returned() && all;
     }
     return all;
@@ -1435,7 +1557,7 @@ Status Driver::Impl::make_log_queues() noexcept {
     if (!main.ok()) {
         return main.status();
     }
-    for (const std::unique_ptr<Worker>& worker : workers_) {
+    for (Worker* worker : workers_) {
         Result<std::shared_ptr<LogQueue>> own =
             // Named for its channel, which a drop notice names (S2).
             logger_->make_queue(
@@ -1520,7 +1642,13 @@ Status Driver::Impl::start() noexcept {
         status = take_process_owner();
     }
     if (status.ok()) {
-        status = make_workers();
+        status = make_writers();
+    }
+    if (status.ok()) {
+        status = await_written();
+    }
+    if (status.ok()) {
+        status = assign_channels();
     }
     if (status.ok()) {
         status = begin_workers();

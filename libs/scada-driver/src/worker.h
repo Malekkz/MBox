@@ -1,7 +1,13 @@
 #ifndef SCADA_DRIVER_SRC_WORKER_H
 #define SCADA_DRIVER_SRC_WORKER_H
 
-// The worker thread of one channel (driver.h; DI 2.4, 2.6, 9.1, 10; D-142).
+// The writer thread of one owner of the process, which becomes the worker
+// of one channel (driver.h; DI 2.4, 2.6, 9.1, 10; D-142 as amended by
+// 8a-3b): it starts right after the attach, writes 9.1 for its owner at
+// once, and waits; after the checked load the main thread gives it its
+// channel (`assign`) and its handles (`begin`), and it runs that channel.
+// A thread never given a channel waits until the stop, with its owner's
+// tags not good (the review of 8a-3, B3).
 
 #include "command_link.h"
 #include "event_log.h"
@@ -37,21 +43,17 @@ public:
     // writes of 9.1) is seen by the main thread that reads the phase.
     enum class Phase : std::uint8_t {
         STARTING = 1,  // writing the tags of its owner (9.1)
-        WRITTEN,       // 9.1 done; waiting for its handles (`begin`)
+        WRITTEN,       // 9.1 done; waiting for a channel and its handles
         RUNNING,       // in the loop, or idle for a disabled channel
         FAILED,        // `failure()` says why; the thread has returned
         DONE,          // stopped and disconnected; the thread has returned
     };
 
-    // Everything is borrowed but the transport, and must outlive the
-    // worker. `transport` is null for a disabled channel, which is never
-    // connected (CS 4.6). `owner` is the owner index of the channel's tags,
-    // none when the channel has no tag. `caps` holds one entry per device of
-    // the channel, asked on the main thread (DI 2.3).
-    Worker(const CompiledChannel& channel, const FrameProtocol& protocol,
-           std::unique_ptr<Transport> transport, Clock& clock, scada_ctx* ctx,
-           std::optional<std::uint16_t> owner, std::vector<DeviceCaps> caps,
-           std::int64_t stall_limit_ns) noexcept;
+    // The writer of `owner`, an owner index of the process attached as
+    // `ctx`; none for a channel without a tag, whose worker writes nothing
+    // at 9.1. `ctx` and `clock` are borrowed and must outlive the worker.
+    Worker(scada_ctx* ctx, std::optional<std::uint16_t> owner,
+           Clock& clock) noexcept;
     // Asks the thread to stop and joins it only if it has returned: a
     // worker still running is never joined here, so a destructor never
     // waits without a bound (the Driver ends the process instead).
@@ -61,25 +63,50 @@ public:
     Worker(Worker&&) = delete;
     Worker& operator=(Worker&&) = delete;
 
+    // Creates the stop and begin eventfds and starts the thread, which
+    // writes every tag of its owner at once (9.1) and waits. The calling
+    // thread must have blocked the stop signals: the new thread inherits
+    // its mask (DI 2.4). UNAVAILABLE if the thread or an eventfd cannot be
+    // had.
+    [[nodiscard]] Status start() noexcept;
+
+    // Gives the waiting thread its channel, after the checked load. All is
+    // borrowed but the transport, and must outlive the worker. `transport`
+    // is null for a disabled channel, which is never connected (CS 4.6).
+    // `caps` holds one entry per device of the channel, asked on the main
+    // thread (DI 2.3). Main thread only, once, before `set_log`,
+    // `set_link`, `prepare` and `begin`; the thread reads none of it before
+    // `begin`.
+    void assign(const CompiledChannel& channel, const FrameProtocol& protocol,
+                std::unique_ptr<Transport> transport,
+                std::vector<DeviceCaps> caps,
+                std::int64_t stall_limit_ns) noexcept;
+
     // The queue the worker logs into (11.3, D-148); none: it logs nothing.
-    // Before `start`, main thread only.
+    // After `assign`, before `prepare`, main thread only.
     void set_log(std::shared_ptr<LogQueue> queue) noexcept;
 
     // The link to the command thread (DI 2.4, D-151), borrowed; none: no
-    // order comes. Before `start`, main thread only.
+    // order comes. After `assign`, before `prepare`, main thread only.
     void set_link(OrderLink* link) noexcept { link_ = link; }
 
-    // Creates the stop and start eventfds and starts the thread, which
-    // writes every tag of its owner at once (9.1). The calling thread must
-    // have blocked the stop signals: the new thread inherits its mask
-    // (DI 2.4). UNAVAILABLE if the thread or an eventfd cannot be had.
-    [[nodiscard]] Status start() noexcept;
+    // Allocates the log of the channel's events and the table of the
+    // orders the engine holds, on the main thread, before `begin`.
+    // RESOURCE_EXHAUSTED without memory.
+    [[nodiscard]] Status prepare() noexcept;
 
     // Hands the worker its point handles and its system tags (D-146) once
-    // it is WRITTEN: it then builds its engine and runs, or, for a disabled
-    // channel, writes its system tags and idles until the stop. Main thread
-    // only, once.
+    // it is WRITTEN and assigned: it then builds its engine and runs, or,
+    // for a disabled channel, writes its system tags and idles until the
+    // stop. Main thread only, once.
     void begin(PointHandles handles, SystemTagHandles system) noexcept;
+
+    // Whether `assign` gave it a channel. Main thread only.
+    [[nodiscard]] bool assigned() const noexcept { return channel_ != nullptr; }
+    // The owner it writes; none for a channel without a tag.
+    [[nodiscard]] std::optional<std::uint16_t> owner() const noexcept {
+        return owner_;
+    }
 
     // Asks the thread to stop at its next transaction boundary; a read in
     // flight and a connect are given up, a write step never is, and an
@@ -105,6 +132,7 @@ public:
     [[nodiscard]] std::int64_t stall_limit_ns() const noexcept {
         return stall_limit_ns_;
     }
+    // Valid once assigned.
     [[nodiscard]] const CompiledChannel& channel() const noexcept {
         return *channel_;
     }
@@ -121,7 +149,8 @@ public:
 private:
     void run() noexcept;
     void fail(Status status) noexcept;
-    // Waits for `begin` or the stop; true when begun.
+    // Waits for `begin` or the stop, without a bound and without reading
+    // what `assign` writes; true when begun.
     bool await_begin() noexcept;
     // Builds the engine and runs it until the stop.
     void serve(TagWriter& writer) noexcept;
@@ -161,14 +190,16 @@ private:
         return link_ == nullptr ? -1 : link_->order_wake();
     }
 
-    const CompiledChannel* channel_;
-    const FrameProtocol* protocol_;
+    // Written by `assign` on the main thread before `begun_` is stored with
+    // release; read by the worker only after it loads `begun_` with acquire.
+    const CompiledChannel* channel_ = nullptr;
+    const FrameProtocol* protocol_ = nullptr;
     std::unique_ptr<Transport> transport_;
+    std::vector<DeviceCaps> caps_;
+    std::int64_t stall_limit_ns_ = 0;
     Clock* clock_;
     scada_ctx* ctx_;
     std::optional<std::uint16_t> owner_;
-    std::vector<DeviceCaps> caps_;
-    std::int64_t stall_limit_ns_;
     Fd stop_fd_;
     Fd begin_fd_;
     // Written by `begin` before `begun_` is stored with release; read by

@@ -72,19 +72,9 @@ void raise(const Fd& descriptor) noexcept {
 
 }  // namespace
 
-Worker::Worker(const CompiledChannel& channel, const FrameProtocol& protocol,
-               std::unique_ptr<Transport> transport, Clock& clock,
-               scada_ctx* ctx, std::optional<std::uint16_t> owner,
-               std::vector<DeviceCaps> caps,
-               std::int64_t stall_limit_ns) noexcept
-    : channel_(&channel),
-      protocol_(&protocol),
-      transport_(std::move(transport)),
-      clock_(&clock),
-      ctx_(ctx),
-      owner_(owner),
-      caps_(std::move(caps)),
-      stall_limit_ns_(stall_limit_ns) {}
+Worker::Worker(scada_ctx* ctx, std::optional<std::uint16_t> owner,
+               Clock& clock) noexcept
+    : clock_(&clock), ctx_(ctx), owner_(owner) {}
 
 Worker::~Worker() {
     request_stop();
@@ -97,15 +87,31 @@ void Worker::set_log(std::shared_ptr<LogQueue> queue) noexcept {
     log_queue_ = std::move(queue);
 }
 
-Status Worker::start() noexcept {
+void Worker::assign(const CompiledChannel& channel,
+                    const FrameProtocol& protocol,
+                    std::unique_ptr<Transport> transport,
+                    std::vector<DeviceCaps> caps,
+                    std::int64_t stall_limit_ns) noexcept {
+    channel_ = &channel;
+    protocol_ = &protocol;
+    transport_ = std::move(transport);
+    caps_ = std::move(caps);
+    stall_limit_ns_ = stall_limit_ns;
+}
+
+Status Worker::prepare() noexcept {
     try {
-        // Its limit's table is allocated here, before the thread runs, and
-        // the table of the orders the engine holds.
+        // Its limit's table is allocated here, before the thread uses it,
+        // and the table of the orders the engine holds.
         events_.emplace(*channel_, log_queue_);
         held_.reserve(link_ == nullptr ? 0 : link_->capacity());
     } catch (const std::bad_alloc&) {
         return {StatusCode::RESOURCE_EXHAUSTED, "no memory for a worker's log"};
     }
+    return {};
+}
+
+Status Worker::start() noexcept {
     stop_fd_ = Fd(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
     begin_fd_ = Fd(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
     if (!stop_fd_.valid() || !begin_fd_.valid()) {
@@ -200,7 +206,13 @@ bool Worker::await_begin() noexcept {
         if (begun_.load(std::memory_order_acquire)) {
             return true;
         }
-        wait_until(NEVER, begin_fd_.get());
+        // No bound: the thread is watched only once it has begun (2.6),
+        // and `wait_until` reads what `assign` may be writing.
+        std::array<pollfd, 2> entries{
+            pollfd{.fd = stop_fd_.get(), .events = POLLIN, .revents = 0},
+            pollfd{.fd = begin_fd_.get(), .events = POLLIN, .revents = 0}};
+        // An interrupted or failed wait is a wake like any other.
+        (void)::ppoll(entries.data(), entries.size(), nullptr, nullptr);
         moved();
     }
 }
