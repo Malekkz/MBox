@@ -44,11 +44,21 @@ using test_support::StoreFixture;
 namespace fs = std::filesystem;
 using std::chrono::milliseconds;
 
-// The `config_id` of version 1 and of version 2.
-const std::string ID_ONE(confstore::DIGEST_TEXT_BYTES, 'c');
-const std::string ID_TWO(confstore::DIGEST_TEXT_BYTES, 'd');
-constexpr std::uint64_t TAG_ONE = 0xccccccccccccccccULL;
-constexpr std::uint64_t TAG_TWO = 0xddddddddddddddddULL;
+// Version 2's request: another tree, so another `config_id`.
+CommitRequest request_two() {
+    CommitRequest request = sample_request(test_support::HASH_B);
+    request.tree.front().bytes = "unit_id: line-2\n";
+    request.config_id = config_id_of(request.tree);
+    return request;
+}
+
+// The value of `sys.proc.<p>.config_id` for a request's `config_id`.
+std::uint64_t tag_of(const CommitRequest& request) {
+    return config_id_tag(request.config_id).value_or(0);
+}
+
+const std::uint64_t TAG_ONE = tag_of(sample_request());
+const std::uint64_t TAG_TWO = tag_of(request_two());
 
 // A source whose reports a test sets, and changes as time passes.
 class FakeSource final : public ReportSource {
@@ -137,8 +147,7 @@ protected:
     void TearDown() override { fs::remove(boot_id_); }
 
     void commit_two(ApplyKind kind) {
-        CommitRequest request = sample_request(test_support::HASH_B);
-        request.config_id = ID_TWO;
+        CommitRequest request = request_two();
         request.kind = kind;
         ASSERT_EQ(commit_ok(request), 2U);
     }

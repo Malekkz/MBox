@@ -226,14 +226,19 @@ TEST_F(Commands, AnEarlierApplyIsFinishedFirst) {
         request.author = {0, "root"};
         request.time_ms = test_support::NOW_MS;
         request.comment = "left by a killed command";
-        request.config_id = std::string(confstore::DIGEST_TEXT_BYTES, 'e');
+        request.config_id = confcommit::config_id_of(request.tree);
         request.config_hash = std::string(confstore::DIGEST_TEXT_BYTES, 'f');
         request.expanded_format = "1";
         ASSERT_TRUE(confcommit::commit(opened.value(), held.value(), request,
                                        context().owner)
                         .ok());
     }
-    reports().report("tagd", 0xeeeeeeeeeeeeeeeeULL, confcommit::STATE_APPLIED);
+    reports().report(
+        "tagd",
+        confcommit::config_id_tag(
+            confcommit::config_id_of({{"system.yaml", "unit: {}\n"}}))
+            .value_or(0),
+        confcommit::STATE_APPLIED);
     std::ostringstream out;
     std::ostringstream err;
     EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
