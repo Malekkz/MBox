@@ -3,11 +3,19 @@
 // report, and the limits the build sets.
 
 #include "scada/conf/check_run.h"
+#include "scada/common/fd.h"
 #include "scada/conf/check_output.h"
 #include "scada/conf/diagnostic.h"
+#include "scada/conf/expanded_config.h"
 #include "scada/conf/validate.h"
+#include "scada/test/temp_directory.h"
 
+#include <fcntl.h>
 #include <gtest/gtest.h>
+
+#include <filesystem>
+#include <fstream>
+#include <optional>
 
 #include <cstdint>
 #include <map>
@@ -201,6 +209,91 @@ TEST(CheckRun, NoExpandedFilesNoCheck) {
 
 // 13.1's limits, and the one the build may change (D-203): RLIMIT_FSIZE 0
 // in every build, 512 MiB of data but in a sanitizer build.
+// The expanded files a validation in the child wrote (D-205), checked from
+// their directory (102d): each read once, as it is, in the order given.
+class ChecksFromFiles : public ::testing::Test {
+protected:
+    void SetUp() override {
+        ASSERT_TRUE(temp_.has_value());
+        std::filesystem::create_directory(temp_->path() / "expanded");
+    }
+
+    void write(const std::string& process, const std::string& text) {
+        std::ofstream(temp_->path() / "expanded" / (process + ".json"),
+                      std::ios::binary)
+            << text;
+    }
+
+    [[nodiscard]] std::filesystem::path expanded() const {
+        return temp_->path() / "expanded";
+    }
+
+    Status check(Report& report, TableRunner& runner,
+                 const std::vector<std::string>& processes) {
+        std::vector<ReceivedExpanded> files;
+        for (const std::string& process : processes) {
+            files.push_back(ReceivedExpanded{
+                .process = process, .files = {"drivers/modbus/line1.yaml"}});
+        }
+        constexpr int FLAGS = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+        const Fd dir(::open(temp_->path().c_str(), FLAGS));
+        EXPECT_TRUE(dir.valid());
+        return run_checks_from(report, dir.get(), files, runner, false);
+    }
+
+private:
+    std::optional<test::TempDirectory> temp_ =
+        test::TempDirectory::create("scada-conf-checks-from-");
+};
+
+TEST_F(ChecksFromFiles, EachFileIsCheckedAsItIs) {
+    write("io", "text of io");
+    write("drv-modbus", "text of drv-modbus");
+    TableRunner runner(
+        {{"io", ran(0)}, {"drv-modbus", ran(1, std::string(ERROR_LINE))}});
+    Report report;
+    ASSERT_TRUE(check(report, runner, {"drv-modbus", "io"}).ok());
+    EXPECT_EQ(runner.asked(), (std::vector<std::string>{"drv-modbus", "io"}));
+    EXPECT_EQ(runner.texts(),
+              (std::vector<std::string>{"text of drv-modbus", "text of io"}));
+    EXPECT_EQ(format(only(report.errors)),
+              "drivers/modbus/line1.yaml:2:9: error CF-650: no block plan");
+}
+
+// A file root cannot read is root's failure: no CF-1012, nothing for the
+// files after it, what the checks before it found kept.
+TEST_F(ChecksFromFiles, AFileThatCannotBeReadIsAnError) {
+    write("drv-modbus", "text of drv-modbus");
+    TableRunner runner(
+        {{"drv-modbus", ran(1, std::string(ERROR_LINE))}, {"io", ran(0)}});
+    Report report;
+    const Status status = check(report, runner, {"drv-modbus", "io"});
+    EXPECT_EQ(status.code(), StatusCode::IO_ERROR);
+    EXPECT_EQ(runner.asked(), std::vector<std::string>{"drv-modbus"});
+    EXPECT_EQ(report.errors.size(), 1U);
+}
+
+TEST_F(ChecksFromFiles, ALinkIsNotFollowed) {
+    write("other", "text");
+    std::filesystem::create_symlink("other.json", expanded() / "io.json");
+    TableRunner runner({{"io", ran(0)}});
+    Report report;
+    EXPECT_EQ(check(report, runner, {"io"}).code(), StatusCode::IO_ERROR);
+    EXPECT_TRUE(runner.asked().empty());
+}
+
+// One byte over 64 MiB is refused before it is read (a sparse file).
+TEST_F(ChecksFromFiles, AFileOverItsLimitIsNotRead) {
+    write("io", "");
+    std::filesystem::resize_file(expanded() / "io.json",
+                                 EXPANDED_MAX_BYTES + 1);
+    TableRunner runner({{"io", ran(0)}});
+    Report report;
+    EXPECT_EQ(check(report, runner, {"io"}).code(), StatusCode::OUT_OF_RANGE);
+    EXPECT_TRUE(runner.asked().empty());
+}
+
 TEST(CheckRun, TheLimitsOfTheBuild) {
     const CheckLimits limits = check_limits();
     EXPECT_EQ(limits.cpu_seconds, 10U);

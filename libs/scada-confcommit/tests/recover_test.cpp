@@ -129,6 +129,25 @@ TEST_F(RecoverTest, LeftoversAreRemoved) {
     EXPECT_FALSE(fs::exists(root() / "apply.json.tmp"));
 }
 
+// A `staging.tmp` that `scadactl config stage` left (13.2, 0.15: the new
+// tree before the exchange or the old one after it) is removed with what it
+// holds, and `staging/` is kept, also when nothing was committed yet.
+TEST_F(RecoverTest, ALeftStagingTmpIsRemovedAndStagingKept) {
+    const fs::path left = root() / "staging.tmp";
+    fs::create_directories(left / "drivers" / "modbus");
+    std::ofstream(left / "system.yaml") << "x";
+    std::ofstream(left / "drivers" / "modbus" / "line1.yaml") << "x";
+    fs::create_directory(root() / "staging");
+    std::ofstream(root() / "staging" / "system.yaml") << "kept";
+    const Result<RecoveryReport> report = run();
+    ASSERT_TRUE(report.ok()) << report.status().message();
+    EXPECT_EQ(report.value().removed_entries,
+              std::vector<std::string>{"staging.tmp"});
+    EXPECT_FALSE(fs::exists(left));
+    EXPECT_EQ(test_support::file_text(root() / "staging" / "system.yaml"),
+              "kept");
+}
+
 // What checks that died left in `check/` (13.1) is removed after a boot, a
 // link as a name, never followed, and a directory with what it holds;
 // before anything was ever committed too.

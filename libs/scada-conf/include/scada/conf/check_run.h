@@ -11,6 +11,7 @@
 #include "scada/common/status.h"
 #include "scada/conf/check_output.h"
 #include "scada/conf/validate.h"
+#include "scada/conf/validation_child.h"
 #include "scada/confchild/check_user.h"
 #include "scada/confchild/child.h"
 
@@ -18,6 +19,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -81,6 +83,18 @@ public:
 // Every protocol is checked, whatever another gave. Does nothing for a
 // validation without expanded files (one that did not pass stage 6).
 void run_checks(Validation& validation, CheckRunner& runner, bool offline);
+
+// As `run_checks`, for the expanded files a validation in the child wrote
+// below the directory `dir` (D-205: `expanded/<process>.json`, in the order
+// of `files`, whose `files` tables give the places a check may name): each
+// is read once, opened O_NOFOLLOW, a regular
+// file of at most EXPANDED_MAX_BYTES, one at a time, and checked as its
+// CheckRequest::text, so at most one is held. Root's own failure to read
+// one is an error (IO_ERROR, OUT_OF_RANGE past the bound) and adds nothing
+// for the files after it; the diagnostics of the checks before it stay.
+[[nodiscard]] Status run_checks_from(Report& report, int dir,
+                                     std::span<const ReceivedExpanded> files,
+                                     CheckRunner& runner, bool offline);
 
 // The limits of a check child (13.1): RLIMIT_DATA 512 MiB in a build
 // without a sanitizer and none in a sanitizer build, a build setting not

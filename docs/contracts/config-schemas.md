@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.14 |
+| Contract version | 0.15 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -1941,7 +1941,7 @@ runtime diagnostics only.
 
 | Code | Rule | Message |
 | --- | --- | --- |
-| CF-101 | A file at a path section 1 does not list, a reserved file, a file that is not a regular file or directory, or a path outside the path grammar | `{path} is not a file of the configuration tree` |
+| CF-101 | A file at a path section 1 does not list, a reserved file, a file that is not a regular file or directory, or a path outside the path grammar; also, only when `scadactl config stage` reads a tree (13.2), a regular file with more than one link | `{path} is not a file of the configuration tree`; for the second, `{path} has more than one link` |
 | CF-102 | A file name does not match its name key | `{path}: the file name must be {expected}.yaml` |
 | CF-103 | `system.yaml` missing | `system.yaml is missing` |
 | CF-110 | Outside the YAML subset | `{construct} is not allowed in configuration files` |
@@ -2490,7 +2490,7 @@ oneshots, run as root at boot, do what this section gives `scada-conf` at
 its start, split by whether a service must run for it:
 
 - `scada-conf --recover`, ordered before every service: the store only. It
-  removes `.tmp` and `.del` entries, records `not applied` (13.4),
+  removes `.tmp` and `.del` entries (`staging.tmp/` among them, 13.2), records `not applied` (13.4),
   completes a switch back left `reverting` (13.5), makes the automatic
   commits (first start, a changed uid, a changed expanded format; 13.2,
   13.3), and so leaves `active` naming a whole version before `scada-tagd`
@@ -2784,6 +2784,7 @@ scada-drv-<protocol> --check <expanded-file>      (and scada-io --check)
   history, history.1                the record of commits, appended only (below)
   lock                              held by the one `scadactl config` or `scada-conf` oneshot that runs
   staging/                          the staged tree being edited (reference 12.4)
+  staging.tmp/                      a new staged tree while `stage` writes it, then the old one (below)
   check/                            the files of stage 7's checks while they run (13.1)
 ```
 
@@ -2856,19 +2857,32 @@ scada-drv-<protocol> --check <expanded-file>      (and scada-io --check)
   4 MiB, `history` is renamed over `history.1` (dropping the older
   `history.1`), the directory is `fsync`ed, and a new `history` begins. An
   entry is never edited; rotation drops the oldest file past the bound.
-- `staging/` is written file by file with the rule of commit step 1 (write,
-  `fsync`, close, then the directory), so a power cut loses at most the
-  file being saved; a staged edit is not a version until it is committed.
+- `staging/` is replaced whole by each `scadactl config stage`, never edited
+  in place: the new tree is written into `staging.tmp/` with the rule of
+  commit step 1 (each file written, `fsync`ed and closed, then each
+  directory `fsync`ed, deepest first), with its final owner and modes
+  (below) before a byte is written; then `staging.tmp` and `staging` swap
+  names in one step (`renameat2` with `RENAME_EXCHANGE`; a plain rename
+  when nothing was staged yet), the store's root is `fsync`ed, and the old
+  tree, now `staging.tmp/`, is removed. So a power cut leaves the old or the
+  new staged tree under `staging/`, whole, never none and never a mix.
+  `stage` and `scada-conf --recover`, and every command that runs recovery
+  under the lock, remove a `staging.tmp/` they find. The store's file
+  system must support `RENAME_EXCHANGE` (D-207); `stage` refuses where it
+  does not. A staged edit is not a version until it is committed.
   `staging/` lies inside the set-group-id store, where a new entry would
   get group `scada`, which the dropped validation child (13.1) cannot
   read. So `staging/` and every directory under it are mode 2750, owner
   root, group `scada-check`, set with `chown`, and every file in it is
-  `fchown`ed to group `scada-check`, mode 0640, before it is written. `scadactl config stage` runs as root and reads the
+  `fchown`ed to group `scada-check`, mode 0640, before it is written; so are
+  `staging.tmp/` and what it holds. `scadactl config stage` runs as root and reads the
   operator's tree with the rules of stage 1: it opens each entry with
   `O_NOFOLLOW` and refuses a symbolic link, a regular file with more than
-  one link (`st_nlink` above 1, a hard link), and any file that is not a
-  regular file or a directory, before it copies a byte, so that no link in
-  a tree can make root copy a file the operator could not read.
+  one link (`st_nlink` above 1, a hard link: CF-101 `{path} has more than
+  one link`), and any file that is not a regular file or a directory,
+  before it copies a byte, so that no link in a tree can make root copy a
+  file the operator could not read. Any error of stage 1 refuses the whole
+  tree, and nothing is copied.
 - **A changed uid.** A reinstall can change a uid without a commit. At its
   start, `scada-conf` builds the tag set of the active tree again; if its
   `config_hash` differs from the stored one, it commits a new version whose
@@ -2895,7 +2909,7 @@ the host lock of 13.1.
 Ownership and modes: everything under `/var/lib/scada/conf/` belongs to
 root, group `scada`; directories `2750`, files `0640`; the group never
 writes. Two entries differ: `lock` is root's alone (`0600`), and
-`staging/` and what it holds have group `scada-check` (above), and so
+`staging/`, `staging.tmp/` and what they hold have group `scada-check` (above), and so
 does `check/`, whose files are root's, mode 0400, each only while its
 check runs (13.1). The package creates the root of the store with the tmpfiles line
 `d /var/lib/scada/conf 2750 root scada -`. Nothing is readable by other
@@ -3690,6 +3704,7 @@ the reference finds it.
 | 0.11 | 2026-11-30 | Approved by the product owner on #102 (2026-11-30): the expanded file carries what the driver framework needs, resolved, so that a driver defaults none of it (13.3): each output's area authority for check 6, in a table `authority` beside the outputs (7.1); the sources of the process's command queues, `sources`, in the order 12.3 now fixes; and `process_settings` as 0.10 gave it, with its ranges and `io_priority` for `io` only. All three are required parts of format 1. The file is self-contained for enumerations: the tables of `enums.yaml` that its points name stand once in a root section `enums`, and the loader refuses a name found neither there nor in the device's `enums`. CF-641 to CF-649 and CW-641 to CW-649 reserved for the shared driver framework, a second line behind validation (10.6). Test 21 extended. **Migration:** no tree changes: no key, default, code of validation or `config_hash` changes. Expanded file: `authority` and `sources` join format 1 as required parts beside `process_settings`, and the root map may have `enums` after `outputs`, so `format_version` stays 1. This holds because no driver reads the expanded file before 0.11: the writer and loader merged with #222 lack all three and are used by tests only, and slice 102c-1 of #102 adds them to both before #104 and #107 read the file; from then on, a reader refuses a format-1 file without them. No unit has a committed version yet (#102 builds the store), so no stored file is rewritten. |
 | 0.12 | 2026-11-30 | The output of a protocol's check mode (13.1) is a line form of tab-separated fields with notes, a final `more` line, escapes for C0, DEL and C1 control characters, and every error before every warning; its file must be one of the expanded file's `files` table; exit 2 covers an expanded file that does not load. This replaces the reference to the format of `scadactl config validate --json`. The check child and the validation child get `RLIMIT_NPROC` 1, and the children run one at a time on the host, under an exclusive `flock` on `/run/scada/check.lock` with a wait of 60 s, after which a child is not started and CF-1012 says "another check is running". The validation child ends before the check children start. The check's codes are named: CF/CW-650 to 699 of the protocol's annex and 641 to 649 of the framework. The expanded file reaches the check as descriptor 3 on a file of mode 0400. `/run/scada` is made at boot by tmpfiles and, if missing, by `scada-conf` as root; a test build takes a lock of its own, and a release `scada-conf` run by a caller that is not root refuses once, before any check. `check/` is mode 2750, root, group `scada-check`, with a file of its own per check (`<process>.<boot id>.<pid>.<n>.json`), removed however the check ends; under the host lock the files of runs that are gone are removed before each check, and `scada-conf --recover` empties `check/` at boot. A CF-1012 for a check that started points to its standard error in the log. The trace of a check mode's system calls in test 22 belongs to the driver's check mode. No program built with a sanitizer runs as a check child; the sanitizer builds test stage 7 with a checker built without one. CF-1012 and CW-1013 stand at `system.yaml` 1:1. Agreed with #104 (the check mode, slice 8a-4) and ruled by the lead on #102, slice 102c-4 (D-203). **Migration:** no tree, key, default, code or file format changes. No check mode wrote output before 0.12: the first is #104's, which follows this text. `check/` and `/run/scada/check.lock` are new; no unit has either before #102. |
 | 0.13 | 2026-12-01 | At most 16 health rules may apply to one point (1.3, 4.9; new code CF-617), ruled by the product owner on 2026-12-01: without it, a valid tree could make a driver's compile of its health rules need about 200 GB (65,536 rules over 65,536 points, #104's figures). 4.9 states what counts toward the 16: every point a rule's `applies_to` names, write-only points and the health point included, each once per rule; CF-617 stands once per device at the `applies_to` of the rule that is one too many, for the first point by name it takes past 16. From the systems re-check of #240 (13.1, D-203): an existing `/run/scada` must be root's with no group or other write, or `scada-conf` refuses before any check; a test build's lock is in `$XDG_RUNTIME_DIR` or a 0700 directory of the caller's, not a name in the temporary directory another user could make first; `check/` and the host lock are in one mount namespace. **Migration:** a tree in which more than 16 health rules apply to one point is refused from 0.13 on (CF-617); none is deployed, as no unit has a version store before #102. Validation now resolves every health rule's `applies_to` in full, under its work bound of 1,000,000,000 units (an implementation bound, D-120, D-204); 0.12 charged nothing for patterns over points the health point serves. A pattern is compared only with the points its literal prefix (the text before its first `*` or `?`) selects. So a tree that 0.12 accepted is refused from 0.13 on with CF-113 when its patterns, distinct within a device, whose literal prefix selects many of the device's points need more than that bound. A pattern starting with `*` or `?` selects them all, as does `ps1_*_alarm` on a device whose points all start with `ps1_`. That is roughly 400 such patterns on a device of 65,536 points (375 on the 65,535 points of D-204's test). The product owner chose this on 2026-12-01 (#102). That CF-113 reads `the pattern matching of health rules exceeds its limit of {limit} units`, where 0.12 read `the pattern matching of health rules' poll groups exceeds its limit of {limit} units`. No other key, default, code or file format changes. |
+| 0.15 | 2026-12-0x | `staging/` is replaced whole through a new store entry, `staging.tmp/` (13.2): the new tree is written there with its final owner and modes, exchanged with `staging` in one step (`renameat2` `RENAME_EXCHANGE`), the store's root `fsync`ed, and the old tree removed, so a power cut leaves the old or the new staged tree, never none; `stage`, `scada-conf --recover` and every command's recovery remove a `staging.tmp/` they find (13, 13.2). Any error of stage 1 refuses the whole tree before a byte is copied, and a hard link is CF-101 with its own message, `{path} has more than one link`, only when staging (10, 13.2). Ruled by the lead on #102 (slice 102d, 2026-12-02) and approved by the product owner on 2026-12-0x (D-207). **Migration:** no tree, key, default, code or file format changes; validation never sees the new message. Store layout: `staging.tmp/` is a new name beside `staging/`; no unit has a version store yet (#102 builds the first), and a store from before 0.15 holds no such entry, so nothing on disk moves. A store on a file system without `RENAME_EXCHANGE` cannot be staged from 0.15 on (D-207 lists the supported ones). |
 | 0.14 | 2026-12-01 | A second message form of CF-1012 (10, 13.1), `validation could not run: {reason}` at `system.yaml` 1:1, for a validation child that crashed, exceeded its limits or could not run, or whose output the parent refused; approved by the product owner on 2026-12-01 (#102, D-205). **Migration:** none. No tree, key, default, code or file format changes; only a report that 0.13 had no words for now has them. |
 ## Annex A. The Modbus protocol schema
 

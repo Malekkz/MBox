@@ -1,8 +1,10 @@
 # scadactl
 
-The local command-line tool (reference section 11.5). In phase 1 it reads
-the shared-memory tag database directly, read-only: `status`, `tag list`,
-`tag get` and `tag watch`. It has no command that writes. It is the seed of
+The local command-line tool (reference section 11.5). It reads the
+shared-memory tag database directly, read-only: `status`, `tag list`, `tag
+get` and `tag watch`, which never write. Since #102 it also has the config
+commands, `config stage` and `config validate` (root only; below). It is the
+seed of
 emergency direct mode (reference 11.6), which phase 10 completes; the API
 mode of section 11.5 comes with phase 4.
 
@@ -82,10 +84,27 @@ that is no valid change is skipped; a ring that cannot be read at all
 (its capacity is not that of the owner table) ends the watch with exit
 code 1.
 
+## The config commands
+
+`scadactl config stage <dir>` copies an operator's tree into the
+configuration store's `staging/`, replacing what was staged; any entry stage
+1 refuses (a link, a hard link, anything that is not a regular file or a
+directory, a tree over its limits) refuses the whole tree with nothing
+copied. `scadactl config validate` validates `staging/` in the validation
+child and runs each protocol's check on the result, writing nothing in the
+store. Both are `libscada-confctl`'s (configuration schemas 13, decision
+D-207); `scadactl --help` gives the longest each can hold the store's locks,
+computed from the limits of the build. `config commit` comes with the second
+part of slice 102d.
+
 ## Who may run it
 
-A member of the group `scada`, or root. Anyone else gets `no permission to
-read the tag database`.
+For the tag database commands: a member of the group `scada`, or root.
+Anyone else gets `no permission to read the tag database`.
+
+For the config commands: root only, never set-user-id (check C-1 of D-207);
+anyone else gets exit 2 before anything is opened. Nothing is taken from the
+environment, so under sudo the author of a change is root.
 
 Membership of `scada` means unaudited read access to every tag: these reads
 are recorded nowhere. It also allows creating files in the generation
@@ -101,10 +120,13 @@ scadactl tag list 'plant.*'
 scadactl tag get plant.pump1.speed
 scadactl --json tag watch 'plant.pump1.*'
 scadactl --base-dir /tmp/db --tagd-uid 1000 status   # a database of a test
+sudo scadactl config stage /home/op/tree
+sudo scadactl config validate
 ```
 
-Exit codes: 0 success, 1 error (no database, no such tag, no access), 2
-wrong arguments.
+Exit codes: 0 success, 1 error (no database, no such tag, no access; for
+the config commands, a refused tree or a failure), 2 wrong arguments (and,
+for the config commands, a caller that is not root).
 
 ## Structure
 
@@ -118,7 +140,7 @@ wrong arguments.
 | `view.h` | What is shown, as plain rows, and both output forms |
 | `database.h` | The observer context: find, read, status, observe again |
 | `watch.h` | `tag watch` |
-| `scadactl.h` | `run`: the whole command |
+| `scadactl.h` | `run`: the whole command; the config commands go to `libscada-confctl` |
 
 ## How to test it
 

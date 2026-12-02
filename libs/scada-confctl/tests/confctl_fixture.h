@@ -1,0 +1,109 @@
+#ifndef SCADA_CONFCTL_TESTS_CONFCTL_FIXTURE_H
+#define SCADA_CONFCTL_TESTS_CONFCTL_FIXTURE_H
+
+// Shared by the tests of the config commands: a store and an operator's tree
+// in a temporary directory, and a context that names them, as root by its
+// credentials (C-1 is tested on its own), owned by the test's own user.
+
+#include "scada/conf/tree.h"
+#include "scada/confcommit/file_ops.h"
+#include "scada/confcommit/writer.h"
+#include "scada/confctl/context.h"
+#include "scada/test/temp_directory.h"
+
+#include <gtest/gtest.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <optional>
+#include <string>
+#include <utility>
+
+namespace scada::confctl::test_support {
+
+namespace fs = std::filesystem;
+
+inline constexpr std::int64_t NOW_MS = 1'764'633'600'000;
+
+// The files of a tree below `root`, by path, with their bytes.
+inline std::map<std::string, std::string> tree_at(const fs::path& root) {
+    std::map<std::string, std::string> files;
+    if (!fs::exists(root)) {
+        return files;
+    }
+    for (const fs::directory_entry& entry :
+         fs::recursive_directory_iterator(root)) {
+        if (entry.is_regular_file()) {
+            std::ifstream in(entry.path(), std::ios::binary);
+            std::string text((std::istreambuf_iterator<char>(in)),
+                             std::istreambuf_iterator<char>());
+            files.emplace(fs::relative(entry.path(), root).string(),
+                          std::move(text));
+        }
+    }
+    return files;
+}
+
+class ConfctlFixture : public ::testing::Test {
+protected:
+    void SetUp() override {
+        ASSERT_TRUE(temp_.has_value());
+        fs::create_directory(store());
+        fs::create_directory(source());
+        context_.credentials =
+            Credentials{.real_uid = 0, .effective_uid = 0, .secure = false};
+        context_.store_root = store();
+        context_.validation_executable = temp_->path() / "nowhere";
+        context_.driver_dir = temp_->path() / "no-drivers";
+        context_.host_lock = (temp_->path() / "host.lock").string();
+        context_.store_lock_wait = std::chrono::milliseconds(0);
+        context_.host_lock_wait = std::chrono::milliseconds(0);
+        context_.owner =
+            confcommit::StoreOwner{.uid = ::geteuid(), .gid = ::getegid()};
+        context_.staging_group = ::getegid();
+        context_.temporary_parent = temp_->path();
+        context_.allow_test_build = true;
+        context_.now_ms = [] { return NOW_MS; };
+    }
+
+    [[nodiscard]] fs::path store() const { return temp_->path() / "store"; }
+    [[nodiscard]] fs::path source() const { return temp_->path() / "tree"; }
+    [[nodiscard]] fs::path staging() const { return store() / "staging"; }
+    [[nodiscard]] Context& context() { return context_; }
+
+    // Writes `files` as the operator's tree, replacing what was there.
+    void write_source(const std::map<std::string, std::string>& files) {
+        fs::remove_all(source());
+        fs::create_directory(source());
+        for (const auto& [path, text] : files) {
+            const fs::path full = source() / path;
+            fs::create_directories(full.parent_path());
+            std::ofstream(full, std::ios::binary) << text;
+        }
+    }
+
+private:
+    std::optional<test::TempDirectory> temp_ =
+        test::TempDirectory::create("scada-confctl-");
+    Context context_;
+};
+
+// A small tree that passes stage 1.
+inline std::map<std::string, std::string> tree_a() {
+    return {{"system.yaml", "unit: { id: site-0042, name: A }\n"},
+            {"areas.yaml", "areas:\n  ps1: { description: Station }\n"},
+            {"drivers/modbus/line1.yaml", "channel: a\n"}};
+}
+
+inline std::map<std::string, std::string> tree_b() {
+    return {{"system.yaml", "unit: { id: site-0042, name: B }\n"},
+            {"tags/site.yaml", "tags: []\n"}};
+}
+
+}  // namespace scada::confctl::test_support
+
+#endif  // SCADA_CONFCTL_TESTS_CONFCTL_FIXTURE_H

@@ -1,5 +1,6 @@
 #include "scada/ctl/scadactl.h"
 
+#include "scada/confctl/commands.h"
 #include "scada/ctl/arguments.h"
 #include "scada/ctl/database.h"
 #include "scada/ctl/view.h"
@@ -159,7 +160,22 @@ int run(std::span<const std::string_view> args, std::ostream& out,
         return EXIT_USAGE;
     }
     if (parsed->command == Command::HELP) {
-        return write_out(out, err, USAGE) ? EXIT_OK : EXIT_ERROR;
+        const std::string text =
+            std::string(USAGE) + "\n" + confctl::config_help();
+        return write_out(out, err, text) ? EXIT_OK : EXIT_ERROR;
+    }
+    if (parsed->command == Command::CONFIG_STAGE ||
+        parsed->command == Command::CONFIG_VALIDATE) {
+        // libscada-confctl refuses a caller that is not root before it
+        // opens anything (C-1, D-207).
+        return confctl::run_config_on_unit(
+            confctl::ConfigRequest{
+                .command = parsed->command == Command::CONFIG_STAGE
+                               ? confctl::ConfigCommand::STAGE
+                               : confctl::ConfigCommand::VALIDATE,
+                .source = parsed->config_source,
+                .json = parsed->json},
+            out, err);
     }
     const std::unique_ptr<Database> database = Database::open(*parsed, detail);
     if (database == nullptr) {
@@ -176,6 +192,8 @@ int run(std::span<const std::string_view> args, std::ostream& out,
         case Command::TAG_WATCH:
             return watch(*database, *parsed, out, err);
         case Command::HELP:
+        case Command::CONFIG_STAGE:
+        case Command::CONFIG_VALIDATE:
             break;
     }
     return EXIT_OK;

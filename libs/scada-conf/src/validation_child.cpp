@@ -771,18 +771,20 @@ private:
 }  // namespace
 
 Result<ChildValidation> validate_only_in_child(
-    const ChildValidationSetup& setup, const std::filesystem::path& parent) {
+    const ChildValidationSetup& setup, const std::filesystem::path& parent,
+    const ValidatedFiles& with_files) {
     return validate_only_in_child_with(
         setup, parent,
         [](const confchild::ChildSpec& spec,
            const confchild::ChildTarget& target) {
             return confchild::run_child(spec, target);
-        });
+        },
+        with_files);
 }
 
 Result<ChildValidation> validate_only_in_child_with(
     const ChildValidationSetup& setup, const std::filesystem::path& parent,
-    const ChildRunner& run) {
+    const ChildRunner& run, const ValidatedFiles& with_files) {
     std::string made = (parent / "scada-validate-XXXXXX").string();
     if (::mkdtemp(made.data()) == nullptr) {
         return Status(StatusCode::IO_ERROR,
@@ -800,7 +802,14 @@ Result<ChildValidation> validate_only_in_child_with(
     }
     ChildValidationSetup own = setup;
     own.out_dir = dir.get();
-    return validate_in_child_with(own, run);
+    Result<ChildValidation> result = validate_in_child_with(own, run);
+    if (result.ok() && result.value().accepted && with_files) {
+        if (const Status status = with_files(dir.get(), result.value());
+            !status.ok()) {
+            return status;
+        }
+    }
+    return result;
 }
 
 Result<ChildValidation> validate_in_child_with(

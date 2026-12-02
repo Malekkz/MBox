@@ -1,0 +1,33 @@
+scada_add_test(scada-confctl-unit-test
+  KIND unit
+  SOURCES
+    caller_test.cpp
+    commands_test.cpp
+    stage_test.cpp
+  DEPENDS scada::confctl scada::test-support)
+# commit_fixture.h: the file operations that stop as a power cut would.
+target_include_directories(scada-confctl-unit-test
+  PRIVATE "${PROJECT_SOURCE_DIR}/libs/scada-confcommit/tests")
+
+# `config validate` with real children: scada-conf's validation child and
+# the test checker as each driver (13.1). Not in a sanitizer build, where
+# the children's code runs in-process (D-205). As root it drops to nobody,
+# so it shares the check user's lock.
+if(SCADA_SANITIZER STREQUAL "")
+  scada_add_test(scada-confctl-validate-test
+    KIND integration
+    SOURCES validate_process_test.cpp
+    DEPENDS scada::confctl scada::test-support
+    ENVIRONMENT
+      "SCADA_CONF_EXECUTABLE=$<TARGET_FILE:scada-conf>"
+      "SCADA_CONF_TEST_CHECKER=$<TARGET_FILE:scada-conf-test-checker>")
+  # The shared trees of libscada-conf's tests, and tag_set_builder.h they
+  # reach.
+  target_include_directories(scada-confctl-validate-test PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/scada-conf/tests"
+    "${PROJECT_SOURCE_DIR}/libs/scada-conf/src")
+  add_dependencies(scada-confctl-validate-test scada-conf
+    scada-conf-test-checker)
+  set_tests_properties(scada-confctl-validate-test
+    PROPERTIES RESOURCE_LOCK scada-check-user)
+endif()

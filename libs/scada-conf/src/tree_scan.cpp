@@ -361,6 +361,13 @@ private:
                                                 .path = std::move(path)});
             return {};
         }
+        if (limits_.refuse_hard_links && after.st_nlink > 1) {
+            std::string message = path;
+            message += " has more than one link";
+            diagnostics_->error(CF_NOT_A_TREE_FILE, at(std::move(path)),
+                                std::move(message));
+            return {};
+        }
         if (!keep_content_) {
             return count_file_bytes(opened, after, std::move(path),
                                     path_class->type);

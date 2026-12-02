@@ -1,0 +1,338 @@
+#include "scada/confctl/commands.h"
+
+#include "scada/common/fd.h"
+#include "scada/common/result.h"
+#include "scada/common/status.h"
+#include "scada/conf/check_run.h"
+#include "scada/conf/diagnostic.h"
+#include "scada/conf/validation_child.h"
+#include "scada/confchild/child.h"
+#include "scada/confcommit/writer.h"
+#include "scada/confctl/caller.h"
+#include "scada/confctl/context.h"
+#include "scada/confctl/flows.h"
+#include "scada/confstore/lock.h"
+#include "scada/confstore/store.h"
+
+#include <fcntl.h>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <ostream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace scada::confctl {
+
+namespace {
+
+std::string_view command_name(ConfigCommand command) noexcept {
+    switch (command) {
+        case ConfigCommand::STAGE:
+            return "scadactl config stage";
+        case ConfigCommand::VALIDATE:
+            return "scadactl config validate";
+    }
+    return "scadactl config";
+}
+
+void append_json_string(std::string& out, std::string_view text) {
+    out.push_back('"');
+    for (const char character : text) {
+        const auto byte = static_cast<unsigned char>(character);
+        if (character == '"' || character == '\\') {
+            out.push_back('\\');
+            out.push_back(character);
+        } else if (byte < 0x20U) {
+            constexpr std::size_t ESCAPE = 7;  // \u00xx and the NUL
+            char escaped[ESCAPE] = {};
+            static_cast<void>(std::snprintf(escaped, ESCAPE, "\\u%04x", byte));
+            out.append(escaped);
+        } else {
+            out.push_back(character);
+        }
+    }
+    out.push_back('"');
+}
+
+void append_diagnostics(std::string& out,
+                        const std::vector<conf::Diagnostic>& list) {
+    out.push_back('[');
+    bool first = true;
+    for (const conf::Diagnostic& diagnostic : list) {
+        if (!first) {
+            out.push_back(',');
+        }
+        first = false;
+        append_json_string(out, conf::format(diagnostic));
+    }
+    out.push_back(']');
+}
+
+// The report as 1.4 lists it: errors, then warnings, then how many were
+// found past the ones listed.
+std::string report_lines(const conf::Report& report) {
+    std::string out;
+    for (const conf::Diagnostic& diagnostic : report.errors) {
+        out += conf::format(diagnostic) + "\n";
+    }
+    for (const conf::Diagnostic& diagnostic : report.warnings) {
+        out += conf::format(diagnostic) + "\n";
+    }
+    const std::size_t more_errors = report.error_count - report.errors.size();
+    const std::size_t more_warnings =
+        report.warning_count - report.warnings.size();
+    if (more_errors != 0 || more_warnings != 0) {
+        out += "... and " + std::to_string(more_errors) + " errors and " +
+               std::to_string(more_warnings) + " warnings more\n";
+    }
+    return out;
+}
+
+std::string report_json(std::string_view command, bool accepted,
+                        const conf::Report& report,
+                        const std::string& config_id) {
+    std::string out = "{\"command\":";
+    append_json_string(out, command);
+    out += ",\"accepted\":";
+    out += accepted ? "true" : "false";
+    if (!config_id.empty()) {
+        out += ",\"config_id\":";
+        append_json_string(out, config_id);
+    }
+    out += ",\"error_count\":" + std::to_string(report.error_count);
+    out += ",\"warning_count\":" + std::to_string(report.warning_count);
+    out += ",\"errors\":";
+    append_diagnostics(out, report.errors);
+    out += ",\"warnings\":";
+    append_diagnostics(out, report.warnings);
+    out += "}\n";
+    return out;
+}
+
+int write(std::ostream& out, std::ostream& err, const std::string& text,
+          int code) {
+    out << text << std::flush;
+    if (!out) {
+        err << "scadactl: writing the output failed\n";
+        return EXIT_FAILED;
+    }
+    return code;
+}
+
+int print_stage(const ConfigRequest& request, const StageOutcome& outcome,
+                std::ostream& out, std::ostream& err) {
+    const int code = outcome.staged ? EXIT_OK : EXIT_FAILED;
+    if (request.json) {
+        return write(out, err,
+                     report_json("stage", outcome.staged, outcome.report, {}),
+                     code);
+    }
+    std::string text = report_lines(outcome.report);
+    if (outcome.staged) {
+        text += "staged " + std::to_string(outcome.files) + " files (" +
+                std::to_string(outcome.bytes) + " bytes)\n";
+    } else {
+        text += "not staged: " + std::to_string(outcome.report.error_count) +
+                " errors; staging/ is unchanged\n";
+    }
+    return write(out, err, text, code);
+}
+
+int print_validate(const ConfigRequest& request, const ValidateOutcome& outcome,
+                   std::ostream& out, std::ostream& err) {
+    const int code = outcome.accepted ? EXIT_OK : EXIT_FAILED;
+    if (!outcome.child_errors.empty()) {
+        err << "scadactl: the validation child wrote:\n"
+            << outcome.child_errors << "\n";
+    }
+    if (!outcome.check_errors.empty()) {
+        err << "scadactl: the last check wrote:\n"
+            << outcome.check_errors << "\n";
+    }
+    if (request.json) {
+        return write(out, err,
+                     report_json("validate", outcome.accepted, outcome.report,
+                                 outcome.config_id),
+                     code);
+    }
+    std::string text = report_lines(outcome.report);
+    text +=
+        outcome.accepted
+            ? "accepted: config_id " + outcome.config_id + ", " +
+                  std::to_string(outcome.report.warning_count) + " warnings\n"
+            : "refused: " + std::to_string(outcome.report.error_count) +
+                  " errors, " + std::to_string(outcome.report.warning_count) +
+                  " warnings\n";
+    return write(out, err, text, code);
+}
+
+// The store lock, or a message naming its holder past the wait.
+Result<confstore::StoreLock> lock_store(const Context& context,
+                                        const confstore::Store& store,
+                                        ConfigCommand command,
+                                        std::ostream& err) {
+    Result<confstore::StoreLock> lock = confstore::StoreLock::acquire(
+        store, command_name(command), context.store_lock_wait);
+    if (!lock.ok() && lock.status().code() == StatusCode::TIMEOUT) {
+        const Result<confstore::LockHolder> holder =
+            confstore::read_lock_holder(store);
+        err << "scadactl: the configuration store is in use";
+        if (holder.ok()) {
+            err << " by " << holder.value().command << " (pid "
+                << holder.value().pid << ")";
+        }
+        err << "\n";
+    }
+    return lock;
+}
+
+int fail(std::ostream& err, const Status& status, int code = EXIT_FAILED) {
+    err << "scadactl: " << status.message() << "\n";
+    return code;
+}
+
+Fd open_source(const std::string& path) {
+    constexpr int FLAGS = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    return Fd(::open(path.c_str(), FLAGS));
+}
+
+}  // namespace
+
+int run_config(const ConfigRequest& request, const Context& context,
+               std::ostream& out, std::ostream& err) {
+    // C-1 first: nothing is opened for a caller that is not root.
+    if (const Status status = require_root(context.credentials); !status.ok()) {
+        return fail(err, status, EXIT_REFUSED);
+    }
+    Fd source;
+    if (request.command == ConfigCommand::STAGE) {
+        source = open_source(request.source);
+        if (!source.valid()) {
+            err << "scadactl: " << request.source
+                << " cannot be opened as a directory (a link is not "
+                   "followed)\n";
+            return EXIT_FAILED;
+        }
+    }
+    const Result<confstore::Store> store =
+        confstore::Store::open(context.store_root.string());
+    if (!store.ok()) {
+        return fail(err, store.status());
+    }
+    const Result<confstore::StoreLock> lock =
+        lock_store(context, store.value(), request.command, err);
+    if (!lock.ok()) {
+        return lock.status().code() == StatusCode::TIMEOUT
+                   ? EXIT_FAILED
+                   : fail(err, lock.status());
+    }
+    // What an earlier command or a power cut left is finished first (13.4).
+    const Result<confcommit::RecoveryReport> recovered = confcommit::recover(
+        store.value(), lock.value(), context.now_ms(), context.owner,
+        /*after_boot=*/false, *context.ops);
+    if (!recovered.ok()) {
+        return fail(err, recovered.status());
+    }
+    switch (request.command) {
+        case ConfigCommand::STAGE: {
+            const Result<StageOutcome> staged =
+                stage_tree(context, store.value(), lock.value(), source.get());
+            if (!staged.ok()) {
+                return fail(err, staged.status());
+            }
+            return print_stage(request, staged.value(), out, err);
+        }
+        case ConfigCommand::VALIDATE: {
+            const Result<ValidateOutcome> validated =
+                validate_staged(context, store.value(), lock.value());
+            if (!validated.ok()) {
+                return fail(err, validated.status());
+            }
+            return print_validate(request, validated.value(), out, err);
+        }
+    }
+    return EXIT_FAILED;
+}
+
+int run_config_on_unit(const ConfigRequest& request, std::ostream& out,
+                       std::ostream& err) {
+    // C-1 on the process's own credentials before anything else is read.
+    if (const Status status = require_root(process_credentials());
+        !status.ok()) {
+        return fail(err, status, EXIT_REFUSED);
+    }
+    UnitContext unit;
+    if (const Status status = unit.load(); !status.ok()) {
+        return fail(err, status);
+    }
+    return run_config(request, unit.context(), out, err);
+}
+
+LockTimes lock_times() {
+    LockTimes times;
+    times.store_lock_wait = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            confstore::DEFAULT_LOCK_WAIT)
+            .count());
+    times.validation_child_wall = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            conf::validation_child_limits().wall)
+            .count());
+    std::uint64_t checked = 0;
+    for (const std::string& process : conf::unit_processes()) {
+        if (process == "io" || process.starts_with("drv-")) {
+            ++checked;
+        }
+    }
+    times.checks = checked * conf::check_limits().wall_seconds;
+    times.validate_total =
+        times.store_lock_wait + times.validation_child_wall + times.checks;
+    return times;
+}
+
+std::string config_help() {
+    const LockTimes times = lock_times();
+    const auto seconds = [](std::uint64_t value) {
+        return std::to_string(value) + " s";
+    };
+    return "Configuration commands (root only):\n"
+           "  config stage <dir>   Copies the tree below <dir> into the\n"
+           "                       store's staging/, replacing what was\n"
+           "                       staged. Nothing is copied if any entry is\n"
+           "                       refused: a symbolic link, a file with\n"
+           "                       more than one link, anything that is not\n"
+           "                       a regular file or a directory, or a tree\n"
+           "                       over its limits.\n"
+           "  config validate      Validates staging/ in the validation\n"
+           "                       child and runs each protocol's check on\n"
+           "                       the result. Writes nothing in the store\n"
+           "                       but each check's file in check/, removed\n"
+           "                       when the check ends.\n"
+           "\n"
+           "The config commands run only as root, never set-user-id, and\n"
+           "take nothing from the environment: the author of a change is the\n"
+           "real uid, so under sudo it is root. One config command runs at a\n"
+           "time: each waits up to " +
+           seconds(times.store_lock_wait) +
+           " for the store lock. validate then holds\n"
+           "it and the host lock of the checks for up to " +
+           seconds(times.validation_child_wall) +
+           " (the validation\n"
+           "child's wall-clock limit) and " +
+           seconds(times.checks) +
+           " (each protocol's check),\n"
+           "so a hostile tree can keep other config commands and checks\n"
+           "waiting up to " +
+           seconds(times.validate_total) +
+           " in all before it is refused.\n"
+           "A full disk refuses a stage: nothing is changed then.\n"
+           "Exit status: 0 done, 1 the tree was refused or the command\n"
+           "failed, 2 refused before any work (not root).\n";
+}
+
+}  // namespace scada::confctl

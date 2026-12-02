@@ -18,13 +18,16 @@ service (`scada-conf --recover`). Decision D-196.
     from `versions/` and from the history, and, after a boot, empties `check/`
     of what stage 7's checks left when their process died; `commit` runs it
     first;
-  - `read_tree` reads a version's tree back for a rollback.
+  - `read_tree` reads a version's tree back for a rollback;
+  - `remove_root_entry` removes an entry of the store's root, such as the
+    old staged tree that `scadactl config stage` leaves in `staging.tmp/`
+    (0.15, D-207), which `recover` also removes.
 - `file_ops.h`: the calls that change the disk, behind an interface, so
   that the tests stop a commit or a recovery after any one of them.
 - It writes what it is given and checks its form, not its configuration:
   the caller validates the tree with `libscada-conf` (D-190).
 - Every function takes the store lock (`libscada-confstore`, D-195).
-- Not here: staging, the observer of the apply and the automatic commits
+- Not here: staging (libscada-confctl, D-207), the observer of the apply and the automatic commits
   (102e), and the commands (`scadactl config`).
 
 ## Interfaces

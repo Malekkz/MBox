@@ -23,6 +23,8 @@ const std::string_view USAGE =
     "       scadactl [options] tag list [<pattern>]\n"
     "       scadactl [options] tag get <name>\n"
     "       scadactl [options] tag watch <pattern> [--count <n>]\n"
+    "       scadactl [--json] config stage <dir>\n"
+    "       scadactl [--json] config validate\n"
     "       scadactl --help\n"
     "\n"
     "Reads the shared-memory tag database directly. It only reads: it\n"
@@ -257,6 +259,37 @@ bool parse_tag_command(std::span<const std::string_view> rest,
     return false;
 }
 
+// The words after `config` (configuration schemas 13; D-207).
+bool parse_config_command(std::span<const std::string_view> rest,
+                          Arguments& result, std::string& detail) {
+    if (rest.empty()) {
+        detail = "config needs a command: stage or validate";
+        return false;
+    }
+    const std::string_view sub = rest.front();
+    const std::span<const std::string_view> operands = rest.subspan(1);
+    if (sub == "stage") {
+        if (operands.size() != 1 || operands.front().empty()) {
+            detail = "config stage takes exactly one directory";
+            return false;
+        }
+        result.command = Command::CONFIG_STAGE;
+        result.config_source = operands.front();
+        return true;
+    }
+    if (sub == "validate") {
+        if (!operands.empty()) {
+            detail = "config validate takes no arguments";
+            return false;
+        }
+        result.command = Command::CONFIG_VALIDATE;
+        return true;
+    }
+    detail = "unknown config command ";
+    append_terminal_safe(detail, sub);
+    return false;
+}
+
 // The command words.
 bool parse_command(std::span<const std::string_view> words, Arguments& result,
                    std::string& detail) {
@@ -276,6 +309,9 @@ bool parse_command(std::span<const std::string_view> words, Arguments& result,
     }
     if (command == "tag") {
         return parse_tag_command(rest, result, detail);
+    }
+    if (command == "config") {
+        return parse_config_command(rest, result, detail);
     }
     detail = "unknown command ";
     append_terminal_safe(detail, command);
@@ -300,6 +336,14 @@ std::optional<Arguments> parse_arguments(std::span<const std::string_view> args,
     }
     if (result.count && result.command != Command::TAG_WATCH) {
         detail = "--count is an option of tag watch only";
+        return std::nullopt;
+    }
+    const bool config = result.command == Command::CONFIG_STAGE ||
+                        result.command == Command::CONFIG_VALIDATE;
+    if (config && (scan.base_dir_given || result.tagd_uid)) {
+        detail =
+            "--base-dir and --tagd-uid are options of the tag database "
+            "commands only";
         return std::nullopt;
     }
     return result;

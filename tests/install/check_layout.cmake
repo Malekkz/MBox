@@ -133,3 +133,17 @@ foreach(entry IN LISTS top_level)
     message(SEND_ERROR "unexpected top-level entry: ${entry}")
   endif()
 endforeach()
+
+# Nothing is set-user-id (decision D-207, C-1): the config commands run as
+# root and refuse a set-user-id start, and no other program needs it. `find`
+# and `-perm` are POSIX.
+execute_process(
+  COMMAND find "${STAGE}" -perm -4000
+  OUTPUT_VARIABLE setuid
+  ERROR_VARIABLE find_error
+  RESULT_VARIABLE find_result)
+if(NOT find_result EQUAL 0)
+  message(SEND_ERROR "find over the staged tree failed: ${find_error}")
+elseif(NOT setuid STREQUAL "")
+  message(SEND_ERROR "set-user-id entries in the staged tree:\n${setuid}")
+endif()

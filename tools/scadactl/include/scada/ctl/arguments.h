@@ -23,6 +23,10 @@ enum class Command : std::uint8_t {
     TAG_LIST,
     TAG_GET,
     TAG_WATCH,
+    // `config stage <dir>` and `config validate` (configuration schemas
+    // 13; libscada-confctl, D-207): root only.
+    CONFIG_STAGE,
+    CONFIG_VALIDATE,
 };
 
 struct Arguments {
@@ -41,6 +45,8 @@ struct Arguments {
     // --count of `tag watch`: stop after this many changes; nothing: run
     // until SIGINT or SIGTERM.
     std::optional<std::uint64_t> count;
+    // The tree of `config stage`.
+    std::string config_source;
 };
 
 // Parses the arguments `args` (without the program name), which are

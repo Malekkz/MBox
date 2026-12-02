@@ -5,6 +5,7 @@
 #include "scada/common/status.h"
 #include "scada/conf/check_output.h"
 #include "scada/conf/diagnostic.h"
+#include "scada/conf/expanded_config.h"
 #include "scada/conf/validate.h"
 #include "scada/confchild/check_user.h"
 #include "scada/confchild/child.h"
@@ -28,6 +29,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -129,6 +131,77 @@ void run_checks(Validation& validation, CheckRunner& runner, bool offline) {
         take_run(run, file, offline, diagnostics);
     }
     diagnostics.move_into(validation.report);
+}
+
+namespace {
+
+// The bytes of `name` below `dir`, read through the descriptor that was
+// checked: a regular file, at most `limit` bytes.
+Result<std::string> read_expanded(int dir, const std::string& name,
+                                  std::size_t limit) {
+    constexpr int FLAGS = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
+    const Fd file(::openat(dir, name.c_str(), FLAGS));
+    if (!file.valid()) {
+        return Status(StatusCode::IO_ERROR,
+                      "an expanded file cannot be opened");
+    }
+    struct stat info {};
+    if (::fstat(file.get(), &info) != 0 || !S_ISREG(info.st_mode)) {
+        return Status(StatusCode::IO_ERROR,
+                      "an expanded file is not a regular file");
+    }
+    if (info.st_size < 0 || static_cast<std::uintmax_t>(info.st_size) > limit) {
+        return Status(StatusCode::OUT_OF_RANGE,
+                      "an expanded file is over its limit");
+    }
+    std::string text(static_cast<std::size_t>(info.st_size), '\0');
+    std::size_t done = 0;
+    while (done < text.size()) {
+        const ssize_t got =
+            ::read(file.get(), text.data() + done, text.size() - done);
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        if (got <= 0) {
+            return Status(StatusCode::IO_ERROR,
+                          "an expanded file cannot be read");
+        }
+        done += static_cast<std::size_t>(got);
+    }
+    // A file that grew after fstat is read to its first size only; one
+    // byte more would show it.
+    char extra = 0;
+    if (::read(file.get(), &extra, 1) != 0) {
+        return Status(StatusCode::IO_ERROR,
+                      "an expanded file changed while it was read");
+    }
+    return text;
+}
+
+}  // namespace
+
+Status run_checks_from(Report& report, int dir,
+                       std::span<const ReceivedExpanded> files,
+                       CheckRunner& runner, bool offline) {
+    Diagnostics diagnostics;
+    Status failed;
+    for (const ReceivedExpanded& received : files) {
+        Result<std::string> text = read_expanded(
+            dir, "expanded/" + received.process + ".json", EXPANDED_MAX_BYTES);
+        if (!text.ok()) {
+            failed = text.status();
+            break;
+        }
+        const ExpandedFile file{.process = received.process,
+                                .text = std::move(text).value(),
+                                .files = received.files};
+        const CheckRun run = runner.run(
+            CheckRequest{.process = file.process, .text = file.text});
+        take_run(run, file, offline, diagnostics);
+    }
+    diagnostics.move_into(report);
+    return failed;
 }
 
 CheckLimits check_limits() noexcept {

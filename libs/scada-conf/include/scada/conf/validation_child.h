@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <span>
 #include <string>
 #include <vector>
@@ -119,17 +120,25 @@ struct ChildValidation {
 [[nodiscard]] Result<ChildValidation> validate_in_child(
     const ChildValidationSetup& setup);
 
+// What a caller does with the files of an accepted validation while they
+// are there: stage 7's checks (`run_checks_from` on `dir`), adding to the
+// result's report. An error is the caller's own failure.
+using ValidatedFiles = std::function<Status(int dir, ChildValidation&)>;
+
 // A validation that no commit follows (`scadactl config validate`; the
 // review of 102c-5): as `validate_in_child`, but the files go to a private
 // temporary directory below `parent`, made with mkdtemp (mode 0700, the
 // caller's) and removed with everything in it on every path, never to the
 // version store. So no version number is used and nothing is written in the
 // store. `setup.out_dir` is not used; the result's `expanded` names files
-// that are gone. IO_ERROR if the directory cannot be made.
+// that are gone once this returns. If the tree was accepted, `with_files`
+// runs on the directory first (102d: stage 7); its error is returned. IO_ERROR
+// if the directory cannot be made.
 [[nodiscard]] Result<ChildValidation> validate_only_in_child(
     const ChildValidationSetup& setup,
     const std::filesystem::path& parent =
-        std::filesystem::temp_directory_path());
+        std::filesystem::temp_directory_path(),
+    const ValidatedFiles& with_files = {});
 
 }  // namespace scada::conf
 
