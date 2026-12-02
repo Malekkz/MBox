@@ -4848,29 +4848,37 @@ Decision:
   - a file that is not regular (a FIFO, a directory);
   - a file that does not load, or a file of another protocol;
   - a failed compile with no error line;
+  - a diagnostic whose code is outside CF-641 to CF-699 (the review of PR 260): the reader would refuse the whole output, so it is a fault of the driver, never a refusal of the tree;
   - memory, an internal fault, or an output that cannot be written.
+- **Codes outside the range** (the review of PR 260): the compile's one such code, CF-113 when the health rules' patterns pass the matching budget (D-204), is given as CF-641 with CF-113's text (`CF-113: the pattern matching of health rules exceeds its limit of {limit} units`), at the start and at the check alike.
 - **The process** (Q2): taken from the file. The loader's predicate form, `read_expanded_file(fd, ProcessPredicate)` in libscada-conf, accepts only this executable's protocol; `scada-drv-test` accepts `drv-test`, as `scada-conf` names its executable by `protocol_of(process)`. #102's agreement is noted on the PR.
 - **The writer** (Q4): `conf::check_mode_lines` extends libscada-conf's writer of check output; it is not a second writer.
   - Errors come before warnings, notes after their diagnostic.
   - A message or a note's detail is cut after escaping, at an escape and UTF-8 boundary, with ` [cut]` after it. A line is at most 4 KiB with its line feed.
   - It stops strictly below the reader's 1 MiB and 10,000 lines, with room kept for `more\t<n>`, which counts every diagnostic not written, those the report only counted included.
+  - The first error is always written, so that exit 1 has its error line (the review of PR 260, #102's point): an error whose notes do not fit is written with the notes that fit, and the rest of its notes are left out (`notes_left_out`).
+  - Every code the report lists is checked against 641 to 699 first; with one outside, nothing is written (`code_out_of_range`) and the check exits 2.
+  - The mark is ` [cut]`, where the validation child's writer keeps `...` (102c-5): two writers, two marks. Both are ASCII, never escaped, and read back as message text.
   - It is written to standard output by a write loop.
-- **Memory** (Q5): `compile_memory_perf_test` keeps its in-process figures (diagnosis, sanitizer builds), and runs the real `scada-drv-test --check` on each worst tree as stage 7 does. That is libscada-confchild's child, with the limits of 13.1 but `RLIMIT_DATA` at the 480 MiB gate. The child must finish and accept the tree, and its CPU time is reported against 13.1's 10 s.
+- **Memory** (Q5): `compile_memory_perf_test` keeps its in-process figures (diagnosis, sanitizer builds), and runs the real `scada-drv-test --check` on each worst tree as stage 7 does. That is libscada-confchild's child, with the limits of 13.1 but `RLIMIT_DATA` at the 480 MiB gate. The child must finish and accept the tree. Its CPU time is reported against 13.1's 10 s, with its peak resident set (`ChildOutcome::peak_rss_kib`, from wait4). The test holds `RESOURCE_LOCK scada-check-user`, as every test that starts a check child does, and a start that failed says its step (the host lock's wait, for one), so that it never reads as a failure of memory. If the health tree, the tightest, ever fails the 480 MiB gate, the fix is to cut the compile's memory, never to raise the gate.
 - **The trace of test 22** (Q1): `tests/integration/check_trace.{h,cpp}`, a ptrace tracer in the test.
   - It uses `PTRACE_GET_SYSCALL_INFO`, with no register layout, and calls named by `<sys/syscall.h>`, each guarded where an architecture lacks it.
   - It runs the child as stage 7 does: descriptor 3 read-only, standard input `/dev/null`, pipes, an empty environment and the limits of 13.1. It follows clone, fork and exec.
   - From the first execve on it allows only the calls the check makes: memory, its own signal state, limits, the random seed, reads, opens to read, the two outputs, futexes, a signal to itself, and the exit.
-  - An open with write, create, truncate or append flags (openat2's flags decoded), an open under `/dev`, `/sys/class/gpio`, `/sys/bus/iio`, `/run/scada` or `/var/lib/scada`, and a write to any descriptor but 1 and 2 are violations. So are fcntl beyond F_GETFL, F_GETFD and F_SETFD, a signal to another process, a new task and a second program.
-  - A valid file, a refused one, the output-limit path and a file that does not load are traced. A probe that opens a socket, makes an ioctl and opens a file to write shows the tracer catches each.
+  - An open with write, create, truncate or append flags (openat2's flags decoded) is a violation at its entry.
+  - What an open to read gave is checked at its exit, on the descriptor through `/proc/<pid>/fd/<n>`, never on the path the call named (the review of PR 260, S1: a prefix list on the text let `//dev/null`, `/./dev/null`, an `openat` from `/`, `/proc/self/fd/0` and a sysfs file through). It must be a regular file under the zone directory, the expanded file, the loader's cache, or a library the program's loader needs (DT_NEEDED, matched by soname or file name, followed from each library opened); or the zone directory or one under it, which the zone loader opens to resolve a name beneath (openat2).
+  - A read of standard input, a write to any descriptor but 1 and 2, fcntl beyond F_GETFL, F_GETFD and F_SETFD, a signal to another process, a new task and a second program are violations.
+  - A valid file, a refused one, the output-limit path, a file that does not load and a file whose zone is read are traced. A probe shows the tracer catches a socket, an ioctl, an open to write, each of the reviewer's spellings and a read of standard input.
 
 Reason: one compile is what makes "accepted by the check, never refused by the build that checked it" hold by construction. A CF-641 at the target is a place an operator can act on, where exit 2 would be a CF-1012 with no place. A writer below the reader's bounds means a long but valid report is never CF-1012.
 
 Consequences:
 - Unit tests:
-  - `CheckMode`: exits 0, 1 and 2; the start and the check agree on code, place and text over the pinned corpus files and refusing fixtures (test 17's trees come with the Modbus driver); an unwritable target; a FIFO; an output that cannot be written.
+  - `CheckMode`: exits 0, 1 and 2; the start and the check agree on code, place and text over the pinned corpus files and refusing fixtures (test 17's trees come with the Modbus driver); an unwritable target; a FIFO; an output that cannot be written; codes 113, 640 and 700 exit 2 and 641 and 699 exit 1; a compile refused with no error line exits 2.
   - The check under `RLIMIT_NPROC` 1 with a seccomp guard that refuses clone, so that the test also holds for root; a companion test shows a thread cannot start there.
-  - `CheckModeLines`: the order, escapes of every C0 character, DEL and C1, a line of exactly 4 KiB not cut and one byte more cut, the bounds and `more`.
-  - `ExpandedLoader.APredicateChoosesTheProcessesTaken`.
+  - `CheckModeLines`: the order, escapes of every C0 character, DEL and C1, a line of exactly 4 KiB not cut and one byte more cut, the bounds and `more`; a first error with more notes than the lines or the bytes allow is written with the notes that fit; a code outside the range writes nothing.
+  - `ExpandedLoader.APredicateChoosesTheProcessesTaken` and `ExpandedReadPath.ThePredicateFormHasTheSameLimit`, a null predicate refused by both.
+  - `CompileRules.HealthPatternsShareValidationsBudget`: the budget's refusal is CF-641 with CF-113's text.
 - Process tests (`scada-driver-check-integration-test`, not in sanitizer builds): stage 7's `ProcessCheckRunner` on the real executable (accepted, refused and read by the parser, the output-limit path, exit 2), and test 22's trace.
 - Fuzz target `check_fuzz`: expanded files compiled and written, and arbitrary reports written, are always read back whole by `parse_check_output`. It is seeded with pinned files, control characters, and lines of 4,096 and 4,097 bytes.
 - `scada-drv-test --check`; its usage text.

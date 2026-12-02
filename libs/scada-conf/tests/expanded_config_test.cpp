@@ -1356,6 +1356,11 @@ TEST(ExpandedReadPath, ThePredicateFormHasTheSameLimit) {
     EXPECT_TRUE(read_expanded_file(file.get(), &takes_io, limits).ok());
     EXPECT_EQ(read_expanded_file(file.get(), &takes_modbus).status().code(),
               StatusCode::DATA_CORRUPT);
+    // No predicate is refused, as by the loader.
+    EXPECT_EQ(read_expanded_file(file.get(), ProcessPredicate{nullptr})
+                  .status()
+                  .code(),
+              StatusCode::INVALID_ARGUMENT);
 }
 
 // A size past the limit is refused from fstat: a sparse file of 1 GiB is

@@ -1029,19 +1029,28 @@ confchild::ChildTarget check_target() {
 }
 
 // The check child ended accepting the tree within 13.1's CPU limit; its
-// CPU time is reported.
-void expect_check_accepted(const confchild::ChildOutcome& outcome) {
+// CPU time and peak are reported. How it ended is said in words, the step
+// of a start that failed included (the host lock's wait, for one), so that
+// such a failure never reads as one of memory (the review of PR 260).
+void expect_check_accepted(const confchild::ChildOutcome& outcome,
+                           const confchild::ChildLimits& limits) {
     constexpr std::int64_t CPU_LIMIT_MS = 10'000;
     const auto cpu_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(outcome.cpu_time)
             .count();
     ::testing::Test::RecordProperty("check_child_cpu_ms",
                                     std::to_string(cpu_ms));
+    ::testing::Test::RecordProperty("check_child_peak_rss_kib",
+                                    std::to_string(outcome.peak_rss_kib));
     std::cout << "the check child under RLIMIT_DATA of 480 MiB: ending "
               << static_cast<int>(outcome.ending) << ", status " << outcome.code
-              << ", CPU " << cpu_ms << " ms of 13.1's 10 s\n";
-    EXPECT_EQ(outcome.ending, confchild::Ending::EXITED) << outcome.errors;
-    EXPECT_EQ(outcome.code, 0) << outcome.errors;
+              << ", CPU " << cpu_ms << " ms of 13.1's 10 s, peak resident "
+              << outcome.peak_rss_kib << " KiB\n";
+    const std::string ended = confchild::describe(outcome, limits);
+    EXPECT_EQ(outcome.ending, confchild::Ending::EXITED)
+        << ended << "; step " << static_cast<int>(outcome.step) << ", errno "
+        << outcome.error_number << "; " << outcome.errors;
+    EXPECT_EQ(outcome.code, 0) << ended << "; " << outcome.errors;
     EXPECT_LE(cpu_ms, CPU_LIMIT_MS);
 }
 
@@ -1050,7 +1059,8 @@ void expect_check_accepted(const confchild::ChildOutcome& outcome) {
 // descriptor 3), on the tree `make` gives, with RLIMIT_DATA at the 480 MiB
 // gate instead of 512 MiB: it must finish and accept the tree (the review
 // of 8a-4, Q5). The in-process figures above stay for diagnosis and the
-// sanitizer builds. Its CPU time is reported against 13.1's 10 s.
+// sanitizer builds. Its CPU time is reported against 13.1's 10 s, with its
+// peak resident set (wait4).
 void expect_real_check_within_gate(std::string (*make)()) {
     // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
     const char* drv_test = std::getenv("SCADA_DRV_TEST_COMMAND");
@@ -1068,10 +1078,12 @@ void expect_real_check_within_gate(std::string (*make)()) {
     ASSERT_TRUE(input.valid());
     const Result<std::string> lock = confchild::test_build_lock_file();
     ASSERT_TRUE(lock.ok());
-    const Result<confchild::ChildOutcome> outcome = confchild::run_child(
-        gated_check_spec(dir, input.get(), lock.value()), check_target());
+    const confchild::ChildSpec spec =
+        gated_check_spec(dir, input.get(), lock.value());
+    const Result<confchild::ChildOutcome> outcome =
+        confchild::run_child(spec, check_target());
     ASSERT_TRUE(outcome.ok()) << outcome.status().message();
-    expect_check_accepted(outcome.value());
+    expect_check_accepted(outcome.value(), spec.limits);
 }
 
 TEST(CompileMemory, TheWorstValidTreeFitsTheCheckModesLimit) {

@@ -6,12 +6,17 @@
 
 #include "compile_fixture.h"
 #include "scada/common/fd.h"
+#include "scada/common/realtime.h"
 #include "scada/common/result.h"
+#include "scada/common/status.h"
 #include "scada/conf/check_output.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/driver/compile.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/exchange.h"
 #include "scada/driver/load.h"
+#include "scada/driver/plan.h"
 #include "scada/driver/protocol.h"
 #include "scada/test/temp_directory.h"
 #include "test_protocol.h"
@@ -42,6 +47,7 @@
 #include <fstream>
 #include <ios>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
@@ -506,6 +512,115 @@ TEST_F(CheckMode, StartAndCheckAgreeOnEveryFixture) {
         refusals += agreement.refused ? 1 : 0;
     }
     EXPECT_EQ(refusals, 4U);
+}
+
+// The test protocol, with a `configure` that does one thing wrong after
+// its own: gives a diagnostic of `code`, or with no code refuses with no
+// diagnostic at all.
+class FaultyProtocol final : public FrameProtocol {
+public:
+    explicit FaultyProtocol(std::optional<std::uint16_t> code) : code_(code) {}
+
+    [[nodiscard]] Status configure(
+        const DriverConfig& config, CompiledConfig& out,
+        ConfigErrors& errors) const noexcept override {
+        const Status status = inner_.configure(config, out, errors);
+        if (!status.ok()) {
+            return status;
+        }
+        if (!code_.has_value()) {
+            return {StatusCode::INVALID_ARGUMENT, "refused, and nothing said"};
+        }
+        try {
+            errors.error(
+                *code_,
+                {.file = "drivers/modbus/c1.yaml", .line = 1, .column = 1},
+                "a code the protocol should not give");
+        } catch (const std::bad_alloc&) {
+            return {StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
+        }
+        return {};
+    }
+    [[nodiscard]] DeviceCaps device_caps(
+        const CompiledDevice& device) const noexcept override {
+        return inner_.device_caps(device);
+    }
+    [[nodiscard]] PointCaps point_caps(
+        const CompiledPoint& point) const noexcept override {
+        return inner_.point_caps(point);
+    }
+    [[nodiscard]] Status plan(const CompiledDevice& device,
+                              const ReadRules& rules,
+                              ReadPlan& out) const noexcept override {
+        return inner_.plan(device, rules, out);
+    }
+    SCADA_RT [[nodiscard]] EncodeResult encode(
+        const CompiledDevice& device, ChannelState& channel,
+        const Request& request, Attempt& attempt,
+        TxBuffer& out) const noexcept override {
+        return inner_.encode(device, channel, request, attempt, out);
+    }
+    SCADA_RT [[nodiscard]] FrameState frame_state(
+        const Request& request, const Attempt& attempt,
+        std::span<const std::byte> received) const noexcept override {
+        return inner_.frame_state(request, attempt, received);
+    }
+    SCADA_RT [[nodiscard]] DecodeResult decode(
+        const CompiledDevice& device, DeviceState& state,
+        const Request& request, const Attempt& attempt,
+        std::span<const std::byte> frame,
+        SampleSink& out) const noexcept override {
+        return inner_.decode(device, state, request, attempt, frame, out);
+    }
+
+private:
+    TestProtocol inner_;
+    std::optional<std::uint16_t> code_;
+};
+
+// A check whose protocol gave a diagnostic of `code` ran as `ran`: exit 2
+// with nothing written and the code named.
+::testing::AssertionResult not_run_for(const Ran& ran, std::uint16_t code) {
+    if (ran.status != CHECK_NOT_RUN || !ran.out.empty() ||
+        ran.err.find("code " + std::to_string(code)) == std::string::npos) {
+        return ::testing::AssertionFailure()
+               << code << ": exit " << ran.status << ", out " << ran.out
+               << ", err " << ran.err;
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// A code outside the check's range is a fault of the driver, exit 2 with
+// nothing on standard output: the reader would refuse the whole output
+// (13.1; the review of PR 260). CF-640 and CF-700 are each one past an
+// end of 641 to 699; CF-113 is validation's limit code.
+TEST_F(CheckMode, ACodeOutsideTheRangeIsExitTwo) {
+    const std::string text = expanded_text(one_device(ONE_POINT));
+    EXPECT_TRUE(not_run_for(run_text(text, FaultyProtocol(113)), 113));
+    EXPECT_TRUE(not_run_for(run_text(text, FaultyProtocol(640)), 640));
+    EXPECT_TRUE(not_run_for(run_text(text, FaultyProtocol(700)), 700));
+}
+
+// Each end of the range is the check's own: exit 1, the line written.
+TEST_F(CheckMode, EachEndOfTheRangeIsWritten) {
+    const std::string text = expanded_text(one_device(ONE_POINT));
+    const Ran first = run_text(text, FaultyProtocol(641));
+    EXPECT_EQ(first.status, CHECK_REFUSED) << first.err;
+    EXPECT_TRUE(first.out.starts_with("CF-641\t")) << first.out;
+    const Ran last = run_text(text, FaultyProtocol(699));
+    EXPECT_EQ(last.status, CHECK_REFUSED) << last.err;
+    EXPECT_TRUE(last.out.starts_with("CF-699\t")) << last.out;
+}
+
+// A compile that fails with no error to report is exit 2, never exit 1
+// with no CF line (13.1).
+TEST_F(CheckMode, ARefusalWithNoErrorLineIsExitTwo) {
+    const Ran ran = run_text(expanded_text(one_device(ONE_POINT)),
+                             FaultyProtocol(std::nullopt));
+    EXPECT_EQ(ran.status, CHECK_NOT_RUN);
+    EXPECT_EQ(ran.out, "");
+    EXPECT_NE(ran.err.find("without an error to report"), std::string::npos)
+        << ran.err;
 }
 
 #if !defined(SCADA_TEST_SANITIZER)

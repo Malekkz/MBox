@@ -123,14 +123,24 @@ struct ReportParse {
 // diagnostic it did not write, those `report` only counted included. A
 // message or a note's detail too long for a line of 4 KiB is cut after it
 // is escaped, at an escape and UTF-8 boundary, with ` [cut]` after it.
-// Codes and places are written as `report` has them: the check mode gives
-// only its own (CF-641 to CF-699) at names of the files table.
+// The first error is always written, so that exit 1 has its error line
+// (13.1): if it does not fit with its notes, it is written with as many of
+// its notes as fit, and the rest of its notes are left out (the review of
+// PR 260). Places are written as `report` has them, at names of the files
+// table. Every code `report` lists is checked against the check's range,
+// CF-641 to CF-699 (13.1); with one outside it nothing is written, and the
+// check exits 2.
 struct CheckLines {
     std::string text;
     // The errors written: exit 1 needs at least one (13.1).
     std::uint64_t errors_written = 0;
     // The n of `more`; 0: no such line.
     std::uint64_t not_written = 0;
+    // The notes of the first error left out so that it fits.
+    std::uint64_t notes_left_out = 0;
+    // The first code of `report` outside 641 to 699, or 0; `text` is then
+    // empty.
+    std::uint16_t code_out_of_range = 0;
 };
 [[nodiscard]] CheckLines check_mode_lines(const Report& report);
 

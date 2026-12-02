@@ -11,6 +11,13 @@
 // or an allowed call with an argument outside what is allowed, is a
 // violation. It follows clone, fork and exec, so a child or a second
 // program is seen too (and is itself a violation).
+//
+// What an open gives is checked at the call's exit on the descriptor
+// itself, through /proc/<pid>/fd/<n>, never on the path the call named
+// (the review of PR 260, S1): it must be a regular file under the zone
+// directory, the expanded file, the loader's cache, or a library the
+// program's loader needs (DT_NEEDED, followed from each library opened).
+// A read of standard input is a violation.
 
 #include <cstddef>
 #include <filesystem>
@@ -31,6 +38,8 @@ struct TraceResult {
     // Each call outside the allowlist, in the order seen, with its number
     // and the argument that made it one.
     std::vector<std::string> violations;
+    // The files it opened, as their descriptors named them.
+    std::vector<std::string> opened;
     // What it wrote to its standard output and error.
     std::string output;
     std::string error;

@@ -474,8 +474,15 @@ constexpr int NOT_PRIVATE = -1;
     return false;
 }
 
-// Reaps `pid` (wait4) and returns its user and system CPU time.
-[[nodiscard]] std::chrono::microseconds reap(pid_t pid, int& status) noexcept {
+// What wait4 says of a reaped child.
+struct Reaped {
+    std::chrono::microseconds cpu_time{0};
+    std::uint64_t peak_rss_kib = 0;
+};
+
+// Reaps `pid` (wait4) and returns its user and system CPU time and its
+// peak resident set.
+[[nodiscard]] Reaped reap(pid_t pid, int& status) noexcept {
     rusage usage{};
     while (::wait4(pid, &status, 0, &usage) < 0 && errno == EINTR) {
     }
@@ -483,7 +490,10 @@ constexpr int NOT_PRIVATE = -1;
         return std::chrono::seconds(time.tv_sec) +
                std::chrono::microseconds(time.tv_usec);
     };
-    return micros(usage.ru_utime) + micros(usage.ru_stime);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access): glibc declares ru_maxrss in a union with its own name
+    const long peak = usage.ru_maxrss;
+    return {.cpu_time = micros(usage.ru_utime) + micros(usage.ru_stime),
+            .peak_rss_kib = peak > 0 ? static_cast<std::uint64_t>(peak) : 0};
 }
 
 // `text` with every byte that is not printable ASCII as `\xHH` and a
@@ -568,7 +578,9 @@ public:
         // that its id cannot have been reused.
         kill_group();
         int status = 0;
-        outcome.cpu_time = reap(pid_, status);
+        const Reaped reaped = reap(pid_, status);
+        outcome.cpu_time = reaped.cpu_time;
+        outcome.peak_rss_kib = reaped.peak_rss_kib;
         outcome.errors = neutral(outcome.errors);
         if (killed_ != Ending::EXITED) {
             outcome.ending = killed_;
@@ -746,7 +758,9 @@ struct Pipes {
     ::kill(pid, SIGKILL);
     int status = 0;
     ChildOutcome outcome;
-    outcome.cpu_time = reap(pid, status);
+    const Reaped reaped = reap(pid, status);
+    outcome.cpu_time = reaped.cpu_time;
+    outcome.peak_rss_kib = reaped.peak_rss_kib;
     outcome.ending = Ending::NOT_STARTED;
     if (count < 0) {
         // Stuck before exec until the wall-clock limit.

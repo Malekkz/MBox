@@ -219,6 +219,9 @@ struct ChildOutcome {
     int error_number = 0;
     // The child's user and system CPU time (wait4).
     std::chrono::microseconds cpu_time{0};
+    // The child's peak resident set in KiB (wait4's ru_maxrss), for a
+    // caller's report.
+    std::uint64_t peak_rss_kib = 0;
     std::string output;
     // Bytes of standard output read, kept or handed to `output_sink`, up to
     // `output_limit` (one read more for OUTPUT_OVER).

@@ -48,6 +48,9 @@ constexpr std::size_t UNIT_IDS = 250;
 constexpr std::string_view ONE_POINT =
     "          - { name: p, address: { table: holding, register: 1, type: "
     "uint16 } }\n";
+// A device whose local time is in a zone the unit has: its file is read.
+constexpr std::string_view A_ZONE =
+    "        device_time: { zone: local, tz: Europe/Paris, trust: synced }\n";
 constexpr std::string_view NO_ZONE =
     "        device_time: { zone: local, tz: Nowhere/Zone, trust: synced }\n";
 
@@ -267,6 +270,50 @@ TEST(CheckTrace, TheTracerCatchesWhatACheckMustNotDo) {
     const std::string all = violations_of(traced);
     EXPECT_GE(traced.violations.size(), 3U) << all;
     EXPECT_NE(all.find("an open to write /dev/null"), std::string::npos) << all;
+}
+
+// The quieter ways the review of PR 260 (S1) found past a check of the
+// path's text: each opens to read, or reads standard input, and each is
+// caught on what it opened. The probe exits 0 only if what it tried
+// worked, so a passing case had something to catch.
+TEST(CheckTrace, AnOpenIsJudgedByItsDescriptorNotItsPath) {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
+    const char* probe = std::getenv("SCADA_CHECK_TRACE_PROBE");
+    ASSERT_NE(probe, nullptr);
+    const std::array<std::pair<std::string, std::string>, 6> cases{{
+        {"double-slash", "not a regular file: /dev/null"},
+        {"dot", "not a regular file: /dev/null"},
+        {"from-root", "not a regular file: /"},
+        {"proc-fd", "not a regular file: /dev/null"},
+        {"sysfs", "an open of /sys/devices/system/cpu/online"},
+        {"stdin", "a read of standard input"},
+    }};
+    for (const auto& [what, expected] : cases) {
+        const TraceResult traced = trace_command({probe, what});
+        ASSERT_TRUE(traced.ran) << what << ": " << traced.failure;
+        EXPECT_EQ(traced.exit_status, 0) << what << ": the probe's try failed";
+        const std::string all = violations_of(traced);
+        EXPECT_NE(all.find(expected), std::string::npos) << what << ":\n"
+                                                         << all;
+    }
+}
+
+// The check itself opens nothing but what is allowed: the zone files, its
+// libraries and the loader's cache (listed when it fails).
+TEST(CheckTrace, TheCheckOpensOnlyAllowedFiles) {
+    const TraceResult traced =
+        trace_check(drv_test(), expanded_text(one_device(ONE_POINT, A_ZONE)));
+    ASSERT_TRUE(traced.ran) << traced.failure;
+    EXPECT_EQ(traced.exit_status, 0) << traced.error;
+    std::string opened;
+    for (const std::string& file : traced.opened) {
+        opened += file + "\n";
+    }
+    EXPECT_TRUE(traced.violations.empty())
+        << violations_of(traced) << "opened:\n"
+        << opened;
+    // The zone's file was read: the allowlist was tried.
+    EXPECT_NE(opened.find("Paris"), std::string::npos) << opened;
 }
 
 }  // namespace

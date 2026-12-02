@@ -572,6 +572,108 @@ TEST(CheckModeLines, ManyNotesStayBelowTheLines) {
     EXPECT_EQ(back.output.diagnostics.size() + back.output.not_written, KEPT);
 }
 
+// One error with `notes` notes of `detail`, then a second error.
+Report one_noted_error(std::size_t notes, const std::string& detail,
+                       bool second) {
+    Report written;
+    Diagnostic noted = check_error("first");
+    noted.notes.assign(notes, {.kind = "k", .location = {}, .detail = detail});
+    written.errors.push_back(noted);
+    if (second) {
+        written.errors.push_back(check_error("second"));
+    }
+    written.error_count = written.errors.size();
+    return written;
+}
+
+// One error with more notes than the reader's lines: it is still
+// written, with the notes that fit, so that exit 1 has its error line
+// (13.1; the review of PR 260). The next error is counted in `more`.
+TEST(CheckModeLines, TheFirstErrorIsWrittenWithTheNotesThatFitTheLines) {
+    constexpr std::size_t NOTES = 20'000;
+    const CheckLines lines =
+        check_mode_lines(one_noted_error(NOTES, "d", true));
+    EXPECT_EQ(lines.errors_written, 1U);
+    EXPECT_EQ(lines.not_written, 1U);
+    EXPECT_GT(lines.notes_left_out, 0U);
+    EXPECT_LT(lines.notes_left_out, NOTES);
+    EXPECT_LT(static_cast<std::size_t>(std::ranges::count(lines.text, '\n')),
+              CHECK_OUTPUT_MAX_LINES);
+}
+
+// The reader takes it: the first error with the notes kept, and `more`.
+TEST(CheckModeLines, TheFirstErrorCutInItsNotesIsReadBack) {
+    constexpr std::size_t NOTES = 20'000;
+    const CheckLines lines =
+        check_mode_lines(one_noted_error(NOTES, "d", true));
+    const CheckParse back = parse(lines.text, 1);
+    ASSERT_TRUE(back.ok) << back.reason;
+    ASSERT_EQ(back.output.diagnostics.size(), 1U);
+    EXPECT_EQ(back.output.diagnostics.front().message, "first");
+    EXPECT_EQ(back.output.diagnostics.front().notes.size(),
+              NOTES - lines.notes_left_out);
+    EXPECT_EQ(back.output.not_written, 1U);
+}
+
+// The same with notes too long for the reader's bytes.
+TEST(CheckModeLines, TheFirstErrorIsWrittenWithTheNotesThatFitTheBytes) {
+    constexpr std::size_t NOTES = 400;
+    const CheckLines lines = check_mode_lines(one_noted_error(
+        NOTES, std::string(CHECK_OUTPUT_MAX_LINE_BYTES, 'n'), false));
+    EXPECT_EQ(lines.errors_written, 1U);
+    EXPECT_EQ(lines.not_written, 0U);
+    EXPECT_GT(lines.notes_left_out, 0U);
+    EXPECT_LT(lines.text.size(), CHECK_OUTPUT_MAX_BYTES);
+    const CheckParse back = parse(lines.text, 1);
+    ASSERT_TRUE(back.ok) << back.reason;
+    EXPECT_EQ(back.output.diagnostics.size(), 1U);
+}
+
+// A report of one error of `code`, and with `warning` one warning of it
+// after an error of the protocol's own range.
+Report with_code(std::uint16_t code, bool warning) {
+    Report written;
+    if (warning) {
+        written.errors.push_back(check_error("e"));
+        written.warnings.push_back(check_error("w", Severity::WARNING, code));
+        written.warning_count = 1;
+    } else {
+        written.errors.push_back(check_error("e", Severity::ERROR, code));
+    }
+    written.error_count = 1;
+    return written;
+}
+
+// True if `code` writes nothing and is named, as an error and as a warning.
+::testing::AssertionResult refused_code(std::uint16_t code) {
+    const CheckLines as_error = check_mode_lines(with_code(code, false));
+    const CheckLines as_warning = check_mode_lines(with_code(code, true));
+    if (as_error.code_out_of_range != code || !as_error.text.empty() ||
+        as_error.errors_written != 0 || as_warning.code_out_of_range != code ||
+        !as_warning.text.empty()) {
+        return ::testing::AssertionFailure() << code << " was written";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// A code outside 641 to 699, an error's or a warning's, writes nothing and
+// names the code: the check exits 2 (13.1; the review of PR 260).
+TEST(CheckModeLines, ACodeOutsideTheRangeWritesNothing) {
+    EXPECT_TRUE(refused_code(113));
+    EXPECT_TRUE(refused_code(640));
+    EXPECT_TRUE(refused_code(700));
+}
+
+// Each end of the range is written and read back.
+TEST(CheckModeLines, EachEndOfTheRangeIsWritten) {
+    const CheckLines first = check_mode_lines(with_code(641, false));
+    EXPECT_EQ(first.code_out_of_range, 0U);
+    EXPECT_TRUE(parse(first.text, 1).ok) << first.text;
+    const CheckLines last = check_mode_lines(with_code(699, false));
+    EXPECT_EQ(last.code_out_of_range, 0U);
+    EXPECT_TRUE(parse(last.text, 1).ok) << last.text;
+}
+
 TEST(CheckModeLines, NothingToSayIsNoLine) {
     const CheckLines lines = check_mode_lines(Report{});
     EXPECT_EQ(lines.text, "");

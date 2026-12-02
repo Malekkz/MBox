@@ -3,14 +3,17 @@
 #include "check_trace.h"
 
 #include "scada/common/fd.h"
+#include "scada/driver/load.h"
 #include "scada/test/temp_directory.h"
 
+#include <elf.h>
 #include <fcntl.h>
 #include <linux/openat2.h>
 #include <poll.h>
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): raise and the signal numbers, with the POSIX calls of this file
 #include <sys/ptrace.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -27,11 +30,15 @@
 #include <fstream>
 #include <functional>
 #include <ios>
+#include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace scada::test {
@@ -52,6 +59,8 @@ constexpr std::size_t TRACEE_CHUNK = 256;
 constexpr int SYSCALL_STOP = SIGTRAP | 0x80;
 // Where a ptrace event sits in a wait status (ptrace(2)).
 constexpr int EVENT_SHIFT = 16;
+// Where the child moves the expanded file before it puts it at 3.
+constexpr int MOVED_FD_FLOOR = 10;
 // The exit status of a child whose set-up before exec failed.
 constexpr int SETUP_FAILED = 120;
 
@@ -119,18 +128,243 @@ const std::set<std::uint64_t>& allowed_calls() {
     return CALLS;
 }
 
-// Paths a check never opens: devices, GPIO and IIO files, shared memory,
-// message queues, the store and the host lock's directory.
-bool forbidden_path(std::string_view path) {
-    for (const std::string_view prefix :
-         {"/dev/", "/sys/class/gpio", "/sys/bus/iio", "/dev/shm", "/dev/mqueue",
-          "/run/scada", "/var/lib/scada", "/proc/sysvipc"}) {
-        if (path.starts_with(prefix)) {
-            return true;
+// The whole of the file at `path`, or nothing.
+std::vector<unsigned char> file_bytes(const fs::path& path) {
+    std::error_code error;
+    const std::uintmax_t size = fs::file_size(path, error);
+    if (error) {
+        return {};
+    }
+    std::vector<unsigned char> bytes(static_cast<std::size_t>(size));
+    std::ifstream file(path, std::ios::binary);
+    std::streamsize got = 0;
+    for (unsigned char& byte : bytes) {
+        char one = 0;
+        if (!file.get(one)) {
+            break;
+        }
+        byte = static_cast<unsigned char>(one);
+        ++got;
+    }
+    if (got != static_cast<std::streamsize>(bytes.size())) {
+        return {};
+    }
+    return bytes;
+}
+
+// The little-endian unsigned number of `size` bytes at `offset`, or 0
+// past the end.
+std::uint64_t little_endian(std::span<const unsigned char> bytes,
+                            std::uint64_t offset, std::size_t size) {
+    constexpr unsigned BYTE_BITS = 8;
+    if (offset > bytes.size() || size > bytes.size() - offset) {
+        return 0;
+    }
+    std::uint64_t value = 0;
+    for (std::size_t index = size; index > 0; --index) {
+        value = (value << BYTE_BITS) | bytes[offset + index - 1];
+    }
+    return value;
+}
+
+// The names of an ELF file's dynamic section.
+struct ElfNames {
+    // DT_NEEDED: the libraries the dynamic loader opens for it.
+    std::vector<std::string> needed;
+    // DT_SONAME: the name a library is needed by, whatever its file's name
+    // (`libstdc++.so.6` for `libstdc++.so.6.0.33`).
+    std::string soname;
+};
+
+// One program header of an ELF64 file.
+struct Segment {
+    std::uint64_t type = 0;
+    std::uint64_t offset = 0;
+    std::uint64_t address = 0;
+    std::uint64_t size = 0;
+};
+
+// The program headers of the ELF64 little-endian file `all`.
+std::vector<Segment> segments_of(std::span<const unsigned char> all) {
+    const std::uint64_t headers =
+        little_endian(all, offsetof(Elf64_Ehdr, e_phoff), sizeof(Elf64_Off));
+    const std::uint64_t count =
+        little_endian(all, offsetof(Elf64_Ehdr, e_phnum), sizeof(Elf64_Half));
+    const std::uint64_t entry = little_endian(
+        all, offsetof(Elf64_Ehdr, e_phentsize), sizeof(Elf64_Half));
+    std::vector<Segment> segments;
+    segments.reserve(count);
+    for (std::uint64_t index = 0; index < count; ++index) {
+        const std::uint64_t base = headers + index * entry;
+        segments.push_back(
+            {.type = little_endian(all, base + offsetof(Elf64_Phdr, p_type),
+                                   sizeof(Elf64_Word)),
+             .offset = little_endian(all, base + offsetof(Elf64_Phdr, p_offset),
+                                     sizeof(Elf64_Off)),
+             .address = little_endian(all, base + offsetof(Elf64_Phdr, p_vaddr),
+                                      sizeof(Elf64_Addr)),
+             .size = little_endian(all, base + offsetof(Elf64_Phdr, p_filesz),
+                                   sizeof(Elf64_Xword))});
+    }
+    return segments;
+}
+
+// The file offset of the loaded `address`, if a loaded segment holds it.
+std::optional<std::uint64_t> file_offset(std::span<const Segment> segments,
+                                         std::uint64_t address) {
+    for (const Segment& segment : segments) {
+        if (segment.type == PT_LOAD && address >= segment.address &&
+            address - segment.address < segment.size) {
+            return segment.offset + address - segment.address;
         }
     }
-    return path == "/dev";
+    return std::nullopt;
 }
+
+// The text at `offset` in `all`, up to its NUL or PATH_BYTES.
+std::string text_at(std::span<const unsigned char> all, std::uint64_t offset) {
+    std::string text;
+    for (std::uint64_t position = offset;
+         position < all.size() && all[position] != 0 &&
+         text.size() < PATH_BYTES;
+         ++position) {
+        text.push_back(static_cast<char>(all[position]));
+    }
+    return text;
+}
+
+// Whether `all` is an ELF64 little-endian file, the form of x86-64 and
+// ARM64 alike.
+bool elf64_little(std::span<const unsigned char> all) {
+    return all.size() >= sizeof(Elf64_Ehdr) && all[EI_MAG0] == ELFMAG0 &&
+           all[EI_MAG1] == ELFMAG1 && all[EI_MAG2] == ELFMAG2 &&
+           all[EI_MAG3] == ELFMAG3 && all[EI_CLASS] == ELFCLASS64 &&
+           all[EI_DATA] == ELFDATA2LSB;
+}
+
+// The names of the ELF64 little-endian file at `path`; none if it is no
+// such file (a test's view, read the way the loader reads them).
+ElfNames elf_names(const fs::path& path) {
+    const std::vector<unsigned char> bytes = file_bytes(path);
+    const std::span<const unsigned char> all(bytes);
+    if (!elf64_little(all)) {
+        return {};
+    }
+    const std::vector<Segment> segments = segments_of(all);
+    std::vector<std::uint64_t> needed;
+    std::optional<std::uint64_t> soname;
+    std::optional<std::uint64_t> strings;
+    for (const Segment& segment : segments) {
+        if (segment.type != PT_DYNAMIC) {
+            continue;
+        }
+        for (std::uint64_t entry = segment.offset;
+             entry + sizeof(Elf64_Dyn) <= segment.offset + segment.size;
+             entry += sizeof(Elf64_Dyn)) {
+            const std::uint64_t tag = little_endian(
+                all, entry + offsetof(Elf64_Dyn, d_tag), sizeof(Elf64_Sxword));
+            const std::uint64_t value = little_endian(
+                all, entry + offsetof(Elf64_Dyn, d_un), sizeof(Elf64_Xword));
+            if (tag == DT_NULL) {
+                break;
+            }
+            if (tag == DT_NEEDED) {
+                needed.push_back(value);
+            } else if (tag == DT_SONAME) {
+                soname = value;
+            } else if (tag == DT_STRTAB) {
+                strings = file_offset(segments, value);
+            }
+        }
+    }
+    ElfNames out;
+    if (!strings.has_value()) {
+        return out;
+    }
+    for (const std::uint64_t name : needed) {
+        out.needed.push_back(text_at(all, *strings + name));
+    }
+    if (soname.has_value()) {
+        out.soname = text_at(all, *strings + *soname);
+    }
+    return out;
+}
+
+// What a traced program may open (the review of PR 260, S1): a regular
+// file under one of `directories`, one of `files`, the loader's cache, or
+// a library its loader needs (DT_NEEDED, matched by the library's soname
+// or file name, and followed from each library opened); and one of
+// `directories` or a directory under it, which the zone loader opens to
+// resolve a name beneath (openat2). The descriptor is checked, not the
+// path the call named.
+class OpenRules {
+public:
+    OpenRules(const fs::path& executable, std::vector<fs::path> directories,
+              std::vector<fs::path> files)
+        : directories_(std::move(directories)), files_(std::move(files)) {
+        add_needed(elf_names(executable));
+    }
+
+    // Why the descriptor `descriptor` that `task` has just opened is a
+    // violation, or nothing.
+    std::optional<std::string> check(pid_t task, std::uint64_t descriptor) {
+        const std::string link = "/proc/" + std::to_string(task) + "/fd/" +
+                                 std::to_string(descriptor);
+        std::error_code error;
+        const fs::path target = fs::read_symlink(link, error);
+        struct stat seen {};
+        if (error || ::stat(link.c_str(), &seen) != 0) {
+            return "an open whose file cannot be seen (descriptor " +
+                   std::to_string(descriptor) + ")";
+        }
+        if (S_ISDIR(seen.st_mode)) {
+            for (const fs::path& directory : directories_) {
+                if (target == directory || within(target, directory)) {
+                    return std::nullopt;
+                }
+            }
+        }
+        if (!S_ISREG(seen.st_mode)) {
+            return "an open of what is not a regular file: " + target.string();
+        }
+        for (const fs::path& directory : directories_) {
+            if (within(target, directory)) {
+                return std::nullopt;
+            }
+        }
+        for (const fs::path& file : files_) {
+            if (target == file) {
+                return std::nullopt;
+            }
+        }
+        if (target == "/etc/ld.so.cache") {
+            return std::nullopt;
+        }
+        ElfNames names = elf_names(target);
+        if (needed_.contains(target.filename().string()) ||
+            (!names.soname.empty() && needed_.contains(names.soname))) {
+            add_needed(std::move(names));
+            return std::nullopt;
+        }
+        return "an open of " + target.string();
+    }
+
+private:
+    static bool within(const fs::path& file, const fs::path& directory) {
+        const auto [end, rest] = std::ranges::mismatch(directory, file);
+        return end == directory.end() && rest != file.end();
+    }
+
+    void add_needed(ElfNames names) {
+        for (std::string& name : names.needed) {
+            needed_.insert(std::move(name));
+        }
+    }
+
+    std::vector<fs::path> directories_;
+    std::vector<fs::path> files_;
+    std::set<std::string, std::less<>> needed_;
+};
 
 // The tracee's address, or a ptrace argument, as the pointer the calls
 // take.
@@ -235,6 +469,11 @@ std::optional<std::string> violation(pid_t task, pid_t traced,
         args[0] != 2) {
         return call + " writes descriptor " + std::to_string(args[0]);
     }
+    // Standard input is /dev/null to the check: nothing reads it (the
+    // review of PR 260, S1).
+    if ((number == SYS_read || number == SYS_pread64) && args[0] == 0) {
+        return std::string("a read of standard input");
+    }
     if (number == SYS_tgkill && static_cast<pid_t>(args[0]) != traced) {
         return std::string("a signal to another process");
     }
@@ -255,10 +494,24 @@ std::optional<std::string> violation(pid_t task, pid_t traced,
     if (writes(*open->flags)) {
         return "an open to write " + name;
     }
-    if (forbidden_path(name)) {
-        return "an open of " + name;
-    }
+    // What it opens to read is checked at the call's exit, on the
+    // descriptor (OpenRules).
     return std::nullopt;
+}
+
+// Whether `number` gives a descriptor of a file named by a path.
+bool opens(std::uint64_t number) {
+#if defined(SYS_open)
+    if (number == SYS_open) {
+        return true;
+    }
+#endif
+#if defined(SYS_openat2)
+    if (number == SYS_openat2) {
+        return true;
+    }
+#endif
+    return number == SYS_openat;
 }
 
 // Reads both outputs of the child until they close.
@@ -295,12 +548,17 @@ void drain(int out, int err, std::string& output, std::string& error) {
 // The child: `argv` (null-terminated, made before the fork) run under the
 // limits of 13.1, stopped for the tracer before its execve.
 [[noreturn]] void child(char* const* argv, int input, int out, int err) {
-    // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): open has no other form
+    // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): open and fcntl have no other form
     const int null = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    // The file first moved above descriptor 3: dup2 onto the descriptor it
+    // already has would leave it close-on-exec, and the program would
+    // start without it.
+    const int moved =
+        input >= 0 ? ::fcntl(input, F_DUPFD_CLOEXEC, MOVED_FD_FLOOR) : -1;
     // NOLINTEND(cppcoreguidelines-pro-type-vararg)
     if (null < 0 || ::dup2(null, 0) != 0 || ::dup2(out, 1) != 1 ||
         ::dup2(err, 2) != 2 ||
-        (input >= 0 && ::dup2(input, INPUT_FD) != INPUT_FD)) {
+        (input >= 0 && (moved < 0 || ::dup2(moved, INPUT_FD) != INPUT_FD))) {
         ::_exit(SETUP_FAILED);
     }
     ::close_range(input >= 0 ? INPUT_FD + 1 : INPUT_FD, ~0U, 0);
@@ -325,7 +583,8 @@ void drain(int out, int err, std::string& output, std::string& error) {
 // The tracer's state over one run.
 class Tracer {
 public:
-    Tracer(pid_t pid, TraceResult& result) : pid_(pid), result_(&result) {}
+    Tracer(pid_t pid, TraceResult& result, OpenRules rules)
+        : pid_(pid), result_(&result), rules_(std::move(rules)) {}
 
     // Handles the stop of `stopped` with wait status `status`; the signal
     // to deliver when it resumes.
@@ -368,7 +627,14 @@ private:
         __ptrace_syscall_info info{};
         const long size = ptrace_call(PTRACE_GET_SYSCALL_INFO, stopped,
                                       as_pointer(sizeof(info)), &info);
-        if (size <= 0 || info.op != PTRACE_SYSCALL_INFO_ENTRY) {
+        if (size <= 0) {
+            return;
+        }
+        if (info.op == PTRACE_SYSCALL_INFO_EXIT) {
+            on_exit(stopped, info);
+            return;
+        }
+        if (info.op != PTRACE_SYSCALL_INFO_ENTRY) {
             return;
         }
         if (exec_seen_) {
@@ -381,19 +647,51 @@ private:
         const auto& entry = info.entry;
         SyscallArgs args{};
         std::ranges::copy(entry.args, args.begin());
+        entered_[stopped] = entry.nr;
         if (const std::optional<std::string> why =
                 violation(stopped, pid_, entry.nr, args, exec_seen_)) {
             result_->violations.push_back(*why);
         }
     }
 
+    // The exit of a call: what an open gave is checked on its descriptor.
+    void on_exit(pid_t stopped, const __ptrace_syscall_info& info) {
+        const auto entered = entered_.find(stopped);
+        if (entered == entered_.end()) {
+            return;
+        }
+        const std::uint64_t number = entered->second;
+        entered_.erase(entered);
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access): the kernel's form; `op` says the exit part is the one filled
+        const auto& exit = info.exit;
+        if (!opens(number) || exit.is_error != 0 || exit.rval < 0) {
+            return;
+        }
+        const auto descriptor = static_cast<std::uint64_t>(exit.rval);
+        if (const std::optional<std::string> why =
+                rules_.check(stopped, descriptor)) {
+            result_->violations.push_back(*why);
+        } else {
+            std::error_code error;
+            result_->opened.push_back(
+                fs::read_symlink("/proc/" + std::to_string(stopped) + "/fd/" +
+                                     std::to_string(descriptor),
+                                 error)
+                    .string());
+        }
+    }
+
     pid_t pid_;
     TraceResult* result_;
+    OpenRules rules_;
+    // The call each task has entered and not yet left.
+    std::map<pid_t, std::uint64_t> entered_;
     bool started_ = false;
     bool exec_seen_ = false;
 };
 
-TraceResult trace(const std::vector<std::string>& arguments, int input) {
+TraceResult trace(const std::vector<std::string>& arguments, int input,
+                  OpenRules rules) {
     TraceResult result;
     // The argument vector, made before the fork: the child only calls
     // execve with it.
@@ -423,7 +721,7 @@ TraceResult trace(const std::vector<std::string>& arguments, int input) {
     ::close(err[1]);
     std::thread reader(drain, out[0], err[0], std::ref(result.output),
                        std::ref(result.error));
-    Tracer tracer(pid, result);
+    Tracer tracer(pid, result, std::move(rules));
     for (;;) {
         int status = 0;
         const pid_t stopped = ::waitpid(-1, &status, __WALL);
@@ -476,11 +774,23 @@ TraceResult trace_check(const fs::path& executable, std::string_view expanded) {
         result.failure = "the expanded file cannot be opened";
         return result;
     }
-    return trace({executable.string(), "--check"}, input.get());
+    // The zone directory and the file itself, as their descriptors name
+    // them (a link resolved).
+    std::error_code error;
+    const fs::path zones =
+        fs::weakly_canonical(std::string(driver::zone_directory()), error);
+    OpenRules rules(executable, {zones}, {fs::weakly_canonical(file, error)});
+    return trace({executable.string(), "--check"}, input.get(),
+                 std::move(rules));
 }
 
 TraceResult trace_command(const std::vector<std::string>& arguments) {
-    return trace(arguments, -1);
+    if (arguments.empty()) {
+        TraceResult result;
+        result.failure = "no program";
+        return result;
+    }
+    return trace(arguments, -1, OpenRules(arguments.front(), {}, {}));
 }
 
 }  // namespace scada::test

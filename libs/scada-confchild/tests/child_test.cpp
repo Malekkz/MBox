@@ -226,6 +226,8 @@ TEST(Child, AnExitStatusIsReported) {
         const ChildOutcome outcome = run(probe({"exit", std::to_string(code)}));
         EXPECT_EQ(outcome.ending, Ending::EXITED);
         EXPECT_EQ(outcome.code, code);
+        // wait4's peak resident set: every program that ran has one.
+        EXPECT_GT(outcome.peak_rss_kib, 0U);
     }
 }
 

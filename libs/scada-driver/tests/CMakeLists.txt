@@ -220,6 +220,11 @@ if(SCADA_SANITIZER STREQUAL "")
     scada-drv-test)
   target_include_directories(scada-driver-compile-memory-perf-test PRIVATE
     ${PROJECT_SOURCE_DIR}/tests/integration)
+  # The real check child takes the host lock of the check user, as every
+  # test that starts one does (the review of PR 260): run alone, it never
+  # times out on the lock.
+  set_tests_properties(scada-driver-compile-memory-perf-test
+    PROPERTIES RESOURCE_LOCK scada-check-user)
 endif()
 
 # The link test of D-185 (the review of 8a-3, Q5): a driver executable
