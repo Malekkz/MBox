@@ -2,9 +2,9 @@
 
 | | |
 | --- | --- |
-| Contract version | 2.0 |
+| Contract version | 2.1 |
 | Layout version | 2 |
-| Status | Accepted as 1.0 at the close of phase 1 (issue #21, P1-13, D-66). 1.1 approved by the product owner on 2026-11-26 (issue #151, D-143). 1.2 approved by the product owner on 2026-11-28 (issue #89, D-171): the alive file, the age a bound judges and the wait for the clock at start; with it the retain part of 1.1 is implemented. 2.0 approved by the product owner on 2026-11-30 (issue #228, D-200): layout version 2, a request id is never 0. Layout version 2 is frozen. |
+| Status | Accepted as 1.0 at the close of phase 1 (issue #21, P1-13, D-66). 1.1 approved by the product owner on 2026-11-26 (issue #151, D-143). 1.2 approved by the product owner on 2026-11-28 (issue #89, D-171): the alive file, the age a bound judges and the wait for the clock at start; with it the retain part of 1.1 is implemented. 2.0 approved by the product owner on 2026-11-30 (issue #228, D-200): layout version 2, a request id is never 0. Layout version 2 is frozen. 2.1 approved by the product owner on 2026-12-02 (issue #104, D-209): `scada_tag_config_hash`. |
 | Implements | Reference architecture 1.1, section 5 |
 | Owners of this contract | `scada-tagd`, `libscada-tag` |
 
@@ -12,7 +12,7 @@ This contract defines the shared-memory data plane exactly enough that two
 independent implementations would interoperate. All access goes through
 `libscada-tag`; no other code may depend on the binary layout.
 
-This is version 2.0, and layout version 2 is frozen. Layout version 2
+This is version 2.1, and layout version 2 is frozen. Layout version 2
 differs from 1 only in the request id encoding (section 14.2). A later
 change is one of three levels (product owner, 2026-11-22, D-66):
 
@@ -2025,6 +2025,7 @@ void scada_tag_detach(scada_ctx *ctx);
 int  scada_tag_heartbeat(scada_ctx *ctx);              /* RT-safe */
 int  scada_tag_notify(scada_ctx *ctx);                 /* wake consumers; bounded, not RT-safe */
 int  scada_tag_status(scada_ctx *ctx, scada_status *out);
+int  scada_tag_config_hash(scada_ctx *ctx, uint8_t *out);                                /* 2.1 */
 int  scada_tag_retain_status(scada_ctx *ctx, scada_retain_status_t *out);        /* section 12 */
 int  scada_tag_retain_info(scada_ctx *ctx, uint32_t handle, scada_tag_retain_info_t *out); /* section 12 */
 int  scada_proc_resolve(scada_ctx *ctx, const char *process_name, uint16_t *index);
@@ -2278,6 +2279,19 @@ section 11.4, step 5), otherwise `SCADA_E_TAGD_DOWN` when `scada-tagd` is
 down by the three rules of section 10.1, otherwise `SCADA_OK`.
 `scada_tag_heartbeat` returns `SCADA_E_RETIRING` when the generation is
 RETIRING; the heartbeat is written all the same.
+
+`scada_tag_config_hash` (2.1) copies the `config_hash` of the generation
+the context is attached to, as its header holds it (section 4), into
+`out`: `SCADA_CONFIG_HASH_SIZE` (32) bytes, the SHA-256 of the tag-set
+definition, which the expanded files of that generation carry
+(configuration schemas contract 13.5). It reads the context's own mapping
+of the header and nothing else: no system call, no lock, no write. The
+value does not change while the generation lives, so it is the same for
+every call on one context, also once the generation is RETIRING. It works
+for a process context and an observer context alike (section 11.4). It
+returns `SCADA_E_INVALID` when `ctx` or `out` is NULL, and `SCADA_OK`
+otherwise. It is not real-time: a driver calls it while it starts, before
+it loads its configuration.
 
 Return codes of `scada_tag_attach`:
 
@@ -2766,6 +2780,13 @@ Smaller points where this contract adds to or narrows the reference:
 | 1.1 | 2026-11-26 | Issue #151 (P2-14, D-143), approved by the product owner on 2026-11-26. Section 2: an owner is named `<process>` or `<process>.<writer>` with a writer that is not empty, whatever the number of owners of its process (committee recommendation on #136). Section 6: SUBSTITUTED also marks a value substituted by configuration and a value the device reports as forced; a consumer tells an entry by a person by its journal record (#89, second comment). Section 12: the age bound: the owner passes the bounds to its library at attach, which restores a value older than its bound, or of unknown age, as BAD with RESTORED before the region is `ready`; `scada-tagd` takes that record as no change and keeps the value on file (#89, first comment). Section 13: `scada_retain_bound`, `scada_tag_attach_retain`, `scada_retain_status_t.bounds_unused` in place of `reserved`. Section 17: the difference from reference 5.6. The retain part (the bound in the library and the kept record in `scada-tagd`) is implemented by the pull request that closes #89; until it is merged no owner passes bounds. |
 | 1.2 | 2026-11-28 | Issue #89 (P2-14b, D-170, D-171), approved by the product owner on 2026-11-28; the committee's corrections to option C. Section 12: the age a bound judges is the downtime of the owner's process, from the alive file `.alive` that `scada-tagd` writes (its format 1, its checks, when it is written, what it carries, TRIPPED, which freezes the stamp, no stamp at a generation switch, the stamp at a stop, a failed write and one unsaved at exit); the age of the retain file decides for a moved or adopted value and when there is no usable entry; the limits of the stamp; the retain part of 1.1 is implemented. Section 3.4: at its first start in a boot `scada-tagd` waits for the clock, at most `--clock-wait-ms` (30 s, at most 60 s), and a stop ends the wait; when the wait runs out the bounded values of another boot restore BAD and stay on file; what counts as synchronised, with the `rtcsync` requirement on the time client; the deployment note on a missing time source. Section 13: `alive_unusable` and a reserved word in `scada_retain_status_t`, the judged age in `scada_tag_retain_info_t`, both 32 bytes. Section 14.1: the alive file in the table, P and the wait among the constants not frozen. Section 15: test 30. |
 | 2.0 | 2026-11-30 | Issue #228 (D-200), approved by the product owner on 2026-11-30 on the committee's rulings. Layout version 2: a request id is `((queue_id + 1) << 48) \| position`, never 0, so an OPERATE or CANCEL can name the first request of queue 0 (sections 9.4, 9.5, 14.2). The introduction and the status: version 2.0, layout version 2 frozen. Nothing else changes. |
+| 2.1 | 2026-12-02 | Issue #104 (D-209), approved by the product owner on 2026-12-02. Section 13: `scada_tag_config_hash` and `SCADA_CONFIG_HASH_SIZE`, the generation's `config_hash` from its header, for a process or an observer context; `SCADA_E_INVALID` for NULL. A driver needs it to load the version of its generation (configuration schemas 13.5). Nothing else changes. |
+
+Migration, 2.0 to 2.1: none. One read-only function is added to the
+library interface; no structure, layout, owner, mode, file, return code or
+behaviour of an existing function changes, and the layout version stays 2.
+The library is static, so a service built to 2.0 and one built to 2.1 share
+a generation as before.
 
 Migration, 1.2 to 2.0. A layout version: a process of layout version 1
 and one of layout version 2 cannot share a generation. A consumer computes

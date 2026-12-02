@@ -4671,3 +4671,20 @@ Consequences:
   - The cases now make every run of whitespace one space (`flatten`) before matching. `ScadaDownload.cmake` is unchanged.
   - All seven cases pass with work directories of 37, 81, 122, 145 and 179 bytes.
   - `missing` and `wrong` still fail when the download is made to succeed, and with a pattern that does not match.
+
+## D-209: The generation's `config_hash` through the library (tag database 2.1)
+Date: 2026-12-02
+Phase / issue: 2, #104 (P2-07), slice 8a-3b
+Status: accepted. The product owner approved tag database contract 2.1 on 2026-12-02.
+
+Context: a driver that starts from the version store loads the version whose `config_hash` is its generation's (configuration schemas 13.5, driver interface 10). The header of the generation holds that hash (tag database section 4), but no function of `libscada-tag` returned it, and no code outside the library may read the layout.
+
+Decision:
+- `scada_tag_config_hash(ctx, out)` copies the 32 bytes of the header's `config_hash` into `out` (`SCADA_CONFIG_HASH_SIZE`). It reads the context's own mapping only: no system call, no lock, no write. It works for a process context and an observer context alike. `SCADA_E_INVALID` when `ctx` or `out` is NULL, `SCADA_OK` otherwise. It is not marked RT-safe; a driver calls it while it starts.
+- It is a minor version of the contract (2.0 to 2.1: an addition to the library interface, D-66). The layout version stays 2. Migration: none.
+
+Reason: an addition the size of one read is the smallest way to give a driver the hash, and it keeps the layout behind the library. The other ways (a field in `scada_status`, which would change a 32-byte structure; or the hash from the tag-set file on disk, which may already be a newer one than the generation's) were rejected.
+
+Consequences:
+- Unit test `CApi.TheConfigHashIsTheHeaders`: for a process and an observer context the function returns the hash `config_hash` computes from the tag set; NULL arguments return `SCADA_E_INVALID`.
+- The driver's start (PR 254, D-207) reads the hash through this function.
