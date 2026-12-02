@@ -18,9 +18,10 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
+#include <ios>
 #include <memory>
 #include <optional>
 #include <string>
@@ -85,6 +86,12 @@ std::string hex(const scada::tag::ConfigHash& hash) {
     return text;
 }
 
+// BAD with NOT_INIT: 9.1's walk, not a value of the previous life.
+bool not_init(const scada_value& value) {
+    return value.quality == SCADA_QUALITY_BAD &&
+           (value.quality_flags & SCADA_FLAG_NOT_INIT) != 0;
+}
+
 class StoreStart : public DriverProcess {
 protected:
     void SetUp() override {
@@ -95,9 +102,9 @@ protected:
 
     // The `config_hash` of the tag set the fixture wrote last.
     std::string generation_hash() {
-        std::ifstream file(tag_set_file());
-        const std::string text((std::istreambuf_iterator<char>(file)),
-                               std::istreambuf_iterator<char>());
+        std::ifstream file(tag_set_file(), std::ios::binary);
+        std::string text(fs::file_size(tag_set_file()), '\0');
+        file.read(text.data(), static_cast<std::streamsize>(text.size()));
         std::string detail;
         const scada::Result<scada::tag::TagSet> set =
             scada::tag::parse_tag_set_json(text, detail);
@@ -180,6 +187,47 @@ protected:
         return start_driver(args);
     }
 
+    // The simulator, then scada-drv-test --store at its port with `extra`;
+    // false if either did not start.
+    bool launch(std::vector<std::string> extra = {}) {
+        std::optional<ChildProcess> sim = sim_with_value();
+        if (!sim.has_value()) {
+            return false;
+        }
+        sim_.emplace(std::move(*sim));
+        std::optional<ChildProcess> driver =
+            start_from_store(*sim_, std::move(extra));
+        if (!driver.has_value()) {
+            return false;
+        }
+        driver_.emplace(std::move(*driver));
+        return true;
+    }
+    // SIGTERM ends the driver with exit 0.
+    ::testing::AssertionResult stops_cleanly() {
+        const std::optional<ChildEnding> ending = end_with(driver(), SIGTERM);
+        if (!ending.has_value() || ending->by_signal ||
+            ending->number != EXIT_OK) {
+            return ::testing::AssertionFailure()
+                   << "no clean stop: " << driver().err();
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // What `launch` started; the test has asserted that it did.
+    ChildProcess& sim() {
+        if (!sim_.has_value()) {
+            std::abort();
+        }
+        return *sim_;
+    }
+    ChildProcess& driver() {
+        if (!driver_.has_value()) {
+            std::abort();
+        }
+        return *driver_;
+    }
+
     static std::optional<ChildProcess> sim_with_value() {
         return start_sim({"--map", "1", "3", "0", "3", "--set", "1", "3", "1",
                           std::to_string(SIM_VALUE)});
@@ -189,6 +237,8 @@ protected:
 
 private:
     fs::path store_;
+    std::optional<ChildProcess> sim_;
+    std::optional<ChildProcess> driver_;
 };
 
 // A FIFO a test holds the driver's loads on (--hold-load).
@@ -226,19 +276,12 @@ TEST_F(StoreStart, TheGenerationsFileIsLoadedAndRun) {
     start_tagd(channels());
     add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
     set_active(1);
-    std::optional<ChildProcess> sim = sim_with_value();
-    if (!sim.has_value()) {
-        FAIL() << "no sim";
-    }
-    std::optional<ChildProcess> driver = start_from_store(*sim);
-    if (!driver.has_value()) {
-        FAIL() << "no driver";
-    }
-    ASSERT_TRUE(receives(listener(), "READY=1")) << driver->err();
-    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-running")"));
-    EXPECT_TRUE(has(driver->err(), R"(MESSAGE_ID="driver-config-loaded")"));
-    EXPECT_TRUE(has(driver->err(), R"(VERSION="1")"));
-    EXPECT_TRUE(has(driver->err(),
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(receives(listener(), "READY=1")) << driver().err();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="driver-config-loaded")"));
+    EXPECT_TRUE(has(driver().err(), R"(VERSION="1")"));
+    EXPECT_TRUE(has(driver().err(),
                     std::string("CONFIG_ID=\"") + std::string(ID_A) + "\""));
     observe();
     EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
@@ -246,7 +289,7 @@ TEST_F(StoreStart, TheGenerationsFileIsLoadedAndRun) {
     }));
     EXPECT_EQ(read(handle("sys.proc.drv-test.config_id")).value, ID_A_TAG);
     EXPECT_EQ(read(handle("sys.proc.drv-test.config_state")).value, APPLIED);
-    EXPECT_TRUE(end_with(*driver, SIGTERM).has_value());
+    EXPECT_TRUE(end_with(driver(), SIGTERM).has_value());
 }
 
 // B1: a version without the process's file: idle, ready to the service
@@ -255,22 +298,10 @@ TEST_F(StoreStart, AVersionWithoutTheFileIsIdle) {
     start_tagd(channels());
     add_version(1, ID_A, generation_hash(), "");
     set_active(1);
-    std::optional<ChildProcess> sim = sim_with_value();
-    if (!sim.has_value()) {
-        FAIL() << "no sim";
-    }
-    std::optional<ChildProcess> driver = start_from_store(*sim);
-    if (!driver.has_value()) {
-        FAIL() << "no driver";
-    }
-    ASSERT_TRUE(receives(listener(), "READY=1")) << driver->err();
-    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-idle-no-file")"));
-    const std::optional<ChildEnding> ending = end_with(*driver, SIGTERM);
-    if (!ending.has_value()) {
-        FAIL() << "no ending";
-    }
-    EXPECT_FALSE(ending->by_signal);
-    EXPECT_EQ(ending->number, EXIT_OK) << driver->err();
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(receives(listener(), "READY=1")) << driver().err();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-idle-no-file")"));
+    EXPECT_TRUE(stops_cleanly());
 }
 
 // Not in the generation's process table: idle and trying again, never an
@@ -284,22 +315,10 @@ TEST_F(StoreStart, AProcessNotInTheTableIsIdle) {
                       "expanded" / "drv-test.json",
                   store() / "versions" / scada::confstore::version_name(1) /
                       "expanded" / "drv-other.json");
-    std::optional<ChildProcess> sim = sim_with_value();
-    if (!sim.has_value()) {
-        FAIL() << "no sim";
-    }
-    std::optional<ChildProcess> driver =
-        start_from_store(*sim, {"--process", "drv-other"});
-    if (!driver.has_value()) {
-        FAIL() << "no driver";
-    }
-    ASSERT_TRUE(receives(listener(), "READY=1")) << driver->err();
-    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-idle-not-in-table")"));
-    const std::optional<ChildEnding> ending = end_with(*driver, SIGTERM);
-    if (!ending.has_value()) {
-        FAIL() << "no ending";
-    }
-    EXPECT_EQ(ending->number, EXIT_OK) << driver->err();
+    ASSERT_TRUE(launch({"--process", "drv-other"}));
+    ASSERT_TRUE(receives(listener(), "READY=1")) << driver().err();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-idle-not-in-table")"));
+    EXPECT_TRUE(stops_cleanly());
 }
 
 // No version carries the generation's hash: `config_state` 2 with no
@@ -310,30 +329,17 @@ TEST_F(StoreStart, NoMatchingVersionIsRefusedAndTheTagsAreNotGood) {
     ASSERT_TRUE(write_as_driver("d1.p", OLD_VALUE));
     add_version(1, ID_A, std::string(OTHER_HASH), one_device(ONE_POINT));
     set_active(1);
-    std::optional<ChildProcess> sim = sim_with_value();
-    if (!sim.has_value()) {
-        FAIL() << "no sim";
-    }
-    std::optional<ChildProcess> driver = start_from_store(*sim);
-    if (!driver.has_value()) {
-        FAIL() << "no driver";
-    }
-    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-config-refused")"));
-    EXPECT_TRUE(has(driver->err(), R"(CASE="no_matching_version")"));
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-config-refused")"));
+    EXPECT_TRUE(has(driver().err(), R"(CASE="no_matching_version")"));
     observe();
     EXPECT_TRUE(eventually(
         handle("sys.proc.drv-test.config_state"),
         [](const scada_value& value) { return value.value == REFUSED; }));
     EXPECT_EQ(read(handle("sys.proc.drv-test.config_id")).value, 0U);
-    const scada_value refused = read(handle("d1.p"));
-    EXPECT_EQ(refused.quality, SCADA_QUALITY_BAD);
-    EXPECT_NE(refused.quality_flags & SCADA_FLAG_NOT_INIT, 0);
-    EXPECT_EQ(count_of(sim->out(), "request "), 0U);
-    const std::optional<ChildEnding> ending = end_with(*driver, SIGTERM);
-    if (!ending.has_value()) {
-        FAIL() << "no ending";
-    }
-    EXPECT_EQ(ending->number, EXIT_OK) << driver->err();
+    EXPECT_TRUE(not_init(read(handle("d1.p"))));
+    EXPECT_EQ(count_of(sim().out(), "request "), 0U);
+    EXPECT_TRUE(stops_cleanly());
 }
 
 // B3: every owned tag is NOT_INIT before any load result; nothing is sent
@@ -344,29 +350,21 @@ TEST_F(StoreStart, EveryOwnedTagIsNotInitBeforeTheLoadEnds) {
     add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
     set_active(1);
     const HoldFifo hold(temp_dir() / "hold");
-    std::optional<ChildProcess> sim = sim_with_value();
-    if (!sim.has_value()) {
-        FAIL() << "no sim";
-    }
-    std::optional<ChildProcess> driver =
-        start_from_store(*sim, {"--hold-load", hold.path()});
-    if (!driver.has_value()) {
-        FAIL() << "no driver";
-    }
-    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-loading")"));
+    ASSERT_TRUE(launch({"--hold-load", hold.path()}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-loading")"));
     observe();
     EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
         return value.quality == SCADA_QUALITY_BAD &&
                (value.quality_flags & SCADA_FLAG_NOT_INIT) != 0;
     }));
-    EXPECT_EQ(count_of(sim->out(), "request "), 0U);
-    EXPECT_FALSE(has(driver->err(), R"(MESSAGE_ID="driver-running")"));
+    EXPECT_EQ(count_of(sim().out(), "request "), 0U);
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-running")"));
     ASSERT_TRUE(hold.release());
-    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-running")"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
     EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
         return good_with(value, SIM_VALUE);
     }));
-    EXPECT_TRUE(end_with(*driver, SIGTERM).has_value());
+    EXPECT_TRUE(end_with(driver(), SIGTERM).has_value());
 }
 
 // B2: a load that ends after its generation retired is dropped; the driver
@@ -377,16 +375,8 @@ TEST_F(StoreStart, ALoadOfARetiredGenerationIsDroppedAndDoneAgain) {
     add_version(1, ID_A, first, one_device(ONE_POINT));
     set_active(1);
     const HoldFifo hold(temp_dir() / "hold");
-    std::optional<ChildProcess> sim = sim_with_value();
-    if (!sim.has_value()) {
-        FAIL() << "no sim";
-    }
-    std::optional<ChildProcess> driver =
-        start_from_store(*sim, {"--hold-load", hold.path()});
-    if (!driver.has_value()) {
-        FAIL() << "no driver";
-    }
-    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-loading")"));
+    ASSERT_TRUE(launch({"--hold-load", hold.path()}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-loading")"));
     // A new generation, of another tag set, while the load is held.
     const std::vector<ChannelTags> changed{
         {.name = "c1", .tags = {"d1.p", "d1.extra"}}};
@@ -396,14 +386,14 @@ TEST_F(StoreStart, ALoadOfARetiredGenerationIsDroppedAndDoneAgain) {
     add_version(2, ID_B, second, one_device(ONE_POINT));
     set_active(2);
     ASSERT_TRUE(hold.release());
-    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-load-dropped")"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-load-dropped")"));
     ASSERT_TRUE(hold.release());
-    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-running")"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
     observe();
     EXPECT_TRUE(eventually(
         handle("sys.proc.drv-test.config_id"),
         [](const scada_value& value) { return value.value == ID_B_TAG; }));
-    EXPECT_TRUE(end_with(*driver, SIGTERM).has_value());
+    EXPECT_TRUE(end_with(driver(), SIGTERM).has_value());
 }
 
 // Q1: the tag database not there yet is waited for in-process, ready to
@@ -412,26 +402,19 @@ TEST_F(StoreStart, TheTagDatabaseIsWaitedFor) {
     prepare_tag_set(channels());
     add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
     set_active(1);
-    std::optional<ChildProcess> sim = sim_with_value();
-    if (!sim.has_value()) {
-        FAIL() << "no sim";
-    }
-    std::optional<ChildProcess> driver = start_from_store(*sim);
-    if (!driver.has_value()) {
-        FAIL() << "no driver";
-    }
-    ASSERT_TRUE(receives(listener(), "READY=1")) << driver->err();
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(receives(listener(), "READY=1")) << driver().err();
     // The service manager is told what the driver waits for (Q1).
     EXPECT_TRUE(receives(listener(), "STATUS=waiting for the tag database"));
-    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-waiting-tagd")"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-waiting-tagd")"));
     start_tagd(channels());
     EXPECT_TRUE(receives(listener(), "STATUS=running"));
-    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-running")"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
     observe();
     EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
         return good_with(value, SIM_VALUE);
     }));
-    EXPECT_TRUE(end_with(*driver, SIGTERM).has_value());
+    EXPECT_TRUE(end_with(driver(), SIGTERM).has_value());
 }
 
 // Q2: refused, the driver polls `active`; a new version of the
@@ -440,24 +423,17 @@ TEST_F(StoreStart, ARefusedDriverLoadsANewActive) {
     start_tagd(channels());
     add_version(1, ID_A, std::string(OTHER_HASH), one_device(ONE_POINT));
     set_active(1);
-    std::optional<ChildProcess> sim = sim_with_value();
-    if (!sim.has_value()) {
-        FAIL() << "no sim";
-    }
-    std::optional<ChildProcess> driver = start_from_store(*sim);
-    if (!driver.has_value()) {
-        FAIL() << "no driver";
-    }
-    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-config-refused")"));
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-config-refused")"));
     add_version(2, ID_B, generation_hash(), one_device(ONE_POINT));
     set_active(2);
-    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-running")"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
     observe();
     EXPECT_TRUE(eventually(
         handle("sys.proc.drv-test.config_id"),
         [](const scada_value& value) { return value.value == ID_B_TAG; }));
     EXPECT_EQ(read(handle("sys.proc.drv-test.config_state")).value, APPLIED);
-    EXPECT_TRUE(end_with(*driver, SIGTERM).has_value());
+    EXPECT_TRUE(end_with(driver(), SIGTERM).has_value());
 }
 
 // DI 10, Q2: while running, an `active` of another hash is `config_state`
@@ -466,15 +442,8 @@ TEST_F(StoreStart, AnActiveOfAnotherHashIsState3) {
     start_tagd(channels());
     add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
     set_active(1);
-    std::optional<ChildProcess> sim = sim_with_value();
-    if (!sim.has_value()) {
-        FAIL() << "no sim";
-    }
-    std::optional<ChildProcess> driver = start_from_store(*sim);
-    if (!driver.has_value()) {
-        FAIL() << "no driver";
-    }
-    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-running")"));
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
     add_version(2, ID_B, std::string(OTHER_HASH), one_device(ONE_POINT));
     set_active(2);
     observe();
@@ -486,7 +455,7 @@ TEST_F(StoreStart, AnActiveOfAnotherHashIsState3) {
     EXPECT_TRUE(eventually(
         handle("sys.proc.drv-test.config_state"),
         [](const scada_value& value) { return value.value == APPLIED; }));
-    EXPECT_TRUE(end_with(*driver, SIGTERM).has_value());
+    EXPECT_TRUE(end_with(driver(), SIGTERM).has_value());
 }
 
 // A setpoint `out1` on d1's point `level`, whose `on_shutdown` is `safe`:
@@ -537,6 +506,21 @@ std::optional<scada_write_result> post_and_answer(
     return requester.result(0);
 }
 
+// The result is REJECTED NOT_SUPPORTED: check 3 refused it, nothing sent.
+::testing::AssertionResult rejected_not_supported(
+    const std::optional<scada_write_result>& result) {
+    if (!result.has_value()) {
+        return ::testing::AssertionFailure() << "no result";
+    }
+    if (result->status != SCADA_RESULT_REJECTED ||
+        result->protocol_error != NOT_SUPPORTED) {
+        return ::testing::AssertionFailure()
+               << "status " << int{result->status} << ", protocol_error "
+               << result->protocol_error;
+    }
+    return ::testing::AssertionSuccess();
+}
+
 // The review of 8a-3 ("also required"): a command to an output R-22 holds,
 // straight after the start, is refused at check 3 with nothing sent; and
 // nothing at all is written to the device.
@@ -548,30 +532,17 @@ TEST_F(StoreStart, ACommandToAnR22OutputRightAfterTheStartIsRefused) {
     set_active(1);
     std::unique_ptr<Requester> requester =
         Requester::attach(base().string(), {"cmd"});
-    if (requester == nullptr || !requester->write_int("out1.mode", MANUAL)) {
-        FAIL() << "no requester";
-    }
-    std::optional<ChildProcess> sim = sim_with_value();
-    if (!sim.has_value()) {
-        FAIL() << "no simulator";
-    }
-    std::optional<ChildProcess> driver = start_from_store(*sim);
-    if (!driver.has_value()) {
-        FAIL() << "no driver";
-    }
-    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-running")"));
-    EXPECT_TRUE(has(driver->err(), R"(MESSAGE_ID="driver-output-held")"));
+    ASSERT_TRUE(requester != nullptr &&
+                requester->write_int("out1.mode", MANUAL));
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="driver-output-held")"));
     observe();
-    const std::optional<scada_write_result> result =
-        post_and_answer(*requester, direct(handle("d1.level"), ANY_VALUE));
-    if (!result.has_value()) {
-        FAIL() << "no result: " << driver->err();
-    }
-    EXPECT_EQ(result->status, SCADA_RESULT_REJECTED);
-    EXPECT_EQ(result->protocol_error, NOT_SUPPORTED);
-    EXPECT_EQ(count_of(sim->out(), "write "), 0U);
-    EXPECT_TRUE(end_with(*driver, SIGTERM).has_value());
-    EXPECT_EQ(count_of(sim->out(), "write "), 0U);
+    EXPECT_TRUE(rejected_not_supported(
+        post_and_answer(*requester, direct(handle("d1.level"), ANY_VALUE))));
+    EXPECT_EQ(count_of(sim().out(), "write "), 0U);
+    EXPECT_TRUE(end_with(driver(), SIGTERM).has_value());
+    EXPECT_EQ(count_of(sim().out(), "write "), 0U);
 }
 
 }  // namespace

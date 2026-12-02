@@ -16,24 +16,31 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
 
 namespace scada::driver::detail {
 namespace {
 
 constexpr std::chrono::seconds LIMIT{10};
 
-// Takes the result of `loader`, waiting for it up to LIMIT.
-std::optional<LoadResult> take_within(LoaderThread& loader) {
+constexpr std::string_view NOT_ENDED = "the load did not end";
+
+// Takes the result of `loader`, waiting for it up to LIMIT; one whose
+// reason is NOT_ENDED if it did not come.
+LoadResult take_within(LoaderThread& loader) {
     const auto until = std::chrono::steady_clock::now() + LIMIT;
     while (std::chrono::steady_clock::now() < until) {
         std::optional<LoadResult> result = loader.take();
         if (result.has_value()) {
-            return result;
+            return std::move(*result);
         }
         std::this_thread::yield();
     }
-    return std::nullopt;
+    LoadResult none;
+    none.loaded.reason = std::string(NOT_ENDED);
+    return none;
 }
 
 // A store that cannot be opened is a damaged load, not a crash, and the
@@ -49,15 +56,12 @@ TEST(LoaderThread, AStoreThatCannotBeOpenedIsDamaged) {
                                        .protocol = &protocol,
                                        .hold = {}})
                     .ok());
-    const std::optional<LoadResult> result = take_within(loader);
-    if (!result.has_value()) {
-        FAIL() << "the load did not end";
-    }
-    EXPECT_EQ(result->loaded.outcome, LoadOutcome::DAMAGED);
-    EXPECT_EQ(result->loaded.config_hash, std::string(64, '1'));
-    EXPECT_NE(result->loaded.reason.find("cannot be opened"),
-              std::string::npos);
-    EXPECT_EQ(result->context.zone_directory, "/zones");
+    const LoadResult result = take_within(loader);
+    EXPECT_EQ(result.loaded.outcome, LoadOutcome::DAMAGED);
+    EXPECT_EQ(result.loaded.config_hash, std::string(64, '1'));
+    EXPECT_NE(result.loaded.reason.find("cannot be opened"), std::string::npos)
+        << result.loaded.reason;
+    EXPECT_EQ(result.context.zone_directory, "/zones");
     EXPECT_FALSE(loader.busy());
     EXPECT_TRUE(loader.joined());
 }
@@ -98,7 +102,7 @@ TEST(LoaderThread, OneLoadAtATimeAndNothingBeforeItEnds) {
         let_go = true;
     }
     released.notify_all();
-    EXPECT_TRUE(take_within(loader).has_value());
+    EXPECT_NE(take_within(loader).loaded.reason, NOT_ENDED);
     EXPECT_FALSE(loader.busy());
     EXPECT_FALSE(loader.take().has_value());
 }

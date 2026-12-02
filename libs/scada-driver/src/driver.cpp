@@ -10,6 +10,7 @@
 #include "scada/common/log.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/confstore/layout.h"
 #include "scada/confstore/records.h"
 #include "scada/confstore/store.h"
 #include "scada/driver/compiled.h"
@@ -528,6 +529,11 @@ private:
     [[nodiscard]] Status await_written() noexcept;
     // Gives each channel of the loaded configuration to its owner's writer.
     [[nodiscard]] Status assign_channels() noexcept;
+    // Records that `channel` writes `owner`; two channels on one owner
+    // would be two writers (review M3). Allocates.
+    [[nodiscard]] Status claim(
+        std::map<std::uint16_t, const CompiledChannel*>& claimed,
+        std::optional<std::uint16_t> owner, const CompiledChannel& channel);
     // The transport the factory makes for `channel`; null if it makes none
     // or throws.
     [[nodiscard]] std::unique_ptr<Transport> transport_of(
@@ -924,6 +930,24 @@ void Driver::Impl::abandon_load() noexcept {
     joined_ = false;
 }
 
+Status Driver::Impl::claim(
+    std::map<std::uint16_t, const CompiledChannel*>& claimed,
+    std::optional<std::uint16_t> owner, const CompiledChannel& channel) {
+    if (!owner.has_value()) {
+        return {};
+    }
+    const auto [at, fresh] = claimed.emplace(*owner, &channel);
+    if (fresh) {
+        return {};
+    }
+    scada_owner_info_t info{};
+    (void)scada_owner_info(ctx_, *owner, &info);  // for the name
+    return fail_start(
+        {StatusCode::FAILED_PRECONDITION, "two channels share an owner"},
+        "channels " + at->second->name + " and " + channel.name +
+            " both write owner " + text_of(info.name));
+}
+
 Status Driver::Impl::assign_channels() noexcept {
     // Each channel to the writer of its owner, disabled ones too: every tag
     // has one writing thread (TD 13.2), the one that wrote its 9.1. Two
@@ -943,17 +967,9 @@ Status Driver::Impl::assign_channels() noexcept {
                                   settings_.process +
                                   ", the main thread's (CS 12.5)");
         }
-        if (owner.has_value()) {
-            const auto [at, fresh] = claimed.emplace(*owner, &channel);
-            if (!fresh) {
-                scada_owner_info_t info{};
-                (void)scada_owner_info(ctx_, *owner, &info);  // for the name
-                return fail_start({StatusCode::FAILED_PRECONDITION,
-                                   "two channels share an owner"},
-                                  "channels " + at->second->name + " and " +
-                                      channel.name + " both write owner " +
-                                      text_of(info.name));
-            }
+        found = claim(claimed, owner, channel);
+        if (!found.ok()) {
+            return found;
         }
         Worker* worker = nullptr;
         try {

@@ -27,6 +27,8 @@ class Requester {
 public:
     // The expiry a post gives by default, from now.
     static constexpr std::chrono::seconds DEFAULT_LIFETIME{10};
+    // How long `result` waits by default.
+    static constexpr std::chrono::seconds DEFAULT_WAIT{10};
 
     // Not attached: use `attach`.
     Requester() = default;
@@ -123,8 +125,7 @@ public:
     // The next result of source `source`, waiting up to `limit`;
     // acknowledged. Nothing when none came.
     std::optional<scada_write_result> result(
-        std::size_t source,
-        std::chrono::milliseconds limit = std::chrono::seconds{10}) {
+        std::size_t source, std::chrono::milliseconds limit = DEFAULT_WAIT) {
         scada_write_result got{};
         const auto until = std::chrono::steady_clock::now() + limit;
         while (std::chrono::steady_clock::now() < until) {

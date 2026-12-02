@@ -40,6 +40,7 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 namespace scada::driver::test {
