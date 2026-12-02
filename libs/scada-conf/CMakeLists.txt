@@ -44,6 +44,7 @@ scada_add_library(scada-conf
     src/config_id.cpp
     src/diagnostic.cpp
     src/expand.cpp
+    src/expanded_tree.cpp
     src/expanded_config.cpp
     src/expanded_files.cpp
     src/expression.cpp

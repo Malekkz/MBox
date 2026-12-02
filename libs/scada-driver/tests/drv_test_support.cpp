@@ -38,7 +38,9 @@
 #include <utility>
 #include <vector>
 
+#include <fcntl.h>
 #include <poll.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 namespace scada::driver::test {
@@ -110,7 +112,11 @@ constexpr std::size_t MAX_SOURCE_NAME = 19;
 constexpr std::string_view USAGE =
     "usage: scada-drv-test --base-dir DIR [--retain-dir DIR] [--tagd-uid N]\n"
     "           [--heartbeat-ms N] [--refuse-write TAG VALUE SKIP]\n"
-    "           [--worker-log-queue N] [--refuse-log MS] [--source S]...\n"
+    "           [--worker-log-queue N] [--refuse-log MS] [--process NAME]\n"
+    "         ( --store DIR [--hold-load FIFO] [--hold-start FIFO]\n"
+    "           [--hold-written FIFO] [--unwritable-shapes]\n"
+    "           (--endpoint CHANNEL (tcp HOST PORT | serial PATH BAUD))...\n"
+    "         | [--source S]...\n"
     "         ( --channel NAME (tcp HOST PORT | serial PATH BAUD)\n"
     "               [--connect-timeout-ms N] [--reconnect-ms MIN MAX]\n"
     "               [--max-pending-writes N]\n"
@@ -130,8 +136,20 @@ constexpr std::string_view USAGE =
     "                [--write-min-interval-ms N] [--write-max-per-day N]\n"
     "                [--wo] [--feedback POINT]... [--settle-ms N]]...\n"
     "           )... )...\n"
+    "         )\n"
     "       scada-drv-test --help\n"
     "\n"
+    "--store loads the configuration of the process (--process, by default\n"
+    "drv-test) from the version store DIR, as a driver does (slice 8a-3b):\n"
+    "the generation's file, checked and compiled; each channel connects\n"
+    "where its --endpoint says. --hold-load makes each load wait for one\n"
+    "byte from the FIFO before its result is taken. --hold-start makes\n"
+    "the start wait for one byte from its FIFO once config_state 1 is\n"
+    "written, before any channel begins. --hold-written makes the start\n"
+    "wait for one byte from its FIFO once the writer threads have started,\n"
+    "before the wait for their writes of 9.1. --unwritable-shapes makes the\n"
+    "protocol report no point's raw shape writable.\n"
+    "Without --store, the configuration is given by the options below.\n"
     "A driver of the test protocol. A point reads one unit of space 0 into\n"
     "an INT64 tag <device>.<point>; GROUP is 0 (200 ms), 1 (1 s) or 2\n"
     "(10 s). --hang and --spin make the channel's first receive block or\n"
@@ -269,10 +287,25 @@ public:
                 return std::nullopt;
             }
         }
+        if (options_.from_store) {
+            if (options_.settings.base_dir.empty() ||
+                !options_.config.channels.empty()) {
+                *err_ << "scada-drv-test: --store needs --base-dir and no "
+                         "--channel\n"
+                      << USAGE;
+                return std::nullopt;
+            }
+            return std::move(options_);
+        }
         if (options_.settings.base_dir.empty() ||
-            options_.config.channels.empty()) {
+            options_.config.channels.empty() ||
+            !options_.named_endpoints.empty() || !options_.hold_fifo.empty() ||
+            !options_.hold_start_fifo.empty() ||
+            !options_.hold_written_fifo.empty() || options_.unwritable_shapes) {
             *err_ << "scada-drv-test: --base-dir and a --channel are "
-                     "required\n"
+                     "required, --endpoint, --hold-load, --hold-start, "
+                     "--hold-written and --unwritable-shapes only with "
+                     "--store\n"
                   << USAGE;
             return std::nullopt;
         }
@@ -342,6 +375,34 @@ private:
             options_.config.sources.emplace_back(source);
             return true;
         }
+        if (arg == "--store") {
+            options_.from_store = true;
+            options_.settings.store_dir = next();
+            return !options_.settings.store_dir.empty();
+        }
+        if (arg == "--process") {
+            options_.settings.process = next();
+            return !options_.settings.process.empty();
+        }
+        if (arg == "--hold-load") {
+            options_.hold_fifo = next();
+            return !options_.hold_fifo.empty();
+        }
+        if (arg == "--hold-start") {
+            options_.hold_start_fifo = next();
+            return !options_.hold_start_fifo.empty();
+        }
+        if (arg == "--hold-written") {
+            options_.hold_written_fifo = next();
+            return !options_.hold_written_fifo.empty();
+        }
+        if (arg == "--unwritable-shapes") {
+            options_.unwritable_shapes = true;
+            return true;
+        }
+        if (arg == "--endpoint") {
+            return named_endpoint();
+        }
         if (arg == "--channel") {
             return channel();
         }
@@ -362,6 +423,25 @@ private:
         }
         std::copy(tag.begin(), tag.end(), refused.name.begin());
         options_.settings.system_write = &refusing_write;
+        return true;
+    }
+
+    bool named_endpoint() {
+        std::string name(next());
+        const std::string_view kind = next();
+        Endpoint endpoint;
+        endpoint.host_or_path = next();
+        if (kind == "serial") {
+            endpoint.serial = true;
+        } else if (kind != "tcp") {
+            return false;
+        }
+        if (name.empty() || !take(endpoint.port_or_baud,
+                                  endpoint.serial ? MAX_BAUD : MAX_PORT)) {
+            return false;
+        }
+        options_.named_endpoints.emplace_back(std::move(name),
+                                              std::move(endpoint));
         return true;
     }
 
@@ -749,6 +829,18 @@ std::string_view drv_test_usage() noexcept {
 std::optional<DrvTestOptions> parse_drv_test_args(
     std::span<const char* const> args, std::ostream& err) {
     return Parser(args, err).parse();
+}
+
+void hold_on_fifo(const std::string& path) noexcept {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const int descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (descriptor < 0) {
+        return;
+    }
+    char byte = 0;
+    // A read that fails ends the hold as one that succeeds does.
+    [[maybe_unused]] const ssize_t got = ::read(descriptor, &byte, 1);
+    (void)::close(descriptor);
 }
 
 ThreadCheckedProtocol::ThreadCheckedProtocol(const CompiledConfig& config)

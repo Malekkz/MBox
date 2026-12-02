@@ -36,10 +36,12 @@ scada_add_test(scada-driver-unit-test KIND unit
     identity_test.cpp
     identity_text_test.cpp
     load_test.cpp
+    loader_thread_test.cpp
     log_limit_test.cpp
     scheduling_test.cpp
     sim_transport.cpp
     stall_watch_test.cpp
+    start_wait_test.cpp
     system_tags_test.cpp
     text_pattern_test.cpp
     test_protocol.cpp
@@ -189,6 +191,11 @@ endif()
 # process each run. Release flags only (`ctest --preset perf`); a
 # sanitizer's allocator would measure itself.
 if(SCADA_SANITIZER STREQUAL "")
+  # The command of scada-tagd, as tests/integration gives it: through the
+  # emulator in a cross build, the elements separated by `|`.
+  set(memory_tagd_command ${CMAKE_CROSSCOMPILING_EMULATOR}
+    "$<TARGET_FILE:scada-tagd>")
+  list(JOIN memory_tagd_command "|" memory_tagd_command)
   scada_add_test(scada-driver-compile-memory-perf-test KIND perf
     SOURCES
       compile_memory_perf_test.cpp
@@ -196,5 +203,24 @@ if(SCADA_SANITIZER STREQUAL "")
       sim_transport.cpp
       test_protocol.cpp
       test_protocol_configure.cpp
-    DEPENDS scada::driver scada::test-support)
+    DEPENDS scada::driver scada::test-support scada::service scada::tag
+      scada::tagd
+    # The start is measured attached to a real generation (8a-3b).
+    ENVIRONMENT "SCADA_TAGD_COMMAND=${memory_tagd_command}")
+  add_dependencies(scada-driver-compile-memory-perf-test scada-tagd)
+  target_include_directories(scada-driver-compile-memory-perf-test PRIVATE
+    ${PROJECT_SOURCE_DIR}/tests/integration)
 endif()
+
+# The link test of D-185 (the review of 8a-3, Q5): a driver executable
+# links the expanded file's reader of libscada-conf, never its parser, its
+# validator or its expansion. scada-drv-test is the one `scada-drv-*` so
+# far; each protocol's executable joins it.
+set(SCADA_DRIVER_FORBIDDEN_SYMBOLS
+  "scada::conf::validate_tree|scada::conf::validate_and_expand|scada::conf::parse_yaml|scada::conf::expand_tree|scada::conf::parse_expression|scada::conf::builtin_schema_sources")
+add_test(NAME scada-driver-link-test
+  COMMAND "${CMAKE_COMMAND}" "-DSCADA_NM=${CMAKE_NM}"
+    "-DSCADA_FILE=$<TARGET_FILE:scada-drv-test>"
+    "-DSCADA_FORBIDDEN=${SCADA_DRIVER_FORBIDDEN_SYMBOLS}"
+    -P "${PROJECT_SOURCE_DIR}/cmake/ForbidSymbols.cmake")
+set_tests_properties(scada-driver-link-test PROPERTIES LABELS unit TIMEOUT 60)

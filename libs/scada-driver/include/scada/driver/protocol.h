@@ -122,9 +122,9 @@ using ConfigErrors = conf::Diagnostics;
 
 // A frame protocol: request and answer over a transport the framework owns
 // (TCP, serial, RTU framing over TCP). The object holds no mutable state.
-// It is called from the main thread and from every channel worker at once;
-// all mutable state lives in the framework's objects: ChannelState (per
-// connection) and DeviceState (per device).
+// It is called from the main thread, the loader thread (DI 10) and every
+// channel worker at once; all mutable state lives in the framework's
+// objects: ChannelState (per connection) and DeviceState (per device).
 //
 // The SCADA_RT annotation is not inherited: every override of encode,
 // frame_state and decode repeats it, and the `check` target reports one
@@ -138,10 +138,10 @@ public:
     FrameProtocol(FrameProtocol&&) = delete;
     FrameProtocol& operator=(FrameProtocol&&) = delete;
 
-    // Main thread, or the driver's check mode. Allocates; no I/O. Validates
-    // every binding and compiles it into `out`, built aside: the running
-    // configuration is not touched. Errors go to `errors`, each with file,
-    // line and a CS code.
+    // The loader thread (one load at a time, DI 10), or the driver's check
+    // mode. Allocates; no I/O. Validates every binding and compiles it into
+    // `out`, built aside: the running configuration is not touched. Errors
+    // go to `errors`, each with file, line and a CS code.
     //
     // `out` holds what the framework compiled from the same file (D-185):
     // `channels[i].devices[j].points[k]` is the k-th point of the j-th
@@ -153,16 +153,19 @@ public:
         const DriverConfig& config, CompiledConfig& out,
         ConfigErrors& errors) const noexcept = 0;
 
-    // Main thread. Static facts of a device and of each of its points (2.8).
+    // Any thread: the main thread, the loader thread (the compile and
+    // `check_writable_outputs`) and the workers. Static facts of a device
+    // and of each of its points (2.8).
     [[nodiscard]] virtual DeviceCaps device_caps(
         const CompiledDevice& device) const noexcept = 0;
     [[nodiscard]] virtual PointCaps point_caps(
         const CompiledPoint& point) const noexcept = 0;
 
-    // Main thread. Groups the points of each poll group into requests within
-    // the read rules (6.3), each with its split form, and names the device's
-    // keep-alive and probe requests (6.5, 7.4). `out.by_group` arrives
-    // with one empty list per poll group of the channel. Allocates.
+    // The loader thread, or the check mode (the compile). Groups the points
+    // of each poll group into requests within the read rules (6.3), each
+    // with its split form, and names the device's keep-alive and probe
+    // requests (6.5, 7.4). `out.by_group` arrives with one empty list per
+    // poll group of the channel. Allocates.
     [[nodiscard]] virtual Status plan(const CompiledDevice& device,
                                       const ReadRules& rules,
                                       ReadPlan& out) const noexcept = 0;

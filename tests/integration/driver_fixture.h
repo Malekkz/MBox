@@ -897,6 +897,17 @@ protected:
     }
 
     [[nodiscard]] const std::filesystem::path& base() const { return base_; }
+    // Writes the tag set without starting scada-tagd, for a test that
+    // starts the driver first (8a-3b).
+    void prepare_tag_set(const std::vector<ChannelTags>& channels) {
+        write_tag_set(channels, {});
+    }
+    // The tag-set file and the test's directory, for a test that builds a
+    // version store beside them (8a-3b).
+    [[nodiscard]] std::string tag_set_file() const { return tag_set_path(); }
+    [[nodiscard]] std::filesystem::path temp_dir() const {
+        return temp_.has_value() ? temp_->path() : std::filesystem::path();
+    }
 
 private:
     [[nodiscard]] std::string tag_set_path() const {

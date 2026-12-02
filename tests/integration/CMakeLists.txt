@@ -302,9 +302,10 @@ scada_add_test(scada-driver-process-integration-test KIND integration
     driver_identity_integration_test.cpp
     driver_records_integration_test.cpp
     driver_command_integration_test.cpp
+    driver_store_integration_test.cpp
     tag_writer_integration_test.cpp
   DEPENDS scada::tagd scada::tag scada::service scada::test-support
-    scada::driver
+    scada::driver scada::conf scada::confstore
   ENVIRONMENT
     "SCADA_TAGD_COMMAND=${tagd_command}"
     "SCADA_DRV_TEST_COMMAND=${drv_test_command}"
@@ -312,10 +313,13 @@ scada_add_test(scada-driver-process-integration-test KIND integration
   # One CTest test per suite: together they take 250 s of the 300 s an
   # integration test has (the committee on #233, D-185).
   SUITES DriverProcess RestoredTag SystemTags HungChannel Identity
-    RefusedJournal UnitRestarts Commands TagWriterTest)
+    RefusedJournal UnitRestarts Commands TagWriterTest StoreStart)
 add_dependencies(scada-driver-process-integration-test
   scada-tagd scada-drv-test scada-driver-test-sim)
 # The TagWriter of a worker, tested in this process (its header is the
 # library's own, not installed).
 target_include_directories(scada-driver-process-integration-test PRIVATE
-  ${PROJECT_SOURCE_DIR}/libs/scada-driver/src)
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/src
+  # The expanded files of the store tests are written from YAML as the
+  # driver's unit tests write them (compile_fixture.h).
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)

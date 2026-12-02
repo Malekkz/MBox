@@ -63,9 +63,13 @@ public:
 // device is read; then one notify. It runs on the owner's thread before
 // anything else, so it covers tags no point names and needs no name
 // resolved (review M6). INTERNAL when the library refuses a read or a
-// write: the start fails (review M9). Not real-time.
-[[nodiscard]] Status write_owner_not_initialised(scada_ctx* ctx,
-                                                 std::uint16_t owner) noexcept;
+// write: the start fails (review M9). `write` writes a value that is not a
+// string: the library's `scada_tag_write`, or a test's that refuses one
+// (DriverSettings::system_write). Not real-time.
+[[nodiscard]] Status write_owner_not_initialised(
+    scada_ctx* ctx, std::uint16_t owner,
+    int (*write)(scada_ctx*, std::uint32_t,
+                 const scada_value*) = &scada_tag_write) noexcept;
 
 class TagWriter final : public TagSink {
 public:

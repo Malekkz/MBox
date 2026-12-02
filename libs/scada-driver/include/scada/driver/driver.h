@@ -145,6 +145,25 @@ struct DriverSettings {
     // run (PR 159 review; D-146). Called from the thread that owns the tag.
     int (*system_write)(scada_ctx*, std::uint32_t,
                         const scada_value*) = nullptr;
+    // The version store (CS 13.2) the process's configuration is loaded
+    // from, by a Driver made without one (slice 8a-3b): required there,
+    // unused by a Driver given its configuration (tests, the flags of
+    // `scada-drv-test`).
+    std::string store_dir;
+    // Called on the loader thread after each load, before its result is
+    // taken; empty: none. A test holds a load here (the review of 8a-3,
+    // B2).
+    std::function<void()> load_hold;
+    // Called on the main thread of the store mode once `config_id` and
+    // `config_state` 1 are written, before any worker begins; empty: none.
+    // A test holds the start here to see that no request reached a device
+    // before them (the review of PR 254, item 1). The heartbeat waits too.
+    std::function<void()> start_hold;
+    // Called on the main thread of the store mode once the writer threads
+    // have started at an attach, before the wait for their writes of 9.1;
+    // empty: none. A test holds the start here to retire the generation
+    // during that wait (the committee's delta on PR 254, item 2).
+    std::function<void()> written_hold;
 };
 
 // Blocks the stop signals the main thread takes from its signalfd
@@ -171,6 +190,27 @@ enum class RunEnd : std::uint8_t {
 
 class Driver {
 public:
+    // A driver that loads its configuration from `settings.store_dir`
+    // (DI 10; CS 13.5, 13.7; slice 8a-3b; D-142 as amended there). The
+    // main thread reports readiness to the service manager at once, with a
+    // status text, and keeps its watchdog while it waits. It waits for the
+    // tag database with a back-off of 1 to 10 s, and idles, trying again
+    // every 5 s, while the active version has no file of the process or
+    // the process is not in the generation's process table. Once attached,
+    // one writer thread per owner of the process writes 9.1 at once, so
+    // that no tag keeps a value of the previous life; the loader thread
+    // loads the generation's file (`load_generation`) while the main thread
+    // keeps the heartbeat. A load that ends while the generation retires,
+    // or that no longer matches the header, is dropped and done again after
+    // a new attach. A refused load is reported (`config_state` 2 and the
+    // refused records) and the process waits, its tags not good, for a
+    // change of `active` or `current`, polled every 5 s. A checked load
+    // gives each channel to its owner's writer; `config_id` and
+    // `config_state` 1 are written, then the driver runs as below. While it
+    // runs, an `active` of another hash sets `config_state` 3.
+    Driver(const FrameProtocol& protocol, TransportFactory transports,
+           Clock& clock, DriverSettings settings, Logger* logger);
+
     // `config`, `protocol`, `clock` and `logger` are borrowed and must
     // outlive the Driver; `logger` may be null (nothing is logged). A
     // disabled channel gets a worker that owns and writes its tags (9.1)

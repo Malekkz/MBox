@@ -34,7 +34,9 @@ std::uint16_t kept_flags(const scada_value& stored) noexcept {
 // time 0; a RESTORED tag is left alone. SUBSTITUTED describes the stored
 // value and stays with it (review R1 of #157). SCADA_OK or the library's
 // code.
-int write_one_not_initialised(scada_ctx* ctx, std::uint32_t target) noexcept {
+int write_one_not_initialised(scada_ctx* ctx, std::uint32_t target,
+                              int (*write)(scada_ctx*, std::uint32_t,
+                                           const scada_value*)) noexcept {
     scada_value stored{};
     int code = scada_tag_read(ctx, target, &stored);
     if (code != SCADA_OK) {
@@ -60,7 +62,7 @@ int write_one_not_initialised(scada_ctx* ctx, std::uint32_t target) noexcept {
     value.quality = SCADA_QUALITY_BAD;
     value.quality_flags = kept_flags(stored);
     value.source_time_ns = 0;
-    return scada_tag_write(ctx, target, &value);
+    return write(ctx, target, &value);
 }
 
 }  // namespace
@@ -110,15 +112,16 @@ TagValue from_scada_value(const scada_value& value,
     }
 }
 
-Status write_owner_not_initialised(scada_ctx* ctx,
-                                   std::uint16_t owner) noexcept {
+Status write_owner_not_initialised(scada_ctx* ctx, std::uint16_t owner,
+                                   int (*write)(scada_ctx*, std::uint32_t,
+                                                const scada_value*)) noexcept {
     scada_owner_info_t info{};
     if (scada_owner_info(ctx, owner, &info) != SCADA_OK || info.owned == 0) {
         return {StatusCode::INTERNAL, "the owner of the channel is not ours"};
     }
     for (std::uint32_t slot = 0; slot < info.tag_count; ++slot) {
-        if (write_one_not_initialised(ctx, scada_tag_handle(owner, slot)) !=
-            SCADA_OK) {
+        if (write_one_not_initialised(ctx, scada_tag_handle(owner, slot),
+                                      write) != SCADA_OK) {
             return {StatusCode::INTERNAL, "a write of 9.1 was refused"};
         }
     }
