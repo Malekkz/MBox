@@ -556,8 +556,9 @@ TEST_F(StoreStart, AnOutputItsProtocolCannotWriteIsRefused) {
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-config-refused")"));
     // The record is read as it comes: wait for each part of it.
     EXPECT_TRUE(logs(driver(), R"(CASE="compile_refused")"));
-    EXPECT_TRUE(logs(driver(), "error CF-641: the target cannot be written "
-                               "without an encoding"));
+    EXPECT_TRUE(logs(driver(),
+                     "error CF-641: the target cannot be written "
+                     "without an encoding"));
     observe();
     EXPECT_TRUE(eventually(
         handle("sys.proc.drv-test.config_state"),
