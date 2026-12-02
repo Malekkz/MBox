@@ -126,6 +126,12 @@ using ConfigErrors = conf::Diagnostics;
 // channel worker at once; all mutable state lives in the framework's
 // objects: ChannelState (per connection) and DeviceState (per device).
 //
+// In the check mode (CS 13.1; D-211) `configure`, `plan` and the caps run
+// in a child with RLIMIT_NPROC 1, no file writes, no logger and an empty
+// environment, and test 22 traces its system calls: they start no thread
+// and open, log or write nothing, so that the check and the start compile
+// alike.
+//
 // The SCADA_RT annotation is not inherited: every override of encode,
 // frame_state and decode repeats it, and the `check` target reports one
 // that does not.
@@ -153,9 +159,10 @@ public:
         const DriverConfig& config, CompiledConfig& out,
         ConfigErrors& errors) const noexcept = 0;
 
-    // Any thread: the main thread, the loader thread (the compile and
-    // `check_writable_outputs`) and the workers. Static facts of a device
-    // and of each of its points (2.8).
+    // Any thread: the main thread (`check_writable_outputs`), the loader
+    // thread or the check mode (the compile, whose check of an output's raw
+    // shape is CF-641 at its target), and the workers. Static facts of a
+    // device and of each of its points (2.8).
     [[nodiscard]] virtual DeviceCaps device_caps(
         const CompiledDevice& device) const noexcept = 0;
     [[nodiscard]] virtual PointCaps point_caps(
