@@ -4730,3 +4730,20 @@ Consequences:
   - `scada-confctl-root-test` (`sudo ctest --preset root`): the built `scadactl`, run as uid 65534, plain and as a set-user-id copy, exits 2 for `config stage` and `config validate` and never opens the tree it names (an inotify watch on it sees no open); as root, the staged tree's directories and files get the staging group given, not root's.
 - The test checker reads its mode from a channel's name up to its first `_`, so that two protocols' channels, whose names must differ, can ask the same.
 - d2 builds the commit on these flows (B1 to B3 of the committee's rulings).
+
+## D-209: The generation's `config_hash` through the library (tag database 2.1)
+Date: 2026-12-02
+Phase / issue: 2, #104 (P2-07), slice 8a-3b
+Status: accepted. The product owner approved tag database contract 2.1 on 2026-12-02.
+
+Context: a driver that starts from the version store loads the version whose `config_hash` is its generation's (configuration schemas 13.5, driver interface 10). The header of the generation holds that hash (tag database section 4), but no function of `libscada-tag` returned it, and no code outside the library may read the layout.
+
+Decision:
+- `scada_tag_config_hash(ctx, out)` copies the 32 bytes of the header's `config_hash` into `out` (`SCADA_CONFIG_HASH_SIZE`). It reads the context's own mapping only: no system call, no lock, no write. It works for a process context and an observer context alike. `SCADA_E_INVALID` when `ctx` or `out` is NULL, `SCADA_OK` otherwise. It is not marked RT-safe; a driver calls it while it starts.
+- It is a minor version of the contract (2.0 to 2.1: an addition to the library interface, D-66). The layout version stays 2. Migration: none.
+
+Reason: an addition the size of one read is the smallest way to give a driver the hash, and it keeps the layout behind the library. The other ways (a field in `scada_status`, which would change a 32-byte structure; or the hash from the tag-set file on disk, which may already be a newer one than the generation's) were rejected.
+
+Consequences:
+- Unit test `CApi.TheConfigHashIsTheHeaders`: for a process and an observer context the function returns the hash `config_hash` computes from the tag set; NULL arguments return `SCADA_E_INVALID`.
+- The driver's start (PR 254, D-207) reads the hash through this function.
