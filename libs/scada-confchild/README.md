@@ -63,6 +63,15 @@ in the child takes down the child, not the caller. It links
   group or other permission is refused, so that no other user can hold it.
   The wait for it is bounded by `spec.lock_wait` (60 s by default); past
   it the child is `NOT_STARTED` at `SetupStep::HOST_LOCK` (D-203).
+- `spec.output_sink`, if set, is handed the child's standard output as it is
+  read, in chunks of at most 16 KiB, instead of keeping it. This is how the
+  validation child's parts reach their files without root holding them.
+  `output_limit` still bounds the total, and a `false` from the sink ends
+  the child (`OUTPUT_REFUSED`, "its output was refused").
+- `spec.oom_score_adj` (0 to 1000) is written to the child's
+  `/proc/self/oom_score_adj` after its limits (`SetupStep::OOM_SCORE`).
+  The validation child gets 1000, so that the kernel kills it first on a
+  small unit.
 - `describe(outcome, limits)` puts how a child ended in the words of
   CF-1012 (slice 102c-4):
 

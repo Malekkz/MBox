@@ -123,6 +123,11 @@ struct ProcessCheckSetup {
     // `confchild::test_build_lock_file()` instead.
     std::string host_lock = std::string(confchild::HOST_LOCK_FILE);
     std::chrono::milliseconds lock_wait = confchild::DEFAULT_LOCK_WAIT;
+    // A host lock the caller took for validation and the checks after it,
+    // held until they end: the runner then takes none, as a second flock of
+    // the same process would wait for itself and give a false CF-1012 (the
+    // review of 102c-5). Null: each check takes the lock itself.
+    const confchild::HostLock* held_lock = nullptr;
     // Whether a caller that is not root may run the checks as itself (13.1,
     // "A test build"): the tests, and a `scada-conf` not built for release,
     // which sets it only from a compile-time constant a release build cannot

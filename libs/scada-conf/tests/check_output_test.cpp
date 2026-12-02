@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace scada::conf {
@@ -280,6 +281,145 @@ TEST(CheckOutput, TheLineAndByteLimits) {
         refused(lines + std::string(ERROR_LINE), 1, "more than 10000 lines"));
     const std::string big(CHECK_OUTPUT_MAX_BYTES + 1, 'x');
     EXPECT_TRUE(refused(big, 1, "over 1 MiB"));
+}
+
+// --- The validation child's report (the review of 102c-5) -----------------
+
+constexpr std::uint16_t COULD_NOT_RUN = 1012;
+constexpr std::uint16_t A_TREE_CODE = 101;
+constexpr std::uint16_t A_WARNING_CODE = 510;
+constexpr std::size_t ERRORS_COUNTED = 9;
+
+ReportParse report(std::string_view text, int exit_status = 1) {
+    return parse_validation_report(text, exit_status, files());
+}
+
+Diagnostic error_at(std::uint16_t code, std::string message) {
+    return Diagnostic{
+        .severity = Severity::ERROR,
+        .code = code,
+        .location = {.file = "areas.yaml", .line = 2, .column = 3},
+        .message = std::move(message),
+        .notes = {}};
+}
+
+// Any code of section 10, CF-1012 included; not a check's range only.
+TEST(ValidationReport, AnyCodeOfSectionTen) {
+    EXPECT_TRUE(report("CF-1012\tareas.yaml\t1\t1\tx\n").ok);
+    EXPECT_TRUE(report("CF-100\tareas.yaml\t1\t1\tx\n").ok);
+    EXPECT_TRUE(report("CF-9999\tareas.yaml\t1\t1\tx\n").ok);
+    EXPECT_FALSE(report("CF-099\tareas.yaml\t1\t1\tx\n").ok);
+    EXPECT_FALSE(report("CF-0100\tareas.yaml\t1\t1\tx\n").ok);
+    EXPECT_FALSE(report("CF-10000\tareas.yaml\t1\t1\tx\n").ok);
+    // A check's output keeps its three digits and its range.
+    EXPECT_TRUE(refused("CF-1012\tareas.yaml\t1\t1\tx\n"));
+}
+
+// A place in a file root did not scan is refused.
+TEST(ValidationReport, APlaceIsAFileOfTheTree) {
+    const ReportParse result = report("CF-101\tother.yaml\t1\t1\tx\n");
+    EXPECT_FALSE(result.ok);
+    EXPECT_NE(result.reason.find("not in the tree"), std::string::npos)
+        << result.reason;
+}
+
+// `more` with errors and warnings not written: counted, not both 0, the
+// errors alone enough for exit 1.
+TEST(ValidationReport, TheLineMoreCountsBoth) {
+    ReportParse result = report(
+        "CF-101\tareas.yaml\t1\t1\tx\nCW-510\tareas.yaml\t2\t1\ty\n"
+        "more\t4\t7\n");
+    ASSERT_TRUE(result.ok) << result.reason;
+    EXPECT_EQ(result.report.error_count, 5U);
+    EXPECT_EQ(result.report.warning_count, 8U);
+    result = report("more\t2\t0\n");
+    ASSERT_TRUE(result.ok) << result.reason;
+    EXPECT_EQ(result.report.error_count, 2U);
+    EXPECT_FALSE(report("more\t2\t0\n", 0).ok);
+    EXPECT_TRUE(report("more\t0\t3\n", 0).ok);
+    EXPECT_FALSE(report("more\t0\t0\n", 0).ok);
+    EXPECT_FALSE(report("more\t01\t0\n").ok);
+    EXPECT_FALSE(report("more\t2\n").ok);
+}
+
+// Exit 0 has no error; exit 1 at least one.
+TEST(ValidationReport, TheExitStatusAgreesWithTheReport) {
+    EXPECT_FALSE(report("CF-101\tareas.yaml\t1\t1\tx\n", 0).ok);
+    EXPECT_FALSE(report("CW-510\tareas.yaml\t1\t1\tx\n", 1).ok);
+    EXPECT_TRUE(report("", 0).ok);
+    EXPECT_FALSE(report("", 2).ok);
+}
+
+// The writer's lines read back to the same report, notes and counts
+// included.
+TEST(ValidationReport, TheRoundTrip) {
+    Report written;
+    Diagnostic first = error_at(COULD_NOT_RUN, "validation could not run: x");
+    first.notes.push_back(
+        {.kind = "template",
+         .location = {.file = "templates/meter.yaml", .line = 4, .column = 1},
+         .detail = "point a\tb"});
+    written.errors.push_back(first);
+    written.errors.push_back(error_at(A_TREE_CODE, "second"));
+    written.warnings.push_back(Diagnostic{.severity = Severity::WARNING,
+                                          .code = A_WARNING_CODE,
+                                          .location = {},
+                                          .message = "no place",
+                                          .notes = {}});
+    written.error_count = ERRORS_COUNTED;
+    written.warning_count = 1;
+    const ReportParse back = report(validation_report_lines(written));
+    ASSERT_TRUE(back.ok) << back.reason;
+    EXPECT_EQ(back.report.errors.size(), 2U);
+    EXPECT_EQ(back.report.error_count, ERRORS_COUNTED);
+    EXPECT_EQ(back.report.warning_count, 1U);
+    EXPECT_EQ(format(back.report.errors.front()), format(first));
+}
+
+// A long report is never refused for its length: messages cut to fit a
+// line of 4 KiB, escapes and UTF-8 kept whole, and the writer stops before
+// 1 MiB, counting the rest in `more`.
+TEST(ValidationReport, ALongReportStaysWithinTheBounds) {
+    constexpr std::size_t KEPT = 1000;
+    constexpr std::size_t LONG = 5000;
+    Report written;
+    std::string message;
+    for (std::size_t i = 0; message.size() < LONG; ++i) {
+        message += i % 2 == 0 ? "\t" : "\xc3\xa9";
+    }
+    for (std::size_t i = 0; i < KEPT; ++i) {
+        written.errors.push_back(error_at(A_TREE_CODE, message));
+    }
+    written.error_count = KEPT + 1;
+    const std::string text = validation_report_lines(written);
+    EXPECT_LE(text.size(), CHECK_OUTPUT_MAX_BYTES);
+    const ReportParse back = report(text);
+    ASSERT_TRUE(back.ok) << back.reason;
+    EXPECT_LT(back.report.errors.size(), KEPT);
+    EXPECT_EQ(back.report.error_count, KEPT + 1);
+    EXPECT_TRUE(back.report.errors.front().message.ends_with("..."));
+}
+
+// Lines, not bytes: notes take lines, and the writer stops before 10,000.
+TEST(ValidationReport, ManyNotesStayWithinTheLines) {
+    constexpr std::size_t KEPT = 1000;
+    constexpr std::size_t NOTES = 12;
+    Report written;
+    Diagnostic noted = error_at(A_TREE_CODE, "x");
+    for (std::size_t i = 0; i < NOTES; ++i) {
+        noted.notes.push_back({.kind = "k", .location = {}, .detail = ""});
+    }
+    for (std::size_t i = 0; i < KEPT; ++i) {
+        written.errors.push_back(noted);
+    }
+    written.error_count = KEPT;
+    const std::string text = validation_report_lines(written);
+    EXPECT_LE(static_cast<std::size_t>(std::ranges::count(text, '\n')),
+              CHECK_OUTPUT_MAX_LINES);
+    const ReportParse back = report(text);
+    ASSERT_TRUE(back.ok) << back.reason;
+    EXPECT_EQ(back.report.error_count, KEPT);
+    EXPECT_EQ(back.report.errors.front().notes.size(), NOTES);
 }
 
 }  // namespace

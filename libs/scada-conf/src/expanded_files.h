@@ -13,7 +13,9 @@
 #include "tag_names.h"
 
 #include <functional>
+#include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -67,6 +69,52 @@ using AreaAuthorities = std::map<std::string, AreaAuthority, std::less<>>;
     std::span<const CheckedFile> files,
     std::span<const scada::tag::QueueDefinition> queues,
     const ExpandedHeader& header);
+
+// The expanded configurations of build_expanded_configs, one process at a
+// time, so that only one is held (the validation child, the review of
+// 102c-5): what every process shares is made once by `create`. It refers to
+// `tags`, `tree`, `files`, `queues` and `header`, which outlive it.
+class ExpandedBuilder {
+public:
+    [[nodiscard]] static Result<ExpandedBuilder> create(
+        const TagNames& tags, const ExpandedTree& tree,
+        std::span<const CheckedFile> files,
+        std::span<const scada::tag::QueueDefinition> queues,
+        const ExpandedHeader& header);
+
+    // The processes that load an expanded file, in byte order.
+    [[nodiscard]] const std::vector<std::string>& processes() const noexcept {
+        return processes_;
+    }
+    // The configuration of `process`, one of `processes()`; as
+    // build_expanded_configs gives it. When the text of its scalars alone
+    // passes `max_text`, nothing is copied and the status is one that
+    // `text_over_limit` recognises: its file would pass the limit.
+    [[nodiscard]] Result<ExpandedConfig> build(
+        std::string_view process,
+        std::size_t max_text = std::numeric_limits<std::size_t>::max()) const;
+
+private:
+    struct Shared;
+    explicit ExpandedBuilder(std::shared_ptr<const Shared> shared);
+
+    std::shared_ptr<const Shared> shared_;
+    std::vector<std::string> processes_;
+};
+
+// True if `status` is ExpandedBuilder::build's for a text over its limit.
+[[nodiscard]] bool text_over_limit(const Status& status) noexcept;
+
+// CF-1016 for a file of `process` over `limits.bytes`, as the writer gives
+// it.
+void refuse_text(std::string_view process, const ExpandedFileLimits& limits,
+                 std::span<const CheckedFile> files, Diagnostics& diagnostics);
+
+// Writes `config` and checks it against `limits`, as write_expanded_files
+// does for each: the text, or nothing with CF-1016 in `diagnostics`.
+[[nodiscard]] Result<std::optional<std::string>> write_expanded_file(
+    const ExpandedConfig& config, const ExpandedFileLimits& limits,
+    std::span<const CheckedFile> files, Diagnostics& diagnostics);
 
 // Writes each of `configs` and checks it against `limits`: CF-1016 at
 // system.yaml for a file over one, `process {name}: the expanded

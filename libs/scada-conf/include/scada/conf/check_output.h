@@ -57,8 +57,11 @@ inline constexpr std::uint16_t CHECK_LAST_PROTOCOL_CODE = 699;
 struct CheckOutput {
     // In the order written; notes attached to their diagnostic.
     std::vector<Diagnostic> diagnostics;
-    // The diagnostics the check counted but did not write (`more`).
+    // The diagnostics the check counted but did not write (`more`); in a
+    // validation report, the errors.
     std::uint64_t not_written = 0;
+    // In a validation report, the warnings not written.
+    std::uint64_t not_written_warnings = 0;
 };
 
 // The result of reading a check's output: the output, or why it is
@@ -85,6 +88,32 @@ struct CheckParse {
 // tests and the test checker use. `file` names must be from the `files`
 // table for the result to be read back.
 [[nodiscard]] std::string check_output_lines(const Diagnostic& diagnostic);
+
+// The report of the validation child (13.1, "The validation child"; the
+// review of 102c-5): the same line form, read by the same parser, with
+// three differences:
+// - a code is any of section 10, CF-100 to CF-9999 or CW-100 to CW-9999;
+// - a place is a file of the tree that root scanned itself;
+// - the last line, if there is one, is `more\t<errors>\t<warnings>`, the
+//   diagnostics counted but not written, not both 0.
+// Exit 1 has at least one error, written or counted; exit 0 none. Errors
+// come before warnings, each in the order of section 1.4, notes after their
+// diagnostic.
+struct ReportParse {
+    bool ok = false;
+    Report report;
+    std::string reason;
+};
+[[nodiscard]] ReportParse parse_validation_report(
+    std::string_view text, int exit_status, std::span<const std::string> files);
+
+// The lines of `report`, within the bounds of 13.1, for the validation
+// child: its errors, then its warnings, each diagnostic with its notes and
+// none cut in two; it stops before the next diagnostic would pass 1 MiB or
+// 10,000 lines and ends with the line `more` for what it did not write. A
+// message or a note's detail too long for a line of 4 KiB is cut, with
+// `...` after it. So a long report is never refused for its length.
+[[nodiscard]] std::string validation_report_lines(const Report& report);
 
 }  // namespace scada::conf
 

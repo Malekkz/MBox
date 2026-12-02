@@ -18,11 +18,12 @@ namespace scada::conf {
 // group: it serves, and as an early name it keeps CF-311 (D-116, #176)
 // cheap. Every pattern is distinct, so none is matched from memory, and each
 // matches one point of its own, so no point has more than one rule (D-204).
-// After them, a rule that lists the name `zz` and one with the pattern `z*`,
-// both giving CF-612 when checked: the first because a name is not
-// budgeted, the second only before the budget runs out.
-inline std::string health_patterns_meter(std::size_t points,
-                                         std::size_t rules) {
+// After them, with `closing_errors`, a rule that lists the name `zz` and
+// one with the pattern `z*`, both giving CF-612 when checked: the first
+// because a name is not budgeted, the second only before the budget runs
+// out. Without them, a tree within the budget is valid.
+inline std::string health_patterns_meter(std::size_t points, std::size_t rules,
+                                         bool closing_errors = true) {
     constexpr std::size_t STEM = 59;     // `x` and 59 `a`
     constexpr std::size_t PATTERN = 40;  // 40 `a`, `b`
     const std::string stem = "x" + std::string(STEM, 'a');
@@ -50,9 +51,11 @@ inline std::string health_patterns_meter(std::size_t points,
         meter += "  - { point: h, good_when: 0, applies_to: [ \"*" + tail +
                  std::to_string(i) + "\" ] }\n";
     }
-    meter +=
-        "  - { point: h, good_when: 0, applies_to: [ zz ] }\n"
-        "  - { point: h, good_when: 0, applies_to: [ \"z*\" ] }\n";
+    if (closing_errors) {
+        meter +=
+            "  - { point: h, good_when: 0, applies_to: [ zz ] }\n"
+            "  - { point: h, good_when: 0, applies_to: [ \"z*\" ] }\n";
+    }
     return meter;
 }
 

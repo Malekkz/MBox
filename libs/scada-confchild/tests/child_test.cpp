@@ -33,9 +33,11 @@
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -233,13 +235,25 @@ TEST(Child, ACrashIsASignal) {
     EXPECT_EQ(outcome.code, SIGABRT);
 }
 
+// A limit of 3 s, and the 250 ms margin `describe` gives: `wait4` scales
+// the CPU time from tick samples and can fall short of a 1 s limit by more
+// than 10 % on a loaded machine (896 ms against 900 ms, the review of
+// PR 246).
 TEST(Child, TheCpuLimitEndsAChildThatSpins) {
+    constexpr std::uint64_t CPU_SECONDS = 3;
+    constexpr std::chrono::milliseconds MARGIN{250};
     ChildSpec spec = probe({"spin"});
-    spec.limits.cpu_seconds = 1;
+    spec.limits.cpu_seconds = CPU_SECONDS;
     const ChildOutcome outcome = run(spec);
-    EXPECT_GE(outcome.cpu_time, std::chrono::milliseconds(900));
+    // How it ended, on any failure: a child that could not start (another
+    // process of the user at once, RLIMIT_NPROC 1) is not a CPU margin.
+    const std::string ended = describe(outcome, spec.limits) + " (step error " +
+                              std::to_string(outcome.error_number) + ")";
+    EXPECT_GE(outcome.cpu_time + MARGIN, std::chrono::seconds(CPU_SECONDS))
+        << ended;
     EXPECT_EQ(describe(outcome, spec.limits),
-              "it exceeded its CPU limit of 1 s");
+              "it exceeded its CPU limit of 3 s")
+        << ended;
     EXPECT_EQ(outcome.ending, Ending::SIGNALED);
     // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
     EXPECT_TRUE(outcome.code == SIGXCPU || outcome.code == SIGKILL)
@@ -284,6 +298,59 @@ TEST(Child, OutputPastItsLimitKillsTheChild) {
     const ChildOutcome outcome = run(spec);
     EXPECT_EQ(outcome.ending, Ending::OUTPUT_OVER);
     EXPECT_EQ(outcome.output.size(), MIB);
+}
+
+// The validation child's parts are streamed to files (13.1): output handed
+// to a sink is all of it, in order, and none of it is kept.
+TEST(Child, OutputHandedToASinkIsNotKept) {
+    ChildSpec spec = probe({"flood", std::to_string(MIB)});
+    spec.output_limit = MIB;
+    std::string sunk;
+    std::size_t calls = 0;
+    spec.output_sink = [&](std::string_view chunk) {
+        ++calls;
+        sunk += chunk;
+        return true;
+    };
+    const ChildOutcome outcome = run(spec);
+    EXPECT_EQ(outcome.ending, Ending::EXITED);
+    EXPECT_EQ(outcome.output, "");
+    EXPECT_EQ(outcome.output_bytes, MIB);
+    EXPECT_EQ(sunk, std::string(MIB, 'x'));
+    EXPECT_GT(calls, 1U);
+}
+
+TEST(Child, OutputPastItsLimitIsNotHandedToTheSink) {
+    ChildSpec spec = probe({"flood", std::to_string(MIB + 1)});
+    spec.output_limit = MIB;
+    std::size_t sunk = 0;
+    spec.output_sink = [&](std::string_view chunk) {
+        sunk += chunk.size();
+        return true;
+    };
+    const ChildOutcome outcome = run(spec);
+    EXPECT_EQ(outcome.ending, Ending::OUTPUT_OVER);
+    EXPECT_LE(sunk, MIB);
+    EXPECT_GT(outcome.output_bytes, MIB);
+}
+
+// A sink that refuses ends the child at once, also one that would write on.
+TEST(Child, ASinkThatRefusesEndsTheChild) {
+    ChildSpec spec = probe({"flood-forever"});
+    constexpr std::chrono::seconds LONG_WALL{20};
+    spec.limits.wall = LONG_WALL;
+    spec.output_limit = std::numeric_limits<std::size_t>::max();
+    std::size_t calls = 0;
+    spec.output_sink = [&](std::string_view) {
+        ++calls;
+        return calls < 3;
+    };
+    const auto start = std::chrono::steady_clock::now();
+    const ChildOutcome outcome = run(spec);
+    EXPECT_EQ(outcome.ending, Ending::OUTPUT_REFUSED);
+    EXPECT_EQ(calls, 3U);
+    EXPECT_LT(std::chrono::steady_clock::now() - start,
+              std::chrono::seconds(10));
 }
 
 TEST(Child, ErrorsPastTheirLimitAreCutAndTheChildRuns) {
@@ -398,9 +465,13 @@ TEST(Child, EachEndingIsDescribed) {
     EXPECT_EQ(describe(outcome, limits),
               "it ran past its wall-clock limit of 30 s");
     outcome.ending = Ending::OUTPUT_OVER;
-    outcome.output = std::string(4, 'x');
+    // One byte past a limit of 4.
+    constexpr std::uint64_t PAST_FOUR = 5;
+    outcome.output_bytes = PAST_FOUR;
     EXPECT_EQ(describe(outcome, limits),
               "it wrote more than 4 bytes to its standard output");
+    outcome.ending = Ending::OUTPUT_REFUSED;
+    EXPECT_EQ(describe(outcome, limits), "its output was refused");
     outcome.ending = Ending::NOT_STARTED;
     outcome.step = SetupStep::UID;
     outcome.error_number = EPERM;
@@ -703,6 +774,20 @@ TEST(Child, AHostLockFileOthersCouldHoldIsRefused) {
     std::filesystem::remove_all(dir);
 }
 
+// The child's oom_score_adj: 1000 when asked, for the validation child, so
+// that the kernel kills it before any control process (the review of
+// 102c-5); the parent's when not asked.
+TEST(Child, TheOomScoreIsSetWhenAsked) {
+    std::ifstream own("/proc/self/oom_score_adj");
+    std::string parent;
+    std::getline(own, parent);
+    EXPECT_EQ(report_of(run(probe({"report"})).output).at("oom"), parent);
+    constexpr int HIGHEST = 1000;
+    ChildSpec spec = probe({"report"});
+    spec.oom_score_adj = HIGHEST;
+    EXPECT_EQ(report_of(run(spec).output).at("oom"), "1000");
+}
+
 TEST(Child, ASpecOutsideItsRangesIsRefused) {
     ChildSpec relative = probe({"report"});
     relative.executable = "scada-drv-x";
@@ -727,6 +812,15 @@ TEST(Child, ASpecOutsideItsRangesIsRefused) {
     ChildSpec relative_lock = probe({"report"});
     relative_lock.host_lock = "check.lock";
     EXPECT_EQ(run_child(relative_lock, test_target()).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+    ChildSpec oom_low = probe({"report"});
+    oom_low.oom_score_adj = -1;
+    EXPECT_EQ(run_child(oom_low, test_target()).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+    constexpr int PAST_HIGHEST = 1001;
+    ChildSpec oom_high = probe({"report"});
+    oom_high.oom_score_adj = PAST_HIGHEST;
+    EXPECT_EQ(run_child(oom_high, test_target()).status().code(),
               StatusCode::INVALID_ARGUMENT);
     ChildSpec negative_wait = probe({"report"});
     negative_wait.lock_wait = std::chrono::milliseconds(-1);

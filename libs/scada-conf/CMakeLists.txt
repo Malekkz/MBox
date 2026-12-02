@@ -70,6 +70,9 @@ scada_add_library(scada-conf
     src/tag_names.cpp
     src/tag_rules.cpp
     src/tag_set_file.cpp
+    src/tag_set_names.cpp
+    src/validation_stream.cpp
+    src/validation_child.cpp
     src/tag_set_builder.cpp
     src/task_rules.cpp
     src/tree_scan.cpp

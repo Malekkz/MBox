@@ -30,8 +30,14 @@ scada_add_test(scada-conf-unit-test KIND unit
     schema_examples_test.cpp
     schema_test.cpp
     tree_scan_test.cpp
+    tag_set_names_test.cpp
+    validation_stream_test.cpp
+    validation_child_test.cpp
     yaml_test.cpp
-  DEPENDS scada::conf scada::test-support)
+  DEPENDS scada::conf scada::test-support
+  # Their own processes, each within the unit timeout: in the tsan build
+  # the whole binary passed its 60 s (PR 250); these two take 19 s and 5 s.
+  SUITES TreeScan ValidationStream)
 # Stage 6, the tag set (#101): trees of more than 1,000 tasks and channels
 # of 1,000 tags, so an executable of its own with its own time limit; under
 # the thread sanitizer they took the unit tests above past theirs.
@@ -217,3 +223,45 @@ add_dependencies(scada-conf-check-run-root-test scada-conf-test-checker)
 # parallel with them (RLIMIT_NPROC 1, D-202).
 set_tests_properties(scada-conf-check-run-test scada-conf-check-run-root-test
   PROPERTIES RESOURCE_LOCK scada-check-user)
+
+# The validation child as a real child, `scada-conf --validate-child` (13.1;
+# D-205). Not in a sanitizer build, where its code runs in-process instead
+# (the review of 102c-5, Q5). As root (sudo ctest --preset root) it drops
+# to nobody, so it shares the check user's lock with the tests above.
+if(SCADA_SANITIZER STREQUAL "")
+  scada_add_test(scada-conf-validation-child-test KIND integration
+    SOURCES validation_child_process_test.cpp
+    DEPENDS scada::conf scada::test-support
+    ENVIRONMENT "SCADA_CONF_EXECUTABLE=$<TARGET_FILE:scada-conf>")
+  # tag_set_cases.h reaches the stage 6 builder.
+  target_include_directories(scada-conf-validation-child-test
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+  add_dependencies(scada-conf-validation-child-test scada-conf)
+  set_tests_properties(scada-conf-validation-child-test
+    PROPERTIES RESOURCE_LOCK scada-check-user)
+
+  # The child's limits on the largest trees of 1.3, measured (Q4, D-205).
+  # One process per tree: a peak is the whole process's (ru_maxrss).
+  set(validation_child_trees ValidationChildMostTags
+    ValidationChildOneDeviceMore ValidationChildMostText
+    ValidationChildExpressionBudget ValidationChildWrittenPoints
+    ValidationChildRunTimePatterns ValidationChildAppliesToPatterns
+    ValidationChildHealthPatterns ValidationChildMostAcceptedText
+    ValidationChildEveryBudget)
+  scada_add_test(scada-conf-validation-child-memory-perf-test KIND perf
+    SOURCES validation_child_memory_perf_test.cpp
+    DEPENDS scada::conf scada::test-support
+    ENVIRONMENT "SCADA_CONF_EXECUTABLE=$<TARGET_FILE:scada-conf>"
+    SUITES ${validation_child_trees})
+  target_include_directories(scada-conf-validation-child-memory-perf-test
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+  add_dependencies(scada-conf-validation-child-memory-perf-test scada-conf)
+  set(validation_child_memory_tests
+    scada-conf-validation-child-memory-perf-test.others)
+  foreach(tree IN LISTS validation_child_trees)
+    list(APPEND validation_child_memory_tests
+      scada-conf-validation-child-memory-perf-test.${tree})
+  endforeach()
+  set_tests_properties(${validation_child_memory_tests}
+    PROPERTIES RESOURCE_LOCK scada-check-user)
+endif()

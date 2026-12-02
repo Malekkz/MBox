@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <new>
 #include <string>
@@ -73,6 +74,9 @@ struct Prepared {
     int report_fd = -1;
     pid_t parent = 0;
     const ChildLimits* limits = nullptr;
+    // The text of `ChildSpec::oom_score_adj`, or null to leave it.
+    const char* oom_score = nullptr;
+    std::size_t oom_score_bytes = 0;
     const ChildTarget* target = nullptr;
     const testing::Faults* faults = nullptr;
 };
@@ -271,6 +275,25 @@ void verify(const ChildTarget& target, const testing::Faults& faults) noexcept {
     }
 }
 
+// Writes the child's oom_score_adj, if one was given. Async-signal-safe.
+void set_oom_score(const Prepared& prepared) noexcept {
+    if (prepared.oom_score == nullptr) {
+        return;
+    }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const int file = ::open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+    if (file < 0) {
+        fail(SetupStep::OOM_SCORE, errno);
+    }
+    const ssize_t written =
+        ::write(file, prepared.oom_score, prepared.oom_score_bytes);
+    const int error = errno;
+    static_cast<void>(::close(file));
+    if (written != static_cast<ssize_t>(prepared.oom_score_bytes)) {
+        fail(SetupStep::OOM_SCORE, written < 0 ? error : EIO);
+    }
+}
+
 // The child, from the fork to exec. Async-signal-safe calls only.
 [[noreturn]] void become_child(const Prepared& prepared) noexcept {
     place_descriptors(prepared);
@@ -282,6 +305,7 @@ void verify(const ChildTarget& target, const testing::Faults& faults) noexcept {
         fail(SetupStep::DIRECTORY, errno);
     }
     set_limits(*prepared.limits);
+    set_oom_score(prepared);
     change_user(*prepared.target, *prepared.faults);
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,misc-include-cleaner): prctl has no other form; SIGKILL is from <csignal>, which the check does not map
     if (::prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0) {
@@ -399,6 +423,12 @@ constexpr int NOT_PRIVATE = -1;
     if (spec.lock_wait.count() < 0) {
         return {StatusCode::INVALID_ARGUMENT, "the lock wait is negative"};
     }
+    constexpr int MAX_OOM_SCORE_ADJ = 1000;
+    if (spec.oom_score_adj &&
+        (*spec.oom_score_adj < 0 || *spec.oom_score_adj > MAX_OOM_SCORE_ADJ)) {
+        return {StatusCode::INVALID_ARGUMENT,
+                "the oom score of the child is out of range"};
+    }
     if (spec.input < -1) {
         return {StatusCode::INVALID_ARGUMENT, "the input is invalid"};
     }
@@ -488,6 +518,7 @@ public:
     Watch(const ChildSpec& spec, pid_t pid, Fd pidfd, Fd out, Fd err,
           std::chrono::steady_clock::time_point deadline)
         : output_limit_(spec.output_limit),
+          output_sink_(&spec.output_sink),
           error_limit_(spec.error_limit),
           pid_(pid),
           pidfd_(std::move(pidfd)),
@@ -519,7 +550,12 @@ public:
                 kill_group();
                 break;
             }
-            take(fds[0], out_, outcome.output, output_limit_, true, outcome);
+            if (*output_sink_) {
+                sink_output(fds[0], outcome);
+            } else {
+                take(fds[0], out_, outcome.output, output_limit_, true,
+                     outcome);
+            }
             take(fds[1], err_, outcome.errors, error_limit_, false, outcome);
             if (!exited && fds[2].revents != 0) {
                 exited = true;
@@ -556,6 +592,42 @@ private:
         ::kill(pid_, SIGKILL);
     }
 
+    void end_output(Ending why) {
+        kill_group();
+        if (killed_ == Ending::EXITED) {
+            killed_ = why;
+        }
+        out_.reset();
+    }
+
+    // Standard output handed to the sink as it is read.
+    void sink_output(const pollfd& ready, ChildOutcome& outcome) {
+        if (!out_.valid() || ready.revents == 0) {
+            return;
+        }
+        std::array<char, READ_BLOCK> buffer{};
+        const ssize_t count = ::read(out_.get(), buffer.data(), buffer.size());
+        if (count < 0) {
+            if (errno != EINTR && errno != EAGAIN) {
+                out_.reset();
+            }
+            return;
+        }
+        if (count == 0) {
+            out_.reset();
+            return;
+        }
+        const auto size = static_cast<std::size_t>(count);
+        outcome.output_bytes += size;
+        if (outcome.output_bytes > output_limit_) {
+            end_output(Ending::OUTPUT_OVER);
+            return;
+        }
+        if (!(*output_sink_)(std::string_view(buffer.data(), size))) {
+            end_output(Ending::OUTPUT_REFUSED);
+        }
+    }
+
     void take(const pollfd& ready, Fd& stream, std::string& kept,
               std::size_t limit, bool is_output, ChildOutcome& outcome) {
         if (!stream.valid() || ready.revents == 0) {
@@ -563,12 +635,11 @@ private:
         }
         bool over = false;
         const bool done = read_some(stream.get(), kept, limit, over);
+        if (is_output) {
+            outcome.output_bytes = kept.size() + (over ? 1 : 0);
+        }
         if (over && is_output) {
-            kill_group();
-            if (killed_ == Ending::EXITED) {
-                killed_ = Ending::OUTPUT_OVER;
-            }
-            stream.reset();
+            end_output(Ending::OUTPUT_OVER);
             return;
         }
         if (over) {
@@ -580,6 +651,7 @@ private:
     }
 
     std::size_t output_limit_;
+    const std::function<bool(std::string_view)>* output_sink_;
     std::size_t error_limit_;
     pid_t pid_;
     Fd pidfd_;
@@ -706,18 +778,24 @@ struct Pipes {
         return pipes.status();
     }
     Pipes& made = pipes.value();
-    const Prepared prepared{.executable = argv.strings.front().c_str(),
-                            .argv = argv.pointers.data(),
-                            .envp = argv.environment.data(),
-                            .null_fd = null_fd.get(),
-                            .out_fd = made.out.write_end.get(),
-                            .err_fd = made.err.write_end.get(),
-                            .input_fd = spec.input,
-                            .report_fd = made.report.write_end.get(),
-                            .parent = ::getpid(),
-                            .limits = &spec.limits,
-                            .target = &target,
-                            .faults = &faults};
+    const std::string oom_score = spec.oom_score_adj
+                                      ? std::to_string(*spec.oom_score_adj)
+                                      : std::string();
+    const Prepared prepared{
+        .executable = argv.strings.front().c_str(),
+        .argv = argv.pointers.data(),
+        .envp = argv.environment.data(),
+        .null_fd = null_fd.get(),
+        .out_fd = made.out.write_end.get(),
+        .err_fd = made.err.write_end.get(),
+        .input_fd = spec.input,
+        .report_fd = made.report.write_end.get(),
+        .parent = ::getpid(),
+        .limits = &spec.limits,
+        .oom_score = spec.oom_score_adj ? oom_score.c_str() : nullptr,
+        .oom_score_bytes = oom_score.size(),
+        .target = &target,
+        .faults = &faults};
     const auto deadline = std::chrono::steady_clock::now() + spec.limits.wall;
     const pid_t pid = ::fork();
     if (pid < 0) {
@@ -767,6 +845,8 @@ const char* to_string(SetupStep step) noexcept {
             return "chdir";
         case SetupStep::DESCRIPTORS:
             return "descriptors";
+        case SetupStep::OOM_SCORE:
+            return "oom score";
         case SetupStep::LIMITS:
             return "setrlimit";
         case SetupStep::GROUPS:
@@ -825,8 +905,10 @@ std::string describe(const ChildOutcome& outcome, const ChildLimits& limits) {
                    seconds(limits.wall);
         case Ending::OUTPUT_OVER:
             return "it wrote more than " +
-                   std::to_string(outcome.output.size()) +
+                   std::to_string(outcome.output_bytes - 1) +
                    " bytes to its standard output";
+        case Ending::OUTPUT_REFUSED:
+            return {"its output was refused"};
         case Ending::SIGNALED:
             break;
         case Ending::EXITED:

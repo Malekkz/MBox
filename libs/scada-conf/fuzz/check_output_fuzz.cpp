@@ -2,8 +2,10 @@
 // schemas 13.1): any input is read as a whole or refused as a whole, within
 // the limits, and never throws. Output it accepts is written again by
 // `check_output_lines` and read back to the same diagnostics. The first byte
-// chooses the exit status (its lowest bit); the rest is the output. The seeds
-// are outputs of every form, and refused ones.
+// chooses the exit status (its lowest bit) and the mode (its second bit:
+// the validation child's report, whose writer is `validation_report_lines`
+// and whose places are the tree's files, the review of 102c-5); the rest is
+// the output. The seeds are outputs of every form, and refused ones.
 
 #include "scada/common/panic.h"
 #include "scada/conf/check_output.h"
@@ -42,6 +44,30 @@ bool same(const scada::conf::Diagnostic& lhs,
     return true;
 }
 
+// The validation report's round trip: what the reader accepts, written again
+// by the writer, reads back the same, unless the writer had to cut it to
+// its bounds (it never does for what fits them already).
+void report_round_trip(const std::string& text, int exit_status) {
+    const scada::conf::ReportParse parse =
+        scada::conf::parse_validation_report(text, exit_status, files());
+    if (!parse.ok) {
+        if (parse.reason.empty()) {
+            scada::panic("a refusal without a reason");
+        }
+        return;
+    }
+    const scada::conf::ReportParse back = scada::conf::parse_validation_report(
+        scada::conf::validation_report_lines(parse.report), exit_status,
+        files());
+    if (!back.ok) {
+        scada::panic("the reader refused what the writer wrote");
+    }
+    if (back.report.error_count != parse.report.error_count ||
+        back.report.warning_count != parse.report.warning_count) {
+        scada::panic("the counts changed in a round trip");
+    }
+}
+
 }  // namespace
 
 // NOLINTNEXTLINE(readability-identifier-naming): the name is set by libFuzzer
@@ -56,6 +82,10 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
     text.reserve(bytes.size() - 1);
     for (const std::uint8_t byte : bytes.subspan(1)) {
         text.push_back(static_cast<char>(byte));
+    }
+    if ((bytes.front() & 2U) != 0) {
+        report_round_trip(text, exit_status);
+        return 0;
     }
     const scada::conf::CheckParse parse =
         scada::conf::parse_check_output(text, exit_status, files());

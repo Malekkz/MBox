@@ -160,7 +160,6 @@ struct Named {
     bool is_virtual = true;
     std::optional<NodeId> value_type;
     Site site;
-    std::optional<Expression> tree;
     // The vertices it reads: a virtual tag or an interlock by index, a
     // pattern by its own vertex; sorted.
     std::vector<std::size_t> inputs;
@@ -429,9 +428,11 @@ private:
                 break;
             }
             std::optional<ExpressionInputs>& exported = exported_[index];
-            const std::optional<Expression>& tree = named_[index].tree;
-            if (!exported.has_value() && tree.has_value()) {
-                exported = export_vertex(index, *tree);
+            if (!exported.has_value()) {
+                if (const std::optional<Expression> tree =
+                        tree_of(named_[index])) {
+                    exported = export_vertex(index, *tree);
+                }
             }
             if (exported.has_value()) {
                 task_inputs_->expressions.push_back(std::move(*exported));
@@ -685,7 +686,6 @@ private:
                                    .expanded = false,
                                    .device = {},
                                    .detail = {}},
-                      .tree = parse(document, *expr),
                       .inputs = {},
                       .task = task});
         }
@@ -717,7 +717,6 @@ private:
                                          .expanded = false,
                                          .device = {},
                                          .detail = {}},
-                            .tree = parse(document, *condition),
                             .inputs = {},
                             .task = task});
         }
@@ -754,6 +753,12 @@ private:
         return DEFAULT_TASK;
     }
 
+    // A vertex's expression, parsed again for each use: held for every
+    // vertex at once, the trees of a large tree took GiB (D-205).
+    static std::optional<Expression> tree_of(const Named& vertex) {
+        return parse(*vertex.site.document, vertex.site.scalar);
+    }
+
     static std::optional<Expression> parse(const Document& document,
                                            NodeId scalar) {
         ExpressionError unused;
@@ -767,7 +772,8 @@ private:
     // through a pattern that matches the tag itself is one).
     [[nodiscard]] std::vector<std::size_t> inputs_of(const Named& vertex) {
         std::vector<std::size_t> inputs;
-        if (!vertex.tree) {
+        const std::optional<Expression> tree = tree_of(vertex);
+        if (!tree) {
             return inputs;
         }
         const auto add_named = [this, &inputs](std::string_view name) {
@@ -776,7 +782,7 @@ private:
                 inputs.push_back(found->second);
             }
         };
-        for (const ExprNode& node : vertex.tree->nodes) {
+        for (const ExprNode& node : tree->nodes) {
             if (node.op == ExprOp::REFERENCE) {
                 add_named(node.text);
                 for (const std::string_view suffix : {".quality", ".age"}) {
@@ -885,13 +891,16 @@ private:
                 continue;
             }
             if (first.is_virtual) {
-                type_virtual(first);
+                const std::optional<Expression> tree = tree_of(first);
+                if (!tree) {
+                    continue;
+                }
+                type_virtual(first, *tree);
                 // Exported now, so that the patterns its readers match
                 // find what it reaches in their first walk.
-                if (task_inputs_ != nullptr && first.tree.has_value() &&
-                    !over_budget_) {
+                if (task_inputs_ != nullptr && !over_budget_) {
                     exported_[members.front()] =
-                        export_vertex(members.front(), *first.tree);
+                        export_vertex(members.front(), *tree);
                 }
             }
         }
@@ -916,14 +925,11 @@ private:
                             "virtual tags form a cycle: " + names);
     }
 
-    void type_virtual(const Named& tag) {
-        if (!tag.tree) {
-            return;
-        }
+    void type_virtual(const Named& tag, const Expression& tree) {
         TypeError error;
         place_at(*tag.site.document, tag.site.scalar);
         const std::optional<ValueType> type =
-            run_time_type(*tag.tree, context_of(tag.site.task), error);
+            run_time_type(tree, context_of(tag.site.task), error);
         if (over_budget_) {
             return;
         }

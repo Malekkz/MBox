@@ -153,6 +153,11 @@ public:
     // The bytes written so far.
     [[nodiscard]] std::size_t size() const noexcept { return out_.size(); }
 
+    // Room for `bytes` of output, so that a writer whose caller stops before
+    // that size never grows its buffer past it: growing doubles, and a text
+    // just over a limit would hold twice the limit while it is copied.
+    void reserve(std::size_t bytes) { out_.reserve(bytes); }
+
     // The document, ending in a line break, once exactly one value is
     // complete. INVALID_ARGUMENT for a misuse or bad text. The writer is
     // empty afterwards.
