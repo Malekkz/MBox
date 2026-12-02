@@ -261,12 +261,17 @@ confstore::ApplyState apply_state(const fs::path& store) {
     return record.ok() ? record.value().state : confstore::ApplyState::STARTED;
 }
 
-// After a command: SIGINT's disposition is the default again, and the store
-// lock is free.
-void expect_released(const fs::path& store) {
+// SIGINT's disposition now.
+struct sigaction interrupt_disposition() {
     struct sigaction now {};
-    ASSERT_EQ(::sigaction(SIGINT, nullptr, &now), 0);
-    EXPECT_EQ(now.sa_handler, SIG_DFL);
+    EXPECT_EQ(::sigaction(SIGINT, nullptr, &now), 0);
+    return now;
+}
+
+// After a command: SIGINT's disposition is what it was before, and the
+// store lock is free.
+void expect_released(const fs::path& store, const struct sigaction& before) {
+    EXPECT_EQ(interrupt_disposition().sa_handler, before.sa_handler);
     const Result<confstore::Store> opened = confstore::Store::open(store);
     ASSERT_TRUE(opened.ok());
     EXPECT_TRUE(confstore::StoreLock::acquire(opened.value(), "next",
@@ -318,6 +323,7 @@ TEST_F(Commands, AnIncompleteEarlierApplyIsToldPlainly) {
 // (the review of PR 258, S1).
 TEST_F(Commands, AnInterruptRecordsIncompleteAndStops) {
     commit_left_started(store(), context().owner);
+    const struct sigaction before = interrupt_disposition();
     observer_clock().on_wait([] { static_cast<void>(::raise(SIGINT)); });
     std::ostringstream out;
     std::ostringstream err;
@@ -330,7 +336,7 @@ TEST_F(Commands, AnInterruptRecordsIncompleteAndStops) {
     EXPECT_EQ(err.str().find("nothing is staged"), std::string::npos)
         << err.str();
     EXPECT_EQ(apply_state(store()), confstore::ApplyState::INCOMPLETE);
-    expect_released(store());
+    expect_released(store(), before);
 }
 
 // No source of reports given: refused, not skipped.
