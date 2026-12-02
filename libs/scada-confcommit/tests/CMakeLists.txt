@@ -2,7 +2,9 @@ scada_add_test(scada-confcommit-unit-test
   KIND unit
   SOURCES
     commit_test.cpp
+    observe_test.cpp
     prepared_test.cpp
+    refused_test.cpp
     reconcile_test.cpp
     recover_test.cpp
   DEPENDS scada::confcommit scada::test-support)

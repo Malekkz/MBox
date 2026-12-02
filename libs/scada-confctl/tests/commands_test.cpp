@@ -7,6 +7,7 @@
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/confchild/child.h"
+#include "scada/confcommit/observe.h"
 #include "scada/confcommit/writer.h"
 #include "scada/confctl/caller.h"
 #include "scada/confctl/commands.h"
@@ -206,6 +207,69 @@ TEST_F(Commands, EveryCommandRecoversFirst) {
               EXIT_FAILED);
     EXPECT_FALSE(fs::exists(store() / "apply.json.tmp"));
     EXPECT_FALSE(fs::exists(store() / "staging.tmp"));
+}
+
+// An apply an earlier command left `started` (its holder killed) is
+// observed again at the next command's start and recorded, before the
+// command's own work (13.4); the operator is told.
+TEST_F(Commands, AnEarlierApplyIsFinishedFirst) {
+    {
+        const Result<confstore::Store> opened = confstore::Store::open(store());
+        ASSERT_TRUE(opened.ok());
+        const Result<confstore::StoreLock> held = confstore::StoreLock::acquire(
+            opened.value(), "killed", std::chrono::milliseconds(0));
+        ASSERT_TRUE(held.ok());
+        confcommit::CommitRequest request;
+        request.tree = {{"system.yaml", "unit: {}\n"}};
+        request.tag_set = "{}";
+        request.tag_set_names = "{}";
+        request.author = {0, "root"};
+        request.time_ms = test_support::NOW_MS;
+        request.comment = "left by a killed command";
+        request.config_id = std::string(confstore::DIGEST_TEXT_BYTES, 'e');
+        request.config_hash = std::string(confstore::DIGEST_TEXT_BYTES, 'f');
+        request.expanded_format = "1";
+        ASSERT_TRUE(confcommit::commit(opened.value(), held.value(), request,
+                                       context().owner)
+                        .ok());
+    }
+    reports().report("tagd", 0xeeeeeeeeeeeeeeeeULL, confcommit::STATE_APPLIED);
+    std::ostringstream out;
+    std::ostringstream err;
+    EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
+                                       .source = {},
+                                       .json = false},
+                         context(), out, err),
+              EXIT_FAILED);
+    EXPECT_NE(err.str().find("the apply of version 1, which an earlier "
+                             "command left unfinished, was observed again: "
+                             "applied"),
+              std::string::npos)
+        << err.str();
+    const Result<confstore::Store> opened = confstore::Store::open(store());
+    ASSERT_TRUE(opened.ok());
+    const Result<std::string> apply = confstore::read_file_at(
+        opened.value().descriptor(), "apply.json", confstore::MAX_APPLY_BYTES);
+    ASSERT_TRUE(apply.ok());
+    const Result<confstore::ApplyRecord> record =
+        confstore::read_apply_record(apply.value());
+    ASSERT_TRUE(record.ok());
+    EXPECT_EQ(record.value().state, confstore::ApplyState::APPLIED);
+}
+
+// No source of reports given: refused, not skipped.
+TEST_F(Commands, ACommandNeedsASourceOfReports) {
+    context().reports = nullptr;
+    std::ostringstream out;
+    std::ostringstream err;
+    EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
+                                       .source = {},
+                                       .json = false},
+                         context(), out, err),
+              EXIT_FAILED);
+    EXPECT_NE(err.str().find("no source of the apply's reports"),
+              std::string::npos)
+        << err.str();
 }
 
 // The help text's times come from the limits of the build.

@@ -7,6 +7,7 @@
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/validation_child.h"
 #include "scada/confchild/child.h"
+#include "scada/confcommit/observe.h"
 #include "scada/confcommit/writer.h"
 #include "scada/confctl/caller.h"
 #include "scada/confctl/context.h"
@@ -20,6 +21,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <ostream>
 #include <string>
 #include <string_view>
@@ -228,6 +230,39 @@ Fd open_source(const std::string& path) {
     return Fd(::open(path.c_str(), FLAGS));
 }
 
+// An apply an earlier command left `started` (13.4): observed again from
+// now for 30 s and recorded before this command's own work; the operator
+// is told, since it delays the command.
+Status finish_earlier(const Context& context, const confstore::Store& store,
+                      const confstore::StoreLock& lock, std::ostream& err) {
+    if (context.reports == nullptr || context.observer_clock == nullptr) {
+        return {StatusCode::INVALID_ARGUMENT,
+                "no source of the apply's reports was given"};
+    }
+    confcommit::ObserveSetup setup;
+    setup.refused = context.refused;
+    const Result<std::optional<confcommit::ObservedApply>> finished =
+        confcommit::finish_earlier_apply(store, lock, *context.reports,
+                                         *context.observer_clock, setup,
+                                         context.owner, *context.ops);
+    if (!finished.ok()) {
+        return finished.status();
+    }
+    if (const std::optional<confcommit::ObservedApply>& observed =
+            finished.value()) {
+        err << "scadactl: the apply of version " << observed->version
+            << ", which an earlier command left unfinished, was observed "
+               "again: "
+            << confstore::to_text(observed->result) << "\n";
+        if (observed->switched_back_to.has_value()) {
+            err << "scadactl: active went back to version "
+                << *observed->switched_back_to
+                << ": scada-tagd refused the new tag set\n";
+        }
+    }
+    return {};
+}
+
 }  // namespace
 
 int run_config(const ConfigRequest& request, const Context& context,
@@ -271,6 +306,11 @@ int run_config(const ConfigRequest& request, const Context& context,
         err << "scadactl: recovery recorded version " << version
             << " as not applied: an earlier command or a power cut stopped "
                "its commit\n";
+    }
+    if (const Status status =
+            finish_earlier(context, store.value(), lock.value(), err);
+        !status.ok()) {
+        return fail(request, out, err, status);
     }
     switch (request.command) {
         case ConfigCommand::STAGE: {

@@ -218,6 +218,35 @@ struct PreparedCommit {
                                            const StoreOwner& owner,
                                            FileOps& ops = system_file_ops());
 
+// Records the result of the apply `apply.json` names (13.6): `record`
+// with its result state, `finished_ms` and reports. The history's result
+// entry is written first, once per version, with the last version known to
+// be good; then `apply.json` takes its final state, so that a failure
+// between the two leaves an unfinished record that the next command
+// finishes, never a result in one file only (D-196). FAILED_PRECONDITION
+// unless `apply.json` names `record.version` with state `started`;
+// INVALID_ARGUMENT for a state that is not a result, or for REVERTING's
+// field `revert_to` (see `switch_back`).
+[[nodiscard]] Status record_apply_result(const confstore::Store& store,
+                                         const confstore::StoreLock& lock,
+                                         const confstore::ApplyRecord& record,
+                                         const StoreOwner& owner,
+                                         FileOps& ops = system_file_ops());
+
+// The switch back after a refused G2 (13.5): `apply.json` written
+// `reverting` with `revert_to` its previous version, `active` switched to
+// that version, then the result `failed` recorded as `record_apply_result`
+// does, with the reports and the version switched back to. `record` is the
+// started record with the reports, `finished_ms` and `after_restart` to
+// keep. FAILED_PRECONDITION unless `apply.json` names `record.version`
+// with state `started` and has a previous version that opens; a cut at any
+// point is finished by `recover`.
+[[nodiscard]] Status switch_back(const confstore::Store& store,
+                                 const confstore::StoreLock& lock,
+                                 const confstore::ApplyRecord& record,
+                                 const StoreOwner& owner,
+                                 FileOps& ops = system_file_ops());
+
 // Removes `version` in two steps (13.2): renamed to `<n>.del`, `versions/`
 // `fsync`ed, then its contents and the directory removed.
 [[nodiscard]] Status remove_version(const confstore::Store& store,

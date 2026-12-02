@@ -9,7 +9,8 @@ scada_add_library(scada-confctl
     src/context.cpp
     src/flows.cpp
     src/locks.cpp
-  DEPENDS scada::conf scada::confcommit scada::confchild scada::confstore)
+  DEPENDS scada::conf scada::confcommit scada::confcommit-tag scada::confchild
+    scada::confstore)
 
 # The install tree's paths at run time (reference 4.4): the destinations of
 # ScadaInstall.cmake with a leading `/`.

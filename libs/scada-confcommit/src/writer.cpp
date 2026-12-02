@@ -1807,6 +1807,127 @@ Result<std::vector<VersionNumber>> apply_retention(
     }
 }
 
+namespace {
+
+constexpr Status NOT_STARTED{
+    StatusCode::FAILED_PRECONDITION,
+    "apply.json does not name a started apply of this version"};
+constexpr Status NOT_A_RESULT{StatusCode::INVALID_ARGUMENT,
+                              "an apply's result must be a result state"};
+
+// `apply.json`, which must name `version` with state `started`.
+Result<ApplyRecord> started_record(const Store& store, VersionNumber version) {
+    Result<std::optional<ApplyRecord>> apply = read_apply(store);
+    if (!apply.ok()) {
+        return apply.status();
+    }
+    if (!apply.value().has_value() || apply.value()->version != version ||
+        apply.value()->state != ApplyState::STARTED) {
+        return NOT_STARTED;
+    }
+    return std::move(apply).value().value();
+}
+
+}  // namespace
+
+Status record_apply_result(const Store& store, const confstore::StoreLock& lock,
+                           const ApplyRecord& record, const StoreOwner& owner,
+                           FileOps& ops) {
+    try {
+        if (const Status status = check_lock(store, lock); !status.ok()) {
+            return status;
+        }
+        if (!confstore::is_result(record.state) ||
+            record.state == ApplyState::NOT_APPLIED ||
+            record.revert_to.has_value()) {
+            return NOT_A_RESULT;
+        }
+        Result<ApplyRecord> started = started_record(store, record.version);
+        if (!started.ok()) {
+            return started.status();
+        }
+        // What the commit wrote stays; the result, its time and the
+        // reports are the caller's.
+        ApplyRecord final_record = std::move(started).value();
+        final_record.state = record.state;
+        final_record.finished_ms =
+            std::max(record.finished_ms.value_or(final_record.started_ms),
+                     final_record.started_ms);
+        final_record.after_restart = record.after_restart;
+        final_record.reports = record.reports;
+        if (const Result<std::string> text =
+                confstore::write_apply_record(final_record);
+            !text.ok()) {
+            return text.status();
+        }
+        Result<std::vector<HistoryEntry>> history =
+            detail::history_entries(store);
+        if (!history.ok()) {
+            return history.status();
+        }
+        ResultEntry result = new_result(
+            final_record.version, final_record.state,
+            {final_record.finished_ms.value_or(0), final_record.after_restart});
+        result.reports = final_record.reports;
+        if (const Status status =
+                record_result(store, lock, history.value(), result, owner, ops);
+            !status.ok()) {
+            return status;
+        }
+        return write_apply(store, lock, final_record, owner, ops);
+    } catch (const std::bad_alloc&) {
+        return NO_MEMORY;
+    }
+}
+
+Status switch_back(const Store& store, const confstore::StoreLock& lock,
+                   const ApplyRecord& record, const StoreOwner& owner,
+                   FileOps& ops) {
+    try {
+        if (const Status status = check_lock(store, lock); !status.ok()) {
+            return status;
+        }
+        Result<ApplyRecord> started = started_record(store, record.version);
+        if (!started.ok()) {
+            return started.status();
+        }
+        ApplyRecord reverting = std::move(started).value();
+        if (!reverting.previous.has_value() ||
+            !store.open_version(reverting.previous.value()).ok()) {
+            return NO_SWITCH_BACK_TARGET;
+        }
+        reverting.state = ApplyState::REVERTING;
+        reverting.revert_to = reverting.previous;
+        reverting.reports = record.reports;
+        // `reverting` reaches the disk before `active` moves back, as in
+        // commit step 3 (13.5).
+        if (const Status status =
+                write_apply(store, lock, reverting, owner, ops);
+            !status.ok()) {
+            return status;
+        }
+        const Result<std::optional<VersionNumber>> active =
+            active_or_none(store);
+        if (!active.ok()) {
+            return active.status();
+        }
+        Result<std::vector<HistoryEntry>> history =
+            detail::history_entries(store);
+        if (!history.ok()) {
+            return history.status();
+        }
+        RecoveryReport report;
+        return finish_switch_back(
+            store, lock, &history.value(), reverting, active.value(),
+            {std::max(record.finished_ms.value_or(reverting.started_ms),
+                      reverting.started_ms),
+             record.after_restart},
+            owner, ops, report);
+    } catch (const std::bad_alloc&) {
+        return NO_MEMORY;
+    }
+}
+
 Result<RecoveryReport> recover(const Store& store,
                                const confstore::StoreLock& lock,
                                std::int64_t now_ms, const StoreOwner& owner,

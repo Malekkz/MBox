@@ -1,0 +1,489 @@
+// The observer of the apply (configuration schemas 13.5 R3 and G5, 13.6;
+// the review of slice 102d, Q1; decision D-210), on a fake report source
+// and a fake clock that advances only when the observer waits: 30 s of
+// observation run in no real time.
+
+#include "commit_fixture.h"
+
+#include "scada/common/result.h"
+#include "scada/common/status.h"
+#include "scada/confcommit/observe.h"
+#include "scada/confcommit/refused.h"
+#include "scada/confcommit/writer.h"
+#include "scada/confstore/records.h"
+#include "scada/confstore/store.h"
+
+#include <gtest/gtest.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <ios>
+#include <map>
+#include <optional>
+#include <string>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace scada::confcommit {
+namespace {
+
+using confstore::ApplyKind;
+using confstore::ApplyState;
+using test_support::COMMIT_MS;
+using test_support::CrashingOps;
+using test_support::sample_request;
+using test_support::StoreFixture;
+namespace fs = std::filesystem;
+using std::chrono::milliseconds;
+
+// The `config_id` of version 1 and of version 2.
+const std::string ID_ONE(confstore::DIGEST_TEXT_BYTES, 'c');
+const std::string ID_TWO(confstore::DIGEST_TEXT_BYTES, 'd');
+constexpr std::uint64_t TAG_ONE = 0xccccccccccccccccULL;
+constexpr std::uint64_t TAG_TWO = 0xddddddddddddddddULL;
+
+// A source whose reports a test sets, and changes as time passes.
+class FakeSource final : public ReportSource {
+public:
+    Result<std::vector<std::string>> processes(const confstore::Store&,
+                                               VersionNumber) override {
+        return processes_;
+    }
+    std::optional<std::string> generation_hash() override {
+        return generation_;
+    }
+    ProcessReading read(const std::string& process) override {
+        ++reads_;
+        const auto found = readings_.find(process);
+        return found == readings_.end() ? ProcessReading{} : found->second;
+    }
+
+    void set_processes(std::vector<std::string> processes) {
+        processes_ = std::move(processes);
+    }
+    void set_generation(std::optional<std::string> hash) {
+        generation_ = std::move(hash);
+    }
+    void report(const std::string& process, std::uint64_t id,
+                std::int64_t state) {
+        readings_[process] = {id, state};
+    }
+    [[nodiscard]] std::size_t reads() const { return reads_; }
+
+private:
+    std::vector<std::string> processes_{"drv-modbus", "hist", "io", "tagd"};
+    std::optional<std::string> generation_{std::string(test_support::HASH_A)};
+    std::map<std::string, ProcessReading> readings_;
+    std::size_t reads_ = 0;
+};
+
+// A clock that moves only when the observer waits; at each wait it runs
+// what the test scheduled for the time reached.
+class FakeClock final : public ObserverClock {
+public:
+    std::int64_t now_ms() override { return COMMIT_MS + steady_; }
+    std::int64_t steady_ms() override { return steady_; }
+    void wait(milliseconds duration) override {
+        steady_ += duration.count();
+        for (auto& [at, action] : schedule_) {
+            if (action && at <= steady_) {
+                std::function<void()> run = std::move(action);
+                action = nullptr;
+                run();
+            }
+        }
+    }
+    // Runs `action` once the clock reaches `at` ms.
+    void at(std::int64_t at, std::function<void()> action) {
+        schedule_.emplace_back(at, std::move(action));
+    }
+
+private:
+    std::int64_t steady_ = 0;
+    std::vector<std::pair<std::int64_t, std::function<void()>>> schedule_;
+};
+
+// Version 1 committed and applied, then version 2 committed with `kind`;
+// its apply is `started`, `hist` not installed.
+class ObserveTest : public StoreFixture {
+protected:
+    void SetUp() override {
+        StoreFixture::SetUp();
+        ASSERT_EQ(commit_ok(sample_request()), 1U);
+        mark_applied(1);
+        boot_id_ =
+            root().parent_path() / (root().filename().string() + "-boot");
+        std::ofstream(boot_id_) << "boot-of-this-test\n";
+    }
+    void TearDown() override { fs::remove(boot_id_); }
+
+    void commit_two(ApplyKind kind) {
+        CommitRequest request = sample_request(test_support::HASH_B);
+        request.config_id = ID_TWO;
+        request.kind = kind;
+        ASSERT_EQ(commit_ok(request), 2U);
+    }
+
+    [[nodiscard]] ObserveSetup setup() const {
+        ObserveSetup setup;
+        setup.refused.path = (root() / "refused.json").string();
+        setup.refused.tagd_uid = ::geteuid();
+        setup.refused.boot_id_path = boot_id_.string();
+        return setup;
+    }
+
+    Result<ObservedApply> observe() { return observe(setup()); }
+    Result<ObservedApply> observe(const ObserveSetup& with) {
+        return observe_apply(store(), lock(), source_, clock_, with, owner());
+    }
+
+    // Every waited process reports version 2 with `state` at `at` ms.
+    void all_report_at(std::int64_t at, std::int64_t state = STATE_APPLIED) {
+        clock_.at(at, [this, state] {
+            for (const char* process : {"drv-modbus", "io", "tagd"}) {
+                source_.report(process, TAG_TWO, state);
+            }
+        });
+    }
+
+    [[nodiscard]] confstore::ApplyRecord apply() const {
+        const Result<confstore::ApplyRecord> record =
+            confstore::read_apply_record(
+                test_support::file_text(root() / "apply.json"));
+        EXPECT_TRUE(record.ok());
+        return record.ok() ? record.value() : confstore::ApplyRecord{};
+    }
+
+    [[nodiscard]] std::vector<confstore::ResultEntry> results_of_two() const {
+        const Result<confstore::History> history = confstore::read_history(
+            test_support::file_text(root() / "history"));
+        EXPECT_TRUE(history.ok());
+        return history.ok()
+                   ? test_support::results_of(history.value().entries, 2)
+                   : std::vector<confstore::ResultEntry>{};
+    }
+
+    // A refusal record of `scada-tagd` as 13.5 gives it, for `hash`.
+    void write_refusal(std::string_view hash) const {
+        const fs::path path = root() / "refused.json";
+        std::ofstream(path) << "{\"format\":\"scada-tagd-refused\","
+                               "\"format_version\":\"1\",\"config_hash\":\""
+                            << hash
+                            << "\",\"boot_id\":\"boot-of-this-test\","
+                               "\"time_ms\":\"1764460800000\","
+                               "\"reason\":\"shared memory too small\"}";
+        fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write |
+                                  fs::perms::group_read);
+    }
+
+    FakeSource& source() { return source_; }
+    FakeClock& clock() { return clock_; }
+
+private:
+    FakeSource source_;
+    FakeClock clock_;
+    fs::path boot_id_;
+};
+
+TEST(ConfigIdTag, IsTheFirst64Bits) {
+    EXPECT_EQ(config_id_tag(std::string(16, '0') + std::string(48, 'f')), 0U);
+    EXPECT_EQ(config_id_tag("0123456789abcdef" + std::string(48, '0')),
+              0x0123456789abcdefULL);
+    EXPECT_FALSE(config_id_tag("0123").has_value());
+    EXPECT_FALSE(config_id_tag(std::string(63, '0') + "G").has_value());
+    EXPECT_FALSE(config_id_tag(std::string(64, 'A')).has_value());
+}
+
+// R3: every process waited for reports the new id with state 1 within
+// 2 s: `applied`, recorded in the history (once, last good itself) and in
+// `apply.json`; a process not installed is not waited for.
+TEST_F(ObserveTest, AReloadReportedInTimeIsApplied) {
+    commit_two(ApplyKind::RELOAD);
+    all_report_at(500);
+    const Result<ObservedApply> observed = observe();
+    ASSERT_TRUE(observed.ok()) << observed.status().message();
+    EXPECT_EQ(observed.value().result, ApplyState::APPLIED);
+    ASSERT_EQ(observed.value().reports.size(), 3U);
+    EXPECT_EQ(observed.value().reports.front().process, "drv-modbus");
+    EXPECT_EQ(observed.value().reports.front().elapsed_ms, 500U);
+    EXPECT_EQ(observed.value().reports.front().config_state, 1U);
+    EXPECT_EQ(observed.value().not_installed, std::vector<std::string>{"hist"});
+    const confstore::ApplyRecord record = apply();
+    EXPECT_EQ(record.state, ApplyState::APPLIED);
+    EXPECT_EQ(record.finished_ms, COMMIT_MS + 500);
+    EXPECT_EQ(record.reports, observed.value().reports);
+    const std::vector<confstore::ResultEntry> results = results_of_two();
+    ASSERT_EQ(results.size(), 1U);
+    EXPECT_EQ(results.front().result, ApplyState::APPLIED);
+    EXPECT_EQ(results.front().last_good, 2U);
+    EXPECT_FALSE(results.front().after_restart);
+}
+
+// 13.6: the same past the limit is `late`; a restart's limit is the
+// generation change limit, 5 s by default.
+TEST_F(ObserveTest, TheLimitDecidesAppliedOrLate) {
+    commit_two(ApplyKind::RELOAD);
+    all_report_at(2'500);
+    ASSERT_TRUE(observe().ok());
+    EXPECT_EQ(apply().state, ApplyState::LATE);
+}
+
+TEST_F(ObserveTest, ARestartWithinItsLimitIsApplied) {
+    commit_two(ApplyKind::RESTART);
+    all_report_at(4'000);
+    const Result<ObservedApply> observed = observe();
+    ASSERT_TRUE(observed.ok());
+    EXPECT_EQ(observed.value().result, ApplyState::APPLIED);
+}
+
+TEST_F(ObserveTest, ARestartPastItsLimitIsLate) {
+    commit_two(ApplyKind::RESTART);
+    all_report_at(6'000);
+    ObserveSetup with = setup();
+    ASSERT_TRUE(observe(with).ok());
+    EXPECT_EQ(apply().state, ApplyState::LATE);
+}
+
+// A state next to another `config_id` is an earlier apply's (R3): a stale
+// state 2 is never taken for this apply. The process stays unreported,
+// named with its last state.
+TEST_F(ObserveTest, AStateNextToAnotherIdIsIgnored) {
+    commit_two(ApplyKind::RELOAD);
+    source().report("drv-modbus", TAG_ONE, STATE_REFUSED);
+    source().report("io", TAG_TWO, STATE_APPLIED);
+    source().report("tagd", TAG_TWO, STATE_APPLIED);
+    const Result<ObservedApply> observed = observe();
+    ASSERT_TRUE(observed.ok());
+    EXPECT_EQ(observed.value().result, ApplyState::INCOMPLETE);
+    EXPECT_EQ(observed.value().elapsed_ms, 30'000U);
+    const confstore::ProcessReport& modbus = observed.value().reports.front();
+    EXPECT_FALSE(modbus.elapsed_ms.has_value());
+    EXPECT_EQ(modbus.config_state, 2U);
+}
+
+// A process reporting state 2 for this apply: `failed`; a reload is not
+// switched back.
+TEST_F(ObserveTest, AStateTwoFailsTheApply) {
+    commit_two(ApplyKind::RELOAD);
+    all_report_at(300);
+    clock().at(300, [this] { source().report("io", TAG_TWO, STATE_REFUSED); });
+    const Result<ObservedApply> observed = observe();
+    ASSERT_TRUE(observed.ok());
+    EXPECT_EQ(observed.value().result, ApplyState::FAILED);
+    EXPECT_FALSE(observed.value().switched_back_to.has_value());
+    EXPECT_EQ(store().active_number().value(), 2U);
+}
+
+// One process never reports (here `scada-tagd` hangs in G1, every service
+// in state 3): after 30 s `incomplete`, each named with its state, and
+// `active` stays (ruling O-19).
+TEST_F(ObserveTest, NoReportIn30SecondsIsIncomplete) {
+    commit_two(ApplyKind::RESTART);
+    source().report("drv-modbus", TAG_ONE, STATE_WAITING);
+    source().report("io", TAG_ONE, STATE_WAITING);
+    const Result<ObservedApply> observed = observe();
+    ASSERT_TRUE(observed.ok());
+    EXPECT_EQ(observed.value().result, ApplyState::INCOMPLETE);
+    EXPECT_EQ(observed.value().reports.front().config_state, 3U);
+    EXPECT_FALSE(observed.value().reports.back().config_state.has_value());
+    EXPECT_EQ(store().active_number().value(), 2U);
+    EXPECT_EQ(apply().state, ApplyState::INCOMPLETE);
+}
+
+// G2 refused (13.5): `scada-tagd` reports state 2 with the new id. `active`
+// goes back to version 1, through `reverting`; the result is `failed`
+// with the version switched back to.
+TEST_F(ObserveTest, ARefusedG2IsSwitchedBack) {
+    commit_two(ApplyKind::RESTART);
+    clock().at(700,
+               [this] { source().report("tagd", TAG_TWO, STATE_REFUSED); });
+    const Result<ObservedApply> observed = observe();
+    ASSERT_TRUE(observed.ok()) << observed.status().message();
+    EXPECT_EQ(observed.value().result, ApplyState::FAILED);
+    EXPECT_EQ(observed.value().switched_back_to, 1U);
+    EXPECT_EQ(observed.value().elapsed_ms, 700U);
+    EXPECT_EQ(store().active_number().value(), 1U);
+    const confstore::ApplyRecord record = apply();
+    EXPECT_EQ(record.state, ApplyState::FAILED);
+    EXPECT_EQ(record.revert_to, 1U);
+    const std::vector<confstore::ResultEntry> results = results_of_two();
+    ASSERT_EQ(results.size(), 1U);
+    EXPECT_EQ(results.front().switched_back_to, 1U);
+    // The refused version stays on disk.
+    EXPECT_TRUE(fs::exists(versions() / "2"));
+}
+
+// G2 refused with no generation: a valid record of this boot for the tag
+// set of `active` switches back as above.
+TEST_F(ObserveTest, ARefusalRecordWithNoGenerationIsSwitchedBack) {
+    commit_two(ApplyKind::RESTART);
+    source().set_generation(std::nullopt);
+    write_refusal(test_support::HASH_B);
+    const Result<ObservedApply> observed = observe();
+    ASSERT_TRUE(observed.ok()) << observed.status().message();
+    EXPECT_EQ(observed.value().result, ApplyState::FAILED);
+    EXPECT_EQ(observed.value().switched_back_to, 1U);
+    EXPECT_EQ(observed.value().refusal_reason, "shared memory too small");
+    EXPECT_EQ(store().active_number().value(), 1U);
+}
+
+// A record for another tag set, or with a generation there, never switches
+// back: with no report, `incomplete`, and why the record was not taken.
+TEST_F(ObserveTest, ARecordThatDoesNotHoldNeverSwitchesBack) {
+    commit_two(ApplyKind::RESTART);
+    source().set_generation(std::nullopt);
+    write_refusal(test_support::HASH_A);
+    const Result<ObservedApply> observed = observe();
+    ASSERT_TRUE(observed.ok());
+    EXPECT_EQ(observed.value().result, ApplyState::INCOMPLETE);
+    EXPECT_FALSE(observed.value().switched_back_to.has_value());
+    EXPECT_NE(observed.value().refusal_ignored, "");
+    EXPECT_EQ(store().active_number().value(), 2U);
+}
+
+TEST_F(ObserveTest, ARecordBesideAGenerationIsNotTaken) {
+    commit_two(ApplyKind::RESTART);
+    write_refusal(test_support::HASH_B);
+    const Result<ObservedApply> observed = observe();
+    ASSERT_TRUE(observed.ok());
+    EXPECT_EQ(observed.value().result, ApplyState::INCOMPLETE);
+    EXPECT_EQ(store().active_number().value(), 2U);
+}
+
+// A reload never switches back, whatever `scada-tagd` reports.
+TEST_F(ObserveTest, AReloadIsNeverSwitchedBack) {
+    commit_two(ApplyKind::RELOAD);
+    source().report("tagd", TAG_TWO, STATE_REFUSED);
+    const Result<ObservedApply> observed = observe();
+    ASSERT_TRUE(observed.ok());
+    EXPECT_EQ(observed.value().result, ApplyState::FAILED);
+    EXPECT_EQ(store().active_number().value(), 2U);
+}
+
+// A SIGINT or SIGTERM during the observation: `incomplete` at once, with
+// the time taken (the review of slice 102d, Q1).
+TEST_F(ObserveTest, AStopRecordsIncompleteAtOnce) {
+    commit_two(ApplyKind::RELOAD);
+    std::atomic<bool> stop{false};
+    clock().at(1'200, [&stop] { stop.store(true); });
+    ObserveSetup with = setup();
+    with.stop = &stop;
+    const Result<ObservedApply> observed = observe(with);
+    ASSERT_TRUE(observed.ok());
+    EXPECT_TRUE(observed.value().stopped);
+    EXPECT_EQ(observed.value().result, ApplyState::INCOMPLETE);
+    EXPECT_EQ(observed.value().elapsed_ms, 1'200U);
+    EXPECT_EQ(apply().state, ApplyState::INCOMPLETE);
+}
+
+// The window of the command that committed starts at the rename of
+// `active`: the time before the observer runs counts.
+TEST_F(ObserveTest, TheWindowStartsWhereTheCallerSays) {
+    commit_two(ApplyKind::RELOAD);
+    all_report_at(500);
+    ObserveSetup with = setup();
+    with.start_steady_ms = -1'800;
+    const Result<ObservedApply> observed = observe(with);
+    ASSERT_TRUE(observed.ok());
+    EXPECT_EQ(observed.value().reports.front().elapsed_ms, 2'300U);
+    EXPECT_EQ(observed.value().result, ApplyState::LATE);
+}
+
+// Nothing to observe: no `started` apply, or one `active` does not name.
+TEST_F(ObserveTest, OnlyAStartedApplyOfActiveIsObserved) {
+    EXPECT_EQ(observe().status().code(), StatusCode::FAILED_PRECONDITION);
+    const Result<std::optional<ObservedApply>> nothing = finish_earlier_apply(
+        store(), lock(), source(), clock(), setup(), owner());
+    ASSERT_TRUE(nothing.ok());
+    EXPECT_FALSE(nothing.value().has_value());
+}
+
+// 13.4: an apply an earlier command left `started` is observed again from
+// now, the result marked as the caller asks, then the store is free.
+TEST_F(ObserveTest, AnEarlierApplyIsFinishedFromNow) {
+    commit_two(ApplyKind::RELOAD);
+    all_report_at(400);
+    ObserveSetup with = setup();
+    with.start_steady_ms = -60'000;
+    with.after_restart = true;
+    const Result<std::optional<ObservedApply>> finished =
+        finish_earlier_apply(store(), lock(), source(), clock(), with, owner());
+    ASSERT_TRUE(finished.ok()) << finished.status().message();
+    ASSERT_TRUE(finished.value().has_value());
+    EXPECT_EQ(finished.value()->result, ApplyState::APPLIED);
+    EXPECT_EQ(finished.value()->reports.front().elapsed_ms, 400U);
+    EXPECT_TRUE(apply().after_restart);
+    EXPECT_TRUE(commit(store(), lock(), sample_request(), owner()).ok());
+}
+
+// The first version has nothing to go back to: a refused G2 is `failed`,
+// and nothing moves.
+class FirstObserveTest : public StoreFixture {};
+
+TEST_F(FirstObserveTest, ARefusedFirstVersionIsFailedInPlace) {
+    CommitRequest request = sample_request();
+    request.kind = ApplyKind::RESTART;
+    ASSERT_EQ(commit_ok(request), 1U);
+    FakeSource source;
+    FakeClock clock;
+    source.report("tagd", TAG_ONE, STATE_REFUSED);
+    const Result<ObservedApply> observed =
+        observe_apply(store(), lock(), source, clock, {}, owner());
+    ASSERT_TRUE(observed.ok()) << observed.status().message();
+    EXPECT_EQ(observed.value().result, ApplyState::FAILED);
+    EXPECT_FALSE(observed.value().switched_back_to.has_value());
+    EXPECT_EQ(store().active_number().value(), 1U);
+}
+
+// The switch back stopped after each of its calls, then the next start's
+// recovery: `active` back on version 1, the result `failed` written once.
+TEST_F(ObserveTest, EveryStepOfASwitchBackIsFinishedByRecovery) {
+    std::size_t total = 0;
+    {
+        commit_two(ApplyKind::RESTART);
+        confstore::ApplyRecord record = apply();
+        record.finished_ms = COMMIT_MS + 1;
+        CrashingOps ops;
+        ASSERT_TRUE(switch_back(store(), lock(), record, owner(), ops).ok());
+        total = ops.steps();
+    }
+    ASSERT_GT(total, 0U);
+    for (std::size_t steps = 0; steps <= total; ++steps) {
+        SCOPED_TRACE("stopped after " + std::to_string(steps) + " steps");
+        TearDown();
+        StoreFixture::SetUp();
+        ASSERT_EQ(commit_ok(sample_request()), 1U);
+        mark_applied(1);
+        commit_two(ApplyKind::RESTART);
+        confstore::ApplyRecord record = apply();
+        record.finished_ms = COMMIT_MS + 1;
+        CrashingOps ops(steps);
+        static_cast<void>(switch_back(store(), lock(), record, owner(), ops));
+        reopen();
+        const Result<RecoveryReport> recovered =
+            recover(store(), lock(), COMMIT_MS + 2, owner());
+        ASSERT_TRUE(recovered.ok()) << recovered.status().message();
+        // Before `reverting` reached the disk, the apply is still
+        // `started` for version 2, which `active` names: an observation's
+        // to finish. From then on, recovery completed the switch back.
+        if (apply().state == ApplyState::STARTED) {
+            EXPECT_EQ(store().active_number().value(), 2U);
+            EXPECT_TRUE(results_of_two().empty());
+            continue;
+        }
+        EXPECT_EQ(store().active_number().value(), 1U);
+        EXPECT_EQ(apply().state, ApplyState::FAILED);
+        EXPECT_EQ(results_of_two().size(), 1U);
+    }
+}
+
+}  // namespace
+}  // namespace scada::confcommit
