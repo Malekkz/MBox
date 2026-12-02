@@ -509,8 +509,8 @@ struct Reaped {
     std::uint64_t peak_rss_kib = 0;
 };
 
-// Reaps `pid` (wait4) and returns its user and system CPU time and its
-// peak resident set.
+// Reaps `pid` (wait4) and returns its user and system CPU time and an
+// upper bound of its peak resident set (ru_maxrss counts from the fork).
 [[nodiscard]] Reaped reap(pid_t pid, int& status) noexcept {
     rusage usage{};
     while (::wait4(pid, &status, 0, &usage) < 0 && errno == EINTR) {

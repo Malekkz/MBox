@@ -571,8 +571,10 @@ constexpr std::string_view CHECK_CUT_MARK = " [cut]";
     return out;
 }
 
-// The first code of `report` outside the check's range (13.1), or 0.
-[[nodiscard]] std::uint16_t code_out_of_range(const Report& report) {
+// The first code of `report` outside the check's range (13.1), 0
+// included, or none.
+[[nodiscard]] std::optional<std::uint16_t> code_out_of_range(
+    const Report& report) {
     for (const auto* list : {&report.errors, &report.warnings}) {
         for (const Diagnostic& diagnostic : *list) {
             if (diagnostic.code < CHECK_FIRST_FRAMEWORK_CODE ||
@@ -581,7 +583,7 @@ constexpr std::string_view CHECK_CUT_MARK = " [cut]";
             }
         }
     }
-    return 0;
+    return std::nullopt;
 }
 
 }  // namespace
@@ -702,7 +704,7 @@ private:
 CheckLines check_mode_lines(const Report& report) {
     CheckLines out;
     out.code_out_of_range = code_out_of_range(report);
-    if (out.code_out_of_range != 0) {
+    if (out.code_out_of_range.has_value()) {
         return out;
     }
     CheckWriter writer(out);

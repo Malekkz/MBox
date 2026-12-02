@@ -3,8 +3,8 @@
 // an ioctl and opens a file to write. With one, it does one thing more
 // quietly: it opens a device or a file outside the allowlist to read, by
 // one of the spellings of the review of PR 260 (S1), or reads its standard
-// input. It exits 0 when what it tried worked, so that the test knows the
-// tracer had something to see.
+// input; `open <path>` opens that file to read. It exits 0 when what it tried
+// worked, so that the test knows the tracer had something to see.
 
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -72,5 +72,9 @@ int loud() {
 
 int main(int argc, char** argv) {
     const std::span<char*> arguments(argv, static_cast<std::size_t>(argc));
+    if (arguments.size() > 2 && std::string_view(arguments[1]) == "open") {
+        // A file the test names, opened to read.
+        return open_to_read(arguments[2]) >= 0 ? 0 : DID_NOT_WORK;
+    }
     return arguments.size() > 1 ? quiet(arguments[1]) : loud();
 }

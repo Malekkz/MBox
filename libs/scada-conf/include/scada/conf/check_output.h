@@ -31,6 +31,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -138,9 +139,9 @@ struct CheckLines {
     std::uint64_t not_written = 0;
     // The notes of the first error left out so that it fits.
     std::uint64_t notes_left_out = 0;
-    // The first code of `report` outside 641 to 699, or 0; `text` is then
-    // empty.
-    std::uint16_t code_out_of_range = 0;
+    // The first code of `report` outside 641 to 699, 0 included (the review
+    // of PR 260), or none; with one, `text` is empty.
+    std::optional<std::uint16_t> code_out_of_range;
 };
 [[nodiscard]] CheckLines check_mode_lines(const Report& report);
 

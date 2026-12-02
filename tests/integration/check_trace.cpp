@@ -174,6 +174,8 @@ struct ElfNames {
     // DT_SONAME: the name a library is needed by, whatever its file's name
     // (`libstdc++.so.6` for `libstdc++.so.6.0.33`).
     std::string soname;
+    // DT_RUNPATH and DT_RPATH: where the loader looks first for it.
+    std::vector<std::string> search;
 };
 
 // One program header of an ELF64 file.
@@ -252,6 +254,7 @@ ElfNames elf_names(const fs::path& path) {
     }
     const std::vector<Segment> segments = segments_of(all);
     std::vector<std::uint64_t> needed;
+    std::vector<std::uint64_t> search;
     std::optional<std::uint64_t> soname;
     std::optional<std::uint64_t> strings;
     for (const Segment& segment : segments) {
@@ -272,6 +275,8 @@ ElfNames elf_names(const fs::path& path) {
                 needed.push_back(value);
             } else if (tag == DT_SONAME) {
                 soname = value;
+            } else if (tag == DT_RUNPATH || tag == DT_RPATH) {
+                search.push_back(value);
             } else if (tag == DT_STRTAB) {
                 strings = file_offset(segments, value);
             }
@@ -287,22 +292,85 @@ ElfNames elf_names(const fs::path& path) {
     if (soname.has_value()) {
         out.soname = text_at(all, *strings + *soname);
     }
+    for (const std::uint64_t entry : search) {
+        out.search.push_back(text_at(all, *strings + entry));
+    }
+    return out;
+}
+
+// The loader's cache: where the paths it lists are, each directory as
+// written and resolved. The cache's format aside, its paths are its
+// absolute NUL-terminated strings.
+std::set<fs::path> cache_directories() {
+    constexpr unsigned char FIRST_PRINTABLE = 0x21;
+    constexpr unsigned char LAST_PRINTABLE = 0x7E;
+    const std::vector<unsigned char> bytes = file_bytes("/etc/ld.so.cache");
+    std::set<fs::path> out;
+    std::string text;
+    for (const unsigned char byte : bytes) {
+        if (byte >= FIRST_PRINTABLE && byte <= LAST_PRINTABLE) {
+            text.push_back(static_cast<char>(byte));
+            continue;
+        }
+        if (byte == 0 && text.starts_with('/')) {
+            std::error_code error;
+            const fs::path path(text);
+            out.insert(fs::weakly_canonical(path.parent_path(), error));
+            out.insert(fs::weakly_canonical(path, error).parent_path());
+        }
+        text.clear();
+    }
+    return out;
+}
+
+// The directories of `executable`'s RUNPATH or RPATH, `$ORIGIN` expanded,
+// resolved.
+std::set<fs::path> search_directories(const fs::path& executable,
+                                      const ElfNames& names) {
+    std::set<fs::path> out;
+    std::error_code error;
+    const std::string origin =
+        fs::weakly_canonical(executable, error).parent_path().string();
+    for (const std::string& list : names.search) {
+        std::size_t start = 0;
+        while (start <= list.size()) {
+            std::size_t end = list.find(':', start);
+            if (end == std::string::npos) {
+                end = list.size();
+            }
+            std::string entry = list.substr(start, end - start);
+            for (const std::string_view name : {"$ORIGIN", "${ORIGIN}"}) {
+                if (entry.starts_with(name)) {
+                    entry = origin + entry.substr(name.size());
+                }
+            }
+            if (!entry.empty()) {
+                out.insert(fs::weakly_canonical(entry, error));
+            }
+            start = end + 1;
+        }
+    }
     return out;
 }
 
 // What a traced program may open (the review of PR 260, S1): a regular
 // file under one of `directories`, one of `files`, the loader's cache, or
 // a library its loader needs (DT_NEEDED, matched by the library's soname
-// or file name, and followed from each library opened); and one of
-// `directories` or a directory under it, which the zone loader opens to
-// resolve a name beneath (openat2). The descriptor is checked, not the
-// path the call named.
+// or file name, and followed from each library opened) in one of the
+// loader's own directories, those of its cache's paths and the program's
+// RUNPATH (its delta, N1); and one of `directories` or a directory under
+// it, which the zone loader opens to resolve a name beneath (openat2).
+// The descriptor is checked, not the path the call named.
 class OpenRules {
 public:
     OpenRules(const fs::path& executable, std::vector<fs::path> directories,
               std::vector<fs::path> files)
-        : directories_(std::move(directories)), files_(std::move(files)) {
-        add_needed(elf_names(executable));
+        : directories_(std::move(directories)),
+          files_(std::move(files)),
+          libraries_(cache_directories()) {
+        ElfNames names = elf_names(executable);
+        libraries_.merge(search_directories(executable, names));
+        add_needed(std::move(names));
     }
 
     // Why the descriptor `descriptor` that `task` has just opened is a
@@ -341,8 +409,10 @@ public:
             return std::nullopt;
         }
         ElfNames names = elf_names(target);
-        if (needed_.contains(target.filename().string()) ||
-            (!names.soname.empty() && needed_.contains(names.soname))) {
+        const bool named =
+            needed_.contains(target.filename().string()) ||
+            (!names.soname.empty() && needed_.contains(names.soname));
+        if (named && libraries_.contains(target.parent_path())) {
             add_needed(std::move(names));
             return std::nullopt;
         }
@@ -363,6 +433,8 @@ private:
 
     std::vector<fs::path> directories_;
     std::vector<fs::path> files_;
+    // The loader's directories: of its cache's paths and the RUNPATH.
+    std::set<fs::path> libraries_;
     std::set<std::string, std::less<>> needed_;
 };
 

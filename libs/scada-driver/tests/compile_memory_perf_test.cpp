@@ -1040,12 +1040,13 @@ void expect_check_accepted(const confchild::ChildOutcome& outcome,
             .count();
     ::testing::Test::RecordProperty("check_child_cpu_ms",
                                     std::to_string(cpu_ms));
-    ::testing::Test::RecordProperty("check_child_peak_rss_kib",
+    ::testing::Test::RecordProperty("check_child_peak_rss_kib_upper_bound",
                                     std::to_string(outcome.peak_rss_kib));
     std::cout << "the check child under RLIMIT_DATA of 480 MiB: ending "
               << static_cast<int>(outcome.ending) << ", status " << outcome.code
               << ", CPU " << cpu_ms << " ms of 13.1's 10 s, peak resident "
-              << outcome.peak_rss_kib << " KiB\n";
+              << outcome.peak_rss_kib
+              << " KiB at most (wait4 counts from the fork)\n";
     const std::string ended = confchild::describe(outcome, limits);
     EXPECT_EQ(outcome.ending, confchild::Ending::EXITED)
         << ended << "; step " << static_cast<int>(outcome.step) << ", errno "
@@ -1059,8 +1060,8 @@ void expect_check_accepted(const confchild::ChildOutcome& outcome,
 // descriptor 3), on the tree `make` gives, with RLIMIT_DATA at the 480 MiB
 // gate instead of 512 MiB: it must finish and accept the tree (the review
 // of 8a-4, Q5). The in-process figures above stay for diagnosis and the
-// sanitizer builds. Its CPU time is reported against 13.1's 10 s, with its
-// peak resident set (wait4).
+// sanitizer builds. Its CPU time is reported against 13.1's 10 s, with an
+// upper bound of its peak resident set (wait4 counts from the fork).
 void expect_real_check_within_gate(std::string (*make)()) {
     // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
     const char* drv_test = std::getenv("SCADA_DRV_TEST_COMMAND");

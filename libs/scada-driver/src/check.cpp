@@ -103,13 +103,13 @@ int check(std::span<const std::string_view> arguments,
     // The configuration is not needed: freed before the output is made.
     compiled.config.reset();
     const conf::CheckLines lines = conf::check_mode_lines(compiled.report);
-    if (lines.code_out_of_range != 0) {
+    if (lines.code_out_of_range.has_value()) {
         // 13.1: a check writes only codes of its range; one outside it is
         // a fault of the driver, never a refusal of the tree (the review
         // of PR 260).
         return not_run(descriptors,
                        "the compile gave code " +
-                           std::to_string(lines.code_out_of_range) +
+                           std::to_string(*lines.code_out_of_range) +
                            ", outside CF-641 to CF-699");
     }
     if (refused && lines.errors_written == 0) {

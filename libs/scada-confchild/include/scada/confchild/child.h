@@ -228,8 +228,10 @@ struct ChildOutcome {
     int error_number = 0;
     // The child's user and system CPU time (wait4).
     std::chrono::microseconds cpu_time{0};
-    // The child's peak resident set in KiB (wait4's ru_maxrss), for a
-    // caller's report.
+    // An upper bound of the child's peak resident set in KiB (wait4's
+    // ru_maxrss), for a caller's report only: the count starts at the fork,
+    // so it can hold the forking parent's resident set from before the
+    // exec (the review of PR 260, N2).
     std::uint64_t peak_rss_kib = 0;
     std::string output;
     // Bytes of standard output read, kept or handed to `output_sink`, up to

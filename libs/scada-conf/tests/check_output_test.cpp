@@ -657,8 +657,10 @@ Report with_code(std::uint16_t code, bool warning) {
 }
 
 // A code outside 641 to 699, an error's or a warning's, writes nothing and
-// names the code: the check exits 2 (13.1; the review of PR 260).
+// names the code: the check exits 2 (13.1; the review of PR 260). Code 0 is
+// one of them, not "none" (its delta).
 TEST(CheckModeLines, ACodeOutsideTheRangeWritesNothing) {
+    EXPECT_TRUE(refused_code(0));
     EXPECT_TRUE(refused_code(113));
     EXPECT_TRUE(refused_code(640));
     EXPECT_TRUE(refused_code(700));
@@ -667,10 +669,10 @@ TEST(CheckModeLines, ACodeOutsideTheRangeWritesNothing) {
 // Each end of the range is written and read back.
 TEST(CheckModeLines, EachEndOfTheRangeIsWritten) {
     const CheckLines first = check_mode_lines(with_code(641, false));
-    EXPECT_EQ(first.code_out_of_range, 0U);
+    EXPECT_FALSE(first.code_out_of_range.has_value());
     EXPECT_TRUE(parse(first.text, 1).ok) << first.text;
     const CheckLines last = check_mode_lines(with_code(699, false));
-    EXPECT_EQ(last.code_out_of_range, 0U);
+    EXPECT_FALSE(last.code_out_of_range.has_value());
     EXPECT_TRUE(parse(last.text, 1).ok) << last.text;
 }
 

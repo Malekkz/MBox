@@ -23,11 +23,14 @@
 #include <cstddef>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <ios>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -296,6 +299,31 @@ TEST(CheckTrace, AnOpenIsJudgedByItsDescriptorNotItsPath) {
         EXPECT_NE(all.find(expected), std::string::npos) << what << ":\n"
                                                          << all;
     }
+}
+
+// A file named like a library the program needs, outside the loader's
+// directories, is not one of its libraries (the delta review of PR 260,
+// N1): a fake `libc.so.6` in a temporary directory is a violation.
+TEST(CheckTrace, ALibrarysNameOutsideTheLoadersDirectoriesIsRefused) {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
+    const char* probe = std::getenv("SCADA_CHECK_TRACE_PROBE");
+    ASSERT_NE(probe, nullptr);
+    std::optional<scada::test::TempDirectory> temp =
+        scada::test::TempDirectory::create("scada-check-fake-lib-");
+    if (!temp.has_value()) {
+        GTEST_FAIL() << "no temporary directory";
+    }
+    const fs::path fake = temp->path() / "libc.so.6";
+    std::ofstream(fake, std::ios::binary) << "not a library";
+    const TraceResult traced = trace_command({probe, "open", fake.string()});
+    ASSERT_TRUE(traced.ran) << traced.failure;
+    EXPECT_EQ(traced.exit_status, 0) << "the probe's open failed";
+    const std::string all = violations_of(traced);
+    std::error_code error;
+    EXPECT_NE(
+        all.find("an open of " + fs::weakly_canonical(fake, error).string()),
+        std::string::npos)
+        << all;
 }
 
 // The check itself opens nothing but what is allowed: the zone files, its

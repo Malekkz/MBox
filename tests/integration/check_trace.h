@@ -16,7 +16,8 @@
 // itself, through /proc/<pid>/fd/<n>, never on the path the call named
 // (the review of PR 260, S1): it must be a regular file under the zone
 // directory, the expanded file, the loader's cache, or a library the
-// program's loader needs (DT_NEEDED, followed from each library opened).
+// program's loader needs (DT_NEEDED, followed from each library opened)
+// in one of the loader's directories (its cache's paths, the RUNPATH).
 // A read of standard input is a violation.
 
 #include <cstddef>

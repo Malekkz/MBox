@@ -593,9 +593,10 @@ private:
 // A code outside the check's range is a fault of the driver, exit 2 with
 // nothing on standard output: the reader would refuse the whole output
 // (13.1; the review of PR 260). CF-640 and CF-700 are each one past an
-// end of 641 to 699; CF-113 is validation's limit code.
+// end of 641 to 699; CF-113 is validation's limit code; 0 is no code.
 TEST_F(CheckMode, ACodeOutsideTheRangeIsExitTwo) {
     const std::string text = expanded_text(one_device(ONE_POINT));
+    EXPECT_TRUE(not_run_for(run_text(text, FaultyProtocol(0)), 0));
     EXPECT_TRUE(not_run_for(run_text(text, FaultyProtocol(113)), 113));
     EXPECT_TRUE(not_run_for(run_text(text, FaultyProtocol(640)), 640));
     EXPECT_TRUE(not_run_for(run_text(text, FaultyProtocol(700)), 700));
