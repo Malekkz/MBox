@@ -11,7 +11,6 @@
 
 #include "scada/common/result.h"
 #include "scada/confcommit/writer.h"
-#include "scada/confstore/records.h"
 #include "scada/test/temp_directory.h"
 
 #include <gtest/gtest.h>

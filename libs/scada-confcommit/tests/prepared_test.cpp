@@ -179,14 +179,9 @@ std::ptrdiff_t place(const std::vector<std::string>& calls,
     return std::ranges::find(calls, call) - calls.begin();
 }
 
-// B3: before the rename, every entry gets its owner and mode and is synced,
-// files first, then the directories deepest first, `<n>.tmp` last; nothing
-// is created or written: the streamed bytes are never written again.
-TEST_F(PreparedTest, OnlyOwnersModesAndSyncsComeBeforeTheRename) {
-    prepare();
-    CrashingOps ops;
-    ASSERT_TRUE(commit_two(ops).ok());
-    const std::vector<std::string> before = calls_before_rename(ops.calls());
+// Only owner, mode and sync calls; files first, then the directories
+// deepest first, `2.tmp` last.
+void expect_settling_order(const std::vector<std::string>& before) {
     const bool settling_only =
         std::ranges::all_of(before, [](const std::string& call) {
             return call == "set_owner" || call == "set_mode" ||
@@ -195,13 +190,24 @@ TEST_F(PreparedTest, OnlyOwnersModesAndSyncsComeBeforeTheRename) {
     EXPECT_TRUE(settling_only) << ::testing::PrintToString(before);
     // 3 files at the top, 3 in the tree and 2 expanded ones; `2.tmp`,
     // `tree`, its 3 directories and `expanded`: three calls each.
-    ASSERT_EQ(before.size(), 3U * (8U + 6U));
-    EXPECT_EQ(before.back(), "sync 2.tmp");
+    EXPECT_EQ(before.size(), 3U * (8U + 6U));
+    EXPECT_EQ(place(before, "sync 2.tmp") + 1,
+              static_cast<std::ptrdiff_t>(before.size()));
     // The last file, the expanded `io.json`, before any directory.
     EXPECT_LT(place(before, "sync io.json"), place(before, "sync tags"));
     EXPECT_LT(place(before, "sync io.json"), place(before, "sync modbus"));
     EXPECT_LT(place(before, "sync modbus"), place(before, "sync drivers"));
     EXPECT_LT(place(before, "sync drivers"), place(before, "sync tree"));
+}
+
+// B3: before the rename, every entry gets its owner and mode and is synced,
+// files first, then the directories deepest first, `<n>.tmp` last; nothing
+// is created or written: the streamed bytes are never written again.
+TEST_F(PreparedTest, OnlyOwnersModesAndSyncsComeBeforeTheRename) {
+    prepare();
+    CrashingOps ops;
+    ASSERT_TRUE(commit_two(ops).ok());
+    expect_settling_order(calls_before_rename(ops.calls()));
 }
 
 std::string meta_text(VersionNumber version,
