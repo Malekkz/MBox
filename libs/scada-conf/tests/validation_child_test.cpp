@@ -678,9 +678,23 @@ TEST_F(ValidationChild, ARefusedOrFailedValidationLeavesNothing) {
     EXPECT_TRUE(fs::is_empty(parent));
 }
 
+// The processes of `result` whose expanded file is a regular file with
+// bytes below `dir`.
+std::vector<std::string> files_there(int dir, const ChildValidation& result) {
+    std::vector<std::string> seen;
+    for (const ReceivedExpanded& file : result.expanded) {
+        struct stat info {};
+        const std::string path = "expanded/" + file.process + ".json";
+        if (::fstatat(dir, path.c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0 &&
+            S_ISREG(info.st_mode) && info.st_size > 0) {
+            seen.push_back(file.process);
+        }
+    }
+    return seen;
+}
+
 // The files of an accepted validation are there for stage 7 (102d) while
-// `with_files` runs, and gone after; a refused tree does not run it, and its
-// error is the result.
+// `with_files` runs, and gone after.
 TEST_F(ValidationChild, TheFilesAreThereWhileTheCallerChecksThem) {
     const fs::path parent = out().parent_path() / "private";
     fs::create_directory(parent);
@@ -688,27 +702,32 @@ TEST_F(ValidationChild, TheFilesAreThereWhileTheCallerChecksThem) {
     std::vector<std::string> seen;
     const Result<ChildValidation> accepted = validate_only(
         parent, in_process({}), [&seen](int dir, ChildValidation& result) {
-            for (const ReceivedExpanded& file : result.expanded) {
-                struct stat info {};
-                if (::fstatat(dir,
-                              ("expanded/" + file.process + ".json").c_str(),
-                              &info, AT_SYMLINK_NOFOLLOW) == 0 &&
-                    S_ISREG(info.st_mode) && info.st_size > 0) {
-                    seen.push_back(file.process);
-                }
-            }
+            seen = files_there(dir, result);
             return Status();
         });
     ASSERT_TRUE(accepted.ok()) << accepted.status().message();
     ASSERT_FALSE(accepted.value().expanded.empty());
     EXPECT_EQ(seen.size(), accepted.value().expanded.size());
     EXPECT_TRUE(fs::is_empty(parent));
+}
+
+// The caller's error is the result, and the files are gone all the same.
+TEST_F(ValidationChild, TheCallersErrorIsTheResult) {
+    const fs::path parent = out().parent_path() / "private";
+    fs::create_directory(parent);
+    write_tree(valid_tree());
     const Result<ChildValidation> failed = validate_only(
         parent, in_process({}), [](int /*dir*/, ChildValidation& /*result*/) {
             return Status(StatusCode::IO_ERROR, "check failed");
         });
     EXPECT_EQ(failed.status().code(), StatusCode::IO_ERROR);
     EXPECT_TRUE(fs::is_empty(parent));
+}
+
+// A refused tree is not handed to the caller.
+TEST_F(ValidationChild, ARefusedTreeIsNotHandedOn) {
+    const fs::path parent = out().parent_path() / "private";
+    fs::create_directory(parent);
     Files refused = valid_tree();
     refused.emplace("notes.txt", "");
     write_tree(refused);

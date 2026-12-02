@@ -8,9 +8,9 @@
 
 #include "scada/common/fd.h"
 #include "scada/common/result.h"
-#include "scada/conf/diagnostic.h"
-#include "scada/confcommit/writer.h"
+#include "scada/confcommit/file_ops.h"
 #include "scada/confctl/commands.h"
+#include "scada/confctl/context.h"
 #include "scada/confctl/flows.h"
 #include "scada/confstore/lock.h"
 #include "scada/confstore/store.h"
@@ -24,11 +24,11 @@
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
-#include <map>
+#include <functional>
 #include <optional>
 #include <sstream>
 #include <string>
-#include <vector>
+#include <string_view>
 
 namespace scada::confctl {
 namespace {
@@ -38,6 +38,8 @@ using test_support::tree_a;
 using test_support::tree_at;
 using test_support::tree_b;
 namespace fs = std::filesystem;
+
+constexpr mode_t PRIVATE_MODE = 0600;
 
 class Stage : public ConfctlFixture {
 protected:
@@ -69,15 +71,53 @@ protected:
     [[nodiscard]] std::string out() const { return out_.str(); }
     [[nodiscard]] std::string err() const { return err_.str(); }
 
+    // Tree B with `change`, staged: refused with CF-101, tree A kept.
+    void expect_refused_whole(std::string_view name,
+                              const std::function<void()>& change,
+                              const fs::path& outside) {
+        SCOPED_TRACE(name);
+        write_source(tree_b());
+        std::ofstream(outside) << "secret";
+        fs::create_directories(source() / "tags");
+        change();
+        EXPECT_EQ(stage_command(), EXIT_FAILED);
+        EXPECT_NE(out().find("error CF-101"), std::string::npos) << out();
+        EXPECT_NE(out().find("not staged: 1 errors; staging/ is unchanged"),
+                  std::string::npos)
+            << out();
+        EXPECT_EQ(tree_at(staging()), tree_a());
+        EXPECT_FALSE(fs::exists(store() / "staging.tmp"));
+        fs::remove(outside);
+    }
+
+    // Tree A staged, then a stage of tree B cut after `crash` steps: the tree
+    // `staging/` holds then, A or B whole (the test fails otherwise), after
+    // which the next command, a stage of that same tree, leaves no
+    // `staging.tmp`.
+    bool cut_leaves_new_tree(std::size_t crash) {
+        write_source(tree_a());
+        EXPECT_EQ(stage_command(), EXIT_OK) << err();
+        write_source(tree_b());
+        confcommit::test_support::CrashingOps ops(crash);
+        static_cast<void>(stage_with(ops));
+        const bool is_new = tree_at(staging()) == tree_b();
+        EXPECT_TRUE(is_new || tree_at(staging()) == tree_a());
+        write_source(is_new ? tree_b() : tree_a());
+        EXPECT_EQ(stage_command(), EXIT_OK) << err();
+        EXPECT_FALSE(fs::exists(store() / "staging.tmp"));
+        return is_new;
+    }
+
 private:
     std::ostringstream out_;
     std::ostringstream err_;
 };
 
 mode_t mode_of(const fs::path& path) {
+    constexpr mode_t PERMISSION_BITS = 07777;
     struct stat info {};
     EXPECT_EQ(::lstat(path.c_str(), &info), 0) << path;
-    return info.st_mode & 07777;
+    return info.st_mode & PERMISSION_BITS;
 }
 
 TEST_F(Stage, TheTreeIsStagedWithItsModes) {
@@ -109,38 +149,23 @@ TEST_F(Stage, ARefusedEntryCopiesNothing) {
     write_source(tree_a());
     ASSERT_EQ(stage_command(), EXIT_OK) << err();
     const fs::path outside = store().parent_path() / "outside.yaml";
-    const std::vector<std::pair<std::string, std::function<void()>>> cases = {
-        {"a symbolic link",
-         [&] { fs::create_symlink(outside, source() / "tags" / "a.yaml"); }},
-        {"a hard link",
-         [&] { fs::create_hard_link(outside, source() / "tags" / "a.yaml"); }},
-        {"a FIFO",
-         [&] {
-             ASSERT_EQ(::mkfifo((source() / "tags" / "a.yaml").c_str(), 0600),
-                       0);
-         }},
-        {"a file outside the tree's paths",
-         [&] { std::ofstream(source() / "notes.txt") << "x"; }},
-    };
-    for (const auto& [name, change] : cases) {
-        SCOPED_TRACE(name);
-        write_source(tree_b());
-        std::ofstream(outside) << "secret";
-        fs::create_directories(source() / "tags");
-        change();
-        EXPECT_EQ(stage_command(), EXIT_FAILED);
-        EXPECT_NE(out().find("error CF-101"), std::string::npos) << out();
-        EXPECT_NE(out().find("not staged: 1 errors; staging/ is unchanged"),
-                  std::string::npos)
-            << out();
-        EXPECT_EQ(tree_at(staging()), tree_a());
-        EXPECT_FALSE(fs::exists(store() / "staging.tmp"));
-        fs::remove(outside);
-    }
+    const fs::path entry = source() / "tags" / "a.yaml";
+    expect_refused_whole(
+        "a symbolic link", [&] { fs::create_symlink(outside, entry); },
+        outside);
+    expect_refused_whole(
+        "a hard link", [&] { fs::create_hard_link(outside, entry); }, outside);
+    expect_refused_whole(
+        "a FIFO", [&] { ::mkfifo(entry.c_str(), PRIVATE_MODE); }, outside);
+    expect_refused_whole(
+        "a file outside the tree's paths",
+        [&] { std::ofstream(source() / "notes.txt") << "x"; }, outside);
 }
 
 TEST_F(Stage, ATreeOverItsLimitCopiesNothing) {
-    context().scan_limits.max_tree_bytes = 10;
+    // Tree A's first file alone is longer.
+    constexpr std::size_t SMALL_TREE_BYTES = 10;
+    context().scan_limits.max_tree_bytes = SMALL_TREE_BYTES;
     write_source(tree_a());
     EXPECT_EQ(stage_command(), EXIT_FAILED);
     EXPECT_NE(out().find("error CF-113"), std::string::npos) << out();
@@ -200,27 +225,18 @@ TEST_F(Stage, APowerCutLeavesTheOldOrTheNewTree) {
     confcommit::test_support::CrashingOps count;
     ASSERT_TRUE(stage_with(count).ok());
     const std::size_t steps = count.steps();
-    ASSERT_GT(steps, 10U);
-    bool saw_old = false;
-    bool saw_new = false;
+    // A file of three, two directories, the exchange: far more than this.
+    constexpr std::size_t FEWEST_STEPS = 10;
+    ASSERT_GT(steps, FEWEST_STEPS);
+    std::size_t new_trees = 0;
     for (std::size_t crash = 0; crash < steps; ++crash) {
         SCOPED_TRACE(crash);
-        write_source(tree_a());
-        ASSERT_EQ(stage_command(), EXIT_OK) << err();
-        write_source(tree_b());
-        confcommit::test_support::CrashingOps ops(crash);
-        static_cast<void>(stage_with(ops));
-        const auto staged = tree_at(staging());
-        ASSERT_TRUE(staged == tree_a() || staged == tree_b());
-        saw_old = saw_old || staged == tree_a();
-        saw_new = saw_new || staged == tree_b();
-        // The next command finishes it.
-        write_source(staged == tree_a() ? tree_a() : tree_b());
-        ASSERT_EQ(stage_command(), EXIT_OK) << err();
-        EXPECT_FALSE(fs::exists(store() / "staging.tmp"));
+        if (cut_leaves_new_tree(crash)) {
+            ++new_trees;
+        }
     }
-    EXPECT_TRUE(saw_old);
-    EXPECT_TRUE(saw_new);
+    EXPECT_GT(new_trees, 0U);
+    EXPECT_LT(new_trees, steps);
 }
 
 }  // namespace

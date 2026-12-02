@@ -2,11 +2,13 @@
 
 #include "scada/common/fd.h"
 #include "scada/common/result.h"
+#include "scada/common/static_string.h"
 #include "scada/common/status.h"
 #include "scada/conf/check_run.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/tree.h"
 #include "scada/conf/validation_child.h"
+#include "scada/confchild/child.h"
 #include "scada/confcommit/file_ops.h"
 #include "scada/confcommit/writer.h"
 #include "scada/confctl/context.h"
@@ -21,9 +23,9 @@
 
 #include <cerrno>
 #include <cstddef>
-#include <cstdint>
 #include <map>
 #include <memory>
+#include <ranges>
 #include <span>
 #include <string>
 #include <utility>
@@ -47,7 +49,6 @@ constexpr mode_t PRIVATE_FILE_MODE = 0600;
 Status failed(int error, StaticString what) {
     switch (error) {
         case ENOSPC:
-        case EDQUOT:
         case ENOMEM:
         case EMFILE:
         case ENFILE:
@@ -108,8 +109,8 @@ public:
 
     // Every directory made, deepest first, then `root`.
     Status sync_all(int root) {
-        for (auto it = order_.rbegin(); it != order_.rend(); ++it) {
-            if (const int error = ops_->sync(directories_.at(*it).get());
+        for (const std::string& path : std::views::reverse(order_)) {
+            if (const int error = ops_->sync(directories_.at(path).get());
                 error != 0) {
                 return failed(error, "a staged directory cannot be synced");
             }

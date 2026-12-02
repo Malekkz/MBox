@@ -2,6 +2,7 @@
 
 #include "scada/common/status.h"
 
+#include <elf.h>  // AT_SECURE
 #include <sys/auxv.h>
 #include <unistd.h>
 

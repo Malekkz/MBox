@@ -4,10 +4,12 @@
 
 #include "scada/conf/check_run.h"
 #include "scada/common/fd.h"
+#include "scada/common/status.h"
 #include "scada/conf/check_output.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/conf/validate.h"
+#include "scada/conf/validation_child.h"
 #include "scada/test/temp_directory.h"
 
 #include <fcntl.h>
@@ -15,6 +17,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <ios>
 #include <optional>
 
 #include <cstdint>
@@ -214,30 +217,34 @@ TEST(CheckRun, NoExpandedFilesNoCheck) {
 class ChecksFromFiles : public ::testing::Test {
 protected:
     void SetUp() override {
-        ASSERT_TRUE(temp_.has_value());
-        std::filesystem::create_directory(temp_->path() / "expanded");
+        if (!temp_.has_value()) {
+            FAIL() << "no temporary directory";
+        }
+        base_ = temp_.value().path();
+        std::filesystem::create_directory(base_ / "expanded");
     }
 
     void write(const std::string& process, const std::string& text) {
-        std::ofstream(temp_->path() / "expanded" / (process + ".json"),
+        std::ofstream(base_ / "expanded" / (process + ".json"),
                       std::ios::binary)
             << text;
     }
 
     [[nodiscard]] std::filesystem::path expanded() const {
-        return temp_->path() / "expanded";
+        return base_ / "expanded";
     }
 
     Status check(Report& report, TableRunner& runner,
                  const std::vector<std::string>& processes) {
         std::vector<ReceivedExpanded> files;
+        files.reserve(processes.size());
         for (const std::string& process : processes) {
             files.push_back(ReceivedExpanded{
                 .process = process, .files = {"drivers/modbus/line1.yaml"}});
         }
         constexpr int FLAGS = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-        const Fd dir(::open(temp_->path().c_str(), FLAGS));
+        const Fd dir(::open(base_.c_str(), FLAGS));
         EXPECT_TRUE(dir.valid());
         return run_checks_from(report, dir.get(), files, runner, false);
     }
@@ -245,6 +252,7 @@ protected:
 private:
     std::optional<test::TempDirectory> temp_ =
         test::TempDirectory::create("scada-conf-checks-from-");
+    std::filesystem::path base_;
 };
 
 TEST_F(ChecksFromFiles, EachFileIsCheckedAsItIs) {

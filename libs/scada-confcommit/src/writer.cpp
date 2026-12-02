@@ -1275,8 +1275,8 @@ Status remove_root_entry(const Store& store, const confstore::StoreLock& lock,
     }
     if (name.empty() || name == "." || name == ".." ||
         name.find('/') != std::string::npos) {
-        return Status(StatusCode::INVALID_ARGUMENT,
-                      "the name of a store entry is not a single name");
+        return {StatusCode::INVALID_ARGUMENT,
+                "the name of a store entry is not a single name"};
     }
     return remove_if_there(ops, store.descriptor(), name, removed);
 }

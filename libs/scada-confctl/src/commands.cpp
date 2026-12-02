@@ -19,7 +19,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <ostream>
 #include <string>
 #include <string_view>
@@ -39,6 +38,9 @@ std::string_view command_name(ConfigCommand command) noexcept {
     return "scadactl config";
 }
 
+// The first byte JSON does not escape (RFC 8259, 7).
+constexpr unsigned FIRST_PRINTABLE = 0x20U;
+
 void append_json_string(std::string& out, std::string_view text) {
     out.push_back('"');
     for (const char character : text) {
@@ -46,11 +48,13 @@ void append_json_string(std::string& out, std::string_view text) {
         if (character == '"' || character == '\\') {
             out.push_back('\\');
             out.push_back(character);
-        } else if (byte < 0x20U) {
-            constexpr std::size_t ESCAPE = 7;  // \u00xx and the NUL
-            char escaped[ESCAPE] = {};
-            static_cast<void>(std::snprintf(escaped, ESCAPE, "\\u%04x", byte));
-            out.append(escaped);
+        } else if (byte < FIRST_PRINTABLE) {
+            constexpr std::string_view HEX = "0123456789abcdef";
+            constexpr unsigned NIBBLE = 4;
+            constexpr unsigned LOW = 0x0FU;
+            out.append("\\u00");
+            out.push_back(HEX[byte >> NIBBLE]);
+            out.push_back(HEX[byte & LOW]);
         } else {
             out.push_back(character);
         }

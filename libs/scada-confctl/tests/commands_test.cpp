@@ -4,13 +4,17 @@
 
 #include "confctl_fixture.h"
 
+#include "scada/common/result.h"
 #include "scada/confchild/child.h"
+#include "scada/confctl/caller.h"
 #include "scada/confctl/commands.h"
 #include "scada/confctl/context.h"
+#include "scada/confstore/lock.h"
+#include "scada/confstore/store.h"
 
-#include <dirent.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdlib>
 #include <filesystem>
@@ -34,7 +38,28 @@ std::size_t open_descriptors() {
     return count;
 }
 
-class Commands : public ConfctlFixture {};
+class Commands : public ConfctlFixture {
+protected:
+    // `command` with `credentials`: exits 2 with nothing opened, the
+    // message of C-1 and nothing written.
+    void expect_refused(const Credentials& credentials, ConfigCommand command) {
+        context().credentials = credentials;
+        std::ostringstream out;
+        std::ostringstream err;
+        const std::size_t before = open_descriptors();
+        EXPECT_EQ(run_config(ConfigRequest{.command = command,
+                                           .source = source().string(),
+                                           .json = false},
+                             context(), out, err),
+                  EXIT_REFUSED);
+        EXPECT_EQ(open_descriptors(), before);
+        EXPECT_EQ(err.str(),
+                  "scadactl: scadactl config must run as root, not "
+                  "set-user-id\n");
+        EXPECT_TRUE(out.str().empty());
+        EXPECT_FALSE(fs::exists(store()));
+    }
+};
 
 // A caller that is not root, or a set-user-id start, is refused by every
 // config command before anything is opened: no store, no lock, no tree.
@@ -45,24 +70,8 @@ TEST_F(Commands, ACallerThatIsNotRootOpensNothing) {
          {Credentials{.real_uid = 1000, .effective_uid = 1000, .secure = false},
           Credentials{.real_uid = 1000, .effective_uid = 0, .secure = false},
           Credentials{.real_uid = 0, .effective_uid = 0, .secure = true}}) {
-        for (const ConfigCommand command :
-             {ConfigCommand::STAGE, ConfigCommand::VALIDATE}) {
-            context().credentials = refused;
-            std::ostringstream out;
-            std::ostringstream err;
-            const std::size_t before = open_descriptors();
-            EXPECT_EQ(run_config(ConfigRequest{.command = command,
-                                               .source = source().string(),
-                                               .json = false},
-                                 context(), out, err),
-                      EXIT_REFUSED);
-            EXPECT_EQ(open_descriptors(), before);
-            EXPECT_EQ(err.str(),
-                      "scadactl: scadactl config must run as root, not "
-                      "set-user-id\n");
-            EXPECT_TRUE(out.str().empty());
-            EXPECT_FALSE(fs::exists(store()));
-        }
+        expect_refused(refused, ConfigCommand::STAGE);
+        expect_refused(refused, ConfigCommand::VALIDATE);
     }
 }
 
@@ -82,7 +91,7 @@ TEST_F(Commands, NothingStagedIsNotValidated) {
 TEST_F(Commands, ABusyStoreNamesItsHolder) {
     Result<confstore::Store> store = confstore::Store::open(this->store());
     ASSERT_TRUE(store.ok());
-    Result<confstore::StoreLock> held = confstore::StoreLock::acquire(
+    const Result<confstore::StoreLock> held = confstore::StoreLock::acquire(
         store.value(), "scadactl config commit", std::chrono::milliseconds(0));
     ASSERT_TRUE(held.ok());
     write_source(tree_a());

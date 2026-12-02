@@ -6,6 +6,7 @@
 // Invented names only.
 
 #include "confctl_fixture.h"
+#include "expand_cases.h"
 #include "tag_set_cases.h"
 #include "validation_child_cases.h"
 
@@ -22,6 +23,7 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <string_view>
 
 namespace scada::confctl {
 namespace {
@@ -42,17 +44,21 @@ conf::Files tree_checked_as(const std::string& modbus_mode,
                             const std::string& io_mode) {
     // Channel names differ across the tree; the checker reads the mode up
     // to the `_`.
-    const std::string modbus = modbus_mode + "_rtu";
-    const std::string io = io_mode + "_io";
+    const auto renamed = [](conf::Files& files, const std::string& path,
+                            std::string_view old_name,
+                            const std::string& channel,
+                            const std::string& directory) {
+        std::string text = files.at(path);
+        const std::string old_key = "name: " + std::string(old_name);
+        text.replace(text.find(old_key), old_key.size(), "name: " + channel);
+        files.erase(path);
+        files.emplace(directory + channel + ".yaml", text);
+    };
     conf::Files files = conf::valid_tree();
-    std::string line1 = files.at("drivers/modbus/line1.yaml");
-    line1.replace(line1.find("name: line1"), 11, "name: " + modbus);
-    files.erase("drivers/modbus/line1.yaml");
-    files.emplace("drivers/modbus/" + modbus + ".yaml", line1);
-    std::string local = files.at("drivers/io/local.yaml");
-    local.replace(local.find("name: local"), 11, "name: " + io);
-    files.erase("drivers/io/local.yaml");
-    files.emplace("drivers/io/" + io + ".yaml", local);
+    renamed(files, "drivers/modbus/line1.yaml", "line1", modbus_mode + "_rtu",
+            "drivers/modbus/");
+    renamed(files, "drivers/io/local.yaml", "local", io_mode + "_io",
+            "drivers/io/");
     return files;
 }
 

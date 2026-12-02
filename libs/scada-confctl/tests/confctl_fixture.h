@@ -38,8 +38,8 @@ inline std::map<std::string, std::string> tree_at(const fs::path& root) {
     for (const fs::directory_entry& entry :
          fs::recursive_directory_iterator(root)) {
         if (entry.is_regular_file()) {
-            std::ifstream in(entry.path(), std::ios::binary);
-            std::string text((std::istreambuf_iterator<char>(in)),
+            std::ifstream file(entry.path(), std::ios::binary);
+            std::string text((std::istreambuf_iterator<char>(file)),
                              std::istreambuf_iterator<char>());
             files.emplace(fs::relative(entry.path(), root).string(),
                           std::move(text));
@@ -51,27 +51,30 @@ inline std::map<std::string, std::string> tree_at(const fs::path& root) {
 class ConfctlFixture : public ::testing::Test {
 protected:
     void SetUp() override {
-        ASSERT_TRUE(temp_.has_value());
+        if (!temp_.has_value()) {
+            FAIL() << "no temporary directory";
+        }
+        base_ = temp_.value().path();
         fs::create_directory(store());
         fs::create_directory(source());
         context_.credentials =
             Credentials{.real_uid = 0, .effective_uid = 0, .secure = false};
         context_.store_root = store();
-        context_.validation_executable = temp_->path() / "nowhere";
-        context_.driver_dir = temp_->path() / "no-drivers";
-        context_.host_lock = (temp_->path() / "host.lock").string();
+        context_.validation_executable = base_ / "nowhere";
+        context_.driver_dir = base_ / "no-drivers";
+        context_.host_lock = (base_ / "host.lock").string();
         context_.store_lock_wait = std::chrono::milliseconds(0);
         context_.host_lock_wait = std::chrono::milliseconds(0);
         context_.owner =
             confcommit::StoreOwner{.uid = ::geteuid(), .gid = ::getegid()};
         context_.staging_group = ::getegid();
-        context_.temporary_parent = temp_->path();
+        context_.temporary_parent = base_;
         context_.allow_test_build = true;
         context_.now_ms = [] { return NOW_MS; };
     }
 
-    [[nodiscard]] fs::path store() const { return temp_->path() / "store"; }
-    [[nodiscard]] fs::path source() const { return temp_->path() / "tree"; }
+    [[nodiscard]] fs::path store() const { return base_ / "store"; }
+    [[nodiscard]] fs::path source() const { return base_ / "tree"; }
     [[nodiscard]] fs::path staging() const { return store() / "staging"; }
     [[nodiscard]] Context& context() { return context_; }
 
@@ -89,6 +92,7 @@ protected:
 private:
     std::optional<test::TempDirectory> temp_ =
         test::TempDirectory::create("scada-confctl-");
+    fs::path base_;
     Context context_;
 };
 

@@ -7,6 +7,7 @@
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/conf/validate.h"
+#include "scada/conf/validation_child.h"
 #include "scada/confchild/check_user.h"
 #include "scada/confchild/child.h"
 
@@ -159,7 +160,8 @@ Result<std::string> read_expanded(int dir, const std::string& name,
     std::size_t done = 0;
     while (done < text.size()) {
         const ssize_t got =
-            ::read(file.get(), text.data() + done, text.size() - done);
+            ::read(file.get(), std::span<char>(text).subspan(done).data(),
+                   text.size() - done);
         if (got < 0 && errno == EINTR) {
             continue;
         }

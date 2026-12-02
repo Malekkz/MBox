@@ -13,10 +13,12 @@
 #include <sys/types.h>
 
 #include <chrono>
+#include <cstdint>
 #include <ctime>
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace scada::confctl {
 
@@ -47,12 +49,13 @@ Result<gid_t> group_of(const confchild::UserDirectory& directory,
     if (!found.ok()) {
         return found.status();
     }
-    if (!found.value().has_value()) {
+    const std::optional<gid_t>& gid = found.value();
+    if (!gid.has_value()) {
         return Status(StatusCode::FAILED_PRECONDITION,
                       "a group of the store does not exist (scada or "
                       "scada-check)");
     }
-    return *found.value();
+    return *gid;
 }
 
 }  // namespace
