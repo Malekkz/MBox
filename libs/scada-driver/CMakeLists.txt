@@ -53,6 +53,7 @@ scada_add_library(scada-driver
     src/zone_file.cpp
     src/zone_table.cpp
     src/load.cpp
+    src/loader_thread.cpp
   DEPENDS scada::common scada::conf scada::confstore scada::service scada::tag)
 
 # A worker thread's stack (driver interface contract 2.4): 256 KiB, more

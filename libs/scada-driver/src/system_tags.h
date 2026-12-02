@@ -74,6 +74,12 @@ inline constexpr std::size_t PROCESS_SIGNALS = 7;
 enum class ConfigState : std::uint8_t {
     LOADING = 0,
     APPLIED = 1,
+    // The load of the generation's file was refused, or no version
+    // carries its hash (10; CS 13.5).
+    REFUSED = 2,
+    // Running the old configuration, waiting for the generation change:
+    // `active` moved to a version of another hash (10).
+    OLD = 3,
 };
 
 // One signal's name and tag type (11.1).
@@ -245,6 +251,12 @@ public:
 
     // `config_state` APPLIED, once READY=1 is sent. True if it wrote.
     bool applied() noexcept;
+
+    // `config_id` with `id` (the first 64 bits of the `config_id`, 0 for
+    // none), then `config_state` with `state`: a state counts only with its
+    // `config_id` (DI 10, 11.1), so the id is written first. True if it
+    // wrote.
+    bool configuration(std::uint64_t id, ConfigState state) noexcept;
 
     // `config_state` LOADING again, at the stop: the tags left after the
     // stop do not say "applied" (PR 159 review M3; D-146). True if it
