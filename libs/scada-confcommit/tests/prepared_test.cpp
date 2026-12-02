@@ -403,6 +403,36 @@ TEST_F(PreparedTest, NoProcessesMeansNoExpandedDirectory) {
     EXPECT_FALSE(fs::exists(versions() / "2" / "expanded"));
 }
 
+// `config_id_of` is the validator's `config_id` (12.8): libscada-conf's
+// golden vectors, held here so that the two never part (the review of PR
+// 257, S3).
+TEST(ConfigIdOf, IsTheValidatorsConfigId) {
+    EXPECT_EQ(
+        config_id_of({}),
+        "35b7f9621679fedafbc3f13a5e02042526e910335de1bab9354aa2c89886ee89");
+    EXPECT_EQ(
+        config_id_of({{"system.yaml", "a\n"}, {"alarms.yaml", "x"}}),
+        "9ee58f3777145710db9cb0ea48e883121179e5f9e82442201580cacfebbe3193");
+    EXPECT_EQ(
+        config_id_of({{"x_y.yaml", "3"}, {"x/y.yaml", "2"}, {"x.yaml", "1"}}),
+        "c4295cb632956ce29c7b03a1ab4d49dc4d4eff4d11b9b01027537b05da68d2b5");
+}
+
+// The digest of `tree/` takes the files in byte order of their paths, not
+// in the order of the walk, which visits `x/y.yaml` before `x.yaml`
+// (`.` 0x2E, `/` 0x2F, `_` 0x5F): a valid tree of that shape commits.
+TEST_F(PreparedTest, TheTreeIsDigestedInByteOrder) {
+    CommitRequest request = sample_request();
+    request.tree.push_back({"x.yaml", "1"});
+    request.tree.push_back({"x/y.yaml", "2"});
+    request.tree.push_back({"x_y.yaml", "3"});
+    request.config_id = config_id_of(request.tree);
+    write_prepared(versions(), 2, 1, request);
+    const Result<CommitOutcome> outcome =
+        commit_prepared(store(), lock(), prepared_of(2, request), owner());
+    EXPECT_TRUE(outcome.ok()) << outcome.status().message();
+}
+
 // A request outside its form names a number that may not be the caller's
 // `<n>.tmp`: refused, and nothing is removed.
 TEST_F(PreparedTest, ARequestOutsideItsFormRemovesNothing) {

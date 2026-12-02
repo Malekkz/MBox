@@ -69,16 +69,39 @@ Result<std::optional<std::string>> remove_files_of(FileOps& ops, int dir,
     return inner;
 }
 
+// One step down a removal: the name of the directory entered, and the
+// identity (device and inode) of the directory it was entered from.
+struct Descent {
+    std::string name;
+    dev_t device = 0;
+    ino_t inode = 0;
+};
+
+constexpr Status MOVED_WHILE_REMOVED{
+    StatusCode::FAILED_PRECONDITION,
+    "a directory was moved while it was being removed; the removal stopped"};
+
 // `current`, now empty, is left through `..`, which is never a link, and
-// removed there as `name`; `current` is then its parent.
-Status remove_and_go_up(FileOps& ops, Fd& current, const std::string& name,
+// removed there as `step.name`; `current` is then its parent. The parent
+// reached must be the directory the removal came down from (the review of
+// PR 257, S4): a concurrent rename can never send the removal outside the
+// tree it started in.
+Status remove_and_go_up(FileOps& ops, Fd& current, const Descent& step,
                         std::size_t& removed) {
     Result<Fd> parent = open_directory(ops, current.get(), "..");
     if (!parent.ok()) {
         return parent.status();
     }
+    struct stat info {};
+    if (::fstat(parent.value().get(), &info) != 0) {
+        return status_of(errno, "a directory to remove cannot be read");
+    }
+    if (info.st_dev != step.device || info.st_ino != step.inode) {
+        return MOVED_WHILE_REMOVED;
+    }
     current = std::move(parent).value();
-    if (const int error = ops.remove(current.get(), name, true); error != 0) {
+    if (const int error = ops.remove(current.get(), step.name, true);
+        error != 0) {
         return status_of(error, "a directory cannot be removed");
     }
     if (++removed > MAX_REMOVED_ENTRIES) {
@@ -240,8 +263,8 @@ Status remove_tree(FileOps& ops, int dir, const std::string& name) {
         return top.status();
     }
     Fd current = std::move(top).value();
-    // The names from `name` down to the directory open as `current`.
-    std::vector<std::string> path;
+    // The steps from `name` down to the directory open as `current`.
+    std::vector<Descent> path;
     std::size_t removed = 0;
     while (true) {
         Result<std::optional<std::string>> inner =
@@ -251,11 +274,17 @@ Status remove_tree(FileOps& ops, int dir, const std::string& name) {
         }
         if (std::optional<std::string> next = std::move(inner).value();
             next.has_value()) {
+            struct stat here {};
+            if (::fstat(current.get(), &here) != 0) {
+                return status_of(errno, "a directory to remove cannot be read");
+            }
             Result<Fd> child = open_directory(ops, current.get(), *next);
             if (!child.ok()) {
                 return child.status();
             }
-            path.push_back(std::move(*next));
+            path.push_back({.name = std::move(*next),
+                            .device = here.st_dev,
+                            .inode = here.st_ino});
             current = std::move(child).value();
             continue;
         }

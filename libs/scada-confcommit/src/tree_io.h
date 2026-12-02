@@ -47,8 +47,10 @@ namespace scada::confcommit::detail {
 
 // Removes the directory `name` of `dir` with everything in it, at most
 // 1,000,000 entries however deep, holding two descriptors at a time: it
-// goes down one directory at a time and back up through `..`. A link or
-// another kind is removed as a name, never followed.
+// goes down one directory at a time and back up through `..`, which must be
+// the directory it came down from (device and inode), or the removal stops
+// with FAILED_PRECONDITION. A link or another kind is removed as a name,
+// never followed.
 [[nodiscard]] Status remove_tree(FileOps& ops, int dir,
                                  const std::string& name);
 
