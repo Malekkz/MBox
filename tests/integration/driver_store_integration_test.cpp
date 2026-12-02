@@ -51,6 +51,7 @@ constexpr std::uint64_t ID_B_TAG = 0xBBBB'BBBB'BBBB'BBBBU;
 // `config_state` (DI 11.1).
 constexpr std::uint64_t APPLIED = 1;
 constexpr std::uint64_t REFUSED = 2;
+constexpr std::uint64_t OLD = 3;
 // A value the previous life of the driver left GOOD.
 constexpr std::int64_t OLD_VALUE = 77;
 // What the simulator holds at unit 1, holding register 1.
@@ -352,6 +353,74 @@ TEST_F(StoreStart, ALoadOfARetiredGenerationIsDroppedAndDoneAgain) {
     EXPECT_TRUE(eventually(
         handle("sys.proc.drv-test.config_id"),
         [](const scada_value& value) { return value.value == ID_B_TAG; }));
+    EXPECT_TRUE(end_with(*driver, SIGTERM).has_value());
+}
+
+// Q1: the tag database not there yet is waited for in-process, ready to
+// the service manager meanwhile; the driver attaches once it comes.
+TEST_F(StoreStart, TheTagDatabaseIsWaitedFor) {
+    prepare_tag_set(CHANNELS);
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    std::optional<ChildProcess> sim = sim_with_value();
+    ASSERT_TRUE(sim.has_value());
+    std::optional<ChildProcess> driver = start_from_store(*sim);
+    ASSERT_TRUE(driver.has_value());
+    ASSERT_TRUE(receives(listener(), "READY=1")) << driver->err();
+    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-waiting-tagd")"));
+    start_tagd(CHANNELS);
+    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-running")"));
+    observe();
+    EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
+        return good_with(value, SIM_VALUE);
+    }));
+    EXPECT_TRUE(end_with(*driver, SIGTERM).has_value());
+}
+
+// Q2: refused, the driver polls `active`; a new version of the
+// generation's hash is loaded and runs.
+TEST_F(StoreStart, ARefusedDriverLoadsANewActive) {
+    start_tagd(CHANNELS);
+    add_version(1, ID_A, std::string(OTHER_HASH), one_device(ONE_POINT));
+    set_active(1);
+    std::optional<ChildProcess> sim = sim_with_value();
+    ASSERT_TRUE(sim.has_value());
+    std::optional<ChildProcess> driver = start_from_store(*sim);
+    ASSERT_TRUE(driver.has_value());
+    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-config-refused")"));
+    add_version(2, ID_B, generation_hash(), one_device(ONE_POINT));
+    set_active(2);
+    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-running")"));
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_id"),
+        [](const scada_value& value) { return value.value == ID_B_TAG; }));
+    EXPECT_EQ(read(handle("sys.proc.drv-test.config_state")).value, APPLIED);
+    EXPECT_TRUE(end_with(*driver, SIGTERM).has_value());
+}
+
+// DI 10, Q2: while running, an `active` of another hash is `config_state`
+// 3 with the old `config_id`; the link back to the running version is 1.
+TEST_F(StoreStart, AnActiveOfAnotherHashIsState3) {
+    start_tagd(CHANNELS);
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    std::optional<ChildProcess> sim = sim_with_value();
+    ASSERT_TRUE(sim.has_value());
+    std::optional<ChildProcess> driver = start_from_store(*sim);
+    ASSERT_TRUE(driver.has_value());
+    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-running")"));
+    add_version(2, ID_B, std::string(OTHER_HASH), one_device(ONE_POINT));
+    set_active(2);
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_state"),
+        [](const scada_value& value) { return value.value == OLD; }));
+    EXPECT_EQ(read(handle("sys.proc.drv-test.config_id")).value, ID_A_TAG);
+    set_active(1);
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_state"),
+        [](const scada_value& value) { return value.value == APPLIED; }));
     EXPECT_TRUE(end_with(*driver, SIGTERM).has_value());
 }
 
