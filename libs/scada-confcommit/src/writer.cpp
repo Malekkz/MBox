@@ -1729,6 +1729,74 @@ Result<CommitOutcome> commit(const Store& store,
     }
 }
 
+Result<Fd> make_prepared(const Store& store, const confstore::StoreLock& lock,
+                         VersionNumber version, const StoreOwner& owner,
+                         FileOps& ops) {
+    // 13.4 step 1: private while it is filled; `commit_prepared` settles it.
+    constexpr mode_t PREPARING_MODE = 0700;
+    try {
+        if (const Status status = check_lock(store, lock); !status.ok()) {
+            return status;
+        }
+        if (version == 0 || version > confstore::MAX_VERSION) {
+            return BAD_REQUEST;
+        }
+        const Result<Fd> versions = versions_directory(store, ops, owner);
+        if (!versions.ok()) {
+            return versions.status();
+        }
+        const std::string name = confstore::temporary_name(version);
+        if (const int error = ops.make_directory(versions.value().get(), name,
+                                                 PREPARING_MODE);
+            error != 0) {
+            return error == EEXIST
+                       ? Status(StatusCode::ALREADY_EXISTS,
+                                "the version's .tmp directory is already there")
+                       : detail::status_of(error,
+                                           "the version's .tmp directory "
+                                           "cannot be made");
+        }
+        return detail::open_directory(ops, versions.value().get(), name);
+    } catch (const std::bad_alloc&) {
+        return NO_MEMORY;
+    }
+}
+
+Status discard_prepared(const Store& store, const confstore::StoreLock& lock,
+                        VersionNumber version, FileOps& ops) {
+    try {
+        if (const Status status = check_lock(store, lock); !status.ok()) {
+            return status;
+        }
+        const Result<Fd> versions = detail::open_directory(
+            ops, store.descriptor(), std::string(confstore::VERSIONS_DIR));
+        if (!versions.ok()) {
+            return versions.status();
+        }
+        const std::string name = confstore::temporary_name(version);
+        struct stat there {};
+        if (::fstatat(versions.value().get(), name.c_str(), &there,
+                      AT_SYMLINK_NOFOLLOW) != 0) {
+            return errno == ENOENT
+                       ? Status()
+                       : detail::status_of(errno,
+                                           "the version's .tmp directory "
+                                           "cannot be read");
+        }
+        if (!S_ISDIR(there.st_mode)) {
+            // Anything else in its place is removed as a name.
+            const int error = ops.remove(versions.value().get(), name, false);
+            return error == 0 ? Status()
+                              : detail::status_of(error,
+                                                  "the version's .tmp entry "
+                                                  "cannot be removed");
+        }
+        return detail::remove_tree(ops, versions.value().get(), name);
+    } catch (const std::bad_alloc&) {
+        return NO_MEMORY;
+    }
+}
+
 Status remove_version(const Store& store, const confstore::StoreLock& /*lock*/,
                       VersionNumber version, FileOps& ops) {
     try {

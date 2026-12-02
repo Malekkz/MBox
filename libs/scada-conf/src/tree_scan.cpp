@@ -467,9 +467,8 @@ Status tree_changed() {
 }
 
 // Opens the file `seen` again below `dir`, one component at a time without
-// following links, and feeds it to `stream` if it is still the file the scan
-// read, with as many bytes.
-Status hash_again(int dir, const SeenFile& seen, ConfigIdStream& stream) {
+// following links, if it is still the file the scan read.
+Result<Fd> open_again(int dir, const SeenFile& seen) {
     constexpr int DIRECTORY_FLAGS =
         O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY;
     constexpr int FILE_FLAGS =
@@ -488,8 +487,8 @@ Status hash_again(int dir, const SeenFile& seen, ConfigIdStream& stream) {
         parent = std::move(next);
         rest.remove_prefix(slash + 1);
     }
-    const Fd file = open_at(parent.valid() ? parent.get() : dir,
-                            std::string(rest), FILE_FLAGS);
+    Fd file = open_at(parent.valid() ? parent.get() : dir, std::string(rest),
+                      FILE_FLAGS);
     if (!file.valid()) {
         return errno == ELOOP || errno == ENOENT ? tree_changed()
                                                  : io_failure(errno);
@@ -502,14 +501,43 @@ Status hash_again(int dir, const SeenFile& seen, ConfigIdStream& stream) {
         status.st_ino != seen.inode) {
         return tree_changed();
     }
+    return file;
+}
+
+// Feeds the file `seen` below `dir` to `stream`, and to `sink` if not null,
+// if it is still the file the scan read, with as many bytes.
+Status hash_again(int dir, const SeenFile& seen, ConfigIdStream& stream,
+                  TreeSink* sink) {
+    const Result<Fd> opened = open_again(dir, seen);
+    if (!opened.ok()) {
+        return opened.status();
+    }
+    const Fd& file = opened.value();
     stream.begin_file(seen.path, seen.size);
+    Status taken;
+    if (sink != nullptr) {
+        taken = sink->begin_file(seen.path, seen.size);
+        if (!taken.ok()) {
+            return taken;
+        }
+    }
     const Result<std::size_t> size = read_chunks(
-        file, seen.size,
-        [&stream](std::string_view chunk) { stream.update(chunk); });
+        file, seen.size, [&stream, sink, &taken](std::string_view chunk) {
+            stream.update(chunk);
+            if (sink != nullptr && taken.ok()) {
+                taken = sink->write(chunk);
+            }
+        });
     if (!size.ok()) {
         return size.status();
     }
-    return size.value() == seen.size ? Status{} : tree_changed();
+    if (!taken.ok()) {
+        return taken;
+    }
+    if (size.value() != seen.size) {
+        return tree_changed();
+    }
+    return sink != nullptr ? sink->end_file() : Status{};
 }
 
 }  // namespace
@@ -549,9 +577,15 @@ Result<TreeDigest> digest_tree(int dir, Diagnostics& diagnostics,
     return digest_tree_with(dir, diagnostics, limits, [] {});
 }
 
-Result<TreeDigest> digest_tree_with(
-    int dir, Diagnostics& diagnostics, const ScanLimits& limits,
-    const std::function<void()>& between_passes) {
+Result<TreeDigest> digest_tree(int dir, Diagnostics& diagnostics,
+                               const ScanLimits& limits, TreeSink& sink) {
+    return digest_tree_with(dir, diagnostics, limits, [] {}, &sink);
+}
+
+Result<TreeDigest> digest_tree_with(int dir, Diagnostics& diagnostics,
+                                    const ScanLimits& limits,
+                                    const std::function<void()>& between_passes,
+                                    TreeSink* sink) {
     Result<Fd> root_fd = root_copy(dir);
     if (!root_fd.ok()) {
         return root_fd.status();
@@ -569,7 +603,8 @@ Result<TreeDigest> digest_tree_with(
     TreeDigest digest;
     digest.files.reserve(seen.size());
     for (const SeenFile& file : seen) {
-        if (const Status status = hash_again(dir, file, stream); !status.ok()) {
+        if (const Status status = hash_again(dir, file, stream, sink);
+            !status.ok()) {
             return status;
         }
         digest.files.push_back(file.path);

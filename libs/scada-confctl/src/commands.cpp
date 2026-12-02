@@ -1,5 +1,7 @@
 #include "scada/confctl/commands.h"
 
+#include "commit.h"
+#include "output.h"
 #include "scada/common/fd.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
@@ -13,6 +15,7 @@
 #include "scada/confctl/context.h"
 #include "scada/confctl/flows.h"
 #include "scada/confctl/interrupt.h"
+#include "scada/confctl/prompt.h"
 #include "scada/confstore/layout.h"
 #include "scada/confstore/lock.h"
 #include "scada/confstore/records.h"
@@ -21,126 +24,30 @@
 #include <fcntl.h>
 
 #include <chrono>
-#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <ostream>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace scada::confctl {
 
 namespace {
 
-std::string_view command_name(ConfigCommand command) noexcept {
-    switch (command) {
-        case ConfigCommand::STAGE:
-            return "scadactl config stage";
-        case ConfigCommand::VALIDATE:
-            return "scadactl config validate";
-    }
-    return "scadactl config";
-}
-
-// The first byte JSON does not escape (RFC 8259, 7).
-constexpr unsigned FIRST_PRINTABLE = 0x20U;
-
-void append_json_string(std::string& out, std::string_view text) {
-    out.push_back('"');
-    for (const char character : text) {
-        const auto byte = static_cast<unsigned char>(character);
-        if (character == '"' || character == '\\') {
-            out.push_back('\\');
-            out.push_back(character);
-        } else if (byte < FIRST_PRINTABLE) {
-            constexpr std::string_view HEX = "0123456789abcdef";
-            constexpr unsigned NIBBLE = 4;
-            constexpr unsigned LOW = 0x0FU;
-            out.append("\\u00");
-            out.push_back(HEX[byte >> NIBBLE]);
-            out.push_back(HEX[byte & LOW]);
-        } else {
-            out.push_back(character);
-        }
-    }
-    out.push_back('"');
-}
-
-void append_diagnostics(std::string& out,
-                        const std::vector<conf::Diagnostic>& list) {
-    out.push_back('[');
-    bool first = true;
-    for (const conf::Diagnostic& diagnostic : list) {
-        if (!first) {
-            out.push_back(',');
-        }
-        first = false;
-        append_json_string(out, conf::format(diagnostic));
-    }
-    out.push_back(']');
-}
-
-// The report as 1.4 lists it: errors, then warnings, then how many were
-// found past the ones listed.
-std::string report_lines(const conf::Report& report) {
-    std::string out;
-    for (const conf::Diagnostic& diagnostic : report.errors) {
-        out += conf::format(diagnostic) + "\n";
-    }
-    for (const conf::Diagnostic& diagnostic : report.warnings) {
-        out += conf::format(diagnostic) + "\n";
-    }
-    const std::size_t more_errors = report.error_count - report.errors.size();
-    const std::size_t more_warnings =
-        report.warning_count - report.warnings.size();
-    if (more_errors != 0 || more_warnings != 0) {
-        out += "... and " + std::to_string(more_errors) + " errors and " +
-               std::to_string(more_warnings) + " warnings more\n";
-    }
-    return out;
-}
-
-std::string report_json(std::string_view command, bool accepted,
-                        const conf::Report& report,
-                        const std::string& config_id) {
-    std::string out = "{\"command\":";
-    append_json_string(out, command);
-    out += ",\"outcome\":";
-    out += accepted ? "\"accepted\"" : "\"refused\"";
-    out += ",\"accepted\":";
-    out += accepted ? "true" : "false";
-    if (!config_id.empty()) {
-        out += ",\"config_id\":";
-        append_json_string(out, config_id);
-    }
-    out += ",\"error_count\":" + std::to_string(report.error_count);
-    out += ",\"warning_count\":" + std::to_string(report.warning_count);
-    out += ",\"errors\":";
-    append_diagnostics(out, report.errors);
-    out += ",\"warnings\":";
-    append_diagnostics(out, report.warnings);
-    out += "}\n";
-    return out;
-}
-
-int write(std::ostream& out, std::ostream& err, const std::string& text,
-          int code) {
-    out << text << std::flush;
-    if (!out) {
-        err << "scadactl: writing the output failed\n";
-        return EXIT_FAILED;
-    }
-    return code;
-}
+using detail::command_name;
+using detail::fail;
+using detail::report_json;
+using detail::report_lines;
+using detail::tell_result;
+using detail::write_text;
 
 int print_stage(const ConfigRequest& request, const StageOutcome& outcome,
                 std::ostream& out, std::ostream& err) {
     const int code = outcome.staged ? EXIT_OK : EXIT_FAILED;
     if (request.json) {
-        return write(out, err,
-                     report_json("stage", outcome.staged, outcome.report, {}),
-                     code);
+        return write_text(
+            out, err, report_json("stage", outcome.staged, outcome.report, {}),
+            code);
     }
     std::string text = report_lines(outcome.report);
     if (outcome.staged) {
@@ -150,7 +57,7 @@ int print_stage(const ConfigRequest& request, const StageOutcome& outcome,
         text += "not staged: " + std::to_string(outcome.report.error_count) +
                 " errors; staging/ is unchanged\n";
     }
-    return write(out, err, text, code);
+    return write_text(out, err, text, code);
 }
 
 int print_validate(const ConfigRequest& request, const ValidateOutcome& outcome,
@@ -165,10 +72,10 @@ int print_validate(const ConfigRequest& request, const ValidateOutcome& outcome,
             << outcome.check_errors << "\n";
     }
     if (request.json) {
-        return write(out, err,
-                     report_json("validate", outcome.accepted, outcome.report,
-                                 outcome.config_id),
-                     code);
+        return write_text(out, err,
+                          report_json("validate", outcome.accepted,
+                                      outcome.report, outcome.config_id),
+                          code);
     }
     std::string text = report_lines(outcome.report);
     text +=
@@ -178,7 +85,7 @@ int print_validate(const ConfigRequest& request, const ValidateOutcome& outcome,
             : "refused: " + std::to_string(outcome.report.error_count) +
                   " errors, " + std::to_string(outcome.report.warning_count) +
                   " warnings\n";
-    return write(out, err, text, code);
+    return write_text(out, err, text, code);
 }
 
 // The store lock, or a message naming its holder past the wait.
@@ -201,31 +108,6 @@ Result<confstore::StoreLock> lock_store(const Context& context,
     return lock;
 }
 
-std::string_view short_name(ConfigCommand command) noexcept {
-    return command == ConfigCommand::STAGE ? "stage" : "validate";
-}
-
-// A command that failed, not a tree that was refused: the message on `err`,
-// and with --json a document that says so on `out` (exit 1 either way).
-int fail(const ConfigRequest& request, std::ostream& out, std::ostream& err,
-         std::string_view message, int code = EXIT_FAILED) {
-    err << "scadactl: " << message << "\n";
-    if (request.json) {
-        std::string text = R"({"command":)";
-        append_json_string(text, short_name(request.command));
-        text += R"(,"outcome":"failed","error":)";
-        append_json_string(text, message);
-        text += "}\n";
-        out << text << std::flush;
-    }
-    return code;
-}
-
-int fail(const ConfigRequest& request, std::ostream& out, std::ostream& err,
-         const Status& status, int code = EXIT_FAILED) {
-    return fail(request, out, err, status.message(), code);
-}
-
 Fd open_source(const std::string& path) {
     constexpr int FLAGS = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
@@ -238,32 +120,6 @@ Fd open_source(const std::string& path) {
 constexpr Status INTERRUPTED{
     StatusCode::FAILED_PRECONDITION,
     "interrupted: the apply was recorded incomplete and the locks released"};
-
-// What the operator is told of an apply recorded `incomplete` (the review of
-// slice 102d, Q1): the commit stands, the running services do not apply it.
-std::string incomplete_text(confstore::VersionNumber version) {
-    return "active as version " + std::to_string(version) +
-           "; the running services do not apply it now; it takes effect when "
-           "scada-tagd next starts";
-}
-
-// What the operator is told of an observed apply's result.
-void tell_result(const confcommit::ObservedApply& observed, std::ostream& err) {
-    if (observed.result == confstore::ApplyState::INCOMPLETE) {
-        err << "scadactl: " << incomplete_text(observed.version) << "\n";
-    }
-    if (observed.switched_back_to.has_value()) {
-        err << "scadactl: active went back to version "
-            << *observed.switched_back_to
-            << ": scada-tagd refused the new tag set\n";
-    } else if (observed.result == confstore::ApplyState::FAILED &&
-               observed.kind == confstore::ApplyKind::RESTART &&
-               !observed.previous.has_value()) {
-        err << "scadactl: version " << observed.version
-            << " is the first version and scada-tagd refused its tag set: "
-               "there is no data plane until a fixed tree is committed\n";
-    }
-}
 
 // An apply an earlier command left `started` (13.4): observed again from
 // now for 30 s and recorded before this command's own work; the operator
@@ -297,6 +153,32 @@ Status finish_earlier(const Context& context, const confstore::Store& store,
     return observed->stopped ? INTERRUPTED : Status();
 }
 
+// What refuses a commit before any work (exit 2; the review of slice 102d,
+// Q3): --json without --confirm; no way to confirm or to give the comment;
+// an empty comment. Empty for anything else.
+std::string_view refused_commit(const ConfigRequest& request,
+                                const Context& context) {
+    if (request.command != ConfigCommand::COMMIT) {
+        return {};
+    }
+    if (request.json && !request.confirm) {
+        return "commit --json needs --confirm";
+    }
+    if (request.comment.has_value() && request.comment->empty()) {
+        return "a commit needs a comment";
+    }
+    const bool terminal =
+        context.prompter != nullptr && context.prompter->interactive();
+    if (!request.confirm && !terminal) {
+        return "commit asks for confirmation on a terminal: run it on one, "
+               "or give --confirm";
+    }
+    if (!request.comment.has_value() && (request.json || !terminal)) {
+        return "a commit needs a comment: give --comment";
+    }
+    return {};
+}
+
 }  // namespace
 
 int run_config(const ConfigRequest& request, const Context& context,
@@ -304,6 +186,10 @@ int run_config(const ConfigRequest& request, const Context& context,
     // C-1 first: nothing is opened for a caller that is not root.
     if (const Status status = require_root(context.credentials); !status.ok()) {
         return fail(request, out, err, status, EXIT_REFUSED);
+    }
+    if (const std::string_view refused = refused_commit(request, context);
+        !refused.empty()) {
+        return fail(request, out, err, refused, EXIT_REFUSED);
     }
     Fd source;
     if (request.command == ConfigCommand::STAGE) {
@@ -363,6 +249,9 @@ int run_config(const ConfigRequest& request, const Context& context,
             }
             return print_validate(request, validated.value(), out, err);
         }
+        case ConfigCommand::COMMIT:
+            return detail::run_commit(request, context, store.value(),
+                                      lock.value(), out, err);
     }
     return EXIT_FAILED;
 }
@@ -404,6 +293,12 @@ LockTimes lock_times() {
             .count());
     times.validate_host_hold = times.validation_child_wall + times.checks;
     times.validate_hold = times.earlier_observation + times.validate_host_hold;
+    times.prompt = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(PROMPT_WAIT).count());
+    times.observation = times.earlier_observation;
+    // The confirmation and the comment, each bounded.
+    times.commit_hold =
+        times.validate_hold + 2 * times.prompt + times.observation;
     return times;
 }
 
@@ -425,6 +320,23 @@ std::string config_help() {
            "                       the result. Writes nothing in the store\n"
            "                       but each check's file in check/, removed\n"
            "                       when the check ends.\n"
+           "  config commit [--confirm] [--comment <text>]\n"
+           "                       Validates staging/ as validate does,\n"
+           "                       shows what the commit does (a reload or\n"
+           "                       a restart of the data plane, the outputs\n"
+           "                       it affects, the processes not installed)\n"
+           "                       and asks y/yes on the terminal unless\n"
+           "                       --confirm is given; asks for the comment\n"
+           "                       unless --comment is given. Under sudo the\n"
+           "                       author is root: name yourself in the\n"
+           "                       comment. Then it makes the tree the\n"
+           "                       active version and observes its apply\n"
+           "                       for up to " +
+           seconds(times.observation) +
+           ". A Ctrl-C before the commit\n"
+           "                       commits nothing; after it, it ends the\n"
+           "                       observation and records it incomplete.\n"
+           "                       --json needs --confirm and --comment.\n"
            "\n"
            "The config commands run only as root, never set-user-id, and\n"
            "take nothing from the environment: the author of a change is the\n"
@@ -443,13 +355,28 @@ std::string config_help() {
            "hostile tree is refused; it holds the store lock for up to " +
            seconds(times.validate_hold) +
            ".\n"
+           "commit holds the store lock for up to " +
+           seconds(times.commit_hold) + ": as validate, then " +
+           seconds(times.prompt) +
+           "\n"
+           "for each of its two questions and " +
+           seconds(times.observation) +
+           " for the observation, and the\n"
+           "time to copy and sync the tree on top.\n"
            "Another config command waits at most " +
            seconds(times.store_lock_wait) +
            " for the store lock,\n"
            "then fails, naming the command that holds it.\n"
-           "A full disk refuses a stage: nothing is changed then.\n"
-           "Exit status: 0 done, 1 the tree was refused or the command\n"
-           "failed, 2 refused before any work (not root).\n";
+           "A full disk refuses a stage or a commit: nothing is changed\n"
+           "then.\n"
+           "Exit status: 0 done (for commit: applied, or applied late,\n"
+           "with the time taken), 1 the tree was refused, the apply failed\n"
+           "or the command failed, 2 refused before any work (not root; for\n"
+           "commit also not confirmed, no comment, --json without\n"
+           "--confirm), 3 committed and active but not applied by the\n"
+           "running services: it takes effect when scada-tagd next starts.\n"
+           "In this build every successful commit ends with 3: the services\n"
+           "do not yet apply a new version while they run.\n";
 }
 
 }  // namespace scada::confctl

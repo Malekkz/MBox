@@ -3,6 +3,7 @@ scada_add_test(scada-confctl-unit-test
   SOURCES
     caller_test.cpp
     commands_test.cpp
+    commit_test.cpp
     stage_test.cpp
   DEPENDS scada::confctl scada::test-support)
 # commit_fixture.h: the file operations that stop as a power cut would.

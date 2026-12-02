@@ -1,15 +1,18 @@
 # The work of `scadactl config ...` (configuration schemas 13; decision
-# D-208): staging, validation with stage 7, and later the commit. Linked by
+# D-208): staging, validation with stage 7, and the commit. Linked by
 # scadactl, and by scada-conf for 102e's automatic commits; never by a
 # driver or scada-tagd (the link checks in the top-level CMakeLists.txt).
 scada_add_library(scada-confctl
   SOURCES
     src/caller.cpp
     src/commands.cpp
+    src/commit.cpp
     src/context.cpp
     src/flows.cpp
     src/interrupt.cpp
     src/locks.cpp
+    src/output.cpp
+    src/prompt.cpp
   DEPENDS scada::conf scada::confcommit scada::confcommit-tag scada::confchild
     scada::confstore)
 

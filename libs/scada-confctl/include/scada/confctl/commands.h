@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <iosfwd>
+#include <optional>
 #include <string>
 
 namespace scada::confctl {
@@ -18,12 +19,20 @@ namespace scada::confctl {
 inline constexpr int EXIT_OK = 0;
 // The tree was refused, or the command failed: the message says which.
 inline constexpr int EXIT_FAILED = 1;
-// Refused before any work, with nothing changed: not root.
+// Refused before any work, with nothing changed: not root; for a commit
+// also a confirmation refused or not given in time, no comment, and --json
+// without --confirm.
 inline constexpr int EXIT_REFUSED = 2;
+// A commit stands, `active` names it, and the running services have not
+// applied it: it takes effect when `scada-tagd` next starts (the review of
+// slice 102d, Q1). Until 102e and the reload slices every successful commit
+// of this build ends so (D-210).
+inline constexpr int EXIT_INCOMPLETE = 3;
 
 enum class ConfigCommand : unsigned char {
     STAGE,
     VALIDATE,
+    COMMIT,
 };
 
 // A config command and what it was given.
@@ -33,6 +42,10 @@ struct ConfigRequest {
     std::string source;
     // Print JSON (one document) instead of lines.
     bool json = false;
+    // `commit`: committed without the prompt (--confirm), and the comment
+    // (--comment); without one, the comment is asked on the terminal.
+    bool confirm = false;
+    std::optional<std::string> comment;
 };
 
 // Runs `request` with `context` and returns the exit code. Output goes to
@@ -67,6 +80,13 @@ struct LockTimes {
     std::uint64_t validate_host_hold = 0;
     // The store lock: an earlier apply, then the host lock's time.
     std::uint64_t validate_hold = 0;
+    // A commit's prompts, each (5 min), and its own observation (30 s).
+    std::uint64_t prompt = 0;
+    std::uint64_t observation = 0;
+    // The store lock of a commit: as `validate`, then the confirmation and
+    // the comment, then the observation; the copy of the tree and its syncs
+    // come on top.
+    std::uint64_t commit_hold = 0;
 };
 [[nodiscard]] LockTimes lock_times();
 

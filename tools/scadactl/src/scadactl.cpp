@@ -140,6 +140,20 @@ int get_tag(Database& database, const Arguments& args, std::ostream& out,
     return write_out(out, err, text) ? EXIT_OK : EXIT_ERROR;
 }
 
+// The config command a parsed command is, if it is one.
+std::optional<confctl::ConfigCommand> config_command(Command command) {
+    switch (command) {
+        case Command::CONFIG_STAGE:
+            return confctl::ConfigCommand::STAGE;
+        case Command::CONFIG_VALIDATE:
+            return confctl::ConfigCommand::VALIDATE;
+        case Command::CONFIG_COMMIT:
+            return confctl::ConfigCommand::COMMIT;
+        default:
+            return std::nullopt;
+    }
+}
+
 }  // namespace
 
 bool write_out(std::ostream& out, std::ostream& err, std::string_view text) {
@@ -164,17 +178,16 @@ int run(std::span<const std::string_view> args, std::ostream& out,
             std::string(USAGE) + "\n" + confctl::config_help();
         return write_out(out, err, text) ? EXIT_OK : EXIT_ERROR;
     }
-    if (parsed->command == Command::CONFIG_STAGE ||
-        parsed->command == Command::CONFIG_VALIDATE) {
+    if (const std::optional<confctl::ConfigCommand> config =
+            config_command(parsed->command)) {
         // libscada-confctl refuses a caller that is not root before it
         // opens anything (C-1, D-208).
         return confctl::run_config_on_unit(
-            confctl::ConfigRequest{
-                .command = parsed->command == Command::CONFIG_STAGE
-                               ? confctl::ConfigCommand::STAGE
-                               : confctl::ConfigCommand::VALIDATE,
-                .source = parsed->config_source,
-                .json = parsed->json},
+            confctl::ConfigRequest{.command = *config,
+                                   .source = parsed->config_source,
+                                   .json = parsed->json,
+                                   .confirm = parsed->confirm,
+                                   .comment = parsed->comment},
             out, err);
     }
     const std::unique_ptr<Database> database = Database::open(*parsed, detail);
@@ -194,6 +207,7 @@ int run(std::span<const std::string_view> args, std::ostream& out,
         case Command::HELP:
         case Command::CONFIG_STAGE:
         case Command::CONFIG_VALIDATE:
+        case Command::CONFIG_COMMIT:
             break;
     }
     return EXIT_OK;

@@ -4881,6 +4881,56 @@ Consequences (d2b):
 - Mutants, each caught: the `config_id` pairing, the limit, the not-installed skip, the G2 switch back, the stop, both generation checks around the refusal record; after the review of PR 258, the G5 gate, the order of a refusal and a stop, the unknown times, states 0 and 3 counted, the history after `apply.json`, an empty boot id accepted, `scada-tagd` not installed accepted, and the stop flag not passed.
 - d2c adds its part below.
 
+Decision (d2c, `scadactl config commit`; this part added by the d2c pull request):
+- **The flow**, with the store lock held, after `recover` and `finish_earlier_apply`:
+  1. `make_prepared` makes `versions/<n>.tmp` (0700) with the number `next_version_number` gives, making `versions/` on a first commit.
+  2. The validation child writes into it, and stage 7 runs on its expanded files, under the host lock.
+  3. The host lock is released before any question (Q3).
+  4. The kind and the not-installed list are decided, and the operator is asked.
+  5. The comment is taken.
+  6. `staging/` is copied into `<n>.tmp/tree/`, and `meta.json` is written.
+  7. `commit_prepared` runs.
+  8. The apply is observed.
+
+  Every way out before `active` moves removes `<n>.tmp` (`discard_prepared`). A number that never became a version is free again: the next commit may take it, since no history entry names it.
+- **B1, the bytes committed are the bytes validated.** The copy is the second pass of stage 1 (`conf::digest_tree` with a `TreeSink`): each file is read once, written as it is digested, and its `config_id` compared with the validated one. A staged tree that changed meanwhile, a file of it now refused by stage 1, or another id refuses the commit: "staging/ changed after it was validated", exit 1. `commit_prepared` then reads the copy again and checks it against `meta.json` (B3).
+- **The kind** (13.5): a reload if the running generation has the tag set's `config_hash`, a restart otherwise, and when there is no generation.
+- **Not installed**: the processes of 12.2 this build ships no executable for, `alarm`, `api`, `audit`, `cmd`, `control` and `hist`, as the tag set has them (`NOT_SHIPPED`, a build constant). `scada-tagd` and the protocols are never among them.
+- **The question** (Q3) is asked only when standard input and standard output are both terminals:
+  - it says the version, the `config_id`, the kind, and for a restart the outputs' `on_shutdown` and `generation_change_limit`, then the not-installed list and the number of warnings;
+  - only `y` or `yes` goes on, within 5 min;
+  - end of input, the time out, a SIGINT or SIGTERM, or another answer: exit 2, nothing committed;
+  - after the answer the kind and the list are decided again, and a change refuses the commit (exit 1).
+
+  `--confirm` skips the question. Without `--comment`, the comment is asked the same way, and an empty one is exit 2. Before any work, exit 2 refuses:
+  - `--json` without `--confirm`;
+  - a commit that cannot ask what it needs (no terminal, or `--json`, without `--confirm` or `--comment`);
+  - an empty `--comment`.
+- **The author** is the real uid (0) and its name from the user database (`getpwuid_r`), never the environment. Under sudo it is root, so the help text asks operators to name themselves in the comment.
+- **The observation** starts at the rename of `active` (`start_steady_ms`, taken as `commit_prepared` returns). It uses the tree's `generation_change_limit` as the restart limit; root reads that limit back from each expanded file and refuses a tree whose files disagree (CF-1012). From the commit on, a SIGINT or SIGTERM ends only the observation, recorded `incomplete`. The command says so ("Ctrl-C is safe") before observing. Before the commit, a signal during validation ends the process: its children die with it (death signal), the host lock is a file lock, and the next command's recovery removes `<n>.tmp`.
+- **Exit status** (the lead's ruling, 2026-12-02):
+  - 0: `applied` or `late`, with the time taken.
+  - 1: `failed` (a process refused, or a refused G2 switched back), and every refusal or failure before `active` moves (`<n>.tmp` removed).
+  - 2: refused before any work: not root, the question refused or timed out, no comment, `--json` without `--confirm`.
+  - 3: `incomplete`: the commit stands and `active` names it, but the running services have not applied it, and the Q1 text is printed.
+
+  In this build every successful commit ends with 3, since no service applies a new version while it runs; this lasts until 102e and the reload slices. `--json` gives one document with the result word as `outcome`, the version, the `config_id`, the kind and the time.
+- **`meta.json`'s `checked`** (13.1, "After a driver update") is the runner's `builds()` (D-212): one entry per protocol whose check ran, in byte order, `io` included. A protocol of the expanded files with no build refuses the commit (exit 1, `<n>.tmp` removed); a RAN always has one, so this is a second guard, not a path the operator sees.
+- **The help text's lock times**: a commit holds the store lock for up to 730 s (as `validate`), plus 300 s for each of its two questions, plus its own 30 s observation: 1,360 s in all. The time to copy and sync the tree comes on top. A full disk refuses a commit, with nothing changed.
+
+Consequences (d2c):
+- libscada-conf: `digest_tree` takes a `TreeSink`; `ReceivedExpanded` carries `generation_change_limit_ns`.
+- libscada-confcommit: `make_prepared` and `discard_prepared`.
+- libscada-confctl: `ConfigCommand::COMMIT`, `EXIT_INCOMPLETE`, `Prompter`, and `Context::prompter` and `author_name`.
+- scadactl: `config commit [--confirm] [--comment <text>]`.
+- Tests:
+  - `TreeScan.ADigestHandsTheSinkWhatItDigests`, `ASinksErrorStopsTheDigest`;
+  - `ValidationChild.AnotherGenerationChangeLimitIsCaught`;
+  - `PreparedTest.APreparedVersionIsMadePrivateAndDiscarded`;
+  - `CommitCommand.*` and `CommitDecision.*` (the refusals before work, the kind, the not-installed list, y and yes);
+  - `Arguments.ConfigCommit`;
+  - with real children, `CommitProcess.*`: a commit that stands and ends incomplete, its tree the staged bytes and its `meta.json`, `checked` the digest of each checker that ran; an applied commit, exit 0 and its JSON; a refused tree; the question and its answers; the comment asked; a staged file changed while the question is open (B1); a generation changed while it is open; the active tree committed again; a SIGINT during the observation.
+
 ## D-212: The build of the driver that checked a version (meta.json `checked`)
 Date: 2026-12-02
 Phase / issue: 2, #259; configuration schemas 13.1 ("After a driver update"), 13.2 (meta.json)

@@ -602,13 +602,17 @@ anything, and there are no lazy caches.
   drivers.
 - `include/scada/conf/config_id.h`: `config_id` of a tree (12.8),
   `ConfigIdStream` (from libscada-common since D-210), `digest_tree` (stage 1 of a directory with its
-  `config_id`, without holding the tree) and `hex_text`.
+  `config_id`, without holding the tree; with a `TreeSink` it also hands
+  the second pass's bytes on, which a commit writes as the version's tree,
+  D-210) and `hex_text`.
 - `include/scada/conf/validation_child.h`: the validation child of 13.1
   (D-205). `validation_child_main` is the child, which `scada-conf
   --validate-child` runs. `validate_in_child` is root's side: it runs the
   child on `staging/` as `scada-check` with the held host lock, writes the
-  version's files from its stream, and re-checks what it sent. Anything
-  wrong is CF-1012 `validation could not run: {reason}`.
+  version's files from its stream, and re-checks what it sent, among it
+  that every expanded file gives the tree's one `generation_change_limit`,
+  which a commit's observer uses (D-210). Anything wrong is CF-1012
+  `validation could not run: {reason}`.
 - `include/scada/conf/validation_stream.h`: the child's stream (the report,
   ids, `tag-set.json`, `tag-set-names.json`, the expanded files, each
   bounded) and `StreamReceiver`, root's reader of it.

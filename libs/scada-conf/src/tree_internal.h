@@ -14,10 +14,11 @@
 namespace scada::conf {
 
 // `digest_tree`, calling `between_passes` after the scan and before the
-// second pass reads the files again.
+// second pass reads the files again, and handing that pass to `sink` if
+// it is not null.
 [[nodiscard]] Result<TreeDigest> digest_tree_with(
     int dir, Diagnostics& diagnostics, const ScanLimits& limits,
-    const std::function<void()>& between_passes);
+    const std::function<void()>& between_passes, TreeSink* sink = nullptr);
 
 }  // namespace scada::conf
 

@@ -57,7 +57,9 @@ protected:
         const std::size_t before = open_descriptors();
         EXPECT_EQ(run_config(ConfigRequest{.command = command,
                                            .source = source().string(),
-                                           .json = false},
+                                           .json = false,
+                                           .confirm = false,
+                                           .comment = {}},
                              context(), out, err),
                   EXIT_REFUSED);
         EXPECT_EQ(open_descriptors(), before);
@@ -88,7 +90,9 @@ TEST_F(Commands, NothingStagedIsNotValidated) {
     std::ostringstream err;
     EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
                                        .source = {},
-                                       .json = false},
+                                       .json = false,
+                                       .confirm = false,
+                                       .comment = {}},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_EQ(err.str(),
@@ -102,7 +106,9 @@ TEST_F(Commands, JsonTellsAFailureFromARefusal) {
     std::ostringstream err;
     EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
                                        .source = {},
-                                       .json = true},
+                                       .json = true,
+                                       .confirm = false,
+                                       .comment = {}},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_EQ(out.str(),
@@ -131,10 +137,13 @@ TEST_F(Commands, ACommitRecordedNotAppliedIsReported) {
     }
     std::ostringstream out;
     std::ostringstream err;
-    static_cast<void>(run_config(
-        ConfigRequest{
-            .command = ConfigCommand::VALIDATE, .source = {}, .json = false},
-        context(), out, err));
+    static_cast<void>(
+        run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
+                                 .source = {},
+                                 .json = false,
+                                 .confirm = false,
+                                 .comment = {}},
+                   context(), out, err));
     EXPECT_NE(err.str().find("recovery recorded version 1 as not applied"),
               std::string::npos)
         << err.str();
@@ -152,7 +161,9 @@ TEST_F(Commands, ABusyStoreNamesItsHolder) {
     std::ostringstream err;
     EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::STAGE,
                                        .source = source().string(),
-                                       .json = false},
+                                       .json = false,
+                                       .confirm = false,
+                                       .comment = {}},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_NE(err.str().find("in use by scadactl config commit (pid "),
@@ -204,7 +215,9 @@ TEST_F(Commands, EveryCommandRecoversFirst) {
     std::ostringstream err;
     EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
                                        .source = {},
-                                       .json = false},
+                                       .json = false,
+                                       .confirm = false,
+                                       .comment = {}},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_FALSE(fs::exists(store() / "apply.json.tmp"));
@@ -289,7 +302,9 @@ TEST_F(Commands, AnEarlierApplyIsFinishedFirst) {
     std::ostringstream err;
     EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
                                        .source = {},
-                                       .json = false},
+                                       .json = false,
+                                       .confirm = false,
+                                       .comment = {}},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_NE(err.str().find("the apply of version 1, which an earlier "
@@ -306,10 +321,13 @@ TEST_F(Commands, AnIncompleteEarlierApplyIsToldPlainly) {
     commit_left_started(store(), context().owner);
     std::ostringstream out;
     std::ostringstream err;
-    static_cast<void>(run_config(
-        ConfigRequest{
-            .command = ConfigCommand::VALIDATE, .source = {}, .json = false},
-        context(), out, err));
+    static_cast<void>(
+        run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
+                                 .source = {},
+                                 .json = false,
+                                 .confirm = false,
+                                 .comment = {}},
+                   context(), out, err));
     EXPECT_NE(err.str().find("active as version 1; the running services do "
                              "not apply it now; it takes effect when "
                              "scada-tagd next starts"),
@@ -357,7 +375,9 @@ TEST_F(Commands, AnInterruptRecordsIncompleteAndStops) {
     std::ostringstream err;
     EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
                                        .source = {},
-                                       .json = false},
+                                       .json = false,
+                                       .confirm = false,
+                                       .comment = {}},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_NE(err.str().find("interrupted"), std::string::npos) << err.str();
@@ -374,7 +394,9 @@ TEST_F(Commands, ACommandNeedsASourceOfReports) {
     std::ostringstream err;
     EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
                                        .source = {},
-                                       .json = false},
+                                       .json = false,
+                                       .confirm = false,
+                                       .comment = {}},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_NE(err.str().find("no source of the apply's reports"),
@@ -392,6 +414,9 @@ TEST(LockTimes, TheyAreTheLimitsOfTheBuild) {
     EXPECT_EQ(times.earlier_observation, 30U);
     EXPECT_EQ(times.validate_host_hold, 700U);
     EXPECT_EQ(times.validate_hold, 730U);
+    EXPECT_EQ(times.prompt, 300U);
+    EXPECT_EQ(times.observation, 30U);
+    EXPECT_EQ(times.commit_hold, 1360U);
 }
 
 // The help text says those times and the rules of the commands.
@@ -404,7 +429,12 @@ TEST(LockTimes, TheHelpTextSaysThem) {
           "holds the store lock for up to 730 s",
           "waits at most 60 s for the store lock,\nthen fails, naming",
           "A full disk refuses", "root only", "never set-user-id",
-          "the author of a change is the\nreal uid"}) {
+          "the author of a change is the\nreal uid",
+          "commit holds the store lock for up to 1360 s",
+          "300 s\nfor each of its two questions", "name yourself",
+          "--json needs --confirm and --comment",
+          "3 committed and active but not applied",
+          "every successful commit ends with 3"}) {
         EXPECT_NE(help.find(said), std::string::npos) << said;
     }
 }

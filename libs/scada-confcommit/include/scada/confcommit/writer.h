@@ -12,6 +12,7 @@
 // does not link `libscada-conf` (D-190); it writes bytes, names and records
 // and checks their form, not the configuration in them.
 
+#include "scada/common/fd.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/confcommit/file_ops.h"
@@ -197,6 +198,28 @@ struct PreparedCommit {
     const confstore::Store& store, const confstore::StoreLock& lock,
     const PreparedCommit& request, const StoreOwner& owner,
     FileOps& ops = system_file_ops());
+
+// Makes `versions/<n>.tmp` for the commit of `version`, the number
+// `next_version_number` gave, and opens it: private (0700, the caller's
+// owner) while the caller fills it, until `commit_prepared` gives it
+// `owner` and DIRECTORY_MODE (13.4 step 1; D-210). `versions/` is made,
+// with `owner`, if the store has none yet (the first commit).
+// FAILED_PRECONDITION for a lock that is not this store's; INVALID_ARGUMENT
+// for 0 or a number past MAX_VERSION; ALREADY_EXISTS if the name is taken.
+[[nodiscard]] Result<Fd> make_prepared(const confstore::Store& store,
+                                       const confstore::StoreLock& lock,
+                                       VersionNumber version,
+                                       const StoreOwner& owner,
+                                       FileOps& ops = system_file_ops());
+
+// Removes `versions/<n>.tmp` with all it holds, never following a link: a
+// commit its caller gave up before `commit_prepared` (a refused tree, a
+// refused prompt). Nothing there is not an error. FAILED_PRECONDITION for a
+// lock that is not this store's.
+[[nodiscard]] Status discard_prepared(const confstore::Store& store,
+                                      const confstore::StoreLock& lock,
+                                      VersionNumber version,
+                                      FileOps& ops = system_file_ops());
 
 // A commit's steps 1 to 3 (13.4) from bytes in memory: the version written
 // as `<n>.tmp`, each file and then each directory `fsync`ed, deepest

@@ -10,22 +10,36 @@
 #include "tag_set_cases.h"
 #include "validation_child_cases.h"
 
+#include "scada/common/fd.h"
 #include "scada/common/result.h"
+#include "scada/conf/check_run.h"
 #include "scada/conf/tag_set.h"
+#include "scada/conf/tag_set_names.h"
 #include "scada/confchild/child.h"
+#include "scada/confcommit/observe.h"
 #include "scada/confctl/commands.h"
+#include "scada/confctl/prompt.h"
+#include "scada/confstore/store.h"
 
+#include <fcntl.h>
 #include <gtest/gtest.h>
+#include <signal.h>  // NOLINT(modernize-deprecated-headers): POSIX signal functions are declared here, not in <csignal>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <ios>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace scada::confctl {
 namespace {
@@ -129,7 +143,9 @@ protected:
         std::ostringstream staged_err;
         EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::STAGE,
                                            .source = source().string(),
-                                           .json = false},
+                                           .json = false,
+                                           .confirm = false,
+                                           .comment = {}},
                              context(), staged, staged_err),
                   EXIT_OK)
             << staged.str() << staged_err.str();
@@ -137,7 +153,9 @@ protected:
         err_.str({});
         return run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
                                         .source = {},
-                                        .json = false},
+                                        .json = false,
+                                        .confirm = false,
+                                        .comment = {}},
                           context(), out_, err_);
     }
 
@@ -212,6 +230,294 @@ TEST_F(ValidateProcess, ARefusedTreeIsNotChecked) {
     EXPECT_NE(out().find("refused: "), std::string::npos) << out();
     EXPECT_EQ(out().find("protocol modbus"), std::string::npos) << out();
     EXPECT_TRUE(written().empty());
+}
+
+// The whole of the file at `path`.
+std::string tree_text(const fs::path& path) {
+    const std::ifstream file(path, std::ios::binary);
+    std::ostringstream text;
+    text << file.rdbuf();
+    return text.str();
+}
+
+// `scadactl config commit` with real children (the review of slice 102d;
+// D-210): the tree validated into `versions/<n>.tmp`, checked, confirmed,
+// copied from `staging/` with its `config_id` checked, made the active
+// version and its apply observed.
+class CommitProcess : public ValidateProcess {
+protected:
+    // Stages `files`, then commits with `confirm` and `comment`: the exit
+    // code; the output in `out()`, `err()`.
+    int stage_and_commit(const conf::Files& files, bool confirm,
+                         std::optional<std::string> comment,
+                         bool json = false) {
+        write_source(
+            std::map<std::string, std::string>(files.begin(), files.end()));
+        std::ostringstream staged;
+        EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::STAGE,
+                                           .source = source().string(),
+                                           .json = false,
+                                           .confirm = false,
+                                           .comment = {}},
+                             context(), staged, staged),
+                  EXIT_OK)
+            << staged.str();
+        return commit(confirm, std::move(comment), json);
+    }
+
+    int commit(bool confirm, std::optional<std::string> comment,
+               bool json = false) {
+        commit_out_.str({});
+        commit_err_.str({});
+        return run_config(ConfigRequest{.command = ConfigCommand::COMMIT,
+                                        .source = {},
+                                        .json = json,
+                                        .confirm = confirm,
+                                        .comment = std::move(comment)},
+                          context(), commit_out_, commit_err_);
+    }
+
+    [[nodiscard]] std::string said() const {
+        return commit_out_.str() + commit_err_.str();
+    }
+
+    // The names in `versions/`.
+    [[nodiscard]] std::vector<std::string> versions() const {
+        std::vector<std::string> names;
+        if (fs::exists(store() / "versions")) {
+            for (const fs::directory_entry& entry :
+                 fs::directory_iterator(store() / "versions")) {
+                names.push_back(entry.path().filename().string());
+            }
+        }
+        std::ranges::sort(names);
+        return names;
+    }
+
+    [[nodiscard]] confstore::Version active() const {
+        const Result<confstore::Store> opened =
+            confstore::Store::open(store().string());
+        EXPECT_TRUE(opened.ok());
+        if (!opened.ok()) {
+            return {};
+        }
+        Result<confstore::Version> version = opened.value().open_active();
+        EXPECT_TRUE(version.ok()) << version.status().message();
+        return version.ok() ? std::move(version).value() : confstore::Version{};
+    }
+
+    // At the observer's first wait, `tagd` reports the active version
+    // applied in a generation of its tag set.
+    void report_applied_at_first_wait() {
+        observer_clock().on_wait([this] {
+            const confstore::Version now = active();
+            reports().set_generation(now.meta.config_hash);
+            const std::optional<std::uint64_t> tag =
+                confcommit::config_id_tag(now.meta.config_id);
+            ASSERT_TRUE(tag.has_value());
+            reports().report("tagd", tag.value_or(0),
+                             confcommit::STATE_APPLIED);
+        });
+    }
+
+private:
+    std::ostringstream commit_out_;
+    std::ostringstream commit_err_;
+};
+
+// In this build no service reports a new version while it runs: the commit
+// stands, active, and ends incomplete, exit 3 with the Q1 text (the lead's
+// ruling of 2026-12-02). Its tree is the staged one, byte for byte.
+TEST_F(CommitProcess, ACommitStandsAndEndsIncomplete) {
+    const conf::Files files = tree_checked_as("accept", "accept");
+    ASSERT_EQ(stage_and_commit(files, true, "ana: first tree"), EXIT_INCOMPLETE)
+        << said();
+    EXPECT_EQ(versions(), std::vector<std::string>{"1"});
+    const confstore::Version version = active();
+    EXPECT_EQ(version.number, 1U);
+    EXPECT_EQ(version.meta.comment, "ana: first tree");
+    EXPECT_EQ(version.meta.author.name, "root");
+    EXPECT_EQ(version.meta.author.uid, 0U);
+    EXPECT_EQ(version.meta.time_ms, test_support::NOW_MS);
+    EXPECT_FALSE(version.meta.parent.has_value());
+    EXPECT_EQ(tree_at(store() / "versions" / "1" / "tree"), tree_at(staging()));
+    EXPECT_TRUE(fs::is_regular_file(store() / "versions" / "1" / "expanded" /
+                                    "io.json"));
+    // `checked`: each protocol's checker's build, the digest of the file
+    // that ran (D-212), in byte order.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd checker(::open((context().driver_dir / "scada-io").c_str(),
+                            O_RDONLY | O_CLOEXEC));
+    const Result<std::string> build = conf::executable_build(checker.get());
+    ASSERT_TRUE(build.ok());
+    ASSERT_EQ(version.meta.checked.size(), 2U);
+    EXPECT_EQ(version.meta.checked[0].protocol, "io");
+    EXPECT_EQ(version.meta.checked[1].protocol, "modbus");
+    EXPECT_EQ(version.meta.checked[0].build, build.value());
+    EXPECT_EQ(version.meta.checked[1].build, build.value());
+    EXPECT_NE(said().find("active as version 1; the running services do not "
+                          "apply it now; it takes effect when scada-tagd "
+                          "next starts"),
+              std::string::npos)
+        << said();
+    EXPECT_NE(said().find("Ctrl-C is safe"), std::string::npos) << said();
+    EXPECT_NE(said().find("not installed: alarm, api, audit, cmd, control, "
+                          "hist"),
+              std::string::npos)
+        << said();
+    EXPECT_TRUE(prompter().questions().empty());
+}
+
+// All reports in: applied, exit 0, with the time taken; --json gives the
+// result word and the version.
+TEST_F(CommitProcess, AnAppliedCommitExitsZero) {
+    report_applied_at_first_wait();
+    ASSERT_EQ(stage_and_commit(tree_checked_as("accept", "accept"), true, "ana",
+                               /*json=*/true),
+              EXIT_OK)
+        << said();
+    EXPECT_NE(said().find(R"({"command":"commit","outcome":"applied",)"
+                          R"("version":1,)"),
+              std::string::npos)
+        << said();
+    EXPECT_NE(said().find(R"("kind":"restart")"), std::string::npos) << said();
+}
+
+// The tree a commit refuses leaves no version and no `.tmp`.
+TEST_F(CommitProcess, ARefusedTreeCommitsNothing) {
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("refuse", "accept"), true, "ana"),
+        EXIT_FAILED)
+        << said();
+    EXPECT_NE(said().find("error CF-650"), std::string::npos) << said();
+    EXPECT_NE(said().find("nothing was committed"), std::string::npos)
+        << said();
+    EXPECT_TRUE(versions().empty());
+}
+
+// The question says what the commit does, waits 5 min at most, and only
+// y or yes go on; anything else is exit 2 with nothing committed.
+TEST_F(CommitProcess, OnlyAYesCommits) {
+    prompter().set_interactive(true);
+    prompter().answer("n");
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), false, "ana"),
+        EXIT_REFUSED)
+        << said();
+    ASSERT_EQ(prompter().questions().size(), 1U);
+    const std::string& question = prompter().questions().front();
+    EXPECT_NE(question.find("Commit version 1 (config_id "), std::string::npos)
+        << question;
+    EXPECT_NE(question.find("a restart"), std::string::npos) << question;
+    EXPECT_NE(question.find("on_shutdown"), std::string::npos) << question;
+    EXPECT_NE(question.find("generation_change_limit (5 s)"), std::string::npos)
+        << question;
+    EXPECT_NE(question.find("Not installed, not waited for: alarm, api, "
+                            "audit, cmd, control, hist."),
+              std::string::npos)
+        << question;
+    EXPECT_NE(question.find("2 warnings."), std::string::npos) << question;
+    EXPECT_EQ(prompter().limits().front(), PROMPT_WAIT);
+    EXPECT_TRUE(versions().empty());
+    // No answer at all (end of input, the time out, a signal) is a no.
+    EXPECT_EQ(commit(false, "ana"), EXIT_REFUSED) << said();
+    EXPECT_TRUE(versions().empty());
+    prompter().answer("yes");
+    EXPECT_EQ(commit(false, "ana"), EXIT_INCOMPLETE) << said();
+    EXPECT_EQ(versions(), std::vector<std::string>{"1"});
+}
+
+// Without --comment the comment is asked; an empty one commits nothing.
+TEST_F(CommitProcess, TheCommentIsAskedWhenNotGiven) {
+    prompter().set_interactive(true);
+    prompter().answer("");
+    ASSERT_EQ(stage_and_commit(tree_checked_as("accept", "accept"), true,
+                               std::nullopt),
+              EXIT_REFUSED)
+        << said();
+    ASSERT_EQ(prompter().questions().size(), 1U);
+    EXPECT_NE(prompter().questions().front().find("name yourself"),
+              std::string::npos);
+    EXPECT_TRUE(versions().empty());
+    prompter().answer("ana: limits of pump 2");
+    ASSERT_EQ(commit(true, std::nullopt), EXIT_INCOMPLETE) << said();
+    EXPECT_EQ(active().meta.comment, "ana: limits of pump 2");
+}
+
+// B1: the bytes committed are the bytes validated. A staged file changed
+// while the question is open is caught by the copy's config_id.
+TEST_F(CommitProcess, AStagedTreeChangedAfterValidationIsNotCommitted) {
+    prompter().set_interactive(true);
+    prompter().answer("y");
+    prompter().on_ask([this] {
+        std::ofstream(staging() / "system.yaml", std::ios::app) << "# late\n";
+    });
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), false, "ana"),
+        EXIT_FAILED)
+        << said();
+    EXPECT_NE(said().find("staging/ changed after it was validated"),
+              std::string::npos)
+        << said();
+    EXPECT_TRUE(versions().empty());
+}
+
+// What was confirmed must still hold after the answer: a generation that
+// changed meanwhile changes the kind, and nothing is committed.
+TEST_F(CommitProcess, AGenerationChangedDuringTheQuestionCommitsNothing) {
+    prompter().set_interactive(true);
+    prompter().answer("y");
+    prompter().on_ask([this] {
+        // The tag set of `<n>.tmp`, now running: a reload, not a restart.
+        const fs::path names =
+            store() / "versions" / "1.tmp" / "tag-set-names.json";
+        std::string detail;
+        const Result<conf::TagSetNames> parsed =
+            conf::parse_tag_set_names(tree_text(names), detail);
+        ASSERT_TRUE(parsed.ok()) << detail;
+        reports().set_generation(parsed.value().config_hash);
+    });
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), false, "ana"),
+        EXIT_FAILED)
+        << said();
+    EXPECT_NE(said().find("the running generation changed"), std::string::npos)
+        << said();
+    EXPECT_TRUE(versions().empty());
+}
+
+// A manual commit of the active tree is refused before anything moves
+// (D-210), and the version after it gets the next number and its parent.
+TEST_F(CommitProcess, TheActiveTreeIsNotCommittedAgain) {
+    const conf::Files files = tree_checked_as("accept", "accept");
+    ASSERT_EQ(stage_and_commit(files, true, "ana"), EXIT_INCOMPLETE) << said();
+    ASSERT_EQ(commit(true, "ana: again"), EXIT_FAILED) << said();
+    EXPECT_NE(said().find("nothing to commit: the staged tree is the active "
+                          "one"),
+              std::string::npos)
+        << said();
+    EXPECT_EQ(versions(), std::vector<std::string>{"1"});
+    conf::Files changed = files;
+    changed.at("system.yaml") += "# second\n";
+    ASSERT_EQ(stage_and_commit(changed, true, "ana: second"), EXIT_INCOMPLETE)
+        << said();
+    // The number the refused commit had is free again: it never became a
+    // version, and the history names it nowhere.
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
+    EXPECT_EQ(active().number, 2U);
+    EXPECT_EQ(active().meta.parent, 1U);
+}
+
+// A Ctrl-C during the observation ends it at once: the commit stands,
+// recorded incomplete (Q1).
+TEST_F(CommitProcess, AnInterruptDuringTheObservationLeavesTheCommit) {
+    observer_clock().on_wait([] { ASSERT_EQ(::raise(SIGINT), 0); });
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    EXPECT_EQ(active().number, 1U);
+    EXPECT_LT(observer_clock().steady_ms(), confcommit::OBSERVE_WINDOW.count());
 }
 
 }  // namespace

@@ -113,7 +113,9 @@ protected:
         err_.str({});
         return run_config(ConfigRequest{.command = ConfigCommand::STAGE,
                                         .source = source().string(),
-                                        .json = json},
+                                        .json = json,
+                                        .confirm = false,
+                                        .comment = {}},
                           context(), out_, err_);
     }
 
