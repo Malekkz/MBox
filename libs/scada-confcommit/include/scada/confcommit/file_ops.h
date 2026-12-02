@@ -54,6 +54,12 @@ public:
     // renameat(2) within one directory.
     [[nodiscard]] virtual int rename(int dir, const std::string& from,
                                      const std::string& target) noexcept = 0;
+    // renameat2(2) with RENAME_EXCHANGE within one directory: `first` and
+    // `second` swap names in one step, so a power cut leaves one or the
+    // other under each name, never neither (13.2, `staging/`). Both must
+    // exist.
+    [[nodiscard]] virtual int exchange(int dir, const std::string& first,
+                                       const std::string& second) noexcept = 0;
     // symlinkat(2).
     [[nodiscard]] virtual int make_link(const std::string& target, int dir,
                                         const std::string& name) noexcept = 0;

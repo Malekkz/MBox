@@ -4,7 +4,7 @@
 #include "scada/confstore/records.h"
 
 #include <fcntl.h>
-#include <stdio.h>  // NOLINT(modernize-deprecated-headers): renameat is declared here, not in <cstdio>
+#include <stdio.h>  // NOLINT(modernize-deprecated-headers): renameat and renameat2 are declared here, not in <cstdio>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -85,6 +85,14 @@ public:
                const std::string& target) noexcept override {
         return ::renameat(dir, from.c_str(), dir, target.c_str()) == 0 ? 0
                                                                        : errno;
+    }
+
+    int exchange(int dir, const std::string& first,
+                 const std::string& second) noexcept override {
+        return ::renameat2(dir, first.c_str(), dir, second.c_str(),
+                           RENAME_EXCHANGE) == 0
+                   ? 0
+                   : errno;
     }
 
     int make_link(const std::string& target, int dir,

@@ -174,6 +174,17 @@ struct CommitOutcome {
     std::size_t keep, const std::string& current_config_hash,
     FileOps& ops = system_file_ops());
 
+// Removes the entry `name` of the store's root: a file, or a directory
+// with what it holds, never following a link. `removed` tells whether it
+// was there. For `staging.tmp` (13.2, 0.15), which holds the old staged
+// tree once `scadactl config stage` exchanged the two. FAILED_PRECONDITION
+// for a lock that is not this store's; INVALID_ARGUMENT for a name that is
+// not a single entry.
+[[nodiscard]] Status remove_root_entry(const confstore::Store& store,
+                                       const confstore::StoreLock& lock,
+                                       const std::string& name, bool& removed,
+                                       FileOps& ops = system_file_ops());
+
 // What `recover` did, for the log.
 struct RecoveryReport {
     // `.tmp` and `.del` entries removed, stale `apply.json.tmp` or

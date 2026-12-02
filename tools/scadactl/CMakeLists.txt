@@ -9,7 +9,7 @@ scada_add_library(scadactl
     src/scadactl.cpp
     src/view.cpp
     src/watch.cpp
-  DEPENDS scada::tag)
+  DEPENDS scada::tag scada::confctl)
 
 scada_add_executable(scadactl SOURCES src/main.cpp DEPENDS scada::scadactl)
 

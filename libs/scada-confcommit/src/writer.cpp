@@ -574,13 +574,15 @@ Status reconcile_pending(const Store& store, const confstore::StoreLock& lock,
     return {};
 }
 
-// The `.tmp` and `.del` entries of `versions/`, and stale temporary names
-// in the root, removed.
-Status remove_leftovers(const Store& store, FileOps& ops, int versions,
-                        const confstore::VersionListing& listing,
-                        RecoveryReport& report) {
+// Stale temporary names in the store's root removed: `apply.json.tmp`,
+// `active.tmp`, and `staging.tmp`, the staged tree a `stage` left, old or
+// new (13.2, 0.15). Also when nothing was ever committed.
+Status remove_root_leftovers(const Store& store, FileOps& ops,
+                             RecoveryReport& report) {
+    bool removed_any = false;
     for (const std::string_view name :
-         {confstore::APPLY_TMP, confstore::ACTIVE_TMP}) {
+         {confstore::APPLY_TMP, confstore::ACTIVE_TMP,
+          confstore::STAGING_TMP}) {
         bool removed = false;
         if (const Status status = remove_if_there(ops, store.descriptor(),
                                                   std::string(name), removed);
@@ -589,8 +591,17 @@ Status remove_leftovers(const Store& store, FileOps& ops, int versions,
         }
         if (removed) {
             report.removed_entries.emplace_back(name);
+            removed_any = true;
         }
     }
+    return removed_any ? sync_directory(ops, store.descriptor()) : Status();
+}
+
+// The `.tmp` and `.del` entries of `versions/` removed.
+Status remove_leftovers(FileOps& ops, int versions,
+                        const confstore::VersionListing& listing,
+                        RecoveryReport& report) {
+    bool removed_any = false;
     for (const confstore::VersionEntry& entry : listing.entries) {
         if (entry.kind == EntryKind::VERSION) {
             continue;
@@ -605,12 +616,10 @@ Status remove_leftovers(const Store& store, FileOps& ops, int versions,
         }
         if (removed) {
             report.removed_entries.push_back(name);
+            removed_any = true;
         }
     }
-    if (!report.removed_entries.empty()) {
-        return sync_directory(ops, versions);
-    }
-    return {};
+    return removed_any ? sync_directory(ops, versions) : Status();
 }
 
 // The most entries `check/` holds that recovery removes: one per check that
@@ -775,6 +784,10 @@ Result<RecoveryReport> recover_unguarded(const Store& store,
             return status;
         }
     }
+    if (const Status status = remove_root_leftovers(store, ops, report);
+        !status.ok()) {
+        return status;
+    }
     Result<Fd> versions = detail::open_directory(
         ops, store.descriptor(), std::string(confstore::VERSIONS_DIR));
     if (!versions.ok()) {
@@ -788,8 +801,8 @@ Result<RecoveryReport> recover_unguarded(const Store& store,
     if (!listing.ok()) {
         return listing.status();
     }
-    if (const Status status = remove_leftovers(
-            store, ops, versions.value().get(), listing.value(), report);
+    if (const Status status = remove_leftovers(ops, versions.value().get(),
+                                               listing.value(), report);
         !status.ok()) {
         return status;
     }
@@ -1252,6 +1265,20 @@ Result<std::vector<TreeFile>> read_tree(const Store& store,
     } catch (const std::bad_alloc&) {
         return NO_MEMORY;
     }
+}
+
+Status remove_root_entry(const Store& store, const confstore::StoreLock& lock,
+                         const std::string& name, bool& removed, FileOps& ops) {
+    removed = false;
+    if (const Status status = check_lock(store, lock); !status.ok()) {
+        return status;
+    }
+    if (name.empty() || name == "." || name == ".." ||
+        name.find('/') != std::string::npos) {
+        return {StatusCode::INVALID_ARGUMENT,
+                "the name of a store entry is not a single name"};
+    }
+    return remove_if_there(ops, store.descriptor(), name, removed);
 }
 
 }  // namespace scada::confcommit

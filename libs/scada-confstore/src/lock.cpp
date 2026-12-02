@@ -227,4 +227,24 @@ Result<LockHolder> parse_lock_holder(std::string_view text) {
     }
 }
 
+Status check_held(const Store& store, const StoreLock& lock) {
+    struct stat held {};
+    if (lock.descriptor() < 0 || ::fstat(lock.descriptor(), &held) != 0) {
+        return {StatusCode::IO_ERROR, "the lock held cannot be read"};
+    }
+    struct stat named {};
+    if (::fstatat(store.descriptor(), std::string(LOCK_FILE).c_str(), &named,
+                  AT_SYMLINK_NOFOLLOW) != 0) {
+        return errno == ENOENT ? Status{StatusCode::FAILED_PRECONDITION,
+                                        "the lock held is not this store's"}
+                               : Status{StatusCode::IO_ERROR,
+                                        "the store's lock cannot be read"};
+    }
+    if (held.st_dev != named.st_dev || held.st_ino != named.st_ino) {
+        return {StatusCode::FAILED_PRECONDITION,
+                "the lock held is not this store's"};
+    }
+    return {};
+}
+
 }  // namespace scada::confstore

@@ -32,7 +32,7 @@ using ChildRunner = std::function<Result<confchild::ChildOutcome>(
     const ChildValidationSetup& setup, const ChildRunner& run);
 [[nodiscard]] Result<ChildValidation> validate_only_in_child_with(
     const ChildValidationSetup& setup, const std::filesystem::path& parent,
-    const ChildRunner& run);
+    const ChildRunner& run, const ValidatedFiles& with_files = {});
 
 }  // namespace scada::conf
 

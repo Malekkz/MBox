@@ -91,6 +91,11 @@ struct ScanLimits {
     std::size_t max_tree_bytes = MAX_TREE_BYTES;
     // Per file; nothing for the limits of `file_size_limit`.
     std::optional<std::size_t> max_file_bytes;
+    // `scadactl config stage` (13.2): a regular file with more than one
+    // link is refused too (CF-101, `{path} has more than one link`), so
+    // that a hard link cannot make root copy a file the operator could not
+    // read. Validation leaves it off: it reads a tree root staged.
+    bool refuse_hard_links = false;
 };
 
 // Stage 1: reads the tree below the directory `root`.

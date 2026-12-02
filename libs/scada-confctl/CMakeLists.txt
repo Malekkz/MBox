@@ -1,0 +1,22 @@
+# The work of `scadactl config ...` (configuration schemas 13; decision
+# D-208): staging, validation with stage 7, and later the commit. Linked by
+# scadactl, and by scada-conf for 102e's automatic commits; never by a
+# driver or scada-tagd (the link checks in the top-level CMakeLists.txt).
+scada_add_library(scada-confctl
+  SOURCES
+    src/caller.cpp
+    src/commands.cpp
+    src/context.cpp
+    src/flows.cpp
+    src/locks.cpp
+  DEPENDS scada::conf scada::confcommit scada::confchild scada::confstore)
+
+# The install tree's paths at run time (reference 4.4): the destinations of
+# ScadaInstall.cmake with a leading `/`.
+target_compile_definitions(libscada-confctl PRIVATE
+  "SCADA_CONFCTL_LIBEXEC_DIR=\"/${SCADA_INSTALL_LIBEXECDIR}\""
+  "SCADA_CONFCTL_BIN_DIR=\"/${SCADA_INSTALL_BINDIR}\"")
+
+if(BUILD_TESTING)
+  add_subdirectory(tests)
+endif()

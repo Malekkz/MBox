@@ -4672,6 +4672,65 @@ Consequences:
   - All seven cases pass with work directories of 37, 81, 122, 145 and 179 bytes.
   - `missing` and `wrong` still fail when the download is made to succeed, and with a pattern that does not match.
 
+## D-208: The config commands: libscada-confctl, staging, validation with stage 7
+Date: 2026-12-02
+Phase / issue: 2, #102 (P2-05, slice 102d, first part d1); configuration schemas 0.15
+Status: proposed. The committee's answers and the lead's rulings on the plan are recorded on #102 (2026-12-02). Contract 0.15 was approved by the product owner on 2026-12-02.
+
+Context: owner decision 1 (#102, 2026-11-30) makes `scadactl config ...` the way to change the configuration in phase 2: root only, the work done in the command itself through libscada-conf, no service, socket or group. Slices 102b and 102c built the store's writer (D-196), the check run (D-203) and the validation child (D-205). Slice 102d puts the commands on top. It is split in two pull requests (the lead's ruling Q4): d1, this one, is `stage` and `validate`; d2 is `commit`: `commit_prepared`, the observation of its own apply, the confirmation and the switch back after a refused G2.
+
+Decision:
+- **libscada-confctl** (approved by the lead, Q2), `libs/scada-confctl/`. It holds the staging, the flows of the commands and their report. `scadactl` links it, and later `scada-conf` will too (102e's automatic commits). The link checks keep `scada-tagd` and libscada-driver from linking it or libscada-confcommit (`scada_forbid_link` in the top-level `CMakeLists.txt`).
+- **C-1: root only, checked first** (Q5). Every config command's entry (`run_config`, and `run_config_on_unit` before it reads anything else) refuses, with exit 2 and nothing opened, a caller whose real or effective uid is not 0 or that was started set-user-id, set-group-id or with file capabilities (`getauxval(AT_SECURE)`). Nothing is taken from the environment (no `SUDO_*`), so under sudo the author is root; the help text says so. The install test asserts that nothing under the install tree is set-user-id or set-group-id.
+- **`allow_test_build`** (D-203). `ALLOW_TEST_BUILD` is `false` in every build, with a `static_assert`; C-1 refuses every caller that could need a test build, so the commands never run a child as the caller. It reaches the two setups through one function, `setups`, the only place that assigns `ChildValidationSetup::allow_test_build` and `ProcessCheckSetup::allow_test_build`; the tests of the flows give a context of their own.
+- **One scadactl** (Q5). The config commands are in the same binary as the tag database's commands; only they need root.
+- **The order of the locks** (the committee's addition). Always the store lock (13.2), then the host lock of the children (13.1). A command takes the host lock only through `take_host_lock_under(store, lock, ...)`, which refuses a lock that is not that store's (`confstore::check_held`: the open lock file is the store's `lock`, the same device and inode, as `recover` and `commit` check; the review of PR 255, S2). An offline validation, which has no store, takes the host lock alone. `validate` takes the store lock first.
+- **Every command runs recovery first**: `confcommit::recover` with the store lock, not as after a boot, so what a power cut or a killed command left (`staging.tmp/` among it, 0.15) is finished before the command's own work.
+- **`scadactl config stage <dir>`** (13.2, 0.15):
+  - The operator's directory is opened `O_DIRECTORY | O_NOFOLLOW`. The whole tree is read with stage 1's rules (`scan_tree` on the descriptor), with `ScanLimits::refuse_hard_links`: a regular file with `st_nlink` above 1 is CF-101 `{path} has more than one link`. Any error of stage 1 refuses the whole tree before a byte is written, and `staging/` is unchanged.
+  - **Replaced whole, one new name** (Q6): the tree is written into `staging.tmp/`, each directory made 0700 then given owner root, group `scada-check` and mode 2750, each file made 0600 then given that owner and group and mode 0640 before a byte is written, written, `fsync`ed and closed; then each directory `fsync`ed, deepest first, then `staging.tmp/` itself. `staging.tmp` and `staging` are exchanged with `renameat2(RENAME_EXCHANGE)` (a plain `rename` when nothing was staged), the store's root is `fsync`ed, and the old tree, now `staging.tmp/`, is removed with `confcommit::remove_root_entry` and the root `fsync`ed again.
+  - It holds the whole tree in memory while it writes, at most the 256 MiB of 1.3.
+  - A write that fails (a full disk among others: "no audit, no action") refuses the stage; `staging/` is as it was, and the next command removes the `staging.tmp/` left.
+  - Where the exchange is not supported, renameat2 gives EINVAL (the file system), ENOSYS (no renameat2) or EOPNOTSUPP: each is UNSUPPORTED, and `staging.tmp/` is removed at once, so the stage changes nothing (the review of PR 255, S1).
+- **`scadactl config validate`** (13.1):
+  - the store lock, recovery, then the host lock under it;
+  - `staging/` validated in the validation child (`validate_only_in_child`) into a private directory outside the store. Its parent is fixed, `/var/tmp` (`conf::PRIVATE_PARENT`), never taken from TMPDIR: disk-backed, as the stream's files can reach about 1 GiB, which `/run` (memory) should not hold. The parent must be the caller's (root's) and, if others may write it, sticky; it is checked on its opened descriptor (not followed if a link) before mkdtemp makes the directory (0700). The directory is opened by its name in the parent and checked (the caller's, mode 0700), and removed with what it holds through descriptors (`unlinkat` relative to it, never following a link), never by path (the review of PR 255, C++ S5). If it cannot be removed, one line on standard error names it, so expanded files are not left silently below `/var/tmp`;
+  - while that directory is there (`ValidatedFiles`), stage 7: each `expanded/<process>.json` read once, opened `O_NOFOLLOW`, a regular file of at most 64 MiB, one at a time, as `CheckRequest::text` (`run_checks_from`), checked by `ProcessCheckRunner` as on the unit (`offline` false: a driver not installed is CF-1012);
+  - the report printed in 1.4's order, then `accepted: config_id <id>, <n> warnings` or `refused: <e> errors, <w> warnings`; with `--json` one document. Nothing is written in the store but each check's file in `check/`, removed when its check ends.
+- **Exit status** of the config commands: 0 done; 1 the tree was refused or the command failed (the message says which; with `--json` the document's `outcome` is `refused` or `failed`, and a failure carries its `error`); 2 refused before any work, with nothing changed (not root; in d2 also a refused confirmation).
+- **What recovery did.** When the recovery a command runs first records a commit as not applied, the command says so on standard error before its own work.
+- **The help text** (`scadactl --help`) gives the times from the limits of the build (`lock_times()`), so they cannot drift from the constants: `validate` holds the store lock and the host lock for up to 640 s (the validation child's wall clock, D-205) and 60 s (the checks of `io` and `drv-modbus`, 30 s each), 700 s in all; another config command waits at most 60 s for the store lock, then fails, naming the command that holds it. d2 adds the commit's own times (an earlier record's observation, the prompt bound and the observation). It says that a full disk refuses a stage, that only root runs the commands and that the author is the real uid.
+- **`RENAME_EXCHANGE` support** (Q6). `renameat2` came with Linux 3.15 and its glibc wrapper with glibc 2.28 (man-pages, rename(2)). The flag needs the file system's support. Checked here on Linux 6.18: ext4 (a loop-mounted image, and the build machine's own) and tmpfs exchange two directories. Reference 14.3 names ext4 for the data partition, which holds `/var/lib/scada`. F2FS and UBIFS, which 13.4 names as file systems where two renames may reach the disk out of order, could not be checked here (no tools for either); before a unit's data partition uses either, its support must be confirmed. On a file system without it, `stage` refuses with UNSUPPORTED "the store's file system cannot exchange two names (renameat2 RENAME_EXCHANGE)" and changes nothing.
+- **Power cuts in d1's steps** (13.2):
+
+  | Cut after | What is on disk | What the next command does |
+  |---|---|---|
+  | any write into `staging.tmp/` | the old `staging/`, a partial `staging.tmp/` | recovery removes `staging.tmp/` |
+  | the exchange, before the root's `fsync` | the old or the new tree under `staging/`, the other under `staging.tmp/` | recovery removes `staging.tmp/` |
+  | the root's `fsync` | the new tree under `staging/`, the old under `staging.tmp/` | recovery removes `staging.tmp/` |
+  | the removal of the old tree | the new `staging/` | nothing |
+
+  `Stage.APowerCutLeavesTheOldOrTheNewTree` stops a stage after each of its file operations in turn and finds the old or the new tree, whole, under `staging/` each time, and no `staging.tmp/` after the next command.
+- **What `incomplete` means, and shipping** (Q1, for d2). d2's commit observes its own apply for 30 s and records an honest result; in this build, with no service reporting yet, that is `incomplete`, said to the operator as "active as version n; the running services do not apply it now; it takes effect when scada-tagd next starts". 102d and 102e must not ship to a unit apart: without 102e's `--observe` and `--recover`, a commit's record and an automatic commit have no owner at boot.
+
+Reason: the ruling of each question on #102 (2026-12-02). One name and an exchange keep a staged tree whole across a power cut with the fewest names in the store; the order of the locks is enforced by a function's signature rather than by review; the times in the help text come from the constants they describe.
+
+Consequences:
+- Contract 0.15: `staging.tmp/` in 13.2's layout, its rule, `--recover` removing it, and CF-101's second message (with a migration note: none).
+- libscada-conf: `ScanLimits::refuse_hard_links`; `run_checks_from`; `validate_only_in_child`'s `ValidatedFiles`. libscada-confcommit: `FileOps::exchange`, `remove_root_entry`, recovery removing `staging.tmp/` also before anything was committed. libscada-confstore: `STAGING_TMP`.
+- Tests:
+  - `Caller.*`: C-1's four refusals and its message.
+  - `Commands.ACallerThatIsNotRootOpensNothing`: every config command, for each refused credential, exits 2 with no descriptor opened and no store made.
+  - `Commands.*`: nothing staged, a busy store naming its holder; `LockTimes.*`: the times and the help text; `TestBuild.*`: the one assignment.
+  - `Stage.*`: the modes; a stage replaces the tree whole; a symbolic link, a hard link, a FIFO and an unknown file each refuse the whole tree with `staging/` unchanged; a tree over its limit; a link in place of the operator's directory; a left `staging.tmp/`; JSON; a failed write; the power-cut sweep above.
+  - `TreeScan.AHardLinkIsRefusedOnlyWhenAsked`, `ChecksFromFiles.*` (each file read as it is and in order, a file that cannot be read, a link, a file over 64 MiB), `ValidationChild.TheFilesAreThereWhileTheCallerChecksThem`, `RecoverTest.ALeftStagingTmpIsRemovedAndStagingKept`.
+  - `scada-confctl-validate-test` (real children, no sanitizer; as root they run as nobody): an accepted tree writes nothing in the store; a check's refusal refuses the tree; a driver not installed is CF-1012; a tree validation refuses is not checked.
+  - The install test: nothing under the install tree is set-user-id or set-group-id.
+  - After the review of PR 255: `Stage.NoExchangeChangesNothing` (EINVAL, ENOSYS, EOPNOTSUPP each UNSUPPORTED with `staging.tmp/` gone; EBUSY an IO_ERROR); `Stage.StepsComeInTheOrderOf13_2` (each file's owner and mode before its write, its sync; directories after what they hold; the exchange, then the root's sync, then the removal); `Commands.TheHostLockNeedsThisStoresLock`; `Commands.EveryCommandRecoversFirst`; `Commands.JsonTellsAFailureFromARefusal`; `Commands.ACommitRecordedNotAppliedIsReported`; `ValidationChild.ThePrivateDirectorysParentIsChecked` and `TheRemovalFollowsNoLink`.
+  - `scada-confctl-root-test` (`sudo ctest --preset root`): the built `scadactl`, run as uid 65534, plain and as a set-user-id copy, exits 2 for `config stage` and `config validate` and never opens the tree it names (an inotify watch on it sees no open); as root, the staged tree's directories and files get the staging group given, not root's.
+- The test checker reads its mode from a channel's name up to its first `_`, so that two protocols' channels, whose names must differ, can ask the same.
+- d2 builds the commit on these flows (B1 to B3 of the committee's rulings).
+
 ## D-209: The generation's `config_hash` through the library (tag database 2.1)
 Date: 2026-12-02
 Phase / issue: 2, #104 (P2-07), slice 8a-3b
