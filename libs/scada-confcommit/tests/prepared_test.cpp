@@ -179,8 +179,7 @@ std::ptrdiff_t place(const std::vector<std::string>& calls,
     return std::ranges::find(calls, call) - calls.begin();
 }
 
-// Only owner, mode and sync calls; files first, then the directories
-// deepest first, `2.tmp` last.
+// Only owner, mode and sync calls, `2.tmp` last.
 void expect_settling_order(const std::vector<std::string>& before) {
     const bool settling_only =
         std::ranges::all_of(before, [](const std::string& call) {
@@ -193,6 +192,10 @@ void expect_settling_order(const std::vector<std::string>& before) {
     EXPECT_EQ(before.size(), 3U * (8U + 6U));
     EXPECT_EQ(place(before, "sync 2.tmp") + 1,
               static_cast<std::ptrdiff_t>(before.size()));
+}
+
+// Files before directories, the directories deepest first.
+void expect_deepest_first(const std::vector<std::string>& before) {
     // The last file, the expanded `io.json`, before any directory.
     EXPECT_LT(place(before, "sync io.json"), place(before, "sync tags"));
     EXPECT_LT(place(before, "sync io.json"), place(before, "sync modbus"));
@@ -207,7 +210,9 @@ TEST_F(PreparedTest, OnlyOwnersModesAndSyncsComeBeforeTheRename) {
     prepare();
     CrashingOps ops;
     ASSERT_TRUE(commit_two(ops).ok());
-    expect_settling_order(calls_before_rename(ops.calls()));
+    const std::vector<std::string> before = calls_before_rename(ops.calls());
+    expect_settling_order(before);
+    expect_deepest_first(before);
 }
 
 std::string meta_text(VersionNumber version,
