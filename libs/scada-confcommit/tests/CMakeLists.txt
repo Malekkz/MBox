@@ -14,6 +14,11 @@ scada_add_test(scada-confcommit-power-cut-test
   SOURCES power_cut_test.cpp
   DEPENDS scada::confcommit scada::test-support)
 
+scada_add_test(scada-confcommit-prepared-power-cut-test
+  KIND unit
+  SOURCES prepared_power_cut_test.cpp
+  DEPENDS scada::confcommit scada::test-support)
+
 scada_add_test(scada-confcommit-rotation-test
   KIND unit
   SOURCES rotation_test.cpp

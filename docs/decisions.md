@@ -4747,3 +4747,40 @@ Reason: an addition the size of one read is the smallest way to give a driver th
 Consequences:
 - Unit test `CApi.TheConfigHashIsTheHeaders`: for a process and an observer context the function returns the hash `config_hash` computes from the tag set; NULL arguments return `SCADA_E_INVALID`.
 - The driver's start (PR 254, D-207) reads the hash through this function.
+
+## D-210: The commit of the config commands: commit_prepared, the observer, `config commit`
+Date: 2026-12-02
+Phase / issue: 2, #102 (P2-05, slice 102d, second part d2); configuration schemas 13.2, 13.4, 13.5, 13.6
+Status: accepted (the committee's answers and the lead's rulings on #102, 2026-12-02). **Review by a person** (the commit moves `active`). Grown by three pull requests, in order, each merged before the next: d2a (`commit_prepared`), d2b (the observer and the switch back), d2c (`scadactl config commit`). Each part below names the one that added it.
+
+Context: a commit uses the bytes the validation child streamed into `versions/<n>.tmp` (D-205), so `libscada-confcommit` must commit a version written by its caller rather than one it writes from strings. The review of slice 102d asked that the commit never remove the caller's `<n>.tmp` by running recovery inside it (B2), and that it check `<n>.tmp` before the rename (B3).
+
+Decision:
+- **`commit_prepared(store, lock, request, owner)`** (d2a) runs commit steps 1 to 3 on a `<n>.tmp` its caller wrote. The caller's order is:
+  1. recovery (`recover`), and finishing an earlier record (d2b);
+  2. `next_version_number`;
+  3. `<n>.tmp` made and filled (the child's files, then `tree/` and `meta.json`);
+  4. `commit_prepared`.
+
+  It runs no recovery itself (B2). It refuses the call while `apply.json` says `started` or `reverting` (APPLY_IN_PROGRESS).
+- **The check before the rename** (d2a, B3):
+  - `<n>.tmp` must hold exactly `tree/`, `meta.json`, `tag-set.json`, `tag-set-names.json` and, when the request names processes, `expanded/` holding one `<p>.json` for each of them, and nothing else.
+  - `tree/` holds at least one file, within the bounds of a tree (20,000 files, 256 MiB, paths of at most 1,024 bytes and 3 names, each a tree name).
+  - Each entry is looked at without following a link, and only a directory, or a regular file with one link, owned by the store owner, is opened. It is opened `O_NOFOLLOW` and `O_NONBLOCK`, and must be the entry looked at (device and inode).
+  - `meta.json` must name `n`, and the version `active` names as its parent. The `started` entry takes the author, time and comment from it.
+  - The number must be the next one: no number is higher than `<n>.tmp`'s, and neither the history, `<n>` nor `<n>.del` has it.
+- **Nothing streamed is written again** (d2a, B3). Each file gets the store owner and 0640 and is `fsync`ed, then each directory gets the owner and 2750 and is `fsync`ed, deepest first, `<n>.tmp` itself last. Only then is it renamed.
+- **What a refusal leaves** (d2a):
+  - DATA_CORRUPT (a `<n>.tmp` outside its form), APPLY_IN_PROGRESS or a failed call before the rename: `<n>.tmp` is removed and nothing else is touched.
+  - INVALID_ARGUMENT (a process name, a number that is not the next) and a lock that is not this store's leave it, since the number may not name the caller's `<n>.tmp`. Recovery removes a stale one.
+  - Removal goes no deeper than a tree may (D-196). A directory nested below that is refused but stays, and the next recovery reports it. Only a faulty caller writes one.
+- **`commit` (from strings) is "write `<n>.tmp`, then `commit_prepared`"** (d2a). So steps 2 and 3, the history and `<n>.del` have one path, which the existing power-cut sweeps cover; the extra calls are the settling ones.
+
+Reason: the store owner's files and directories, one link each and never a link, are what 13.2 allows in a version. Checking them on the opened descriptor, after looking at the name, means a link, a FIFO or a file with a second name elsewhere can neither be committed nor opened. Taking `meta.json`'s author, time and comment for the history keeps one source for both. Rewriting `commit` on top of `commit_prepared` was B2's ruling: a second path through steps 2 and 3 would need its own power-cut sweep.
+
+Consequences:
+- Tests (d2a):
+  - `PreparedTest.*`: a validated version commits with 13.2's owner and modes and its bytes unchanged, which also shows that no recovery ran (one would have removed `2.tmp`); before the rename come only the owner, mode and sync calls, files first, directories deepest first, `2.tmp` last; 14 malformed `<n>.tmp` are each refused DATA_CORRUPT and removed (the too-deep one refused and kept); a request outside its form, an unfinished apply, another store's lock and a failed settling call.
+  - `PowerCut.EveryStepOfAPreparedCommitLeavesAWholeStore`: a prepared commit stopped after each of its calls, then the next start's recovery, always leaves a whole version active.
+  - `PreparedRootTest.AnEntryOfAnotherOwnerIsRefused` (`sudo ctest --preset root`).
+- The parts of d2b and d2c are added to this entry by their pull requests.

@@ -15,6 +15,7 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -998,8 +999,12 @@ Status expect_names(int dir, const std::vector<std::string>& wanted) {
 
 // Checks the level of `tree/` open as `dir`, `level` names below it, whose
 // path is `prefix` (empty at the top).
+// NOLINTNEXTLINE(misc-no-recursion): bounded by MAX_TREE_DEPTH, checked first
 Status check_tree_level(int dir, const std::string& prefix, std::size_t level,
                         uid_t uid, CheckedVersion& checked) {
+    if (level >= MAX_TREE_DEPTH) {
+        return BAD_PREPARED;
+    }
     const Result<std::vector<std::string>> names =
         detail::list_names(dir, MAX_TREE_FILES + 1);
     if (!names.ok()) {
@@ -1008,7 +1013,11 @@ Status check_tree_level(int dir, const std::string& prefix, std::size_t level,
                    : names.status();
     }
     for (const std::string& name : names.value()) {
-        const std::string path = prefix.empty() ? name : prefix + "/" + name;
+        std::string path = prefix;
+        if (!path.empty()) {
+            path += '/';
+        }
+        path += name;
         if (!detail::is_tree_name(name) || path.size() > MAX_TREE_PATH_BYTES) {
             return BAD_PREPARED;
         }

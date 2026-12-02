@@ -6,6 +6,7 @@
 
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/confcommit/file_ops.h"
 #include "scada/confcommit/writer.h"
 #include "scada/confstore/lock.h"
 #include "scada/confstore/records.h"
@@ -14,7 +15,6 @@
 #include <gtest/gtest.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -23,8 +23,8 @@
 #include <fstream>
 #include <functional>
 #include <ios>
+#include <optional>
 #include <string>
-#include <utility>
 #include <variant>
 #include <vector>
 
@@ -50,6 +50,25 @@ std::vector<std::string> names_in(const fs::path& dir) {
     return names;
 }
 
+// What makes a prepared version refused, and what each case changes in it.
+struct Refusal {
+    const char* name;
+    std::function<void(const fs::path& dir, const fs::path& root)> change;
+    // Removal goes no deeper than a tree may (MAX_TREE_DEPTH): a directory
+    // below that is refused but stays, and the next recovery reports it.
+    bool removed = true;
+};
+
+void write_text(const fs::path& path, const std::string& text) {
+    std::ofstream(path, std::ios::binary) << text;
+}
+
+// The version `active` names, or 0.
+VersionNumber active_number_of(const confstore::Store& store) {
+    const Result<VersionNumber> active = store.active_number();
+    return active.ok() ? active.value() : 0;
+}
+
 // Version 1 committed and applied; the tests prepare version 2.
 class PreparedTest : public StoreFixture {
 protected:
@@ -65,6 +84,27 @@ protected:
         return commit_prepared(store(), lock(), prepared_of(2), owner(), ops);
     }
 
+    // `refusal` made on a prepared version 2: refused, and the store as it
+    // was.
+    void expect_refused(const Refusal& refusal) {
+        SCOPED_TRACE(refusal.name);
+        const std::string history_before = history();
+        const std::string apply_before = apply();
+        refusal.change(prepare(), root());
+        EXPECT_EQ(commit_two().status().code(), StatusCode::DATA_CORRUPT);
+        const std::vector<std::string> expected =
+            refusal.removed ? std::vector<std::string>{"1"}
+                            : std::vector<std::string>{"1", "2.tmp"};
+        EXPECT_EQ(names_in(versions()), expected);
+        EXPECT_EQ(history(), history_before);
+        EXPECT_EQ(apply(), apply_before);
+        EXPECT_EQ(active_number_of(store()), 1U);
+        for (const char* left : {"meta-elsewhere", "second-name"}) {
+            fs::remove(root() / left);
+        }
+        fs::remove_all(versions() / "2.tmp");
+    }
+
     [[nodiscard]] std::string history() const {
         return file_text(root() / "history");
     }
@@ -72,12 +112,6 @@ protected:
         return file_text(root() / "apply.json");
     }
 };
-
-// The version `active` names, or 0.
-VersionNumber active_number_of(const confstore::Store& store) {
-    const Result<VersionNumber> active = store.active_number();
-    return active.ok() ? active.value() : 0;
-}
 
 // Each entry with 13.2's owner and modes, and what was streamed unchanged.
 void expect_settled(const fs::path& dir, const StoreOwner& owner) {
@@ -131,6 +165,20 @@ TEST_F(PreparedTest, AValidatedVersionIsCommitted) {
     EXPECT_EQ(record.value().state, confstore::ApplyState::STARTED);
 }
 
+// The calls before the rename of `2.tmp` among `calls`.
+std::vector<std::string> calls_before_rename(
+    const std::vector<std::string>& calls) {
+    const auto rename = std::ranges::find(calls, "rename 2.tmp 2");
+    EXPECT_NE(rename, calls.end());
+    return {calls.begin(), rename};
+}
+
+// The place of `call` in `calls`, or its size.
+std::ptrdiff_t place(const std::vector<std::string>& calls,
+                     const std::string& call) {
+    return std::ranges::find(calls, call) - calls.begin();
+}
+
 // B3: before the rename, every entry gets its owner and mode and is synced,
 // files first, then the directories deepest first, `<n>.tmp` last; nothing
 // is created or written: the streamed bytes are never written again.
@@ -138,43 +186,22 @@ TEST_F(PreparedTest, OnlyOwnersModesAndSyncsComeBeforeTheRename) {
     prepare();
     CrashingOps ops;
     ASSERT_TRUE(commit_two(ops).ok());
-    const std::vector<std::string>& calls = ops.calls();
-    const auto rename = std::ranges::find(calls, "rename 2.tmp 2");
-    ASSERT_NE(rename, calls.end());
-    const std::vector<std::string> before(calls.begin(), rename);
-    EXPECT_TRUE(std::ranges::all_of(before, [](const std::string& call) {
-        return call == "set_owner" || call == "set_mode" ||
-               call.starts_with("sync ");
-    })) << ::testing::PrintToString(before);
+    const std::vector<std::string> before = calls_before_rename(ops.calls());
+    const bool settling_only =
+        std::ranges::all_of(before, [](const std::string& call) {
+            return call == "set_owner" || call == "set_mode" ||
+                   call.starts_with("sync ");
+        });
+    EXPECT_TRUE(settling_only) << ::testing::PrintToString(before);
     // 3 files at the top, 3 in the tree and 2 expanded ones; `2.tmp`,
     // `tree`, its 3 directories and `expanded`: three calls each.
-    EXPECT_EQ(before.size(), 3U * (8U + 6U));
-    ASSERT_FALSE(before.empty());
+    ASSERT_EQ(before.size(), 3U * (8U + 6U));
     EXPECT_EQ(before.back(), "sync 2.tmp");
-    const auto last_file_sync = std::ranges::find(before, "sync io.json");
-    const auto first_dir_sync =
-        std::ranges::find_if(before, [](const std::string& call) {
-            return call == "sync modbus" || call == "sync expanded" ||
-                   call == "sync drivers" || call == "sync tags";
-        });
-    EXPECT_LT(last_file_sync, first_dir_sync);
-    EXPECT_LT(std::ranges::find(before, "sync modbus"),
-              std::ranges::find(before, "sync drivers"));
-    EXPECT_LT(std::ranges::find(before, "sync drivers"),
-              std::ranges::find(before, "sync tree"));
-}
-
-// What makes a prepared version refused, and what each case changes in it.
-struct Refusal {
-    const char* name;
-    std::function<void(const fs::path& dir, const fs::path& root)> change;
-    // Removal goes no deeper than a tree may (MAX_TREE_DEPTH): a directory
-    // below that is refused but stays, and the next recovery reports it.
-    bool removed = true;
-};
-
-void write_text(const fs::path& path, const std::string& text) {
-    std::ofstream(path, std::ios::binary) << text;
+    // The last file, the expanded `io.json`, before any directory.
+    EXPECT_LT(place(before, "sync io.json"), place(before, "sync tags"));
+    EXPECT_LT(place(before, "sync io.json"), place(before, "sync modbus"));
+    EXPECT_LT(place(before, "sync modbus"), place(before, "sync drivers"));
+    EXPECT_LT(place(before, "sync drivers"), place(before, "sync tree"));
 }
 
 std::string meta_text(VersionNumber version,
@@ -265,23 +292,7 @@ std::vector<Refusal> refusals() {
 // the store is as it was.
 TEST_F(PreparedTest, APreparedVersionOutsideItsFormIsRefusedAndRemoved) {
     for (const Refusal& refusal : refusals()) {
-        SCOPED_TRACE(refusal.name);
-        const std::string history_before = history();
-        const std::string apply_before = apply();
-        const fs::path dir = prepare();
-        refusal.change(dir, root());
-        EXPECT_EQ(commit_two().status().code(), StatusCode::DATA_CORRUPT);
-        const std::vector<std::string> expected =
-            refusal.removed ? std::vector<std::string>{"1"}
-                            : std::vector<std::string>{"1", "2.tmp"};
-        EXPECT_EQ(names_in(versions()), expected);
-        EXPECT_EQ(history(), history_before);
-        EXPECT_EQ(apply(), apply_before);
-        EXPECT_EQ(active_number_of(store()), 1U);
-        for (const char* left : {"meta-elsewhere", "second-name"}) {
-            fs::remove(root() / left);
-        }
-        fs::remove_all(versions() / "2.tmp");
+        expect_refused(refusal);
     }
 }
 

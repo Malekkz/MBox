@@ -10,11 +10,10 @@
 #include "scada/confcommit/writer.h"
 
 #include <gtest/gtest.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <filesystem>
-#include <string>
-#include <vector>
 
 namespace scada::confcommit {
 namespace {
@@ -27,14 +26,11 @@ namespace fs = std::filesystem;
 
 constexpr uid_t NOBODY_UID = 65534;
 
-class PreparedRootTest : public StoreFixture {};
-
-TEST_F(PreparedRootTest, AnEntryOfAnotherOwnerIsRefused) {
-    ASSERT_EQ(::geteuid(), 0U) << "run with sudo ctest --preset root";
-    ASSERT_EQ(commit_ok(sample_request()), 1U);
-    mark_applied(1);
-    for (const char* entry : {"tree/drivers/modbus/line1.yaml", "tree/tags",
-                              "expanded/io.json", "meta.json", ""}) {
+class PreparedRootTest : public StoreFixture {
+protected:
+    // A prepared version 2 whose `entry` (empty: `2.tmp` itself) is
+    // nobody's: refused, removed, and version 1 still active.
+    void expect_refused_with_owner_of(const char* entry) {
         SCOPED_TRACE(entry);
         const fs::path dir = write_prepared(versions(), 2, 1);
         ASSERT_EQ(::lchown((dir / entry).c_str(), NOBODY_UID, ::getegid()), 0);
@@ -46,6 +42,16 @@ TEST_F(PreparedRootTest, AnEntryOfAnotherOwnerIsRefused) {
         const Result<VersionNumber> active = store().active_number();
         ASSERT_TRUE(active.ok());
         EXPECT_EQ(active.value(), 1U);
+    }
+};
+
+TEST_F(PreparedRootTest, AnEntryOfAnotherOwnerIsRefused) {
+    ASSERT_EQ(::geteuid(), 0U) << "run with sudo ctest --preset root";
+    ASSERT_EQ(commit_ok(sample_request()), 1U);
+    mark_applied(1);
+    for (const char* entry : {"tree/drivers/modbus/line1.yaml", "tree/tags",
+                              "expanded/io.json", "meta.json", ""}) {
+        expect_refused_with_owner_of(entry);
     }
     // Owned as the store's owner, the same version commits.
     write_prepared(versions(), 2, 1);
