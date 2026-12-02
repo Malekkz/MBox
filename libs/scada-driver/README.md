@@ -78,6 +78,21 @@ Not yet here: the generation change and reload.
 `docs/decisions.md` D-130 to D-148 record the choices the contracts left
 open.
 
+## The check mode
+
+`scada-conf` validates a tree with each protocol's driver executable in its
+check mode (CS 13.1, D-210): `scada-drv-<protocol> --check`, the expanded
+file read-only on descriptor 3. `run_check` (check.h) loads it with the
+loader of the start, runs the same compile (`compile_file`: `configure`,
+`plan` and the framework's checks, an unwritable output target included as
+CF-641), and writes the diagnostics in the line form of 13.1. Exit 0:
+accepted; 1: refused, at least one error line; 2: it could not run, the
+reason on standard error. It attaches to nothing, starts no thread, opens
+no port, socket or device and writes no file; conformance test 22 traces
+its system calls (`scada-driver-check-integration-test`).
+
+`scada-drv-test --check` is the test protocol's check mode.
+
 ## Logging
 
 No thread that writes a heartbeat or a tag writes to the journal (11.3,

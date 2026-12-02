@@ -26,6 +26,8 @@
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/expand.h"
+#include "scada/confchild/check_user.h"
+#include "scada/confchild/child.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/conf/name_pattern.h"
 #include "scada/conf/names.h"
@@ -39,6 +41,7 @@
 #include "scada/driver/point_rules.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
+#include "scada/common/fd.h"
 #include "scada/test/temp_directory.h"
 #include "sim_transport.h"
 #include "tagd_fixture.h"
@@ -50,11 +53,13 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -960,6 +965,90 @@ void expect_start_within_budget(std::string (*make)()) {
     EXPECT_GT(started.mapped_kib, 0);
 }
 
+// The real check mode, `scada-drv-test --check`, run as stage 7 runs it
+// (libscada-confchild's child, the limits of 13.1, the file read-only on
+// descriptor 3), on the tree `make` gives, with RLIMIT_DATA at the 480 MiB
+// gate instead of 512 MiB: it must finish and accept the tree (the review
+// of 8a-4, Q5). The in-process figures above stay for diagnosis and the
+// sanitizer builds. Its CPU time is reported against 13.1's 10 s.
+void expect_real_check_within_gate(std::string (*make)()) {
+    constexpr std::size_t OUTPUT_LIMIT = (std::size_t{1} << MIB_BITS) + 1;
+    constexpr std::size_t ERROR_LIMIT = std::size_t{64} << 10U;
+    constexpr std::uint64_t CPU_SECONDS = 10;
+    constexpr std::uint64_t OPEN_FILES = 16;
+    constexpr std::chrono::seconds WALL{30};
+    constexpr uid_t NOBODY = 65534;
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
+    const char* drv_test = std::getenv("SCADA_DRV_TEST_COMMAND");
+    ASSERT_NE(drv_test, nullptr);
+    std::string text = make();
+    // The check of scada-drv-test takes the file of drv-test (13.1).
+    constexpr std::string_view FROM = R"("process":"drv-modbus")";
+    const std::size_t at = text.find(FROM);
+    ASSERT_NE(at, std::string::npos);
+    text.replace(at, FROM.size(), R"("process":"drv-test")");
+    std::optional<scada::test::TempDirectory> temp =
+        scada::test::TempDirectory::create("scada-check-memory-");
+    ASSERT_TRUE(temp.has_value());
+    const std::filesystem::path dir = temp.value().path();
+    // The check user reaches the executable through this directory.
+    std::filesystem::permissions(
+        dir, std::filesystem::perms::owner_all |
+                 std::filesystem::perms::group_read |
+                 std::filesystem::perms::group_exec |
+                 std::filesystem::perms::others_read |
+                 std::filesystem::perms::others_exec);
+    std::filesystem::copy_file(drv_test, dir / "scada-drv-test");
+    {
+        std::ofstream(dir / "drv-test.json", std::ios::binary) << text;
+    }
+    text.clear();
+    text.shrink_to_fit();
+    std::filesystem::permissions(dir / "drv-test.json",
+                                 std::filesystem::perms::owner_read);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd input(::open((dir / "drv-test.json").c_str(), O_RDONLY | O_CLOEXEC));
+    ASSERT_TRUE(input.valid());
+    const Result<std::string> lock = confchild::test_build_lock_file();
+    ASSERT_TRUE(lock.ok());
+    confchild::ChildSpec spec;
+    spec.executable = (dir / "scada-drv-test").string();
+    spec.arguments = {"--check"};
+    spec.input = input.get();
+    spec.limits = {.data_bytes = static_cast<std::uint64_t>(PEAK_LIMIT_KIB) << 10U,
+                   .cpu_seconds = CPU_SECONDS,
+                   .open_files = OPEN_FILES,
+                   .file_bytes = 0,
+                   .wall = WALL};
+    spec.output_limit = OUTPUT_LIMIT;
+    spec.error_limit = ERROR_LIMIT;
+    spec.host_lock = lock.value();
+    confchild::ChildTarget target;
+    if (::geteuid() == 0) {
+        target = {.drop = confchild::Drop::TO_CHECK_USER,
+                  .user = {.uid = NOBODY, .gid = NOBODY}};
+    } else {
+        target = {.drop = confchild::Drop::CALLER_TEST_BUILD,
+                  .user = {.uid = ::getuid(), .gid = ::getgid()}};
+    }
+    const Result<confchild::ChildOutcome> outcome =
+        confchild::run_child(spec, target);
+    ASSERT_TRUE(outcome.ok()) << outcome.status().message();
+    const auto cpu_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            outcome.value().cpu_time)
+                            .count();
+    ::testing::Test::RecordProperty("check_child_cpu_ms",
+                                    std::to_string(cpu_ms));
+    std::cout << "the check child under RLIMIT_DATA of 480 MiB: ending "
+              << static_cast<int>(outcome.value().ending) << ", status "
+              << outcome.value().code << ", CPU " << cpu_ms
+              << " ms of 13.1's 10 s\n";
+    EXPECT_EQ(outcome.value().ending, confchild::Ending::EXITED)
+        << outcome.value().errors;
+    EXPECT_EQ(outcome.value().code, 0) << outcome.value().errors;
+    EXPECT_LE(cpu_ms, static_cast<std::int64_t>(CPU_SECONDS) * 1000);
+}
+
 TEST(CompileMemory, TheWorstValidTreeFitsTheCheckModesLimit) {
     const Measured measured =
         measure_in_child(DATA_LIMIT, worst_file, Run::CHECK);
@@ -982,6 +1071,7 @@ TEST(CompileMemory, TheWorstValidTreeFitsTheCheckModesLimit) {
               static_cast<std::int64_t>(points_at_the_node_limit()));
     EXPECT_LE(measured.peak_kib, PEAK_LIMIT_KIB);
     expect_start_within_budget(worst_file);
+    expect_real_check_within_gate(worst_file);
 }
 
 // The health tree: every point but the health points under 16 rules.
@@ -1003,6 +1093,7 @@ TEST(CompileMemory, TheHealthTreeFitsTheCheckModesLimit) {
                   points_at_the_node_limit(conf::MAX_HEALTH_RULES_PER_POINT)));
     EXPECT_LE(measured.peak_kib, PEAK_LIMIT_KIB);
     expect_start_within_budget(health_file);
+    expect_real_check_within_gate(health_file);
 }
 
 // The output-dense tree (the committee on the 8a-2c plan, Q5): outputs
@@ -1033,6 +1124,7 @@ TEST(CompileMemory, TheOutputDenseTreeFitsTheCheckModesLimit) {
                 outputs_file(next).size() > conf::EXPANDED_MAX_BYTES - ROOM);
     EXPECT_LE(measured.peak_kib, PEAK_LIMIT_KIB);
     expect_start_within_budget(outputs_worst_file);
+    expect_real_check_within_gate(outputs_worst_file);
 }
 
 }  // namespace

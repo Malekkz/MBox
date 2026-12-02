@@ -35,7 +35,7 @@
 #include <filesystem>
 #include <fstream>
 #include <ios>
-#include <iterator>
+#include <system_error>
 #include <memory>
 #include <optional>
 #include <span>
@@ -93,6 +93,22 @@ std::string expanded_text(std::string_view yaml,
     const Result<std::string> text = conf::write_expanded_config(*file);
     EXPECT_TRUE(text.ok()) << text.status().message();
     return text.ok() ? text.value() : std::string();
+}
+
+// The whole of the file at `path`, read by its size (an istreambuf_iterator
+// trips GCC's null-dereference warning in the release build).
+std::string read_whole(const fs::path& path) {
+    std::error_code error;
+    const std::uintmax_t size = fs::file_size(path, error);
+    if (error) {
+        return {};
+    }
+    std::string text(static_cast<std::size_t>(size), '\0');
+    std::ifstream file(path, std::ios::binary);
+    file.read(text.data(), static_cast<std::streamsize>(text.size()));
+    return file.gcount() == static_cast<std::streamsize>(text.size())
+               ? text
+               : std::string();
 }
 
 // What a check gave.
@@ -153,11 +169,7 @@ protected:
         return run(in.get(), protocol);
     }
 
-    static std::string slurp(const fs::path& path) {
-        std::ifstream file(path, std::ios::binary);
-        return {std::istreambuf_iterator<char>(file),
-                std::istreambuf_iterator<char>()};
-    }
+    static std::string slurp(const fs::path& path) { return read_whole(path); }
 
     [[nodiscard]] const fs::path& dir() const { return dir_; }
 
@@ -344,9 +356,7 @@ bool takes_modbus(std::string_view process) noexcept {
 std::string pinned_file(const std::string& name) {
     const fs::path path(std::string(SCADA_CONF_CORPUS_DIR) + "/" + name +
                         "/expanded-files/drv-modbus.json");
-    std::ifstream file(path, std::ios::binary);
-    return {std::istreambuf_iterator<char>(file),
-            std::istreambuf_iterator<char>()};
+    return read_whole(path);
 }
 
 // What the start's compile gives on `text`, through compile_file.
@@ -457,9 +467,7 @@ TEST_F(CheckMode, StartAndCheckAgreeOnEveryFixture) {
             ++refusals;
             EXPECT_EQ(status, CHECK_REFUSED) << one.name;
         }
-        std::ifstream written(out_path, std::ios::binary);
-        const std::string lines{std::istreambuf_iterator<char>(written),
-                                std::istreambuf_iterator<char>()};
+        const std::string lines = read_whole(out_path);
         const conf::CheckParse parsed =
             conf::parse_check_output(lines, status, files_of_any(one.text));
         ASSERT_TRUE(parsed.ok) << one.name << ": " << parsed.reason << "\n"

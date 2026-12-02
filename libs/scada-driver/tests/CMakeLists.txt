@@ -211,10 +211,13 @@ if(SCADA_SANITIZER STREQUAL "")
       test_protocol.cpp
       test_protocol_configure.cpp
     DEPENDS scada::driver scada::test-support scada::service scada::tag
-      scada::tagd
-    # The start is measured attached to a real generation (8a-3b).
-    ENVIRONMENT "SCADA_TAGD_COMMAND=${memory_tagd_command}")
-  add_dependencies(scada-driver-compile-memory-perf-test scada-tagd)
+      scada::tagd scada::confchild
+    # The start is measured attached to a real generation (8a-3b); the
+    # check mode as the real child of stage 7 (8a-4).
+    ENVIRONMENT "SCADA_TAGD_COMMAND=${memory_tagd_command}"
+      "SCADA_DRV_TEST_COMMAND=$<TARGET_FILE:scada-drv-test>")
+  add_dependencies(scada-driver-compile-memory-perf-test scada-tagd
+    scada-drv-test)
   target_include_directories(scada-driver-compile-memory-perf-test PRIVATE
     ${PROJECT_SOURCE_DIR}/tests/integration)
 endif()
