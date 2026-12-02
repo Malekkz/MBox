@@ -288,7 +288,12 @@ The rest of stage 7 is a step of its own (`check_run.h`, D-203):
 13.1) as outside input. A check's diagnostics reach the report at the
 places they name. A check that could not run, crashed, passed a limit,
 exited 2 or broke the line form is CF-1012. A driver that is not installed
-is CW-1013 offline and CF-1012 on the unit. `ProcessCheckRunner` runs each
+is CW-1013 offline and CF-1012 on the unit. Each check has a build, the
+SHA-256 of the driver executable's bytes (`executable_build`), read from the
+descriptor the check runs from (opened `O_NOFOLLOW`, run with `execveat`),
+so the build is that of the file that ran; `ProcessCheckRunner::builds()`
+gives them by protocol for meta.json's `checked`. A link in the driver's
+place, or a driver changed during its check, is CF-1012. `ProcessCheckRunner` runs each
 check as a child dropped to `scada-check` (libscada-confchild), with the
 limits of `check_limits()`: 13.1's, fixed by the build (no data limit
 under a sanitizer; `RLIMIT_FSIZE` 0 in every build). One child runs at a

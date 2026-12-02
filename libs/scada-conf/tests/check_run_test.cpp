@@ -4,6 +4,7 @@
 
 #include "scada/conf/check_run.h"
 #include "scada/common/fd.h"
+#include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/check_output.h"
 #include "scada/conf/diagnostic.h"
@@ -14,7 +15,10 @@
 
 #include <fcntl.h>
 #include <gtest/gtest.h>
+#include <unistd.h>
 
+#include <array>
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <ios>
@@ -316,6 +320,67 @@ TEST(CheckRun, TheLimitsOfTheBuild) {
     EXPECT_EQ(limits.data_bytes, std::uint64_t{512} << 20U);
     EXPECT_EQ(limits.file_bytes, 0U);
 #endif
+}
+
+// The build of an executable (#259): SHA-256 of its bytes, as the vectors
+// of the standard give it, in lowercase hexadecimal.
+class ExecutableBuild : public ::testing::Test {
+protected:
+    // `text` as a file, opened as the runner opens a driver.
+    Fd file_with(const std::string& text) {
+        const std::filesystem::path path = temp_->path() / "scada-drv-x";
+        std::ofstream(path, std::ios::binary | std::ios::trunc) << text;
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+        return Fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    }
+
+private:
+    std::optional<test::TempDirectory> temp_ =
+        test::TempDirectory::create("scada-conf-build-");
+};
+
+TEST_F(ExecutableBuild, IsTheSha256OfTheBytes) {
+    Result<std::string> build = executable_build(file_with("").get());
+    ASSERT_TRUE(build.ok());
+    EXPECT_EQ(build.value(),
+              "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    build = executable_build(file_with("abc").get());
+    ASSERT_TRUE(build.ok());
+    EXPECT_EQ(build.value(),
+              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+}
+
+// Past one read block of 64 KiB, and one byte apart: another build.
+TEST_F(ExecutableBuild, OneByteChangedIsAnotherBuild) {
+    constexpr std::size_t SIZE = std::size_t{200} * 1024;
+    std::string text(SIZE, 'x');
+    const Result<std::string> first = executable_build(file_with(text).get());
+    text.back() = 'y';
+    const Result<std::string> second = executable_build(file_with(text).get());
+    ASSERT_TRUE(first.ok());
+    ASSERT_TRUE(second.ok());
+    EXPECT_EQ(first.value().size(), 64U);
+    EXPECT_NE(first.value(), second.value());
+}
+
+TEST_F(ExecutableBuild, TheDescriptorsOffsetIsNotMoved) {
+    const Fd file = file_with("abc");
+    ASSERT_EQ(::lseek(file.get(), 1, SEEK_SET), 1);
+    const Result<std::string> build = executable_build(file.get());
+    ASSERT_TRUE(build.ok());
+    EXPECT_EQ(build.value(),
+              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    EXPECT_EQ(::lseek(file.get(), 0, SEEK_CUR), 1);
+}
+
+TEST_F(ExecutableBuild, OnlyARegularFileHasABuild) {
+    EXPECT_EQ(executable_build(-1).status().code(), StatusCode::IO_ERROR);
+    std::array<int, 2> ends{-1, -1};
+    ASSERT_EQ(::pipe2(ends.data(), O_CLOEXEC), 0);
+    const Fd read_end(ends[0]);
+    const Fd write_end(ends[1]);
+    EXPECT_EQ(executable_build(read_end.get()).status().code(),
+              StatusCode::FAILED_PRECONDITION);
 }
 
 }  // namespace

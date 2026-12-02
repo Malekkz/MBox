@@ -22,6 +22,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace scada::conf {
 
@@ -54,7 +55,30 @@ struct CheckRun {
     // True if a checker was started, so that its standard error is in the
     // caller's log: CF-1012 then says so.
     bool started = false;
+    // RAN only: the build of the executable that ran, `executable_build` of
+    // the descriptor it was run from (#259); empty otherwise.
+    std::string build;
 };
+
+// The build of one protocol's checker, for meta.json's `checked` (13.1,
+// "After a driver update").
+struct CheckedBuild {
+    // `modbus` for `drv-modbus`; `io` for `io`.
+    std::string protocol;
+    // 64 lowercase hexadecimal digits.
+    std::string build;
+};
+
+// The largest driver executable digested; a larger one is not run.
+inline constexpr std::uint64_t MAX_EXECUTABLE_BYTES = std::uint64_t{256}
+                                                      << 20U;
+
+// The build of the executable open on `fd`: the SHA-256 of its bytes, 64
+// lowercase hexadecimal digits, read with pread from offset 0 to end of
+// file (the descriptor's offset is not moved). FAILED_PRECONDITION for a
+// file that is not regular, or whose size changed while it was read;
+// OUT_OF_RANGE past MAX_EXECUTABLE_BYTES; IO_ERROR if it cannot be read.
+[[nodiscard]] Result<std::string> executable_build(int fd);
 
 // Runs one check; the process runner below runs it as a dropped child.
 class CheckRunner {
@@ -164,6 +188,14 @@ struct ProcessCheckSetup {
 // it. The expanded file reaches the child as descriptor 3, opened
 // read-only on a file of mode 0400, so the checker can neither write it
 // through descriptor 3 nor open it again for writing.
+//
+// The driver executable is opened once, O_RDONLY | O_CLOEXEC | O_NOFOLLOW,
+// digested (`executable_build`) and run through that descriptor
+// (ChildSpec::executable_fd), so its build is that of the file that ran.
+// A missing file or one that is not a regular file is NOT_INSTALLED; a link
+// in its place, a file past MAX_EXECUTABLE_BYTES, or one whose device,
+// inode, size, ctime or mtime changed between the digest and the end of
+// its check is FAILED.
 class ProcessCheckRunner final : public CheckRunner {
     struct Made {};
 
@@ -191,6 +223,10 @@ public:
     // What the last check wrote to its standard error, up to 64 KiB, for
     // the caller's log; never parsed.
     [[nodiscard]] const std::string& last_errors() const noexcept;
+    // The build of each protocol's last check that ran (RAN) since `create`,
+    // one entry per protocol, in byte order of `protocol`: meta.json's
+    // `checked` (13.1; D-196).
+    [[nodiscard]] std::vector<CheckedBuild> builds() const;
 
 private:
     struct State;

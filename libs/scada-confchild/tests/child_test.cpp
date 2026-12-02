@@ -185,6 +185,43 @@ private:
     bool placed_ = false;
 };
 
+// ChildSpec::executable_fd (#259): the descriptor runs, not the path,
+// which here names nothing; the child keeps 13.1's limits and gets no
+// descriptor beyond 0 to 3, the executable's being close-on-exec.
+TEST(Child, TheExecutableDescriptorRunsNotItsPath) {
+    const Fd input = input_with("the expanded file");
+    ChildSpec spec = probe({"report"});
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd program(::open(spec.executable.c_str(),
+                            O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    ASSERT_TRUE(program.valid());
+    spec.executable = "/nonexistent/scada-confchild-probe";
+    spec.executable_fd = program.get();
+    spec.input = input.get();
+    spec.limits.open_files = DEFAULT_OPEN_FILES;
+    const ChildOutcome outcome = run(spec);
+    ASSERT_EQ(outcome.ending, Ending::EXITED) << to_string(outcome.step);
+    EXPECT_EQ(outcome.code, 0) << outcome.errors;
+    std::map<std::string, std::string> report = report_of(outcome.output);
+    EXPECT_EQ(report["descriptors"], "0,1,2,3");
+    EXPECT_EQ(report["nofile"], "16:16");
+    EXPECT_EQ(report["nproc"], "1:1");
+}
+
+TEST(Child, AnExecutableDescriptorNeedsSixOpenFiles) {
+    ChildSpec spec = probe({"report"});
+    // Room for 0 to 4, not for the executable's descriptor 5.
+    constexpr std::uint64_t WITHOUT_ROOM = 5;
+    spec.executable_fd = STDIN_FILENO;
+    spec.limits.open_files = WITHOUT_ROOM;
+    EXPECT_EQ(run_child(spec, test_target()).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+    spec.executable_fd = -2;
+    spec.limits.open_files = DEFAULT_OPEN_FILES;
+    EXPECT_EQ(run_child(spec, test_target()).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+}
+
 TEST(Child, WithoutAnInputDescriptorThreeIsClosed) {
     const ParentDescriptorThree three;
     ASSERT_TRUE(three.placed());

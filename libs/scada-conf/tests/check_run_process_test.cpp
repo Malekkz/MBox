@@ -7,6 +7,7 @@
 // tree's channel (tests/checker/test_checker_main.cpp).
 
 #include "expand_cases.h"
+#include "scada/common/fd.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/check_output.h"
@@ -170,7 +171,8 @@ protected:
     Report checked(
         std::string_view mode, bool installed = true, bool offline = false,
         std::chrono::milliseconds lock_wait = confchild::DEFAULT_LOCK_WAIT,
-        const confchild::HostLock* held_lock = nullptr) {
+        const confchild::HostLock* held_lock = nullptr,
+        std::vector<CheckedBuild>* builds = nullptr) {
         const fs::path root = base_ / std::string(mode);
         std::error_code error;
         if (!fs::exists(root, error)) {
@@ -201,6 +203,9 @@ protected:
             return {};
         }
         run_checks(validation.value(), *runner.value(), offline);
+        if (builds != nullptr) {
+            *builds = runner.value()->builds();
+        }
         return validation.value().report;
     }
 
@@ -319,6 +324,47 @@ TEST_F(CheckRunProcess, ADriverNotInstalled) {
     EXPECT_EQ(code_text(warnings.front()), "CW-1013");
     report = checked("accept", false, false);
     expect_cf1012(report, "the driver is not installed");
+}
+
+// The build of the driver that checked (#259): the SHA-256 of the file
+// that ran, by protocol; a changed executable is another build.
+TEST_F(CheckRunProcess, TheBuildIsThatOfTheDriverThatRan) {
+    const fs::path driver = base() / "bin" / "scada-drv-modbus";
+    std::vector<CheckedBuild> first;
+    EXPECT_TRUE(passed(checked("accept", true, false,
+                               confchild::DEFAULT_LOCK_WAIT, nullptr, &first)));
+    ASSERT_EQ(first.size(), 1U);
+    EXPECT_EQ(first.front().protocol, "modbus");
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd file(::open(driver.c_str(), O_RDONLY | O_CLOEXEC));
+    const Result<std::string> expected = executable_build(file.get());
+    ASSERT_TRUE(expected.ok());
+    EXPECT_EQ(first.front().build, expected.value());
+    // A byte after the program changes the file, not what it does.
+    std::ofstream(driver, std::ios::binary | std::ios::app) << '\n';
+    std::vector<CheckedBuild> second;
+    EXPECT_TRUE(passed(checked("accept", true, false,
+                               confchild::DEFAULT_LOCK_WAIT, nullptr, &second)));
+    ASSERT_EQ(second.size(), 1U);
+    EXPECT_EQ(second.front().protocol, "modbus");
+    EXPECT_EQ(second.front().build.size(), 64U);
+    EXPECT_NE(second.front().build, first.front().build);
+}
+
+// A check that did not run gives no build.
+TEST_F(CheckRunProcess, ACheckThatDidNotRunHasNoBuild) {
+    std::vector<CheckedBuild> builds{{.protocol = "x", .build = "y"}};
+    static_cast<void>(checked("accept", false, true,
+                              confchild::DEFAULT_LOCK_WAIT, nullptr, &builds));
+    EXPECT_TRUE(builds.empty());
+}
+
+// The driver is opened O_NOFOLLOW (#259): a link in its place is not run.
+TEST_F(CheckRunProcess, ALinkInThePlaceOfTheDriverIsCf1012) {
+    const fs::path driver = base() / "bin" / "scada-drv-modbus";
+    fs::rename(driver, base() / "bin" / "real");
+    fs::create_symlink("real", driver);
+    expect_cf1012(checked("accept"), "the driver executable is a link");
 }
 
 // The file of a check is written to the private directory and removed
