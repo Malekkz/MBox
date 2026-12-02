@@ -367,6 +367,20 @@ TEST_F(CheckRunProcess, ALinkInThePlaceOfTheDriverIsCf1012) {
     expect_cf1012(checked("accept"), "the driver executable is a link");
 }
 
+// A "#!" script cannot run from a close-on-exec descriptor (D-211): its
+// interpreter would open a descriptor gone at exec. It ends CF-1012 at
+// once, not a hang; the drivers are binaries.
+TEST_F(CheckRunProcess, AScriptInThePlaceOfTheDriverIsCf1012) {
+    const fs::path driver = base() / "bin" / "scada-drv-modbus";
+    fs::remove(driver);
+    std::ofstream(driver, std::ios::binary) << "#!/bin/sh\nexit 0\n";
+    fs::permissions(driver, fs::perms::owner_all | fs::perms::group_read |
+                                fs::perms::group_exec |
+                                fs::perms::others_read |
+                                fs::perms::others_exec);
+    expect_cf1012(checked("accept"), "it could not start");
+}
+
 // The file of a check is written to the private directory and removed
 // after it (13.1), however the check ends.
 TEST_F(CheckRunProcess, TheCheckedFileIsRemoved) {

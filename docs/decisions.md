@@ -4826,3 +4826,26 @@ Consequences:
   - `PowerCut.EveryStepOfAPreparedCommitLeavesAWholeStore`: a prepared commit stopped after each of its calls, then the next start's recovery, always leaves a whole version active.
   - `PreparedRootTest.AnEntryOfAnotherOwnerIsRefused` (`sudo ctest --preset root`).
 - The parts of d2b and d2c are added to this entry by their pull requests.
+
+## D-211: The build of the driver that checked a version (meta.json `checked`)
+Date: 2026-12-02
+Phase / issue: 2, #259; configuration schemas 13.1 ("After a driver update"), 13.2 (meta.json)
+Status: accepted (the lead, on #259, 2026-12-02; the interface agreed with #102's d2c).
+
+Context: meta.json's `checked` names, by protocol, the build of the driver executable that checked the version (D-196), so that a driver update can tell which versions to check again. The repository had no build identity, so d2c would have written `checked` empty (D-210). The contract does not say what a build is.
+
+Options: a version string compiled into each driver and printed by `--check` (changes the check's output, 13.1, and trusts the checker to say what it is); the digest of the file by its path, then running the path (a file replaced between the two gives a build that did not run); the digest of the descriptor that is then run.
+
+Decision:
+- **A build is the SHA-256 of the driver executable's bytes**, 64 lowercase hexadecimal digits (`conf::executable_build`, read with `pread` from offset 0, at most 256 MiB).
+- **What is digested is what runs.** `ProcessCheckRunner::run` opens `scada-drv-<protocol>` (or `scada-io`) once, `O_RDONLY | O_CLOEXEC | O_NOFOLLOW`, digests that descriptor, and runs it: `ChildSpec::executable_fd` makes the child hold it as descriptor 5, close-on-exec, and `execveat(5, "", ..., AT_EMPTY_PATH)` instead of `execve` of the path. Descriptor 5 counts within the check child's RLIMIT_NOFILE 16 until exec; the program then has 0 to 3 as before. RLIMIT_NPROC 1 is unchanged.
+- **No build that may be wrong.** A file whose device, inode, size, ctime or mtime differs between before the digest and after the check ends gives FAILED (CF-1012, "the driver executable changed during its check"); so does a digest that cannot be read, a link in the driver's place, or a file past 256 MiB. A RAN always has a build. A missing file, or one that is not a regular file, stays NOT_INSTALLED.
+- **The drivers are binaries.** A `#!` script cannot run from a close-on-exec descriptor (its interpreter would open `/dev/fd/5`, gone at exec): `execveat` fails, the child is NOT_STARTED at step EXEC, and the check is CF-1012 at once.
+- **Exposed for the commit.** `CheckRun::build` (RAN only) and `ProcessCheckRunner::builds()`: each protocol's last check that ran since `create`, one entry per protocol in byte order (`io` included, keyed `io`), which d2c copies into `Meta::checked`. The check's output format (13.1) does not change.
+
+Reason: the digest of the descriptor that runs is the only option where the recorded build cannot differ from what checked the version, whatever happens to the path meanwhile, and it needs nothing from the driver. A digest of the bytes changes with any rebuild, which is what "after a driver update" needs.
+
+Consequences:
+- Tests: `ExecutableBuild.*` (the standard's vectors, a one-byte change past one read block, the offset left, a pipe refused); `Child.TheExecutableDescriptorRunsNotItsPath` (a path that names nothing still runs the descriptor; descriptors 0 to 3, NOFILE 16, NPROC 1), `Child.AnExecutableDescriptorNeedsSixOpenFiles`; `CheckRunProcess.TheBuildIsThatOfTheDriverThatRan` (the build is the file's digest; a changed executable gives another), `ACheckThatDidNotRunHasNoBuild`, `ALinkInThePlaceOfTheDriverIsCf1012`, `AScriptInThePlaceOfTheDriverIsCf1012`.
+- Each check reads the driver once more (a few MiB, a few ms).
+- The re-check after a driver update compares these values with the installed drivers' digests; that is #102's last slice or later.
