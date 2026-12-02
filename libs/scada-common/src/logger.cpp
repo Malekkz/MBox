@@ -281,6 +281,7 @@ public:
             caller_locks_.fetch_add(1, std::memory_order_relaxed);
             const std::scoped_lock lock(mutex_);
             queues_.push_back(queue);
+            queues_made_.fetch_add(1, std::memory_order_relaxed);
             // The worker polls from now on (S3: it does not while there is
             // no queue).
             work_cv_.notify_one();
@@ -307,6 +308,10 @@ public:
 
     [[nodiscard]] std::uint64_t worker_rounds() const noexcept {
         return rounds_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] std::uint64_t queues_made() const noexcept {
+        return queues_made_.load(std::memory_order_relaxed);
     }
 
     [[nodiscard]] std::uint64_t sink_failures() const noexcept {
@@ -460,6 +465,7 @@ private:
     bool busy_ = false;  // the worker is inside a sink call
     // The LogQueues, in the order made. Only grows; drained by the worker.
     std::vector<std::shared_ptr<LogQueue>> queues_;
+    std::atomic<std::uint64_t> queues_made_{0};
 
     // Statistics only, so relaxed ordering is enough: no other data depends
     // on the order in which these are observed.
@@ -554,6 +560,10 @@ std::uint64_t Logger::worker_rounds() const noexcept {
 
 std::uint64_t Logger::sink_failures() const noexcept {
     return impl_ ? impl_->sink_failures() : 0;
+}
+
+std::uint64_t Logger::queues_made() const noexcept {
+    return impl_ ? impl_->queues_made() : 0;
 }
 
 }  // namespace scada

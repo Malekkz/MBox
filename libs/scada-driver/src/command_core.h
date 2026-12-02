@@ -39,6 +39,13 @@
 
 namespace scada::driver::detail {
 
+// The stamp of the orders of the generation numbered `generation` (TD 2,
+// `scada_status.generation`): the number itself, never 0, which no running
+// generation has, and nothing for 0 or a number past UINT32_MAX, which
+// the start refuses (the lead's ruling on slice 9, Q4; D-213).
+[[nodiscard]] std::optional<std::uint32_t> order_generation(
+    std::uint64_t generation) noexcept;
+
 // What a tag handle names: a point of a device of a channel, by index, and
 // the output that has it as its target, if any.
 struct TargetRef {
@@ -222,11 +229,25 @@ public:
     // Names the target of `handle`. Before the first `take`; allocates.
     void add_target(std::uint32_t handle, TargetRef target);
 
+    // The number of the generation attached to (TD 2), stamped on every
+    // order from now on; an outcome of another generation is dropped and
+    // counted, never answered (DI 9.2 step 7; the lead's ruling on slice
+    // 9, Q4; D-213). Before the first `take`; never 0 in a running driver.
+    void set_generation(std::uint32_t generation) noexcept {
+        generation_ = generation;
+    }
+
     // A request taken from the `cmd` queue of `source` at `now_ns`
     // (monotonic; `wall_ns` the realtime clock, for the result's time):
     // answered at once, or an order to its channel's worker.
     void take(std::size_t source, const scada_write_request& request,
               std::int64_t now_ns, std::int64_t wall_ns) noexcept;
+
+    // A request taken while the generation retires (DI 9.2 step 1): it is
+    // never dispatched, and is answered ABORTED NOT_STARTED, as the library
+    // answers what is still queued (TD 9.5).
+    void abort_retiring(std::size_t source, const scada_write_request& request,
+                        std::int64_t wall_ns) noexcept;
 
     // Every outcome the workers posted: each ends its order, `now_ns` its
     // time (monotonic) for the bound of an executed write's readback.
@@ -272,6 +293,13 @@ public:
     [[nodiscard]] std::uint64_t answers_dropped() const noexcept {
         // Relaxed: a count for a tag, ordering nothing.
         return dropped_.load(std::memory_order_relaxed);
+    }
+
+    // Outcomes of another generation dropped (DI 9.2 step 7,
+    // `stale_outcomes`). Any thread.
+    [[nodiscard]] std::uint64_t stale_outcomes() const noexcept {
+        // Relaxed: a count for a tag, ordering nothing.
+        return stale_.load(std::memory_order_relaxed);
     }
     // Where the selections' unasked ends go; none: not logged.
     void set_selection_log(SelectionLog* log) noexcept { selection_log_ = log; }
@@ -440,6 +468,8 @@ private:
     std::vector<Retry> retries_;       // reserved to RETRY_CAPACITY
     std::atomic<std::uint64_t> dropped_{0};
     std::uint64_t last_ticket_ = 0;  // the last dispatch's (D-181)
+    std::uint32_t generation_ = 0;   // the generation attached to (D-213)
+    std::atomic<std::uint64_t> stale_{0};
     std::size_t unanswered_ = 0;
     bool posted_ = false;
     bool abandoning_ = false;  // the stop: no result is held any more

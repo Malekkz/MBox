@@ -17,6 +17,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <bit>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -26,6 +30,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -123,7 +128,8 @@ protected:
     void add_version(scada::confstore::VersionNumber number,
                      std::string_view config_id, const std::string& hash,
                      std::string_view yaml,
-                     const std::vector<std::string>& sources = {}) {
+                     const std::vector<std::string>& sources = {},
+                     const std::string& change_limit = "5s") {
         const fs::path dir =
             store_ / "versions" / scada::confstore::version_name(number);
         fs::create_directories(dir / "expanded");
@@ -156,7 +162,7 @@ protected:
             authority.at.line = 1;
             authority.at.column = 1;
         }
-        file->process_settings.generation_change_limit = "5s";
+        file->process_settings.generation_change_limit = change_limit;
         file->process_settings.control_attach_grace = "60s";
         ASSERT_TRUE(scada::conf::resolve_process_settings(
             file->process_settings, file->process));
@@ -189,8 +195,9 @@ protected:
 
     // The simulator, then scada-drv-test --store at its port with `extra`;
     // false if either did not start.
-    bool launch(std::vector<std::string> extra = {}) {
-        std::optional<ChildProcess> sim = sim_with_value();
+    bool launch(std::vector<std::string> extra = {},
+                const std::vector<std::string>& sim_extra = {}) {
+        std::optional<ChildProcess> sim = sim_with_value(sim_extra);
         if (!sim.has_value()) {
             return false;
         }
@@ -228,9 +235,13 @@ protected:
         return *driver_;
     }
 
-    static std::optional<ChildProcess> sim_with_value() {
-        return start_sim({"--map", "1", "3", "0", "3", "--set", "1", "3", "1",
-                          std::to_string(SIM_VALUE)});
+    static std::optional<ChildProcess> sim_with_value(
+        const std::vector<std::string>& extra = {}) {
+        std::vector<std::string> args{
+            "--map", "1", "3", "0", "3",
+            "--set", "1", "3", "1", std::to_string(SIM_VALUE)};
+        args.insert(args.end(), extra.begin(), extra.end());
+        return start_sim(args);
     }
 
     [[nodiscard]] const fs::path& store() const { return store_; }
@@ -661,6 +672,36 @@ TEST_F(StoreStart, AnActiveOfAnotherHashIsState3) {
     EXPECT_TRUE(end_with(driver(), SIGTERM).has_value());
 }
 
+// The lead's ruling on slice 9, Q6 (D-213): a load that fails in a way
+// that passes is UNREADABLE: `config_state` 2 with its record while it is
+// retried after the back-off, never a refusal that waits for a change; the
+// next load runs. Held at its second load, the driver shows state 2.
+TEST_F(StoreStart, AnUnreadableLoadIsRetriedAndThenRuns) {
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    const HoldFifo hold(temp_dir() / "hold");
+    ASSERT_TRUE(
+        launch({"--unreadable-loads", "1", "--hold-load", hold.path()}));
+    ASSERT_TRUE(hold.release());
+    ASSERT_TRUE(logs(driver(), R"(CASE="unreadable")"));
+    EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="driver-config-refused")"));
+    // The retry's load is held: the state of the failure is what is read.
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_state"),
+        [](const scada_value& value) { return value.value == REFUSED; }));
+    ASSERT_TRUE(hold.release());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_state"),
+        [](const scada_value& value) { return value.value == APPLIED; }));
+    EXPECT_EQ(read(handle("sys.proc.drv-test.config_id")).value, ID_A_TAG);
+    EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="driver-load-retrying")"));
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-waiting-change")"));
+    EXPECT_TRUE(stops_cleanly());
+}
+
 // A setpoint `out1` on d1's point `level`, whose `on_shutdown` is `safe`:
 // R-22 holds it (DI 8.13, interim).
 std::string r22_yaml() {
@@ -746,6 +787,554 @@ TEST_F(StoreStart, ACommandToAnR22OutputRightAfterTheStartIsRefused) {
     EXPECT_EQ(count_of(sim().out(), "write "), 0U);
     EXPECT_TRUE(end_with(driver(), SIGTERM).has_value());
     EXPECT_EQ(count_of(sim().out(), "write "), 0U);
+}
+
+// The generation change at run time (driver interface contract 9.2;
+// conformance test 30; the lead's rulings on slice 9; D-213). Each
+// generation's tag set adds a tag, so that its `config_hash` differs and
+// scada-tagd builds a new generation; its version is written and made
+// `active` before scada-tagd starts again, as an apply does (CS 13.5, G1
+// to G4). Review by a person: command handling, restart behaviour.
+
+constexpr std::int32_t NOT_STARTED = 60 << 16;
+constexpr std::int32_t NOT_SELECTED = 13 << 16;
+constexpr std::int64_t DEVICE_RUNNING = 3;
+// The value of the SELECT and OPERATE of the selection test.
+constexpr std::uint64_t SELECTED_VALUE = 42;
+// The values of the requests in flight, taken and not started, and queued.
+constexpr std::uint64_t IN_FLIGHT_VALUE = 50;
+constexpr std::uint64_t NOT_STARTED_VALUE = 51;
+constexpr std::uint64_t QUEUED_VALUE = 52;
+// The late test's generation_change_limit, in ms and as CS writes it.
+constexpr std::int64_t LATE_LIMIT_MS = 1'000;
+// Long enough for any request to outlive the test's waits.
+constexpr milliseconds LONG_LIFETIME{60'000};
+// How long a test looks for a result that must not come.
+constexpr milliseconds NONE_WITHIN{500};
+
+// d1's points `p` and `level`, the target of the setpoint `out1`; its
+// fail-safe holds at every rule, so that R-22 lets its commands through,
+// and its safe write is 0. `extra` goes into the output's entry.
+std::string output_yaml(std::string_view extra = "") {
+    constexpr std::string_view POINTS =
+        "          - { name: p, address: { table: holding, register: 1, "
+        "type: uint16 } }\n"
+        "          - { name: level, access: rw, storage: volatile, address: "
+        "{ table: holding, register: 2, type: uint16 } }\n";
+    return one_device(POINTS) +
+           "outputs:\n"
+           "  - { name: out1, area: a, safe_state: { value: 0 }, kind: "
+           "setpoint, target: d1.level, no_feedback: true" +
+           std::string(extra) + " }\n";
+}
+
+// The result came with `status` and `error`.
+::testing::AssertionResult is(const std::optional<scada_write_result>& result,
+                              std::uint8_t status, std::int32_t error) {
+    if (!result.has_value()) {
+        return ::testing::AssertionFailure() << "no result";
+    }
+    if (result->status != status || result->protocol_error != error) {
+        return ::testing::AssertionFailure()
+               << "status " << int{result->status} << ", protocol_error "
+               << result->protocol_error;
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// The threads of process `pid`.
+std::size_t threads_of(int pid) {
+    std::size_t count = 0;
+    std::error_code error;
+    for (fs::directory_iterator entry(
+             fs::path("/proc") / std::to_string(pid) / "task", error);
+         !error && entry != fs::directory_iterator(); entry.increment(error)) {
+        ++count;
+    }
+    return count;
+}
+
+// The values of the field `key` in the records of `err` that hold
+// `message_id`, in order; a record without it is left out.
+std::vector<std::int64_t> fields_of(const std::string& err,
+                                    std::string_view message_id,
+                                    std::string_view key) {
+    std::vector<std::int64_t> values;
+    const std::string prefix = std::string(key) + "=\"";
+    for (std::size_t record = err.find(message_id); record != std::string::npos;
+         record = err.find(message_id, record + message_id.size())) {
+        const std::size_t start = err.rfind('\n', record);
+        const std::size_t begin = start == std::string::npos ? 0 : start + 1;
+        const std::size_t end = err.find('\n', record);
+        const std::string line = err.substr(
+            begin, end == std::string::npos ? std::string::npos : end - begin);
+        const std::size_t place = line.find(prefix);
+        if (place != std::string::npos) {
+            values.push_back(std::stoll(line.substr(place + prefix.size())));
+        }
+    }
+    return values;
+}
+
+class GenerationChange : public StoreStart {
+protected:
+    // The tags of generation `number`: d1.p and d1.level, then one more
+    // per generation after the first.
+    static std::vector<ChannelTags> tags_of(std::size_t number) {
+        ChannelTags channel{.name = "c1", .tags = {"d1.p", "d1.level"}};
+        for (std::size_t more = 1; more < number; ++more) {
+            channel.tags.push_back("d1.extra" + std::to_string(more));
+        }
+        return {channel};
+    }
+
+    // Generation `number`: its tag set, its version with `yaml` made
+    // `active`, then scada-tagd started again on it.
+    void change_to(std::size_t number, const std::string& yaml,
+                   const std::vector<std::string>& sources = {},
+                   const std::string& limit = "5s") {
+        prepare_tag_set(tags_of(number));
+        add_version(number, number == 2 ? ID_B : id_of(number),
+                    generation_hash(), yaml, sources, limit);
+        set_active(number);
+        restart_tagd();
+    }
+
+    // A `config_id` for versions past the second.
+    static std::string id_of(std::size_t number) {
+        constexpr std::size_t ID_DIGITS = 64;
+        constexpr std::size_t DECIMAL = 10;
+        // Not a braced list: that would be a string of two characters.
+        std::string config_id(ID_DIGITS,
+                              static_cast<char>('0' + (number % DECIMAL)));
+        return config_id;
+    }
+
+    // A requester of source `cmd` attached to the current generation,
+    // `out1.mode` MANUAL; null, with a failure, if it cannot be had.
+    std::unique_ptr<Requester> attach_requester() {
+        std::unique_ptr<Requester> requester =
+            Requester::attach(base().string(), {"cmd"});
+        if (requester == nullptr ||
+            !requester->write_int("out1.mode", MANUAL)) {
+            ADD_FAILURE() << "no requester";
+            return nullptr;
+        }
+        return requester;
+    }
+
+    // Generation 1 with `yaml` from the store, the requester attached
+    // before the driver, the driver started with `extra` and the simulator
+    // with `sim_extra`; once d1 runs, the requester. Null on a failure.
+    std::unique_ptr<Requester> run_first(
+        const std::string& yaml, const std::vector<std::string>& extra = {},
+        const std::vector<std::string>& sim_extra = {},
+        const std::string& limit = "5s") {
+        with_requester({.sources = {"cmd"}, .tags = {{"out1.mode", "int64"}}});
+        start_tagd(tags_of(1));
+        add_version(1, ID_A, generation_hash(), yaml, {"cmd"}, limit);
+        set_active(1);
+        std::unique_ptr<Requester> requester = attach_requester();
+        if (requester == nullptr || !launch(extra, sim_extra) ||
+            !logs(driver(), R"(MESSAGE_ID="driver-running")")) {
+            ADD_FAILURE() << "no driver";
+            return nullptr;
+        }
+        observe();
+        if (!device_runs()) {
+            return nullptr;
+        }
+        return requester;
+    }
+
+    // d1 reads RUNNING in the observed generation (check 8 takes writes
+    // only then).
+    bool device_runs() {
+        if (!eventually(handle("sys.dev.d1.state"),
+                        [](const scada_value& value) {
+                            return std::bit_cast<std::int64_t>(value.value) ==
+                                   DEVICE_RUNNING;
+                        })) {
+            ADD_FAILURE() << "d1 did not run: " << driver().err();
+            return false;
+        }
+        return true;
+    }
+
+    // The driver has logged `line` `times` times.
+    ::testing::AssertionResult logs_times(std::string_view line,
+                                          std::size_t times) {
+        if (driver().wait_for_error(
+                [&](std::string_view err) {
+                    return count_of(err, line) >= times;
+                },
+                WAIT_LIMIT)) {
+            return ::testing::AssertionSuccess();
+        }
+        return ::testing::AssertionFailure() << "fewer than " << times << " "
+                                             << line << ": " << driver().err();
+    }
+
+    // The `write` lines of the simulator: the writes that reached d1.
+    std::size_t writes() { return count_of(sim().out(), "write "); }
+
+    // The new generation's `config_id` is that of version `number`, with
+    // `config_state` `state`.
+    ::testing::AssertionResult reports(std::uint64_t id_tag,
+                                       std::uint64_t state) {
+        if (!eventually(handle("sys.proc.drv-test.config_state"),
+                        [state](const scada_value& value) {
+                            return value.value == state;
+                        })) {
+            return ::testing::AssertionFailure() << "no config_state " << state;
+        }
+        const std::uint64_t config_id =
+            read(handle("sys.proc.drv-test.config_id")).value;
+        if (config_id != id_tag) {
+            return ::testing::AssertionFailure() << "config_id " << config_id;
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // One write in flight (its answer held by the simulator), one taken
+    // and not started behind it, then the takes stopped by `gate` and one
+    // request queued.
+    ::testing::AssertionResult three_requests(Requester& requester,
+                                              const fs::path& gate) {
+        const std::uint32_t target = requester.handle("d1.level");
+        if (requester.post(0, direct(target, IN_FLIGHT_VALUE), LONG_LIFETIME) !=
+                SCADA_OK ||
+            !prints(sim(), "held 1")) {
+            return ::testing::AssertionFailure() << "no write in flight";
+        }
+        // The request after the second, refused at once (d1.p is no
+        // output's target), says the second was taken.
+        if (requester.post(0, direct(target, NOT_STARTED_VALUE),
+                           LONG_LIFETIME) != SCADA_OK ||
+            requester.post(0, direct(requester.handle("d1.p"), 1),
+                           LONG_LIFETIME) != SCADA_OK) {
+            return ::testing::AssertionFailure() << "not posted";
+        }
+        const scada_write_result refused =
+            requester.result(0).value_or(scada_write_result{});
+        if (refused.status != SCADA_RESULT_REJECTED) {
+            return ::testing::AssertionFailure() << "no refusal";
+        }
+        std::ofstream(gate).put('\n');
+        if (requester.post(0, direct(target, QUEUED_VALUE), LONG_LIFETIME) !=
+            SCADA_OK) {
+            return ::testing::AssertionFailure() << "the third not posted";
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // The next two results are ABORTED: one the worker's NOT_STARTED, the
+    // other the library's.
+    static ::testing::AssertionResult two_aborted(Requester& requester) {
+        const std::optional<scada_write_result> first = requester.result(0);
+        const std::optional<scada_write_result> second = requester.result(0);
+        if (!first.has_value() || !second.has_value()) {
+            return ::testing::AssertionFailure() << "fewer than two results";
+        }
+        if (first->status != SCADA_RESULT_ABORTED ||
+            second->status != SCADA_RESULT_ABORTED ||
+            (first->protocol_error == NOT_STARTED) ==
+                (second->protocol_error == NOT_STARTED)) {
+            return ::testing::AssertionFailure()
+                   << "status " << int{first->status} << " and "
+                   << int{second->status} << ", protocol_error "
+                   << first->protocol_error << " and "
+                   << second->protocol_error;
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // A requester attached to the new generation has no result.
+    ::testing::AssertionResult nothing_answered_anew() {
+        const std::unique_ptr<Requester> again = attach_requester();
+        if (again == nullptr) {
+            return ::testing::AssertionFailure() << "no requester";
+        }
+        if (again->result(0, NONE_WITHIN).has_value()) {
+            return ::testing::AssertionFailure() << "a result in the new "
+                                                    "generation";
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // The SELECT of SELECTED_VALUE on d1.level answered OK: its id.
+    static std::optional<std::uint64_t> selected(Requester& requester) {
+        scada_write_request select =
+            direct(requester.handle("d1.level"), SELECTED_VALUE);
+        select.operation = SCADA_OP_SELECT;
+        if (requester.post(0, select, LONG_LIFETIME) != SCADA_OK) {
+            return std::nullopt;
+        }
+        const std::optional<scada_write_result> result = requester.result(0);
+        if (!result.has_value() || !is(result, SCADA_RESULT_OK, 0)) {
+            return std::nullopt;
+        }
+        return result->request_id;
+    }
+
+    // The OPERATE naming `selection` is refused NOT_SELECTED. The new
+    // generation's tags of the requester are seen within about a second
+    // (TD 8.4); until then another check may refuse it first. It is never
+    // executed.
+    static ::testing::AssertionResult not_selected(Requester& again,
+                                                   std::uint64_t selection) {
+        scada_write_request named =
+            direct(again.handle("d1.level"), SELECTED_VALUE);
+        named.operation = SCADA_OP_OPERATE;
+        named.select_request_id = selection;
+        const auto until = SteadyClock::now() + WAIT_LIMIT;
+        while (SteadyClock::now() < until) {
+            const scada_write_result answer =
+                post_and_answer(again, named).value_or(scada_write_result{});
+            if (answer.status != SCADA_RESULT_REJECTED) {
+                return ::testing::AssertionFailure()
+                       << "status " << int{answer.status};
+            }
+            if (answer.protocol_error == NOT_SELECTED) {
+                return ::testing::AssertionSuccess();
+            }
+        }
+        return ::testing::AssertionFailure() << "never NOT_SELECTED";
+    }
+
+    // While the write is held: the order not started and the queued request
+    // answered ABORTED, one write only; then the write's answer, OK, before
+    // the detach, and nothing more in the old generation.
+    ::testing::AssertionResult answered_across(Requester& requester) {
+        if (!logs(driver(), R"(MESSAGE_ID="driver-generation-retiring")")) {
+            return ::testing::AssertionFailure() << "no change";
+        }
+        if (const ::testing::AssertionResult aborted = two_aborted(requester);
+            !aborted) {
+            return aborted;
+        }
+        if (writes() != 1U || !sim().send_signal(SIGUSR1)) {
+            return ::testing::AssertionFailure() << sim().out();
+        }
+        if (const ::testing::AssertionResult done =
+                is(requester.result(0), SCADA_RESULT_OK, 0);
+            !done) {
+            return done;
+        }
+        if (!logs(driver(), R"(MESSAGE_ID="driver-generation-changed")")) {
+            return ::testing::AssertionFailure() << "the change did not end";
+        }
+        if (requester.result(0, NONE_WITHIN).has_value()) {
+            return ::testing::AssertionFailure() << "a result after the "
+                                                    "detach";
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // The late test's records: one RETIRING, one late WARNING naming out1,
+    // and DURATION_MS from the first RETIRING, past the limit.
+    ::testing::AssertionResult late_once() {
+        const std::string& err = driver().err();
+        const std::vector<std::int64_t> took =
+            fields_of(err, "driver-generation-changed", "DURATION_MS");
+        if (count_of(err, "driver-generation-retiring") != 1U ||
+            count_of(err, "driver-generation-change-late\"") != 1U ||
+            !has(err, R"(OUTPUT="out1")") || took.size() != 1U ||
+            took.front() < LATE_LIMIT_MS) {
+            return ::testing::AssertionFailure() << err;
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // The new generation runs version 2, with no stale outcome counted.
+    ::testing::AssertionResult runs_anew() {
+        observe();
+        if (const ::testing::AssertionResult applied =
+                reports(ID_B_TAG, APPLIED);
+            !applied) {
+            return applied;
+        }
+        const std::uint64_t stale =
+            read(handle("sys.proc.drv-test.stale_outcomes")).value;
+        if (stale != 0) {
+            return ::testing::AssertionFailure() << stale << " stale outcomes";
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // `changes` records of `driver-generation-changed`, each with the same
+    // LOG_QUEUES, above 0.
+    ::testing::AssertionResult queues_flat(std::size_t changes) {
+        const std::vector<std::int64_t> queues = fields_of(
+            driver().err(), "driver-generation-changed", "LOG_QUEUES");
+        if (queues.size() != changes || queues.front() <= 0 ||
+            static_cast<std::size_t>(std::count(queues.begin(), queues.end(),
+                                                queues.front())) != changes) {
+            return ::testing::AssertionFailure() << driver().err();
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // The change to generation `number` ends, with the command thread
+    // running again and the driver's threads `threads`.
+    ::testing::AssertionResult changes_keeping(std::size_t number,
+                                               std::size_t threads) {
+        change_to(number, output_yaml(), {"cmd"});
+        if (!logs_times(R"(MESSAGE_ID="driver-generation-changed")",
+                        number - 1) ||
+            !logs_times(R"(MESSAGE_ID="driver-commands-running")", number)) {
+            return ::testing::AssertionFailure() << driver().err();
+        }
+        const std::size_t now = threads_of(driver().pid());
+        if (now != threads) {
+            return ::testing::AssertionFailure()
+                   << now << " threads, not " << threads;
+        }
+        return ::testing::AssertionSuccess();
+    }
+};
+
+// Conformance test 30, the requests: one in flight, one taken and not
+// started, one still queued when the generation retires. The queued one
+// is answered ABORTED by the library, the one not started ABORTED
+// NOT_STARTED, the write in flight executed once and answered OK before
+// the detach; nothing is answered in the new generation, and nothing more
+// reaches the device.
+TEST_F(GenerationChange, EachRequestIsAnsweredOnceAndNoneIsActedOnAfterIt) {
+    const fs::path gate = temp_dir() / "gate";
+    const std::unique_ptr<Requester> requester = run_first(
+        output_yaml(), {"--gate-takes", gate.string()}, {"--hold-writes", "1"});
+    if (requester == nullptr) {
+        FAIL() << "no requester or driver";
+    }
+    ASSERT_TRUE(three_requests(*requester, gate));
+    change_to(2, output_yaml(), {"cmd"});
+    ASSERT_TRUE(answered_across(*requester));
+    fs::remove(gate);
+    EXPECT_TRUE(nothing_answered_anew());
+    EXPECT_TRUE(runs_anew());
+    EXPECT_TRUE(stops_cleanly());
+    EXPECT_EQ(writes(), 1U) << sim().out();
+}
+
+// Conformance test 30, the selection: a SELECT of the old generation
+// cannot be operated in the new one, where request ids start again and
+// the old id names the new generation's first request.
+TEST_F(GenerationChange, ASelectionOfTheOldGenerationCannotBeOperated) {
+    const std::unique_ptr<Requester> requester =
+        run_first(output_yaml(", sbo: true"));
+    if (requester == nullptr) {
+        FAIL() << "no requester or driver";
+    }
+    const std::optional<std::uint64_t> selection = selected(*requester);
+    if (!selection.has_value()) {
+        FAIL() << "no selection";
+    }
+    change_to(2, output_yaml(", sbo: true"), {"cmd"});
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-generation-changed")"));
+    const std::unique_ptr<Requester> again = attach_requester();
+    if (again == nullptr) {
+        FAIL() << "no requester in the new generation";
+    }
+    observe();
+    ASSERT_TRUE(device_runs());
+    EXPECT_TRUE(not_selected(*again, *selection));
+    EXPECT_TRUE(stops_cleanly());
+    EXPECT_EQ(writes(), 0U) << sim().out();
+}
+
+// Conformance test 30, the tags: after the reattach every owned tag is
+// BAD with NOT_INIT, never the old generation's GOOD value, until the
+// first poll of the new configuration; the load is held to look.
+TEST_F(GenerationChange, EveryTagIsNotInitAfterTheReattachUntilItsFirstPoll) {
+    const HoldFifo hold(temp_dir() / "hold");
+    start_tagd(tags_of(1));
+    add_version(1, ID_A, generation_hash(), output_yaml());
+    set_active(1);
+    ASSERT_TRUE(launch({"--hold-load", hold.path()}));
+    ASSERT_TRUE(hold.release());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    observe();
+    ASSERT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
+        return good_with(value, SIM_VALUE);
+    }));
+    change_to(2, output_yaml());
+    ASSERT_TRUE(logs_times(R"(MESSAGE_ID="driver-loading")", 2));
+    observe();
+    EXPECT_TRUE(eventually(handle("d1.p"), not_init));
+    EXPECT_TRUE(not_init(read(handle("d1.level"))));
+    ASSERT_TRUE(hold.release());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-generation-changed")"));
+    EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
+        return good_with(value, SIM_VALUE);
+    }));
+    EXPECT_TRUE(reports(ID_B_TAG, APPLIED));
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// A new generation whose configuration the compile refuses: `config_state`
+// 2 with its `config_id`, the driver attached and waiting for a change,
+// nothing written to the device.
+TEST_F(GenerationChange, ARefusedNewGenerationIsReportedAndNothingRuns) {
+    start_tagd(tags_of(1));
+    add_version(1, ID_A, generation_hash(), output_yaml());
+    set_active(1);
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    change_to(2, one_device("          - { name: p, address: { table: holding, "
+                            "register: 1, bit: 16 } }\n"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-config-refused")"));
+    observe();
+    EXPECT_TRUE(reports(ID_B_TAG, REFUSED));
+    EXPECT_FALSE(
+        has(driver().err(), R"(MESSAGE_ID="driver-generation-changed")"));
+    EXPECT_TRUE(stops_cleanly());
+    EXPECT_EQ(writes(), 0U);
+}
+
+// The lead's ruling on slice 9: a generation that retires again during a
+// change keeps the time of the first RETIRING; past the limit (1 s here)
+// the late change is logged once at WARNING, naming the hold output left
+// held (Q2); the change's duration counts from the first RETIRING.
+TEST_F(GenerationChange, ARetirementDuringTheChangeKeepsItsStartAndIsLate) {
+    const HoldFifo hold(temp_dir() / "hold");
+    start_tagd(tags_of(1));
+    add_version(1, ID_A, generation_hash(), output_yaml(), {}, "1s");
+    set_active(1);
+    ASSERT_TRUE(launch({"--hold-load", hold.path()}));
+    ASSERT_TRUE(hold.release());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    EXPECT_TRUE(
+        has(driver().err(), R"(MESSAGE_ID="driver-late-change-not-acted")"));
+    change_to(2, output_yaml());
+    ASSERT_TRUE(logs_times(R"(MESSAGE_ID="driver-loading")", 2));
+    change_to(3, output_yaml());
+    ASSERT_TRUE(logs_times(R"(MESSAGE_ID="driver-reattach")", 2));
+    ASSERT_TRUE(
+        logs(driver(), R"(MESSAGE_ID="driver-generation-change-late")"));
+    // The held load of version 2 is dropped; that of version 3 runs.
+    ASSERT_TRUE(hold.release() &&
+                logs(driver(), R"(MESSAGE_ID="driver-load-dropped")"));
+    ASSERT_TRUE(hold.release() &&
+                logs(driver(), R"(MESSAGE_ID="driver-generation-changed")"));
+    EXPECT_TRUE(late_once());
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// The leftovers of the lead's ruling: five changes, and the driver's
+// threads are as many after each as after the first; the command thread's
+// log queue, like the workers', is made once (D-213).
+TEST_F(GenerationChange, FiveChangesKeepTheThreadsAndTheLogQueues) {
+    constexpr std::size_t LAST_GENERATION = 6;
+    const std::unique_ptr<Requester> requester = run_first(output_yaml());
+    ASSERT_NE(requester, nullptr);
+    const std::size_t threads = threads_of(driver().pid());
+    ASSERT_GT(threads, 0U);
+    for (std::size_t number = 2; number <= LAST_GENERATION; ++number) {
+        ASSERT_TRUE(changes_keeping(number, threads)) << "change " << number;
+    }
+    EXPECT_TRUE(queues_flat(LAST_GENERATION - 1));
+    EXPECT_TRUE(stops_cleanly());
 }
 
 }  // namespace

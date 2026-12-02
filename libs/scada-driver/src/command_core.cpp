@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -78,6 +79,15 @@ std::size_t total_capacity(std::span<OrderLink* const> links) noexcept {
 }
 
 }  // namespace
+
+std::optional<std::uint32_t> order_generation(
+    std::uint64_t generation) noexcept {
+    if (generation == 0 ||
+        generation > std::numeric_limits<std::uint32_t>::max()) {
+        return std::nullopt;
+    }
+    return static_cast<std::uint32_t>(generation);
+}
 
 bool reference_holds(const RateReference& reference, std::uint64_t epoch,
                      const TagReading& mode, const TagReading& target,
@@ -261,6 +271,15 @@ CommandCore::Resolved CommandCore::resolve(const TargetRef& target,
     return found;
 }
 
+void CommandCore::abort_retiring(std::size_t source,
+                                 const scada_write_request& request,
+                                 std::int64_t wall_ns) noexcept {
+    answer(
+        source, request.request_id, request.expiry_mono_ns,
+        Answer{.status = SCADA_RESULT_ABORTED, .reason = Reason::NOT_STARTED},
+        wall_ns);
+}
+
 void CommandCore::take(std::size_t source, const scada_write_request& request,
                        std::int64_t now_ns, std::int64_t wall_ns) noexcept {
     now_ns_ = now_ns;
@@ -352,7 +371,7 @@ bool CommandCore::dispatch(std::size_t source,
     Order order{.request = request,
                 .ticket = ticket,
                 .epoch = epoch,
-                .generation = 0,
+                .generation = generation_,
                 .slot = slot,
                 .device = target.device,
                 .point = target.point,
@@ -394,6 +413,13 @@ void CommandCore::collect(std::int64_t now_ns, std::int64_t wall_ns) noexcept {
 
 void CommandCore::end(const Outcome& outcome, std::int64_t now_ns,
                       std::int64_t wall_ns) noexcept {
+    if (outcome.generation != generation_) {
+        // Of an older generation: its ids restart at 0 and could name a
+        // request of this one. Dropped and counted, never answered (DI
+        // 9.2 step 7; D-213).
+        stale_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     if (outcome.slot >= slots_.size()) {
         return;  // no slot of ours: a broken worker; nothing to answer
     }

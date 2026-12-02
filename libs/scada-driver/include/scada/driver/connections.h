@@ -125,6 +125,8 @@ private:
     Fd fd_;
     ConnectError error_ = ConnectError::NONE;
     int errno_ = 0;
+    // SO_LINGER 0 s is on (a write's span): every close is a reset.
+    bool resets_ = false;
 };
 
 // The character format of a serial port (CS A.1: `baud`, `parity`,

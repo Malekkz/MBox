@@ -192,6 +192,12 @@ bool ProcessTags::answers_dropped(std::uint64_t count) noexcept {
     return write_slot(write_, ctx_, dropped, count, false, refused_);
 }
 
+bool ProcessTags::stale_outcomes(std::uint64_t count) noexcept {
+    SystemSlot& stale = element(
+        slots_, static_cast<std::size_t>(ProcessSignal::STALE_OUTCOMES));
+    return write_slot(write_, ctx_, stale, count, false, refused_);
+}
+
 bool ProcessTags::stopped() noexcept {
     SystemSlot& state =
         element(slots_, static_cast<std::size_t>(ProcessSignal::CONFIG_STATE));

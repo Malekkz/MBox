@@ -282,6 +282,11 @@ public:
     // Number of records the sink refused, since creation. Lock-free.
     [[nodiscard]] std::uint64_t sink_failures() const noexcept;
 
+    // Number of LogQueues `make_queue` made, since creation: a Logger keeps
+    // every one, so a caller that makes them again and again grows it.
+    // Lock-free.
+    [[nodiscard]] std::uint64_t queues_made() const noexcept;
+
 private:
     class Impl;
     explicit Logger(std::unique_ptr<Impl> impl) noexcept;

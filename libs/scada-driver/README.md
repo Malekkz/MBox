@@ -68,13 +68,32 @@ the version store (D-207, amending D-142):
   and the command thread start, the start log follows, then
   `driver-running`. An output its protocol cannot write is a refused load. A refused load: `config_state` 2, the refused records,
   the tags left NOT_INIT, and `active` read again every 5 s.
+- A load that fails in a way that passes (an I/O error, no memory or
+  descriptor, a file that changed while read, a zone file not readable
+  now) is retried with the back-off, `config_state` 2 meanwhile; EACCES is
+  a damaged version ("permissions"), and a missing file is tried once more
+  before it is (D-213).
 - Running, `active` is read every 5 s: a version of another hash sets
   `config_state` 3.
+- When the generation retires, the driver changes generation (DI 9.2,
+  D-213): what is queued is answered ABORTED by the library, what was
+  taken and not started ABORTED NOT_STARTED, a write in flight completes
+  and is answered before the detach, selections end; the workers stop
+  within the stop budget, every connection is closed in order (a FIN) and
+  the driver attaches to the new generation at once and loads it, the old
+  configuration freed first (reused when the version is the same). Every
+  order carries its generation's number; an outcome of another is counted
+  in `stale_outcomes`, never answered. `driver-generation-changed` gives
+  DURATION_MS, from the RETIRING to `config_state` 1. Past
+  `generation_change_limit` the late change is logged at WARNING with the
+  hold outputs left held: the safe write past the limit (G6) comes with
+  phase 5.
 
 `scada-drv-test --store DIR --endpoint CHANNEL tcp HOST PORT ...` starts
 the test protocol's driver this way.
 
-Not yet here: the generation change and reload.
+Not yet here: reload (12), connections kept across a generation change,
+and the safe write past the change limit.
 `docs/decisions.md` D-130 to D-148 record the choices the contracts left
 open.
 
@@ -522,8 +541,9 @@ budget (a read in flight is given up; a write sent, and the rest of its
 list, completes): 2 s plus, per channel, the longest write list of each
 unit summed, each list's whole wait, logged as
 `STOP_BUDGET_MS` in `driver-running` (D-181). It ends with 4 on a stall (2.6)
-or a worker that did not stop within the budget, 1 when it cannot start or
-the generation retires (the reason on standard error), 2 on a bad command
+or a worker that did not stop within the budget, 1 when it cannot start or,
+started with `--config`, the generation retires (the reason on standard
+error; with `--store` it changes generation, D-213), 2 on a bad command
 line, 3 when a protocol call ran on the wrong thread. SIGHUP is ignored
 until reload; every other signal has its default.
 

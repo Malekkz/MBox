@@ -177,10 +177,11 @@ Status CommandThread::start() noexcept {
     return {};
 }
 
-bool CommandThread::begin_stop() noexcept {
+bool CommandThread::begin_drain(bool retiring) noexcept {
     if (!thread_.joinable()) {
         return true;
     }
+    retiring_.store(retiring, std::memory_order_release);
     draining_.store(true, std::memory_order_release);
     if (stop_fd_.valid()) {
         raise(stop_fd_.get());
@@ -236,13 +237,17 @@ void CommandThread::run() noexcept {
             // they come, until `stop`.
             taking = false;
             clear(stop_fd_.get());
+            if (retiring_.load(std::memory_order_acquire)) {
+                abort_queued();
+                core_.clear_selections(clock_->monotonic_ns());
+            }
             core_.stop_taking(clock_->monotonic_ns(), clock_->realtime_ns());
             held_.store(core_.in_flight() + core_.held(),
                         std::memory_order_release);
             (void)scada_tag_notify(ctx_);
             raise(drained_fd_.get());
         }
-        if (taking) {
+        if (taking && (!take_gate_ || take_gate_())) {
             take_requests();
         }
         finish_wake();
@@ -255,6 +260,33 @@ void CommandThread::run() noexcept {
     }
     (void)scada_tag_notify(ctx_);
     raise(drained_fd_.get());
+}
+
+namespace {
+// The records read from one queue at a generation change, at most: far
+// more than a queue holds, so that a broken queue cannot hold the drain.
+constexpr std::size_t ABORT_READS_MAX = std::size_t{1} << 20U;
+}  // namespace
+
+void CommandThread::abort_queued() noexcept {
+    scada_write_request request{};
+    for (std::size_t source = 0; source < requests_.size(); ++source) {
+        // RETIRING once the library has answered ABORTED what was queued
+        // (TD 9.5); a request handed over before that is answered here,
+        // never dispatched. Bounded by the queue's records, and by the
+        // retirement the main thread already saw.
+        for (std::size_t read = 0; read < ABORT_READS_MAX; ++read) {
+            const int code = scada_queue_next(requests_[source], &request,
+                                              sizeof(request), 0);
+            if (code == SCADA_E_LAYOUT) {
+                continue;
+            }
+            if (code != SCADA_OK) {
+                break;
+            }
+            core_.abort_retiring(source, request, clock_->realtime_ns());
+        }
+    }
 }
 
 void CommandThread::take_requests() noexcept {

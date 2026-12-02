@@ -17,6 +17,7 @@
 #include "scada/confstore/store.h"
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/zone_table.h"
 #include "scada/test/temp_directory.h"
 #include "test_protocol.h"
 #include "tzif_builder.h"
@@ -24,6 +25,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -37,6 +39,9 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include <sys/resource.h>
+#include <unistd.h>
 
 namespace scada::driver {
 namespace {
@@ -477,6 +482,122 @@ TEST_F(LoadStore, AZoneIsReadFromTheDirectoryAndDigested) {
     EXPECT_EQ(zones.digest(), hex);
 }
 
+// The lead's ruling on slice 9, Q6 (D-213): a version whose file is not
+// found is tried once more, since retention may have removed the version
+// chosen; a file there by the second try loads.
+TEST_F(LoadStore, AFileMissingAtTheFirstTryIsTriedOnceMore) {
+    // Version 1, older than `active`, is listed and opened through the
+    // store's steps, where the test's hook runs.
+    add_version(1, ID_A, HASH_1, std::nullopt);
+    add_version(2, ID_B, HASH_2,
+                expanded_text(test::one_device(ONE_POINT), ID_B, HASH_2));
+    set_active(2);
+    confstore::Store opened = store();
+    int opens = 0;
+    const fs::path file = root() / "versions" / confstore::version_name(1) /
+                          confstore::expanded_file_path(PROCESS);
+    opened.set_step_hook_for_test([&](confstore::Store::ReadStep step,
+                                      VersionNumber number) {
+        if (step != confstore::Store::ReadStep::BEFORE_OPEN || number != 1) {
+            return;
+        }
+        if (++opens == 2) {
+            write_text(
+                file, expanded_text(test::one_device(ONE_POINT), ID_A, HASH_1));
+        }
+    });
+    const test::TestProtocol protocol;
+    const DirectoryZones zones(root().string());
+    const Loaded loaded =
+        load_generation(opened, PROCESS, HASH_1, protocol, zones);
+    EXPECT_EQ(opens, 2);
+    EXPECT_EQ(loaded.outcome, LoadOutcome::LOADED) << loaded.reason;
+}
+
+// Q6: a file not found is tried once more, then damaged.
+TEST(OpenFailure, NotFoundIsTriedOnceMoreThenDamaged) {
+    const OpenFailure missing = open_failure(ENOENT, "expanded/p.json");
+    EXPECT_EQ(missing.outcome, LoadOutcome::DAMAGED);
+    EXPECT_TRUE(missing.retry_once);
+}
+
+// Q6: a file the driver may not read is damaged, and says "permissions".
+TEST(OpenFailure, PermissionsAreDamaged) {
+    const OpenFailure denied = open_failure(EACCES, "expanded/p.json");
+    EXPECT_EQ(denied.outcome, LoadOutcome::DAMAGED);
+    EXPECT_FALSE(denied.retry_once);
+    EXPECT_TRUE(denied.reason.starts_with("permissions")) << denied.reason;
+}
+
+// Q6: EIO, no memory and no descriptor pass: the load is retried; any
+// other errno is damage.
+TEST(OpenFailure, WhatPassesIsUnreadable) {
+    for (const int passing : {EIO, ENOMEM, EMFILE, ENFILE}) {
+        EXPECT_EQ(open_failure(passing, "expanded/p.json").outcome,
+                  LoadOutcome::UNREADABLE)
+            << passing;
+    }
+    EXPECT_FALSE(open_failure(EIO, "expanded/p.json").retry_once);
+    EXPECT_EQ(open_failure(ELOOP, "expanded/p.json").outcome,
+              LoadOutcome::DAMAGED);
+}
+
+// A zone source whose files cannot be read now.
+class UnreadableZones final : public ZoneSource {
+public:
+    [[nodiscard]] Result<ZoneTable> zone(
+        std::string_view /*name*/) const noexcept override {
+        return Status{StatusCode::UNAVAILABLE, "not readable now"};
+    }
+    [[nodiscard]] bool transient_failure() const noexcept override {
+        return true;
+    }
+};
+
+// Q6: a zone file not readable now (EIO, no memory, no descriptor) makes
+// the load UNREADABLE, retried, never a refusal of the tree (CF-641).
+TEST_F(LoadStore, AZoneNotReadableNowIsUnreadableNotRefused) {
+    add_version(1, ID_A, HASH_1,
+                expanded_text(test::one_device(ONE_POINT,
+                                               "        device_time: { zone: "
+                                               "local, tz: Test/Zone, trust: "
+                                               "synced }\n"),
+                              ID_A, HASH_1));
+    set_active(1);
+    const UnreadableZones zones;
+    const Loaded loaded = load(HASH_1, zones);
+    EXPECT_EQ(loaded.outcome, LoadOutcome::UNREADABLE) << loaded.reason;
+    EXPECT_EQ(loaded.config, nullptr);
+    EXPECT_EQ(refused_records(loaded).at(0).fields.at(1),
+              (std::pair<std::string, std::string>{"CASE", "unreadable"}));
+}
+
+// Q6: a zone file that cannot be opened for want of a descriptor
+// (EMFILE) is not readable now: the source says so, and the load that
+// asked is UNREADABLE, not refused. The descriptor limit is lowered to the
+// lowest free descriptor for the one call, then restored.
+TEST_F(LoadStore, AZoneFileWithoutADescriptorIsATransientFailure) {
+    const fs::path zones_dir = root() / "zones";
+    fs::create_directories(zones_dir / "Test");
+    write_text(zones_dir / "Test" / "Zone", "TZif");
+    const DirectoryZones zones(zones_dir.string());
+    EXPECT_FALSE(zones.transient_failure());
+    rlimit kept{};
+    ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &kept), 0);
+    const int lowest = ::dup(0);
+    ASSERT_GE(lowest, 0);
+    ASSERT_EQ(::close(lowest), 0);
+    rlimit lowered = kept;
+    lowered.rlim_cur = static_cast<rlim_t>(lowest);
+    ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &lowered), 0);
+    const Result<ZoneTable> table = zones.zone("Test/Zone");
+    ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &kept), 0);
+    ASSERT_FALSE(table.ok());
+    EXPECT_EQ(table.status().code(), StatusCode::UNAVAILABLE)
+        << table.status().message();
+    EXPECT_TRUE(zones.transient_failure());
+}
+
 TEST(DirectoryZones, NoZoneReadIsTheDigestOfNothing) {
     const DirectoryZones zones("/nowhere");
     EXPECT_EQ(
@@ -741,6 +862,68 @@ Loaded long_refusal() {
 
 // The longest names the configuration allows, and long errors, still fit
 // the Logger: what a field cannot hold the message names whole (S1).
+// G6 would send a hold output with a safe write safe at a late change;
+// phase 2 does not, and the start log says so per output (Q2; D-213).
+TEST(StartLog, AHoldOutputWithASafeWriteIsNotActedOnAtALateChange) {
+    OutputFailSafe safe = HOLDS;
+    safe.safe = OrderChoice{};
+    const std::vector<StartRecord> records = start_log(
+        config_of({output_with("o1", safe), output_with("o2", HOLDS)}), {});
+    ASSERT_EQ(records.size(), 2U);
+    EXPECT_EQ(field(records[1], "MESSAGE_ID"), "driver-late-change-not-acted");
+    EXPECT_EQ(field(records[1], "OUTPUT"), "o1");
+    EXPECT_EQ(records[1].level, LogLevel::WARNING);
+    EXPECT_NE(records[1].message.find("until phase 5"), std::string::npos);
+}
+
+// DI 8.13.1: an output the new configuration no longer has gets its old
+// on_shutdown at G3, which phase 2 logs and does not carry out (D-213).
+TEST(ChangeRecords, ARemovedOutputNamesItsOnShutdown) {
+    OutputFailSafe safe = HOLDS;
+    safe.on_shutdown = FailSafeAction::SAFE;
+    const std::vector<OutputShutdown> old = output_shutdowns(
+        config_of({output_with("kept", HOLDS), output_with("gone", safe),
+                   output_with("held", HOLDS)}));
+    ASSERT_EQ(old.size(), 3U);
+    const std::vector<StartRecord> records =
+        removed_output_records(old, config_of({output_with("kept", HOLDS)}));
+    ASSERT_EQ(records.size(), 2U);
+    EXPECT_EQ(field(records[0], "MESSAGE_ID"), "driver-output-removed");
+    EXPECT_EQ(field(records[0], "OUTPUT"), "gone");
+    EXPECT_EQ(field(records[0], "ON_SHUTDOWN"), "safe");
+    EXPECT_EQ(records[0].level, LogLevel::WARNING);
+    EXPECT_EQ(field(records[1], "OUTPUT"), "held");
+    EXPECT_EQ(records[1].level, LogLevel::NOTICE);
+}
+
+// Past the limit: one WARNING with the count, then one per hold output with
+// a safe write, capped with a summary (Q2; D-213).
+TEST(ChangeRecords, ALateChangeNamesTheHoldOutputsLeftHeld) {
+    OutputFailSafe safe = HOLDS;
+    safe.safe = OrderChoice{};
+    std::vector<CompiledOutput> outputs(MAX_OUTPUT_RECORDS + 2,
+                                        output_with("o", safe));
+    outputs.push_back(output_with("plain", HOLDS));
+    const std::vector<OutputShutdown> old =
+        output_shutdowns(config_of(std::move(outputs)));
+    const std::vector<StartRecord> records =
+        late_change_records(old, 5'000'000'000);
+    ASSERT_EQ(records.size(), 1 + MAX_OUTPUT_RECORDS + 1);
+    EXPECT_EQ(field(records[0], "MESSAGE_ID"), "driver-generation-change-late");
+    EXPECT_EQ(field(records[0], "LIMIT_MS"), "5000");
+    EXPECT_EQ(field(records[0], "OUTPUTS"),
+              std::to_string(MAX_OUTPUT_RECORDS + 2));
+    EXPECT_EQ(field(records[1], "MESSAGE_ID"),
+              "driver-generation-change-late-output");
+    EXPECT_EQ(field(records.back(), "MESSAGE_ID"),
+              "driver-generation-change-late-more");
+    EXPECT_EQ(field(records.back(), "COUNT"), "2");
+    EXPECT_TRUE(std::all_of(
+        records.begin(), records.end(), [](const StartRecord& record) {
+            return record.level == LogLevel::WARNING && fits_logger(record);
+        }));
+}
+
 TEST(StartLog, EveryRecordFitsTheLogger) {
     std::vector<StartRecord> records = longest_start_log();
     EXPECT_EQ(records.size(), 1 + ((MAX_OUTPUT_RECORDS + 1) * 2));

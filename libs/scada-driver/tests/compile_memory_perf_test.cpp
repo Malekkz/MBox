@@ -22,6 +22,7 @@
 // required"; 8a-3b).
 // A performance test, with release flags; not built under the sanitizers.
 
+#include "driver_fixture.h"
 #include "loopback.h"
 #include "scada/common/fd.h"
 #include "scada/common/result.h"
@@ -41,7 +42,10 @@
 #include "scada/driver/load.h"
 #include "scada/driver/point_rules.h"
 #include "scada/tag/scada_tag.h"
+#include "scada/tag/tag_set.h"
+#include "scada/tag/tag_set_json.h"
 #include "scada/tag/types.h"
+#include "scada/test/child_process.h"
 #include "scada/test/temp_directory.h"
 #include "sim_transport.h"
 #include "tagd_fixture.h"
@@ -50,6 +54,7 @@
 #include <gtest/gtest.h>
 
 #include <fcntl.h>
+#include <signal.h>  // NOLINT(modernize-deprecated-headers): SIGTERM is POSIX's, declared here
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -597,6 +602,11 @@ enum class Run : std::uint8_t {
     START,      // attach to the generation first, then load, compile and
                 // build the engines, as a driver's start
     TAGS,       // load and compile, then write the tag set of the file
+    // Load and compile, then write the tag set a real driver of the file
+    // needs as drv-test, its system tags too (D-213): generation 1, and
+    // generation 2 with one tag more.
+    DRIVER_TAGS,
+    DRIVER_TAGS_MORE,
 };
 
 // The process the file is of, and the owner of its one channel.
@@ -689,6 +699,103 @@ bool write_tag_set(const CompiledConfig& compiled) {
          << PROCESS << R"(", "uid": )" << uid << R"(, "heartbeat_timeout_ms": )"
          << PROCESS_HEARTBEAT_TIMEOUT_MS << R"(}], "owners": [)" << owners
          << R"(], "queues": [], "tags": [)" << tags << "]}\n";
+    return file.good();
+}
+
+// The generation change's own tag set, store and base directory, beside
+// the start's (D-213).
+std::string change_tag_set_path() {
+    return store_root() + "/change-tag-set.json";
+}
+std::string change_store() {
+    return store_root() + "/change-store";
+}
+std::string change_base_dir() {
+    return store_root() + "/change-base";
+}
+
+// Calls `owned` with the name and type of each tag of `channel`'s owner:
+// the channel's system tags, its points' and bits' tags, and its devices'
+// system tags (CS 12.5; DI 11.1).
+template <typename Owned>
+void add_channel_tags(const CompiledChannel& channel, Owned owned) {
+    namespace it = scada::test::driver_it;
+    const std::string drv = "sys.drv." + channel.name + ".";
+    for (const it::SystemTag& tag : it::CHANNEL_SYSTEM_TAGS) {
+        owned(drv + std::string(tag.signal), tag.type);
+    }
+    for (const CompiledPollGroup& group : channel.poll_groups) {
+        owned(drv + "period." + group.name, "float64");
+    }
+    for (const CompiledDevice& device : channel.devices) {
+        for (const CompiledPoint& point : device.points) {
+            if (point.rules.has_tag) {
+                owned(point_tag_name(device, point),
+                      type_name(point.rules.tag_type));
+            }
+            for (const BitRule& bit : point.rules.bits) {
+                owned(device.name + "." + bit.name, "bool");
+            }
+        }
+        const std::string dev = "sys.dev." + device.name + ".";
+        for (const it::SystemTag& tag : it::DEVICE_SYSTEM_TAGS) {
+            owned(dev + std::string(tag.signal), tag.type);
+        }
+        for (const it::SystemTag& tag : it::UNWRITTEN_DEVICE_TAGS) {
+            owned(dev + std::string(tag.signal), tag.type);
+        }
+    }
+}
+
+// The tag set of `compiled` as scada-drv-test, a real driver, needs it
+// (CS 12.5; DI 11.1): per channel an owner `drv-test.<channel>` with the
+// tags of its points and bits and the system tags of the channel and its
+// devices, and the owner `drv-test` with the `sys.proc` tags; with `more`,
+// one tag more, so that the `config_hash` differs.
+bool write_driver_tag_set(const CompiledConfig& compiled, bool more) {
+    namespace it = scada::test::driver_it;
+    const std::string uid = std::to_string(::geteuid());
+    std::string owners;
+    std::string tags;
+    const auto add_tag = [&tags](const std::string& name,
+                                 const std::string& owner,
+                                 std::string_view type) {
+        tags += tags.empty() ? R"({"name": ")" : R"(, {"name": ")";
+        tags += name + R"(", "owner": ")" + owner + R"(", "type": ")";
+        tags += std::string(type) + "\"}";
+    };
+    const auto add_owner = [&owners](const std::string& owner,
+                                     std::size_t count) {
+        owners += owners.empty() ? R"({"name": ")" : R"(, {"name": ")";
+        owners += owner +
+                  R"(", "process": "drv-test", "change_ring_capacity": )" +
+                  std::to_string(ring_for(count)) + "}";
+    };
+    for (const CompiledChannel& channel : compiled.channels) {
+        const std::string owner = "drv-test." + channel.name;
+        std::size_t count = 0;
+        add_channel_tags(channel,
+                         [&](const std::string& name, std::string_view type) {
+                             add_tag(name, owner, type);
+                             ++count;
+                         });
+        add_owner(owner, count);
+    }
+    add_owner("drv-test", it::PROCESS_SYSTEM_TAGS.size() + 1);
+    for (const it::SystemTag& tag : it::PROCESS_SYSTEM_TAGS) {
+        add_tag("sys.proc.drv-test." + std::string(tag.signal), "drv-test",
+                tag.type);
+    }
+    if (more) {
+        add_tag("drv-test.more", "drv-test", "int64");
+    }
+    std::ofstream file(change_tag_set_path());
+    file << R"({"format": 1, "heartbeat_check_ms": 50, "processes": [)"
+         << R"({"name": "tagd", "uid": )" << uid << "}, "
+         << R"({"name": "drv-test", "uid": )" << uid
+         << R"(, "heartbeat_timeout_ms": )" << PROCESS_HEARTBEAT_TIMEOUT_MS
+         << R"(}], "owners": [)" << owners << R"(], "queues": [], "tags": [)"
+         << tags << "]}\n";
     return file.good();
 }
 
@@ -795,6 +902,13 @@ Measured load_and_compile(std::string (*make)(), Run run) {
         measured.hwm_kib = status_kib("VmHWM");
         if (run == Run::TAGS) {
             measured.done = write_tag_set(compiled) ? 1 : 0;
+            return measured;
+        }
+        if (run == Run::DRIVER_TAGS || run == Run::DRIVER_TAGS_MORE) {
+            measured.done =
+                write_driver_tag_set(compiled, run == Run::DRIVER_TAGS_MORE)
+                    ? 1
+                    : 0;
             return measured;
         }
         if (run == Run::CHECK) {
@@ -1163,6 +1277,324 @@ TEST(CompileMemory, TheOutputDenseTreeFitsTheCheckModesLimit) {
     EXPECT_LE(measured.peak_kib, PEAK_LIMIT_KIB);
     expect_start_within_budget(outputs_worst_file);
     expect_real_check_within_gate(outputs_worst_file);
+}
+
+// The generation change of the worst tree to the worst tree (the lead's
+// ruling on slice 9, B1 and the timing; D-213), in the real driver:
+// scada-drv-test --store attached to scada-tagd runs version 1, then
+// scada-tagd starts again on a tag set with one tag more, and version 2,
+// the same tree of another generation, is loaded in its place. The old
+// configuration is freed before the new one loads (B1): VmPeak after the
+// change is no more than after the start, and the resident peak (VmHWM)
+// stays within the start budget, 660 MiB (the lead's ruling on the gate,
+// option a). The real process's VmPeak is higher than the in-process start
+// child's: its threads' stacks and malloc arenas are reserved, not
+// resident, so it is printed and not held to 660 MiB.
+// The change's DURATION_MS, from the RETIRING the driver saw to its
+// `config_state` 1, is reported and held to the generation change limit
+// of 5 s (reference 5.5). The channel's device is not there: the measure
+// is of the configuration, not of the line.
+
+constexpr std::string_view ID_ONE =
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+constexpr std::string_view ID_TWO =
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+constexpr std::int64_t CHANGE_LIMIT_MS = 5'000;
+// The start and the change of the worst tree, each far within it.
+constexpr std::chrono::seconds CHANGE_WAIT{180};
+
+// The `config_hash` of the tag set at `path`, lower-case hex; empty if it
+// cannot be computed.
+std::string hash_of_tag_set(const std::string& path) {
+    std::error_code error;
+    const std::uintmax_t size = std::filesystem::file_size(path, error);
+    if (error) {
+        return {};
+    }
+    std::ifstream file(path, std::ios::binary);
+    std::string text(static_cast<std::size_t>(size), '\0');
+    file.read(text.data(), static_cast<std::streamsize>(text.size()));
+    if (!file) {
+        return {};
+    }
+    std::string detail;
+    const Result<tag::TagSet> set = tag::parse_tag_set_json(text, detail);
+    if (!set.ok()) {
+        return {};
+    }
+    const Result<tag::ConfigHash> hash = tag::config_hash(set.value(), detail);
+    if (!hash.ok()) {
+        return {};
+    }
+    constexpr std::string_view DIGITS = "0123456789abcdef";
+    std::string hex;
+    for (const std::uint8_t byte : hash.value()) {
+        constexpr unsigned NIBBLE_BITS = 4;
+        constexpr std::uint8_t LOW_NIBBLE = 0x0F;
+        hex += DIGITS[byte >> NIBBLE_BITS];
+        hex += DIGITS[byte & LOW_NIBBLE];
+    }
+    return hex;
+}
+
+// Replaces the one `from` of `text` by `replacement`, of the same length,
+// so that the header's counts still hold. False if `from` is not there.
+bool replace_same(std::string& text, std::string_view from,
+                  std::string_view replacement) {
+    const std::size_t place = text.find(from);
+    if (place == std::string::npos || from.size() != replacement.size()) {
+        return false;
+    }
+    text.replace(place, from.size(), replacement);
+    return true;
+}
+
+// Version `number` of the change's store: the worst file as the expanded
+// file of drv-test of `config_id` and `hash`, its meta.json, then
+// `active`.
+bool write_change_version(confstore::VersionNumber number,
+                          std::string_view config_id, const std::string& hash) {
+    namespace fs = std::filesystem;
+    std::string text = worst_file();
+    // The process's name is in the header, which no count covers (as the
+    // check's staged tree has it).
+    constexpr std::string_view FROM = R"("process":"drv-modbus")";
+    const std::size_t place = text.find(FROM);
+    if (place == std::string::npos) {
+        return false;
+    }
+    text.replace(place, FROM.size(), R"("process":"drv-test")");
+    if (!replace_same(text,
+                      R"("config_id":")" + std::string(HEX_ID_DIGITS, 'a'),
+                      R"("config_id":")" + std::string(config_id)) ||
+        !replace_same(text, R"("config_hash":")" + std::string(CONFIG_HASH),
+                      R"("config_hash":")" + hash)) {
+        return false;
+    }
+    const fs::path root = change_store();
+    const fs::path version =
+        root / "versions" / confstore::version_name(number);
+    std::error_code error;
+    fs::create_directories(version / "expanded", error);
+    confstore::Meta meta;
+    meta.version = number;
+    meta.author = {0, "root"};
+    meta.config_id = std::string(config_id);
+    meta.config_hash = hash;
+    meta.expanded_format = "1";
+    const Result<std::string> meta_text = confstore::write_meta(meta);
+    if (error || !meta_text.ok()) {
+        return false;
+    }
+    std::ofstream(version / "meta.json", std::ios::binary) << meta_text.value();
+    {
+        std::ofstream file(version / confstore::expanded_file_path("drv-test"),
+                           std::ios::binary);
+        file << text;
+        if (!file) {
+            return false;
+        }
+    }
+    const fs::path temporary = root / "active.tmp";
+    fs::remove(temporary, error);
+    fs::create_symlink(confstore::link_target(number), temporary, error);
+    fs::rename(temporary, root / "active", error);
+    return !error;
+}
+
+// A field of /proc/<pid>/status in KiB, or -1.
+std::int64_t status_kib_of(int pid, std::string_view field) {
+    std::ifstream status("/proc/" + std::to_string(pid) + "/status");
+    std::string line;
+    while (std::getline(status, line)) {
+        if (line.starts_with(std::string(field) + ":")) {
+            return std::stoll(line.substr(field.size() + 1));
+        }
+    }
+    return -1;
+}
+
+// The value of the field `key` of the first record of `err` with
+// `message_id`, or -1.
+std::int64_t record_field(const std::string& err, std::string_view message_id,
+                          std::string_view key) {
+    const std::size_t record = err.find(message_id);
+    if (record == std::string::npos) {
+        return -1;
+    }
+    const std::size_t end = err.find('\n', record);
+    const std::string line = err.substr(
+        record, end == std::string::npos ? std::string::npos : end - record);
+    const std::string prefix = std::string(key) + "=\"";
+    const std::size_t place = line.find(prefix);
+    return place == std::string::npos
+               ? -1
+               : std::stoll(line.substr(place + prefix.size()));
+}
+
+// The driver logged `message_id` within CHANGE_WAIT.
+bool driver_logs(scada::test::ChildProcess& driver,
+                 std::string_view message_id) {
+    return driver.wait_for_error(
+        [message_id](std::string_view err) {
+            return err.find(message_id) != std::string_view::npos;
+        },
+        CHANGE_WAIT);
+}
+
+// What the change measured; `failure` says which step failed, empty when
+// none did.
+struct ChangeFigures {
+    std::string failure;
+    std::int64_t start_peak_kib = -1;
+    std::int64_t peak_kib = -1;
+    std::int64_t hwm_kib = -1;
+    std::int64_t took_ms = -1;
+    bool reused = false;
+};
+
+// scada-drv-test --store on the change's store and base directory, its
+// channel at a port where nothing listens.
+std::optional<scada::test::ChildProcess> start_change_driver() {
+    std::vector<std::string> command{"env", "-u", "NOTIFY_SOCKET", "-u",
+                                     "WATCHDOG_USEC"};
+    const std::vector<std::string> drv = scada::test::tagd::command_from(
+        "SCADA_DRV_TEST_COMMAND",
+        {"--base-dir", change_base_dir(), "--retain-dir",
+         scada::test::tagd::retain_dir_for(change_base_dir()), "--tagd-uid",
+         std::to_string(::geteuid()), "--store", change_store(), "--endpoint",
+         "c1", "tcp", "127.0.0.1", "1"});
+    command.insert(command.end(), drv.begin(), drv.end());
+    return scada::test::ChildProcess::start(command);
+}
+
+// Generation `number`'s tag set (`run`) and its version of `config_id`
+// made active; the tag set's hash, or empty with `failure` set.
+std::string prepare_generation(confstore::VersionNumber number, Run run,
+                               std::string_view config_id,
+                               std::string& failure) {
+    if (measure_in_child(START_DATA_LIMIT, worst_file, run).done != 1) {
+        failure = "the tag set was not written";
+        return {};
+    }
+    std::string hash = hash_of_tag_set(change_tag_set_path());
+    if (hash.empty() || !write_change_version(number, config_id, hash)) {
+        failure = "the version was not written";
+        return {};
+    }
+    return hash;
+}
+
+// The driver's start on generation 1, scada-tagd started again on
+// generation 2, and the change; the driver stopped. Measured from its
+// /proc status and its records.
+ChangeFigures measure_change(scada::test::tagd::RunningTagd& first_tagd,
+                             scada::test::ChildProcess& driver) {
+    ChangeFigures figures;
+    // A step that failed leaves neither process running.
+    const auto abandon = [&](std::string failure) {
+        (void)driver.send_signal(SIGTERM);
+        (void)driver.wait_for_ending(CHANGE_WAIT);
+        scada::test::tagd::stop(first_tagd);
+        figures.failure = std::move(failure);
+        return figures;
+    };
+    if (!driver_logs(driver, R"(MESSAGE_ID="driver-running")")) {
+        return abandon("no start: " + driver.err());
+    }
+    figures.start_peak_kib = status_kib_of(driver.pid(), "VmPeak");
+    std::string failure;
+    if (prepare_generation(2, Run::DRIVER_TAGS_MORE, ID_TWO, failure).empty()) {
+        return abandon(failure);
+    }
+    scada::test::tagd::stop(first_tagd);
+    std::optional<scada::test::tagd::RunningTagd> again =
+        scada::test::tagd::ready_tagd(change_tag_set_path(), change_base_dir());
+    if (!again.has_value()) {
+        (void)driver.send_signal(SIGTERM);
+        (void)driver.wait_for_ending(CHANGE_WAIT);
+        figures.failure = "scada-tagd did not start again";
+        return figures;
+    }
+    const bool changed =
+        driver_logs(driver, R"(MESSAGE_ID="driver-generation-changed")");
+    figures.peak_kib = status_kib_of(driver.pid(), "VmPeak");
+    figures.hwm_kib = status_kib_of(driver.pid(), "VmHWM");
+    (void)driver.send_signal(SIGTERM);
+    (void)driver.wait_for_ending(CHANGE_WAIT);
+    scada::test::tagd::stop(*again);
+    if (!changed) {
+        figures.failure = "no change: " + driver.err();
+        return figures;
+    }
+    figures.reused =
+        driver.err().find("driver-config-reused") != std::string::npos;
+    figures.took_ms =
+        record_field(driver.err(), "driver-generation-changed", "DURATION_MS");
+    return figures;
+}
+
+// Generation 1 prepared, scada-tagd and the driver started, the change
+// measured, the base directory removed.
+ChangeFigures run_change() {
+    namespace fs = std::filesystem;
+    ChangeFigures figures;
+    if (prepare_generation(1, Run::DRIVER_TAGS, ID_ONE, figures.failure)
+            .empty()) {
+        return figures;
+    }
+    std::error_code error;
+    fs::create_directories(change_base_dir(), error);
+    constexpr mode_t BASE_DIR_MODE = 02750;
+    if (error || ::chmod(change_base_dir().c_str(), BASE_DIR_MODE) != 0) {
+        figures.failure = "no base directory";
+        return figures;
+    }
+    std::optional<scada::test::tagd::RunningTagd> tagd =
+        scada::test::tagd::ready_tagd(change_tag_set_path(), change_base_dir());
+    if (!tagd.has_value()) {
+        figures.failure = "scada-tagd did not start";
+        return figures;
+    }
+    std::optional<scada::test::ChildProcess> driver = start_change_driver();
+    if (!driver.has_value()) {
+        scada::test::tagd::stop(*tagd);
+        figures.failure = "the driver did not start";
+        return figures;
+    }
+    figures = measure_change(*tagd, *driver);
+    fs::remove_all(change_base_dir(), error);
+    return figures;
+}
+
+void report_change(const ChangeFigures& figures) {
+    ::testing::Test::RecordProperty("change_ms",
+                                    std::to_string(figures.took_ms));
+    ::testing::Test::RecordProperty("start_vm_peak_kib",
+                                    std::to_string(figures.start_peak_kib));
+    ::testing::Test::RecordProperty("change_vm_peak_kib",
+                                    std::to_string(figures.peak_kib));
+    ::testing::Test::RecordProperty("change_vm_hwm_kib",
+                                    std::to_string(figures.hwm_kib));
+    std::cout << "generation change of the worst tree: RETIRING to "
+                 "config_state 1 "
+              << figures.took_ms << " ms, VmPeak after the start "
+              << figures.start_peak_kib << " KiB, after the change "
+              << figures.peak_kib << " KiB, VmHWM " << figures.hwm_kib
+              << " KiB\n";
+}
+
+TEST(GenerationChangeMemory, TheWorstTreeToTheWorstTreeAddsNoMemory) {
+    const ChangeFigures figures = run_change();
+    ASSERT_EQ(figures.failure, "");
+    report_change(figures);
+    EXPECT_FALSE(figures.reused);
+    EXPECT_GT(figures.took_ms, 0);
+    EXPECT_LE(figures.took_ms, CHANGE_LIMIT_MS);
+    EXPECT_GT(figures.start_peak_kib, 0);
+    EXPECT_LE(figures.peak_kib, figures.start_peak_kib);
+    EXPECT_GT(figures.hwm_kib, 0);
+    EXPECT_LE(figures.hwm_kib, START_PEAK_LIMIT_KIB);
 }
 
 }  // namespace

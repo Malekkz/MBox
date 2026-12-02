@@ -29,6 +29,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -126,27 +127,31 @@ Loaded ending(Loaded out, LoadOutcome outcome, std::string reason) {
 }
 
 // The version's file, opened beneath its directory, never through a link;
-// an invalid Fd and `why` when it cannot be.
+// an invalid Fd, `why` and `error` (errno) when it cannot be.
 Fd open_file(const confstore::Version& version, std::string_view process,
-             std::string& why) {
+             int& error) {
     const std::string path = confstore::expanded_file_path(process);
     // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): openat has no other form
     const int descriptor =
         ::openat(version.dir.get(), path.c_str(),
                  O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     // NOLINTEND(cppcoreguidelines-pro-type-vararg)
-    if (descriptor < 0) {
-        const int error = errno;
-        why = error == ENOENT ? "the version has no " + path
-                              : path + " cannot be opened (errno " +
-                                    std::to_string(error) + ")";
-    }
+    error = descriptor < 0 ? errno : 0;
     return Fd(descriptor);
 }
 
-Loaded load(const confstore::Store& store, std::string_view process,
-            std::string_view config_hash, const FrameProtocol& protocol,
-            const ZoneSource& zones) {
+// A status of the store or of the read that passes: an I/O error, the file
+// changed while it was read, or no memory.
+bool passing(const Status& status) noexcept {
+    return status.code() == StatusCode::IO_ERROR ||
+           status.code() == StatusCode::RESOURCE_EXHAUSTED;
+}
+
+// One try of the load; `missing` set when the version's file was not
+// found, which `load` tries once more (D-213).
+Loaded load_once(const confstore::Store& store, std::string_view process,
+                 std::string_view config_hash, const FrameProtocol& protocol,
+                 const ZoneSource& zones, bool& missing) {
     Loaded out;
     out.config_hash = std::string(config_hash);
     confstore::ChoiceReport report;
@@ -160,7 +165,9 @@ Loaded load(const confstore::Store& store, std::string_view process,
                           "config_hash (CS 13.5)");
         }
         out.version = report.failed;
-        return ending(std::move(out), LoadOutcome::DAMAGED,
+        return ending(std::move(out),
+                      passing(chosen.status()) ? LoadOutcome::UNREADABLE
+                                               : LoadOutcome::DAMAGED,
                       std::string(chosen.status().message()));
     }
     const confstore::Version& version = chosen.value();
@@ -170,10 +177,14 @@ Loaded load(const confstore::Store& store, std::string_view process,
         return ending(std::move(out), LoadOutcome::DAMAGED,
                       "meta.json carries another config_hash");
     }
-    std::string why;
-    Fd opened = open_file(version, process, why);
+    int error = 0;
+    Fd opened = open_file(version, process, error);
     if (!opened.valid()) {
-        return ending(std::move(out), LoadOutcome::DAMAGED, std::move(why));
+        OpenFailure failure =
+            open_failure(error, confstore::expanded_file_path(process));
+        missing = failure.retry_once;
+        return ending(std::move(out), failure.outcome,
+                      std::move(failure.reason));
     }
     conf::ExpandedLoadError where;
     std::unique_ptr<conf::ExpandedConfig> file;
@@ -184,6 +195,10 @@ Loaded load(const confstore::Store& store, std::string_view process,
         Result<conf::ExpandedConfig> read =
             conf::read_expanded_file(opened.get(), process, {}, &where);
         opened.reset();
+        if (!read.ok() && passing(read.status())) {
+            return ending(std::move(out), LoadOutcome::UNREADABLE,
+                          std::string(read.status().message()));
+        }
         if (!read.ok()) {
             return ending(
                 std::move(out), LoadOutcome::DAMAGED,
@@ -203,10 +218,17 @@ Loaded load(const confstore::Store& store, std::string_view process,
         return ending(std::move(out), LoadOutcome::DAMAGED,
                       "the expanded file is of another generation");
     }
+    const std::int64_t change_limit_ns =
+        file->process_settings.generation_change_limit_ns;
     FileCompile compiled = compile_file(std::move(file), protocol, zones);
     if (compiled.status.code() == StatusCode::RESOURCE_EXHAUSTED) {
-        return ending(std::move(out), LoadOutcome::DAMAGED,
+        return ending(std::move(out), LoadOutcome::UNREADABLE,
                       "out of memory while loading");
+    }
+    if (!compiled.status.ok() && zones.transient_failure()) {
+        // A zone file not readable now: the tree is not refused (D-213).
+        return ending(std::move(out), LoadOutcome::UNREADABLE,
+                      "a zone file cannot be read now");
     }
     if (!compiled.status.ok()) {
         out.report = std::move(compiled.report);
@@ -219,9 +241,28 @@ Loaded load(const confstore::Store& store, std::string_view process,
     }
     compiled.config->config_id = out.config_id;
     compiled.config->config_hash = out.config_hash;
+    if (change_limit_ns > 0) {
+        compiled.config->generation_change_limit_ns = change_limit_ns;
+    }
     out.config = std::move(compiled.config);
     out.outcome = LoadOutcome::LOADED;
     return out;
+}
+
+// The load, with one more try when the version's file was not found: the
+// version may have been removed by retention between its choice and the
+// open (the lead's ruling on slice 9, Q6; D-213). A second miss is DAMAGED.
+Loaded load(const confstore::Store& store, std::string_view process,
+            std::string_view config_hash, const FrameProtocol& protocol,
+            const ZoneSource& zones) {
+    bool missing = false;
+    Loaded first =
+        load_once(store, process, config_hash, protocol, zones, missing);
+    if (!missing) {
+        return first;
+    }
+    missing = false;
+    return load_once(store, process, config_hash, protocol, zones, missing);
 }
 
 std::string target_of(const CompiledDevice& device,
@@ -322,7 +363,130 @@ StartRecord loss_record(const CompiledOutput& output) {
                    {"AFTER", after}}};
 }
 
+// `driver-late-change-not-acted` for a `hold` output with a safe write:
+// G6 would send it safe at a generation change slower than its limit
+// (CS 13.5, DI 9.2 step 9), which phase 2 does not do (the lead's ruling on
+// slice 9, Q2; D-213).
+StartRecord late_record(const CompiledOutput& output) {
+    return StartRecord{
+        .level = LogLevel::WARNING,
+        .message = "output " + output.name +
+                   ": not acted on at a late generation change until phase 5",
+        .fields = {{"MESSAGE_ID", "driver-late-change-not-acted"},
+                   {"OUTPUT", output.name}}};
+}
+
+// Whether G6 would act on `output` at a late generation change.
+bool safe_at_late_change(const CompiledOutput& output) noexcept {
+    return output.fail_safe.on_generation_change == FailSafeAction::HOLD &&
+           output.fail_safe.safe.has_value();
+}
+
 }  // namespace
+
+OpenFailure open_failure(int error, std::string_view path) {
+    const std::string name(path);
+    if (error == ENOENT) {
+        return {.outcome = LoadOutcome::DAMAGED,
+                .reason = "the version has no " + name,
+                .retry_once = true};
+    }
+    if (error == EACCES) {
+        return {.outcome = LoadOutcome::DAMAGED,
+                .reason = "permissions: " + name + " cannot be opened (errno " +
+                          std::to_string(error) + ")",
+                .retry_once = false};
+    }
+    // EIO, no memory, no descriptor: they pass (Q6).
+    const bool passes =
+        error == EIO || error == ENOMEM || error == EMFILE || error == ENFILE;
+    return {.outcome = passes ? LoadOutcome::UNREADABLE : LoadOutcome::DAMAGED,
+            .reason = name + " cannot be opened (errno " +
+                      std::to_string(error) + ")",
+            .retry_once = false};
+}
+
+std::vector<OutputShutdown> output_shutdowns(const CompiledConfig& config) {
+    std::vector<OutputShutdown> out;
+    for (const CompiledChannel& channel : config.channels) {
+        for (const CompiledDevice& device : channel.devices) {
+            for (const CompiledOutput& output : device.outputs) {
+                out.push_back(
+                    OutputShutdown{.name = output.name,
+                                   .on_shutdown = output.fail_safe.on_shutdown,
+                                   .late_safe = safe_at_late_change(output)});
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<StartRecord> removed_output_records(
+    std::span<const OutputShutdown> old, const CompiledConfig& now) {
+    std::set<std::string_view> kept;
+    for (const CompiledChannel& channel : now.channels) {
+        for (const CompiledDevice& device : channel.devices) {
+            for (const CompiledOutput& output : device.outputs) {
+                kept.insert(output.name);
+            }
+        }
+    }
+    OutputRecords removed;
+    for (const OutputShutdown& output : old) {
+        if (kept.contains(output.name)) {
+            continue;
+        }
+        removed.add([&] {
+            const std::string action(action_word(output.on_shutdown));
+            const bool holds = output.on_shutdown == FailSafeAction::HOLD;
+            return StartRecord{
+                .level = holds ? LogLevel::NOTICE : LogLevel::WARNING,
+                .message = "output " + output.name +
+                           " was removed: on_shutdown " + action +
+                           (holds ? "" : " is not acted on until phase 5"),
+                .fields = {{"MESSAGE_ID", "driver-output-removed"},
+                           {"OUTPUT", output.name},
+                           {"ON_SHUTDOWN", action}}};
+        });
+    }
+    std::vector<StartRecord> records;
+    removed.append_to(records, "driver-output-removed-more",
+                      " more outputs removed by the generation change");
+    return records;
+}
+
+std::vector<StartRecord> late_change_records(
+    std::span<const OutputShutdown> old, std::int64_t limit_ns) {
+    OutputRecords held;
+    std::size_t count = 0;
+    for (const OutputShutdown& output : old) {
+        if (!output.late_safe) {
+            continue;
+        }
+        ++count;
+        held.add([&] {
+            return StartRecord{
+                .level = LogLevel::WARNING,
+                .message = "output " + output.name +
+                           " stays held past the generation change limit",
+                .fields = {
+                    {"MESSAGE_ID", "driver-generation-change-late-output"},
+                    {"OUTPUT", output.name}}};
+        });
+    }
+    std::vector<StartRecord> records;
+    records.push_back(StartRecord{
+        .level = LogLevel::WARNING,
+        .message = "the generation change passed its limit of " +
+                   duration_text(limit_ns) + "; " + std::to_string(count) +
+                   " hold outputs stay held, not sent safe until phase 5",
+        .fields = {{"MESSAGE_ID", "driver-generation-change-late"},
+                   {"LIMIT_MS", std::to_string(limit_ns / NS_PER_MS)},
+                   {"OUTPUTS", std::to_string(count)}}});
+    held.append_to(records, "driver-generation-change-late-more",
+                   " more hold outputs stay held");
+    return records;
+}
 
 std::string_view zone_directory() noexcept {
     return SCADA_ZONEINFO_DIR;
@@ -339,12 +503,15 @@ Result<ZoneTable> DirectoryZones::zone(std::string_view name) const noexcept {
         Result<std::vector<std::byte>> bytes = detail::read_zone_file_beneath(
             directory_, name, detail::BeneathMethod::AUTOMATIC);
         if (!bytes.ok()) {
+            transient_ =
+                transient_ || bytes.status().code() == StatusCode::UNAVAILABLE;
             return bytes.status();
         }
         Result<ZoneTable> table = ZoneTable::from_tzif(bytes.value());
         read_.insert_or_assign(std::string(name), std::move(bytes.value()));
         return table;
     } catch (const std::bad_alloc&) {
+        transient_ = true;
         return Status(StatusCode::RESOURCE_EXHAUSTED, "out of memory");
     }
 }
@@ -400,8 +567,9 @@ Loaded load_generation(const confstore::Store& store, std::string_view process,
     try {
         return load(store, process, config_hash, protocol, zones);
     } catch (const std::bad_alloc&) {
+        // No memory passes: retried (D-213).
         Loaded out;
-        out.outcome = LoadOutcome::DAMAGED;
+        out.outcome = LoadOutcome::UNREADABLE;
         out.reason = "out of memory while loading";
         return out;
     }
@@ -456,6 +624,7 @@ std::vector<StartRecord> start_log(const CompiledConfig& config,
     std::size_t outputs = 0;
     OutputRecords held;
     OutputRecords loss;
+    OutputRecords late;
     for (const CompiledChannel& channel : config.channels) {
         for (const CompiledDevice& device : channel.devices) {
             for (const CompiledOutput& output : device.outputs) {
@@ -465,6 +634,9 @@ std::vector<StartRecord> start_log(const CompiledConfig& config,
                 }
                 if (output.fail_safe.on_control_loss != FailSafeAction::HOLD) {
                     loss.add([&] { return loss_record(output); });
+                }
+                if (safe_at_late_change(output)) {
+                    late.add([&] { return late_record(output); });
                 }
             }
         }
@@ -485,6 +657,8 @@ std::vector<StartRecord> start_log(const CompiledConfig& config,
                    " more outputs whose commands R-22 refuses");
     loss.append_to(records, "driver-control-loss-more",
                    " more outputs whose on_control_loss is not acted on");
+    late.append_to(records, "driver-late-change-more",
+                   " more outputs not acted on at a late generation change");
     return records;
 }
 
@@ -494,6 +668,9 @@ std::vector<StartRecord> refused_records(const Loaded& loaded) {
         which = "no_matching_version";
     } else if (loaded.outcome == LoadOutcome::REFUSED) {
         which = "compile_refused";
+    } else if (loaded.outcome == LoadOutcome::UNREADABLE) {
+        // Retried by the driver, `config_state` 2 meanwhile (D-213).
+        which = "unreadable";
     }
     constexpr std::string_view PREFIX = "configuration refused: ";
     const std::string_view reason(

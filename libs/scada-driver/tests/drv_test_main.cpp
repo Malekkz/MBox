@@ -15,14 +15,19 @@
 #include "scada/driver/transport.h"
 #include "test_protocol.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -63,6 +68,22 @@ void set_holds(scada::driver::test::DrvTestOptions& options) {
     if (!options.hold_written_fifo.empty()) {
         options.settings.written_hold = [fifo = options.hold_written_fifo] {
             driver::test::hold_on_fifo(fifo);
+        };
+    }
+    if (options.unreadable_loads != 0) {
+        options.settings.load_fault =
+            [left = std::make_shared<std::atomic<std::uint32_t>>(
+                 options.unreadable_loads)] {
+                std::uint32_t now = left->load();
+                while (now > 0 && !left->compare_exchange_weak(now, now - 1)) {
+                }
+                return now > 0;
+            };
+    }
+    if (!options.gate_takes.empty()) {
+        options.settings.take_gate = [path = options.gate_takes] {
+            std::error_code error;
+            return !std::filesystem::exists(path, error);
         };
     }
     if (!options.hold_start_fifo.empty()) {

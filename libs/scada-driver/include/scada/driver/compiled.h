@@ -30,6 +30,11 @@
 
 namespace scada::driver {
 
+// `data_plane.generation_change_limit`'s default (CS 12.5,
+// `conf::defaults::GENERATION_CHANGE_LIMIT`), in nanoseconds.
+inline constexpr std::int64_t DEFAULT_GENERATION_CHANGE_LIMIT_NS =
+    5'000'000'000;
+
 // A protocol's compiled form of a channel, device or point (3.1). The
 // framework holds it in a std::unique_ptr inside the CompiledConfig; a
 // protocol derives its own type and reads it back with `protocol_data`.
@@ -386,6 +391,12 @@ struct CompiledConfig {
     std::string config_id{};
     std::string config_hash{};
     // NOLINTEND(readability-redundant-member-init)
+    // `data_plane.generation_change_limit` of the file (CS 12.5; reference
+    // 5.5): a change of generation that takes longer is logged late (DI
+    // 9.2 step 9; D-213). 5 s, the default, for a configuration built in
+    // code.
+    std::int64_t generation_change_limit_ns =
+        DEFAULT_GENERATION_CHANGE_LIMIT_NS;
 };
 
 }  // namespace scada::driver
