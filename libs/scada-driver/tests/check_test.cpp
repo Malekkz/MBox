@@ -65,9 +65,6 @@ constexpr std::string_view CONFIG_ID = std::string_view(
 constexpr mode_t OWNER_READ = 0400;
 constexpr mode_t OWNER_READ_WRITE = 0600;
 
-// A child that could not set its limits.
-constexpr int CHILD_SETUP_FAILED = 99;
-
 constexpr std::string_view ONE_POINT =
     "          - { name: p, address: { table: holding, register: 1, type: "
     "uint16 } }\n";
@@ -512,6 +509,9 @@ TEST_F(CheckMode, StartAndCheckAgreeOnEveryFixture) {
 }
 
 #if !defined(SCADA_TEST_SANITIZER)
+
+// A child that could not set its limits.
+constexpr int CHILD_SETUP_FAILED = 99;
 
 // Refuses every way to start a thread or a process with EPERM: a seccomp
 // filter on the call's number, so that the test bites for root too, whom
