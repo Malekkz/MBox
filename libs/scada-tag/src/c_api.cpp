@@ -24,6 +24,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <map>
@@ -382,6 +383,17 @@ int scada_tag_status(scada_ctx* ctx, scada_status* out) {
         return SCADA_E_INVALID;
     }
     return guarded([&] { return report_status(*ctx, *out); });
+}
+
+int scada_tag_config_hash(scada_ctx* ctx, uint8_t* out) {
+    if (ctx == nullptr || out == nullptr) {
+        return SCADA_E_INVALID;
+    }
+    const scada::tag::ConfigHash& hash =
+        ctx->attachment->header().contents().config_hash;
+    static_assert(sizeof(hash) == SCADA_CONFIG_HASH_SIZE);
+    std::memcpy(out, hash.data(), hash.size());
+    return SCADA_OK;
 }
 
 int scada_tag_retain_status(scada_ctx* ctx, scada_retain_status_t* out) {

@@ -3,6 +3,7 @@
 // tested in attachment_test.cpp.
 
 #include "scada/tag/scada_tag.h"
+#include "scada/tag/tag_set.h"
 
 #include "attach_fixture.h"
 #include "layout.h"
@@ -119,6 +120,30 @@ TEST_F(CApi, AttachHeartbeatStatusDetach) {
     ASSERT_EQ(attach("io", feeder), SCADA_OK);
     EXPECT_EQ(scada_tag_status(feeder.get(), &status), SCADA_OK);
     EXPECT_EQ(status.regions_reused, 6U);
+}
+
+// The generation's `config_hash`, as its header holds it, for a process
+// and an observer alike (contract 1.3; the driver's load needs it, CS 13.5).
+TEST_F(CApi, TheConfigHashIsTheHeaders) {
+    start_host();
+    std::string why;
+    const scada::Result<scada::tag::ConfigHash> expected =
+        scada::tag::config_hash(tag_set(), why);
+    ASSERT_TRUE(expected.ok()) << why;
+    EXPECT_EQ(SCADA_CONFIG_HASH_SIZE, expected.value().size());
+    Context feeder;
+    ASSERT_EQ(attach("io", feeder), SCADA_OK);
+    std::array<std::uint8_t, SCADA_CONFIG_HASH_SIZE> hash{};
+    EXPECT_EQ(scada_tag_config_hash(feeder.get(), hash.data()), SCADA_OK);
+    EXPECT_EQ(hash, expected.value());
+    Context observer;
+    const scada_attach_opts options = opts();
+    ASSERT_EQ(scada_tag_observe_opts(&options, observer.out()), SCADA_OK);
+    hash = {};
+    EXPECT_EQ(scada_tag_config_hash(observer.get(), hash.data()), SCADA_OK);
+    EXPECT_EQ(hash, expected.value());
+    EXPECT_EQ(scada_tag_config_hash(nullptr, hash.data()), SCADA_E_INVALID);
+    EXPECT_EQ(scada_tag_config_hash(feeder.get(), nullptr), SCADA_E_INVALID);
 }
 
 TEST_F(CApi, TheStatusStructureHasItsDocumentedSize) {

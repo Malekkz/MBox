@@ -261,6 +261,22 @@ int scada_tag_notify(scada_ctx* ctx);
  */
 int scada_tag_status(scada_ctx* ctx, scada_status* out);
 
+/* The size of a tag set's `config_hash` in bytes (section 4: SHA-256). */
+#define SCADA_CONFIG_HASH_SIZE 32
+
+/*
+ * Copies the `config_hash` of the generation attached to, the header's
+ * (section 4), into `out`: SCADA_CONFIG_HASH_SIZE bytes, the SHA-256 of the
+ * tag-set definition, which the expanded files of the generation carry
+ * (configuration schemas contract 13.5). It does not change while the
+ * generation lives. For a process and an observer context alike.
+ *
+ * SCADA_OK; SCADA_E_INVALID if an argument is NULL.
+ *
+ * Not real-time.
+ */
+int scada_tag_config_hash(scada_ctx* ctx, uint8_t* out);
+
 /* What attach did with retained values (section 12), counted since attach.
  * 32 bytes (contract 1.2). All 0 for an observer. */
 /* NOLINTNEXTLINE(modernize-use-using): C interface */
