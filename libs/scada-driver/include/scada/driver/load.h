@@ -12,6 +12,8 @@
 #include "scada/common/log.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/conf/diagnostic.h"
+#include "scada/conf/expanded_config.h"
 #include "scada/confstore/store.h"
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
@@ -95,16 +97,35 @@ struct Loaded {
     std::string config_id;
     std::string config_hash;
     // Why, for the log: NO_MATCH and DAMAGED say what was found; REFUSED
-    // gives the first error.
+    // gives the count of errors.
     std::string reason;
-    // REFUSED: the compile's errors, at most MAX_LOAD_ERRORS, each placed
-    // as validation places it, and how many there were in all.
-    std::vector<std::string> errors;
-    std::size_t error_count = 0;
+    // REFUSED: every diagnostic of the compile (`compile_file`), each placed
+    // as validation places it; the log keeps the first MAX_LOAD_ERRORS
+    // (`refused_records`).
+    conf::Report report;
 };
 
-// The most compile errors a refused load keeps for the log.
+// The most compile errors the start's log record of a refused load carries.
 inline constexpr std::size_t MAX_LOAD_ERRORS = 20;
+
+// What `compile_file` gives: `config` when `status` is OK, and every
+// diagnostic, errors and warnings, as validation places them.
+struct FileCompile {
+    Status status;
+    std::unique_ptr<CompiledConfig> config;
+    conf::Report report;
+};
+
+// The one compile of the start and of the check mode (the review of 8a-4):
+// `compile_config` with the file's own sources and `zones`, the file freed
+// before the devices are planned (D-185); every refusal, the shape of each
+// output's target included, is a diagnostic (CF-641 to CF-699). OK with
+// `config`; INVALID_ARGUMENT for a refusal, with at least one error in
+// `report` unless the compile failed some other way; RESOURCE_EXHAUSTED for
+// memory. Never throws.
+[[nodiscard]] FileCompile compile_file(std::unique_ptr<conf::ExpandedConfig> file,
+                                       const FrameProtocol& protocol,
+                                       const ZoneSource& zones) noexcept;
 
 // Loads the configuration of `process` for the generation whose header
 // carries `config_hash`: the version of that generation (13.5, through

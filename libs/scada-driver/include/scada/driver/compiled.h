@@ -260,6 +260,17 @@ struct CompiledOutput {
     // NOLINTEND(readability-redundant-member-init)
 };
 
+// Whether a request to `output` sends its value list, which writes the
+// target whole (8.4): a setpoint, and a single without `on` and `off`
+// encodings. Such a target must be of a shape the protocol can write
+// (`PointCaps::writable_shape`; D-181).
+[[nodiscard]] inline bool sends_value_list(
+    const CompiledOutput& output) noexcept {
+    return output.kind == OutputKind::SETPOINT ||
+           (output.kind == OutputKind::SINGLE && output.on.size == 0 &&
+            output.off.size == 0);
+}
+
 // Pacing of a channel or a device (6.4); 0 means none.
 struct Pacing {
     std::int64_t min_request_interval_ns =

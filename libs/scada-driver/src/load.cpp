@@ -144,22 +144,6 @@ Fd open_file(const confstore::Version& version, std::string_view process,
     return Fd(descriptor);
 }
 
-// The compile's errors, as validation places them, at most MAX_LOAD_ERRORS;
-// `count` is how many there were.
-std::vector<std::string> error_lines(conf::Diagnostics& diagnostics,
-                                     std::size_t& count) {
-    conf::Report report;
-    diagnostics.move_into(report);
-    count = report.errors.size();
-    std::vector<std::string> lines;
-    for (const conf::Diagnostic& error : report.errors) {
-        if (lines.size() == MAX_LOAD_ERRORS) {
-            break;
-        }
-        lines.push_back(conf::format(error));
-    }
-    return lines;
-}
 
 Loaded load(const confstore::Store& store, std::string_view process,
             std::string_view config_hash, const FrameProtocol& protocol,
@@ -220,24 +204,23 @@ Loaded load(const confstore::Store& store, std::string_view process,
         return ending(std::move(out), LoadOutcome::DAMAGED,
                       "the expanded file is of another generation");
     }
-    const CompileSource settings{
-        .file = nullptr, .sources = file->sources, .zones = &zones};
-    auto config = std::make_unique<CompiledConfig>();
-    conf::Diagnostics diagnostics;
-    const Status compiled = compile_config(std::move(file), settings, protocol,
-                                           *config, diagnostics);
-    if (!compiled.ok()) {
-        out.errors = error_lines(diagnostics, out.error_count);
-        std::string reason = out.errors.empty()
-                                 ? std::string(compiled.message())
+    FileCompile compiled = compile_file(std::move(file), protocol, zones);
+    if (compiled.status.code() == StatusCode::RESOURCE_EXHAUSTED) {
+        return ending(std::move(out), LoadOutcome::DAMAGED,
+                      "out of memory while loading");
+    }
+    if (!compiled.status.ok()) {
+        out.report = std::move(compiled.report);
+        std::string reason = out.report.error_count == 0
+                                 ? std::string(compiled.status.message())
                                  : "the compile refused the file with " +
-                                       std::to_string(out.error_count) +
+                                       std::to_string(out.report.error_count) +
                                        " errors";
         return ending(std::move(out), LoadOutcome::REFUSED, std::move(reason));
     }
-    config->config_id = out.config_id;
-    config->config_hash = out.config_hash;
-    out.config = std::move(config);
+    compiled.config->config_id = out.config_id;
+    compiled.config->config_hash = out.config_hash;
+    out.config = std::move(compiled.config);
     out.outcome = LoadOutcome::LOADED;
     return out;
 }
@@ -385,6 +368,32 @@ std::string DirectoryZones::digest() const {
     return hex(digest.finish());
 }
 
+FileCompile compile_file(std::unique_ptr<conf::ExpandedConfig> file,
+                         const FrameProtocol& protocol,
+                         const ZoneSource& zones) noexcept {
+    FileCompile out;
+    try {
+        if (file == nullptr) {
+            out.status = {StatusCode::INVALID_ARGUMENT, "no file"};
+            return out;
+        }
+        const CompileSource settings{
+            .file = nullptr, .sources = file->sources, .zones = &zones};
+        out.config = std::make_unique<CompiledConfig>();
+        conf::Diagnostics diagnostics;
+        out.status = compile_config(std::move(file), settings, protocol,
+                                    *out.config, diagnostics);
+        diagnostics.move_into(out.report);
+        if (!out.status.ok()) {
+            out.config.reset();
+        }
+    } catch (const std::bad_alloc&) {
+        out.config.reset();
+        out.status = {StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
+    }
+    return out;
+}
+
 Loaded load_generation(const confstore::Store& store, std::string_view process,
                        std::string_view config_hash,
                        const FrameProtocol& protocol,
@@ -501,10 +510,14 @@ std::vector<StartRecord> refused_records(const Loaded& loaded) {
                    {"VERSION", std::to_string(loaded.version)},
                    {"CONFIG_HASH", loaded.config_hash},
                    {"REASON", std::string(reason)},
-                   {"ERRORS", std::to_string(loaded.error_count)}}});
+                   {"ERRORS", std::to_string(loaded.report.error_count)}}});
     std::size_t index = 0;
-    for (const std::string& error : loaded.errors) {
+    for (const conf::Diagnostic& diagnostic : loaded.report.errors) {
+        if (index == MAX_LOAD_ERRORS) {
+            break;
+        }
         ++index;
+        const std::string error = conf::format(diagnostic);
         std::vector<std::string_view> parts;
         std::string_view rest = error;
         while (!rest.empty() && parts.size() < MAX_ERROR_PARTS) {

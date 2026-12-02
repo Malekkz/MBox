@@ -1272,6 +1272,34 @@ TEST(ExpandedLoader, RefusesTheFileOfAnotherProcess) {
     EXPECT_NE(error.reason.find("drv-x"), std::string::npos) << error.reason;
 }
 
+// A reader that does not know the process in advance takes the file of any
+// process its predicate accepts, and refuses the others as a file of another
+// process is refused (the check mode, the review of 8a-4, Q2).
+bool takes_io(std::string_view process) noexcept { return process == "io"; }
+bool takes_modbus(std::string_view process) noexcept {
+    return process.starts_with("drv-modbus");
+}
+
+TEST(ExpandedLoader, APredicateChoosesTheProcessesTaken) {
+    const std::string text = small_file();
+    const Result<ExpandedConfig> taken = load_expanded_config(text, &takes_io);
+    ASSERT_TRUE(taken.ok()) << taken.status().message();
+    EXPECT_EQ(taken.value().process, "io");
+    EXPECT_EQ(config_difference(taken.value(),
+                                load_expanded_config(text, "io").value()),
+              "");
+    ExpandedLoadError error;
+    EXPECT_EQ(load_expanded_config(text, &takes_modbus, {}, &error)
+                  .status()
+                  .code(),
+              StatusCode::DATA_CORRUPT);
+    EXPECT_NE(error.reason.find("io"), std::string::npos) << error.reason;
+    EXPECT_EQ(load_expanded_config(text, ProcessPredicate{nullptr})
+                  .status()
+                  .code(),
+              StatusCode::INVALID_ARGUMENT);
+}
+
 // --- The read path (read_expanded_file) -------------------------------------
 
 // `text` written to `name` in `dir`, opened to read.
@@ -1307,6 +1335,13 @@ TEST(ExpandedReadPath, AFileOfExactlyItsLimitIsRead) {
               StatusCode::OUT_OF_RANGE);
     // Its refusals are the loader's.
     EXPECT_EQ(read_expanded_file(file.get(), "drv-modbus").status().code(),
+              StatusCode::DATA_CORRUPT);
+    // The predicate form reads the same way, with the same bound.
+    EXPECT_EQ(read_expanded_file(file.get(), &takes_io, limits).status().code(),
+              StatusCode::OUT_OF_RANGE);
+    ++limits.bytes;
+    EXPECT_TRUE(read_expanded_file(file.get(), &takes_io, limits).ok());
+    EXPECT_EQ(read_expanded_file(file.get(), &takes_modbus).status().code(),
               StatusCode::DATA_CORRUPT);
 }
 
@@ -1347,6 +1382,8 @@ TEST(ExpandedReadPath, ADirectoryOrAFifoIsRefused) {
     const Fd reader(::open(fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
     ASSERT_TRUE(reader.valid());
     EXPECT_EQ(read_expanded_file(reader.get(), "io").status().code(),
+              StatusCode::FAILED_PRECONDITION);
+    EXPECT_EQ(read_expanded_file(reader.get(), &takes_io).status().code(),
               StatusCode::FAILED_PRECONDITION);
 }
 

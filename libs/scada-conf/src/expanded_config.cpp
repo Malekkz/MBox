@@ -866,6 +866,13 @@ public:
           limits_(limits),
           error_(error),
           input_bytes_(text.size()) {}
+    Decoder(std::string_view text, ProcessPredicate accepts,
+            const ExpandedFileLimits& limits, ExpandedLoadError* error)
+        : accepts_(accepts),
+          reader_(text, reader_limits(limits)),
+          limits_(limits),
+          error_(error),
+          input_bytes_(text.size()) {}
 
     Result<ExpandedConfig> run() {
         std::string format;
@@ -1621,14 +1628,20 @@ private:
         return true;
     }
 
-    // The file is of the process that loads it.
+    // The file is of the process that loads it, or of one `accepts_` takes.
     bool own_process() {
+        if (accepts_ != nullptr) {
+            return accepts_(config_.process) ||
+                   reason("the file of process " + config_.process +
+                          ", which this reader does not take");
+        }
         return config_.process == expected_process_ ||
                reason("the file of process " + config_.process + ", not " +
                       std::string(expected_process_));
     }
 
     std::string_view expected_process_;
+    ProcessPredicate accepts_ = nullptr;
     json::Reader reader_;
     ExpandedFileLimits limits_;
     ExpandedLoadError* error_;
@@ -1692,10 +1705,30 @@ Result<ExpandedConfig> load_expanded_config(std::string_view text,
     }
 }
 
-Result<ExpandedConfig> read_expanded_file(int descriptor,
-                                          std::string_view process,
-                                          const ExpandedFileLimits& limits,
-                                          ExpandedLoadError* error) {
+Result<ExpandedConfig> load_expanded_config(std::string_view text,
+                                            ProcessPredicate accepts,
+                                            const ExpandedFileLimits& limits,
+                                            ExpandedLoadError* error) {
+    if (accepts == nullptr) {
+        return Status(StatusCode::INVALID_ARGUMENT, "no predicate");
+    }
+    try {
+        return Decoder(text, accepts, limits, error).run();
+    } catch (const std::bad_alloc&) {
+        return NO_MEMORY;
+    } catch (const std::length_error&) {
+        return NO_MEMORY;
+    }
+}
+
+namespace {
+
+// The text of the expanded file on `descriptor`, read whole as
+// `read_expanded_file` states, and handed to `load`.
+template <class Load>
+Result<ExpandedConfig> read_whole(int descriptor,
+                                  const ExpandedFileLimits& limits,
+                                  const Load& load) {
     struct stat info {};
     if (::fstat(descriptor, &info) != 0) {
         return Status(StatusCode::IO_ERROR, "the expanded file cannot be read");
@@ -1739,10 +1772,33 @@ Result<ExpandedConfig> read_expanded_file(int descriptor,
             return Status(StatusCode::IO_ERROR,
                           "the expanded file changed while it was read");
         }
-        return load_expanded_config(text, process, limits, error);
+        return load(std::string_view(text));
     } catch (const std::bad_alloc&) {
         return NO_MEMORY;
     }
+}
+
+}  // namespace
+
+Result<ExpandedConfig> read_expanded_file(int descriptor,
+                                          std::string_view process,
+                                          const ExpandedFileLimits& limits,
+                                          ExpandedLoadError* error) {
+    return read_whole(descriptor, limits, [&](std::string_view text) {
+        return load_expanded_config(text, process, limits, error);
+    });
+}
+
+Result<ExpandedConfig> read_expanded_file(int descriptor,
+                                          ProcessPredicate accepts,
+                                          const ExpandedFileLimits& limits,
+                                          ExpandedLoadError* error) {
+    if (accepts == nullptr) {
+        return Status(StatusCode::INVALID_ARGUMENT, "no predicate");
+    }
+    return read_whole(descriptor, limits, [&](std::string_view text) {
+        return load_expanded_config(text, accepts, limits, error);
+    });
 }
 
 bool resolve_process_settings(ProcessSettings& settings,

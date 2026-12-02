@@ -11,6 +11,7 @@
 #include "scada/conf/expanded_config.h"
 #include "scada/conf/node.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/protocol.h"
 
 #include <cstddef>
 #include <span>
@@ -44,11 +45,13 @@ std::vector<OutputPlace> place_outputs(Reader& reader, conf::NodeId root,
 // `outputs` by name, with `refresh` and the orders of `safe_state` and
 // `limits.release`. A target or a value the contract refuses is refused
 // again at its place (a second line behind validation); an action whose
-// order cannot be sent is CF-643.
+// order cannot be sent is CF-643. A target whose value list `protocol`
+// cannot write (`PointCaps::writable_shape`, `check_writable_outputs`) is
+// CF-641 at `target` (the review of 8a-4, Q3).
 void compile_outputs(Reader& reader, std::span<const OutputPlace> places,
                      std::span<const conf::OutputAuthority> authority,
                      std::span<const conf::FailSafeActions> fail_safe,
-                     CompiledConfig& out);
+                     const FrameProtocol& protocol, CompiledConfig& out);
 
 }  // namespace scada::driver::detail
 

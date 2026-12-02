@@ -26,6 +26,7 @@ using test::compile_yaml;
 using test::Compiled;
 using test::joined;
 using test::one_device;
+using test::TestProtocol;
 
 // NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers): the test data
 
@@ -312,6 +313,40 @@ TEST(CompileOutputs, ARateOnAWriteOnlyTargetAndAnExponentAreRefused) {
         "register: 2, type: int16 } }\n"));
     EXPECT_TRUE(refused_with(exponent, "CF-641", "CF-708"))
         << joined(exponent.errors);
+}
+
+// A value list the protocol cannot write is refused at the target, CF-641,
+// in the compile the start and the check mode share (the review of 8a-4,
+// Q3): a setpoint and a single without encodings; a single with encodings
+// is written through them and passes.
+TEST(CompileOutputs, ATargetThatCannotTakeTheValueListIsRefused) {
+    const TestProtocol unwritable(true);
+    const Compiled setpoint = compile_yaml(
+        with_outputs("  - { name: o, area: a, safe_state: hold, kind: setpoint, "
+                     "target: d1.speed, no_feedback: true }\n"),
+        nullptr, conf::MAX_HEALTH_PATTERN_WORK, {}, unwritable);
+    EXPECT_TRUE(refused_with(setpoint, "CF-641",
+                             "cannot be written without an encoding"))
+        << joined(setpoint.errors);
+    EXPECT_NE(joined(setpoint.errors).find(":"), std::string::npos);
+    const Compiled single = compile_yaml(
+        with_outputs("  - { name: o, area: a, safe_state: hold, kind: single, "
+                     "target: d1.run, no_feedback: true }\n"),
+        nullptr, conf::MAX_HEALTH_PATTERN_WORK, {}, unwritable);
+    EXPECT_TRUE(refused_with(single, "CF-641",
+                             "cannot be written without an encoding"))
+        << joined(single.errors);
+    const Compiled encoded = compile_yaml(
+        with_outputs("  - { name: o, area: a, safe_state: hold, kind: double, "
+                     "target: d1.cb, no_feedback: true }\n",
+                     ENCODED),
+        nullptr, conf::MAX_HEALTH_PATTERN_WORK, {}, unwritable);
+    EXPECT_TRUE(encoded.status.ok()) << joined(encoded.errors);
+    // The same file with a protocol that writes the shape compiles.
+    const Compiled writable = compile_yaml(
+        with_outputs("  - { name: o, area: a, safe_state: hold, kind: setpoint, "
+                     "target: d1.speed, no_feedback: true }\n"));
+    EXPECT_TRUE(writable.status.ok()) << joined(writable.errors);
 }
 
 // Feedback on another channel has no read-back (8.10): it waits for its

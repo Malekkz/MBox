@@ -257,6 +257,22 @@ struct ExpandedLoadError {
     int descriptor, std::string_view process,
     const ExpandedFileLimits& limits = {}, ExpandedLoadError* error = nullptr);
 
+// Whether a reader takes the expanded file of `process`, a name the loader
+// has already found to be a process name (`is_loading_process`).
+using ProcessPredicate = bool (*)(std::string_view process) noexcept;
+
+// As `load_expanded_config` and `read_expanded_file`, for a reader that does
+// not know the process in advance: a driver's check mode, which takes the
+// process from the file and accepts any of its own protocol (configuration
+// schemas 13.1; the review of 8a-4, Q2). A file whose process `accepts`
+// refuses is DATA_CORRUPT, as a file of another process is above.
+[[nodiscard]] Result<ExpandedConfig> load_expanded_config(
+    std::string_view text, ProcessPredicate accepts,
+    const ExpandedFileLimits& limits = {}, ExpandedLoadError* error = nullptr);
+[[nodiscard]] Result<ExpandedConfig> read_expanded_file(
+    int descriptor, ProcessPredicate accepts,
+    const ExpandedFileLimits& limits = {}, ExpandedLoadError* error = nullptr);
+
 }  // namespace scada::conf
 
 #endif  // SCADA_CONF_EXPANDED_CONFIG_H
