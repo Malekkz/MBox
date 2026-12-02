@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <ctime>
 #include <map>
+#include <memory>
 #include <new>
 #include <optional>
 #include <set>
@@ -317,10 +318,10 @@ private:
         }
         const std::string& text = reading.record->time_ms;
         std::int64_t written = 0;
+        const char* const last = std::to_address(text.end());
         const auto [end, error] =
-            std::from_chars(text.data(), text.data() + text.size(), written);
-        if (error != std::errc() || end != text.data() + text.size() ||
-            written < started_ms_) {
+            std::from_chars(std::to_address(text.begin()), last, written);
+        if (error != std::errc() || end != last || written < started_ms_) {
             refusal_ignored_ =
                 "the refusal record was written before this apply started";
             return false;

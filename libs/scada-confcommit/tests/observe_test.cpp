@@ -212,12 +212,10 @@ protected:
                        std::int64_t time_ms = test_support::COMMIT_MS) const {
         const fs::path path = root() / "refused.json";
         std::ofstream(path)
-            << "{\"format\":\"scada-tagd-refused\","
-               "\"format_version\":\"1\",\"config_hash\":\""
-            << hash
-            << "\",\"boot_id\":\"boot-of-this-test\","
-               "\"time_ms\":\""
-            << time_ms << "\",\"reason\":\"shared memory too small\"}";
+            << R"({"format":"scada-tagd-refused","format_version":"1",)"
+            << R"("config_hash":")" << hash
+            << R"(","boot_id":"boot-of-this-test","time_ms":")" << time_ms
+            << R"(","reason":"shared memory too small"})";
         fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write |
                                   fs::perms::group_read);
     }
@@ -663,7 +661,10 @@ TEST_F(FirstObserveTest, ARefusedFirstVersionIsFailedInPlace) {
     ASSERT_EQ(commit_ok(request), 1U);
     FakeSource source;
     FakeClock clock;
-    source.report("tagd", tag_one(), STATE_REFUSED);
+    // `scada-tagd` loading version 1, then refusing it.
+    source.report("tagd", tag_one(), STATE_LOADING);
+    clock.at(G2_REFUSED_MS,
+             [&source] { source.report("tagd", tag_one(), STATE_REFUSED); });
     const Result<ObservedApply> observed =
         observe_apply(store(), lock(), source, clock, {}, owner());
     ASSERT_TRUE(observed.ok()) << observed.status().message();
