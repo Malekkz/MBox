@@ -14,6 +14,7 @@
 #include "scada/confctl/flows.h"
 #include "scada/confstore/layout.h"
 #include "scada/confstore/lock.h"
+#include "scada/confstore/records.h"
 #include "scada/confstore/store.h"
 
 #include <fcntl.h>

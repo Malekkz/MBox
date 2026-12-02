@@ -287,6 +287,10 @@ TEST(LockTimes, TheyAreTheLimitsOfTheBuild) {
     EXPECT_EQ(times.earlier_observation, 30U);
     EXPECT_EQ(times.validate_host_hold, 700U);
     EXPECT_EQ(times.validate_hold, 730U);
+}
+
+// The help text says those times and the rules of the commands.
+TEST(LockTimes, TheHelpTextSaysThem) {
     const std::string help = config_help();
     for (const std::string_view said :
          {"observing it again for up to 30 s",

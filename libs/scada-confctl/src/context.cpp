@@ -96,11 +96,12 @@ Status UnitContext::load() {
     if (!tagd.ok()) {
         return tagd.status();
     }
-    if (!tagd.value().has_value()) {
+    const std::optional<std::uint32_t> tagd_uid = tagd.value();
+    if (!tagd_uid.has_value()) {
         return {StatusCode::NOT_FOUND, "the user scada-tagd does not exist"};
     }
     context_.reports = &reports_;
-    context_.refused.tagd_uid = tagd.value().value();
+    context_.refused.tagd_uid = *tagd_uid;
     return {};
 }
 

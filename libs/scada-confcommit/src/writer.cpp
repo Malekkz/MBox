@@ -1821,11 +1821,12 @@ Result<ApplyRecord> started_record(const Store& store, VersionNumber version) {
     if (!apply.ok()) {
         return apply.status();
     }
-    if (!apply.value().has_value() || apply.value()->version != version ||
-        apply.value()->state != ApplyState::STARTED) {
+    std::optional<ApplyRecord> record = std::move(apply).value();
+    if (!record.has_value() || record->version != version ||
+        record->state != ApplyState::STARTED) {
         return NOT_STARTED;
     }
-    return std::move(apply).value().value();
+    return std::move(*record);
 }
 
 }  // namespace

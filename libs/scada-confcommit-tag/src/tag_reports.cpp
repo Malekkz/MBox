@@ -5,6 +5,8 @@
 
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/confcommit/observe.h"
+#include "scada/confcommit/writer.h"
 #include "scada/confstore/layout.h"
 #include "scada/confstore/store.h"
 #include "scada/tag/scada_tag.h"
@@ -12,11 +14,11 @@
 #include "scada/tag/tag_set_json.h"
 
 #include <array>
-#include <cstddef>
 #include <cstdint>
 #include <new>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -125,18 +127,20 @@ std::optional<std::uint64_t> TagReportSource::read_tag(const std::string& name,
                                                        std::uint8_t type) {
     auto found = handles_.find(name);
     if (found == handles_.end()) {
-        std::uint32_t handle = 0;
+        std::uint32_t resolved_handle = 0;
         std::optional<std::uint32_t> resolved;
-        if (scada_tag_resolve(ctx_, name.c_str(), &handle) == SCADA_OK) {
-            resolved = handle;
+        if (scada_tag_resolve(ctx_, name.c_str(), &resolved_handle) ==
+            SCADA_OK) {
+            resolved = resolved_handle;
         }
         found = handles_.emplace(name, resolved).first;
     }
-    if (!found->second.has_value()) {
+    const std::optional<std::uint32_t> handle = found->second;
+    if (!handle.has_value()) {
         return std::nullopt;
     }
     scada_value value{};
-    if (scada_tag_read(ctx_, *found->second, &value) != SCADA_OK ||
+    if (scada_tag_read(ctx_, *handle, &value) != SCADA_OK ||
         value.type != type || value.quality == SCADA_QUALITY_BAD) {
         return std::nullopt;
     }

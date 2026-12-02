@@ -10,8 +10,10 @@
 #include "scada/common/clock.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/confcommit/observe.h"
 #include "scada/confcommit/writer.h"
 #include "scada/confstore/lock.h"
+#include "scada/confstore/records.h"
 #include "scada/confstore/store.h"
 #include "scada/tag/generation_host.h"
 #include "scada/tag/scada_tag.h"
@@ -22,16 +24,16 @@
 
 #include <gtest/gtest.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
-#include <array>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -42,7 +44,7 @@ namespace fs = std::filesystem;
 
 constexpr mode_t BASE_MODE = 02750;
 constexpr std::uint32_t RING = 1024;
-constexpr std::uint64_t ID = 0x0123456789abcdefULL;
+constexpr std::uint64_t CONFIG_TAG = 0x0123456789abcdefULL;
 constexpr std::int64_t APPLIED = 1;
 
 // tagd and two drivers, each owning its `config_id` and `config_state`.
@@ -86,7 +88,9 @@ protected:
     void SetUp() override {
         std::optional<test::TempDirectory> temp =
             test::TempDirectory::create("scada-confcommit-tag-");
-        ASSERT_TRUE(temp.has_value());
+        if (!temp.has_value()) {
+            GTEST_FAIL() << "no temporary directory";
+        }
         root_ = temp.value().path();
         temp_.emplace(std::move(temp).value());
         base_ = root_ / "base";
@@ -108,7 +112,7 @@ protected:
     }
 
     // `process` attaches and reports `id` with `state`, as a service does.
-    void report(Context& context, const char* process, std::uint64_t id,
+    void report(Context& context, const char* process, std::uint64_t config_tag,
                 std::int64_t state) const {
         const scada_attach_opts options{.base_dir = base_.c_str(),
                                         .retain_dir = nullptr,
@@ -117,7 +121,7 @@ protected:
                   SCADA_OK);
         ASSERT_EQ(scada_tag_heartbeat(context.get()), SCADA_OK);
         const std::string prefix = std::string("sys.proc.") + process;
-        write(context, prefix + ".config_id", SCADA_TYPE_UINT64, id);
+        write(context, prefix + ".config_id", SCADA_TYPE_UINT64, config_tag);
         write(context, prefix + ".config_state", SCADA_TYPE_INT64,
               static_cast<std::uint64_t>(state));
     }
@@ -155,10 +159,12 @@ TEST_F(TagReportsTest, TheGenerationHashIsTheTagSets) {
         tag::config_hash(tag_set(), detail);
     ASSERT_TRUE(expected.ok());
     std::string hex;
+    constexpr std::string_view DIGITS = "0123456789abcdef";
+    constexpr unsigned NIBBLE_BITS = 4;
+    constexpr unsigned LOW_NIBBLE = 0x0FU;
     for (const std::uint8_t byte : expected.value()) {
-        constexpr std::string_view DIGITS = "0123456789abcdef";
-        hex.push_back(DIGITS[byte >> 4U]);
-        hex.push_back(DIGITS[byte & 0x0FU]);
+        hex.push_back(DIGITS[byte >> NIBBLE_BITS]);
+        hex.push_back(DIGITS[byte & LOW_NIBBLE]);
     }
     EXPECT_EQ(reports.generation_hash(), hex);
 }
@@ -177,10 +183,10 @@ TEST_F(TagReportsTest, NoGenerationIsNothing) {
 TEST_F(TagReportsTest, AReportReadsAsWritten) {
     start_host();
     Context modbus;
-    report(modbus, "drv-modbus", ID, APPLIED);
+    report(modbus, "drv-modbus", CONFIG_TAG, APPLIED);
     TagReportSource reports(place());
     const ProcessReading reading = reports.read("drv-modbus");
-    EXPECT_EQ(reading.config_id, ID);
+    EXPECT_EQ(reading.config_id, CONFIG_TAG);
     EXPECT_EQ(reading.config_state, APPLIED);
     const ProcessReading silent = reports.read("io");
     EXPECT_FALSE(silent.config_id.has_value());
@@ -193,7 +199,7 @@ TEST_F(TagReportsTest, ADeadOwnersValueIsNoReport) {
     start_host();
     {
         Context modbus;
-        report(modbus, "drv-modbus", ID, APPLIED);
+        report(modbus, "drv-modbus", CONFIG_TAG, APPLIED);
     }
     TagReportSource reports(place());
     EXPECT_FALSE(reports.read("drv-modbus").config_state.has_value());
@@ -229,7 +235,7 @@ TEST_F(TagReportsTest, TheProcessesComeFromTheVersionsTagSet) {
     applied.finished_ms = request.time_ms;
     ASSERT_TRUE(
         record_apply_result(store.value(), lock.value(), applied, owner).ok());
-    request.tag_set = "{\"not\": \"a tag set\"}";
+    request.tag_set = R"({"not": "a tag set"})";
     ASSERT_TRUE(commit(store.value(), lock.value(), request, owner).ok());
     EXPECT_EQ(reports.processes(store.value(), 2).status().code(),
               StatusCode::DATA_CORRUPT);

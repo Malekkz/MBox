@@ -25,7 +25,6 @@
 #include <set>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -120,30 +119,31 @@ class Observation {
 public:
     Observation(ReportSource& source, ObserverClock& clock,
                 const ObserveSetup& setup)
-        : source_(source), clock_(clock), setup_(setup) {}
+        : source_(&source), clock_(&clock), setup_(&setup) {}
 
     // Waits for the reports of `processes` for `id` until all came, the
     // window ends, a stop, or a refused G2 of a restart.
-    void run(const std::vector<std::string>& processes, std::uint64_t id,
-             ApplyKind kind, const std::string& config_hash) {
+    void run(const std::vector<std::string>& processes,
+             std::uint64_t config_tag, ApplyKind kind,
+             const std::string& config_hash) {
         for (const std::string& process : processes) {
             waited_.emplace(process, Waited{});
         }
-        start_ = setup_.start_steady_ms.value_or(clock_.steady_ms());
+        start_ = setup_->start_steady_ms.value_or(clock_->steady_ms());
         while (true) {
-            if (setup_.stop != nullptr &&
-                setup_.stop->load(std::memory_order_relaxed)) {
+            if (setup_->stop != nullptr &&
+                setup_->stop->load(std::memory_order_relaxed)) {
                 stopped_ = true;
                 break;
             }
-            read_all(id);
+            read_all(config_tag);
             if (kind == ApplyKind::RESTART && g2_refused(config_hash)) {
                 break;
             }
-            if (all_reported() || elapsed() >= setup_.window.count()) {
+            if (all_reported() || elapsed() >= setup_->window.count()) {
                 break;
             }
-            clock_.wait(setup_.poll);
+            clock_->wait(setup_->poll);
         }
         elapsed_ =
             static_cast<std::uint64_t>(std::max<std::int64_t>(elapsed(), 0));
@@ -163,8 +163,8 @@ public:
             return ApplyState::INCOMPLETE;
         }
         const std::chrono::milliseconds limit = kind == ApplyKind::RELOAD
-                                                    ? setup_.reload_limit
-                                                    : setup_.restart_limit;
+                                                    ? setup_->reload_limit
+                                                    : setup_->restart_limit;
         const bool in_time =
             std::ranges::all_of(waited_, [limit](const auto& entry) {
                 return entry.second.elapsed_ms.value_or(0) <=
@@ -203,20 +203,20 @@ public:
 
 private:
     [[nodiscard]] std::int64_t elapsed() const {
-        return clock_.steady_ms() - start_;
+        return clock_->steady_ms() - start_;
     }
 
-    void read_all(std::uint64_t id) {
+    void read_all(std::uint64_t config_tag) {
         for (auto& [process, seen] : waited_) {
             if (seen.elapsed_ms.has_value()) {
                 continue;
             }
-            const ProcessReading reading = source_.read(process);
+            const ProcessReading reading = source_->read(process);
             if (reading.config_state.has_value()) {
                 seen.last_state = reading.config_state;
             }
             // A state counts only together with its `config_id` (12.5).
-            if (reading.config_id != id ||
+            if (reading.config_id != config_tag ||
                 (reading.config_state != STATE_APPLIED &&
                  reading.config_state != STATE_REFUSED)) {
                 continue;
@@ -236,15 +236,16 @@ private:
             g2_refused_ = true;
             return true;
         }
-        if (source_.generation_hash().has_value()) {
+        if (source_->generation_hash().has_value()) {
             return false;
         }
-        RefusalReading reading = read_tagd_refusal(setup_.refused, config_hash);
+        RefusalReading reading =
+            read_tagd_refusal(setup_->refused, config_hash);
         if (!reading.ignored.empty()) {
             refusal_ignored_ = std::move(reading.ignored);
         }
         if (!reading.record.has_value() ||
-            source_.generation_hash().has_value()) {
+            source_->generation_hash().has_value()) {
             return false;
         }
         refusal_reason_ = std::move(reading.record->reason);
@@ -258,9 +259,9 @@ private:
         });
     }
 
-    ReportSource& source_;
-    ObserverClock& clock_;
-    const ObserveSetup& setup_;
+    ReportSource* source_;
+    ObserverClock* clock_;
+    const ObserveSetup* setup_;
     std::map<std::string, Waited> waited_;
     std::int64_t start_ = 0;
     std::uint64_t elapsed_ = 0;
@@ -338,18 +339,19 @@ Result<ObservedApply> observe_apply(const confstore::Store& store,
         if (!started.ok()) {
             return started.status();
         }
-        if (!started.value().has_value()) {
+        std::optional<ApplyRecord> found = started.value();
+        if (!found.has_value()) {
             return NOTHING_TO_OBSERVE;
         }
-        ApplyRecord record = started.value().value();
+        ApplyRecord record = std::move(*found);
         const Result<confstore::Version> version =
             store.open_version(record.version);
         if (!version.ok()) {
             return version.status();
         }
-        const std::optional<std::uint64_t> id =
+        const std::optional<std::uint64_t> config_tag =
             config_id_tag(version.value().meta.config_id);
-        if (!id.has_value()) {
+        if (!config_tag.has_value()) {
             return BAD_PROCESSES;
         }
         const Result<std::vector<std::string>> waited =
@@ -359,7 +361,7 @@ Result<ObservedApply> observe_apply(const confstore::Store& store,
         }
 
         Observation observation(source, clock, setup);
-        observation.run(waited.value(), id.value(), record.kind,
+        observation.run(waited.value(), *config_tag, record.kind,
                         version.value().meta.config_hash);
 
         ObservedApply observed;

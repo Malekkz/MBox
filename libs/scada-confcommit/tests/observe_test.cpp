@@ -14,7 +14,6 @@
 #include "scada/confstore/store.h"
 
 #include <gtest/gtest.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -24,12 +23,10 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#include <ios>
 #include <map>
 #include <optional>
 #include <string>
 #include <utility>
-#include <variant>
 #include <vector>
 
 namespace scada::confcommit {
@@ -57,14 +54,31 @@ std::uint64_t tag_of(const CommitRequest& request) {
     return config_id_tag(request.config_id).value_or(0);
 }
 
-const std::uint64_t TAG_ONE = tag_of(sample_request());
-const std::uint64_t TAG_TWO = tag_of(request_two());
+// The tag values of version 1's and version 2's `config_id`.
+std::uint64_t tag_one() {
+    return tag_of(sample_request());
+}
+std::uint64_t tag_two() {
+    return tag_of(request_two());
+}
+
+// Times on the fake clock, in ms.
+constexpr std::int64_t REPORTED_MS = 500;
+constexpr std::int64_t LATE_FOR_A_RELOAD_MS = 2'500;
+constexpr std::int64_t IN_A_RESTARTS_LIMIT_MS = 4'000;
+constexpr std::int64_t LATE_FOR_A_RESTART_MS = 6'000;
+constexpr std::int64_t REFUSED_MS = 300;
+constexpr std::int64_t G2_REFUSED_MS = 700;
+constexpr std::int64_t STOPPED_MS = 1'200;
+constexpr std::int64_t STARTED_BEFORE_MS = -1'800;
+constexpr std::int64_t FINISHED_REPORT_MS = 400;
+constexpr std::int64_t LONG_BEFORE_MS = -60'000;
 
 // A source whose reports a test sets, and changes as time passes.
 class FakeSource final : public ReportSource {
 public:
-    Result<std::vector<std::string>> processes(const confstore::Store&,
-                                               VersionNumber) override {
+    Result<std::vector<std::string>> processes(
+        const confstore::Store& /*store*/, VersionNumber /*version*/) override {
         return processes_;
     }
     std::optional<std::string> generation_hash() override {
@@ -91,9 +105,9 @@ public:
     void set_generation(std::optional<std::string> hash) {
         generation_ = std::move(hash);
     }
-    void report(const std::string& process, std::uint64_t id,
+    void report(const std::string& process, std::uint64_t config_tag,
                 std::int64_t state) {
-        readings_[process] = {id, state};
+        readings_[process] = {config_tag, state};
     }
     [[nodiscard]] std::size_t reads() const { return reads_; }
 
@@ -116,15 +130,15 @@ public:
         steady_ += duration.count();
         for (auto& [at, action] : schedule_) {
             if (action && at <= steady_) {
-                std::function<void()> run = std::move(action);
+                const std::function<void()> run = std::move(action);
                 action = nullptr;
                 run();
             }
         }
     }
-    // Runs `action` once the clock reaches `at` ms.
-    void at(std::int64_t at, std::function<void()> action) {
-        schedule_.emplace_back(at, std::move(action));
+    // Runs `action` once the clock reaches `at_ms`.
+    void at(std::int64_t at_ms, std::function<void()> action) {
+        schedule_.emplace_back(at_ms, std::move(action));
     }
 
 private:
@@ -165,11 +179,11 @@ protected:
         return observe_apply(store(), lock(), source_, clock_, with, owner());
     }
 
-    // Every waited process reports version 2 with `state` at `at` ms.
-    void all_report_at(std::int64_t at, std::int64_t state = STATE_APPLIED) {
-        clock_.at(at, [this, state] {
+    // Every waited process reports version 2 with `state` at `at_ms`.
+    void all_report_at(std::int64_t at_ms, std::int64_t state = STATE_APPLIED) {
+        clock_.at(at_ms, [this, state] {
             for (const char* process : {"drv-modbus", "io", "tagd"}) {
-                source_.report(process, TAG_TWO, state);
+                source_.report(process, tag_two(), state);
             }
         });
     }
@@ -227,18 +241,19 @@ TEST(ConfigIdTag, IsTheFirst64Bits) {
 // `apply.json`; a process not installed is not waited for.
 TEST_F(ObserveTest, AReloadReportedInTimeIsApplied) {
     commit_two(ApplyKind::RELOAD);
-    all_report_at(500);
+    all_report_at(REPORTED_MS);
     const Result<ObservedApply> observed = observe();
     ASSERT_TRUE(observed.ok()) << observed.status().message();
     EXPECT_EQ(observed.value().result, ApplyState::APPLIED);
     ASSERT_EQ(observed.value().reports.size(), 3U);
     EXPECT_EQ(observed.value().reports.front().process, "drv-modbus");
-    EXPECT_EQ(observed.value().reports.front().elapsed_ms, 500U);
+    EXPECT_EQ(observed.value().reports.front().elapsed_ms,
+              static_cast<std::uint64_t>(REPORTED_MS));
     EXPECT_EQ(observed.value().reports.front().config_state, 1U);
     EXPECT_EQ(observed.value().not_installed, std::vector<std::string>{"hist"});
     const confstore::ApplyRecord record = apply();
     EXPECT_EQ(record.state, ApplyState::APPLIED);
-    EXPECT_EQ(record.finished_ms, COMMIT_MS + 500);
+    EXPECT_EQ(record.finished_ms, COMMIT_MS + REPORTED_MS);
     EXPECT_EQ(record.reports, observed.value().reports);
     const std::vector<confstore::ResultEntry> results = results_of_two();
     ASSERT_EQ(results.size(), 1U);
@@ -251,14 +266,14 @@ TEST_F(ObserveTest, AReloadReportedInTimeIsApplied) {
 // generation change limit, 5 s by default.
 TEST_F(ObserveTest, TheLimitDecidesAppliedOrLate) {
     commit_two(ApplyKind::RELOAD);
-    all_report_at(2'500);
+    all_report_at(LATE_FOR_A_RELOAD_MS);
     ASSERT_TRUE(observe().ok());
     EXPECT_EQ(apply().state, ApplyState::LATE);
 }
 
 TEST_F(ObserveTest, ARestartWithinItsLimitIsApplied) {
     commit_two(ApplyKind::RESTART);
-    all_report_at(4'000);
+    all_report_at(IN_A_RESTARTS_LIMIT_MS);
     const Result<ObservedApply> observed = observe();
     ASSERT_TRUE(observed.ok());
     EXPECT_EQ(observed.value().result, ApplyState::APPLIED);
@@ -266,9 +281,8 @@ TEST_F(ObserveTest, ARestartWithinItsLimitIsApplied) {
 
 TEST_F(ObserveTest, ARestartPastItsLimitIsLate) {
     commit_two(ApplyKind::RESTART);
-    all_report_at(6'000);
-    ObserveSetup with = setup();
-    ASSERT_TRUE(observe(with).ok());
+    all_report_at(LATE_FOR_A_RESTART_MS);
+    ASSERT_TRUE(observe().ok());
     EXPECT_EQ(apply().state, ApplyState::LATE);
 }
 
@@ -277,9 +291,9 @@ TEST_F(ObserveTest, ARestartPastItsLimitIsLate) {
 // named with its last state.
 TEST_F(ObserveTest, AStateNextToAnotherIdIsIgnored) {
     commit_two(ApplyKind::RELOAD);
-    source().report("drv-modbus", TAG_ONE, STATE_REFUSED);
-    source().report("io", TAG_TWO, STATE_APPLIED);
-    source().report("tagd", TAG_TWO, STATE_APPLIED);
+    source().report("drv-modbus", tag_one(), STATE_REFUSED);
+    source().report("io", tag_two(), STATE_APPLIED);
+    source().report("tagd", tag_two(), STATE_APPLIED);
     const Result<ObservedApply> observed = observe();
     ASSERT_TRUE(observed.ok());
     EXPECT_EQ(observed.value().result, ApplyState::INCOMPLETE);
@@ -293,8 +307,9 @@ TEST_F(ObserveTest, AStateNextToAnotherIdIsIgnored) {
 // switched back.
 TEST_F(ObserveTest, AStateTwoFailsTheApply) {
     commit_two(ApplyKind::RELOAD);
-    all_report_at(300);
-    clock().at(300, [this] { source().report("io", TAG_TWO, STATE_REFUSED); });
+    all_report_at(REFUSED_MS);
+    clock().at(REFUSED_MS,
+               [this] { source().report("io", tag_two(), STATE_REFUSED); });
     const Result<ObservedApply> observed = observe();
     ASSERT_TRUE(observed.ok());
     EXPECT_EQ(observed.value().result, ApplyState::FAILED);
@@ -307,8 +322,8 @@ TEST_F(ObserveTest, AStateTwoFailsTheApply) {
 // `active` stays (ruling O-19).
 TEST_F(ObserveTest, NoReportIn30SecondsIsIncomplete) {
     commit_two(ApplyKind::RESTART);
-    source().report("drv-modbus", TAG_ONE, STATE_WAITING);
-    source().report("io", TAG_ONE, STATE_WAITING);
+    source().report("drv-modbus", tag_one(), STATE_WAITING);
+    source().report("io", tag_one(), STATE_WAITING);
     const Result<ObservedApply> observed = observe();
     ASSERT_TRUE(observed.ok());
     EXPECT_EQ(observed.value().result, ApplyState::INCOMPLETE);
@@ -323,22 +338,31 @@ TEST_F(ObserveTest, NoReportIn30SecondsIsIncomplete) {
 // with the version switched back to.
 TEST_F(ObserveTest, ARefusedG2IsSwitchedBack) {
     commit_two(ApplyKind::RESTART);
-    clock().at(700,
-               [this] { source().report("tagd", TAG_TWO, STATE_REFUSED); });
+    clock().at(G2_REFUSED_MS,
+               [this] { source().report("tagd", tag_two(), STATE_REFUSED); });
     const Result<ObservedApply> observed = observe();
     ASSERT_TRUE(observed.ok()) << observed.status().message();
     EXPECT_EQ(observed.value().result, ApplyState::FAILED);
     EXPECT_EQ(observed.value().switched_back_to, 1U);
-    EXPECT_EQ(observed.value().elapsed_ms, 700U);
+    EXPECT_EQ(observed.value().elapsed_ms,
+              static_cast<std::uint64_t>(G2_REFUSED_MS));
     EXPECT_EQ(store().active_number().value(), 1U);
+    // The refused version stays on disk.
+    EXPECT_TRUE(fs::exists(versions() / "2"));
+}
+
+// The switch back's records: `apply.json` `failed` with the version it went
+// back to, and one result entry naming it.
+TEST_F(ObserveTest, ASwitchBackIsRecorded) {
+    commit_two(ApplyKind::RESTART);
+    source().report("tagd", tag_two(), STATE_REFUSED);
+    ASSERT_TRUE(observe().ok());
     const confstore::ApplyRecord record = apply();
     EXPECT_EQ(record.state, ApplyState::FAILED);
     EXPECT_EQ(record.revert_to, 1U);
     const std::vector<confstore::ResultEntry> results = results_of_two();
     ASSERT_EQ(results.size(), 1U);
     EXPECT_EQ(results.front().switched_back_to, 1U);
-    // The refused version stays on disk.
-    EXPECT_TRUE(fs::exists(versions() / "2"));
 }
 
 // G2 refused with no generation: a valid record of this boot for the tag
@@ -394,7 +418,7 @@ TEST_F(ObserveTest, ARecordBesideAGenerationIsNotTaken) {
 // A reload never switches back, whatever `scada-tagd` reports.
 TEST_F(ObserveTest, AReloadIsNeverSwitchedBack) {
     commit_two(ApplyKind::RELOAD);
-    source().report("tagd", TAG_TWO, STATE_REFUSED);
+    source().report("tagd", tag_two(), STATE_REFUSED);
     const Result<ObservedApply> observed = observe();
     ASSERT_TRUE(observed.ok());
     EXPECT_EQ(observed.value().result, ApplyState::FAILED);
@@ -406,14 +430,15 @@ TEST_F(ObserveTest, AReloadIsNeverSwitchedBack) {
 TEST_F(ObserveTest, AStopRecordsIncompleteAtOnce) {
     commit_two(ApplyKind::RELOAD);
     std::atomic<bool> stop{false};
-    clock().at(1'200, [&stop] { stop.store(true); });
+    clock().at(STOPPED_MS, [&stop] { stop.store(true); });
     ObserveSetup with = setup();
     with.stop = &stop;
     const Result<ObservedApply> observed = observe(with);
     ASSERT_TRUE(observed.ok());
     EXPECT_TRUE(observed.value().stopped);
     EXPECT_EQ(observed.value().result, ApplyState::INCOMPLETE);
-    EXPECT_EQ(observed.value().elapsed_ms, 1'200U);
+    EXPECT_EQ(observed.value().elapsed_ms,
+              static_cast<std::uint64_t>(STOPPED_MS));
     EXPECT_EQ(apply().state, ApplyState::INCOMPLETE);
 }
 
@@ -421,12 +446,13 @@ TEST_F(ObserveTest, AStopRecordsIncompleteAtOnce) {
 // `active`: the time before the observer runs counts.
 TEST_F(ObserveTest, TheWindowStartsWhereTheCallerSays) {
     commit_two(ApplyKind::RELOAD);
-    all_report_at(500);
+    all_report_at(REPORTED_MS);
     ObserveSetup with = setup();
-    with.start_steady_ms = -1'800;
+    with.start_steady_ms = STARTED_BEFORE_MS;
     const Result<ObservedApply> observed = observe(with);
     ASSERT_TRUE(observed.ok());
-    EXPECT_EQ(observed.value().reports.front().elapsed_ms, 2'300U);
+    EXPECT_EQ(observed.value().reports.front().elapsed_ms,
+              static_cast<std::uint64_t>(REPORTED_MS - STARTED_BEFORE_MS));
     EXPECT_EQ(observed.value().result, ApplyState::LATE);
 }
 
@@ -443,16 +469,19 @@ TEST_F(ObserveTest, OnlyAStartedApplyOfActiveIsObserved) {
 // now, the result marked as the caller asks, then the store is free.
 TEST_F(ObserveTest, AnEarlierApplyIsFinishedFromNow) {
     commit_two(ApplyKind::RELOAD);
-    all_report_at(400);
+    all_report_at(FINISHED_REPORT_MS);
     ObserveSetup with = setup();
-    with.start_steady_ms = -60'000;
+    with.start_steady_ms = LONG_BEFORE_MS;
     with.after_restart = true;
     const Result<std::optional<ObservedApply>> finished =
         finish_earlier_apply(store(), lock(), source(), clock(), with, owner());
     ASSERT_TRUE(finished.ok()) << finished.status().message();
-    ASSERT_TRUE(finished.value().has_value());
-    EXPECT_EQ(finished.value()->result, ApplyState::APPLIED);
-    EXPECT_EQ(finished.value()->reports.front().elapsed_ms, 400U);
+    const ObservedApply observed = finished.value().value_or(ObservedApply{});
+    EXPECT_EQ(observed.version, 2U);
+    EXPECT_EQ(observed.result, ApplyState::APPLIED);
+    ASSERT_FALSE(observed.reports.empty());
+    EXPECT_EQ(observed.reports.front().elapsed_ms,
+              static_cast<std::uint64_t>(FINISHED_REPORT_MS));
     EXPECT_TRUE(apply().after_restart);
     EXPECT_TRUE(commit(store(), lock(), sample_request(), owner()).ok());
 }
@@ -467,7 +496,7 @@ TEST_F(FirstObserveTest, ARefusedFirstVersionIsFailedInPlace) {
     ASSERT_EQ(commit_ok(request), 1U);
     FakeSource source;
     FakeClock clock;
-    source.report("tagd", TAG_ONE, STATE_REFUSED);
+    source.report("tagd", tag_one(), STATE_REFUSED);
     const Result<ObservedApply> observed =
         observe_apply(store(), lock(), source, clock, {}, owner());
     ASSERT_TRUE(observed.ok()) << observed.status().message();
@@ -476,45 +505,75 @@ TEST_F(FirstObserveTest, ARefusedFirstVersionIsFailedInPlace) {
     EXPECT_EQ(store().active_number().value(), 1U);
 }
 
-// The switch back stopped after each of its calls, then the next start's
-// recovery: `active` back on version 1, the result `failed` written once.
-TEST_F(ObserveTest, EveryStepOfASwitchBackIsFinishedByRecovery) {
-    std::size_t total = 0;
-    {
-        commit_two(ApplyKind::RESTART);
-        confstore::ApplyRecord record = apply();
-        record.finished_ms = COMMIT_MS + 1;
-        CrashingOps ops;
-        ASSERT_TRUE(switch_back(store(), lock(), record, owner(), ops).ok());
-        total = ops.steps();
-    }
-    ASSERT_GT(total, 0U);
-    for (std::size_t steps = 0; steps <= total; ++steps) {
-        SCOPED_TRACE("stopped after " + std::to_string(steps) + " steps");
-        TearDown();
+// A store of its own for one cut of the switch back: version 1 applied,
+// version 2 committed as a restart, its apply `started`.
+class SwitchBackCut : public StoreFixture {
+public:
+    void TestBody() override {}
+    // Version 2 committed, then its switch back stopped after `steps`
+    // calls (all of them with none); returns the calls a whole one makes.
+    std::size_t cut(std::optional<std::size_t> steps) {
         StoreFixture::SetUp();
-        ASSERT_EQ(commit_ok(sample_request()), 1U);
+        EXPECT_EQ(commit_ok(sample_request()), 1U);
         mark_applied(1);
-        commit_two(ApplyKind::RESTART);
-        confstore::ApplyRecord record = apply();
+        CommitRequest request = request_two();
+        request.kind = ApplyKind::RESTART;
+        EXPECT_EQ(commit_ok(request), 2U);
+        confstore::ApplyRecord record = apply_record();
         record.finished_ms = COMMIT_MS + 1;
         CrashingOps ops(steps);
         static_cast<void>(switch_back(store(), lock(), record, owner(), ops));
+        return ops.steps();
+    }
+    // The next start's recovery.
+    void recover_as_next_start() {
         reopen();
         const Result<RecoveryReport> recovered =
             recover(store(), lock(), COMMIT_MS + 2, owner());
-        ASSERT_TRUE(recovered.ok()) << recovered.status().message();
-        // Before `reverting` reached the disk, the apply is still
-        // `started` for version 2, which `active` names: an observation's
-        // to finish. From then on, recovery completed the switch back.
-        if (apply().state == ApplyState::STARTED) {
-            EXPECT_EQ(store().active_number().value(), 2U);
-            EXPECT_TRUE(results_of_two().empty());
-            continue;
-        }
-        EXPECT_EQ(store().active_number().value(), 1U);
-        EXPECT_EQ(apply().state, ApplyState::FAILED);
-        EXPECT_EQ(results_of_two().size(), 1U);
+        EXPECT_TRUE(recovered.ok()) << recovered.status().message();
+    }
+    [[nodiscard]] confstore::ApplyRecord apply_record() const {
+        const Result<confstore::ApplyRecord> record =
+            confstore::read_apply_record(
+                test_support::file_text(root() / "apply.json"));
+        return record.ok() ? record.value() : confstore::ApplyRecord{};
+    }
+    [[nodiscard]] std::size_t results_of_two() const {
+        const Result<confstore::History> history = confstore::read_history(
+            test_support::file_text(root() / "history"));
+        return history.ok()
+                   ? test_support::results_of(history.value().entries, 2).size()
+                   : 0;
+    }
+    using StoreFixture::store;
+};
+
+// After a cut and the next start's recovery: before `reverting` reached the
+// disk, the apply is still `started` for version 2, which `active` names,
+// an observation's to finish; from then on, recovery completed the switch
+// back, `active` on version 1 and one result `failed`.
+void expect_finished(SwitchBackCut& cut) {
+    if (cut.apply_record().state == ApplyState::STARTED) {
+        EXPECT_EQ(cut.store().active_number().value(), 2U);
+        EXPECT_EQ(cut.results_of_two(), 0U);
+        return;
+    }
+    EXPECT_EQ(cut.store().active_number().value(), 1U);
+    EXPECT_EQ(cut.apply_record().state, ApplyState::FAILED);
+    EXPECT_EQ(cut.results_of_two(), 1U);
+}
+
+// The switch back stopped after each of its calls, then the next start's
+// recovery.
+TEST(SwitchBack, EveryStepIsFinishedByRecovery) {
+    const std::size_t total = SwitchBackCut().cut(std::nullopt);
+    ASSERT_GT(total, 0U);
+    for (std::size_t steps = 0; steps <= total; ++steps) {
+        SCOPED_TRACE("stopped after " + std::to_string(steps) + " steps");
+        SwitchBackCut cut;
+        cut.cut(steps);
+        cut.recover_as_next_start();
+        expect_finished(cut);
     }
 }
 

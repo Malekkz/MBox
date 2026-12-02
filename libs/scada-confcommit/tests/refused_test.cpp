@@ -11,11 +11,13 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
-#include <functional>
+#include <ios>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -24,18 +26,30 @@ namespace {
 
 namespace fs = std::filesystem;
 
-const std::string HASH(64, 'b');
-const std::string OTHER_HASH(64, 'a');
-constexpr const char* BOOT = "11111111-2222-3333-4444-555555555555";
+// The `config_hash` of `active`, and another.
+constexpr std::size_t HASH_DIGITS = 64;
+std::string hash_of_active() {
+    std::string hash(HASH_DIGITS, 'b');
+    return hash;
+}
+std::string another_hash() {
+    std::string hash(HASH_DIGITS, 'a');
+    return hash;
+}
+constexpr std::string_view BOOT = "11111111-2222-3333-4444-555555555555";
+// The modes a wrong file has.
+constexpr mode_t WORLD_READABLE = 0644;
+constexpr mode_t OWNER_ONLY = 0600;
 
-// The record as `scada-tagd` writes it, with `replace` applied to its text.
-std::string record_text(const std::string& hash = HASH,
-                        const std::string& boot = BOOT,
+// The record as `scada-tagd` writes it, for `hash` and `boot`, with `more`
+// members added.
+std::string record_text(const std::string& hash = hash_of_active(),
+                        std::string_view boot = BOOT,
                         const std::string& more = "") {
-    return "{\"format\":\"scada-tagd-refused\",\"format_version\":\"1\","
-           "\"config_hash\":\"" +
-           hash + "\",\"boot_id\":\"" + boot +
-           "\",\"time_ms\":\"1764460800000\",\"reason\":\"it does not build\"" +
+    return R"({"format":"scada-tagd-refused","format_version":"1",)"
+           R"("config_hash":")" +
+           hash + R"(","boot_id":")" + std::string(boot) +
+           R"(","time_ms":"1764460800000","reason":"it does not build")" +
            more + "}\n";
 }
 
@@ -44,7 +58,9 @@ protected:
     void SetUp() override {
         std::optional<test::TempDirectory> temp =
             test::TempDirectory::create("scada-confcommit-refused-");
-        ASSERT_TRUE(temp.has_value());
+        if (!temp.has_value()) {
+            GTEST_FAIL() << "no temporary directory";
+        }
         dir_ = temp.value().path();
         temp_.emplace(std::move(temp).value());
         std::ofstream(dir_ / "boot_id") << BOOT << "\n";
@@ -59,7 +75,7 @@ protected:
     }
 
     [[nodiscard]] RefusalReading read() const {
-        return read_tagd_refusal(place_, HASH);
+        return read_tagd_refusal(place_, hash_of_active());
     }
 
     // Not taken, with a reason for the log.
@@ -82,9 +98,10 @@ TEST_F(RefusedTest, AValidRecordIsTaken) {
     write(record_text());
     const RefusalReading reading = read();
     ASSERT_TRUE(reading.record.has_value()) << reading.ignored;
-    EXPECT_EQ(reading.record->config_hash, HASH);
-    EXPECT_EQ(reading.record->boot_id, BOOT);
-    EXPECT_EQ(reading.record->reason, "it does not build");
+    const RefusedRecord record = reading.record.value_or(RefusedRecord{});
+    EXPECT_EQ(record.config_hash, hash_of_active());
+    EXPECT_EQ(record.boot_id, BOOT);
+    EXPECT_EQ(record.reason, "it does not build");
     EXPECT_EQ(reading.ignored, "");
 }
 
@@ -96,9 +113,9 @@ TEST_F(RefusedTest, NoFileIsNoRecordAndNothingToLog) {
 
 // What 13.5 checks on the opened file.
 TEST_F(RefusedTest, TheFileItselfIsChecked) {
-    write(record_text(), 0644);
+    write(record_text(), WORLD_READABLE);
     expect_ignored();
-    write(record_text(), 0600);
+    write(record_text(), OWNER_ONLY);
     expect_ignored();
     write(record_text() + std::string(MAX_REFUSED_BYTES, ' '));
     expect_ignored();
@@ -122,9 +139,10 @@ TEST_F(RefusedTest, ALinkOrAFifoIsNotARecord) {
 
 // The record must be of this boot and of the tag set of `active`.
 TEST_F(RefusedTest, AStaleOrForeignRecordIsNotTaken) {
-    write(record_text(HASH, "99999999-2222-3333-4444-555555555555"));
+    write(
+        record_text(hash_of_active(), "99999999-2222-3333-4444-555555555555"));
     expect_ignored();
-    write(record_text(OTHER_HASH));
+    write(record_text(another_hash()));
     expect_ignored();
     write(record_text());
     fs::remove(dir() / "boot_id");
@@ -134,8 +152,8 @@ TEST_F(RefusedTest, AStaleOrForeignRecordIsNotTaken) {
 // The form: exactly the six keys, each a string, within its bounds.
 TEST_F(RefusedTest, TheFormIsStrict) {
     const std::vector<std::string> texts = {
-        record_text(HASH, BOOT, ",\"more\":\"x\""),
-        "{\"format\":\"scada-tagd-refused\",\"format_version\":\"1\"}",
+        record_text(hash_of_active(), BOOT, R"(,"more":"x")"),
+        R"({"format":"scada-tagd-refused","format_version":"1"})",
         record_text().replace(record_text().find("scada-tagd-refused"), 18,
                               "scada-tagd-accepts"),
         record_text().replace(record_text().find("\"1\""), 3, "\"2\""),
@@ -145,7 +163,7 @@ TEST_F(RefusedTest, TheFormIsStrict) {
         record_text().replace(record_text().find("it does not build"), 17,
                               std::string(MAX_REFUSED_REASON_BYTES + 1, 'r')),
         "[]",
-        "{\"format\":\"scada-tagd-refused\",\"format\":\"scada-tagd-refused\"}",
+        R"({"format":"scada-tagd-refused","format":"scada-tagd-refused"})",
         "",
     };
     for (const std::string& text : texts) {

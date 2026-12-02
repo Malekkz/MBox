@@ -62,7 +62,8 @@ inline std::map<std::string, std::string> tree_at(const fs::path& root) {
 class FakeReports final : public confcommit::ReportSource {
 public:
     Result<std::vector<std::string>> processes(
-        const confstore::Store&, confstore::VersionNumber) override {
+        const confstore::Store& /*store*/,
+        confstore::VersionNumber /*version*/) override {
         return processes_;
     }
     std::optional<std::string> generation_hash() override { return {}; }
@@ -71,9 +72,9 @@ public:
         return found == readings_.end() ? confcommit::ProcessReading{}
                                         : found->second;
     }
-    void report(const std::string& process, std::uint64_t id,
+    void report(const std::string& process, std::uint64_t config_tag,
                 std::int64_t state) {
-        readings_[process] = {id, state};
+        readings_[process] = {config_tag, state};
     }
 
 private:
