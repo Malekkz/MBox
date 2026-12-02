@@ -331,7 +331,7 @@ TEST_F(StoreStart, NoMatchingVersionIsRefusedAndTheTagsAreNotGood) {
     set_active(1);
     ASSERT_TRUE(launch());
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-config-refused")"));
-    EXPECT_TRUE(has(driver().err(), R"(CASE="no_matching_version")"));
+    EXPECT_TRUE(logs(driver(), R"(CASE="no_matching_version")"));
     observe();
     EXPECT_TRUE(eventually(
         handle("sys.proc.drv-test.config_state"),
@@ -436,6 +436,7 @@ TEST_F(StoreStart, AStopDuringAHeldLoadEndsTheDriver) {
     ASSERT_TRUE(launch({"--hold-load", hold.path()}));
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-loading")"));
     EXPECT_TRUE(stops_cleanly());
+    // The process has ended: its standard error is complete.
     EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="driver-load-abandoned")"));
     EXPECT_EQ(count_of(sim().out(), "request "), 0U);
 }
@@ -508,7 +509,7 @@ TEST_F(StoreStart, ADamagedActiveIsRefused) {
     set_active(1);
     ASSERT_TRUE(launch());
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-config-refused")"));
-    EXPECT_TRUE(has(driver().err(), R"(CASE="damaged_version")"));
+    EXPECT_TRUE(logs(driver(), R"(CASE="damaged_version")"));
     observe();
     EXPECT_TRUE(eventually(
         handle("sys.proc.drv-test.config_state"),
@@ -551,8 +552,9 @@ TEST_F(StoreStart, AnOutputItsProtocolCannotWriteIsRefused) {
     set_active(1);
     ASSERT_TRUE(launch());
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-config-refused")"));
-    EXPECT_TRUE(has(driver().err(), R"(CASE="compile_refused")"));
-    EXPECT_TRUE(has(driver().err(), "output out1"));
+    // The record is read as it comes: wait for each part of it.
+    EXPECT_TRUE(logs(driver(), R"(CASE="compile_refused")"));
+    EXPECT_TRUE(logs(driver(), "output out1"));
     observe();
     EXPECT_TRUE(eventually(
         handle("sys.proc.drv-test.config_state"),

@@ -1187,9 +1187,11 @@ Status Driver::Impl::take_process_owner() noexcept {
                 " for the sys.proc tags (CS 12.5)");
     }
     // 9.1 by owner slot, on the main thread before any worker starts: it is
-    // this owner's first, and only, writer (TD 13.2).
-    const Status walked = detail::write_owner_not_initialised(
-        ctx_, *process_owner_, system_write());
+    // this owner's first, and only, writer (TD 13.2). The library's own
+    // write: a test's refusal of a `sys.proc` tag aims at the writes that
+    // follow (publish_start, the stop), not at this walk.
+    const Status walked =
+        detail::write_owner_not_initialised(ctx_, *process_owner_);
     if (!walked.ok()) {
         return fail_start(walked, "the writes of 9.1 for owner " +
                                       settings_.process + " were refused");
