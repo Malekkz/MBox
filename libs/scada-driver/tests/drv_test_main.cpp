@@ -8,6 +8,7 @@
 #include "drv_test_support.h"
 #include "scada/common/log.h"
 #include "scada/common/result.h"
+#include "scada/driver/check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/connections.h"
 #include "scada/driver/driver.h"
@@ -21,11 +22,63 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+namespace {
+
+// The processes of the test protocol's executable (`scada-drv-test`): the
+// one `scada-conf` names `drv-test` (13.1: the executable is chosen by the
+// process's protocol).
+bool test_protocol_process(std::string_view process) noexcept {
+    return process == "drv-test";
+}
+
+// The check mode's exit status if the arguments ask for it, run before
+// anything else: no signals, no logger, no thread (CS 13.1; D-211).
+std::optional<int> check_mode(int argc, char** argv) {
+    namespace driver = scada::driver;
+    std::vector<std::string_view> arguments;
+    arguments.reserve(argc > 1 ? static_cast<std::size_t>(argc - 1) : 0);
+    for (int index = 1; index < argc; ++index) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic): argv is the C interface
+        arguments.emplace_back(argv[index]);
+    }
+    if (!driver::asks_for_check(arguments)) {
+        return std::nullopt;
+    }
+    const driver::test::TestProtocol protocol;
+    return driver::run_check(arguments, protocol, &test_protocol_process);
+}
+
+// The loader's holds the options ask for, each on its FIFO.
+void set_holds(scada::driver::test::DrvTestOptions& options) {
+    namespace driver = scada::driver;
+    if (!options.hold_fifo.empty()) {
+        options.settings.load_hold = [fifo = options.hold_fifo] {
+            driver::test::hold_on_fifo(fifo);
+        };
+    }
+    if (!options.hold_written_fifo.empty()) {
+        options.settings.written_hold = [fifo = options.hold_written_fifo] {
+            driver::test::hold_on_fifo(fifo);
+        };
+    }
+    if (!options.hold_start_fifo.empty()) {
+        options.settings.start_hold = [fifo = options.hold_start_fifo] {
+            driver::test::hold_on_fifo(fifo);
+        };
+    }
+}
+
+}  // namespace
+
 int main(int argc, char** argv) {
     namespace driver = scada::driver;
+    if (const std::optional<int> checked = check_mode(argc, argv)) {
+        return *checked;
+    }
     // First, before the logger's thread (driver.h).
     if (!driver::block_stop_signals().ok()) {
         return driver::EXIT_ERROR;
@@ -64,22 +117,7 @@ int main(int argc, char** argv) {
         // The compile runs on the loader thread (DI 10): the protocol is
         // not thread-checked in this mode.
         plain.emplace(options->unwritable_shapes);
-        if (!options->hold_fifo.empty()) {
-            options->settings.load_hold = [fifo = options->hold_fifo] {
-                driver::test::hold_on_fifo(fifo);
-            };
-        }
-        if (!options->hold_written_fifo.empty()) {
-            options->settings.written_hold = [fifo =
-                                                  options->hold_written_fifo] {
-                driver::test::hold_on_fifo(fifo);
-            };
-        }
-        if (!options->hold_start_fifo.empty()) {
-            options->settings.start_hold = [fifo = options->hold_start_fifo] {
-                driver::test::hold_on_fifo(fifo);
-            };
-        }
+        set_holds(*options);
         const auto& named = options->named_endpoints;
         auto transports = [&named](const driver::CompiledChannel& channel,
                                    const driver::Clock& channel_clock)

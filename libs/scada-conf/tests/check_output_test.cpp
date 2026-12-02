@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -420,6 +421,266 @@ TEST(ValidationReport, ManyNotesStayWithinTheLines) {
     ASSERT_TRUE(back.ok) << back.reason;
     EXPECT_EQ(back.report.error_count, KEPT);
     EXPECT_EQ(back.report.errors.front().notes.size(), NOTES);
+}
+
+// --- The writer of a driver's check mode (check_mode_lines; 8a-4) ----------
+
+// The place the check's diagnostics are given.
+constexpr std::uint32_t CHECK_LINE = 4;
+constexpr std::uint32_t CHECK_COLUMN = 7;
+// A note's place in its template.
+constexpr std::uint32_t NOTE_LINE = 6;
+// The first character that is not a control character.
+constexpr char32_t FIRST_PRINTABLE = 0x20;
+// How much of a failing line a message shows.
+constexpr std::size_t SHOWN_BYTES = 80;
+
+Diagnostic check_error(std::string message, Severity severity = Severity::ERROR,
+                       std::uint16_t code = A_PROTOCOL_CODE) {
+    return Diagnostic{.severity = severity,
+                      .code = code,
+                      .location = {.file = "drivers/modbus/line1.yaml",
+                                   .line = CHECK_LINE,
+                                   .column = CHECK_COLUMN},
+                      .message = std::move(message),
+                      .notes = {}};
+}
+
+// Errors first, notes after their diagnostic, read back by the reader with
+// the exit status the writer's count gives.
+TEST(CheckModeLines, ErrorsBeforeWarningsAndReadBack) {
+    Report written;
+    Diagnostic error = check_error("no block plan");
+    error.notes.push_back({.kind = "template",
+                           .location = {.file = "templates/meter.yaml",
+                                        .line = NOTE_LINE,
+                                        .column = 3},
+                           .detail = "point flow"});
+    written.warnings.push_back(check_error("slow", Severity::WARNING));
+    written.errors.push_back(error);
+    written.error_count = 1;
+    written.warning_count = 1;
+    const CheckLines lines = check_mode_lines(written);
+    EXPECT_EQ(lines.errors_written, 1U);
+    EXPECT_EQ(lines.not_written, 0U);
+    EXPECT_TRUE(lines.text.starts_with("CF-650\t")) << lines.text;
+    const CheckParse back = parse(lines.text, 1);
+    ASSERT_TRUE(back.ok) << back.reason;
+    ASSERT_EQ(back.output.diagnostics.size(), 2U);
+    EXPECT_EQ(format(back.output.diagnostics[0]), format(error));
+    EXPECT_EQ(back.output.diagnostics[1].severity, Severity::WARNING);
+}
+
+// Every control character, DEL and C1 escaped, and read back as written.
+TEST(CheckModeLines, ControlCharactersAreEscaped) {
+    std::string message = "a";
+    for (char32_t point = 0; point < FIRST_PRINTABLE; ++point) {
+        message.push_back(static_cast<char>(point));
+    }
+    message += "\x7f\xc2\x80\xc2\x9f\\z";
+    Report written;
+    written.errors.push_back(check_error(message));
+    written.error_count = 1;
+    const CheckLines lines = check_mode_lines(written);
+    const CheckParse back = parse(lines.text, 1);
+    ASSERT_TRUE(back.ok) << back.reason;
+    EXPECT_EQ(back.output.diagnostics.front().message, message);
+    EXPECT_EQ(std::ranges::count(lines.text, '\n'), 1);
+}
+
+// A message too long for its line is cut after escaping, at an escape and
+// UTF-8 boundary, with ` [cut]`, and the line is at most 4 KiB with its
+// line feed (the review of 8a-4, Q4).
+TEST(CheckModeLines, ALongMessageIsCutWithAMark) {
+    std::string message;
+    for (std::size_t i = 0; message.size() < 3 * CHECK_OUTPUT_MAX_LINE_BYTES;
+         ++i) {
+        // A tab, an e with an acute accent, a letter: an escape, a
+        // two-byte sequence and a plain byte in turn.
+        constexpr std::array<std::string_view, 3> PARTS{"\t", "\xc3\xa9", "x"};
+        message += PARTS.at(i % PARTS.size());
+    }
+    Report written;
+    written.errors.push_back(check_error(message));
+    written.error_count = 1;
+    const CheckLines lines = check_mode_lines(written);
+    EXPECT_LE(lines.text.size(), CHECK_OUTPUT_MAX_LINE_BYTES);
+    EXPECT_TRUE(lines.text.ends_with(" [cut]\n"))
+        << lines.text.substr(0, SHOWN_BYTES);
+    const CheckParse back = parse(lines.text, 1);
+    ASSERT_TRUE(back.ok) << back.reason;
+    EXPECT_TRUE(back.output.diagnostics.front().message.ends_with(" [cut]"));
+}
+
+// A line that fits exactly in 4 KiB is not cut; one byte more is.
+TEST(CheckModeLines, ALineOfExactlyFourKibIsNotCut) {
+    const std::string head = "CF-650\tdrivers/modbus/line1.yaml\t4\t7\t";
+    const std::string exact(CHECK_OUTPUT_MAX_LINE_BYTES - head.size() - 1, 'm');
+    Report written;
+    written.errors.push_back(check_error(exact));
+    written.error_count = 1;
+    const CheckLines fits = check_mode_lines(written);
+    EXPECT_EQ(fits.text.size(), CHECK_OUTPUT_MAX_LINE_BYTES);
+    EXPECT_FALSE(fits.text.ends_with(" [cut]\n"));
+    written.errors.front().message += 'm';
+    const CheckLines cut = check_mode_lines(written);
+    EXPECT_LE(cut.text.size(), CHECK_OUTPUT_MAX_LINE_BYTES);
+    EXPECT_TRUE(cut.text.ends_with(" [cut]\n"));
+    EXPECT_TRUE(parse(cut.text, 1).ok);
+}
+
+// Strictly below the reader's bounds, `more` counting what was not
+// written, those only counted included; the reader takes it.
+TEST(CheckModeLines, ALongOutputStaysBelowTheBoundsAndCountsTheRest) {
+    constexpr std::size_t MANY = 2000;
+    constexpr std::size_t COUNTED_ONLY = 5;
+    Report written;
+    const std::string message(CHECK_OUTPUT_MAX_LINE_BYTES, 'e');
+    for (std::size_t i = 0; i < MANY; ++i) {
+        written.errors.push_back(check_error(message));
+    }
+    written.warnings.push_back(check_error("w", Severity::WARNING));
+    written.error_count = MANY + COUNTED_ONLY;
+    written.warning_count = 1;
+    const CheckLines lines = check_mode_lines(written);
+    EXPECT_LT(lines.text.size(), CHECK_OUTPUT_MAX_BYTES);
+    EXPECT_GT(lines.not_written, COUNTED_ONLY);
+    EXPECT_EQ(lines.errors_written + lines.not_written,
+              MANY + COUNTED_ONLY + 1);
+    const CheckParse back = parse(lines.text, 1);
+    ASSERT_TRUE(back.ok) << back.reason;
+    EXPECT_EQ(back.output.not_written, lines.not_written);
+}
+
+TEST(CheckModeLines, ManyNotesStayBelowTheLines) {
+    constexpr std::size_t KEPT = 1000;
+    constexpr std::size_t NOTES = 9;
+    Report written;
+    Diagnostic noted = check_error("x");
+    for (std::size_t i = 0; i < NOTES; ++i) {
+        noted.notes.push_back({.kind = "k", .location = {}, .detail = ""});
+    }
+    for (std::size_t i = 0; i < KEPT; ++i) {
+        written.errors.push_back(noted);
+    }
+    written.error_count = KEPT;
+    const CheckLines lines = check_mode_lines(written);
+    EXPECT_LT(static_cast<std::size_t>(std::ranges::count(lines.text, '\n')),
+              CHECK_OUTPUT_MAX_LINES);
+    const CheckParse back = parse(lines.text, 1);
+    ASSERT_TRUE(back.ok) << back.reason;
+    EXPECT_EQ(back.output.diagnostics.size() + back.output.not_written, KEPT);
+}
+
+// One error with `notes` notes of `detail`, then a second error.
+Report one_noted_error(std::size_t notes, const std::string& detail,
+                       bool second) {
+    Report written;
+    Diagnostic noted = check_error("first");
+    noted.notes.assign(notes, {.kind = "k", .location = {}, .detail = detail});
+    written.errors.push_back(noted);
+    if (second) {
+        written.errors.push_back(check_error("second"));
+    }
+    written.error_count = written.errors.size();
+    return written;
+}
+
+// One error with more notes than the reader's lines: it is still
+// written, with the notes that fit, so that exit 1 has its error line
+// (13.1; the review of PR 260). The next error is counted in `more`.
+TEST(CheckModeLines, TheFirstErrorIsWrittenWithTheNotesThatFitTheLines) {
+    constexpr std::size_t NOTES = 20'000;
+    const CheckLines lines =
+        check_mode_lines(one_noted_error(NOTES, "d", true));
+    EXPECT_EQ(lines.errors_written, 1U);
+    EXPECT_EQ(lines.not_written, 1U);
+    EXPECT_GT(lines.notes_left_out, 0U);
+    EXPECT_LT(lines.notes_left_out, NOTES);
+    EXPECT_LT(static_cast<std::size_t>(std::ranges::count(lines.text, '\n')),
+              CHECK_OUTPUT_MAX_LINES);
+}
+
+// The reader takes it: the first error with the notes kept, and `more`.
+TEST(CheckModeLines, TheFirstErrorCutInItsNotesIsReadBack) {
+    constexpr std::size_t NOTES = 20'000;
+    const CheckLines lines =
+        check_mode_lines(one_noted_error(NOTES, "d", true));
+    const CheckParse back = parse(lines.text, 1);
+    ASSERT_TRUE(back.ok) << back.reason;
+    ASSERT_EQ(back.output.diagnostics.size(), 1U);
+    EXPECT_EQ(back.output.diagnostics.front().message, "first");
+    EXPECT_EQ(back.output.diagnostics.front().notes.size(),
+              NOTES - lines.notes_left_out);
+    EXPECT_EQ(back.output.not_written, 1U);
+}
+
+// The same with notes too long for the reader's bytes.
+TEST(CheckModeLines, TheFirstErrorIsWrittenWithTheNotesThatFitTheBytes) {
+    constexpr std::size_t NOTES = 400;
+    const CheckLines lines = check_mode_lines(one_noted_error(
+        NOTES, std::string(CHECK_OUTPUT_MAX_LINE_BYTES, 'n'), false));
+    EXPECT_EQ(lines.errors_written, 1U);
+    EXPECT_EQ(lines.not_written, 0U);
+    EXPECT_GT(lines.notes_left_out, 0U);
+    EXPECT_LT(lines.text.size(), CHECK_OUTPUT_MAX_BYTES);
+    const CheckParse back = parse(lines.text, 1);
+    ASSERT_TRUE(back.ok) << back.reason;
+    EXPECT_EQ(back.output.diagnostics.size(), 1U);
+}
+
+// A report of one error of `code`, and with `warning` one warning of it
+// after an error of the protocol's own range.
+Report with_code(std::uint16_t code, bool warning) {
+    Report written;
+    if (warning) {
+        written.errors.push_back(check_error("e"));
+        written.warnings.push_back(check_error("w", Severity::WARNING, code));
+        written.warning_count = 1;
+    } else {
+        written.errors.push_back(check_error("e", Severity::ERROR, code));
+    }
+    written.error_count = 1;
+    return written;
+}
+
+// True if `code` writes nothing and is named, as an error and as a warning.
+::testing::AssertionResult refused_code(std::uint16_t code) {
+    const CheckLines as_error = check_mode_lines(with_code(code, false));
+    const CheckLines as_warning = check_mode_lines(with_code(code, true));
+    if (as_error.code_out_of_range != code || !as_error.text.empty() ||
+        as_error.errors_written != 0 || as_warning.code_out_of_range != code ||
+        !as_warning.text.empty()) {
+        return ::testing::AssertionFailure() << code << " was written";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// A code outside 641 to 699, an error's or a warning's, writes nothing and
+// names the code: the check exits 2 (13.1; the review of PR 260). Code 0 is
+// one of them, not "none" (its delta).
+TEST(CheckModeLines, ACodeOutsideTheRangeWritesNothing) {
+    EXPECT_TRUE(refused_code(0));
+    EXPECT_TRUE(refused_code(113));
+    EXPECT_TRUE(refused_code(640));
+    EXPECT_TRUE(refused_code(700));
+}
+
+// Each end of the range is written and read back.
+TEST(CheckModeLines, EachEndOfTheRangeIsWritten) {
+    const CheckLines first = check_mode_lines(with_code(641, false));
+    EXPECT_FALSE(first.code_out_of_range.has_value());
+    EXPECT_TRUE(parse(first.text, 1).ok) << first.text;
+    const CheckLines last = check_mode_lines(with_code(699, false));
+    EXPECT_FALSE(last.code_out_of_range.has_value());
+    EXPECT_TRUE(parse(last.text, 1).ok) << last.text;
+}
+
+TEST(CheckModeLines, NothingToSayIsNoLine) {
+    const CheckLines lines = check_mode_lines(Report{});
+    EXPECT_EQ(lines.text, "");
+    EXPECT_EQ(lines.errors_written, 0U);
+    EXPECT_TRUE(parse(lines.text, 0).ok);
 }
 
 }  // namespace

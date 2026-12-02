@@ -75,9 +75,6 @@ public:
 
 private:
     void run() noexcept;
-    // A loaded configuration with an output its protocol cannot write
-    // (check_writable_outputs) becomes REFUSED. Allocates.
-    void refuse_unwritable();
 
     LoadRequest request_;
     // Written by the thread before `done_` is stored with release; read by

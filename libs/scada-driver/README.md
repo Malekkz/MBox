@@ -78,6 +78,24 @@ Not yet here: the generation change and reload.
 `docs/decisions.md` D-130 to D-148 record the choices the contracts left
 open.
 
+## The check mode
+
+`scada-conf` validates a tree with each protocol's driver executable in its
+check mode (CS 13.1, D-211): `scada-drv-<protocol> --check`, the expanded
+file read-only on descriptor 3. `run_check` (check.h) loads it with the
+loader of the start, runs the same compile (`compile_file`: `configure`,
+`plan` and the framework's checks, an unwritable output target included as
+CF-641), and writes the diagnostics in the line form of 13.1. Exit 0:
+accepted; 1: refused, at least one error line (the first error is always
+written, its notes cut to what fits); 2: it could not run, the reason on
+standard error, also when a diagnostic's code is outside CF-641 to CF-699.
+It attaches to nothing, starts no thread, opens no port, socket or device,
+reads no standard input and writes no file; conformance test 22 traces its
+system calls and checks each descriptor it opens
+(`scada-driver-check-integration-test`).
+
+`scada-drv-test --check` is the test protocol's check mode.
+
 ## Logging
 
 No thread that writes a heartbeat or a tag writes to the journal (11.3,
@@ -279,9 +297,9 @@ longest group's period without a restart. When each rule is wrong:
   point, and its `applies_to` names and name patterns (CS 2.5) resolve
   as validation resolves them (D-204): the same matcher, each pattern once
   per device and against the names with its literal prefix, within
-  validation's matching budget (CF-113 past it). At most 16 health rules
-  apply to one point (CF-617): past that the device is refused before any
-  rule is placed. Every point a rule names counts toward the 16, the
+  validation's matching budget (past it, CF-641 with CF-113's text,
+  D-211). At most 16 health rules apply to one point (CF-617): past that
+  the device is refused before any rule is placed. Every point a rule names counts toward the 16, the
   write-only points and the health points included, as validation counts
   them, although a health point takes no rule. A rule without
   `applies_to` is refused, never read as `all`. Each device holds its

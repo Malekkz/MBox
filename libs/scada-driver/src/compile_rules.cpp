@@ -46,10 +46,6 @@ using Names = std::map<std::string, std::uint32_t, std::less<>>;
 // Up to this many companions, a point's list is searched for a slot.
 constexpr std::size_t SEARCHED_COMPANIONS = 32;
 
-// A limit of the tree's size or work was passed (CS 1.3), as validation
-// refuses its own matching budgets.
-constexpr std::uint16_t CF_SIZE_LIMIT = 113;
-
 class RulesCompiler {
 public:
     RulesCompiler(Reader& reader, NodeId device_node, CompiledDevice& device,
@@ -1331,9 +1327,14 @@ private:
                                      context_->max_pattern_work);
         if (!found) {
             context_->over_budget = true;
+            // Validation's CF-113 (CS 1.3), given as the framework's
+            // CF-641 with CF-113's text: a check writes only codes of its
+            // range, 641 to 699 (13.1), and the start writes what the
+            // check writes (the review of PR 260).
             reader_->refuse(
-                CF_SIZE_LIMIT, entry,
-                "the pattern matching of health rules exceeds its limit of " +
+                FRAMEWORK_REFUSAL_VALUE, entry,
+                "CF-113: the pattern matching of health rules exceeds its "
+                "limit of " +
                     std::to_string(context_->max_pattern_work) + " units");
             return nullptr;
         }

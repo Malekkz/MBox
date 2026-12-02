@@ -496,12 +496,18 @@ std::string check_output_lines(const Diagnostic& diagnostic) {
 
 namespace {
 
+// The mark after a field the validation child cut.
+constexpr std::string_view REPORT_CUT_MARK = "...";
+// The mark after a field a driver's check mode cut (the review of 8a-4,
+// Q4): ASCII, so that it is never itself cut or escaped.
+constexpr std::string_view CHECK_CUT_MARK = " [cut]";
+
 // The longest prefix of the escaped field `text` that is at most `bytes`
-// long and does not end inside an escape or a UTF-8 sequence, and `...`
+// long and does not end inside an escape or a UTF-8 sequence, and `mark`
 // after it when it was cut.
 [[nodiscard]] std::string cut_escaped(const std::string& text,
-                                      std::size_t bytes) {
-    constexpr std::string_view MARK = "...";
+                                      std::size_t bytes,
+                                      std::string_view mark) {
     if (text.size() <= bytes) {
         return text;
     }
@@ -518,38 +524,66 @@ namespace {
             const auto sequence = utf8::decode(text, index);
             length = sequence ? sequence->first : 1;
         }
-        if (index + length + MARK.size() > bytes) {
+        if (index + length + mark.size() > bytes) {
             break;
         }
         index += length;
         end = index;
     }
-    return text.substr(0, end) + std::string(MARK);
+    return text.substr(0, end) + std::string(mark);
 }
 
 // The lines of one diagnostic and its notes, each line within the 4 KiB of
-// 13.1: a message or a note's detail too long for its line is cut, with
-// `...` after it (the review of 102c-5: a long report must not become
-// CF-1012).
-[[nodiscard]] std::string bounded_lines(const Diagnostic& diagnostic) {
-    const auto fit = [](const std::string& head, const std::string& field) {
+// 13.1 and ending in its line feed: a message or a note's detail too long
+// for its line is cut after it is escaped, with `mark` after it (the review
+// of 102c-5: a long report must not become CF-1012).
+[[nodiscard]] std::vector<std::string> bounded_line_list(
+    const Diagnostic& diagnostic, std::string_view mark) {
+    const auto fit = [mark](const std::string& head, const std::string& field) {
         // The line is head, the field and its line feed.
         const std::size_t room = CHECK_OUTPUT_MAX_LINE_BYTES - 1;
         return head.size() < room
-                   ? head + cut_escaped(field, room - head.size())
+                   ? head + cut_escaped(field, room - head.size(), mark)
                    : head;
     };
-    std::string out =
+    std::vector<std::string> lines;
+    lines.reserve(diagnostic.notes.size() + 1);
+    lines.push_back(
         fit(code_text(diagnostic) + TAB + place_text(diagnostic.location) + TAB,
             escaped(diagnostic.message)) +
-        LINE_FEED;
+        LINE_FEED);
     for (const Diagnostic::Note& note : diagnostic.notes) {
-        out += fit(std::string("note") + TAB + escaped(note.kind) + TAB +
-                       place_text(note.location) + TAB,
-                   escaped(note.detail)) +
-               LINE_FEED;
+        lines.push_back(fit(std::string("note") + TAB + escaped(note.kind) +
+                                TAB + place_text(note.location) + TAB,
+                            escaped(note.detail)) +
+                        LINE_FEED);
+    }
+    return lines;
+}
+
+// The same lines, as one text.
+[[nodiscard]] std::string bounded_lines(const Diagnostic& diagnostic,
+                                        std::string_view mark) {
+    std::string out;
+    for (const std::string& line : bounded_line_list(diagnostic, mark)) {
+        out += line;
     }
     return out;
+}
+
+// The first code of `report` outside the check's range (13.1), 0
+// included, or none.
+[[nodiscard]] std::optional<std::uint16_t> code_out_of_range(
+    const Report& report) {
+    for (const auto* list : {&report.errors, &report.warnings}) {
+        for (const Diagnostic& diagnostic : *list) {
+            if (diagnostic.code < CHECK_FIRST_FRAMEWORK_CODE ||
+                diagnostic.code > CHECK_LAST_PROTOCOL_CODE) {
+                return diagnostic.code;
+            }
+        }
+    }
+    return std::nullopt;
 }
 
 }  // namespace
@@ -566,7 +600,7 @@ std::string validation_report_lines(const Report& report) {
         if (full) {
             return;
         }
-        const std::string text = bounded_lines(diagnostic);
+        const std::string text = bounded_lines(diagnostic, REPORT_CUT_MARK);
         const auto count =
             static_cast<std::size_t>(std::ranges::count(text, LINE_FEED));
         if (out.size() + text.size() + MORE_LINE_BYTES >
@@ -590,6 +624,102 @@ std::string validation_report_lines(const Report& report) {
     if (more_errors > 0 || more_warnings > 0) {
         out += "more" + std::string(1, TAB) + std::to_string(more_errors) +
                TAB + std::to_string(more_warnings) + LINE_FEED;
+    }
+    return out;
+}
+
+namespace {
+
+// The lines of the check mode as they are written, within the reader's
+// bounds with the room for `more` kept back (the review of 8a-4, Q4): the
+// reader counts the notes and `more` in its lines and bytes.
+class CheckWriter {
+public:
+    explicit CheckWriter(CheckLines& out) : out_(&out) {}
+
+    // Writes `diagnostic` whole, or, for the first error, with the notes
+    // that fit; past the bounds nothing more is written.
+    void write(const Diagnostic& diagnostic, bool error) {
+        if (full_) {
+            return;
+        }
+        const std::vector<std::string> text =
+            bounded_line_list(diagnostic, CHECK_CUT_MARK);
+        std::size_t bytes = 0;
+        for (const std::string& line : text) {
+            bytes += line.size();
+        }
+        if (fits(bytes, text.size())) {
+            append(text, text.size());
+        } else {
+            full_ = true;
+            if (!error || out_->errors_written != 0) {
+                return;
+            }
+            // The first error with as many of its notes as fit: its line
+            // is at most 4 KiB and comes first, so it always fits.
+            std::size_t kept = 0;
+            std::size_t kept_bytes = 0;
+            while (kept < text.size() &&
+                   fits(kept_bytes + text[kept].size(), kept + 1)) {
+                kept_bytes += text[kept].size();
+                ++kept;
+            }
+            append(text, kept);
+            out_->notes_left_out = text.size() - kept;
+        }
+        ++written_;
+        if (error) {
+            ++out_->errors_written;
+        }
+    }
+
+    [[nodiscard]] std::uint64_t written() const { return written_; }
+
+private:
+    // Room for the line `more\t<n>`.
+    static constexpr std::size_t MORE_LINE_BYTES = 32;
+
+    [[nodiscard]] bool fits(std::size_t bytes, std::size_t count) const {
+        return out_->text.size() + bytes + MORE_LINE_BYTES <
+                   CHECK_OUTPUT_MAX_BYTES &&
+               lines_ + count + 1 < CHECK_OUTPUT_MAX_LINES;
+    }
+
+    void append(const std::vector<std::string>& text, std::size_t count) {
+        for (std::size_t index = 0; index < count; ++index) {
+            out_->text += text[index];
+        }
+        lines_ += count;
+    }
+
+    CheckLines* out_;
+    std::size_t lines_ = 0;
+    std::uint64_t written_ = 0;
+    bool full_ = false;
+};
+
+}  // namespace
+
+CheckLines check_mode_lines(const Report& report) {
+    CheckLines out;
+    out.code_out_of_range = code_out_of_range(report);
+    if (out.code_out_of_range.has_value()) {
+        return out;
+    }
+    CheckWriter writer(out);
+    for (const Diagnostic& error : report.errors) {
+        writer.write(error, true);
+    }
+    for (const Diagnostic& warning : report.warnings) {
+        writer.write(warning, false);
+    }
+    const std::uint64_t all =
+        static_cast<std::uint64_t>(report.error_count) + report.warning_count;
+    out.not_written = all > writer.written() ? all - writer.written() : 0;
+    if (out.not_written > 0) {
+        out.text += "more" + std::string(1, TAB) +
+                    std::to_string(out.not_written) + LINE_FEED;
     }
     return out;
 }
