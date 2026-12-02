@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -25,6 +26,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -128,7 +130,8 @@ public:
     // window ends, a stop, or a refused G2 of a restart.
     void run(const std::vector<std::string>& processes,
              std::uint64_t config_tag, ApplyKind kind,
-             const std::string& config_hash) {
+             const std::string& config_hash, std::int64_t started_ms) {
+        started_ms_ = started_ms;
         for (const std::string& process : processes) {
             waited_.emplace(process, Waited{});
         }
@@ -233,6 +236,12 @@ private:
             if (reading.config_state.has_value()) {
                 seen.last_state = reading.config_state;
             }
+            if (process == "tagd" && reading.config_id.has_value() &&
+                reading.config_state.has_value() &&
+                !(reading.config_id == config_tag &&
+                  reading.config_state == STATE_REFUSED)) {
+                tagd_seen_other_ = true;
+            }
             // A state counts only together with its `config_id` (12.5).
             if (reading.config_id != config_tag ||
                 (reading.config_state != STATE_APPLIED &&
@@ -245,6 +254,15 @@ private:
             if (!counts && !(refused && process == "tagd")) {
                 continue;
             }
+            // `scada-tagd`'s state 2 is this apply's only if it appeared
+            // during this observation, or a refusal record confirms it
+            // (`g2_refused`): one an earlier refused commit of the same
+            // `config_id` left would otherwise read as this one's (the
+            // review of PR 258, S1).
+            if (refused && process == "tagd" && !tagd_seen_other_) {
+                tagd_unconfirmed_ = true;
+                continue;
+            }
             seen.elapsed_ms = static_cast<std::uint64_t>(
                 std::max<std::int64_t>(elapsed(), 0));
             seen.refused = refused;
@@ -255,8 +273,16 @@ private:
     // no generation exists and a valid refusal record names the tag set of
     // `active`, with no generation still after the record was read.
     bool g2_refused(const std::string& config_hash) {
-        if (const auto tagd = waited_.find("tagd");
-            tagd != waited_.end() && tagd->second.refused) {
+        const auto tagd = waited_.find("tagd");
+        if (tagd != waited_.end() && tagd->second.refused) {
+            g2_refused_ = true;
+            return true;
+        }
+        if (tagd != waited_.end() && tagd_unconfirmed_ &&
+            confirmed_by_record(config_hash)) {
+            tagd->second.refused = true;
+            tagd->second.elapsed_ms = static_cast<std::uint64_t>(
+                std::max<std::int64_t>(elapsed(), 0));
             g2_refused_ = true;
             return true;
         }
@@ -277,6 +303,32 @@ private:
         return true;
     }
 
+    // A valid refusal record of this boot for `config_hash`, written after
+    // this apply started (`apply.json`'s `started_ms`): what confirms a
+    // state 2 `scada-tagd` already showed when the observation began.
+    bool confirmed_by_record(const std::string& config_hash) {
+        RefusalReading reading =
+            read_tagd_refusal(setup_->refused, config_hash);
+        if (!reading.ignored.empty()) {
+            refusal_ignored_ = std::move(reading.ignored);
+        }
+        if (!reading.record.has_value()) {
+            return false;
+        }
+        const std::string& text = reading.record->time_ms;
+        std::int64_t written = 0;
+        const auto [end, error] =
+            std::from_chars(text.data(), text.data() + text.size(), written);
+        if (error != std::errc() || end != text.data() + text.size() ||
+            written < started_ms_) {
+            refusal_ignored_ =
+                "the refusal record was written before this apply started";
+            return false;
+        }
+        refusal_reason_ = std::move(reading.record->reason);
+        return true;
+    }
+
     [[nodiscard]] bool all_reported() const {
         return std::ranges::all_of(waited_, [](const auto& entry) {
             return entry.second.elapsed_ms.has_value();
@@ -288,6 +340,11 @@ private:
     const ObserveSetup* setup_;
     std::map<std::string, Waited> waited_;
     std::int64_t start_ = 0;
+    std::int64_t started_ms_ = 0;
+    // `scada-tagd` was read with another `config_id` or state than this
+    // apply's refusal; it showed that refusal before any such reading.
+    bool tagd_seen_other_ = false;
+    bool tagd_unconfirmed_ = false;
     std::uint64_t elapsed_ = 0;
     bool stopped_ = false;
     bool g2_refused_ = false;
@@ -391,7 +448,7 @@ Result<ObservedApply> observe_apply(const confstore::Store& store,
 
         Observation observation(source, clock, setup);
         observation.run(waited.value(), *config_tag, record.kind,
-                        version.value().meta.config_hash);
+                        version.value().meta.config_hash, record.started_ms);
 
         ObservedApply observed;
         observed.version = record.version;

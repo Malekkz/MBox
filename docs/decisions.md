@@ -4840,7 +4840,11 @@ Decision (d2b):
   - one missing at the end: `incomplete`, each process named with its last `config_state`.
 
   The history's result entry is written first, once per version, with the last good version, then `apply.json`. A cut between them leaves an unfinished record that the next command finishes (D-196). The per-process times are kept.
-- **A refused G2 of a restart** (13.5) is `scada-tagd` reporting state 2 with the new `config_id` (the review of slice 102d), or no generation and a valid refusal record. The record is taken only if every check of 13.5 holds, through the opened descriptor:
+- **A refused G2 of a restart** (13.5) is `scada-tagd` reporting state 2 with the new `config_id` (the review of slice 102d), or no generation and a valid refusal record. `scada-tagd`'s state 2 counts only when it is this apply's (the delta review of PR 258, S1). A restart that keeps the `config_id` (the commit of a changed uid, a retry of the same tree) can otherwise find the state 2 an earlier refused commit of that id left. So it counts only if:
+  - (a) during this observation `scada-tagd` was first read with another `config_id` or another state, and then showed it; or
+  - (b) a valid refusal record (every check below) for the new `config_hash`, of this boot, carries a `time_ms` not before `apply.json`'s `started_ms`.
+
+  Otherwise the observer keeps waiting, and a state 2 that nothing confirms ends as `incomplete`, never `failed`. An unreadable value is no reading for (a). The wall clocks of `scada-tagd` and the command are those of one host. The record is taken only if every check of 13.5 holds, through the opened descriptor:
   - opened `O_NOFOLLOW | O_NONBLOCK`;
   - a regular file owned by `scada-tagd`, mode 0640, at most 4 KiB, read whole;
   - exactly the six keys in the strings-only subset;
@@ -4872,6 +4876,7 @@ Consequences (d2b):
   - `RefusedTest.*`: the file's owner, mode, size, link, FIFO, boot, hash and form;
   - `TagReportsTest.*` against a real generation: the header's hash, no generation, reports as written, a dead owner, the processes of a version's tag set;
   - `Commands.AnEarlierApplyIsFinishedFirst` and `Commands.ACommandNeedsASourceOfReports`.
+  - after the delta review of PR 258: `ObserveTest.AnEarlierRefusalOfTheSameIdIsNotThisOnes` (the probe), `ARecordFromBeforeTheApplyConfirmsNothing`, `ARecordConfirmsAStateTwoSeenFromTheStart`, `AnotherProcesssStateTwoOnTheOldGenerationIsIgnored` (S2); `Commands.AnInterruptRecordsIncompleteAndStops` installs a known SIGINT handler first and checks it comes back (S3). Mutants caught: (a) dropped, (b)'s time check dropped, the tagd-only check of the old generation dropped, the restore of SIGINT dropped;
   - after the review of PR 258: `ObserveTest.OnlyTheOldGenerationIsNotApplied` (the probe) and `TheNewGenerationsReportsCount`, `ARefusalBeforeAStopIsFailed`, `LoadingIsNoReport`, `WaitingIsNoReport`, `TheHistoryIsWrittenBeforeApplyJson`, `TagdNotInstalledIsRefused`; `RefusedTest.AnEmptyBootIdIsNoBoot`, `AKeyGivenTwiceIsNoRecord`; `PreparedTest.TagdIsNeverNotInstalled`; `Commands.AnIncompleteEarlierApplyIsToldPlainly` and `AnInterruptRecordsIncompleteAndStops` (a real SIGINT during the wait; the lock is free and SIGINT's disposition restored after).
 - Mutants, each caught: the `config_id` pairing, the limit, the not-installed skip, the G2 switch back, the stop, both generation checks around the refusal record; after the review of PR 258, the G5 gate, the order of a refusal and a stop, the unknown times, states 0 and 3 counted, the history after `apply.json`, an empty boot id accepted, `scada-tagd` not installed accepted, and the stop flag not passed.
 - d2c adds its part below.

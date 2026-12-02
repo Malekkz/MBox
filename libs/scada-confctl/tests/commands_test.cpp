@@ -321,9 +321,37 @@ TEST_F(Commands, AnIncompleteEarlierApplyIsToldPlainly) {
 // A Ctrl-C during that observation records `incomplete` at once and stops
 // the command, its locks released; SIGINT's disposition is restored after
 // (the review of PR 258, S1).
+// A handler the test installs before the command, so that what the guard
+// restores is known whatever ran before (the review of PR 258, S3).
+void known_handler(int /*signal*/) {}
+
+// Installs `known_handler` for SIGINT; the disposition before comes back
+// when it goes.
+class KnownHandler {
+public:
+    KnownHandler() {
+        struct sigaction mine {};
+        mine.sa_handler = known_handler;
+        ::sigemptyset(&mine.sa_mask);
+        EXPECT_EQ(::sigaction(SIGINT, &mine, &saved_), 0);
+    }
+    ~KnownHandler() {
+        static_cast<void>(::sigaction(SIGINT, &saved_, nullptr));
+    }
+    KnownHandler(const KnownHandler&) = delete;
+    KnownHandler& operator=(const KnownHandler&) = delete;
+    KnownHandler(KnownHandler&&) = delete;
+    KnownHandler& operator=(KnownHandler&&) = delete;
+
+private:
+    struct sigaction saved_ {};
+};
+
 TEST_F(Commands, AnInterruptRecordsIncompleteAndStops) {
     commit_left_started(store(), context().owner);
+    const KnownHandler known;
     const struct sigaction before = interrupt_disposition();
+    ASSERT_EQ(before.sa_handler, &known_handler);
     observer_clock().on_wait([] { static_cast<void>(::raise(SIGINT)); });
     std::ostringstream out;
     std::ostringstream err;

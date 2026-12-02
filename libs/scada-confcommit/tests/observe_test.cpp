@@ -208,14 +208,16 @@ protected:
     }
 
     // A refusal record of `scada-tagd` as 13.5 gives it, for `hash`.
-    void write_refusal(std::string_view hash) const {
+    void write_refusal(std::string_view hash,
+                       std::int64_t time_ms = test_support::COMMIT_MS) const {
         const fs::path path = root() / "refused.json";
-        std::ofstream(path) << "{\"format\":\"scada-tagd-refused\","
-                               "\"format_version\":\"1\",\"config_hash\":\""
-                            << hash
-                            << "\",\"boot_id\":\"boot-of-this-test\","
-                               "\"time_ms\":\"1764460800000\","
-                               "\"reason\":\"shared memory too small\"}";
+        std::ofstream(path)
+            << "{\"format\":\"scada-tagd-refused\","
+               "\"format_version\":\"1\",\"config_hash\":\""
+            << hash
+            << "\",\"boot_id\":\"boot-of-this-test\","
+               "\"time_ms\":\""
+            << time_ms << "\",\"reason\":\"shared memory too small\"}";
         fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write |
                                   fs::perms::group_read);
     }
@@ -351,6 +353,7 @@ TEST_F(ObserveTest, NoReportIn30SecondsIsIncomplete) {
 // with the version switched back to.
 TEST_F(ObserveTest, ARefusedG2IsSwitchedBack) {
     commit_two(ApplyKind::RESTART);
+    source().report("tagd", tag_one(), STATE_APPLIED);
     clock().at(G2_REFUSED_MS,
                [this] { source().report("tagd", tag_two(), STATE_REFUSED); });
     const Result<ObservedApply> observed = observe();
@@ -368,7 +371,9 @@ TEST_F(ObserveTest, ARefusedG2IsSwitchedBack) {
 // back to, and one result entry naming it.
 TEST_F(ObserveTest, ASwitchBackIsRecorded) {
     commit_two(ApplyKind::RESTART);
-    source().report("tagd", tag_two(), STATE_REFUSED);
+    source().report("tagd", tag_one(), STATE_APPLIED);
+    clock().at(G2_REFUSED_MS,
+               [this] { source().report("tagd", tag_two(), STATE_REFUSED); });
     ASSERT_TRUE(observe().ok());
     const confstore::ApplyRecord record = apply();
     EXPECT_EQ(record.state, ApplyState::FAILED);
@@ -428,10 +433,69 @@ TEST_F(ObserveTest, ARecordBesideAGenerationIsNotTaken) {
     EXPECT_EQ(store().active_number().value(), 2U);
 }
 
+// The probe of the review of PR 258 (S1): a restart that keeps the
+// `config_id` (the commit of a changed uid, a retry of the same tree) finds
+// the state 2 an earlier refused commit of that id left. Nothing confirms
+// it as this apply's: no switch back, and the result is `incomplete`, never
+// `failed`.
+TEST_F(ObserveTest, AnEarlierRefusalOfTheSameIdIsNotThisOnes) {
+    commit_two(ApplyKind::RESTART);
+    source().report("tagd", tag_two(), STATE_REFUSED);
+    const Result<ObservedApply> observed = observe();
+    ASSERT_TRUE(observed.ok()) << observed.status().message();
+    EXPECT_EQ(observed.value().result, ApplyState::INCOMPLETE);
+    EXPECT_FALSE(observed.value().switched_back_to.has_value());
+    EXPECT_EQ(store().active_number().value(), 2U);
+}
+
+// A record from before this apply started confirms nothing (S1, b).
+TEST_F(ObserveTest, ARecordFromBeforeTheApplyConfirmsNothing) {
+    commit_two(ApplyKind::RESTART);
+    source().report("tagd", tag_two(), STATE_REFUSED);
+    write_refusal(test_support::HASH_B, test_support::COMMIT_MS - 1);
+    const Result<ObservedApply> observed = observe();
+    ASSERT_TRUE(observed.ok()) << observed.status().message();
+    EXPECT_EQ(observed.value().result, ApplyState::INCOMPLETE);
+    EXPECT_NE(observed.value().refusal_ignored, "");
+    EXPECT_EQ(store().active_number().value(), 2U);
+}
+
+// A state 2 there from the start is this apply's when a valid refusal
+// record of this boot, for the new tag set, written since the apply
+// started, confirms it: switched back, `failed`.
+TEST_F(ObserveTest, ARecordConfirmsAStateTwoSeenFromTheStart) {
+    commit_two(ApplyKind::RESTART);
+    source().report("tagd", tag_two(), STATE_REFUSED);
+    write_refusal(test_support::HASH_B);
+    const Result<ObservedApply> observed = observe();
+    ASSERT_TRUE(observed.ok()) << observed.status().message();
+    EXPECT_EQ(observed.value().result, ApplyState::FAILED);
+    EXPECT_EQ(observed.value().switched_back_to, 1U);
+    EXPECT_EQ(observed.value().refusal_reason, "shared memory too small");
+    EXPECT_EQ(store().active_number().value(), 1U);
+}
+
+// Before the new generation only `scada-tagd`'s state 2 counts: another
+// process's state 2 on the old generation is ignored (S2), and the apply
+// goes on to `applied`.
+TEST_F(ObserveTest, AnotherProcesssStateTwoOnTheOldGenerationIsIgnored) {
+    commit_two(ApplyKind::RESTART);
+    source().report("tagd", tag_one(), STATE_APPLIED);
+    source().report("io", tag_two(), STATE_REFUSED);
+    all_report_at(REPORTED_MS);
+    const Result<ObservedApply> observed = observe();
+    ASSERT_TRUE(observed.ok()) << observed.status().message();
+    EXPECT_EQ(observed.value().result, ApplyState::APPLIED);
+    EXPECT_FALSE(observed.value().switched_back_to.has_value());
+    EXPECT_EQ(store().active_number().value(), 2U);
+}
+
 // A reload never switches back, whatever `scada-tagd` reports.
 TEST_F(ObserveTest, AReloadIsNeverSwitchedBack) {
     commit_two(ApplyKind::RELOAD);
-    source().report("tagd", tag_two(), STATE_REFUSED);
+    source().report("tagd", tag_one(), STATE_APPLIED);
+    clock().at(G2_REFUSED_MS,
+               [this] { source().report("tagd", tag_two(), STATE_REFUSED); });
     const Result<ObservedApply> observed = observe();
     ASSERT_TRUE(observed.ok());
     EXPECT_EQ(observed.value().result, ApplyState::FAILED);

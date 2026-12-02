@@ -163,7 +163,11 @@ struct ObservedApply {
 //    the tag set of `active` (`read_tagd_refusal`, the generation looked
 //    for again after it): `active` is switched back to the previous
 //    version (`switch_back`) and the result is `failed`. With no previous
-//    version the result is `failed` and nothing moves.
+//    version the result is `failed` and nothing moves. `scada-tagd`'s state
+//    2 is this apply's only if it appeared during the observation (first
+//    read otherwise), or a refusal record of this boot for the new tag set,
+//    written since `apply.json`'s `started_ms`, confirms it; else it is
+//    waited past, and ends `incomplete` (D-210).
 // FAILED_PRECONDITION when `apply.json` holds no `started` apply that
 // `active` names (`recover` finishes the others); DATA_CORRUPT when it
 // names `scada-tagd` as not installed.
