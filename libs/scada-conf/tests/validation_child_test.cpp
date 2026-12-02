@@ -784,6 +784,72 @@ TEST_F(ValidationChild, TheRemovalFollowsNoLink) {
     EXPECT_TRUE(fs::exists(outside / "inner" / "kept"));
 }
 
+// Standard error sent to `path` while this lives, then restored.
+class StderrTo {
+public:
+    explicit StderrTo(const fs::path& path) : saved_(::dup(STDERR_FILENO)) {
+        EXPECT_EQ(std::fflush(stderr), 0);
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+        const Fd sink(::open(path.c_str(),
+                             O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600));
+        EXPECT_TRUE(saved_.valid() && sink.valid() &&
+                    ::dup2(sink.get(), STDERR_FILENO) == STDERR_FILENO);
+    }
+    ~StderrTo() {
+        if (saved_.valid()) {
+            EXPECT_EQ(::dup2(saved_.get(), STDERR_FILENO), STDERR_FILENO);
+        }
+    }
+    StderrTo(const StderrTo&) = delete;
+    StderrTo& operator=(const StderrTo&) = delete;
+    StderrTo(StderrTo&&) = delete;
+    StderrTo& operator=(StderrTo&&) = delete;
+
+private:
+    Fd saved_;
+};
+
+// What `dir` holds.
+std::vector<fs::path> entries_of(const fs::path& dir) {
+    std::vector<fs::path> entries;
+    for (const fs::directory_entry& entry : fs::directory_iterator(dir)) {
+        entries.push_back(entry.path());
+    }
+    return entries;
+}
+
+// A files hook that plants a directory two levels down in `expanded/`, which
+// the removal, one level deep, does not take.
+Status plant_deep_directories(int dir, ChildValidation& /*result*/) {
+    EXPECT_EQ(::mkdirat(dir, "expanded/deep", 0700), 0);
+    EXPECT_EQ(::mkdirat(dir, "expanded/deep/deeper", 0700), 0);
+    return {};
+}
+
+// A private directory that cannot be removed is named on standard error,
+// so expanded files are not left silently below /var/tmp (the review of PR
+// 255). Here a directory two levels down keeps it from being removed.
+TEST_F(ValidationChild, ADirectoryNotRemovedIsNamed) {
+    const fs::path parent = out().parent_path() / "private";
+    fs::create_directory(parent);
+    write_tree(valid_tree());
+    const fs::path errors = out().parent_path() / "errors";
+    Result<ChildValidation> result = Status(StatusCode::INTERNAL, "not run");
+    {
+        const StderrTo redirected(errors);
+        result = validate_only(parent, in_process({}), plant_deep_directories);
+    }
+    ASSERT_TRUE(result.ok()) << result.status().message();
+    const std::vector<fs::path> left = entries_of(parent);
+    ASSERT_EQ(left.size(), 1U);
+    std::ifstream file(errors);
+    std::string line;
+    ASSERT_TRUE(std::getline(file, line));
+    EXPECT_EQ(line, "the private validation directory " +
+                        left.front().string() + " was not removed");
+    EXPECT_FALSE(std::getline(file, line)) << line;
+}
+
 TEST_F(ValidationChild, ATemporaryDirectoryIsPrivate) {
     const fs::path parent = out().parent_path() / "private";
     fs::create_directory(parent);

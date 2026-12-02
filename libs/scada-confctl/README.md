@@ -26,7 +26,7 @@ decision 1 on #102).
     leaves the old or the new staged tree, never none.
   - `validate_staged` runs the validation child on `staging/` into a
     private directory below `/var/tmp` (fixed, never from TMPDIR; checked,
-    and removed through descriptors), then stage 7's checks on the expanded
+    and removed through descriptors, named on standard error if it cannot be), then stage 7's checks on the expanded
     files it wrote, one at a time.
 - `locks.h`: the host lock of the children only with the store lock held,
   so the order of the two locks never reverses.

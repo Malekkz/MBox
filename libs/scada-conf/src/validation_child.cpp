@@ -821,7 +821,7 @@ void remove_contents(int dir) {
 // the caller's and that others cannot write but for the sticky bit (as
 // /var/tmp), checked before; opened by its name in the parent, never
 // followed; and removed with what it holds through descriptors when this
-// goes.
+// goes, one line on standard error naming it if that fails.
 class PrivateDirectory {
 public:
     PrivateDirectory() = default;
@@ -834,9 +834,15 @@ public:
             remove_contents(dir_.get());
             dir_ = Fd();
         }
-        if (parent_.valid() && !name_.empty()) {
-            static_cast<void>(
-                ::unlinkat(parent_.get(), name_.c_str(), AT_REMOVEDIR));
+        if (parent_.valid() && !name_.empty() &&
+            ::unlinkat(parent_.get(), name_.c_str(), AT_REMOVEDIR) != 0 &&
+            errno != ENOENT) {
+            // Expanded files left below /var/tmp are not left silently (the
+            // review of PR 255). The line was made in make(), so nothing is
+            // allocated here; nothing more can be done if the write fails.
+            const ssize_t ignored = ::write(STDERR_FILENO, not_removed_.data(),
+                                            not_removed_.size());
+            static_cast<void>(ignored);
         }
     }
 
@@ -865,6 +871,8 @@ public:
                     "a temporary directory could not be made"};
         }
         name_ = std::filesystem::path(made).filename().string();
+        not_removed_ =
+            "the private validation directory " + made + " was not removed\n";
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
         dir_ = Fd(::openat(parent_.get(), name_.c_str(), FLAGS));
         constexpr mode_t PRIVATE_MODE = S_IRWXU;
@@ -883,6 +891,8 @@ public:
 private:
     Fd parent_;
     std::string name_;
+    // The line written to standard error if the directory cannot be removed.
+    std::string not_removed_;
     Fd dir_;
 };
 

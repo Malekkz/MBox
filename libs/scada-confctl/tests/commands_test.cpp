@@ -166,6 +166,14 @@ TEST_F(Commands, TheHostLockNeedsThisStoresLock) {
     const Result<confstore::Store> theirs = confstore::Store::open(other);
     ASSERT_TRUE(mine.ok());
     ASSERT_TRUE(theirs.ok());
+    // This store's lock file exists, so the refusal comes from comparing
+    // device and inode, not from a missing file.
+    {
+        const Result<confstore::StoreLock> once = confstore::StoreLock::acquire(
+            mine.value(), "test", std::chrono::milliseconds(0));
+        ASSERT_TRUE(once.ok());
+    }
+    ASSERT_TRUE(fs::exists(store() / "lock"));
     const Result<confstore::StoreLock> their_lock =
         confstore::StoreLock::acquire(theirs.value(), "test",
                                       std::chrono::milliseconds(0));

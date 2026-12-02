@@ -1,7 +1,8 @@
 // The config commands as root (sudo ctest --preset root; decision D-208):
 // the built scadactl, run as uid 65534, plain and as a set-user-id copy,
 // refuses every config command before it opens the tree it is given (C-1);
-// and `stage` gives what it writes the staging group, not root's own.
+// `stage` gives what it writes the staging group, not root's own; and
+// `validate` refuses a private directory's parent that is not root's.
 
 #include "confctl_fixture.h"
 
@@ -192,6 +193,50 @@ TEST_F(Root, TheStagedTreeHasTheStagingGroup) {
         expect_owned(entry.path(), NOBODY_GID);
     }
     expect_owned(staging(), NOBODY_GID);
+}
+
+// The private directory's parent must be the caller's (the review of PR
+// 255): a sticky parent anyone may write, as /var/tmp is, but owned by
+// 65534, is refused before anything is made in it; owned by root, it is
+// not.
+TEST_F(Root, APrivateDirectorysParentOwnedByAnotherIsRefused) {
+    write_source(tree_a());
+    std::ostringstream staged;
+    std::ostringstream staged_err;
+    ASSERT_EQ(run_config(ConfigRequest{.command = ConfigCommand::STAGE,
+                                       .source = source().string(),
+                                       .json = false},
+                         context(), staged, staged_err),
+              EXIT_OK)
+        << staged_err.str();
+    const fs::path parent = store().parent_path() / "shared-tmp";
+    fs::create_directory(parent);
+    ASSERT_EQ(::chmod(parent.c_str(), 01777), 0);
+    ASSERT_EQ(::chown(parent.c_str(), NOBODY_UID, NOBODY_GID), 0);
+    context().temporary_parent = parent;
+    const std::string refusal =
+        "the parent of a private directory must be the caller's";
+    std::ostringstream out;
+    std::ostringstream err;
+    EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
+                                       .source = {},
+                                       .json = false},
+                         context(), out, err),
+              EXIT_FAILED);
+    EXPECT_NE(err.str().find(refusal), std::string::npos) << err.str();
+    EXPECT_TRUE(fs::is_empty(parent));
+    // Root's, the same parent passes the check (the child then fails, as
+    // the fixture installs none).
+    ASSERT_EQ(::chown(parent.c_str(), 0, 0), 0);
+    out.str({});
+    err.str({});
+    EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
+                                       .source = {},
+                                       .json = false},
+                         context(), out, err),
+              EXIT_FAILED);
+    EXPECT_EQ(err.str().find(refusal), std::string::npos) << err.str();
+    EXPECT_TRUE(fs::is_empty(parent));
 }
 
 }  // namespace
