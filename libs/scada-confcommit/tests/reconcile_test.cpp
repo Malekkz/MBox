@@ -5,6 +5,8 @@
 
 #include "commit_fixture.h"
 
+#include "scada/common/fd.h"
+
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/confcommit/file_ops.h"
@@ -15,6 +17,7 @@
 #include "scada/test/temp_directory.h"
 
 #include <gtest/gtest.h>
+#include <sys/types.h>
 
 #include <algorithm>
 #include <chrono>
@@ -376,8 +379,8 @@ TEST_F(ReconcileTest, RemovalTakesAnyDepth) {
 // review of PR 257, S4.
 class RenamingOps final : public FileOps {
 public:
-    RenamingOps(fs::path from, fs::path to)
-        : from_(std::move(from)), to_(std::move(to)) {}
+    RenamingOps(fs::path from, fs::path target)
+        : from_(std::move(from)), to_(std::move(target)) {}
     int make_directory(int dir, const std::string& name,
                        mode_t mode) noexcept override {
         return system_file_ops().make_directory(dir, name, mode);
