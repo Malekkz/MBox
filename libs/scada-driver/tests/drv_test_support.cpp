@@ -114,6 +114,7 @@ constexpr std::string_view USAGE =
     "           [--heartbeat-ms N] [--refuse-write TAG VALUE SKIP]\n"
     "           [--worker-log-queue N] [--refuse-log MS] [--process NAME]\n"
     "         ( --store DIR [--hold-load FIFO] [--hold-start FIFO]\n"
+    "           [--hold-written FIFO] [--unwritable-shapes]\n"
     "           (--endpoint CHANNEL (tcp HOST PORT | serial PATH BAUD))...\n"
     "         | [--source S]...\n"
     "         ( --channel NAME (tcp HOST PORT | serial PATH BAUD)\n"
@@ -144,7 +145,10 @@ constexpr std::string_view USAGE =
     "where its --endpoint says. --hold-load makes each load wait for one\n"
     "byte from the FIFO before its result is taken. --hold-start makes\n"
     "the start wait for one byte from its FIFO once config_state 1 is\n"
-    "written, before any channel begins.\n"
+    "written, before any channel begins. --hold-written makes the start\n"
+    "wait for one byte from its FIFO once the writer threads have started,\n"
+    "before the wait for their writes of 9.1. --unwritable-shapes makes the\n"
+    "protocol report no point's raw shape writable.\n"
     "Without --store, the configuration is given by the options below.\n"
     "A driver of the test protocol. A point reads one unit of space 0 into\n"
     "an INT64 tag <device>.<point>; GROUP is 0 (200 ms), 1 (1 s) or 2\n"
@@ -296,10 +300,12 @@ public:
         if (options_.settings.base_dir.empty() ||
             options_.config.channels.empty() ||
             !options_.named_endpoints.empty() || !options_.hold_fifo.empty() ||
-            !options_.hold_start_fifo.empty()) {
+            !options_.hold_start_fifo.empty() ||
+            !options_.hold_written_fifo.empty() || options_.unwritable_shapes) {
             *err_ << "scada-drv-test: --base-dir and a --channel are "
-                     "required, --endpoint, --hold-load and --hold-start "
-                     "only with --store\n"
+                     "required, --endpoint, --hold-load, --hold-start, "
+                     "--hold-written and --unwritable-shapes only with "
+                     "--store\n"
                   << USAGE;
             return std::nullopt;
         }
@@ -385,6 +391,14 @@ private:
         if (arg == "--hold-start") {
             options_.hold_start_fifo = next();
             return !options_.hold_start_fifo.empty();
+        }
+        if (arg == "--hold-written") {
+            options_.hold_written_fifo = next();
+            return !options_.hold_written_fifo.empty();
+        }
+        if (arg == "--unwritable-shapes") {
+            options_.unwritable_shapes = true;
+            return true;
         }
         if (arg == "--endpoint") {
             return named_endpoint();

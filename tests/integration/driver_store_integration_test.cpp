@@ -533,15 +533,17 @@ TEST_F(StoreStart, ARefusedWriteOf91FailsTheStart) {
     EXPECT_EQ(count_of(sim().out(), "request "), 0U);
 }
 
-// The review of PR 254, item 5: check_writable_outputs on the store path.
-// A setpoint on a bit is refused, `config_state` 2 with the version's
-// `config_id`, nothing sent, never an exit.
+// The review of PR 254, item 5, and its delta, item 1: check_writable_outputs
+// on the store path. A setpoint on a whole register, which the compile
+// takes, with a protocol that reports no raw shape writable
+// (--unwritable-shapes): only that check refuses it. `config_state` 2 with
+// the version's `config_id`, nothing sent, never an exit.
 TEST_F(StoreStart, AnOutputItsProtocolCannotWriteIsRefused) {
     constexpr std::string_view POINTS =
         "          - { name: p, address: { table: holding, register: 1, "
         "type: uint16 } }\n"
         "          - { name: level, access: rw, storage: volatile, address: "
-        "{ table: holding, register: 2, bit: 3 } }\n";
+        "{ table: holding, register: 2, type: uint16 } }\n";
     const std::string yaml =
         one_device(POINTS) +
         "outputs:\n"
@@ -550,17 +552,48 @@ TEST_F(StoreStart, AnOutputItsProtocolCannotWriteIsRefused) {
     start_tagd({{.name = "c1", .tags = {"d1.p", "d1.level"}}});
     add_version(1, ID_A, generation_hash(), yaml);
     set_active(1);
-    ASSERT_TRUE(launch());
+    ASSERT_TRUE(launch({"--unwritable-shapes"}));
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-config-refused")"));
     // The record is read as it comes: wait for each part of it.
     EXPECT_TRUE(logs(driver(), R"(CASE="compile_refused")"));
-    EXPECT_TRUE(logs(driver(), "output out1"));
+    EXPECT_TRUE(logs(driver(), "output out1: its target cannot be written"));
     observe();
     EXPECT_TRUE(eventually(
         handle("sys.proc.drv-test.config_state"),
         [](const scada_value& value) { return value.value == REFUSED; }));
     EXPECT_EQ(read(handle("sys.proc.drv-test.config_id")).value, ID_A_TAG);
     EXPECT_EQ(count_of(sim().out(), "request "), 0U);
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// Q1 (the committee's delta on PR 254, item 2): a generation that retires
+// while the start waits for the writes of 9.1 is left and the next one
+// attached, never an exit.
+TEST_F(StoreStart, AGenerationRetiredDuringThe91WritesIsAttachedAgain) {
+    start_tagd(channels());
+    ASSERT_TRUE(write_as_driver("d1.p", OLD_VALUE));
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    const HoldFifo hold(temp_dir() / "hold");
+    ASSERT_TRUE(launch({"--hold-written", hold.path()}));
+    observe();
+    // The writer has written 9.1; the main thread holds before its wait.
+    ASSERT_TRUE(eventually(handle("d1.p"), not_init));
+    const std::vector<ChannelTags> changed{
+        {.name = "c1", .tags = {"d1.p", "d1.extra"}}};
+    restart_tagd(&changed);
+    add_version(2, ID_B, generation_hash(), one_device(ONE_POINT));
+    set_active(2);
+    ASSERT_TRUE(hold.release());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-start-retired")"));
+    // The attach to the new generation holds there again.
+    ASSERT_TRUE(hold.release());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-start-failed")"));
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_id"),
+        [](const scada_value& value) { return value.value == ID_B_TAG; }));
     EXPECT_TRUE(stops_cleanly());
 }
 

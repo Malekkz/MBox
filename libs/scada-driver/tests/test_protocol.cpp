@@ -133,7 +133,8 @@ DeviceCaps TestProtocol::device_caps(
 
 PointCaps TestProtocol::point_caps(const CompiledPoint& point) const noexcept {
     const auto* binding = dynamic_cast<const TestPoint*>(point.protocol.get());
-    return PointCaps{.writable_shape = binding != nullptr && !binding->bit};
+    return PointCaps{.writable_shape = !unwritable_shapes &&
+                                       binding != nullptr && !binding->bit};
 }
 
 Status TestProtocol::plan(const CompiledDevice& device,

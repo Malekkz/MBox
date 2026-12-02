@@ -159,6 +159,11 @@ struct DriverSettings {
     // A test holds the start here to see that no request reached a device
     // before them (the review of PR 254, item 1). The heartbeat waits too.
     std::function<void()> start_hold;
+    // Called on the main thread of the store mode once the writer threads
+    // have started at an attach, before the wait for their writes of 9.1;
+    // empty: none. A test holds the start here to retire the generation
+    // during that wait (the committee's delta on PR 254, item 2).
+    std::function<void()> written_hold;
 };
 
 // Blocks the stop signals the main thread takes from its signalfd

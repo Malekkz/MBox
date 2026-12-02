@@ -85,6 +85,12 @@ public:
     [[nodiscard]] PointCaps point_caps(
         const CompiledPoint& point) const noexcept override;
 
+    // Set before the protocol is shared, never after: every point's raw
+    // shape is reported unwritable, so that a configuration the compile
+    // takes is refused by `check_writable_outputs` alone (`scada-drv-test
+    // --unwritable-shapes`; the committee's delta on PR 254, item 1).
+    bool unwritable_shapes = false;
+
     // Plans with `plan_blocks`: a point and its companions form one cluster.
     [[nodiscard]] Status plan(const CompiledDevice& device,
                               const ReadRules& read_rules,

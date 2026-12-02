@@ -64,8 +64,15 @@ int main(int argc, char** argv) {
         // The compile runs on the loader thread (DI 10): the protocol is
         // not thread-checked in this mode.
         plain.emplace();
+        plain->unwritable_shapes = options->unwritable_shapes;
         if (!options->hold_fifo.empty()) {
             options->settings.load_hold = [fifo = options->hold_fifo] {
+                driver::test::hold_on_fifo(fifo);
+            };
+        }
+        if (!options->hold_written_fifo.empty()) {
+            options->settings.written_hold = [fifo =
+                                                  options->hold_written_fifo] {
                 driver::test::hold_on_fifo(fifo);
             };
         }

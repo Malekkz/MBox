@@ -884,6 +884,12 @@ Status Driver::Impl::make_writers() noexcept {
 Status Driver::Impl::await_written() noexcept {
     const std::int64_t limit = add(scada::monotonic_ns(), START_LIMIT_NS);
     for (;;) {
+        // The heartbeat first, as in `await_running`: a generation that
+        // retired during the writes is always seen here.
+        const Status beaten = start_beat();
+        if (!beaten.ok()) {
+            return beaten;
+        }
         bool waiting = false;
         for (const std::unique_ptr<Worker>& writer : writers_) {
             const Worker::Phase phase = writer->phase();
@@ -896,10 +902,6 @@ Status Driver::Impl::await_written() noexcept {
         }
         if (!waiting) {
             return {};
-        }
-        const Status beaten = start_beat();
-        if (!beaten.ok()) {
-            return beaten;
         }
         if (scada::monotonic_ns() > limit) {
             return fail_start({StatusCode::TIMEOUT, "9.1 was not written"},
@@ -2013,6 +2015,9 @@ detail::AttachVerdict Driver::Impl::connect(Status& failure) noexcept {
     failure = take_process_owner();
     if (failure.ok()) {
         failure = make_writers();
+    }
+    if (failure.ok() && settings_.written_hold) {
+        settings_.written_hold();
     }
     if (failure.ok()) {
         failure = await_written();

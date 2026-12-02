@@ -235,14 +235,19 @@ TEST_F(DriverProcess, AStopAbandonsAReadInFlightAndClosesInOrder) {
 
 TEST_F(DriverProcess, AnIdleWorkerStopsAtOnce) {
     // The 10 s group: the worker waits between polls, at most a third of
-    // its 3 s stall limit; its stop eventfd ends the wait at once.
+    // its stall limit; its stop eventfd ends the wait at once. A 10 s
+    // timeout makes the stall limit about 30 s, so a stop that missed its
+    // wake would wait about 10 s, well past the bound below, which leaves
+    // the whole process exit room on a loaded machine (the committee's
+    // delta on PR 254, item 3).
+    constexpr milliseconds STOP_BOUND{3000};
     start_tagd({{.name = "line1", .tags = {"d1.v"}}});
     auto sim = start_sim({"--set", "1", "0", "0", "8"});
     if (!sim.has_value()) {
         FAIL() << "no simulator";
     }
-    auto driver = start_driver(
-        joined(tcp_channel("line1", port_of(*sim)), device("d1", 1, "2")));
+    auto driver = start_driver(joined(tcp_channel("line1", port_of(*sim)),
+                                      device("d1", 1, "2", "10000")));
     if (!driver.has_value()) {
         FAIL() << "no driver";
     }
@@ -251,7 +256,7 @@ TEST_F(DriverProcess, AnIdleWorkerStopsAtOnce) {
         return good_with(value, 8);
     }));
     ASSERT_TRUE(driver->send_signal(SIGTERM));
-    EXPECT_TRUE(ends_with(*driver, EXIT_OK, milliseconds{500}));
+    EXPECT_TRUE(ends_with(*driver, EXIT_OK, STOP_BOUND));
 }
 
 TEST_F(DriverProcess, APeerCloseOfAnIdleConnectionIsSeenAtOnce) {

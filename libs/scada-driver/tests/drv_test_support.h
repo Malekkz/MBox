@@ -66,6 +66,13 @@ struct DrvTestOptions {
     // byte from FIFO once `config_state` 1 is written and before the
     // workers begin (the review of PR 254, item 1).
     std::string hold_start_fifo;
+    // `--hold-written FIFO`: the start waits, on the main thread, for one
+    // byte from FIFO once the writer threads have started, before the wait
+    // for their writes of 9.1 (the committee's delta on PR 254, item 2).
+    std::string hold_written_fifo;
+    // `--unwritable-shapes`: the protocol reports no point's raw shape
+    // writable (TestProtocol::unwritable_shapes).
+    bool unwritable_shapes = false;
     bool help = false;        // `--help`: print the usage, exit 0
     bool refuse_log = false;  // `--refuse-log MS`: see refusing_sink
     std::int64_t refuse_log_ms = 0;
