@@ -11,6 +11,9 @@
 #include "scada/conf/validation_child.h"
 #include "scada/confchild/check_user.h"
 #include "scada/confcommit/file_ops.h"
+#include "scada/confcommit/observe.h"
+#include "scada/confcommit/refused.h"
+#include "scada/confcommit/tag_reports.h"
 #include "scada/confcommit/writer.h"
 #include "scada/confctl/caller.h"
 
@@ -62,15 +65,26 @@ struct Context {
     std::function<std::int64_t()> now_ms;
     // The file operations of the store; the system's outside a test.
     confcommit::FileOps* ops = &confcommit::system_file_ops();
+    // Where the reports of an apply are read (13.5): the tag database on
+    // the unit; a test's fake. Required: every command finishes an apply
+    // an earlier command left `started` (13.4) before its own work.
+    confcommit::ReportSource* reports = nullptr;
+    // The clocks of an observation; the system's outside a test.
+    confcommit::ObserverClock* observer_clock =
+        &confcommit::system_observer_clock();
+    // Where `scada-tagd`'s refusal record is, and its uid (13.5).
+    confcommit::RefusedRecordPlace refused;
 };
 
 // The unit's context: the process's credentials, the store at
 // /var/lib/scada/conf, `scada-conf` in the install tree's libexec, the
 // drivers in its bin directory, the host lock in /run/scada, 60 s waits,
 // owner root:scada and `staging/`'s group `scada-check` from the system's
-// user database, which `users` and `check_users` also read. An error if a
-// group cannot be looked up. The credentials are read first and the rest
-// only if they pass C-1, so a refused caller opens nothing.
+// user database, which `users` and `check_users` also read; the reports of
+// an apply from the tag database, and `scada-tagd`'s uid for its refusal
+// record. An error if a group or `scada-tagd` cannot be looked up. The
+// credentials are read first and the rest only if they pass C-1, so a refused
+// caller opens nothing.
 class UnitContext {
 public:
     UnitContext() = default;
@@ -87,6 +101,7 @@ public:
 private:
     conf::SystemUidLookup users_;
     confchild::SystemUserDirectory directory_;
+    confcommit::TagReportSource reports_;
     Context context_;
 };
 

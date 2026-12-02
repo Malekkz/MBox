@@ -29,6 +29,9 @@ static_assert(!ALLOW_TEST_BUILD,
 
 namespace {
 
+// The user `scada-tagd` runs as (13.5: it owns its refusal record).
+constexpr std::string_view TAGD_USER = "scada-tagd";
+
 // The install tree's paths at run time (reference 4.4), from the CMake
 // install destinations with a leading `/`.
 constexpr const char* LIBEXEC_DIR = SCADA_CONFCTL_LIBEXEC_DIR;
@@ -88,6 +91,17 @@ Status UnitContext::load() {
     context_.temporary_parent = std::filesystem::path(conf::PRIVATE_PARENT);
     context_.allow_test_build = ALLOW_TEST_BUILD;
     context_.now_ms = wall_clock_ms;
+    const Result<std::optional<std::uint32_t>> tagd =
+        users_.uid_of(std::string(TAGD_USER));
+    if (!tagd.ok()) {
+        return tagd.status();
+    }
+    const std::optional<std::uint32_t> tagd_uid = tagd.value();
+    if (!tagd_uid.has_value()) {
+        return {StatusCode::NOT_FOUND, "the user scada-tagd does not exist"};
+    }
+    context_.reports = &reports_;
+    context_.refused.tagd_uid = *tagd_uid;
     return {};
 }
 

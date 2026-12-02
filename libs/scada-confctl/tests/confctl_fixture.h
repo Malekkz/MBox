@@ -5,24 +5,31 @@
 // in a temporary directory, and a context that names them, as root by its
 // credentials (C-1 is tested on its own), owned by the test's own user.
 
+#include "scada/common/result.h"
 #include "scada/conf/tree.h"
 #include "scada/confcommit/file_ops.h"
+#include "scada/confcommit/observe.h"
 #include "scada/confcommit/writer.h"
 #include "scada/confctl/context.h"
+#include "scada/confstore/layout.h"
+#include "scada/confstore/store.h"
 #include "scada/test/temp_directory.h"
 
 #include <gtest/gtest.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace scada::confctl::test_support {
 
@@ -51,6 +58,50 @@ inline std::map<std::string, std::string> tree_at(const fs::path& root) {
     return files;
 }
 
+// Reports a test sets for the observer; by default a tag set of `tagd`
+// alone, no generation and nothing reported.
+class FakeReports final : public confcommit::ReportSource {
+public:
+    Result<std::vector<std::string>> processes(
+        const confstore::Store& /*store*/,
+        confstore::VersionNumber /*version*/) override {
+        return processes_;
+    }
+    std::optional<std::string> generation_hash() override { return {}; }
+    confcommit::ProcessReading read(const std::string& process) override {
+        const auto found = readings_.find(process);
+        return found == readings_.end() ? confcommit::ProcessReading{}
+                                        : found->second;
+    }
+    void report(const std::string& process, std::uint64_t config_tag,
+                std::int64_t state) {
+        readings_[process] = {config_tag, state};
+    }
+
+private:
+    std::vector<std::string> processes_{"tagd"};
+    std::map<std::string, confcommit::ProcessReading> readings_;
+};
+
+// Time that passes only when the observer waits.
+class FakeObserverClock final : public confcommit::ObserverClock {
+public:
+    std::int64_t now_ms() override { return NOW_MS + steady_; }
+    std::int64_t steady_ms() override { return steady_; }
+    void wait(std::chrono::milliseconds duration) override {
+        steady_ += duration.count();
+        if (on_wait_) {
+            on_wait_();
+        }
+    }
+    // Runs `action` at each wait.
+    void on_wait(std::function<void()> action) { on_wait_ = std::move(action); }
+
+private:
+    std::int64_t steady_ = 0;
+    std::function<void()> on_wait_;
+};
+
 class ConfctlFixture : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -74,6 +125,15 @@ protected:
         context_.temporary_parent = base_;
         context_.allow_test_build = true;
         context_.now_ms = [] { return NOW_MS; };
+        context_.reports = &reports_;
+        context_.observer_clock = &observer_clock_;
+        context_.refused.path = (base_ / "refused.json").string();
+        context_.refused.tagd_uid = ::geteuid();
+    }
+
+    [[nodiscard]] FakeReports& reports() { return reports_; }
+    [[nodiscard]] FakeObserverClock& observer_clock() {
+        return observer_clock_;
     }
 
     [[nodiscard]] fs::path store() const { return base_ / "store"; }
@@ -96,6 +156,8 @@ private:
     std::optional<test::TempDirectory> temp_ =
         test::TempDirectory::create("scada-confctl-");
     fs::path base_;
+    FakeReports reports_;
+    FakeObserverClock observer_clock_;
     Context context_;
 };
 
