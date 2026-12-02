@@ -73,6 +73,13 @@ struct TestPoint final : ProtocolData {
 
 class TestProtocol final : public FrameProtocol {
 public:
+    TestProtocol() noexcept = default;
+    // `unwritable_shapes`: every point's raw shape is reported unwritable,
+    // so that a configuration the compile takes is refused by
+    // `check_writable_outputs` alone (`scada-drv-test --unwritable-shapes`;
+    // the committee's delta on PR 254, item 1).
+    explicit TestProtocol(bool unwritable_shapes) noexcept
+        : unwritable_shapes_(unwritable_shapes) {}
     // Binds the Modbus addresses of a subset of Annex A
     // (`test_protocol_configure.cpp`), for the compile step's tests; most
     // tests build their configuration in code instead.
@@ -84,12 +91,6 @@ public:
         const CompiledDevice& device) const noexcept override;
     [[nodiscard]] PointCaps point_caps(
         const CompiledPoint& point) const noexcept override;
-
-    // Set before the protocol is shared, never after: every point's raw
-    // shape is reported unwritable, so that a configuration the compile
-    // takes is refused by `check_writable_outputs` alone (`scada-drv-test
-    // --unwritable-shapes`; the committee's delta on PR 254, item 1).
-    bool unwritable_shapes = false;
 
     // Plans with `plan_blocks`: a point and its companions form one cluster.
     [[nodiscard]] Status plan(const CompiledDevice& device,
@@ -110,6 +111,9 @@ public:
         const Request& request, const Attempt& attempt,
         std::span<const std::byte> frame,
         SampleSink& out) const noexcept override;
+
+private:
+    bool unwritable_shapes_ = false;
 };
 
 }  // namespace scada::driver::test

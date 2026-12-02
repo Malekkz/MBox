@@ -71,7 +71,7 @@ struct DrvTestOptions {
     // for their writes of 9.1 (the committee's delta on PR 254, item 2).
     std::string hold_written_fifo;
     // `--unwritable-shapes`: the protocol reports no point's raw shape
-    // writable (TestProtocol::unwritable_shapes).
+    // writable (TestProtocol(bool)).
     bool unwritable_shapes = false;
     bool help = false;        // `--help`: print the usage, exit 0
     bool refuse_log = false;  // `--refuse-log MS`: see refusing_sink
