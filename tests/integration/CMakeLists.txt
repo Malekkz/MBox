@@ -316,6 +316,25 @@ scada_add_test(scada-driver-process-integration-test KIND integration
     RefusedJournal UnitRestarts Commands TagWriterTest StoreStart)
 add_dependencies(scada-driver-process-integration-test
   scada-tagd scada-drv-test scada-driver-test-sim)
+# The check mode of the real scada-drv-test (CS 13.1, conformance test 22;
+# D-210): stage 7's runner on it, and its system calls traced. Not in a
+# sanitizer build: no program built with a sanitizer runs as a check child
+# (D-203). It drops children to one user, as the check runner's tests do.
+if(SCADA_SANITIZER STREQUAL "")
+  add_executable(scada-driver-check-trace-probe check_trace_probe_main.cpp)
+  scada_add_test(scada-driver-check-integration-test KIND integration
+    SOURCES driver_check_integration_test.cpp check_trace.cpp
+    DEPENDS scada::driver scada::conf scada::confchild scada::test-support
+    ENVIRONMENT
+      "SCADA_DRV_TEST_COMMAND=$<TARGET_FILE:scada-drv-test>"
+      "SCADA_CHECK_TRACE_PROBE=$<TARGET_FILE:scada-driver-check-trace-probe>")
+  add_dependencies(scada-driver-check-integration-test scada-drv-test
+    scada-driver-check-trace-probe)
+  target_include_directories(scada-driver-check-integration-test PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
+  set_tests_properties(scada-driver-check-integration-test
+    PROPERTIES RESOURCE_LOCK scada-check-user)
+endif()
 # The TagWriter of a worker, tested in this process (its header is the
 # library's own, not installed).
 target_include_directories(scada-driver-process-integration-test PRIVATE

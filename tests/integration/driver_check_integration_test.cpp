@@ -1,0 +1,265 @@
+// The check mode of a real driver executable (configuration schemas 13.1,
+// conformance test 22; slice 8a-4, D-210): `scada-drv-test --check` run as
+// stage 7 runs it, by scada-conf's own ProcessCheckRunner, as a child with
+// the limits of 13.1 and the expanded file on descriptor 3. Not in a
+// sanitizer build: no program built with a sanitizer runs as a check child
+// (13.1, D-203); there the check runs in its unit tests' process.
+
+#include "check_trace.h"
+#include "compile_fixture.h"
+#include "scada/common/result.h"
+#include "scada/conf/check_output.h"
+#include "scada/conf/check_run.h"
+#include "scada/conf/diagnostic.h"
+#include "scada/conf/expanded_config.h"
+#include "scada/confchild/check_user.h"
+#include "scada/confchild/child.h"
+#include "scada/test/temp_directory.h"
+
+#include <gtest/gtest.h>
+
+#include <sys/types.h>
+
+#include <cstddef>
+#include <cstdlib>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace scada::test::driver_check_it {
+namespace {
+
+namespace fs = std::filesystem;
+using scada::driver::test::one_device;
+
+constexpr uid_t NOBODY_UID = 65534;
+constexpr gid_t NOBODY_GID = 65534;
+
+constexpr std::string_view ID =
+    "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+constexpr std::string_view ONE_POINT =
+    "          - { name: p, address: { table: holding, register: 1, type: "
+    "uint16 } }\n";
+constexpr std::string_view NO_ZONE =
+    "        device_time: { zone: local, tz: Nowhere/Zone, trust: synced }\n";
+
+// The check user, as root sees it here: nobody (a run as root, `sudo
+// ctest`, drops to it as a release build drops to `scada-check`).
+class NobodyDirectory final : public confchild::UserDirectory {
+public:
+    [[nodiscard]] Result<std::optional<confchild::ChildUser>> user(
+        std::string_view name) const override {
+        if (name != confchild::CHECK_USER) {
+            return std::optional<confchild::ChildUser>{};
+        }
+        return std::optional<confchild::ChildUser>{
+            confchild::ChildUser{.uid = NOBODY_UID, .gid = NOBODY_GID}};
+    }
+    [[nodiscard]] Result<std::optional<gid_t>> group(
+        std::string_view /*name*/) const override {
+        return std::optional<gid_t>{};
+    }
+};
+
+// `scada-drv-test` as CTest gives it.
+fs::path drv_test() {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
+    const char* path = std::getenv("SCADA_DRV_TEST_COMMAND");
+    return path == nullptr ? fs::path() : fs::path(path);
+}
+
+// The expanded file of `yaml` for `process`, as stage 7 writes it.
+std::string expanded_text(std::string_view yaml,
+                          std::string_view process = "drv-test") {
+    std::optional<conf::ExpandedConfig> file =
+        scada::driver::test::expanded_of(yaml);
+    if (!file) {
+        return {};
+    }
+    file->process = std::string(process);
+    file->config_id = std::string(ID);
+    file->config_hash.reset();
+    file->process_settings.generation_change_limit = "5s";
+    file->process_settings.control_attach_grace = "60s";
+    EXPECT_TRUE(
+        conf::resolve_process_settings(file->process_settings, file->process));
+    const Result<std::string> text = conf::write_expanded_config(*file);
+    EXPECT_TRUE(text.ok()) << text.status().message();
+    return text.ok() ? text.value() : std::string();
+}
+
+// `count` devices, each with a local time in a zone no directory holds:
+// one CF-641 each.
+std::string devices_in_no_zone(std::size_t count) {
+    std::string yaml = one_device(ONE_POINT, NO_ZONE);
+    for (std::size_t device = 2; device <= count; ++device) {
+        yaml += "      - name: d" + std::to_string(device) +
+                "\n        unit_id: " + std::to_string(device % 250 + 1) +
+                "\n";
+        yaml += NO_ZONE;
+        yaml += "        points:\n";
+        yaml += ONE_POINT;
+    }
+    return yaml;
+}
+
+std::vector<std::string> files_of(std::string_view text) {
+    const Result<conf::ExpandedConfig> file =
+        conf::load_expanded_config(text, "drv-test");
+    if (!file.ok()) {
+        return {};
+    }
+    const std::span<const std::string> names =
+        file.value().tree.document.files();
+    return {names.begin(), names.end()};
+}
+
+class StageSeven : public ::testing::Test {
+protected:
+    void SetUp() override {
+        if (!temp_.has_value() || drv_test().empty()) {
+            FAIL() << "no temporary directory or no scada-drv-test";
+        }
+        base_ = temp_.value().path();
+        // The check user reaches its executable through these directories,
+        // as it does the install tree.
+        fs::permissions(base_, fs::perms::owner_all | fs::perms::group_read |
+                                   fs::perms::group_exec |
+                                   fs::perms::others_read |
+                                   fs::perms::others_exec);
+        fs::create_directories(base_ / "bin");
+        // A copy, not a link: the check user may not enter the build tree.
+        fs::copy_file(drv_test(), base_ / "bin" / "scada-drv-test");
+        const Result<std::string> lock = confchild::test_build_lock_file();
+        ASSERT_TRUE(lock.ok());
+        Result<std::unique_ptr<conf::ProcessCheckRunner>> runner =
+            conf::ProcessCheckRunner::create(
+                {.executables = base_ / "bin",
+                 .check_dir = base_ / "check",
+                 .users = &users_,
+                 .host_lock = lock.value(),
+                 .allow_test_build = true});
+        ASSERT_TRUE(runner.ok()) << runner.status().message();
+        runner_ = std::move(runner).value();
+    }
+
+    conf::CheckRun check(std::string_view text,
+                         std::string_view process = "drv-test") {
+        return runner_->run({.process = process, .text = text});
+    }
+    [[nodiscard]] const conf::ProcessCheckRunner& runner() const {
+        return *runner_;
+    }
+
+private:
+    std::optional<scada::test::TempDirectory> temp_ =
+        scada::test::TempDirectory::create("scada-drv-check-");
+    fs::path base_;
+    NobodyDirectory users_;
+    std::unique_ptr<conf::ProcessCheckRunner> runner_;
+};
+
+TEST_F(StageSeven, AValidFileIsAccepted) {
+    const conf::CheckRun run = check(expanded_text(one_device(ONE_POINT)));
+    ASSERT_EQ(run.kind, conf::CheckRun::Kind::RAN) << run.reason;
+    EXPECT_EQ(run.exit_status, 0) << runner().last_errors();
+    EXPECT_EQ(run.output, "");
+}
+
+// A refusal: exit 1, and the output read by scada-conf's strict parser,
+// the code at its place.
+TEST_F(StageSeven, ARefusalIsReadByTheParser) {
+    const std::string text = expanded_text(one_device(ONE_POINT, NO_ZONE));
+    const conf::CheckRun run = check(text);
+    ASSERT_EQ(run.kind, conf::CheckRun::Kind::RAN) << run.reason;
+    ASSERT_EQ(run.exit_status, 1) << runner().last_errors();
+    const conf::CheckParse parsed =
+        conf::parse_check_output(run.output, run.exit_status, files_of(text));
+    ASSERT_TRUE(parsed.ok) << parsed.reason << "\n" << run.output;
+    ASSERT_EQ(parsed.output.diagnostics.size(), 1U);
+    EXPECT_EQ(parsed.output.diagnostics.front().code, 641);
+    EXPECT_NE(parsed.output.diagnostics.front().message.find("Nowhere/Zone"),
+              std::string::npos);
+}
+
+// More errors than are written: `more` counts the rest, and the parser
+// takes the whole output within its bounds.
+TEST_F(StageSeven, TheOutputLimitPathEndsWithMore) {
+    constexpr std::size_t DEVICES = 1200;
+    const std::string text = expanded_text(devices_in_no_zone(DEVICES));
+    const conf::CheckRun run = check(text);
+    ASSERT_EQ(run.kind, conf::CheckRun::Kind::RAN) << run.reason;
+    ASSERT_EQ(run.exit_status, 1) << runner().last_errors();
+    const conf::CheckParse parsed =
+        conf::parse_check_output(run.output, run.exit_status, files_of(text));
+    ASSERT_TRUE(parsed.ok) << parsed.reason;
+    EXPECT_EQ(parsed.output.diagnostics.size() + parsed.output.not_written,
+              DEVICES);
+    EXPECT_GT(parsed.output.not_written, 0U);
+}
+
+// A file of another protocol, and one that does not load: exit 2, which
+// the caller reports as CF-1012 (13.1); the reason is on standard error.
+TEST_F(StageSeven, WhatTheCheckCannotRunOnIsExitTwo) {
+    const conf::CheckRun broken = check("{\"format\": 1}");
+    EXPECT_TRUE(broken.kind == conf::CheckRun::Kind::RAN &&
+                broken.exit_status == 2)
+        << broken.reason;
+    EXPECT_NE(runner().last_errors().find("refused"), std::string::npos)
+        << runner().last_errors();
+}
+
+// Test 22's trace: the real check mode, traced from its first execve
+// under the limits of 13.1 with an empty environment, makes no call outside
+// its allowlist: no socket, no device, no write but to its standard output
+// and error, no change to the file system, no shared memory, no ioctl, no
+// second execve, no signal to another process, and no open under the store
+// or /run/scada. A valid file, a refused one, the output-limit path and a
+// file that cannot be read are each traced.
+TEST(CheckTrace, TheCheckModeMakesOnlyAllowedCalls) {
+    const struct {
+        std::string name;
+        std::string text;
+        int status;
+    } cases[] = {
+        {"valid", expanded_text(one_device(ONE_POINT)), 0},
+        {"refused", expanded_text(one_device(ONE_POINT, NO_ZONE)), 1},
+        {"output limit", expanded_text(devices_in_no_zone(1200)), 1},
+        {"broken", "{\"format\": 1}", 2},
+    };
+    for (const auto& one : cases) {
+        const TraceResult traced = trace_check(drv_test(), one.text);
+        ASSERT_TRUE(traced.ran) << one.name << ": " << traced.failure;
+        EXPECT_EQ(traced.exit_status, one.status) << one.name;
+        std::string all;
+        for (const std::string& violation : traced.violations) {
+            all += violation + "\n";
+        }
+        EXPECT_TRUE(traced.violations.empty()) << one.name << ":\n" << all;
+        EXPECT_GT(traced.calls, 0U) << one.name;
+    }
+}
+
+// The tracer sees what it must refuse: a program that opens a socket,
+// makes an ioctl and opens a file to write is caught at each.
+TEST(CheckTrace, TheTracerCatchesWhatACheckMustNotDo) {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
+    const char* probe = std::getenv("SCADA_CHECK_TRACE_PROBE");
+    ASSERT_NE(probe, nullptr);
+    const TraceResult traced = trace_command({probe});
+    ASSERT_TRUE(traced.ran) << traced.failure;
+    std::string all;
+    for (const std::string& one : traced.violations) {
+        all += one + "\n";
+    }
+    EXPECT_GE(traced.violations.size(), 3U) << all;
+    EXPECT_NE(all.find("an open to write /dev/null"), std::string::npos) << all;
+}
+
+}  // namespace
+}  // namespace scada::test::driver_check_it
