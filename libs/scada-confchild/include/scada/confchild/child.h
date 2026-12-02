@@ -108,7 +108,7 @@ struct ChildLimits {
     // RLIMIT_CPU in seconds, at least 1.
     std::uint64_t cpu_seconds = 1;
     // RLIMIT_NOFILE, at least 5 (the child's 0 to 3 and the descriptor that
-    // reports a failed set-up).
+    // reports a failed set-up), 6 with ChildSpec::executable_fd.
     std::uint64_t open_files = DEFAULT_OPEN_FILES;
     // RLIMIT_FSIZE in bytes; 0: the child can grow no file.
     std::uint64_t file_bytes = 0;
@@ -121,6 +121,15 @@ struct ChildLimits {
 struct ChildSpec {
     // Absolute path in the install tree.
     std::string executable;
+    // A descriptor the caller opened on `executable`, O_RDONLY | O_CLOEXEC |
+    // O_NOFOLLOW, or -1. If given, the child runs this descriptor
+    // (execveat with AT_EMPTY_PATH), not the path, so what runs is the
+    // file the caller opened (and perhaps digested): `executable` is then
+    // argv[0] only. Held as descriptor 5, close-on-exec, from step 1 to
+    // exec; ChildLimits::open_files must then be at least 6. A program run
+    // this way must be a binary, not a script, as the descriptor is gone
+    // when an interpreter would open it.
+    int executable_fd = -1;
     // argv[1] onwards; argv[0] is `executable`.
     std::vector<std::string> arguments;
     // A descriptor the parent opened, given to the child as INPUT_FD; -1 for
@@ -195,7 +204,7 @@ enum class SetupStep : unsigned char {
     VERIFY_CAPABILITIES,  // the effective and permitted sets (capget)
     VERIFY_AMBIENT,       // the ambient set
     VERIFY_SETUID,        // setuid(0) succeeded
-    EXEC,                 // execve
+    EXEC,                 // execve, or execveat of ChildSpec::executable_fd
 };
 
 // The name of `step`, for a reason: "setuid", "verify capabilities".

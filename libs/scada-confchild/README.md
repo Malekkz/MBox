@@ -35,7 +35,10 @@ in the child takes down the child, not the caller. It links
   7. verifies its real, effective and saved uids and gids, no supplementary
      group, no effective or permitted capability, no ambient capability, and
      that `setuid(0)` fails, each a check of its own;
-  8. `execve` with an empty environment.
+  8. `execve` with an empty environment, or, given
+     `ChildSpec::executable_fd`, `execveat` of that descriptor (held as
+     descriptor 5, close-on-exec), so that the file the caller opened is the
+     one that runs (#259).
   The first step that fails is reported to the parent through a
   close-on-exec pipe (`SetupStep` and errno), and nothing runs. The parent
   waits for that report against the wall-clock limit, so a child stuck
