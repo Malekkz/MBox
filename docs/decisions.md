@@ -4874,9 +4874,12 @@ Consequences:
 - Process tests (`scada-driver-check-integration-test`, not in sanitizer builds): stage 7's `ProcessCheckRunner` on the real executable (accepted, refused and read by the parser, the output-limit path, exit 2), and test 22's trace.
 - Fuzz target `check_fuzz`: expanded files compiled and written, and arbitrary reports written, are always read back whole by `parse_check_output`. It is seeded with pinned files, control characters, and lines of 4,096 and 4,097 bytes.
 - `scada-drv-test --check`; its usage text.
-- Figures on x86-64, perf preset. The real check child under `RLIMIT_DATA` of 480 MiB accepts each worst tree:
-  - coil tree: CPU 2.23 s; in-process VmPeak 408.3 MiB, 71.7 MiB below the gate;
-  - health tree: CPU 2.26 s; VmPeak 468.9 MiB, 11.1 MiB below the gate (the tightest);
-  - output-dense tree: CPU 1.40 s; VmPeak 448.8 MiB, 31.2 MiB below the gate.
+- Figures, perf preset. The real check child under `RLIMIT_DATA` of 480 MiB accepts each worst tree. Check-child CPU, then the in-process VmPeak and its margin below the 480 MiB gate (MiB of 1,024 KiB):
 
-  Each is under a quarter of 13.1's 10 s of CPU. Native ARM64 comes from the perf job of CI.
+  | Worst tree | x86-64 (local) | ARM64 (CI) |
+  |---|---|---|
+  | coil | 2.23 s; 398.8 MiB, 81.2 MiB below | 2.02 s; 397.9 MiB, 82.1 MiB below |
+  | health (the tightest) | 2.26 s; 457.9 MiB, 22.1 MiB below | 2.15 s; 457.0 MiB, 23.0 MiB below |
+  | output-dense | 1.40 s; 438.3 MiB, 41.7 MiB below | 1.52 s; 437.4 MiB, 42.6 MiB below |
+
+  Each is under a quarter of 13.1's 10 s of CPU.
