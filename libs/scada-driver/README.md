@@ -43,7 +43,35 @@ a driver whose tag set lacks one does not start. `identity` and
 the check has a verdict. The device tags of slices not built yet
 (`selections_lost`, `last_command_stage`) read NOT_INIT.
 
-Not yet here: commands, the generation change and reload.
+## Starting from the version store
+
+A driver made without a configuration (`Driver(protocol, transports,
+clock, settings, logger)` with `DriverSettings::store_dir`) loads it from
+the version store (D-207, amending D-142):
+
+- It tells the service manager READY=1 at once, with a status text, and
+  feeds its watchdog while it waits.
+- It waits for the tag database (no base directory, no `current`, a
+  generation not running, RETIRING) with a back-off of 1 to 10 s, and idles,
+  trying again every 5 s, while the active version has no file of the
+  process or the process is not in the generation's process table. Other
+  attach errors end the process with exit 1.
+- Once attached, one writer thread per owner writes 9.1 (BAD, NOT_INIT)
+  at once; the loader thread loads the generation's file while the main
+  thread keeps the heartbeat. A load that ends while the generation
+  retires, or no longer matches the header, is dropped and done again
+  after a new attach.
+- A checked load: each channel goes to its owner's writer, `config_id` and
+  `config_state` 1 are written, the start log follows, then
+  `driver-running`. A refused load: `config_state` 2, the refused records,
+  the tags left NOT_INIT, and `active` read again every 5 s.
+- Running, `active` is read every 5 s: a version of another hash sets
+  `config_state` 3.
+
+`scada-drv-test --store DIR --endpoint CHANNEL tcp HOST PORT ...` starts
+the test protocol's driver this way.
+
+Not yet here: the generation change and reload.
 `docs/decisions.md` D-130 to D-148 record the choices the contracts left
 open.
 
@@ -294,7 +322,7 @@ longest group's period without a restart. When each rule is wrong:
   compile error, up to 20 (ERROR). Every record fits the Logger's limits
   (`fits_logger`). A link or a directory where `active`'s expanded file
   should be is a damaged version, not a process without a channel. The
-  driver's start uses it from slice 8a-3b on.
+  driver's start uses it (see "Starting from the version store").
 - Until phase 5 and 6 carry out refreshes and fail-safe actions (R-22,
   DI 8.13): an output whose `on_shutdown` or `on_generation_change` is
   not `hold`, or that has a `refresh`, refuses DIRECT, SELECT and
