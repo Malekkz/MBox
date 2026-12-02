@@ -1119,7 +1119,9 @@ TEST(CompileRules, APatternThatMatchesNoPointIsRefused) {
 // pattern's literal prefix are compared (D-204). `f*` against `status`,
 // `flow`, `fan` compares `fan` and `flow`: it fits a budget one unit above
 // the work of comparing `fan`, and is CF-113 at exactly that work. Past
-// it, CF-113 once, however many patterns follow.
+// it, CF-113 once, however many patterns follow. It is given as CF-641
+// with CF-113's text, a code of the check's range (13.1; the review of
+// PR 260).
 TEST(CompileRules, HealthPatternsShareValidationsBudget) {
     std::uint64_t steps = 0;
     static_cast<void>(conf::matches_name_pattern("f*", "fan", steps));
@@ -1132,7 +1134,8 @@ TEST(CompileRules, HealthPatternsShareValidationsBudget) {
     EXPECT_TRUE(within.status.ok()) << joined(within.errors);
     const Compiled past = compile_yaml(yaml, nullptr, fan_work);
     EXPECT_FALSE(past.status.ok());
-    EXPECT_NE(joined(past.errors).find("CF-113"), std::string::npos)
+    EXPECT_NE(joined(past.errors).find("CF-641: CF-113: the pattern matching"),
+              std::string::npos)
         << joined(past.errors);
     const std::string two = one_device(
         point("status", "") + point("flow", "") + point("fan", ""),
@@ -1142,7 +1145,8 @@ TEST(CompileRules, HealthPatternsShareValidationsBudget) {
     const Compiled refused = compile_yaml(two, nullptr, 1);
     EXPECT_FALSE(refused.status.ok());
     ASSERT_EQ(refused.errors.size(), 1U) << joined(refused.errors);
-    EXPECT_NE(refused.errors[0].find("CF-113"), std::string::npos);
+    EXPECT_NE(refused.errors[0].find("CF-641: CF-113: "), std::string::npos)
+        << refused.errors[0];
 }
 
 // A pattern whose literal prefix no point's name has compares no name and

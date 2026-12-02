@@ -52,6 +52,7 @@ scada_add_library(scada-driver
     src/command_link.cpp
     src/zone_file.cpp
     src/zone_table.cpp
+    src/check.cpp
     src/load.cpp
     src/loader_thread.cpp
     src/start_wait.cpp

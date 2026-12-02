@@ -226,10 +226,7 @@ Status check_writable_outputs(const CompiledConfig& config,
     for (const CompiledChannel& channel : config.channels) {
         for (const CompiledDevice& device : channel.devices) {
             for (const CompiledOutput& output : device.outputs) {
-                const bool by_value =
-                    output.kind == OutputKind::SETPOINT ||
-                    (output.kind == OutputKind::SINGLE && output.on.size == 0 &&
-                     output.off.size == 0);
+                const bool by_value = sends_value_list(output);
                 const bool unwritable =
                     output.point >= device.points.size() ||
                     (by_value &&
@@ -2131,7 +2128,7 @@ void Driver::Impl::refuse(const detail::LoadResult& result) noexcept {
 }
 
 Status Driver::Impl::start_loaded(detail::LoadResult result) noexcept {
-    // The outputs were checked on the loader thread (refuse_unwritable).
+    // The compile refused any output its protocol cannot write (CF-641).
     owned_ = std::move(result.loaded.config);
     config_ = owned_.get();
     Status status = assign_channels();

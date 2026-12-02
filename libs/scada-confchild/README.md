@@ -48,7 +48,8 @@ in the child takes down the child, not the caller. It links
   (no control character or terminal escape reaches a log), and kills the
   process group with SIGKILL when the child ends, at the wall-clock limit,
   or when the output passes its limit. It returns the child's CPU time
-  (`wait4`).
+  and an upper bound of its peak resident set (`wait4`; it counts from the
+  fork, so it can hold the parent's before the exec).
 - RLIMIT_NPROC 1: the child starts no process, so nothing it starts can
   call `setsid`, leave the group and run on with fresh budgets. RLIMIT_NPROC
   counts the processes of a user on the host, so `run_child` runs one child

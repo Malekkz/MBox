@@ -159,14 +159,14 @@ struct Compiled {
 inline Compiled compile_yaml(
     std::string_view yaml, const ZoneSource* zones = nullptr,
     std::uint64_t health_pattern_work = conf::MAX_HEALTH_PATTERN_WORK,
-    const conf::ParseLimits& limits = {}) {
+    const conf::ParseLimits& limits = {},
+    const TestProtocol& protocol = TestProtocol()) {
     Compiled out;
     const std::optional<conf::ExpandedConfig> file = expanded_of(yaml, limits);
     if (!file) {
         out.status = {StatusCode::INVALID_ARGUMENT, "no fixture"};
         return out;
     }
-    const TestProtocol protocol;
     conf::Diagnostics errors;
     out.status = compile_config(
         CompileSource{.file = &*file,

@@ -515,7 +515,7 @@ Status compile_all(const conf::ExpandedConfig& file,
     std::vector<ToPlan> plans =
         compile_after_configure(reader, root, settings, built);
     detail::compile_outputs(reader, outputs, file.authority, file.fail_safe,
-                            built);
+                            protocol, built);
     if (!reader.ok()) {
         return {StatusCode::INVALID_ARGUMENT, "the file is refused"};
     }

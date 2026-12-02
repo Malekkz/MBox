@@ -9,6 +9,7 @@
 #include "scada/common/result.h"
 #include "scada/common/sha256.h"
 #include "scada/common/status.h"
+#include "scada/conf/diagnostic.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/conf/names.h"
 #include "scada/confstore/layout.h"
@@ -356,14 +357,14 @@ TEST_F(LoadStore, ACompileRefusalIsRefused) {
     EXPECT_EQ(loaded.outcome, LoadOutcome::REFUSED);
     EXPECT_EQ(loaded.config_id, ID_A);
     EXPECT_EQ(loaded.version, 1U);
-    ASSERT_EQ(loaded.errors.size(), 1U);
-    EXPECT_EQ(loaded.error_count, 1U);
+    ASSERT_EQ(loaded.report.errors.size(), 1U);
+    EXPECT_EQ(loaded.report.error_count, 1U);
     EXPECT_EQ(loaded.reason, "the compile refused the file with 1 errors");
     const std::vector<StartRecord> records = refused_records(loaded);
     ASSERT_EQ(records.size(), 2U);
     EXPECT_EQ(records[0].fields.at(1).second, "compile_refused");
     EXPECT_EQ(records[1].level, LogLevel::ERROR);
-    EXPECT_EQ(records[1].message, loaded.errors.front());
+    EXPECT_EQ(records[1].message, conf::format(loaded.report.errors.front()));
     EXPECT_NE(records[1].message.find("Nowhere/Zone"), std::string::npos);
 }
 
@@ -403,10 +404,10 @@ std::string devices_in_no_zone(std::size_t count) {
 // matching error, numbered from 1.
 ::testing::AssertionResult are_error_records(
     const std::vector<StartRecord>& records,
-    const std::vector<std::string>& errors) {
+    const std::vector<conf::Diagnostic>& errors) {
     for (std::size_t index = 1; index < records.size(); ++index) {
-        const ::testing::AssertionResult one =
-            is_error_record(records[index], index, errors.at(index - 1));
+        const ::testing::AssertionResult one = is_error_record(
+            records[index], index, conf::format(errors.at(index - 1)));
         if (!one) {
             return one;
         }
@@ -423,12 +424,14 @@ TEST_F(LoadStore, MoreThanTwentyErrorsKeepTwenty) {
     set_active(1);
     const Loaded loaded = load(HASH_1);
     ASSERT_EQ(loaded.outcome, LoadOutcome::REFUSED) << loaded.reason;
-    EXPECT_EQ(loaded.errors.size(), MAX_LOAD_ERRORS);
-    EXPECT_EQ(loaded.error_count, DEVICES);
+    // Every error is kept; the log carries the first MAX_LOAD_ERRORS (the
+    // review of 8a-4).
+    EXPECT_EQ(loaded.report.errors.size(), DEVICES);
+    EXPECT_EQ(loaded.report.error_count, DEVICES);
     const std::vector<StartRecord> records = refused_records(loaded);
     ASSERT_EQ(records.size(), 1 + MAX_LOAD_ERRORS);
     EXPECT_EQ(field(records[0], "ERRORS"), std::to_string(DEVICES));
-    EXPECT_TRUE(are_error_records(records, loaded.errors));
+    EXPECT_TRUE(are_error_records(records, loaded.report.errors));
 }
 
 // A local device time takes its table from the zone directory, through the
@@ -711,6 +714,15 @@ std::vector<StartRecord> longest_start_log() {
 
 // A refusal with a reason longer than a message, an error in three parts,
 // one longer than MAX_ERROR_PARTS parts, and a short one.
+// An error of the compile with `text` as its message.
+conf::Diagnostic compile_error(std::string text) {
+    conf::Diagnostic error;
+    error.code = FRAMEWORK_REFUSAL_VALUE;
+    error.location = {.file = "drivers/modbus/c1.yaml", .line = 1, .column = 1};
+    error.message = std::move(text);
+    return error;
+}
+
 Loaded long_refusal() {
     Loaded refused;
     refused.outcome = LoadOutcome::REFUSED;
@@ -718,10 +730,12 @@ Loaded long_refusal() {
     refused.config_hash = HASH_1;
     refused.version = std::numeric_limits<VersionNumber>::max();
     refused.reason = std::string(LOG_MAX_MESSAGE_BYTES * 2, 'r');
-    refused.errors = {
-        std::string(LOG_MAX_MESSAGE_BYTES * 2 + 1, 'e'),
-        std::string(LOG_MAX_MESSAGE_BYTES * MAX_ERROR_PARTS * 2, 'x'), "short"};
-    refused.error_count = refused.errors.size();
+    refused.report.errors = {
+        compile_error(std::string(LOG_MAX_MESSAGE_BYTES * 2 + 1, 'e')),
+        compile_error(
+            std::string(LOG_MAX_MESSAGE_BYTES * MAX_ERROR_PARTS * 2, 'x')),
+        compile_error("short")};
+    refused.report.error_count = refused.report.errors.size();
     return refused;
 }
 
@@ -750,12 +764,13 @@ TEST(StartLog, LongErrorsAreSplitIntoParts) {
     EXPECT_EQ(field(refusal[1], "PART"), "1/3");
     EXPECT_EQ(field(refusal[3], "PART"), "3/3");
     EXPECT_EQ(refusal[1].message + refusal[2].message + refusal[3].message,
-              refused.errors[0]);
+              conf::format(refused.report.errors[0]));
     EXPECT_EQ(field(refusal[4], "INDEX"), "2");
     EXPECT_EQ(field(refusal[4], "PART"),
               "1/" + std::to_string(MAX_ERROR_PARTS));
     EXPECT_EQ(field(refusal.back(), "PART"), "<none>");
-    EXPECT_EQ(refusal.back().message, "short");
+    EXPECT_EQ(refusal.back().message,
+              conf::format(refused.report.errors.back()));
     EXPECT_TRUE(std::all_of(refusal.begin(), refusal.end(),
                             [](const StartRecord& record) {
                                 return record.level == LogLevel::ERROR;
@@ -766,13 +781,15 @@ TEST(StartLog, LongErrorsAreSplitIntoParts) {
 TEST(StartLog, AnErrorIsSplitAtCharacters) {
     Loaded refused;
     refused.outcome = LoadOutcome::REFUSED;
-    std::string text(LOG_MAX_MESSAGE_BYTES - 1, 'a');
+    // The record's text is the formatted error: its prefix comes first.
+    const std::size_t prefix = conf::format(compile_error("")).size();
+    std::string text(LOG_MAX_MESSAGE_BYTES - 1 - prefix, 'a');
     text += "\u00e9tat";  // two bytes across the boundary
-    refused.errors = {text};
-    refused.error_count = 1;
+    refused.report.errors = {compile_error(text)};
+    refused.report.error_count = 1;
     const std::vector<StartRecord> records = refused_records(refused);
     ASSERT_EQ(records.size(), 3U);
-    EXPECT_EQ(records[1].message, std::string(LOG_MAX_MESSAGE_BYTES - 1, 'a'));
+    EXPECT_EQ(records[1].message.size(), LOG_MAX_MESSAGE_BYTES - 1);
     EXPECT_EQ(records[2].message, "\u00e9tat");
 }
 

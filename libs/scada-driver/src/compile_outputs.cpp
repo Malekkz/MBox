@@ -14,6 +14,7 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/identity.h"
 #include "scada/driver/point_rules.h"
+#include "scada/driver/protocol.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/types.h"
 
@@ -315,7 +316,8 @@ public:
 
     void compile(std::span<const OutputPlace> places,
                  std::span<const conf::OutputAuthority> authority,
-                 std::span<const conf::FailSafeActions> fail_safe) {
+                 std::span<const conf::FailSafeActions> fail_safe,
+                 const FrameProtocol& protocol) {
         for (const OutputPlace& place : places) {
             CompiledOutput* output = placed(place);
             if (output == nullptr) {
@@ -329,7 +331,8 @@ public:
             }
             const CompiledPoint& point = device.points[output->point];
             if (!target_writable(place.node, *output, point) ||
-                !lists_fit(place.node, *output)) {
+                !lists_fit(place.node, *output) ||
+                !shape_writable(place.node, *output, point, protocol)) {
                 continue;
             }
             output->raw_width = point.rules.raw_width;
@@ -423,6 +426,26 @@ private:
             return false;
         }
         return true;
+    }
+
+    // A setpoint, and a single without `on` and `off` encodings, send the
+    // request's value list, which writes the target whole: its raw shape
+    // must be one the protocol can write (8.4; `check_writable_outputs`,
+    // D-181). A bit or a field of a register is written only through an
+    // encoding. The same refusal at the start and in the check mode (the
+    // review of 8a-4, Q3).
+    bool shape_writable(conf::NodeId node, const CompiledOutput& output,
+                        const CompiledPoint& point,
+                        const FrameProtocol& protocol) {
+        if (!sends_value_list(output) ||
+            protocol.point_caps(point).writable_shape) {
+            return true;
+        }
+        reader_->refuse(FRAMEWORK_REFUSAL_VALUE,
+                        reader_->child(node, "target").value_or(node),
+                        "the target cannot be written without an encoding "
+                        "(8.4)");
+        return false;
     }
 
     // The lists of writes the output's kind needs (8.3, D-180), which the
@@ -811,8 +834,8 @@ std::vector<OutputPlace> place_outputs(Reader& reader, conf::NodeId root,
 void compile_outputs(Reader& reader, std::span<const OutputPlace> places,
                      std::span<const conf::OutputAuthority> authority,
                      std::span<const conf::FailSafeActions> fail_safe,
-                     CompiledConfig& out) {
-    OutputCompiler(reader, out).compile(places, authority, fail_safe);
+                     const FrameProtocol& protocol, CompiledConfig& out) {
+    OutputCompiler(reader, out).compile(places, authority, fail_safe, protocol);
 }
 
 }  // namespace scada::driver::detail

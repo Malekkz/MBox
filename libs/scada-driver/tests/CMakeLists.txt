@@ -35,6 +35,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     identity_setup_test.cpp
     identity_test.cpp
     identity_text_test.cpp
+    check_test.cpp
     load_test.cpp
     loader_thread_test.cpp
     log_limit_test.cpp
@@ -94,6 +95,12 @@ scada_add_test(scada-driver-health-differential-test KIND unit
   DEPENDS scada::driver scada::test-support)
 if(NOT SCADA_SANITIZER STREQUAL "")
   target_compile_definitions(scada-driver-health-differential-test PRIVATE
+    SCADA_TEST_SANITIZER)
+endif()
+# The check mode under RLIMIT_NPROC 1 runs in a forked child only where no
+# sanitizer's runtime starts threads of its own (D-203, D-211).
+if(NOT SCADA_SANITIZER STREQUAL "")
+  target_compile_definitions(scada-driver-unit-test PRIVATE
     SCADA_TEST_SANITIZER)
 endif()
 # The compile at the edges of the contract and past them: trees of 65,536
@@ -204,12 +211,20 @@ if(SCADA_SANITIZER STREQUAL "")
       test_protocol.cpp
       test_protocol_configure.cpp
     DEPENDS scada::driver scada::test-support scada::service scada::tag
-      scada::tagd
-    # The start is measured attached to a real generation (8a-3b).
-    ENVIRONMENT "SCADA_TAGD_COMMAND=${memory_tagd_command}")
-  add_dependencies(scada-driver-compile-memory-perf-test scada-tagd)
+      scada::tagd scada::confchild
+    # The start is measured attached to a real generation (8a-3b); the
+    # check mode as the real child of stage 7 (8a-4).
+    ENVIRONMENT "SCADA_TAGD_COMMAND=${memory_tagd_command}"
+      "SCADA_DRV_TEST_COMMAND=$<TARGET_FILE:scada-drv-test>")
+  add_dependencies(scada-driver-compile-memory-perf-test scada-tagd
+    scada-drv-test)
   target_include_directories(scada-driver-compile-memory-perf-test PRIVATE
     ${PROJECT_SOURCE_DIR}/tests/integration)
+  # The real check child takes the host lock of the check user, as every
+  # test that starts one does (the review of PR 260): run alone, it never
+  # times out on the lock.
+  set_tests_properties(scada-driver-compile-memory-perf-test
+    PROPERTIES RESOURCE_LOCK scada-check-user)
 endif()
 
 # The link test of D-185 (the review of 8a-3, Q5): a driver executable
