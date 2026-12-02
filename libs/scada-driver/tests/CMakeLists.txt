@@ -191,6 +191,11 @@ endif()
 # process each run. Release flags only (`ctest --preset perf`); a
 # sanitizer's allocator would measure itself.
 if(SCADA_SANITIZER STREQUAL "")
+  # The command of scada-tagd, as tests/integration gives it: through the
+  # emulator in a cross build, the elements separated by `|`.
+  set(memory_tagd_command ${CMAKE_CROSSCOMPILING_EMULATOR}
+    "$<TARGET_FILE:scada-tagd>")
+  list(JOIN memory_tagd_command "|" memory_tagd_command)
   scada_add_test(scada-driver-compile-memory-perf-test KIND perf
     SOURCES
       compile_memory_perf_test.cpp
@@ -198,7 +203,13 @@ if(SCADA_SANITIZER STREQUAL "")
       sim_transport.cpp
       test_protocol.cpp
       test_protocol_configure.cpp
-    DEPENDS scada::driver scada::test-support)
+    DEPENDS scada::driver scada::test-support scada::service scada::tag
+      scada::tagd
+    # The start is measured attached to a real generation (8a-3b).
+    ENVIRONMENT "SCADA_TAGD_COMMAND=${memory_tagd_command}")
+  add_dependencies(scada-driver-compile-memory-perf-test scada-tagd)
+  target_include_directories(scada-driver-compile-memory-perf-test PRIVATE
+    ${PROJECT_SOURCE_DIR}/tests/integration)
 endif()
 
 # The link test of D-185 (the review of 8a-3, Q5): a driver executable

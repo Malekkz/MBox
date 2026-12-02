@@ -15,7 +15,11 @@
 // 512 MiB is the margin, and the room below 480 MiB is the budget of the
 // outputs (8a-2c) and the check mode. A second child, under a data limit
 // above the driver's start budget, also builds the channel engines, as the
-// driver's start does, and is held to that budget (560 MiB).
+// driver's start does, and is held to that budget (560 MiB). That child
+// attaches first to a real generation of scada-tagd, whose tag set holds
+// every tag of the file, so that its peak counts the tag database's
+// regions it maps, as a driver's start does (the review of 8a-3, "also
+// required"; 8a-3b).
 // A performance test, with release flags; not built under the sanitizers.
 
 #include "loopback.h"
@@ -30,14 +34,18 @@
 #include "scada/confstore/store.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/driver.h"
 #include "scada/driver/load.h"
+#include "scada/tag/scada_tag.h"
 #include "scada/test/temp_directory.h"
 #include "sim_transport.h"
+#include "tagd_fixture.h"
 #include "test_protocol.h"
 
 #include <gtest/gtest.h>
 
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -496,6 +504,8 @@ struct Measured {
     // After the channel engines are built, as at the driver's start: their
     // read and write requests (build_writes) beside the compiled file.
     std::int64_t engine_peak_kib = -1;
+    // VmPeak right after the attach, the tag database's regions mapped.
+    std::int64_t attach_peak_kib = -1;
     // The load: the file read, checked and compiled (load_generation).
     std::int64_t load_ms = -1;
     // 1 when the file loaded and compiled; 0 when not; -2 when memory
@@ -570,11 +580,136 @@ std::int64_t milliseconds_since(std::chrono::steady_clock::time_point start) {
         .count();
 }
 
-// In the child: make the file with `make`, load it, free the text,
-// compile, and with `build_engines` build the channel engines; measure.
-Measured load_and_compile(std::string (*make)(), bool build_engines) {
+// What a child does with the file.
+enum class Run : std::uint8_t {
+    CHECK = 1,  // load and compile, as the check mode
+    START,      // attach to the generation first, then load, compile and
+                // build the engines, as a driver's start
+    TAGS,       // load and compile, then write the tag set of the file
+};
+
+// The process the file is of, and the owner of its one channel.
+constexpr std::string_view PROCESS = "drv-modbus";
+constexpr std::uint32_t PROCESS_HEARTBEAT_TIMEOUT_MS = 600'000;
+constexpr std::size_t LEAST_RING = 1024;
+
+// The tag-set file and the base directory of the generation the start
+// attaches to, in the store's directory.
+std::string tag_set_path() {
+    return store_root() + "/tag-set.json";
+}
+std::string base_dir() {
+    return store_root() + "/base";
+}
+
+// The JSON name of a tag type (libs/scada-tag/README.md, the tag-set file).
+std::string_view type_name(tag::TagType type) {
+    switch (type) {
+        case tag::TagType::BOOL:
+            return "bool";
+        case tag::TagType::UINT64:
+            return "uint64";
+        case tag::TagType::FLOAT64:
+            return "float64";
+        case tag::TagType::STRING:
+            return "string";
+        case tag::TagType::INT64:
+            break;
+    }
+    return "int64";
+}
+
+// The least change ring for `tags` tags: a power of two, at least 1,024
+// and twice the tags (TD 5; CF-1003).
+std::size_t ring_for(std::size_t tags) {
+    std::size_t ring = LEAST_RING;
+    while (ring < 2 * tags) {
+        ring *= 2;
+    }
+    return ring;
+}
+
+// The tag set of `compiled`, as the driver's start needs it: one owner per
+// channel with the tags of its points and bits, and the process's owner.
+// The system tags (a few per channel and device) are left out: they do
+// not change the size of what is mapped by much.
+bool write_tag_set(const CompiledConfig& compiled) {
+    const std::string uid = std::to_string(::geteuid());
+    std::string owners;
+    std::string tags;
+    const auto add_tag = [&tags](const std::string& name,
+                                 const std::string& owner,
+                                 std::string_view type) {
+        tags += tags.empty() ? R"({"name": ")" : R"(, {"name": ")";
+        tags += name + R"(", "owner": ")" + owner + R"(", "type": ")";
+        tags += std::string(type) + "\"}";
+    };
+    const auto add_owner = [&owners](const std::string& owner,
+                                     std::size_t count) {
+        owners += owners.empty() ? R"({"name": ")" : R"(, {"name": ")";
+        owners += owner + R"(", "process": ")" + std::string(PROCESS) +
+                  R"(", "change_ring_capacity": )" +
+                  std::to_string(ring_for(count)) + "}";
+    };
+    for (const CompiledChannel& channel : compiled.channels) {
+        const std::string owner = std::string(PROCESS) + "." + channel.name;
+        std::size_t count = 0;
+        for (const CompiledDevice& device : channel.devices) {
+            for (const CompiledPoint& point : device.points) {
+                if (point.rules.has_tag) {
+                    add_tag(point_tag_name(device, point), owner,
+                            type_name(point.rules.tag_type));
+                    ++count;
+                }
+                for (const BitRule& bit : point.rules.bits) {
+                    add_tag(device.name + "." + bit.name, owner, "bool");
+                    ++count;
+                }
+            }
+        }
+        add_owner(owner, count);
+    }
+    add_owner(std::string(PROCESS), 1);
+    add_tag("sys.proc." + std::string(PROCESS) + ".config_state",
+            std::string(PROCESS), "int64");
+    std::ofstream file(tag_set_path());
+    file << R"({"format": 1, "heartbeat_check_ms": 50, "processes": [)"
+         << R"({"name": "tagd", "uid": )" << uid << "}, " << R"({"name": ")"
+         << PROCESS << R"(", "uid": )" << uid << R"(, "heartbeat_timeout_ms": )"
+         << PROCESS_HEARTBEAT_TIMEOUT_MS << R"(}], "owners": [)" << owners
+         << R"(], "queues": [], "tags": [)" << tags << "]}\n";
+    return file.good();
+}
+
+// Attaches as the file's process to the generation in base_dir(), as a
+// driver's start does before it loads; false if refused. The context is
+// never detached: the child ends by _exit.
+bool attach_to_generation() {
+    const std::string base = base_dir();
+    const scada_attach_opts options{.base_dir = base.c_str(),
+                                    .retain_dir = nullptr,
+                                    .tagd_uid = std::int64_t{::geteuid()}};
+    scada_ctx* ctx = nullptr;
+    const int code =
+        scada_tag_attach_opts(std::string(PROCESS).c_str(), &options, &ctx);
+    if (code != SCADA_OK) {
+        std::cerr << "attach: " << code << "\n";
+        return false;
+    }
+    return true;
+}
+
+// In the child: as `run` says, make the file with `make`, load it, free
+// the text, compile, and build the channel engines; measure.
+Measured load_and_compile(std::string (*make)(), Run run) {
     Measured measured;
     try {
+        if (run == Run::START) {
+            if (!attach_to_generation()) {
+                return measured;
+            }
+            measured.attach_peak_kib = status_kib("VmPeak");
+        }
         std::string text = make();
         measured.bytes = static_cast<std::int64_t>(text.size());
         measured.nodes = header_nodes(text);
@@ -616,7 +751,11 @@ Measured load_and_compile(std::string (*make)(), bool build_engines) {
         measured.data_after_kib = status_kib("VmData");
         measured.peak_kib = status_kib("VmPeak");
         measured.hwm_kib = status_kib("VmHWM");
-        if (!build_engines) {
+        if (run == Run::TAGS) {
+            measured.done = write_tag_set(compiled) ? 1 : 0;
+            return measured;
+        }
+        if (run == Run::CHECK) {
             measured.done = 1;
             return measured;
         }
@@ -651,18 +790,17 @@ std::string line_of(const Measured& measured) {
          {measured.bytes, measured.nodes, measured.points, measured.outputs,
           measured.data_before_load_kib, measured.data_after_kib,
           measured.peak_kib, measured.hwm_kib, measured.engine_peak_kib,
-          measured.load_ms, measured.done}) {
+          measured.attach_peak_kib, measured.load_ms, measured.done}) {
         line += std::to_string(value) + " ";
     }
     line += "\n";
     return line;
 }
 
-// Runs the load and compile of the file `make` gives, and with
-// `build_engines` the engines' build, in a child under RLIMIT_DATA
-// `data_limit`.
+// Runs the load and compile of the file `make` gives, and what `run`
+// adds, in a child under RLIMIT_DATA `data_limit`.
 Measured measure_in_child(std::size_t data_limit, std::string (*make)(),
-                          bool build_engines) {
+                          Run run) {
     // The store's directory is the parent's, made before the fork, so that
     // it is removed once, when the test ends (a child leaves by _exit).
     if (store_root().empty()) {
@@ -681,7 +819,7 @@ Measured measure_in_child(std::size_t data_limit, std::string (*make)(),
             ::setrlimit(RLIMIT_DATA, &limit) != 0) {
             ::_exit(2);
         }
-        const std::string line = line_of(load_and_compile(make, build_engines));
+        const std::string line = line_of(load_and_compile(make, run));
         const ssize_t written = ::write(pipe_ends[1], line.data(), line.size());
         ::_exit(written == static_cast<ssize_t>(line.size()) ? 0 : 1);
     }
@@ -704,7 +842,8 @@ Measured measure_in_child(std::size_t data_limit, std::string (*make)(),
     values >> measured.bytes >> measured.nodes >> measured.points >>
         measured.outputs >> measured.data_before_load_kib >>
         measured.data_after_kib >> measured.peak_kib >> measured.hwm_kib >>
-        measured.engine_peak_kib >> measured.load_ms >> measured.done;
+        measured.engine_peak_kib >> measured.attach_peak_kib >>
+        measured.load_ms >> measured.done;
     return measured;
 }
 
@@ -719,6 +858,7 @@ void report(const Measured& measured) {
              {"vm_peak_kib", measured.peak_kib},
              {"vm_hwm_kib", measured.hwm_kib},
              {"vm_peak_with_engines_kib", measured.engine_peak_kib},
+             {"vm_peak_after_attach_kib", measured.attach_peak_kib},
              {"load_ms", measured.load_ms},
          }) {
         ::testing::Test::RecordProperty(name, std::to_string(value));
@@ -730,13 +870,31 @@ void report(const Measured& measured) {
               << measured.data_after_kib << " KiB, VmPeak " << measured.peak_kib
               << " KiB, VmHWM " << measured.hwm_kib
               << " KiB, VmPeak with the engines " << measured.engine_peak_kib
+              << " KiB, VmPeak after the attach " << measured.attach_peak_kib
               << " KiB, load and compile " << measured.load_ms << " ms\n";
 }
 
-// A driver's start with the engines built, in its own child: the peak
-// within the start budget (D-185).
+// A driver's start with the engines built, in its own child attached to a
+// real generation of the file's tag set: the peak within the start budget
+// (D-185; 8a-3b).
 void expect_start_within_budget(std::string (*make)()) {
-    const Measured started = measure_in_child(START_DATA_LIMIT, make, true);
+    // The tag set, from the compiled file, in a child of its own, so that
+    // the measured child inherits none of that memory.
+    const Measured listed = measure_in_child(START_DATA_LIMIT, make, Run::TAGS);
+    ASSERT_EQ(listed.done, 1) << "the tag set was not written";
+    namespace fs = std::filesystem;
+    std::error_code error;
+    fs::create_directories(base_dir(), error);
+    ASSERT_FALSE(error) << error.message();
+    constexpr mode_t BASE_DIR_MODE = 02750;
+    ASSERT_EQ(::chmod(base_dir().c_str(), BASE_DIR_MODE), 0);
+    std::optional<scada::test::tagd::RunningTagd> tagd =
+        scada::test::tagd::ready_tagd(tag_set_path(), base_dir());
+    ASSERT_TRUE(tagd.has_value()) << "scada-tagd did not start";
+    const Measured started =
+        measure_in_child(START_DATA_LIMIT, make, Run::START);
+    scada::test::tagd::stop(*tagd);
+    fs::remove_all(base_dir(), error);
     report(started);
     ASSERT_EQ(started.done, 1) << "the load, compile and engines' build did "
                                   "not finish";
@@ -744,7 +902,8 @@ void expect_start_within_budget(std::string (*make)()) {
 }
 
 TEST(CompileMemory, TheWorstValidTreeFitsTheCheckModesLimit) {
-    const Measured measured = measure_in_child(DATA_LIMIT, worst_file, false);
+    const Measured measured =
+        measure_in_child(DATA_LIMIT, worst_file, Run::CHECK);
     report(measured);
     ASSERT_EQ(measured.done, 1) << "the load and compile did not finish "
                                    "under RLIMIT_DATA of 512 MiB";
@@ -768,7 +927,8 @@ TEST(CompileMemory, TheWorstValidTreeFitsTheCheckModesLimit) {
 
 // The health tree: every point but the health points under 16 rules.
 TEST(CompileMemory, TheHealthTreeFitsTheCheckModesLimit) {
-    const Measured measured = measure_in_child(DATA_LIMIT, health_file, false);
+    const Measured measured =
+        measure_in_child(DATA_LIMIT, health_file, Run::CHECK);
     report(measured);
     ASSERT_EQ(measured.done, 1) << "the load and compile did not finish "
                                    "under RLIMIT_DATA of 512 MiB";
@@ -791,7 +951,7 @@ TEST(CompileMemory, TheHealthTreeFitsTheCheckModesLimit) {
 // each on its own writable coil, is measured as the coil tree is.
 TEST(CompileMemory, TheOutputDenseTreeFitsTheCheckModesLimit) {
     const Measured measured =
-        measure_in_child(DATA_LIMIT, outputs_worst_file, false);
+        measure_in_child(DATA_LIMIT, outputs_worst_file, Run::CHECK);
     report(measured);
     ASSERT_EQ(measured.done, 1) << "the load and compile did not finish "
                                    "under RLIMIT_DATA of 512 MiB";
