@@ -6,6 +6,7 @@
 
 #include "compile_fixture.h"
 #include "driver_fixture.h"
+#include "requester.h"
 #include "scada/common/result.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/confstore/layout.h"
@@ -52,6 +53,10 @@ constexpr std::uint64_t ID_B_TAG = 0xBBBB'BBBB'BBBB'BBBBU;
 constexpr std::uint64_t APPLIED = 1;
 constexpr std::uint64_t REFUSED = 2;
 constexpr std::uint64_t OLD = 3;
+// An output's mode MANUAL, and the reason NOT_SUPPORTED of a result (DI
+// 9.4: the reason in the upper 16 bits).
+constexpr std::int64_t MANUAL = 2;
+constexpr std::int32_t NOT_SUPPORTED = 24 << 16;
 // A value the previous life of the driver left GOOD.
 constexpr std::int64_t OLD_VALUE = 77;
 // What the simulator holds at unit 1, holding register 1.
@@ -105,7 +110,8 @@ protected:
     // the expanded file of process drv-test, as scada-conf writes them.
     void add_version(scada::confstore::VersionNumber number,
                      std::string_view config_id, const std::string& hash,
-                     std::string_view yaml) {
+                     std::string_view yaml,
+                     const std::vector<std::string>& sources = {}) {
         const fs::path dir =
             store_ / "versions" / scada::confstore::version_name(number);
         fs::create_directories(dir / "expanded");
@@ -129,6 +135,13 @@ protected:
         file->process = "drv-test";
         file->config_id = std::string(config_id);
         file->config_hash = hash;
+        file->sources = sources;
+        // Each output's authority entry is placed, as the writer places it.
+        for (scada::conf::OutputAuthority& authority : file->authority) {
+            authority.at.file = "drivers/modbus/c1.yaml";
+            authority.at.line = 1;
+            authority.at.column = 1;
+        }
         file->process_settings.generation_change_limit = "5s";
         file->process_settings.control_attach_grace = "60s";
         ASSERT_TRUE(scada::conf::resolve_process_settings(
@@ -422,6 +435,62 @@ TEST_F(StoreStart, AnActiveOfAnotherHashIsState3) {
         handle("sys.proc.drv-test.config_state"),
         [](const scada_value& value) { return value.value == APPLIED; }));
     EXPECT_TRUE(end_with(*driver, SIGTERM).has_value());
+}
+
+// The review of 8a-3 ("also required"): a command to an output R-22 holds,
+// straight after the start, is refused at check 3 with nothing sent; and
+// nothing at all is written to the device.
+TEST_F(StoreStart, ACommandToAnR22OutputRightAfterTheStartIsRefused) {
+    constexpr std::string_view POINTS =
+        "          - { name: p, address: { table: holding, register: 1, "
+        "type: uint16 } }\n"
+        "          - { name: level, access: rw, storage: volatile, address: "
+        "{ table: holding, register: 2, type: uint16 } }\n";
+    const std::string yaml = one_device(POINTS) +
+                             "outputs:\n"
+                             "  - { name: out1, area: a, safe_state: { value: "
+                             "0 }, kind: setpoint, target: d1.level, "
+                             "no_feedback: true, on_shutdown: safe }\n";
+    with_requester({.sources = {"cmd"}, .tags = {{"out1.mode", "int64"}}});
+    start_tagd({{.name = "c1", .tags = {"d1.p", "d1.level"}}});
+    add_version(1, ID_A, generation_hash(), yaml, {"cmd"});
+    set_active(1);
+    std::unique_ptr<Requester> requester =
+        Requester::attach(base().string(), {"cmd"});
+    ASSERT_NE(requester, nullptr);
+    ASSERT_TRUE(requester->write_int("out1.mode", MANUAL));
+    std::optional<ChildProcess> sim = sim_with_value();
+    ASSERT_TRUE(sim.has_value());
+    std::optional<ChildProcess> driver = start_from_store(*sim);
+    ASSERT_TRUE(driver.has_value());
+    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-running")"));
+    EXPECT_TRUE(has(driver->err(), R"(MESSAGE_ID="driver-output-held")"));
+    observe();
+    scada_write_request request{};
+    request.target_handle = handle("d1.level");
+    request.operation = SCADA_OP_DIRECT;
+    request.source = SCADA_SOURCE_OPERATOR;
+    request.value_type = SCADA_TYPE_INT64;
+    request.value = 5;
+    request.user_id = 1;
+    // The requester attached before the driver: it sees the driver's
+    // process up once its library looks again, within about a second (TD
+    // 8.4); until then a post is PEER_DOWN, and nothing was queued.
+    int posted = requester->post(0, request);
+    const auto until = SteadyClock::now() + WAIT_LIMIT;
+    while (posted == SCADA_E_PEER_DOWN && SteadyClock::now() < until) {
+        // A wait on the result queue, which nothing fills yet.
+        (void)requester->result(0, milliseconds{50});
+        posted = requester->post(0, request);
+    }
+    ASSERT_EQ(posted, SCADA_OK);
+    const std::optional<scada_write_result> result = requester->result(0);
+    ASSERT_TRUE(result.has_value()) << driver->err();
+    EXPECT_EQ(result->status, SCADA_RESULT_REJECTED);
+    EXPECT_EQ(result->protocol_error, NOT_SUPPORTED);
+    EXPECT_EQ(count_of(sim->out(), "write "), 0U);
+    EXPECT_TRUE(end_with(*driver, SIGTERM).has_value());
+    EXPECT_EQ(count_of(sim->out(), "write "), 0U);
 }
 
 }  // namespace
