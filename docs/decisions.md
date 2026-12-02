@@ -4091,6 +4091,12 @@ Consequences (health limit):
   - health tree: 457.5 MiB and 469.1 MiB;
   - output-dense tree: 437.9 MiB and 437.9 MiB.
 
+**8a-3b: the start's memory, attached** (the review of 8a-3, "also required"; the lead's ruling of 2026-12-02, option (A)). The start child now attaches first, as the file's process, to a real generation of scada-tagd whose tag set holds every point and bit tag of the file (one owner per channel, its change ring twice its tags; the process's owner), then loads, compiles and builds the engines. The tag regions the process maps count in VmPeak, which is virtual size. The 560 MiB start gate, set before the start child attached, becomes 660 MiB, about 15 % above the coil tree's 572.8 MiB; the check child does not attach and keeps CS 13.1's 480 MiB gate. The test reports beside VmPeak the tag regions mapped (the mappings beneath the base directory, from `/proc/self/maps`) and the private part (VmPeak minus them). VmPeak at start / tag regions mapped / private part:
+  - coil tree: 572.8 / 87.9 / 484.8 MiB (check child 398.7 MiB);
+  - health tree: 557.7 / 87.9 / 469.8 MiB (check child 457.8 MiB);
+  - output-dense tree: 458.3 / 19.9 / 438.4 MiB (check child 438.2 MiB).
+  For #105: the unit of a driver of the worst valid file needs about 573 MiB of address space at start, of which about 88 MiB are the tag database's shared regions, mapped once per generation however many processes read them.
+
   These are within 0.2 MiB of the figures loaded from text, and the 480 and 560 MiB gates stay. The memory of an attached tag database is measured with the driver's start (8a-3b).
 
 Consequences (8a-3a):
@@ -4698,4 +4704,4 @@ Consequences:
 - Process tests (`StoreStart`, 10): the checked file runs with `config_id` and `config_state` 1 and the start log; a version without the file and a process not in the table are idle and stop with exit 0; no matching version is `config_state` 2 with no `config_id`, the tags NOT_INIT and nothing sent; every owned tag is NOT_INIT while the load is held, and nothing is sent before it; a load held while the generation changes is dropped and done again on the new generation; the tag database not there at start is waited for, with the status texts; a refused driver loads a new `active`; an `active` of another hash is `config_state` 3 and the link back 1; a command to an output R-22 holds, straight after the start, is REJECTED `NOT_SUPPORTED` with nothing written to the device.
 - Unit tests: the back-off and the attach verdicts (`StartWait`), the loader thread (`LoaderThread`).
 - The writer check of TD 13.2 never fires across the hand-over: the dev build, whose debug check panics on a second writer, runs every process test.
-- Memory (the review of 8a-3): the start's peak is now measured attached to a real generation of the file's tag set. On the coil tree it is 572.8 MiB, above the 560 MiB start gate; the question is with the lead (2026-12-02). The check child does not attach and keeps its 480 MiB gate.
+- Memory (the review of 8a-3): the start's peak is measured attached to a real generation of the file's tag set; the start gate is 660 MiB (the lead's ruling of 2026-12-02), with the figures, the tag regions and the private part in D-185. The check child does not attach and keeps its 480 MiB gate.
