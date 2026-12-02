@@ -29,3 +29,12 @@ scada_add_fuzz_target(text_pattern_fuzz
 scada_add_fuzz_target(identity_text_fuzz
   SOURCES identity_text_fuzz.cpp
   DEPENDS scada::driver)
+
+# The check mode (CS 13.1; D-210): what it writes, the reader takes back.
+scada_add_fuzz_target(check_fuzz
+  SOURCES check_fuzz.cpp
+    ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests/test_protocol.cpp
+    ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests/test_protocol_configure.cpp
+  DEPENDS scada::driver scada::conf)
+target_include_directories(check_fuzz PRIVATE
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
