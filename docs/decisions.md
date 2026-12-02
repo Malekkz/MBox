@@ -4517,21 +4517,22 @@ Decision:
     What could not combine: the `applies_to` patterns' worst shape matches nothing, which is CF-311, so it cannot be in an accepted tree. The most tags cannot either: its 5 devices take most of the 4,000,000 nodes of the expanded tree, which the others need. The budgets share three limits: the 256 MiB of the tree, drv-modbus's 64 MiB file and the 4,000,000 points and repeat values. So each part is smaller than its tree alone.
   - **The gate's margin.** The every-budget tree's child and root peaks together are 897 MiB, 88% of the 1 GiB gate. Any later stage that holds more data must measure this tree again.
   - **CPU.** Most of these two trees' CPU is the expression lexer and parser: 65% of instructions in one file's run (callgrind), much of it in the reserved-word lookup. A faster parser is not part of this slice: #253.
-  - **ARM64** (the perf job of PR 250 at `fed2e82`, `ubuntu-24.04-arm`, perf preset, release flags; child CPU, then child and root peaks):
+  - **ARM64** (the perf job of PR 250 at `ee9a3375`, `ubuntu-24.04-arm`, perf preset, release flags; child CPU, then child and root peaks):
 
     | Tree | x86-64 CI | ARM64 CI | ARM64 peaks |
     |---|---|---|---|
-    | The most tags | 4.2 s | 4.8 s | 499 + 247 MiB |
-    | One device more | 1.2 s | 1.3 s | 296 + 4 MiB |
-    | The most text (CF-1016) | 2.0 s | 2.1 s | 842 + 5 MiB |
-    | G1 | 4.1 s | 6.9 s | 132 + 5 MiB |
-    | Written points | 6.5 s | 6.9 s | 214 + 21 MiB |
-    | Run-time patterns | 8.4 s | 10.6 s | 36 + 23 MiB |
-    | `applies_to` patterns | 1.0 s | 1.0 s | 82 + 10 MiB |
-    | Health rules' patterns | 1.2 s | 1.2 s | 85 + 11 MiB |
-    | Sum | 28.6 s | 34.8 s | |
+    | The most tags | 3.6 s | 5.0 s | 499 + 247 MiB |
+    | One device more | 1.1 s | 1.4 s | 296 + 5 MiB |
+    | The most text (CF-1016) | 1.9 s | 2.3 s | 842 + 5 MiB |
+    | G1 | 4.9 s | 6.9 s | 132 + 5 MiB |
+    | Written points | 6.1 s | 7.4 s | 214 + 20 MiB |
+    | Run-time patterns | 6.0 s | 10.9 s | 34 + 22 MiB |
+    | `applies_to` patterns | 0.7 s | 1.0 s | 82 + 10 MiB |
+    | Health rules' patterns | 0.9 s | 1.2 s | 85 + 11 MiB |
+    | The most text accepted | 37.1 s | 59.1 s (wall 61.2 s) | 650 + 165 MiB |
+    | Every budget at once | 51.2 s | 81.0 s (wall 83.3 s) | 706 + 189 MiB |
 
-    The CI runners take about 0.75× this container's time on x86-64, and ARM64 takes 1.0 to 1.7× x86-64. The two new trees' ARM64 figures come from the perf job of the push that adds them, and the CPU and wall limits are proposed from the sum then. The sum includes stage 5's second parse: the two new trees were measured with it, and of the eight earlier trees only the run-time patterns' has virtual tags (2,350 of one short call each), whose second parse is not measurable against its 10.6 s.
+    The CI runners take about 0.75× this container's time on x86-64, and ARM64 takes 1.0 to 1.7× x86-64. The CPU limit is set from the every-budget tree, which holds the work of every other budget (the lead's ruling: the sum would count that work twice): 3 × its ARM64 CPU × 1.3 for the variation between runs, rounded up. Those figures include stage 5's second parse: the two new trees were measured with it, and of the eight earlier trees only the run-time patterns' has virtual tags (2,350 of one short call each), whose second parse is not measurable against its 10.9 s.
 - **The gate:** that perf test, on both architectures, requires:
   - each tree to give its own verdict within `validation_child_limits()`, never CF-1012;
   - the child's and root's peaks together to be at most 1 GiB for every tree;
