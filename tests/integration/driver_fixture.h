@@ -897,6 +897,12 @@ protected:
     }
 
     [[nodiscard]] const std::filesystem::path& base() const { return base_; }
+    // The tag-set file and the test's directory, for a test that builds a
+    // version store beside them (8a-3b).
+    [[nodiscard]] std::string tag_set_file() const { return tag_set_path(); }
+    [[nodiscard]] std::filesystem::path temp_dir() const {
+        return temp_->path();
+    }
 
 private:
     [[nodiscard]] std::string tag_set_path() const {

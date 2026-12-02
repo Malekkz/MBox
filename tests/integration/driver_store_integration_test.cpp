@@ -1,0 +1,359 @@
+// A driver started from the version store (driver interface contract 10;
+// configuration schemas contract 13.5, 13.7; slice 8a-3b; the review of
+// 8a-3, Q1, Q2, B1 to B3): scada-drv-test --store against scada-tagd and
+// the test protocol's simulator, with a store written as scada-conf writes
+// it.
+
+#include "compile_fixture.h"
+#include "driver_fixture.h"
+#include "scada/common/result.h"
+#include "scada/conf/expanded_config.h"
+#include "scada/confstore/layout.h"
+#include "scada/confstore/records.h"
+#include "scada/tag/scada_tag.h"
+#include "scada/tag/tag_set.h"
+#include "scada/tag/tag_set_json.h"
+
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <ios>
+#include <iterator>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace scada::test::driver_it {
+namespace {
+
+namespace fs = std::filesystem;
+using scada::driver::test::one_device;
+
+constexpr std::string_view ID_A =
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+constexpr std::string_view ID_B =
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+// No generation has this hash.
+constexpr std::string_view OTHER_HASH =
+    "1111111111111111111111111111111111111111111111111111111111111111";
+constexpr std::int64_t SOME_TIME_MS = 1'700'000'000'000;
+// The first 64 bits of ID_A and ID_B, the `config_id` system tag.
+constexpr std::uint64_t ID_A_TAG = 0xAAAA'AAAA'AAAA'AAAAU;
+constexpr std::uint64_t ID_B_TAG = 0xBBBB'BBBB'BBBB'BBBBU;
+// `config_state` (DI 11.1).
+constexpr std::uint64_t APPLIED = 1;
+constexpr std::uint64_t REFUSED = 2;
+// A value the previous life of the driver left GOOD.
+constexpr std::int64_t OLD_VALUE = 77;
+// What the simulator holds at unit 1, holding register 1.
+constexpr std::int64_t SIM_VALUE = 42;
+
+// One point `p` of device `d1` on channel `c1`, holding register 1.
+constexpr std::string_view ONE_POINT =
+    "          - { name: p, address: { table: holding, register: 1, type: "
+    "uint16 } }\n";
+
+// The tags of that configuration in the fixture's tag set.
+const std::vector<ChannelTags> CHANNELS{{.name = "c1", .tags = {"d1.p"}}};
+
+std::string hex(const scada::tag::ConfigHash& hash) {
+    constexpr std::string_view DIGITS = "0123456789abcdef";
+    std::string text;
+    for (const std::uint8_t byte : hash) {
+        text += DIGITS[byte >> 4U];
+        text += DIGITS[byte & 0x0FU];
+    }
+    return text;
+}
+
+class StoreStart : public DriverProcess {
+protected:
+    void SetUp() override {
+        DriverProcess::SetUp();
+        store_ = temp_dir() / "store";
+        fs::create_directories(store_ / "versions");
+    }
+
+    // The `config_hash` of the tag set the fixture wrote last.
+    std::string generation_hash() {
+        std::ifstream file(tag_set_file());
+        const std::string text((std::istreambuf_iterator<char>(file)),
+                               std::istreambuf_iterator<char>());
+        std::string detail;
+        const scada::Result<scada::tag::TagSet> set =
+            scada::tag::parse_tag_set_json(text, detail);
+        EXPECT_TRUE(set.ok()) << detail;
+        if (!set.ok()) {
+            return {};
+        }
+        const scada::Result<scada::tag::ConfigHash> hash =
+            scada::tag::config_hash(set.value(), detail);
+        EXPECT_TRUE(hash.ok()) << detail;
+        return hash.ok() ? hex(hash.value()) : std::string();
+    }
+
+    // `versions/<number>` with its meta.json and, unless `yaml` is empty,
+    // the expanded file of process drv-test, as scada-conf writes them.
+    void add_version(scada::confstore::VersionNumber number,
+                     std::string_view config_id, const std::string& hash,
+                     std::string_view yaml) {
+        const fs::path dir =
+            store_ / "versions" / scada::confstore::version_name(number);
+        fs::create_directories(dir / "expanded");
+        scada::confstore::Meta meta;
+        meta.version = number;
+        meta.author = {0, "root"};
+        meta.time_ms = SOME_TIME_MS;
+        meta.config_id = std::string(config_id);
+        meta.config_hash = hash;
+        meta.expanded_format = "1";
+        const scada::Result<std::string> text =
+            scada::confstore::write_meta(meta);
+        ASSERT_TRUE(text.ok());
+        std::ofstream(dir / "meta.json") << text.value();
+        if (yaml.empty()) {
+            return;
+        }
+        std::optional<scada::conf::ExpandedConfig> file =
+            scada::driver::test::expanded_of(yaml);
+        ASSERT_TRUE(file.has_value());
+        file->process = "drv-test";
+        file->config_id = std::string(config_id);
+        file->config_hash = hash;
+        file->process_settings.generation_change_limit = "5s";
+        file->process_settings.control_attach_grace = "60s";
+        ASSERT_TRUE(scada::conf::resolve_process_settings(
+            file->process_settings, file->process));
+        const scada::Result<std::string> expanded =
+            scada::conf::write_expanded_config(*file);
+        ASSERT_TRUE(expanded.ok()) << expanded.status().message();
+        std::ofstream(dir / "expanded" / "drv-test.json") << expanded.value();
+    }
+
+    void set_active(scada::confstore::VersionNumber number) {
+        const fs::path temporary = store_ / "active.tmp";
+        fs::remove(temporary);
+        fs::create_symlink(scada::confstore::link_target(number), temporary);
+        fs::rename(temporary, store_ / "active");
+    }
+
+    // scada-drv-test --store, its channel c1 at the simulator's port.
+    std::optional<ChildProcess> start_from_store(
+        const ChildProcess& sim, std::vector<std::string> extra = {}) {
+        std::vector<std::string> args{"--store",
+                                      store_.string(),
+                                      "--endpoint",
+                                      "c1",
+                                      "tcp",
+                                      "127.0.0.1",
+                                      std::to_string(port_of(sim))};
+        args.insert(args.end(), extra.begin(), extra.end());
+        return start_driver(args);
+    }
+
+    static std::optional<ChildProcess> sim_with_value() {
+        return start_sim({"--map", "1", "3", "0", "3", "--set", "1", "3", "1",
+                          std::to_string(SIM_VALUE)});
+    }
+
+    [[nodiscard]] const fs::path& store() const { return store_; }
+
+private:
+    fs::path store_;
+};
+
+// A FIFO a test holds the driver's loads on (--hold-load).
+class HoldFifo {
+public:
+    explicit HoldFifo(fs::path path) : path_(std::move(path)) {
+        EXPECT_EQ(::mkfifo(path_.c_str(), 0600), 0);
+    }
+
+    [[nodiscard]] std::string path() const { return path_.string(); }
+
+    // Lets one load go on: opens the write end, which waits until a load
+    // opened the read end, writes one byte and closes it, so that a write
+    // never meets a reader that has gone.
+    bool release() const {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+        const int writer = ::open(path_.c_str(), O_WRONLY | O_CLOEXEC);
+        if (writer < 0) {
+            return false;
+        }
+        const char byte = 1;
+        const bool written = ::write(writer, &byte, 1) == 1;
+        (void)::close(writer);
+        return written;
+    }
+
+private:
+    fs::path path_;
+};
+
+// The checked configuration runs: its tags read the device, `config_id`
+// and `config_state` 1 are written, the start log names the version, and
+// the service manager was told READY at once (Q1).
+TEST_F(StoreStart, TheGenerationsFileIsLoadedAndRun) {
+    start_tagd(CHANNELS);
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    std::optional<ChildProcess> sim = sim_with_value();
+    ASSERT_TRUE(sim.has_value());
+    std::optional<ChildProcess> driver = start_from_store(*sim);
+    ASSERT_TRUE(driver.has_value());
+    ASSERT_TRUE(receives(listener(), "READY=1")) << driver->err();
+    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-running")"));
+    EXPECT_TRUE(has(driver->err(), R"(MESSAGE_ID="driver-config-loaded")"));
+    EXPECT_TRUE(has(driver->err(), R"(VERSION="1")"));
+    EXPECT_TRUE(has(driver->err(),
+                    std::string("CONFIG_ID=\"") + std::string(ID_A) + "\""));
+    observe();
+    EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
+        return good_with(value, SIM_VALUE);
+    }));
+    EXPECT_EQ(read(handle("sys.proc.drv-test.config_id")).value, ID_A_TAG);
+    EXPECT_EQ(read(handle("sys.proc.drv-test.config_state")).value, APPLIED);
+    EXPECT_TRUE(end_with(*driver, SIGTERM).has_value());
+}
+
+// B1: a version without the process's file: idle, ready to the service
+// manager, nothing attached, and a stop ends it.
+TEST_F(StoreStart, AVersionWithoutTheFileIsIdle) {
+    start_tagd(CHANNELS);
+    add_version(1, ID_A, generation_hash(), "");
+    set_active(1);
+    std::optional<ChildProcess> sim = sim_with_value();
+    ASSERT_TRUE(sim.has_value());
+    std::optional<ChildProcess> driver = start_from_store(*sim);
+    ASSERT_TRUE(driver.has_value());
+    ASSERT_TRUE(receives(listener(), "READY=1")) << driver->err();
+    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-idle-no-file")"));
+    const std::optional<ChildEnding> ending = end_with(*driver, SIGTERM);
+    ASSERT_TRUE(ending.has_value());
+    EXPECT_FALSE(ending->by_signal);
+    EXPECT_EQ(ending->number, EXIT_OK) << driver->err();
+}
+
+// Not in the generation's process table: idle and trying again, never an
+// exit (Q1, B1).
+TEST_F(StoreStart, AProcessNotInTheTableIsIdle) {
+    start_tagd(CHANNELS);
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    // The file is drv-test's: give it to a process the table lacks.
+    fs::copy_file(store() / "versions" / scada::confstore::version_name(1) /
+                      "expanded" / "drv-test.json",
+                  store() / "versions" / scada::confstore::version_name(1) /
+                      "expanded" / "drv-other.json");
+    std::optional<ChildProcess> sim = sim_with_value();
+    ASSERT_TRUE(sim.has_value());
+    std::optional<ChildProcess> driver =
+        start_from_store(*sim, {"--process", "drv-other"});
+    ASSERT_TRUE(driver.has_value());
+    ASSERT_TRUE(receives(listener(), "READY=1")) << driver->err();
+    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-idle-not-in-table")"));
+    const std::optional<ChildEnding> ending = end_with(*driver, SIGTERM);
+    ASSERT_TRUE(ending.has_value());
+    EXPECT_EQ(ending->number, EXIT_OK) << driver->err();
+}
+
+// No version carries the generation's hash: `config_state` 2 with no
+// `config_id`, the refused record, and the tags of the previous life not
+// good from the attach on (B3), nothing sent to the device.
+TEST_F(StoreStart, NoMatchingVersionIsRefusedAndTheTagsAreNotGood) {
+    start_tagd(CHANNELS);
+    ASSERT_TRUE(write_as_driver("d1.p", OLD_VALUE));
+    add_version(1, ID_A, std::string(OTHER_HASH), one_device(ONE_POINT));
+    set_active(1);
+    std::optional<ChildProcess> sim = sim_with_value();
+    ASSERT_TRUE(sim.has_value());
+    std::optional<ChildProcess> driver = start_from_store(*sim);
+    ASSERT_TRUE(driver.has_value());
+    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-config-refused")"));
+    EXPECT_TRUE(has(driver->err(), R"(CASE="no_matching_version")"));
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_state"),
+        [](const scada_value& value) { return value.value == REFUSED; }));
+    EXPECT_EQ(read(handle("sys.proc.drv-test.config_id")).value, 0U);
+    const scada_value refused = read(handle("d1.p"));
+    EXPECT_EQ(refused.quality, SCADA_QUALITY_BAD);
+    EXPECT_NE(refused.quality_flags & SCADA_FLAG_NOT_INIT, 0);
+    EXPECT_EQ(count_of(sim->out(), "request "), 0U);
+    const std::optional<ChildEnding> ending = end_with(*driver, SIGTERM);
+    ASSERT_TRUE(ending.has_value());
+    EXPECT_EQ(ending->number, EXIT_OK) << driver->err();
+}
+
+// B3: every owned tag is NOT_INIT before any load result; nothing is sent
+// to the device before the checked load; then it runs.
+TEST_F(StoreStart, EveryOwnedTagIsNotInitBeforeTheLoadEnds) {
+    start_tagd(CHANNELS);
+    ASSERT_TRUE(write_as_driver("d1.p", OLD_VALUE));
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    HoldFifo hold(temp_dir() / "hold");
+    std::optional<ChildProcess> sim = sim_with_value();
+    ASSERT_TRUE(sim.has_value());
+    std::optional<ChildProcess> driver =
+        start_from_store(*sim, {"--hold-load", hold.path()});
+    ASSERT_TRUE(driver.has_value());
+    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-loading")"));
+    observe();
+    EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_BAD &&
+               (value.quality_flags & SCADA_FLAG_NOT_INIT) != 0;
+    }));
+    EXPECT_EQ(count_of(sim->out(), "request "), 0U);
+    EXPECT_FALSE(has(driver->err(), R"(MESSAGE_ID="driver-running")"));
+    ASSERT_TRUE(hold.release());
+    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-running")"));
+    EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
+        return good_with(value, SIM_VALUE);
+    }));
+    EXPECT_TRUE(end_with(*driver, SIGTERM).has_value());
+}
+
+// B2: a load that ends after its generation retired is dropped; the driver
+// attaches to the new generation and loads its version.
+TEST_F(StoreStart, ALoadOfARetiredGenerationIsDroppedAndDoneAgain) {
+    start_tagd(CHANNELS);
+    const std::string first = generation_hash();
+    add_version(1, ID_A, first, one_device(ONE_POINT));
+    set_active(1);
+    HoldFifo hold(temp_dir() / "hold");
+    std::optional<ChildProcess> sim = sim_with_value();
+    ASSERT_TRUE(sim.has_value());
+    std::optional<ChildProcess> driver =
+        start_from_store(*sim, {"--hold-load", hold.path()});
+    ASSERT_TRUE(driver.has_value());
+    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-loading")"));
+    // A new generation, of another tag set, while the load is held.
+    const std::vector<ChannelTags> changed{
+        {.name = "c1", .tags = {"d1.p", "d1.extra"}}};
+    restart_tagd(&changed);
+    const std::string second = generation_hash();
+    ASSERT_NE(first, second);
+    add_version(2, ID_B, second, one_device(ONE_POINT));
+    set_active(2);
+    ASSERT_TRUE(hold.release());
+    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-load-dropped")"));
+    ASSERT_TRUE(hold.release());
+    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-running")"));
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_id"),
+        [](const scada_value& value) { return value.value == ID_B_TAG; }));
+    EXPECT_TRUE(end_with(*driver, SIGTERM).has_value());
+}
+
+}  // namespace
+}  // namespace scada::test::driver_it
