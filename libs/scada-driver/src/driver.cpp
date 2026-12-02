@@ -132,8 +132,9 @@ Status validate(const DriverSettings& settings, bool from_store) noexcept {
     return {};
 }
 
-// The `config_hash` of the generation `ctx` is attached to, in lower-case
-// hex as the expanded files carry it (CS 13.5).
+// The `config_hash` of the generation `ctx` is attached to (tag database
+// contract 2.1, `scada_tag_config_hash`; D-209), in lower-case hex as the
+// expanded files carry it (CS 13.5).
 Result<std::string> generation_hash(scada_ctx* ctx) {
     std::array<std::uint8_t, SCADA_CONFIG_HASH_SIZE> hash{};
     if (scada_tag_config_hash(ctx, hash.data()) != SCADA_OK) {

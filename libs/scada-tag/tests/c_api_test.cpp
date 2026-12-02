@@ -124,7 +124,7 @@ TEST_F(CApi, AttachHeartbeatStatusDetach) {
 }
 
 // The generation's `config_hash`, as its header holds it, for a process
-// and an observer alike (contract 1.3; the driver's load needs it, CS 13.5).
+// and an observer alike (contract 2.1; the driver's load needs it, CS 13.5).
 TEST_F(CApi, TheConfigHashIsTheHeaders) {
     start_host();
     std::string why;

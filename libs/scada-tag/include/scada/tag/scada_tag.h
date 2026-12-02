@@ -274,7 +274,7 @@ enum { SCADA_CONFIG_HASH_SIZE = 32 };
  *
  * SCADA_OK; SCADA_E_INVALID if an argument is NULL.
  *
- * Not real-time.
+ * Not real-time. Contract 2.1, section 13.
  */
 int scada_tag_config_hash(scada_ctx* ctx, uint8_t* out);
 
