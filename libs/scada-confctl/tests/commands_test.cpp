@@ -1,0 +1,250 @@
+// The entry of the config commands (decision D-208): C-1 before anything is
+// opened, the lock times the help text gives, and the one assignment of
+// `allow_test_build` (D-203).
+
+#include "confctl_fixture.h"
+
+#include "scada/common/result.h"
+#include "scada/common/status.h"
+#include "scada/confchild/child.h"
+#include "scada/confcommit/writer.h"
+#include "scada/confctl/caller.h"
+#include "scada/confctl/commands.h"
+#include "scada/confctl/context.h"
+#include "scada/confctl/locks.h"
+#include "scada/confstore/lock.h"
+#include "scada/confstore/records.h"
+#include "scada/confstore/store.h"
+
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+
+namespace scada::confctl {
+namespace {
+
+using test_support::ConfctlFixture;
+using test_support::tree_a;
+namespace fs = std::filesystem;
+
+// The descriptors this process has open.
+std::size_t open_descriptors() {
+    std::size_t count = 0;
+    for ([[maybe_unused]] const fs::directory_entry& entry :
+         fs::directory_iterator("/proc/self/fd")) {
+        ++count;
+    }
+    return count;
+}
+
+class Commands : public ConfctlFixture {
+protected:
+    // `command` with `credentials`: exits 2 with nothing opened, the
+    // message of C-1 and nothing written.
+    void expect_refused(const Credentials& credentials, ConfigCommand command) {
+        context().credentials = credentials;
+        std::ostringstream out;
+        std::ostringstream err;
+        const std::size_t before = open_descriptors();
+        EXPECT_EQ(run_config(ConfigRequest{.command = command,
+                                           .source = source().string(),
+                                           .json = false},
+                             context(), out, err),
+                  EXIT_REFUSED);
+        EXPECT_EQ(open_descriptors(), before);
+        EXPECT_EQ(err.str(),
+                  "scadactl: scadactl config must run as root, not "
+                  "set-user-id\n");
+        EXPECT_TRUE(out.str().empty());
+        EXPECT_FALSE(fs::exists(store()));
+    }
+};
+
+// A caller that is not root, or a set-user-id start, is refused by every
+// config command before anything is opened: no store, no lock, no tree.
+TEST_F(Commands, ACallerThatIsNotRootOpensNothing) {
+    write_source(tree_a());
+    fs::remove(store());
+    for (const Credentials refused :
+         {Credentials{.real_uid = 1000, .effective_uid = 1000, .secure = false},
+          Credentials{.real_uid = 1000, .effective_uid = 0, .secure = false},
+          Credentials{.real_uid = 0, .effective_uid = 0, .secure = true}}) {
+        expect_refused(refused, ConfigCommand::STAGE);
+        expect_refused(refused, ConfigCommand::VALIDATE);
+    }
+}
+
+TEST_F(Commands, NothingStagedIsNotValidated) {
+    std::ostringstream out;
+    std::ostringstream err;
+    EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
+                                       .source = {},
+                                       .json = false},
+                         context(), out, err),
+              EXIT_FAILED);
+    EXPECT_EQ(err.str(),
+              "scadactl: nothing is staged: run scadactl config stage first\n");
+}
+
+// With --json, a command that failed says so: exit 1 then is not a refused
+// tree.
+TEST_F(Commands, JsonTellsAFailureFromARefusal) {
+    std::ostringstream out;
+    std::ostringstream err;
+    EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
+                                       .source = {},
+                                       .json = true},
+                         context(), out, err),
+              EXIT_FAILED);
+    EXPECT_EQ(out.str(),
+              "{\"command\":\"validate\",\"outcome\":\"failed\",\"error\":"
+              "\"nothing is staged: run scadactl config stage first\"}\n");
+}
+
+// When recovery finishes a commit that an earlier command left without its
+// result, the operator is told (the review of PR 255).
+TEST_F(Commands, ACommitRecordedNotAppliedIsReported) {
+    fs::create_directory(store() / "versions");
+    {
+        const Result<confstore::Store> opened = confstore::Store::open(store());
+        ASSERT_TRUE(opened.ok());
+        const Result<confstore::StoreLock> lock = confstore::StoreLock::acquire(
+            opened.value(), "test", std::chrono::milliseconds(0));
+        ASSERT_TRUE(lock.ok());
+        confstore::StartedEntry started;
+        started.version = 1;
+        started.author = {.uid = 0, .name = "root"};
+        started.time_ms = test_support::NOW_MS;
+        started.comment = "left by a killed command";
+        ASSERT_TRUE(confcommit::append_history(opened.value(), lock.value(),
+                                               started, context().owner)
+                        .ok());
+    }
+    std::ostringstream out;
+    std::ostringstream err;
+    static_cast<void>(run_config(
+        ConfigRequest{
+            .command = ConfigCommand::VALIDATE, .source = {}, .json = false},
+        context(), out, err));
+    EXPECT_NE(err.str().find("recovery recorded version 1 as not applied"),
+              std::string::npos)
+        << err.str();
+}
+
+// Another command holds the store: the message names it.
+TEST_F(Commands, ABusyStoreNamesItsHolder) {
+    Result<confstore::Store> store = confstore::Store::open(this->store());
+    ASSERT_TRUE(store.ok());
+    const Result<confstore::StoreLock> held = confstore::StoreLock::acquire(
+        store.value(), "scadactl config commit", std::chrono::milliseconds(0));
+    ASSERT_TRUE(held.ok());
+    write_source(tree_a());
+    std::ostringstream out;
+    std::ostringstream err;
+    EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::STAGE,
+                                       .source = source().string(),
+                                       .json = false},
+                         context(), out, err),
+              EXIT_FAILED);
+    EXPECT_NE(err.str().find("in use by scadactl config commit (pid "),
+              std::string::npos)
+        << err.str();
+}
+
+// The host lock is taken only under the lock of the same store: another
+// store's lock is refused before the host lock is touched (D-208).
+TEST_F(Commands, TheHostLockNeedsThisStoresLock) {
+    const fs::path other = store().parent_path() / "other";
+    fs::create_directory(other);
+    const Result<confstore::Store> mine = confstore::Store::open(store());
+    const Result<confstore::Store> theirs = confstore::Store::open(other);
+    ASSERT_TRUE(mine.ok());
+    ASSERT_TRUE(theirs.ok());
+    // This store's lock file exists, so the refusal comes from comparing
+    // device and inode, not from a missing file.
+    {
+        const Result<confstore::StoreLock> once = confstore::StoreLock::acquire(
+            mine.value(), "test", std::chrono::milliseconds(0));
+        ASSERT_TRUE(once.ok());
+    }
+    ASSERT_TRUE(fs::exists(store() / "lock"));
+    const Result<confstore::StoreLock> their_lock =
+        confstore::StoreLock::acquire(theirs.value(), "test",
+                                      std::chrono::milliseconds(0));
+    ASSERT_TRUE(their_lock.ok());
+    const Result<confchild::HostLock> refused =
+        take_host_lock_under(mine.value(), their_lock.value(),
+                             context().host_lock, std::chrono::milliseconds(0));
+    EXPECT_EQ(refused.status().code(), StatusCode::FAILED_PRECONDITION);
+    EXPECT_FALSE(fs::exists(context().host_lock));
+    const Result<confstore::StoreLock> my_lock = confstore::StoreLock::acquire(
+        mine.value(), "test", std::chrono::milliseconds(0));
+    ASSERT_TRUE(my_lock.ok());
+    const Result<confchild::HostLock> taken =
+        take_host_lock_under(mine.value(), my_lock.value(), context().host_lock,
+                             std::chrono::milliseconds(0));
+    EXPECT_TRUE(taken.ok()) << taken.status().message();
+}
+
+// Recovery runs first in every command (13.4): what a killed command left is
+// finished even when the command then has nothing to do.
+TEST_F(Commands, EveryCommandRecoversFirst) {
+    std::ofstream(store() / "apply.json.tmp") << "left";
+    fs::create_directories(store() / "staging.tmp" / "tags");
+    std::ostringstream out;
+    std::ostringstream err;
+    EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
+                                       .source = {},
+                                       .json = false},
+                         context(), out, err),
+              EXIT_FAILED);
+    EXPECT_FALSE(fs::exists(store() / "apply.json.tmp"));
+    EXPECT_FALSE(fs::exists(store() / "staging.tmp"));
+}
+
+// The help text's times come from the limits of the build.
+TEST(LockTimes, TheyAreTheLimitsOfTheBuild) {
+    const LockTimes times = lock_times();
+    EXPECT_EQ(times.store_lock_wait, 60U);
+    EXPECT_EQ(times.validation_child_wall, 640U);
+    // io and drv-modbus, 30 s each.
+    EXPECT_EQ(times.checks, 60U);
+    EXPECT_EQ(times.validate_hold, 700U);
+    const std::string help = config_help();
+    for (const std::string_view said :
+         {"for up to 640 s (the validation child's",
+          "and 60 s (each protocol's check), 700 s in all",
+          "waits at most 60 s for the\nstore lock, then fails, naming",
+          "A full disk refuses", "root only", "never set-user-id",
+          "the author of a change is the\nreal uid"}) {
+        EXPECT_NE(help.find(said), std::string::npos) << said;
+    }
+}
+
+// D-203: the children run as the caller only where the context allows it,
+// assigned once into both setups; the unit's is the build's constant,
+// false, whatever the environment says.
+TEST(TestBuild, ItIsAssignedOnceFromTheContext) {
+    static_assert(!ALLOW_TEST_BUILD);
+    const confchild::HostLock held;
+    Context context;
+    EXPECT_FALSE(context.allow_test_build);
+    Setups made = setups(context, held);
+    EXPECT_FALSE(made.child.allow_test_build);
+    EXPECT_FALSE(made.checks.allow_test_build);
+    context.allow_test_build = true;
+    made = setups(context, held);
+    EXPECT_TRUE(made.child.allow_test_build);
+    EXPECT_TRUE(made.checks.allow_test_build);
+    EXPECT_EQ(made.child.held_lock, &held);
+    EXPECT_EQ(made.checks.held_lock, &held);
+}
+
+}  // namespace
+}  // namespace scada::confctl

@@ -349,6 +349,36 @@ TEST_F(TreeScan, ALinkThatPointsIntoTheTreeIsRefusedToo) {
                             "a file of the configuration tree"});
 }
 
+ScanLimits stage_limits() {
+    ScanLimits limits;
+    limits.refuse_hard_links = true;
+    return limits;
+}
+
+// `scadactl config stage` refuses a file with a second link (13.2), from
+// inside the tree or outside it; validation reads a tree root staged and
+// leaves the check off.
+TEST_F(TreeScan, AHardLinkIsRefusedOnlyWhenAsked) {
+    write("system.yaml", "");
+    write("tags/a.yaml", "a");
+    const fs::path outside = base() / "outside.yaml";
+    std::ofstream(outside) << "secret";
+    fs::create_hard_link(outside, root() / "areas.yaml");
+    fs::create_hard_link(root() / "tags" / "a.yaml",
+                         root() / "tags" / "b.yaml");
+    EXPECT_EQ(scan(), Lines{});
+    EXPECT_EQ(paths(), (Lines{"areas.yaml", "system.yaml", "tags/a.yaml",
+                              "tags/b.yaml"}));
+    EXPECT_EQ(scan(stage_limits()),
+              (Lines{"areas.yaml:1:1: error CF-101: areas.yaml has more than "
+                     "one link",
+                     "tags/a.yaml:1:1: error CF-101: tags/a.yaml has more than "
+                     "one link",
+                     "tags/b.yaml:1:1: error CF-101: tags/b.yaml has more than "
+                     "one link"}));
+    EXPECT_EQ(paths(), Lines{"system.yaml"});
+}
+
 TEST_F(TreeScan, AFifoIsRefusedWithoutBlocking) {
     write("system.yaml", "");
     constexpr mode_t FIFO_MODE = 0600;

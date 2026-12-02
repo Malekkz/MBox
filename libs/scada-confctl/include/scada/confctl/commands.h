@@ -1,0 +1,69 @@
+#ifndef SCADA_CONFCTL_COMMANDS_H
+#define SCADA_CONFCTL_COMMANDS_H
+
+// `scadactl config ...` (configuration schemas 13; reference 11.5): the entry
+// of every config command. Each one first refuses a caller that is not root
+// (C-1), then takes the store lock, runs the store part of recovery
+// (`confcommit::recover`), and does its work. Decision D-208.
+
+#include "scada/confctl/context.h"
+
+#include <cstdint>
+#include <iosfwd>
+#include <string>
+
+namespace scada::confctl {
+
+// Exit codes, as scadactl's.
+inline constexpr int EXIT_OK = 0;
+// The tree was refused, or the command failed: the message says which.
+inline constexpr int EXIT_FAILED = 1;
+// Refused before any work, with nothing changed: not root.
+inline constexpr int EXIT_REFUSED = 2;
+
+enum class ConfigCommand : unsigned char {
+    STAGE,
+    VALIDATE,
+};
+
+// A config command and what it was given.
+struct ConfigRequest {
+    ConfigCommand command = ConfigCommand::VALIDATE;
+    // `stage`: the operator's tree.
+    std::string source;
+    // Print JSON (one document) instead of lines.
+    bool json = false;
+};
+
+// Runs `request` with `context` and returns the exit code. Output goes to
+// `out`, messages to `err`. The C-1 check comes first, before any path is
+// opened.
+[[nodiscard]] int run_config(const ConfigRequest& request,
+                             const Context& context, std::ostream& out,
+                             std::ostream& err);
+
+// As above on the unit: the C-1 check on the process's credentials first,
+// then the unit's context (`UnitContext`).
+[[nodiscard]] int run_config_on_unit(const ConfigRequest& request,
+                                     std::ostream& out, std::ostream& err);
+
+// The help text of the config commands, for `scadactl --help`, with the
+// longest the locks can be held computed from the limits of this build.
+[[nodiscard]] std::string config_help();
+
+// How long, in seconds, from the limits of this build (the help text says
+// them): another config command waits at most `store_lock_wait` for the
+// store lock, then fails naming its holder; `validate` holds the store lock
+// and the host lock for up to `validate_hold`, the validation child's wall
+// clock and each protocol's check one after the other.
+struct LockTimes {
+    std::uint64_t store_lock_wait = 0;
+    std::uint64_t validation_child_wall = 0;
+    std::uint64_t checks = 0;
+    std::uint64_t validate_hold = 0;
+};
+[[nodiscard]] LockTimes lock_times();
+
+}  // namespace scada::confctl
+
+#endif  // SCADA_CONFCTL_COMMANDS_H

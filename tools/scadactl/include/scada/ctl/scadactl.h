@@ -1,11 +1,13 @@
 #ifndef SCADA_CTL_SCADACTL_H
 #define SCADA_CTL_SCADACTL_H
 
-// scadactl: the local command-line tool (reference section 11.5). In phase
-// 1 it reads the shared-memory tag database directly, read-only, through an
-// observer context of libscada-tag (tag database contract, section 11.4):
-// `status`, `tag list`, `tag get` and `tag watch`. It has no command that
-// writes.
+// scadactl: the local command-line tool (reference section 11.5). It reads
+// the shared-memory tag database directly, read-only, through an observer
+// context of libscada-tag (tag database contract, section 11.4): `status`,
+// `tag list`, `tag get` and `tag watch`; these never write. The config
+// commands (`config stage`, `config validate`; configuration schemas 13,
+// D-208) are libscada-confctl's: root only, refused for anyone else before
+// anything is opened, and they write only the configuration store.
 
 #include <iosfwd>
 #include <span>

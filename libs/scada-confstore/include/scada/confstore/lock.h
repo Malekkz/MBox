@@ -78,6 +78,12 @@ private:
     Fd file_;
 };
 
+// OK if `lock` is `store`'s: its open file is the store's `lock` (the same
+// device and inode), so that a caller cannot work on one store under the
+// lock of another. FAILED_PRECONDITION "the lock held is not this store's"
+// otherwise; IO_ERROR if either cannot be read.
+[[nodiscard]] Status check_held(const Store& store, const StoreLock& lock);
+
 // The holder `lock` records. NOT_FOUND if it records none (no holder yet,
 // or the last one released it); DATA_CORRUPT if the record is not in its
 // format. A message only: by the time it is read, the holder may be gone.

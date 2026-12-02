@@ -3,7 +3,8 @@
 // `scada-io --check` (the process comes from its own name, as a real
 // driver knows it) with the expanded file on descriptor 3. It reads the
 // file with the driver's loader, then does what the name of the first
-// channel asks:
+// channel asks, up to its first `_` (so that two protocols' channels, whose
+// names must differ, can ask the same, as `accept_io` and `accept_rtu`):
 //
 //   accept       exits 0 with nothing written
 //   refuse       CF-650 at the channel's name, with a note, and CW-650; exit 1
@@ -232,8 +233,9 @@ int main(int argc, char** argv) {
     if (!channel_name) {
         return COULD_NOT_RUN;
     }
-    const int status =
-        act(document.text(*channel_name), document.location(*channel_name));
+    const std::string_view channel = document.text(*channel_name);
+    const int status = act(channel.substr(0, channel.find('_')),
+                           document.location(*channel_name));
     std::cout.flush();
     return status;
 }

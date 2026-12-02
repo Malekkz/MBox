@@ -160,6 +160,12 @@ public:
                    ? system().rename(dir, from, target)
                    : EIO;
     }
+    int exchange(int dir, const std::string& first,
+                 const std::string& second) noexcept override {
+        return step("exchange " + first + " " + second)
+                   ? system().exchange(dir, first, second)
+                   : EIO;
+    }
     int make_link(const std::string& target, int dir,
                   const std::string& name) noexcept override {
         return step("make_link " + name) ? system().make_link(target, dir, name)

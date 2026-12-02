@@ -147,11 +147,31 @@ TEST(Arguments, DetailDoesNotEchoControlCharacters) {
     EXPECT_NE(detail.find("\\x1b"), std::string::npos);
 }
 
+// The config commands (D-208): their operands, --json, and none of the tag
+// database's options.
+TEST(Arguments, ConfigCommands) {
+    const Arguments stage = parse_ok({"config", "stage", "/home/op/tree"});
+    EXPECT_EQ(stage.command, Command::CONFIG_STAGE);
+    EXPECT_EQ(stage.config_source, "/home/op/tree");
+    const Arguments validate = parse_ok({"--json", "config", "validate"});
+    EXPECT_EQ(validate.command, Command::CONFIG_VALIDATE);
+    EXPECT_TRUE(validate.json);
+    EXPECT_TRUE(refused({"config"}));
+    EXPECT_TRUE(refused({"config", "stage"}));
+    EXPECT_TRUE(refused({"config", "stage", ""}));
+    EXPECT_TRUE(refused({"config", "stage", "a", "b"}));
+    EXPECT_TRUE(refused({"config", "validate", "extra"}));
+    EXPECT_TRUE(refused({"config", "commit"}));
+    EXPECT_TRUE(refused({"config", "validate", "--base-dir", "/x"}));
+    EXPECT_TRUE(refused({"config", "validate", "--tagd-uid", "5"}));
+    EXPECT_TRUE(refused({"config", "validate", "--count", "1"}));
+}
+
 TEST(Arguments, UsageNamesEveryCommandAndOption) {
     for (const std::string_view word :
-         {"status", "tag list", "tag get", "tag watch", "--json", "--count",
-          "--base-dir", "--tagd-uid", "--help", "Exit codes", "unaudited",
-          "group scada"}) {
+         {"status", "tag list", "tag get", "tag watch", "config stage",
+          "config validate", "--json", "--count", "--base-dir", "--tagd-uid",
+          "--help", "Exit codes", "unaudited", "group scada"}) {
         EXPECT_NE(USAGE.find(word), std::string_view::npos) << word;
     }
 }
