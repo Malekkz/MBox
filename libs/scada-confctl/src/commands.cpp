@@ -7,12 +7,15 @@
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/validation_child.h"
 #include "scada/confchild/child.h"
+#include "scada/confcommit/observe.h"
 #include "scada/confcommit/writer.h"
 #include "scada/confctl/caller.h"
 #include "scada/confctl/context.h"
 #include "scada/confctl/flows.h"
+#include "scada/confctl/interrupt.h"
 #include "scada/confstore/layout.h"
 #include "scada/confstore/lock.h"
+#include "scada/confstore/records.h"
 #include "scada/confstore/store.h"
 
 #include <fcntl.h>
@@ -20,6 +23,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <ostream>
 #include <string>
 #include <string_view>
@@ -228,6 +232,71 @@ Fd open_source(const std::string& path) {
     return Fd(::open(path.c_str(), FLAGS));
 }
 
+// An apply an earlier command left `started` (13.4): observed again from
+// now for 30 s and recorded before this command's own work; the operator
+// is told, since it delays the command.
+constexpr Status INTERRUPTED{
+    StatusCode::FAILED_PRECONDITION,
+    "interrupted: the apply was recorded incomplete and the locks released"};
+
+// What the operator is told of an apply recorded `incomplete` (the review of
+// slice 102d, Q1): the commit stands, the running services do not apply it.
+std::string incomplete_text(confstore::VersionNumber version) {
+    return "active as version " + std::to_string(version) +
+           "; the running services do not apply it now; it takes effect when "
+           "scada-tagd next starts";
+}
+
+// What the operator is told of an observed apply's result.
+void tell_result(const confcommit::ObservedApply& observed, std::ostream& err) {
+    if (observed.result == confstore::ApplyState::INCOMPLETE) {
+        err << "scadactl: " << incomplete_text(observed.version) << "\n";
+    }
+    if (observed.switched_back_to.has_value()) {
+        err << "scadactl: active went back to version "
+            << *observed.switched_back_to
+            << ": scada-tagd refused the new tag set\n";
+    } else if (observed.result == confstore::ApplyState::FAILED &&
+               observed.kind == confstore::ApplyKind::RESTART &&
+               !observed.previous.has_value()) {
+        err << "scadactl: version " << observed.version
+            << " is the first version and scada-tagd refused its tag set: "
+               "there is no data plane until a fixed tree is committed\n";
+    }
+}
+
+// An apply an earlier command left `started` (13.4): observed again from
+// now for 30 s and recorded before this command's own work; the operator
+// is told, since it delays the command. A Ctrl-C or SIGTERM meanwhile
+// records `incomplete` at once, and the command stops.
+Status finish_earlier(const Context& context, const confstore::Store& store,
+                      const confstore::StoreLock& lock, std::ostream& err) {
+    if (context.reports == nullptr || context.observer_clock == nullptr) {
+        return {StatusCode::INVALID_ARGUMENT,
+                "no source of the apply's reports was given"};
+    }
+    const InterruptGuard interrupt;
+    confcommit::ObserveSetup setup;
+    setup.refused = context.refused;
+    setup.stop = &InterruptGuard::flag();
+    const Result<std::optional<confcommit::ObservedApply>> finished =
+        confcommit::finish_earlier_apply(store, lock, *context.reports,
+                                         *context.observer_clock, setup,
+                                         context.owner, *context.ops);
+    if (!finished.ok()) {
+        return finished.status();
+    }
+    const std::optional<confcommit::ObservedApply>& observed = finished.value();
+    if (!observed.has_value()) {
+        return {};
+    }
+    err << "scadactl: the apply of version " << observed->version
+        << ", which an earlier command left unfinished, was observed again: "
+        << confstore::to_text(observed->result) << "\n";
+    tell_result(*observed, err);
+    return observed->stopped ? INTERRUPTED : Status();
+}
+
 }  // namespace
 
 int run_config(const ConfigRequest& request, const Context& context,
@@ -271,6 +340,11 @@ int run_config(const ConfigRequest& request, const Context& context,
         err << "scadactl: recovery recorded version " << version
             << " as not applied: an earlier command or a power cut stopped "
                "its commit\n";
+    }
+    if (const Status status =
+            finish_earlier(context, store.value(), lock.value(), err);
+        !status.ok()) {
+        return fail(request, out, err, status);
     }
     switch (request.command) {
         case ConfigCommand::STAGE: {
@@ -324,7 +398,12 @@ LockTimes lock_times() {
         }
     }
     times.checks = checked * conf::check_limits().wall_seconds;
-    times.validate_hold = times.validation_child_wall + times.checks;
+    times.earlier_observation = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            confcommit::OBSERVE_WINDOW)
+            .count());
+    times.validate_host_hold = times.validation_child_wall + times.checks;
+    times.validate_hold = times.earlier_observation + times.validate_host_hold;
     return times;
 }
 
@@ -350,18 +429,24 @@ std::string config_help() {
            "The config commands run only as root, never set-user-id, and\n"
            "take nothing from the environment: the author of a change is the\n"
            "real uid, so under sudo it is root. One config command runs at a\n"
-           "time. validate holds the store lock and the host lock of the\n"
-           "checks for up to " +
+           "time. Each first finishes an apply that an earlier command left\n"
+           "unfinished, observing it again for up to " +
+           seconds(times.earlier_observation) +
+           ". validate then holds\n"
+           "the host lock of the checks for up to " +
            seconds(times.validation_child_wall) +
-           " (the validation child's wall-clock limit)\n"
-           "and " +
+           " (the validation child's\n"
+           "wall-clock limit) and " +
            seconds(times.checks) + " (each protocol's check), " +
+           seconds(times.validate_host_hold) +
+           " in all, before a\n"
+           "hostile tree is refused; it holds the store lock for up to " +
            seconds(times.validate_hold) +
-           " in all, before a hostile tree\n"
-           "is refused. Another config command waits at most " +
+           ".\n"
+           "Another config command waits at most " +
            seconds(times.store_lock_wait) +
-           " for the\n"
-           "store lock, then fails, naming the command that holds it.\n"
+           " for the store lock,\n"
+           "then fails, naming the command that holds it.\n"
            "A full disk refuses a stage: nothing is changed then.\n"
            "Exit status: 0 done, 1 the tree was refused or the command\n"
            "failed, 2 refused before any work (not root).\n";
