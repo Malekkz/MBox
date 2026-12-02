@@ -12,6 +12,7 @@
 #include "scada/confctl/caller.h"
 #include "scada/confctl/context.h"
 #include "scada/confctl/flows.h"
+#include "scada/confctl/interrupt.h"
 #include "scada/confstore/layout.h"
 #include "scada/confstore/lock.h"
 #include "scada/confstore/records.h"
@@ -234,14 +235,50 @@ Fd open_source(const std::string& path) {
 // An apply an earlier command left `started` (13.4): observed again from
 // now for 30 s and recorded before this command's own work; the operator
 // is told, since it delays the command.
+constexpr Status INTERRUPTED{
+    StatusCode::FAILED_PRECONDITION,
+    "interrupted: the apply was recorded incomplete and the locks released"};
+
+// What the operator is told of an apply recorded `incomplete` (the review of
+// slice 102d, Q1): the commit stands, the running services do not apply it.
+std::string incomplete_text(confstore::VersionNumber version) {
+    return "active as version " + std::to_string(version) +
+           "; the running services do not apply it now; it takes effect when "
+           "scada-tagd next starts";
+}
+
+// What the operator is told of an observed apply's result.
+void tell_result(const confcommit::ObservedApply& observed, std::ostream& err) {
+    if (observed.result == confstore::ApplyState::INCOMPLETE) {
+        err << "scadactl: " << incomplete_text(observed.version) << "\n";
+    }
+    if (observed.switched_back_to.has_value()) {
+        err << "scadactl: active went back to version "
+            << *observed.switched_back_to
+            << ": scada-tagd refused the new tag set\n";
+    } else if (observed.result == confstore::ApplyState::FAILED &&
+               observed.kind == confstore::ApplyKind::RESTART &&
+               !observed.previous.has_value()) {
+        err << "scadactl: version " << observed.version
+            << " is the first version and scada-tagd refused its tag set: "
+               "there is no data plane until a fixed tree is committed\n";
+    }
+}
+
+// An apply an earlier command left `started` (13.4): observed again from
+// now for 30 s and recorded before this command's own work; the operator
+// is told, since it delays the command. A Ctrl-C or SIGTERM meanwhile
+// records `incomplete` at once, and the command stops.
 Status finish_earlier(const Context& context, const confstore::Store& store,
                       const confstore::StoreLock& lock, std::ostream& err) {
     if (context.reports == nullptr || context.observer_clock == nullptr) {
         return {StatusCode::INVALID_ARGUMENT,
                 "no source of the apply's reports was given"};
     }
+    const InterruptGuard interrupt;
     confcommit::ObserveSetup setup;
     setup.refused = context.refused;
+    setup.stop = &interrupt.flag();
     const Result<std::optional<confcommit::ObservedApply>> finished =
         confcommit::finish_earlier_apply(store, lock, *context.reports,
                                          *context.observer_clock, setup,
@@ -249,19 +286,15 @@ Status finish_earlier(const Context& context, const confstore::Store& store,
     if (!finished.ok()) {
         return finished.status();
     }
-    if (const std::optional<confcommit::ObservedApply>& observed =
-            finished.value()) {
-        err << "scadactl: the apply of version " << observed->version
-            << ", which an earlier command left unfinished, was observed "
-               "again: "
-            << confstore::to_text(observed->result) << "\n";
-        if (observed->switched_back_to.has_value()) {
-            err << "scadactl: active went back to version "
-                << *observed->switched_back_to
-                << ": scada-tagd refused the new tag set\n";
-        }
+    const std::optional<confcommit::ObservedApply>& observed = finished.value();
+    if (!observed.has_value()) {
+        return {};
     }
-    return {};
+    err << "scadactl: the apply of version " << observed->version
+        << ", which an earlier command left unfinished, was observed again: "
+        << confstore::to_text(observed->result) << "\n";
+    tell_result(*observed, err);
+    return observed->stopped ? INTERRUPTED : Status();
 }
 
 }  // namespace

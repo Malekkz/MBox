@@ -15,7 +15,9 @@ decision 1 on #102).
   3. recovery of what an earlier command or a power cut left
      (`confcommit::recover`), then an apply an earlier command left
      `started`, observed again for 30 s and recorded
-     (`confcommit::finish_earlier_apply`, D-210);
+     (`confcommit::finish_earlier_apply`, D-210); a Ctrl-C or SIGTERM
+     meanwhile records `incomplete` at once and stops the command
+     (`interrupt.h`), and an `incomplete` result is told in plain words;
   4. the command, and its report as text or `--json`.
 
   `config_help` is the help text, with the lock times computed from the

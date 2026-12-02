@@ -71,7 +71,6 @@ constexpr std::int64_t REFUSED_MS = 300;
 constexpr std::int64_t G2_REFUSED_MS = 700;
 constexpr std::int64_t STOPPED_MS = 1'200;
 constexpr std::int64_t STARTED_BEFORE_MS = -1'800;
-constexpr std::int64_t FINISHED_REPORT_MS = 400;
 constexpr std::int64_t LONG_BEFORE_MS = -60'000;
 
 // A source whose reports a test sets, and changes as time passes.
@@ -179,9 +178,11 @@ protected:
         return observe_apply(store(), lock(), source_, clock_, with, owner());
     }
 
-    // Every waited process reports version 2 with `state` at `at_ms`.
+    // At `at_ms` the new generation is current (G2 ran) and every waited
+    // process reports version 2 with `state` in it.
     void all_report_at(std::int64_t at_ms, std::int64_t state = STATE_APPLIED) {
         clock_.at(at_ms, [this, state] {
+            source_.set_generation(std::string(test_support::HASH_B));
             for (const char* process : {"drv-modbus", "io", "tagd"}) {
                 source_.report(process, tag_two(), state);
             }
@@ -216,6 +217,17 @@ protected:
                                "\"reason\":\"shared memory too small\"}";
         fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write |
                                   fs::perms::group_read);
+    }
+
+    // The others report version 2 applied, `scada-tagd` reports it in
+    // `state`: `incomplete`.
+    void expect_incomplete_with_tagd_in(std::int64_t state) {
+        source_.report("drv-modbus", tag_two(), STATE_APPLIED);
+        source_.report("io", tag_two(), STATE_APPLIED);
+        source_.report("tagd", tag_two(), state);
+        const Result<ObservedApply> observed = observe();
+        ASSERT_TRUE(observed.ok());
+        EXPECT_EQ(observed.value().result, ApplyState::INCOMPLETE);
     }
 
     FakeSource& source() { return source_; }
@@ -466,10 +478,12 @@ TEST_F(ObserveTest, OnlyAStartedApplyOfActiveIsObserved) {
 }
 
 // 13.4: an apply an earlier command left `started` is observed again from
-// now, the result marked as the caller asks, then the store is free.
+// now, the result marked as the caller asks, then the store is free. Its
+// times are unknown, and all reports present give `applied` with no claim
+// on the limit, here past a reload's 2 s (the review of PR 258).
 TEST_F(ObserveTest, AnEarlierApplyIsFinishedFromNow) {
     commit_two(ApplyKind::RELOAD);
-    all_report_at(FINISHED_REPORT_MS);
+    all_report_at(LATE_FOR_A_RELOAD_MS);
     ObserveSetup with = setup();
     with.start_steady_ms = LONG_BEFORE_MS;
     with.after_restart = true;
@@ -480,10 +494,97 @@ TEST_F(ObserveTest, AnEarlierApplyIsFinishedFromNow) {
     EXPECT_EQ(observed.version, 2U);
     EXPECT_EQ(observed.result, ApplyState::APPLIED);
     ASSERT_FALSE(observed.reports.empty());
-    EXPECT_EQ(observed.reports.front().elapsed_ms,
-              static_cast<std::uint64_t>(FINISHED_REPORT_MS));
+    for (const confstore::ProcessReport& report : observed.reports) {
+        EXPECT_FALSE(report.elapsed_ms.has_value()) << report.process;
+    }
     EXPECT_TRUE(apply().after_restart);
     EXPECT_TRUE(commit(store(), lock(), sample_request(), owner()).ok());
+}
+
+// The probe of the review of PR 258 (B1): a restart that keeps the
+// `config_id` (here the same tree, another `config_hash`, as the automatic
+// commit of a changed uid). The old generation already reports that id
+// with state 1; while it is current, nothing counts, and with no new
+// generation the apply is `incomplete`, never `applied`.
+TEST_F(ObserveTest, OnlyTheOldGenerationIsNotApplied) {
+    CommitRequest request = sample_request(test_support::HASH_B);
+    request.kind = ApplyKind::RESTART;
+    ASSERT_EQ(commit_ok(request), 2U);
+    for (const char* process : {"drv-modbus", "io", "tagd"}) {
+        source().report(process, tag_one(), STATE_APPLIED);
+    }
+    const Result<ObservedApply> observed = observe();
+    ASSERT_TRUE(observed.ok());
+    EXPECT_EQ(observed.value().result, ApplyState::INCOMPLETE);
+}
+
+// The same once the new generation is current: the reports count.
+TEST_F(ObserveTest, TheNewGenerationsReportsCount) {
+    CommitRequest request = sample_request(test_support::HASH_B);
+    request.kind = ApplyKind::RESTART;
+    ASSERT_EQ(commit_ok(request), 2U);
+    for (const char* process : {"drv-modbus", "io", "tagd"}) {
+        source().report(process, tag_one(), STATE_APPLIED);
+    }
+    clock().at(REPORTED_MS, [this] {
+        source().set_generation(std::string(test_support::HASH_B));
+    });
+    const Result<ObservedApply> observed = observe();
+    ASSERT_TRUE(observed.ok());
+    EXPECT_EQ(observed.value().result, ApplyState::APPLIED);
+}
+
+// A refusal seen, then a stop: `failed`, which is final, not `incomplete`
+// (the review of PR 258, S1).
+TEST_F(ObserveTest, ARefusalBeforeAStopIsFailed) {
+    commit_two(ApplyKind::RELOAD);
+    source().report("io", tag_two(), STATE_REFUSED);
+    std::atomic<bool> stop{false};
+    clock().at(STOPPED_MS, [&stop] { stop.store(true); });
+    ObserveSetup with = setup();
+    with.stop = &stop;
+    const Result<ObservedApply> observed = observe(with);
+    ASSERT_TRUE(observed.ok());
+    EXPECT_TRUE(observed.value().stopped);
+    EXPECT_EQ(observed.value().result, ApplyState::FAILED);
+}
+
+// States 0 (loading) and 3 (waiting) next to the new `config_id` are no
+// report: the apply is not `applied`.
+TEST_F(ObserveTest, LoadingIsNoReport) {
+    commit_two(ApplyKind::RELOAD);
+    expect_incomplete_with_tagd_in(STATE_LOADING);
+}
+
+TEST_F(ObserveTest, WaitingIsNoReport) {
+    commit_two(ApplyKind::RELOAD);
+    expect_incomplete_with_tagd_in(STATE_WAITING);
+}
+
+// The history's result is written before `apply.json`: a failure between
+// the two leaves the result in the history and the apply `started`, which
+// the next command finishes without writing the result twice (D-196).
+TEST_F(ObserveTest, TheHistoryIsWrittenBeforeApplyJson) {
+    commit_two(ApplyKind::RELOAD);
+    all_report_at(REPORTED_MS);
+    CrashingOps ops;
+    ops.fail_once("create apply.json.tmp");
+    EXPECT_FALSE(
+        observe_apply(store(), lock(), source(), clock(), setup(), owner(), ops)
+            .ok());
+    EXPECT_EQ(results_of_two().size(), 1U);
+    EXPECT_EQ(apply().state, ApplyState::STARTED);
+}
+
+// `scada-tagd` named as not installed: no result is recorded, since every
+// result would then come with no report.
+TEST_F(ObserveTest, TagdNotInstalledIsRefused) {
+    commit_two(ApplyKind::RELOAD);
+    confstore::ApplyRecord record = apply();
+    record.not_installed = {"hist", "tagd"};
+    ASSERT_TRUE(write_apply(store(), lock(), record, owner()).ok());
+    EXPECT_EQ(observe().status().code(), StatusCode::DATA_CORRUPT);
+    EXPECT_TRUE(results_of_two().empty());
 }
 
 // The first version has nothing to go back to: a refused G2 is `failed`,

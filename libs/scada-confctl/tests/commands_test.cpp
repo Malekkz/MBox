@@ -18,6 +18,7 @@
 #include "scada/confstore/store.h"
 
 #include <gtest/gtest.h>
+#include <signal.h>
 
 #include <chrono>
 #include <cstddef>
@@ -209,36 +210,60 @@ TEST_F(Commands, EveryCommandRecoversFirst) {
     EXPECT_FALSE(fs::exists(store() / "staging.tmp"));
 }
 
+// The tree an earlier command committed before it was killed.
+const confcommit::TreeFile LEFT_FILE{"system.yaml", "unit: {}\n"};
+
+// The value of `sys.proc.<p>.config_id` for that tree's `config_id`.
+std::uint64_t left_tag() {
+    return confcommit::config_id_tag(confcommit::config_id_of({LEFT_FILE}))
+        .value_or(0);
+}
+
+// A commit an earlier command made before it was killed: its apply stays
+// `started`, the lock free.
+void commit_left_started(const fs::path& store,
+                         const confcommit::StoreOwner& owner) {
+    const Result<confstore::Store> opened = confstore::Store::open(store);
+    ASSERT_TRUE(opened.ok());
+    const Result<confstore::StoreLock> held = confstore::StoreLock::acquire(
+        opened.value(), "killed", std::chrono::milliseconds(0));
+    ASSERT_TRUE(held.ok());
+    confcommit::CommitRequest request;
+    request.tree = {LEFT_FILE};
+    request.tag_set = "{}";
+    request.tag_set_names = "{}";
+    request.author = {0, "root"};
+    request.time_ms = test_support::NOW_MS;
+    request.comment = "left by a killed command";
+    request.config_id = confcommit::config_id_of(request.tree);
+    request.config_hash = std::string(confstore::DIGEST_TEXT_BYTES, 'f');
+    request.expanded_format = "1";
+    ASSERT_TRUE(
+        confcommit::commit(opened.value(), held.value(), request, owner).ok());
+}
+
+// The state `apply.json` records.
+confstore::ApplyState apply_state(const fs::path& store) {
+    const Result<confstore::Store> opened = confstore::Store::open(store);
+    EXPECT_TRUE(opened.ok());
+    if (!opened.ok()) {
+        return confstore::ApplyState::STARTED;
+    }
+    const Result<std::string> apply = confstore::read_file_at(
+        opened.value().descriptor(), "apply.json", confstore::MAX_APPLY_BYTES);
+    const Result<confstore::ApplyRecord> record =
+        apply.ok() ? confstore::read_apply_record(apply.value())
+                   : Result<confstore::ApplyRecord>(apply.status());
+    EXPECT_TRUE(record.ok());
+    return record.ok() ? record.value().state : confstore::ApplyState::STARTED;
+}
+
 // An apply an earlier command left `started` (its holder killed) is
 // observed again at the next command's start and recorded, before the
 // command's own work (13.4); the operator is told.
 TEST_F(Commands, AnEarlierApplyIsFinishedFirst) {
-    {
-        const Result<confstore::Store> opened = confstore::Store::open(store());
-        ASSERT_TRUE(opened.ok());
-        const Result<confstore::StoreLock> held = confstore::StoreLock::acquire(
-            opened.value(), "killed", std::chrono::milliseconds(0));
-        ASSERT_TRUE(held.ok());
-        confcommit::CommitRequest request;
-        request.tree = {{"system.yaml", "unit: {}\n"}};
-        request.tag_set = "{}";
-        request.tag_set_names = "{}";
-        request.author = {0, "root"};
-        request.time_ms = test_support::NOW_MS;
-        request.comment = "left by a killed command";
-        request.config_id = confcommit::config_id_of(request.tree);
-        request.config_hash = std::string(confstore::DIGEST_TEXT_BYTES, 'f');
-        request.expanded_format = "1";
-        ASSERT_TRUE(confcommit::commit(opened.value(), held.value(), request,
-                                       context().owner)
-                        .ok());
-    }
-    reports().report(
-        "tagd",
-        confcommit::config_id_tag(
-            confcommit::config_id_of({{"system.yaml", "unit: {}\n"}}))
-            .value_or(0),
-        confcommit::STATE_APPLIED);
+    commit_left_started(store(), context().owner);
+    reports().report("tagd", left_tag(), confcommit::STATE_APPLIED);
     std::ostringstream out;
     std::ostringstream err;
     EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
@@ -251,15 +276,53 @@ TEST_F(Commands, AnEarlierApplyIsFinishedFirst) {
                              "applied"),
               std::string::npos)
         << err.str();
+    EXPECT_EQ(apply_state(store()), confstore::ApplyState::APPLIED);
+}
+
+// An earlier apply still unreported after its 30 s is `incomplete`, and
+// the operator is told plainly what that means (the review of PR 258).
+TEST_F(Commands, AnIncompleteEarlierApplyIsToldPlainly) {
+    commit_left_started(store(), context().owner);
+    std::ostringstream out;
+    std::ostringstream err;
+    static_cast<void>(run_config(
+        ConfigRequest{
+            .command = ConfigCommand::VALIDATE, .source = {}, .json = false},
+        context(), out, err));
+    EXPECT_NE(err.str().find("active as version 1; the running services do "
+                             "not apply it now; it takes effect when "
+                             "scada-tagd next starts"),
+              std::string::npos)
+        << err.str();
+    EXPECT_EQ(apply_state(store()), confstore::ApplyState::INCOMPLETE);
+}
+
+// A Ctrl-C during that observation records `incomplete` at once and stops
+// the command, its locks released; SIGINT's disposition is restored after
+// (the review of PR 258, S1).
+TEST_F(Commands, AnInterruptRecordsIncompleteAndStops) {
+    commit_left_started(store(), context().owner);
+    observer_clock().on_wait([] { static_cast<void>(::raise(SIGINT)); });
+    std::ostringstream out;
+    std::ostringstream err;
+    EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
+                                       .source = {},
+                                       .json = false},
+                         context(), out, err),
+              EXIT_FAILED);
+    EXPECT_NE(err.str().find("interrupted"), std::string::npos) << err.str();
+    EXPECT_EQ(err.str().find("nothing is staged"), std::string::npos)
+        << err.str();
+    EXPECT_EQ(apply_state(store()), confstore::ApplyState::INCOMPLETE);
+    struct sigaction now {};
+    ASSERT_EQ(::sigaction(SIGINT, nullptr, &now), 0);
+    EXPECT_EQ(now.sa_handler, SIG_DFL);
+    // The store lock is free again.
     const Result<confstore::Store> opened = confstore::Store::open(store());
     ASSERT_TRUE(opened.ok());
-    const Result<std::string> apply = confstore::read_file_at(
-        opened.value().descriptor(), "apply.json", confstore::MAX_APPLY_BYTES);
-    ASSERT_TRUE(apply.ok());
-    const Result<confstore::ApplyRecord> record =
-        confstore::read_apply_record(apply.value());
-    ASSERT_TRUE(record.ok());
-    EXPECT_EQ(record.value().state, confstore::ApplyState::APPLIED);
+    EXPECT_TRUE(confstore::StoreLock::acquire(opened.value(), "next",
+                                              std::chrono::milliseconds(0))
+                    .ok());
 }
 
 // No source of reports given: refused, not skipped.

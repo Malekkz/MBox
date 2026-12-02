@@ -1315,6 +1315,13 @@ Result<std::string> tree_config_id(int tree, std::vector<TreeFileSeen>& files) {
 
 // The processes of a prepared commit: process names, each once, at most
 // as many as a record holds.
+// `scada-tagd` is always installed: a list of processes not installed
+// that names it would make every result one with no report (the review of
+// PR 258).
+bool names_tagd(const std::vector<std::string>& not_installed) {
+    return std::ranges::find(not_installed, "tagd") != not_installed.end();
+}
+
 bool valid_processes(const std::vector<std::string>& processes) {
     std::set<std::string> seen;
     return processes.size() <= confstore::MAX_RECORD_PROCESSES &&
@@ -1375,7 +1382,8 @@ Result<CommitRecords> check_before_rename(const Store& store, int versions,
                                           const PreparedCommit& request,
                                           const StoreOwner& owner,
                                           FileOps& ops) {
-    if (request.version == 0 || !valid_processes(request.processes)) {
+    if (request.version == 0 || !valid_processes(request.processes) ||
+        names_tagd(request.not_installed)) {
         return BAD_REQUEST;
     }
     const Result<std::optional<ApplyRecord>> apply = read_apply(store);
@@ -1634,7 +1642,7 @@ Result<CommitOutcome> commit(const Store& store,
                              const CommitRequest& request,
                              const StoreOwner& owner, FileOps& ops) {
     try {
-        if (!valid_request(request) ||
+        if (!valid_request(request) || names_tagd(request.not_installed) ||
             request.config_id != config_id_of(request.tree)) {
             return BAD_REQUEST;
         }

@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -89,10 +90,16 @@ public:
     std::int64_t steady_ms() override { return steady_; }
     void wait(std::chrono::milliseconds duration) override {
         steady_ += duration.count();
+        if (on_wait_) {
+            on_wait_();
+        }
     }
+    // Runs `action` at each wait.
+    void on_wait(std::function<void()> action) { on_wait_ = std::move(action); }
 
 private:
     std::int64_t steady_ = 0;
+    std::function<void()> on_wait_;
 };
 
 class ConfctlFixture : public ::testing::Test {
@@ -125,6 +132,9 @@ protected:
     }
 
     [[nodiscard]] FakeReports& reports() { return reports_; }
+    [[nodiscard]] FakeObserverClock& observer_clock() {
+        return observer_clock_;
+    }
 
     [[nodiscard]] fs::path store() const { return base_ / "store"; }
     [[nodiscard]] fs::path source() const { return base_ / "tree"; }

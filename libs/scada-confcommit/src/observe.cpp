@@ -42,6 +42,9 @@ constexpr Status NO_MEMORY{StatusCode::RESOURCE_EXHAUSTED,
 constexpr Status NOTHING_TO_OBSERVE{
     StatusCode::FAILED_PRECONDITION,
     "apply.json holds no started apply of the version active names"};
+constexpr Status TAGD_NOT_INSTALLED{
+    StatusCode::DATA_CORRUPT,
+    "apply.json names scada-tagd as not installed; no result is recorded"};
 constexpr Status BAD_PROCESSES{
     StatusCode::DATA_CORRUPT,
     "the processes of the version's tag set are not process names"};
@@ -136,7 +139,14 @@ public:
                 stopped_ = true;
                 break;
             }
-            read_all(config_tag);
+            // G5: for a restart, a report counts only from the new
+            // generation. The old one may already report the same
+            // `config_id` (a restart with the tree unchanged, as the
+            // automatic commit of a changed uid), and G2 has not run yet
+            // (the review of PR 258, B1).
+            const bool counts = kind == ApplyKind::RELOAD ||
+                                source_->generation_hash() == config_hash;
+            read_all(config_tag, counts);
             if (kind == ApplyKind::RESTART && g2_refused(config_hash)) {
                 break;
             }
@@ -151,16 +161,20 @@ public:
 
     // The result of 13.6 for what was seen (a refused G2 aside).
     [[nodiscard]] ApplyState result(ApplyKind kind) const {
-        if (stopped_) {
-            return ApplyState::INCOMPLETE;
-        }
+        // A refusal seen is final, a stop after it included (the review of
+        // PR 258, S1).
         const bool any_refused = std::ranges::any_of(
             waited_, [](const auto& entry) { return entry.second.refused; });
         if (any_refused) {
             return ApplyState::FAILED;
         }
-        if (!all_reported()) {
+        if (stopped_ || !all_reported()) {
             return ApplyState::INCOMPLETE;
+        }
+        // An apply observed again after its holder was gone makes no claim
+        // on the time it took (the review of PR 258).
+        if (!setup_->times_known) {
+            return ApplyState::APPLIED;
         }
         const std::chrono::milliseconds limit = kind == ApplyKind::RELOAD
                                                     ? setup_->reload_limit
@@ -180,7 +194,9 @@ public:
         for (const auto& [process, seen] : waited_) {
             ProcessReport report;
             report.process = process;
-            report.elapsed_ms = seen.elapsed_ms;
+            if (setup_->times_known) {
+                report.elapsed_ms = seen.elapsed_ms;
+            }
             if (seen.last_state.has_value() && *seen.last_state >= 0 &&
                 *seen.last_state <= STATE_WAITING) {
                 report.config_state =
@@ -206,7 +222,9 @@ private:
         return clock_->steady_ms() - start_;
     }
 
-    void read_all(std::uint64_t config_tag) {
+    // Reads the reports; with `counts` false (a restart before the new
+    // generation) only the last states and `scada-tagd`'s refusal are kept.
+    void read_all(std::uint64_t config_tag, bool counts) {
         for (auto& [process, seen] : waited_) {
             if (seen.elapsed_ms.has_value()) {
                 continue;
@@ -221,9 +239,15 @@ private:
                  reading.config_state != STATE_REFUSED)) {
                 continue;
             }
+            // Before the new generation, only `scada-tagd`'s refusal of G2
+            // counts: it keeps the old generation and reports there (13.5).
+            const bool refused = reading.config_state == STATE_REFUSED;
+            if (!counts && !(refused && process == "tagd")) {
+                continue;
+            }
             seen.elapsed_ms = static_cast<std::uint64_t>(
                 std::max<std::int64_t>(elapsed(), 0));
-            seen.refused = reading.config_state == STATE_REFUSED;
+            seen.refused = refused;
         }
     }
 
@@ -283,6 +307,11 @@ Result<std::vector<std::string>> waited_processes(ReportSource& source,
     }
     const std::set<std::string> skipped(record.not_installed.begin(),
                                         record.not_installed.end());
+    // `scada-tagd` is always installed: without it a result would come
+    // with no report at all.
+    if (skipped.contains("tagd")) {
+        return TAGD_NOT_INSTALLED;
+    }
     std::set<std::string> waited;
     for (const std::string& process : processes.value()) {
         if (!confstore::is_process_name(process)) {
@@ -373,6 +402,7 @@ Result<ObservedApply> observe_apply(const confstore::Store& store,
         observed.stopped = observation.stopped();
         observed.refusal_reason = observation.refusal_reason();
         observed.refusal_ignored = observation.refusal_ignored();
+        observed.previous = record.previous;
 
         record.reports = observed.reports;
         record.finished_ms = clock.now_ms();
@@ -417,8 +447,10 @@ Result<std::optional<ObservedApply>> finish_earlier_apply(
     if (!started.value().has_value()) {
         return std::optional<ObservedApply>();
     }
-    // Its holder is gone: the window starts now (13.5 power-cut table).
+    // Its holder is gone: the window starts now (13.5 power-cut table), and
+    // the time each process took is unknown.
     setup.start_steady_ms.reset();
+    setup.times_known = false;
     Result<ObservedApply> observed =
         observe_apply(store, lock, source, clock, setup, owner, ops);
     if (!observed.ok()) {

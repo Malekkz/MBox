@@ -121,7 +121,11 @@ std::optional<std::map<std::string, std::string, std::less<>>> members_of(
         if (!token.ok() || token.value() != json::Token::STRING) {
             return std::nullopt;
         }
-        members.emplace(std::move(key), std::string(reader.text()));
+        // A key given twice is no record, never one of the two kept.
+        if (!members.emplace(std::move(key), std::string(reader.text()))
+                 .second) {
+            return std::nullopt;
+        }
     }
     token = reader.next();
     if (!token.ok() || token.value() != json::Token::END) {

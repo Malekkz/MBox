@@ -149,6 +149,22 @@ TEST_F(RefusedTest, AStaleOrForeignRecordIsNotTaken) {
     expect_ignored();
 }
 
+// An unreadable or empty boot id is no boot: a record with an empty
+// `boot_id` beside an empty boot id file is not taken.
+TEST_F(RefusedTest, AnEmptyBootIdIsNoBoot) {
+    std::ofstream(dir() / "boot_id", std::ios::trunc) << "";
+    write(record_text(hash_of_active(), ""));
+    expect_ignored();
+    fs::remove(dir() / "boot_id");
+    expect_ignored();
+}
+
+// A key given twice is no record, whichever of the two would be kept.
+TEST_F(RefusedTest, AKeyGivenTwiceIsNoRecord) {
+    write(record_text(hash_of_active(), BOOT, R"(,"reason":"again")"));
+    expect_ignored();
+}
+
 // The form: exactly the six keys, each a string, within its bounds.
 TEST_F(RefusedTest, TheFormIsStrict) {
     const std::vector<std::string> texts = {

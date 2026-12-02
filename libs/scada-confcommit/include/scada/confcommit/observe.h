@@ -112,6 +112,11 @@ struct ObserveSetup {
     std::optional<std::int64_t> start_steady_ms;
     // The result is marked "after restart" (`--observe` after a boot).
     bool after_restart = false;
+    // False when the apply is observed again after its holder was gone
+    // (`finish_earlier_apply`): the times are recorded as unknown, and all
+    // reports present give `applied`, never a claim of being within the
+    // limit (the review of PR 258).
+    bool times_known = true;
     // Set by a SIGINT or SIGTERM handler: the observation ends at once and
     // records `incomplete` (the review of slice 102d, Q1).
     const std::atomic<bool>* stop = nullptr;
@@ -128,6 +133,8 @@ struct ObservedApply {
     // `config_state`. The processes not installed are not in it.
     std::vector<confstore::ProcessReport> reports;
     std::vector<std::string> not_installed;
+    // The version `active` named before this one; none for the first.
+    std::optional<VersionNumber> previous;
     // After a refused G2: the version `active` went back to.
     std::optional<VersionNumber> switched_back_to;
     // From the start of the window to the end of the observation.
@@ -145,10 +152,12 @@ struct ObservedApply {
 //  - the processes of the version's tag set but those not installed
 //    report the new `config_id` (`config_id_tag`) with state 1 or 2; a
 //    state next to another `config_id` is an earlier apply's and is
-//    ignored;
+//    ignored; for a restart a report counts only while the generation now
+//    current has the new `config_hash` (G5), so the old generation, which
+//    may report the same `config_id`, is never taken for the new one;
 //  - all with state 1, every one within the limit: `applied`, else `late`;
-//    any with state 2: `failed`; one missing at the end of the window, or
-//    a stop: `incomplete`;
+//    any with state 2: `failed`, also when a stop follows; one missing at
+//    the end of the window, or a stop: `incomplete`;
 //  - for a restart, `scada-tagd` reporting state 2 with the new
 //    `config_id`, or no generation and a refusal record of this boot for
 //    the tag set of `active` (`read_tagd_refusal`, the generation looked
@@ -156,7 +165,8 @@ struct ObservedApply {
 //    version (`switch_back`) and the result is `failed`. With no previous
 //    version the result is `failed` and nothing moves.
 // FAILED_PRECONDITION when `apply.json` holds no `started` apply that
-// `active` names (`recover` finishes the others).
+// `active` names (`recover` finishes the others); DATA_CORRUPT when it
+// names `scada-tagd` as not installed.
 [[nodiscard]] Result<ObservedApply> observe_apply(
     const confstore::Store& store, const confstore::StoreLock& lock,
     ReportSource& source, ObserverClock& clock, const ObserveSetup& setup,

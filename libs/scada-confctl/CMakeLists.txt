@@ -8,6 +8,7 @@ scada_add_library(scada-confctl
     src/commands.cpp
     src/context.cpp
     src/flows.cpp
+    src/interrupt.cpp
     src/locks.cpp
   DEPENDS scada::conf scada::confcommit scada::confcommit-tag scada::confchild
     scada::confstore)

@@ -433,6 +433,21 @@ TEST_F(PreparedTest, TheTreeIsDigestedInByteOrder) {
     EXPECT_TRUE(outcome.ok()) << outcome.status().message();
 }
 
+// `scada-tagd` is always installed: a commit naming it not installed is
+// refused before anything moves, from strings and prepared alike.
+TEST_F(PreparedTest, TagdIsNeverNotInstalled) {
+    CommitRequest request = sample_request();
+    request.not_installed = {"hist", "tagd"};
+    EXPECT_EQ(commit(store(), lock(), request, owner()).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+    write_prepared(versions(), 2, 1, request);
+    PreparedCommit prepared = prepared_of(2, request);
+    EXPECT_EQ(
+        commit_prepared(store(), lock(), prepared, owner()).status().code(),
+        StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(store().active_number().value(), 1U);
+}
+
 // A request outside its form names a number that may not be the caller's
 // `<n>.tmp`: refused, and nothing is removed.
 TEST_F(PreparedTest, ARequestOutsideItsFormRemovesNothing) {

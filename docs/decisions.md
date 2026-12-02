@@ -4832,10 +4832,11 @@ Decision (d2b):
 - **`observe_apply`** in libscada-confcommit (D-190's observer of the apply) runs with the store lock held, for the apply `apply.json` names `started` for the version `active` names.
   - It waits for the processes of the version's tag set, but those not installed (13.6; the list is the build's, stored in `apply.json` at commit).
   - It reads `sys.proc.<process>.config_id` and `config_state` through a `ReportSource` every 100 ms for 30 s from the start of the window: the rename of `active` for the command that commits, now for an earlier record (13.5).
-  - A state counts only with the new `config_id`, whose tag value is its first 64 bits, the first 16 hexadecimal digits read most significant first (12.5). A stale state 2 is never this apply's.
+  - A state counts only with the new `config_id`, whose tag value is its first 64 bits, the first 16 hexadecimal digits read most significant first (12.5). A stale state 2 is never this apply's. States 0 and 3 are no report.
+  - **For a restart, a report counts only while the generation now current has the new `config_hash` (G5;** the review of PR 258, B1). A restart that keeps the `config_id` (the automatic commit of a changed uid, whose tree is unchanged) would otherwise find the old generation already reporting that id with state 1 and record `applied` before G2 ran. Before the new generation only `scada-tagd`'s state 2 with the new id counts, as the refusal of G2: it keeps the old generation and reports there.
 - **The result** (13.6):
   - all with state 1, each within the limit: `applied`, else `late`. The limit is 2 s for a reload (reference 15.2) and `data_plane.generation_change_limit` for a restart, 5 s by default; d2c passes the tree's value;
-  - any with state 2: `failed`;
+  - any with state 2: `failed`, also when a stop follows it (a refusal seen is final);
   - one missing at the end: `incomplete`, each process named with its last `config_state`.
 
   The history's result entry is written first, once per version, with the last good version, then `apply.json`. A cut between them leaves an unfinished record that the next command finishes (D-196). The per-process times are kept.
@@ -4848,14 +4849,18 @@ Decision (d2b):
   - and no generation still after the record was read.
 
   Otherwise it is no record, and why goes to the log. `switch_back` writes `apply.json` `reverting` with `revert_to` the previous version, switches `active`, then records `failed` with `switched_back_to`. A cut at any point is finished by `recover`; before `reverting` reaches the disk the apply is still `started`, which the next command observes again. A first version has nothing to go back to: `failed`, and nothing moves. A reload is never switched back.
-- **A stop** (SIGINT or SIGTERM in d2c, through an atomic flag) ends the observation at once with `incomplete` and the time taken (the review of slice 102d, Q1).
-- **`finish_earlier_apply`** observes again, from now, an apply an earlier command left `started` (13.4). Every config command runs it after `recover`, before its own work, and tells the operator.
+- **A stop** ends the observation at once with `incomplete` and the time taken (the review of slice 102d, Q1). `confctl::InterruptGuard` installs handlers for SIGINT and SIGTERM, without SA_RESTART, that set one process-wide atomic flag (a signal's disposition is a resource of the whole process), and restores the previous dispositions when it goes. Every config command holds one for the wait of `finish_earlier_apply`; d2c holds one for its own observation. After a stop the command records `incomplete`, releases its locks and exits 1 ("interrupted").
+- **`finish_earlier_apply`** observes again, from now, an apply an earlier command left `started` (13.4). Every config command runs it after `recover`, before its own work, and tells the operator. Its holder is gone, so the time each process took is unknown: the reports carry no times, and all reports present give `applied`, never a claim of being within the limit (the review of PR 258); with no timing claim, no limit is used, the tree's `generation_change_limit` included.
+- **What the operator is told.** Wherever `incomplete` is recorded, `finish_earlier` included, the command prints: "active as version n; the running services do not apply it now; it takes effect when scada-tagd next starts" (the review of slice 102d, Q1). When the first version itself was refused by `scada-tagd`, it says plainly that there is no data plane until a fixed tree is committed.
+- **`scada-tagd` is always installed.** A not-installed list naming it is refused: by `commit` and `commit_prepared` (INVALID_ARGUMENT), and by the observer for an `apply.json` that holds one (DATA_CORRUPT, no result recorded), since every result would then come with no report.
+- **`read_tagd_refusal`** refuses a key given twice (as no record), and an empty boot id, unreadable or not, never matches.
 - **`libscada-confcommit-tag`** holds only the wrapper over `scada_tag_observe` (`TagReportSource`):
   - a value counts only if it reads, with the tag's type, and not BAD (a dead owner's last value is no report);
   - a generation change is followed by observing again;
   - the processes come from the version's `tag-set.json` through the tag library's parser.
 
   `scada-tagd` and libscada-driver never link it (`scada_forbid_link`), as for libscada-confctl and libscada-confcommit.
+- **A manual commit of the active tree** (the lead's ruling, 2026-12-02; d2c implements it): a `scadactl config commit` whose staged tree has the active version's `config_id` is refused before anything moves, "nothing to commit: the staged tree is the active one" (exit 1, `<n>.tmp` removed). The contract asks for a new version with an unchanged tree only for the automatic commit of a changed uid (13.2), which is always a restart with a new `config_hash` and is covered by the G5 rule above.
 - **The help text's lock times** (`lock_times()`) add the earlier record's observation, 30 s. `validate` holds the host lock for up to 640 + 60 = 700 s and the store lock for up to 30 + 700 = 730 s. d2c adds the commit's own times.
 
 Reason: the observer reads through an interface so that the unit tests run 30 s of observation in no real time and with every combination of reports, and so that libscada-confcommit needs no tag library. Writing the history's result before `apply.json` keeps one order for every result, the observer's and recovery's, so one recovery rule covers both. A refusal record that fails any check is ignored, never acted on, because a switch back moves `active`.
@@ -4867,5 +4872,6 @@ Consequences (d2b):
   - `RefusedTest.*`: the file's owner, mode, size, link, FIFO, boot, hash and form;
   - `TagReportsTest.*` against a real generation: the header's hash, no generation, reports as written, a dead owner, the processes of a version's tag set;
   - `Commands.AnEarlierApplyIsFinishedFirst` and `Commands.ACommandNeedsASourceOfReports`.
-- Mutants, each caught: the `config_id` pairing, the limit, the not-installed skip, the G2 switch back, the stop, and both generation checks around the refusal record.
+  - after the review of PR 258: `ObserveTest.OnlyTheOldGenerationIsNotApplied` (the probe) and `TheNewGenerationsReportsCount`, `ARefusalBeforeAStopIsFailed`, `LoadingIsNoReport`, `WaitingIsNoReport`, `TheHistoryIsWrittenBeforeApplyJson`, `TagdNotInstalledIsRefused`; `RefusedTest.AnEmptyBootIdIsNoBoot`, `AKeyGivenTwiceIsNoRecord`; `PreparedTest.TagdIsNeverNotInstalled`; `Commands.AnIncompleteEarlierApplyIsToldPlainly` and `AnInterruptRecordsIncompleteAndStops` (a real SIGINT during the wait; the lock is free and SIGINT's disposition restored after).
+- Mutants, each caught: the `config_id` pairing, the limit, the not-installed skip, the G2 switch back, the stop, both generation checks around the refusal record; after the review of PR 258, the G5 gate, the order of a refusal and a stop, the unknown times, states 0 and 3 counted, the history after `apply.json`, an empty boot id accepted, `scada-tagd` not installed accepted, and the stop flag not passed.
 - d2c adds its part below.
