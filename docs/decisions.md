@@ -5033,9 +5033,9 @@ Consequences:
 
     | | x86-64 (local) | ARM64 (CI) |
     |---|---|---|
-    | RETIRING to `config_state` 1 | 3,028 ms (2,839 ms in an earlier run) | ARM64_MS |
-    | VmPeak after the start | 761.1 MiB | ARM64_START |
-    | VmPeak after the change | 761.1 MiB | ARM64_CHANGE |
-    | VmHWM after the change | 540.1 MiB | ARM64_HWM |
-    | In-process start child, VmPeak with engines | 572.9 MiB | ARM64_CHILD |
+    | RETIRING to `config_state` 1 | 2,730 ms (2,839 and 3,028 ms in earlier runs) | 2,600 ms |
+    | VmPeak after the start | 761.1 MiB | 776.5 MiB |
+    | VmPeak after the change | 761.1 MiB | 776.5 MiB |
+    | VmHWM after the change | 540.1 MiB | 539.2 MiB |
+    | In-process start child, VmPeak with engines | 572.9 MiB | 572.0 MiB |
 - #84 stays open: keeping connections (#263) and the safe write past the limit (#264) remain.
