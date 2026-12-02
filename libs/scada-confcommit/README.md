@@ -12,8 +12,9 @@ service (`scada-conf --recover`). Decision D-196.
     `versions/<n>.tmp` (the validation child's files, the tree and
     `meta.json`; D-210): it checks that `<n>.tmp` holds exactly what a commit
     writes, each entry the store owner's, unlinked elsewhere and never a
-    link; gives each entry 13.2's owner and mode without writing its bytes
-    again; then renames it, writes its `started` history entry before the
+    link, gives each entry 13.2's owner and mode as it goes without writing
+    its bytes again, checks that the tree's `config_id` is `meta.json`'s and
+    that there is a comment; then renames it, writes its `started` history entry before the
     link moves, and switches `active`. It runs no recovery: the caller
     recovers before it makes `<n>.tmp`;
   - `commit` writes a version from bytes in memory into `<n>.tmp`, then
@@ -22,7 +23,8 @@ service (`scada-conf --recover`). Decision D-196.
   - `append_history` and `has_result` keep the history;
   - `write_apply` and `switch_active` are the two atomic writes of step 3;
   - `apply_retention` and `remove_version` remove old versions by way of
-    `<n>.del`;
+    `<n>.del`; a removal is bounded by its entries (1,000,000), not their
+    depth, so recovery always clears a `.tmp` or `.del`;
   - `recover` finishes what a power cut, a kill or a failed command left,
     from `versions/` and from the history, and, after a boot, empties `check/`
     of what stage 7's checks left when their process died; `commit` runs it

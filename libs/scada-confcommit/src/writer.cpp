@@ -3,8 +3,10 @@
 
 #include "scada/confcommit/writer.h"
 
+#include "scada/common/config_id_stream.h"
 #include "scada/common/fd.h"
 #include "scada/common/result.h"
+#include "scada/common/sha256.h"
 #include "scada/common/status.h"
 #include "scada/confcommit/file_ops.h"
 #include "scada/confstore/layout.h"
@@ -16,6 +18,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -27,6 +30,7 @@
 #include <optional>
 #include <ranges>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -934,16 +938,47 @@ constexpr Status BAD_PREPARED{
     "versions/<n>.tmp is not what a commit writes; it was removed"};
 constexpr Status NOT_NEXT{StatusCode::INVALID_ARGUMENT,
                           "a prepared version is not the next version"};
+constexpr Status NOT_VALIDATED{
+    StatusCode::DATA_CORRUPT,
+    "the tree in versions/<n>.tmp is not the tree validated (its config_id "
+    "differs from meta.json's); it was removed"};
+constexpr Status NO_COMMENT{
+    StatusCode::FAILED_PRECONDITION,
+    "a commit needs a comment (configuration schemas 12.4 step 4)"};
+
+// A digest as lower-case hexadecimal digits, two per byte.
+std::string hex_digest(const Sha256Digest& digest) {
+    constexpr std::string_view DIGITS = "0123456789abcdef";
+    constexpr unsigned NIBBLE = 4;
+    constexpr unsigned LOW = 0x0F;
+    std::string text;
+    text.reserve(digest.size() * 2);
+    for (const std::uint8_t byte : digest) {
+        text.push_back(DIGITS[byte >> NIBBLE]);
+        text.push_back(DIGITS[byte & LOW]);
+    }
+    return text;
+}
+
+// A file of `tree/` as the check found it, for the digest after.
+struct TreeFileSeen {
+    std::string path;
+    std::uint64_t size = 0;
+    dev_t device = 0;
+    ino_t inode = 0;
+};
 
 // What the check of a prepared `<n>.tmp` found (the review of slice 102d,
-// B3), held open so that what is given its owner and mode is what was
-// checked.
-struct CheckedVersion {
-    std::vector<Fd> files;
-    // Each directory after its parent: the reverse order is deepest first.
-    std::vector<Fd> directories;
-    std::size_t tree_files = 0;
+// B3). Each entry is given its owner and mode, synced and closed as soon as
+// it is checked, so that only the directories on the way down are open at
+// a time: a tree of 20,000 files needs no more descriptors than its depth
+// (the review of PR 257).
+struct PreparedCheck {
+    const StoreOwner& owner;
+    FileOps& ops;
+    std::vector<TreeFileSeen> tree_files;
     std::uint64_t tree_bytes = 0;
+    std::string meta_text;
 };
 
 // Opens the entry `name` of `dir` without following a link: a directory,
@@ -951,11 +986,11 @@ struct CheckedVersion {
 // it is opened, so that nothing else (a FIFO, a device) is ever opened,
 // and again through the descriptor, which must be the entry looked at.
 Result<Fd> open_checked(int dir, const std::string& name, bool directory,
-                        uid_t uid, std::uint64_t& size) {
-    const auto expected = [directory, uid](const struct stat& info) {
-        return info.st_uid == uid &&
-               (directory ? S_ISDIR(info.st_mode)
-                          : S_ISREG(info.st_mode) && info.st_nlink == 1);
+                        uid_t uid, struct stat& info) {
+    const auto expected = [directory, uid](const struct stat& seen) {
+        return seen.st_uid == uid &&
+               (directory ? S_ISDIR(seen.st_mode)
+                          : S_ISREG(seen.st_mode) && seen.st_nlink == 1);
     };
     struct stat named {};
     if (::fstatat(dir, name.c_str(), &named, AT_SYMLINK_NOFOLLOW) != 0) {
@@ -970,7 +1005,6 @@ Result<Fd> open_checked(int dir, const std::string& name, bool directory,
                       O_CLOEXEC | (directory ? O_DIRECTORY : 0);
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
     Fd opened(::openat(dir, name.c_str(), flags));
-    struct stat info {};
     if (!opened.valid() || ::fstat(opened.get(), &info) != 0) {
         return errno == ENOENT || errno == ELOOP || errno == ENOTDIR
                    ? BAD_PREPARED
@@ -981,8 +1015,25 @@ Result<Fd> open_checked(int dir, const std::string& name, bool directory,
         info.st_ino != named.st_ino) {
         return BAD_PREPARED;
     }
-    size = static_cast<std::uint64_t>(info.st_size);
     return opened;
+}
+
+// Gives `entry` 13.2's owner and `mode` and syncs it. Nothing is written.
+Status settle(const PreparedCheck& check, const Fd& entry, mode_t mode) {
+    if (const int error =
+            check.ops.set_owner(entry.get(), check.owner.uid, check.owner.gid);
+        error != 0) {
+        return detail::status_of(error,
+                                 "a prepared entry cannot be given its owner");
+    }
+    if (const int error = check.ops.set_mode(entry.get(), mode); error != 0) {
+        return detail::status_of(error,
+                                 "a prepared entry cannot be given its mode");
+    }
+    if (const int error = check.ops.sync(entry.get()); error != 0) {
+        return detail::status_of(error, "a prepared entry cannot be synced");
+    }
+    return {};
 }
 
 // The names of `dir`, which must be exactly `wanted` (sorted).
@@ -997,11 +1048,56 @@ Status expect_names(int dir, const std::vector<std::string>& wanted) {
     return names.value() == wanted ? Status() : BAD_PREPARED;
 }
 
+// Reads all of the opened `file`, at most `limit` bytes, from its start.
+Result<std::string> read_opened(int file, std::uint64_t size,
+                                std::size_t limit) {
+    if (size > limit) {
+        return BAD_PREPARED;
+    }
+    std::string text(static_cast<std::size_t>(size), '\0');
+    std::size_t done = 0;
+    while (done < text.size()) {
+        const std::span<char> rest = std::span<char>(text).subspan(done);
+        const ssize_t got =
+            ::pread(file, rest.data(), rest.size(), static_cast<off_t>(done));
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        if (got <= 0) {
+            return BAD_PREPARED;
+        }
+        done += static_cast<std::size_t>(got);
+    }
+    return text;
+}
+
+// Checks, settles and closes the file `name` of `dir`; `meta` reads it too.
+Status check_file(int dir, const std::string& name, PreparedCheck& check,
+                  bool meta = false) {
+    struct stat info {};
+    Result<Fd> file = open_checked(dir, name, false, check.owner.uid, info);
+    if (!file.ok()) {
+        return file.status();
+    }
+    if (meta) {
+        Result<std::string> text = read_opened(
+            file.value().get(), static_cast<std::uint64_t>(info.st_size),
+            confstore::MAX_META_BYTES);
+        if (!text.ok()) {
+            return text.status();
+        }
+        check.meta_text = std::move(text).value();
+    }
+    return settle(check, file.value(), FILE_MODE);
+}
+
 // Checks the level of `tree/` open as `dir`, `level` names below it, whose
-// path is `prefix` (empty at the top).
+// path is `prefix` (empty at the top): each file checked, settled and
+// closed; each directory checked, its contents, then settled and closed,
+// so that a directory is synced after what it holds.
 // NOLINTNEXTLINE(misc-no-recursion): bounded by MAX_TREE_DEPTH, checked first
 Status check_tree_level(int dir, const std::string& prefix, std::size_t level,
-                        uid_t uid, CheckedVersion& checked) {
+                        PreparedCheck& check) {
     if (level >= MAX_TREE_DEPTH) {
         return BAD_PREPARED;
     }
@@ -1021,56 +1117,57 @@ Status check_tree_level(int dir, const std::string& prefix, std::size_t level,
         if (!detail::is_tree_name(name) || path.size() > MAX_TREE_PATH_BYTES) {
             return BAD_PREPARED;
         }
-        struct stat info {};
-        if (::fstatat(dir, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) != 0) {
+        struct stat named {};
+        if (::fstatat(dir, name.c_str(), &named, AT_SYMLINK_NOFOLLOW) != 0) {
             return detail::status_of(errno, "a prepared entry cannot be read");
         }
-        const bool directory = S_ISDIR(info.st_mode);
+        const bool directory = S_ISDIR(named.st_mode);
         // A file may be the last of MAX_TREE_DEPTH names; a directory
         // holds at least one more.
         if (directory && level + 1 >= MAX_TREE_DEPTH) {
             return BAD_PREPARED;
         }
-        std::uint64_t size = 0;
-        Result<Fd> opened = open_checked(dir, name, directory, uid, size);
+        struct stat info {};
+        Result<Fd> opened =
+            open_checked(dir, name, directory, check.owner.uid, info);
         if (!opened.ok()) {
             return opened.status();
         }
         if (directory) {
-            const int inner = opened.value().get();
-            checked.directories.push_back(std::move(opened).value());
+            if (const Status status = check_tree_level(opened.value().get(),
+                                                       path, level + 1, check);
+                !status.ok()) {
+                return status;
+            }
             if (const Status status =
-                    check_tree_level(inner, path, level + 1, uid, checked);
+                    settle(check, opened.value(), DIRECTORY_MODE);
                 !status.ok()) {
                 return status;
             }
             continue;
         }
-        checked.tree_bytes += size;
-        if (++checked.tree_files > MAX_TREE_FILES ||
-            checked.tree_bytes > MAX_TREE_BYTES) {
+        check.tree_bytes += static_cast<std::uint64_t>(info.st_size);
+        check.tree_files.push_back(
+            {.path = std::move(path),
+             .size = static_cast<std::uint64_t>(info.st_size),
+             .device = info.st_dev,
+             .inode = info.st_ino});
+        if (check.tree_files.size() > MAX_TREE_FILES ||
+            check.tree_bytes > MAX_TREE_BYTES) {
             return BAD_PREPARED;
         }
-        checked.files.push_back(std::move(opened).value());
+        if (const Status status = settle(check, opened.value(), FILE_MODE);
+            !status.ok()) {
+            return status;
+        }
     }
-    return {};
-}
-
-// Opens the file `name` of `dir` as checked, into `checked`.
-Status check_file(int dir, const std::string& name, uid_t uid,
-                  CheckedVersion& checked) {
-    std::uint64_t size = 0;
-    Result<Fd> file = open_checked(dir, name, false, uid, size);
-    if (!file.ok()) {
-        return file.status();
-    }
-    checked.files.push_back(std::move(file).value());
     return {};
 }
 
 // B3: `<n>.tmp`, open as `version`, holds exactly what a commit writes.
-Status check_prepared(int version, const PreparedCommit& request, uid_t uid,
-                      CheckedVersion& checked) {
+// Everything but `<n>.tmp` itself is settled on the way.
+Status check_prepared(int version, const PreparedCommit& request,
+                      PreparedCheck& check) {
     std::vector<std::string> top{std::string(confstore::META_FILE),
                                  std::string(confstore::TAG_SET_FILE),
                                  std::string(confstore::TAG_SET_NAMES_FILE),
@@ -1082,91 +1179,131 @@ Status check_prepared(int version, const PreparedCommit& request, uid_t uid,
     if (const Status status = expect_names(version, top); !status.ok()) {
         return status;
     }
+    if (const Status status = check_file(
+            version, std::string(confstore::META_FILE), check, /*meta=*/true);
+        !status.ok()) {
+        return status;
+    }
     for (const std::string_view name :
-         {confstore::META_FILE, confstore::TAG_SET_FILE,
-          confstore::TAG_SET_NAMES_FILE}) {
-        if (const Status status =
-                check_file(version, std::string(name), uid, checked);
+         {confstore::TAG_SET_FILE, confstore::TAG_SET_NAMES_FILE}) {
+        if (const Status status = check_file(version, std::string(name), check);
             !status.ok()) {
             return status;
         }
     }
-    std::uint64_t size = 0;
+    struct stat info {};
     Result<Fd> tree = open_checked(version, std::string(confstore::TREE_DIR),
-                                   true, uid, size);
+                                   true, check.owner.uid, info);
     if (!tree.ok()) {
         return tree.status();
     }
-    const int tree_dir = tree.value().get();
-    checked.directories.push_back(std::move(tree).value());
-    if (const Status status = check_tree_level(tree_dir, {}, 0, uid, checked);
+    if (const Status status =
+            check_tree_level(tree.value().get(), {}, 0, check);
         !status.ok()) {
         return status;
     }
-    if (checked.tree_files == 0) {
+    if (check.tree_files.empty()) {
         return BAD_PREPARED;
+    }
+    if (const Status status = settle(check, tree.value(), DIRECTORY_MODE);
+        !status.ok()) {
+        return status;
     }
     if (request.processes.empty()) {
         return {};
     }
-    Result<Fd> expanded = open_checked(
-        version, std::string(confstore::EXPANDED_DIR), true, uid, size);
+    Result<Fd> expanded =
+        open_checked(version, std::string(confstore::EXPANDED_DIR), true,
+                     check.owner.uid, info);
     if (!expanded.ok()) {
         return expanded.status();
     }
-    const int expanded_dir = expanded.value().get();
-    checked.directories.push_back(std::move(expanded).value());
     std::vector<std::string> files;
     files.reserve(request.processes.size());
     for (const std::string& process : request.processes) {
         files.push_back(process + ".json");
     }
     std::sort(files.begin(), files.end());
-    if (const Status status = expect_names(expanded_dir, files); !status.ok()) {
+    if (const Status status = expect_names(expanded.value().get(), files);
+        !status.ok()) {
         return status;
     }
     for (const std::string& file : files) {
-        if (const Status status = check_file(expanded_dir, file, uid, checked);
+        if (const Status status =
+                check_file(expanded.value().get(), file, check);
             !status.ok()) {
             return status;
         }
     }
-    return {};
+    return settle(check, expanded.value(), DIRECTORY_MODE);
 }
 
-// Gives what was checked 13.2's owner and modes and syncs it: the files,
-// then the directories, deepest first. Nothing streamed is written again.
-Status settle_prepared(FileOps& ops, const CheckedVersion& checked,
-                       const StoreOwner& owner) {
-    const auto settle = [&ops, &owner](const Fd& entry, mode_t mode) {
-        if (const int error = ops.set_owner(entry.get(), owner.uid, owner.gid);
-            error != 0) {
-            return detail::status_of(error,
-                                     "a prepared entry cannot be given its "
-                                     "owner");
+// Opens the file at `path` below `tree` one name at a time, never following
+// a link; it must still be the file the check saw.
+Result<Fd> open_seen(int tree, const TreeFileSeen& seen) {
+    std::vector<std::string> parts;
+    if (!detail::split_tree_path(seen.path, parts)) {
+        return BAD_PREPARED;
+    }
+    Fd parent;
+    int dir = tree;
+    for (std::size_t i = 0; i + 1 < parts.size(); ++i) {
+        constexpr int FLAGS = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
+        Fd next(::openat(dir, parts[i].c_str(), FLAGS));
+        if (!next.valid()) {
+            return BAD_PREPARED;
         }
-        if (const int error = ops.set_mode(entry.get(), mode); error != 0) {
-            return detail::status_of(error,
-                                     "a prepared entry cannot be given its "
-                                     "mode");
+        parent = std::move(next);
+        dir = parent.get();
+    }
+    constexpr int FLAGS =
+        O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
+    Fd file(::openat(dir, parts.back().c_str(), FLAGS));
+    struct stat info {};
+    if (!file.valid() || ::fstat(file.get(), &info) != 0 ||
+        !S_ISREG(info.st_mode) || info.st_dev != seen.device ||
+        info.st_ino != seen.inode ||
+        static_cast<std::uint64_t>(info.st_size) != seen.size) {
+        return BAD_PREPARED;
+    }
+    return file;
+}
+
+// The `config_id` of the files below `tree`, as the check saw them, read
+// again in byte order of their paths through the same streaming digest as
+// root's (12.8): the committed bytes must be the validated ones.
+Result<std::string> tree_config_id(int tree, std::vector<TreeFileSeen>& files) {
+    std::sort(files.begin(), files.end(),
+              [](const TreeFileSeen& left, const TreeFileSeen& right) {
+                  return left.path < right.path;
+              });
+    ConfigIdStream stream;
+    constexpr std::size_t CHUNK = std::size_t{64} << 10U;
+    std::vector<char> buffer(CHUNK);
+    for (const TreeFileSeen& seen : files) {
+        const Result<Fd> file = open_seen(tree, seen);
+        if (!file.ok()) {
+            return file.status();
         }
-        if (const int error = ops.sync(entry.get()); error != 0) {
-            return detail::status_of(error,
-                                     "a prepared entry cannot be synced");
-        }
-        return Status();
-    };
-    for (const Fd& file : checked.files) {
-        if (const Status status = settle(file, FILE_MODE); !status.ok()) {
-            return status;
+        stream.begin_file(seen.path, seen.size);
+        std::uint64_t left = seen.size;
+        while (left > 0) {
+            const ssize_t got = ::read(file.value().get(), buffer.data(),
+                                       std::min<std::uint64_t>(left, CHUNK));
+            if (got < 0 && errno == EINTR) {
+                continue;
+            }
+            if (got <= 0) {
+                return BAD_PREPARED;
+            }
+            stream.update(
+                std::string_view(buffer.data(), static_cast<std::size_t>(got)));
+            left -= static_cast<std::uint64_t>(got);
         }
     }
-    for (const Fd& dir : std::views::reverse(checked.directories)) {
-        if (const Status status = settle(dir, DIRECTORY_MODE); !status.ok()) {
-            return status;
-        }
-    }
-    return {};
+    return hex_digest(stream.finish());
 }
 
 // The processes of a prepared commit: process names, each once, at most
@@ -1266,38 +1403,50 @@ Result<CommitRecords> check_before_rename(const Store& store, int versions,
                   &info, AT_SYMLINK_NOFOLLOW) == 0) {
         return NOT_NEXT;
     }
-    std::uint64_t size = 0;
     Result<Fd> version =
         open_checked(versions, confstore::temporary_name(request.version), true,
-                     owner.uid, size);
+                     owner.uid, info);
     if (!version.ok()) {
         return version.status();
     }
-    CheckedVersion checked;
+    PreparedCheck check{.owner = owner,
+                        .ops = ops,
+                        .tree_files = {},
+                        .tree_bytes = 0,
+                        .meta_text = {}};
     if (const Status status =
-            check_prepared(version.value().get(), request, owner.uid, checked);
+            check_prepared(version.value().get(), request, check);
         !status.ok()) {
         return status;
     }
-    const Result<std::string> meta_text = confstore::read_file_at(
-        version.value().get(), std::string(confstore::META_FILE),
-        confstore::MAX_META_BYTES);
-    if (!meta_text.ok()) {
-        return BAD_PREPARED;
-    }
-    const Result<confstore::Meta> meta =
-        confstore::read_meta(meta_text.value());
+    const Result<confstore::Meta> meta = confstore::read_meta(check.meta_text);
     if (!meta.ok() || meta.value().version != request.version ||
         meta.value().parent != active.value()) {
         return BAD_PREPARED;
+    }
+    if (meta.value().comment.empty()) {
+        return NO_COMMENT;
+    }
+    Result<Fd> tree =
+        open_checked(version.value().get(), std::string(confstore::TREE_DIR),
+                     true, owner.uid, info);
+    if (!tree.ok()) {
+        return tree.status();
+    }
+    const Result<std::string> config_id =
+        tree_config_id(tree.value().get(), check.tree_files);
+    if (!config_id.ok()) {
+        return config_id.status();
+    }
+    if (config_id.value() != meta.value().config_id) {
+        return NOT_VALIDATED;
     }
     Result<CommitRecords> records = commit_records(meta.value(), request);
     if (!records.ok()) {
         return records.status();
     }
-    checked.directories.insert(checked.directories.begin(),
-                               std::move(version).value());
-    if (const Status status = settle_prepared(ops, checked, owner);
+    // `<n>.tmp` last, once all it holds is synced.
+    if (const Status status = settle(check, version.value(), DIRECTORY_MODE);
         !status.ok()) {
         return status;
     }
@@ -1305,6 +1454,24 @@ Result<CommitRecords> check_before_rename(const Store& store, int versions,
 }
 
 }  // namespace
+
+std::string config_id_of(const std::vector<TreeFile>& tree) {
+    std::vector<const TreeFile*> files;
+    files.reserve(tree.size());
+    for (const TreeFile& file : tree) {
+        files.push_back(&file);
+    }
+    std::sort(files.begin(), files.end(),
+              [](const TreeFile* left, const TreeFile* right) {
+                  return left->path < right->path;
+              });
+    ConfigIdStream stream;
+    for (const TreeFile* file : files) {
+        stream.begin_file(file->path, file->bytes.size());
+        stream.update(file->bytes);
+    }
+    return hex_digest(stream.finish());
+}
 
 Result<VersionNumber> next_version_number(const Store& store) {
     try {
@@ -1460,8 +1627,12 @@ Result<CommitOutcome> commit(const Store& store,
                              const CommitRequest& request,
                              const StoreOwner& owner, FileOps& ops) {
     try {
-        if (!valid_request(request)) {
+        if (!valid_request(request) ||
+            request.config_id != config_id_of(request.tree)) {
             return BAD_REQUEST;
+        }
+        if (request.comment.empty()) {
+            return NO_COMMENT;
         }
         // What an earlier command left is finished first, so that one
         // failed commit does not block every later one until a boot.

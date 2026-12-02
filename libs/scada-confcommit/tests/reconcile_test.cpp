@@ -344,18 +344,28 @@ TEST_F(ReconcileTest, ATreeDeeperThanItsBoundIsRefused) {
     EXPECT_EQ(read_tree(store(), 1).status().code(), StatusCode::DATA_CORRUPT);
 }
 
-TEST_F(ReconcileTest, RemovalStopsBelowTheDeepestVersionPath) {
+// Removal is bounded by its entries, not their depth (the review of PR 257):
+// a `.del` or `.tmp` any writer left is always removed, holding two
+// descriptors at a time, and a link in it is removed, never followed.
+TEST_F(ReconcileTest, RemovalTakesAnyDepth) {
     commit_ok(sample_request());
     mark_applied(1);
-    const fs::path deepest = versions() / "2.del" / "tree" / "a" / "b";
-    fs::create_directories(deepest);
-    std::ofstream(deepest / "file.yaml") << "x\n";
-    ASSERT_TRUE(run().ok());
-    EXPECT_FALSE(fs::exists(versions() / "2.del"));
-    const fs::path deeper = versions() / "3.del" / "tree" / "a" / "b" / "c";
+    constexpr int LEVELS = 200;
+    fs::path deeper = versions() / "3.del";
+    for (int level = 0; level < LEVELS; ++level) {
+        deeper /= "d";
+    }
     fs::create_directories(deeper);
     std::ofstream(deeper / "file.yaml") << "x\n";
-    EXPECT_EQ(run().status().code(), StatusCode::OUT_OF_RANGE);
+    fs::create_symlink(root() / "history", deeper / "elsewhere");
+    fs::create_directories(versions() / "4.tmp" / "tree" / "a" / "b" / "c");
+    {
+        const test_support::LowFileLimit limit;
+        ASSERT_TRUE(run().ok());
+    }
+    EXPECT_FALSE(fs::exists(versions() / "3.del"));
+    EXPECT_FALSE(fs::exists(versions() / "4.tmp"));
+    EXPECT_TRUE(fs::exists(root() / "history"));
 }
 
 // The place of the first removal in `calls`.

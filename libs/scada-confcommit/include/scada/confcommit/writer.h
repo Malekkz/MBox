@@ -89,6 +89,11 @@ struct CommitRequest {
     std::optional<VersionNumber> rollback_of;
 };
 
+// The `config_id` of `tree` (12.8) as lower-case hexadecimal digits, from
+// the same streaming digest as root's (`scada::ConfigIdStream`), with the
+// files in byte order of their paths.
+[[nodiscard]] std::string config_id_of(const std::vector<TreeFile>& tree);
+
 // The number the next version gets: one more than the highest found in
 // `history`, `history.1` and `versions/` (`<n>`, `<n>.tmp`, `<n>.del`), so
 // that no number is given twice (13.2). DATA_CORRUPT for a history that
@@ -167,17 +172,23 @@ struct PreparedCommit {
 // them; `tree/` must hold at least one file and be within the tree
 // bounds above, its names tree names. Each entry is opened without
 // following a link and must be a directory, or a regular file with one
-// link, owned by `owner.uid`. `meta.json` must be readable and name `n`
-// and the version `active` names as its parent. What was streamed is
-// never written again: each file gets `owner` and FILE_MODE and is
-// `fsync`ed, then each directory gets `owner` and DIRECTORY_MODE and is
-// `fsync`ed, deepest first. Then steps 2 and 3, as for `commit`.
+// link, owned by `owner.uid`. `meta.json`, read through its checked
+// descriptor, must name `n` and the version `active` names as its parent,
+// and hold a comment (12.4 step 4). The `config_id` of the files of
+// `tree/`, read again in byte order of their paths with the streaming
+// digest, must be `meta.json`'s: the committed bytes are the validated
+// ones. What was streamed is never written again: each entry gets `owner`
+// and its mode (FILE_MODE, DIRECTORY_MODE) and is `fsync`ed as soon as it
+// is checked, a directory after what it holds, `<n>.tmp` last; only the
+// directories on the way down are open at a time. Then steps 2 and 3, as
+// for `commit`.
 //
 // FAILED_PRECONDITION (APPLY_IN_PROGRESS) while `apply.json` says
 // `started` or `reverting`, or for a lock that is not this store's;
 // INVALID_ARGUMENT for a request outside its form (a process name, a
 // number that is not the next one, a field the records refuse);
-// DATA_CORRUPT for a `<n>.tmp` that fails its checks. On any other error
+// DATA_CORRUPT for a `<n>.tmp` that fails its checks, its `config_id`
+// included; FAILED_PRECONDITION for an empty comment. On any other error
 // before the rename (DATA_CORRUPT, APPLY_IN_PROGRESS, a failed call),
 // `<n>.tmp` is removed; nothing else is touched. A wrong lock and
 // INVALID_ARGUMENT leave it: the number may not name the caller's.
@@ -196,10 +207,11 @@ struct PreparedCommit {
 // FAILED_PRECONDITION (APPLY_IN_PROGRESS) while `apply.json` says `started`
 // or `reverting`: the caller finishes that record first (13.4).
 // INVALID_ARGUMENT for a request outside its form (a tree path, a process
-// name, a field the records refuse). Before anything else it checks that
-// `lock` is this store's, and runs the store part of recovery (`recover`,
-// not after a boot), so that one failed commit does not block every later
-// command until the next boot.
+// name, a field the records refuse, a `config_id` that is not the tree's);
+// FAILED_PRECONDITION for an empty comment (12.4 step 4). Before anything
+// else it checks that `lock` is this store's, and runs the store part of
+// recovery (`recover`, not after a boot), so that one failed commit does not
+// block every later command until the next boot.
 [[nodiscard]] Result<CommitOutcome> commit(const confstore::Store& store,
                                            const confstore::StoreLock& lock,
                                            const CommitRequest& request,

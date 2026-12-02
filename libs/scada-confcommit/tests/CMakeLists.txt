@@ -30,3 +30,9 @@ scada_add_test(scada-confcommit-root-test
   SOURCES prepared_root_test.cpp
   DEPENDS scada::confcommit scada::test-support)
 set_tests_properties(scada-confcommit-root-test PROPERTIES LABELS root)
+
+# The sweeps are bound by fsync: a few seconds alone, but far more on a busy
+# disk (the review of PR 257).
+set_tests_properties(scada-confcommit-power-cut-test
+  scada-confcommit-prepared-power-cut-test scada-confcommit-rotation-test
+  PROPERTIES TIMEOUT 600)

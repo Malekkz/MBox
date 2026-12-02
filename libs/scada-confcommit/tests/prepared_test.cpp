@@ -54,9 +54,6 @@ std::vector<std::string> names_in(const fs::path& dir) {
 struct Refusal {
     const char* name;
     std::function<void(const fs::path& dir, const fs::path& root)> change;
-    // Removal goes no deeper than a tree may (MAX_TREE_DEPTH): a directory
-    // below that is refused but stays, and the next recovery reports it.
-    bool removed = true;
 };
 
 void write_text(const fs::path& path, const std::string& text) {
@@ -92,10 +89,7 @@ protected:
         const std::string apply_before = apply();
         refusal.change(prepare(), root());
         EXPECT_EQ(commit_two().status().code(), StatusCode::DATA_CORRUPT);
-        const std::vector<std::string> expected =
-            refusal.removed ? std::vector<std::string>{"1"}
-                            : std::vector<std::string>{"1", "2.tmp"};
-        EXPECT_EQ(names_in(versions()), expected);
+        EXPECT_EQ(names_in(versions()), std::vector<std::string>{"1"});
         EXPECT_EQ(history(), history_before);
         EXPECT_EQ(apply(), apply_before);
         EXPECT_EQ(active_number_of(store()), 1U);
@@ -194,18 +188,20 @@ void expect_settling_order(const std::vector<std::string>& before) {
               static_cast<std::ptrdiff_t>(before.size()));
 }
 
-// Files before directories, the directories deepest first.
+// Each directory synced after what it holds.
 void expect_deepest_first(const std::vector<std::string>& before) {
-    // The last file, the expanded `io.json`, before any directory.
-    EXPECT_LT(place(before, "sync io.json"), place(before, "sync tags"));
-    EXPECT_LT(place(before, "sync io.json"), place(before, "sync modbus"));
+    EXPECT_LT(place(before, "sync line1.yaml"), place(before, "sync modbus"));
     EXPECT_LT(place(before, "sync modbus"), place(before, "sync drivers"));
     EXPECT_LT(place(before, "sync drivers"), place(before, "sync tree"));
+    EXPECT_LT(place(before, "sync site.yaml"), place(before, "sync tags"));
+    EXPECT_LT(place(before, "sync tags"), place(before, "sync tree"));
+    EXPECT_LT(place(before, "sync io.json"), place(before, "sync expanded"));
 }
 
-// B3: before the rename, every entry gets its owner and mode and is synced,
-// files first, then the directories deepest first, `<n>.tmp` last; nothing
-// is created or written: the streamed bytes are never written again.
+// B3: before the rename, every entry gets its owner and mode and is synced
+// as soon as it is checked, each directory after what it holds, `<n>.tmp`
+// last; nothing is created or written: the streamed bytes are never
+// written again.
 TEST_F(PreparedTest, OnlyOwnersModesAndSyncsComeBeforeTheRename) {
     prepare();
     CrashingOps ops;
@@ -278,8 +274,11 @@ std::vector<Refusal> refusals() {
                                     "deep");
              write_text(dir / "tree" / "drivers" / "modbus" / "deep" / "x.yaml",
                         "");
-         },
-         false},
+         }},
+        {"a byte of the tree changed after validation",
+         [](const fs::path& dir, const fs::path&) {
+             write_text(dir / "tree" / "system.yaml", "unit_id: line-2\n");
+         }},
         {"a name outside the tree's",
          [](const fs::path& dir, const fs::path&) {
              write_text(dir / "tree" / ".hidden", "");
@@ -305,6 +304,103 @@ TEST_F(PreparedTest, APreparedVersionOutsideItsFormIsRefusedAndRemoved) {
     for (const Refusal& refusal : refusals()) {
         expect_refused(refusal);
     }
+}
+
+// The probe of the review of PR 257: a `<n>.tmp` too deep for a tree is
+// refused and removed, and one left by any writer is removed by recovery;
+// the store then takes the next commit.
+TEST_F(PreparedTest, ATooDeepVersionNeverBlocksTheStore) {
+    fs::path deep = versions() / "7.tmp" / "tree";
+    constexpr int LEVELS = 20;
+    for (int level = 0; level < LEVELS; ++level) {
+        deep /= "d";
+    }
+    fs::create_directories(deep);
+    write_text(deep / "x.yaml", "");
+    const Result<RecoveryReport> recovered =
+        recover(store(), lock(), test_support::COMMIT_MS, owner(), false);
+    ASSERT_TRUE(recovered.ok()) << recovered.status().message();
+    EXPECT_EQ(names_in(versions()), std::vector<std::string>{"1"});
+    prepare();
+    EXPECT_TRUE(commit_two().ok());
+}
+
+// A tree of several hundred files under a soft limit of 64 descriptors:
+// the check holds only the directories on the way down open (the review
+// of PR 257), for a prepared commit and for one from strings.
+TEST_F(PreparedTest, ManyFilesNeedFewDescriptors) {
+    constexpr int FILES = 400;
+    CommitRequest request = sample_request();
+    for (int i = 0; i < FILES; ++i) {
+        request.tree.push_back(
+            {"tags/t" + std::to_string(i) + ".yaml", "tags: []\n"});
+    }
+    request.config_id = config_id_of(request.tree);
+    write_prepared(versions(), 2, 1, request);
+    {
+        const test_support::LowFileLimit limit;
+        const Result<CommitOutcome> prepared =
+            commit_prepared(store(), lock(), prepared_of(2, request), owner());
+        ASSERT_TRUE(prepared.ok()) << prepared.status().message();
+    }
+    mark_applied(2);
+    {
+        const test_support::LowFileLimit limit;
+        const Result<CommitOutcome> from_strings =
+            commit(store(), lock(), request, owner());
+        ASSERT_TRUE(from_strings.ok()) << from_strings.status().message();
+    }
+}
+
+// A version number the history already holds is never given again, even
+// with nothing of it left in `versions/` (has_entry in the check).
+TEST_F(PreparedTest, ANumberTheHistoryHoldsIsRefused) {
+    confstore::StartedEntry started;
+    started.version = 2;
+    started.parent = 1;
+    started.author = {0, "root"};
+    started.time_ms = test_support::COMMIT_MS;
+    started.comment = "a commit whose version is gone";
+    ASSERT_TRUE(append_history(store(), lock(), started, owner()).ok());
+    prepare();
+    EXPECT_EQ(commit_two().status().code(), StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(names_in(versions()), (std::vector<std::string>{"1", "2.tmp"}));
+}
+
+// 12.4 step 4: the comment is mandatory, for a prepared commit and for one
+// from strings.
+TEST_F(PreparedTest, ACommitNeedsAComment) {
+    const CommitRequest request = sample_request(test_support::HASH_A, "");
+    write_prepared(versions(), 2, 1, request);
+    EXPECT_EQ(commit_prepared(store(), lock(), prepared_of(2, request), owner())
+                  .status()
+                  .code(),
+              StatusCode::FAILED_PRECONDITION);
+    EXPECT_EQ(names_in(versions()), std::vector<std::string>{"1"});
+    EXPECT_EQ(commit(store(), lock(), request, owner()).status().code(),
+              StatusCode::FAILED_PRECONDITION);
+    EXPECT_EQ(names_in(versions()), std::vector<std::string>{"1"});
+}
+
+// A commit from strings whose `config_id` is not its tree's is refused
+// before anything is written.
+TEST_F(PreparedTest, AConfigIdThatIsNotTheTreesIsRefused) {
+    CommitRequest request = sample_request();
+    request.config_id = std::string(confstore::DIGEST_TEXT_BYTES, 'c');
+    EXPECT_EQ(commit(store(), lock(), request, owner()).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(names_in(versions()), std::vector<std::string>{"1"});
+}
+
+// A tag set with no process of an expanded file: no `expanded/`.
+TEST_F(PreparedTest, NoProcessesMeansNoExpandedDirectory) {
+    CommitRequest request = sample_request();
+    request.expanded.clear();
+    write_prepared(versions(), 2, 1, request);
+    ASSERT_TRUE(
+        commit_prepared(store(), lock(), prepared_of(2, request), owner())
+            .ok());
+    EXPECT_FALSE(fs::exists(versions() / "2" / "expanded"));
 }
 
 // A request outside its form names a number that may not be the caller's

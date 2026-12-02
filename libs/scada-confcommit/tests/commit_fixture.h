@@ -17,6 +17,7 @@
 #include "scada/test/temp_directory.h"
 
 #include <gtest/gtest.h>
+#include <sys/resource.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -78,7 +79,7 @@ inline CommitRequest sample_request(std::string_view config_hash = HASH_A,
     request.author = {0, "root"};
     request.time_ms = COMMIT_MS;
     request.comment = std::string(comment);
-    request.config_id = std::string(confstore::DIGEST_TEXT_BYTES, 'c');
+    request.config_id = config_id_of(request.tree);
     request.config_hash = std::string(config_hash);
     request.expanded_format = "1";
     request.checked = {{"modbus", "build-1"}};
@@ -149,6 +150,28 @@ inline PreparedCommit prepared_of(
     prepared.warnings = request.warnings;
     return prepared;
 }
+
+// The soft limit of open descriptors lowered to `limit` while this lives,
+// below the usual 1,024, so that code holding a descriptor per file fails
+// (the review of PR 257).
+class LowFileLimit {
+public:
+    static constexpr rlim_t DEFAULT_LIMIT = 64;
+    explicit LowFileLimit(rlim_t limit = DEFAULT_LIMIT) {
+        EXPECT_EQ(::getrlimit(RLIMIT_NOFILE, &saved_), 0);
+        rlimit lowered = saved_;
+        lowered.rlim_cur = std::min(limit, saved_.rlim_max);
+        EXPECT_EQ(::setrlimit(RLIMIT_NOFILE, &lowered), 0);
+    }
+    ~LowFileLimit() { static_cast<void>(::setrlimit(RLIMIT_NOFILE, &saved_)); }
+    LowFileLimit(const LowFileLimit&) = delete;
+    LowFileLimit& operator=(const LowFileLimit&) = delete;
+    LowFileLimit(LowFileLimit&&) = delete;
+    LowFileLimit& operator=(LowFileLimit&&) = delete;
+
+private:
+    rlimit saved_{};
+};
 
 // File operations that pass every call to the system until `crash_after`
 // calls were made; every later call fails with EIO and changes nothing:

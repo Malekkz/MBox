@@ -593,7 +593,7 @@ anything, and there are no lazy caches.
   its loader, the expanded file of contract 13.3, for `scada-conf` and the
   drivers.
 - `include/scada/conf/config_id.h`: `config_id` of a tree (12.8),
-  `ConfigIdStream`, `digest_tree` (stage 1 of a directory with its
+  `ConfigIdStream` (from libscada-common since D-210), `digest_tree` (stage 1 of a directory with its
   `config_id`, without holding the tree) and `hex_text`.
 - `include/scada/conf/validation_child.h`: the validation child of 13.1
   (D-205). `validation_child_main` is the child, which `scada-conf

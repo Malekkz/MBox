@@ -46,8 +46,9 @@ namespace scada::confcommit::detail {
                                                           std::size_t limit);
 
 // Removes the directory `name` of `dir` with everything in it, at most
-// MAX_TREE_DEPTH levels; files and directories only (a link or another
-// kind is removed as a name, never followed).
+// 1,000,000 entries however deep, holding two descriptors at a time: it
+// goes down one directory at a time and back up through `..`. A link or
+// another kind is removed as a name, never followed.
 [[nodiscard]] Status remove_tree(FileOps& ops, int dir,
                                  const std::string& name);
 
