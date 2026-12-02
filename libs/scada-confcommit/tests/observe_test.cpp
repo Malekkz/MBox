@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -494,9 +495,10 @@ TEST_F(ObserveTest, AnEarlierApplyIsFinishedFromNow) {
     EXPECT_EQ(observed.version, 2U);
     EXPECT_EQ(observed.result, ApplyState::APPLIED);
     ASSERT_FALSE(observed.reports.empty());
-    for (const confstore::ProcessReport& report : observed.reports) {
-        EXPECT_FALSE(report.elapsed_ms.has_value()) << report.process;
-    }
+    EXPECT_TRUE(std::ranges::none_of(
+        observed.reports, [](const confstore::ProcessReport& report) {
+            return report.elapsed_ms.has_value();
+        }));
     EXPECT_TRUE(apply().after_restart);
     EXPECT_TRUE(commit(store(), lock(), sample_request(), owner()).ok());
 }

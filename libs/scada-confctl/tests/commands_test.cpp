@@ -18,10 +18,11 @@
 #include "scada/confstore/store.h"
 
 #include <gtest/gtest.h>
-#include <signal.h>
+#include <signal.h>  // NOLINT(modernize-deprecated-headers): POSIX signal functions are declared here, not in <csignal>
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -211,11 +212,13 @@ TEST_F(Commands, EveryCommandRecoversFirst) {
 }
 
 // The tree an earlier command committed before it was killed.
-const confcommit::TreeFile LEFT_FILE{"system.yaml", "unit: {}\n"};
+confcommit::TreeFile left_file() {
+    return {"system.yaml", "unit: {}\n"};
+}
 
 // The value of `sys.proc.<p>.config_id` for that tree's `config_id`.
 std::uint64_t left_tag() {
-    return confcommit::config_id_tag(confcommit::config_id_of({LEFT_FILE}))
+    return confcommit::config_id_tag(confcommit::config_id_of({left_file()}))
         .value_or(0);
 }
 
@@ -229,7 +232,7 @@ void commit_left_started(const fs::path& store,
         opened.value(), "killed", std::chrono::milliseconds(0));
     ASSERT_TRUE(held.ok());
     confcommit::CommitRequest request;
-    request.tree = {LEFT_FILE};
+    request.tree = {left_file()};
     request.tag_set = "{}";
     request.tag_set_names = "{}";
     request.author = {0, "root"};
@@ -256,6 +259,19 @@ confstore::ApplyState apply_state(const fs::path& store) {
                    : Result<confstore::ApplyRecord>(apply.status());
     EXPECT_TRUE(record.ok());
     return record.ok() ? record.value().state : confstore::ApplyState::STARTED;
+}
+
+// After a command: SIGINT's disposition is the default again, and the store
+// lock is free.
+void expect_released(const fs::path& store) {
+    struct sigaction now {};
+    ASSERT_EQ(::sigaction(SIGINT, nullptr, &now), 0);
+    EXPECT_EQ(now.sa_handler, SIG_DFL);
+    const Result<confstore::Store> opened = confstore::Store::open(store);
+    ASSERT_TRUE(opened.ok());
+    EXPECT_TRUE(confstore::StoreLock::acquire(opened.value(), "next",
+                                              std::chrono::milliseconds(0))
+                    .ok());
 }
 
 // An apply an earlier command left `started` (its holder killed) is
@@ -314,15 +330,7 @@ TEST_F(Commands, AnInterruptRecordsIncompleteAndStops) {
     EXPECT_EQ(err.str().find("nothing is staged"), std::string::npos)
         << err.str();
     EXPECT_EQ(apply_state(store()), confstore::ApplyState::INCOMPLETE);
-    struct sigaction now {};
-    ASSERT_EQ(::sigaction(SIGINT, nullptr, &now), 0);
-    EXPECT_EQ(now.sa_handler, SIG_DFL);
-    // The store lock is free again.
-    const Result<confstore::Store> opened = confstore::Store::open(store());
-    ASSERT_TRUE(opened.ok());
-    EXPECT_TRUE(confstore::StoreLock::acquire(opened.value(), "next",
-                                              std::chrono::milliseconds(0))
-                    .ok());
+    expect_released(store());
 }
 
 // No source of reports given: refused, not skipped.

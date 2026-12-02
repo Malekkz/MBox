@@ -278,7 +278,7 @@ Status finish_earlier(const Context& context, const confstore::Store& store,
     const InterruptGuard interrupt;
     confcommit::ObserveSetup setup;
     setup.refused = context.refused;
-    setup.stop = &interrupt.flag();
+    setup.stop = &InterruptGuard::flag();
     const Result<std::optional<confcommit::ObservedApply>> finished =
         confcommit::finish_earlier_apply(store, lock, *context.reports,
                                          *context.observer_clock, setup,

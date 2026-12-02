@@ -3,7 +3,7 @@
 
 #include "scada/confctl/interrupt.h"
 
-#include <signal.h>
+#include <signal.h>  // NOLINT(modernize-deprecated-headers): POSIX signal functions are declared here, not in <csignal>
 
 #include <atomic>
 
@@ -51,7 +51,7 @@ InterruptGuard::~InterruptGuard() {
     }
 }
 
-const std::atomic<bool>& InterruptGuard::flag() const noexcept {
+const std::atomic<bool>& InterruptGuard::flag() noexcept {
     return config_interrupted;
 }
 

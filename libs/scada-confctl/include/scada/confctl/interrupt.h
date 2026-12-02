@@ -25,7 +25,7 @@ public:
 
     // The flag the handlers set, false when the guard was made; for
     // `ObserveSetup::stop`.
-    [[nodiscard]] const std::atomic<bool>& flag() const noexcept;
+    [[nodiscard]] static const std::atomic<bool>& flag() noexcept;
     // Whether both handlers were installed.
     [[nodiscard]] bool installed() const noexcept { return installed_; }
 

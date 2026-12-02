@@ -441,7 +441,7 @@ TEST_F(PreparedTest, TagdIsNeverNotInstalled) {
     EXPECT_EQ(commit(store(), lock(), request, owner()).status().code(),
               StatusCode::INVALID_ARGUMENT);
     write_prepared(versions(), 2, 1, request);
-    PreparedCommit prepared = prepared_of(2, request);
+    const PreparedCommit prepared = prepared_of(2, request);
     EXPECT_EQ(
         commit_prepared(store(), lock(), prepared, owner()).status().code(),
         StatusCode::INVALID_ARGUMENT);
