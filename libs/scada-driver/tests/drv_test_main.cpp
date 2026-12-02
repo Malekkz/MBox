@@ -1,9 +1,9 @@
 // scada-drv-test: a driver process of the test protocol (driver interface
 // contract 15: "a scripted frame protocol over a loopback transport"), for
 // the integration tests of the driver process (decision D-142). The
-// configuration is given on the command line until the framework's compile
-// step (slice 8); `--help` prints it. The logic is in drv_test_support:
-// `main` only parses, wires and runs.
+// configuration is loaded from a version store (`--store`, slice 8a-3b) or
+// given on the command line; `--help` prints the usage. The logic is in
+// drv_test_support: `main` only parses, wires and runs.
 
 #include "drv_test_support.h"
 #include "scada/common/log.h"
@@ -12,6 +12,7 @@
 #include "scada/driver/connections.h"
 #include "scada/driver/driver.h"
 #include "scada/driver/transport.h"
+#include "test_protocol.h"
 
 #include <chrono>
 #include <cstddef>
@@ -40,10 +41,6 @@ int main(int argc, char** argv) {
         std::cout << driver::test::drv_test_usage();
         return driver::EXIT_OK;
     }
-    const driver::test::ThreadCheckedProtocol protocol(options->config);
-    if (!driver::test::plan_all(options->config, protocol, std::cerr)) {
-        return driver::EXIT_USAGE;
-    }
     scada::Result<std::unique_ptr<scada::LogSink>> sink =
         scada::make_default_sink();
     if (!sink.ok()) {
@@ -59,23 +56,56 @@ int main(int argc, char** argv) {
     if (!logger.ok()) {
         return driver::EXIT_ERROR;
     }
-    const driver::CompiledConfig& config = options->config;
-    const std::vector<driver::test::Endpoint>& endpoints = options->endpoints;
-    auto transports = [&](const driver::CompiledChannel& channel,
-                          const driver::Clock& clock) {
-        const auto index =
-            static_cast<std::size_t>(&channel - config.channels.data());
-        return driver::test::make_transport(channel, endpoints.at(index),
-                                            clock);
-    };
     driver::SystemClock clock;
-    driver::Driver process(config, protocol, transports, clock,
-                           options->settings, &logger.value());
-    const driver::RunEnd end = process.run();
-    if (end == driver::RunEnd::FAILED) {
-        std::cerr << "scada-drv-test: " << process.failure_detail() << "\n";
+    std::optional<driver::test::ThreadCheckedProtocol> checked;
+    std::optional<driver::test::TestProtocol> plain;
+    std::optional<driver::Driver> process;
+    if (options->from_store) {
+        // The compile runs on the loader thread (DI 10): the protocol is
+        // not thread-checked in this mode.
+        plain.emplace();
+        if (!options->hold_fifo.empty()) {
+            options->settings.load_hold = [fifo = options->hold_fifo] {
+                driver::test::hold_on_fifo(fifo);
+            };
+        }
+        const auto& named = options->named_endpoints;
+        auto transports = [&named](const driver::CompiledChannel& channel,
+                                   const driver::Clock& channel_clock)
+            -> std::unique_ptr<driver::Transport> {
+            for (const auto& [name, endpoint] : named) {
+                if (name == channel.name) {
+                    return driver::test::make_transport(channel, endpoint,
+                                                        channel_clock);
+                }
+            }
+            return nullptr;  // no --endpoint: the start fails
+        };
+        process.emplace(*plain, transports, clock, options->settings,
+                        &logger.value());
+    } else {
+        checked.emplace(options->config);
+        if (!driver::test::plan_all(options->config, *checked, std::cerr)) {
+            return driver::EXIT_USAGE;
+        }
+        const driver::CompiledConfig& config = options->config;
+        const std::vector<driver::test::Endpoint>& endpoints =
+            options->endpoints;
+        auto transports = [&](const driver::CompiledChannel& channel,
+                              const driver::Clock& channel_clock) {
+            const auto index =
+                static_cast<std::size_t>(&channel - config.channels.data());
+            return driver::test::make_transport(channel, endpoints.at(index),
+                                                channel_clock);
+        };
+        process.emplace(config, *checked, transports, clock, options->settings,
+                        &logger.value());
     }
-    if (!process.joined()) {
+    const driver::RunEnd end = process->run();
+    if (end == driver::RunEnd::FAILED) {
+        std::cerr << "scada-drv-test: " << process->failure_detail() << "\n";
+    }
+    if (!process->joined()) {
         // A thread still runs and cannot be joined (coding standard 7): the
         // log is flushed, and the process ends without destroying anything.
         constexpr std::chrono::milliseconds FLUSH_LIMIT{1000};

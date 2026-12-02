@@ -23,6 +23,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace scada::driver::test {
@@ -54,8 +55,15 @@ struct DrvTestOptions {
     DriverSettings settings;
     CompiledConfig config;
     std::vector<Endpoint> endpoints;  // one per channel
-    bool help = false;                // `--help`: print the usage, exit 0
-    bool refuse_log = false;          // `--refuse-log MS`: see refusing_sink
+    // `--store DIR`: the configuration is loaded from the version store
+    // (8a-3b), and the channels connect where `--endpoint` says, by name.
+    bool from_store = false;
+    std::vector<std::pair<std::string, Endpoint>> named_endpoints;
+    // `--hold-load FIFO`: each load waits, on the loader thread, for one
+    // byte from FIFO (the review of 8a-3, B2).
+    std::string hold_fifo;
+    bool help = false;        // `--help`: print the usage, exit 0
+    bool refuse_log = false;  // `--refuse-log MS`: see refusing_sink
     std::int64_t refuse_log_ms = 0;
 };
 
@@ -125,6 +133,11 @@ private:
 // message on `err` if one cannot be planned.
 [[nodiscard]] bool plan_all(CompiledConfig& config,
                             const FrameProtocol& protocol, std::ostream& err);
+
+// Waits until one byte can be read from the FIFO at `path`, opening it for
+// reading (which waits for a writer); returns at once if it cannot be
+// opened. The hold of `--hold-load`.
+void hold_on_fifo(const std::string& path) noexcept;
 
 // The transport of `channel` as `endpoint` says: a TcpTransport or a
 // SerialTransport, wrapped by its fault.
