@@ -396,6 +396,172 @@ TEST_F(StoreStart, ALoadOfARetiredGenerationIsDroppedAndDoneAgain) {
     EXPECT_TRUE(end_with(driver(), SIGTERM).has_value());
 }
 
+// The review of PR 254, item 3: a generation that retires while a load
+// runs is left at once, the load still held, so that scada-tagd's
+// retirement never waits for it; the load is dropped when it ends, and the
+// new generation's is done.
+TEST_F(StoreStart, ARetiredGenerationIsLeftAtOnceDuringALoad) {
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    const HoldFifo hold(temp_dir() / "hold");
+    ASSERT_TRUE(launch({"--hold-load", hold.path()}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-loading")"));
+    const std::vector<ChannelTags> changed{
+        {.name = "c1", .tags = {"d1.p", "d1.extra"}}};
+    restart_tagd(&changed);
+    // Detached while the load is still held.
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reattach")"));
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-load-dropped")"));
+    add_version(2, ID_B, generation_hash(), one_device(ONE_POINT));
+    set_active(2);
+    ASSERT_TRUE(hold.release());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-load-dropped")"));
+    ASSERT_TRUE(hold.release());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_id"),
+        [](const scada_value& value) { return value.value == ID_B_TAG; }));
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// DI 10 (the review of PR 254, item 5): a stop while a load is held ends
+// the driver at once with exit 0; the load is abandoned, never waited for.
+TEST_F(StoreStart, AStopDuringAHeldLoadEndsTheDriver) {
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    const HoldFifo hold(temp_dir() / "hold");
+    ASSERT_TRUE(launch({"--hold-load", hold.path()}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-loading")"));
+    EXPECT_TRUE(stops_cleanly());
+    EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="driver-load-abandoned")"));
+    EXPECT_EQ(count_of(sim().out(), "request "), 0U);
+}
+
+// The review of PR 254, item 1: `config_id` and `config_state` 1 are
+// written before any worker begins: held there, the device has seen no
+// request; let go, the driver runs.
+TEST_F(StoreStart, TheConfigStateIsWrittenBeforeAnyRequest) {
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    const HoldFifo hold(temp_dir() / "hold");
+    ASSERT_TRUE(launch({"--hold-start", hold.path()}));
+    observe();
+    ASSERT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_state"),
+        [](const scada_value& value) { return value.value == APPLIED; }));
+    EXPECT_EQ(read(handle("sys.proc.drv-test.config_id")).value, ID_A_TAG);
+    EXPECT_EQ(count_of(sim().out(), "request "), 0U);
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-running")"));
+    ASSERT_TRUE(hold.release());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
+        return good_with(value, SIM_VALUE);
+    }));
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// Q1 (the review of PR 254, item 2): a generation that retires while the
+// start waits for its workers is left and the next one attached, never an
+// exit.
+TEST_F(StoreStart, AGenerationRetiredDuringTheStartIsAttachedAgain) {
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    const HoldFifo hold(temp_dir() / "hold");
+    ASSERT_TRUE(launch({"--hold-start", hold.path()}));
+    observe();
+    ASSERT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_state"),
+        [](const scada_value& value) { return value.value == APPLIED; }));
+    const std::vector<ChannelTags> changed{
+        {.name = "c1", .tags = {"d1.p", "d1.extra"}}};
+    restart_tagd(&changed);
+    add_version(2, ID_B, generation_hash(), one_device(ONE_POINT));
+    set_active(2);
+    ASSERT_TRUE(hold.release());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-start-retired")"));
+    // The start of the new generation holds there again.
+    ASSERT_TRUE(hold.release());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-start-failed")"));
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_id"),
+        [](const scada_value& value) { return value.value == ID_B_TAG; }));
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// The review of PR 254, item 4: a damaged `active` (a directory where the
+// process's file should be) is attached to and refused, `config_state` 2
+// with the damaged record, so that scada-conf reports it refused.
+TEST_F(StoreStart, ADamagedActiveIsRefused) {
+    start_tagd(channels());
+    ASSERT_TRUE(write_as_driver("d1.p", OLD_VALUE));
+    add_version(1, ID_A, generation_hash(), "");
+    fs::create_directories(store() / "versions" /
+                           scada::confstore::version_name(1) / "expanded" /
+                           "drv-test.json");
+    set_active(1);
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-config-refused")"));
+    EXPECT_TRUE(has(driver().err(), R"(CASE="damaged_version")"));
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_state"),
+        [](const scada_value& value) { return value.value == REFUSED; }));
+    EXPECT_TRUE(not_init(read(handle("d1.p"))));
+    EXPECT_EQ(count_of(sim().out(), "request "), 0U);
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// The review of PR 254, item 5: a write of 9.1 refused on a store start
+// fails it, as in the flag mode (D-142): the tag would keep the previous
+// life's value.
+TEST_F(StoreStart, ARefusedWriteOf91FailsTheStart) {
+    start_tagd(channels());
+    ASSERT_TRUE(write_as_driver("d1.p", OLD_VALUE));
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    ASSERT_TRUE(
+        launch({"--refuse-write", "d1.p", std::to_string(OLD_VALUE), "0"}));
+    EXPECT_TRUE(fails_start(driver(), "a write of 9.1 was refused"));
+    EXPECT_EQ(count_of(sim().out(), "request "), 0U);
+}
+
+// The review of PR 254, item 5: check_writable_outputs on the store path.
+// A setpoint on a bit is refused, `config_state` 2 with the version's
+// `config_id`, nothing sent, never an exit.
+TEST_F(StoreStart, AnOutputItsProtocolCannotWriteIsRefused) {
+    constexpr std::string_view POINTS =
+        "          - { name: p, address: { table: holding, register: 1, "
+        "type: uint16 } }\n"
+        "          - { name: level, access: rw, storage: volatile, address: "
+        "{ table: holding, register: 2, bit: 3 } }\n";
+    const std::string yaml =
+        one_device(POINTS) +
+        "outputs:\n"
+        "  - { name: out1, area: a, safe_state: { value: 0 }, kind: "
+        "setpoint, target: d1.level, no_feedback: true }\n";
+    start_tagd({{.name = "c1", .tags = {"d1.p", "d1.level"}}});
+    add_version(1, ID_A, generation_hash(), yaml);
+    set_active(1);
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-config-refused")"));
+    EXPECT_TRUE(has(driver().err(), R"(CASE="compile_refused")"));
+    EXPECT_TRUE(has(driver().err(), "output out1"));
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_state"),
+        [](const scada_value& value) { return value.value == REFUSED; }));
+    EXPECT_EQ(read(handle("sys.proc.drv-test.config_id")).value, ID_A_TAG);
+    EXPECT_EQ(count_of(sim().out(), "request "), 0U);
+    EXPECT_TRUE(stops_cleanly());
+}
+
 // Q1: the tag database not there yet is waited for in-process, ready to
 // the service manager meanwhile; the driver attaches once it comes.
 TEST_F(StoreStart, TheTagDatabaseIsWaitedFor) {

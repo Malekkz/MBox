@@ -72,9 +72,10 @@ void raise(const Fd& descriptor) noexcept {
 
 }  // namespace
 
-Worker::Worker(scada_ctx* ctx, std::optional<std::uint16_t> owner,
-               Clock& clock) noexcept
-    : clock_(&clock), ctx_(ctx), owner_(owner) {}
+Worker::Worker(scada_ctx* ctx, std::optional<std::uint16_t> owner, Clock& clock,
+               int (*write)(scada_ctx*, std::uint32_t,
+                            const scada_value*)) noexcept
+    : clock_(&clock), ctx_(ctx), owner_(owner), write_(write) {}
 
 Worker::~Worker() {
     request_stop();
@@ -383,7 +384,8 @@ void Worker::run() noexcept {
     // that the tags of the previous life read GOOD for as short a time as
     // the thread's start allows (review M6).
     if (owner_.has_value()) {
-        const Status written = write_owner_not_initialised(ctx_, *owner_);
+        const Status written =
+            write_owner_not_initialised(ctx_, *owner_, write_);
         if (!written.ok()) {
             fail(written);
             return;

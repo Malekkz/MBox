@@ -52,8 +52,10 @@ public:
     // The writer of `owner`, an owner index of the process attached as
     // `ctx`; none for a channel without a tag, whose worker writes nothing
     // at 9.1. `ctx` and `clock` are borrowed and must outlive the worker.
-    Worker(scada_ctx* ctx, std::optional<std::uint16_t> owner,
-           Clock& clock) noexcept;
+    // `write` writes 9.1's values (write_owner_not_initialised).
+    Worker(scada_ctx* ctx, std::optional<std::uint16_t> owner, Clock& clock,
+           int (*write)(scada_ctx*, std::uint32_t,
+                        const scada_value*) = &scada_tag_write) noexcept;
     // Asks the thread to stop and joins it only if it has returned: a
     // worker still running is never joined here, so a destructor never
     // waits without a bound (the Driver ends the process instead).
@@ -200,6 +202,7 @@ private:
     Clock* clock_;
     scada_ctx* ctx_;
     std::optional<std::uint16_t> owner_;
+    int (*write_)(scada_ctx*, std::uint32_t, const scada_value*);
     Fd stop_fd_;
     Fd begin_fd_;
     // Written by `begin` before `begun_` is stored with release; read by

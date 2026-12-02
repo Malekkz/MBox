@@ -54,16 +54,19 @@ the version store (D-207, amending D-142):
 - It waits for the tag database (no base directory, no `current`, a
   generation not running, RETIRING) with a back-off of 1 to 10 s, and idles,
   trying again every 5 s, while the active version has no file of the
-  process or the process is not in the generation's process table. Other
-  attach errors end the process with exit 1.
+  process or the process is not in the generation's process table. A
+  damaged active version is attached to and refused (`config_state` 2).
+  Other attach errors end the process with exit 1.
 - Once attached, one writer thread per owner writes 9.1 (BAD, NOT_INIT)
   at once; the loader thread loads the generation's file while the main
-  thread keeps the heartbeat. A load that ends while the generation
-  retires, or no longer matches the header, is dropped and done again
-  after a new attach.
+  thread keeps the heartbeat. A generation that retires during the load or
+  the start is left at once and the next one attached, never an exit; a
+  load that ends after that, or no longer matches the header, is dropped
+  and done again after the new attach.
 - A checked load: each channel goes to its owner's writer, `config_id` and
-  `config_state` 1 are written, the start log follows, then
-  `driver-running`. A refused load: `config_state` 2, the refused records,
+  `config_state` 1 are written before any worker begins, then the workers
+  and the command thread start, the start log follows, then
+  `driver-running`. An output its protocol cannot write is a refused load. A refused load: `config_state` 2, the refused records,
   the tags left NOT_INIT, and `active` read again every 5 s.
 - Running, `active` is read every 5 s: a version of another hash sets
   `config_state` 3.

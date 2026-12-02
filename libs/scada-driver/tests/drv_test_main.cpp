@@ -69,6 +69,11 @@ int main(int argc, char** argv) {
                 driver::test::hold_on_fifo(fifo);
             };
         }
+        if (!options->hold_start_fifo.empty()) {
+            options->settings.start_hold = [fifo = options->hold_start_fifo] {
+                driver::test::hold_on_fifo(fifo);
+            };
+        }
         const auto& named = options->named_endpoints;
         auto transports = [&named](const driver::CompiledChannel& channel,
                                    const driver::Clock& channel_clock)

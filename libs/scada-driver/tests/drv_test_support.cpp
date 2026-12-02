@@ -113,7 +113,7 @@ constexpr std::string_view USAGE =
     "usage: scada-drv-test --base-dir DIR [--retain-dir DIR] [--tagd-uid N]\n"
     "           [--heartbeat-ms N] [--refuse-write TAG VALUE SKIP]\n"
     "           [--worker-log-queue N] [--refuse-log MS] [--process NAME]\n"
-    "         ( --store DIR [--hold-load FIFO]\n"
+    "         ( --store DIR [--hold-load FIFO] [--hold-start FIFO]\n"
     "           (--endpoint CHANNEL (tcp HOST PORT | serial PATH BAUD))...\n"
     "         | [--source S]...\n"
     "         ( --channel NAME (tcp HOST PORT | serial PATH BAUD)\n"
@@ -142,7 +142,9 @@ constexpr std::string_view USAGE =
     "drv-test) from the version store DIR, as a driver does (slice 8a-3b):\n"
     "the generation's file, checked and compiled; each channel connects\n"
     "where its --endpoint says. --hold-load makes each load wait for one\n"
-    "byte from the FIFO before its result is taken.\n"
+    "byte from the FIFO before its result is taken. --hold-start makes\n"
+    "the start wait for one byte from its FIFO once config_state 1 is\n"
+    "written, before any channel begins.\n"
     "Without --store, the configuration is given by the options below.\n"
     "A driver of the test protocol. A point reads one unit of space 0 into\n"
     "an INT64 tag <device>.<point>; GROUP is 0 (200 ms), 1 (1 s) or 2\n"
@@ -293,10 +295,11 @@ public:
         }
         if (options_.settings.base_dir.empty() ||
             options_.config.channels.empty() ||
-            !options_.named_endpoints.empty() || !options_.hold_fifo.empty()) {
+            !options_.named_endpoints.empty() || !options_.hold_fifo.empty() ||
+            !options_.hold_start_fifo.empty()) {
             *err_ << "scada-drv-test: --base-dir and a --channel are "
-                     "required, --endpoint and --hold-load only with "
-                     "--store\n"
+                     "required, --endpoint, --hold-load and --hold-start "
+                     "only with --store\n"
                   << USAGE;
             return std::nullopt;
         }
@@ -378,6 +381,10 @@ private:
         if (arg == "--hold-load") {
             options_.hold_fifo = next();
             return !options_.hold_fifo.empty();
+        }
+        if (arg == "--hold-start") {
+            options_.hold_start_fifo = next();
+            return !options_.hold_start_fifo.empty();
         }
         if (arg == "--endpoint") {
             return named_endpoint();
