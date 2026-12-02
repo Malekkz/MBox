@@ -1,4 +1,5 @@
 #include "scada/confctl/commands.h"
+#include "scada/confctl/commit.h"
 
 #include "commit.h"
 #include "output.h"
@@ -164,7 +165,7 @@ std::string_view refused_commit(const ConfigRequest& request,
     if (request.json && !request.confirm) {
         return "commit --json needs --confirm";
     }
-    if (request.comment.has_value() && request.comment->empty()) {
+    if (request.comment.has_value() && is_blank_comment(*request.comment)) {
         return "a commit needs a comment";
     }
     const bool terminal =
@@ -323,8 +324,10 @@ std::string config_help() {
            "  config commit [--confirm] [--comment <text>]\n"
            "                       Validates staging/ as validate does,\n"
            "                       shows what the commit does (a reload or\n"
-           "                       a restart of the data plane, the outputs\n"
-           "                       it affects, the processes not installed)\n"
+           "                       a restart of the data plane; for a\n"
+           "                       restart each output it removes, with its\n"
+           "                       on_shutdown action; the processes not\n"
+           "                       installed)\n"
            "                       and asks y/yes on the terminal unless\n"
            "                       --confirm is given; asks for the comment\n"
            "                       unless --comment is given. Under sudo the\n"
@@ -333,9 +336,13 @@ std::string config_help() {
            "                       active version and observes its apply\n"
            "                       for up to " +
            seconds(times.observation) +
-           ". A Ctrl-C before the commit\n"
-           "                       commits nothing; after it, it ends the\n"
+           ". A Ctrl-C, SIGTERM or hang-up\n"
+           "                       (SIGHUP) before the commit commits\n"
+           "                       nothing; after it, it ends the\n"
            "                       observation and records it incomplete.\n"
+           "                       Ctrl-Z at a question stops the command\n"
+           "                       with the store lock held until it goes\n"
+           "                       on: the other config commands wait.\n"
            "                       --json needs --confirm and --comment.\n"
            "\n"
            "The config commands run only as root, never set-user-id, and\n"
@@ -374,7 +381,9 @@ std::string config_help() {
            "or the command failed, 2 refused before any work (not root; for\n"
            "commit also not confirmed, no comment, --json without\n"
            "--confirm), 3 committed and active but not applied by the\n"
-           "running services: it takes effect when scada-tagd next starts.\n"
+           "running services: it takes effect when scada-tagd next starts\n"
+           "(also when its apply could not be observed: the next config\n"
+           "command observes it).\n"
            "In this build every successful commit ends with 3: the services\n"
            "do not yet apply a new version while they run.\n";
 }

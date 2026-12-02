@@ -274,17 +274,18 @@ confstore::ApplyState apply_state(const fs::path& store) {
     return record.ok() ? record.value().state : confstore::ApplyState::STARTED;
 }
 
-// SIGINT's disposition now.
-struct sigaction interrupt_disposition() {
+// The disposition of `signal` (SIGINT unless given) now.
+struct sigaction interrupt_disposition(int signal = SIGINT) {
     struct sigaction now {};
-    EXPECT_EQ(::sigaction(SIGINT, nullptr, &now), 0);
+    EXPECT_EQ(::sigaction(signal, nullptr, &now), 0);
     return now;
 }
 
-// After a command: SIGINT's disposition is what it was before, and the
-// store lock is free.
-void expect_released(const fs::path& store, const struct sigaction& before) {
-    EXPECT_EQ(interrupt_disposition().sa_handler, before.sa_handler);
+// After a command: the disposition of `signal` is what it was before, and
+// the store lock is free.
+void expect_released(const fs::path& store, const struct sigaction& before,
+                     int signal = SIGINT) {
+    EXPECT_EQ(interrupt_disposition(signal).sa_handler, before.sa_handler);
     const Result<confstore::Store> opened = confstore::Store::open(store);
     ASSERT_TRUE(opened.ok());
     EXPECT_TRUE(confstore::StoreLock::acquire(opened.value(), "next",
@@ -343,18 +344,18 @@ TEST_F(Commands, AnIncompleteEarlierApplyIsToldPlainly) {
 // restores is known whatever ran before (the review of PR 258, S3).
 void known_handler(int /*signal*/) {}
 
-// Installs `known_handler` for SIGINT; the disposition before comes back
-// when it goes.
+// Installs `known_handler` for `signal` (SIGINT unless given); the
+// disposition before comes back when it goes.
 class KnownHandler {
 public:
-    KnownHandler() {
+    explicit KnownHandler(int signal = SIGINT) : signal_(signal) {
         struct sigaction mine {};
         mine.sa_handler = known_handler;
         ::sigemptyset(&mine.sa_mask);
-        EXPECT_EQ(::sigaction(SIGINT, &mine, &saved_), 0);
+        EXPECT_EQ(::sigaction(signal_, &mine, &saved_), 0);
     }
     ~KnownHandler() {
-        static_cast<void>(::sigaction(SIGINT, &saved_, nullptr));
+        static_cast<void>(::sigaction(signal_, &saved_, nullptr));
     }
     KnownHandler(const KnownHandler&) = delete;
     KnownHandler& operator=(const KnownHandler&) = delete;
@@ -362,6 +363,7 @@ public:
     KnownHandler& operator=(KnownHandler&&) = delete;
 
 private:
+    int signal_;
     struct sigaction saved_ {};
 };
 
@@ -385,6 +387,29 @@ TEST_F(Commands, AnInterruptRecordsIncompleteAndStops) {
         << err.str();
     EXPECT_EQ(apply_state(store()), confstore::ApplyState::INCOMPLETE);
     expect_released(store(), before);
+}
+
+// The terminal hanging up (an ssh connection that drops) during the
+// observation is an interruption too: `incomplete`, the locks released,
+// SIGHUP's disposition restored (the review of PR 262).
+TEST_F(Commands, AHangUpRecordsIncompleteAndStops) {
+    commit_left_started(store(), context().owner);
+    const KnownHandler known(SIGHUP);
+    const struct sigaction before = interrupt_disposition(SIGHUP);
+    ASSERT_EQ(before.sa_handler, &known_handler);
+    observer_clock().on_wait([] { static_cast<void>(::raise(SIGHUP)); });
+    std::ostringstream out;
+    std::ostringstream err;
+    EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
+                                       .source = {},
+                                       .json = false,
+                                       .confirm = false,
+                                       .comment = {}},
+                         context(), out, err),
+              EXIT_FAILED);
+    EXPECT_NE(err.str().find("interrupted"), std::string::npos) << err.str();
+    EXPECT_EQ(apply_state(store()), confstore::ApplyState::INCOMPLETE);
+    expect_released(store(), before, SIGHUP);
 }
 
 // No source of reports given: refused, not skipped.
@@ -434,7 +459,11 @@ TEST(LockTimes, TheHelpTextSaysThem) {
           "300 s\nfor each of its two questions", "name yourself",
           "--json needs --confirm and --comment",
           "3 committed and active but not applied",
-          "every successful commit ends with 3"}) {
+          "every successful commit ends with 3",
+          "each output it removes, with its",
+          "(SIGHUP) before the commit commits",
+          "Ctrl-Z at a question stops the command",
+          "also when its apply could not be observed"}) {
         EXPECT_NE(help.find(said), std::string::npos) << said;
     }
 }

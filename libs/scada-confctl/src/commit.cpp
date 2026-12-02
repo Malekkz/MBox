@@ -26,6 +26,7 @@
 #include "scada/tag/tag_set.h"
 #include "scada/tag/tag_set_json.h"
 
+#include <errno.h>  // NOLINT(modernize-deprecated-headers): EDQUOT is POSIX, declared here and not by <cerrno>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -36,6 +37,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -84,6 +86,7 @@ Status failed(int error, StaticString what) {
         case ENOMEM:
         case EMFILE:
         case ENFILE:
+        case EDQUOT:  // NOLINT(misc-include-cleaner): POSIX declares it in <errno.h>, included above
             return {StatusCode::RESOURCE_EXHAUSTED, what};
         default:
             return {StatusCode::IO_ERROR, what};
@@ -285,15 +288,18 @@ std::optional<std::string_view> protocol_of(std::string_view process) {
     return std::nullopt;
 }
 
-// Every checked process has the build of its checker (D-212): a RAN always
-// has one, so a gap is root's own failure, never committed.
-Status every_check_has_a_build(const Validated& validated) {
-    for (const std::string& process : validated.processes) {
-        const std::optional<std::string_view> protocol = protocol_of(process);
+}  // namespace
+}  // namespace detail
+
+Status every_check_has_a_build(
+    std::span<const std::string> processes,
+    std::span<const confstore::CheckedBuild> checked) {
+    for (const std::string& process : processes) {
+        const std::optional<std::string_view> protocol =
+            detail::protocol_of(process);
         if (protocol.has_value() &&
             std::ranges::none_of(
-                validated.checked,
-                [&protocol](const confstore::CheckedBuild& build) {
+                checked, [&protocol](const confstore::CheckedBuild& build) {
                     return build.protocol == *protocol;
                 })) {
             return {StatusCode::INTERNAL,
@@ -303,6 +309,22 @@ Status every_check_has_a_build(const Validated& validated) {
     }
     return {};
 }
+
+bool is_blank_comment(std::string_view comment) noexcept {
+    return comment.find_first_not_of(" \t") == std::string_view::npos;
+}
+
+std::optional<std::chrono::milliseconds> restart_limit_of(
+    std::int64_t generation_change_limit_ns) noexcept {
+    if (generation_change_limit_ns <= 0) {
+        return std::nullopt;
+    }
+    return std::chrono::milliseconds(generation_change_limit_ns /
+                                     detail::NS_PER_MS);
+}
+
+namespace detail {
+namespace {
 
 // What the operator is asked to confirm: the kind, and what it does.
 struct Decision {
@@ -324,6 +346,90 @@ Result<Decision> decide(const Context& context, const Validated& validated,
                     .not_installed = not_installed_of(processes.value())};
 }
 
+// An output the commit removes, and what its writer does with it: the
+// `on_shutdown` of the active version's fail-safe table (7.4; Q3).
+struct RemovedOutput {
+    std::string name;
+    std::string on_shutdown;
+};
+
+// The `on_shutdown` of each output of the expanded files of `processes`
+// below the version directory `version`, by output name. A process with no
+// expanded file has no outputs. Each file is read and loaded whole, one at
+// a time, as the drivers read it (13.3).
+Status shutdown_actions(int version, const std::vector<std::string>& processes,
+                        std::map<std::string, std::string>& actions) {
+    const std::string name(confstore::EXPANDED_DIR);
+    constexpr int DIRECTORY_FLAGS =
+        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
+    const Fd expanded(::openat(version, name.c_str(), DIRECTORY_FLAGS));
+    if (!expanded.valid()) {
+        return errno == ENOENT ? Status{}
+                               : failed(errno,
+                                        "a version's expanded/ cannot "
+                                        "be opened");
+    }
+    for (const std::string& process : processes) {
+        const Result<std::string> text = confstore::read_file_at(
+            expanded.get(), process + ".json", conf::EXPANDED_MAX_BYTES);
+        if (!text.ok()) {
+            if (text.status().code() == StatusCode::NOT_FOUND) {
+                continue;
+            }
+            return text.status();
+        }
+        const Result<conf::ExpandedConfig> loaded =
+            conf::load_expanded_config(text.value(), process);
+        if (!loaded.ok()) {
+            return {StatusCode::DATA_CORRUPT,
+                    "an expanded file of a version cannot be read back"};
+        }
+        for (const conf::FailSafeActions& entry : loaded.value().fail_safe) {
+            actions[entry.output] = entry.on_shutdown;
+        }
+    }
+    return {};
+}
+
+// The outputs of the active version that the version in `prepared` does
+// not have, in byte order of their names, each with its `on_shutdown` in
+// the active version; none on a first commit.
+Result<std::vector<RemovedOutput>> removed_outputs(
+    const confstore::Store& store, const Validated& validated, int prepared) {
+    const Result<confstore::Version> active = store.open_active();
+    if (!active.ok()) {
+        return active.status().code() == StatusCode::NOT_FOUND
+                   ? Result<std::vector<RemovedOutput>>(
+                         std::vector<RemovedOutput>{})
+                   : Result<std::vector<RemovedOutput>>(active.status());
+    }
+    const Result<std::vector<std::string>> old_processes =
+        tag_set_processes(active.value().dir.get());
+    if (!old_processes.ok()) {
+        return old_processes.status();
+    }
+    std::map<std::string, std::string> old_actions;
+    if (const Status status = shutdown_actions(
+            active.value().dir.get(), old_processes.value(), old_actions);
+        !status.ok()) {
+        return status;
+    }
+    std::map<std::string, std::string> new_actions;
+    if (const Status status =
+            shutdown_actions(prepared, validated.processes, new_actions);
+        !status.ok()) {
+        return status;
+    }
+    std::vector<RemovedOutput> removed;
+    for (const auto& [name, on_shutdown] : old_actions) {
+        if (!new_actions.contains(name)) {
+            removed.push_back({.name = name, .on_shutdown = on_shutdown});
+        }
+    }
+    return removed;
+}
+
 std::string joined(const std::vector<std::string>& names) {
     std::string out;
     for (const std::string& name : names) {
@@ -339,18 +445,31 @@ std::string seconds_text(std::int64_t nanoseconds) {
 
 // The question of Q3: what the commit does, then whether to go on.
 std::string question(confstore::VersionNumber version,
-                     const Validated& validated, const Decision& decision) {
+                     const Validated& validated, const Decision& decision,
+                     const std::vector<RemovedOutput>& removed) {
     std::string text = "Commit version " + std::to_string(version) +
                        " (config_id " + validated.config_id + "): ";
     if (decision.kind == confstore::ApplyKind::RELOAD) {
         text += "a reload: the tag set is that of the running generation.\n";
     } else {
-        text +=
-            "a restart: a new generation of the tag database.\n"
-            "  Outputs this commit removes get their old on_shutdown action;\n"
-            "  hold outputs go to their safe value if the change takes longer\n"
-            "  than generation_change_limit (" +
-            seconds_text(validated.generation_change_limit_ns) + ").\n";
+        text += "a restart: a new generation of the tag database.\n";
+        if (removed.empty()) {
+            text += "  It removes no output.\n";
+        } else {
+            text +=
+                "  The outputs it removes, each to its on_shutdown action of "
+                "the active version:\n";
+            for (const RemovedOutput& output : removed) {
+                text += "    " + output.name + ": " + output.on_shutdown + "\n";
+            }
+        }
+        // A tree with no expanded file has no output and no writer.
+        if (validated.generation_change_limit_ns > 0) {
+            text +=
+                "  Hold outputs go to their safe value if the change takes "
+                "longer\n  than generation_change_limit (" +
+                seconds_text(validated.generation_change_limit_ns) + ").\n";
+        }
     }
     if (!decision.not_installed.empty()) {
         text += "  Not installed, not waited for: " +
@@ -534,14 +653,24 @@ int tell_refused(const ConfigRequest& request, const Validated& validated,
 // the exit code if the commit must not go on, none if it may.
 std::optional<int> ask_to_go_on(const ConfigRequest& request,
                                 const Context& context,
+                                const confstore::Store& store,
                                 const Validated& validated, int dir,
                                 confstore::VersionNumber version,
                                 const Decision& decision, std::ostream& out,
                                 std::ostream& err) {
+    std::vector<RemovedOutput> removed;
+    if (decision.kind == confstore::ApplyKind::RESTART) {
+        Result<std::vector<RemovedOutput>> found =
+            removed_outputs(store, validated, dir);
+        if (!found.ok()) {
+            return fail(request, out, err, found.status());
+        }
+        removed = std::move(found).value();
+    }
     out << std::flush;
     err << std::flush;
     const std::optional<std::string> answer = context.prompter->ask(
-        question(version, validated, decision), PROMPT_WAIT);
+        question(version, validated, decision, removed), PROMPT_WAIT);
     if (!answer.has_value() || !agrees(*answer)) {
         return fail(request, out, err, "not confirmed: nothing was committed",
                     EXIT_REFUSED);
@@ -576,13 +705,37 @@ confcommit::ObserveSetup observe_setup(const Context& context,
                                        std::int64_t renamed_ms) {
     confcommit::ObserveSetup setup;
     setup.start_steady_ms = renamed_ms;
-    if (validated.generation_change_limit_ns > 0) {
-        setup.restart_limit = std::chrono::milliseconds(
-            validated.generation_change_limit_ns / NS_PER_MS);
+    if (const std::optional<std::chrono::milliseconds> limit =
+            restart_limit_of(validated.generation_change_limit_ns);
+        limit.has_value()) {
+        setup.restart_limit = *limit;
     }
     setup.stop = &InterruptGuard::flag();
     setup.refused = context.refused;
     return setup;
+}
+
+// The commit stands but its apply could not be observed: exit 3, as for
+// `incomplete`, so that a script never reads it as nothing committed (the
+// review of PR 262); the next config command observes it again (13.4).
+int tell_unobserved(const ConfigRequest& request,
+                    confstore::VersionNumber version,
+                    const Validated& validated, const Status& reason,
+                    std::ostream& out, std::ostream& err) {
+    err << "scadactl: version " << version
+        << " is committed and active, but its apply could not be observed: "
+        << reason.message() << "; the next config command observes it\n";
+    if (!request.json) {
+        return EXIT_INCOMPLETE;
+    }
+    std::string text = R"({"command":"commit","outcome":"unobserved",)";
+    text += R"("version":)" + std::to_string(version);
+    text += R"(,"config_id":)";
+    append_json_string(text, validated.config_id);
+    text += R"(,"error":)";
+    append_json_string(text, reason.message());
+    text += "}\n";
+    return write_text(out, err, text, EXIT_INCOMPLETE);
 }
 
 // What a stop of the operator between the answer and the commit gives.
@@ -630,7 +783,8 @@ int run_commit(const ConfigRequest& request, const Context& context,
     if (!validated.accepted) {
         return tell_refused(request, validated, out, err);
     }
-    if (const Status status = every_check_has_a_build(validated);
+    if (const Status status =
+            every_check_has_a_build(validated.processes, validated.checked);
         !status.ok()) {
         return fail(request, out, err, status);
     }
@@ -652,14 +806,14 @@ int run_commit(const ConfigRequest& request, const Context& context,
     const InterruptGuard interrupt;
     if (!request.confirm) {
         if (const std::optional<int> refused =
-                ask_to_go_on(request, context, validated, dir, version,
+                ask_to_go_on(request, context, store, validated, dir, version,
                              decision.value(), out, err);
             refused.has_value()) {
             return *refused;
         }
     }
     const std::string comment = take_comment(request, context);
-    if (comment.empty()) {
+    if (is_blank_comment(comment)) {
         return fail(request, out, err,
                     "a commit needs a comment: nothing was committed",
                     EXIT_REFUSED);
@@ -712,10 +866,8 @@ int run_commit(const ConfigRequest& request, const Context& context,
                                   *context.observer_clock, setup, context.owner,
                                   *context.ops);
     if (!observed.ok()) {
-        err << "scadactl: version " << version
-            << " is committed, but its apply could not be observed; the next "
-               "config command finishes it\n";
-        return fail(request, out, err, observed.status());
+        return tell_unobserved(request, version, validated, observed.status(),
+                               out, err);
     }
     tell_result(observed.value(), err);
     const int code = exit_code_of(observed.value().result);

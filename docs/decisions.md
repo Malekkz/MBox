@@ -4931,6 +4931,23 @@ Consequences (d2c):
   - `Arguments.ConfigCommit`;
   - with real children, `CommitProcess.*`: a commit that stands and ends incomplete, its tree the staged bytes and its `meta.json`, `checked` the digest of each checker that ran; an applied commit, exit 0 and its JSON; a refused tree; the question and its answers; the comment asked; a staged file changed while the question is open (B1); a generation changed while it is open; the active tree committed again; a SIGINT during the observation.
 
+Revision (d2c, the committee's review of PR 262, 2026-12-02):
+- **Unobserved after the commit.** When `observe_apply` fails after `active` moved, the commit stands. Exit 3, as for `incomplete`, not 1, which a script reads as nothing committed. Standard error says the version is committed and active, gives the reason, and says the next config command observes it. With `--json` the document is `{"command":"commit","outcome":"unobserved","version":<n>,"config_id":...,"error":...}`.
+- **The removed outputs.** A restart's question names each output of the active version that the new version does not have, in byte order, with its `on_shutdown` from the active version's fail-safe table (the expanded files' `fail_safe`, already resolved; ruling Q3). Otherwise it says "It removes no output.". The expanded files of the active version (the processes of its `tag-set.json`) and of `<n>.tmp` are each read and loaded whole, one at a time, with the drivers' loader and its limits (64 MiB a file). A file that cannot be read refuses the commit before the question (exit 1). A first commit removes nothing. A reload asks no list: the tag set is the running one.
+- **The limit line.** "generation_change_limit (n s)" is printed only for a tree with expanded files. A tree without them has no output and no writer, and its limit would read 0 s.
+- **SIGHUP** is handled like SIGINT and SIGTERM by `InterruptGuard`, so an ssh connection that drops during the observation records `incomplete` and the locks are released.
+- **A blank comment**, only spaces and tabs, is refused like an empty one: exit 2 before any work for `--comment`, after the question for an asked one (`is_blank_comment`).
+- **EDQUOT** is a full disk (RESOURCE_EXHAUSTED) like ENOSPC. It is declared by `<errno.h>`, not `<cerrno>`, so that header is included with a NOLINT reason.
+- **Ctrl-Z at a question** stops the command with the store lock held: the other config commands wait, up to their 60 s. The help text says so.
+- `every_check_has_a_build` and `restart_limit_of` are public in `commit.h`, so that they are tested directly.
+- Tests added:
+  - `Commands.AHangUpRecordsIncompleteAndStops`;
+  - `CommitDecision.EveryCheckedProtocolNeedsItsBuild` (io, a driver, none, another protocol's build), `TheRestartLimitIsTheTrees`, `ABlankCommentIsNone`;
+  - `PtyPrompt.*`: the terminal prompter on a real pseudo-terminal (`posix_openpt`) as descriptors 0 and 1: a line, a control byte, the time out;
+  - `CommitProcess.AnApplyThatCannotBeObservedStillCommits`, `AStopAfterTheAnswerCommitsNothing`, `TheRestartLimitIsTheTrees` (applied at 3 s is applied under the default 5 s and late under a tree's 2 s, both restarts), `TheQuestionNamesTheRemovedOutputs`.
+- Mutants, each caught: the stop check between the answer and the commit, the restart limit taken from the tree, the removed-outputs comparison, exit 3 for a commit that stands.
+- For 102e: the `incomplete` text ("it takes effect when scada-tagd next starts") changes once 102e and 102g apply a version at run time.
+
 ## D-211: The check mode of a driver executable
 Date: 2026-12-02
 Phase / issue: 2, #104 (P2-07), slice 8a-4

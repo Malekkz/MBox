@@ -35,7 +35,7 @@ public:
     // Writes `question` and reads one line within `limit`: the line
     // without its line feed. Nothing at the end of the input, past the
     // limit, for a line over MAX_ANSWER_BYTES, for a byte that is not
-    // printable text, or when a SIGINT or SIGTERM comes.
+    // printable text, or when a SIGINT, SIGTERM or SIGHUP comes.
     [[nodiscard]] virtual std::optional<std::string> ask(
         std::string_view question, std::chrono::milliseconds limit) = 0;
 };

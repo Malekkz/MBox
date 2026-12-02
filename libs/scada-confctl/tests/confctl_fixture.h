@@ -67,8 +67,14 @@ public:
     Result<std::vector<std::string>> processes(
         const confstore::Store& /*store*/,
         confstore::VersionNumber /*version*/) override {
+        if (!processes_status_.ok()) {
+            return processes_status_;
+        }
         return processes_;
     }
+    // From now on the processes of a version cannot be had: the observer
+    // fails.
+    void fail_processes(Status status) { processes_status_ = status; }
     std::optional<std::string> generation_hash() override {
         return generation_;
     }
@@ -87,6 +93,7 @@ public:
 
 private:
     std::vector<std::string> processes_{"tagd"};
+    Status processes_status_;
     std::optional<std::string> generation_;
     std::map<std::string, confcommit::ProcessReading> readings_;
 };

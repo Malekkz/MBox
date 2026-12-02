@@ -15,7 +15,7 @@ decision 1 on #102).
   3. recovery of what an earlier command or a power cut left
      (`confcommit::recover`), then an apply an earlier command left
      `started`, observed again for 30 s and recorded
-     (`confcommit::finish_earlier_apply`, D-210); a Ctrl-C or SIGTERM
+     (`confcommit::finish_earlier_apply`, D-210); a Ctrl-C, SIGTERM or SIGHUP
      meanwhile records `incomplete` at once and stops the command
      (`interrupt.h`), and an `incomplete` result is told in plain words;
   4. the command, and its report as text or `--json`.
@@ -34,14 +34,17 @@ decision 1 on #102).
     files it wrote, one at a time.
 - `commit.h` and `src/commit.cpp`: `config commit` (D-210). The child
   validates into `versions/<n>.tmp`, stage 7 checks it, the host lock goes
-  before the question (`prompt.h`: only when standard input and output are
+  before the question (for a restart it names each output the commit
+  removes, with its `on_shutdown` in the active version's fail-safe table,
+  read from the active and new expanded files one at a time) (`prompt.h`: only when standard input and output are
   terminals, `y`/`yes`, 5 min), the comment is taken, `staging/` is copied
   into `tree/` as stage 1's second pass digests it and its `config_id`
   compared with the validated one (B1), `meta.json` is written, then
   `confcommit::commit_prepared` and `observe_apply`, from the rename, with
   the tree's `generation_change_limit`. Every way out before `active` moves
   removes `<n>.tmp`. Exit 0 applied or late, 1 failed or refused, 2 refused
-  before any work, 3 incomplete (`EXIT_INCOMPLETE`).
+  before any work, 3 incomplete (`EXIT_INCOMPLETE`), also when the apply of
+  a commit that stands could not be observed.
 - `locks.h`: the host lock of the children only with the store lock held,
   so the order of the two locks never reverses.
 - `context.h`: what a command needs (the store, the install tree, the

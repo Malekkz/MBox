@@ -12,6 +12,7 @@
 
 #include "scada/common/fd.h"
 #include "scada/common/result.h"
+#include "scada/common/status.h"
 #include "scada/conf/check_run.h"
 #include "scada/conf/tag_set.h"
 #include "scada/conf/tag_set_names.h"
@@ -308,8 +309,15 @@ protected:
 
     // At the observer's first wait, `tagd` reports the active version
     // applied in a generation of its tag set.
-    void report_applied_at_first_wait() {
-        observer_clock().on_wait([this] {
+    void report_applied_at_first_wait() { report_applied_from(0); }
+
+    // From the first wait at or past `steady_ms` on the observer's clock,
+    // `tagd` reports the active version applied.
+    void report_applied_from(std::int64_t steady_ms) {
+        observer_clock().on_wait([this, steady_ms] {
+            if (observer_clock().steady_ms() < steady_ms) {
+                return;
+            }
             const confstore::Version now = active();
             reports().set_generation(now.meta.config_hash);
             const std::optional<std::uint64_t> tag =
@@ -409,7 +417,8 @@ TEST_F(CommitProcess, OnlyAYesCommits) {
     EXPECT_NE(question.find("Commit version 1 (config_id "), std::string::npos)
         << question;
     EXPECT_NE(question.find("a restart"), std::string::npos) << question;
-    EXPECT_NE(question.find("on_shutdown"), std::string::npos) << question;
+    EXPECT_NE(question.find("It removes no output."), std::string::npos)
+        << question;
     EXPECT_NE(question.find("generation_change_limit (5 s)"), std::string::npos)
         << question;
     EXPECT_NE(question.find("Not installed, not waited for: alarm, api, "
@@ -518,6 +527,97 @@ TEST_F(CommitProcess, AnInterruptDuringTheObservationLeavesTheCommit) {
         << said();
     EXPECT_EQ(active().number, 1U);
     EXPECT_LT(observer_clock().steady_ms(), confcommit::OBSERVE_WINDOW.count());
+}
+
+// The apply cannot be observed after `active` moved: the commit stands,
+// so exit 3 as for incomplete, never 1, which a script reads as nothing
+// committed; --json gives the version and the reason (the review of PR
+// 262).
+TEST_F(CommitProcess, AnApplyThatCannotBeObservedStillCommits) {
+    reports().fail_processes(
+        Status(StatusCode::IO_ERROR, "the tag database cannot be read"));
+    ASSERT_EQ(stage_and_commit(tree_checked_as("accept", "accept"), true, "ana",
+                               /*json=*/true),
+              EXIT_INCOMPLETE)
+        << said();
+    EXPECT_EQ(active().number, 1U);
+    EXPECT_NE(said().find(R"({"command":"commit","outcome":"unobserved",)"
+                          R"("version":1,"config_id":")"),
+              std::string::npos)
+        << said();
+    EXPECT_NE(said().find(R"("error":"the tag database cannot be read"})"),
+              std::string::npos)
+        << said();
+    EXPECT_NE(said().find("is committed and active, but its apply could not "
+                          "be observed"),
+              std::string::npos)
+        << said();
+}
+
+// A Ctrl-C after the answer and before the commit: nothing is committed,
+// and the `<n>.tmp` goes (Q1; the review of PR 262).
+TEST_F(CommitProcess, AStopAfterTheAnswerCommitsNothing) {
+    prompter().set_interactive(true);
+    prompter().answer("y");
+    prompter().on_ask([] { ASSERT_EQ(::raise(SIGINT), 0); });
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), false, "ana"),
+        EXIT_FAILED)
+        << said();
+    EXPECT_NE(said().find("interrupted: nothing was committed"),
+              std::string::npos)
+        << said();
+    EXPECT_TRUE(versions().empty());
+}
+
+// The tree's generation_change_limit is the observer's limit for a
+// restart: tagd applied after 3 s is late under a limit of 2 s, and
+// applied under the default 5 s (the review of PR 262).
+TEST_F(CommitProcess, TheRestartLimitIsTheTrees) {
+    constexpr std::int64_t APPLIED_AT_MS = 3000;
+    report_applied_from(APPLIED_AT_MS);
+    ASSERT_EQ(stage_and_commit(tree_checked_as("accept", "accept"), true, "ana",
+                               /*json=*/true),
+              EXIT_OK)
+        << said();
+    EXPECT_NE(said().find(R"("outcome":"applied")"), std::string::npos)
+        << said();
+    EXPECT_NE(said().find(R"("kind":"restart")"), std::string::npos) << said();
+    conf::Files tight = tree_checked_as("accept", "accept");
+    tight.at("system.yaml") += "data_plane: { generation_change_limit: 2s }\n";
+    // No generation runs: a restart again, not a reload (whose limit is
+    // 2 s whatever the tree says).
+    reports().set_generation(std::nullopt);
+    report_applied_from(observer_clock().steady_ms() + APPLIED_AT_MS);
+    ASSERT_EQ(stage_and_commit(tight, true, "ana: tighter", /*json=*/true),
+              EXIT_OK)
+        << said();
+    EXPECT_NE(said().find(R"("outcome":"late")"), std::string::npos) << said();
+    EXPECT_NE(said().find(R"("kind":"restart")"), std::string::npos) << said();
+}
+
+// A restart's question names each output it removes with its on_shutdown
+// action in the active version's fail-safe table (Q3; the review of PR
+// 262); an output kept is not named.
+TEST_F(CommitProcess, TheQuestionNamesTheRemovedOutputs) {
+    const conf::Files files = tree_checked_as("accept", "accept");
+    ASSERT_EQ(stage_and_commit(files, true, "ana"), EXIT_INCOMPLETE) << said();
+    conf::Files fewer = files;
+    fewer.at("outputs/ps1.yaml") =
+        "outputs:\n"
+        "  - { name: ps1.e, area: ps1, kind: single, target: ps1.io.lamp, "
+        "no_feedback: true, interlocks: [], safe_state: off }\n";
+    prompter().set_interactive(true);
+    prompter().answer("n");
+    ASSERT_EQ(stage_and_commit(fewer, false, "ana: no a"), EXIT_REFUSED)
+        << said();
+    ASSERT_EQ(prompter().questions().size(), 1U);
+    const std::string& question = prompter().questions().front();
+    EXPECT_NE(question.find("The outputs it removes, each to its on_shutdown "
+                            "action of the active version:\n    ps1.a: hold\n"),
+              std::string::npos)
+        << question;
+    EXPECT_EQ(question.find("ps1.e"), std::string::npos) << question;
 }
 
 }  // namespace
