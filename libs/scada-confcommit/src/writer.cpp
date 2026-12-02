@@ -974,8 +974,8 @@ struct TreeFileSeen {
 // a time: a tree of 20,000 files needs no more descriptors than its depth
 // (the review of PR 257).
 struct PreparedCheck {
-    const StoreOwner& owner;
-    FileOps& ops;
+    StoreOwner owner;
+    FileOps* ops = nullptr;
     std::vector<TreeFileSeen> tree_files;
     std::uint64_t tree_bytes = 0;
     std::string meta_text;
@@ -1021,16 +1021,16 @@ Result<Fd> open_checked(int dir, const std::string& name, bool directory,
 // Gives `entry` 13.2's owner and `mode` and syncs it. Nothing is written.
 Status settle(const PreparedCheck& check, const Fd& entry, mode_t mode) {
     if (const int error =
-            check.ops.set_owner(entry.get(), check.owner.uid, check.owner.gid);
+            check.ops->set_owner(entry.get(), check.owner.uid, check.owner.gid);
         error != 0) {
         return detail::status_of(error,
                                  "a prepared entry cannot be given its owner");
     }
-    if (const int error = check.ops.set_mode(entry.get(), mode); error != 0) {
+    if (const int error = check.ops->set_mode(entry.get(), mode); error != 0) {
         return detail::status_of(error,
                                  "a prepared entry cannot be given its mode");
     }
-    if (const int error = check.ops.sync(entry.get()); error != 0) {
+    if (const int error = check.ops->sync(entry.get()); error != 0) {
         return detail::status_of(error, "a prepared entry cannot be synced");
     }
     return {};
@@ -1091,10 +1091,55 @@ Status check_file(int dir, const std::string& name, PreparedCheck& check,
     return settle(check, file.value(), FILE_MODE);
 }
 
+Status check_tree_level(int dir, const std::string& prefix, std::size_t level,
+                        PreparedCheck& check);
+
+// One entry `name` of the level of `tree/` open as `dir`, at `path`: a file
+// checked, recorded, settled and closed; a directory checked, its contents,
+// then settled and closed, so that a directory is synced after what it
+// holds.
+// NOLINTNEXTLINE(misc-no-recursion): bounded by MAX_TREE_DEPTH, checked first
+Status check_tree_entry(int dir, const std::string& name, std::string path,
+                        std::size_t level, PreparedCheck& check) {
+    struct stat named {};
+    if (::fstatat(dir, name.c_str(), &named, AT_SYMLINK_NOFOLLOW) != 0) {
+        return detail::status_of(errno, "a prepared entry cannot be read");
+    }
+    const bool directory = S_ISDIR(named.st_mode);
+    // A file may be the last of MAX_TREE_DEPTH names; a directory holds at
+    // least one more.
+    if (directory && level + 1 >= MAX_TREE_DEPTH) {
+        return BAD_PREPARED;
+    }
+    struct stat info {};
+    Result<Fd> opened =
+        open_checked(dir, name, directory, check.owner.uid, info);
+    if (!opened.ok()) {
+        return opened.status();
+    }
+    if (directory) {
+        if (const Status status =
+                check_tree_level(opened.value().get(), path, level + 1, check);
+            !status.ok()) {
+            return status;
+        }
+        return settle(check, opened.value(), DIRECTORY_MODE);
+    }
+    check.tree_bytes += static_cast<std::uint64_t>(info.st_size);
+    check.tree_files.push_back(
+        {.path = std::move(path),
+         .size = static_cast<std::uint64_t>(info.st_size),
+         .device = info.st_dev,
+         .inode = info.st_ino});
+    if (check.tree_files.size() > MAX_TREE_FILES ||
+        check.tree_bytes > MAX_TREE_BYTES) {
+        return BAD_PREPARED;
+    }
+    return settle(check, opened.value(), FILE_MODE);
+}
+
 // Checks the level of `tree/` open as `dir`, `level` names below it, whose
-// path is `prefix` (empty at the top): each file checked, settled and
-// closed; each directory checked, its contents, then settled and closed,
-// so that a directory is synced after what it holds.
+// path is `prefix` (empty at the top).
 // NOLINTNEXTLINE(misc-no-recursion): bounded by MAX_TREE_DEPTH, checked first
 Status check_tree_level(int dir, const std::string& prefix, std::size_t level,
                         PreparedCheck& check) {
@@ -1117,46 +1162,8 @@ Status check_tree_level(int dir, const std::string& prefix, std::size_t level,
         if (!detail::is_tree_name(name) || path.size() > MAX_TREE_PATH_BYTES) {
             return BAD_PREPARED;
         }
-        struct stat named {};
-        if (::fstatat(dir, name.c_str(), &named, AT_SYMLINK_NOFOLLOW) != 0) {
-            return detail::status_of(errno, "a prepared entry cannot be read");
-        }
-        const bool directory = S_ISDIR(named.st_mode);
-        // A file may be the last of MAX_TREE_DEPTH names; a directory
-        // holds at least one more.
-        if (directory && level + 1 >= MAX_TREE_DEPTH) {
-            return BAD_PREPARED;
-        }
-        struct stat info {};
-        Result<Fd> opened =
-            open_checked(dir, name, directory, check.owner.uid, info);
-        if (!opened.ok()) {
-            return opened.status();
-        }
-        if (directory) {
-            if (const Status status = check_tree_level(opened.value().get(),
-                                                       path, level + 1, check);
-                !status.ok()) {
-                return status;
-            }
-            if (const Status status =
-                    settle(check, opened.value(), DIRECTORY_MODE);
-                !status.ok()) {
-                return status;
-            }
-            continue;
-        }
-        check.tree_bytes += static_cast<std::uint64_t>(info.st_size);
-        check.tree_files.push_back(
-            {.path = std::move(path),
-             .size = static_cast<std::uint64_t>(info.st_size),
-             .device = info.st_dev,
-             .inode = info.st_ino});
-        if (check.tree_files.size() > MAX_TREE_FILES ||
-            check.tree_bytes > MAX_TREE_BYTES) {
-            return BAD_PREPARED;
-        }
-        if (const Status status = settle(check, opened.value(), FILE_MODE);
+        if (const Status status =
+                check_tree_entry(dir, name, std::move(path), level, check);
             !status.ok()) {
             return status;
         }
@@ -1410,7 +1417,7 @@ Result<CommitRecords> check_before_rename(const Store& store, int versions,
         return version.status();
     }
     PreparedCheck check{.owner = owner,
-                        .ops = ops,
+                        .ops = &ops,
                         .tree_files = {},
                         .tree_bytes = 0,
                         .meta_text = {}};

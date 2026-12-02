@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -33,6 +34,58 @@ constexpr std::size_t MAX_REMOVED_ENTRIES = 1'000'000;
 constexpr Status TOO_MANY_TO_REMOVE{
     StatusCode::OUT_OF_RANGE,
     "a directory to remove holds more than 1,000,000 entries"};
+
+// Removes the files of `dir` (anything that is not a directory, never
+// followed), counting them in `removed`, and names one directory left in it,
+// if any; the others wait for the next listing.
+Result<std::optional<std::string>> remove_files_of(FileOps& ops, int dir,
+                                                   std::size_t& removed) {
+    const Result<std::vector<std::string>> names =
+        list_names(dir, MAX_REMOVED_ENTRIES - removed + 1);
+    if (!names.ok()) {
+        return names.status().code() == StatusCode::OUT_OF_RANGE
+                   ? TOO_MANY_TO_REMOVE
+                   : names.status();
+    }
+    std::optional<std::string> inner;
+    for (const std::string& entry : names.value()) {
+        struct stat info {};
+        if (::fstatat(dir, entry.c_str(), &info, AT_SYMLINK_NOFOLLOW) != 0) {
+            return status_of(errno, "an entry to remove cannot be read");
+        }
+        if (S_ISDIR(info.st_mode)) {
+            if (!inner.has_value()) {
+                inner = entry;
+            }
+            continue;
+        }
+        if (const int error = ops.remove(dir, entry, false); error != 0) {
+            return status_of(error, "an entry cannot be removed");
+        }
+        if (++removed > MAX_REMOVED_ENTRIES) {
+            return TOO_MANY_TO_REMOVE;
+        }
+    }
+    return inner;
+}
+
+// `current`, now empty, is left through `..`, which is never a link, and
+// removed there as `name`; `current` is then its parent.
+Status remove_and_go_up(FileOps& ops, Fd& current, const std::string& name,
+                        std::size_t& removed) {
+    Result<Fd> parent = open_directory(ops, current.get(), "..");
+    if (!parent.ok()) {
+        return parent.status();
+    }
+    current = std::move(parent).value();
+    if (const int error = ops.remove(current.get(), name, true); error != 0) {
+        return status_of(error, "a directory cannot be removed");
+    }
+    if (++removed > MAX_REMOVED_ENTRIES) {
+        return TOO_MANY_TO_REMOVE;
+    }
+    return {};
+}
 
 struct DirCloser {
     void operator()(DIR* stream) const noexcept {
@@ -191,60 +244,30 @@ Status remove_tree(FileOps& ops, int dir, const std::string& name) {
     std::vector<std::string> path;
     std::size_t removed = 0;
     while (true) {
-        const Result<std::vector<std::string>> names =
-            list_names(current.get(), MAX_REMOVED_ENTRIES - removed + 1);
-        if (!names.ok()) {
-            return names.status().code() == StatusCode::OUT_OF_RANGE
-                       ? TOO_MANY_TO_REMOVE
-                       : names.status();
+        Result<std::optional<std::string>> inner =
+            remove_files_of(ops, current.get(), removed);
+        if (!inner.ok()) {
+            return inner.status();
         }
-        // The files go first; then the first directory is entered, and
-        // the others wait for the next listing.
-        const std::string* inner = nullptr;
-        for (const std::string& entry : names.value()) {
-            struct stat info {};
-            if (::fstatat(current.get(), entry.c_str(), &info,
-                          AT_SYMLINK_NOFOLLOW) != 0) {
-                return status_of(errno, "an entry to remove cannot be read");
-            }
-            if (S_ISDIR(info.st_mode)) {
-                inner = inner == nullptr ? &entry : inner;
-                continue;
-            }
-            if (const int error = ops.remove(current.get(), entry, false);
-                error != 0) {
-                return status_of(error, "an entry cannot be removed");
-            }
-            if (++removed > MAX_REMOVED_ENTRIES) {
-                return TOO_MANY_TO_REMOVE;
-            }
-        }
-        if (inner != nullptr) {
-            Result<Fd> child = open_directory(ops, current.get(), *inner);
+        if (std::optional<std::string> next = std::move(inner).value();
+            next.has_value()) {
+            Result<Fd> child = open_directory(ops, current.get(), *next);
             if (!child.ok()) {
                 return child.status();
             }
-            path.push_back(*inner);
+            path.push_back(std::move(*next));
             current = std::move(child).value();
             continue;
         }
         if (path.empty()) {
             break;
         }
-        // Empty: back up through `..`, which is never a link, and remove it.
-        Result<Fd> parent = open_directory(ops, current.get(), "..");
-        if (!parent.ok()) {
-            return parent.status();
-        }
-        current = std::move(parent).value();
-        if (const int error = ops.remove(current.get(), path.back(), true);
-            error != 0) {
-            return status_of(error, "a directory cannot be removed");
+        if (const Status status =
+                remove_and_go_up(ops, current, path.back(), removed);
+            !status.ok()) {
+            return status;
         }
         path.pop_back();
-        if (++removed > MAX_REMOVED_ENTRIES) {
-            return TOO_MANY_TO_REMOVE;
-        }
     }
     if (const int error = ops.remove(dir, name, true); error != 0) {
         return status_of(error, "a directory cannot be removed");
