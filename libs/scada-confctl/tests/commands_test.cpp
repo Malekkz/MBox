@@ -7,6 +7,7 @@
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/confchild/child.h"
+#include "scada/confcommit/observe.h"
 #include "scada/confcommit/writer.h"
 #include "scada/confctl/caller.h"
 #include "scada/confctl/commands.h"
@@ -17,9 +18,11 @@
 #include "scada/confstore/store.h"
 
 #include <gtest/gtest.h>
+#include <signal.h>  // NOLINT(modernize-deprecated-headers): POSIX signal functions are declared here, not in <csignal>
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -208,6 +211,177 @@ TEST_F(Commands, EveryCommandRecoversFirst) {
     EXPECT_FALSE(fs::exists(store() / "staging.tmp"));
 }
 
+// The tree an earlier command committed before it was killed.
+confcommit::TreeFile left_file() {
+    return {"system.yaml", "unit: {}\n"};
+}
+
+// The value of `sys.proc.<p>.config_id` for that tree's `config_id`.
+std::uint64_t left_tag() {
+    return confcommit::config_id_tag(confcommit::config_id_of({left_file()}))
+        .value_or(0);
+}
+
+// A commit an earlier command made before it was killed: its apply stays
+// `started`, the lock free.
+void commit_left_started(const fs::path& store,
+                         const confcommit::StoreOwner& owner) {
+    const Result<confstore::Store> opened = confstore::Store::open(store);
+    ASSERT_TRUE(opened.ok());
+    const Result<confstore::StoreLock> held = confstore::StoreLock::acquire(
+        opened.value(), "killed", std::chrono::milliseconds(0));
+    ASSERT_TRUE(held.ok());
+    confcommit::CommitRequest request;
+    request.tree = {left_file()};
+    request.tag_set = "{}";
+    request.tag_set_names = "{}";
+    request.author = {0, "root"};
+    request.time_ms = test_support::NOW_MS;
+    request.comment = "left by a killed command";
+    request.config_id = confcommit::config_id_of(request.tree);
+    request.config_hash = std::string(confstore::DIGEST_TEXT_BYTES, 'f');
+    request.expanded_format = "1";
+    ASSERT_TRUE(
+        confcommit::commit(opened.value(), held.value(), request, owner).ok());
+}
+
+// The state `apply.json` records.
+confstore::ApplyState apply_state(const fs::path& store) {
+    const Result<confstore::Store> opened = confstore::Store::open(store);
+    EXPECT_TRUE(opened.ok());
+    if (!opened.ok()) {
+        return confstore::ApplyState::STARTED;
+    }
+    const Result<std::string> apply = confstore::read_file_at(
+        opened.value().descriptor(), "apply.json", confstore::MAX_APPLY_BYTES);
+    const Result<confstore::ApplyRecord> record =
+        apply.ok() ? confstore::read_apply_record(apply.value())
+                   : Result<confstore::ApplyRecord>(apply.status());
+    EXPECT_TRUE(record.ok());
+    return record.ok() ? record.value().state : confstore::ApplyState::STARTED;
+}
+
+// SIGINT's disposition now.
+struct sigaction interrupt_disposition() {
+    struct sigaction now {};
+    EXPECT_EQ(::sigaction(SIGINT, nullptr, &now), 0);
+    return now;
+}
+
+// After a command: SIGINT's disposition is what it was before, and the
+// store lock is free.
+void expect_released(const fs::path& store, const struct sigaction& before) {
+    EXPECT_EQ(interrupt_disposition().sa_handler, before.sa_handler);
+    const Result<confstore::Store> opened = confstore::Store::open(store);
+    ASSERT_TRUE(opened.ok());
+    EXPECT_TRUE(confstore::StoreLock::acquire(opened.value(), "next",
+                                              std::chrono::milliseconds(0))
+                    .ok());
+}
+
+// An apply an earlier command left `started` (its holder killed) is
+// observed again at the next command's start and recorded, before the
+// command's own work (13.4); the operator is told.
+TEST_F(Commands, AnEarlierApplyIsFinishedFirst) {
+    commit_left_started(store(), context().owner);
+    reports().report("tagd", left_tag(), confcommit::STATE_APPLIED);
+    std::ostringstream out;
+    std::ostringstream err;
+    EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
+                                       .source = {},
+                                       .json = false},
+                         context(), out, err),
+              EXIT_FAILED);
+    EXPECT_NE(err.str().find("the apply of version 1, which an earlier "
+                             "command left unfinished, was observed again: "
+                             "applied"),
+              std::string::npos)
+        << err.str();
+    EXPECT_EQ(apply_state(store()), confstore::ApplyState::APPLIED);
+}
+
+// An earlier apply still unreported after its 30 s is `incomplete`, and
+// the operator is told plainly what that means (the review of PR 258).
+TEST_F(Commands, AnIncompleteEarlierApplyIsToldPlainly) {
+    commit_left_started(store(), context().owner);
+    std::ostringstream out;
+    std::ostringstream err;
+    static_cast<void>(run_config(
+        ConfigRequest{
+            .command = ConfigCommand::VALIDATE, .source = {}, .json = false},
+        context(), out, err));
+    EXPECT_NE(err.str().find("active as version 1; the running services do "
+                             "not apply it now; it takes effect when "
+                             "scada-tagd next starts"),
+              std::string::npos)
+        << err.str();
+    EXPECT_EQ(apply_state(store()), confstore::ApplyState::INCOMPLETE);
+}
+
+// A Ctrl-C during that observation records `incomplete` at once and stops
+// the command, its locks released; SIGINT's disposition is restored after
+// (the review of PR 258, S1).
+// A handler the test installs before the command, so that what the guard
+// restores is known whatever ran before (the review of PR 258, S3).
+void known_handler(int /*signal*/) {}
+
+// Installs `known_handler` for SIGINT; the disposition before comes back
+// when it goes.
+class KnownHandler {
+public:
+    KnownHandler() {
+        struct sigaction mine {};
+        mine.sa_handler = known_handler;
+        ::sigemptyset(&mine.sa_mask);
+        EXPECT_EQ(::sigaction(SIGINT, &mine, &saved_), 0);
+    }
+    ~KnownHandler() {
+        static_cast<void>(::sigaction(SIGINT, &saved_, nullptr));
+    }
+    KnownHandler(const KnownHandler&) = delete;
+    KnownHandler& operator=(const KnownHandler&) = delete;
+    KnownHandler(KnownHandler&&) = delete;
+    KnownHandler& operator=(KnownHandler&&) = delete;
+
+private:
+    struct sigaction saved_ {};
+};
+
+TEST_F(Commands, AnInterruptRecordsIncompleteAndStops) {
+    commit_left_started(store(), context().owner);
+    const KnownHandler known;
+    const struct sigaction before = interrupt_disposition();
+    ASSERT_EQ(before.sa_handler, &known_handler);
+    observer_clock().on_wait([] { static_cast<void>(::raise(SIGINT)); });
+    std::ostringstream out;
+    std::ostringstream err;
+    EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
+                                       .source = {},
+                                       .json = false},
+                         context(), out, err),
+              EXIT_FAILED);
+    EXPECT_NE(err.str().find("interrupted"), std::string::npos) << err.str();
+    EXPECT_EQ(err.str().find("nothing is staged"), std::string::npos)
+        << err.str();
+    EXPECT_EQ(apply_state(store()), confstore::ApplyState::INCOMPLETE);
+    expect_released(store(), before);
+}
+
+// No source of reports given: refused, not skipped.
+TEST_F(Commands, ACommandNeedsASourceOfReports) {
+    context().reports = nullptr;
+    std::ostringstream out;
+    std::ostringstream err;
+    EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
+                                       .source = {},
+                                       .json = false},
+                         context(), out, err),
+              EXIT_FAILED);
+    EXPECT_NE(err.str().find("no source of the apply's reports"),
+              std::string::npos)
+        << err.str();
+}
+
 // The help text's times come from the limits of the build.
 TEST(LockTimes, TheyAreTheLimitsOfTheBuild) {
     const LockTimes times = lock_times();
@@ -215,12 +389,20 @@ TEST(LockTimes, TheyAreTheLimitsOfTheBuild) {
     EXPECT_EQ(times.validation_child_wall, 640U);
     // io and drv-modbus, 30 s each.
     EXPECT_EQ(times.checks, 60U);
-    EXPECT_EQ(times.validate_hold, 700U);
+    EXPECT_EQ(times.earlier_observation, 30U);
+    EXPECT_EQ(times.validate_host_hold, 700U);
+    EXPECT_EQ(times.validate_hold, 730U);
+}
+
+// The help text says those times and the rules of the commands.
+TEST(LockTimes, TheHelpTextSaysThem) {
     const std::string help = config_help();
     for (const std::string_view said :
-         {"for up to 640 s (the validation child's",
+         {"observing it again for up to 30 s",
+          "for up to 640 s (the validation child's",
           "and 60 s (each protocol's check), 700 s in all",
-          "waits at most 60 s for the\nstore lock, then fails, naming",
+          "holds the store lock for up to 730 s",
+          "waits at most 60 s for the store lock,\nthen fails, naming",
           "A full disk refuses", "root only", "never set-user-id",
           "the author of a change is the\nreal uid"}) {
         EXPECT_NE(help.find(said), std::string::npos) << said;

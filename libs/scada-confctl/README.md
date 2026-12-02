@@ -13,7 +13,11 @@ decision 1 on #102).
      with exit 2 before anything is opened;
   2. the store lock, with its 60 s wait, naming its holder past it;
   3. recovery of what an earlier command or a power cut left
-     (`confcommit::recover`);
+     (`confcommit::recover`), then an apply an earlier command left
+     `started`, observed again for 30 s and recorded
+     (`confcommit::finish_earlier_apply`, D-210); a Ctrl-C or SIGTERM
+     meanwhile records `incomplete` at once and stops the command
+     (`interrupt.h`), and an `incomplete` result is told in plain words;
   4. the command, and its report as text or `--json`.
 
   `config_help` is the help text, with the lock times computed from the
@@ -31,7 +35,8 @@ decision 1 on #102).
 - `locks.h`: the host lock of the children only with the store lock held,
   so the order of the two locks never reverses.
 - `context.h`: what a command needs (the store, the install tree, the
-  users, the waits); `UnitContext` on the unit, a test's own otherwise.
+  users, the waits, the source of an apply's reports); `UnitContext` on the
+  unit, a test's own otherwise.
   `setups` is the one place that sets `allow_test_build` (false in every
   build, D-203).
 - `caller.h`: the credentials, read from the kernel, and C-1.
@@ -39,8 +44,8 @@ decision 1 on #102).
 ## Interfaces
 
 - Public headers in `include/scada/confctl/`, namespace `scada::confctl`.
-- Links libscada-conf, libscada-confcommit, libscada-confchild and
-  libscada-confstore. Linked by `scadactl` (later also `scada-conf`);
+- Links libscada-conf, libscada-confcommit, libscada-confcommit-tag,
+  libscada-confchild and libscada-confstore. Linked by `scadactl` (later also `scada-conf`);
   `scada-tagd` and libscada-driver must never link it (the link checks).
 - Configuration schemas contract 13 (version 0.15).
 

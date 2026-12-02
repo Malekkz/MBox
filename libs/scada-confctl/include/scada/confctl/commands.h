@@ -58,8 +58,14 @@ struct ConfigRequest {
 // clock and each protocol's check one after the other.
 struct LockTimes {
     std::uint64_t store_lock_wait = 0;
+    // An apply an earlier command left unfinished, observed again by the
+    // next command (13.4, 30 s).
+    std::uint64_t earlier_observation = 0;
     std::uint64_t validation_child_wall = 0;
     std::uint64_t checks = 0;
+    // The host lock: the child and the checks.
+    std::uint64_t validate_host_hold = 0;
+    // The store lock: an earlier apply, then the host lock's time.
     std::uint64_t validate_hold = 0;
 };
 [[nodiscard]] LockTimes lock_times();

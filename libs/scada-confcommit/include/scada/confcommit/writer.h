@@ -186,7 +186,8 @@ struct PreparedCommit {
 // FAILED_PRECONDITION (APPLY_IN_PROGRESS) while `apply.json` says
 // `started` or `reverting`, or for a lock that is not this store's;
 // INVALID_ARGUMENT for a request outside its form (a process name, a
-// number that is not the next one, a field the records refuse);
+// number that is not the next one, a not-installed list naming
+// `scada-tagd`, a field the records refuse);
 // DATA_CORRUPT for a `<n>.tmp` that fails its checks, its `config_id`
 // included; FAILED_PRECONDITION for an empty comment. On any other error
 // before the rename (DATA_CORRUPT, APPLY_IN_PROGRESS, a failed call),
@@ -207,7 +208,8 @@ struct PreparedCommit {
 // FAILED_PRECONDITION (APPLY_IN_PROGRESS) while `apply.json` says `started`
 // or `reverting`: the caller finishes that record first (13.4).
 // INVALID_ARGUMENT for a request outside its form (a tree path, a process
-// name, a field the records refuse, a `config_id` that is not the tree's);
+// name, a field the records refuse, a `config_id` that is not the tree's, a
+// not-installed list naming `scada-tagd`);
 // FAILED_PRECONDITION for an empty comment (12.4 step 4). Before anything
 // else it checks that `lock` is this store's, and runs the store part of
 // recovery (`recover`, not after a boot), so that one failed commit does not
@@ -217,6 +219,35 @@ struct PreparedCommit {
                                            const CommitRequest& request,
                                            const StoreOwner& owner,
                                            FileOps& ops = system_file_ops());
+
+// Records the result of the apply `apply.json` names (13.6): `record`
+// with its result state, `finished_ms` and reports. The history's result
+// entry is written first, once per version, with the last version known to
+// be good; then `apply.json` takes its final state, so that a failure
+// between the two leaves an unfinished record that the next command
+// finishes, never a result in one file only (D-196). FAILED_PRECONDITION
+// unless `apply.json` names `record.version` with state `started`;
+// INVALID_ARGUMENT for a state that is not a result, or for REVERTING's
+// field `revert_to` (see `switch_back`).
+[[nodiscard]] Status record_apply_result(const confstore::Store& store,
+                                         const confstore::StoreLock& lock,
+                                         const confstore::ApplyRecord& record,
+                                         const StoreOwner& owner,
+                                         FileOps& ops = system_file_ops());
+
+// The switch back after a refused G2 (13.5): `apply.json` written
+// `reverting` with `revert_to` its previous version, `active` switched to
+// that version, then the result `failed` recorded as `record_apply_result`
+// does, with the reports and the version switched back to. `record` is the
+// started record with the reports, `finished_ms` and `after_restart` to
+// keep. FAILED_PRECONDITION unless `apply.json` names `record.version`
+// with state `started` and has a previous version that opens; a cut at any
+// point is finished by `recover`.
+[[nodiscard]] Status switch_back(const confstore::Store& store,
+                                 const confstore::StoreLock& lock,
+                                 const confstore::ApplyRecord& record,
+                                 const StoreOwner& owner,
+                                 FileOps& ops = system_file_ops());
 
 // Removes `version` in two steps (13.2): renamed to `<n>.del`, `versions/`
 // `fsync`ed, then its contents and the directory removed.
