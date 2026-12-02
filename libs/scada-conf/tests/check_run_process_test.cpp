@@ -367,7 +367,7 @@ TEST_F(CheckRunProcess, ALinkInThePlaceOfTheDriverIsCf1012) {
     expect_cf1012(checked("accept"), "the driver executable is a link");
 }
 
-// A "#!" script cannot run from a close-on-exec descriptor (D-211): its
+// A "#!" script cannot run from a close-on-exec descriptor (D-212): its
 // interpreter would open a descriptor gone at exec. It ends CF-1012 at
 // once, not a hang; the drivers are binaries.
 TEST_F(CheckRunProcess, AScriptInThePlaceOfTheDriverIsCf1012) {

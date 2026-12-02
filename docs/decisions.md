@@ -4827,7 +4827,7 @@ Consequences:
   - `PreparedRootTest.AnEntryOfAnotherOwnerIsRefused` (`sudo ctest --preset root`).
 - The parts of d2b and d2c are added to this entry by their pull requests.
 
-## D-211: The build of the driver that checked a version (meta.json `checked`)
+## D-212: The build of the driver that checked a version (meta.json `checked`)
 Date: 2026-12-02
 Phase / issue: 2, #259; configuration schemas 13.1 ("After a driver update"), 13.2 (meta.json)
 Status: accepted (the lead, on #259, 2026-12-02; the interface agreed with #102's d2c).
