@@ -25,8 +25,9 @@ decision 1 on #102).
     (`renameat2` `RENAME_EXCHANGE`) and removes the old tree. A power cut
     leaves the old or the new staged tree, never none.
   - `validate_staged` runs the validation child on `staging/` into a
-    private directory, then stage 7's checks on the expanded files it
-    wrote, one at a time.
+    private directory below `/var/tmp` (fixed, never from TMPDIR; checked,
+    and removed through descriptors), then stage 7's checks on the expanded
+    files it wrote, one at a time.
 - `locks.h`: the host lock of the children only with the store lock held,
   so the order of the two locks never reverses.
 - `context.h`: what a command needs (the store, the install tree, the

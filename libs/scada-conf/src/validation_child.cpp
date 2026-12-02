@@ -23,6 +23,7 @@
 #include "validate_internal.h"
 #include "validation_child_internal.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -45,7 +46,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -750,22 +750,140 @@ Result<ChildValidation> validate_in_child(const ChildValidationSetup& setup) {
 
 namespace {
 
-// A directory removed with what it holds when this goes; remove_all follows
-// no link.
-class RemovedTree {
+// The most entries a private directory holds that its removal reads, per
+// directory: the stream's files are a handful (D-205).
+constexpr std::size_t MAX_PRIVATE_ENTRIES = 4096;
+
+// The names in the directory `dir`, but `.` and `..`, read through a copy
+// of its descriptor.
+std::vector<std::string> names_in(int dir) {
+    std::vector<std::string> names;
+    const int copy = ::fcntl(dir, F_DUPFD_CLOEXEC, 0);
+    if (copy < 0) {
+        return names;
+    }
+    DIR* const stream = ::fdopendir(copy);
+    if (stream == nullptr) {
+        static_cast<void>(::close(copy));
+        return names;
+    }
+    for (std::size_t seen = 0; seen < MAX_PRIVATE_ENTRIES; ++seen) {
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): the stream belongs to this call alone; readdir is safe on separate streams
+        const dirent* entry = ::readdir(stream);
+        if (entry == nullptr) {
+            break;
+        }
+        const std::string_view name(static_cast<const char*>(entry->d_name));
+        if (name != "." && name != "..") {
+            names.emplace_back(name);
+        }
+    }
+    static_cast<void>(::closedir(stream));
+    return names;
+}
+
+bool is_directory_at(int dir, const std::string& name) {
+    struct stat info {};
+    return ::fstatat(dir, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0 &&
+           S_ISDIR(info.st_mode);
+}
+
+// Removes the entries of `dir` that are not directories, never following a
+// link (a link is removed itself); a directory left is removed if empty.
+void remove_files_in(int dir) {
+    for (const std::string& name : names_in(dir)) {
+        static_cast<void>(::unlinkat(
+            dir, name.c_str(), is_directory_at(dir, name) ? AT_REMOVEDIR : 0));
+    }
+}
+
+// Removes what the private directory `dir` holds, through descriptors only:
+// its files, and each directory in it (`expanded/`) with its files.
+void remove_contents(int dir) {
+    for (const std::string& name : names_in(dir)) {
+        if (is_directory_at(dir, name)) {
+            constexpr int FLAGS =
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
+            const Fd inner(::openat(dir, name.c_str(), FLAGS));
+            if (inner.valid()) {
+                remove_files_in(inner.get());
+            }
+            static_cast<void>(::unlinkat(dir, name.c_str(), AT_REMOVEDIR));
+        } else {
+            static_cast<void>(::unlinkat(dir, name.c_str(), 0));
+        }
+    }
+}
+
+// The private directory of a validation that no commit follows (the review
+// of PR 255, C++ S5): made with mkdtemp, mode 0700, below a parent that is
+// the caller's and that others cannot write but for the sticky bit (as
+// /var/tmp), checked before; opened by its name in the parent, never
+// followed; and removed with what it holds through descriptors when this
+// goes.
+class PrivateDirectory {
 public:
-    explicit RemovedTree(std::filesystem::path path) : path_(std::move(path)) {}
-    RemovedTree(const RemovedTree&) = delete;
-    RemovedTree& operator=(const RemovedTree&) = delete;
-    RemovedTree(RemovedTree&&) = delete;
-    RemovedTree& operator=(RemovedTree&&) = delete;
-    ~RemovedTree() {
-        std::error_code ignored;
-        std::filesystem::remove_all(path_, ignored);
+    PrivateDirectory() = default;
+    PrivateDirectory(const PrivateDirectory&) = delete;
+    PrivateDirectory& operator=(const PrivateDirectory&) = delete;
+    PrivateDirectory(PrivateDirectory&&) = delete;
+    PrivateDirectory& operator=(PrivateDirectory&&) = delete;
+    ~PrivateDirectory() {
+        if (dir_.valid()) {
+            remove_contents(dir_.get());
+            dir_ = Fd();
+        }
+        if (parent_.valid() && !name_.empty()) {
+            static_cast<void>(
+                ::unlinkat(parent_.get(), name_.c_str(), AT_REMOVEDIR));
+        }
     }
 
+    // Makes it below `parent`. IO_ERROR if the parent cannot be opened or
+    // the directory made; FAILED_PRECONDITION for a parent that is not the
+    // caller's or that others may write without the sticky bit.
+    Status make(const std::filesystem::path& parent) {
+        constexpr int FLAGS = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+        parent_ = Fd(::open(parent.c_str(), FLAGS));
+        if (!parent_.valid()) {
+            return {StatusCode::IO_ERROR,
+                    "a temporary directory could not be made"};
+        }
+        struct stat info {};
+        if (::fstat(parent_.get(), &info) != 0 || info.st_uid != ::geteuid() ||
+            ((info.st_mode & (S_IWGRP | S_IWOTH)) != 0 &&
+             (info.st_mode & S_ISVTX) == 0)) {
+            return {StatusCode::FAILED_PRECONDITION,
+                    "the parent of a private directory must be the caller's, "
+                    "and sticky if others may write it"};
+        }
+        std::string made = (parent / "scada-validate-XXXXXX").string();
+        if (::mkdtemp(made.data()) == nullptr) {
+            return {StatusCode::IO_ERROR,
+                    "a temporary directory could not be made"};
+        }
+        name_ = std::filesystem::path(made).filename().string();
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
+        dir_ = Fd(::openat(parent_.get(), name_.c_str(), FLAGS));
+        constexpr mode_t PRIVATE_MODE = S_IRWXU;
+        constexpr mode_t PERMISSIONS = 07777;
+        if (!dir_.valid() || ::fstat(dir_.get(), &info) != 0 ||
+            info.st_uid != ::geteuid() ||
+            (info.st_mode & PERMISSIONS) != PRIVATE_MODE) {
+            return {StatusCode::IO_ERROR,
+                    "a temporary directory could not be opened"};
+        }
+        return {};
+    }
+
+    [[nodiscard]] int descriptor() const noexcept { return dir_.get(); }
+
 private:
-    std::filesystem::path path_;
+    Fd parent_;
+    std::string name_;
+    Fd dir_;
 };
 
 }  // namespace
@@ -785,26 +903,16 @@ Result<ChildValidation> validate_only_in_child(
 Result<ChildValidation> validate_only_in_child_with(
     const ChildValidationSetup& setup, const std::filesystem::path& parent,
     const ChildRunner& run, const ValidatedFiles& with_files) {
-    std::string made = (parent / "scada-validate-XXXXXX").string();
-    if (::mkdtemp(made.data()) == nullptr) {
-        return Status(StatusCode::IO_ERROR,
-                      "a temporary directory could not be made");
-    }
-    // Removed with what it holds however this returns; it holds only the
-    // files of the stream, and remove_all follows no link.
-    const RemovedTree remove(made);
-    constexpr int FLAGS = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-    const Fd dir(::open(made.c_str(), FLAGS));
-    if (!dir.valid()) {
-        return Status(StatusCode::IO_ERROR,
-                      "a temporary directory could not be opened");
+    // Removed with what it holds however this returns.
+    PrivateDirectory dir;
+    if (const Status status = dir.make(parent); !status.ok()) {
+        return status;
     }
     ChildValidationSetup own = setup;
-    own.out_dir = dir.get();
+    own.out_dir = dir.descriptor();
     Result<ChildValidation> result = validate_in_child_with(own, run);
     if (result.ok() && result.value().accepted && with_files) {
-        if (const Status status = with_files(dir.get(), result.value());
+        if (const Status status = with_files(dir.descriptor(), result.value());
             !status.ok()) {
             return status;
         }

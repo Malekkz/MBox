@@ -741,6 +741,49 @@ TEST_F(ValidationChild, ARefusedTreeIsNotHandedOn) {
     EXPECT_FALSE(ran);
 }
 
+// The parent of the private directory (the review of PR 255): one others may
+// write is refused unless it is sticky, as /var/tmp is; a link in its place
+// is not followed.
+TEST_F(ValidationChild, ThePrivateDirectorysParentIsChecked) {
+    const fs::path parent = out().parent_path() / "shared";
+    fs::create_directory(parent);
+    write_tree(valid_tree());
+    fs::permissions(parent, fs::perms::owner_all | fs::perms::group_all |
+                                fs::perms::others_all);
+    EXPECT_EQ(validate_only(parent, in_process({})).status().code(),
+              StatusCode::FAILED_PRECONDITION);
+    EXPECT_TRUE(fs::is_empty(parent));
+    fs::permissions(parent, fs::perms::sticky_bit,
+                    std::filesystem::perm_options::add);
+    EXPECT_TRUE(validate_only(parent, in_process({})).ok());
+    EXPECT_TRUE(fs::is_empty(parent));
+    const fs::path link = out().parent_path() / "link";
+    fs::create_directory_symlink(parent, link);
+    EXPECT_EQ(validate_only(link, in_process({})).status().code(),
+              StatusCode::IO_ERROR);
+}
+
+// The private directory is removed through descriptors: a link planted in it
+// is removed, never followed, and what it named stays.
+TEST_F(ValidationChild, TheRemovalFollowsNoLink) {
+    const fs::path parent = out().parent_path() / "private";
+    fs::create_directory(parent);
+    const fs::path outside = out().parent_path() / "outside";
+    fs::create_directories(outside / "inner");
+    std::ofstream(outside / "inner" / "kept") << "kept";
+    write_tree(valid_tree());
+    const Result<ChildValidation> result = validate_only(
+        parent, in_process({}), [&outside](int dir, ChildValidation& /*r*/) {
+            EXPECT_EQ(::symlinkat(outside.c_str(), dir, "expanded/elsewhere"),
+                      0);
+            EXPECT_EQ(::symlinkat(outside.c_str(), dir, "elsewhere"), 0);
+            return Status();
+        });
+    ASSERT_TRUE(result.ok()) << result.status().message();
+    EXPECT_TRUE(fs::is_empty(parent));
+    EXPECT_TRUE(fs::exists(outside / "inner" / "kept"));
+}
+
 TEST_F(ValidationChild, ATemporaryDirectoryIsPrivate) {
     const fs::path parent = out().parent_path() / "private";
     fs::create_directory(parent);

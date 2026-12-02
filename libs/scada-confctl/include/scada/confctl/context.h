@@ -51,7 +51,8 @@ struct Context {
     // user is looked up in. Required.
     const conf::UidLookup* users = nullptr;
     const confchild::UserDirectory* check_users = nullptr;
-    // Where a validation without a commit makes its private directory.
+    // Where a validation without a commit makes its private directory:
+    // conf::PRIVATE_PARENT on the unit.
     std::filesystem::path temporary_parent;
     // The tree limits of 1.3 (tests make them smaller).
     conf::ScanLimits scan_limits;

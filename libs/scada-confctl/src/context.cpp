@@ -85,7 +85,7 @@ Status UnitContext::load() {
     context_.staging_group = check.value();
     context_.users = &users_;
     context_.check_users = &directory_;
-    context_.temporary_parent = std::filesystem::temp_directory_path();
+    context_.temporary_parent = std::filesystem::path(conf::PRIVATE_PARENT);
     context_.allow_test_build = ALLOW_TEST_BUILD;
     context_.now_ms = wall_clock_ms;
     return {};

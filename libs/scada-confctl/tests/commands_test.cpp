@@ -5,11 +5,15 @@
 #include "confctl_fixture.h"
 
 #include "scada/common/result.h"
+#include "scada/common/status.h"
 #include "scada/confchild/child.h"
+#include "scada/confcommit/writer.h"
 #include "scada/confctl/caller.h"
 #include "scada/confctl/commands.h"
 #include "scada/confctl/context.h"
+#include "scada/confctl/locks.h"
 #include "scada/confstore/lock.h"
+#include "scada/confstore/records.h"
 #include "scada/confstore/store.h"
 
 #include <gtest/gtest.h>
@@ -18,6 +22,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <sstream>
 #include <string>
 
@@ -87,6 +92,51 @@ TEST_F(Commands, NothingStagedIsNotValidated) {
               "scadactl: nothing is staged: run scadactl config stage first\n");
 }
 
+// With --json, a command that failed says so: exit 1 then is not a refused
+// tree.
+TEST_F(Commands, JsonTellsAFailureFromARefusal) {
+    std::ostringstream out;
+    std::ostringstream err;
+    EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
+                                       .source = {},
+                                       .json = true},
+                         context(), out, err),
+              EXIT_FAILED);
+    EXPECT_EQ(out.str(),
+              "{\"command\":\"validate\",\"outcome\":\"failed\",\"error\":"
+              "\"nothing is staged: run scadactl config stage first\"}\n");
+}
+
+// When recovery finishes a commit that an earlier command left without its
+// result, the operator is told (the review of PR 255).
+TEST_F(Commands, ACommitRecordedNotAppliedIsReported) {
+    fs::create_directory(store() / "versions");
+    {
+        const Result<confstore::Store> opened = confstore::Store::open(store());
+        ASSERT_TRUE(opened.ok());
+        const Result<confstore::StoreLock> lock = confstore::StoreLock::acquire(
+            opened.value(), "test", std::chrono::milliseconds(0));
+        ASSERT_TRUE(lock.ok());
+        confstore::StartedEntry started;
+        started.version = 1;
+        started.author = {.uid = 0, .name = "root"};
+        started.time_ms = test_support::NOW_MS;
+        started.comment = "left by a killed command";
+        ASSERT_TRUE(confcommit::append_history(opened.value(), lock.value(),
+                                               started, context().owner)
+                        .ok());
+    }
+    std::ostringstream out;
+    std::ostringstream err;
+    static_cast<void>(run_config(
+        ConfigRequest{
+            .command = ConfigCommand::VALIDATE, .source = {}, .json = false},
+        context(), out, err));
+    EXPECT_NE(err.str().find("recovery recorded version 1 as not applied"),
+              std::string::npos)
+        << err.str();
+}
+
 // Another command holds the store: the message names it.
 TEST_F(Commands, ABusyStoreNamesItsHolder) {
     Result<confstore::Store> store = confstore::Store::open(this->store());
@@ -107,6 +157,49 @@ TEST_F(Commands, ABusyStoreNamesItsHolder) {
         << err.str();
 }
 
+// The host lock is taken only under the lock of the same store: another
+// store's lock is refused before the host lock is touched (D-208).
+TEST_F(Commands, TheHostLockNeedsThisStoresLock) {
+    const fs::path other = store().parent_path() / "other";
+    fs::create_directory(other);
+    const Result<confstore::Store> mine = confstore::Store::open(store());
+    const Result<confstore::Store> theirs = confstore::Store::open(other);
+    ASSERT_TRUE(mine.ok());
+    ASSERT_TRUE(theirs.ok());
+    const Result<confstore::StoreLock> their_lock =
+        confstore::StoreLock::acquire(theirs.value(), "test",
+                                      std::chrono::milliseconds(0));
+    ASSERT_TRUE(their_lock.ok());
+    const Result<confchild::HostLock> refused =
+        take_host_lock_under(mine.value(), their_lock.value(),
+                             context().host_lock, std::chrono::milliseconds(0));
+    EXPECT_EQ(refused.status().code(), StatusCode::FAILED_PRECONDITION);
+    EXPECT_FALSE(fs::exists(context().host_lock));
+    const Result<confstore::StoreLock> my_lock = confstore::StoreLock::acquire(
+        mine.value(), "test", std::chrono::milliseconds(0));
+    ASSERT_TRUE(my_lock.ok());
+    const Result<confchild::HostLock> taken =
+        take_host_lock_under(mine.value(), my_lock.value(), context().host_lock,
+                             std::chrono::milliseconds(0));
+    EXPECT_TRUE(taken.ok()) << taken.status().message();
+}
+
+// Recovery runs first in every command (13.4): what a killed command left is
+// finished even when the command then has nothing to do.
+TEST_F(Commands, EveryCommandRecoversFirst) {
+    std::ofstream(store() / "apply.json.tmp") << "left";
+    fs::create_directories(store() / "staging.tmp" / "tags");
+    std::ostringstream out;
+    std::ostringstream err;
+    EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
+                                       .source = {},
+                                       .json = false},
+                         context(), out, err),
+              EXIT_FAILED);
+    EXPECT_FALSE(fs::exists(store() / "apply.json.tmp"));
+    EXPECT_FALSE(fs::exists(store() / "staging.tmp"));
+}
+
 // The help text's times come from the limits of the build.
 TEST(LockTimes, TheyAreTheLimitsOfTheBuild) {
     const LockTimes times = lock_times();
@@ -114,12 +207,13 @@ TEST(LockTimes, TheyAreTheLimitsOfTheBuild) {
     EXPECT_EQ(times.validation_child_wall, 640U);
     // io and drv-modbus, 30 s each.
     EXPECT_EQ(times.checks, 60U);
-    EXPECT_EQ(times.validate_total, 760U);
+    EXPECT_EQ(times.validate_hold, 700U);
     const std::string help = config_help();
     for (const std::string_view said :
-         {"up to 60 s for the store lock", "up to 640 s (the validation",
-          "60 s (each protocol's check)", "760 s in all", "A full disk refuses",
-          "root only", "never set-user-id",
+         {"for up to 640 s (the validation child's",
+          "and 60 s (each protocol's check), 700 s in all",
+          "waits at most 60 s for the\nstore lock, then fails, naming",
+          "A full disk refuses", "root only", "never set-user-id",
           "the author of a change is the\nreal uid"}) {
         EXPECT_NE(help.find(said), std::string::npos) << said;
     }

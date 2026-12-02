@@ -31,3 +31,18 @@ if(SCADA_SANITIZER STREQUAL "")
   set_tests_properties(scada-confctl-validate-test
     PROPERTIES RESOURCE_LOCK scada-check-user)
 endif()
+
+# As root (sudo ctest --preset root): the built scadactl run as nobody, and
+# the group of the staged tree. Not in a sanitizer build, whose scadactl
+# could not run as nobody under the sanitizer's own files.
+if(SCADA_SANITIZER STREQUAL "")
+  scada_add_test(scada-confctl-root-test
+    KIND integration
+    SOURCES root_test.cpp
+    DEPENDS scada::confctl scada::test-support
+    ENVIRONMENT "SCADACTL_EXECUTABLE=$<TARGET_FILE:scadactl>")
+  target_include_directories(scada-confctl-root-test
+    PRIVATE "${PROJECT_SOURCE_DIR}/libs/scada-confcommit/tests")
+  add_dependencies(scada-confctl-root-test scadactl)
+  set_tests_properties(scada-confctl-root-test PROPERTIES LABELS root)
+endif()

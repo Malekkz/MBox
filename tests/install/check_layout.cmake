@@ -134,16 +134,18 @@ foreach(entry IN LISTS top_level)
   endif()
 endforeach()
 
-# Nothing is set-user-id (decision D-208, C-1): the config commands run as
-# root and refuse a set-user-id start, and no other program needs it. `find`
-# and `-perm` are POSIX.
+# Nothing is set-user-id or set-group-id (decision D-208, C-1): the config
+# commands run as root and refuse such a start, and no other program needs
+# it. The store's set-group-id directories are made at boot by tmpfiles, not
+# installed. `find` and `-perm` are POSIX.
 execute_process(
-  COMMAND find "${STAGE}" -perm -4000
+  COMMAND find "${STAGE}" ( -perm -4000 -o -perm -2000 )
   OUTPUT_VARIABLE setuid
   ERROR_VARIABLE find_error
   RESULT_VARIABLE find_result)
 if(NOT find_result EQUAL 0)
   message(SEND_ERROR "find over the staged tree failed: ${find_error}")
 elseif(NOT setuid STREQUAL "")
-  message(SEND_ERROR "set-user-id entries in the staged tree:\n${setuid}")
+  message(SEND_ERROR
+    "set-user-id or set-group-id entries in the staged tree:\n${setuid}")
 endif()

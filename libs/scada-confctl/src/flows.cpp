@@ -184,6 +184,13 @@ private:
     std::vector<std::string> order_;
 };
 
+// What renameat2 gives where the kernel or the file system has no
+// RENAME_EXCHANGE: EINVAL (the flag unknown to the file system), ENOSYS (no
+// renameat2) or EOPNOTSUPP.
+bool exchange_unsupported(int error) noexcept {
+    return error == EINVAL || error == ENOSYS || error == EOPNOTSUPP;
+}
+
 bool exists(int dir, const std::string& name) {
     struct stat info {};
     return ::fstatat(dir, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0;
@@ -253,7 +260,11 @@ Result<StageOutcome> stage_tree(const Context& context,
     if (const int error = replace ? ops.exchange(root, temporary, staging)
                                   : ops.rename(root, temporary, staging);
         error != 0) {
-        if (replace && error == EINVAL) {
+        if (replace && exchange_unsupported(error)) {
+            // Nothing changed: the new tree goes, `staging/` stays (13.2).
+            static_cast<void>(confcommit::remove_root_entry(
+                store, lock, temporary, removed, ops));
+            static_cast<void>(ops.sync(root));
             return Status(StatusCode::UNSUPPORTED,
                           "the store's file system cannot exchange two "
                           "names (renameat2 RENAME_EXCHANGE)");
@@ -289,8 +300,8 @@ Result<ValidateOutcome> validate_staged(const Context& context,
         return Status(StatusCode::NOT_FOUND,
                       "nothing is staged: run scadactl config stage first");
     }
-    Result<confchild::HostLock> host =
-        take_host_lock_under(lock, context.host_lock, context.host_lock_wait);
+    Result<confchild::HostLock> host = take_host_lock_under(
+        store, lock, context.host_lock, context.host_lock_wait);
     if (!host.ok()) {
         return host.status();
     }

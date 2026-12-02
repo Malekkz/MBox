@@ -10,16 +10,18 @@
 #include "scada/common/result.h"
 #include "scada/confchild/child.h"
 #include "scada/confstore/lock.h"
+#include "scada/confstore/store.h"
 
 #include <chrono>
 #include <string>
 
 namespace scada::confctl {
 
-// confchild::take_host_lock, with the store lock `held`.
+// confchild::take_host_lock, with `held`, the lock of `store`, held:
+// FAILED_PRECONDITION if `held` is not `store`'s (confstore::check_held).
 [[nodiscard]] Result<confchild::HostLock> take_host_lock_under(
-    const confstore::StoreLock& held, const std::string& path,
-    std::chrono::milliseconds wait);
+    const confstore::Store& store, const confstore::StoreLock& held,
+    const std::string& path, std::chrono::milliseconds wait);
 
 }  // namespace scada::confctl
 

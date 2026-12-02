@@ -24,6 +24,8 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <utility>
 
 namespace scada::confctl {
 namespace {
@@ -37,6 +39,29 @@ fs::path from_environment(const char* name) {
     const char* path = std::getenv(name);
     return path == nullptr ? fs::path() : fs::path(path);
 }
+
+// The test build's lock is left as it is (unlinking a lock another process
+// may be about to take would let two hold it at once; the review of #245);
+// its fallback directory goes at the end of the tests if it is then empty,
+// never $XDG_RUNTIME_DIR.
+class LockRemover {
+public:
+    explicit LockRemover(std::string path) : path_(std::move(path)) {}
+    ~LockRemover() {
+        std::error_code error;
+        if (path_.parent_path().filename().string().starts_with(
+                "scada-check-")) {
+            fs::remove(path_.parent_path(), error);
+        }
+    }
+    LockRemover(const LockRemover&) = delete;
+    LockRemover& operator=(const LockRemover&) = delete;
+    LockRemover(LockRemover&&) = delete;
+    LockRemover& operator=(LockRemover&&) = delete;
+
+private:
+    fs::path path_;
+};
 
 // valid_tree() with each channel, and its file, named for what the test
 // checker is to do on it.
@@ -85,6 +110,7 @@ protected:
         const Result<std::string> lock = confchild::test_build_lock_file();
         ASSERT_TRUE(lock.ok());
         context().host_lock = lock.value();
+        static const LockRemover REMOVER(lock.value());
         context().host_lock_wait = confchild::DEFAULT_LOCK_WAIT;
         context().users = &lookup_;
         context().check_users = &directory_;

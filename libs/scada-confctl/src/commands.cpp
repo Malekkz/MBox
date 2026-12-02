@@ -11,6 +11,7 @@
 #include "scada/confctl/caller.h"
 #include "scada/confctl/context.h"
 #include "scada/confctl/flows.h"
+#include "scada/confstore/layout.h"
 #include "scada/confstore/lock.h"
 #include "scada/confstore/store.h"
 
@@ -101,6 +102,8 @@ std::string report_json(std::string_view command, bool accepted,
                         const std::string& config_id) {
     std::string out = "{\"command\":";
     append_json_string(out, command);
+    out += ",\"outcome\":";
+    out += accepted ? "\"accepted\"" : "\"refused\"";
     out += ",\"accepted\":";
     out += accepted ? "true" : "false";
     if (!config_id.empty()) {
@@ -194,9 +197,29 @@ Result<confstore::StoreLock> lock_store(const Context& context,
     return lock;
 }
 
-int fail(std::ostream& err, const Status& status, int code = EXIT_FAILED) {
-    err << "scadactl: " << status.message() << "\n";
+std::string_view short_name(ConfigCommand command) noexcept {
+    return command == ConfigCommand::STAGE ? "stage" : "validate";
+}
+
+// A command that failed, not a tree that was refused: the message on `err`,
+// and with --json a document that says so on `out` (exit 1 either way).
+int fail(const ConfigRequest& request, std::ostream& out, std::ostream& err,
+         std::string_view message, int code = EXIT_FAILED) {
+    err << "scadactl: " << message << "\n";
+    if (request.json) {
+        std::string text = R"({"command":)";
+        append_json_string(text, short_name(request.command));
+        text += R"(,"outcome":"failed","error":)";
+        append_json_string(text, message);
+        text += "}\n";
+        out << text << std::flush;
+    }
     return code;
+}
+
+int fail(const ConfigRequest& request, std::ostream& out, std::ostream& err,
+         const Status& status, int code = EXIT_FAILED) {
+    return fail(request, out, err, status.message(), code);
 }
 
 Fd open_source(const std::string& path) {
@@ -211,43 +234,50 @@ int run_config(const ConfigRequest& request, const Context& context,
                std::ostream& out, std::ostream& err) {
     // C-1 first: nothing is opened for a caller that is not root.
     if (const Status status = require_root(context.credentials); !status.ok()) {
-        return fail(err, status, EXIT_REFUSED);
+        return fail(request, out, err, status, EXIT_REFUSED);
     }
     Fd source;
     if (request.command == ConfigCommand::STAGE) {
         source = open_source(request.source);
         if (!source.valid()) {
-            err << "scadactl: " << request.source
-                << " cannot be opened as a directory (a link is not "
-                   "followed)\n";
-            return EXIT_FAILED;
+            return fail(request, out, err,
+                        request.source +
+                            " cannot be opened as a directory (a link is "
+                            "not followed)");
         }
     }
     const Result<confstore::Store> store =
         confstore::Store::open(context.store_root.string());
     if (!store.ok()) {
-        return fail(err, store.status());
+        return fail(request, out, err, store.status());
     }
     const Result<confstore::StoreLock> lock =
         lock_store(context, store.value(), request.command, err);
     if (!lock.ok()) {
         return lock.status().code() == StatusCode::TIMEOUT
-                   ? EXIT_FAILED
-                   : fail(err, lock.status());
+                   ? fail(request, out, err,
+                          "the configuration store is in use")
+                   : fail(request, out, err, lock.status());
     }
     // What an earlier command or a power cut left is finished first (13.4).
     const Result<confcommit::RecoveryReport> recovered = confcommit::recover(
         store.value(), lock.value(), context.now_ms(), context.owner,
         /*after_boot=*/false, *context.ops);
     if (!recovered.ok()) {
-        return fail(err, recovered.status());
+        return fail(request, out, err, recovered.status());
+    }
+    for (const confstore::VersionNumber version :
+         recovered.value().not_applied) {
+        err << "scadactl: recovery recorded version " << version
+            << " as not applied: an earlier command or a power cut stopped "
+               "its commit\n";
     }
     switch (request.command) {
         case ConfigCommand::STAGE: {
             const Result<StageOutcome> staged =
                 stage_tree(context, store.value(), lock.value(), source.get());
             if (!staged.ok()) {
-                return fail(err, staged.status());
+                return fail(request, out, err, staged.status());
             }
             return print_stage(request, staged.value(), out, err);
         }
@@ -255,7 +285,7 @@ int run_config(const ConfigRequest& request, const Context& context,
             const Result<ValidateOutcome> validated =
                 validate_staged(context, store.value(), lock.value());
             if (!validated.ok()) {
-                return fail(err, validated.status());
+                return fail(request, out, err, validated.status());
             }
             return print_validate(request, validated.value(), out, err);
         }
@@ -268,11 +298,11 @@ int run_config_on_unit(const ConfigRequest& request, std::ostream& out,
     // C-1 on the process's own credentials before anything else is read.
     if (const Status status = require_root(process_credentials());
         !status.ok()) {
-        return fail(err, status, EXIT_REFUSED);
+        return fail(request, out, err, status, EXIT_REFUSED);
     }
     UnitContext unit;
     if (const Status status = unit.load(); !status.ok()) {
-        return fail(err, status);
+        return fail(request, out, err, status);
     }
     return run_config(request, unit.context(), out, err);
 }
@@ -294,8 +324,7 @@ LockTimes lock_times() {
         }
     }
     times.checks = checked * conf::check_limits().wall_seconds;
-    times.validate_total =
-        times.store_lock_wait + times.validation_child_wall + times.checks;
+    times.validate_hold = times.validation_child_wall + times.checks;
     return times;
 }
 
@@ -321,19 +350,18 @@ std::string config_help() {
            "The config commands run only as root, never set-user-id, and\n"
            "take nothing from the environment: the author of a change is the\n"
            "real uid, so under sudo it is root. One config command runs at a\n"
-           "time: each waits up to " +
-           seconds(times.store_lock_wait) +
-           " for the store lock. validate then holds\n"
-           "it and the host lock of the checks for up to " +
+           "time. validate holds the store lock and the host lock of the\n"
+           "checks for up to " +
            seconds(times.validation_child_wall) +
-           " (the validation\n"
-           "child's wall-clock limit) and " +
-           seconds(times.checks) +
-           " (each protocol's check),\n"
-           "so a hostile tree can keep other config commands and checks\n"
-           "waiting up to " +
-           seconds(times.validate_total) +
-           " in all before it is refused.\n"
+           " (the validation child's wall-clock limit)\n"
+           "and " +
+           seconds(times.checks) + " (each protocol's check), " +
+           seconds(times.validate_hold) +
+           " in all, before a hostile tree\n"
+           "is refused. Another config command waits at most " +
+           seconds(times.store_lock_wait) +
+           " for the\n"
+           "store lock, then fails, naming the command that holds it.\n"
            "A full disk refuses a stage: nothing is changed then.\n"
            "Exit status: 0 done, 1 the tree was refused or the command\n"
            "failed, 2 refused before any work (not root).\n";

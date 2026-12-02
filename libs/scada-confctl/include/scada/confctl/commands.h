@@ -8,6 +8,7 @@
 
 #include "scada/confctl/context.h"
 
+#include <cstdint>
 #include <iosfwd>
 #include <string>
 
@@ -50,14 +51,16 @@ struct ConfigRequest {
 // longest the locks can be held computed from the limits of this build.
 [[nodiscard]] std::string config_help();
 
-// The longest the commands can hold or wait for the locks, in seconds,
-// from the limits of this build (the help text says them).
+// How long, in seconds, from the limits of this build (the help text says
+// them): another config command waits at most `store_lock_wait` for the
+// store lock, then fails naming its holder; `validate` holds the store lock
+// and the host lock for up to `validate_hold`, the validation child's wall
+// clock and each protocol's check one after the other.
 struct LockTimes {
     std::uint64_t store_lock_wait = 0;
     std::uint64_t validation_child_wall = 0;
-    // Each protocol's check, one after the other.
     std::uint64_t checks = 0;
-    std::uint64_t validate_total = 0;
+    std::uint64_t validate_hold = 0;
 };
 [[nodiscard]] LockTimes lock_times();
 
