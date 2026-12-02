@@ -29,16 +29,29 @@ service (`scada-conf --recover`). Decision D-196.
     from `versions/` and from the history, and, after a boot, empties `check/`
     of what stage 7's checks left when their process died; `commit` runs it
     first, `commit_prepared` never does;
+  - `record_apply_result` records an apply's result, the history's entry
+    first, then `apply.json`; `switch_back` moves `active` back after a
+    refused G2 through `reverting` (13.5), which `recover` finishes after a
+    cut;
   - `read_tree` reads a version's tree back for a rollback;
   - `remove_root_entry` removes an entry of the store's root, such as the
     old staged tree that `scadactl config stage` leaves in `staging.tmp/`
     (0.15, D-208), which `recover` also removes.
+- `observe.h`: the observer of the apply (13.5 R3 and G5, 13.6; D-210).
+  `observe_apply` reads what the services report for up to 30 s through a
+  `ReportSource`, decides `applied`, `late`, `failed` or `incomplete`, switches
+  `active` back after a refused G2 of a restart, and records the result;
+  `finish_earlier_apply` does the same for an apply an earlier command left
+  `started`. The reports come from the tag database through
+  `libscada-confcommit-tag` on a unit, and from a fake in the tests.
+- `refused.h`: `scada-tagd`'s refusal record when it has no generation to
+  keep (13.5), taken only if every check holds.
 - `file_ops.h`: the calls that change the disk, behind an interface, so
   that the tests stop a commit or a recovery after any one of them.
 - It writes what it is given and checks its form, not its configuration:
   the caller validates the tree with `libscada-conf` (D-190).
 - Every function takes the store lock (`libscada-confstore`, D-195).
-- Not here: staging (libscada-confctl, D-208), the observer of the apply and the automatic commits
+- Not here: staging (libscada-confctl, D-208), the automatic commits
   (102e), and the commands (`scadactl config`).
 
 ## Interfaces

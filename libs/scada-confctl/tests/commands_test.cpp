@@ -279,12 +279,16 @@ TEST(LockTimes, TheyAreTheLimitsOfTheBuild) {
     EXPECT_EQ(times.validation_child_wall, 640U);
     // io and drv-modbus, 30 s each.
     EXPECT_EQ(times.checks, 60U);
-    EXPECT_EQ(times.validate_hold, 700U);
+    EXPECT_EQ(times.earlier_observation, 30U);
+    EXPECT_EQ(times.validate_host_hold, 700U);
+    EXPECT_EQ(times.validate_hold, 730U);
     const std::string help = config_help();
     for (const std::string_view said :
-         {"for up to 640 s (the validation child's",
+         {"observing it again for up to 30 s",
+          "for up to 640 s (the validation child's",
           "and 60 s (each protocol's check), 700 s in all",
-          "waits at most 60 s for the\nstore lock, then fails, naming",
+          "holds the store lock for up to 730 s",
+          "waits at most 60 s for the store lock,\nthen fails, naming",
           "A full disk refuses", "root only", "never set-user-id",
           "the author of a change is the\nreal uid"}) {
         EXPECT_NE(help.find(said), std::string::npos) << said;

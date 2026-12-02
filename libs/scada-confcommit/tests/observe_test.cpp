@@ -58,7 +58,16 @@ public:
         return processes_;
     }
     std::optional<std::string> generation_hash() override {
+        ++hash_calls_;
+        if (generation_from_call_.has_value() &&
+            hash_calls_ >= *generation_from_call_) {
+            return std::string(test_support::HASH_A);
+        }
         return generation_;
+    }
+    // From its `call`-th call on, the generation's hash is there.
+    void generation_from_call(std::size_t call) {
+        generation_from_call_ = call;
     }
     ProcessReading read(const std::string& process) override {
         ++reads_;
@@ -83,6 +92,8 @@ private:
     std::optional<std::string> generation_{std::string(test_support::HASH_A)};
     std::map<std::string, ProcessReading> readings_;
     std::size_t reads_ = 0;
+    std::size_t hash_calls_ = 0;
+    std::optional<std::size_t> generation_from_call_;
 };
 
 // A clock that moves only when the observer waits; at each wait it runs
@@ -346,6 +357,19 @@ TEST_F(ObserveTest, ARecordThatDoesNotHoldNeverSwitchesBack) {
     EXPECT_EQ(observed.value().result, ApplyState::INCOMPLETE);
     EXPECT_FALSE(observed.value().switched_back_to.has_value());
     EXPECT_NE(observed.value().refusal_ignored, "");
+    EXPECT_EQ(store().active_number().value(), 2U);
+}
+
+// The generation is looked for again after the record was read (13.5): one
+// that appears in between means `scada-tagd` built after all.
+TEST_F(ObserveTest, AGenerationAfterTheRecordWins) {
+    commit_two(ApplyKind::RESTART);
+    source().set_generation(std::nullopt);
+    source().generation_from_call(2);
+    write_refusal(test_support::HASH_B);
+    const Result<ObservedApply> observed = observe();
+    ASSERT_TRUE(observed.ok());
+    EXPECT_FALSE(observed.value().switched_back_to.has_value());
     EXPECT_EQ(store().active_number().value(), 2U);
 }
 

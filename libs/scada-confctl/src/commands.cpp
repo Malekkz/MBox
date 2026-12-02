@@ -364,7 +364,12 @@ LockTimes lock_times() {
         }
     }
     times.checks = checked * conf::check_limits().wall_seconds;
-    times.validate_hold = times.validation_child_wall + times.checks;
+    times.earlier_observation = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            confcommit::OBSERVE_WINDOW)
+            .count());
+    times.validate_host_hold = times.validation_child_wall + times.checks;
+    times.validate_hold = times.earlier_observation + times.validate_host_hold;
     return times;
 }
 
@@ -390,18 +395,24 @@ std::string config_help() {
            "The config commands run only as root, never set-user-id, and\n"
            "take nothing from the environment: the author of a change is the\n"
            "real uid, so under sudo it is root. One config command runs at a\n"
-           "time. validate holds the store lock and the host lock of the\n"
-           "checks for up to " +
+           "time. Each first finishes an apply that an earlier command left\n"
+           "unfinished, observing it again for up to " +
+           seconds(times.earlier_observation) +
+           ". validate then holds\n"
+           "the host lock of the checks for up to " +
            seconds(times.validation_child_wall) +
-           " (the validation child's wall-clock limit)\n"
-           "and " +
+           " (the validation child's\n"
+           "wall-clock limit) and " +
            seconds(times.checks) + " (each protocol's check), " +
+           seconds(times.validate_host_hold) +
+           " in all, before a\n"
+           "hostile tree is refused; it holds the store lock for up to " +
            seconds(times.validate_hold) +
-           " in all, before a hostile tree\n"
-           "is refused. Another config command waits at most " +
+           ".\n"
+           "Another config command waits at most " +
            seconds(times.store_lock_wait) +
-           " for the\n"
-           "store lock, then fails, naming the command that holds it.\n"
+           " for the store lock,\n"
+           "then fails, naming the command that holds it.\n"
            "A full disk refuses a stage: nothing is changed then.\n"
            "Exit status: 0 done, 1 the tree was refused or the command\n"
            "failed, 2 refused before any work (not root).\n";
