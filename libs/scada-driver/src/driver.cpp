@@ -4,13 +4,16 @@
 #include "command_link.h"
 #include "command_thread.h"
 #include "element.h"
+#include "loader_thread.h"
 #include "scada/common/clock.h"
 #include "scada/common/fd.h"
 #include "scada/common/log.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/confstore/store.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
+#include "scada/driver/load.h"
 #include "scada/driver/point_rules.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/timing.h"
@@ -19,12 +22,14 @@
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
 #include "stall_watch.h"
+#include "start_wait.h"
 #include "system_tags.h"
 #include "tag_writer.h"
 #include "worker.h"
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -105,7 +110,10 @@ bool stop_signals(sigset_t& out) noexcept {
            ::sigaddset(&out, SIGINT) == 0 && ::sigaddset(&out, SIGHUP) == 0;
 }
 
-Status validate(const DriverSettings& settings) noexcept {
+Status validate(const DriverSettings& settings, bool from_store) noexcept {
+    if (from_store && settings.store_dir.empty()) {
+        return {StatusCode::INVALID_ARGUMENT, "no version store"};
+    }
     if (settings.process.empty()) {
         return {StatusCode::INVALID_ARGUMENT, "no process name"};
     }
@@ -119,6 +127,26 @@ Status validate(const DriverSettings& settings) noexcept {
                 "the worker log queue size is out of range"};
     }
     return {};
+}
+
+// The `config_hash` of the generation `ctx` is attached to, in lower-case
+// hex as the expanded files carry it (CS 13.5).
+Result<std::string> generation_hash(scada_ctx* ctx) {
+    std::array<std::uint8_t, SCADA_CONFIG_HASH_SIZE> hash{};
+    if (scada_tag_config_hash(ctx, hash.data()) != SCADA_OK) {
+        return Status(StatusCode::UNAVAILABLE,
+                      "the generation's config_hash cannot be read");
+    }
+    constexpr std::string_view DIGITS = "0123456789abcdef";
+    constexpr unsigned HIGH_SHIFT = 4;
+    constexpr std::uint8_t LOW = 0x0FU;
+    std::string text;
+    text.reserve(hash.size() * 2);
+    for (const std::uint8_t byte : hash) {
+        text += DIGITS[byte >> HIGH_SHIFT];
+        text += DIGITS[byte & LOW];
+    }
+    return text;
 }
 
 // A NUL-terminated name of the tag library's fixed-size fields, as text;
@@ -332,15 +360,17 @@ std::string point_tag_name(const CompiledDevice& device,
 
 class Driver::Impl {
 public:
-    Impl(const CompiledConfig& config, const FrameProtocol& protocol,
+    // `config` null: loaded from `settings.store_dir` (8a-3b).
+    Impl(const CompiledConfig* config, const FrameProtocol& protocol,
          TransportFactory transports, Clock& clock, DriverSettings settings,
          Logger* logger)
-        : config_(&config),
+        : config_(config),
+          from_store_(config == nullptr),
           protocol_(&protocol),
           transports_(std::move(transports)),
           clock_(&clock),
           settings_(std::move(settings)),
-          settings_status_(validate(settings_)),
+          settings_status_(validate(settings_, from_store_)),
           logger_(logger) {}
 
     ~Impl() {
@@ -384,7 +414,7 @@ public:
                            [](const auto& worker) {
                                return !worker || worker->returned();
                            }) &&
-               joined_;
+               joined_ && loader_.joined();
     }
 
 private:
@@ -426,6 +456,50 @@ private:
     // Signals, the service manager, attach, the workers: everything before
     // the loop.
     [[nodiscard]] Status start() noexcept;
+    // The loop of a running driver: heartbeat, stall check, stop; in the
+    // store mode, the poll of `active` too (Q2).
+    RunEnd run_loop(Status& failure) noexcept;
+
+    // The store mode (8a-3b; the review of 8a-3, Q1, Q2, Q6, B1 to B3).
+    enum class StorePhase : std::uint8_t {
+        CONNECTING = 1,  // waiting for the tag database, with the back-off
+        IDLE,            // no file or not in the table: tried at the poll
+        LOADING,         // attached; the loader thread loads
+        REFUSED,         // attached; the load refused: waits for a change
+    };
+    RunEnd run_store(Status& failure) noexcept;
+    // READY=1 to the service manager at once, with a status text (Q1).
+    [[nodiscard]] Status report_waiting() noexcept;
+    // Says what the store mode waits for, to the service manager and, when
+    // it changed, to the log at `level`.
+    void waiting_for(std::string_view text, LogLevel level,
+                     std::string_view message_id) noexcept;
+    // B1, then the attach, then the main thread's owner and the writers'
+    // 9.1 (B3). FAULT sets `failure`.
+    detail::AttachVerdict connect(Status& failure) noexcept;
+    // Starts a load of the generation's file on the loader thread.
+    [[nodiscard]] Status begin_load() noexcept;
+    // B2: the generation attached to is still current and running, and the
+    // load is of its `config_hash`.
+    [[nodiscard]] bool still_current(const detail::LoadResult& result) noexcept;
+    // A load that ended without a configuration: `config_state` 2 with its
+    // `config_id`, the refused records (Q3).
+    void refuse(const detail::LoadResult& result) noexcept;
+    // A checked load: the channels to their writers, the workers, the
+    // command thread, `config_id` and `config_state` 1, then the driver's
+    // READY (the start log and `driver-running`).
+    [[nodiscard]] Status start_loaded(detail::LoadResult result) noexcept;
+    // The `active` version's number, or nothing.
+    [[nodiscard]] std::optional<confstore::VersionNumber> active_number()
+        const noexcept;
+    // At the poll while running: `config_state` 3 for an `active` of
+    // another hash, 1 for one of the `config_id` running (DI 10).
+    void poll_running() noexcept;
+    // Stops the writers and detaches, so that a new attach can follow.
+    // False if a writer did not stop within the stop budget.
+    [[nodiscard]] bool release() noexcept;
+    // A start record, at its level, with its fields (load.h).
+    void log_record(const StartRecord& record) noexcept;
     [[nodiscard]] Status take_signals() noexcept;
     [[nodiscard]] Status take_notify() noexcept;
     [[nodiscard]] Status attach() noexcept;
@@ -527,6 +601,19 @@ private:
     void process_stopped() noexcept;
 
     const CompiledConfig* config_;
+    const bool from_store_;
+    // The configuration loaded from the store, which `config_` then names.
+    std::unique_ptr<CompiledConfig> owned_;
+    detail::LoaderThread loader_;
+    // What the store mode said last to the service manager and the log, so
+    // that a wait logs only its changes.
+    std::string waiting_for_;
+    // `active` when the running or refused load began, for the poll (Q2).
+    std::optional<confstore::VersionNumber> active_at_load_;
+    // The `config_id` and `config_hash` running, for `config_state` 3.
+    std::string running_id_;
+    std::string running_hash_;
+    detail::ConfigState running_state_ = detail::ConfigState::LOADING;
     const FrameProtocol* protocol_;
     TransportFactory transports_;
     Clock* clock_;
@@ -1463,6 +1550,13 @@ RunEnd Driver::Impl::finish(RunEnd end) noexcept {
             // them after it (found by the test of SHOULD 9 on PR 214).
             publish_counts();
             process_stopped();
+            if (!loader_.joined()) {
+                // A load still running is never waited for: the run is not
+                // joined, and `main` ends the process at once (driver.h).
+                log(LogLevel::NOTICE, "load abandoned at the stop",
+                    {{"MESSAGE_ID", "driver-load-abandoned"}});
+                joined_ = false;
+            }
             drain_logs();
             return end;
         }
@@ -1673,6 +1767,498 @@ Status Driver::Impl::start() noexcept {
     return status;
 }
 
+Status Driver::Impl::report_waiting() noexcept {
+    // Readiness to the service manager at once, so that a long wait for
+    // the tag database never trips its start time-out; its watchdog runs
+    // from here (Q1; D-142 as amended by 8a-3b). The driver's own READY
+    // comes after a checked load.
+    if (notifier_.has_value() && notifier_->enabled() &&
+        !notifier_->ready().ok()) {
+        return fail_start(
+            {StatusCode::IO_ERROR, "the notification was not sent"},
+            "cannot report readiness to the service manager");
+    }
+    ready_ = true;
+    return {};
+}
+
+void Driver::Impl::waiting_for(std::string_view text, LogLevel level,
+                               std::string_view message_id) noexcept {
+    if (text == waiting_for_) {
+        return;
+    }
+    try {
+        waiting_for_ = std::string(text);
+    } catch (const std::bad_alloc&) {
+        waiting_for_.clear();
+    }
+    if (notifier_.has_value() && notifier_->enabled()) {
+        // Best effort: the text is for a person.
+        (void)notifier_->set_status_text(text);
+    }
+    log(level, text, {{"MESSAGE_ID", message_id}});
+}
+
+std::optional<confstore::VersionNumber> Driver::Impl::active_number()
+    const noexcept {
+    try {
+        const Result<confstore::Store> store =
+            confstore::Store::open(settings_.store_dir);
+        if (!store.ok()) {
+            return std::nullopt;
+        }
+        const Result<confstore::VersionNumber> number =
+            store.value().active_number();
+        if (!number.ok()) {
+            return std::nullopt;
+        }
+        return number.value();
+    } catch (const std::bad_alloc&) {
+        return std::nullopt;
+    }
+}
+
+detail::AttachVerdict Driver::Impl::connect(Status& failure) noexcept {
+    // B1: the active version holds this process's file, or it has no
+    // channel and is in no generation's process table (CS 13.7): idle, and
+    // tried again at the poll, before any attach.
+    try {
+        const Result<confstore::Store> store =
+            confstore::Store::open(settings_.store_dir);
+        const Result<bool> has =
+            store.ok() ? active_has_file(store.value(), settings_.process)
+                       : Result<bool>(store.status());
+        if (!has.ok() && has.status().code() == StatusCode::DATA_CORRUPT) {
+            // A damaged version is never taken for "no file" (S2).
+            Loaded damaged;
+            damaged.outcome = LoadOutcome::DAMAGED;
+            damaged.reason = std::string(has.status().message());
+            if (waiting_for_ != "the active version is damaged") {
+                for (const StartRecord& record : refused_records(damaged)) {
+                    log_record(record);
+                }
+            }
+            waiting_for("the active version is damaged", LogLevel::ERROR,
+                        "driver-idle-damaged");
+            return detail::AttachVerdict::IDLE;
+        }
+        if (!has.ok()) {
+            waiting_for("idle: no active version", LogLevel::NOTICE,
+                        "driver-idle-no-version");
+            return detail::AttachVerdict::IDLE;
+        }
+        if (!has.value()) {
+            waiting_for("idle: the active version has no file of this process",
+                        LogLevel::NOTICE, "driver-idle-no-file");
+            return detail::AttachVerdict::IDLE;
+        }
+    } catch (const std::bad_alloc&) {
+        return detail::AttachVerdict::IDLE;
+    }
+    const scada_attach_opts options{
+        .base_dir =
+            settings_.base_dir.empty() ? nullptr : settings_.base_dir.c_str(),
+        .retain_dir = settings_.retain_dir.empty()
+                          ? nullptr
+                          : settings_.retain_dir.c_str(),
+        .tagd_uid = settings_.tagd_uid};
+    errno = 0;
+    const int code =
+        scada_tag_attach_opts(settings_.process.c_str(), &options, &ctx_);
+    const int error_number = errno;
+    const detail::AttachVerdict verdict =
+        detail::attach_verdict(code, error_number);
+    if (verdict != detail::AttachVerdict::ATTACHED) {
+        ctx_ = nullptr;
+    }
+    switch (verdict) {
+        case detail::AttachVerdict::ATTACHED:
+            break;
+        case detail::AttachVerdict::WAIT:
+            waiting_for("waiting for the tag database", LogLevel::NOTICE,
+                        "driver-waiting-tagd");
+            return verdict;
+        case detail::AttachVerdict::IDLE:
+            waiting_for("idle: not in the generation's process table",
+                        LogLevel::NOTICE, "driver-idle-not-in-table");
+            return verdict;
+        case detail::AttachVerdict::FAULT:
+            failure =
+                fail_start({StatusCode::UNAVAILABLE, "attach failed"},
+                           "attach as " + settings_.process +
+                               " failed with code " + std::to_string(code) +
+                               " (errno " + std::to_string(error_number) + ")");
+            return verdict;
+    }
+    // Attached: the main thread's own tags, then a writer per owner, each
+    // writing 9.1 at once (B3).
+    failure = take_process_owner();
+    if (failure.ok()) {
+        failure = make_writers();
+    }
+    if (failure.ok()) {
+        failure = await_written();
+    }
+    return failure.ok() ? detail::AttachVerdict::ATTACHED
+                        : detail::AttachVerdict::FAULT;
+}
+
+Status Driver::Impl::begin_load() noexcept {
+    Result<std::string> hash = generation_hash(ctx_);
+    if (!hash.ok()) {
+        return fail_start(hash.status(),
+                          "the generation's config_hash "
+                          "cannot be read");
+    }
+    active_at_load_ = active_number();
+    waiting_for("loading the configuration", LogLevel::INFO, "driver-loading");
+    try {
+        detail::LoadRequest request{.store_dir = settings_.store_dir,
+                                    .process = settings_.process,
+                                    .config_hash = std::move(hash).value(),
+                                    .zone_dir = std::string(zone_directory()),
+                                    .protocol = protocol_,
+                                    .hold = settings_.load_hold};
+        const Status begun = loader_.begin(std::move(request));
+        if (!begun.ok()) {
+            return fail_start(begun, "cannot start the load");
+        }
+    } catch (const std::bad_alloc&) {
+        return fail_start({StatusCode::RESOURCE_EXHAUSTED, "out of memory"},
+                          "no memory to start the load");
+    }
+    return {};
+}
+
+bool Driver::Impl::still_current(const detail::LoadResult& result) noexcept {
+    // B2: the generation is still the current one and running, and what
+    // was loaded is of its header's hash; otherwise the result is dropped.
+    scada_status status{};
+    if (scada_tag_status(ctx_, &status) != SCADA_OK ||
+        status.generation_state != SCADA_GENERATION_RUNNING) {
+        return false;
+    }
+    const Result<std::string> hash = generation_hash(ctx_);
+    return hash.ok() && result.loaded.config_hash == hash.value() &&
+           (result.loaded.config == nullptr ||
+            (result.loaded.config->config_hash == hash.value() &&
+             result.loaded.config->config_id == result.loaded.config_id));
+}
+
+void Driver::Impl::log_record(const StartRecord& record) noexcept {
+    std::array<LogField, LOG_MAX_FIELDS> fields{};
+    std::size_t count = 0;
+    for (const auto& [key, value] : record.fields) {
+        if (count == fields.size()) {
+            break;
+        }
+        fields.at(count) = LogField{.key = key, .value = value};
+        ++count;
+    }
+    if (main_queue_) {
+        (void)main_queue_->push(
+            record.level, scada::realtime_ns(), record.message,
+            std::span<const LogField>(fields.data(), count));
+    } else if (logger_ != nullptr) {
+        logger_->log(record.level, record.message,
+                     std::span<const LogField>(fields.data(), count));
+    }
+}
+
+void Driver::Impl::refuse(const detail::LoadResult& result) noexcept {
+    // `config_state` 2 goes with the `config_id` the record names (Q3): the
+    // version's or the file's, or none for no matching version.
+    const std::uint64_t id = config_id_tag(result.loaded.config_id).value_or(0);
+    if (process_tags_.has_value() &&
+        process_tags_->configuration(id, detail::ConfigState::REFUSED)) {
+        // A refused notify only delays the readers to their next wake.
+        (void)scada_tag_notify(ctx_);
+    }
+    try {
+        for (const StartRecord& record : refused_records(result.loaded)) {
+            log_record(record);
+        }
+    } catch (const std::bad_alloc&) {
+        log(LogLevel::ERROR, "configuration refused",
+            {{"MESSAGE_ID", "driver-config-refused"}});
+    }
+    waiting_for("refused: waiting for a change of the configuration",
+                LogLevel::NOTICE, "driver-waiting-change");
+}
+
+Status Driver::Impl::start_loaded(detail::LoadResult result) noexcept {
+    owned_ = std::move(result.loaded.config);
+    config_ = owned_.get();
+    const CompiledOutput* refused = nullptr;
+    Status status = check_writable_outputs(*config_, *protocol_, &refused);
+    if (!status.ok()) {
+        return fail_start(
+            status, "output " +
+                        (refused == nullptr ? std::string() : refused->name) +
+                        ": its target cannot be written without an "
+                        "encoding (8.4)");
+    }
+    status = assign_channels();
+    if (status.ok()) {
+        status = begin_workers();
+    }
+    if (status.ok()) {
+        status = await_running();
+    }
+    if (status.ok()) {
+        status = start_commands();
+    }
+    if (!status.ok()) {
+        return status;
+    }
+    running_id_ = config_->config_id;
+    running_hash_ = config_->config_hash;
+    // `config_id` and `config_state` before the driver's READY (the review
+    // of 8a-3, "also required").
+    running_state_ = detail::ConfigState::APPLIED;
+    if (process_tags_.has_value() &&
+        process_tags_->configuration(config_id_tag(running_id_).value_or(0),
+                                     running_state_)) {
+        (void)scada_tag_notify(ctx_);
+    }
+    try {
+        for (const StartRecord& record : start_log(*config_, result.context)) {
+            log_record(record);
+        }
+    } catch (const std::bad_alloc&) {
+        log(LogLevel::NOTICE, "configuration loaded",
+            {{"MESSAGE_ID", "driver-config-loaded"}});
+    }
+    waiting_for("running", LogLevel::INFO, "driver-ready");
+    return {};
+}
+
+void Driver::Impl::poll_running() noexcept {
+    // DI 10, Q2: an `active` of another hash is the next generation's:
+    // `config_state` 3, the old `config_id` kept; one of the `config_id`
+    // running (the link switched back) is 1 again. A reload of the same
+    // hash comes with slice 8.
+    const std::optional<confstore::VersionNumber> active = active_number();
+    if (!active.has_value() || active == active_at_load_) {
+        return;
+    }
+    detail::ConfigState state = running_state_;
+    try {
+        const Result<confstore::Store> store =
+            confstore::Store::open(settings_.store_dir);
+        if (!store.ok()) {
+            return;
+        }
+        const Result<confstore::Version> version =
+            store.value().open_version(*active);
+        if (!version.ok()) {
+            return;
+        }
+        if (version.value().meta.config_id == running_id_) {
+            state = detail::ConfigState::APPLIED;
+        } else if (version.value().meta.config_hash != running_hash_) {
+            state = detail::ConfigState::OLD;
+        }
+    } catch (const std::bad_alloc&) {
+        return;
+    }
+    active_at_load_ = active;
+    if (state == running_state_) {
+        return;
+    }
+    running_state_ = state;
+    if (process_tags_.has_value() &&
+        process_tags_->configuration(config_id_tag(running_id_).value_or(0),
+                                     state)) {
+        (void)scada_tag_notify(ctx_);
+    }
+    log(LogLevel::NOTICE,
+        state == detail::ConfigState::OLD
+            ? "running the old configuration, waiting for the generation "
+              "change"
+            : "running the active configuration",
+        {{"MESSAGE_ID", "driver-config-state"},
+         {"CONFIG_STATE", std::to_string(static_cast<int>(state))},
+         {"VERSION", std::to_string(*active)}});
+}
+
+bool Driver::Impl::release() noexcept {
+    stop_all();
+    const std::int64_t until = add(scada::monotonic_ns(), STOP_BUDGET_NS);
+    while (!all_joined()) {
+        if (scada::monotonic_ns() >= until) {
+            return false;
+        }
+        pause_for(settings_.heartbeat_period_ns);
+    }
+    workers_.clear();
+    writers_.clear();
+    process_tags_.reset();
+    process_owner_.reset();
+    if (ctx_ != nullptr) {
+        scada_tag_detach(ctx_);
+        ctx_ = nullptr;
+    }
+    log(LogLevel::NOTICE, "detached; attaching again",
+        {{"MESSAGE_ID", "driver-reattach"}});
+    return true;
+}
+
+RunEnd Driver::Impl::run_store(Status& failure) noexcept {
+    failure = take_signals();
+    if (failure.ok()) {
+        failure = take_notify();
+    }
+    if (failure.ok()) {
+        failure = report_waiting();
+    }
+    if (!failure.ok()) {
+        log(LogLevel::ERROR, "driver start failed",
+            {{"MESSAGE_ID", "driver-start-failed"}, {"REASON", detail_}});
+        return finish(RunEnd::FAILED);
+    }
+    StorePhase phase = StorePhase::CONNECTING;
+    std::int64_t backoff = 0;
+    std::int64_t next_try = scada::monotonic_ns();
+    std::int64_t next_beat = next_try;
+    std::int64_t next_poll = next_try;
+    bool retiring = false;  // the generation retired while a load ran
+    const auto fail = [&](RunEnd end) {
+        if (detail_.empty()) {
+            detail_ = std::string(failure.message());
+        }
+        log(LogLevel::ERROR, "driver start failed",
+            {{"MESSAGE_ID", "driver-start-failed"}, {"REASON", detail_}});
+        return finish(end);
+    };
+    for (;;) {
+        std::int64_t wake =
+            add(scada::monotonic_ns(), settings_.heartbeat_period_ns);
+        if (phase == StorePhase::CONNECTING || phase == StorePhase::IDLE) {
+            wake = std::min(wake, next_try);
+        }
+        if (signalled(wake)) {
+            log(LogLevel::INFO, "driver stopping",
+                {{"MESSAGE_ID", "driver-stopping"}});
+            if (notifier_.has_value()) {
+                (void)notifier_->stopping();
+            }
+            return finish(RunEnd::STOPPED);
+        }
+        feed_watchdog();
+        const std::int64_t now = scada::monotonic_ns();
+        if (ctx_ != nullptr && now >= next_beat) {
+            next_beat = add(now, settings_.heartbeat_period_ns);
+            const Beat said = beat();
+            if (said == Beat::REFUSED) {
+                failure = {StatusCode::UNAVAILABLE,
+                           "the heartbeat was refused"};
+                detail_ = "the heartbeat was refused";
+                return finish(RunEnd::FAILED);
+            }
+            if (said == Beat::RETIRING) {
+                if (phase == StorePhase::LOADING) {
+                    retiring = true;  // the result is dropped when it comes
+                } else {
+                    if (!release()) {
+                        failure = {StatusCode::TIMEOUT,
+                                   "a writer did not stop"};
+                        return fail(RunEnd::STALLED);
+                    }
+                    phase = StorePhase::CONNECTING;
+                    next_try = now;
+                    continue;
+                }
+            }
+        }
+        switch (phase) {
+            case StorePhase::CONNECTING:
+            case StorePhase::IDLE: {
+                if (now < next_try) {
+                    break;
+                }
+                const detail::AttachVerdict verdict = connect(failure);
+                if (verdict == detail::AttachVerdict::FAULT) {
+                    return fail(RunEnd::FAILED);
+                }
+                if (verdict == detail::AttachVerdict::WAIT) {
+                    backoff = detail::next_backoff_ns(backoff);
+                    next_try = add(now, backoff);
+                    phase = StorePhase::CONNECTING;
+                    break;
+                }
+                if (verdict == detail::AttachVerdict::IDLE) {
+                    next_try = add(now, detail::POLL_PERIOD_NS);
+                    phase = StorePhase::IDLE;
+                    break;
+                }
+                backoff = 0;
+                next_beat = now;
+                failure = begin_load();
+                if (!failure.ok()) {
+                    return fail(RunEnd::FAILED);
+                }
+                retiring = false;
+                phase = StorePhase::LOADING;
+                break;
+            }
+            case StorePhase::LOADING: {
+                std::optional<detail::LoadResult> result = loader_.take();
+                if (!result.has_value()) {
+                    break;
+                }
+                if (retiring || !still_current(*result)) {
+                    // B2: dropped; loaded again after a new attach.
+                    log(LogLevel::NOTICE,
+                        "load dropped: the generation changed",
+                        {{"MESSAGE_ID", "driver-load-dropped"}});
+                    if (!release()) {
+                        failure = {StatusCode::TIMEOUT,
+                                   "a writer did not stop"};
+                        return fail(RunEnd::STALLED);
+                    }
+                    retiring = false;
+                    phase = StorePhase::CONNECTING;
+                    next_try = now;
+                    break;
+                }
+                if (result->loaded.outcome == LoadOutcome::LOADED) {
+                    failure = start_loaded(std::move(*result));
+                    if (!failure.ok()) {
+                        return fail(RunEnd::FAILED);
+                    }
+                    log(LogLevel::INFO, "driver running",
+                        {{"MESSAGE_ID", "driver-running"},
+                         {"CHANNELS", std::to_string(workers_.size())},
+                         {"STOP_BUDGET_MS",
+                          std::to_string(stop_budget_ns_ / NS_PER_MS)}});
+                    return run_loop(failure);
+                }
+                refuse(*result);
+                phase = StorePhase::REFUSED;
+                next_poll = add(now, detail::POLL_PERIOD_NS);
+                break;
+            }
+            case StorePhase::REFUSED: {
+                if (now < next_poll) {
+                    break;
+                }
+                next_poll = add(now, detail::POLL_PERIOD_NS);
+                // A new `current` comes as RETIRING through the heartbeat;
+                // a new `active` is loaded again (Q2).
+                if (active_number() != active_at_load_) {
+                    failure = begin_load();
+                    if (!failure.ok()) {
+                        return fail(RunEnd::FAILED);
+                    }
+                    phase = StorePhase::LOADING;
+                }
+                break;
+            }
+        }
+    }
+}
+
 RunEnd Driver::Impl::run(Status& failure) noexcept {
     if (ran_) {
         failure = {StatusCode::FAILED_PRECONDITION, "the driver ran already"};
@@ -1680,6 +2266,9 @@ RunEnd Driver::Impl::run(Status& failure) noexcept {
         return RunEnd::FAILED;
     }
     ran_ = true;
+    if (from_store_ && settings_status_.ok()) {
+        return run_store(failure);
+    }
     failure = settings_status_.ok() ? start() : settings_status_;
     if (!failure.ok()) {
         if (detail_.empty()) {
@@ -1693,7 +2282,12 @@ RunEnd Driver::Impl::run(Status& failure) noexcept {
         {{"MESSAGE_ID", "driver-running"},
          {"CHANNELS", std::to_string(workers_.size())},
          {"STOP_BUDGET_MS", std::to_string(stop_budget_ns_ / NS_PER_MS)}});
+    return run_loop(failure);
+}
+
+RunEnd Driver::Impl::run_loop(Status& failure) noexcept {
     std::int64_t next_beat = scada::monotonic_ns();
+    std::int64_t next_poll = add(next_beat, detail::POLL_PERIOD_NS);
     for (;;) {
         if (signalled(next_beat)) {
             // The stop of 10: the workers stop at their next boundary and
@@ -1714,6 +2308,10 @@ RunEnd Driver::Impl::run(Status& failure) noexcept {
         next_beat = add(now, settings_.heartbeat_period_ns);
         if (Worker* worker = stalled(now); worker != nullptr) {
             return after_stall(*worker);
+        }
+        if (from_store_ && now >= next_poll) {
+            next_poll = add(now, detail::POLL_PERIOD_NS);
+            poll_running();
         }
         log_refused(now);
         publish_counts();
@@ -1738,7 +2336,12 @@ RunEnd Driver::Impl::run(Status& failure) noexcept {
 Driver::Driver(const CompiledConfig& config, const FrameProtocol& protocol,
                TransportFactory transports, Clock& clock,
                DriverSettings settings, Logger* logger)
-    : impl_(std::make_unique<Impl>(config, protocol, std::move(transports),
+    : impl_(std::make_unique<Impl>(&config, protocol, std::move(transports),
+                                   clock, std::move(settings), logger)) {}
+
+Driver::Driver(const FrameProtocol& protocol, TransportFactory transports,
+               Clock& clock, DriverSettings settings, Logger* logger)
+    : impl_(std::make_unique<Impl>(nullptr, protocol, std::move(transports),
                                    clock, std::move(settings), logger)) {}
 
 Driver::~Driver() = default;
