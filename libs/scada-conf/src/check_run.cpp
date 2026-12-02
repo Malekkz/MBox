@@ -2,6 +2,7 @@
 
 #include "scada/common/fd.h"
 #include "scada/common/result.h"
+#include "scada/common/sha256.h"
 #include "scada/common/status.h"
 #include "scada/conf/check_output.h"
 #include "scada/conf/diagnostic.h"
@@ -27,6 +28,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <map>
 #include <memory>
 #include <new>
 #include <optional>
@@ -328,6 +331,8 @@ struct ProcessCheckRunner::State {
     std::string last_errors;
     // The checks this runner started, for the names of their files.
     std::uint64_t runs = 0;
+    // The build of each protocol's last check that ran, by protocol.
+    std::map<std::string, std::string, std::less<>> builds;
 };
 
 Result<std::unique_ptr<ProcessCheckRunner>> ProcessCheckRunner::create(
@@ -396,6 +401,71 @@ bool ProcessCheckRunner::test_build() const noexcept {
 
 const std::string& ProcessCheckRunner::last_errors() const noexcept {
     return state_->last_errors;
+}
+
+std::vector<CheckedBuild> ProcessCheckRunner::builds() const {
+    std::vector<CheckedBuild> out;
+    out.reserve(state_->builds.size());
+    for (const auto& [protocol, build] : state_->builds) {
+        out.push_back(CheckedBuild{.protocol = protocol, .build = build});
+    }
+    return out;
+}
+
+Result<std::string> executable_build(int file) {
+    struct stat before {};
+    if (file < 0 || ::fstat(file, &before) != 0) {
+        return Status(StatusCode::IO_ERROR,
+                      "the driver executable could not be read");
+    }
+    if (!S_ISREG(before.st_mode)) {
+        return Status(StatusCode::FAILED_PRECONDITION,
+                      "the driver executable is not a regular file");
+    }
+    if (static_cast<std::uint64_t>(before.st_size) > MAX_EXECUTABLE_BYTES) {
+        return Status(StatusCode::OUT_OF_RANGE,
+                      "the driver executable is larger than 256 MiB");
+    }
+    // pread from 0: the descriptor's offset is neither used nor moved.
+    constexpr std::size_t BLOCK = std::size_t{64} * KIB;
+    std::vector<std::uint8_t> buffer(BLOCK);
+    Sha256 digest;
+    std::uint64_t total = 0;
+    while (true) {
+        const ssize_t count = ::pread(file, buffer.data(), buffer.size(),
+                                      static_cast<off_t>(total));
+        if (count < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return Status(StatusCode::IO_ERROR,
+                          "the driver executable could not be read");
+        }
+        if (count == 0) {
+            break;
+        }
+        total += static_cast<std::uint64_t>(count);
+        if (total > MAX_EXECUTABLE_BYTES) {
+            return Status(StatusCode::OUT_OF_RANGE,
+                          "the driver executable is larger than 256 MiB");
+        }
+        digest.update(std::span<const std::uint8_t>(
+            buffer.data(), static_cast<std::size_t>(count)));
+    }
+    if (total != static_cast<std::uint64_t>(before.st_size)) {
+        return Status(StatusCode::FAILED_PRECONDITION,
+                      "the driver executable changed while it was read");
+    }
+    constexpr std::string_view HEX = "0123456789abcdef";
+    constexpr unsigned NIBBLE_BITS = 4U;
+    constexpr unsigned NIBBLE_MASK = 0xFU;
+    std::string text;
+    text.reserve(2 * SHA256_DIGEST_BYTES);
+    for (const std::uint8_t byte : digest.finish()) {
+        text.push_back(HEX[byte >> NIBBLE_BITS]);
+        text.push_back(HEX[byte & NIBBLE_MASK]);
+    }
+    return text;
 }
 
 namespace {
@@ -609,11 +679,34 @@ CheckRun ProcessCheckRunner::run(const CheckRequest& request) {
                 ? std::string("scada-io")
                 : "scada-drv-" + std::string(protocol_of(request.process));
         const std::filesystem::path executable = state.setup.executables / name;
-        std::error_code error;
-        if (!std::filesystem::is_regular_file(executable, error)) {
-            CheckRun run;
-            run.kind = CheckRun::Kind::NOT_INSTALLED;
-            return run;
+        // Opened once and run through this descriptor (execveat), so the
+        // build digested is the file that runs, whatever its path names by
+        // then (#259). O_NONBLOCK: a FIFO in its place must not wait for
+        // a writer, holding the store lock, before its type is checked.
+        constexpr int PROGRAM_FLAGS =
+            O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY;
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+        const Fd program(::open(executable.c_str(), PROGRAM_FLAGS));
+        if (!program.valid()) {
+            if (errno == ENOENT) {
+                CheckRun run;
+                run.kind = CheckRun::Kind::NOT_INSTALLED;
+                return run;
+            }
+            return failed(errno == ELOOP
+                              ? "the driver executable is a link"
+                              : "the driver executable could not be opened");
+        }
+        struct stat before {};
+        if (::fstat(program.get(), &before) != 0) {
+            return failed("the driver executable could not be read");
+        }
+        if (!S_ISREG(before.st_mode)) {
+            return failed("the driver executable is not a regular file");
+        }
+        Result<std::string> build = executable_build(program.get());
+        if (!build.ok()) {
+            return failed(std::string(build.status().message()));
         }
         const Result<Fd> dir =
             open_check_dir(state.setup.check_dir, state.target);
@@ -657,6 +750,7 @@ CheckRun ProcessCheckRunner::run(const CheckRequest& request) {
         const CheckLimits limits = check_limits();
         confchild::ChildSpec spec;
         spec.executable = executable.string();
+        spec.executable_fd = program.get();
         spec.arguments = {"--check"};
         spec.input = input.value().get();
         spec.limits = {.data_bytes = limits.data_bytes,
@@ -681,11 +775,27 @@ CheckRun ProcessCheckRunner::run(const CheckRequest& request) {
             return failed(confchild::describe(outcome.value(), spec.limits),
                           started);
         }
+        // A write to the file, or a change of its times, while it was
+        // digested or ran would make the build a guess: refused. (Device
+        // and inode cannot differ: both come from this descriptor.)
+        struct stat after {};
+        if (::fstat(program.get(), &after) != 0 ||
+            after.st_size != before.st_size ||
+            after.st_ctim.tv_sec != before.st_ctim.tv_sec ||
+            after.st_ctim.tv_nsec != before.st_ctim.tv_nsec ||
+            after.st_mtim.tv_sec != before.st_mtim.tv_sec ||
+            after.st_mtim.tv_nsec != before.st_mtim.tv_nsec) {
+            return failed("the driver executable changed during its check",
+                          true);
+        }
         CheckRun run;
         run.kind = CheckRun::Kind::RAN;
         run.exit_status = outcome.value().code;
         run.output = outcome.value().output;
         run.started = true;
+        run.build = std::move(build.value());
+        state.builds.insert_or_assign(std::string(protocol_of(request.process)),
+                                      run.build);
         return run;
     } catch (const std::bad_alloc&) {
         return failed("no memory");

@@ -47,6 +47,9 @@ namespace {
 // The child's descriptors: the standard streams, the input, and the pipe
 // that reports a failed set-up (close-on-exec, so gone at exec).
 constexpr int REPORT_FD = 4;
+// Where the child holds ChildSpec::executable_fd until it runs it
+// (close-on-exec: the program it runs does not inherit it).
+constexpr int EXEC_FD = 5;
 // Where the child moves the descriptors it was given before it places
 // them, so that placing one never closes another.
 constexpr int SCRATCH_FD = 10;
@@ -72,6 +75,7 @@ struct Prepared {
     int err_fd = -1;
     int input_fd = -1;
     int report_fd = -1;
+    int exec_fd = -1;
     pid_t parent = 0;
     const ChildLimits* limits = nullptr;
     // The text of `ChildSpec::oom_score_adj`, or null to leave it.
@@ -101,15 +105,18 @@ struct Prepared {
     return ::fcntl(descriptor, F_DUPFD_CLOEXEC, SCRATCH_FD);
 }
 
-// 13.1 step 1: 0 to 3 and REPORT_FD, every other descriptor closed.
+// 13.1 step 1: 0 to 3, REPORT_FD and EXEC_FD (if given), every other
+// descriptor closed.
 void place_descriptors(const Prepared& prepared) noexcept {
     const int null_fd = lift(prepared.null_fd);
     const int out_fd = lift(prepared.out_fd);
     const int err_fd = lift(prepared.err_fd);
     const int input_fd = lift(prepared.input_fd);
     const int report_fd = lift(prepared.report_fd);
+    const int exec_fd = lift(prepared.exec_fd);
     if (null_fd < 0 || out_fd < 0 || err_fd < 0 || report_fd < 0 ||
-        (prepared.input_fd >= 0 && input_fd < 0)) {
+        (prepared.input_fd >= 0 && input_fd < 0) ||
+        (prepared.exec_fd >= 0 && exec_fd < 0)) {
         ::_exit(EXEC_FAILED_STATUS);
     }
     // The report pipe first, so that every later failure is reported.
@@ -128,10 +135,18 @@ void place_descriptors(const Prepared& prepared) noexcept {
     } else {
         ::close(INPUT_FD);
     }
+    int first_closed = REPORT_FD + 1;
+    if (exec_fd >= 0) {
+        if (::dup3(exec_fd, EXEC_FD, O_CLOEXEC) != EXEC_FD) {
+            fail(SetupStep::DESCRIPTORS, errno);
+        }
+        first_closed = EXEC_FD + 1;
+    }
     // Called through syscall() because the C library wrapper is newer than
     // some of the toolchains this builds with.
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): syscall has no other form
-    if (::syscall(SYS_close_range, REPORT_FD + 1, ~0U, 0U) != 0) {
+    if (::syscall(SYS_close_range, static_cast<unsigned>(first_closed), ~0U,
+                  0U) != 0) {
         fail(SetupStep::DESCRIPTORS, errno);
     }
 }
@@ -324,7 +339,16 @@ void set_oom_score(const Prepared& prepared) noexcept {
     while (prepared.faults->hang_before_exec) {
         ::pause();
     }
-    ::execve(prepared.executable, prepared.argv, prepared.envp);
+    if (prepared.exec_fd >= 0) {
+        // The very file the caller opened, and perhaps digested, runs, not
+        // whatever its path names now. Through syscall() for the same
+        // reason as close_range.
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): syscall has no other form
+        ::syscall(SYS_execveat, EXEC_FD, "", prepared.argv, prepared.envp,
+                  AT_EMPTY_PATH);
+    } else {
+        ::execve(prepared.executable, prepared.argv, prepared.envp);
+    }
     fail(SetupStep::EXEC, errno);
 }
 
@@ -409,7 +433,8 @@ constexpr int NOT_PRIVATE = -1;
 
 [[nodiscard]] Status check_spec(const ChildSpec& spec) {
     const ChildLimits& limits = spec.limits;
-    constexpr std::uint64_t MIN_OPEN_FILES = REPORT_FD + 1;
+    const std::uint64_t min_open_files =
+        spec.executable_fd >= 0 ? EXEC_FD + 1 : REPORT_FD + 1;
     if (spec.executable.empty() || spec.executable.front() != '/' ||
         spec.executable.find('\0') != std::string::npos) {
         return {StatusCode::INVALID_ARGUMENT,
@@ -432,7 +457,11 @@ constexpr int NOT_PRIVATE = -1;
     if (spec.input < -1) {
         return {StatusCode::INVALID_ARGUMENT, "the input is invalid"};
     }
-    if (limits.cpu_seconds == 0 || limits.open_files < MIN_OPEN_FILES ||
+    if (spec.executable_fd < -1) {
+        return {StatusCode::INVALID_ARGUMENT,
+                "the executable's descriptor is invalid"};
+    }
+    if (limits.cpu_seconds == 0 || limits.open_files < min_open_files ||
         limits.wall.count() <= 0 || spec.output_limit == 0) {
         return {StatusCode::INVALID_ARGUMENT,
                 "a limit of the child is out of range"};
@@ -790,6 +819,7 @@ struct Pipes {
         .err_fd = made.err.write_end.get(),
         .input_fd = spec.input,
         .report_fd = made.report.write_end.get(),
+        .exec_fd = spec.executable_fd,
         .parent = ::getpid(),
         .limits = &spec.limits,
         .oom_score = spec.oom_score_adj ? oom_score.c_str() : nullptr,

@@ -7,6 +7,7 @@
 // tree's channel (tests/checker/test_checker_main.cpp).
 
 #include "expand_cases.h"
+#include "scada/common/fd.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/check_output.h"
@@ -26,8 +27,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <array>
 #include <chrono>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <ios>
@@ -36,6 +39,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -170,7 +174,8 @@ protected:
     Report checked(
         std::string_view mode, bool installed = true, bool offline = false,
         std::chrono::milliseconds lock_wait = confchild::DEFAULT_LOCK_WAIT,
-        const confchild::HostLock* held_lock = nullptr) {
+        const confchild::HostLock* held_lock = nullptr,
+        std::vector<CheckedBuild>* builds = nullptr) {
         const fs::path root = base_ / std::string(mode);
         std::error_code error;
         if (!fs::exists(root, error)) {
@@ -201,6 +206,9 @@ protected:
             return {};
         }
         run_checks(validation.value(), *runner.value(), offline);
+        if (builds != nullptr) {
+            *builds = runner.value()->builds();
+        }
         return validation.value().report;
     }
 
@@ -319,6 +327,106 @@ TEST_F(CheckRunProcess, ADriverNotInstalled) {
     EXPECT_EQ(code_text(warnings.front()), "CW-1013");
     report = checked("accept", false, false);
     expect_cf1012(report, "the driver is not installed");
+}
+
+// The build of the driver that checked (#259): the SHA-256 of the file
+// that ran, by protocol; a changed executable is another build.
+TEST_F(CheckRunProcess, TheBuildIsThatOfTheDriverThatRan) {
+    const fs::path driver = base() / "bin" / "scada-drv-modbus";
+    std::vector<CheckedBuild> first;
+    EXPECT_TRUE(passed(checked("accept", true, false,
+                               confchild::DEFAULT_LOCK_WAIT, nullptr, &first)));
+    ASSERT_EQ(first.size(), 1U);
+    EXPECT_EQ(first.front().protocol, "modbus");
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd file(::open(driver.c_str(), O_RDONLY | O_CLOEXEC));
+    const Result<std::string> expected = executable_build(file.get());
+    ASSERT_TRUE(expected.ok());
+    EXPECT_EQ(first.front().build, expected.value());
+    // A byte after the program changes the file, not what it does.
+    std::ofstream(driver, std::ios::binary | std::ios::app) << '\n';
+    std::vector<CheckedBuild> second;
+    EXPECT_TRUE(
+        passed(checked("accept", true, false, confchild::DEFAULT_LOCK_WAIT,
+                       nullptr, &second)));
+    ASSERT_EQ(second.size(), 1U);
+    EXPECT_EQ(second.front().protocol, "modbus");
+    EXPECT_EQ(second.front().build.size(), 64U);
+    EXPECT_NE(second.front().build, first.front().build);
+}
+
+// A check that did not run gives no build.
+TEST_F(CheckRunProcess, ACheckThatDidNotRunHasNoBuild) {
+    std::vector<CheckedBuild> builds{{.protocol = "x", .build = "y"}};
+    static_cast<void>(checked("accept", false, true,
+                              confchild::DEFAULT_LOCK_WAIT, nullptr, &builds));
+    EXPECT_TRUE(builds.empty());
+}
+
+// The driver is opened O_NOFOLLOW (#259): a link in its place is not run.
+TEST_F(CheckRunProcess, ALinkInThePlaceOfTheDriverIsCf1012) {
+    const fs::path driver = base() / "bin" / "scada-drv-modbus";
+    fs::rename(driver, base() / "bin" / "real");
+    fs::create_symlink("real", driver);
+    expect_cf1012(checked("accept"), "the driver executable is a link");
+}
+
+// A "#!" script cannot run from a close-on-exec descriptor (D-212): its
+// interpreter would open a descriptor gone at exec. It ends CF-1012 at
+// once, not a hang; the drivers are binaries.
+TEST_F(CheckRunProcess, AScriptInThePlaceOfTheDriverIsCf1012) {
+    const fs::path driver = base() / "bin" / "scada-drv-modbus";
+    fs::remove(driver);
+    std::ofstream(driver, std::ios::binary) << "#!/bin/sh\nexit 0\n";
+    fs::permissions(driver, fs::perms::owner_all | fs::perms::group_read |
+                                fs::perms::group_exec | fs::perms::others_read |
+                                fs::perms::others_exec);
+    expect_cf1012(checked("accept"), "it could not start");
+}
+
+// A FIFO in the driver's place is refused at once, not waited on for a
+// writer while the command holds its locks (O_NONBLOCK); offline too, as it
+// is not a missing driver. A hang here ends at CTest's timeout.
+TEST_F(CheckRunProcess, AFifoInThePlaceOfTheDriverIsCf1012) {
+    const fs::path driver = base() / "bin" / "scada-drv-modbus";
+    fs::remove(driver);
+    ASSERT_EQ(::mkfifo(driver.c_str(), S_IRWXU | S_IRWXG | S_IRWXO), 0);
+    expect_cf1012(checked("accept", true, true),
+                  "the driver executable is not a regular file");
+    expect_cf1012(checked("accept"),
+                  "the driver executable is not a regular file");
+}
+
+// A driver whose times change while its check runs has no build that can
+// be trusted: CF-1012. The check file exists only after the digest and
+// until after the last comparison, so a change made while it is there
+// falls between the two. The checker lingers 300 ms.
+TEST_F(CheckRunProcess, ADriverChangedDuringItsCheckIsCf1012) {
+    const fs::path driver = base() / "bin" / "scada-drv-modbus";
+    write_tree(base() / "linger", "linger");
+    bool changed = false;
+    std::thread changer([&] {
+        constexpr auto LIMIT = std::chrono::seconds(10);
+        constexpr auto STEP = std::chrono::milliseconds(1);
+        const auto deadline = std::chrono::steady_clock::now() + LIMIT;
+        while (std::chrono::steady_clock::now() < deadline) {
+            std::error_code error;
+            if (fs::exists(check_dir(), error) &&
+                !fs::is_empty(check_dir(), error)) {
+                // The epoch: mtime and, with it, ctime change.
+                const std::array<timespec, 2> times{timespec{0, 0},
+                                                    timespec{0, 0}};
+                changed =
+                    ::utimensat(AT_FDCWD, driver.c_str(), times.data(), 0) == 0;
+                return;
+            }
+            std::this_thread::sleep_for(STEP);
+        }
+    });
+    const Report report = checked("linger");
+    changer.join();
+    ASSERT_TRUE(changed);
+    expect_cf1012(report, "the driver executable changed during its check");
 }
 
 // The file of a check is written to the private directory and removed
