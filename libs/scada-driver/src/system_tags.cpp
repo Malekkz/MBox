@@ -166,13 +166,14 @@ bool ProcessTags::applied() noexcept {
                       false, refused_);
 }
 
-bool ProcessTags::configuration(std::uint64_t id, ConfigState state) noexcept {
-    SystemSlot& config_id =
+bool ProcessTags::configuration(std::uint64_t config_id,
+                                ConfigState state) noexcept {
+    SystemSlot& id_slot =
         element(slots_, static_cast<std::size_t>(ProcessSignal::CONFIG_ID));
     SystemSlot& config_state =
         element(slots_, static_cast<std::size_t>(ProcessSignal::CONFIG_STATE));
     const bool id_written =
-        write_slot(write_, ctx_, config_id, id, false, refused_);
+        write_slot(write_, ctx_, id_slot, config_id, false, refused_);
     const bool state_written =
         write_slot(write_, ctx_, config_state,
                    bits_of(static_cast<std::int64_t>(state)), false, refused_);

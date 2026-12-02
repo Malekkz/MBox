@@ -25,6 +25,9 @@ namespace scada::test::driver_it {
 
 class Requester {
 public:
+    // The expiry a post gives by default, from now.
+    static constexpr std::chrono::seconds DEFAULT_LIFETIME{10};
+
     // Not attached: use `attach`.
     Requester() = default;
 
@@ -93,7 +96,7 @@ public:
     // Posts `request` to the queue of source `source` with an expiry
     // `lifetime` from now; the library's code. Notifies after a post.
     int post(std::size_t source, scada_write_request request,
-             std::chrono::milliseconds lifetime = std::chrono::seconds{10}) {
+             std::chrono::milliseconds lifetime = DEFAULT_LIFETIME) {
         request.expiry_mono_ns = now_ns() + (lifetime.count() * MS_NS);
         const int code =
             scada_queue_post(requests_.at(source), &request, sizeof(request));

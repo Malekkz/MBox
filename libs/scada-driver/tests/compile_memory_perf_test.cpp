@@ -36,7 +36,9 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/driver.h"
 #include "scada/driver/load.h"
+#include "scada/driver/point_rules.h"
 #include "scada/tag/scada_tag.h"
+#include "scada/tag/types.h"
 #include "scada/test/temp_directory.h"
 #include "sim_transport.h"
 #include "tagd_fixture.h"
@@ -923,6 +925,14 @@ void report(const Measured& measured) {
               << " KiB, load and compile " << measured.load_ms << " ms\n";
 }
 
+// The base directory of the generation, as scada-tagd wants it (TD 3.1).
+bool make_base_dir() {
+    std::error_code error;
+    std::filesystem::create_directories(base_dir(), error);
+    constexpr mode_t BASE_DIR_MODE = 02750;
+    return !error && ::chmod(base_dir().c_str(), BASE_DIR_MODE) == 0;
+}
+
 // A driver's start with the engines built, in its own child attached to a
 // real generation of the file's tag set: the peak within the start budget
 // (D-185; 8a-3b).
@@ -931,19 +941,17 @@ void expect_start_within_budget(std::string (*make)()) {
     // the measured child inherits none of that memory.
     const Measured listed = measure_in_child(START_DATA_LIMIT, make, Run::TAGS);
     ASSERT_EQ(listed.done, 1) << "the tag set was not written";
-    namespace fs = std::filesystem;
-    std::error_code error;
-    fs::create_directories(base_dir(), error);
-    ASSERT_FALSE(error) << error.message();
-    constexpr mode_t BASE_DIR_MODE = 02750;
-    ASSERT_EQ(::chmod(base_dir().c_str(), BASE_DIR_MODE), 0);
+    ASSERT_TRUE(make_base_dir());
     std::optional<scada::test::tagd::RunningTagd> tagd =
         scada::test::tagd::ready_tagd(tag_set_path(), base_dir());
-    ASSERT_TRUE(tagd.has_value()) << "scada-tagd did not start";
+    if (!tagd.has_value()) {
+        FAIL() << "scada-tagd did not start";
+    }
     const Measured started =
         measure_in_child(START_DATA_LIMIT, make, Run::START);
     scada::test::tagd::stop(*tagd);
-    fs::remove_all(base_dir(), error);
+    std::error_code error;
+    std::filesystem::remove_all(base_dir(), error);
     report(started);
     ASSERT_EQ(started.done, 1) << "the load, compile and engines' build did "
                                   "not finish";

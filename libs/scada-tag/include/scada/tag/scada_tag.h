@@ -262,7 +262,8 @@ int scada_tag_notify(scada_ctx* ctx);
 int scada_tag_status(scada_ctx* ctx, scada_status* out);
 
 /* The size of a tag set's `config_hash` in bytes (section 4: SHA-256). */
-#define SCADA_CONFIG_HASH_SIZE 32
+/* NOLINTNEXTLINE(performance-enum-size): a C enumeration; C gives it the type int */
+enum { SCADA_CONFIG_HASH_SIZE = 32 };
 
 /*
  * Copies the `config_hash` of the generation attached to, the header's

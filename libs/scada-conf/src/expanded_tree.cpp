@@ -6,7 +6,6 @@
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
 #include "scada/conf/node.h"
-#include "scada/conf/tree.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -41,7 +40,8 @@ Diagnostic expanded_diagnostic(const ExpandedTree& tree, std::uint16_t code,
 }
 
 bool from_defaults(const ExpandedTree& tree, NodeId key) {
-    return std::ranges::binary_search(tree.from_defaults, key);
+    return std::binary_search(tree.from_defaults.begin(),
+                              tree.from_defaults.end(), key);
 }
 
 bool written_in_instance(const ExpandedTree& tree, NodeId node) {

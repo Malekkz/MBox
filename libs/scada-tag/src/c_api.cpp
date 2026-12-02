@@ -21,10 +21,10 @@
 
 #include <string.h>  // NOLINT(modernize-deprecated-headers): strnlen is POSIX, declared here, not in <cstring>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <exception>
 #include <functional>
 #include <map>
@@ -392,7 +392,7 @@ int scada_tag_config_hash(scada_ctx* ctx, uint8_t* out) {
     const scada::tag::ConfigHash& hash =
         ctx->attachment->header().contents().config_hash;
     static_assert(sizeof(hash) == SCADA_CONFIG_HASH_SIZE);
-    std::memcpy(out, hash.data(), hash.size());
+    std::copy(hash.begin(), hash.end(), out);
     return SCADA_OK;
 }
 

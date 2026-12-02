@@ -46,10 +46,10 @@ struct LoadResult {
 class LoaderThread {
 public:
     LoaderThread() noexcept = default;
-    // Joins the thread only if its load is done: a destructor never waits
-    // without a bound. A load still running is left to the process's end
-    // (driver.h: `main` ends the process when the Driver is not joined).
-    ~LoaderThread();
+    // Joins the thread. A Driver whose load still runs is not joined, and
+    // `main` ends the process without destroying it (driver.h), so this
+    // waits only for a load that has ended or is about to.
+    ~LoaderThread() = default;
     LoaderThread(const LoaderThread&) = delete;
     LoaderThread& operator=(const LoaderThread&) = delete;
     LoaderThread(LoaderThread&&) = delete;
@@ -81,7 +81,7 @@ private:
     // the main thread after it loads `done_` with acquire.
     LoadResult result_;
     std::atomic<bool> done_{false};
-    std::thread thread_;
+    std::jthread thread_;
 };
 
 }  // namespace scada::driver::detail

@@ -11,6 +11,7 @@
 
 #include "scada/common/clock.h"
 #include "scada/common/mapped_region.h"
+#include "scada/common/result.h"
 #include "scada/tag/generation_host.h"
 
 #include <gtest/gtest.h>

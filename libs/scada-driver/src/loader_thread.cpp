@@ -8,8 +8,6 @@
 #include "scada/driver/load.h"
 
 #include <atomic>
-#include <exception>
-#include <new>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -17,19 +15,6 @@
 #include <utility>
 
 namespace scada::driver::detail {
-
-LoaderThread::~LoaderThread() {
-    if (!thread_.joinable()) {
-        return;
-    }
-    if (done_.load(std::memory_order_acquire)) {
-        thread_.join();
-        return;
-    }
-    // Still loading: never waited for here. The Driver is then not joined,
-    // and `main` ends the process at once (driver.h).
-    thread_.detach();
-}
 
 Status LoaderThread::begin(LoadRequest request) noexcept {
     if (thread_.joinable()) {
@@ -39,7 +24,7 @@ Status LoaderThread::begin(LoadRequest request) noexcept {
     result_ = LoadResult{};
     done_.store(false, std::memory_order_relaxed);
     try {
-        thread_ = std::thread([this] { run(); });
+        thread_ = std::jthread([this] { run(); });
     } catch (const std::system_error&) {
         return {StatusCode::UNAVAILABLE, "cannot start the loader thread"};
     }
@@ -66,9 +51,9 @@ void LoaderThread::run() noexcept {
                                     std::string(store.status().message());
         } else {
             const DirectoryZones zones(request_.zone_dir);
-            result_.loaded =
-                load_generation(store.value(), request_.process,
-                                request_.config_hash, *request_.protocol, zones);
+            result_.loaded = load_generation(store.value(), request_.process,
+                                             request_.config_hash,
+                                             *request_.protocol, zones);
             result_.context.version = result_.loaded.version;
             result_.context.zone_digest = zones.digest();
         }

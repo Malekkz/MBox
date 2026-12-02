@@ -906,7 +906,7 @@ protected:
     // version store beside them (8a-3b).
     [[nodiscard]] std::string tag_set_file() const { return tag_set_path(); }
     [[nodiscard]] std::filesystem::path temp_dir() const {
-        return temp_->path();
+        return temp_.has_value() ? temp_->path() : std::filesystem::path();
     }
 
 private:

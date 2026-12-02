@@ -50,7 +50,9 @@ TEST(LoaderThread, AStoreThatCannotBeOpenedIsDamaged) {
                                        .hold = {}})
                     .ok());
     const std::optional<LoadResult> result = take_within(loader);
-    ASSERT_TRUE(result.has_value());
+    if (!result.has_value()) {
+        FAIL() << "the load did not end";
+    }
     EXPECT_EQ(result->loaded.outcome, LoadOutcome::DAMAGED);
     EXPECT_EQ(result->loaded.config_hash, std::string(64, '1'));
     EXPECT_NE(result->loaded.reason.find("cannot be opened"),
@@ -66,7 +68,7 @@ TEST(LoaderThread, OneLoadAtATimeAndNothingBeforeItEnds) {
     const test::TestProtocol protocol;
     std::mutex mutex;
     std::condition_variable released;
-    bool go = false;
+    bool let_go = false;
     std::promise<std::thread::id> held;
     std::future<std::thread::id> held_on = held.get_future();
     LoaderThread loader;
@@ -81,7 +83,7 @@ TEST(LoaderThread, OneLoadAtATimeAndNothingBeforeItEnds) {
                             [&] {
                                 held.set_value(std::this_thread::get_id());
                                 std::unique_lock lock(mutex);
-                                released.wait(lock, [&] { return go; });
+                                released.wait(lock, [&] { return let_go; });
                             }})
                     .ok());
     ASSERT_EQ(held_on.wait_for(LIMIT), std::future_status::ready);
@@ -93,7 +95,7 @@ TEST(LoaderThread, OneLoadAtATimeAndNothingBeforeItEnds) {
               StatusCode::FAILED_PRECONDITION);
     {
         const std::lock_guard lock(mutex);
-        go = true;
+        let_go = true;
     }
     released.notify_all();
     EXPECT_TRUE(take_within(loader).has_value());

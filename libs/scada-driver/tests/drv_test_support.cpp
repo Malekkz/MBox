@@ -817,7 +817,7 @@ void hold_on_fifo(const std::string& path) noexcept {
     }
     char byte = 0;
     // A read that fails ends the hold as one that succeeds does.
-    (void)::read(descriptor, &byte, 1);
+    [[maybe_unused]] const ssize_t got = ::read(descriptor, &byte, 1);
     (void)::close(descriptor);
 }
 
