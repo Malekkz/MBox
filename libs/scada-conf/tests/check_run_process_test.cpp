@@ -343,8 +343,9 @@ TEST_F(CheckRunProcess, TheBuildIsThatOfTheDriverThatRan) {
     // A byte after the program changes the file, not what it does.
     std::ofstream(driver, std::ios::binary | std::ios::app) << '\n';
     std::vector<CheckedBuild> second;
-    EXPECT_TRUE(passed(checked("accept", true, false,
-                               confchild::DEFAULT_LOCK_WAIT, nullptr, &second)));
+    EXPECT_TRUE(
+        passed(checked("accept", true, false, confchild::DEFAULT_LOCK_WAIT,
+                       nullptr, &second)));
     ASSERT_EQ(second.size(), 1U);
     EXPECT_EQ(second.front().protocol, "modbus");
     EXPECT_EQ(second.front().build.size(), 64U);
@@ -375,8 +376,7 @@ TEST_F(CheckRunProcess, AScriptInThePlaceOfTheDriverIsCf1012) {
     fs::remove(driver);
     std::ofstream(driver, std::ios::binary) << "#!/bin/sh\nexit 0\n";
     fs::permissions(driver, fs::perms::owner_all | fs::perms::group_read |
-                                fs::perms::group_exec |
-                                fs::perms::others_read |
+                                fs::perms::group_exec | fs::perms::others_read |
                                 fs::perms::others_exec);
     expect_cf1012(checked("accept"), "it could not start");
 }

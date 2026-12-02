@@ -191,9 +191,9 @@ private:
 TEST(Child, TheExecutableDescriptorRunsNotItsPath) {
     const Fd input = input_with("the expanded file");
     ChildSpec spec = probe({"report"});
+    constexpr int PROGRAM_FLAGS = O_RDONLY | O_CLOEXEC | O_NOFOLLOW;
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-    const Fd program(::open(spec.executable.c_str(),
-                            O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    const Fd program(::open(spec.executable.c_str(), PROGRAM_FLAGS));
     ASSERT_TRUE(program.valid());
     spec.executable = "/nonexistent/scada-confchild-probe";
     spec.executable_fd = program.get();

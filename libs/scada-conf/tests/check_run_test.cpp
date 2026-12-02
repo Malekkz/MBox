@@ -19,6 +19,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <ios>
@@ -326,9 +327,16 @@ TEST(CheckRun, TheLimitsOfTheBuild) {
 // of the standard give it, in lowercase hexadecimal.
 class ExecutableBuild : public ::testing::Test {
 protected:
+    void SetUp() override {
+        if (!temp_.has_value()) {
+            FAIL() << "no temporary directory";
+        }
+        dir_ = temp_.value().path();
+    }
+
     // `text` as a file, opened as the runner opens a driver.
     Fd file_with(const std::string& text) {
-        const std::filesystem::path path = temp_->path() / "scada-drv-x";
+        const std::filesystem::path path = dir_ / "scada-drv-x";
         std::ofstream(path, std::ios::binary | std::ios::trunc) << text;
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
         return Fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
@@ -337,17 +345,20 @@ protected:
 private:
     std::optional<test::TempDirectory> temp_ =
         test::TempDirectory::create("scada-conf-build-");
+    std::filesystem::path dir_;
 };
 
 TEST_F(ExecutableBuild, IsTheSha256OfTheBytes) {
     Result<std::string> build = executable_build(file_with("").get());
     ASSERT_TRUE(build.ok());
-    EXPECT_EQ(build.value(),
-              "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    EXPECT_EQ(
+        build.value(),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     build = executable_build(file_with("abc").get());
     ASSERT_TRUE(build.ok());
-    EXPECT_EQ(build.value(),
-              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    EXPECT_EQ(
+        build.value(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
 }
 
 // Past one read block of 64 KiB, and one byte apart: another build.
@@ -368,8 +379,9 @@ TEST_F(ExecutableBuild, TheDescriptorsOffsetIsNotMoved) {
     ASSERT_EQ(::lseek(file.get(), 1, SEEK_SET), 1);
     const Result<std::string> build = executable_build(file.get());
     ASSERT_TRUE(build.ok());
-    EXPECT_EQ(build.value(),
-              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    EXPECT_EQ(
+        build.value(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     EXPECT_EQ(::lseek(file.get(), 0, SEEK_CUR), 1);
 }
 

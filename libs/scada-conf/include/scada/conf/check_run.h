@@ -70,15 +70,14 @@ struct CheckedBuild {
 };
 
 // The largest driver executable digested; a larger one is not run.
-inline constexpr std::uint64_t MAX_EXECUTABLE_BYTES = std::uint64_t{256}
-                                                      << 20U;
+inline constexpr std::uint64_t MAX_EXECUTABLE_BYTES = std::uint64_t{256} << 20U;
 
-// The build of the executable open on `fd`: the SHA-256 of its bytes, 64
+// The build of the executable open on `file`: the SHA-256 of its bytes, 64
 // lowercase hexadecimal digits, read with pread from offset 0 to end of
 // file (the descriptor's offset is not moved). FAILED_PRECONDITION for a
 // file that is not regular, or whose size changed while it was read;
 // OUT_OF_RANGE past MAX_EXECUTABLE_BYTES; IO_ERROR if it cannot be read.
-[[nodiscard]] Result<std::string> executable_build(int fd);
+[[nodiscard]] Result<std::string> executable_build(int file);
 
 // Runs one check; the process runner below runs it as a dropped child.
 class CheckRunner {

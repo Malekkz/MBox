@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <new>
@@ -411,9 +412,9 @@ std::vector<CheckedBuild> ProcessCheckRunner::builds() const {
     return out;
 }
 
-Result<std::string> executable_build(int fd) {
+Result<std::string> executable_build(int file) {
     struct stat before {};
-    if (fd < 0 || ::fstat(fd, &before) != 0) {
+    if (file < 0 || ::fstat(file, &before) != 0) {
         return Status(StatusCode::IO_ERROR,
                       "the driver executable could not be read");
     }
@@ -431,7 +432,7 @@ Result<std::string> executable_build(int fd) {
     Sha256 digest;
     std::uint64_t total = 0;
     while (true) {
-        const ssize_t count = ::pread(fd, buffer.data(), buffer.size(),
+        const ssize_t count = ::pread(file, buffer.data(), buffer.size(),
                                       static_cast<off_t>(total));
         if (count < 0) {
             if (errno == EINTR) {
@@ -681,9 +682,9 @@ CheckRun ProcessCheckRunner::run(const CheckRequest& request) {
         // Opened once and run through this descriptor (execveat), so the
         // build digested is the file that runs, whatever its path names by
         // then (#259).
+        constexpr int PROGRAM_FLAGS = O_RDONLY | O_CLOEXEC | O_NOFOLLOW;
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-        const Fd program(::open(executable.c_str(),
-                                O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+        const Fd program(::open(executable.c_str(), PROGRAM_FLAGS));
         if (!program.valid()) {
             if (errno == ENOENT) {
                 CheckRun run;
