@@ -40,6 +40,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     scheduling_test.cpp
     sim_transport.cpp
     stall_watch_test.cpp
+    start_wait_test.cpp
     system_tags_test.cpp
     text_pattern_test.cpp
     test_protocol.cpp
