@@ -8,6 +8,7 @@
 #include "drv_test_support.h"
 #include "scada/common/log.h"
 #include "scada/common/result.h"
+#include "scada/driver/check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/connections.h"
 #include "scada/driver/driver.h"
@@ -21,11 +22,34 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+namespace {
+
+// The processes of the test protocol's executable (`scada-drv-test`): the
+// one `scada-conf` names `drv-test` (13.1: the executable is chosen by the
+// process's protocol).
+bool test_protocol_process(std::string_view process) noexcept {
+    return process == "drv-test";
+}
+
+}  // namespace
+
 int main(int argc, char** argv) {
     namespace driver = scada::driver;
+    // The check mode before anything else: no signals, no logger, no
+    // thread (CS 13.1; D-210).
+    std::vector<std::string_view> arguments;
+    for (int index = 1; index < argc; ++index) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic): argv is the C interface
+        arguments.emplace_back(argv[index]);
+    }
+    if (driver::asks_for_check(arguments)) {
+        const driver::test::TestProtocol protocol;
+        return driver::run_check(arguments, protocol, &test_protocol_process);
+    }
     // First, before the logger's thread (driver.h).
     if (!driver::block_stop_signals().ok()) {
         return driver::EXIT_ERROR;

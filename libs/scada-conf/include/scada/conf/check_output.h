@@ -115,6 +115,25 @@ struct ReportParse {
 // `...` after it. So a long report is never refused for its length.
 [[nodiscard]] std::string validation_report_lines(const Report& report);
 
+// The standard output of a driver's check mode (13.1), within its bounds
+// and strictly below the reader's (the review of 8a-4, Q4): the errors of
+// `report`, then its warnings, each diagnostic with its notes and none cut
+// in two; it stops before the next diagnostic would reach 1 MiB or 10,000
+// lines with the room for `more` kept, and ends with `more\t<n>` for every
+// diagnostic it did not write, those `report` only counted included. A
+// message or a note's detail too long for a line of 4 KiB is cut after it
+// is escaped, at an escape and UTF-8 boundary, with ` [cut]` after it.
+// Codes and places are written as `report` has them: the check mode gives
+// only its own (CF-641 to CF-699) at names of the files table.
+struct CheckLines {
+    std::string text;
+    // The errors written: exit 1 needs at least one (13.1).
+    std::uint64_t errors_written = 0;
+    // The n of `more`; 0: no such line.
+    std::uint64_t not_written = 0;
+};
+[[nodiscard]] CheckLines check_mode_lines(const Report& report);
+
 }  // namespace scada::conf
 
 #endif  // SCADA_CONF_CHECK_OUTPUT_H

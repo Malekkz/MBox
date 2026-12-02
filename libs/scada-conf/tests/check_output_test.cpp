@@ -422,5 +422,145 @@ TEST(ValidationReport, ManyNotesStayWithinTheLines) {
     EXPECT_EQ(back.report.errors.front().notes.size(), NOTES);
 }
 
+// --- The writer of a driver's check mode (check_mode_lines; 8a-4) ----------
+
+Diagnostic check_error(std::string message, Severity severity = Severity::ERROR,
+                       std::uint16_t code = A_PROTOCOL_CODE) {
+    return Diagnostic{
+        .severity = severity,
+        .code = code,
+        .location = {.file = "drivers/modbus/line1.yaml", .line = 4, .column = 7},
+        .message = std::move(message),
+        .notes = {}};
+}
+
+// Errors first, notes after their diagnostic, read back by the reader with
+// the exit status the writer's count gives.
+TEST(CheckModeLines, ErrorsBeforeWarningsAndReadBack) {
+    Report written;
+    Diagnostic error = check_error("no block plan");
+    error.notes.push_back({.kind = "template",
+                           .location = {.file = "templates/meter.yaml",
+                                        .line = 6,
+                                        .column = 3},
+                           .detail = "point flow"});
+    written.warnings.push_back(check_error("slow", Severity::WARNING));
+    written.errors.push_back(error);
+    written.error_count = 1;
+    written.warning_count = 1;
+    const CheckLines lines = check_mode_lines(written);
+    EXPECT_EQ(lines.errors_written, 1U);
+    EXPECT_EQ(lines.not_written, 0U);
+    EXPECT_TRUE(lines.text.starts_with("CF-650\t")) << lines.text;
+    const CheckParse back = parse(lines.text, 1);
+    ASSERT_TRUE(back.ok) << back.reason;
+    ASSERT_EQ(back.output.diagnostics.size(), 2U);
+    EXPECT_EQ(format(back.output.diagnostics[0]), format(error));
+    EXPECT_EQ(back.output.diagnostics[1].severity, Severity::WARNING);
+}
+
+// Every control character, DEL and C1 escaped, and read back as written.
+TEST(CheckModeLines, ControlCharactersAreEscaped) {
+    std::string message = "a";
+    for (char32_t point = 0; point < 0x20; ++point) {
+        message.push_back(static_cast<char>(point));
+    }
+    message += "\x7f\xc2\x80\xc2\x9f\\z";
+    Report written;
+    written.errors.push_back(check_error(message));
+    written.error_count = 1;
+    const CheckLines lines = check_mode_lines(written);
+    const CheckParse back = parse(lines.text, 1);
+    ASSERT_TRUE(back.ok) << back.reason;
+    EXPECT_EQ(back.output.diagnostics.front().message, message);
+    EXPECT_EQ(std::ranges::count(lines.text, '\n'), 1);
+}
+
+// A message too long for its line is cut after escaping, at an escape and
+// UTF-8 boundary, with ` [cut]`, and the line is at most 4 KiB with its
+// line feed (the review of 8a-4, Q4).
+TEST(CheckModeLines, ALongMessageIsCutWithAMark) {
+    std::string message;
+    for (std::size_t i = 0; message.size() < 3 * CHECK_OUTPUT_MAX_LINE_BYTES;
+         ++i) {
+        message += i % 3 == 0 ? "\t" : (i % 3 == 1 ? "\xc3\xa9" : "x");
+    }
+    Report written;
+    written.errors.push_back(check_error(message));
+    written.error_count = 1;
+    const CheckLines lines = check_mode_lines(written);
+    EXPECT_LE(lines.text.size(), CHECK_OUTPUT_MAX_LINE_BYTES);
+    EXPECT_TRUE(lines.text.ends_with(" [cut]\n")) << lines.text.substr(0, 80);
+    const CheckParse back = parse(lines.text, 1);
+    ASSERT_TRUE(back.ok) << back.reason;
+    EXPECT_TRUE(back.output.diagnostics.front().message.ends_with(" [cut]"));
+}
+
+// A line that fits exactly in 4 KiB is not cut; one byte more is.
+TEST(CheckModeLines, ALineOfExactlyFourKibIsNotCut) {
+    const std::string head = "CF-650\tdrivers/modbus/line1.yaml\t4\t7\t";
+    const std::string exact(CHECK_OUTPUT_MAX_LINE_BYTES - head.size() - 1, 'm');
+    Report written;
+    written.errors.push_back(check_error(exact));
+    written.error_count = 1;
+    const CheckLines fits = check_mode_lines(written);
+    EXPECT_EQ(fits.text.size(), CHECK_OUTPUT_MAX_LINE_BYTES);
+    EXPECT_FALSE(fits.text.ends_with(" [cut]\n"));
+    written.errors.front().message += 'm';
+    const CheckLines cut = check_mode_lines(written);
+    EXPECT_LE(cut.text.size(), CHECK_OUTPUT_MAX_LINE_BYTES);
+    EXPECT_TRUE(cut.text.ends_with(" [cut]\n"));
+    EXPECT_TRUE(parse(cut.text, 1).ok);
+}
+
+// Strictly below the reader's bounds, `more` counting what was not
+// written, those only counted included; the reader takes it.
+TEST(CheckModeLines, ALongOutputStaysBelowTheBoundsAndCountsTheRest) {
+    constexpr std::size_t MANY = 2000;
+    constexpr std::size_t COUNTED_ONLY = 5;
+    Report written;
+    const std::string message(CHECK_OUTPUT_MAX_LINE_BYTES, 'e');
+    for (std::size_t i = 0; i < MANY; ++i) {
+        written.errors.push_back(check_error(message));
+    }
+    written.warnings.push_back(check_error("w", Severity::WARNING));
+    written.error_count = MANY + COUNTED_ONLY;
+    written.warning_count = 1;
+    const CheckLines lines = check_mode_lines(written);
+    EXPECT_LT(lines.text.size(), CHECK_OUTPUT_MAX_BYTES);
+    EXPECT_GT(lines.not_written, COUNTED_ONLY);
+    EXPECT_EQ(lines.errors_written + lines.not_written, MANY + COUNTED_ONLY + 1);
+    const CheckParse back = parse(lines.text, 1);
+    ASSERT_TRUE(back.ok) << back.reason;
+    EXPECT_EQ(back.output.not_written, lines.not_written);
+}
+
+TEST(CheckModeLines, ManyNotesStayBelowTheLines) {
+    constexpr std::size_t KEPT = 1000;
+    constexpr std::size_t NOTES = 9;
+    Report written;
+    Diagnostic noted = check_error("x");
+    for (std::size_t i = 0; i < NOTES; ++i) {
+        noted.notes.push_back({.kind = "k", .location = {}, .detail = ""});
+    }
+    for (std::size_t i = 0; i < KEPT; ++i) {
+        written.errors.push_back(noted);
+    }
+    written.error_count = KEPT;
+    const CheckLines lines = check_mode_lines(written);
+    EXPECT_LT(static_cast<std::size_t>(std::ranges::count(lines.text, '\n')),
+              CHECK_OUTPUT_MAX_LINES);
+    const CheckParse back = parse(lines.text, 1);
+    ASSERT_TRUE(back.ok) << back.reason;
+    EXPECT_EQ(back.output.diagnostics.size() + back.output.not_written, KEPT);
+}
+
+TEST(CheckModeLines, NothingToSayIsNoLine) {
+    const CheckLines lines = check_mode_lines(Report{});
+    EXPECT_EQ(lines.text, "");
+    EXPECT_EQ(lines.errors_written, 0U);
+    EXPECT_TRUE(parse(lines.text, 0).ok);
+}
+
 }  // namespace
 }  // namespace scada::conf

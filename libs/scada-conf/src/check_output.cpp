@@ -496,12 +496,19 @@ std::string check_output_lines(const Diagnostic& diagnostic) {
 
 namespace {
 
+// The mark after a field the validation child cut.
+constexpr std::string_view REPORT_CUT_MARK = "...";
+// The mark after a field a driver's check mode cut (the review of 8a-4,
+// Q4): ASCII, so that it is never itself cut or escaped.
+constexpr std::string_view CHECK_CUT_MARK = " [cut]";
+
 // The longest prefix of the escaped field `text` that is at most `bytes`
-// long and does not end inside an escape or a UTF-8 sequence, and `...`
+// long and does not end inside an escape or a UTF-8 sequence, and `mark`
 // after it when it was cut.
 [[nodiscard]] std::string cut_escaped(const std::string& text,
-                                      std::size_t bytes) {
-    constexpr std::string_view MARK = "...";
+                                      std::size_t bytes,
+                                      std::string_view mark) {
+    const std::string_view MARK = mark;
     if (text.size() <= bytes) {
         return text;
     }
@@ -528,15 +535,16 @@ namespace {
 }
 
 // The lines of one diagnostic and its notes, each line within the 4 KiB of
-// 13.1: a message or a note's detail too long for its line is cut, with
-// `...` after it (the review of 102c-5: a long report must not become
-// CF-1012).
-[[nodiscard]] std::string bounded_lines(const Diagnostic& diagnostic) {
-    const auto fit = [](const std::string& head, const std::string& field) {
+// 13.1: a message or a note's detail too long for its line is cut after it
+// is escaped, with `mark` after it (the review of 102c-5: a long report
+// must not become CF-1012).
+[[nodiscard]] std::string bounded_lines(const Diagnostic& diagnostic,
+                                        std::string_view mark) {
+    const auto fit = [mark](const std::string& head, const std::string& field) {
         // The line is head, the field and its line feed.
         const std::size_t room = CHECK_OUTPUT_MAX_LINE_BYTES - 1;
         return head.size() < room
-                   ? head + cut_escaped(field, room - head.size())
+                   ? head + cut_escaped(field, room - head.size(), mark)
                    : head;
     };
     std::string out =
@@ -566,7 +574,7 @@ std::string validation_report_lines(const Report& report) {
         if (full) {
             return;
         }
-        const std::string text = bounded_lines(diagnostic);
+        const std::string text = bounded_lines(diagnostic, REPORT_CUT_MARK);
         const auto count =
             static_cast<std::size_t>(std::ranges::count(text, LINE_FEED));
         if (out.size() + text.size() + MORE_LINE_BYTES >
@@ -590,6 +598,51 @@ std::string validation_report_lines(const Report& report) {
     if (more_errors > 0 || more_warnings > 0) {
         out += "more" + std::string(1, TAB) + std::to_string(more_errors) +
                TAB + std::to_string(more_warnings) + LINE_FEED;
+    }
+    return out;
+}
+
+CheckLines check_mode_lines(const Report& report) {
+    // Room for the line `more\t<n>`, kept back from both bounds, so that
+    // the output stays strictly below the reader's (the review of 8a-4,
+    // Q4): the reader counts the notes and `more` in its lines and bytes.
+    constexpr std::size_t MORE_LINE_BYTES = 32;
+    CheckLines out;
+    std::size_t lines = 0;
+    std::uint64_t written = 0;
+    bool full = false;
+    const auto write = [&](const Diagnostic& diagnostic, bool error) {
+        if (full) {
+            return;
+        }
+        const std::string text = bounded_lines(diagnostic, CHECK_CUT_MARK);
+        const auto count =
+            static_cast<std::size_t>(std::ranges::count(text, LINE_FEED));
+        if (out.text.size() + text.size() + MORE_LINE_BYTES >=
+                CHECK_OUTPUT_MAX_BYTES ||
+            lines + count + 1 >= CHECK_OUTPUT_MAX_LINES) {
+            full = true;
+            return;
+        }
+        out.text += text;
+        lines += count;
+        ++written;
+        if (error) {
+            ++out.errors_written;
+        }
+    };
+    for (const Diagnostic& error : report.errors) {
+        write(error, true);
+    }
+    for (const Diagnostic& warning : report.warnings) {
+        write(warning, false);
+    }
+    const std::uint64_t all =
+        static_cast<std::uint64_t>(report.error_count) + report.warning_count;
+    out.not_written = all > written ? all - written : 0;
+    if (out.not_written > 0) {
+        out.text += "more" + std::string(1, TAB) +
+                    std::to_string(out.not_written) + LINE_FEED;
     }
     return out;
 }

@@ -35,6 +35,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     identity_setup_test.cpp
     identity_test.cpp
     identity_text_test.cpp
+    check_test.cpp
     load_test.cpp
     loader_thread_test.cpp
     log_limit_test.cpp
