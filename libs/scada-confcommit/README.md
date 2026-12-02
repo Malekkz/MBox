@@ -8,8 +8,17 @@ service (`scada-conf --recover`). Decision D-196.
 ## What it does
 
 - `writer.h`:
-  - `commit` writes a new version as 13.4 orders it, writes its `started`
-    history entry before the link moves, and switches `active`;
+  - `commit_prepared` commits a version its caller wrote into
+    `versions/<n>.tmp` (the validation child's files, the tree and
+    `meta.json`; D-210): it checks that `<n>.tmp` holds exactly what a commit
+    writes, each entry the store owner's, unlinked elsewhere and never a
+    link; gives each entry 13.2's owner and mode without writing its bytes
+    again; then renames it, writes its `started` history entry before the
+    link moves, and switches `active`. It runs no recovery: the caller
+    recovers before it makes `<n>.tmp`;
+  - `commit` writes a version from bytes in memory into `<n>.tmp`, then
+    runs `commit_prepared` on it, so both take one path through steps 2
+    and 3;
   - `append_history` and `has_result` keep the history;
   - `write_apply` and `switch_active` are the two atomic writes of step 3;
   - `apply_retention` and `remove_version` remove old versions by way of
@@ -17,7 +26,7 @@ service (`scada-conf --recover`). Decision D-196.
   - `recover` finishes what a power cut, a kill or a failed command left,
     from `versions/` and from the history, and, after a boot, empties `check/`
     of what stage 7's checks left when their process died; `commit` runs it
-    first;
+    first, `commit_prepared` never does;
   - `read_tree` reads a version's tree back for a rollback;
   - `remove_root_entry` removes an entry of the store's root, such as the
     old staged tree that `scadactl config stage` leaves in `staging.tmp/`
@@ -57,5 +66,7 @@ ctest --preset dev -R scada-confcommit
 
 The unit test builds stores in temporary directories and needs no root. The
 power-cut tests (`scada-confcommit-power-cut-test`,
-`scada-confcommit-rotation-test`) stop a commit, a recovery, a history
-rotation and retention after each of their calls.
+`scada-confcommit-rotation-test`) stop a commit, a prepared commit, a
+recovery, a history rotation and retention after each of their calls.
+`scada-confcommit-root-test` (`sudo ctest --preset root`) gives an entry of
+a prepared version another owner, which `commit_prepared` refuses.

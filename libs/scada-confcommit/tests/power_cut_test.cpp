@@ -34,6 +34,59 @@ TEST(PowerCut, EveryStepOfACommitLeavesAWholeStore) {
     }
 }
 
+// A commit of a version a validation left in `versions/2.tmp`
+// (`commit_prepared`, D-210), stopped after each of its calls, then the
+// next start's recovery: `active` names a whole version, the old or the
+// new, and nothing is left over (the review of slice 102d).
+TEST(PowerCut, EveryStepOfAPreparedCommitLeavesAWholeStore) {
+    std::size_t total = 0;
+    {
+        std::optional<test::TempDirectory> temp =
+            test::TempDirectory::create("scada-confcommit-count-");
+        ASSERT_TRUE(temp.has_value());
+        const OpenStore opened(temp.value().path(), "count");
+        ASSERT_TRUE(opened.ok());
+        prepare(opened.store(), opened.lock());
+        test_support::write_prepared(temp.value().path() / "versions", 2, 1,
+                                     sample_request(HASH_B));
+        CrashingOps ops;
+        ASSERT_TRUE(commit_prepared(opened.store(), opened.lock(),
+                                    test_support::prepared_of(2), owner(), ops)
+                        .ok());
+        total = ops.steps();
+    }
+    ASSERT_GT(total, 0U);
+    for (std::size_t steps = 0; steps <= total; ++steps) {
+        SCOPED_TRACE("stopped after " + std::to_string(steps) + " steps");
+        std::optional<test::TempDirectory> temp =
+            test::TempDirectory::create("scada-confcommit-cut-");
+        ASSERT_TRUE(temp.has_value());
+        const fs::path root = temp.value().path();
+        {
+            const OpenStore before(root, "before");
+            ASSERT_TRUE(before.ok());
+            prepare(before.store(), before.lock());
+            test_support::write_prepared(root / "versions", 2, 1,
+                                         sample_request(HASH_B));
+            CrashingOps ops(steps);
+            static_cast<void>(commit_prepared(before.store(), before.lock(),
+                                              test_support::prepared_of(2),
+                                              owner(), ops));
+        }
+        const OpenStore next(root, "--recover");
+        ASSERT_TRUE(next.ok());
+        ASSERT_TRUE(recover(next.store(), next.lock(), NOW_MS, owner()).ok());
+        const VersionNumber active = expect_whole(next.store(), root);
+        if (active == 2) {
+            continue;
+        }
+        // Back on the old version, the store takes the next commit.
+        EXPECT_TRUE(
+            commit(next.store(), next.lock(), sample_request(HASH_B), owner())
+                .ok());
+    }
+}
+
 // The states a recovery acts on: a commit cut after `apply.json` was
 // written `started` and before `active` moved; a switch back left
 // `reverting` with `active` still on the refused version; a `started` entry

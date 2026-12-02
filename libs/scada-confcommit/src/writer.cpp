@@ -928,6 +928,373 @@ Result<std::set<VersionNumber>> versions_always_kept(
     return kept;
 }
 
+constexpr Status BAD_PREPARED{
+    StatusCode::DATA_CORRUPT,
+    "versions/<n>.tmp is not what a commit writes; it was removed"};
+constexpr Status NOT_NEXT{StatusCode::INVALID_ARGUMENT,
+                          "a prepared version is not the next version"};
+
+// What the check of a prepared `<n>.tmp` found (the review of slice 102d,
+// B3), held open so that what is given its owner and mode is what was
+// checked.
+struct CheckedVersion {
+    std::vector<Fd> files;
+    // Each directory after its parent: the reverse order is deepest first.
+    std::vector<Fd> directories;
+    std::size_t tree_files = 0;
+    std::uint64_t tree_bytes = 0;
+};
+
+// Opens the entry `name` of `dir` without following a link: a directory,
+// or a regular file with one link, owned by `uid`. It is looked at before
+// it is opened, so that nothing else (a FIFO, a device) is ever opened,
+// and again through the descriptor, which must be the entry looked at.
+Result<Fd> open_checked(int dir, const std::string& name, bool directory,
+                        uid_t uid, std::uint64_t& size) {
+    const auto expected = [directory, uid](const struct stat& info) {
+        return info.st_uid == uid &&
+               (directory ? S_ISDIR(info.st_mode)
+                          : S_ISREG(info.st_mode) && info.st_nlink == 1);
+    };
+    struct stat named {};
+    if (::fstatat(dir, name.c_str(), &named, AT_SYMLINK_NOFOLLOW) != 0) {
+        return errno == ENOENT ? BAD_PREPARED
+                               : detail::status_of(
+                                     errno, "a prepared entry cannot be read");
+    }
+    if (!expected(named)) {
+        return BAD_PREPARED;
+    }
+    const int flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY |
+                      O_CLOEXEC | (directory ? O_DIRECTORY : 0);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
+    Fd opened(::openat(dir, name.c_str(), flags));
+    struct stat info {};
+    if (!opened.valid() || ::fstat(opened.get(), &info) != 0) {
+        return errno == ENOENT || errno == ELOOP || errno == ENOTDIR
+                   ? BAD_PREPARED
+                   : detail::status_of(errno,
+                                       "a prepared entry cannot be opened");
+    }
+    if (!expected(info) || info.st_dev != named.st_dev ||
+        info.st_ino != named.st_ino) {
+        return BAD_PREPARED;
+    }
+    size = static_cast<std::uint64_t>(info.st_size);
+    return opened;
+}
+
+// The names of `dir`, which must be exactly `wanted` (sorted).
+Status expect_names(int dir, const std::vector<std::string>& wanted) {
+    const Result<std::vector<std::string>> names =
+        detail::list_names(dir, wanted.size() + 1);
+    if (!names.ok()) {
+        return names.status().code() == StatusCode::OUT_OF_RANGE
+                   ? BAD_PREPARED
+                   : names.status();
+    }
+    return names.value() == wanted ? Status() : BAD_PREPARED;
+}
+
+// Checks the level of `tree/` open as `dir`, `level` names below it, whose
+// path is `prefix` (empty at the top).
+Status check_tree_level(int dir, const std::string& prefix, std::size_t level,
+                        uid_t uid, CheckedVersion& checked) {
+    const Result<std::vector<std::string>> names =
+        detail::list_names(dir, MAX_TREE_FILES + 1);
+    if (!names.ok()) {
+        return names.status().code() == StatusCode::OUT_OF_RANGE
+                   ? BAD_PREPARED
+                   : names.status();
+    }
+    for (const std::string& name : names.value()) {
+        const std::string path = prefix.empty() ? name : prefix + "/" + name;
+        if (!detail::is_tree_name(name) || path.size() > MAX_TREE_PATH_BYTES) {
+            return BAD_PREPARED;
+        }
+        struct stat info {};
+        if (::fstatat(dir, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) != 0) {
+            return detail::status_of(errno, "a prepared entry cannot be read");
+        }
+        const bool directory = S_ISDIR(info.st_mode);
+        // A file may be the last of MAX_TREE_DEPTH names; a directory
+        // holds at least one more.
+        if (directory && level + 1 >= MAX_TREE_DEPTH) {
+            return BAD_PREPARED;
+        }
+        std::uint64_t size = 0;
+        Result<Fd> opened = open_checked(dir, name, directory, uid, size);
+        if (!opened.ok()) {
+            return opened.status();
+        }
+        if (directory) {
+            const int inner = opened.value().get();
+            checked.directories.push_back(std::move(opened).value());
+            if (const Status status =
+                    check_tree_level(inner, path, level + 1, uid, checked);
+                !status.ok()) {
+                return status;
+            }
+            continue;
+        }
+        checked.tree_bytes += size;
+        if (++checked.tree_files > MAX_TREE_FILES ||
+            checked.tree_bytes > MAX_TREE_BYTES) {
+            return BAD_PREPARED;
+        }
+        checked.files.push_back(std::move(opened).value());
+    }
+    return {};
+}
+
+// Opens the file `name` of `dir` as checked, into `checked`.
+Status check_file(int dir, const std::string& name, uid_t uid,
+                  CheckedVersion& checked) {
+    std::uint64_t size = 0;
+    Result<Fd> file = open_checked(dir, name, false, uid, size);
+    if (!file.ok()) {
+        return file.status();
+    }
+    checked.files.push_back(std::move(file).value());
+    return {};
+}
+
+// B3: `<n>.tmp`, open as `version`, holds exactly what a commit writes.
+Status check_prepared(int version, const PreparedCommit& request, uid_t uid,
+                      CheckedVersion& checked) {
+    std::vector<std::string> top{std::string(confstore::META_FILE),
+                                 std::string(confstore::TAG_SET_FILE),
+                                 std::string(confstore::TAG_SET_NAMES_FILE),
+                                 std::string(confstore::TREE_DIR)};
+    if (!request.processes.empty()) {
+        top.emplace_back(confstore::EXPANDED_DIR);
+    }
+    std::sort(top.begin(), top.end());
+    if (const Status status = expect_names(version, top); !status.ok()) {
+        return status;
+    }
+    for (const std::string_view name :
+         {confstore::META_FILE, confstore::TAG_SET_FILE,
+          confstore::TAG_SET_NAMES_FILE}) {
+        if (const Status status =
+                check_file(version, std::string(name), uid, checked);
+            !status.ok()) {
+            return status;
+        }
+    }
+    std::uint64_t size = 0;
+    Result<Fd> tree = open_checked(version, std::string(confstore::TREE_DIR),
+                                   true, uid, size);
+    if (!tree.ok()) {
+        return tree.status();
+    }
+    const int tree_dir = tree.value().get();
+    checked.directories.push_back(std::move(tree).value());
+    if (const Status status = check_tree_level(tree_dir, {}, 0, uid, checked);
+        !status.ok()) {
+        return status;
+    }
+    if (checked.tree_files == 0) {
+        return BAD_PREPARED;
+    }
+    if (request.processes.empty()) {
+        return {};
+    }
+    Result<Fd> expanded = open_checked(
+        version, std::string(confstore::EXPANDED_DIR), true, uid, size);
+    if (!expanded.ok()) {
+        return expanded.status();
+    }
+    const int expanded_dir = expanded.value().get();
+    checked.directories.push_back(std::move(expanded).value());
+    std::vector<std::string> files;
+    files.reserve(request.processes.size());
+    for (const std::string& process : request.processes) {
+        files.push_back(process + ".json");
+    }
+    std::sort(files.begin(), files.end());
+    if (const Status status = expect_names(expanded_dir, files); !status.ok()) {
+        return status;
+    }
+    for (const std::string& file : files) {
+        if (const Status status = check_file(expanded_dir, file, uid, checked);
+            !status.ok()) {
+            return status;
+        }
+    }
+    return {};
+}
+
+// Gives what was checked 13.2's owner and modes and syncs it: the files,
+// then the directories, deepest first. Nothing streamed is written again.
+Status settle_prepared(FileOps& ops, const CheckedVersion& checked,
+                       const StoreOwner& owner) {
+    const auto settle = [&ops, &owner](const Fd& entry, mode_t mode) {
+        if (const int error = ops.set_owner(entry.get(), owner.uid, owner.gid);
+            error != 0) {
+            return detail::status_of(error,
+                                     "a prepared entry cannot be given its "
+                                     "owner");
+        }
+        if (const int error = ops.set_mode(entry.get(), mode); error != 0) {
+            return detail::status_of(error,
+                                     "a prepared entry cannot be given its "
+                                     "mode");
+        }
+        if (const int error = ops.sync(entry.get()); error != 0) {
+            return detail::status_of(error,
+                                     "a prepared entry cannot be synced");
+        }
+        return Status();
+    };
+    for (const Fd& file : checked.files) {
+        if (const Status status = settle(file, FILE_MODE); !status.ok()) {
+            return status;
+        }
+    }
+    for (const Fd& dir : std::views::reverse(checked.directories)) {
+        if (const Status status = settle(dir, DIRECTORY_MODE); !status.ok()) {
+            return status;
+        }
+    }
+    return {};
+}
+
+// The processes of a prepared commit: process names, each once, at most
+// as many as a record holds.
+bool valid_processes(const std::vector<std::string>& processes) {
+    std::set<std::string> seen;
+    return processes.size() <= confstore::MAX_RECORD_PROCESSES &&
+           std::ranges::all_of(processes, [&seen](const std::string& process) {
+               return confstore::is_process_name(process) &&
+                      seen.insert(process).second;
+           });
+}
+
+// The `started` entry and `apply.json` of a commit, from the version's
+// `meta.json`, checked as the records check them, so that nothing the
+// history would refuse is ever renamed into place.
+struct CommitRecords {
+    StartedEntry started;
+    ApplyRecord apply;
+};
+
+Result<CommitRecords> commit_records(const confstore::Meta& meta,
+                                     const PreparedCommit& request) {
+    CommitRecords records;
+    StartedEntry& started = records.started;
+    started.version = meta.version;
+    started.parent = meta.parent;
+    started.author = meta.author;
+    started.time_ms = meta.time_ms;
+    started.comment = meta.comment;
+    started.kind = request.kind;
+    started.not_installed = request.not_installed;
+    started.origin = request.origin;
+    started.rollback_of = request.rollback_of;
+    if (const Status status =
+            confstore::set_warnings(started, request.warnings);
+        !status.ok()) {
+        return status;
+    }
+    if (const Result<std::string> line =
+            confstore::write_history_entry(started);
+        !line.ok()) {
+        return line.status();
+    }
+    ApplyRecord& record = records.apply;
+    record.version = meta.version;
+    record.previous = meta.parent;
+    record.kind = request.kind;
+    record.not_installed = request.not_installed;
+    record.state = ApplyState::STARTED;
+    record.started_ms = meta.time_ms;
+    if (const Result<std::string> text = confstore::write_apply_record(record);
+        !text.ok()) {
+        return text.status();
+    }
+    return records;
+}
+
+// The checks and the settling of `<n>.tmp`, open as `version` in
+// `versions`, before step 2: the records to write after it.
+Result<CommitRecords> check_before_rename(const Store& store, int versions,
+                                          const PreparedCommit& request,
+                                          const StoreOwner& owner,
+                                          FileOps& ops) {
+    if (request.version == 0 || !valid_processes(request.processes)) {
+        return BAD_REQUEST;
+    }
+    const Result<std::optional<ApplyRecord>> apply = read_apply(store);
+    if (!apply.ok()) {
+        return apply.status();
+    }
+    if (const std::optional<ApplyRecord>& found = apply.value();
+        found.has_value() && !confstore::is_result(found.value().state)) {
+        return APPLY_IN_PROGRESS;
+    }
+    const Result<std::optional<VersionNumber>> active = active_or_none(store);
+    if (!active.ok()) {
+        return active.status();
+    }
+    // `<n>.tmp` is the highest number anywhere, and nothing else is `<n>`.
+    const Result<VersionNumber> next = next_version_number(store);
+    if (!next.ok()) {
+        return next.status();
+    }
+    const Result<std::vector<HistoryEntry>> history =
+        detail::history_entries(store);
+    if (!history.ok()) {
+        return history.status();
+    }
+    struct stat info {};
+    if (next.value() != request.version + 1 ||
+        has_entry(history.value(), request.version, false) ||
+        has_entry(history.value(), request.version, true) ||
+        ::fstatat(versions, confstore::version_name(request.version).c_str(),
+                  &info, AT_SYMLINK_NOFOLLOW) == 0 ||
+        ::fstatat(versions, confstore::removing_name(request.version).c_str(),
+                  &info, AT_SYMLINK_NOFOLLOW) == 0) {
+        return NOT_NEXT;
+    }
+    std::uint64_t size = 0;
+    Result<Fd> version =
+        open_checked(versions, confstore::temporary_name(request.version), true,
+                     owner.uid, size);
+    if (!version.ok()) {
+        return version.status();
+    }
+    CheckedVersion checked;
+    if (const Status status =
+            check_prepared(version.value().get(), request, owner.uid, checked);
+        !status.ok()) {
+        return status;
+    }
+    const Result<std::string> meta_text = confstore::read_file_at(
+        version.value().get(), std::string(confstore::META_FILE),
+        confstore::MAX_META_BYTES);
+    if (!meta_text.ok()) {
+        return BAD_PREPARED;
+    }
+    const Result<confstore::Meta> meta =
+        confstore::read_meta(meta_text.value());
+    if (!meta.ok() || meta.value().version != request.version ||
+        meta.value().parent != active.value()) {
+        return BAD_PREPARED;
+    }
+    Result<CommitRecords> records = commit_records(meta.value(), request);
+    if (!records.ok()) {
+        return records.status();
+    }
+    checked.directories.insert(checked.directories.begin(),
+                               std::move(version).value());
+    if (const Status status = settle_prepared(ops, checked, owner);
+        !status.ok()) {
+        return status;
+    }
+    return records;
+}
+
 }  // namespace
 
 Result<VersionNumber> next_version_number(const Store& store) {
@@ -1003,6 +1370,82 @@ Status switch_active(const Store& store, const confstore::StoreLock& /*lock*/,
     }
 }
 
+Result<CommitOutcome> commit_prepared(const Store& store,
+                                      const confstore::StoreLock& lock,
+                                      const PreparedCommit& request,
+                                      const StoreOwner& owner, FileOps& ops) {
+    try {
+        if (const Status status = check_lock(store, lock); !status.ok()) {
+            return status;
+        }
+        Result<Fd> versions = detail::open_directory(
+            ops, store.descriptor(), std::string(confstore::VERSIONS_DIR));
+        if (!versions.ok()) {
+            return versions.status().code() == StatusCode::NOT_FOUND
+                       ? BAD_PREPARED
+                       : versions.status();
+        }
+        const int versions_dir = versions.value().get();
+        const std::string temporary =
+            confstore::temporary_name(request.version);
+        const std::string name = confstore::version_name(request.version);
+        // Up to the rename, a failure removes `<n>.tmp`: it was the
+        // caller's to hand over, and never becomes a version.
+        const auto refuse = [&](const Status& status) {
+            bool removed = false;
+            static_cast<void>(
+                remove_if_there(ops, versions_dir, temporary, removed));
+            return status;
+        };
+        const Result<CommitRecords> records =
+            check_before_rename(store, versions_dir, request, owner, ops);
+        if (!records.ok()) {
+            // A request outside its form may name a number that is not the
+            // caller's `<n>.tmp` (another's, or none): it is left as it is,
+            // and recovery removes a stale one.
+            return records.status().code() == StatusCode::INVALID_ARGUMENT
+                       ? records.status()
+                       : refuse(records.status());
+        }
+        // Step 2.
+        if (const int error = ops.rename(versions_dir, temporary, name);
+            error != 0) {
+            return refuse(
+                detail::status_of(error, "a new version cannot be renamed"));
+        }
+        if (const Status status = sync_directory(ops, versions_dir);
+            !status.ok()) {
+            return status;
+        }
+        // The `started` entry, before the link moves (13.2).
+        if (const Status status = append_history(
+                store, lock, records.value().started, owner, ops);
+            !status.ok()) {
+            static_cast<void>(
+                remove_version(store, lock, request.version, ops));
+            return status;
+        }
+        // Step 3.
+        if (const Status status =
+                write_apply(store, lock, records.value().apply, owner, ops);
+            !status.ok()) {
+            return status;
+        }
+        bool renamed = false;
+        if (const Status status =
+                switch_link(store, request.version, ops, renamed);
+            !status.ok()) {
+            if (renamed) {
+                return CommitOutcome{request.version, false};
+            }
+            return status;
+        }
+        return CommitOutcome{request.version, true};
+    } catch (const std::bad_alloc&) {
+        return NO_MEMORY;
+    }
+}
+
 Result<CommitOutcome> commit(const Store& store,
                              const confstore::StoreLock& lock,
                              const CommitRequest& request,
@@ -1051,41 +1494,22 @@ Result<CommitOutcome> commit(const Store& store,
         if (!meta_text.ok()) {
             return meta_text.status();
         }
-
-        StartedEntry started;
-        started.version = version;
-        started.parent = active.value();
-        started.author = request.author;
-        started.time_ms = request.time_ms;
-        started.comment = request.comment;
-        started.kind = request.kind;
-        started.not_installed = request.not_installed;
-        started.origin = request.origin;
-        started.rollback_of = request.rollback_of;
-        if (const Status status =
-                confstore::set_warnings(started, request.warnings);
-            !status.ok()) {
-            return status;
+        PreparedCommit prepared;
+        prepared.version = version;
+        for (const ExpandedFile& file : request.expanded) {
+            prepared.processes.push_back(file.process);
         }
+        prepared.kind = request.kind;
+        prepared.not_installed = request.not_installed;
+        prepared.warnings = request.warnings;
+        prepared.origin = request.origin;
+        prepared.rollback_of = request.rollback_of;
         // Checked before anything is written, so that a record the history
         // would refuse never leaves a version behind.
-        if (const Result<std::string> line =
-                confstore::write_history_entry(started);
-            !line.ok()) {
-            return line.status();
-        }
-
-        ApplyRecord record;
-        record.version = version;
-        record.previous = active.value();
-        record.kind = request.kind;
-        record.not_installed = request.not_installed;
-        record.state = ApplyState::STARTED;
-        record.started_ms = request.time_ms;
-        if (const Result<std::string> text =
-                confstore::write_apply_record(record);
-            !text.ok()) {
-            return text.status();
+        if (const Result<CommitRecords> records =
+                commit_records(meta, prepared);
+            !records.ok()) {
+            return records.status();
         }
 
         Result<Fd> versions = versions_directory(store, ops, owner);
@@ -1094,7 +1518,6 @@ Result<CommitOutcome> commit(const Store& store,
         }
         const int versions_dir = versions.value().get();
         const std::string temporary = confstore::temporary_name(version);
-        const std::string name = confstore::version_name(version);
         // Step 1.
         if (const Status status =
                 write_version(ops, versions_dir, temporary, request,
@@ -1105,36 +1528,7 @@ Result<CommitOutcome> commit(const Store& store,
                 remove_if_there(ops, versions_dir, temporary, removed));
             return status;
         }
-        // Step 2.
-        if (const int error = ops.rename(versions_dir, temporary, name);
-            error != 0) {
-            return detail::status_of(error, "a new version cannot be renamed");
-        }
-        if (const Status status = sync_directory(ops, versions_dir);
-            !status.ok()) {
-            return status;
-        }
-        // The `started` entry, before the link moves (13.2).
-        if (const Status status =
-                append_history(store, lock, started, owner, ops);
-            !status.ok()) {
-            static_cast<void>(remove_version(store, lock, version, ops));
-            return status;
-        }
-        // Step 3.
-        if (const Status status = write_apply(store, lock, record, owner, ops);
-            !status.ok()) {
-            return status;
-        }
-        bool renamed = false;
-        if (const Status status = switch_link(store, version, ops, renamed);
-            !status.ok()) {
-            if (renamed) {
-                return CommitOutcome{version, false};
-            }
-            return status;
-        }
-        return CommitOutcome{version, true};
+        return commit_prepared(store, lock, prepared, owner, ops);
     } catch (const std::bad_alloc&) {
         return NO_MEMORY;
     }

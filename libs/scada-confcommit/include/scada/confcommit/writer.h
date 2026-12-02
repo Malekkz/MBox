@@ -137,18 +137,69 @@ struct CommitOutcome {
     bool durable = true;
 };
 
-// A commit's steps 1 to 3 (13.4): the version written as `<n>.tmp`, each
-// file and then each directory `fsync`ed, deepest first; renamed to `<n>`
-// and `versions/` `fsync`ed; the `started` history entry appended (if it
-// cannot be, the version is removed by way of `<n>.del` and nothing else
-// is touched); `apply.json` written `started`; `active` switched. Returns
-// the new version's number. FAILED_PRECONDITION (APPLY_IN_PROGRESS) while
-// `apply.json` says `started` or `reverting`: the caller finishes that
-// record first (13.4). INVALID_ARGUMENT for a request outside its form (a
-// tree path, a process name, a field the records refuse). Before anything
-// else it checks that `lock` is this store's, and runs the store part of
-// recovery (`recover`, not after a boot), so that one failed commit does not
-// block every later command until the next boot.
+// What a commit records of a version that its caller wrote into
+// `versions/<n>.tmp` (13.4 step 1): the validation child streamed the tag
+// set, its names and the expanded files there, and the caller added
+// `tree/` and `meta.json` (D-205, D-210). `meta.json` gives the author,
+// the time and the comment of the history's `started` entry.
+struct PreparedCommit {
+    VersionNumber version = 0;
+    // The processes whose expanded files `<n>.tmp/expanded/` holds, each
+    // once; none means no `expanded/`.
+    std::vector<std::string> processes;
+
+    confstore::ApplyKind kind = confstore::ApplyKind::RELOAD;
+    std::vector<std::string> not_installed;
+    // Any warnings; `set_warnings` fits them (D-194).
+    std::vector<std::string> warnings;
+    confstore::Origin origin = confstore::Origin::COMMIT;
+    std::optional<VersionNumber> rollback_of;
+};
+
+// A commit's steps 1 to 3 (13.4) on a `<n>.tmp` the caller wrote, after
+// the caller recovered (`recover`) and took `n` from
+// `next_version_number`. It runs no recovery itself, which would remove
+// the caller's `<n>.tmp` (the review of slice 102d, B2).
+//
+// Before the rename it checks `<n>.tmp` (B3): it must hold exactly
+// `tree/`, `meta.json`, `tag-set.json`, `tag-set-names.json` and, when
+// `processes` is not empty, `expanded/` with one `<p>.json` for each of
+// them; `tree/` must hold at least one file and be within the tree
+// bounds above, its names tree names. Each entry is opened without
+// following a link and must be a directory, or a regular file with one
+// link, owned by `owner.uid`. `meta.json` must be readable and name `n`
+// and the version `active` names as its parent. What was streamed is
+// never written again: each file gets `owner` and FILE_MODE and is
+// `fsync`ed, then each directory gets `owner` and DIRECTORY_MODE and is
+// `fsync`ed, deepest first. Then steps 2 and 3, as for `commit`.
+//
+// FAILED_PRECONDITION (APPLY_IN_PROGRESS) while `apply.json` says
+// `started` or `reverting`, or for a lock that is not this store's;
+// INVALID_ARGUMENT for a request outside its form (a process name, a
+// number that is not the next one, a field the records refuse);
+// DATA_CORRUPT for a `<n>.tmp` that fails its checks. On any other error
+// before the rename (DATA_CORRUPT, APPLY_IN_PROGRESS, a failed call),
+// `<n>.tmp` is removed; nothing else is touched. A wrong lock and
+// INVALID_ARGUMENT leave it: the number may not name the caller's.
+[[nodiscard]] Result<CommitOutcome> commit_prepared(
+    const confstore::Store& store, const confstore::StoreLock& lock,
+    const PreparedCommit& request, const StoreOwner& owner,
+    FileOps& ops = system_file_ops());
+
+// A commit's steps 1 to 3 (13.4) from bytes in memory: the version written
+// as `<n>.tmp`, each file and then each directory `fsync`ed, deepest
+// first, then `commit_prepared` on it, so that steps 2 and 3, the history
+// and `<n>.del` have one path: renamed to `<n>` and `versions/` `fsync`ed;
+// the `started` history entry appended (if it cannot be, the version is
+// removed by way of `<n>.del` and nothing else is touched); `apply.json`
+// written `started`; `active` switched. Returns the new version's number.
+// FAILED_PRECONDITION (APPLY_IN_PROGRESS) while `apply.json` says `started`
+// or `reverting`: the caller finishes that record first (13.4).
+// INVALID_ARGUMENT for a request outside its form (a tree path, a process
+// name, a field the records refuse). Before anything else it checks that
+// `lock` is this store's, and runs the store part of recovery (`recover`,
+// not after a boot), so that one failed commit does not block every later
+// command until the next boot.
 [[nodiscard]] Result<CommitOutcome> commit(const confstore::Store& store,
                                            const confstore::StoreLock& lock,
                                            const CommitRequest& request,
