@@ -380,8 +380,11 @@ TEST_F(StoreStart, TheTagDatabaseIsWaitedFor) {
     std::optional<ChildProcess> driver = start_from_store(*sim);
     ASSERT_TRUE(driver.has_value());
     ASSERT_TRUE(receives(listener(), "READY=1")) << driver->err();
+    // The service manager is told what the driver waits for (Q1).
+    EXPECT_TRUE(receives(listener(), "STATUS=waiting for the tag database"));
     ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-waiting-tagd")"));
     start_tagd(CHANNELS);
+    EXPECT_TRUE(receives(listener(), "STATUS=running"));
     ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-running")"));
     observe();
     EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
