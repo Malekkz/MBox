@@ -188,13 +188,13 @@ struct ProcessCheckSetup {
 // read-only on a file of mode 0400, so the checker can neither write it
 // through descriptor 3 nor open it again for writing.
 //
-// The driver executable is opened once, O_RDONLY | O_CLOEXEC | O_NOFOLLOW,
-// digested (`executable_build`) and run through that descriptor
+// The driver executable is opened once, O_RDONLY | O_CLOEXEC | O_NOFOLLOW |
+// O_NONBLOCK | O_NOCTTY (so a FIFO in its place cannot block), digested
+// (`executable_build`) and run through that descriptor
 // (ChildSpec::executable_fd), so its build is that of the file that ran.
-// A missing file or one that is not a regular file is NOT_INSTALLED; a link
-// in its place, a file past MAX_EXECUTABLE_BYTES, or one whose device,
-// inode, size, ctime or mtime changed between the digest and the end of
-// its check is FAILED.
+// A missing file is NOT_INSTALLED; a link in its place, a file that is not
+// a regular file, one past MAX_EXECUTABLE_BYTES, or one whose size, ctime
+// or mtime changed between the digest and the end of its check is FAILED.
 class ProcessCheckRunner final : public CheckRunner {
     struct Made {};
 

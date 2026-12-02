@@ -27,8 +27,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <array>
 #include <chrono>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <ios>
@@ -37,6 +39,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -379,6 +382,51 @@ TEST_F(CheckRunProcess, AScriptInThePlaceOfTheDriverIsCf1012) {
                                 fs::perms::group_exec | fs::perms::others_read |
                                 fs::perms::others_exec);
     expect_cf1012(checked("accept"), "it could not start");
+}
+
+// A FIFO in the driver's place is refused at once, not waited on for a
+// writer while the command holds its locks (O_NONBLOCK); offline too, as it
+// is not a missing driver. A hang here ends at CTest's timeout.
+TEST_F(CheckRunProcess, AFifoInThePlaceOfTheDriverIsCf1012) {
+    const fs::path driver = base() / "bin" / "scada-drv-modbus";
+    fs::remove(driver);
+    ASSERT_EQ(::mkfifo(driver.c_str(), S_IRWXU | S_IRWXG | S_IRWXO), 0);
+    expect_cf1012(checked("accept", true, true),
+                  "the driver executable is not a regular file");
+    expect_cf1012(checked("accept"),
+                  "the driver executable is not a regular file");
+}
+
+// A driver whose times change while its check runs has no build that can
+// be trusted: CF-1012. The check file exists only after the digest and
+// until after the last comparison, so a change made while it is there
+// falls between the two. The checker lingers 300 ms.
+TEST_F(CheckRunProcess, ADriverChangedDuringItsCheckIsCf1012) {
+    const fs::path driver = base() / "bin" / "scada-drv-modbus";
+    write_tree(base() / "linger", "linger");
+    bool changed = false;
+    std::thread changer([&] {
+        constexpr auto LIMIT = std::chrono::seconds(10);
+        constexpr auto STEP = std::chrono::milliseconds(1);
+        const auto deadline = std::chrono::steady_clock::now() + LIMIT;
+        while (std::chrono::steady_clock::now() < deadline) {
+            std::error_code error;
+            if (fs::exists(check_dir(), error) &&
+                !fs::is_empty(check_dir(), error)) {
+                // The epoch: mtime and, with it, ctime change.
+                const std::array<timespec, 2> times{timespec{0, 0},
+                                                    timespec{0, 0}};
+                changed =
+                    ::utimensat(AT_FDCWD, driver.c_str(), times.data(), 0) == 0;
+                return;
+            }
+            std::this_thread::sleep_for(STEP);
+        }
+    });
+    const Report report = checked("linger");
+    changer.join();
+    ASSERT_TRUE(changed);
+    expect_cf1012(report, "the driver executable changed during its check");
 }
 
 // The file of a check is written to the private directory and removed

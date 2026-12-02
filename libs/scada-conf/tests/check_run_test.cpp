@@ -29,6 +29,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -342,6 +343,8 @@ protected:
         return Fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
     }
 
+    [[nodiscard]] const std::filesystem::path& dir() const { return dir_; }
+
 private:
     std::optional<test::TempDirectory> temp_ =
         test::TempDirectory::create("scada-conf-build-");
@@ -383,6 +386,18 @@ TEST_F(ExecutableBuild, TheDescriptorsOffsetIsNotMoved) {
         build.value(),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     EXPECT_EQ(::lseek(file.get(), 0, SEEK_CUR), 1);
+}
+
+// The bound is checked before reading: a sparse file one byte past it is
+// refused without its 256 MiB being read.
+TEST_F(ExecutableBuild, ASparseFileJustOverTheBoundIsRefused) {
+    const Fd file = file_with("");
+    std::error_code error;
+    std::filesystem::resize_file(dir() / "scada-drv-x",
+                                 MAX_EXECUTABLE_BYTES + 1, error);
+    ASSERT_FALSE(error) << error.message();
+    EXPECT_EQ(executable_build(file.get()).status().code(),
+              StatusCode::OUT_OF_RANGE);
 }
 
 TEST_F(ExecutableBuild, OnlyARegularFileHasABuild) {

@@ -681,8 +681,10 @@ CheckRun ProcessCheckRunner::run(const CheckRequest& request) {
         const std::filesystem::path executable = state.setup.executables / name;
         // Opened once and run through this descriptor (execveat), so the
         // build digested is the file that runs, whatever its path names by
-        // then (#259).
-        constexpr int PROGRAM_FLAGS = O_RDONLY | O_CLOEXEC | O_NOFOLLOW;
+        // then (#259). O_NONBLOCK: a FIFO in its place must not wait for
+        // a writer, holding the store lock, before its type is checked.
+        constexpr int PROGRAM_FLAGS =
+            O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY;
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
         const Fd program(::open(executable.c_str(), PROGRAM_FLAGS));
         if (!program.valid()) {
@@ -700,9 +702,7 @@ CheckRun ProcessCheckRunner::run(const CheckRequest& request) {
             return failed("the driver executable could not be read");
         }
         if (!S_ISREG(before.st_mode)) {
-            CheckRun run;
-            run.kind = CheckRun::Kind::NOT_INSTALLED;
-            return run;
+            return failed("the driver executable is not a regular file");
         }
         Result<std::string> build = executable_build(program.get());
         if (!build.ok()) {
@@ -775,11 +775,11 @@ CheckRun ProcessCheckRunner::run(const CheckRequest& request) {
             return failed(confchild::describe(outcome.value(), spec.limits),
                           started);
         }
-        // A write to the file, or a new file in its place by a link, while
-        // it was digested or ran would make the build a guess: refused.
+        // A write to the file, or a change of its times, while it was
+        // digested or ran would make the build a guess: refused. (Device
+        // and inode cannot differ: both come from this descriptor.)
         struct stat after {};
         if (::fstat(program.get(), &after) != 0 ||
-            after.st_dev != before.st_dev || after.st_ino != before.st_ino ||
             after.st_size != before.st_size ||
             after.st_ctim.tv_sec != before.st_ctim.tv_sec ||
             after.st_ctim.tv_nsec != before.st_ctim.tv_nsec ||
