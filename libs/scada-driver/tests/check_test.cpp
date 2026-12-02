@@ -179,6 +179,19 @@ std::vector<std::string> files_of(std::string_view text) {
     return {names.begin(), names.end()};
 }
 
+// The names of the files table of `text`, for any process.
+bool takes_any(std::string_view /*process*/) noexcept { return true; }
+std::vector<std::string> files_of_any(std::string_view text) {
+    const Result<conf::ExpandedConfig> file =
+        conf::load_expanded_config(text, &takes_any);
+    if (!file.ok()) {
+        return {};
+    }
+    const std::span<const std::string> names =
+        file.value().tree.document.files();
+    return {names.begin(), names.end()};
+}
+
 TEST_F(CheckMode, AValidFileIsAcceptedWithNoLine) {
     const Ran ran = run_text(expanded_text(one_device(ONE_POINT)));
     EXPECT_EQ(ran.status, CHECK_ACCEPTED) << ran.err;
@@ -317,6 +330,143 @@ TEST_F(CheckMode, AnOutputThatCannotBeWrittenIsExitTwo) {
     const timespec now{};
     EXPECT_EQ(::sigtimedwait(&pipe_signal, nullptr, &now), SIGPIPE);
     ASSERT_EQ(::pthread_sigmask(SIG_SETMASK, &before, nullptr), 0);
+}
+
+// The start and the check give identical diagnostics, outcome, code, place
+// and text, from the one compile_file (the review of 8a-4): on each expanded
+// file the corpus pins (the drivers' half of test 21; the trees of test 17
+// come with the Modbus driver, whose codes they are) and on refusing
+// fixtures of the shared driver framework and of the test protocol.
+bool takes_modbus(std::string_view process) noexcept {
+    return process == "drv-modbus";
+}
+
+std::string pinned_file(const std::string& name) {
+    const fs::path path(std::string(SCADA_CONF_CORPUS_DIR) + "/" + name +
+                        "/expanded-files/drv-modbus.json");
+    std::ifstream file(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(file),
+            std::istreambuf_iterator<char>()};
+}
+
+// What the start's compile gives on `text`, through compile_file.
+FileCompile start_compile(std::string_view text,
+                          conf::ProcessPredicate accepts,
+                          const FrameProtocol& protocol) {
+    Result<conf::ExpandedConfig> file =
+        conf::load_expanded_config(text, accepts);
+    if (!file.ok()) {
+        ADD_FAILURE() << file.status().message();
+        return {};
+    }
+    const DirectoryZones zones{std::string(zone_directory())};
+    return compile_file(
+        std::make_unique<conf::ExpandedConfig>(std::move(file.value())),
+        protocol, zones);
+}
+
+::testing::AssertionResult same_diagnostics(const conf::Report& start,
+                                            const conf::CheckParse& check) {
+    std::vector<const conf::Diagnostic*> all;
+    for (const conf::Diagnostic& error : start.errors) {
+        all.push_back(&error);
+    }
+    for (const conf::Diagnostic& warning : start.warnings) {
+        all.push_back(&warning);
+    }
+    if (all.size() != check.output.diagnostics.size()) {
+        return ::testing::AssertionFailure()
+               << all.size() << " at the start, "
+               << check.output.diagnostics.size() << " in the check";
+    }
+    for (std::size_t index = 0; index < all.size(); ++index) {
+        if (conf::format(*all[index]) !=
+                conf::format(check.output.diagnostics[index]) ||
+            all[index]->severity != check.output.diagnostics[index].severity ||
+            all[index]->notes.size() !=
+                check.output.diagnostics[index].notes.size()) {
+            return ::testing::AssertionFailure()
+                   << conf::format(*all[index]) << " vs "
+                   << conf::format(check.output.diagnostics[index]);
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
+
+TEST_F(CheckMode, StartAndCheckAgreeOnEveryFixture) {
+    struct Case {
+        std::string name;
+        std::string text;
+        conf::ProcessPredicate accepts;
+        bool unwritable;
+    };
+    std::vector<Case> cases;
+    for (const char* name :
+         {"s3-valid-power-meter", "s5-valid-contract-examples",
+          "s5-valid-fail-safe-defaults", "s5-valid-enums-from-file",
+          "s5-valid-process-settings"}) {
+        cases.push_back({name, pinned_file(name), &takes_modbus, false});
+    }
+    const std::string level =
+        std::string(ONE_POINT) +
+        "          - { name: level, access: rw, storage: volatile, address: "
+        "{ table: holding, register: 2, type: uint16 } }\n";
+    const std::string setpoint =
+        "outputs:\n"
+        "  - { name: out1, area: a, safe_state: { value: 0 }, kind: setpoint, "
+        "target: d1.level, no_feedback: true }\n";
+    cases.push_back({"no zone (CF-641)",
+                     expanded_text(one_device(ONE_POINT, NO_ZONE)),
+                     &takes_drv_test, false});
+    cases.push_back({"unwritable target (CF-641)",
+                     expanded_text(one_device(level) + setpoint),
+                     &takes_drv_test, true});
+    cases.push_back(
+        {"read-only target (CF-641)",
+         expanded_text(one_device(ONE_POINT) +
+                       "outputs:\n"
+                       "  - { name: out1, area: a, safe_state: { value: 0 }, "
+                       "kind: setpoint, target: d1.p, no_feedback: true }\n"),
+         &takes_drv_test, false});
+    cases.push_back(
+        {"protocol refusal (CF-650)",
+         expanded_text(one_device(
+             "          - { name: p, address: { table: holding, register: 1, "
+             "bit: 16 } }\n")),
+         &takes_drv_test, false});
+    cases.push_back({"valid", expanded_text(one_device(level) + setpoint),
+                     &takes_drv_test, false});
+    std::size_t refusals = 0;
+    for (const Case& one : cases) {
+        ASSERT_FALSE(one.text.empty()) << one.name;
+        const TestProtocol protocol(one.unwritable);
+        const FileCompile start =
+            start_compile(one.text, one.accepts, protocol);
+        const Fd in = input(one.text);
+        const fs::path out_path = dir() / ("agree-" + std::to_string(refusals) +
+                                           "-" + std::to_string(cases.size()));
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+        const Fd out(::open(out_path.c_str(),
+                            O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600));
+        const std::vector<std::string_view> arguments{"--check"};
+        const int status = run_check(
+            arguments, protocol, one.accepts,
+            {.input = in.get(), .output = out.get(), .error = out.get()});
+        EXPECT_EQ(status == CHECK_ACCEPTED, start.status.ok()) << one.name;
+        if (!start.status.ok()) {
+            ++refusals;
+            EXPECT_EQ(status, CHECK_REFUSED) << one.name;
+        }
+        std::ifstream written(out_path, std::ios::binary);
+        const std::string lines{std::istreambuf_iterator<char>(written),
+                                std::istreambuf_iterator<char>()};
+        const conf::CheckParse parsed =
+            conf::parse_check_output(lines, status, files_of_any(one.text));
+        ASSERT_TRUE(parsed.ok) << one.name << ": " << parsed.reason << "\n"
+                               << lines;
+        EXPECT_TRUE(same_diagnostics(start.report, parsed)) << one.name;
+    }
+    EXPECT_EQ(refusals, 4U);
 }
 
 #if !defined(SCADA_TEST_SANITIZER)
