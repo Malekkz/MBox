@@ -341,7 +341,7 @@ std::set<fs::path> search_directories(const fs::path& executable,
             std::string entry = list.substr(start, end - start);
             for (const std::string_view name : {"$ORIGIN", "${ORIGIN}"}) {
                 if (entry.starts_with(name)) {
-                    entry = origin + entry.substr(name.size());
+                    entry.replace(0, name.size(), origin);
                 }
             }
             if (!entry.empty()) {
