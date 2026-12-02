@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -424,14 +425,25 @@ TEST(ValidationReport, ManyNotesStayWithinTheLines) {
 
 // --- The writer of a driver's check mode (check_mode_lines; 8a-4) ----------
 
+// The place the check's diagnostics are given.
+constexpr std::uint32_t CHECK_LINE = 4;
+constexpr std::uint32_t CHECK_COLUMN = 7;
+// A note's place in its template.
+constexpr std::uint32_t NOTE_LINE = 6;
+// The first character that is not a control character.
+constexpr char32_t FIRST_PRINTABLE = 0x20;
+// How much of a failing line a message shows.
+constexpr std::size_t SHOWN_BYTES = 80;
+
 Diagnostic check_error(std::string message, Severity severity = Severity::ERROR,
                        std::uint16_t code = A_PROTOCOL_CODE) {
-    return Diagnostic{
-        .severity = severity,
-        .code = code,
-        .location = {.file = "drivers/modbus/line1.yaml", .line = 4, .column = 7},
-        .message = std::move(message),
-        .notes = {}};
+    return Diagnostic{.severity = severity,
+                      .code = code,
+                      .location = {.file = "drivers/modbus/line1.yaml",
+                                   .line = CHECK_LINE,
+                                   .column = CHECK_COLUMN},
+                      .message = std::move(message),
+                      .notes = {}};
 }
 
 // Errors first, notes after their diagnostic, read back by the reader with
@@ -441,7 +453,7 @@ TEST(CheckModeLines, ErrorsBeforeWarningsAndReadBack) {
     Diagnostic error = check_error("no block plan");
     error.notes.push_back({.kind = "template",
                            .location = {.file = "templates/meter.yaml",
-                                        .line = 6,
+                                        .line = NOTE_LINE,
                                         .column = 3},
                            .detail = "point flow"});
     written.warnings.push_back(check_error("slow", Severity::WARNING));
@@ -462,7 +474,7 @@ TEST(CheckModeLines, ErrorsBeforeWarningsAndReadBack) {
 // Every control character, DEL and C1 escaped, and read back as written.
 TEST(CheckModeLines, ControlCharactersAreEscaped) {
     std::string message = "a";
-    for (char32_t point = 0; point < 0x20; ++point) {
+    for (char32_t point = 0; point < FIRST_PRINTABLE; ++point) {
         message.push_back(static_cast<char>(point));
     }
     message += "\x7f\xc2\x80\xc2\x9f\\z";
@@ -483,14 +495,18 @@ TEST(CheckModeLines, ALongMessageIsCutWithAMark) {
     std::string message;
     for (std::size_t i = 0; message.size() < 3 * CHECK_OUTPUT_MAX_LINE_BYTES;
          ++i) {
-        message += i % 3 == 0 ? "\t" : (i % 3 == 1 ? "\xc3\xa9" : "x");
+        // A tab, an e with an acute accent, a letter: an escape, a
+        // two-byte sequence and a plain byte in turn.
+        constexpr std::array<std::string_view, 3> PARTS{"\t", "\xc3\xa9", "x"};
+        message += PARTS.at(i % PARTS.size());
     }
     Report written;
     written.errors.push_back(check_error(message));
     written.error_count = 1;
     const CheckLines lines = check_mode_lines(written);
     EXPECT_LE(lines.text.size(), CHECK_OUTPUT_MAX_LINE_BYTES);
-    EXPECT_TRUE(lines.text.ends_with(" [cut]\n")) << lines.text.substr(0, 80);
+    EXPECT_TRUE(lines.text.ends_with(" [cut]\n"))
+        << lines.text.substr(0, SHOWN_BYTES);
     const CheckParse back = parse(lines.text, 1);
     ASSERT_TRUE(back.ok) << back.reason;
     EXPECT_TRUE(back.output.diagnostics.front().message.ends_with(" [cut]"));
@@ -529,7 +545,8 @@ TEST(CheckModeLines, ALongOutputStaysBelowTheBoundsAndCountsTheRest) {
     const CheckLines lines = check_mode_lines(written);
     EXPECT_LT(lines.text.size(), CHECK_OUTPUT_MAX_BYTES);
     EXPECT_GT(lines.not_written, COUNTED_ONLY);
-    EXPECT_EQ(lines.errors_written + lines.not_written, MANY + COUNTED_ONLY + 1);
+    EXPECT_EQ(lines.errors_written + lines.not_written,
+              MANY + COUNTED_ONLY + 1);
     const CheckParse back = parse(lines.text, 1);
     ASSERT_TRUE(back.ok) << back.reason;
     EXPECT_EQ(back.output.not_written, lines.not_written);

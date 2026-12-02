@@ -11,6 +11,7 @@
 #include "scada/driver/protocol.h"
 
 #include <fcntl.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -42,7 +43,8 @@ bool write_all(int descriptor, std::string_view text) noexcept {
 }
 
 // Why the check could not run, on the error descriptor; CHECK_NOT_RUN.
-int not_run(const CheckDescriptors& descriptors, std::string_view why) noexcept {
+int not_run(const CheckDescriptors& descriptors,
+            std::string_view why) noexcept {
     // Best effort: the status says it all to the caller.
     (void)write_all(descriptors.error, "check: ");
     (void)write_all(descriptors.error, why);

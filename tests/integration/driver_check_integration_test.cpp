@@ -10,7 +10,6 @@
 #include "scada/common/result.h"
 #include "scada/conf/check_output.h"
 #include "scada/conf/check_run.h"
-#include "scada/conf/diagnostic.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/confchild/check_user.h"
 #include "scada/confchild/child.h"
@@ -20,6 +19,7 @@
 
 #include <sys/types.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdlib>
 #include <filesystem>
@@ -40,8 +40,11 @@ using scada::driver::test::one_device;
 constexpr uid_t NOBODY_UID = 65534;
 constexpr gid_t NOBODY_GID = 65534;
 
-constexpr std::string_view ID =
+constexpr std::string_view CONFIG_ID =
     "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+// The unit ids the devices of a large tree take in turn.
+constexpr std::size_t UNIT_IDS = 250;
+
 constexpr std::string_view ONE_POINT =
     "          - { name: p, address: { table: holding, register: 1, type: "
     "uint16 } }\n";
@@ -82,7 +85,7 @@ std::string expanded_text(std::string_view yaml,
         return {};
     }
     file->process = std::string(process);
-    file->config_id = std::string(ID);
+    file->config_id = std::string(CONFIG_ID);
     file->config_hash.reset();
     file->process_settings.generation_change_limit = "5s";
     file->process_settings.control_attach_grace = "60s";
@@ -99,7 +102,7 @@ std::string devices_in_no_zone(std::size_t count) {
     std::string yaml = one_device(ONE_POINT, NO_ZONE);
     for (std::size_t device = 2; device <= count; ++device) {
         yaml += "      - name: d" + std::to_string(device) +
-                "\n        unit_id: " + std::to_string(device % 250 + 1) +
+                "\n        unit_id: " + std::to_string(device % UNIT_IDS + 1) +
                 "\n";
         yaml += NO_ZONE;
         yaml += "        points:\n";
@@ -138,12 +141,11 @@ protected:
         const Result<std::string> lock = confchild::test_build_lock_file();
         ASSERT_TRUE(lock.ok());
         Result<std::unique_ptr<conf::ProcessCheckRunner>> runner =
-            conf::ProcessCheckRunner::create(
-                {.executables = base_ / "bin",
-                 .check_dir = base_ / "check",
-                 .users = &users_,
-                 .host_lock = lock.value(),
-                 .allow_test_build = true});
+            conf::ProcessCheckRunner::create({.executables = base_ / "bin",
+                                              .check_dir = base_ / "check",
+                                              .users = &users_,
+                                              .host_lock = lock.value(),
+                                              .allow_test_build = true});
         ASSERT_TRUE(runner.ok()) << runner.status().message();
         runner_ = std::move(runner).value();
     }
@@ -221,26 +223,35 @@ TEST_F(StageSeven, WhatTheCheckCannotRunOnIsExitTwo) {
 // second execve, no signal to another process, and no open under the store
 // or /run/scada. A valid file, a refused one, the output-limit path and a
 // file that cannot be read are each traced.
+// Every violation of `traced`, one a line.
+std::string violations_of(const TraceResult& traced) {
+    std::string all;
+    for (const std::string& violation : traced.violations) {
+        all += violation + "\n";
+    }
+    return all;
+}
+
+struct TraceCase {
+    std::string name;
+    std::string text;
+    int status;
+};
+
 TEST(CheckTrace, TheCheckModeMakesOnlyAllowedCalls) {
-    const struct {
-        std::string name;
-        std::string text;
-        int status;
-    } cases[] = {
+    constexpr std::size_t DEVICES = 1200;
+    const std::array<TraceCase, 4> cases{{
         {"valid", expanded_text(one_device(ONE_POINT)), 0},
         {"refused", expanded_text(one_device(ONE_POINT, NO_ZONE)), 1},
-        {"output limit", expanded_text(devices_in_no_zone(1200)), 1},
+        {"output limit", expanded_text(devices_in_no_zone(DEVICES)), 1},
         {"broken", "{\"format\": 1}", 2},
-    };
-    for (const auto& one : cases) {
+    }};
+    for (const TraceCase& one : cases) {
         const TraceResult traced = trace_check(drv_test(), one.text);
         ASSERT_TRUE(traced.ran) << one.name << ": " << traced.failure;
         EXPECT_EQ(traced.exit_status, one.status) << one.name;
-        std::string all;
-        for (const std::string& violation : traced.violations) {
-            all += violation + "\n";
-        }
-        EXPECT_TRUE(traced.violations.empty()) << one.name << ":\n" << all;
+        EXPECT_TRUE(traced.violations.empty()) << one.name << ":\n"
+                                               << violations_of(traced);
         EXPECT_GT(traced.calls, 0U) << one.name;
     }
 }
@@ -253,10 +264,7 @@ TEST(CheckTrace, TheTracerCatchesWhatACheckMustNotDo) {
     ASSERT_NE(probe, nullptr);
     const TraceResult traced = trace_command({probe});
     ASSERT_TRUE(traced.ran) << traced.failure;
-    std::string all;
-    for (const std::string& one : traced.violations) {
-        all += one + "\n";
-    }
+    const std::string all = violations_of(traced);
     EXPECT_GE(traced.violations.size(), 3U) << all;
     EXPECT_NE(all.find("an open to write /dev/null"), std::string::npos) << all;
 }

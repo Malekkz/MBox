@@ -23,14 +23,15 @@
 // A performance test, with release flags; not built under the sanitizers.
 
 #include "loopback.h"
+#include "scada/common/fd.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/expand.h"
-#include "scada/confchild/check_user.h"
-#include "scada/confchild/child.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/conf/name_pattern.h"
 #include "scada/conf/names.h"
+#include "scada/confchild/check_user.h"
+#include "scada/confchild/child.h"
 #include "scada/confstore/layout.h"
 #include "scada/confstore/records.h"
 #include "scada/confstore/store.h"
@@ -41,7 +42,6 @@
 #include "scada/driver/point_rules.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
-#include "scada/common/fd.h"
 #include "scada/test/temp_directory.h"
 #include "sim_transport.h"
 #include "tagd_fixture.h"
@@ -49,19 +49,19 @@
 
 #include <gtest/gtest.h>
 
+#include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <fcntl.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -965,6 +965,86 @@ void expect_start_within_budget(std::string (*make)()) {
     EXPECT_GT(started.mapped_kib, 0);
 }
 
+// The bits from KiB to bytes.
+constexpr unsigned KIB_BITS = 10;
+
+// The tree `make` gives, for drv-test (the check of scada-drv-test takes
+// the file of drv-test, 13.1), written read-only to `dir` beside a copy of
+// scada-drv-test that the check user can reach. False if it cannot be.
+bool stage_check_tree(std::string (*make)(), const std::filesystem::path& dir,
+                      const char* drv_test) {
+    std::string text = make();
+    constexpr std::string_view FROM = R"("process":"drv-modbus")";
+    const std::size_t place = text.find(FROM);
+    if (place == std::string::npos) {
+        return false;
+    }
+    text.replace(place, FROM.size(), R"("process":"drv-test")");
+    std::filesystem::permissions(dir, std::filesystem::perms::owner_all |
+                                          std::filesystem::perms::group_read |
+                                          std::filesystem::perms::group_exec |
+                                          std::filesystem::perms::others_read |
+                                          std::filesystem::perms::others_exec);
+    std::filesystem::copy_file(drv_test, dir / "scada-drv-test");
+    { std::ofstream(dir / "drv-test.json", std::ios::binary) << text; }
+    std::filesystem::permissions(dir / "drv-test.json",
+                                 std::filesystem::perms::owner_read);
+    return true;
+}
+
+// The check child as stage 7 runs it, but with RLIMIT_DATA at the gate.
+confchild::ChildSpec gated_check_spec(const std::filesystem::path& dir,
+                                      int input, const std::string& lock) {
+    constexpr std::size_t OUTPUT_LIMIT = (std::size_t{1} << MIB_BITS) + 1;
+    constexpr std::size_t ERROR_LIMIT = std::size_t{64} << KIB_BITS;
+    constexpr std::uint64_t CPU_SECONDS = 10;
+    constexpr std::uint64_t OPEN_FILES = 16;
+    constexpr std::chrono::seconds WALL{30};
+    confchild::ChildSpec spec;
+    spec.executable = (dir / "scada-drv-test").string();
+    spec.arguments = {"--check"};
+    spec.input = input;
+    spec.limits = {.data_bytes = static_cast<std::uint64_t>(PEAK_LIMIT_KIB)
+                                 << KIB_BITS,
+                   .cpu_seconds = CPU_SECONDS,
+                   .open_files = OPEN_FILES,
+                   .file_bytes = 0,
+                   .wall = WALL};
+    spec.output_limit = OUTPUT_LIMIT;
+    spec.error_limit = ERROR_LIMIT;
+    spec.host_lock = lock;
+    return spec;
+}
+
+// The check user: nobody when run as root (as a release build drops to
+// scada-check), else the caller in a test build.
+confchild::ChildTarget check_target() {
+    constexpr uid_t NOBODY = 65534;
+    if (::geteuid() == 0) {
+        return {.drop = confchild::Drop::TO_CHECK_USER,
+                .user = {.uid = NOBODY, .gid = NOBODY}};
+    }
+    return {.drop = confchild::Drop::CALLER_TEST_BUILD,
+            .user = {.uid = ::getuid(), .gid = ::getgid()}};
+}
+
+// The check child ended accepting the tree within 13.1's CPU limit; its
+// CPU time is reported.
+void expect_check_accepted(const confchild::ChildOutcome& outcome) {
+    constexpr std::int64_t CPU_LIMIT_MS = 10'000;
+    const auto cpu_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(outcome.cpu_time)
+            .count();
+    ::testing::Test::RecordProperty("check_child_cpu_ms",
+                                    std::to_string(cpu_ms));
+    std::cout << "the check child under RLIMIT_DATA of 480 MiB: ending "
+              << static_cast<int>(outcome.ending) << ", status " << outcome.code
+              << ", CPU " << cpu_ms << " ms of 13.1's 10 s\n";
+    EXPECT_EQ(outcome.ending, confchild::Ending::EXITED) << outcome.errors;
+    EXPECT_EQ(outcome.code, 0) << outcome.errors;
+    EXPECT_LE(cpu_ms, CPU_LIMIT_MS);
+}
+
 // The real check mode, `scada-drv-test --check`, run as stage 7 runs it
 // (libscada-confchild's child, the limits of 13.1, the file read-only on
 // descriptor 3), on the tree `make` gives, with RLIMIT_DATA at the 480 MiB
@@ -972,81 +1052,26 @@ void expect_start_within_budget(std::string (*make)()) {
 // of 8a-4, Q5). The in-process figures above stay for diagnosis and the
 // sanitizer builds. Its CPU time is reported against 13.1's 10 s.
 void expect_real_check_within_gate(std::string (*make)()) {
-    constexpr std::size_t OUTPUT_LIMIT = (std::size_t{1} << MIB_BITS) + 1;
-    constexpr std::size_t ERROR_LIMIT = std::size_t{64} << 10U;
-    constexpr std::uint64_t CPU_SECONDS = 10;
-    constexpr std::uint64_t OPEN_FILES = 16;
-    constexpr std::chrono::seconds WALL{30};
-    constexpr uid_t NOBODY = 65534;
     // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
     const char* drv_test = std::getenv("SCADA_DRV_TEST_COMMAND");
     ASSERT_NE(drv_test, nullptr);
-    std::string text = make();
-    // The check of scada-drv-test takes the file of drv-test (13.1).
-    constexpr std::string_view FROM = R"("process":"drv-modbus")";
-    const std::size_t at = text.find(FROM);
-    ASSERT_NE(at, std::string::npos);
-    text.replace(at, FROM.size(), R"("process":"drv-test")");
     std::optional<scada::test::TempDirectory> temp =
         scada::test::TempDirectory::create("scada-check-memory-");
-    ASSERT_TRUE(temp.has_value());
-    const std::filesystem::path dir = temp.value().path();
-    // The check user reaches the executable through this directory.
-    std::filesystem::permissions(
-        dir, std::filesystem::perms::owner_all |
-                 std::filesystem::perms::group_read |
-                 std::filesystem::perms::group_exec |
-                 std::filesystem::perms::others_read |
-                 std::filesystem::perms::others_exec);
-    std::filesystem::copy_file(drv_test, dir / "scada-drv-test");
-    {
-        std::ofstream(dir / "drv-test.json", std::ios::binary) << text;
+    if (!temp.has_value()) {
+        GTEST_FAIL() << "no temporary directory";
     }
-    text.clear();
-    text.shrink_to_fit();
-    std::filesystem::permissions(dir / "drv-test.json",
-                                 std::filesystem::perms::owner_read);
+    const std::filesystem::path dir = temp->path();
+    ASSERT_TRUE(stage_check_tree(make, dir, drv_test));
+    const std::string file = (dir / "drv-test.json").string();
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-    const Fd input(::open((dir / "drv-test.json").c_str(), O_RDONLY | O_CLOEXEC));
+    const Fd input(::open(file.c_str(), O_RDONLY | O_CLOEXEC));
     ASSERT_TRUE(input.valid());
     const Result<std::string> lock = confchild::test_build_lock_file();
     ASSERT_TRUE(lock.ok());
-    confchild::ChildSpec spec;
-    spec.executable = (dir / "scada-drv-test").string();
-    spec.arguments = {"--check"};
-    spec.input = input.get();
-    spec.limits = {.data_bytes = static_cast<std::uint64_t>(PEAK_LIMIT_KIB) << 10U,
-                   .cpu_seconds = CPU_SECONDS,
-                   .open_files = OPEN_FILES,
-                   .file_bytes = 0,
-                   .wall = WALL};
-    spec.output_limit = OUTPUT_LIMIT;
-    spec.error_limit = ERROR_LIMIT;
-    spec.host_lock = lock.value();
-    confchild::ChildTarget target;
-    if (::geteuid() == 0) {
-        target = {.drop = confchild::Drop::TO_CHECK_USER,
-                  .user = {.uid = NOBODY, .gid = NOBODY}};
-    } else {
-        target = {.drop = confchild::Drop::CALLER_TEST_BUILD,
-                  .user = {.uid = ::getuid(), .gid = ::getgid()}};
-    }
-    const Result<confchild::ChildOutcome> outcome =
-        confchild::run_child(spec, target);
+    const Result<confchild::ChildOutcome> outcome = confchild::run_child(
+        gated_check_spec(dir, input.get(), lock.value()), check_target());
     ASSERT_TRUE(outcome.ok()) << outcome.status().message();
-    const auto cpu_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            outcome.value().cpu_time)
-                            .count();
-    ::testing::Test::RecordProperty("check_child_cpu_ms",
-                                    std::to_string(cpu_ms));
-    std::cout << "the check child under RLIMIT_DATA of 480 MiB: ending "
-              << static_cast<int>(outcome.value().ending) << ", status "
-              << outcome.value().code << ", CPU " << cpu_ms
-              << " ms of 13.1's 10 s\n";
-    EXPECT_EQ(outcome.value().ending, confchild::Ending::EXITED)
-        << outcome.value().errors;
-    EXPECT_EQ(outcome.value().code, 0) << outcome.value().errors;
-    EXPECT_LE(cpu_ms, static_cast<std::int64_t>(CPU_SECONDS) * 1000);
+    expect_check_accepted(outcome.value());
 }
 
 TEST(CompileMemory, TheWorstValidTreeFitsTheCheckModesLimit) {

@@ -508,7 +508,6 @@ constexpr std::string_view CHECK_CUT_MARK = " [cut]";
 [[nodiscard]] std::string cut_escaped(const std::string& text,
                                       std::size_t bytes,
                                       std::string_view mark) {
-    const std::string_view MARK = mark;
     if (text.size() <= bytes) {
         return text;
     }
@@ -525,13 +524,13 @@ constexpr std::string_view CHECK_CUT_MARK = " [cut]";
             const auto sequence = utf8::decode(text, index);
             length = sequence ? sequence->first : 1;
         }
-        if (index + length + MARK.size() > bytes) {
+        if (index + length + mark.size() > bytes) {
             break;
         }
         index += length;
         end = index;
     }
-    return text.substr(0, end) + std::string(MARK);
+    return text.substr(0, end) + std::string(mark);
 }
 
 // The lines of one diagnostic and its notes, each line within the 4 KiB of

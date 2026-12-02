@@ -10,21 +10,26 @@
 #include "scada/conf/check_output.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expanded_config.h"
+#include "scada/driver/compile.h"
 #include "scada/driver/load.h"
+#include "scada/driver/protocol.h"
 #include "scada/test/temp_directory.h"
 #include "test_protocol.h"
 
 #include <gtest/gtest.h>
 
+#include <fcntl.h>
+#include <linux/bpf_common.h>
 #include <linux/filter.h>
+#include <linux/prctl.h>
 #include <linux/seccomp.h>
 #include <pthread.h>
-#include <fcntl.h>
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): sigtimedwait is POSIX, declared here
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -32,15 +37,16 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <ios>
-#include <system_error>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -51,8 +57,13 @@ namespace fs = std::filesystem;
 using test::one_device;
 using test::TestProtocol;
 
-constexpr std::string_view ID = std::string_view(
+constexpr std::string_view CONFIG_ID = std::string_view(
     "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc");
+
+// The modes of the files the tests make: the input read-only, as stage 7
+// writes it (13.1), and the rest the owner's to write.
+constexpr mode_t OWNER_READ = 0400;
+constexpr mode_t OWNER_READ_WRITE = 0600;
 
 // A child that could not set its limits.
 constexpr int CHILD_SETUP_FAILED = 99;
@@ -78,7 +89,7 @@ std::string expanded_text(std::string_view yaml,
         return {};
     }
     file->process = std::string(process);
-    file->config_id = std::string(ID);
+    file->config_id = std::string(CONFIG_ID);
     file->config_hash.reset();
     // Each output's authority entry is placed, as the writer places it.
     for (conf::OutputAuthority& authority : file->authority) {
@@ -134,39 +145,39 @@ protected:
     Fd input(std::string_view text, int flags = O_RDONLY) {
         const fs::path path = dir_ / ("in" + std::to_string(++files_));
         std::ofstream(path, std::ios::binary) << text;
-        ::chmod(path.c_str(), flags == O_RDONLY ? 0400 : 0600);
+        ::chmod(path.c_str(),
+                flags == O_RDONLY ? OWNER_READ : OWNER_READ_WRITE);
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
         return Fd(::open(path.c_str(), flags | O_CLOEXEC));
     }
 
-    // The check on `in` with `arguments`; its outputs through files.
-    Ran run(int in, const std::vector<std::string_view>& arguments,
+    // The check on `source` with `arguments`; its outputs through files.
+    Ran run(int source, const std::vector<std::string_view>& arguments,
             const FrameProtocol& protocol) {
         const fs::path out_path = dir_ / ("out" + std::to_string(++files_));
         const fs::path err_path = dir_ / ("err" + std::to_string(files_));
         // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): open has no other form
-        const Fd out(
-            ::open(out_path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600));
-        const Fd err(
-            ::open(err_path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600));
+        const Fd out(::open(out_path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC,
+                            OWNER_READ_WRITE));
+        const Fd err(::open(err_path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC,
+                            OWNER_READ_WRITE));
         // NOLINTEND(cppcoreguidelines-pro-type-vararg)
         Ran ran;
-        ran.status = run_check(arguments, protocol, &takes_drv_test,
-                               {.input = in,
-                                .output = out.get(),
-                                .error = err.get()});
+        ran.status = run_check(
+            arguments, protocol, &takes_drv_test,
+            {.input = source, .output = out.get(), .error = err.get()});
         ran.out = slurp(out_path);
         ran.err = slurp(err_path);
         return ran;
     }
-    Ran run(int in, const FrameProtocol& protocol = TestProtocol()) {
-        return run(in, {"--check"}, protocol);
+    Ran run(int source, const FrameProtocol& protocol = TestProtocol()) {
+        return run(source, {"--check"}, protocol);
     }
     Ran run_text(std::string_view text,
                  const FrameProtocol& protocol = TestProtocol()) {
-        const Fd in = input(text);
-        EXPECT_TRUE(in.valid());
-        return run(in.get(), protocol);
+        const Fd source = input(text);
+        EXPECT_TRUE(source.valid());
+        return run(source.get(), protocol);
     }
 
     static std::string slurp(const fs::path& path) { return read_whole(path); }
@@ -192,7 +203,9 @@ std::vector<std::string> files_of(std::string_view text) {
 }
 
 // The names of the files table of `text`, for any process.
-bool takes_any(std::string_view /*process*/) noexcept { return true; }
+bool takes_any(std::string_view /*process*/) noexcept {
+    return true;
+}
 std::vector<std::string> files_of_any(std::string_view text) {
     const Result<conf::ExpandedConfig> file =
         conf::load_expanded_config(text, &takes_any);
@@ -229,33 +242,6 @@ TEST_F(CheckMode, ARefusalIsExitOneInTheLineForm) {
     EXPECT_FALSE(error.location.file.empty());
 }
 
-// The check and the start give the same diagnostics: one compile_file
-// (the review of 8a-4).
-TEST_F(CheckMode, TheCheckGivesWhatTheStartsCompileGives) {
-    const std::string text = expanded_text(one_device(ONE_POINT, NO_ZONE));
-    const Ran ran = run_text(text);
-    const conf::CheckParse parsed =
-        conf::parse_check_output(ran.out, ran.status, files_of(text));
-    ASSERT_TRUE(parsed.ok) << parsed.reason;
-    Result<conf::ExpandedConfig> file =
-        conf::load_expanded_config(text, &takes_drv_test);
-    ASSERT_TRUE(file.ok());
-    const TestProtocol protocol;
-    const DirectoryZones zones{std::string(zone_directory())};
-    const FileCompile start = compile_file(
-        std::make_unique<conf::ExpandedConfig>(std::move(file.value())),
-        protocol, zones);
-    ASSERT_EQ(start.report.errors.size(), parsed.output.diagnostics.size());
-    for (std::size_t index = 0; index < start.report.errors.size(); ++index) {
-        EXPECT_EQ(start.report.errors[index].code,
-                  parsed.output.diagnostics[index].code);
-        EXPECT_EQ(start.report.errors[index].location,
-                  parsed.output.diagnostics[index].location);
-        EXPECT_EQ(start.report.errors[index].message,
-                  parsed.output.diagnostics[index].message);
-    }
-}
-
 // An output only the framework's check of shapes refuses: CF-641 at its
 // target, exit 1 (the review of 8a-4, Q3).
 TEST_F(CheckMode, AnUnwritableTargetIsCf641AtTheTarget) {
@@ -282,8 +268,9 @@ TEST_F(CheckMode, WhatItCannotRunOnIsExitTwo) {
     const std::string good = expanded_text(one_device(ONE_POINT));
     {
         // A path: the file comes as descriptor 3 (Q6).
-        const Fd in = input(good);
-        const Ran ran = run(in.get(), {"--check", "file.json"}, TestProtocol());
+        const Fd source = input(good);
+        const Ran ran =
+            run(source.get(), {"--check", "file.json"}, TestProtocol());
         EXPECT_EQ(ran.status, CHECK_NOT_RUN);
         EXPECT_EQ(ran.out, "");
         EXPECT_NE(ran.err.find("descriptor 3"), std::string::npos) << ran.err;
@@ -306,7 +293,7 @@ TEST_F(CheckMode, WhatItCannotRunOnIsExitTwo) {
 
 TEST_F(CheckMode, AFifoIsRefused) {
     const fs::path fifo = dir() / "fifo";
-    ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
+    ASSERT_EQ(::mkfifo(fifo.c_str(), OWNER_READ_WRITE), 0);
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
     const Fd reader(::open(fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
     ASSERT_TRUE(reader.valid());
@@ -317,14 +304,15 @@ TEST_F(CheckMode, AFifoIsRefused) {
 // errors nobody read.
 TEST_F(CheckMode, AnOutputThatCannotBeWrittenIsExitTwo) {
     const std::string text = expanded_text(one_device(ONE_POINT, NO_ZONE));
-    const Fd in = input(text);
+    const Fd source = input(text);
     std::array<int, 2> ends{};
     ASSERT_EQ(::pipe(ends.data()), 0);
     ::close(ends[0]);  // no reader: a write fails with EPIPE
     const Fd writer(ends[1]);
     const fs::path err_path = dir() / "err-pipe";
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-    const Fd err(::open(err_path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600));
+    const Fd err(::open(err_path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC,
+                        OWNER_READ_WRITE));
     // SIGPIPE blocked, as a driver's `main` blocks it (driver.h), so that
     // the write fails with EPIPE; the signal left pending is taken after.
     sigset_t before{};
@@ -335,7 +323,7 @@ TEST_F(CheckMode, AnOutputThatCannotBeWrittenIsExitTwo) {
     ASSERT_EQ(::pthread_sigmask(SIG_BLOCK, &pipe_signal, nullptr), 0);
     const std::vector<std::string_view> arguments{"--check"};
     EXPECT_EQ(run_check(arguments, TestProtocol(), &takes_drv_test,
-                        {.input = in.get(),
+                        {.input = source.get(),
                          .output = writer.get(),
                          .error = err.get()}),
               CHECK_NOT_RUN);
@@ -360,8 +348,7 @@ std::string pinned_file(const std::string& name) {
 }
 
 // What the start's compile gives on `text`, through compile_file.
-FileCompile start_compile(std::string_view text,
-                          conf::ProcessPredicate accepts,
+FileCompile start_compile(std::string_view text, conf::ProcessPredicate accepts,
                           const FrameProtocol& protocol) {
     Result<conf::ExpandedConfig> file =
         conf::load_expanded_config(text, accepts);
@@ -378,6 +365,7 @@ FileCompile start_compile(std::string_view text,
 ::testing::AssertionResult same_diagnostics(const conf::Report& start,
                                             const conf::CheckParse& check) {
     std::vector<const conf::Diagnostic*> all;
+    all.reserve(start.errors.size() + start.warnings.size());
     for (const conf::Diagnostic& error : start.errors) {
         all.push_back(&error);
     }
@@ -403,14 +391,30 @@ FileCompile start_compile(std::string_view text,
     return ::testing::AssertionSuccess();
 }
 
-TEST_F(CheckMode, StartAndCheckAgreeOnEveryFixture) {
-    struct Case {
-        std::string name;
-        std::string text;
-        conf::ProcessPredicate accepts;
-        bool unwritable;
-    };
-    std::vector<Case> cases;
+// The check and the start give the same diagnostics: one compile_file
+// (the review of 8a-4).
+TEST_F(CheckMode, TheCheckGivesWhatTheStartsCompileGives) {
+    const std::string text = expanded_text(one_device(ONE_POINT, NO_ZONE));
+    const Ran ran = run_text(text);
+    const conf::CheckParse parsed =
+        conf::parse_check_output(ran.out, ran.status, files_of(text));
+    ASSERT_TRUE(parsed.ok) << parsed.reason;
+    const FileCompile start =
+        start_compile(text, &takes_drv_test, TestProtocol());
+    EXPECT_FALSE(start.report.errors.empty());
+    EXPECT_TRUE(same_diagnostics(start.report, parsed));
+}
+
+struct AgreementCase {
+    std::string name;
+    std::string text;
+    conf::ProcessPredicate accepts;
+    bool unwritable;
+};
+
+// The pinned files, then the refusing fixtures and a valid one.
+std::vector<AgreementCase> agreement_cases() {
+    std::vector<AgreementCase> cases;
     for (const char* name :
          {"s3-valid-power-meter", "s5-valid-contract-examples",
           "s5-valid-fail-safe-defaults", "s5-valid-enums-from-file",
@@ -446,33 +450,63 @@ TEST_F(CheckMode, StartAndCheckAgreeOnEveryFixture) {
          &takes_drv_test, false});
     cases.push_back({"valid", expanded_text(one_device(level) + setpoint),
                      &takes_drv_test, false});
+    return cases;
+}
+
+// How the check on one case compared with the start's compile.
+struct Agreement {
+    bool refused = false;
+    // Empty when they agree.
+    std::string failure;
+};
+
+// The check on `one`, read from `source`, its lines written to `out_path`,
+// against the start's compile of the same file.
+Agreement check_agrees(const AgreementCase& one, int source,
+                       const fs::path& out_path) {
+    const TestProtocol protocol(one.unwritable);
+    const FileCompile start = start_compile(one.text, one.accepts, protocol);
+    Agreement agreement{.refused = !start.status.ok(), .failure = {}};
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd out(::open(out_path.c_str(),
+                        O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
+                        OWNER_READ_WRITE));
+    const std::vector<std::string_view> arguments{"--check"};
+    const int status =
+        run_check(arguments, protocol, one.accepts,
+                  {.input = source, .output = out.get(), .error = out.get()});
+    const int expected = agreement.refused ? CHECK_REFUSED : CHECK_ACCEPTED;
+    const std::string lines = read_whole(out_path);
+    if (status != expected) {
+        agreement.failure = "exit " + std::to_string(status) + ", not " +
+                            std::to_string(expected) + "\n" + lines;
+        return agreement;
+    }
+    const conf::CheckParse parsed =
+        conf::parse_check_output(lines, status, files_of_any(one.text));
+    if (!parsed.ok) {
+        agreement.failure = parsed.reason + "\n" + lines;
+        return agreement;
+    }
+    const ::testing::AssertionResult same =
+        same_diagnostics(start.report, parsed);
+    if (!same) {
+        agreement.failure = same.message();
+    }
+    return agreement;
+}
+
+TEST_F(CheckMode, StartAndCheckAgreeOnEveryFixture) {
+    const std::vector<AgreementCase> cases = agreement_cases();
     std::size_t refusals = 0;
-    for (const Case& one : cases) {
+    for (std::size_t index = 0; index < cases.size(); ++index) {
+        const AgreementCase& one = cases[index];
         ASSERT_FALSE(one.text.empty()) << one.name;
-        const TestProtocol protocol(one.unwritable);
-        const FileCompile start =
-            start_compile(one.text, one.accepts, protocol);
-        const Fd in = input(one.text);
-        const fs::path out_path = dir() / ("agree-" + std::to_string(refusals) +
-                                           "-" + std::to_string(cases.size()));
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-        const Fd out(::open(out_path.c_str(),
-                            O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600));
-        const std::vector<std::string_view> arguments{"--check"};
-        const int status = run_check(
-            arguments, protocol, one.accepts,
-            {.input = in.get(), .output = out.get(), .error = out.get()});
-        EXPECT_EQ(status == CHECK_ACCEPTED, start.status.ok()) << one.name;
-        if (!start.status.ok()) {
-            ++refusals;
-            EXPECT_EQ(status, CHECK_REFUSED) << one.name;
-        }
-        const std::string lines = read_whole(out_path);
-        const conf::CheckParse parsed =
-            conf::parse_check_output(lines, status, files_of_any(one.text));
-        ASSERT_TRUE(parsed.ok) << one.name << ": " << parsed.reason << "\n"
-                               << lines;
-        EXPECT_TRUE(same_diagnostics(start.report, parsed)) << one.name;
+        const Fd source = input(one.text);
+        const Agreement agreement = check_agrees(
+            one, source.get(), dir() / ("agree-" + std::to_string(index)));
+        EXPECT_EQ(agreement.failure, "") << one.name;
+        refusals += agreement.refused ? 1 : 0;
     }
     EXPECT_EQ(refusals, 4U);
 }
@@ -483,15 +517,25 @@ TEST_F(CheckMode, StartAndCheckAgreeOnEveryFixture) {
 // filter on the call's number, so that the test bites for root too, whom
 // RLIMIT_NPROC does not limit. The numbers are those of <sys/syscall.h>; a
 // call an architecture lacks (fork and vfork on arm64) is left out.
+// One instruction of a classic BPF program (linux/filter.h), built without
+// the kernel's macros, whose C casts the coding standard bans.
+sock_filter bpf(unsigned code, std::uint32_t operand, std::uint8_t if_true = 0,
+                std::uint8_t if_false = 0) {
+    return sock_filter{.code = static_cast<std::uint16_t>(code),
+                       .jt = if_true,
+                       .jf = if_false,
+                       .k = operand};
+}
+
 bool refuse_new_tasks() noexcept {
     constexpr std::uint32_t REFUSED = SECCOMP_RET_ERRNO | EPERM;
-    // NOLINTBEGIN(hicpp-signed-bitwise,cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays): the BPF macros of the kernel's interface
+    // NOLINTBEGIN(hicpp-signed-bitwise): the BPF opcode bits of the kernel's interface
     std::vector<sock_filter> program{
-        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr))};
+        bpf(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr))};
     const auto refuse = [&](long number) {
-        program.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
-                                   static_cast<std::uint32_t>(number), 0, 1));
-        program.push_back(BPF_STMT(BPF_RET | BPF_K, REFUSED));
+        program.push_back(bpf(BPF_JMP | BPF_JEQ | BPF_K,
+                              static_cast<std::uint32_t>(number), 0, 1));
+        program.push_back(bpf(BPF_RET | BPF_K, REFUSED));
     };
     refuse(SYS_clone);
 #if defined(SYS_clone3)
@@ -503,8 +547,8 @@ bool refuse_new_tasks() noexcept {
 #if defined(SYS_vfork)
     refuse(SYS_vfork);
 #endif
-    program.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
-    // NOLINTEND(hicpp-signed-bitwise,cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
+    program.push_back(bpf(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+    // NOLINTEND(hicpp-signed-bitwise)
     const sock_fprog filter{.len = static_cast<unsigned short>(program.size()),
                             .filter = program.data()};
     // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): prctl has no other form
@@ -533,22 +577,24 @@ int in_limited_child(const Body& body) {
     return WEXITSTATUS(status);
 }
 
-void* nothing(void* /*unused*/) { return nullptr; }
+void* nothing(void* /*unused*/) {
+    return nullptr;
+}
 
 // The guard bites: in such a child no thread can be started.
 TEST(CheckThreads, TheLimitedChildCannotStartAThread) {
     constexpr int STARTED = 3;
     constexpr int REFUSED = 4;
-    EXPECT_EQ(in_limited_child([] {
-                  pthread_t thread{};
-                  if (::pthread_create(&thread, nullptr, &nothing, nullptr) ==
-                      0) {
-                      ::pthread_join(thread, nullptr);
-                      return STARTED;
-                  }
-                  return REFUSED;
-              }),
-              REFUSED);
+    EXPECT_EQ(
+        in_limited_child([] {
+            pthread_t thread{};
+            if (::pthread_create(&thread, nullptr, &nothing, nullptr) == 0) {
+                ::pthread_join(thread, nullptr);
+                return STARTED;
+            }
+            return REFUSED;
+        }),
+        REFUSED);
 }
 
 // The check runs there, a valid file and a refused one alike: it starts no
@@ -558,12 +604,14 @@ TEST_F(CheckMode, TheCheckStartsNoThread) {
     const Fd refused = input(expanded_text(one_device(ONE_POINT, NO_ZONE)));
     const fs::path out_path = dir() / "nproc-out";
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-    const Fd out(::open(out_path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600));
-    const auto check = [&](int in) {
-        return [&out, in] {
+    const Fd out(::open(out_path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC,
+                        OWNER_READ_WRITE));
+    const auto check = [&](int source) {
+        return [&out, source] {
             const std::vector<std::string_view> arguments{"--check"};
-            return run_check(arguments, TestProtocol(), &takes_drv_test,
-                             {.input = in, .output = out.get(), .error = 2});
+            return run_check(
+                arguments, TestProtocol(), &takes_drv_test,
+                {.input = source, .output = out.get(), .error = 2});
         };
     };
     EXPECT_EQ(in_limited_child(check(valid.get())), CHECK_ACCEPTED);

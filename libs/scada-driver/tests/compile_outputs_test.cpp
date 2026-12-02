@@ -4,6 +4,7 @@
 #include "compile_fixture.h"
 #include "scada/common/status.h"
 #include "scada/conf/diagnostic.h"
+#include "scada/conf/expand.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
@@ -322,19 +323,20 @@ TEST(CompileOutputs, ARateOnAWriteOnlyTargetAndAnExponentAreRefused) {
 TEST(CompileOutputs, ATargetThatCannotTakeTheValueListIsRefused) {
     const TestProtocol unwritable(true);
     const Compiled setpoint = compile_yaml(
-        with_outputs("  - { name: o, area: a, safe_state: hold, kind: setpoint, "
-                     "target: d1.speed, no_feedback: true }\n"),
+        with_outputs(
+            "  - { name: o, area: a, safe_state: hold, kind: setpoint, "
+            "target: d1.speed, no_feedback: true }\n"),
         nullptr, conf::MAX_HEALTH_PATTERN_WORK, {}, unwritable);
     EXPECT_TRUE(refused_with(setpoint, "CF-641",
                              "cannot be written without an encoding"))
         << joined(setpoint.errors);
-    EXPECT_NE(joined(setpoint.errors).find(":"), std::string::npos);
+    EXPECT_NE(joined(setpoint.errors).find(':'), std::string::npos);
     const Compiled single = compile_yaml(
         with_outputs("  - { name: o, area: a, safe_state: hold, kind: single, "
                      "target: d1.run, no_feedback: true }\n"),
         nullptr, conf::MAX_HEALTH_PATTERN_WORK, {}, unwritable);
-    EXPECT_TRUE(refused_with(single, "CF-641",
-                             "cannot be written without an encoding"))
+    EXPECT_TRUE(
+        refused_with(single, "CF-641", "cannot be written without an encoding"))
         << joined(single.errors);
     const Compiled encoded = compile_yaml(
         with_outputs("  - { name: o, area: a, safe_state: hold, kind: double, "
@@ -343,9 +345,9 @@ TEST(CompileOutputs, ATargetThatCannotTakeTheValueListIsRefused) {
         nullptr, conf::MAX_HEALTH_PATTERN_WORK, {}, unwritable);
     EXPECT_TRUE(encoded.status.ok()) << joined(encoded.errors);
     // The same file with a protocol that writes the shape compiles.
-    const Compiled writable = compile_yaml(
-        with_outputs("  - { name: o, area: a, safe_state: hold, kind: setpoint, "
-                     "target: d1.speed, no_feedback: true }\n"));
+    const Compiled writable = compile_yaml(with_outputs(
+        "  - { name: o, area: a, safe_state: hold, kind: setpoint, "
+        "target: d1.speed, no_feedback: true }\n"));
     EXPECT_TRUE(writable.status.ok()) << joined(writable.errors);
 }
 

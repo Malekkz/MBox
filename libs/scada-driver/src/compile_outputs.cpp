@@ -14,6 +14,7 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/identity.h"
 #include "scada/driver/point_rules.h"
+#include "scada/driver/protocol.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/types.h"
 
@@ -436,7 +437,8 @@ private:
     bool shape_writable(conf::NodeId node, const CompiledOutput& output,
                         const CompiledPoint& point,
                         const FrameProtocol& protocol) {
-        if (!sends_value_list(output) || protocol.point_caps(point).writable_shape) {
+        if (!sends_value_list(output) ||
+            protocol.point_caps(point).writable_shape) {
             return true;
         }
         reader_->refuse(FRAMEWORK_REFUSAL_VALUE,

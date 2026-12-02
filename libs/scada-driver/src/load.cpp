@@ -144,7 +144,6 @@ Fd open_file(const confstore::Version& version, std::string_view process,
     return Fd(descriptor);
 }
 
-
 Loaded load(const confstore::Store& store, std::string_view process,
             std::string_view config_hash, const FrameProtocol& protocol,
             const ZoneSource& zones) {

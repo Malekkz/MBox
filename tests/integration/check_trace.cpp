@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <linux/openat2.h>
 #include <poll.h>
+#include <signal.h>  // NOLINT(modernize-deprecated-headers): raise and the signal numbers, with the POSIX calls of this file
 #include <sys/ptrace.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -15,21 +16,22 @@
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include <csignal>
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <ios>
 #include <optional>
 #include <set>
 #include <string>
 #include <string_view>
 #include <thread>
-#include <utility>
 #include <vector>
 
 namespace scada::test {
@@ -44,6 +46,12 @@ constexpr rlim_t OPEN_FILES = 16;
 constexpr int INPUT_FD = 3;
 constexpr std::size_t PATH_BYTES = 4096;
 constexpr std::size_t READ_CHUNK = 65536;
+// How much of a tracee's string is read at a time.
+constexpr std::size_t TRACEE_CHUNK = 256;
+// The stop of a system call, with PTRACE_O_TRACESYSGOOD (ptrace(2)).
+constexpr int SYSCALL_STOP = SIGTRAP | 0x80;
+// Where a ptrace event sits in a wait status (ptrace(2)).
+constexpr int EVENT_SHIFT = 16;
 // The exit status of a child whose set-up before exec failed.
 constexpr int SETUP_FAILED = 120;
 
@@ -55,16 +63,35 @@ constexpr int SETUP_FAILED = 120;
 const std::set<std::uint64_t>& allowed_calls() {
     static const std::set<std::uint64_t> CALLS = [] {
         std::set<std::uint64_t> calls{
-            SYS_read,          SYS_pread64,         SYS_write,
-            SYS_close,         SYS_fstat,           SYS_newfstatat,
-            SYS_mmap,          SYS_munmap,          SYS_mprotect,
-            SYS_brk,           SYS_mremap,          SYS_madvise,
-            SYS_openat,        SYS_fcntl,           SYS_rt_sigaction,
-            SYS_rt_sigprocmask, SYS_rt_sigreturn,   SYS_exit,
-            SYS_exit_group,    SYS_set_tid_address, SYS_set_robust_list,
-            SYS_prlimit64,     SYS_getrandom,       SYS_futex,
-            SYS_faccessat,     SYS_getpid,          SYS_gettid,
-            SYS_tgkill,        SYS_execve,
+            SYS_read,
+            SYS_pread64,
+            SYS_write,
+            SYS_close,
+            SYS_fstat,
+            SYS_newfstatat,
+            SYS_mmap,
+            SYS_munmap,
+            SYS_mprotect,
+            SYS_brk,
+            SYS_mremap,
+            SYS_madvise,
+            SYS_openat,
+            SYS_fcntl,
+            SYS_rt_sigaction,
+            SYS_rt_sigprocmask,
+            SYS_rt_sigreturn,
+            SYS_exit,
+            SYS_exit_group,
+            SYS_set_tid_address,
+            SYS_set_robust_list,
+            SYS_prlimit64,
+            SYS_getrandom,
+            SYS_futex,
+            SYS_faccessat,
+            SYS_getpid,
+            SYS_gettid,
+            SYS_tgkill,
+            SYS_execve,
         };
 #if defined(SYS_rseq)
         calls.insert(SYS_rseq);
@@ -105,16 +132,27 @@ bool forbidden_path(std::string_view path) {
     return path == "/dev";
 }
 
+// The tracee's address, or a ptrace argument, as the pointer the calls
+// take.
+void* as_pointer(std::uint64_t value) {
+    return std::bit_cast<void*>(static_cast<std::uintptr_t>(value));
+}
+
+// ptrace, the one variadic call of the tracer.
+long ptrace_call(__ptrace_request request, pid_t pid, void* address,
+                 void* data) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): ptrace has no other form
+    return ::ptrace(request, pid, address, data);
+}
+
 // A string of the tracee at `address`, up to PATH_BYTES.
 std::string tracee_string(pid_t pid, std::uint64_t address) {
     std::string text;
-    std::array<char, 256> chunk{};
+    std::array<char, TRACEE_CHUNK> chunk{};
     while (text.size() < PATH_BYTES) {
-        iovec local{.iov_base = chunk.data(), .iov_len = chunk.size()};
-        iovec remote{
-            // NOLINTNEXTLINE(performance-no-int-to-ptr): the tracee's address, read through process_vm_readv
-            .iov_base = reinterpret_cast<void*>(address + text.size()),
-            .iov_len = chunk.size()};
+        const iovec local{.iov_base = chunk.data(), .iov_len = chunk.size()};
+        const iovec remote{.iov_base = as_pointer(address + text.size()),
+                           .iov_len = chunk.size()};
         const ssize_t got = ::process_vm_readv(pid, &local, 1, &remote, 1, 0);
         if (got <= 0) {
             break;
@@ -142,15 +180,50 @@ bool writes(std::uint64_t flags) {
            (flags & tmpfile) == tmpfile;
 }
 
-// Why the call is a violation, or nothing.
-std::optional<std::string> violation(pid_t pid, pid_t traced,
-                                     const __ptrace_syscall_info& info,
-                                     bool after_exec) {
-    const std::uint64_t number = info.entry.nr;
-    const auto& args = info.entry.args;
+// The six arguments of a system call, as ptrace(2) gives them.
+constexpr std::size_t SYSCALL_ARG_COUNT = 6;
+using SyscallArgs = std::array<std::uint64_t, SYSCALL_ARG_COUNT>;
+
+// The path and the flags of an open, if the call is one; the flags are
+// absent if they cannot be read.
+struct OpenCall {
+    std::uint64_t path = 0;
+    std::optional<std::uint64_t> flags;
+};
+
+std::optional<OpenCall> open_call(pid_t task, std::uint64_t number,
+                                  const SyscallArgs& args) {
+    if (number == SYS_openat) {
+        return OpenCall{.path = args[1], .flags = args[2]};
+    }
+#if defined(SYS_open)
+    if (number == SYS_open) {
+        return OpenCall{.path = args[0], .flags = args[1]};
+    }
+#endif
+#if defined(SYS_openat2)
+    if (number == SYS_openat2) {
+        open_how how{};
+        const iovec local{.iov_base = &how, .iov_len = sizeof(how)};
+        const iovec remote{.iov_base = as_pointer(args[2]),
+                           .iov_len = sizeof(how)};
+        if (::process_vm_readv(task, &local, 1, &remote, 1, 0) !=
+            static_cast<ssize_t>(sizeof(how))) {
+            return OpenCall{.path = args[1], .flags = std::nullopt};
+        }
+        return OpenCall{.path = args[1], .flags = how.flags};
+    }
+#endif
+    return std::nullopt;
+}
+
+// Why the call `number` with `args` by `task` is a violation, or nothing.
+std::optional<std::string> violation(pid_t task, pid_t traced,
+                                     std::uint64_t number,
+                                     const SyscallArgs& args, bool after_exec) {
     const std::string call = "call " + std::to_string(number);
-    if (pid != traced) {
-        return call + " by another task " + std::to_string(pid);
+    if (task != traced) {
+        return call + " by another task " + std::to_string(task);
     }
     if (!allowed_calls().contains(number)) {
         return call + " is not allowed";
@@ -158,10 +231,9 @@ std::optional<std::string> violation(pid_t pid, pid_t traced,
     if (number == SYS_execve && after_exec) {
         return std::string("a second execve");
     }
-    if (number == SYS_write || number == SYS_writev) {
-        if (args[0] != 1 && args[0] != 2) {
-            return call + " writes descriptor " + std::to_string(args[0]);
-        }
+    if ((number == SYS_write || number == SYS_writev) && args[0] != 1 &&
+        args[0] != 2) {
+        return call + " writes descriptor " + std::to_string(args[0]);
     }
     if (number == SYS_tgkill && static_cast<pid_t>(args[0]) != traced) {
         return std::string("a signal to another process");
@@ -172,50 +244,28 @@ std::optional<std::string> violation(pid_t pid, pid_t traced,
             return "fcntl command " + std::to_string(command);
         }
     }
-    std::optional<std::uint64_t> path;
-    std::optional<std::uint64_t> flags;
-    if (number == SYS_openat) {
-        path = args[1];
-        flags = args[2];
+    const std::optional<OpenCall> open = open_call(task, number, args);
+    if (!open.has_value()) {
+        return std::nullopt;
     }
-#if defined(SYS_open)
-    if (number == SYS_open) {
-        path = args[0];
-        flags = args[1];
+    const std::string name = tracee_string(task, open->path);
+    if (!open->flags.has_value()) {
+        return "an open with flags that cannot be read: " + name;
     }
-#endif
-#if defined(SYS_openat2)
-    if (number == SYS_openat2) {
-        path = args[1];
-        open_how how{};
-        iovec local{.iov_base = &how, .iov_len = sizeof(how)};
-        iovec remote{
-            // NOLINTNEXTLINE(performance-no-int-to-ptr): the tracee's address, read through process_vm_readv
-            .iov_base = reinterpret_cast<void*>(args[2]),
-            .iov_len = sizeof(how)};
-        if (::process_vm_readv(pid, &local, 1, &remote, 1, 0) !=
-            static_cast<ssize_t>(sizeof(how))) {
-            return std::string("openat2 with flags that cannot be read");
-        }
-        flags = how.flags;
+    if (writes(*open->flags)) {
+        return "an open to write " + name;
     }
-#endif
-    if (path.has_value()) {
-        const std::string name = tracee_string(pid, *path);
-        if (flags.has_value() && writes(*flags)) {
-            return "an open to write " + name;
-        }
-        if (forbidden_path(name)) {
-            return "an open of " + name;
-        }
+    if (forbidden_path(name)) {
+        return "an open of " + name;
     }
     return std::nullopt;
 }
 
 // Reads both outputs of the child until they close.
 void drain(int out, int err, std::string& output, std::string& error) {
-    std::array<pollfd, 2> fds{pollfd{.fd = out, .events = POLLIN, .revents = 0},
-                              pollfd{.fd = err, .events = POLLIN, .revents = 0}};
+    std::array<pollfd, 2> fds{
+        pollfd{.fd = out, .events = POLLIN, .revents = 0},
+        pollfd{.fd = err, .events = POLLIN, .revents = 0}};
     std::array<char, READ_CHUNK> buffer{};
     int open_count = 2;
     while (open_count > 0) {
@@ -242,8 +292,9 @@ void drain(int out, int err, std::string& output, std::string& error) {
     }
 }
 
-[[noreturn]] void child(const std::vector<std::string>& arguments, int input,
-                        int out, int err) {
+// The child: `argv` (null-terminated, made before the fork) run under the
+// limits of 13.1, stopped for the tracer before its execve.
+[[noreturn]] void child(char* const* argv, int input, int out, int err) {
     // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): open has no other form
     const int null = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
     // NOLINTEND(cppcoreguidelines-pro-type-vararg)
@@ -262,23 +313,97 @@ void drain(int out, int err, std::string& output, std::string& error) {
         !limit(RLIMIT_NPROC, 1) || !limit(RLIMIT_CORE, 0)) {
         ::_exit(SETUP_FAILED);
     }
-    if (::ptrace(PTRACE_TRACEME, 0, nullptr, nullptr) != 0 ||
+    if (ptrace_call(PTRACE_TRACEME, 0, nullptr, nullptr) != 0 ||
         ::raise(SIGSTOP) != 0) {
         ::_exit(SETUP_FAILED);
     }
-    std::vector<char*> argv;
-    argv.reserve(arguments.size() + 1);
-    for (const std::string& argument : arguments) {
-        argv.push_back(const_cast<char*>(argument.c_str()));
-    }
-    argv.push_back(nullptr);
     std::array<char*, 1> environment{nullptr};
-    ::execve(argv.front(), argv.data(), environment.data());
+    ::execve(*argv, argv, environment.data());
     ::_exit(SETUP_FAILED);
 }
 
+// The tracer's state over one run.
+class Tracer {
+public:
+    Tracer(pid_t pid, TraceResult& result) : pid_(pid), result_(&result) {}
+
+    // Handles the stop of `stopped` with wait status `status`; the signal
+    // to deliver when it resumes.
+    int on_stop(pid_t stopped, int status) {
+        const int signal = WSTOPSIG(status);
+        const int event = status >> EVENT_SHIFT;
+        if (!started_ && stopped == pid_ && signal == SIGSTOP) {
+            started_ = true;
+            // NOLINTNEXTLINE(hicpp-signed-bitwise): the kernel's option bits
+            const long options = PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACEEXEC |
+                                 PTRACE_O_TRACECLONE | PTRACE_O_TRACEFORK |
+                                 PTRACE_O_TRACEVFORK | PTRACE_O_EXITKILL;
+            ptrace_call(PTRACE_SETOPTIONS, pid_, nullptr,
+                        as_pointer(static_cast<std::uint64_t>(options)));
+            return 0;
+        }
+        if (signal == SYSCALL_STOP) {
+            on_call(stopped);
+            return 0;
+        }
+        if (signal == SIGTRAP && event == PTRACE_EVENT_EXEC) {
+            if (exec_seen_) {
+                result_->violations.emplace_back("a second program");
+            }
+            exec_seen_ = true;
+            return 0;
+        }
+        if (signal == SIGTRAP && event != 0) {
+            // A clone, fork or vfork: a new task is itself a violation.
+            result_->violations.emplace_back("a new task");
+            return 0;
+        }
+        return signal == SIGTRAP || signal == SIGSTOP ? 0 : signal;
+    }
+
+    [[nodiscard]] bool exec_seen() const { return exec_seen_; }
+
+private:
+    void on_call(pid_t stopped) {
+        __ptrace_syscall_info info{};
+        const long size = ptrace_call(PTRACE_GET_SYSCALL_INFO, stopped,
+                                      as_pointer(sizeof(info)), &info);
+        if (size <= 0 || info.op != PTRACE_SYSCALL_INFO_ENTRY) {
+            return;
+        }
+        if (exec_seen_) {
+            ++result_->calls;
+        }
+        if (!exec_seen_ && stopped == pid_) {
+            return;
+        }
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access): the kernel's form; `op` says the entry part is the one filled
+        const auto& entry = info.entry;
+        SyscallArgs args{};
+        std::ranges::copy(entry.args, args.begin());
+        if (const std::optional<std::string> why =
+                violation(stopped, pid_, entry.nr, args, exec_seen_)) {
+            result_->violations.push_back(*why);
+        }
+    }
+
+    pid_t pid_;
+    TraceResult* result_;
+    bool started_ = false;
+    bool exec_seen_ = false;
+};
+
 TraceResult trace(const std::vector<std::string>& arguments, int input) {
     TraceResult result;
+    // The argument vector, made before the fork: the child only calls
+    // execve with it.
+    std::vector<std::string> copies(arguments);
+    std::vector<char*> argv;
+    argv.reserve(copies.size() + 1);
+    for (std::string& argument : copies) {
+        argv.push_back(argument.data());
+    }
+    argv.push_back(nullptr);
     std::array<int, 2> out{-1, -1};
     std::array<int, 2> err{-1, -1};
     if (::pipe2(out.data(), O_CLOEXEC) != 0 ||
@@ -292,78 +417,38 @@ TraceResult trace(const std::vector<std::string>& arguments, int input) {
         return result;
     }
     if (pid == 0) {
-        child(arguments, input, out[1], err[1]);
+        child(argv.data(), input, out[1], err[1]);
     }
     ::close(out[1]);
     ::close(err[1]);
     std::thread reader(drain, out[0], err[0], std::ref(result.output),
                        std::ref(result.error));
-    int status = 0;
-    bool started = false;
-    bool exec_seen = false;
+    Tracer tracer(pid, result);
     for (;;) {
+        int status = 0;
         const pid_t stopped = ::waitpid(-1, &status, __WALL);
+        if (stopped < 0 && errno == EINTR) {
+            continue;
+        }
         if (stopped < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
             result.failure = "waitpid failed";
             break;
         }
-        if (WIFEXITED(status) || WIFSIGNALED(status)) {
-            if (stopped == pid) {
-                result.ran = exec_seen;
-                result.exit_status =
-                    WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-                if (!exec_seen) {
-                    result.failure = "the program never ran";
-                }
-                break;
-            }
+        if (WIFSTOPPED(status)) {
+            const int deliver = tracer.on_stop(stopped, status);
+            ptrace_call(PTRACE_SYSCALL, stopped, nullptr,
+                        as_pointer(static_cast<std::uint64_t>(deliver)));
             continue;
         }
-        if (!WIFSTOPPED(status)) {
-            continue;
-        }
-        int deliver = 0;
-        const int signal = WSTOPSIG(status);
-        if (!started && stopped == pid && signal == SIGSTOP) {
-            started = true;
-            // NOLINTNEXTLINE(hicpp-signed-bitwise): the kernel's option bits
-            const long options = PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACEEXEC |
-                                 PTRACE_O_TRACECLONE | PTRACE_O_TRACEFORK |
-                                 PTRACE_O_TRACEVFORK | PTRACE_O_EXITKILL;
-            ::ptrace(PTRACE_SETOPTIONS, pid, nullptr,
-                     reinterpret_cast<void*>(options));
-        } else if (signal == (SIGTRAP | 0x80)) {
-            __ptrace_syscall_info info{};
-            const long size = ::ptrace(PTRACE_GET_SYSCALL_INFO, stopped,
-                                       reinterpret_cast<void*>(sizeof(info)),
-                                       &info);
-            if (size > 0 && info.op == PTRACE_SYSCALL_INFO_ENTRY) {
-                if (exec_seen) {
-                    ++result.calls;
-                }
-                if (exec_seen || stopped != pid) {
-                    if (const std::optional<std::string> why =
-                            violation(stopped, pid, info, exec_seen)) {
-                        result.violations.push_back(*why);
-                    }
-                }
+        // An exit or a death by a signal (no WCONTINUED is asked for).
+        if (stopped == pid) {
+            result.ran = tracer.exec_seen();
+            result.exit_status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+            if (!tracer.exec_seen()) {
+                result.failure = "the program never ran";
             }
-        } else if (signal == SIGTRAP && (status >> 16) == PTRACE_EVENT_EXEC) {
-            if (exec_seen) {
-                result.violations.emplace_back("a second program");
-            }
-            exec_seen = true;
-        } else if (signal == SIGTRAP && (status >> 16) != 0) {
-            // A clone, fork or vfork: a new task is itself a violation.
-            result.violations.emplace_back("a new task");
-        } else if (signal != SIGTRAP && signal != SIGSTOP) {
-            deliver = signal;
+            break;
         }
-        ::ptrace(PTRACE_SYSCALL, stopped, nullptr,
-                 reinterpret_cast<void*>(static_cast<long>(deliver)));
     }
     reader.join();
     ::close(out[0]);

@@ -9,6 +9,7 @@
 #include "scada/common/result.h"
 #include "scada/common/sha256.h"
 #include "scada/common/status.h"
+#include "scada/conf/diagnostic.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/conf/names.h"
 #include "scada/confstore/layout.h"

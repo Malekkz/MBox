@@ -533,11 +533,11 @@ TEST_F(StoreStart, ARefusedWriteOf91FailsTheStart) {
     EXPECT_EQ(count_of(sim().out(), "request "), 0U);
 }
 
-// The review of PR 254, item 5, and its delta, item 1: check_writable_outputs
-// on the store path. A setpoint on a whole register, which the compile
-// takes, with a protocol that reports no raw shape writable
-// (--unwritable-shapes): only that check refuses it. `config_state` 2 with
-// the version's `config_id`, nothing sent, never an exit.
+// The review of PR 254, item 5, and its delta, item 1, with 8a-4's Q3: a
+// setpoint on a whole register with a protocol that reports no raw shape
+// writable (--unwritable-shapes) is refused by the shared compile, CF-641 at
+// its target, as the check mode refuses it. `config_state` 2 with the
+// version's `config_id`, nothing sent, never an exit.
 TEST_F(StoreStart, AnOutputItsProtocolCannotWriteIsRefused) {
     constexpr std::string_view POINTS =
         "          - { name: p, address: { table: holding, register: 1, "
@@ -556,7 +556,8 @@ TEST_F(StoreStart, AnOutputItsProtocolCannotWriteIsRefused) {
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-config-refused")"));
     // The record is read as it comes: wait for each part of it.
     EXPECT_TRUE(logs(driver(), R"(CASE="compile_refused")"));
-    EXPECT_TRUE(logs(driver(), "output out1: its target cannot be written"));
+    EXPECT_TRUE(logs(driver(), "error CF-641: the target cannot be written "
+                               "without an encoding"));
     observe();
     EXPECT_TRUE(eventually(
         handle("sys.proc.drv-test.config_state"),

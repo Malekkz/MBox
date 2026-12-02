@@ -1275,7 +1275,9 @@ TEST(ExpandedLoader, RefusesTheFileOfAnotherProcess) {
 // A reader that does not know the process in advance takes the file of any
 // process its predicate accepts, and refuses the others as a file of another
 // process is refused (the check mode, the review of 8a-4, Q2).
-bool takes_io(std::string_view process) noexcept { return process == "io"; }
+bool takes_io(std::string_view process) noexcept {
+    return process == "io";
+}
 bool takes_modbus(std::string_view process) noexcept {
     return process.starts_with("drv-modbus");
 }
@@ -1289,15 +1291,13 @@ TEST(ExpandedLoader, APredicateChoosesTheProcessesTaken) {
                                 load_expanded_config(text, "io").value()),
               "");
     ExpandedLoadError error;
-    EXPECT_EQ(load_expanded_config(text, &takes_modbus, {}, &error)
-                  .status()
-                  .code(),
-              StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(
+        load_expanded_config(text, &takes_modbus, {}, &error).status().code(),
+        StatusCode::DATA_CORRUPT);
     EXPECT_NE(error.reason.find("io"), std::string::npos) << error.reason;
-    EXPECT_EQ(load_expanded_config(text, ProcessPredicate{nullptr})
-                  .status()
-                  .code(),
-              StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(
+        load_expanded_config(text, ProcessPredicate{nullptr}).status().code(),
+        StatusCode::INVALID_ARGUMENT);
 }
 
 // --- The read path (read_expanded_file) -------------------------------------
@@ -1336,7 +1336,20 @@ TEST(ExpandedReadPath, AFileOfExactlyItsLimitIsRead) {
     // Its refusals are the loader's.
     EXPECT_EQ(read_expanded_file(file.get(), "drv-modbus").status().code(),
               StatusCode::DATA_CORRUPT);
-    // The predicate form reads the same way, with the same bound.
+}
+
+// The predicate form reads the same way, with the same bound.
+TEST(ExpandedReadPath, ThePredicateFormHasTheSameLimit) {
+    std::optional<test::TempDirectory> temp =
+        test::TempDirectory::create("scada-conf-read-");
+    if (!temp.has_value()) {
+        GTEST_FAIL() << "no temporary directory";
+    }
+    const std::string text = small_file();
+    const Fd file = file_with(temp.value().path(), "io.json", text);
+    ASSERT_TRUE(file.valid());
+    ExpandedFileLimits limits;
+    limits.bytes = text.size() - 1;
     EXPECT_EQ(read_expanded_file(file.get(), &takes_io, limits).status().code(),
               StatusCode::OUT_OF_RANGE);
     ++limits.bytes;

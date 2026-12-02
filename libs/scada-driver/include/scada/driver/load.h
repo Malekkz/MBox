@@ -123,9 +123,9 @@ struct FileCompile {
 // `config`; INVALID_ARGUMENT for a refusal, with at least one error in
 // `report` unless the compile failed some other way; RESOURCE_EXHAUSTED for
 // memory. Never throws.
-[[nodiscard]] FileCompile compile_file(std::unique_ptr<conf::ExpandedConfig> file,
-                                       const FrameProtocol& protocol,
-                                       const ZoneSource& zones) noexcept;
+[[nodiscard]] FileCompile compile_file(
+    std::unique_ptr<conf::ExpandedConfig> file, const FrameProtocol& protocol,
+    const ZoneSource& zones) noexcept;
 
 // Loads the configuration of `process` for the generation whose header
 // carries `config_hash`: the version of that generation (13.5, through
