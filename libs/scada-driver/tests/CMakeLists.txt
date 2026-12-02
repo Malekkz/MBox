@@ -97,6 +97,12 @@ if(NOT SCADA_SANITIZER STREQUAL "")
   target_compile_definitions(scada-driver-health-differential-test PRIVATE
     SCADA_TEST_SANITIZER)
 endif()
+# The check mode under RLIMIT_NPROC 1 runs in a forked child only where no
+# sanitizer's runtime starts threads of its own (D-203, D-210).
+if(NOT SCADA_SANITIZER STREQUAL "")
+  target_compile_definitions(scada-driver-unit-test PRIVATE
+    SCADA_TEST_SANITIZER)
+endif()
 # The compile at the edges of the contract and past them: trees of 65,536
 # entries (the review of PR 248). About 70 s under the thread sanitizer and
 # load, so a program of its own, a CTest test for the companions' trees and

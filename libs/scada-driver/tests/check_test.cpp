@@ -16,13 +16,22 @@
 
 #include <gtest/gtest.h>
 
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <pthread.h>
 #include <fcntl.h>
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): sigtimedwait is POSIX, declared here
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <array>
+#include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <ios>
@@ -44,6 +53,9 @@ using test::TestProtocol;
 
 constexpr std::string_view ID = std::string_view(
     "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc");
+
+// A child that could not set its limits.
+constexpr int CHILD_SETUP_FAILED = 99;
 
 constexpr std::string_view ONE_POINT =
     "          - { name: p, address: { table: holding, register: 1, type: "
@@ -306,6 +318,101 @@ TEST_F(CheckMode, AnOutputThatCannotBeWrittenIsExitTwo) {
     EXPECT_EQ(::sigtimedwait(&pipe_signal, nullptr, &now), SIGPIPE);
     ASSERT_EQ(::pthread_sigmask(SIG_SETMASK, &before, nullptr), 0);
 }
+
+#if !defined(SCADA_TEST_SANITIZER)
+
+// Refuses every way to start a thread or a process with EPERM: a seccomp
+// filter on the call's number, so that the test bites for root too, whom
+// RLIMIT_NPROC does not limit. The numbers are those of <sys/syscall.h>; a
+// call an architecture lacks (fork and vfork on arm64) is left out.
+bool refuse_new_tasks() noexcept {
+    constexpr std::uint32_t REFUSED = SECCOMP_RET_ERRNO | EPERM;
+    // NOLINTBEGIN(hicpp-signed-bitwise,cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays): the BPF macros of the kernel's interface
+    std::vector<sock_filter> program{
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr))};
+    const auto refuse = [&](long number) {
+        program.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
+                                   static_cast<std::uint32_t>(number), 0, 1));
+        program.push_back(BPF_STMT(BPF_RET | BPF_K, REFUSED));
+    };
+    refuse(SYS_clone);
+#if defined(SYS_clone3)
+    refuse(SYS_clone3);
+#endif
+#if defined(SYS_fork)
+    refuse(SYS_fork);
+#endif
+#if defined(SYS_vfork)
+    refuse(SYS_vfork);
+#endif
+    program.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+    // NOLINTEND(hicpp-signed-bitwise,cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
+    const sock_fprog filter{.len = static_cast<unsigned short>(program.size()),
+                            .filter = program.data()};
+    // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): prctl has no other form
+    return ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 &&
+           ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter) == 0;
+    // NOLINTEND(cppcoreguidelines-pro-type-vararg)
+}
+
+// The exit status of `body`, run in a child under RLIMIT_NPROC 1 (13.1) and
+// the filter above; -1 if the child did not exit.
+template <class Body>
+int in_limited_child(const Body& body) {
+    const pid_t child = ::fork();
+    if (child == 0) {
+        const rlimit one{.rlim_cur = 1, .rlim_max = 1};
+        if (::setrlimit(RLIMIT_NPROC, &one) != 0 || !refuse_new_tasks()) {
+            ::_exit(CHILD_SETUP_FAILED);
+        }
+        ::_exit(body());
+    }
+    int status = 0;
+    if (child < 0 || ::waitpid(child, &status, 0) != child ||
+        !WIFEXITED(status)) {
+        return -1;
+    }
+    return WEXITSTATUS(status);
+}
+
+void* nothing(void* /*unused*/) { return nullptr; }
+
+// The guard bites: in such a child no thread can be started.
+TEST(CheckThreads, TheLimitedChildCannotStartAThread) {
+    constexpr int STARTED = 3;
+    constexpr int REFUSED = 4;
+    EXPECT_EQ(in_limited_child([] {
+                  pthread_t thread{};
+                  if (::pthread_create(&thread, nullptr, &nothing, nullptr) ==
+                      0) {
+                      ::pthread_join(thread, nullptr);
+                      return STARTED;
+                  }
+                  return REFUSED;
+              }),
+              REFUSED);
+}
+
+// The check runs there, a valid file and a refused one alike: it starts no
+// thread (13.1: RLIMIT_NPROC 1 counts threads; the review of 8a-4).
+TEST_F(CheckMode, TheCheckStartsNoThread) {
+    const Fd valid = input(expanded_text(one_device(ONE_POINT)));
+    const Fd refused = input(expanded_text(one_device(ONE_POINT, NO_ZONE)));
+    const fs::path out_path = dir() / "nproc-out";
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd out(::open(out_path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600));
+    const auto check = [&](int in) {
+        return [&out, in] {
+            const std::vector<std::string_view> arguments{"--check"};
+            return run_check(arguments, TestProtocol(), &takes_drv_test,
+                             {.input = in, .output = out.get(), .error = 2});
+        };
+    };
+    EXPECT_EQ(in_limited_child(check(valid.get())), CHECK_ACCEPTED);
+    EXPECT_EQ(in_limited_child(check(refused.get())), CHECK_REFUSED);
+}
+
+#endif  // !SCADA_TEST_SANITIZER
 
 TEST(CheckArguments, OnlyAFirstCheckAsksForTheCheckMode) {
     const std::vector<std::string_view> check{"--check"};
