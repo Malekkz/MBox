@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -38,9 +39,11 @@ inline std::map<std::string, std::string> tree_at(const fs::path& root) {
     for (const fs::directory_entry& entry :
          fs::recursive_directory_iterator(root)) {
         if (entry.is_regular_file()) {
+            // One sized read: the release build refuses
+            // std::istreambuf_iterator under -Werror=null-dereference.
+            std::string text(static_cast<std::size_t>(entry.file_size()), '\0');
             std::ifstream file(entry.path(), std::ios::binary);
-            std::string text((std::istreambuf_iterator<char>(file)),
-                             std::istreambuf_iterator<char>());
+            file.read(text.data(), static_cast<std::streamsize>(text.size()));
             files.emplace(fs::relative(entry.path(), root).string(),
                           std::move(text));
         }
