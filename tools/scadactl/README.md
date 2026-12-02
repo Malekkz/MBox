@@ -93,7 +93,7 @@ directory, a tree over its limits) refuses the whole tree with nothing
 copied. `scadactl config validate` validates `staging/` in the validation
 child and runs each protocol's check on the result, writing nothing in the
 store. Both are `libscada-confctl`'s (configuration schemas 13, decision
-D-207); `scadactl --help` gives the longest each can hold the store's locks,
+D-208); `scadactl --help` gives the longest each can hold the store's locks,
 computed from the limits of the build. `config commit` comes with the second
 part of slice 102d.
 
@@ -102,7 +102,7 @@ part of slice 102d.
 For the tag database commands: a member of the group `scada`, or root.
 Anyone else gets `no permission to read the tag database`.
 
-For the config commands: root only, never set-user-id (check C-1 of D-207);
+For the config commands: root only, never set-user-id (check C-1 of D-208);
 anyone else gets exit 2 before anything is opened. Nothing is taken from the
 environment, so under sudo the author of a change is root.
 

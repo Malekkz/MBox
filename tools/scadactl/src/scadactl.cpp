@@ -167,7 +167,7 @@ int run(std::span<const std::string_view> args, std::ostream& out,
     if (parsed->command == Command::CONFIG_STAGE ||
         parsed->command == Command::CONFIG_VALIDATE) {
         // libscada-confctl refuses a caller that is not root before it
-        // opens anything (C-1, D-207).
+        // opens anything (C-1, D-208).
         return confctl::run_config_on_unit(
             confctl::ConfigRequest{
                 .command = parsed->command == Command::CONFIG_STAGE

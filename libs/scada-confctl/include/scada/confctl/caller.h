@@ -4,7 +4,7 @@
 // Who may change the configuration (configuration schemas 13; owner decision
 // 1 on #102): root only, and nothing taken from the environment. Check C-1
 // of the review of 102d: it comes first, before any path is opened or the
-// store touched. Decision D-207.
+// store touched. Decision D-208.
 
 #include "scada/common/status.h"
 

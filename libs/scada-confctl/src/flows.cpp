@@ -45,7 +45,7 @@ constexpr mode_t PRIVATE_DIRECTORY_MODE = 0700;
 constexpr mode_t PRIVATE_FILE_MODE = 0600;
 
 // The status of a failed call: a full disk refuses the work ("no audit, no
-// action"), and a file system without RENAME_EXCHANGE is named (D-207).
+// action"), and a file system without RENAME_EXCHANGE is named (D-208).
 Status failed(int error, StaticString what) {
     switch (error) {
         case ENOSPC:

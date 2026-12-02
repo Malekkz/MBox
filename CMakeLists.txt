@@ -44,7 +44,7 @@ endif()
 
 # Decision D-190: the data plane's daemon never links the validator.
 scada_forbid_link(TARGET scada-tagd FORBIDDEN libscada-conf)
-# Decision D-207: the commands' library and the store's writer stay out of
+# Decision D-208: the commands' library and the store's writer stay out of
 # the data plane and the drivers.
 scada_forbid_link(TARGET scada-tagd
   FORBIDDEN libscada-confctl libscada-confcommit)

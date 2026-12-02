@@ -134,7 +134,7 @@ foreach(entry IN LISTS top_level)
   endif()
 endforeach()
 
-# Nothing is set-user-id (decision D-207, C-1): the config commands run as
+# Nothing is set-user-id (decision D-208, C-1): the config commands run as
 # root and refuse a set-user-id start, and no other program needs it. `find`
 # and `-perm` are POSIX.
 execute_process(

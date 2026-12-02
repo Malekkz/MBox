@@ -1,7 +1,7 @@
 # libscada-confctl
 
 The work of `scadactl config ...` (configuration schemas contract 13, 13.1,
-13.2; decision D-207): staging an operator's tree and validating it with
+13.2; decision D-208): staging an operator's tree and validating it with
 stage 7. The commit comes with the second part of slice 102d. Phase 2's
 form: root only, the work done in the command itself, no service (owner
 decision 1 on #102).

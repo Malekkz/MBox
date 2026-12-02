@@ -3,7 +3,7 @@
 
 // The work of `scadactl config stage` and `scadactl config validate`
 // (configuration schemas 13.1, 13.2), with the store lock held. The commands
-// (commands.h) take the lock and run recovery first. Decision D-207.
+// (commands.h) take the lock and run recovery first. Decision D-208.
 
 #include "scada/common/result.h"
 #include "scada/conf/diagnostic.h"

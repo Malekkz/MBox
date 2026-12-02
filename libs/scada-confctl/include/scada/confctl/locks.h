@@ -1,7 +1,7 @@
 #ifndef SCADA_CONFCTL_LOCKS_H
 #define SCADA_CONFCTL_LOCKS_H
 
-// The order of the two locks (D-207): the store lock (13.2), then the host
+// The order of the two locks (D-208): the store lock (13.2), then the host
 // lock of the children (13.1), always. A command takes the host lock only
 // through this function, which needs the store lock held, so the order
 // cannot be reversed by mistake; an offline validation, which has no store,

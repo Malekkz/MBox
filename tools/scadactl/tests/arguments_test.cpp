@@ -147,7 +147,7 @@ TEST(Arguments, DetailDoesNotEchoControlCharacters) {
     EXPECT_NE(detail.find("\\x1b"), std::string::npos);
 }
 
-// The config commands (D-207): their operands, --json, and none of the tag
+// The config commands (D-208): their operands, --json, and none of the tag
 // database's options.
 TEST(Arguments, ConfigCommands) {
     const Arguments stage = parse_ok({"config", "stage", "/home/op/tree"});

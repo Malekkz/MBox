@@ -1,5 +1,5 @@
 # The work of `scadactl config ...` (configuration schemas 13; decision
-# D-207): staging, validation with stage 7, and later the commit. Linked by
+# D-208): staging, validation with stage 7, and later the commit. Linked by
 # scadactl, and by scada-conf for 102e's automatic commits; never by a
 # driver or scada-tagd (the link checks in the top-level CMakeLists.txt).
 scada_add_library(scada-confctl

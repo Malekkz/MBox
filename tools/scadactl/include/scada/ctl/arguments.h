@@ -24,7 +24,7 @@ enum class Command : std::uint8_t {
     TAG_GET,
     TAG_WATCH,
     // `config stage <dir>` and `config validate` (configuration schemas
-    // 13; libscada-confctl, D-207): root only.
+    // 13; libscada-confctl, D-208): root only.
     CONFIG_STAGE,
     CONFIG_VALIDATE,
 };

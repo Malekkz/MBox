@@ -3,7 +3,7 @@
 
 // Where the config commands find the store, the install tree and the users,
 // and how long they wait. On the unit every field comes from `unit_context`;
-// a test gives its own. Decision D-207.
+// a test gives its own. Decision D-208.
 
 #include "scada/conf/check_run.h"
 #include "scada/conf/tag_set.h"

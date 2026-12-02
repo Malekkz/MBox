@@ -259,7 +259,7 @@ bool parse_tag_command(std::span<const std::string_view> rest,
     return false;
 }
 
-// The words after `config` (configuration schemas 13; D-207).
+// The words after `config` (configuration schemas 13; D-208).
 bool parse_config_command(std::span<const std::string_view> rest,
                           Arguments& result, std::string& detail) {
     if (rest.empty()) {

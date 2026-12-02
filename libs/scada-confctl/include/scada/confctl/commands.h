@@ -4,7 +4,7 @@
 // `scadactl config ...` (configuration schemas 13; reference 11.5): the entry
 // of every config command. Each one first refuses a caller that is not root
 // (C-1), then takes the store lock, runs the store part of recovery
-// (`confcommit::recover`), and does its work. Decision D-207.
+// (`confcommit::recover`), and does its work. Decision D-208.
 
 #include "scada/confctl/context.h"
 

@@ -6,7 +6,7 @@
 // context of libscada-tag (tag database contract, section 11.4): `status`,
 // `tag list`, `tag get` and `tag watch`; these never write. The config
 // commands (`config stage`, `config validate`; configuration schemas 13,
-// D-207) are libscada-confctl's: root only, refused for anyone else before
+// D-208) are libscada-confctl's: root only, refused for anyone else before
 // anything is opened, and they write only the configuration store.
 
 #include <iosfwd>

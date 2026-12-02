@@ -1,5 +1,5 @@
 // `scadactl config stage` (configuration schemas 13.2, 0.15; decision
-// D-207): the operator's tree copied into `staging/` whole, with its modes,
+// D-208): the operator's tree copied into `staging/` whole, with its modes,
 // refused whole for any entry stage 1 refuses, and never lost to a power
 // cut.
 

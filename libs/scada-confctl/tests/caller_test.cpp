@@ -1,4 +1,4 @@
-// C-1 of the review of 102d (decision D-207): only root, never set-user-id,
+// C-1 of the review of 102d (decision D-208): only root, never set-user-id,
 // runs a config command.
 
 #include "scada/confctl/caller.h"

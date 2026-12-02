@@ -4672,7 +4672,7 @@ Consequences:
   - All seven cases pass with work directories of 37, 81, 122, 145 and 179 bytes.
   - `missing` and `wrong` still fail when the download is made to succeed, and with a pattern that does not match.
 
-## D-207: The config commands: libscada-confctl, staging, validation with stage 7
+## D-208: The config commands: libscada-confctl, staging, validation with stage 7
 Date: 2026-12-02
 Phase / issue: 2, #102 (P2-05, slice 102d, first part d1); configuration schemas 0.15
 Status: proposed. The committee's answers and the lead's rulings on the plan are recorded on #102 (2026-12-02). **Contract 0.15 waits on the product owner; d1 is not merged before that approval.**

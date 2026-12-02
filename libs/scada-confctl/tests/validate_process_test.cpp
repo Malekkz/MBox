@@ -1,5 +1,5 @@
 // `scadactl config validate` with real children (configuration schemas 13.1;
-// decision D-207): the staged tree validated by `scada-conf
+// decision D-208): the staged tree validated by `scada-conf
 // --validate-child` and checked by the test checker as each protocol's
 // driver, nothing written in the store. As root the children run as nobody;
 // otherwise as the caller (13.1, "A test build"). Not in a sanitizer build.

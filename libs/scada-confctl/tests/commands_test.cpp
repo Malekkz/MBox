@@ -1,4 +1,4 @@
-// The entry of the config commands (decision D-207): C-1 before anything is
+// The entry of the config commands (decision D-208): C-1 before anything is
 // opened, the lock times the help text gives, and the one assignment of
 // `allow_test_build` (D-203).
 
