@@ -13,6 +13,7 @@
 #include "scada/common/fd.h"
 #include "scada/common/status.h"
 
+#include <errno.h>  // NOLINT(modernize-deprecated-headers): EDQUOT is POSIX, declared here and not by <cerrno>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdlib.h>  // NOLINT(modernize-deprecated-headers): posix_openpt, grantpt, unlockpt and ptsname_r are POSIX, declared here
@@ -143,6 +144,20 @@ TEST(CommitDecision, TheNotInstalledAreThoseNotShipped) {
                                         "control", "hist"}));
     EXPECT_EQ(not_installed_of(std::vector<std::string>{"tagd", "io"}),
               std::vector<std::string>{});
+}
+
+// A full disk or quota refuses as RESOURCE_EXHAUSTED, EDQUOT as much as
+// ENOSPC (the review of PR 262); another failure is IO_ERROR.
+TEST(CommitDecision, AFullDiskIsResourceExhausted) {
+    // NOLINTNEXTLINE(misc-include-cleaner): POSIX declares EDQUOT in <errno.h>, included above
+    constexpr int QUOTA = EDQUOT;
+    for (const int error : {ENOSPC, QUOTA, ENOMEM, EMFILE, ENFILE}) {
+        EXPECT_EQ(code_of_error(error), StatusCode::RESOURCE_EXHAUSTED)
+            << error;
+    }
+    for (const int error : {EIO, EACCES, EROFS, 0}) {
+        EXPECT_EQ(code_of_error(error), StatusCode::IO_ERROR) << error;
+    }
 }
 
 TEST(CommitDecision, ABlankCommentIsNone) {

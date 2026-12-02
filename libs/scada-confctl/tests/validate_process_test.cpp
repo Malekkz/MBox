@@ -620,5 +620,64 @@ TEST_F(CommitProcess, TheQuestionNamesTheRemovedOutputs) {
     EXPECT_EQ(question.find("ps1.e"), std::string::npos) << question;
 }
 
+// Without --json the same: exit 3 and the plain text (the review of PR
+// 262).
+TEST_F(CommitProcess, AnUnobservedApplyIsExitThreeInText) {
+    reports().fail_processes(
+        Status(StatusCode::IO_ERROR, "the tag database cannot be read"));
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    EXPECT_EQ(active().number, 1U);
+    EXPECT_NE(said().find("version 1 is committed and active, but its apply "
+                          "could not be observed: the tag database cannot be "
+                          "read; the next config command observes it"),
+              std::string::npos)
+        << said();
+}
+
+// S1 of the review of PR 262: an active expanded file that cannot be read
+// refuses the commit before the question, so that a read error can never
+// read as "It removes no output".
+TEST_F(CommitProcess, AnUnreadableActiveExpandedFileAsksNothing) {
+    const conf::Files files = tree_checked_as("accept", "accept");
+    ASSERT_EQ(stage_and_commit(files, true, "ana"), EXIT_INCOMPLETE) << said();
+    const fs::path expanded =
+        store() / "versions" / "1" / "expanded" / "io.json";
+    fs::permissions(expanded, fs::perms::owner_write, fs::perm_options::add);
+    std::ofstream(expanded, std::ios::binary | std::ios::trunc)
+        << R"({"format":"scada-expanded","format_version":"1")";
+    conf::Files changed = files;
+    changed.at("system.yaml") += "# second\n";
+    prompter().set_interactive(true);
+    prompter().answer("y");
+    ASSERT_EQ(stage_and_commit(changed, false, "ana: second"), EXIT_FAILED)
+        << said();
+    EXPECT_TRUE(prompter().questions().empty());
+    EXPECT_NE(said().find("an expanded file of a version cannot be read back"),
+              std::string::npos)
+        << said();
+    EXPECT_EQ(said().find("It removes no output"), std::string::npos) << said();
+    EXPECT_EQ(versions(), std::vector<std::string>{"1"});
+}
+
+// A tree with no expanded file has no output and no writer: the question
+// does not print a generation_change_limit of 0 s (the review of PR 262).
+TEST_F(CommitProcess, NoExpandedFileMeansNoLimitLine) {
+    prompter().set_interactive(true);
+    prompter().answer("n");
+    ASSERT_EQ(stage_and_commit(
+                  conf::Files{{"system.yaml", std::string(conf::SYSTEM)}},
+                  false, "ana"),
+              EXIT_REFUSED)
+        << said();
+    ASSERT_EQ(prompter().questions().size(), 1U) << said();
+    const std::string& question = prompter().questions().front();
+    EXPECT_NE(question.find("a restart"), std::string::npos) << question;
+    EXPECT_EQ(question.find("generation_change_limit"), std::string::npos)
+        << question;
+}
+
 }  // namespace
 }  // namespace scada::confctl

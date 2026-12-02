@@ -78,19 +78,9 @@ constexpr mode_t PRIVATE_DIRECTORY_MODE = 0700;
 constexpr mode_t PRIVATE_FILE_MODE = 0600;
 constexpr std::int64_t NS_PER_MS = 1'000'000;
 
-// The status of a failed call: a full disk refuses the commit ("no audit,
-// no action").
+// The status of a failed call.
 Status failed(int error, StaticString what) {
-    switch (error) {
-        case ENOSPC:
-        case ENOMEM:
-        case EMFILE:
-        case ENFILE:
-        case EDQUOT:  // NOLINT(misc-include-cleaner): POSIX declares it in <errno.h>, included above
-            return {StatusCode::RESOURCE_EXHAUSTED, what};
-        default:
-            return {StatusCode::IO_ERROR, what};
-    }
+    return {code_of_error(error), what};
 }
 
 // `versions/<n>.tmp`, removed on every way out until the commit took it.
@@ -308,6 +298,19 @@ Status every_check_has_a_build(
         }
     }
     return {};
+}
+
+StatusCode code_of_error(int error) noexcept {
+    switch (error) {
+        case ENOSPC:
+        case ENOMEM:
+        case EMFILE:
+        case ENFILE:
+        case EDQUOT:  // NOLINT(misc-include-cleaner): POSIX declares it in <errno.h>, included above
+            return StatusCode::RESOURCE_EXHAUSTED;
+        default:
+            return StatusCode::IO_ERROR;
+    }
 }
 
 bool is_blank_comment(std::string_view comment) noexcept {

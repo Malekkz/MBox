@@ -39,6 +39,13 @@ inline constexpr std::array<std::string_view, 6> NOT_SHIPPED = {
     const std::optional<std::string>& generation_hash,
     std::string_view config_hash) noexcept;
 
+// The code of a commit's failed call with `errno` `error`: a full disk or
+// quota (ENOSPC, EDQUOT) and running out of memory or descriptors
+// (ENOMEM, EMFILE, ENFILE) are RESOURCE_EXHAUSTED, so that a full disk
+// refuses the commit as such ("no audit, no action"); anything else is
+// IO_ERROR.
+[[nodiscard]] StatusCode code_of_error(int error) noexcept;
+
 // Whether `comment` gives no comment: empty, or only spaces and tabs (the
 // review of PR 262). Such a comment refuses the commit.
 [[nodiscard]] bool is_blank_comment(std::string_view comment) noexcept;

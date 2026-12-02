@@ -4947,6 +4947,10 @@ Revision (d2c, the committee's review of PR 262, 2026-12-02):
   - `CommitProcess.AnApplyThatCannotBeObservedStillCommits`, `AStopAfterTheAnswerCommitsNothing`, `TheRestartLimitIsTheTrees` (applied at 3 s is applied under the default 5 s and late under a tree's 2 s, both restarts), `TheQuestionNamesTheRemovedOutputs`.
 - Mutants, each caught: the stop check between the answer and the commit, the restart limit taken from the tree, the removed-outputs comparison, exit 3 for a commit that stands.
 - For 102e: the `incomplete` text ("it takes effect when scada-tagd next starts") changes once 102e and 102g apply a version at run time.
+- After the delta review of PR 262 (tests only, plus `code_of_error` made public in `commit.h` to test it):
+  - `CommitProcess.AnUnreadableActiveExpandedFileAsksNothing` (S1): a corrupt active expanded file is exit 1, no question, nothing committed, never "It removes no output". The probe, a swallowed load error, makes it fail;
+  - `CommitProcess.AnUnobservedApplyIsExitThreeInText`, `NoExpandedFileMeansNoLimitLine`;
+  - `CommitDecision.AFullDiskIsResourceExhausted` (EDQUOT with ENOSPC).
 
 ## D-211: The check mode of a driver executable
 Date: 2026-12-02
