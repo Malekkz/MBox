@@ -844,7 +844,6 @@ std::string dump(const CompiledConfig& config) {
     for (const std::string& source : config.sources) {
         out << " source " << source;
     }
-    out << " partial " << config.partial;
     return out.str();
 }
 
@@ -920,7 +919,7 @@ TEST(CompileKeys, AnOwnedFileGivesTheSameCompile) {
     ASSERT_TRUE(status.ok()) << status.message();
     // The same, with the sources given.
     std::string want = dump(kept.config);
-    want.insert(want.find(" partial "), " source cmd source task1");
+    want += " source cmd source task1";
     EXPECT_EQ(dump(owned), want);
 }
 

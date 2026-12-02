@@ -273,8 +273,28 @@ longest group's period without a restart. When each rule is wrong:
   output's fail-safe data is the entry of the expanded file's fail-safe
   table that names it, with `refresh` and the orders its `safe_state`
   and `limits.release` send, computed as a request's; an action whose
-  order cannot be sent is refused (CF-643). The driver calls the compile
-  from slice 8a-3 on.
+  order cannot be sent is refused (CF-643).
+- The loader (`load.h`, slice 8a-3a). `load_generation` loads a
+  generation's configuration from the version store:
+  - the version of the generation's `config_hash` (CS 13.5), opened once;
+  - its `expanded/<process>.json` read through `read_expanded_file`,
+    with the text freed before the compile;
+  - `meta.json` and the file with the same `config_id` and the
+    generation's hash;
+  - the compile that frees the file before it plans, with the file's
+    sources and the zone files of `zone_directory()` (the build's
+    `SCADA_ZONEINFO_DIR`), read through the bounded reader.
+
+  It ends LOADED, NO_MATCH, DAMAGED or REFUSED. `start_log` and
+  `refused_records` give the start log's records (D-185, 8a-3a):
+  `driver-config-loaded` (NOTICE), one `driver-output-held` per output
+  whose commands R-22 refuses (WARNING; the driver refuses them, not the
+  device), `driver-control-loss-not-acted` (WARNING), and
+  `driver-config-refused` with one `driver-config-refused-error` per
+  compile error, up to 20 (ERROR). Every record fits the Logger's limits
+  (`fits_logger`). A link or a directory where `active`'s expanded file
+  should be is a damaged version, not a process without a channel. The
+  driver's start uses it from slice 8a-3b on.
 - Until phase 5 and 6 carry out refreshes and fail-safe actions (R-22,
   DI 8.13): an output whose `on_shutdown` or `on_generation_change` is
   not `hold`, or that has a `refresh`, refuses DIRECT, SELECT and
@@ -392,13 +412,14 @@ longest group's period without a restart. When each rule is wrong:
 ## Zone files
 
 Device local times are converted with the unit's compiled zone files
-(TZif): the directory named by the environment variable `TZDIR`, else the
-one the CMake option `SCADA_ZONEINFO_DIR` sets (default
-`/usr/share/zoneinfo`); either must be an absolute path. A target image must
-carry them there. They are read when a configuration is compiled.
-`TZDIR` is for development and tests only: the shipped units never set it,
-and a unit that sets it reads other zones than the check mode, which runs
-with an empty environment (D-185).
+(TZif) in the directory the CMake option `SCADA_ZONEINFO_DIR` sets (default
+`/usr/share/zoneinfo`, an absolute path). A target image must carry them
+there. They are read when a configuration is loaded. The driver and its
+check mode read this directory only, never `TZDIR`, so that the check and
+the run read the same files (D-185, 8a-3a). To run against another zone
+database in development, configure a build with `-DSCADA_ZONEINFO_DIR=...`.
+`ZoneTable::build`, which the driver's load does not use, still honours
+`TZDIR` first.
 
 - A zone name is an IANA name; `localtime`, `posixrules` and names under
   `posix/` or `right/` are refused.

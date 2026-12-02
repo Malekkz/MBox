@@ -431,20 +431,6 @@ TEST(Driver, AnOutputItCannotWriteFailsTheStartBeforeTheAttach) {
     EXPECT_TRUE(driver.joined());
 }
 
-// D-185: a configuration compiled in part (the compile of 8a-2a has no
-// point rules and no outputs yet) is refused before anything is attached.
-TEST(Driver, APartialCompileFailsTheStartBeforeTheAttach) {
-    CompiledConfig config;
-    config.partial = true;
-    const TestProtocol protocol;
-    SimClock clock;
-    Driver driver(config, protocol, {}, clock,
-                  settings("drv-test", DEFAULT_HEARTBEAT_PERIOD_NS), nullptr);
-    EXPECT_EQ(driver.run(), RunEnd::FAILED);
-    EXPECT_EQ(driver.failure().code(), StatusCode::FAILED_PRECONDITION);
-    EXPECT_TRUE(driver.joined());
-}
-
 TEST(Driver, ASecondRunIsRefused) {
     const CompiledConfig config;
     const TestProtocol protocol;

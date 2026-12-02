@@ -1,6 +1,7 @@
 # The directory of the compiled time zone files (TZif, RFC 9636) that
-# device local times are converted with (decision D-130). The environment
-# variable TZDIR overrides it at run time. The default is the directory
+# device local times are converted with (decision D-130). The driver and
+# its check mode read only this directory; TZDIR overrides it only for
+# ZoneTable::build (D-185, 8a-3a). The default is the directory
 # POSIX systems and the tz database's own install use; a target image must
 # carry the zone files there or set this option.
 set(SCADA_ZONEINFO_DIR "/usr/share/zoneinfo" CACHE PATH
@@ -51,7 +52,8 @@ scada_add_library(scada-driver
     src/command_link.cpp
     src/zone_file.cpp
     src/zone_table.cpp
-  DEPENDS scada::common scada::conf scada::service scada::tag)
+    src/load.cpp
+  DEPENDS scada::common scada::conf scada::confstore scada::service scada::tag)
 
 # A worker thread's stack (driver interface contract 2.4): 256 KiB, more
 # under the sanitizers, whose instrumentation needs it.

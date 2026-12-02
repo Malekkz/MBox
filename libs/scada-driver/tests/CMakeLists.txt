@@ -35,6 +35,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     identity_setup_test.cpp
     identity_test.cpp
     identity_text_test.cpp
+    load_test.cpp
     log_limit_test.cpp
     scheduling_test.cpp
     sim_transport.cpp
@@ -47,7 +48,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     tzif_test.cpp
     zone_file_test.cpp
     zone_table_test.cpp
-  DEPENDS scada::driver
+  DEPENDS scada::driver scada::test-support
   # One CTest test for ChannelEngine, the longest suite (23 s of 37 s under
   # TSan), and one for the others, so that each stays well within the 60 s
   # limit under load (the review of PR 248).
@@ -63,7 +64,9 @@ target_compile_definitions(scada-driver-unit-test PRIVATE
 # bit.
 target_compile_options(scada-driver-unit-test PRIVATE -ffp-contract=off)
 target_compile_definitions(scada-driver-unit-test PRIVATE
-  "SCADA_DRIVER_GOLDEN_VECTORS=\"${CMAKE_CURRENT_SOURCE_DIR}/golden/driver-vectors.txt\"")
+  "SCADA_DRIVER_GOLDEN_VECTORS=\"${CMAKE_CURRENT_SOURCE_DIR}/golden/driver-vectors.txt\""
+  # The loader's zone directory is the build's (load_test.cpp).
+  "SCADA_ZONEINFO_DIR=\"${SCADA_ZONEINFO_DIR}\"")
 
 # The property tests of the channel engine and of the planner, over many
 # random seeds and plans: each a time limit of its own, apart from the unit
@@ -193,5 +196,5 @@ if(SCADA_SANITIZER STREQUAL "")
       sim_transport.cpp
       test_protocol.cpp
       test_protocol_configure.cpp
-    DEPENDS scada::driver)
+    DEPENDS scada::driver scada::test-support)
 endif()
