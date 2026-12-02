@@ -114,6 +114,14 @@ struct ScanLimits {
                                      Diagnostics& diagnostics,
                                      const ScanLimits& limits = {});
 
+// As above, for the tree whose root is the directory open on `dir`, which
+// stays the caller's: the validation child reads the staged tree only
+// through the descriptor it is given (configuration schemas 13.1). A
+// descriptor that is not a directory fails as a root path that is not one
+// does (NOT_FOUND).
+[[nodiscard]] Result<Tree> scan_tree(int dir, Diagnostics& diagnostics,
+                                     const ScanLimits& limits = {});
+
 }  // namespace scada::conf
 
 #endif  // SCADA_CONF_TREE_H

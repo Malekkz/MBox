@@ -30,20 +30,25 @@ function(scada_add_library name)
   add_library("scada::${alias}" ALIAS ${target})
 endfunction()
 
-# scada_add_executable(<name> SOURCES <files...> [DEPENDS <targets...>])
+# scada_add_executable(<name> SOURCES <files...> [DEPENDS <targets...>]
+#                      [DESTINATION <dir>])
 #
 # Creates an executable and installs it to the binary directory of the staged
-# tree (ScadaInstall.cmake).
+# tree (ScadaInstall.cmake), or to DESTINATION, a directory of that tree
+# such as SCADA_INSTALL_LIBEXECDIR for a program only another one runs.
 function(scada_add_executable name)
-  cmake_parse_arguments(PARSE_ARGV 1 arg "" "" "SOURCES;DEPENDS")
+  cmake_parse_arguments(PARSE_ARGV 1 arg "" "DESTINATION" "SOURCES;DEPENDS")
   if(arg_UNPARSED_ARGUMENTS OR NOT arg_SOURCES)
     message(FATAL_ERROR "scada_add_executable(${name}): bad arguments")
+  endif()
+  if(NOT arg_DESTINATION)
+    set(arg_DESTINATION "${SCADA_INSTALL_BINDIR}")
   endif()
 
   add_executable(${name} ${arg_SOURCES})
   target_link_libraries(${name} PRIVATE ${arg_DEPENDS})
   scada_target_defaults(${name})
-  install(TARGETS ${name} RUNTIME DESTINATION "${SCADA_INSTALL_BINDIR}")
+  install(TARGETS ${name} RUNTIME DESTINATION "${arg_DESTINATION}")
 endfunction()
 
 # scada_add_test(<name> KIND <unit|integration|perf> SOURCES <files...>

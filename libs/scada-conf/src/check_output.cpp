@@ -29,6 +29,11 @@ constexpr std::uint32_t LAST_C1 = 0x9F;
 constexpr std::size_t DIAGNOSTIC_FIELDS = 5;
 constexpr std::size_t NOTE_FIELDS = 6;
 constexpr std::size_t MORE_FIELDS = 2;
+// `more\t<errors>\t<warnings>` of a validation report.
+constexpr std::size_t REPORT_MORE_FIELDS = 3;
+// The codes of section 10 that validation gives: CF-100 to CF-9999.
+constexpr std::uint16_t FIRST_REPORT_CODE = 100;
+constexpr std::uint16_t LAST_REPORT_CODE = 9999;
 constexpr std::size_t CODE_BYTES = 6;  // CF-NNN
 constexpr int HEX_BASE = 16;
 constexpr std::size_t HEX_DIGITS = 2;
@@ -178,8 +183,9 @@ constexpr std::uint32_t REPLACEMENT = 0xFFFD;
 // Reads one check output; each method refuses with a reason.
 class Reader {
 public:
-    Reader(int exit_status, std::span<const std::string> files)
-        : exit_status_(exit_status), files_(files) {}
+    Reader(bool report_mode, int exit_status,
+           std::span<const std::string> files)
+        : report_mode_(report_mode), exit_status_(exit_status), files_(files) {}
 
     [[nodiscard]] CheckParse run(std::string_view text) {
         if (exit_status_ != 0 && exit_status_ != 1) {
@@ -206,10 +212,13 @@ public:
             }
             start = end + 1;
         }
-        if (exit_status_ == 1 && !wrote_error_) {
+        // A validation report may count errors it did not write.
+        const bool any_error =
+            wrote_error_ || (report_mode_ && output_.not_written > 0);
+        if (exit_status_ == 1 && !any_error) {
             return refuse(0, "exit status 1 without an error line");
         }
-        if (exit_status_ == 0 && wrote_error_) {
+        if (exit_status_ == 0 && any_error) {
             return refuse(0, "exit status 0 with an error line");
         }
         CheckParse parse;
@@ -243,21 +252,52 @@ private:
         return take_diagnostic(fields);
     }
 
-    [[nodiscard]] const char* take_more(
-        std::span<const std::string_view> fields) {
-        if (fields.size() != MORE_FIELDS) {
-            return "the line more has the wrong number of fields";
-        }
-        const std::string_view count = fields[1];
+    // A decimal count, from 0 without leading zeros; nothing if it is not.
+    [[nodiscard]] static std::optional<std::uint64_t> count_of(
+        std::string_view count) {
         std::uint64_t value = 0;
         const auto result =
             std::from_chars(count.data(), count.data() + count.size(), value);
-        if (count.empty() || count.front() == '0' || result.ec != std::errc() ||
+        if (count.empty() || (count.front() == '0' && count.size() > 1) ||
+            result.ec != std::errc() ||
             result.ptr != count.data() + count.size()) {
+            return std::nullopt;
+        }
+        return value;
+    }
+
+    [[nodiscard]] const char* take_more(
+        std::span<const std::string_view> fields) {
+        if (report_mode_) {
+            return take_report_more(fields);
+        }
+        if (fields.size() != MORE_FIELDS) {
+            return "the line more has the wrong number of fields";
+        }
+        const std::optional<std::uint64_t> value = count_of(fields[1]);
+        if (!value || *value == 0) {
             return "the count of the line more is not a number from 1";
         }
         saw_more_ = true;
-        output_.not_written = value;
+        output_.not_written = *value;
+        return nullptr;
+    }
+
+    // `more\t<errors>\t<warnings>`: the diagnostics of a validation report
+    // that were not written, at least one.
+    [[nodiscard]] const char* take_report_more(
+        std::span<const std::string_view> fields) {
+        if (fields.size() != REPORT_MORE_FIELDS) {
+            return "the line more has the wrong number of fields";
+        }
+        const std::optional<std::uint64_t> errors = count_of(fields[1]);
+        const std::optional<std::uint64_t> warnings = count_of(fields[2]);
+        if (!errors || !warnings || (*errors == 0 && *warnings == 0)) {
+            return "the counts of the line more are not numbers, or both 0";
+        }
+        saw_more_ = true;
+        output_.not_written = *errors;
+        output_.not_written_warnings = *warnings;
         return nullptr;
     }
 
@@ -277,7 +317,8 @@ private:
         }
         if (!file->empty() &&
             std::ranges::find(files_, *file) == files_.end()) {
-            return "a file that is not in the expanded file";
+            return report_mode_ ? "a file that is not in the tree"
+                                : "a file that is not in the expanded file";
         }
         location = Location{.file = *file, .line = *line, .column = *column};
         return nullptr;
@@ -332,7 +373,11 @@ private:
     // The code of a diagnostic; a reason if refused.
     [[nodiscard]] const char* code(std::string_view text,
                                    Diagnostic& diagnostic) {
-        if (text.size() != CODE_BYTES ||
+        // A check's codes have three digits; a validation report's three or
+        // four (CF-1012).
+        const bool size_ok = text.size() == CODE_BYTES ||
+                             (report_mode_ && text.size() == CODE_BYTES + 1);
+        if (!size_ok ||
             (!text.starts_with("CF-") && !text.starts_with("CW-"))) {
             return "a code that is not CF-NNN or CW-NNN";
         }
@@ -340,11 +385,17 @@ private:
         std::uint16_t number = 0;
         const auto result = std::from_chars(
             digits.data(), digits.data() + digits.size(), number);
-        if (result.ec != std::errc() ||
-            result.ptr != digits.data() + digits.size() ||
-            number < CHECK_FIRST_FRAMEWORK_CODE ||
-            number > CHECK_LAST_PROTOCOL_CODE) {
-            return "a code outside the protocol's and the framework's";
+        if (result.ec != std::errc() || digits.front() == '0' ||
+            result.ptr != digits.data() + digits.size()) {
+            return "a code that is not CF-NNN or CW-NNN";
+        }
+        if (report_mode_
+                ? (number < FIRST_REPORT_CODE || number > LAST_REPORT_CODE)
+                : (number < CHECK_FIRST_FRAMEWORK_CODE ||
+                   number > CHECK_LAST_PROTOCOL_CODE)) {
+            return report_mode_
+                       ? "a code outside section 10"
+                       : "a code outside the protocol's and the framework's";
         }
         const bool error = text[1] == 'F';
         if (error && wrote_warning_) {
@@ -356,6 +407,7 @@ private:
         return nullptr;
     }
 
+    bool report_mode_;
     int exit_status_;
     std::span<const std::string> files_;
     CheckOutput output_;
@@ -421,7 +473,7 @@ private:
 CheckParse parse_check_output(std::string_view text, int exit_status,
                               std::span<const std::string> files) {
     try {
-        return Reader(exit_status, files).run(text);
+        return Reader(false, exit_status, files).run(text);
     } catch (const std::bad_alloc&) {
         CheckParse parse;
         parse.reason = "no memory to read the output";
@@ -440,6 +492,134 @@ std::string check_output_lines(const Diagnostic& diagnostic) {
                escaped(note.detail) + LINE_FEED;
     }
     return out;
+}
+
+namespace {
+
+// The longest prefix of the escaped field `text` that is at most `bytes`
+// long and does not end inside an escape or a UTF-8 sequence, and `...`
+// after it when it was cut.
+[[nodiscard]] std::string cut_escaped(const std::string& text,
+                                      std::size_t bytes) {
+    constexpr std::string_view MARK = "...";
+    if (text.size() <= bytes) {
+        return text;
+    }
+    std::size_t end = 0;
+    std::size_t index = 0;
+    while (index < text.size()) {
+        std::size_t length = 1;
+        if (text[index] == '\\') {
+            length = index + 1 < text.size() && text[index + 1] == 'x'
+                         ? 2 + HEX_DIGITS
+                         : 2;
+        } else if (static_cast<unsigned char>(text[index]) >=
+                   utf8::CONTINUATION) {
+            const auto sequence = utf8::decode(text, index);
+            length = sequence ? sequence->first : 1;
+        }
+        if (index + length + MARK.size() > bytes) {
+            break;
+        }
+        index += length;
+        end = index;
+    }
+    return text.substr(0, end) + std::string(MARK);
+}
+
+// The lines of one diagnostic and its notes, each line within the 4 KiB of
+// 13.1: a message or a note's detail too long for its line is cut, with
+// `...` after it (the review of 102c-5: a long report must not become
+// CF-1012).
+[[nodiscard]] std::string bounded_lines(const Diagnostic& diagnostic) {
+    const auto fit = [](const std::string& head, const std::string& field) {
+        // The line is head, the field and its line feed.
+        const std::size_t room = CHECK_OUTPUT_MAX_LINE_BYTES - 1;
+        return head.size() < room
+                   ? head + cut_escaped(field, room - head.size())
+                   : head;
+    };
+    std::string out =
+        fit(code_text(diagnostic) + TAB + place_text(diagnostic.location) + TAB,
+            escaped(diagnostic.message)) +
+        LINE_FEED;
+    for (const Diagnostic::Note& note : diagnostic.notes) {
+        out += fit(std::string("note") + TAB + escaped(note.kind) + TAB +
+                       place_text(note.location) + TAB,
+                   escaped(note.detail)) +
+               LINE_FEED;
+    }
+    return out;
+}
+
+}  // namespace
+
+std::string validation_report_lines(const Report& report) {
+    // Room for the line `more`, kept back from both bounds.
+    constexpr std::size_t MORE_LINE_BYTES = 64;
+    std::string out;
+    std::size_t lines = 0;
+    std::size_t errors = 0;
+    std::size_t warnings = 0;
+    bool full = false;
+    const auto write = [&](const Diagnostic& diagnostic, std::size_t& kept) {
+        if (full) {
+            return;
+        }
+        const std::string text = bounded_lines(diagnostic);
+        const auto count =
+            static_cast<std::size_t>(std::ranges::count(text, LINE_FEED));
+        if (out.size() + text.size() + MORE_LINE_BYTES >
+                CHECK_OUTPUT_MAX_BYTES ||
+            lines + count + 1 > CHECK_OUTPUT_MAX_LINES) {
+            full = true;
+            return;
+        }
+        out += text;
+        lines += count;
+        ++kept;
+    };
+    for (const Diagnostic& error : report.errors) {
+        write(error, errors);
+    }
+    for (const Diagnostic& warning : report.warnings) {
+        write(warning, warnings);
+    }
+    const std::size_t more_errors = report.error_count - errors;
+    const std::size_t more_warnings = report.warning_count - warnings;
+    if (more_errors > 0 || more_warnings > 0) {
+        out += "more" + std::string(1, TAB) + std::to_string(more_errors) +
+               TAB + std::to_string(more_warnings) + LINE_FEED;
+    }
+    return out;
+}
+
+ReportParse parse_validation_report(std::string_view text, int exit_status,
+                                    std::span<const std::string> files) {
+    ReportParse parse;
+    try {
+        CheckParse read = Reader(true, exit_status, files).run(text);
+        if (!read.ok) {
+            parse.reason = std::move(read.reason);
+            return parse;
+        }
+        for (Diagnostic& diagnostic : read.output.diagnostics) {
+            (diagnostic.severity == Severity::ERROR ? parse.report.errors
+                                                    : parse.report.warnings)
+                .push_back(std::move(diagnostic));
+        }
+        parse.report.error_count =
+            parse.report.errors.size() +
+            static_cast<std::size_t>(read.output.not_written);
+        parse.report.warning_count =
+            parse.report.warnings.size() +
+            static_cast<std::size_t>(read.output.not_written_warnings);
+        parse.ok = true;
+        return parse;
+    } catch (const std::bad_alloc&) {
+        parse.reason = "no memory to read the report";
+        return parse;
+    }
 }
 
 }  // namespace scada::conf

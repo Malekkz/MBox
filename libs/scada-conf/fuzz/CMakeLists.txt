@@ -51,3 +51,10 @@ target_include_directories(expanded_config_fuzz
 scada_add_fuzz_target(check_output_fuzz
   SOURCES check_output_fuzz.cpp
   DEPENDS scada::conf)
+
+# Root's readers of the validation child (contract 13.1; D-205): its stream
+# and tag-set-names.json, outside input from a child that may be taken
+# over. Its seeds are whole streams, cut and changed, and names files.
+scada_add_fuzz_target(validation_stream_fuzz
+  SOURCES validation_stream_fuzz.cpp
+  DEPENDS scada::conf)

@@ -40,6 +40,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <new>
 #include <span>
@@ -200,6 +201,14 @@ int ignored_signals() {
     return count;
 }
 
+// The process's /proc/self/oom_score_adj, as written there.
+std::string oom_score() {
+    std::ifstream file("/proc/self/oom_score_adj");
+    std::string text;
+    std::getline(file, text);
+    return text;
+}
+
 int report(char** environment) {
     uid_t ruid = 0;
     uid_t euid = 0;
@@ -238,7 +247,8 @@ int report(char** environment) {
               << "nproc=" << limit_text(RLIMIT_NPROC) << "\n"
               << "blocked=" << blocked_signals() << "\n"
               << "ignored=" << ignored_signals() << "\n"
-              << "cwd=" << std::filesystem::current_path().string() << "\n";
+              << "cwd=" << std::filesystem::current_path().string() << "\n"
+              << "oom=" << oom_score() << "\n";
     std::cout.flush();
     return 0;
 }

@@ -11,9 +11,14 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <random>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace scada::conf {
 namespace {
@@ -447,6 +452,288 @@ TEST(TaskRules, AnInternalTagHasOneWritingTask) {
                "written by \"normal\" and \"slow\"",
                "control/p_slow2.yaml:1:10: error CF-901: program \"p_slow2\" "
                "must be in exactly one task"}));
+}
+
+// --- Stage 5 parses each expression of the graph again (D-205) ------------
+
+// One random vertex: a virtual tag or an interlock, its task, its text, and
+// what the model says of it.
+struct Vertex {
+    std::string name;
+    bool is_virtual = true;
+    bool is_bool = false;
+    std::string task;
+    std::string expr;
+    // Its first driver-owned input in the expression's order, and the
+    // virtual tags it reads.
+    std::string own_driver_tag;
+    std::vector<std::size_t> reads;
+    // Its slowest direct input and that input's poll text.
+    std::string slowest;
+    std::string slowest_poll;
+};
+
+// A random tree of virtual tags and interlocks over the meter's points
+// (fixed seed): numeric and bool virtual tags, each reading points, `w.x`,
+// literals and earlier virtual tags, then interlocks reading them.
+class RandomGraph {
+public:
+    explicit RandomGraph(std::uint32_t seed) : random_(seed) {}
+
+    void make(std::size_t virtuals, std::size_t interlocks) {
+        for (std::size_t i = 0; i < virtuals; ++i) {
+            Vertex vertex;
+            vertex.name = numbered("v.t", i);
+            vertex.task = pick(2) == 0 ? "fast" : "slow";
+            vertex.is_bool = pick(2) == 0;
+            vertex.expr = vertex.is_bool ? bool_expr(vertex) : numeric(vertex);
+            vertices_.push_back(std::move(vertex));
+        }
+        for (std::size_t i = 0; i < interlocks; ++i) {
+            Vertex vertex;
+            vertex.name = numbered("il.t", i);
+            vertex.is_virtual = false;
+            vertex.is_bool = true;
+            vertex.task = pick(2) == 0 ? "fast" : "normal";
+            vertex.expr = bool_expr(vertex);
+            vertices_.push_back(std::move(vertex));
+        }
+    }
+
+    [[nodiscard]] Files files() const {
+        std::string tags_file =
+            "tags:\n  - { name: w.x, type: internal, value_type: int64 }\n";
+        std::string interlocks = "interlocks:\n";
+        for (const Vertex& vertex : vertices_) {
+            if (vertex.is_virtual) {
+                tags_file +=
+                    "  - { name: " + vertex.name +
+                    ", type: virtual, task: " + vertex.task +
+                    ", value_type: " + (vertex.is_bool ? "bool" : "int64") +
+                    ", expr: \"" + vertex.expr + "\" }\n";
+            } else {
+                interlocks += "  - { name: " + vertex.name +
+                              ", task: " + vertex.task + ", condition: \"" +
+                              vertex.expr + "\", message: m }\n";
+            }
+        }
+        return {{"tags/site.yaml", tags_file},
+                {"outputs/ps1.yaml", interlocks}};
+    }
+
+    // What the model expects, without columns, of the tree as it is
+    // (`errors`): CF-904 for each vertex of the rt_required task `fast`
+    // that reaches a driver-owned tag. Of the tree whose `fast` is not
+    // rt_required (warnings, as the tree then has no error): CW-903 for
+    // each interlock whose slowest input is polled more slowly than its task
+    // runs; a virtual tag gives none (R1 of #189).
+    [[nodiscard]] Lines expected(bool errors) const {
+        Lines lines;
+        std::size_t tag_line = 2;  // after `tags:` and w.x
+        std::size_t interlock_line = 1;
+        const std::vector<std::string> reaches = reached();
+        for (std::size_t index = 0; index < vertices_.size(); ++index) {
+            const Vertex& vertex = vertices_[index];
+            const std::string place =
+                vertex.is_virtual
+                    ? "tags/site.yaml:" + std::to_string(++tag_line)
+                    : "outputs/ps1.yaml:" + std::to_string(++interlock_line);
+            // Every point read is polled more slowly than both tasks of an
+            // interlock run (10 ms and 100 ms).
+            if (!errors && !vertex.is_virtual && !vertex.slowest.empty()) {
+                lines.push_back(place + ": warning CW-903: task \"" +
+                                vertex.task + "\" runs every " +
+                                (vertex.task == "fast" ? "10ms" : "100ms") +
+                                " but reads \"" + vertex.slowest +
+                                "\", polled every " + vertex.slowest_poll);
+            }
+            if (errors && vertex.task == "fast" && !reaches[index].empty()) {
+                std::string line = place;
+                line +=
+                    R"(: error CF-904: task "fast" is rt_required and reads ")";
+                line += reaches[index];
+                line += "\" from drv-modbus";
+                lines.push_back(std::move(line));
+            }
+        }
+        std::ranges::sort(lines);
+        return lines;
+    }
+
+private:
+    static constexpr std::string_view FLOW = "ps1.m1.flow";
+    static constexpr std::string_view FAST_FLOW = "ps1.m1.fast_flow";
+
+    static std::string numbered(std::string_view stem, std::size_t index) {
+        constexpr std::size_t TEN = 10;
+        return std::string(stem) + (index < TEN ? "0" : "") +
+               std::to_string(index);
+    }
+
+    std::size_t pick(std::size_t count) {
+        return std::uniform_int_distribution<std::size_t>(0,
+                                                          count - 1)(random_);
+    }
+
+    // An earlier virtual tag of the kind asked, if there is one.
+    std::optional<std::size_t> earlier(bool is_bool) {
+        std::vector<std::size_t> found;
+        for (std::size_t i = 0; i < vertices_.size(); ++i) {
+            if (vertices_[i].is_virtual && vertices_[i].is_bool == is_bool) {
+                found.push_back(i);
+            }
+        }
+        if (found.empty()) {
+            return std::nullopt;
+        }
+        return found[pick(found.size())];
+    }
+
+    static void read_point(Vertex& vertex, std::string_view point,
+                           std::string_view poll, unsigned poll_ms,
+                           unsigned& slowest_ms) {
+        if (vertex.own_driver_tag.empty()) {
+            vertex.own_driver_tag = point;
+        }
+        if (poll_ms > slowest_ms) {
+            slowest_ms = poll_ms;
+            vertex.slowest = point;
+            vertex.slowest_poll = poll;
+        }
+    }
+
+    std::string numeric_term(Vertex& vertex, unsigned& slowest_ms) {
+        constexpr std::size_t KINDS = 5;
+        constexpr unsigned FLOW_MS = 1000;
+        constexpr unsigned FAST_FLOW_MS = 200;
+        constexpr std::size_t LITERALS = 100;
+        switch (pick(KINDS)) {
+            case 0:
+                read_point(vertex, FLOW, "1s", FLOW_MS, slowest_ms);
+                return std::string(FLOW);
+            case 1:
+                read_point(vertex, FAST_FLOW, "200ms", FAST_FLOW_MS,
+                           slowest_ms);
+                return std::string(FAST_FLOW);
+            case 2:
+                return "w.x";
+            case 3:
+                if (const std::optional<std::size_t> tag = earlier(false)) {
+                    vertex.reads.push_back(*tag);
+                    return vertices_[*tag].name;
+                }
+                [[fallthrough]];
+            default:
+                return std::to_string(pick(LITERALS));
+        }
+    }
+
+    std::string numeric_with(Vertex& vertex, unsigned& slowest_ms) {
+        constexpr std::size_t MOST_TERMS = 4;
+        std::string text = numeric_term(vertex, slowest_ms);
+        const std::size_t more = pick(MOST_TERMS);
+        for (std::size_t i = 0; i < more; ++i) {
+            text += (pick(2) == 0 ? " + " : " * ") +
+                    numeric_term(vertex, slowest_ms);
+        }
+        return text;
+    }
+
+    std::string numeric(Vertex& vertex) {
+        unsigned slowest_ms = 0;
+        return numeric_with(vertex, slowest_ms);
+    }
+
+    std::string bool_expr(Vertex& vertex) {
+        constexpr std::size_t LIMITS = 50;
+        unsigned slowest_ms = 0;
+        std::string text = "(" + numeric_with(vertex, slowest_ms) + ") > " +
+                           std::to_string(pick(LIMITS));
+        if (pick(2) == 0) {
+            if (const std::optional<std::size_t> tag = earlier(true)) {
+                vertex.reads.push_back(*tag);
+                text += " AND " + vertices_[*tag].name;
+            }
+        }
+        if (pick(2) == 0) {
+            text += " OR ps1.io.button";  // io: no driver, no poll period
+        }
+        return text;
+    }
+
+    // Ruling T2: each vertex's own first driver-owned input, else what the
+    // first virtual tag it reads, in the order they are defined, reaches. A
+    // vertex reads only earlier ones, so one pass in order finds them all.
+    [[nodiscard]] std::vector<std::string> reached() const {
+        std::vector<std::string> found(vertices_.size());
+        for (std::size_t index = 0; index < vertices_.size(); ++index) {
+            const Vertex& vertex = vertices_[index];
+            found[index] = vertex.own_driver_tag;
+            std::vector<std::size_t> reads = vertex.reads;
+            std::ranges::sort(reads);
+            for (const std::size_t read : reads) {
+                if (!found[index].empty()) {
+                    break;
+                }
+                found[index] = found[read];
+            }
+        }
+        return found;
+    }
+
+    std::mt19937 random_;
+    std::vector<Vertex> vertices_;
+};
+
+// The diagnostics of `files` in the inputs tree, without their columns:
+// the model does not place within a line.
+Lines without_columns(const Files& files) {
+    const Result<Validation> validation = validated(inputs_tree(files));
+    EXPECT_TRUE(validation.ok());
+    if (!validation.ok()) {
+        return {"not validated"};
+    }
+    Lines found;
+    const auto add = [&found](const Diagnostic& diagnostic) {
+        std::string line = format(diagnostic);
+        const std::size_t file_end = line.find(':');
+        const std::size_t line_end = line.find(':', file_end + 1);
+        const std::size_t column_end = line.find(':', line_end + 1);
+        found.push_back(line.erase(line_end, column_end - line_end));
+    };
+    for (const Diagnostic& error : validation.value().report.errors) {
+        add(error);
+    }
+    for (const Diagnostic& warning : validation.value().report.warnings) {
+        add(warning);
+    }
+    std::ranges::sort(found);
+    return found;
+}
+
+// Each expression of the graph is parsed for its inputs and again for its
+// type and export (D-205). Over a random set with a fixed seed, the CF-904
+// and CW-903 of the tree are those of the model, and every derived type
+// agrees with the one given (no CF-527), so a second parse that diverged
+// from the first would show.
+TEST(TaskRules, ExpressionsParsedTwiceAgreeOnARandomGraph) {
+    constexpr std::uint32_t SEED = 20261201;
+    constexpr std::size_t VIRTUALS = 80;
+    constexpr std::size_t INTERLOCKS = 40;
+    RandomGraph graph(SEED);
+    graph.make(VIRTUALS, INTERLOCKS);
+    const Lines errors = graph.expected(true);
+    EXPECT_FALSE(errors.empty());
+    EXPECT_EQ(without_columns(graph.files()), errors);
+    Files not_rt = graph.files();
+    not_rt.emplace("control/tasks.yaml",
+                   "tasks:\n"
+                   "  fast: { period: 10ms, programs: [p_fast] }\n"
+                   "  normal: { period: 100ms, programs: [p_normal] }\n"
+                   "  slow: { period: 1s, programs: [p_slow] }\n");
+    const Lines warnings = graph.expected(false);
+    EXPECT_FALSE(warnings.empty());
+    EXPECT_EQ(without_columns(not_rt), warnings);
 }
 
 // NOLINTEND(bugprone-suspicious-missing-comma)

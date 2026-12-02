@@ -234,6 +234,81 @@ Status run_stage6(const TagNames& tags, const ExpandedTree& expanded,
     return {};
 }
 
+// Stage 7's files for the validation child (StageSevenHooks::on_file): one
+// at a time, never kept.
+Status stream_stage7_files(const TagNames& tags, const ExpandedTree& expanded,
+                           std::span<const CheckedFile> checked,
+                           const StageSevenHooks& stage7,
+                           const ExpandedHeader& header,
+                           Validation& validation) {
+    if (!validation.tag_set) {
+        return {StatusCode::INTERNAL, "stage 7 without a tag set"};
+    }
+    Result<ExpandedBuilder> builder = ExpandedBuilder::create(
+        tags, expanded, checked, validation.tag_set->tag_set.queues, header);
+    if (!builder.ok()) {
+        return builder.status();
+    }
+    // Each file once, for its limits; its text goes at once.
+    Diagnostics limits;
+    for (const std::string& process : builder.value().processes()) {
+        const Result<ExpandedConfig> config =
+            builder.value().build(process, stage7.limits.bytes);
+        if (!config.ok() && text_over_limit(config.status())) {
+            refuse_text(process, stage7.limits, checked, limits);
+            continue;
+        }
+        if (!config.ok()) {
+            return config.status();
+        }
+        const Result<std::optional<std::string>> text =
+            write_expanded_file(config.value(), stage7.limits, checked, limits);
+        if (!text.ok()) {
+            return text.status();
+        }
+    }
+    const bool refused = limits.error_count() > 0;
+    limits.move_into(validation.report);
+    if (refused) {
+        return {};
+    }
+    if (stage7.before_files) {
+        if (Status status = stage7.before_files(validation); !status.ok()) {
+            return status;
+        }
+    }
+    // Again, each handed over as it is written. The same input gives the
+    // same file, so none can fail its limits now.
+    for (const std::string& process : builder.value().processes()) {
+        const Result<ExpandedConfig> config = builder.value().build(process);
+        if (!config.ok()) {
+            return config.status();
+        }
+        Diagnostics again;
+        Result<std::optional<std::string>> text = write_expanded_file(
+            config.value(), stage7.second_pass_limits.value_or(stage7.limits),
+            checked, again);
+        if (!text.ok()) {
+            return text.status();
+        }
+        std::optional<std::string>& written = text.value();
+        if (!written) {
+            return {StatusCode::INTERNAL,
+                    "an expanded file passed its limits once only"};
+        }
+        const std::span<const std::string> names =
+            config.value().tree.document.files();
+        if (Status status = stage7.on_file(ExpandedFile{
+                .process = process,
+                .text = std::move(*written),
+                .files = std::vector<std::string>(names.begin(), names.end())});
+            !status.ok()) {
+            return status;
+        }
+    }
+    return {};
+}
+
 // The first part of stage 7 (D-192): the expanded file of each process,
 // into `validation`, CF-1016 into its report. The check modes of the
 // protocols are run on these files by `run_checks` (check_run.h).
@@ -248,6 +323,10 @@ Status run_stage7_files(const TagNames& tags, const ExpandedTree& expanded,
                           .config_hash = std::nullopt};
     if (validation.tag_set->config_hash) {
         header.config_hash = hex_text(*validation.tag_set->config_hash);
+    }
+    if (stage7.on_file) {
+        return stream_stage7_files(tags, expanded, checked, stage7, header,
+                                   validation);
     }
     Result<std::vector<ExpandedConfig>> configs = build_expanded_configs(
         tags, expanded, checked, validation.tag_set->tag_set.queues, header);
@@ -359,21 +438,28 @@ Result<Validation> validate_and_expand(const std::filesystem::path& root,
                                     SchemaSet::builtin());
 }
 
+Result<Validation> validate_and_expand(int dir, const Users& users,
+                                       const ScanLimits& limits,
+                                       const ExpandLimits& expand_limits) {
+    return validate_and_expand_with(TreeSource{.path = nullptr, .dir = dir},
+                                    users, limits, expand_limits,
+                                    SchemaSet::builtin());
+}
+
 namespace {
 
 // `validate_and_expand_with`, which may throw when memory runs out: the YAML
 // parser and the containers of every stage allocate as they go.
-Result<Validation> validate_unguarded(const std::filesystem::path& root,
-                                      const Users& users,
-                                      const ScanLimits& limits,
-                                      const ExpandLimits& expand_limits,
-                                      const SchemaSet& stage5_schemas,
-                                      const StageSixHooks& hooks,
-                                      const StageSevenHooks& stage7) {
+Result<Validation> validate_unguarded(
+    const TreeSource& source, const Users& users, const ScanLimits& limits,
+    const ExpandLimits& expand_limits, const SchemaSet& stage5_schemas,
+    const StageSixHooks& hooks, const StageSevenHooks& stage7) {
     Validation validation;
     Report& report = validation.report;
     Diagnostics stage1;
-    Result<Tree> tree = scan_tree(root, stage1, limits);
+    Result<Tree> tree = source.path != nullptr
+                            ? scan_tree(*source.path, stage1, limits)
+                            : scan_tree(source.dir, stage1, limits);
     if (!tree.ok()) {
         return tree.status();
     }
@@ -473,11 +559,20 @@ Result<Validation> validate_and_expand_with(const std::filesystem::path& root,
                                             const SchemaSet& stage5_schemas,
                                             const StageSixHooks& hooks,
                                             const StageSevenHooks& stage7) {
+    return validate_and_expand_with(TreeSource{.path = &root, .dir = -1}, users,
+                                    limits, expand_limits, stage5_schemas,
+                                    hooks, stage7);
+}
+
+Result<Validation> validate_and_expand_with(
+    const TreeSource& source, const Users& users, const ScanLimits& limits,
+    const ExpandLimits& expand_limits, const SchemaSet& stage5_schemas,
+    const StageSixHooks& hooks, const StageSevenHooks& stage7) {
     // No exception leaves the library (coding standard): memory that runs
     // out in any stage, the YAML parser's included, is RESOURCE_EXHAUSTED,
     // and what was made is freed on the way out.
     try {
-        return validate_unguarded(root, users, limits, expand_limits,
+        return validate_unguarded(source, users, limits, expand_limits,
                                   stage5_schemas, hooks, stage7);
     } catch (const std::bad_alloc&) {
         return Status(StatusCode::RESOURCE_EXHAUSTED,

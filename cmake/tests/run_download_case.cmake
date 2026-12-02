@@ -68,6 +68,15 @@ function(run_child url sha256 attempts prelude repeat result output)
   set(${output} "${text}" PARENT_SCOPE)
 endfunction()
 
+# `text` with every run of whitespace made one space, in `out`. CMake wraps
+# a message at about 80 columns, so where a line breaks depends on how long
+# the paths in it are, and so on where the build tree is (D-206): patterns
+# are matched against the flattened text.
+function(flatten text out)
+  string(REGEX REPLACE "[ \t\r\n]+" " " flat "${text}")
+  set(${out} "${flat}" PARENT_SCOPE)
+endfunction()
+
 # A download that must fail, in a child CMake: it fails with `pattern`, and
 # leaves no file and no partial file behind.
 function(expect_failure url sha256 attempts prelude pattern)
@@ -75,7 +84,8 @@ function(expect_failure url sha256 attempts prelude pattern)
   if(result EQUAL 0)
     message(FATAL_ERROR "the download succeeded but had to fail\n${output}")
   endif()
-  if(NOT output MATCHES "${pattern}")
+  flatten("${output}" flat)
+  if(NOT flat MATCHES "${pattern}")
     message(FATAL_ERROR "the download failed without '${pattern}'\n${output}")
   endif()
   if(EXISTS "${target}")
@@ -101,7 +111,8 @@ elseif(CASE STREQUAL "replaced")
   if(NOT result EQUAL 0)
     message(FATAL_ERROR "the download failed\n${output}")
   endif()
-  if(NOT output MATCHES "target.txt has SHA256 [0-9a-f]+, expected ${hash}: replacing it")
+  flatten("${output}" flat)
+  if(NOT flat MATCHES "target.txt has SHA256 [0-9a-f]+, expected ${hash}: replacing it")
     message(FATAL_ERROR "the stale file was replaced silently\n${output}")
   endif()
   expect_target_is_source()
