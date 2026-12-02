@@ -317,7 +317,7 @@ scada_add_test(scada-driver-process-integration-test KIND integration
 add_dependencies(scada-driver-process-integration-test
   scada-tagd scada-drv-test scada-driver-test-sim)
 # The check mode of the real scada-drv-test (CS 13.1, conformance test 22;
-# D-210): stage 7's runner on it, and its system calls traced. Not in a
+# D-211): stage 7's runner on it, and its system calls traced. Not in a
 # sanitizer build: no program built with a sanitizer runs as a check child
 # (D-203). It drops children to one user, as the check runner's tests do.
 if(SCADA_SANITIZER STREQUAL "")

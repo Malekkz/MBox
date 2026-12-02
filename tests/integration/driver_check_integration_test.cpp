@@ -1,5 +1,5 @@
 // The check mode of a real driver executable (configuration schemas 13.1,
-// conformance test 22; slice 8a-4, D-210): `scada-drv-test --check` run as
+// conformance test 22; slice 8a-4, D-211): `scada-drv-test --check` run as
 // stage 7 runs it, by scada-conf's own ProcessCheckRunner, as a child with
 // the limits of 13.1 and the expanded file on descriptor 3. Not in a
 // sanitizer build: no program built with a sanitizer runs as a check child

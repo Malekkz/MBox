@@ -1,5 +1,5 @@
 // The check mode of a driver executable (configuration schemas 13.1; slice
-// 8a-4, D-210), run in this process through `run_check`: the sanitizer
+// 8a-4, D-211), run in this process through `run_check`: the sanitizer
 // builds test it this way, never as a check child (D-203).
 
 #include "scada/driver/check.h"

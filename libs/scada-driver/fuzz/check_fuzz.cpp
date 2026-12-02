@@ -1,5 +1,5 @@
 // Fuzz target of a driver's check mode (configuration schemas 13.1; slice
-// 8a-4, D-210): what the check writes is always taken back whole by
+// 8a-4, D-211): what the check writes is always taken back whole by
 // scada-conf's own strict reader, which is what stage 7 runs on it. The
 // first byte chooses the mode:
 // - even: the rest is an expanded file, loaded, compiled with the test

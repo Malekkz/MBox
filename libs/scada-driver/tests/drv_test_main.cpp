@@ -36,7 +36,7 @@ bool test_protocol_process(std::string_view process) noexcept {
 }
 
 // The check mode's exit status if the arguments ask for it, run before
-// anything else: no signals, no logger, no thread (CS 13.1; D-210).
+// anything else: no signals, no logger, no thread (CS 13.1; D-211).
 std::optional<int> check_mode(int argc, char** argv) {
     namespace driver = scada::driver;
     std::vector<std::string_view> arguments;

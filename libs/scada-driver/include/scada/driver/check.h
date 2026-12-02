@@ -2,7 +2,7 @@
 #define SCADA_DRIVER_CHECK_H
 
 // The check mode of a driver executable (configuration schemas 13.1, driver
-// interface contract 10; slice 8a-4, D-210): `scada-conf` runs
+// interface contract 10; slice 8a-4, D-211): `scada-conf` runs
 // `scada-drv-<protocol> --check` as a child process at validation, with the
 // expanded file on descriptor 3. The check loads it with the loader of the
 // start, runs the compile of the start (`compile_file`: `configure`, `plan`

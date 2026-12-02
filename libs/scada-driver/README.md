@@ -81,7 +81,7 @@ open.
 ## The check mode
 
 `scada-conf` validates a tree with each protocol's driver executable in its
-check mode (CS 13.1, D-210): `scada-drv-<protocol> --check`, the expanded
+check mode (CS 13.1, D-211): `scada-drv-<protocol> --check`, the expanded
 file read-only on descriptor 3. `run_check` (check.h) loads it with the
 loader of the start, runs the same compile (`compile_file`: `configure`,
 `plan` and the framework's checks, an unwritable output target included as

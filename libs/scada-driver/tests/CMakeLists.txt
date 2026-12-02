@@ -98,7 +98,7 @@ if(NOT SCADA_SANITIZER STREQUAL "")
     SCADA_TEST_SANITIZER)
 endif()
 # The check mode under RLIMIT_NPROC 1 runs in a forked child only where no
-# sanitizer's runtime starts threads of its own (D-203, D-210).
+# sanitizer's runtime starts threads of its own (D-203, D-211).
 if(NOT SCADA_SANITIZER STREQUAL "")
   target_compile_definitions(scada-driver-unit-test PRIVATE
     SCADA_TEST_SANITIZER)
