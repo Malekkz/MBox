@@ -4675,7 +4675,7 @@ Consequences:
 ## D-208: The config commands: libscada-confctl, staging, validation with stage 7
 Date: 2026-12-02
 Phase / issue: 2, #102 (P2-05, slice 102d, first part d1); configuration schemas 0.15
-Status: proposed. The committee's answers and the lead's rulings on the plan are recorded on #102 (2026-12-02). **Contract 0.15 waits on the product owner; d1 is not merged before that approval.**
+Status: proposed. The committee's answers and the lead's rulings on the plan are recorded on #102 (2026-12-02). Contract 0.15 was approved by the product owner on 2026-12-02.
 
 Context: owner decision 1 (#102, 2026-11-30) makes `scadactl config ...` the way to change the configuration in phase 2: root only, the work done in the command itself through libscada-conf, no service, socket or group. Slices 102b and 102c built the store's writer (D-196), the check run (D-203) and the validation child (D-205). Slice 102d puts the commands on top. It is split in two pull requests (the lead's ruling Q4): d1, this one, is `stage` and `validate`; d2 is `commit`: `commit_prepared`, the observation of its own apply, the confirmation and the switch back after a refused G2.
 
