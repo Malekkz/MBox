@@ -4784,3 +4784,45 @@ Reason: an addition the size of one read is the smallest way to give a driver th
 Consequences:
 - Unit test `CApi.TheConfigHashIsTheHeaders`: for a process and an observer context the function returns the hash `config_hash` computes from the tag set; NULL arguments return `SCADA_E_INVALID`.
 - The driver's start (PR 254, D-207) reads the hash through this function.
+
+## D-210: The commit of the config commands: commit_prepared, the observer, `config commit`
+Date: 2026-12-02
+Phase / issue: 2, #102 (P2-05, slice 102d, second part d2); configuration schemas 13.2, 13.4, 13.5, 13.6
+Status: accepted (the committee's answers and the lead's rulings on #102, 2026-12-02). **Review by a person** (the commit moves `active`). Grown by three pull requests, in order, each merged before the next: d2a (`commit_prepared`), d2b (the observer and the switch back), d2c (`scadactl config commit`). Each part below names the one that added it.
+
+Context: a commit uses the bytes the validation child streamed into `versions/<n>.tmp` (D-205), so `libscada-confcommit` must commit a version written by its caller rather than one it writes from strings. The review of slice 102d asked that the commit never remove the caller's `<n>.tmp` by running recovery inside it (B2), and that it check `<n>.tmp` before the rename (B3).
+
+Decision:
+- **`commit_prepared(store, lock, request, owner)`** (d2a) runs commit steps 1 to 3 on a `<n>.tmp` its caller wrote. The caller's order is:
+  1. recovery (`recover`), and finishing an earlier record (d2b);
+  2. `next_version_number`;
+  3. `<n>.tmp` made and filled (the child's files, then `tree/` and `meta.json`);
+  4. `commit_prepared`.
+
+  It runs no recovery itself (B2). It refuses the call while `apply.json` says `started` or `reverting` (APPLY_IN_PROGRESS).
+- **The check before the rename** (d2a, B3):
+  - `<n>.tmp` must hold exactly `tree/`, `meta.json`, `tag-set.json`, `tag-set-names.json` and, when the request names processes, `expanded/` holding one `<p>.json` for each of them, and nothing else.
+  - `tree/` holds at least one file, within the bounds of a tree (20,000 files, 256 MiB, paths of at most 1,024 bytes and 3 names, each a tree name).
+  - Each entry is looked at without following a link, and only a directory, or a regular file with one link, owned by the store owner, is opened. It is opened `O_NOFOLLOW` and `O_NONBLOCK`, and must be the entry looked at (device and inode).
+  - `meta.json`, read through its checked descriptor, must name `n` and the version `active` names as its parent, and hold a comment (12.4 step 4; FAILED_PRECONDITION). The `started` entry takes the author, time and comment from it.
+  - The `config_id` of the files of `tree/`, read again in byte order of their paths (each reopened one name at a time without following a link, and the file the check saw: device, inode and size), must be `meta.json`'s (the review of PR 257): cheap insurance that the committed bytes are the validated ones; d2c's check of its copy stays too. The streaming digest moved from libscada-conf to libscada-common (`scada::ConfigIdStream`, the same encoding, libscada-conf keeps the name), since libscada-confcommit must not link the validator (D-190).
+  - The number must be the next one: no number is higher than `<n>.tmp`'s, and neither the history, `<n>` nor `<n>.del` has it.
+- **Nothing streamed is written again** (d2a, B3). Each entry gets the store owner and its mode (files 0640, directories 2750) and is `fsync`ed as soon as it is checked, then closed; a directory after what it holds, `<n>.tmp` itself last. Only the directories on the way down are open at a time, so a tree of 20,000 files needs no more descriptors than its depth (the review of PR 257: the first form held every file open and failed with EMFILE past about 1,000 files). Only then is it renamed.
+- **What a refusal leaves** (d2a):
+  - DATA_CORRUPT (a `<n>.tmp` outside its form), APPLY_IN_PROGRESS or a failed call before the rename: `<n>.tmp` is removed and nothing else is touched.
+  - INVALID_ARGUMENT (a process name, a number that is not the next) and a lock that is not this store's leave it, since the number may not name the caller's `<n>.tmp`. Recovery removes a stale one.
+  - **Removal is bounded by entries, not depth** (the review of PR 257). `remove_tree` (used for `<n>.tmp`, `<n>.del`, `staging.tmp` and the other leftovers) goes down one directory at a time and back up through `..`, holding two descriptors, never recursing and never following a link, for at most 1,000,000 entries. So a `.tmp` or `.del` that any writer left, however deep, is always removed, and recovery never blocks the store (D-196 had bounded it by the tree's depth, which left a too-deep one to a hand cleanup). A leftover of more than 1,000,000 entries still needs a hand cleanup; only a foreign writer can make one, since a tree holds at most 20,000 files. Going up, the directory reached through `..` must be the one the removal came down from (device and inode, recorded on the way down), or the removal stops and reports it (FAILED_PRECONDITION), so a concurrent rename can never send it outside the tree it started in, into `conf/` with `history` and `apply.json` (the review of PR 257, S4).
+- **`commit` (from strings) is "write `<n>.tmp`, then `commit_prepared`"** (d2a). So steps 2 and 3, the history and `<n>.del` have one path, which the existing power-cut sweeps cover; the extra calls are the settling ones. Before writing anything it refuses a `config_id` that is not its tree's (`config_id_of`, INVALID_ARGUMENT) and an empty comment (FAILED_PRECONDITION).
+
+Reason: the store owner's files and directories, one link each and never a link, are what 13.2 allows in a version. Checking them on the opened descriptor, after looking at the name, means a link, a FIFO or a file with a second name elsewhere can neither be committed nor opened. Taking `meta.json`'s author, time and comment for the history keeps one source for both. Rewriting `commit` on top of `commit_prepared` was B2's ruling: a second path through steps 2 and 3 would need its own power-cut sweep.
+
+Consequences:
+- Tests (d2a):
+  - `PreparedTest.*`: a validated version commits with 13.2's owner and modes and its bytes unchanged, which also shows that no recovery ran (one would have removed `2.tmp`); before the rename come only the owner, mode and sync calls, each directory after what it holds, `2.tmp` last; 15 malformed `<n>.tmp` are each refused DATA_CORRUPT and removed, a tree too deep and a tree byte changed after validation among them; a too-deep `<n>.tmp` left by any writer is removed by recovery and the store takes the next commit; 400 files under a soft limit of 64 descriptors, prepared and from strings; a number the history already holds; an empty comment; a `config_id` that is not the tree's; no processes, no `expanded/`; a request outside its form, an unfinished apply, another store's lock and a failed settling call.
+  - `ReconcileTest.RemovalTakesAnyDepth`: a `.del` 200 levels deep and a too-deep `.tmp`, with a link inside, removed under 64 descriptors; the link's target stays.
+  - The power-cut and rotation sweeps are labelled integration tests with a timeout of 600 s: they are bound by `fsync` (a few seconds alone, 60 s on a busy disk).
+  - `ReconcileTest.RemovalNeverLeavesItsTree`: a directory renamed into the store's root while it is removed stops the removal, and `history`, `apply.json` and the versions stay.
+  - `ConfigIdOf.IsTheValidatorsConfigId` holds libscada-conf's golden vectors; `PreparedTest.TheTreeIsDigestedInByteOrder` commits `x.yaml`, `x/y.yaml` and `x_y.yaml`, whose byte order is not the walk's.
+  - `PowerCut.EveryStepOfAPreparedCommitLeavesAWholeStore`: a prepared commit stopped after each of its calls, then the next start's recovery, always leaves a whole version active.
+  - `PreparedRootTest.AnEntryOfAnotherOwnerIsRefused` (`sudo ctest --preset root`).
+- The parts of d2b and d2c are added to this entry by their pull requests.

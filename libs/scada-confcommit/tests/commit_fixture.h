@@ -17,6 +17,7 @@
 #include "scada/test/temp_directory.h"
 
 #include <gtest/gtest.h>
+#include <sys/resource.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -78,7 +79,7 @@ inline CommitRequest sample_request(std::string_view config_hash = HASH_A,
     request.author = {0, "root"};
     request.time_ms = COMMIT_MS;
     request.comment = std::string(comment);
-    request.config_id = std::string(confstore::DIGEST_TEXT_BYTES, 'c');
+    request.config_id = config_id_of(request.tree);
     request.config_hash = std::string(config_hash);
     request.expanded_format = "1";
     request.checked = {{"modbus", "build-1"}};
@@ -86,6 +87,91 @@ inline CommitRequest sample_request(std::string_view config_hash = HASH_A,
     request.warnings = {"CW-721 at outputs/a.yaml:3:5: hold written"};
     return request;
 }
+
+// Writes `versions/<version>.tmp` as a validation and the command that
+// commits leave it for `commit_prepared` (D-210): the streamed files 0600
+// and their directories 0700, the caller's and no group given, then
+// `tree/` and `meta.json` naming `parent`. Returns the directory.
+inline fs::path write_prepared(
+    const fs::path& versions, VersionNumber version,
+    std::optional<VersionNumber> parent,
+    const CommitRequest& request = sample_request()) {
+    const fs::path dir = versions / confstore::temporary_name(version);
+    const auto private_dir = [](const fs::path& path) {
+        fs::create_directories(path);
+        fs::permissions(path, fs::perms::owner_all);
+    };
+    const auto private_file = [](const fs::path& path,
+                                 const std::string& text) {
+        std::ofstream(path, std::ios::binary) << text;
+        fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write);
+    };
+    private_dir(dir);
+    private_file(dir / "tag-set.json", request.tag_set);
+    private_file(dir / "tag-set-names.json", request.tag_set_names);
+    if (!request.expanded.empty()) {
+        private_dir(dir / "expanded");
+        for (const ExpandedFile& file : request.expanded) {
+            private_file(dir / "expanded" / (file.process + ".json"),
+                         file.bytes);
+        }
+    }
+    for (const TreeFile& file : request.tree) {
+        const fs::path path = dir / "tree" / file.path;
+        private_dir(path.parent_path());
+        private_file(path, file.bytes);
+    }
+    confstore::Meta meta;
+    meta.version = version;
+    meta.parent = parent;
+    meta.author = request.author;
+    meta.time_ms = request.time_ms;
+    meta.comment = request.comment;
+    meta.config_id = request.config_id;
+    meta.config_hash = request.config_hash;
+    meta.expanded_format = request.expanded_format;
+    meta.checked = request.checked;
+    const Result<std::string> text = confstore::write_meta(meta);
+    EXPECT_TRUE(text.ok());
+    private_file(dir / "meta.json", text.ok() ? text.value() : std::string());
+    return dir;
+}
+
+// The prepared commit of `request` as version `version`.
+inline PreparedCommit prepared_of(
+    VersionNumber version, const CommitRequest& request = sample_request()) {
+    PreparedCommit prepared;
+    prepared.version = version;
+    for (const ExpandedFile& file : request.expanded) {
+        prepared.processes.push_back(file.process);
+    }
+    prepared.kind = request.kind;
+    prepared.not_installed = request.not_installed;
+    prepared.warnings = request.warnings;
+    return prepared;
+}
+
+// The soft limit of open descriptors lowered to `limit` while this lives,
+// below the usual 1,024, so that code holding a descriptor per file fails
+// (the review of PR 257).
+class LowFileLimit {
+public:
+    static constexpr rlim_t DEFAULT_LIMIT = 64;
+    explicit LowFileLimit(rlim_t limit = DEFAULT_LIMIT) {
+        EXPECT_EQ(::getrlimit(RLIMIT_NOFILE, &saved_), 0);
+        rlimit lowered = saved_;
+        lowered.rlim_cur = std::min(limit, saved_.rlim_max);
+        EXPECT_EQ(::setrlimit(RLIMIT_NOFILE, &lowered), 0);
+    }
+    ~LowFileLimit() { static_cast<void>(::setrlimit(RLIMIT_NOFILE, &saved_)); }
+    LowFileLimit(const LowFileLimit&) = delete;
+    LowFileLimit& operator=(const LowFileLimit&) = delete;
+    LowFileLimit(LowFileLimit&&) = delete;
+    LowFileLimit& operator=(LowFileLimit&&) = delete;
+
+private:
+    rlimit saved_{};
+};
 
 // File operations that pass every call to the system until `crash_after`
 // calls were made; every later call fails with EIO and changes nothing:

@@ -5,6 +5,8 @@
 
 #include "commit_fixture.h"
 
+#include "scada/common/fd.h"
+
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/confcommit/file_ops.h"
@@ -15,6 +17,7 @@
 #include "scada/test/temp_directory.h"
 
 #include <gtest/gtest.h>
+#include <sys/types.h>
 
 #include <algorithm>
 #include <chrono>
@@ -24,7 +27,10 @@
 #include <fstream>
 #include <ios>
 #include <optional>
+#include <span>
 #include <string>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 namespace scada::confcommit {
@@ -344,18 +350,114 @@ TEST_F(ReconcileTest, ATreeDeeperThanItsBoundIsRefused) {
     EXPECT_EQ(read_tree(store(), 1).status().code(), StatusCode::DATA_CORRUPT);
 }
 
-TEST_F(ReconcileTest, RemovalStopsBelowTheDeepestVersionPath) {
+// Removal is bounded by its entries, not their depth (the review of PR 257):
+// a `.del` or `.tmp` any writer left is always removed, holding two
+// descriptors at a time, and a link in it is removed, never followed.
+TEST_F(ReconcileTest, RemovalTakesAnyDepth) {
     commit_ok(sample_request());
     mark_applied(1);
-    const fs::path deepest = versions() / "2.del" / "tree" / "a" / "b";
-    fs::create_directories(deepest);
-    std::ofstream(deepest / "file.yaml") << "x\n";
-    ASSERT_TRUE(run().ok());
-    EXPECT_FALSE(fs::exists(versions() / "2.del"));
-    const fs::path deeper = versions() / "3.del" / "tree" / "a" / "b" / "c";
+    constexpr int LEVELS = 200;
+    fs::path deeper = versions() / "3.del";
+    for (int level = 0; level < LEVELS; ++level) {
+        deeper /= "d";
+    }
     fs::create_directories(deeper);
     std::ofstream(deeper / "file.yaml") << "x\n";
-    EXPECT_EQ(run().status().code(), StatusCode::OUT_OF_RANGE);
+    fs::create_symlink(root() / "history", deeper / "elsewhere");
+    fs::create_directories(versions() / "4.tmp" / "tree" / "a" / "b" / "c");
+    {
+        const test_support::LowFileLimit limit;
+        ASSERT_TRUE(run().ok());
+    }
+    EXPECT_FALSE(fs::exists(versions() / "3.del"));
+    EXPECT_FALSE(fs::exists(versions() / "4.tmp"));
+    EXPECT_TRUE(fs::exists(root() / "history"));
+}
+
+// File operations that, once, rename a directory out of the tree being
+// removed just as a file in it is removed: the concurrent rename of the
+// review of PR 257, S4.
+class RenamingOps final : public FileOps {
+public:
+    RenamingOps(fs::path from, fs::path target)
+        : from_(std::move(from)), to_(std::move(target)) {}
+    int make_directory(int dir, const std::string& name,
+                       mode_t mode) noexcept override {
+        return system_file_ops().make_directory(dir, name, mode);
+    }
+    int open_directory(int dir, const std::string& name,
+                       Fd& out) noexcept override {
+        return system_file_ops().open_directory(dir, name, out);
+    }
+    int create_file(int dir, const std::string& name, mode_t mode,
+                    Fd& out) noexcept override {
+        return system_file_ops().create_file(dir, name, mode, out);
+    }
+    int open_append(int dir, const std::string& name, bool create, mode_t mode,
+                    Fd& out) noexcept override {
+        return system_file_ops().open_append(dir, name, create, mode, out);
+    }
+    int write_all(int file, std::span<const char> bytes) noexcept override {
+        return system_file_ops().write_all(file, bytes);
+    }
+    int sync(int file) noexcept override {
+        return system_file_ops().sync(file);
+    }
+    int truncate(int file, off_t size) noexcept override {
+        return system_file_ops().truncate(file, size);
+    }
+    int set_owner(int file, uid_t uid, gid_t gid) noexcept override {
+        return system_file_ops().set_owner(file, uid, gid);
+    }
+    int set_mode(int file, mode_t mode) noexcept override {
+        return system_file_ops().set_mode(file, mode);
+    }
+    int rename(int dir, const std::string& from,
+               const std::string& target) noexcept override {
+        return system_file_ops().rename(dir, from, target);
+    }
+    int exchange(int dir, const std::string& first,
+                 const std::string& second) noexcept override {
+        return system_file_ops().exchange(dir, first, second);
+    }
+    int make_link(const std::string& target, int dir,
+                  const std::string& name) noexcept override {
+        return system_file_ops().make_link(target, dir, name);
+    }
+    int remove(int dir, const std::string& name,
+               bool directory) noexcept override {
+        if (!renamed_ && name == "file.yaml") {
+            renamed_ = true;
+            std::error_code error;
+            fs::rename(from_, to_, error);
+        }
+        return system_file_ops().remove(dir, name, directory);
+    }
+
+private:
+    fs::path from_;
+    fs::path to_;
+    bool renamed_ = false;
+};
+
+// A directory renamed out of the tree while it is removed: going up through
+// `..` would reach the store's root; the removal stops instead, and nothing
+// outside the tree is removed (the review of PR 257, S4).
+TEST_F(ReconcileTest, RemovalNeverLeavesItsTree) {
+    commit_ok(sample_request());
+    mark_applied(1);
+    const fs::path inner = versions() / "3.del" / "a" / "b";
+    fs::create_directories(inner);
+    std::ofstream(inner / "file.yaml") << "x\n";
+    RenamingOps ops(inner, root() / "b");
+    const Result<RecoveryReport> recovered =
+        recover(store(), lock(), test_support::COMMIT_MS, owner(), false, ops);
+    EXPECT_EQ(recovered.status().code(), StatusCode::FAILED_PRECONDITION);
+    for (const char* kept :
+         {"history", "apply.json", "lock", "versions", "b"}) {
+        EXPECT_TRUE(fs::exists(root() / kept)) << kept;
+    }
+    EXPECT_TRUE(fs::exists(versions() / "1"));
 }
 
 // The place of the first removal in `calls`.

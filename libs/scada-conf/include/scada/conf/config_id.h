@@ -4,6 +4,7 @@
 // `config_id`, the identity of a configuration tree that does not depend on
 // the unit (configuration schemas contract 12.8; ruling O-6).
 
+#include "scada/common/config_id_stream.h"
 #include "scada/common/result.h"
 #include "scada/common/sha256.h"
 #include "scada/conf/diagnostic.h"
@@ -27,32 +28,9 @@ namespace scada::conf {
 // cannot occur: stage 1 bounds both (1.3).
 [[nodiscard]] Sha256Digest config_id(const Tree& tree);
 
-// `config_id` fed one file at a time, so that a tree is hashed without being
-// held: root computes it from the staged tree as it reads it (13.1). The
-// caller gives the files in byte order of their paths, and for each one
-// `begin_file` then exactly `length` bytes through `update`; the stream does
-// not check either.
-class ConfigIdStream {
-public:
-    ConfigIdStream() noexcept;
-
-    // Starts the next file: its path and its length in bytes.
-    void begin_file(std::string_view path, std::uint64_t length) noexcept;
-    // More bytes of the current file.
-    void update(std::string_view content) noexcept;
-    // The id; the stream is not used after it.
-    [[nodiscard]] Sha256Digest finish() noexcept;
-
-private:
-    static constexpr std::size_t BLOCK_BYTES = 4096;
-
-    void text(std::string_view value) noexcept;
-    void bytes(std::string_view text) noexcept;
-    void little_endian(std::uint64_t value, std::size_t count) noexcept;
-
-    Sha256 sha_;
-    std::array<std::uint8_t, BLOCK_BYTES> block_{};
-};
+// `config_id` fed one file at a time (`scada/common/config_id_stream.h`):
+// root computes it from the staged tree as it reads it (13.1).
+using scada::ConfigIdStream;
 
 // What root keeps of a staged tree (13.1): the `config_id` of its files and
 // their paths, without their bytes.

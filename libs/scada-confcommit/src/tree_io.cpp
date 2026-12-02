@@ -10,20 +10,106 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace scada::confcommit::detail {
 
 namespace {
+
+// The most entries one removal takes: far above a tree's 20,000 files and
+// their directories, so that a `.tmp` or `.del` left by any writer is
+// always removed, however deep (the review of PR 257).
+constexpr std::size_t MAX_REMOVED_ENTRIES = 1'000'000;
+constexpr Status TOO_MANY_TO_REMOVE{
+    StatusCode::OUT_OF_RANGE,
+    "a directory to remove holds more than 1,000,000 entries"};
+
+// Removes the files of `dir` (anything that is not a directory, never
+// followed), counting them in `removed`, and names one directory left in it,
+// if any; the others wait for the next listing.
+Result<std::optional<std::string>> remove_files_of(FileOps& ops, int dir,
+                                                   std::size_t& removed) {
+    const Result<std::vector<std::string>> names =
+        list_names(dir, MAX_REMOVED_ENTRIES - removed + 1);
+    if (!names.ok()) {
+        return names.status().code() == StatusCode::OUT_OF_RANGE
+                   ? TOO_MANY_TO_REMOVE
+                   : names.status();
+    }
+    std::optional<std::string> inner;
+    for (const std::string& entry : names.value()) {
+        struct stat info {};
+        if (::fstatat(dir, entry.c_str(), &info, AT_SYMLINK_NOFOLLOW) != 0) {
+            return status_of(errno, "an entry to remove cannot be read");
+        }
+        if (S_ISDIR(info.st_mode)) {
+            if (!inner.has_value()) {
+                inner = entry;
+            }
+            continue;
+        }
+        if (const int error = ops.remove(dir, entry, false); error != 0) {
+            return status_of(error, "an entry cannot be removed");
+        }
+        if (++removed > MAX_REMOVED_ENTRIES) {
+            return TOO_MANY_TO_REMOVE;
+        }
+    }
+    return inner;
+}
+
+// One step down a removal: the name of the directory entered, and the
+// identity (device and inode) of the directory it was entered from.
+struct Descent {
+    std::string name;
+    dev_t device = 0;
+    ino_t inode = 0;
+};
+
+constexpr Status MOVED_WHILE_REMOVED{
+    StatusCode::FAILED_PRECONDITION,
+    "a directory was moved while it was being removed; the removal stopped"};
+
+// `current`, now empty, is left through `..`, which is never a link, and
+// removed there as `step.name`; `current` is then its parent. The parent
+// reached must be the directory the removal came down from (the review of
+// PR 257, S4): a concurrent rename can never send the removal outside the
+// tree it started in.
+Status remove_and_go_up(FileOps& ops, Fd& current, const Descent& step,
+                        std::size_t& removed) {
+    Result<Fd> parent = open_directory(ops, current.get(), "..");
+    if (!parent.ok()) {
+        return parent.status();
+    }
+    struct stat info {};
+    if (::fstat(parent.value().get(), &info) != 0) {
+        return status_of(errno, "a directory to remove cannot be read");
+    }
+    if (info.st_dev != step.device || info.st_ino != step.inode) {
+        return MOVED_WHILE_REMOVED;
+    }
+    current = std::move(parent).value();
+    if (const int error = ops.remove(current.get(), step.name, true);
+        error != 0) {
+        return status_of(error, "a directory cannot be removed");
+    }
+    if (++removed > MAX_REMOVED_ENTRIES) {
+        return TOO_MANY_TO_REMOVE;
+    }
+    return {};
+}
 
 struct DirCloser {
     void operator()(DIR* stream) const noexcept {
@@ -42,41 +128,6 @@ bool is_name_character(char character) noexcept {
 // Removes what `dir` holds, each entry judged by `fstatat` without
 // following a link. A version's directory holds `tree/`, one level above
 // the tree's own depth: nothing removed is deeper than that.
-// NOLINTNEXTLINE(misc-no-recursion): bounded by MAX_TREE_DEPTH + 1, checked first
-Status remove_contents(FileOps& ops, int dir, std::size_t depth) {
-    if (depth > MAX_TREE_DEPTH + 1) {
-        return {StatusCode::OUT_OF_RANGE,
-                "a directory to remove is nested too deeply"};
-    }
-    const Result<std::vector<std::string>> names =
-        list_names(dir, MAX_TREE_FILES);
-    if (!names.ok()) {
-        return names.status();
-    }
-    for (const std::string& name : names.value()) {
-        struct stat info {};
-        if (::fstatat(dir, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) != 0) {
-            return status_of(errno, "an entry to remove cannot be read");
-        }
-        if (S_ISDIR(info.st_mode)) {
-            const Result<Fd> child = open_directory(ops, dir, name);
-            if (!child.ok()) {
-                return child.status();
-            }
-            if (const Status status =
-                    remove_contents(ops, child.value().get(), depth + 1);
-                !status.ok()) {
-                return status;
-            }
-        }
-        if (const int error = ops.remove(dir, name, S_ISDIR(info.st_mode));
-            error != 0) {
-            return status_of(error, "an entry cannot be removed");
-        }
-    }
-    return {};
-}
-
 }  // namespace
 
 Status status_of(int error, StaticString what) noexcept {
@@ -208,13 +259,45 @@ Result<std::vector<std::string>> list_names(int dir, std::size_t limit) {
 }
 
 Status remove_tree(FileOps& ops, int dir, const std::string& name) {
-    const Result<Fd> opened = open_directory(ops, dir, name);
-    if (!opened.ok()) {
-        return opened.status();
+    Result<Fd> top = open_directory(ops, dir, name);
+    if (!top.ok()) {
+        return top.status();
     }
-    if (const Status status = remove_contents(ops, opened.value().get(), 1);
-        !status.ok()) {
-        return status;
+    Fd current = std::move(top).value();
+    // The steps from `name` down to the directory open as `current`.
+    std::vector<Descent> path;
+    std::size_t removed = 0;
+    while (true) {
+        Result<std::optional<std::string>> inner =
+            remove_files_of(ops, current.get(), removed);
+        if (!inner.ok()) {
+            return inner.status();
+        }
+        if (std::optional<std::string> next = std::move(inner).value();
+            next.has_value()) {
+            struct stat here {};
+            if (::fstat(current.get(), &here) != 0) {
+                return status_of(errno, "a directory to remove cannot be read");
+            }
+            Result<Fd> child = open_directory(ops, current.get(), *next);
+            if (!child.ok()) {
+                return child.status();
+            }
+            path.push_back({.name = std::move(*next),
+                            .device = here.st_dev,
+                            .inode = here.st_ino});
+            current = std::move(child).value();
+            continue;
+        }
+        if (path.empty()) {
+            break;
+        }
+        if (const Status status =
+                remove_and_go_up(ops, current, path.back(), removed);
+            !status.ok()) {
+            return status;
+        }
+        path.pop_back();
     }
     if (const int error = ops.remove(dir, name, true); error != 0) {
         return status_of(error, "a directory cannot be removed");
