@@ -5,6 +5,7 @@
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/confstore/store.h"
+#include "scada/driver/compiled.h"
 #include "scada/driver/driver.h"
 #include "scada/driver/load.h"
 

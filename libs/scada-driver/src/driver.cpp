@@ -36,6 +36,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
+#include <functional>
 #include <initializer_list>
 #include <limits>
 #include <map>
