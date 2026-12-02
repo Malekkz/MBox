@@ -71,13 +71,14 @@ constexpr unsigned DECIMAL = 10;
 
 constexpr std::uint64_t MIB = std::uint64_t{1} << 20U;
 constexpr std::uint64_t KIB = std::uint64_t{1} << 10U;
-// D-205, for the lead's ruling: the worst tree measured (the most text)
-// needs 897 to 960 MiB of data on x86-64, release; every budget's worst tree
-// takes at most 11.3 s of CPU, their sum about 38 s.
+// The lead's ruling of 2026-12-02 (D-205): the worst tree measured (the most
+// text) needs 897 to 960 MiB of data; the CPU limit is 3x the every-budget
+// tree's ARM64 CPU (81.0 s) x 1.3 for the variation between runs, rounded
+// up; the wall clock twice that.
 constexpr std::uint64_t CHILD_DATA_BYTES = 1280 * MIB;
-constexpr std::uint64_t CHILD_CPU_SECONDS = 120;
+constexpr std::uint64_t CHILD_CPU_SECONDS = 320;
 constexpr std::uint64_t CHILD_OPEN_FILES = 16;
-constexpr std::chrono::seconds CHILD_WALL{300};
+constexpr std::chrono::seconds CHILD_WALL{640};
 constexpr std::size_t CHILD_ERROR_BYTES = 64 * KIB;
 // 13.1: the child is the first the kernel kills on a small unit.
 constexpr int CHILD_OOM_SCORE = 1000;

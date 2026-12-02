@@ -4382,7 +4382,7 @@ Consequences: a tree with more than 16 rules on a point is refused from 0.13 on,
 ## D-205: The validation child: its stream, root's checks of it, and its limits
 Date: 2026-12-01
 Phase / issue: 2, #102 (P2-05, slice 102c-5); configuration schemas 0.14
-Status: proposed. The committee's answers and the lead's rulings on the plan are recorded on #102 (2026-12-01). The CF-1012 wording was approved by the product owner on 2026-12-01. **The limits below wait for the lead's ruling before the merge.**
+Status: proposed. The committee's answers and the lead's rulings on the plan are recorded on #102 (2026-12-01). The CF-1012 wording was approved by the product owner on 2026-12-01. The limits were ruled by the lead on 2026-12-02.
 
 Context: configuration schemas 13.1 runs stages 1 to 6 of an untrusted tree in a child of `scada-conf`, as `scada-check` (owner decision 3 as amended), under limits of its own. A tree that exhausts memory, or trips a parser bug, takes down the child and not the caller. The contract left the following to #102:
 - the stream from the child to root;
@@ -4471,16 +4471,17 @@ Decision:
 - **For the commit (102d) and recovery (102e)** (the review of PR 250, item 7). The streamed files are mode 0600 in directories of mode 0700, root's. The commit must give the version 13.2's modes before `active` points at it: owner root, group `scada`, files 0640, directories 2750. Otherwise the services cannot read their files. A `<n>.tmp` that a killed run left is removed by `--recover`, as any other is.
 - **The host lock.** The caller takes it once, for validation and the checks after it, and passes it as `held_lock` to both. The validation child has ended before any check child starts.
 - **`staging/`.** Root opens it `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and gives it to the child as descriptor 3. The child reads it through that descriptor only (`scan_tree(int)`, `validate_and_expand(int)`). It is not confined beyond that.
-- **The child's limits** (Q4; proposed, for the lead's ruling):
+- **The child's limits** (Q4; the lead's ruling of 2026-12-02):
 
-  | Limit | Proposed | Basis |
+  | Limit | Value | Basis |
   |---|---|---|
   | RLIMIT_DATA | 1,280 MiB | 1.33× the worst tree's need (897 to 960 MiB, the most text) |
-  | RLIMIT_CPU | 120 s in the build until the ruling; to be proposed at 3× the ARM64 sum of the gate's trees | the systems reviewer's rule (delta review of PR 250) |
-  | Wall clock | 300 s in the build until the ruling; at least 2× the CPU limit | the same |
+  | RLIMIT_CPU | 320 s | 3 × the every-budget tree's ARM64 CPU (81.0 s) × 1.3 for the variation between runs = 316 s, rounded up |
+  | Wall clock | 640 s | 2× the CPU limit |
   | Open files | 16 | |
   | File size | 0 | |
 
+  - A hostile tree can hold the host lock for up to the wall limit, about 10.7 minutes, before it is refused. The help text of 102d and 102e says so (Consequences).
   - `oom_score_adj` is 1000, so that on a small unit the kernel kills the child before any control process.
   - A sanitizer build sets no data limit (13.1).
   - A data limit of 2× the worst need would be 1,920 MiB. 1,280 MiB is proposed because the limit also bounds what a hostile tree may take on a small unit, and every tree measured stays within it with a third to spare.
@@ -4537,7 +4538,7 @@ Decision:
   - each tree to give its own verdict within `validation_child_limits()`, never CF-1012;
   - the child's and root's peaks together to be at most 1 GiB for every tree;
   - for the most tags, the most text accepted and every budget at once (the systems re-check of the delta, item 2): the tree accepted, the child's CPU at most half its limit and the wall time at most a quarter of its limit;
-  - every budget at once is run three times, each held to the above, and the slowest child CPU is printed (`slowest_child_cpu_ms`): one run's time varies by about 1.3×, so the CPU limit is set from the slowest of three ARM64 runs (item 1).
+  - every budget at once is run three times, each held to the above, and the slowest child CPU is printed (`slowest_child_cpu_ms`): one run's time varies by about 1.3×, so the slowest of the three ARM64 runs confirms the ruled limit (item 1).
 - **The sanitizer builds** (Q5). The child's code runs in-process there, through `validate_in_child_with`, whose runner calls `validation_child_main` on a memory file and hands its stream to root's sink in 16 KiB chunks. The real-child integration test and the perf test are built only without a sanitizer.
 
 Risk (decision 3, stated plainly, as the review of 102c-5 asked):
