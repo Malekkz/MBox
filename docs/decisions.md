@@ -5321,6 +5321,23 @@ Implementation (102e-2):
 - **Mutants caught:** the write-back after a failed entry, the finishing of `reverting_at_boot`, the once-per-entry rule.
 - **Left to 102e-3:** the units, the installed first-start tree, and the measured start timeouts.
 
+Revision (the review of PR 270, the lead's rulings, 2026-12-03; a 0.16 erratum, no version bump):
+- **Checks before the first write.** `switch_back_at_boot` checks under the lock, before step 1:
+  - a `switch_back` entry of this boot, whichever version (`already_done`);
+  - a target that does not open (`no_target`);
+  - `before_first_write`, the look for a generation (`withheld`).
+  
+  Each writes nothing. Once `reverting_at_boot` is written, steps 2 to 4 complete, as the finisher's do. The old last look after the entry is gone: it could leave a `switch_back` entry for a switch back that never happened.
+- **No target.** A target gone from `versions/` (retention, in a cascade) is no target. `--observe` logs the ERROR with `MESSAGE_ID` 5a5208374bdf4d59914ce9f859a25ef5 and exits 3. Before, any error gave exit 1 and a restart loop.
+- **At most one switch back per boot.** `switched_back_in_boot(store, boot_id)` looks for any version's entry; 13.2's sentence now says the same.
+- **Tests:**
+  - `BootSwitch.ASecondRefusalInTheSameBootWritesNothing`, `AGenerationAtTheDecisionWritesNothing`, `AMissingTargetWritesNothing` and `OnceDecidedItCompletes`;
+  - `BootObserve.ACascadeWhoseTargetIsGoneIsExitThree` and `ASecondRefusalInTheSameBootDoesNothing`;
+  - `PowerCut.EveryStepOfAnUnrecordedSwitchBackLeavesAWholeStore`, which cuts along the status-5 path, the write-back included;
+  - `Root.TheRecheckedCopyHasTheStagingOwnerAndModes`, which checks `rechecked.tmp/`'s owner, group and modes;
+  - the README notes that the uid check needs local user databases.
+- **Mutants caught:** the check run after step 1, once per version instead of per boot, and a missing target taken as exit 0.
+
 ## D-216: The engine's side of a reload
 
 Context: issue #104, slice 10b-1 (the split on #104, comment 7364814644, agreed by the lead with answers A to C). DI 3.2 keeps the run-time objects across a reload, matched by name, and frees the old configuration only after every thread has let go of it. The engine, its scheduler and its failure tracker hold their state by position in one `CompiledChannel`. This slice is dormant: nothing in the driver calls it until 10b-3.

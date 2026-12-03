@@ -26,6 +26,11 @@ scada-conf --validate-child <process>=<uid> ...
   (validated from a copy in `rechecked.tmp/`, its apply observed), and
   checks the active version again for each protocol whose driver changed.
   The first step that ends with a status other than 0 ends it.
+  The uid check looks up each service user at boot, so the users must be
+  in local databases (`/etc/passwd`, as `systemd-sysusers` writes them):
+  a name-service lookup that fails or waits on the network makes
+  `--observe` fail (status 1, or its start timeout) and be restarted until
+  the network answers.
 - `--validate-child` (D-205): the validation child of 13.1. `scada-conf`
   starts it as `scada-check`, with the staged tree as descriptor 3. It runs
   stages 1 to 6, writes its framed stream to standard output, and exits 0

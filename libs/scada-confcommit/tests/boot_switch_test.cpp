@@ -23,6 +23,7 @@
 namespace scada::confcommit {
 namespace {
 
+using test_support::between;
 using test_support::COMMIT_MS;
 using test_support::CrashingOps;
 using test_support::HASH_A;
@@ -73,13 +74,23 @@ protected:
                                  .target = 1,
                                  .boot_id = std::string(boot),
                                  .now_ms = BOOT_MS,
-                                 .before_move = {}};
+                                 .before_first_write = {}};
     }
 
     [[nodiscard]] VersionNumber active() const {
         const Result<VersionNumber> number = store().active_number();
         EXPECT_TRUE(number.ok());
         return number.ok() ? number.value() : 0;
+    }
+
+    // Nothing written: version 2 active, `apply.json` and the history as
+    // they were.
+    void expect_untouched(
+        const confstore::ApplyRecord& before,
+        const std::vector<confstore::HistoryEntry>& history_before) const {
+        EXPECT_EQ(active(), 2U);
+        EXPECT_EQ(apply(), before);
+        EXPECT_EQ(history(), history_before);
     }
 };
 
@@ -139,10 +150,10 @@ TEST_F(BootSwitch, TheWritesComeInTheOrderOf13_5) {
 // when active names the refused version again.
 TEST_F(BootSwitch, ItRunsOncePerBoot) {
     ASSERT_TRUE(switch_back_at_boot(store(), lock(), request(), owner()).ok());
-    const Result<bool> this_boot = switched_back_in_boot(store(), 2, BOOT);
+    const Result<bool> this_boot = switched_back_in_boot(store(), BOOT);
     ASSERT_TRUE(this_boot.ok());
     EXPECT_TRUE(this_boot.value());
-    const Result<bool> next_boot = switched_back_in_boot(store(), 2, NEXT_BOOT);
+    const Result<bool> next_boot = switched_back_in_boot(store(), NEXT_BOOT);
     ASSERT_TRUE(next_boot.ok());
     EXPECT_FALSE(next_boot.value());
     ASSERT_TRUE(switch_active(store(), lock(), 2).ok());
@@ -178,18 +189,82 @@ TEST_F(BootSwitch, AFailedHistoryEntryMovesNothing) {
     EXPECT_TRUE(switch_backs(history()).empty());
 }
 
-// A generation that exists at the last look stops the move.
-TEST_F(BootSwitch, TheLastLookBeforeTheMoveStopsIt) {
+// At most one switch back per boot, whichever version (13.5, the 0.16
+// erratum): the target refused in the same boot is not switched back.
+TEST_F(BootSwitch, ASecondRefusalInTheSameBootWritesNothing) {
+    ASSERT_TRUE(switch_back_at_boot(store(), lock(), request(), owner()).ok());
+    ASSERT_EQ(active(), 1U);
+    ASSERT_EQ(commit_ok(sample_request(HASH_A, "a third")), 3U);
+    mark_applied(3);
     const confstore::ApplyRecord before = apply();
+    const std::vector<confstore::HistoryEntry> history_before = history();
+    BootSwitchRequest third = request();
+    third.refused = 3;
+    third.target = 1;
+    const Result<BootSwitchOutcome> outcome =
+        switch_back_at_boot(store(), lock(), third, owner());
+    ASSERT_TRUE(outcome.ok()) << outcome.status().message();
+    EXPECT_TRUE(outcome.value().already_done);
+    EXPECT_FALSE(outcome.value().moved);
+    EXPECT_EQ(active(), 3U);
+    EXPECT_EQ(apply(), before);
+    EXPECT_EQ(history(), history_before);
+}
+
+// Every check comes before the first write (13.5, the 0.16 erratum): a
+// generation that exists at the decision withholds the switch back, and
+// nothing is written, not even `reverting_at_boot` or the entry.
+TEST_F(BootSwitch, AGenerationAtTheDecisionWritesNothing) {
+    const confstore::ApplyRecord before = apply();
+    const std::vector<confstore::HistoryEntry> history_before = history();
     BootSwitchRequest stopped = request();
-    stopped.before_move = [] {
+    stopped.before_first_write = [] {
         return Status(StatusCode::FAILED_PRECONDITION, "a generation exists");
     };
+    CrashingOps ops;
     const Result<BootSwitchOutcome> outcome =
-        switch_back_at_boot(store(), lock(), stopped, owner());
-    EXPECT_EQ(outcome.status().code(), StatusCode::FAILED_PRECONDITION);
-    EXPECT_EQ(active(), 2U);
-    EXPECT_EQ(apply(), before);
+        switch_back_at_boot(store(), lock(), stopped, owner(), ops);
+    ASSERT_TRUE(outcome.ok()) << outcome.status().message();
+    EXPECT_TRUE(outcome.value().withheld);
+    EXPECT_EQ(outcome.value().withheld_status.message(), "a generation exists");
+    EXPECT_FALSE(outcome.value().moved);
+    expect_untouched(before, history_before);
+    const std::vector<std::string>& calls = ops.calls();
+    EXPECT_FALSE(between(calls, 0, static_cast<std::ptrdiff_t>(calls.size()),
+                         "rename apply.json.tmp apply.json"));
+}
+
+// A target gone (retention removed it): no target, nothing written.
+TEST_F(BootSwitch, AMissingTargetWritesNothing) {
+    ASSERT_TRUE(remove_version(store(), lock(), 1).ok());
+    const confstore::ApplyRecord before = apply();
+    const std::vector<confstore::HistoryEntry> history_before = history();
+    const Result<BootSwitchOutcome> outcome =
+        switch_back_at_boot(store(), lock(), request(), owner());
+    ASSERT_TRUE(outcome.ok()) << outcome.status().message();
+    EXPECT_TRUE(outcome.value().no_target);
+    EXPECT_FALSE(outcome.value().moved);
+    expect_untouched(before, history_before);
+}
+
+// Once `reverting_at_boot` is written, steps 2 to 4 complete: a generation
+// that appears after the decision does not stop the move (13.5).
+TEST_F(BootSwitch, OnceDecidedItCompletes) {
+    int looks = 0;
+    BootSwitchRequest counted = request();
+    // No generation at the decision; one from the first look on.
+    counted.before_first_write = [&looks] {
+        return looks++ == 0 ? Status{}
+                            : Status(StatusCode::FAILED_PRECONDITION,
+                                     "a generation exists");
+    };
+    const Result<BootSwitchOutcome> outcome =
+        switch_back_at_boot(store(), lock(), counted, owner());
+    ASSERT_TRUE(outcome.ok()) << outcome.status().message();
+    EXPECT_TRUE(outcome.value().moved);
+    EXPECT_EQ(looks, 1);
+    EXPECT_EQ(active(), 1U);
+    EXPECT_EQ(switch_backs(history()).size(), 1U);
 }
 
 TEST_F(BootSwitch, WhatItRefuses) {
@@ -202,11 +277,13 @@ TEST_F(BootSwitch, WhatItRefuses) {
     EXPECT_EQ(
         switch_back_at_boot(store(), lock(), bad_boot, owner()).status().code(),
         StatusCode::INVALID_ARGUMENT);
+    // A target that does not exist is no target, an outcome, not an error.
     BootSwitchRequest gone = request();
     gone.target = NO_SUCH_VERSION;
-    EXPECT_EQ(
-        switch_back_at_boot(store(), lock(), gone, owner()).status().code(),
-        StatusCode::FAILED_PRECONDITION);
+    const Result<BootSwitchOutcome> no_target =
+        switch_back_at_boot(store(), lock(), gone, owner());
+    ASSERT_TRUE(no_target.ok());
+    EXPECT_TRUE(no_target.value().no_target);
     BootSwitchRequest not_active = request();
     not_active.refused = 1;
     not_active.target = 2;

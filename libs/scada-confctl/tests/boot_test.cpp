@@ -58,6 +58,11 @@ std::string hash_two() {
     std::string hash(confstore::DIGEST_TEXT_BYTES, 'b');
     return hash;
 }
+// That of version 3, in a cascade.
+std::string hash_three() {
+    std::string hash(confstore::DIGEST_TEXT_BYTES, 'c');
+    return hash;
+}
 constexpr std::int64_t OBSERVED_MS = 30'000;
 constexpr std::chrono::seconds FLUSH_WAIT{5};
 
@@ -191,6 +196,9 @@ protected:
         record_result(store.value(), lock.value(), context().owner,
                       confstore::ApplyState::INCOMPLETE);
     }
+
+    void make_cascade();
+    void next_boot_refuses_two();
 
     // scada-tagd's refusal record of the tag set `hash` in boot `boot`.
     void write_refusal(const std::string& hash = hash_two(),
@@ -369,8 +377,55 @@ TEST_F(BootObserve, AnUnrecordedSwitchIsExitFive) {
 
 // A cascade (0.16): the target is the newest applied version other than the
 // refused one; refused too at the next boot, it goes one further.
-TEST_F(BootObserve, ACascadeGoesOneVersionFurtherEachBoot) {
+// Version 1 applied, version 2 applied after all, version 3 active and
+// refused at this boot: the start of a cascade.
+void BootObserve::make_cascade() {
     make_refused();
+    const Result<confstore::Store> store =
+        confstore::Store::open(this->store());
+    ASSERT_TRUE(store.ok());
+    const Result<confstore::StoreLock> lock = confstore::StoreLock::acquire(
+        store.value(), "test", std::chrono::milliseconds(0));
+    ASSERT_TRUE(lock.ok());
+    ASSERT_TRUE(confcommit::switch_active(store.value(), lock.value(), 2).ok());
+    confstore::ResultEntry applied;
+    applied.version = 2;
+    applied.time_ms = NOW_MS;
+    applied.result = confstore::ApplyState::APPLIED;
+    ASSERT_TRUE(confcommit::append_history(store.value(), lock.value(), applied,
+                                           context().owner)
+                    .ok());
+    commit_tree(store.value(), lock.value(), context().owner, hash_three(),
+                "unit: { id: three }\n");
+    record_result(store.value(), lock.value(), context().owner,
+                  confstore::ApplyState::INCOMPLETE);
+    write_refusal(hash_three());
+}
+
+// The next boot, in which scada-tagd refused version 2.
+void BootObserve::next_boot_refuses_two() {
+    std::ofstream(context().refused.boot_id_path, std::ios::trunc)
+        << OTHER_BOOT << "\n";
+    write_refusal(hash_two(), OTHER_BOOT);
+}
+
+TEST_F(BootObserve, ACascadeGoesOneVersionFurtherEachBoot) {
+    make_cascade();
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(active(), 2U);
+    next_boot_refuses_two();
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(active(), 1U);
+    EXPECT_EQ(switch_backs(), 2U);
+}
+
+// The PR 270 review: in a cascade whose older target retention removed,
+// there is no target: exit 3 with its MESSAGE_ID, not exit 1 and a restart
+// loop, and nothing is written (13.5).
+TEST_F(BootObserve, ACascadeWhoseTargetIsGoneIsExitThree) {
+    make_cascade();
+    EXPECT_EQ(observe(), BOOT_OK);
+    ASSERT_EQ(active(), 2U);
     {
         const Result<confstore::Store> store =
             confstore::Store::open(this->store());
@@ -378,32 +433,29 @@ TEST_F(BootObserve, ACascadeGoesOneVersionFurtherEachBoot) {
         const Result<confstore::StoreLock> lock = confstore::StoreLock::acquire(
             store.value(), "test", std::chrono::milliseconds(0));
         ASSERT_TRUE(lock.ok());
-        // Version 2 applied after all, then version 3, active, refused.
         ASSERT_TRUE(
-            confcommit::switch_active(store.value(), lock.value(), 2).ok());
-        confstore::ResultEntry applied;
-        applied.version = 2;
-        applied.time_ms = NOW_MS;
-        applied.result = confstore::ApplyState::APPLIED;
-        ASSERT_TRUE(confcommit::append_history(store.value(), lock.value(),
-                                               applied, context().owner)
-                        .ok());
-        commit_tree(store.value(), lock.value(), context().owner,
-                    std::string(confstore::DIGEST_TEXT_BYTES, 'c'),
-                    "unit: { id: three }\n");
-        record_result(store.value(), lock.value(), context().owner,
-                      confstore::ApplyState::INCOMPLETE);
+            confcommit::remove_version(store.value(), lock.value(), 1).ok());
     }
-    write_refusal(std::string(confstore::DIGEST_TEXT_BYTES, 'c'));
+    next_boot_refuses_two();
+    EXPECT_EQ(observe(), BOOT_NO_TARGET);
+    EXPECT_EQ(active(), 2U);
+    EXPECT_EQ(switch_backs(), 1U);
+    const std::vector<Logged> logged = with_id(MESSAGE_NO_TARGET);
+    ASSERT_EQ(logged.size(), 1U);
+    EXPECT_EQ(logged[0].level, LogLevel::ERROR);
+    EXPECT_EQ(field_of(logged[0], "VERSION"), "2");
+}
+
+// At most one switch back per boot (13.5, the 0.16 erratum): the target,
+// refused in the same boot, stays, and a restarted --observe writes nothing.
+TEST_F(BootObserve, ASecondRefusalInTheSameBootDoesNothing) {
+    make_cascade();
+    EXPECT_EQ(observe(), BOOT_OK);
+    ASSERT_EQ(active(), 2U);
+    write_refusal(hash_two());
     EXPECT_EQ(observe(), BOOT_OK);
     EXPECT_EQ(active(), 2U);
-    // The next boot: version 2 refused too.
-    std::ofstream(context().refused.boot_id_path, std::ios::trunc)
-        << OTHER_BOOT << "\n";
-    write_refusal(hash_two(), OTHER_BOOT);
-    EXPECT_EQ(observe(), BOOT_OK);
-    EXPECT_EQ(active(), 1U);
-    EXPECT_EQ(switch_backs(), 2U);
+    EXPECT_EQ(switch_backs(), 1U);
 }
 
 // A switch back at boot left `reverting_at_boot` by a crash, whose entry the
@@ -425,7 +477,7 @@ TEST_F(BootObserve, AFinisherThatCannotRecordMovesNothing) {
                                           .target = 1,
                                           .boot_id = std::string(BOOT),
                                           .now_ms = NOW_MS,
-                                          .before_move = {}},
+                                          .before_first_write = {}},
             context().owner, cut));
     }
     confcommit::test_support::CrashingOps ops;

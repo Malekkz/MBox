@@ -196,13 +196,24 @@ Status finish_started(const Context& context, const confstore::Store& store,
     return {};
 }
 
-// A request's last look: a generation that exists now stops the move.
+// The check before the first write: a generation that exists stops the
+// switch back (13.5).
 Status no_generation(confcommit::ReportSource& reports) {
     if (reports.generation_hash().has_value()) {
         return {StatusCode::FAILED_PRECONDITION,
                 "a generation of the tag database exists now: nothing moved"};
     }
     return {};
+}
+
+// No version to switch back to (13.5): the ERROR with its MESSAGE_ID, and
+// `--observe` exits 3, not restarted.
+int no_target(Logger& log, confstore::VersionNumber refused,
+              const std::string& message) {
+    log.log(LogLevel::ERROR, message,
+            {{MESSAGE_ID_KEY, MESSAGE_NO_TARGET},
+             {VERSION_KEY, std::to_string(refused)}});
+    return BOOT_NO_TARGET;
 }
 
 // Step 2 of `--observe`: the switch back at boot (13.5, 0.16).
@@ -231,8 +242,9 @@ int switch_back_step(const Context& context, const confstore::Store& store,
         return BOOT_OK;
     }
     const std::string& boot_id = reading.record->boot_id;
-    const Result<bool> done =
-        confcommit::switched_back_in_boot(store, refused, boot_id);
+    // At most one switch back per boot, whichever version (13.5): a target
+    // refused in the same boot waits for the next one.
+    const Result<bool> done = confcommit::switched_back_in_boot(store, boot_id);
     if (!done.ok()) {
         note(log, LogLevel::ERROR, done.status().message());
         return BOOT_FAILED;
@@ -248,13 +260,10 @@ int switch_back_step(const Context& context, const confstore::Store& store,
     }
     const std::optional<confstore::VersionNumber>& good = target.value();
     if (!good.has_value()) {
-        log.log(LogLevel::ERROR,
-                "scada-tagd refused the tag set of the active version and no "
-                "version was ever applied: no switch back; the unit has no "
-                "data plane until a commit fixes it",
-                {{MESSAGE_ID_KEY, MESSAGE_NO_TARGET},
-                 {VERSION_KEY, std::to_string(refused)}});
-        return BOOT_NO_TARGET;
+        return no_target(log, refused,
+                         "scada-tagd refused the tag set of the active version "
+                         "and no version was ever applied: no switch back; the "
+                         "unit has no data plane until a commit fixes it");
     }
     const confstore::VersionNumber back_to = good.value_or(refused);
     const confcommit::BootSwitchRequest request{
@@ -262,13 +271,32 @@ int switch_back_step(const Context& context, const confstore::Store& store,
         .target = back_to,
         .boot_id = boot_id,
         .now_ms = context.now_ms(),
-        .before_move = [&context] { return no_generation(*context.reports); }};
+        .before_first_write = [&context] {
+            return no_generation(*context.reports);
+        }};
     const Result<confcommit::BootSwitchOutcome> outcome =
         confcommit::switch_back_at_boot(store, lock, request, context.owner,
                                         *context.ops);
     if (!outcome.ok()) {
         note(log, LogLevel::ERROR, outcome.status().message());
         return BOOT_FAILED;
+    }
+    if (outcome.value().no_target) {
+        // Retention removed it, or it cannot be read: no target, and a
+        // restart would not bring it back (13.5).
+        return no_target(log, refused,
+                         "scada-tagd refused the tag set of the active version "
+                         "and version " +
+                             std::to_string(back_to) +
+                             ", the last one applied, no longer opens: no "
+                             "switch back; the unit has no data plane until a "
+                             "commit fixes it");
+    }
+    if (outcome.value().withheld) {
+        note(log, LogLevel::INFO,
+             std::string("no switch back: ")
+                 .append(outcome.value().withheld_status.message()));
+        return BOOT_OK;
     }
     if (outcome.value().history_failed) {
         log.log(LogLevel::ERROR,

@@ -57,11 +57,12 @@ BootSwitchRequest boot_request() {
                              .target = 1,
                              .boot_id = std::string(BOOT),
                              .now_ms = NOW_MS,
-                             .before_move = {}};
+                             .before_first_write = {}};
 }
 
-// The calls of a whole switch back.
-std::size_t switch_steps() {
+// The calls of a whole switch back; with `unrecorded`, of one whose history
+// entry fails and whose `apply.json` is written back (status 5).
+std::size_t switch_steps(bool unrecorded = false) {
     std::optional<test::TempDirectory> temp =
         test::TempDirectory::create("scada-confcommit-boot-count-");
     if (!temp.has_value()) {
@@ -73,9 +74,15 @@ std::size_t switch_steps() {
     }
     make_refused(opened.store(), opened.lock());
     CrashingOps ops;
+    if (unrecorded) {
+        ops.fail_once("open_append history");
+    }
     const Result<BootSwitchOutcome> outcome = switch_back_at_boot(
         opened.store(), opened.lock(), boot_request(), owner(), ops);
-    return outcome.ok() && outcome.value().moved ? ops.steps() : 0;
+    const bool whole =
+        outcome.ok() &&
+        (unrecorded ? outcome.value().history_failed : outcome.value().moved);
+    return whole ? ops.steps() : 0;
 }
 
 // After the cut and a recovery: either nothing moved (version 2 active, its
@@ -99,8 +106,9 @@ void expect_whole(const confstore::Store& store) {
     EXPECT_EQ(found, whole);
 }
 
-void expect_whole_after_cut(std::size_t steps) {
-    SCOPED_TRACE("switch back stopped after " + std::to_string(steps) +
+void expect_whole_after_cut(std::size_t steps, bool unrecorded = false) {
+    SCOPED_TRACE(std::string(unrecorded ? "unrecorded " : "") +
+                 "switch back stopped after " + std::to_string(steps) +
                  " steps");
     std::optional<test::TempDirectory> temp =
         test::TempDirectory::create("scada-confcommit-boot-cut-");
@@ -113,6 +121,9 @@ void expect_whole_after_cut(std::size_t steps) {
         ASSERT_TRUE(before.ok());
         make_refused(before.store(), before.lock());
         CrashingOps ops(steps);
+        if (unrecorded) {
+            ops.fail_once("open_append history");
+        }
         static_cast<void>(switch_back_at_boot(before.store(), before.lock(),
                                               boot_request(), owner(), ops));
     }
@@ -129,6 +140,18 @@ TEST(PowerCut, EveryStepOfASwitchBackAtBootLeavesAWholeStore) {
     ASSERT_GT(steps, 0U);
     for (std::size_t cut = 0; cut <= steps; ++cut) {
         expect_whole_after_cut(cut);
+    }
+}
+
+// Status 5 (13.5): the history entry fails, and `apply.json` is written
+// back. A cut anywhere on that path, the write-back included, leaves either
+// nothing moved or, with `reverting_at_boot` still on disk, a switch back
+// the next recovery finishes whole.
+TEST(PowerCut, EveryStepOfAnUnrecordedSwitchBackLeavesAWholeStore) {
+    const std::size_t steps = switch_steps(/*unrecorded=*/true);
+    ASSERT_GT(steps, 0U);
+    for (std::size_t cut = 0; cut <= steps; ++cut) {
+        expect_whole_after_cut(cut, /*unrecorded=*/true);
     }
 }
 

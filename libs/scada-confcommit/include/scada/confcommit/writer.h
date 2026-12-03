@@ -293,19 +293,26 @@ struct BootSwitchRequest {
     // This boot's `boot_id` (`confstore::is_boot_id`).
     std::string boot_id;
     std::int64_t now_ms = 0;
-    // Called after the history entry and before `active` moves: a last
-    // check that no generation exists (13.5). An error stops the move, with
-    // `apply.json` written back; none means no check.
-    std::function<Status()> before_move;
+    // Called under the lock before anything is written: the check that no
+    // generation exists (13.5, with the tag library's own reader). An error
+    // withholds the switch back and nothing is written; none means no
+    // check.
+    std::function<Status()> before_first_write;
 };
 
 // How a switch back at boot went, when it raised no error.
 struct BootSwitchOutcome {
     // `active` names the target and `apply.json` says `switched_back`.
     bool moved = false;
-    // The history already holds this version's entry for this boot: done
-    // before, nothing written (once per boot).
+    // The history already holds a `switch_back` entry of this boot, of any
+    // version: nothing written (at most one per boot, 13.5).
     bool already_done = false;
+    // The target does not open: nothing written (13.5: no target).
+    bool no_target = false;
+    // `before_first_write` said no; nothing written. `withheld_status` says
+    // why.
+    bool withheld = false;
+    Status withheld_status;
     // The `switch_back` entry could not be written, so nothing moved and
     // `apply.json` was written back (the owner's ruling of 2026-12-03);
     // `history_status` says why.
@@ -313,25 +320,28 @@ struct BootSwitchOutcome {
     Status history_status;
 };
 
-// The switch back at boot of the version `scada-tagd` refused (13.5, 0.16):
+// The switch back at boot of the version `scada-tagd` refused (13.5, 0.16
+// with its erratum). Every check comes first and writes nothing: a
+// `switch_back` entry of this boot already (`already_done`), a target that
+// does not open (`no_target`), `request.before_first_write` (`withheld`).
+// Then:
 // 1. `apply.json` in state `reverting_at_boot`, naming both versions;
 // 2. the `switch_back` history entry, with the boot id;
-// 3. `request.before_move`, and a check that the target still opens;
-// 4. `active` renamed to the target, then `apply.json` `switched_back`.
-// Each write is `fsync`ed with its directory. A failure at 2 or 3 writes
-// `apply.json` back. INVALID_ARGUMENT for a request outside its form;
-// FAILED_PRECONDITION when `active` does not name `refused`, the target
-// does not open, or an apply is unfinished (`APPLY_IN_PROGRESS`); a
-// failure at 4 is finished by `recover` or the next holder of the lock.
+// 3. `active` renamed to the target;
+// 4. `apply.json` `switched_back`.
+// Each write is `fsync`ed with its directory. A failure at 2 writes
+// `apply.json` back (`history_failed`); a failure at 3 or 4 is finished by
+// `recover` or the next holder of the lock. INVALID_ARGUMENT for a request
+// outside its form; FAILED_PRECONDITION when `active` does not name
+// `refused` or an apply is unfinished (`APPLY_IN_PROGRESS`).
 [[nodiscard]] Result<BootSwitchOutcome> switch_back_at_boot(
     const confstore::Store& store, const confstore::StoreLock& lock,
     const BootSwitchRequest& request, const StoreOwner& owner,
     FileOps& ops = system_file_ops());
 
-// Whether the history holds the `switch_back` entry of `refused` in the
-// boot `boot_id`: the switch back at boot runs once per boot (13.5).
+// Whether the history holds a `switch_back` entry of the boot `boot_id`,
+// of any version: at most one switch back at boot per boot (13.5).
 [[nodiscard]] Result<bool> switched_back_in_boot(const confstore::Store& store,
-                                                 VersionNumber refused,
                                                  std::string_view boot_id);
 
 // The newest version other than `other_than` whose result was `applied` or

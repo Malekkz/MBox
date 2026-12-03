@@ -504,6 +504,16 @@ bool has_switch_back(const std::vector<HistoryEntry>& history,
     });
 }
 
+// Whether the history holds any `switch_back` entry of the boot `boot_id`:
+// at most one switch back at boot happens per boot (13.5, 13.2).
+bool has_switch_back_in_boot(const std::vector<HistoryEntry>& history,
+                             std::string_view boot_id) {
+    return std::ranges::any_of(history, [&](const HistoryEntry& entry) {
+        const auto* back = std::get_if<SwitchBackEntry>(&entry);
+        return back != nullptr && back->boot_id == boot_id;
+    });
+}
+
 // Completes a switch back at boot that `reverting_at_boot` left (13.5,
 // 0.16), from the record alone: the `switch_back` entry if the history has
 // none for that version and boot, `active` to the target if it does not
@@ -2137,17 +2147,29 @@ Result<BootSwitchOutcome> switch_back_at_boot_unguarded(
     if (active.value() != request.refused) {
         return NOT_THE_ACTIVE;
     }
-    if (!store.open_version(request.target).ok()) {
-        return NO_SWITCH_BACK_TARGET;
-    }
     Result<std::vector<HistoryEntry>> history = detail::history_entries(store);
     if (!history.ok()) {
         return history.status();
     }
+    // Every check comes before the first write (13.5, the 0.16 erratum):
+    // once `reverting_at_boot` is on disk the decision is journalled and
+    // steps 2 to 4 complete, as a finisher's do. Under the lock the target
+    // cannot vanish, since retention runs under it too.
     BootSwitchOutcome outcome;
-    if (has_switch_back(history.value(), request.refused, request.boot_id)) {
+    if (has_switch_back_in_boot(history.value(), request.boot_id)) {
         outcome.already_done = true;
         return outcome;
+    }
+    if (!store.open_version(request.target).ok()) {
+        outcome.no_target = true;
+        return outcome;
+    }
+    if (request.before_first_write) {
+        if (const Status check = request.before_first_write(); !check.ok()) {
+            outcome.withheld = true;
+            outcome.withheld_status = check;
+            return outcome;
+        }
     }
     // 1. `reverting_at_boot`, on disk before anything else.
     const ApplyRecord record = reverting_at_boot(before.value(), request);
@@ -2174,21 +2196,7 @@ Result<BootSwitchOutcome> switch_back_at_boot_unguarded(
         return outcome;
     }
     history.value().emplace_back(entry);
-    // 3. A last look before the move: a generation that exists now, or a
-    // target gone, stops it, with `apply.json` written back.
-    Status check = request.before_move ? request.before_move() : Status{};
-    if (check.ok() && !store.open_version(request.target).ok()) {
-        check = NO_SWITCH_BACK_TARGET;
-    }
-    if (!check.ok()) {
-        if (const Status restored =
-                restore_apply(store, lock, before.value(), owner, ops);
-            !restored.ok()) {
-            return restored;
-        }
-        return check;
-    }
-    // 4. `active`, then `switched_back`.
+    // 3. `active`, then 4. `switched_back`.
     RecoveryReport unused;
     if (const Status status = finish_boot_switch(
             store, lock, history.value(), record, active.value(),
@@ -2214,7 +2222,7 @@ Result<BootSwitchOutcome> switch_back_at_boot(const Store& store,
     }
 }
 
-Result<bool> switched_back_in_boot(const Store& store, VersionNumber refused,
+Result<bool> switched_back_in_boot(const Store& store,
                                    std::string_view boot_id) {
     try {
         const Result<std::vector<HistoryEntry>> history =
@@ -2222,7 +2230,7 @@ Result<bool> switched_back_in_boot(const Store& store, VersionNumber refused,
         if (!history.ok()) {
             return history.status();
         }
-        return has_switch_back(history.value(), refused, boot_id);
+        return has_switch_back_in_boot(history.value(), boot_id);
     } catch (const std::bad_alloc&) {
         return NO_MEMORY;
     }
