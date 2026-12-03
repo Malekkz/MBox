@@ -73,6 +73,7 @@ struct DrvTestOptions {
     // `--gate-takes PATH`: the command thread takes no request while PATH
     // exists (conformance test 30).
     std::string gate_takes;
+    std::string gate_offers;
     // `--unreadable-loads N`: the first N loads end UNREADABLE (D-213).
     std::uint32_t unreadable_loads = 0;
     // `--unwritable-shapes`: the protocol reports no point's raw shape

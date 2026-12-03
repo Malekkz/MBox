@@ -606,6 +606,8 @@ private:
         std::vector<detail::OrderLink*> links;
         std::unique_ptr<detail::CommandReload> command;
         std::vector<detail::CappedPendingWrites> capped;
+        // A newer active seen during the hand-over, logged once.
+        bool deferred = false;
     };
     void begin_reload(confstore::VersionNumber active,
                       const std::string& config_id) noexcept;
@@ -731,7 +733,8 @@ private:
     // their outcomes are answered (null), or one stalls or passes `until`
     // (that one).
     [[nodiscard]] Worker* await_stopped(std::int64_t until) noexcept;
-    RunEnd after_stall(Worker& stalled) noexcept;
+    // A stall of `stalled`, or of the command thread when null.
+    RunEnd after_stall(Worker* stalled) noexcept;
     // The bounded stop of every end but a stall (DI 10, review M1).
     RunEnd finish(RunEnd end) noexcept;
     // True when every worker has stopped and the command thread holds no
@@ -1174,6 +1177,7 @@ Status Driver::Impl::assign_channels() noexcept {
                        stall_limit_ns(channel, *protocol_));
         worker->set_config_epoch(config_epoch_);
         worker->set_ignore_offers(settings_.reload_ignore_offers);
+        worker->set_offer_gate(settings_.offer_gate);
         workers_.push_back(worker);
     }
     Status every = every_owner_claimed(claimed);
@@ -1718,12 +1722,20 @@ Worker* Driver::Impl::stalled(std::int64_t now) noexcept {
     return stuck.has_value() ? workers_[*stuck] : nullptr;
 }
 
-RunEnd Driver::Impl::after_stall(Worker& stalled) noexcept {
-    if (command_) {
-        command_->stop();  // bounded; no request is taken any more
+RunEnd Driver::Impl::after_stall(Worker* stalled) noexcept {
+    if (stalled == nullptr) {
+        // The command thread is the one that did not answer: not stopped,
+        // which joins it (the committee on PR 271).
+        log(LogLevel::ERROR, "command thread stalled",
+            {{"MESSAGE_ID", "driver-stall"}, {"THREAD", "command thread"}});
+    } else {
+        if (command_) {
+            command_->stop();  // bounded; no request is taken any more
+        }
+        log(LogLevel::ERROR, "channel stalled",
+            {{"MESSAGE_ID", "driver-stall"},
+             {"CHANNEL", stalled->channel().name}});
     }
-    log(LogLevel::ERROR, "channel stalled",
-        {{"MESSAGE_ID", "driver-stall"}, {"CHANNEL", stalled.channel().name}});
     if (logger_ != nullptr) {
         // A flush that times out loses only records: the exit goes on.
         (void)logger_->flush(LOG_FLUSH_LIMIT);
@@ -1733,7 +1745,7 @@ RunEnd Driver::Impl::after_stall(Worker& stalled) noexcept {
     // OWNER_DOWN, and the service manager restarts the process (2.6).
     std::int64_t grace = 0;
     for (const std::unique_ptr<Worker>& worker : writers_) {
-        if (worker.get() != &stalled) {
+        if (worker.get() != stalled) {
             worker->request_stop();
             grace = std::max(grace, worker->stall_limit_ns() / 3);
         }
@@ -1744,7 +1756,7 @@ RunEnd Driver::Impl::after_stall(Worker& stalled) noexcept {
         std::size_t stopped = 0;
         bool waiting = false;
         for (const std::unique_ptr<Worker>& worker : writers_) {
-            if (worker.get() == &stalled) {
+            if (worker.get() == stalled) {
                 continue;
             }
             if (worker->join_if_returned()) {
@@ -1808,8 +1820,11 @@ RunEnd Driver::Impl::finish(RunEnd end) noexcept {
     // thread late to its first part still takes nothing once it runs, and
     // `stop` ends it (the committee's note on PR 214). Logged once the
     // workers are told too.
-    withdraw_command_reload();
+    // The drain first, then the withdraw: a draining thread neither takes
+    // a reload over nor takes a request, so nothing runs between the two
+    // (the committee on PR 271).
     const bool began = !command_ || command_->begin_stop();
+    withdraw_command_reload();
     stop_all();
     if (!command_) {
         // No command thread: nothing to say.
@@ -1922,8 +1937,8 @@ std::optional<RunEnd> Driver::Impl::change_generation(
     // workers stop at their next boundary, a write in flight completing
     // within its deadline, a read abandoned; their outcomes are answered
     // before the detach (DI 9.2).
-    withdraw_command_reload();
     const bool began = !command_ || command_->begin_retire();
+    withdraw_command_reload();
     stop_all();
     if (command_ && !began) {
         log(LogLevel::WARNING, "command thread late to the generation change",
@@ -2679,6 +2694,7 @@ Status Driver::Impl::build_handover(std::size_t channel) {
     }
     handover->carry = std::move(carry).value();
     handover->caps = caps_of(after, *protocol_);
+    handover->stall_limit_ns = stall_limit_ns(after, *protocol_);
     Status resolved = resolve(after, worker->owner(), handover->handles);
     if (!resolved.ok()) {
         return resolved;
@@ -2786,10 +2802,13 @@ void Driver::Impl::offer_workers(std::int64_t now) noexcept {
     for (std::size_t channel = 0; channel < reload.handovers.size();
          ++channel) {
         Worker* worker = reload.workers[channel];
+        // Either configuration's limit may hold while it hands over: the
+        // larger of the two (the committee on PR 271).
+        limit = std::max({limit, worker->stall_limit_ns(),
+                          reload.handovers[channel]->stall_limit_ns});
         // The offer cannot be refused: a reload is offered only once the
         // one before was taken back (`finish_reload`).
         (void)worker->offer(reload.handovers[channel]);
-        limit = std::max(limit, worker->stall_limit_ns());
     }
     reload.step = LiveReload::Step::HANDING;
     reload.deadline_ns = add(now, limit);
@@ -2854,6 +2873,11 @@ void Driver::Impl::finish_reload(std::int64_t now) noexcept {
     for (Worker* worker : reload.workers) {
         const std::unique_ptr<detail::EngineHandover> retired =
             worker->take_retired();
+        if (retired != nullptr && retired->transport != nullptr) {
+            // A reconnect's old endpoint, closed in order here rather than
+            // on the worker's loop (D-218).
+            retired->transport->close(false);
+        }
     }
     std::unique_ptr<detail::CommandReload> retired_command;
     if (command_) {
@@ -2869,6 +2893,9 @@ void Driver::Impl::finish_reload(std::int64_t now) noexcept {
     }
     links_.swap(links);
     workers_.swap(reload.workers);
+    // The watch keeps its records by position, and the workers are in the
+    // new channel order now: it starts again (the committee on PR 271).
+    watch_.start(workers_.size(), now);
     retired_command.reset();
     owned_.swap(reload.config);
     config_ = owned_.get();
@@ -2914,6 +2941,13 @@ void Driver::Impl::finish_reload(std::int64_t now) noexcept {
              {"CHANNEL", config_->channels[capped.channel].name}});
     }
     reload_.reset();
+    // An active that moved during the hand-over was not recorded: it is
+    // looked at now, as by the next poll (the committee on PR 271). The
+    // state just written is this `config_id`'s own; the poll writes the
+    // next one.
+    if (active_number() != active_at_load_) {
+        poll_running();
+    }
 }
 
 RunEnd Driver::Impl::reload_stalled(Worker* worker,
@@ -2929,15 +2963,18 @@ RunEnd Driver::Impl::reload_stalled(Worker* worker,
          {"EPOCH", std::to_string(reload_->epoch)},
          {"CONFIG_ID", reload_->config_id},
          {"RUNNING_CONFIG_ID", running_id_}});
-    withdraw_command_reload();
-    if (worker == nullptr && workers_.empty()) {
-        if (command_) {
-            command_->stop();
-        }
-        joined_ = false;
-        return RunEnd::STALLED;
+    if (worker == nullptr) {
+        // The command thread itself did not answer: it is neither stopped
+        // nor joined, and the process ends without destroying anything.
+        return after_stall(nullptr);
     }
-    return after_stall(worker != nullptr ? *worker : *workers_.front());
+    // A worker: the command thread is stopped first, then its side of the
+    // reload, never adopted, is withdrawn (the committee on PR 271).
+    if (command_) {
+        command_->stop();
+    }
+    withdraw_command_reload();
+    return after_stall(worker);
 }
 
 void Driver::Impl::withdraw_command_reload() noexcept {
@@ -2973,6 +3010,21 @@ void Driver::Impl::poll_running() noexcept {
     if (!active.has_value() || active == active_at_load_) {
         return;
     }
+    if (reload_ != nullptr) {
+        // A newer active during a reload is not recorded: a load in flight
+        // drops itself when it sees it (B2), and a hand-over re-checks the
+        // active once applied (the committee on PR 271).
+        if (reload_->step != LiveReload::Step::LOADING && !reload_->deferred) {
+            reload_->deferred = true;
+            log(LogLevel::NOTICE,
+                "the active version moved during the reload; looked at "
+                "once it is applied",
+                {{"MESSAGE_ID", "driver-reload-deferred"},
+                 {"CONFIG_ID", reload_->config_id},
+                 {"VERSION", std::to_string(*active)}});
+        }
+        return;
+    }
     detail::ConfigState state = running_state_;
     try {
         const Result<confstore::Store> store =
@@ -2989,7 +3041,7 @@ void Driver::Impl::poll_running() noexcept {
             state = detail::ConfigState::APPLIED;
         } else if (version.value().meta.config_hash != running_hash_) {
             state = detail::ConfigState::OLD;
-        } else if (reload_ == nullptr && !workers_.empty()) {
+        } else if (!workers_.empty()) {
             // The same tag set under another `config_id`: a reload (DI 12;
             // D-218).
             begin_reload(*active, version.value().meta.config_id);
@@ -3477,7 +3529,7 @@ std::optional<RunEnd> Driver::Impl::run_loop(Status& failure) noexcept {
         }
         next_beat = add(now, settings_.heartbeat_period_ns);
         if (Worker* worker = stalled(now); worker != nullptr) {
-            return after_stall(*worker);
+            return after_stall(worker);
         }
         if (from_store_ && now >= next_poll) {
             next_poll = add(now, detail::POLL_PERIOD_NS);

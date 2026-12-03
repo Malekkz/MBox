@@ -6,6 +6,7 @@
 // owns the channel's tags (DI 2.4, CS 12.3), the writes of 9.1, and the
 // system tags of the channel and its devices (11.1, D-146).
 
+#include "scada/common/realtime.h"
 #include "scada/common/status.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
@@ -135,7 +136,7 @@ public:
     // and its system tags, by the new positions, swapped in; the old ones
     // are left in `handles` and `system` for the main thread to free.
     // Allocates and frees nothing. The worker's thread.
-    void rebind(PointHandles& handles, SystemTags& system) noexcept;
+    SCADA_RT void rebind(PointHandles& handles, SystemTags& system) noexcept;
 
     // Writes and notifies the library refused since the writer was made,
     // the system tags' included.

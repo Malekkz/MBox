@@ -249,6 +249,7 @@ struct Rig {
     // `reload`'s two halves: the main thread builds the engine, which the
     // worker takes over at a later boundary.
     void prepare(const Change& change, Transport* other = nullptr) {
+        other_transport = other;
         plan = plan_of(change);
         EXPECT_FALSE(plan.refusal.has_value()) << plan.refusal.value_or("");
         Result<ChannelCarry> made =
@@ -265,7 +266,16 @@ struct Rig {
         EXPECT_TRUE(new_engine->status().ok());
         new_engine->set_order_host(host);
     }
-    void take() { taken = new_engine->take_over(*old_engine, carry); }
+    // The worker's take-over, then what its host does after a reconnect:
+    // the old transport closed in order, off the worker's loop (D-218).
+    void take() {
+        taken = new_engine->take_over(*old_engine, carry);
+        closes_at_take =
+            transport.orderly_closes() + transport.abortive_closes();
+        if (taken && other_transport != nullptr) {
+            transport.close(false);
+        }
+    }
 
     void run_new_until(std::int64_t end_ns) {
         (void)run_engine(*new_engine, clock, end_ns);
@@ -345,6 +355,10 @@ struct Rig {
     ReloadPlan plan;
     ChannelCarry carry;
     bool taken = false;
+    // The transport of the reload, when another; the old transport's closes
+    // when the take-over returned (it closes none itself).
+    Transport* other_transport = nullptr;
+    int closes_at_take = 0;
     SimBus bus;
     SimClock clock;
     SimTransport transport;
@@ -639,6 +653,8 @@ TEST(EngineCarry, AReconnectClosesInOrderAndConnectsAtOnce) {
     const ChannelEngine& engine = rig.reload({.max_pending = "8"}, &other);
     ASSERT_TRUE(rig.taken);
     ASSERT_TRUE(rig.plan.channels[0].reconnect);
+    // The take-over makes no system call: its host closes the old one.
+    EXPECT_EQ(rig.closes_at_take, 0);
     EXPECT_EQ(rig.transport.abortive_closes(), 0);
     EXPECT_EQ(rig.transport.orderly_closes(), 1);
     rig.run_new_until(swap + 50 * MILLISECOND);

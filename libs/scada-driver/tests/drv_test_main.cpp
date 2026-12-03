@@ -86,6 +86,12 @@ void set_holds(scada::driver::test::DrvTestOptions& options) {
             return !std::filesystem::exists(path, error);
         };
     }
+    if (!options.gate_offers.empty()) {
+        options.settings.offer_gate = [path = options.gate_offers] {
+            std::error_code error;
+            return !std::filesystem::exists(path, error);
+        };
+    }
     if (!options.hold_start_fifo.empty()) {
         options.settings.start_hold = [fifo = options.hold_start_fifo] {
             driver::test::hold_on_fifo(fifo);

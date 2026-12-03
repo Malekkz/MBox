@@ -106,7 +106,8 @@ void Worker::assign(const CompiledChannel& channel,
     protocol_ = &protocol;
     transport_ = std::move(transport);
     caps_ = std::move(caps);
-    stall_limit_ns_ = stall_limit_ns;
+    stall_limit_ns_.store(stall_limit_ns, std::memory_order_release);
+    named_channel_.store(&channel, std::memory_order_release);
 }
 
 Status Worker::prepare() noexcept {
@@ -124,8 +125,7 @@ Status Worker::prepare() noexcept {
 Status Worker::start() noexcept {
     stop_fd_ = Fd(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
     begin_fd_ = Fd(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
-    acknowledged_fd_ = Fd(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
-    if (!stop_fd_.valid() || !begin_fd_.valid() || !acknowledged_fd_.valid()) {
+    if (!stop_fd_.valid() || !begin_fd_.valid()) {
         return {StatusCode::UNAVAILABLE, "no eventfd for a worker"};
     }
     pthread_attr_t attributes{};
@@ -180,12 +180,11 @@ std::unique_ptr<EngineHandover> Worker::take_retired() noexcept {
 void Worker::acknowledge(EngineHandover* taken, std::uint64_t epoch) noexcept {
     retired_.store(taken, std::memory_order_release);
     acknowledged_.store(epoch, std::memory_order_release);
-    raise(acknowledged_fd_);
 }
 
 void Worker::adopt(std::unique_ptr<ChannelEngine>& engine) noexcept {
     EngineHandover* offered = offered_.load(std::memory_order_acquire);
-    if (offered == nullptr || ignore_offers_ || engine->order_in_progress()) {
+    if (offered == nullptr || engine->order_in_progress()) {
         return;
     }
     // Built by the main thread with both; without them the offer is never
@@ -209,14 +208,19 @@ void Worker::adopt(std::unique_ptr<ChannelEngine>& engine) noexcept {
     // (nothing is allocated or freed here).
     std::swap(engine, offered->engine);
     std::swap(channel_, offered->channel);
+    named_channel_.store(channel_, std::memory_order_release);
+    if (offered->stall_limit_ns > 0) {
+        stall_limit_ns_.store(offered->stall_limit_ns,
+                              std::memory_order_release);
+    }
     std::swap(caps_, offered->caps);
     writer.rebind(offered->handles, system);
     if (offered->events.has_value()) {
         std::swap(events_, offered->events);
     }
     if (offered->transport != nullptr) {
-        // A reconnect: the old transport, closed in order by the take-over,
-        // goes back with the rest.
+        // A reconnect: the old transport goes back with the rest, still
+        // open; the main thread closes it in order (D-218).
         transport_->set_wake(-1);
         std::swap(transport_, offered->transport);
         transport_->set_wake(stop_fd_.get());
@@ -231,28 +235,33 @@ void Worker::adopt(std::unique_ptr<ChannelEngine>& engine) noexcept {
     // 267: the host's epochs are indexed by position).
     publish_states(*engine);
     writer.publish_system(*engine, *channel_, clock_->monotonic_ns(), true);
-    writer.notify();
+    // The loop notifies once, right after (one notify a cycle; 5.3).
     acknowledge(offered, config_epoch_);
 }
 
-void Worker::adopt_idle() noexcept {
+bool Worker::adopt_idle() noexcept {
     EngineHandover* offered = offered_.load(std::memory_order_acquire);
-    if (offered == nullptr || ignore_offers_ || !writer_.has_value() ||
+    if (offered == nullptr || !writer_.has_value() ||
         !offered->system.has_value()) {
-        return;
+        return false;
     }
     TagWriter& writer = *writer_;
     SystemTags& system = *offered->system;
     offered_.store(nullptr, std::memory_order_relaxed);
     std::swap(channel_, offered->channel);
+    named_channel_.store(channel_, std::memory_order_release);
+    if (offered->stall_limit_ns > 0) {
+        stall_limit_ns_.store(offered->stall_limit_ns,
+                              std::memory_order_release);
+    }
     std::swap(caps_, offered->caps);
     writer.rebind(offered->handles, system);
     std::swap(older_carry_, offered->carry);
     carried_from_ = config_epoch_;
     config_epoch_ = offered->epoch;
     writer.publish_idle(*channel_);
-    writer.notify();
     acknowledge(offered, config_epoch_);
+    return true;
 }
 
 bool Worker::map_older(EngineOrder& order) const noexcept {
@@ -288,7 +297,7 @@ void Worker::wait_until(std::int64_t next_ns, int extra,
     const std::int64_t now = clock_->monotonic_ns();
     // Every wait at most a third of the stall limit (2.6), so that an idle
     // channel moves its counter too.
-    const std::int64_t cap = now + (stall_limit_ns_ / 3);
+    const std::int64_t cap = now + (stall_limit_ns() / 3);
     const std::int64_t until = std::min(next_ns == NEVER ? cap : next_ns, cap);
     if (until <= now) {
         return;
@@ -372,7 +381,7 @@ void Worker::serve(TagWriter& writer) noexcept {
         publish_states(*engine);
         answer_orders(engine.get());
         // A reload's hand-over, at this boundary (D-218); not at the stop.
-        if (!stopping()) {
+        if (!stopping() && offers_open()) {
             adopt(engine);
         }
         writer.publish_system(*engine, *channel_, clock_->monotonic_ns(),
@@ -554,7 +563,9 @@ void Worker::run() noexcept {
             // Check 8 refuses every order to a disabled device; one that
             // came before the state was published still gets its outcome.
             answer_orders(nullptr);
-            adopt_idle();
+            if (offers_open() && adopt_idle()) {
+                writer.notify();
+            }
             wait_until(NEVER, order_wake());
             moved();
         }
