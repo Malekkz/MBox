@@ -47,6 +47,21 @@ namespace scada::driver::detail {
 [[nodiscard]] std::optional<std::uint32_t> order_generation(
     std::uint64_t generation) noexcept;
 
+// A channel whose `max_pending_writes` a reload raised above its link's
+// capacity, which check 10 keeps until the next generation change (the
+// lead's Q1 on 10b-2; D-214, D-217).
+struct CappedPendingWrites {
+    std::size_t channel = 0;
+    std::size_t wanted = 0;    // `max_pending_writes`
+    std::size_t capacity = 0;  // the link's
+};
+
+// The channels of `config` (with one link each, in its order) whose
+// `max_pending_writes` is above their link's capacity: for the reload's
+// one log record. Main thread; allocates.
+[[nodiscard]] std::vector<CappedPendingWrites> capped_pending_writes(
+    const CompiledConfig& config, std::span<OrderLink* const> links);
+
 // What a tag handle names: a point of a device of a channel, by index, and
 // the output that has it as its target, if any.
 struct TargetRef {
@@ -469,6 +484,18 @@ private:
                        const CommandCarry& carry) noexcept;
     void take_slots(CommandCore& old, const CommandCarry& carry,
                     std::int64_t wall_ns) noexcept;
+    // Where `old`'s slot `was` (index `index`) goes in this core: `carried`
+    // when the carry places its device here; `ends` when its order may not
+    // run under this configuration (B2).
+    struct CarriedSlot {
+        Slot slot{};
+        bool carried = false;
+        bool ends = false;
+    };
+    [[nodiscard]] CarriedSlot carried_slot(const Slot& was, std::uint32_t index,
+                                           const CommandCarry& carry) noexcept;
+    // The free slots and each output's pending count, from the slots.
+    void count_slots() noexcept;
     void take_outputs(CommandCore& old, const CommandCarry& carry,
                       std::int64_t now_ns) noexcept;
     // The index among this core's outputs of `old`'s output `index`, by

@@ -5,6 +5,7 @@
 #include "scada/common/fd.h"
 #include "scada/common/log.h"
 #include "scada/common/status.h"
+#include "scada/driver/carry_types.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/transport.h"
@@ -16,6 +17,7 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>

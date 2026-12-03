@@ -80,14 +80,8 @@ Result<ChannelCarry> build(const ReloadPlan& plan, std::size_t index,
     return carry;
 }
 
-Result<CommandCarry> build_command(const ReloadPlan& plan,
-                                   const CompiledConfig& old,
-                                   const CompiledConfig& now) {
-    if (plan.refusal || plan.channels.size() != now.channels.size() ||
-        old.channels.size() != now.channels.size()) {
-        return Status{StatusCode::INVALID_ARGUMENT,
-                      "the plan does not pair with the configurations"};
-    }
+// One move per device, point and output of `old`, each not carried yet.
+CommandCarry empty_carry(const CompiledConfig& old) {
     CommandCarry carry;
     carry.devices.resize(old.channels.size());
     for (std::size_t channel = 0; channel < old.channels.size(); ++channel) {
@@ -100,6 +94,18 @@ Result<CommandCarry> build_command(const ReloadPlan& plan,
             move.outputs.resize(before.devices[device].outputs.size());
         }
     }
+    return carry;
+}
+
+Result<CommandCarry> build_command(const ReloadPlan& plan,
+                                   const CompiledConfig& old,
+                                   const CompiledConfig& now) {
+    if (plan.refusal || plan.channels.size() != now.channels.size() ||
+        old.channels.size() != now.channels.size()) {
+        return Status{StatusCode::INVALID_ARGUMENT,
+                      "the plan does not pair with the configurations"};
+    }
+    CommandCarry carry = empty_carry(old);
     for (const ChannelPlan& channel : plan.channels) {
         if (channel.old_index >= old.channels.size() ||
             channel.new_index >= now.channels.size()) {

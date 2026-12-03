@@ -13,16 +13,19 @@
 #include "hold_fail_safe.h"
 #include "sim_transport.h"
 
+#include "scada/common/result.h"
+#include "scada/common/status.h"
+
 #include "scada/driver/carry.h"
 #include "scada/driver/carry_types.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/failure.h"
 #include "scada/driver/plan.h"
 #include "scada/driver/point_rules.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/reload.h"
 #include "scada/driver/tag_value.h"
-#include "scada/driver/write_conversion.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
 
@@ -201,14 +204,14 @@ CommandCarry carry_of(const CompiledConfig& old, const CompiledConfig& now,
                                .reset = rows.reset.contains(device.name)};
         const CompiledDevice& found = after.devices[into];
         for (const CompiledPoint& point : device.points) {
-            std::uint32_t at = NOT_CARRIED;
+            std::uint32_t place = NOT_CARRIED;
             for (std::uint32_t index = 0; index < found.points.size();
                  ++index) {
                 if (found.points[index].name == point.name) {
-                    at = index;
+                    place = index;
                 }
             }
-            move.point_to.push_back(at);
+            move.point_to.push_back(place);
         }
         for (const CompiledOutput& output : device.outputs) {
             CommandOutputMove out{.channel = 0, .device = into, .output = 0};
@@ -270,10 +273,10 @@ struct Rig {
     // `operation` on `handle` with `value`, request `id`, naming `names`.
     static scada_write_request request(
         std::uint32_t handle, std::uint8_t operation, double value,
-        std::uint64_t id, std::uint64_t names = 0,
+        std::uint64_t request_id, std::uint64_t names = 0,
         std::uint8_t source = SCADA_SOURCE_OPERATOR, std::int64_t at_ns = NOW) {
         scada_write_request made{};
-        made.request_id = id;
+        made.request_id = request_id;
         made.select_request_id = names;
         made.target_handle = handle;
         made.operation = operation;
@@ -384,7 +387,8 @@ TEST(CommandCarry, ADeviceResetEndsItsSelections) {
     Rig rig;
     rig.old_core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_SELECT, 12.5, 5),
                       NOW, WALL);
-    CommandCore& core = rig.reload(make_config(), Rows{.reset = {"pump"}});
+    const CommandCore& core =
+        rig.reload(make_config(), Rows{.reset = {"pump"}});
     EXPECT_EQ(core.selections_ended(SelectionEnd::RELOAD), 1U);
 }
 
@@ -413,7 +417,7 @@ struct AutoRig : Rig {
 
 TEST(CommandCarryAuthority, AnAutoSelectionTheNewEntryRefusesEnds) {
     AutoRig rig;  // the new panel input not found yet: fails closed
-    CommandCore& core =
+    const CommandCore& core =
         rig.reload(AutoRig::blocking(), Rows{.authority = {"pump.speed_cmd"}});
     ASSERT_EQ(rig.ended.ends.size(), 1U);
     EXPECT_EQ(rig.ended.ends[0].second, SelectionEnd::RELOAD);
@@ -480,7 +484,8 @@ TEST(CommandCarry, AQueuedReadNowOfADeviceResetIsAborted) {
     rig.old_core.take(0, Rig::request(PUMP_LEVEL, SCADA_OP_READ_NOW, 0, 5), NOW,
                       WALL);
     ASSERT_EQ(rig.old_core.in_flight(), 1U);
-    CommandCore& core = rig.reload(make_config(), Rows{.reset = {"pump"}});
+    const CommandCore& core =
+        rig.reload(make_config(), Rows{.reset = {"pump"}});
     ASSERT_EQ(rig.results.posted.size(), 1U);
     EXPECT_EQ(rig.last().status, SCADA_RESULT_ABORTED);
     EXPECT_EQ(core.in_flight(), 0U);
@@ -607,31 +612,45 @@ TEST(CommandCarry, ACarriedReservationIsReleasedOnce) {
     EXPECT_EQ(core.in_flight(), 1U);
 }
 
-TEST(WriteLimiterHistory, TheLatestWritesAreKeptWithinTheNewCapacity) {
+// Three writes counted at 1, 2 and 3 s after NOW, a day's limit of 3.
+WriteLimiter three_writes() {
     WriteLimiter old(WriteLimits{.max_per_day = 3});
-    for (std::int64_t at = 1; at <= 3; ++at) {
-        old.commit(NOW + (at * SECOND), 0);
+    for (std::int64_t second = 1; second <= 3; ++second) {
+        old.commit(NOW + (second * SECOND), 0);
     }
+    return old;
+}
+
+constexpr std::int64_t DAY = 86'400 * SECOND;
+
+TEST(WriteLimiterHistory, TheLatestWritesAreKeptWithinTheNewCapacity) {
+    const WriteLimiter old = three_writes();
     WriteLimiter smaller(WriteLimits{.max_per_day = 2});
     smaller.take_history(old);
     EXPECT_FALSE(smaller.allows(NOW + (4 * SECOND)));
+    // The latest two, not the oldest: both still in the day just before
+    // the second one leaves it.
+    EXPECT_FALSE(smaller.allows(NOW + SECOND + DAY + 1));
+    EXPECT_TRUE(smaller.allows(NOW + (2 * SECOND) + DAY));
+}
+
+TEST(WriteLimiterHistory, ALargerCapacityKeepsEveryWrite) {
+    const WriteLimiter old = three_writes();
     WriteLimiter larger(WriteLimits{.max_per_day = 5});
     larger.take_history(old);
     EXPECT_TRUE(larger.reserve(NOW + (4 * SECOND), NOW + (9 * SECOND)));
     EXPECT_TRUE(larger.reserve(NOW + (4 * SECOND), NOW + (10 * SECOND)));
     EXPECT_FALSE(larger.allows(NOW + (4 * SECOND)));
-    // The oldest of the three falls out of the 24 h window first.
-    constexpr std::int64_t DAY = 86'400 * SECOND;
     larger.release(NOW + (10 * SECOND));
     EXPECT_TRUE(larger.allows(NOW + (4 * SECOND)));
+}
+
+TEST(WriteLimiterHistory, TheLastWriteHoldsTheInterval) {
+    const WriteLimiter old = three_writes();
     WriteLimiter interval(WriteLimits{.min_interval_ns = 10 * SECOND});
     interval.take_history(old);
     EXPECT_FALSE(interval.allows(NOW + (5 * SECOND)));
     EXPECT_TRUE(interval.allows(NOW + (13 * SECOND)));
-    // The latest two, not the oldest: both still in the day just before
-    // the second one leaves it.
-    EXPECT_FALSE(smaller.allows(NOW + SECOND + DAY + 1));
-    EXPECT_TRUE(smaller.allows(NOW + (2 * SECOND) + DAY));
 }
 
 TEST(WriteLimiterHistory, ReservationsAreKept) {
@@ -642,6 +661,49 @@ TEST(WriteLimiterHistory, ReservationsAreKept) {
     EXPECT_FALSE(now.allows(NOW));
     now.release(NOW + SECOND);
     EXPECT_TRUE(now.allows(NOW));
+}
+
+// --- A changed max_pending_writes (the lead's Q1 on 10b-2) ---------------
+
+// The running configuration with `pending` orders a channel; the links
+// keep their capacity of 4.
+CompiledConfig with_pending(std::size_t pending) {
+    CompiledConfig config = Rig::direct(make_config());
+    config.channels[0].max_pending_writes = pending;
+    return config;
+}
+
+// DIRECTs of the fan's speed, ids from 20, until one is refused BUSY; the
+// orders admitted.
+std::size_t admitted_until_busy(Rig& rig, CommandCore& core) {
+    for (std::uint64_t request_id = 20; request_id < 30; ++request_id) {
+        core.take(0, Rig::request(FAN_SPEED, SCADA_OP_DIRECT, 1.0, request_id),
+                  NOW, WALL);
+        if (!rig.results.posted.empty() &&
+            rig.last().protocol_error == code_of(Reason::BUSY)) {
+            return request_id - 20;
+        }
+    }
+    return 10;
+}
+
+TEST(CommandCarryPending, ALowerValueAppliesAtOnce) {
+    Rig rig({}, true);
+    CommandCore& core = rig.reload(with_pending(2));
+    EXPECT_EQ(admitted_until_busy(rig, core), 2U);
+}
+
+TEST(CommandCarryPending, AHigherValueStopsAtTheLinksCapacity) {
+    Rig rig({}, true);
+    CommandCore& core = rig.reload(with_pending(8));
+    EXPECT_EQ(admitted_until_busy(rig, core), 4U);
+    const std::vector<CappedPendingWrites> capped =
+        capped_pending_writes(rig.new_config, rig.links);
+    ASSERT_EQ(capped.size(), 1U);
+    EXPECT_EQ(capped[0].channel, 0U);
+    EXPECT_EQ(capped[0].wanted, 8U);
+    EXPECT_EQ(capped[0].capacity, 4U);
+    EXPECT_TRUE(capped_pending_writes(rig.old_config, rig.links).empty());
 }
 
 // --- Held results and counts ---------------------------------------------
@@ -719,7 +781,7 @@ TEST(CommandThreadReload, OneReloadIsOfferedAtATime) {
     const CompiledConfig old = make_config();
     const CompiledConfig now = make_config(true);
     OrderLink link(4, 2);
-    test::SimClock clock;
+    const test::SimClock clock;
     CommandThread thread(nullptr, old, {&link}, clock);
     thread.set_config_epoch(OLD_EPOCH);
     EXPECT_EQ(thread.acknowledged_epoch(), OLD_EPOCH);

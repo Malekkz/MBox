@@ -5169,6 +5169,11 @@ Decision:
   - A key rewritten in another form with the same value (`1s` and `1000ms`) counts as changed.
   - A write-side or encoding key of an output's target ends that output's selection, where DI 12 lists only the output's own keys. This is what keeps a command from being written with the wrong conversion.
   - A protocol hook that classifies its own keys would remove the first deviation. It is a DI change, left to a later contract version.
+  - **`max_pending_writes`** (the lead's Q1 on 10b-2, recorded with D-217). The channel's order link and the command thread's slots keep the size they were made with, because the link is shared live with the worker.
+    - Check 10 admits up to the smaller of the new value and that size. A decrease applies at once.
+    - An increase applies up to the link's size until the next generation change. This fails safe: fewer pending writes, never more.
+    - The reload logs it once ("max_pending_writes raised to N; capacity C until restart"), from `capped_pending_writes`.
+    - DI 12 would apply it in full.
   - A `max_age` change on an output's target ends that output's selection, more than DI 12 asks. This fails safe.
 
 Reason: digests keep the compile's memory flat and need no protocol hook, so no contract changes. Comparing as written errs toward a reset, never toward a missed one. Adding keyed parts is independent of order, needs no buffer, and gives a crafted file nothing to aim at.
@@ -5332,12 +5337,12 @@ Decision:
   1. `offer_reload`: from its next wake, between requests, the command thread takes no request and ends no selection by its sweep. It says so through `holding_epoch`. Outcomes and retries go on.
   2. Once every worker has taken over, `release_reload`: the thread takes the new side over at its next wake, swapping configuration, links, output handles, core and selection log without allocating. It then publishes the epoch (`acknowledged_epoch`) and hands the replaced side back (`take_retired`) for the main thread to free.
   The counts read from other threads go through an atomic pointer to the running core.
-- **Open (asked of the lead):** a changed `max_pending_writes` (D-214's channel reset row). The links and slots keep their size, so the old and new cores have the same slots.
+- **A changed `max_pending_writes`** (the lead's Q1, option (a)). The links and slots keep their size, so the old and new cores have the same slots. Check 10 admits up to min(new value, the link's capacity): a decrease applies at once, and an increase applies up to the capacity until the next generation change. `capped_pending_writes` names the channels so capped, for the reload's one log record in 10b-3. The DI 12 deviation is recorded in D-214. Option (b) was rejected: it would leave a refused reload with no way out short of a generation change, which a `max_pending_writes` change alone never makes.
 
 Reason: as for the engine, rebuilding is the one way to be sure nothing points into a freed configuration. Claiming as the stop does reuses the mechanism that already guarantees an order is sent at most once and answered once (D-181). Holding requests while the workers take over keeps a device's state from being read under another device's position.
 
 Consequences:
-- Unit tests `CommandCarry.*`, `CommandCarryAuthority.*`, `CommandCarryPlan.*`, `WriteLimiterHistory.*`, `CommandThreadReload.*` (21):
+- Unit tests `CommandCarry.*`, `CommandCarryAuthority.*`, `CommandCarryPlan.*`, `CommandCarryPending.*`, `WriteLimiterHistory.*`, `CommandThreadReload.*` (23):
   - a kept selection survives and its OPERATE passes, at the device's new place;
   - an ended output's selection ends as a reload, and the others stay;
   - a device reset ends its selections;
@@ -5351,8 +5356,10 @@ Consequences:
   - the latest writes are kept within a smaller capacity, and reservations are kept;
   - held results and counts are kept;
   - the carry from a plan by name, and a plan that does not pair is refused;
-  - one reload is offered at a time.
-- Mutants caught (15):
+  - one reload is offered at a time;
+  - a lower `max_pending_writes` applies at once, and a higher one stops at the link's capacity and is named for the log.
+- Mutants caught (16):
+  - check 10 without the new value;
   - an ended selection not ended;
   - no R-23 check;
   - R-23 without the authority flag;
