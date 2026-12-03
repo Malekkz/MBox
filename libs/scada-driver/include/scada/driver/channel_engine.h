@@ -20,6 +20,7 @@
 
 #include "scada/common/realtime.h"
 #include "scada/common/status.h"
+#include "scada/driver/carry_types.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/diagnostics.h"
 #include "scada/driver/exchange.h"
@@ -181,6 +182,8 @@ enum class CloseReason : std::uint8_t {
     TIMED_OUT,    // no connection within `connect_timeout`
     UNREACHABLE,  // a stream's connect failed otherwise (no route, ...)
     OPEN_FAILED,  // a serial port that would not open
+    // A reload changed the channel's endpoint (DI 12; D-215).
+    RECONFIGURED,
 };
 
 // The events of one kind since they were last taken: how many, and the last
@@ -227,9 +230,11 @@ public:
     // thread (DI 2.3), and the worker builds its engine with what the main
     // thread asked. Fewer caps than devices gives an engine whose `status`
     // is INVALID_ARGUMENT.
+    // `publish` false: the engine of a reload, built on the main thread,
+    // publishes no device state until its `take_over` (D-215).
     ChannelEngine(const CompiledChannel& channel, const FrameProtocol& protocol,
                   Transport& transport, Clock& clock, TagSink& tags,
-                  std::span<const DeviceCaps> caps);
+                  std::span<const DeviceCaps> caps, bool publish = true);
 
     // Takes `stored`, the value point `point` of device `device` holds in
     // the tag database after the writes of 9.1, as its last value
@@ -240,6 +245,28 @@ public:
                     const TagValue& stored, bool substituted = false) noexcept;
 
     [[nodiscard]] Status status() const noexcept { return status_; }
+
+    // A reload (DI 3.2, 12; D-215), on the worker at a boundary: this
+    // engine, built for the channel's new configuration with `publish`
+    // false, its order host set, and the clock and sink of `old`, takes
+    // `old`'s run-time objects as `carry` maps them by name. `old` must
+    // have no order in progress (`order_in_progress`): its queued orders
+    // each end once, ABORTED NOT_STARTED when their output's row ends or
+    // their device was reset (the lead's B2), or are queued here at their
+    // output's new place, with the raw value checked before (the row of an
+    // output whose conversion changed ends it). Kept: the connection and
+    // its state, the failure tracker's devices (demotion and back-off kept
+    // on a live row, reset on a reset row), the scheduler's timing, each
+    // point's state by name (STALE timers, a counter's previous value),
+    // every count. A reset device starts again, its points written
+    // NOT_INIT; a disabled one has them written so and `state` 0. With
+    // `carry.reconnect`, or another transport than `old`'s, `old`'s
+    // connection is closed in order (FIN) and this engine connects at once,
+    // as after its own close (7.3). A chain, a retry, a pending verdict, an
+    // identity round and the read-backs of outputs that end are not kept.
+    // `old` is left without orders and must not step again. Copies within
+    // reserved capacity; not real-time (it reaches the transport).
+    void take_over(ChannelEngine& old, const ChannelCarry& carry) noexcept;
 
     // Where orders end; before the first `add_order`. Borrowed.
     void set_order_host(OrderHost& host) noexcept { host_ = &host; }
@@ -649,6 +676,19 @@ private:
     SCADA_RT void note_event(std::uint32_t device, DeviceEvent kind,
                              std::uint8_t reason, std::uint32_t check,
                              std::string_view text) noexcept;
+    // `take_over` of one device `index` from `before` of `old`.
+    void take_device(const ChannelEngine& old, std::uint32_t index,
+                     const DeviceCarry& carry) noexcept;
+    // `take_over` of `old`'s queued orders and read-backs.
+    void take_orders(ChannelEngine& old, const ChannelCarry& carry) noexcept;
+    // `order` at its new place by `carry`; false when it cannot run there.
+    [[nodiscard]] static bool move_order(const ChannelCarry& carry,
+                                         EngineOrder& order) noexcept;
+    // `old`'s read-back `from` into this engine's `into`, when its request
+    // means the same here.
+    void take_read_back(const ChannelEngine& old, const ChannelCarry& carry,
+                        std::size_t from, std::size_t into) noexcept;
+
     // Counts an event of the channel's connection, with its reason.
     SCADA_RT void note_channel_event(ChannelEvent kind,
                                      CloseReason reason) noexcept;

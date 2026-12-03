@@ -102,8 +102,13 @@ An added or removed object, or a changed tag, refuses the plan. A
 protocol's own keys reset their device or reconnect their channel (a
 phase-2 deviation).
 
-Not yet here: the reload's swap (12), connections kept across a
-generation change, and the safe write past the change limit.
+The engine's side of the swap is here too, not yet called (D-215): an
+engine built for the new configuration takes the old one's connection and
+run-time objects by name (`ChannelEngine::take_over`), and its queued
+orders end ABORTED NOT_STARTED when their output's row ends.
+
+Not yet here: the reload's swap in the driver (12), connections kept
+across a generation change, and the safe write past the change limit.
 `docs/decisions.md` D-130 to D-148 record the choices the contracts left
 open.
 

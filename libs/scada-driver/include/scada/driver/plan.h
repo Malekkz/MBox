@@ -205,6 +205,12 @@ inline constexpr std::uint32_t NO_READ_NOW =
                                  const ReadRules& rules,
                                  std::uint32_t poll_groups, ReadPlan& out);
 
+// True when two plans have the same requests by count and the same cycles
+// (`by_group`, `identity`): a position in a cycle and a mark per request
+// mean the same in both (a reload, D-215).
+[[nodiscard]] bool same_cycles(const ReadPlan& old,
+                               const ReadPlan& now) noexcept;
+
 }  // namespace scada::driver
 
 #endif  // SCADA_DRIVER_PLAN_H

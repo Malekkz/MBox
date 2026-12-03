@@ -208,7 +208,7 @@ ChannelEngine::ChannelEngine(const CompiledChannel& channel,
 ChannelEngine::ChannelEngine(const CompiledChannel& channel,
                              const FrameProtocol& protocol,
                              Transport& transport, Clock& clock, TagSink& tags,
-                             std::span<const DeviceCaps> caps)
+                             std::span<const DeviceCaps> caps, bool publish)
     : channel_(&channel),
       protocol_(&protocol),
       transport_(&transport),
@@ -259,7 +259,9 @@ ChannelEngine::ChannelEngine(const CompiledChannel& channel,
         set_up_identity(static_cast<std::uint32_t>(index), now);
         run.published =
             device.enabled ? DeviceStatus::CONNECTING : DeviceStatus::DISABLED;
-        tags.device_state(static_cast<std::uint32_t>(index), run.published);
+        if (publish) {
+            tags.device_state(static_cast<std::uint32_t>(index), run.published);
+        }
     }
     tx_.resize(frame);
     rx_.resize(frame);

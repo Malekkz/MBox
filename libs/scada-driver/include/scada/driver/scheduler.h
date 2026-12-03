@@ -21,6 +21,7 @@
 
 #include "scada/common/realtime.h"
 #include "scada/common/status.h"
+#include "scada/driver/carry_types.h"
 #include "scada/driver/compiled.h"
 
 #include <array>
@@ -146,6 +147,22 @@ public:
               std::int64_t now_ns);
 
     [[nodiscard]] Status status() const noexcept { return status_; }
+
+    // A reload (DI 3.2, 12; D-215), at the worker's boundary, with no order
+    // started in `old`: takes `old`'s pacing (the channel's and each unit's
+    // last request and write, so that no interval is cut short) and, for
+    // each device of `devices` that is not `reset`, its timing: each poll
+    // group of `group_from` keeps its cycles and achieved periods, and is
+    // due its last cycle's start plus its new period, or at `now_ns` when
+    // that has passed (the lead's Q5), so that no group runs twice at the
+    // swap. A cycle in progress goes on from where it was when the device's
+    // plan is the same, else starts again at `now_ns`. Probes, the identity
+    // cycle's timing and the device's mode are kept; a chain, a retry and
+    // the split, refused and resting forms of a changed plan are not. Queued
+    // orders are the engine's to add again. Never allocates.
+    void take_over(const Scheduler& old, std::span<const DeviceCarry> devices,
+                   std::span<const std::uint32_t> group_from,
+                   std::int64_t now_ns) noexcept;
 
     // Chooses the next request at `now_ns` and records it as sent then
     // (6.2): the next step of an exclusive order in progress first, then
@@ -501,6 +518,13 @@ private:
         bool identity_due = false;
         DeviceMode mode = DeviceMode::ALL;
     };
+
+    // `take_over` of one kept device `index` from `before`, whose plan was
+    // `old_plan`.
+    void take_device(std::size_t index, const DeviceRun& before,
+                     const ReadPlan& old_plan,
+                     std::span<const std::uint32_t> group_from,
+                     std::int64_t now_ns) noexcept;
 
     // The time from which a request (or a write) to `device` is allowed.
     [[nodiscard]] std::int64_t allowed_from(std::uint32_t device,
