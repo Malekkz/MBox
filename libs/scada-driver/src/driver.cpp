@@ -23,6 +23,7 @@
 #include "scada/service/notify.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
+#include "siphash.h"
 #include "stall_watch.h"
 #include "start_wait.h"
 #include "system_tags.h"
@@ -772,6 +773,8 @@ private:
     bool feeding_ = true;
     bool ready_ = false;  // READY=1 was sent (or there is no service manager)
     bool heartbeat_logged_ = false;
+    // `driver-digest-key-weak` was logged (D-214).
+    bool weak_key_logged_ = false;
     Fd signals_;
     scada_ctx* ctx_ = nullptr;
     // Before the workers, so that they are freed after them.
@@ -2372,6 +2375,14 @@ Status Driver::Impl::start_loaded(detail::LoadResult result) noexcept {
     } catch (const std::bad_alloc&) {
         log(LogLevel::NOTICE, "configuration loaded",
             {{"MESSAGE_ID", "driver-config-loaded"}});
+    }
+    // The reload digests' key, drawn at the first compile: once, if the
+    // kernel had no random bytes for it (D-214).
+    if (!weak_key_logged_ && detail::reload_digest_key_weak()) {
+        weak_key_logged_ = true;
+        log(LogLevel::WARNING,
+            "the reload digests' key was made without random bytes",
+            {{"MESSAGE_ID", "driver-digest-key-weak"}});
     }
     changed();
     waiting_for("running", LogLevel::INFO, "driver-ready");

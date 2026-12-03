@@ -2,10 +2,12 @@
 
 #include <sys/random.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #include <array>
 #include <bit>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -137,26 +139,80 @@ SipDigest Sip128::finish() noexcept {
     return out;
 }
 
-const SipKey& reload_digest_key() noexcept {
+namespace {
+
+#ifdef GRND_INSECURE
+// Never blocks, also before the pool is ready (Linux 5.6).
+constexpr unsigned KEY_FLAGS = GRND_INSECURE;
+#else
+constexpr unsigned KEY_FLAGS = GRND_NONBLOCK;
+#endif
+
+ssize_t kernel_random(void* buffer, std::size_t length,
+                      unsigned flags) noexcept {
+    return ::getrandom(buffer, length, flags);
+}
+
+struct DrawnKey {
+    SipKey key{};
+    bool weak = false;
+};
+
+const DrawnKey& drawn_key() noexcept {
     // Drawn once, at the first compile, never changed (thread-safe static
-    // initialisation). Without the kernel's source (no getrandom) the key
-    // stays all zero: the digests still tell changes apart, only a crafted
-    // collision is no longer out of reach.
-    static const SipKey KEY = [] {
-        SipKey key{};
-        std::size_t done = 0;
-        while (done < key.size()) {
-            const ssize_t got = ::getrandom(std::span(key).subspan(done).data(),
-                                            key.size() - done, 0);
-            if (got > 0) {
-                done += static_cast<std::size_t>(got);
-            } else if (got < 0 && errno != EINTR) {
-                return SipKey{};
-            }
-        }
-        return key;
+    // initialisation): a process-wide resource.
+    static const DrawnKey KEY = [] {
+        DrawnKey drawn;
+        drawn.key = draw_reload_key(&kernel_random, drawn.weak);
+        return drawn;
     }();
     return KEY;
+}
+
+}  // namespace
+
+SipKey draw_reload_key(RandomSource source, bool& weak) noexcept {
+    SipKey key{};
+    std::size_t done = 0;
+    while (done < key.size()) {
+        const ssize_t got = source(std::span(key).subspan(done).data(),
+                                   key.size() - done, KEY_FLAGS);
+        if (got > 0) {
+            done += static_cast<std::size_t>(got);
+        } else if (got == 0 || errno != EINTR) {
+            break;
+        }
+    }
+    weak = done < key.size();
+    if (!weak) {
+        return key;
+    }
+    // No random bytes now (early boot, or no getrandom): a key from the
+    // clocks, the process id and a stack address, never a fixed one. The
+    // digests still tell every change apart; only their resistance to a
+    // file crafted against this one process is weaker (D-214).
+    const std::array<std::uint64_t, 4> parts{
+        static_cast<std::uint64_t>(
+            std::chrono::system_clock::now().time_since_epoch().count()),
+        static_cast<std::uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count()),
+        static_cast<std::uint64_t>(::getpid()),
+        static_cast<std::uint64_t>(std::bit_cast<std::uintptr_t>(&key))};
+    Sip128 mix(key);  // whatever bytes arrived, as the key
+    for (const std::uint64_t part : parts) {
+        std::array<std::uint8_t, WORD> bytes{};
+        store_le(part, bytes);
+        mix.update(bytes);
+    }
+    return mix.finish();
+}
+
+const SipKey& reload_digest_key() noexcept {
+    return drawn_key().key;
+}
+
+bool reload_digest_key_weak() noexcept {
+    return drawn_key().weak;
 }
 
 }  // namespace scada::driver::detail

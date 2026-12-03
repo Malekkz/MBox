@@ -7,7 +7,10 @@
 
 #include <gtest/gtest.h>
 
+#include <sys/types.h>
+
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -73,10 +76,58 @@ TEST(Sip128, MatchesTheReferenceVectors) {
     }
 }
 
+// The committee's delta on PR 266: a source that gives no bytes, or too
+// few, makes a weak key mixed from clocks and the process id, never zero
+// and never the same twice in a row.
+ssize_t no_bytes(void* /*buffer*/, std::size_t /*length*/,
+                 unsigned /*flags*/) noexcept {
+    errno = EAGAIN;
+    return -1;
+}
+
+ssize_t four_bytes(void* buffer, std::size_t length,
+                   unsigned /*flags*/) noexcept {
+    static bool given = false;
+    if (given || length < 4) {
+        errno = EAGAIN;
+        return -1;
+    }
+    given = true;
+    std::span(static_cast<std::uint8_t*>(buffer), 4)[0] = 0x5A;
+    return 4;
+}
+
+ssize_t all_bytes(void* buffer, std::size_t length,
+                  unsigned /*flags*/) noexcept {
+    for (std::uint8_t& byte :
+         std::span(static_cast<std::uint8_t*>(buffer), length)) {
+        byte = 0xA5;
+    }
+    return static_cast<ssize_t>(length);
+}
+
+TEST(Sip128, AKeyWithoutRandomBytesIsWeakButNeverZero) {
+    bool weak = false;
+    const SipKey first = draw_reload_key(&no_bytes, weak);
+    EXPECT_TRUE(weak);
+    EXPECT_NE(first, SipKey{});
+    const SipKey second = draw_reload_key(&no_bytes, weak);
+    EXPECT_NE(first, second);  // the clocks moved
+    const SipKey partly = draw_reload_key(&four_bytes, weak);
+    EXPECT_TRUE(weak);
+    EXPECT_NE(partly, SipKey{});
+    const SipKey full = draw_reload_key(&all_bytes, weak);
+    EXPECT_FALSE(weak);
+    SipKey expected{};
+    expected.fill(0xA5);
+    EXPECT_EQ(full, expected);
+}
+
 TEST(Sip128, TheProcessKeyIsDrawnOnceAndKept) {
     const SipKey& first = reload_digest_key();
     EXPECT_EQ(&first, &reload_digest_key());
-    EXPECT_NE(first, SipKey{});  // the kernel's source was there
+    EXPECT_NE(first, SipKey{});
+    EXPECT_FALSE(reload_digest_key_weak());  // the kernel's source was there
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

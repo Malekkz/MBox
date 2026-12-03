@@ -5134,7 +5134,11 @@ Context: issue #104, slice 10a. DI 12 lists which changes a reload applies live 
 
 Decision:
 - **Row digests at compile.** Each channel and device has two digests: the keys applied live and the keys whose change resets it. Each output has two: its own row and its area authority. Each device and the file have one for their `enums`.
-  - **The hash** is SipHash-2-4 with a 128-bit result (`src/siphash.h`), keyed with 16 bytes drawn once per process from the kernel's random source (`reload_digest_key`; all zero only where getrandom is missing). Digests are compared only within one process, so the key need not be shared, and without it no file can be crafted to collide. It replaced SHA-256 for speed (the committee's item 4 on PR 266). It is tested against the reference implementation's vectors.
+  - **The hash** is SipHash-2-4 with a 128-bit result (`src/siphash.h`), keyed with 16 bytes drawn once per process. Digests are compared only within one process, so the key need not be shared, and without it no file can be crafted to collide. It replaced SHA-256 for speed (the committee's item 4 on PR 266). It is tested against the reference implementation's vectors.
+  - **The key** (the committee's delta on PR 266) is asked of the kernel without waiting: `getrandom` with GRND_INSECURE where the headers have it, else GRND_NONBLOCK.
+    - If it gives fewer than 16 bytes (early boot, or no getrandom), the key is mixed from the clocks, the process id, a stack address and whatever bytes came. It is never all zero and never fixed.
+    - The driver logs `driver-digest-key-weak` at WARNING, once, after its first load.
+    - A weak key is acceptable: the digests only detect changes, and a weak key weakens only their resistance to a file crafted against this one process, not their detection of an ordinary change.
   - **Framing:** every piece is framed by a kind byte and a length, the length as 7-bit groups.
   - **Order does not count:** each map is hashed entry by entry, and the entries' digests are added modulo 2^128. A device's points are added the same way, one part per point and row, each framed by the point's name (names are unique in a device, CF-416). Neither key order nor point order counts. Nothing is sorted and nothing is allocated, which is what keeps the generation change's VmPeak flat (the committee's B2: a sort buffer, reused or not, moved the heap and failed the gate or the fixed version's VmHWM).
   - **One walk per point** feeds both its live and reset parts.
@@ -5169,18 +5173,21 @@ Decision:
 
 Reason: digests keep the compile's memory flat and need no protocol hook, so no contract changes. Comparing as written errs toward a reset, never toward a missed one. Adding keyed parts is independent of order, needs no buffer, and gives a crafted file nothing to aim at.
 
-Cost (perf preset, x86-64, local; same machine, with and without the digest calls):
+Cost: CI's perf jobs are the record (the committee's delta on PR 266). Main is `d6ac237`; this slice is `f4e4376`.
 
-| | Without digests | SHA-256, sorted (PR 266 as first pushed) | SipHash, added (this push) |
-|---|---|---|---|
-| Load and compile, worst tree | 1,527–1,546 ms | 2,008–2,133 ms | 1,759–1,865 ms (+15–21 %) |
-| Load and compile, health tree | 1,678–1,692 ms | 2,158–2,348 ms | 1,919–2,039 ms (+14–20 %) |
-| Load and compile, output-dense tree | 1,190 ms | 1,532–1,804 ms | 1,465–1,476 ms (+23–24 %) |
-| Generation change | 2,018 ms | 2,605–2,689 ms | 2,374–2,495 ms (+18–24 %) |
-| VmPeak after the start, after the change | 779,416 KiB, the same | 806,564, then 807,492 KiB | 779,412 KiB, the same |
-| VmHWM, fixed version minus first change | +1.1 MiB | up to +60 MiB | +1.1 MiB |
+| | x86-64, main | x86-64, this slice | ARM64, main | ARM64, this slice |
+|---|---|---|---|---|
+| Load and compile, worst tree | 1,607–1,621 ms | 1,835–1,867 ms (+14–15 %) | 1,911–1,967 ms | 2,256–2,265 ms (+15–18 %) |
+| Load and compile, health tree | 1,787–1,795 ms | 2,027–2,033 ms (+13 %) | 2,050–2,060 ms | 2,392–2,397 ms (+16–17 %) |
+| Load and compile, output-dense tree | 1,171–1,179 ms | 1,438–1,442 ms (+22–23 %) | 1,484–1,487 ms | 1,857–1,872 ms (+25–26 %) |
+| Generation change | 2,021 ms | 2,309 ms (+14 %) | 2,516 ms | 2,928 ms (+16 %) |
+| VmPeak after the start, after the change | 795,772 KiB, the same | 795,792 KiB, the same | 795,088 KiB, the same | 795,108 KiB, the same |
+| VmHWM, fixed version minus first change | +5.0 MiB | +1.1 MiB | +5.0 MiB | +1.1 MiB |
+| 20,000-entry `enums`, 2,000 outputs | | 33 ms | | 43 ms |
 
-The target of the committee's item 4, within 10 % of main, is not met: the keyed hash's finalisation of one part per map entry is most of what is left.
+The first push of PR 266 (SHA-256, sorted) was +34 to +55 % on CI and failed the VmPeak gate on both architectures. Local measurements on one machine, with the digest calls switched off and on, agreed with CI's ratios.
+
+The target of the committee's item 4, within 10 % of main, is not met: the keyed hash's finalisation of one part per map entry is most of what is left. The lead accepted these figures on PR 266 (2026-12-03): the generation change stays well under its 5 s limit, and SipHash-2-4 with the reference vectors stays; neither SipHash-1-3 nor 64-bit parts are to be used.
 
 Consequences:
 - Unit tests `ReloadPlan.*`:
@@ -5202,6 +5209,7 @@ Consequences:
   - `access` resets the device;
   - two outputs of one name are refused;
   - `Sip128.MatchesTheReferenceVectors`;
+  - `APanelInputChangeAloneIsTheAuthorityRow` (R-23's new panel tag) and `Sip128.AKeyWithoutRandomBytesIsWeakButNeverZero`;
   - the perf test `ReloadDigestPerf.ALargeEnumTableIsHashedOncePerDevice`: a 20,000-entry table with 2,000 outputs compiles in 34 ms, gated at 2 s; hashing the table per output takes 3.2 s and fails it.
 - 10b's tests check that a `poll_group` or read-rule change re-plans the device at the swap.
 
