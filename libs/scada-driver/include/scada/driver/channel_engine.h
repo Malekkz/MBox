@@ -277,6 +277,13 @@ public:
     // True once another engine took this one over.
     [[nodiscard]] bool taken() const noexcept { return taken_; }
 
+    // `order`, checked under the configuration `carry` comes from, at its
+    // place in the new one: false when it may not run there (its output
+    // ends, its device starts again, its point is gone; the lead's B2).
+    // For an order still in the worker's ring at a take-over (D-218).
+    [[nodiscard]] static bool move_order(const ChannelCarry& carry,
+                                         EngineOrder& order) noexcept;
+
     // Where orders end; before the first `add_order`. Borrowed.
     void set_order_host(OrderHost& host) noexcept { host_ = &host; }
 
@@ -690,9 +697,6 @@ private:
                      const DeviceCarry& carry) noexcept;
     // `take_over` of `old`'s queued orders and read-backs.
     void take_orders(ChannelEngine& old, const ChannelCarry& carry) noexcept;
-    // `order` at its new place by `carry`; false when it cannot run there.
-    [[nodiscard]] static bool move_order(const ChannelCarry& carry,
-                                         EngineOrder& order) noexcept;
     // `old`'s read-back `from` into this engine's `into`, when its request
     // means the same here.
     void take_read_back(const ChannelEngine& old, const ChannelCarry& carry,

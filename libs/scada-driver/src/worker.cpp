@@ -81,7 +81,16 @@ Worker::~Worker() {
     request_stop();
     // Never a join without a bound: a thread that has not returned is left
     // to the Driver, which then ends the process (driver.h).
-    (void)join_if_returned();
+    const bool joined = join_if_returned();
+    // A hand-over offered and never taken, or taken and never taken back.
+    // Freed only once the thread is gone: a thread still running could be
+    // taking the offer.
+    if (joined) {
+        const std::unique_ptr<EngineHandover> offered(
+            offered_.exchange(nullptr, std::memory_order_acquire));
+        const std::unique_ptr<EngineHandover> retired(
+            retired_.exchange(nullptr, std::memory_order_acquire));
+    }
 }
 
 void Worker::set_log(std::shared_ptr<LogQueue> queue) noexcept {
@@ -115,7 +124,8 @@ Status Worker::prepare() noexcept {
 Status Worker::start() noexcept {
     stop_fd_ = Fd(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
     begin_fd_ = Fd(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
-    if (!stop_fd_.valid() || !begin_fd_.valid()) {
+    acknowledged_fd_ = Fd(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+    if (!stop_fd_.valid() || !begin_fd_.valid() || !acknowledged_fd_.valid()) {
         return {StatusCode::UNAVAILABLE, "no eventfd for a worker"};
     }
     pthread_attr_t attributes{};
@@ -146,6 +156,96 @@ void Worker::begin(PointHandles handles, SystemTagHandles system) noexcept {
     system_ = std::move(system);
     begun_.store(true, std::memory_order_release);
     raise(begin_fd_);
+}
+
+bool Worker::offer(std::unique_ptr<EngineHandover>& handover) noexcept {
+    if (!handover || offered_.load(std::memory_order_acquire) != nullptr ||
+        retired_.load(std::memory_order_acquire) != nullptr) {
+        return false;
+    }
+    offered_.store(handover.release(), std::memory_order_release);
+    // A wake like a stop's, without the stop: the begin eventfd is read by
+    // nothing once the thread has begun, so the order eventfd wakes it.
+    if (link_ != nullptr) {
+        link_->wake_worker();
+    }
+    return true;
+}
+
+std::unique_ptr<EngineHandover> Worker::take_retired() noexcept {
+    return std::unique_ptr<EngineHandover>(
+        retired_.exchange(nullptr, std::memory_order_acquire));
+}
+
+void Worker::acknowledge(EngineHandover* taken, std::uint64_t epoch) noexcept {
+    retired_.store(taken, std::memory_order_release);
+    acknowledged_.store(epoch, std::memory_order_release);
+    raise(acknowledged_fd_);
+}
+
+void Worker::adopt(std::unique_ptr<ChannelEngine>& engine) noexcept {
+    EngineHandover* offered = offered_.load(std::memory_order_acquire);
+    if (offered == nullptr || ignore_offers_ || engine->order_in_progress()) {
+        return;
+    }
+    offered->engine->set_order_host(*this);
+    // Refused while an order is in progress; tried again at the next
+    // boundary (D-216).
+    if (!offered->engine->take_over(*engine, offered->carry)) {
+        return;
+    }
+    offered_.store(nullptr, std::memory_order_relaxed);
+    // The old engine's events, logged under its own positions first.
+    hand_events(*engine);
+    // Swaps only: the old side goes back to the main thread, which frees it
+    // (nothing is allocated or freed here).
+    std::swap(engine, offered->engine);
+    std::swap(channel_, offered->channel);
+    std::swap(caps_, offered->caps);
+    writer_->rebind(offered->handles, *offered->system);
+    if (offered->events.has_value()) {
+        std::swap(events_, offered->events);
+    }
+    if (offered->transport != nullptr) {
+        // A reconnect: the old transport, closed in order by the take-over,
+        // goes back with the rest.
+        transport_->set_wake(-1);
+        std::swap(transport_, offered->transport);
+        transport_->set_wake(stop_fd_.get());
+    }
+    engine_ = engine.get();
+    // Orders still in the ring are of the old configuration: they are
+    // mapped by its carry (the lead's B2).
+    std::swap(older_carry_, offered->carry);
+    carried_from_ = config_epoch_;
+    config_epoch_ = offered->epoch;
+    // The device views by the new positions, at once (the C++ review of PR
+    // 267: the host's epochs are indexed by position).
+    publish_states(*engine);
+    writer_->publish_system(*engine, *channel_, clock_->monotonic_ns(), true);
+    writer_->notify();
+    acknowledge(offered, config_epoch_);
+}
+
+void Worker::adopt_idle() noexcept {
+    EngineHandover* offered = offered_.load(std::memory_order_acquire);
+    if (offered == nullptr || ignore_offers_) {
+        return;
+    }
+    offered_.store(nullptr, std::memory_order_relaxed);
+    std::swap(channel_, offered->channel);
+    std::swap(caps_, offered->caps);
+    writer_->rebind(offered->handles, *offered->system);
+    std::swap(older_carry_, offered->carry);
+    carried_from_ = config_epoch_;
+    config_epoch_ = offered->epoch;
+    writer_->publish_idle(*channel_);
+    writer_->notify();
+    acknowledge(offered, config_epoch_);
+}
+
+bool Worker::map_older(EngineOrder& order) const noexcept {
+    return ChannelEngine::move_order(older_carry_, order);
 }
 
 void Worker::request_stop() noexcept {
@@ -221,9 +321,15 @@ bool Worker::await_begin() noexcept {
 void Worker::serve(TagWriter& writer) noexcept {
     // Built on this thread: the engine's allocation is this thread's, and
     // so is every tag write (TD 13.2).
-    std::optional<ChannelEngine> engine;
-    engine.emplace(*channel_, *protocol_, *transport_, *clock_, writer,
-                   std::span<const DeviceCaps>(caps_));
+    std::unique_ptr<ChannelEngine> engine;
+    try {
+        engine = std::make_unique<ChannelEngine>(
+            *channel_, *protocol_, *transport_, *clock_, writer,
+            std::span<const DeviceCaps>(caps_));
+    } catch (const std::bad_alloc&) {
+        fail({StatusCode::RESOURCE_EXHAUSTED, "no memory for the engine"});
+        return;
+    }
     if (!engine->status().ok()) {
         fail(engine->status());
         return;
@@ -236,7 +342,7 @@ void Worker::serve(TagWriter& writer) noexcept {
     // A stop gives up a read in flight and a connect (DI 10, R-14); never a
     // write step, during which the engine sets the wake aside (D-181).
     transport_->set_wake(stop_fd_.get());
-    engine_ = &*engine;
+    engine_ = engine.get();
     engine->set_order_host(*this);
     publish_states(*engine);
     phase_.store(Phase::RUNNING, std::memory_order_release);
@@ -253,7 +359,11 @@ void Worker::serve(TagWriter& writer) noexcept {
         const std::int64_t next = engine->step();
         moved();
         publish_states(*engine);
-        answer_orders(&*engine);
+        answer_orders(engine.get());
+        // A reload's hand-over, at this boundary (D-218); not at the stop.
+        if (!stopping()) {
+            adopt(engine);
+        }
         writer.publish_system(*engine, *channel_, clock_->monotonic_ns(),
                               false);
         writer.notify();
@@ -299,6 +409,28 @@ void Worker::answer_orders(ChannelEngine* engine) noexcept {
     Order order{};
     while (link_->take_order(order)) {
         moved();
+        // A READ_NOW names its point (8.14; D-183).
+        const bool read_now = order.output == NO_OUTPUT;
+        EngineOrder taken{.ticket = order.ticket,
+                          .expiry_ns = order.request.expiry_mono_ns,
+                          .epoch = order.epoch,
+                          .pattern = order.value.pattern,
+                          .device = order.device,
+                          .output = read_now ? 0 : order.output,
+                          .point = order.point,
+                          .list = order.list,
+                          .width = order.value.width,
+                          .read_now = read_now,
+                          .written = order.value.written};
+        // Of the configuration before a take-over: at its new place, or,
+        // if it may not run there, ended with nothing sent (the lead's B2;
+        // D-218).
+        if (order.config_epoch != 0 && order.config_epoch < config_epoch_ &&
+            !map_older(taken)) {
+            (void)link_->refuse(order, SCADA_RESULT_ABORTED,
+                                Reason::NOT_STARTED);
+            continue;
+        }
         // A channel without an engine (a disabled one, whose devices check
         // 8 refuses) executes nothing.
         if (engine == nullptr || !held_.hold(order)) {
@@ -306,20 +438,8 @@ void Worker::answer_orders(ChannelEngine* engine) noexcept {
             continue;
         }
         // The engine ends it once, through `claim` and `ended` (D-180); a
-        // refusal at once, before this returns. A READ_NOW names its point
-        // (8.14; D-183).
-        const bool read_now = order.output == NO_OUTPUT;
-        engine->add_order(EngineOrder{.ticket = order.ticket,
-                                      .expiry_ns = order.request.expiry_mono_ns,
-                                      .epoch = order.epoch,
-                                      .pattern = order.value.pattern,
-                                      .device = order.device,
-                                      .output = read_now ? 0 : order.output,
-                                      .point = order.point,
-                                      .list = order.list,
-                                      .width = order.value.width,
-                                      .read_now = read_now,
-                                      .written = order.value.written});
+        // refusal at once, before this returns.
+        engine->add_order(taken);
     }
 }
 
@@ -403,7 +523,8 @@ void Worker::run() noexcept {
                 return point.rules.tag_type == tag::TagType::STRING;
             }));
     }
-    TagWriter writer(ctx_, std::move(handles_), strings, std::move(system_));
+    writer_.emplace(ctx_, std::move(handles_), strings, std::move(system_));
+    TagWriter& writer = *writer_;
     if (!channel_->enabled || transport_ == nullptr) {
         // A disabled channel: its tags are this thread's and written (9.1);
         // it is never connected (CS 4.6), says so in its system tags, and
@@ -422,6 +543,7 @@ void Worker::run() noexcept {
             // Check 8 refuses every order to a disabled device; one that
             // came before the state was published still gets its outcome.
             answer_orders(nullptr);
+            adopt_idle();
             wait_until(NEVER, order_wake());
             moved();
         }

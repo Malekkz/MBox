@@ -182,6 +182,9 @@ public:
     // The eventfd readable while an order may wait; the worker waits on it
     // (worker.h) and reads it with `take_order`.
     [[nodiscard]] int order_wake() const noexcept { return order_fd_.get(); }
+    // Wakes the worker as an order does, with none: a reload's hand-over
+    // (D-218). Any thread.
+    void wake_worker() noexcept;
     // The next order; false when none waits. Clears the order eventfd
     // first, so that an order queued after this call wakes the worker
     // again.
@@ -202,6 +205,10 @@ public:
     // posted, when the stop claimed it first: the command thread answered
     // it (D-181; the committee's K1 on PR 214).
     bool refuse(const Order& order, Reason reason) noexcept;
+    // The same with `status`: ABORTED NOT_STARTED for an order a reload
+    // ended before it started (the lead's B2; D-218).
+    bool refuse(const Order& order, std::uint8_t status,
+                Reason reason) noexcept;
 
     // --- Either ------------------------------------------------------------
 

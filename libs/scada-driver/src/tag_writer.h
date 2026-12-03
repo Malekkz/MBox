@@ -131,6 +131,12 @@ public:
     // with the refused writes. Not real-time.
     void notify() noexcept;
 
+    // At a reload (D-218): the handles of the new configuration's points
+    // and its system tags, by the new positions, swapped in; the old ones
+    // are left in `handles` and `system` for the main thread to free.
+    // Allocates and frees nothing. The worker's thread.
+    void rebind(PointHandles& handles, SystemTags& system) noexcept;
+
     // Writes and notifies the library refused since the writer was made,
     // the system tags' included.
     [[nodiscard]] std::uint64_t refused() const noexcept {
