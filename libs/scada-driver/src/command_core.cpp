@@ -1,6 +1,7 @@
 #include "command_core.h"
 
 #include "command_link.h"
+#include "scada/driver/carry_types.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/identity.h"
@@ -20,6 +21,7 @@
 #include <optional>
 #include <span>
 #include <utility>
+#include <vector>
 
 namespace scada::driver::detail {
 
@@ -87,6 +89,22 @@ std::optional<std::uint32_t> order_generation(
         return std::nullopt;
     }
     return static_cast<std::uint32_t>(generation);
+}
+
+std::vector<CappedPendingWrites> capped_pending_writes(
+    const CompiledConfig& config, std::span<OrderLink* const> links) {
+    std::vector<CappedPendingWrites> capped;
+    for (std::size_t channel = 0;
+         channel < config.channels.size() && channel < links.size();
+         ++channel) {
+        const std::size_t wanted = config.channels[channel].max_pending_writes;
+        const std::size_t capacity = links[channel]->capacity();
+        if (wanted > capacity) {
+            capped.push_back(CappedPendingWrites{
+                .channel = channel, .wanted = wanted, .capacity = capacity});
+        }
+    }
+    return capped;
 }
 
 bool reference_holds(const RateReference& reference, std::uint64_t epoch,
@@ -346,7 +364,14 @@ bool CommandCore::dispatch(std::size_t source,
                            const TargetRef& target, std::uint32_t output,
                            std::uint64_t epoch, const CheckOutcome& outcome,
                            WriteLimiter* limiter) noexcept {
-    if (free_.empty()) {
+    // Check 10 at `max_pending_writes`, never past the link's own capacity:
+    // a reload that raised it keeps the link's size until the next
+    // generation change; one that lowered it applies at once (the lead's
+    // Q1 on 10b-2; D-214, D-217).
+    OrderLink& link = *links_[target.channel];
+    const std::size_t limit = std::min<std::size_t>(
+        config_->channels[target.channel].max_pending_writes, link.capacity());
+    if (free_.empty() || link.in_flight() >= limit) {
         return false;
     }
     const std::uint32_t slot = free_.back();
@@ -371,6 +396,7 @@ bool CommandCore::dispatch(std::size_t source,
     Order order{.request = request,
                 .ticket = ticket,
                 .epoch = epoch,
+                .config_epoch = config_epoch_,
                 .generation = generation_,
                 .slot = slot,
                 .device = target.device,
@@ -384,7 +410,7 @@ bool CommandCore::dispatch(std::size_t source,
                           .number_u = raw.number_u,
                           .number_f = raw.number_f,
                           .written = shown}};
-    if (!links_[target.channel]->admit(order)) {
+    if (!link.admit(order)) {
         return false;
     }
     free_.pop_back();
@@ -582,6 +608,253 @@ void CommandCore::clear_selections(std::int64_t now_ns) noexcept {
     for (std::size_t index = 0; index < selections_.size(); ++index) {
         end_selection(index, SelectionEnd::RELOAD, now_ns);
     }
+}
+
+std::optional<std::size_t> CommandCore::carried_output(
+    const CommandCore& old, const CommandCarry& carry,
+    std::size_t index) const noexcept {
+    if (index >= old.output_targets_.size()) {
+        return std::nullopt;
+    }
+    const TargetRef& was = old.output_targets_[index];
+    if (was.channel >= carry.devices.size() ||
+        was.device >= carry.devices[was.channel].size() ||
+        was.output >= carry.devices[was.channel][was.device].outputs.size()) {
+        return std::nullopt;
+    }
+    const CommandOutputMove& move =
+        carry.devices[was.channel][was.device].outputs[was.output];
+    if (move.channel >= config_->channels.size() ||
+        move.device >= config_->channels[move.channel].devices.size() ||
+        move.output >= config_->channels[move.channel]
+                           .devices[move.device]
+                           .outputs.size()) {
+        return std::nullopt;
+    }
+    return output_index(TargetRef{
+        .channel = move.channel, .device = move.device, .output = move.output});
+}
+
+void CommandCore::take_limiters(const CommandCore& old,
+                                const CommandCarry& carry) noexcept {
+    const std::size_t channels =
+        std::min(old.config_->channels.size(), carry.devices.size());
+    for (std::size_t channel = 0; channel < channels; ++channel) {
+        const CompiledChannel& before = old.config_->channels[channel];
+        const std::size_t devices =
+            std::min(before.devices.size(), carry.devices[channel].size());
+        for (std::size_t device = 0; device < devices; ++device) {
+            const CommandDeviceMove& move = carry.devices[channel][device];
+            if (move.channel >= config_->channels.size() ||
+                move.device >= config_->channels[move.channel].devices.size()) {
+                continue;
+            }
+            const std::size_t points = config_->channels[move.channel]
+                                           .devices[move.device]
+                                           .points.size();
+            for (std::size_t point = 0; point < move.point_to.size(); ++point) {
+                const std::uint32_t into = move.point_to[point];
+                if (into >= points) {
+                    continue;
+                }
+                const std::optional<WriteLimiter>& was =
+                    old.limiters_[old.point_index(TargetRef{
+                        .channel = static_cast<std::uint32_t>(channel),
+                        .device = static_cast<std::uint32_t>(device),
+                        .point = static_cast<std::uint32_t>(point)})];
+                std::optional<WriteLimiter>& now =
+                    limiters_[point_index(TargetRef{.channel = move.channel,
+                                                    .device = move.device,
+                                                    .point = into})];
+                if (was && now) {
+                    now->take_history(*was);
+                }
+            }
+        }
+    }
+}
+
+CommandCore::CarriedSlot CommandCore::carried_slot(
+    const Slot& was, std::uint32_t index, const CommandCarry& carry) noexcept {
+    const TargetRef& place = was.target;
+    const CommandDeviceMove* move =
+        place.channel < carry.devices.size() &&
+                place.device < carry.devices[place.channel].size()
+            ? &carry.devices[place.channel][place.device]
+            : nullptr;
+    CarriedSlot out{.slot = was};
+    out.carried =
+        move != nullptr && move->channel < config_->channels.size() &&
+        move->device < config_->channels[move->channel].devices.size() &&
+        index < slots_.size();
+    if (!out.carried) {
+        out.ends = true;
+        return out;
+    }
+    const CompiledDevice& device =
+        config_->channels[move->channel].devices[move->device];
+    const std::uint32_t point =
+        place.point < move->point_to.size() &&
+                move->point_to[place.point] < device.points.size()
+            ? move->point_to[place.point]
+            : NOT_CARRIED;
+    const CommandOutputMove* output =
+        was.output != NO_OUTPUT && was.output < move->outputs.size()
+            ? &move->outputs[was.output]
+            : nullptr;
+    // Checked under the old configuration and not runnable under the new
+    // one (the lead's B2): a READ_NOW of a device that starts again, a
+    // write whose output ends.
+    out.ends = move->reset || point == NOT_CARRIED ||
+               (was.output != NO_OUTPUT && (output == nullptr || output->ends));
+    // An output on another device or channel now has another target: its
+    // order ends, and only its link stays.
+    const bool here = output != nullptr && output->channel == move->channel &&
+                      output->device == move->device;
+    out.slot.target = TargetRef{.channel = move->channel,
+                                .device = move->device,
+                                .point = point == NOT_CARRIED ? 0 : point,
+                                .output = here ? output->output : NO_OUTPUT};
+    out.slot.output = here ? output->output : NO_OUTPUT;
+    std::optional<WriteLimiter>* limiter =
+        point == NOT_CARRIED ? nullptr
+                             : &limiters_[point_index(out.slot.target)];
+    out.slot.limiter = was.limiter != nullptr && limiter != nullptr && *limiter
+                           ? &**limiter
+                           : nullptr;
+    return out;
+}
+
+void CommandCore::take_slots(CommandCore& old, const CommandCarry& carry,
+                             std::int64_t wall_ns) noexcept {
+    for (Slot& slot : slots_) {
+        slot.used = false;
+    }
+    for (std::uint32_t index = 0; index < old.slots_.size(); ++index) {
+        const Slot was = old.slots_[index];
+        old.slots_[index].used = false;
+        if (!was.used) {
+            continue;
+        }
+        const CarriedSlot moved = carried_slot(was, index, carry);
+        if (moved.ends && old.links_[was.target.channel]->stop_claim(
+                              was.cell, was.sequence)) {
+            // Never sent: its reservation, which the new limiter took with
+            // the point's history, is given back.
+            if (moved.slot.limiter != nullptr) {
+                moved.slot.limiter->release(was.expiry_ns);
+            }
+            answer(was.source, was.request_id, was.expiry_ns,
+                   Answer{.status = SCADA_RESULT_ABORTED,
+                          .reason = Reason::NOT_STARTED},
+                   wall_ns);
+        } else if (!moved.carried) {
+            // No place in the new configuration: a plan that does not
+            // pair, which `command_carry` refuses. Its outcome cannot be
+            // matched, as at the end of the stop (9.3).
+            ++unanswered_;
+        } else {
+            // A worker claimed it first, or it follows its names: its
+            // outcome ends it as any other.
+            slots_[index] = moved.slot;
+        }
+    }
+    count_slots();
+    old.free_.clear();
+}
+
+void CommandCore::count_slots() noexcept {
+    free_.clear();
+    std::fill(pending_.begin(), pending_.end(), 0U);
+    for (std::size_t index = slots_.size(); index > 0; --index) {
+        const Slot& slot = slots_[index - 1];
+        if (!slot.used) {
+            free_.push_back(static_cast<std::uint32_t>(index - 1));
+        } else if (slot.output != NO_OUTPUT) {
+            ++pending_[output_index(slot.target)];
+        }
+    }
+}
+
+void CommandCore::take_outputs(CommandCore& old, const CommandCarry& carry,
+                               std::int64_t now_ns) noexcept {
+    for (std::size_t index = 0; index < old.selections_.size(); ++index) {
+        const std::optional<std::size_t> into =
+            carried_output(old, carry, index);
+        const Selection& selection = old.selections_[index];
+        if (!into) {
+            if (selection.used) {
+                // Never in a plan that pairs: counted, with no output to
+                // log it under.
+                ++selection_ends_[static_cast<std::size_t>(
+                    SelectionEnd::RELOAD)];
+            }
+            continue;
+        }
+        const TargetRef& was = old.output_targets_[index];
+        const CommandOutputMove& move =
+            carry.devices[was.channel][was.device].outputs[was.output];
+        if (!move.ends) {
+            // The rate's reference follows a kept output (D-150).
+            references_[*into] = old.references_[index];
+        }
+        if (!selection.used) {
+            continue;
+        }
+        selections_[*into] = selection;
+        if (move.ends) {
+            end_selection(*into, SelectionEnd::RELOAD, now_ns);
+            continue;
+        }
+        // R-23: on the authority row, an AUTO selection the new entry
+        // refuses ends; OPERATOR and REMOTE selections are unaffected. A
+        // new panel input reads through its new handle, and fails closed
+        // until it reads GOOD.
+        if (move.authority && selection.source == SCADA_SOURCE_AUTO) {
+            once_.forget();
+            if (!auto_allowed(output_of(*into), once_)) {
+                end_selection(*into, SelectionEnd::RELOAD, now_ns);
+            }
+        }
+    }
+    once_.forget();
+}
+
+void CommandCore::take_over(CommandCore& old, const CommandCarry& carry,
+                            std::int64_t now_ns,
+                            std::int64_t wall_ns) noexcept {
+    now_ns_ = now_ns;
+    // The counts first, so that the ends of this take-over add to them.
+    selections_made_ = old.selections_made_;
+    std::copy(old.selection_ends_.begin(), old.selection_ends_.end(),
+              selection_ends_.begin());
+    // Relaxed: counts for tags, ordering nothing.
+    dropped_.store(old.dropped_.load(std::memory_order_relaxed),
+                   std::memory_order_relaxed);
+    stale_.store(old.stale_.load(std::memory_order_relaxed),
+                 std::memory_order_relaxed);
+    last_ticket_ = old.last_ticket_;
+    generation_ = old.generation_;
+    unanswered_ = old.unanswered_;
+    posted_ = old.posted_;
+    // The results held for a retry, before any answer of this take-over
+    // can be held too; a SELECT's follows its output by name.
+    retries_.clear();
+    for (Retry held : old.retries_) {
+        if (retries_.size() == retries_.capacity()) {
+            dropped();
+            continue;
+        }
+        if (held.selection != NO_SELECTION) {
+            held.selection = carried_output(old, carry, held.selection)
+                                 .value_or(NO_SELECTION);
+        }
+        retries_.push_back(held);
+    }
+    old.retries_.clear();
+    take_limiters(old, carry);
+    take_slots(old, carry, wall_ns);
+    take_outputs(old, carry, now_ns);
 }
 
 void CommandCore::stop_taking(std::int64_t now_ns,

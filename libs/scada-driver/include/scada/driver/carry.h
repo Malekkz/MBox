@@ -22,6 +22,13 @@ namespace scada::driver {
     const ReloadPlan& plan, std::size_t index, const CompiledChannel& old,
     const CompiledChannel& now) noexcept;
 
+// The command thread's carry from `old` to `now` (D-217), every channel at
+// once. `plan` has no refusal. INVALID_ARGUMENT when the plan does not
+// pair with the configurations; RESOURCE_EXHAUSTED without memory.
+[[nodiscard]] Result<CommandCarry> command_carry(
+    const ReloadPlan& plan, const CompiledConfig& old,
+    const CompiledConfig& now) noexcept;
+
 }  // namespace scada::driver
 
 #endif  // SCADA_DRIVER_CARRY_H

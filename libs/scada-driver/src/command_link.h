@@ -57,12 +57,14 @@ struct OrderValue {
 // (D-181); its claim cell and the cell's sequence when it was admitted
 // (set by `admit`); the target, by index into the channel's devices, the
 // device's points and its outputs; the device's epoch check 8 read; the
-// list of writes it sends and its raw value (8.3, 8.4).
+// list of writes it sends and its raw value (8.3, 8.4). `config_epoch`:
+// the configuration its indexes are of, which a reload moves (D-217).
 struct Order {
     scada_write_request request{};
     std::uint64_t ticket = 0;
     std::uint64_t sequence = 0;
     std::uint64_t epoch = 0;
+    std::uint64_t config_epoch = 0;
     std::uint32_t generation = 0;
     std::uint32_t slot = 0;
     std::uint32_t cell = 0;

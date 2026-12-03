@@ -107,6 +107,16 @@ engine built for the new configuration takes the old one's connection and
 run-time objects by name (`ChannelEngine::take_over`), and its queued
 orders end ABORTED NOT_STARTED when their output's row ends.
 
+So is the command thread's side, not yet called (D-217): a core built for
+the new configuration takes the old one's orders in flight, selections,
+rate references, write budgets and held results by name
+(`CommandCore::take_over`). An order of an ended output that no worker
+claimed is answered ABORTED NOT_STARTED; a selection of an ended output
+ends with RELOAD; on the authority row, an AUTO selection the new entry
+refuses ends (R-23). The thread holds requests from the offer
+(`CommandThread::offer_reload`) until the workers took over
+(`release_reload`).
+
 Not yet here: the reload's swap in the driver (12), connections kept
 across a generation change, and the safe write past the change limit.
 `docs/decisions.md` D-130 to D-148 record the choices the contracts left
