@@ -1175,6 +1175,46 @@ protected:
         return ::testing::AssertionSuccess();
     }
 
+    // `driver-config-released` came before the `nth` record holding
+    // `line` (B1: nothing of the generation left is held from there).
+    ::testing::AssertionResult released_before(std::string_view line,
+                                               std::size_t nth) {
+        if (!logs(driver(), R"(MESSAGE_ID="driver-config-released")") ||
+            !logs_times(line, nth)) {
+            return ::testing::AssertionFailure() << driver().err();
+        }
+        const std::string& err = driver().err();
+        std::size_t place = 0;
+        for (std::size_t seen = 0; seen < nth; ++seen) {
+            place = err.find(line, seen == 0 ? 0 : place + 1);
+        }
+        if (err.find("driver-config-released") > place) {
+            return ::testing::AssertionFailure()
+                   << "released after it: " << err;
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // Generation 1 of output_yaml() running from the store.
+    ::testing::AssertionResult runs_first_plain() {
+        start_tagd(tags_of(1));
+        add_version(1, ID_A, generation_hash(), output_yaml());
+        set_active(1);
+        if (!launch() || !logs(driver(), R"(MESSAGE_ID="driver-running")")) {
+            return ::testing::AssertionFailure() << "no driver";
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // scada-tagd started again on the same tag set, with the current
+    // generation's directory given a mode it does not reuse (TD 3.1,
+    // 11.1): a new generation of the same `config_hash`.
+    void same_hash_generation() {
+        const fs::path generation = fs::canonical(base() / "current");
+        fs::permissions(generation, fs::perms::owner_all);
+        restart_tagd();
+    }
+
     // The change to generation `number` ends, with the command thread
     // running again and the driver's threads `threads`.
     ::testing::AssertionResult changes_keeping(std::size_t number,
@@ -1284,6 +1324,10 @@ TEST_F(GenerationChange, ARefusedNewGenerationIsReportedAndNothingRuns) {
     change_to(2, one_device("          - { name: p, address: { table: holding, "
                             "register: 1, bit: 16 } }\n"));
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-config-refused")"));
+    // The configuration left was released before the load (B1), and its
+    // output, which no generation drives now, has its on_shutdown record.
+    EXPECT_TRUE(released_before(R"(MESSAGE_ID="driver-loading")", 2));
+    EXPECT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-output-removed")"));
     observe();
     EXPECT_TRUE(reports(ID_B_TAG, REFUSED));
     EXPECT_FALSE(
@@ -1334,6 +1378,62 @@ TEST_F(GenerationChange, FiveChangesKeepTheThreadsAndTheLogQueues) {
         ASSERT_TRUE(changes_keeping(number, threads)) << "change " << number;
     }
     EXPECT_TRUE(queues_flat(LAST_GENERATION - 1));
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// The committee on PR 265 (B1): a change into an idle state releases the
+// configuration left at once; the idle driver holds none.
+TEST_F(GenerationChange, AChangeToIdleReleasesTheConfigurationLeft) {
+    ASSERT_TRUE(runs_first_plain());
+    change_to(2, "");
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-idle-no-file")"));
+    EXPECT_TRUE(logs(driver(), R"(REASON="idle")"));
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// The same into a damaged version: released, then refused.
+TEST_F(GenerationChange, AChangeToADamagedVersionReleasesTheConfigurationLeft) {
+    ASSERT_TRUE(runs_first_plain());
+    prepare_tag_set(tags_of(2));
+    add_version(2, ID_B, generation_hash(), "");
+    fs::create_directories(store() / "versions" /
+                           scada::confstore::version_name(2) / "expanded" /
+                           "drv-test.json");
+    set_active(2);
+    restart_tagd();
+    ASSERT_TRUE(logs(driver(), R"(CASE="damaged_version")"));
+    EXPECT_TRUE(released_before(R"(CASE="damaged_version")", 1));
+    EXPECT_TRUE(logs(driver(), R"(REASON="a damaged version")"));
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// D-213, the committee on PR 265: a new generation of the same version,
+// `config_id` and `config_hash` reuses the configuration, with no load.
+TEST_F(GenerationChange, TheSameVersionInANewGenerationIsReused) {
+    ASSERT_TRUE(runs_first_plain());
+    same_hash_generation();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-generation-changed")"));
+    EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="driver-config-reused")"));
+    EXPECT_EQ(count_of(driver().err(), R"(MESSAGE_ID="driver-loading")"), 1U);
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-config-released")"));
+    observe();
+    EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
+        return good_with(value, SIM_VALUE);
+    }));
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// Another version of the same tree (same `config_id` and `config_hash`)
+// is loaded again: only the same version is reused.
+TEST_F(GenerationChange, AnotherVersionOfTheSameTreeIsLoadedAgain) {
+    ASSERT_TRUE(runs_first_plain());
+    add_version(2, ID_A, generation_hash(), output_yaml());
+    set_active(2);
+    same_hash_generation();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-generation-changed")"));
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-config-reused")"));
+    EXPECT_TRUE(released_before(R"(MESSAGE_ID="driver-loading")", 2));
+    EXPECT_TRUE(has(driver().err(), R"(VERSION="2")"));
     EXPECT_TRUE(stops_cleanly());
 }
 

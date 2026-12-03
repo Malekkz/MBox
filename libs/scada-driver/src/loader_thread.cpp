@@ -66,6 +66,7 @@ void LoaderThread::run() noexcept {
                                              *request_.protocol, zones);
             result_.context.version = result_.loaded.version;
             result_.context.zone_digest = zones.digest();
+            result_.context.zone_names = zones.names();
         }
         if (request_.hold) {
             request_.hold();

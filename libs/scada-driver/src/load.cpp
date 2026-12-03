@@ -516,6 +516,15 @@ Result<ZoneTable> DirectoryZones::zone(std::string_view name) const noexcept {
     }
 }
 
+std::vector<std::string> DirectoryZones::names() const {
+    std::vector<std::string> out;
+    out.reserve(read_.size());
+    for (const auto& [name, bytes] : read_) {
+        out.push_back(name);
+    }
+    return out;
+}
+
 std::string DirectoryZones::digest() const {
     Sha256 digest;
     for (const auto& [name, bytes] : read_) {

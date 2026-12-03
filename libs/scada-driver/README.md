@@ -87,7 +87,9 @@ the version store (D-207, amending D-142):
   DURATION_MS, from the RETIRING to `config_state` 1. Past
   `generation_change_limit` the late change is logged at WARNING with the
   hold outputs left held: the safe write past the limit (G6) comes with
-  phase 5.
+  phase 5. Every connection is closed and opened again at a change (the
+  phase-2 interim, #263): a device slow to free its single session may
+  read COMM_FAIL for a moment after a commit.
 
 `scada-drv-test --store DIR --endpoint CHANNEL tcp HOST PORT ...` starts
 the test protocol's driver this way.

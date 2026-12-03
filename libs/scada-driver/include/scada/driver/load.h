@@ -63,6 +63,8 @@ public:
     // order: the name, a NUL byte, the file's length as 8 bytes, its bytes.
     // The digest of nothing when no zone was read.
     [[nodiscard]] std::string digest() const;
+    // The names of the zone files read, in byte order. Allocates.
+    [[nodiscard]] std::vector<std::string> names() const;
 
 private:
     std::string directory_;
@@ -185,6 +187,10 @@ struct LoadContext {
     confstore::VersionNumber version = 0;
     std::string zone_directory;
     std::string zone_digest;
+    // The zones read, by name in byte order: what a reuse reads again to
+    // compare the digest (D-213).
+    // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
+    std::vector<std::string> zone_names{};
 };
 
 // The most records of each kind about single outputs in the start log;

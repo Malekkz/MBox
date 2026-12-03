@@ -369,6 +369,8 @@ struct GenerationChangeState {
     // the removed outputs' records once it is freed.
     std::vector<OutputShutdown> outputs;
     bool late = false;
+    // The removed outputs' records were logged (8.13.1).
+    bool removed_logged = false;
 };
 
 class Driver::Impl {
@@ -522,6 +524,13 @@ private:
     // file has the same bytes (D-213). Otherwise it is freed here, before
     // the new load (B1 of the lead's ruling).
     [[nodiscard]] std::optional<detail::LoadResult> reuse_kept() noexcept;
+    // Whether `kept_` is the new generation's configuration: the same
+    // version, `config_id` and `config_hash`, and the same zone files.
+    // Reads the store and the zone directory; may throw std::bad_alloc.
+    [[nodiscard]] bool reusable();
+    // Frees `kept_`, if any, and logs `driver-config-released` with
+    // `reason` (B1; the committee on PR 265).
+    void release_kept(std::string_view reason) noexcept;
     // Detaches and attaches again: a retired generation, or a load dropped.
     std::optional<RunEnd> reconnect(std::int64_t now, Status& failure) noexcept;
     // The generation retired during a wait of the start (`start_retired_`):
@@ -559,6 +568,10 @@ private:
     // one runs: the removed outputs' records and `driver-generation-changed`
     // (D-213).
     void changed() noexcept;
+    // Once per change: the outputs of the configuration left that `now`
+    // lacks, with their `on_shutdown` (8.13.1). A refused new generation
+    // runs none, so every output counts (the committee on PR 265).
+    void log_removed(const CompiledConfig& now) noexcept;
     // The `active` version's number, or nothing.
     [[nodiscard]] std::optional<confstore::VersionNumber> active_number()
         const noexcept;
@@ -2300,6 +2313,12 @@ void Driver::Impl::refuse(const detail::LoadResult& result) noexcept {
                     LogLevel::NOTICE, "driver-load-retrying");
         return;
     }
+    if (result.loaded.outcome != LoadOutcome::UNREADABLE) {
+        // A refused new generation drives no output: each one left gets
+        // its record of `on_shutdown` (8.13.1). An empty configuration
+        // allocates nothing.
+        log_removed(CompiledConfig{});
+    }
     waiting_for("refused: waiting for a change of the configuration",
                 LogLevel::NOTICE, "driver-waiting-change");
 }
@@ -2356,6 +2375,22 @@ Status Driver::Impl::start_loaded(detail::LoadResult result) noexcept {
     return {};
 }
 
+void Driver::Impl::log_removed(const CompiledConfig& now) noexcept {
+    if (!change_.has_value() || change_->removed_logged) {
+        return;
+    }
+    change_->removed_logged = true;
+    try {
+        for (const StartRecord& record :
+             removed_output_records(change_->outputs, now)) {
+            log_record(record);
+        }
+    } catch (const std::bad_alloc&) {
+        log(LogLevel::WARNING, "outputs removed",
+            {{"MESSAGE_ID", "driver-output-removed"}});
+    }
+}
+
 void Driver::Impl::changed() noexcept {
     // From the first RETIRING to the write of `config_state` 1 of the new
     // generation, the figure the perf test gates (the lead's ruling on
@@ -2363,16 +2398,11 @@ void Driver::Impl::changed() noexcept {
     if (!change_.has_value() || config_ == nullptr) {
         return;
     }
+    // A change that ends past its limit is late, also when no loop saw the
+    // limit pass first (the committee on PR 265).
+    check_late(applied_ns_);
     const std::int64_t took = applied_ns_ - change_->retiring_ns;
-    try {
-        for (const StartRecord& record :
-             removed_output_records(change_->outputs, *config_)) {
-            log_record(record);
-        }
-    } catch (const std::bad_alloc&) {
-        log(LogLevel::WARNING, "outputs removed",
-            {{"MESSAGE_ID", "driver-output-removed"}});
-    }
+    log_removed(*config_);
     log(LogLevel::NOTICE, "generation changed",
         {{"MESSAGE_ID", "driver-generation-changed"},
          {"DURATION_MS", std::to_string(took / NS_PER_MS)},
@@ -2532,10 +2562,13 @@ std::optional<RunEnd> Driver::Impl::connect_step(std::int64_t now,
             }
             return start_failed(RunEnd::FAILED, failure);
         case detail::AttachVerdict::WAIT:
+            // Not held through a wait of unknown length (B1).
+            release_kept("the tag database is waited for");
             next_try_ = add(now, change_retry_ns(now));
             store_phase_ = StorePhase::CONNECTING;
             return std::nullopt;
         case detail::AttachVerdict::IDLE:
+            release_kept("idle");
             next_try_ = add(now, detail::POLL_PERIOD_NS);
             store_phase_ = StorePhase::IDLE;
             return std::nullopt;
@@ -2546,6 +2579,7 @@ std::optional<RunEnd> Driver::Impl::connect_step(std::int64_t now,
     next_beat_ = now;
     if (damaged_.has_value()) {
         // Refused at once: no load of a damaged version (item 4).
+        release_kept("a damaged version");
         active_at_load_ = active_number();
         refuse(damaged_result());
         store_phase_ = StorePhase::REFUSED;
@@ -2570,43 +2604,72 @@ std::optional<RunEnd> Driver::Impl::connect_step(std::int64_t now,
 }
 
 std::optional<detail::LoadResult> Driver::Impl::reuse_kept() noexcept {
-    std::unique_ptr<CompiledConfig> kept = std::move(kept_);
-    if (!kept || stale_load_) {
+    if (!kept_) {
+        return std::nullopt;
+    }
+    if (stale_load_) {
         // A load of a generation left still runs: the configuration left
         // is freed rather than held beside it (B1).
+        release_kept("a load of a generation left runs");
         return std::nullopt;
     }
     try {
-        const Result<std::string> hash = generation_hash(ctx_);
-        if (!hash.ok() || hash.value() != kept->config_hash) {
-            return std::nullopt;  // `kept` freed here, before the load
-        }
-        const Result<confstore::Store> store =
-            confstore::Store::open(settings_.store_dir);
-        if (!store.ok()) {
-            return std::nullopt;
-        }
-        confstore::ChoiceReport report;
-        const Result<confstore::Version> version =
-            store.value().version_for_generation(hash.value(), report);
-        // A version is never changed once written (CS 13.2): the same
-        // number with the same identity holds the same expanded file.
-        if (!version.ok() || version.value().number != kept_context_.version ||
-            version.value().meta.config_id != kept->config_id) {
+        if (!reusable()) {
+            release_kept("not the same version and zones");
             return std::nullopt;
         }
         detail::LoadResult result;
         result.loaded.outcome = LoadOutcome::LOADED;
-        result.loaded.version = version.value().number;
-        result.loaded.config_id = kept->config_id;
-        result.loaded.config_hash = kept->config_hash;
-        result.loaded.config = std::move(kept);
+        result.loaded.version = kept_context_.version;
+        result.loaded.config_id = kept_->config_id;
+        result.loaded.config_hash = kept_->config_hash;
+        result.loaded.config = std::move(kept_);
         result.context = kept_context_;
         active_at_load_ = active_number();
         return result;
     } catch (const std::bad_alloc&) {
+        release_kept("no memory");
         return std::nullopt;
     }
+}
+
+bool Driver::Impl::reusable() {
+    const Result<std::string> hash = generation_hash(ctx_);
+    if (!hash.ok() || hash.value() != kept_->config_hash) {
+        return false;
+    }
+    const Result<confstore::Store> store =
+        confstore::Store::open(settings_.store_dir);
+    if (!store.ok()) {
+        return false;
+    }
+    confstore::ChoiceReport report;
+    const Result<confstore::Version> version =
+        store.value().version_for_generation(hash.value(), report);
+    // A version is never changed once written (CS 13.2): the same number
+    // with the same identity holds the same expanded file.
+    if (!version.ok() || version.value().number != kept_context_.version ||
+        version.value().meta.config_id != kept_->config_id) {
+        return false;
+    }
+    // The zone files compiled in must be what the directory holds now
+    // (the committee on PR 265): a changed zone directory recompiles.
+    const DirectoryZones zones(kept_context_.zone_directory);
+    for (const std::string& name : kept_context_.zone_names) {
+        if (!zones.zone(name).ok()) {
+            return false;
+        }
+    }
+    return zones.digest() == kept_context_.zone_digest;
+}
+
+void Driver::Impl::release_kept(std::string_view reason) noexcept {
+    if (!kept_) {
+        return;
+    }
+    kept_.reset();
+    log(LogLevel::INFO, "configuration of the generation left released",
+        {{"MESSAGE_ID", "driver-config-released"}, {"REASON", reason}});
 }
 
 void Driver::Impl::drop_load(std::string_view reason) noexcept {
