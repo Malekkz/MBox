@@ -5502,3 +5502,18 @@ Reason: building everything aside keeps allocation and failure off the threads, 
 Consequences:
 - Process tests `LiveReload.*` (scada-driver store integration): a live reload on the same connection (one accept, the new `config_id`, state 1); a refused reload keeps the running configuration (state 2); a forced stall exits 4 and the restart comes up on the new configuration. `LiveReloadCommands.*`: a kept output's selection is operated after the reload and written once; a selection whose output's row changed is refused NOT_SELECTED and nothing is written; a channel key on the reconnect row opens a second connection and the device runs again; a device key on the reset row starts the device again on the same connection (counted reset, one accept); a stop during the hand-over ends with exit 0 and no stall. The device's NOT_INIT state after a reset is covered by the engine's unit tests (D-216): a process test cannot hold the simulator's answers to look at it without a race. Unit tests: an order link's refusal carries the status it is given (ABORTED NOT_STARTED), and a wake without an order wakes the worker once. `TagWriter::rebind` (two swaps) is exercised by the process tests; no unit test builds a tag writer, which needs a tag library context.
 - 10b-3b: inotify, the memory fallback above the measured threshold (the owner's (a), D-216), the channel-enable fallback, the performance test.
+
+## D-220: The sanitizers job's time limit
+
+Date: 2026-12-03
+Phase / issue: 2, #104 (P2-07, slice 10b-3a, PR 271)
+Status: accepted (the lead's ruling on PR 271: raise only the sanitizers job's `timeout-minutes` from 30 to 40, with the measured times; no test or step changes)
+
+Context: the `sanitizers` job builds one sanitizer preset and runs its tests, `asan-ubsan` and `tsan` each as their own matrix job, with a limit of 30 minutes. On main, `sanitizers (asan-ubsan)` already took most of it: 28 min 52 s (07:08 to 07:37 UTC on 2026-12-03), 24 min 45 s, 21 min 40 s and 21 min 26 s on the four main commits before PR 271. PR 271 adds two driver process suites. Under ASan, `LiveReload` took 26.5 s, and `LiveReloadCommands` was still running when the job was cancelled at 30 min 15 s (run 47108674764). Every test that had finished by then had passed.
+
+Decision: the `sanitizers` job's `timeout-minutes` is 40 (`.github/workflows/pipeline.yml`). Nothing else changes: the same presets, steps and tests.
+
+Reason: the limit is the job's time budget, not a product or test limit, so raising it weakens no check. The time is spent in the tests the definition of done requires under both sanitizers.
+
+Consequences:
+- If the job passes 35 minutes on main, the next step is to split the work, not to raise the limit again. The two presets already run as separate matrix jobs, so the split is to shard the test step across jobs (for example, the driver's process suites in a job of their own).
