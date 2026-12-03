@@ -6,6 +6,7 @@
 
 #include "scada/common/fd.h"
 #include "scada/common/status.h"
+#include "scada/driver/carry_types.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
@@ -264,8 +265,28 @@ bool Worker::adopt_idle() noexcept {
     return true;
 }
 
-bool Worker::map_older(EngineOrder& order) const noexcept {
-    return ChannelEngine::move_order(older_carry_, order);
+EngineOrder engine_order_of(const Order& order) noexcept {
+    // A READ_NOW names its point (8.14; D-183).
+    const bool read_now = order.output == NO_OUTPUT;
+    return EngineOrder{.ticket = order.ticket,
+                       .expiry_ns = order.request.expiry_mono_ns,
+                       .epoch = order.epoch,
+                       .pattern = order.value.pattern,
+                       .device = order.device,
+                       .output = read_now ? 0 : order.output,
+                       .point = order.point,
+                       .list = order.list,
+                       .width = order.value.width,
+                       .read_now = read_now,
+                       .written = order.value.written};
+}
+
+bool place_ring_order(std::uint64_t order_epoch, std::uint64_t running_epoch,
+                      const ChannelCarry& older, EngineOrder& order) noexcept {
+    if (order_epoch == 0 || order_epoch >= running_epoch) {
+        return true;  // of the running configuration
+    }
+    return ChannelEngine::move_order(older, order);
 }
 
 void Worker::request_stop() noexcept {
@@ -429,24 +450,12 @@ void Worker::answer_orders(ChannelEngine* engine) noexcept {
     Order order{};
     while (link_->take_order(order)) {
         moved();
-        // A READ_NOW names its point (8.14; D-183).
-        const bool read_now = order.output == NO_OUTPUT;
-        EngineOrder taken{.ticket = order.ticket,
-                          .expiry_ns = order.request.expiry_mono_ns,
-                          .epoch = order.epoch,
-                          .pattern = order.value.pattern,
-                          .device = order.device,
-                          .output = read_now ? 0 : order.output,
-                          .point = order.point,
-                          .list = order.list,
-                          .width = order.value.width,
-                          .read_now = read_now,
-                          .written = order.value.written};
+        EngineOrder taken = engine_order_of(order);
         // Of the configuration before a take-over: at its new place, or,
         // if it may not run there, ended with nothing sent (the lead's B2;
         // D-218).
-        if (order.config_epoch != 0 && order.config_epoch < config_epoch_ &&
-            !map_older(taken)) {
+        if (!place_ring_order(order.config_epoch, config_epoch_, older_carry_,
+                              taken)) {
             (void)link_->refuse(order, SCADA_RESULT_ABORTED,
                                 Reason::NOT_STARTED);
             continue;

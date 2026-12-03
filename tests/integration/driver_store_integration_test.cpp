@@ -211,6 +211,21 @@ protected:
         driver_.emplace(std::move(*driver));
         return true;
     }
+    // scada-drv-test --store with channel c1 at `port` on this host, and
+    // no simulator; false if it did not start.
+    bool launch_at(std::uint16_t port, std::vector<std::string> extra = {}) {
+        std::vector<std::string> args{
+            "--store", store_.string(), "--endpoint",        "c1",
+            "tcp",     "127.0.0.1",     std::to_string(port)};
+        args.insert(args.end(), extra.begin(), extra.end());
+        std::optional<ChildProcess> driver = start_driver(args);
+        if (!driver.has_value()) {
+            return false;
+        }
+        driver_.emplace(std::move(*driver));
+        return true;
+    }
+
     // SIGTERM ends the driver with exit 0.
     ::testing::AssertionResult stops_cleanly() {
         const std::optional<ChildEnding> ending = end_with(driver(), SIGTERM);
@@ -879,6 +894,21 @@ std::vector<std::int64_t> fields_of(const std::string& err,
 
 // --- The live reload (DI 12, conformance test 31; D-218) -----------------
 
+// The tag of a `config_id` of 64 times `digit`, as `id_of` makes them.
+constexpr std::uint64_t ID_3_TAG = 0x3333'3333'3333'3333U;
+// The digits of a `config_id`.
+constexpr std::size_t ID_LENGTH = 64;
+
+// `yaml` with channel c1's `key: value` added to its channel entry.
+std::string with_channel_key(std::string yaml, std::string_view key,
+                             std::string_view value) {
+    const std::string tcp = "type: tcp }";
+    yaml.replace(
+        yaml.find(tcp), tcp.size(),
+        "type: tcp, " + std::string(key) + ": " + std::string(value) + " }");
+    return yaml;
+}
+
 // A suite of its own, so that its CTest test has its own time.
 class LiveReload : public StoreStart {
 protected:
@@ -988,6 +1018,159 @@ TEST_F(LiveReload, AReloadNotAcknowledgedRestartsOntoTheNewConfiguration) {
     EXPECT_TRUE(has(err, R"(EPOCH="2")")) << err;
     EXPECT_TRUE(ends_with(driver(), EXIT_STALL));
     EXPECT_TRUE(restarts_on_version_2());
+}
+
+// The committee on PR 271: a reload that raises `connect_timeout` past the
+// running stall limit, while the endpoint takes no connection, is no
+// stall: the worker stores the new limit at its take-over.
+TEST_F(LiveReload, ARaisedConnectTimeoutWhileTheEndpointIsDownIsNoStall) {
+    const LocalPort endpoint(true);  // takes no connection
+    start_tagd(channels());
+    add_version(
+        1, ID_A, generation_hash(),
+        with_channel_key(one_device(ONE_POINT), "connect_timeout", "1s"));
+    set_active(1);
+    ASSERT_TRUE(launch_at(endpoint.port()));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    // About 18 s of limit now, against about 3.5 s before: a connect waits
+    // 6 s.
+    add_version(
+        2, ID_B, generation_hash(),
+        with_channel_key(one_device(ONE_POINT), "connect_timeout", "6s"));
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    constexpr std::chrono::seconds PAST_A_CONNECT{10};
+    EXPECT_FALSE(driver().wait_for_error(
+        [](std::string_view err) {
+            return err.find("driver-stall") != std::string_view::npos;
+        },
+        PAST_A_CONNECT))
+        << driver().err();
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// R1 (D3): while the new version loads, its `config_id` reads state 0.
+TEST_F(LiveReload, TheNewConfigIdReadsState0WhileItLoads) {
+    const HoldFifo hold(temp_dir() / "hold");
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    ASSERT_TRUE(launch({"--hold-load", hold.path()}));
+    ASSERT_TRUE(hold.release());  // the start's load
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    add_version(2, ID_B, generation_hash(), one_device(ONE_POINT));
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-loading")"));
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_id"),
+        [](const scada_value& value) { return value.value == ID_B_TAG; }));
+    EXPECT_EQ(read(handle("sys.proc.drv-test.config_state")).value, 0U);
+    ASSERT_TRUE(hold.release());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_state"),
+        [](const scada_value& value) { return value.value == APPLIED; }));
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// D2: a newer active during the load drops it (driver-load-dropped), and
+// the next poll loads the newer one, which is applied.
+TEST_F(LiveReload, ANewerActiveDuringTheLoadDropsItAndIsLoaded) {
+    const HoldFifo hold(temp_dir() / "hold");
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    ASSERT_TRUE(launch({"--hold-load", hold.path()}));
+    ASSERT_TRUE(hold.release());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    add_version(2, ID_B, generation_hash(), one_device(ONE_POINT));
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-loading")"));
+    add_version(3, std::string(ID_LENGTH, '3'), generation_hash(),
+                one_device(ONE_POINT));
+    set_active(3);
+    ASSERT_TRUE(hold.release());  // version 2's load ends, too late
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-load-dropped")"));
+    ASSERT_TRUE(hold.release());  // version 3's
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_id"),
+        [](const scada_value& value) { return value.value == ID_3_TAG; }));
+    EXPECT_EQ(read(handle("sys.proc.drv-test.config_state")).value, APPLIED);
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// d06: a channel enabled or disabled is refused for now (D-218): state 2,
+// the reason named, the running configuration kept.
+TEST_F(LiveReload, AChannelDisabledByAReloadIsRefusedForNow) {
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    add_version(2, ID_B, generation_hash(),
+                with_channel_key(one_device(ONE_POINT), "enabled", "false"));
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-refused")"));
+    EXPECT_TRUE(has(driver().err(), "a channel enabled or disabled"))
+        << driver().err();
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_state"),
+        [](const scada_value& value) { return value.value == REFUSED; }));
+    const std::size_t before = count_of(sim().out(), "request ");
+    EXPECT_TRUE(sim().wait_for_output(
+        [&](std::string_view out) {
+            return count_of(std::string(out), "request ") > before;
+        },
+        WAIT_LIMIT));
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// Two devices, d1 at unit 1 and d2 at unit 2, each with its point `p` at
+// holding register 1; d2 first when `swapped`.
+std::string two_devices(bool swapped) {
+    const auto device = [](std::string_view name, std::string_view unit) {
+        return "      - name: " + std::string(name) +
+               "\n        unit_id: " + std::string(unit) +
+               "\n        points:\n          - { name: p, address: { table: "
+               "holding, register: 1, type: uint16 } }\n";
+    };
+    return "channels:\n  - protocol: modbus\n    file: "
+           "drivers/modbus/c1.yaml\n    channel: { name: c1, type: tcp }\n"
+           "    devices:\n" +
+           (swapped ? device("d2", "2") + device("d1", "1")
+                    : device("d1", "1") + device("d2", "2"));
+}
+
+// w06: devices in another order keep writing their own tags (the writer
+// is rebound to the new positions) and their own device states.
+TEST_F(LiveReload, ReorderedDevicesWriteTheirOwnTagsAfterTheSwap) {
+    constexpr std::int64_t OTHER_VALUE = 17;
+    start_tagd({{.name = "c1", .tags = {"d1.p", "d2.p"}}});
+    add_version(1, ID_A, generation_hash(), two_devices(false));
+    set_active(1);
+    ASSERT_TRUE(launch({}, {"--map", "2", "3", "0", "3", "--set", "2", "3", "1",
+                            std::to_string(OTHER_VALUE)}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    add_version(2, ID_B, generation_hash(), two_devices(true));
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    // Both devices polled again, twice each, after the swap.
+    const std::size_t before = count_of(sim().out(), "request ");
+    ASSERT_TRUE(sim().wait_for_output(
+        [&](std::string_view out) {
+            return count_of(std::string(out), "request ") >= before + 4;
+        },
+        WAIT_LIMIT));
+    observe();
+    EXPECT_TRUE(good_with(read(handle("d1.p")), SIM_VALUE));
+    EXPECT_TRUE(good_with(read(handle("d2.p")), OTHER_VALUE));
+    EXPECT_EQ(read(handle("sys.dev.d1.state")).value, 3U);  // RUNNING
+    EXPECT_EQ(read(handle("sys.dev.d2.state")).value, 3U);
+    EXPECT_TRUE(stops_cleanly());
 }
 
 class GenerationChange : public StoreStart {
@@ -1440,12 +1623,22 @@ TEST_F(LiveReloadCommands, AReconnectRowOpensANewConnection) {
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
     EXPECT_TRUE(has(driver().err(), R"(CHANNELS_RECONNECTED="1")"))
         << driver().err();
+    // The old connection closed in order (a FIN, by the main thread;
+    // D-218), then the engine's requests on the new one.
     EXPECT_TRUE(sim().wait_for_output(
         [](std::string_view out) {
-            return count_of(std::string(out), "accepted") >= 2;
+            const std::string text(out);
+            const std::size_t second =
+                text.find("accepted", text.find("accepted") + 1);
+            return second != std::string::npos &&
+                   text.find("request ", second) != std::string::npos;
         },
         WAIT_LIMIT))
         << sim().out();
+    const std::string out = sim().out();
+    const std::size_t second = out.find("accepted", out.find("accepted") + 1);
+    EXPECT_NE(out.find("peer closed"), std::string::npos) << out;
+    EXPECT_LT(out.find("peer closed"), second) << out;
     observe();
     EXPECT_TRUE(device_runs());
     EXPECT_TRUE(reports(ID_B_TAG, APPLIED));
@@ -1489,6 +1682,91 @@ TEST_F(LiveReloadCommands, AStopDuringTheHandOverEndsCleanly) {
     EXPECT_TRUE(stops_cleanly());
     EXPECT_FALSE(has(driver().err(), "driver-reload-stalled"))
         << driver().err();
+}
+
+// output_yaml() with a connect_timeout of 10 s: a stall limit of about
+// 30 s, so that a hand-over held by a test outlasts a poll of the store.
+std::string patient_yaml() {
+    return with_channel_key(output_yaml(), "connect_timeout", "10s");
+}
+
+// The committee on PR 271: a newer active during a hand-over is not lost.
+// It is not recorded while the hand-over runs, and is loaded once the
+// reload is applied: the run ends on version 3, state 1.
+TEST_F(LiveReloadCommands, ANewerActiveDuringTheHandOverIsLoadedAfterIt) {
+    const fs::path gate = temp_dir() / "offers";
+    std::ofstream(gate).put('\n');
+    start_tagd(tags_of(1));
+    add_version(1, ID_A, generation_hash(), patient_yaml());
+    set_active(1);
+    ASSERT_TRUE(launch({"--gate-offers", gate.string()}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    add_version(2, ID_B, generation_hash(), patient_yaml());
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-handing")"));
+    add_version(3, id_of(3), generation_hash(), patient_yaml());
+    set_active(3);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-deferred")"));
+    fs::remove(gate);
+    ASSERT_TRUE(logs_times(R"(MESSAGE_ID="driver-reload-applied")", 2));
+    observe();
+    EXPECT_TRUE(reports(ID_3_TAG, APPLIED));
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// d08: the workers are offered the reload only once the command thread
+// holds requests for it.
+TEST_F(LiveReloadCommands, TheWorkersAreOfferedOnlyOnceTheCommandThreadHolds) {
+    const std::unique_ptr<Requester> requester = run_first(output_yaml());
+    if (requester == nullptr) {
+        FAIL() << "no requester or driver";
+    }
+    ASSERT_TRUE(reload_to(2, output_yaml()));
+    EXPECT_TRUE(has(driver().err(), R"(HELD_EPOCH="2")")) << driver().err();
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// A stop once the worker took the reload over, before the command thread
+// is released: the command side is withdrawn after the drain, and the run
+// ends with exit 0 and no stall.
+TEST_F(LiveReloadCommands, AStopAfterTheWorkerTookOverEndsCleanly) {
+    const fs::path gate = temp_dir() / "release";
+    std::ofstream(gate).put('\n');
+    const std::unique_ptr<Requester> requester =
+        run_first(output_yaml(), {"--gate-release", gate.string()});
+    if (requester == nullptr) {
+        FAIL() << "no requester or driver";
+    }
+    add_version(2, ID_B, generation_hash(),
+                output_yaml(", select_timeout: 20s"), {"cmd"});
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-handed")"));
+    EXPECT_TRUE(stops_cleanly());
+    EXPECT_FALSE(has(driver().err(), "driver-reload-stalled"))
+        << driver().err();
+    EXPECT_FALSE(has(driver().err(), "driver-stall")) << driver().err();
+}
+
+// The same with a generation change: the change completes, and the new
+// generation runs its version.
+TEST_F(LiveReloadCommands, AGenerationChangeAfterTheWorkerTookOverCompletes) {
+    const fs::path gate = temp_dir() / "release";
+    std::ofstream(gate).put('\n');
+    const std::unique_ptr<Requester> requester =
+        run_first(output_yaml(), {"--gate-release", gate.string()});
+    if (requester == nullptr) {
+        FAIL() << "no requester or driver";
+    }
+    add_version(2, ID_B, generation_hash(),
+                output_yaml(", select_timeout: 20s"), {"cmd"});
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-handed")"));
+    change_to(3, output_yaml(), {"cmd"});
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-generation-changed")"));
+    observe();
+    EXPECT_TRUE(reports(ID_3_TAG, APPLIED));
+    EXPECT_TRUE(stops_cleanly());
+    EXPECT_FALSE(has(driver().err(), "driver-stall")) << driver().err();
 }
 
 // Conformance test 30, the requests: one in flight, one taken and not

@@ -119,7 +119,7 @@ constexpr std::string_view USAGE =
     "           [--hold-written FIFO] [--gate-takes PATH]\n"
     "           [--unreadable-loads N] [--zone-dir DIR]\n"
     "           [--unwritable-shapes] [--reload-ignore-offers]\n"
-    "           [--gate-offers PATH]\n"
+    "           [--gate-offers PATH] [--gate-release PATH]\n"
     "           (--endpoint CHANNEL (tcp HOST PORT | serial PATH BAUD))...\n"
     "         | [--source S]...\n"
     "         ( --channel NAME (tcp HOST PORT | serial PATH BAUD)\n"
@@ -170,7 +170,9 @@ constexpr std::string_view USAGE =
     "--reload-ignore-offers makes the workers never take a reload's\n"
     "hand-over, so that the reload ends as a stall (exit 4).\n"
     "--gate-offers makes the workers take no reload's hand-over while\n"
-    "PATH exists; the main loop runs on.\n"
+    "PATH exists; the main loop runs on. --gate-release makes the main\n"
+    "thread hold the command thread's release of a reload, once every\n"
+    "worker took it over, while PATH exists.\n"
     "Without --store, the configuration is given by the options below.\n"
     "A driver of the test protocol. A point reads one unit of space 0 into\n"
     "an INT64 tag <device>.<point>; GROUP is 0 (200 ms), 1 (1 s) or 2\n"
@@ -325,11 +327,12 @@ public:
             !options_.hold_start_fifo.empty() ||
             !options_.hold_written_fifo.empty() ||
             !options_.gate_takes.empty() || !options_.gate_offers.empty() ||
-            options_.unreadable_loads != 0 ||
+            !options_.gate_release.empty() || options_.unreadable_loads != 0 ||
             !options_.settings.zone_dir.empty() || options_.unwritable_shapes) {
             *err_ << "scada-drv-test: --base-dir and a --channel are "
                      "required, --endpoint, --hold-load, --hold-start, "
                      "--hold-written, --gate-takes, --gate-offers, "
+                     "--gate-release, "
                      "--unreadable-loads, "
                      "--zone-dir and --unwritable-shapes only with --store\n"
                   << USAGE;
@@ -394,6 +397,10 @@ private:
         if (arg == "--zone-dir") {
             options_.settings.zone_dir = next();
             return !options_.settings.zone_dir.empty();
+        }
+        if (arg == "--gate-release") {
+            options_.gate_release = next();
+            return !options_.gate_release.empty();
         }
         if (arg == "--gate-offers") {
             options_.gate_offers = next();

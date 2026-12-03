@@ -35,6 +35,19 @@
 
 namespace scada::driver::detail {
 
+// An order taken from the link, as the engine takes it.
+[[nodiscard]] EngineOrder engine_order_of(const Order& order) noexcept;
+// Whether an order taken from the ring runs on the running configuration
+// (epoch `running_epoch`): one checked under an older one (`order_epoch`,
+// not 0) is moved to its new place by `older`, the carry from that one;
+// false when it may not run there, and the worker answers it ABORTED
+// NOT_STARTED with nothing sent (the lead's B2; D-218). The ring never
+// holds an order two configurations old.
+SCADA_RT [[nodiscard]] bool place_ring_order(std::uint64_t order_epoch,
+                                             std::uint64_t running_epoch,
+                                             const ChannelCarry& older,
+                                             EngineOrder& order) noexcept;
+
 // The worker is its engine's order host (D-180, D-181): it gives the
 // engine each device's epoch, claims an order's cell in the link at its
 // first byte, and posts its outcome.
@@ -267,9 +280,6 @@ private:
     // Hands `taken` back to the main thread and acknowledges `epoch`.
     SCADA_RT void acknowledge(EngineHandover* taken,
                               std::uint64_t epoch) noexcept;
-    // `order` of an older configuration, mapped by the kept carry onto the
-    // running one; false when it may not run here.
-    [[nodiscard]] bool map_older(EngineOrder& order) const noexcept;
     // Every order waiting: each goes to the engine, which ends it once
     // (D-181), or, without an engine or for a READ_NOW (slice 6b-3), is
     // claimed and answered REJECTED NOT_SUPPORTED with nothing sent.

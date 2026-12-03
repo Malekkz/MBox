@@ -74,6 +74,7 @@ struct DrvTestOptions {
     // exists (conformance test 30).
     std::string gate_takes;
     std::string gate_offers;
+    std::string gate_release;
     // `--unreadable-loads N`: the first N loads end UNREADABLE (D-213).
     std::uint32_t unreadable_loads = 0;
     // `--unwritable-shapes`: the protocol reports no point's raw shape

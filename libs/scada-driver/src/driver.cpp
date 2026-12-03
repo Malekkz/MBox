@@ -606,8 +606,10 @@ private:
         std::vector<detail::OrderLink*> links;
         std::unique_ptr<detail::CommandReload> command;
         std::vector<detail::CappedPendingWrites> capped;
-        // A newer active seen during the hand-over, logged once.
+        // A newer active seen during the hand-over, logged once; every
+        // worker's acknowledgement, logged once.
         bool deferred = false;
+        bool handed = false;
     };
     void begin_reload(confstore::VersionNumber active,
                       const std::string& config_id) noexcept;
@@ -618,6 +620,11 @@ private:
     // acknowledge within its bound (a stall: the restart takes the new
     // configuration, the lead's C).
     [[nodiscard]] std::optional<RunEnd> reload_step(std::int64_t now) noexcept;
+    // The HANDING step: the workers' acknowledgements, then the release.
+    [[nodiscard]] std::optional<RunEnd> reload_handing(
+        std::int64_t now) noexcept;
+    // driver-reload-applied with its counts, and the capped channels.
+    void log_applied(std::int64_t now) noexcept;
     void reload_loaded(detail::LoadResult result) noexcept;
     void refuse_reload(std::string_view reason) noexcept;
     [[nodiscard]] Status build_reload() noexcept;
@@ -2815,11 +2822,13 @@ void Driver::Impl::offer_workers(std::int64_t now) noexcept {
     log(LogLevel::INFO, "reload offered to the workers",
         {{"MESSAGE_ID", "driver-reload-handing"},
          {"CONFIG_ID", reload.config_id},
-         {"EPOCH", std::to_string(reload.epoch)}});
+         {"EPOCH", std::to_string(reload.epoch)},
+         {"HELD_EPOCH",
+          std::to_string(command_ ? command_->holding_epoch() : 0)}});
 }
 
 std::optional<RunEnd> Driver::Impl::reload_step(std::int64_t now) noexcept {
-    LiveReload& reload = *reload_;
+    const LiveReload& reload = *reload_;
     switch (reload.step) {
         case LiveReload::Step::LOADING: {
             std::optional<detail::LoadResult> result = loader_.take();
@@ -2835,26 +2844,8 @@ std::optional<RunEnd> Driver::Impl::reload_step(std::int64_t now) noexcept {
                 return reload_stalled(nullptr, "the command thread");
             }
             return std::nullopt;
-        case LiveReload::Step::HANDING: {
-            Worker* late = nullptr;
-            for (Worker* worker : reload.workers) {
-                if (worker->acknowledged_epoch() != reload.epoch) {
-                    late = worker;
-                }
-            }
-            if (late == nullptr) {
-                if (command_) {
-                    command_->release_reload();
-                    reload.step = LiveReload::Step::RELEASING;
-                    reload.deadline_ns = add(now, COMMAND_RELOAD_LIMIT_NS);
-                } else {
-                    finish_reload(now);
-                }
-            } else if (now > reload.deadline_ns) {
-                return reload_stalled(late, "a worker");
-            }
-            return std::nullopt;
-        }
+        case LiveReload::Step::HANDING:
+            return reload_handing(now);
         case LiveReload::Step::RELEASING:
             if (command_->acknowledged_epoch() == reload.epoch) {
                 finish_reload(now);
@@ -2864,6 +2855,76 @@ std::optional<RunEnd> Driver::Impl::reload_step(std::int64_t now) noexcept {
             return std::nullopt;
     }
     return std::nullopt;
+}
+
+std::optional<RunEnd> Driver::Impl::reload_handing(std::int64_t now) noexcept {
+    LiveReload& reload = *reload_;
+    Worker* late = nullptr;
+    for (Worker* worker : reload.workers) {
+        if (worker->acknowledged_epoch() != reload.epoch) {
+            late = worker;
+        }
+    }
+    if (late != nullptr) {
+        if (now > reload.deadline_ns) {
+            return reload_stalled(late, "a worker");
+        }
+        return std::nullopt;
+    }
+    if (!reload.handed) {
+        reload.handed = true;
+        log(LogLevel::INFO, "every worker took the reload over",
+            {{"MESSAGE_ID", "driver-reload-handed"},
+             {"EPOCH", std::to_string(reload.epoch)}});
+    }
+    if (settings_.release_gate && !settings_.release_gate()) {
+        // For tests only: the release waits, and so does its bound, which
+        // starts at the release.
+        return std::nullopt;
+    }
+    if (command_) {
+        command_->release_reload();
+        reload.step = LiveReload::Step::RELEASING;
+        reload.deadline_ns = add(now, COMMAND_RELOAD_LIMIT_NS);
+    } else {
+        finish_reload(now);
+    }
+    return std::nullopt;
+}
+
+void Driver::Impl::log_applied(std::int64_t now) noexcept {
+    const LiveReload& reload = *reload_;
+    std::size_t live = 0;
+    std::size_t reset = 0;
+    std::size_t reconnect = 0;
+    for (const ChannelPlan& channel : reload.plan.channels) {
+        reconnect += channel.reconnect ? 1 : 0;
+        for (const DevicePlan& device : channel.devices) {
+            reset +=
+                device.reset || device.enable != EnableChange::NONE ? 1 : 0;
+            live += device.live ? 1 : 0;
+        }
+    }
+    std::size_t ended = 0;
+    for (const OutputPlan& output : reload.plan.outputs) {
+        ended += output.ends ? 1 : 0;
+    }
+    log(LogLevel::NOTICE, "configuration reloaded",
+        {{"MESSAGE_ID", "driver-reload-applied"},
+         {"CONFIG_ID", running_id_},
+         {"DURATION_MS", std::to_string((now - reload.started_ns) / NS_PER_MS)},
+         {"DEVICES_LIVE", std::to_string(live)},
+         {"DEVICES_RESET", std::to_string(reset)},
+         {"CHANNELS_RECONNECTED", std::to_string(reconnect)},
+         {"OUTPUTS_ENDED", std::to_string(ended)}});
+    for (const detail::CappedPendingWrites& capped : reload.capped) {
+        log(LogLevel::NOTICE,
+            "max_pending_writes raised to " + std::to_string(capped.wanted) +
+                "; capacity " + std::to_string(capped.capacity) +
+                " until restart",
+            {{"MESSAGE_ID", "driver-pending-writes-capped"},
+             {"CHANNEL", config_->channels[capped.channel].name}});
+    }
 }
 
 void Driver::Impl::finish_reload(std::int64_t now) noexcept {
@@ -2909,37 +2970,7 @@ void Driver::Impl::finish_reload(std::int64_t now) noexcept {
                                      running_state_)) {
         (void)scada_tag_notify(ctx_);
     }
-    std::size_t live = 0;
-    std::size_t reset = 0;
-    std::size_t reconnect = 0;
-    for (const ChannelPlan& channel : reload.plan.channels) {
-        reconnect += channel.reconnect ? 1 : 0;
-        for (const DevicePlan& device : channel.devices) {
-            reset +=
-                device.reset || device.enable != EnableChange::NONE ? 1 : 0;
-            live += device.live ? 1 : 0;
-        }
-    }
-    std::size_t ended = 0;
-    for (const OutputPlan& output : reload.plan.outputs) {
-        ended += output.ends ? 1 : 0;
-    }
-    log(LogLevel::NOTICE, "configuration reloaded",
-        {{"MESSAGE_ID", "driver-reload-applied"},
-         {"CONFIG_ID", running_id_},
-         {"DURATION_MS", std::to_string((now - reload.started_ns) / NS_PER_MS)},
-         {"DEVICES_LIVE", std::to_string(live)},
-         {"DEVICES_RESET", std::to_string(reset)},
-         {"CHANNELS_RECONNECTED", std::to_string(reconnect)},
-         {"OUTPUTS_ENDED", std::to_string(ended)}});
-    for (const detail::CappedPendingWrites& capped : reload.capped) {
-        log(LogLevel::NOTICE,
-            "max_pending_writes raised to " + std::to_string(capped.wanted) +
-                "; capacity " + std::to_string(capped.capacity) +
-                " until restart",
-            {{"MESSAGE_ID", "driver-pending-writes-capped"},
-             {"CHANNEL", config_->channels[capped.channel].name}});
-    }
+    log_applied(now);
     reload_.reset();
     // An active that moved during the hand-over was not recorded: it is
     // looked at now, as by the next poll (the committee on PR 271). The

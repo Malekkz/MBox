@@ -182,6 +182,11 @@ struct DriverSettings {
     // loop running on (the committee on PR 271, a newer active during a
     // hand-over). Empty: never held. Called on the workers' threads.
     std::function<bool()> offer_gate;
+    // For tests only: asked by the main thread once every worker took a
+    // reload over, before the command thread is released; false holds the
+    // release (a stop or a generation change after a take-over). Empty:
+    // never held.
+    std::function<bool()> release_gate;
     // The zone directory of the store mode's loads; empty: the build's
     // (`zone_directory()`, D-185). For tests only: a test changes a zone
     // file between two generations (D-213).
