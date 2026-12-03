@@ -286,6 +286,9 @@ void ChannelEngine::seed_point(std::uint32_t device, std::uint32_t point,
 }
 
 std::int64_t ChannelEngine::step() noexcept {
+    if (taken_) {
+        return NEVER;  // its state went to the engine that took it over
+    }
     const std::int64_t now = clock_->monotonic_ns();
     const std::int64_t stale_due =
         std::min(check_staleness(now), check_verdicts(now));
