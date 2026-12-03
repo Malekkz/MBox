@@ -629,6 +629,8 @@ private:
     // The reload is dropped at a generation change: whatever it holds is
     // freed with the rest by `release`.
     void drop_reload() noexcept;
+    // Withdraws the command side of a reload offered and not released.
+    void withdraw_command_reload() noexcept;
     // Stops the writers and detaches, so that a new attach can follow.
     // False if a writer did not stop within the stop budget.
     [[nodiscard]] bool release() noexcept;
@@ -1801,6 +1803,7 @@ RunEnd Driver::Impl::finish(RunEnd end) noexcept {
     // thread late to its first part still takes nothing once it runs, and
     // `stop` ends it (the committee's note on PR 214). Logged once the
     // workers are told too.
+    withdraw_command_reload();
     const bool began = !command_ || command_->begin_stop();
     stop_all();
     if (!command_) {
@@ -1914,6 +1917,7 @@ std::optional<RunEnd> Driver::Impl::change_generation(
     // workers stop at their next boundary, a write in flight completing
     // within its deadline, a read abandoned; their outcomes are answered
     // before the detach (DI 9.2).
+    withdraw_command_reload();
     const bool began = !command_ || command_->begin_retire();
     stop_all();
     if (command_ && !began) {
@@ -2781,6 +2785,10 @@ void Driver::Impl::offer_workers(std::int64_t now) noexcept {
     }
     reload.step = LiveReload::Step::HANDING;
     reload.deadline_ns = add(now, limit);
+    log(LogLevel::INFO, "reload offered to the workers",
+        {{"MESSAGE_ID", "driver-reload-handing"},
+         {"CONFIG_ID", reload.config_id},
+         {"EPOCH", std::to_string(reload.epoch)}});
 }
 
 std::optional<RunEnd> Driver::Impl::reload_step(std::int64_t now) noexcept {
@@ -2913,13 +2921,7 @@ RunEnd Driver::Impl::reload_stalled(Worker* worker,
          {"EPOCH", std::to_string(reload_->epoch)},
          {"CONFIG_ID", reload_->config_id},
          {"RUNNING_CONFIG_ID", running_id_}});
-    // Not released yet: the command thread keeps its running core and is
-    // no longer held through the stop (D-217). Released: it takes the
-    // reload over as the workers that acknowledged did.
-    if (command_) {
-        const std::unique_ptr<detail::CommandReload> withdrawn =
-            command_->withdraw_reload();
-    }
+    withdraw_command_reload();
     if (worker == nullptr && workers_.empty()) {
         if (command_) {
             command_->stop();
@@ -2928,6 +2930,17 @@ RunEnd Driver::Impl::reload_stalled(Worker* worker,
         return RunEnd::STALLED;
     }
     return after_stall(worker != nullptr ? *worker : *workers_.front());
+}
+
+void Driver::Impl::withdraw_command_reload() noexcept {
+    // An offer not yet released is withdrawn: the command thread keeps its
+    // running core and is not held through a stop or a generation change,
+    // where it adopts nothing and so would never acknowledge (D-217, D-218).
+    // Released, it is the thread's: a withdraw returns nothing.
+    if (command_) {
+        const std::unique_ptr<detail::CommandReload> withdrawn =
+            command_->withdraw_reload();
+    }
 }
 
 void Driver::Impl::drop_reload() noexcept {

@@ -1425,6 +1425,45 @@ TEST_F(LiveReloadCommands, AReconnectRowOpensANewConnection) {
     EXPECT_TRUE(stops_cleanly());
 }
 
+// A device key on the reset row (here `on_mismatch`) starts the device
+// again on the same connection: counted reset, one accept, and d1 runs.
+TEST_F(LiveReloadCommands, AResetRowStartsTheDeviceAgainOnTheSameConnection) {
+    ASSERT_TRUE(runs_first_plain());
+    ASSERT_TRUE(prints(sim(), "accepted"));
+    std::string yaml = output_yaml();
+    const std::string unit = "        unit_id: 1\n";
+    yaml.replace(yaml.find(unit), unit.size(),
+                 unit + "        on_mismatch: warn\n");
+    add_version(2, ID_B, generation_hash(), yaml);
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    EXPECT_TRUE(has(driver().err(), R"(DEVICES_RESET="1")")) << driver().err();
+    EXPECT_TRUE(has(driver().err(), R"(CHANNELS_RECONNECTED="0")"))
+        << driver().err();
+    observe();
+    EXPECT_TRUE(device_runs());
+    EXPECT_TRUE(reports(ID_B_TAG, APPLIED));
+    EXPECT_EQ(count_of(sim().out(), "accepted"), 1U) << sim().out();
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// A stop while the workers hold off the hand-over: the command side is
+// withdrawn, the stop ends with exit 0, and no stall is logged.
+TEST_F(LiveReloadCommands, AStopDuringTheHandOverEndsCleanly) {
+    start_tagd(tags_of(1));
+    add_version(1, ID_A, generation_hash(), output_yaml());
+    set_active(1);
+    ASSERT_TRUE(launch({"--reload-ignore-offers"}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    add_version(2, ID_B, generation_hash(),
+                output_yaml(", select_timeout: 20s"));
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-handing")"));
+    EXPECT_TRUE(stops_cleanly());
+    EXPECT_FALSE(has(driver().err(), "driver-reload-stalled"))
+        << driver().err();
+}
+
 // Conformance test 30, the requests: one in flight, one taken and not
 // started, one still queued when the generation retires. The queued one
 // is answered ABORTED by the library, the one not started ABORTED
