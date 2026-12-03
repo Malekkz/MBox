@@ -5394,3 +5394,31 @@ Consequences:
   - a plan leaving a device or output without a place accepted.
 - 10b-3 wires both sides into the driver: inotify, the epoch acknowledgement, the freeing, test 31.
 
+
+## D-218: The driver's live reload
+
+Date: 2026-12-03
+Phase / issue: 2, #104 (P2-07, slice 10b-3a)
+Status: proposed. **Review by a person** (command handling, restart behaviour).
+
+Context: D-216 and D-217 give the engine's and the command thread's sides of a reload, dormant. DI 12 has the driver carry a configuration of the same generation (the same hash, another `config_id`) without detaching. The lead's rulings on #104 for 10b-3: A (the split: 10b-3a the swap, 10b-3b inotify, the memory fallback and the performance test), C (a missing acknowledgement is a stall), and the owner's (b) on a channel enabled or disabled.
+
+Decision:
+- **The trigger.** The main loop's poll of the store (`poll_running`) starts a reload when the active version has the running hash and another `config_id`. Another hash stays the generation change of slice 9. 10b-3b adds inotify; until then the poll's period bounds the delay.
+- **Loaded aside.** The new version is loaded and compiled on the loader thread, as at a generation change, while the running configuration goes on. `config_state` is 0 with the new `config_id` while it loads (R1). A newer active version during the load drops it (driver-load-dropped), and the next poll starts the newer one.
+- **Refused.** A load that fails, a plan with a refusal (D-214), a build that fails, or an offer the command thread refuses (an earlier reload not yet taken back, or a stop or generation change in progress, D-217) refuses the reload. The running configuration stays, `config_state` is 2 with the new `config_id`, and driver-reload-refused is logged at ERROR naming both `config_id`s and the reason.
+- **Built aside.** The main thread builds, per channel, an `EngineHandover`: the new engine (D-216) over the running transport, or a new one for a reconnect; the channel's carry; the point handles and system tags; the event log. It builds the command side with `prepare_reload` and `command_carry` (D-217), with the targets and output handles of the new configuration. Everything is allocated here; the threads only swap.
+- **Handed over in three steps,** the main loop waking every 5 ms while a reload is in progress:
+  1. The command thread is offered its side and holds requests (`holding_epoch`), within 3 s (three of its wakes).
+  2. Each worker is offered its hand-over. At its next boundary with no order in progress, it takes the old engine over (`ChannelEngine::take_over`), swaps its handles, system tags, event log and transport, rebinds its tag writer, republishes, and acknowledges the epoch. An order still in its ring from the older epoch is mapped with `move_order`, or refused ABORTED NOT_STARTED. The bound is the longest stall limit of the workers.
+  3. The command thread is released and takes over, within 3 s.
+  Then the main thread frees what the threads handed back, the old configuration last, moves the links and workers into the new channel order, and logs driver-reload-applied with the counts of live and reset devices, reconnected channels and ended outputs. `config_state` is 1 with the new `config_id`. A raised `max_pending_writes` capped at a link's capacity is logged once per channel (driver-pending-writes-capped, D-217).
+- **A stall during a swap** (the lead's C). A thread that does not acknowledge within its bound is a stall: driver-reload-stalled is logged at ERROR naming the thread, the epoch and both `config_id`s, and the process exits 4 as at any stall. There is no partial rollback. The command side is withdrawn first if it was not released, so that the command thread is not held through the stop. The service manager restarts the process, which loads the active version, the new configuration, with `config_state` set as at any start.
+- **A channel enabled or disabled is refused, for now.** It changes the worker's loop (an engine or none), which the hand-over does not carry. Until 10b-3b routes it to the detach-and-reattach fallback (the owner's (b)), such a reload is refused (state 2, the running configuration kept, the reason in the ERROR). This refusal is temporary.
+- **Test hook.** `DriverSettings::reload_ignore_offers` (`scada-drv-test --reload-ignore-offers`) makes the workers never take a hand-over, so that a process test reaches the stall.
+
+Reason: building everything aside keeps allocation and failure off the threads, so a refusal never touches the running configuration. Holding the command thread across the workers' swap keeps a device view from being read under another device's position (D-217). Exiting on a stall rather than rolling back keeps one tested recovery path: the restart, which the store already points at the new configuration.
+
+Consequences:
+- Process tests `LiveReload.*` (scada-driver store integration): a live reload on the same connection (one accept, the new `config_id`, state 1); a refused reload keeps the running configuration (state 2); a forced stall exits 4 and the restart comes up on the new configuration.
+- 10b-3b: inotify, the memory fallback above the measured threshold (the owner's (a), D-216), the channel-enable fallback, the performance test.

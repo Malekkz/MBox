@@ -2590,7 +2590,9 @@ void Driver::Impl::reload_loaded(detail::LoadResult result) noexcept {
     const std::int64_t now = scada::monotonic_ns();
     if (command_ && reload_->command) {
         if (!command_->offer_reload(reload_->command)) {
-            refuse_reload("the command thread holds an earlier reload");
+            // An earlier reload not yet taken back, or a stop or a
+            // generation change in progress (D-217).
+            refuse_reload("the command thread refused the reload");
             return;
         }
         reload_->step = LiveReload::Step::HOLDING;
@@ -2911,6 +2913,13 @@ RunEnd Driver::Impl::reload_stalled(Worker* worker,
          {"EPOCH", std::to_string(reload_->epoch)},
          {"CONFIG_ID", reload_->config_id},
          {"RUNNING_CONFIG_ID", running_id_}});
+    // Not released yet: the command thread keeps its running core and is
+    // no longer held through the stop (D-217). Released: it takes the
+    // reload over as the workers that acknowledged did.
+    if (command_) {
+        const std::unique_ptr<detail::CommandReload> withdrawn =
+            command_->withdraw_reload();
+    }
     if (worker == nullptr && workers_.empty()) {
         if (command_) {
             command_->stop();
