@@ -139,6 +139,11 @@ TagWriter::TagWriter(scada_ctx* ctx, PointHandles handles, std::size_t strings,
     pending_.reserve(strings);
 }
 
+void TagWriter::rebind(PointHandles& handles, SystemTags& system) noexcept {
+    std::swap(handles_, handles);
+    std::swap(system_, system);
+}
+
 void TagWriter::channel_link(ChannelLink link) noexcept {
     if (!system_.link(link)) {
         return;
