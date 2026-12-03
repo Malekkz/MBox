@@ -13,6 +13,8 @@
 #include "scada/conf/node.h"
 #include "scada/conf/schema.h"
 #include "scada/conf/yaml.h"
+#include "scada/driver/carry.h"
+#include "scada/driver/carry_types.h"
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
 #include "test_protocol.h"
@@ -42,7 +44,7 @@ using test::joined;
 constexpr std::string_view BASE =
     "channels:\n"
     "  - protocol: modbus\n"
-    "    file: drivers/modbus/c1.yaml\n"
+    "    file: drivers/modbus/first.yaml\n"
     "    channel: { name: c1, type: tcp }\n"
     "    devices:\n"
     "      - name: d1\n"
@@ -372,9 +374,9 @@ std::string between(std::string_view text, std::string_view from,
 }
 
 TEST(ReloadPlan, ReorderedChannelsMatchByName) {
-    const std::string first =
-        between(BASE, "  - protocol: modbus\n    file: drivers/modbus/c1.yaml",
-                "  - protocol: modbus\n    file: drivers/modbus/c2.yaml");
+    const std::string first = between(
+        BASE, "  - protocol: modbus\n    file: drivers/modbus/first.yaml",
+        "  - protocol: modbus\n    file: drivers/modbus/c2.yaml");
     const std::string second =
         between(BASE, "  - protocol: modbus\n    file: drivers/modbus/c2.yaml",
                 "outputs:\n");
@@ -431,6 +433,47 @@ void expect_refused(const ReloadPlan& plan, const std::string& what) {
     EXPECT_TRUE(plan.channels.empty()) << what;
     EXPECT_TRUE(plan.outputs.empty()) << what;
     EXPECT_FALSE(unchanged(plan)) << what;
+}
+
+// The carry of a channel from its plan (D-216): devices, points and
+// outputs by name, the rows of each, and the poll groups by name.
+TEST(ChannelCarry, IsBuiltFromThePlanByName) {
+    const std::string temp =
+        "          - { name: temp, scale: { divide_by: 10 }, address: "
+        "{ table: holding, register: 5, type: int16 } }\n";
+    std::string now(BASE);
+    now.erase(now.find(temp), temp.size());
+    now.insert(now.find("          - { name: run,"), temp);
+    // d2's address changes: it is reset.
+    now.replace(
+        now.find("register: 1, type: int16 } }\n  - protocol"),
+        std::string("register: 1, type: int16 } }\n  - protocol").size(),
+        "register: 7, type: int16 } }\n  - protocol");
+    const CompiledConfig before = compiled(BASE);
+    const CompiledConfig after = compiled(now);
+    const Result<ReloadPlan> plan = reload_plan(before, after);
+    ASSERT_TRUE(plan.ok());
+    const Result<ChannelCarry> carry = channel_carry(
+        plan.value(), 0, before.channels.at(0), after.channels.at(0));
+    ASSERT_TRUE(carry.ok());
+    const ChannelCarry& first = carry.value();
+    ASSERT_EQ(first.devices.size(), 2U);
+    EXPECT_EQ(first.devices[0].from, 0U);
+    EXPECT_FALSE(first.devices[0].reset);
+    EXPECT_EQ(first.devices[0].point_from,
+              (std::vector<std::uint32_t>{2, 0, 1}));
+    EXPECT_TRUE(first.devices[1].reset);
+    EXPECT_EQ(first.device_to, (std::vector<std::uint32_t>{0, 1}));
+    ASSERT_EQ(first.outputs.size(), 2U);
+    ASSERT_EQ(first.outputs[0].size(), 2U);
+    EXPECT_FALSE(first.outputs[0][0].ends);
+    EXPECT_EQ(first.outputs[0][1].device, 0U);
+    EXPECT_EQ(first.group_from.size(), after.channels[0].poll_groups.size());
+    EXPECT_FALSE(first.reconnect);
+    // A plan that does not pair with the channels is refused.
+    EXPECT_FALSE(channel_carry(plan.value(), 0, before.channels.at(0),
+                               after.channels.at(1))
+                     .ok());
 }
 
 // Q2: what only a generation change may change is refused.

@@ -1,9 +1,11 @@
 #include "scada/driver/failure.h"
+#include "scada/driver/carry_types.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -76,18 +78,51 @@ void FailureTracker::connected(std::int64_t now_ns) noexcept {
     // again, because the connection came back.
     answer_seen();
     for (std::size_t index = 0; index < devices_.size(); ++index) {
-        if (!devices_[index].enabled) {
+        if (devices_[index].enabled) {
+            connect_device(static_cast<std::uint32_t>(index), now_ns);
+        }
+    }
+}
+
+void FailureTracker::connect_device(std::uint32_t device,
+                                    std::int64_t now_ns) noexcept {
+    Run& run = runs_[device];
+    enter(run,
+          run.demoted ? DeviceStatus::DEMOTED : DeviceStatus::INITIALISING);
+    run.grace_until_ns = later(now_ns, devices_[device].rules.startup_grace_ns);
+    // A demoted device is checked when a probe recovers it.
+    run.identity_pending = false;
+    if (!run.demoted) {
+        begin_check(device, now_ns);
+    }
+}
+
+void FailureTracker::take_over(const FailureTracker& old,
+                               std::span<const DeviceCarry> devices,
+                               bool connected, std::int64_t now_ns) noexcept {
+    std::fill(counts_.begin(), counts_.end(), 0U);
+    run_length_ = 0;
+    std::fill(run_units_.begin(), run_units_.end(), false);
+    const std::size_t count = std::min(devices.size(), runs_.size());
+    for (std::size_t index = 0; index < count; ++index) {
+        const DeviceCarry& carry = devices[index];
+        if (carry.from >= old.runs_.size()) {
             continue;
         }
+        const Run& before = old.runs_[carry.from];
         Run& run = runs_[index];
-        enter(run,
-              run.demoted ? DeviceStatus::DEMOTED : DeviceStatus::INITIALISING);
-        run.grace_until_ns =
-            later(now_ns, devices_[index].rules.startup_grace_ns);
-        // A demoted device is checked when a probe recovers it.
-        run.identity_pending = false;
-        if (!run.demoted) {
-            begin_check(static_cast<std::uint32_t>(index), now_ns);
+        if (!carry.reset) {
+            run = before;
+            // The unit's count: kept units keep it (the lead's B on #104).
+            counts_[unit_index_[index]] =
+                std::max(counts_[unit_index_[index]],
+                         old.counts_[old.unit_index_[carry.from]]);
+            continue;
+        }
+        // A fresh run, its epoch past the old one (D-181).
+        run.changes = before.changes + 1;
+        if (connected && devices_[index].enabled) {
+            connect_device(static_cast<std::uint32_t>(index), now_ns);
         }
     }
 }

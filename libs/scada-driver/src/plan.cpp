@@ -933,4 +933,9 @@ Status plan_blocks(const std::vector<PlanPoint>& points, const ReadRules& rules,
     return {};
 }
 
+bool same_cycles(const ReadPlan& old, const ReadPlan& now) noexcept {
+    return old.requests.size() == now.requests.size() &&
+           old.by_group == now.by_group && old.identity == now.identity;
+}
+
 }  // namespace scada::driver

@@ -49,6 +49,8 @@ void SimTransport::close(bool abortive) noexcept {
     deliveries_.clear();
     if (abortive) {
         ++abortive_closes_;
+    } else {
+        ++orderly_closes_;
     }
 }
 

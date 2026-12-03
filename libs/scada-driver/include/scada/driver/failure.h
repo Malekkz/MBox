@@ -12,9 +12,11 @@
 
 #include "scada/common/realtime.h"
 #include "scada/conf/defaults.h"
+#include "scada/driver/carry_types.h"
 
 #include <cstdint>
 #include <limits>
+#include <span>
 #include <vector>
 
 namespace scada::driver {
@@ -109,6 +111,18 @@ public:
     // The connection is lost: every enabled device is CONNECTING (7.3); a
     // demoted one stays demoted for the next connect.
     void lost() noexcept;
+
+    // A reload (DI 3.2, 12; D-216), at the worker's boundary: each device
+    // of `devices` (one per device of this tracker, by name from `old`)
+    // takes its old device's state, demotion, back-off, probe schedule and
+    // epoch, and its unit's failure count; one with `reset` starts again,
+    // as a connect starts it when `connected` (INITIALISING with its grace
+    // and its check pending), else CONNECTING or DISABLED, its epoch moved
+    // past its old one so that no order checked before is executed. The run
+    // of consecutive time-outs (7.3) starts empty. Never allocates.
+    void take_over(const FailureTracker& old,
+                   std::span<const DeviceCarry> devices, bool connected,
+                   std::int64_t now_ns) noexcept;
 
     // A close the driver made itself was followed by a reconnect within
     // `connect_timeout` (7.3): states, counts and grace are kept; only the
@@ -248,6 +262,9 @@ private:
 
     static constexpr std::int64_t NO_RESTART =
         std::numeric_limits<std::int64_t>::min();
+
+    // An enabled `device` at a connect at `now_ns` (`connected`).
+    void connect_device(std::uint32_t device, std::int64_t now_ns) noexcept;
 
     // The check of `device` is pending from `now_ns` (with `identify`).
     void begin_check(std::uint32_t device, std::int64_t now_ns) noexcept;

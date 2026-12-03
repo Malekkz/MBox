@@ -11,8 +11,10 @@ scada_add_library(scada-driver
   SOURCES
     src/channel_engine.cpp
     src/channel_engine_identity.cpp
+    src/channel_engine_carry.cpp
     src/compile.cpp
     src/compile_outputs.cpp
+    src/carry.cpp
     src/reload.cpp
     src/reload_digest.cpp
     src/siphash.cpp
