@@ -5213,6 +5213,81 @@ Consequences:
   - the perf test `ReloadDigestPerf.ALargeEnumTableIsHashedOncePerDevice`: a 20,000-entry table with 2,000 outputs compiles in 34 ms, gated at 2 s; hashing the table per output takes 3.2 s and fails it.
 - 10b's tests check that a `poll_group` or read-rule change re-plans the device at the swap.
 
+## D-215: The boot oneshots (configuration schemas 0.16)
+Date: 2026-12-03
+Phase / issue: 2, #102 (P2-05, slice 102e, first part 102e-1); configuration schemas 0.16
+Status: proposed. The lead's rulings on #102 (2026-12-03, comment 7364158312) answer the plan of comment 7363685348; the product owner answered the three points left open the same day. **Review by a person** (restart behaviour).
+
+Context: 13 gives `scada-conf --recover` and `--observe` their work at boot. The product owner ruled on 2026-12-02 that `--observe` switches back at boot a version that `scada-tagd` refuses, whatever `apply.json` holds. 102e builds both oneshots and their units, and the plan put nine questions to the committee.
+
+Decision (contract 0.16):
+- **The switch back at boot** (13.5):
+  - It targets the newest `applied` or `late` version. That version must exist and must not be the refused one.
+  - States `reverting_at_boot` then `switched_back`, and a history entry `switch_back` carrying the `boot_id`, so it happens once per boot.
+  - Writes in the order `apply.json`, history, `active`, `apply.json`, each `fsync`ed.
+  - Whoever next takes the lock finishes it, and each write has a power-cut row.
+  - The refused version's result is not changed.
+  - With no target: nothing moves, an ERROR is logged with a `MESSAGE_ID`, and the exit status is 3.
+  - A failed history append moves nothing (the owner): `apply.json` is written back, an ERROR is logged with a `MESSAGE_ID`, and the exit status is 5. The unit stays on the refused version until an operator fixes the cause.
+  - Retention always keeps the newest `applied` or `late` version (the owner; 13.2), so there is no target only when no version ever applied.
+- **Record formats** (13.2): each record kind keeps its own `format_version`. Version 2 is written only for a record that uses a new state or entry kind. So a build from before 0.16 still reads a store that has had no switch back at boot.
+- **The automatic commits** (13, 13.2, 13.3):
+  - The uid and format commits run in `--observe` (step 3), not `--recover`, so a boot never waits for a 640 s validation.
+  - A changed uid is found by looking up every process of the active tag set with 12.2's checks. A missing user, uid 0 or a shared uid counts as changed. This is exact, since uids are the only unit-dependent input of `config_hash`.
+  - An explicit flag lets the active tree be committed again.
+  - A refused automatic commit leaves `active`, is logged at ERROR, and exits 4.
+  - Both changes together give one commit, origin `uid`.
+- **The first start**: the tree comes from `/usr/share/scada/initial-tree/`, read with stage 1's rules. The package never writes the store.
+- **Exit statuses** (13): `--recover` exits 0 or 1. `--observe` exits:
+  - 0 when done;
+  - 1 for its own failure, which is restarted;
+  - 2 when the check after a driver update refused, not restarted;
+  - 3 when there is no switch-back target, not restarted;
+  - 4 when an automatic commit was refused, not restarted;
+  - 5 when the switch back's history entry could not be written, not restarted.
+
+  The unit lists 2 to 5 in `RestartPreventExitStatus=`, and each is logged with a `MESSAGE_ID`.
+- **The units** (13):
+  - root, `NoNewPrivileges=yes`, `ProtectSystem=strict` with `ReadWritePaths=/var/lib/scada/conf /run/scada`;
+  - capabilities bounded to SETUID, SETGID, CHOWN, FOWNER, FSETID, DAC_OVERRIDE and KILL (DAC_READ_SEARCH dropped in the revision below);
+  - no private `/run` and no PID namespace of their own (D-203's note), said in each unit file.
+
+The product owner's answers (2026-12-03), recorded in 0.16:
+1. A failed history append at the switch back at boot moves nothing ("no audit, no action"): exit 5, not restarted, logged at ERROR with a `MESSAGE_ID`.
+2. Retention always keeps the newest `applied` or `late` version (13.2).
+3. Until `scada-tagd` reports (102g) no version is `applied` or `late`, so the rule has no target. That is accepted, with no stand-in: **102e and 102g reach a unit together.**
+
+Consequences: 102e-2 (libscada-confctl `boot.h`, `scada-conf --recover` and `--observe`, and retention in libscada-confcommit keeping the newest `applied` or `late` version) and 102e-3 (the units, the first-start tree, process tests) build it. The tests the rulings ask for:
+- a sweep of power cuts over each write of the switch back;
+- an old reader reading a store with no switch back at boot;
+- the uid check against a full rebuild;
+- the lead's case: an `incomplete` recorded because the refusal came before the first read, then switched back by `--observe` at the next boot.
+
+Revision (the lead's ruling on the tree an automatic commit validates, and the committee's review of PR 269, 2026-12-03; recorded in 0.16):
+- **`rechecked.tmp/`.** An automatic commit validates a copy of the active tree in the store, because the validation child (`scada-check`) may not read `versions/<n>/tree`.
+  - It is copied from the version's tree, opened by descriptor under the store lock, with `stage`'s rules: no links, no special files, stage 1's bounds.
+  - It has `staging.tmp/`'s modes: 2750 and 0640, root:`scada-check`, each set with `fchown` before a byte is written.
+  - It is made, validated and removed under the store lock. Recovery removes a leftover one, which is never reused.
+  - `staging/` and `staging.tmp/` are never touched.
+  - It beats the private `/var/tmp` directory of `config validate`: one file system with the store, the store's own modes and lock, and cleanup by the store's recovery.
+  - It is acceptable for security: the active tree was a staged tree, which `scada-check` read at its own commit.
+- **The order of `--observe`.** The first step that ends with a status other than 0 ends it, and that status is the exit status. So 3 or 5 at the switch back skip the automatic commits, which never commit the refused tree again.
+- **The finisher of a switch back at boot:**
+  - It writes the `boot_id` that `reverting_at_boot` records, the refusing boot's.
+  - It does not look for a generation again: the journalled decision stands.
+  - Its own failed append moves nothing: `--observe` exits 5, `--recover` exits 1.
+- **A cascade** (the target refused too) waits for the next boot. The target is the newest `applied` or `late` version other than the one refused then.
+- **New power-cut rows:**
+  - a cut before `reverting_at_boot` reaches the disk (nothing was decided);
+  - a cut during the write-back of status 5;
+  - a cut with `rechecked.tmp/` present (nothing committed, the copy removed at the next start).
+- **Each automatic commit** logs a NOTICE with its own `MESSAGE_ID`.
+- **The units:**
+  - `--observe`'s `TimeoutStartSec=` covers an automatic commit (up to 640 s of validation, the checks and its observation), with `RestartSec=5s`;
+  - `--recover` is not restarted;
+  - `CAP_DAC_READ_SEARCH` is dropped, as `CAP_DAC_OVERRIDE` covers it.
+- **The migration note** says that once a `switch_back` line is written, a build from before 0.16 refuses the whole history file until that line rotates out of `history.1`, more than 4 MiB of entries later.
+
 ## D-216: The engine's side of a reload
 
 Context: issue #104, slice 10b-1 (the split on #104, comment 7364814644, agreed by the lead with answers A to C). DI 3.2 keeps the run-time objects across a reload, matched by name, and frees the old configuration only after every thread has let go of it. The engine, its scheduler and its failure tracker hold their state by position in one `CompiledChannel`. This slice is dormant: nothing in the driver calls it until 10b-3.
