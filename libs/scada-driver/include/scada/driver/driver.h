@@ -173,6 +173,10 @@ struct DriverSettings {
     // UNREADABLE, as one whose files cannot be read now would. Empty:
     // never. A test sees the retry of a passing failure (D-213).
     std::function<bool()> load_fault;
+    // For tests only: the workers never take a reload's hand-over, so that
+    // the main thread's bound is reached and the reload ends as a stall,
+    // which restarts onto the new configuration (the lead's C; D-218).
+    bool reload_ignore_offers = false;
     // The zone directory of the store mode's loads; empty: the build's
     // (`zone_directory()`, D-185). For tests only: a test changes a zone
     // file between two generations (D-213).

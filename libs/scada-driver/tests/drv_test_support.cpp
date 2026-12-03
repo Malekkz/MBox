@@ -364,6 +364,10 @@ private:
             options_.settings.process = next();
             return !options_.settings.process.empty();
         }
+        if (arg == "--reload-ignore-offers") {
+            options_.settings.reload_ignore_offers = true;
+            return true;
+        }
         if (arg == "--hold-load") {
             options_.hold_fifo = next();
             return !options_.hold_fifo.empty();

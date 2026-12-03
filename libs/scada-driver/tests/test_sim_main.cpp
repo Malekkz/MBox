@@ -543,6 +543,9 @@ int run_tcp(SimBus& bus, Options& options) {
             }
             return 1;
         }
+        // Each connection said, so that a test counts them (a reload that
+        // keeps the connection, D-218).
+        say("accepted");
         const Input input = serve_client(client.get(), release, bus, options);
         // A held or delayed answer goes with its connection.
         options.held.clear();

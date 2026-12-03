@@ -1166,6 +1166,7 @@ Status Driver::Impl::assign_channels() noexcept {
                        caps_of(channel, *protocol_),
                        stall_limit_ns(channel, *protocol_));
         worker->set_config_epoch(config_epoch_);
+        worker->set_ignore_offers(settings_.reload_ignore_offers);
         workers_.push_back(worker);
     }
     Status every = every_owner_claimed(claimed);

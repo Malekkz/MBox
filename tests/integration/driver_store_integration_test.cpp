@@ -877,6 +877,101 @@ std::vector<std::int64_t> fields_of(const std::string& err,
     return values;
 }
 
+// --- The live reload (DI 12, conformance test 31; D-218) -----------------
+
+// A suite of its own, so that its CTest test has its own time.
+class LiveReload : public StoreStart {};
+
+// A version of the running tag set under another `config_id` is reloaded
+// live: the new `config_id` with state 0, then 1 within 2 s (reference
+// 15.2), on the same connection (one accept), and logged with its time.
+TEST_F(LiveReload, ASameHashVersionIsReloadedLiveOnTheSameConnection) {
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    add_version(2, ID_B, generation_hash(),
+                one_device(ONE_POINT, "        timeout: 2s\n"));
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_id"),
+        [](const scada_value& value) { return value.value == ID_B_TAG; }));
+    EXPECT_EQ(read(handle("sys.proc.drv-test.config_state")).value, APPLIED);
+    const std::vector<std::int64_t> took =
+        fields_of(driver().err(), "driver-reload-applied", "DURATION_MS");
+    ASSERT_EQ(took.size(), 1U);
+    EXPECT_LE(took.front(), 2000);
+    // A request after the reload, on the same connection: still one
+    // accept.
+    const std::size_t before = count_of(sim().out(), "request ");
+    EXPECT_TRUE(sim().wait_for_output(
+        [&](std::string_view out) {
+            return count_of(std::string(out), "request ") > before + 1;
+        },
+        WAIT_LIMIT));
+    EXPECT_EQ(count_of(sim().out(), "accepted"), 1U) << sim().out();
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// A plan the reload refuses (other command sources) leaves the running
+// configuration: state 2 with the new `config_id`, logged at ERROR naming
+// the running one, and the device still polled.
+TEST_F(LiveReload, ARefusedReloadKeepsTheRunningConfiguration) {
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    add_version(2, ID_B, generation_hash(), one_device(ONE_POINT), {"hmi"});
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-refused")"));
+    EXPECT_TRUE(has(driver().err(), R"(RUNNING_CONFIG_ID=")"));
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_state"),
+        [](const scada_value& value) { return value.value == REFUSED; }));
+    EXPECT_EQ(read(handle("sys.proc.drv-test.config_id")).value, ID_B_TAG);
+    const std::size_t before = count_of(sim().out(), "request ");
+    EXPECT_TRUE(sim().wait_for_output(
+        [&](std::string_view out) {
+            return count_of(std::string(out), "request ") > before;
+        },
+        WAIT_LIMIT));
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// The lead's C: a worker that does not take the hand-over within its
+// bound is a stall. Logged at ERROR naming the thread, the epoch and both
+// `config_id`s; the process exits as at a stall, and its restart comes up
+// on the active, new, configuration with state 1.
+TEST_F(LiveReload, AReloadNotAcknowledgedRestartsOntoTheNewConfiguration) {
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    ASSERT_TRUE(launch({"--reload-ignore-offers"}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    add_version(2, ID_B, generation_hash(),
+                one_device(ONE_POINT, "        timeout: 2s\n"));
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-stalled")"));
+    const std::string& err = driver().err();
+    EXPECT_TRUE(has(err, R"(THREAD="channel c1")")) << err;
+    EXPECT_TRUE(has(err, R"(EPOCH="2")")) << err;
+    EXPECT_TRUE(ends_with(driver(), EXIT_STALL));
+    std::optional<ChildProcess> again = start_from_store(sim());
+    ASSERT_TRUE(again.has_value());
+    ASSERT_TRUE(logs(*again, R"(MESSAGE_ID="driver-running")"));
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_id"),
+        [](const scada_value& value) { return value.value == ID_B_TAG; }));
+    EXPECT_EQ(read(handle("sys.proc.drv-test.config_state")).value, APPLIED);
+    EXPECT_TRUE(end_with(*again, SIGTERM).has_value());
+}
+
 class GenerationChange : public StoreStart {
 protected:
     // The tags of generation `number`: d1.p and d1.level, then one more
