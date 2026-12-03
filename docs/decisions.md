@@ -5249,7 +5249,7 @@ Decision (contract 0.16):
   The unit lists 2 to 5 in `RestartPreventExitStatus=`, and each is logged with a `MESSAGE_ID`.
 - **The units** (13):
   - root, `NoNewPrivileges=yes`, `ProtectSystem=strict` with `ReadWritePaths=/var/lib/scada/conf /run/scada`;
-  - capabilities bounded to SETUID, SETGID, CHOWN, FOWNER, FSETID, DAC_OVERRIDE, DAC_READ_SEARCH and KILL;
+  - capabilities bounded to SETUID, SETGID, CHOWN, FOWNER, FSETID, DAC_OVERRIDE and KILL (DAC_READ_SEARCH dropped in the revision below);
   - no private `/run` and no PID namespace of their own (D-203's note), said in each unit file.
 
 The product owner's answers (2026-12-03), recorded in 0.16:
@@ -5262,6 +5262,31 @@ Consequences: 102e-2 (libscada-confctl `boot.h`, `scada-conf --recover` and `--o
 - an old reader reading a store with no switch back at boot;
 - the uid check against a full rebuild;
 - the lead's case: an `incomplete` recorded because the refusal came before the first read, then switched back by `--observe` at the next boot.
+
+Revision (the lead's ruling on the tree an automatic commit validates, and the committee's review of PR 269, 2026-12-03; recorded in 0.16):
+- **`rechecked.tmp/`.** An automatic commit validates a copy of the active tree in the store, because the validation child (`scada-check`) may not read `versions/<n>/tree`.
+  - It is copied from the version's tree, opened by descriptor under the store lock, with `stage`'s rules: no links, no special files, stage 1's bounds.
+  - It has `staging.tmp/`'s modes: 2750 and 0640, root:`scada-check`, each set with `fchown` before a byte is written.
+  - It is made, validated and removed under the store lock. Recovery removes a leftover one, which is never reused.
+  - `staging/` and `staging.tmp/` are never touched.
+  - It beats the private `/var/tmp` directory of `config validate`: one file system with the store, the store's own modes and lock, and cleanup by the store's recovery.
+  - It is acceptable for security: the active tree was a staged tree, which `scada-check` read at its own commit.
+- **The order of `--observe`.** The first step that ends with a status other than 0 ends it, and that status is the exit status. So 3 or 5 at the switch back skip the automatic commits, which never commit the refused tree again.
+- **The finisher of a switch back at boot:**
+  - It writes the `boot_id` that `reverting_at_boot` records, the refusing boot's.
+  - It does not look for a generation again: the journalled decision stands.
+  - Its own failed append moves nothing: `--observe` exits 5, `--recover` exits 1.
+- **A cascade** (the target refused too) waits for the next boot. The target is the newest `applied` or `late` version other than the one refused then.
+- **New power-cut rows:**
+  - a cut before `reverting_at_boot` reaches the disk (nothing was decided);
+  - a cut during the write-back of status 5;
+  - a cut with `rechecked.tmp/` present (nothing committed, the copy removed at the next start).
+- **Each automatic commit** logs a NOTICE with its own `MESSAGE_ID`.
+- **The units:**
+  - `--observe`'s `TimeoutStartSec=` covers an automatic commit (up to 640 s of validation, the checks and its observation), with `RestartSec=5s`;
+  - `--recover` is not restarted;
+  - `CAP_DAC_READ_SEARCH` is dropped, as `CAP_DAC_OVERRIDE` covers it.
+- **The migration note** says that once a `switch_back` line is written, a build from before 0.16 refuses the whole history file until that line rotates out of `history.1`, more than 4 MiB of entries later.
 
 ## D-216: The engine's side of a reload
 
