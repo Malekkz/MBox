@@ -37,10 +37,16 @@ std::uint32_t point_to(const DeviceCarry& carry,
 
 }  // namespace
 
-void ChannelEngine::take_over(ChannelEngine& old,
+bool ChannelEngine::take_over(ChannelEngine& old,
                               const ChannelCarry& carry) noexcept {
+    if (old.taken_ || old.order_in_progress() ||
+        (carry.reconnect && transport_ == old.transport_)) {
+        return false;
+    }
     const std::int64_t now = clock_->monotonic_ns();
-    const bool reconnect = carry.reconnect || transport_ != old.transport_;
+    // A reconnect row comes with the new endpoint's transport (refused
+    // above otherwise), so another transport is what reconnects.
+    const bool reconnect = transport_ != old.transport_;
     // The connection and its state (7.2, 7.3).
     channel_state_ = old.channel_state_;
     channel_events_ = old.channel_events_;
@@ -70,10 +76,15 @@ void ChannelEngine::take_over(ChannelEngine& old,
         take_device(old, index, carry.devices[index]);
     }
     take_orders(old, carry);
-    if (reconnect && old.connected_) {
-        // The old endpoint is closed in order; the new one is connected at
-        // once, and the rules of the driver's own close apply (7.3, R-17).
+    if (reconnect) {
+        // The old endpoint is closed in order, also in the middle of a
+        // connect, so that nothing of it is left behind (the committee's
+        // S2 on PR 267).
         old.transport_->close(false);
+    }
+    if (reconnect && old.connected_) {
+        // The new endpoint is connected at once, and the rules of the
+        // driver's own close apply (7.3, R-17).
         old.connected_ = false;
         ++counts_.own_closes;
         note_channel_event(ChannelEvent::CLOSED, CloseReason::RECONFIGURED);
@@ -84,6 +95,8 @@ void ChannelEngine::take_over(ChannelEngine& old,
     }
     set_link(link);
     publish_states();
+    old.taken_ = true;
+    return true;
 }
 
 void ChannelEngine::take_device(const ChannelEngine& old, std::uint32_t index,

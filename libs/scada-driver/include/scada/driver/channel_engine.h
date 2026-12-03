@@ -264,9 +264,18 @@ public:
     // connection is closed in order (FIN) and this engine connects at once,
     // as after its own close (7.3). A chain, a retry, a pending verdict, an
     // identity round and the read-backs of outputs that end are not kept.
-    // `old` is left without orders and must not step again. Copies within
-    // reserved capacity; not real-time (it reaches the transport).
-    void take_over(ChannelEngine& old, const ChannelCarry& carry) noexcept;
+    // `old` is left without orders and marked taken: its `step` does
+    // nothing from then on. Refused, false and nothing changed, while
+    // `old.order_in_progress()` (a write list half sent must neither start
+    // again at its first step nor be answered NOT_STARTED; the caller tries
+    // again at the next boundary), when `old` was taken already, or when
+    // `carry.reconnect` comes with `old`'s own transport (a reconnect needs
+    // the new endpoint's transport). Copies within reserved capacity; not
+    // real-time (it reaches the transport).
+    [[nodiscard]] bool take_over(ChannelEngine& old,
+                                 const ChannelCarry& carry) noexcept;
+    // True once another engine took this one over.
+    [[nodiscard]] bool taken() const noexcept { return taken_; }
 
     // Where orders end; before the first `add_order`. Borrowed.
     void set_order_host(OrderHost& host) noexcept { host_ = &host; }
@@ -759,6 +768,7 @@ private:
     // that lasted JAM_NS.
     bool noisy_ = false;
     bool jammed_ = false;
+    bool taken_ = false;  // another engine took it over (D-216)
     std::int64_t noisy_since_ns_ = 0;
     // Bytes a stream delivered after the last complete frame, kept at the
     // start of `rx_` for the next answer (Q12).
