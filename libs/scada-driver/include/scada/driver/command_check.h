@@ -165,6 +165,13 @@ public:
     // The write is counted whether or not a reservation was held.
     void commit(std::int64_t sent_ns, std::int64_t expiry_ns) noexcept;
 
+    // At a reload (D-217): takes the writes `old` counted and the
+    // reservations it holds, the latest first, as far as this limiter's
+    // own capacity goes, so that a reload never gives a point a new write
+    // budget, also when its limits changed. Replaces what this one held.
+    // Allocates nothing.
+    void take_history(const WriteLimiter& old) noexcept;
+
 private:
     // The counted writes of the 24 h before `now_ns`.
     [[nodiscard]] std::size_t in_day(std::int64_t now_ns) const noexcept;
@@ -281,6 +288,13 @@ struct CheckOutcome {
                                          const CheckTarget& target,
                                          CommandReads& reads,
                                          std::int64_t now_ns) noexcept;
+
+// Check 6 (ruling R-16) for an AUTO request on `output`: true when its
+// area does not block AUTO (`local_blocks_auto` false), or its panel input
+// reads GOOD with no flag but LOCAL_TIME and not `panel_active`. Reads the
+// panel input only when the area blocks AUTO. Anything else fails closed.
+[[nodiscard]] bool auto_allowed(const CompiledOutput& output,
+                                CommandReads& reads) noexcept;
 
 // The rules that convert a request's value for `output` on its target
 // `point` (8.4): the point's tag type, `invert` and scaling, and the raw

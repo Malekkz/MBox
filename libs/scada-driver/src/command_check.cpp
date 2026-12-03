@@ -295,6 +295,15 @@ bool panel_allows(const TagReading& panel, bool active) noexcept {
            (panel.value.value != 0) != active;
 }
 
+}  // namespace
+
+bool auto_allowed(const CompiledOutput& output, CommandReads& reads) noexcept {
+    return !output.local_blocks_auto ||
+           panel_allows(reads.panel(output), output.panel_active);
+}
+
+namespace {
+
 // Check 8 (3.5; R-12): the device's state. A device in INITIALISING or
 // MISMATCH takes no write, fail-safe writes included, until its identity
 // check passes (the owner's decision, D-147). CONNECTING passes: the worker
@@ -440,6 +449,37 @@ void WriteLimiter::release(std::int64_t expiry_ns) noexcept {
     drop(expiry_ns);
 }
 
+void WriteLimiter::take_history(const WriteLimiter& old) noexcept {
+    // The latest writes, in the order they were counted, oldest first, so
+    // that the window's search holds.
+    const std::size_t kept = std::min(old.counted_, times_.size());
+    next_ = 0;
+    counted_ = 0;
+    if (kept > 0) {
+        const std::size_t old_size = old.times_.size();
+        const std::size_t first =
+            (old.next_ + old_size - old.counted_) % old_size;
+        for (std::size_t index = old.counted_ - kept; index < old.counted_;
+             ++index) {
+            times_[counted_] = old.times_[(first + index) % old_size];
+            ++counted_;
+        }
+        next_ = counted_ % times_.size();
+    }
+    any_ = old.any_;
+    last_ns_ = old.last_ns_;
+    // The reservations of the orders still in flight, as far as there is
+    // room: one left out is counted at its commit all the same (F2), and
+    // its release finds nothing.
+    reserved_.clear();
+    for (const std::int64_t expiry : old.reserved_) {
+        if (reserved_.size() == reserved_.capacity()) {
+            break;
+        }
+        reserved_.push_back(expiry);
+    }
+}
+
 void WriteLimiter::commit(std::int64_t sent_ns,
                           std::int64_t expiry_ns) noexcept {
     // A write that was sent is a fact: it is counted, reserved or not (F2).
@@ -486,8 +526,7 @@ CheckOutcome check_write(const scada_write_request& request,
         return answer(Answer{.status = SCADA_RESULT_NOT_AUTHORISED});
     }
     // 6: AUTO against the area's local panel.
-    if (request.source == SCADA_SOURCE_AUTO && output.local_blocks_auto &&
-        !panel_allows(reads.panel(output), output.panel_active)) {
+    if (request.source == SCADA_SOURCE_AUTO && !auto_allowed(output, reads)) {
         return answer(Answer{.status = SCADA_RESULT_NOT_AUTHORISED,
                              .reason = Reason::LOCAL_AUTHORITY});
     }
