@@ -649,8 +649,8 @@ Status remove_root_leftovers(const Store& store, FileOps& ops,
                              RecoveryReport& report) {
     bool removed_any = false;
     for (const std::string_view name :
-         {confstore::APPLY_TMP, confstore::ACTIVE_TMP,
-          confstore::STAGING_TMP}) {
+         {confstore::APPLY_TMP, confstore::ACTIVE_TMP, confstore::STAGING_TMP,
+          confstore::RECHECKED_TMP}) {
         bool removed = false;
         if (const Status status = remove_if_there(ops, store.descriptor(),
                                                   std::string(name), removed);
