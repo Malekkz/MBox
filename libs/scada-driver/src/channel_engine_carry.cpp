@@ -76,12 +76,9 @@ bool ChannelEngine::take_over(ChannelEngine& old,
         take_device(old, index, carry.devices[index]);
     }
     take_orders(old, carry);
-    if (reconnect) {
-        // The old endpoint is closed in order, also in the middle of a
-        // connect, so that nothing of it is left behind (the committee's
-        // S2 on PR 267).
-        old.transport_->close(false);
-    }
+    // On a reconnect the old endpoint is closed in order by the host, also
+    // in the middle of a connect (the committee's S2 on PR 267), and off
+    // the worker's loop: no system call here (the committee on PR 271).
     if (reconnect) {
         // The new endpoint is connected at once: a back-off the old one
         // was in was earned by the old address, not the new one (the

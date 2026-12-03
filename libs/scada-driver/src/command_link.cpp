@@ -154,6 +154,11 @@ bool OrderLink::claim(std::uint32_t cell, std::uint64_t sequence) noexcept {
 }
 
 bool OrderLink::refuse(const Order& order, Reason reason) noexcept {
+    return refuse(order, SCADA_RESULT_REJECTED, reason);
+}
+
+bool OrderLink::refuse(const Order& order, std::uint8_t status,
+                       Reason reason) noexcept {
     if (!claim(order.cell, order.sequence)) {
         return false;
     }
@@ -161,9 +166,13 @@ bool OrderLink::refuse(const Order& order, Reason reason) noexcept {
                           .generation = order.generation,
                           .slot = order.slot,
                           .cell = order.cell,
-                          .status = SCADA_RESULT_REJECTED,
+                          .status = status,
                           .sent = false,
                           .reason = static_cast<std::uint16_t>(reason)});
+}
+
+void OrderLink::wake_worker() noexcept {
+    raise(order_fd_.get());
 }
 
 Claim OrderLink::holder(std::uint32_t cell) const noexcept {

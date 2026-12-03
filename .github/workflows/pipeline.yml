@@ -324,7 +324,7 @@ jobs:
     needs: events
     if: needs.events.outputs.run == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40  # D-220
     env:
       SCADA_REQUIRE_SEPARATE_CORES: "1"
     strategy:

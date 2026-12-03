@@ -275,6 +275,37 @@ TEST(OrderLink, ARefusalPostsNothingForAnOrderTheStopClaimed) {
     EXPECT_FALSE(link.take_outcome(outcome));
 }
 
+TEST(OrderLink, ARefusalCarriesTheStatusItIsGiven) {
+    // A reload ends an order still in the worker's ring before it started
+    // (the lead's B2; D-218): ABORTED NOT_STARTED, nothing sent.
+    OrderLink link(2, 1);
+    ASSERT_TRUE(link.open(-1).ok());
+    Order ended{.ticket = 4};
+    ASSERT_TRUE(link.admit(ended));
+    EXPECT_TRUE(link.refuse(ended, SCADA_RESULT_ABORTED, Reason::NOT_STARTED));
+    EXPECT_FALSE(link.refuse(ended, SCADA_RESULT_ABORTED, Reason::NOT_STARTED));
+    Outcome outcome{};
+    ASSERT_TRUE(link.take_outcome(outcome));
+    EXPECT_EQ(outcome.ticket, 4U);
+    EXPECT_FALSE(outcome.sent);
+    EXPECT_EQ(outcome.status, SCADA_RESULT_ABORTED);
+    EXPECT_EQ(outcome.reason, static_cast<std::uint16_t>(Reason::NOT_STARTED));
+    EXPECT_FALSE(link.take_outcome(outcome));
+}
+
+TEST(OrderLink, AWakeWithoutAnOrderWakesTheWorkerOnce) {
+    // A reload's hand-over wakes the worker with no order (D-218): the
+    // order eventfd is readable, the take finds nothing and clears it.
+    OrderLink link(2, 1);
+    ASSERT_TRUE(link.open(-1).ok());
+    EXPECT_FALSE(readable(link.order_wake()));
+    link.wake_worker();
+    EXPECT_TRUE(readable(link.order_wake()));
+    Order taken{};
+    EXPECT_FALSE(link.take_order(taken));
+    EXPECT_FALSE(readable(link.order_wake()));
+}
+
 TEST(HeldOrders, AClaimTheStopWonSendsNothingAndPostsNothing) {
     // D-181, the committee's K8 on PR 214: the worker's claim at the first
     // byte of an order the stop claimed first fails, the order is dropped,

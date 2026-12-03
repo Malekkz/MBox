@@ -260,22 +260,30 @@ public:
     // point's state by name (STALE timers, a counter's previous value),
     // every count. A reset device starts again, its points written
     // NOT_INIT; a disabled one has them written so and `state` 0. With
-    // `carry.reconnect`, or another transport than `old`'s, `old`'s
-    // connection is closed in order (FIN) and this engine connects at once,
-    // as after its own close (7.3). A chain, a retry, a pending verdict, an
-    // identity round and the read-backs of outputs that end are not kept.
-    // `old` is left without orders and marked taken: its `step` does
-    // nothing from then on. Refused, false and nothing changed, while
+    // `carry.reconnect`, or another transport than `old`'s, this engine
+    // connects at once, as after its own close (7.3); `old`'s transport is
+    // left open for its host to close in order (FIN), off the worker's loop
+    // (D-218: the worker hands it back to the main thread). A chain, a retry, a
+    // pending verdict, an identity round and the read-backs of outputs that end
+    // are not kept. `old` is left without orders and marked taken: its `step`
+    // does nothing from then on. Refused, false and nothing changed, while
     // `old.order_in_progress()` (a write list half sent must neither start
     // again at its first step nor be answered NOT_STARTED; the caller tries
     // again at the next boundary), when `old` was taken already, or when
     // `carry.reconnect` comes with `old`'s own transport (a reconnect needs
-    // the new endpoint's transport). Copies within reserved capacity; not
-    // real-time (it reaches the transport).
-    [[nodiscard]] bool take_over(ChannelEngine& old,
-                                 const ChannelCarry& carry) noexcept;
+    // the new endpoint's transport). Copies within reserved capacity, and
+    // makes no system call.
+    SCADA_RT [[nodiscard]] bool take_over(ChannelEngine& old,
+                                          const ChannelCarry& carry) noexcept;
     // True once another engine took this one over.
     [[nodiscard]] bool taken() const noexcept { return taken_; }
+
+    // `order`, checked under the configuration `carry` comes from, at its
+    // place in the new one: false when it may not run there (its output
+    // ends, its device starts again, its point is gone; the lead's B2).
+    // For an order still in the worker's ring at a take-over (D-218).
+    SCADA_RT [[nodiscard]] static bool move_order(const ChannelCarry& carry,
+                                                  EngineOrder& order) noexcept;
 
     // Where orders end; before the first `add_order`. Borrowed.
     void set_order_host(OrderHost& host) noexcept { host_ = &host; }
@@ -690,9 +698,6 @@ private:
                      const DeviceCarry& carry) noexcept;
     // `take_over` of `old`'s queued orders and read-backs.
     void take_orders(ChannelEngine& old, const ChannelCarry& carry) noexcept;
-    // `order` at its new place by `carry`; false when it cannot run there.
-    [[nodiscard]] static bool move_order(const ChannelCarry& carry,
-                                         EngineOrder& order) noexcept;
     // `old`'s read-back `from` into this engine's `into`, when its request
     // means the same here.
     void take_read_back(const ChannelEngine& old, const ChannelCarry& carry,

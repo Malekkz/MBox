@@ -15,6 +15,7 @@
 #include "scada/common/log.h"
 #include "scada/common/realtime.h"
 #include "scada/common/status.h"
+#include "scada/driver/carry_types.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
@@ -25,6 +26,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -33,9 +35,47 @@
 
 namespace scada::driver::detail {
 
+// An order taken from the link, as the engine takes it.
+[[nodiscard]] EngineOrder engine_order_of(const Order& order) noexcept;
+// Whether an order taken from the ring runs on the running configuration
+// (epoch `running_epoch`): one checked under an older one (`order_epoch`,
+// not 0) is moved to its new place by `older`, the carry from that one;
+// false when it may not run there, and the worker answers it ABORTED
+// NOT_STARTED with nothing sent (the lead's B2; D-218). The ring never
+// holds an order two configurations old.
+SCADA_RT [[nodiscard]] bool place_ring_order(std::uint64_t order_epoch,
+                                             std::uint64_t running_epoch,
+                                             const ChannelCarry& older,
+                                             EngineOrder& order) noexcept;
+
 // The worker is its engine's order host (D-180, D-181): it gives the
 // engine each device's epoch, claims an order's cell in the link at its
 // first byte, and posts its outcome.
+// A channel's side of a reload (DI 12; D-218), built aside by the main
+// thread and handed to its worker, which takes it over at a transaction
+// boundary with no order in progress: the new compiled channel, an engine
+// built for it with `publish` false over the worker's own tag writer
+// (`Worker::sink`), the carry from the running engine (D-216), the
+// transport of a reconnect (null: the running one stays), the devices'
+// caps, and the point handles, system tags and event log by the new
+// positions. Once taken over it holds the old ones, which the main thread
+// frees. Review by a person: command handling.
+struct EngineHandover {
+    std::uint64_t epoch = 0;
+    const CompiledChannel* channel = nullptr;
+    // The new configuration's stall limit (stall_limit_ns), stored by the
+    // worker at the take-over (the committee on PR 271).
+    std::int64_t stall_limit_ns = 0;
+    // Before the engine, which borrows them: it is destroyed first.
+    std::unique_ptr<Transport> transport;
+    std::vector<DeviceCaps> caps;
+    std::unique_ptr<ChannelEngine> engine;
+    ChannelCarry carry;
+    PointHandles handles;
+    std::optional<SystemTags> system;
+    std::optional<EventLog> events;
+};
+
 class Worker final : private OrderHost {
 public:
     // Where the thread is. Each phase is stored with release and read with
@@ -131,12 +171,16 @@ public:
     }
     // Valid once the phase is FAILED.
     [[nodiscard]] const Status& failure() const noexcept { return failure_; }
+    // The limit of the configuration the thread runs: a reload stores the
+    // new one at the take-over. Any thread.
     [[nodiscard]] std::int64_t stall_limit_ns() const noexcept {
-        return stall_limit_ns_;
+        return stall_limit_ns_.load(std::memory_order_acquire);
     }
-    // Valid once assigned.
+    // The channel the thread runs, valid once assigned. A reload swaps it
+    // at the take-over; the main thread frees the old one only after the
+    // acknowledgement, so a pointer read before stays valid. Any thread.
     [[nodiscard]] const CompiledChannel& channel() const noexcept {
-        return *channel_;
+        return *named_channel_.load(std::memory_order_acquire);
     }
     // Tag writes and notifies the library refused while running (M9).
     [[nodiscard]] std::uint64_t refused_writes() const noexcept {
@@ -147,6 +191,53 @@ public:
     // Joins the thread if it has returned; true when it is joined (or was
     // never started).
     bool join_if_returned() noexcept;
+
+    // --- A reload (DI 12; D-218) -------------------------------------------
+
+    // The tag writer the running engine writes through, for the engine of
+    // a reload, which writes through it once taken over; null before the
+    // worker made it. Main thread, once the phase is RUNNING.
+    [[nodiscard]] TagSink* sink() noexcept {
+        return writer_.has_value() ? &*writer_ : nullptr;
+    }
+    // The running transport, for the engine of a reload that keeps it.
+    // Main thread, once RUNNING, while no hand-over is offered.
+    [[nodiscard]] Transport* transport() const noexcept {
+        return transport_.get();
+    }
+    // The queue it logs into, for a reload's event log. Main thread.
+    [[nodiscard]] const std::shared_ptr<LogQueue>& log_queue() const noexcept {
+        return log_queue_;
+    }
+    // The configuration epoch of the start. Main thread, before `begin`.
+    void set_config_epoch(std::uint64_t epoch) noexcept {
+        config_epoch_ = epoch;
+        acknowledged_.store(epoch, std::memory_order_release);
+    }
+    // Main thread: hands `handover` to the thread, which takes it over at
+    // its next transaction boundary with no order in progress, and then
+    // acknowledges its epoch. False, and
+    // `handover` left with the caller, while an earlier one is not yet
+    // taken over or its old side not yet taken back.
+    [[nodiscard]] bool offer(
+        std::unique_ptr<EngineHandover>& handover) noexcept;
+    // The configuration epoch the thread runs. Any thread.
+    [[nodiscard]] std::uint64_t acknowledged_epoch() const noexcept {
+        return acknowledged_.load(std::memory_order_acquire);
+    }
+    // Main thread: the old side of the last take-over, once the thread let
+    // go of it; null before.
+    [[nodiscard]] std::unique_ptr<EngineHandover> take_retired() noexcept;
+    // For tests only (DriverSettings): the thread never takes an offer
+    // over, so that the main thread's bound is reached (a stall during a
+    // swap). Main thread, before `begin`.
+    void set_ignore_offers(bool ignore) noexcept { ignore_offers_ = ignore; }
+    // For tests only (DriverSettings::offer_gate): asked at each boundary
+    // before an offer is taken over; false: not at that boundary. Main
+    // thread, before `begin`.
+    void set_offer_gate(std::function<bool()> gate) {
+        offer_gate_ = std::move(gate);
+    }
 
 private:
     void run() noexcept;
@@ -166,6 +257,11 @@ private:
         return stop_.load(std::memory_order_acquire);
     }
     void moved() noexcept { progress_.fetch_add(1, std::memory_order_relaxed); }
+    // Whether an offer may be taken over at this boundary: not under the
+    // test hooks that hold it (ignore_offers_, offer_gate_).
+    [[nodiscard]] bool offers_open() const {
+        return !ignore_offers_ && (!offer_gate_ || offer_gate_());
+    }
     // Logs the engine's events through `events_`, and the summaries due.
     void hand_events(ChannelEngine& engine) noexcept;
     // At the stop: logs every count `events_` holds, waiting for room in
@@ -173,6 +269,21 @@ private:
     void flush_events() noexcept;
     // Publishes each device's state to the command thread (check 8).
     void publish_states(const ChannelEngine& engine) noexcept;
+    // Takes over the offered hand-over at a boundary, if any and if no
+    // order is in progress; `engine` is replaced by the new engine. Swaps
+    // only: allocates, frees, closes and notifies nothing (a reconnect's
+    // old transport is closed by `close_retired` right after; D-218).
+    SCADA_RT void adopt(std::unique_ptr<ChannelEngine>& engine) noexcept;
+    // A disabled channel's hand-over: its new compiled channel only; true
+    // when it was taken over (the caller notifies).
+    SCADA_RT bool adopt_idle() noexcept;
+    // A reconnect's old transport, which `adopt` left in its hand-over:
+    // closed in order, then the hand-over is acknowledged. Right after
+    // `adopt`, before the new engine's first step; not real-time.
+    void close_retired() noexcept;
+    // Hands `taken` back to the main thread and acknowledges `epoch`.
+    SCADA_RT void acknowledge(EngineHandover* taken,
+                              std::uint64_t epoch) noexcept;
     // Every order waiting: each goes to the engine, which ends it once
     // (D-181), or, without an engine or for a READ_NOW (slice 6b-3), is
     // claimed and answered REJECTED NOT_SUPPORTED with nothing sent.
@@ -198,7 +309,13 @@ private:
     const FrameProtocol* protocol_ = nullptr;
     std::unique_ptr<Transport> transport_;
     std::vector<DeviceCaps> caps_;
-    std::int64_t stall_limit_ns_ = 0;
+    // Stored by `assign` and by a take-over (release); read by the main
+    // thread's watchdog (acquire).
+    std::atomic<std::int64_t> stall_limit_ns_{0};
+    // `channel_` as the main thread may read it: stored by `assign` and by
+    // a take-over (release), read by `channel()` (acquire). The worker
+    // reads `channel_` itself.
+    std::atomic<const CompiledChannel*> named_channel_{nullptr};
     Clock* clock_;
     scada_ctx* ctx_;
     std::optional<std::uint16_t> owner_;
@@ -223,6 +340,27 @@ private:
     OrderLink* link_ = nullptr;
     // The engine while it runs, for the host's epochs (worker thread).
     const ChannelEngine* engine_ = nullptr;
+    // Made by the thread in `run`, before RUNNING; `sink` hands it out.
+    std::optional<TagWriter> writer_;
+    // A reload's hand-over (D-218): offered (release by `offer`, acquire
+    // by the thread) and taken back (release by the thread, acquire by
+    // `take_retired`); each owns what it points to.
+    std::atomic<EngineHandover*> offered_{nullptr};
+    std::atomic<EngineHandover*> retired_{nullptr};
+    std::atomic<std::uint64_t> acknowledged_{0};
+    // The thread's configuration epoch, and the carry from the one before
+    // for the orders still in the ring (worker thread). The ring is emptied
+    // at every boundary before a take-over, so it never holds an order two
+    // configurations old: a reload is offered only once the one before was
+    // acknowledged by every thread.
+    std::uint64_t config_epoch_ = 0;
+    std::uint64_t carried_from_ = 0;
+    ChannelCarry older_carry_;
+    bool ignore_offers_ = false;
+    std::function<bool()> offer_gate_;
+    // A hand-over taken over whose old transport is still to be closed
+    // (worker thread; never held across a loop pass).
+    EngineHandover* closing_ = nullptr;
     // The orders the engine holds, reserved to the link's capacity.
     HeldOrders held_;
     std::optional<EventLog> events_;
