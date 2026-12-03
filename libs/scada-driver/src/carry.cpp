@@ -97,6 +97,24 @@ CommandCarry empty_carry(const CompiledConfig& old) {
     return carry;
 }
 
+Status all_placed(const CommandCarry& carry) {
+    for (const std::vector<CommandDeviceMove>& channel : carry.devices) {
+        for (const CommandDeviceMove& device : channel) {
+            if (device.channel == NOT_CARRIED) {
+                return Status{StatusCode::INVALID_ARGUMENT,
+                              "the plan leaves a device without a place"};
+            }
+            for (const CommandOutputMove& output : device.outputs) {
+                if (output.channel == NOT_CARRIED) {
+                    return Status{StatusCode::INVALID_ARGUMENT,
+                                  "the plan leaves an output without a place"};
+                }
+            }
+        }
+    }
+    return Status{};
+}
+
 Result<CommandCarry> build_command(const ReloadPlan& plan,
                                    const CompiledConfig& old,
                                    const CompiledConfig& now) {
@@ -158,6 +176,12 @@ Result<CommandCarry> build_command(const ReloadPlan& plan,
                               .output = into.output,
                               .ends = output.ends,
                               .authority = output.authority};
+    }
+    // Every old device and output has its place: the take-over relies on
+    // it, since an order a worker claimed for an object with none could not
+    // be answered (the committee on PR 268).
+    if (const Status placed = all_placed(carry); !placed.ok()) {
+        return placed;
     }
     return carry;
 }

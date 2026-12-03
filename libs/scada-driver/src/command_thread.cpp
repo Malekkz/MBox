@@ -331,6 +331,9 @@ void CommandThread::finish_wake(bool holding) noexcept {
     // Not while a reload is held: a device view may show another device
     // until the thread takes the reload over (D-217).
     next_selection_ = holding ? std::nullopt : core_->sweep(now);
+    if (!holding) {
+        sweeps_.fetch_add(1, std::memory_order_release);
+    }
     if (selection_log_) {
         selection_log_->due(now);
     }
@@ -341,12 +344,13 @@ void CommandThread::finish_wake(bool holding) noexcept {
         // A refused notify only delays the requesters to their next wake.
         (void)scada_tag_notify(ctx_);
     }
+    wakes_.fetch_add(1, std::memory_order_release);
 }
 
 std::unique_ptr<CommandReload> CommandThread::prepare_reload(
     const CompiledConfig& config, std::vector<OrderLink*> links,
     CommandCarry carry, std::uint64_t epoch) {
-    std::unique_ptr<CommandReload> reload(new CommandReload());
+    auto reload = std::make_unique<CommandReload>(CommandReload::Key{});
     reload->config_ = &config;
     reload->links_ = std::move(links);
     reload->core_ = std::make_unique<CommandCore>(
@@ -366,16 +370,32 @@ std::unique_ptr<CommandReload> CommandThread::prepare_reload(
 bool CommandThread::offer_reload(
     std::unique_ptr<CommandReload>& reload) noexcept {
     if (!reload || offered_.load(std::memory_order_acquire) != nullptr ||
-        retired_.load(std::memory_order_acquire) != nullptr) {
+        retired_.load(std::memory_order_acquire) != nullptr ||
+        draining_.load(std::memory_order_acquire) ||
+        stopping_.load(std::memory_order_acquire)) {
         return false;
     }
     released_.store(false, std::memory_order_relaxed);
+    offered_epoch_.store(reload->epoch(), std::memory_order_relaxed);
     offered_.store(reload.release(), std::memory_order_release);
     // A wake like an outcome's: the thread clears it at every wake.
     if (outcome_fd_.valid()) {
         raise(outcome_fd_.get());
     }
     return true;
+}
+
+std::unique_ptr<CommandReload> CommandThread::withdraw_reload() noexcept {
+    if (released_.load(std::memory_order_acquire)) {
+        return nullptr;  // the thread takes it over
+    }
+    std::unique_ptr<CommandReload> withdrawn(
+        offered_.exchange(nullptr, std::memory_order_acq_rel));
+    holding_.store(0, std::memory_order_release);
+    if (outcome_fd_.valid()) {
+        raise(outcome_fd_.get());  // takes requests again at once
+    }
+    return withdrawn;
 }
 
 void CommandThread::release_reload() noexcept {
@@ -391,17 +411,27 @@ std::unique_ptr<CommandReload> CommandThread::take_retired() noexcept {
 }
 
 bool CommandThread::adopt_reload() noexcept {
-    const CommandReload* offered = offered_.load(std::memory_order_acquire);
-    if (offered == nullptr) {
+    if (offered_.load(std::memory_order_acquire) == nullptr) {
+        // Withdrawn while this wake stored its hold: cleared here, at the
+        // wake the withdraw raised.
+        if (holding_.load(std::memory_order_relaxed) != 0) {
+            holding_.store(0, std::memory_order_release);
+        }
         return false;
     }
+    // Only the main thread writes `released_` (false at the offer, true at
+    // the release), so that a withdraw after a release always finds it.
     if (!released_.load(std::memory_order_acquire)) {
-        holding_.store(offered->epoch_, std::memory_order_release);
+        // Not `offered->epoch_`: a withdraw may free it meanwhile.
+        holding_.store(offered_epoch_.load(std::memory_order_relaxed),
+                       std::memory_order_release);
         return true;
     }
-    released_.store(false, std::memory_order_relaxed);
     std::unique_ptr<CommandReload> next(
-        offered_.exchange(nullptr, std::memory_order_acquire));
+        offered_.exchange(nullptr, std::memory_order_acq_rel));
+    if (!next) {
+        return false;  // withdrawn first
+    }
     // The outcomes already posted end their orders under the configuration
     // they were checked in.
     core_->collect(clock_->monotonic_ns(), clock_->realtime_ns());
@@ -419,6 +449,7 @@ bool CommandThread::adopt_reload() noexcept {
     std::swap(selection_log_, next->log_);
     current_.store(core_.get(), std::memory_order_release);
     acknowledged_.store(next->epoch_, std::memory_order_release);
+    holding_.store(0, std::memory_order_release);
     // `next` now holds the side replaced: the main thread frees it.
     retired_.store(next.release(), std::memory_order_release);
     return false;
