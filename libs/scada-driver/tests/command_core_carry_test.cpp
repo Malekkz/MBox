@@ -37,8 +37,10 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
@@ -357,6 +359,11 @@ std::int32_t code_of(Reason reason) {
     return protocol_error(reason);
 }
 
+// The result came, OK.
+bool is_ok(const std::optional<scada_write_result>& result) {
+    return result.has_value() && result->status == SCADA_RESULT_OK;
+}
+
 // --- Selections ----------------------------------------------------------
 
 TEST(CommandCarry, AKeptSelectionSurvivesAndItsOperatePasses) {
@@ -566,10 +573,17 @@ TEST(CommandCarry, AClaimedOrderWithNoPlaceIsCountedUnanswered) {
             output.channel = NOT_CARRIED;
         }
     };
-    const CommandCore& core = rig.reload(Rig::direct(make_config()));
+    CommandCore& core = rig.reload(Rig::direct(make_config()));
     EXPECT_EQ(core.unanswered(), 1U);
     EXPECT_EQ(core.in_flight(), 0U);
     EXPECT_TRUE(rig.results.posted.empty());
+    // A later reload keeps the count: the old core's is not 0 here.
+    CommandCore third(rig.old_config, std::span<OrderLink* const>(rig.links),
+                      rig.reads, rig.results);
+    add_targets(third, rig.old_config);
+    third.take_over(core, carry_of(rig.new_config, rig.old_config, {}),
+                    NOW + (2 * SECOND), WALL);
+    EXPECT_EQ(third.unanswered(), 1U);
 }
 
 TEST(CommandCarry, AKeptOrderFollowsItsOutputsName) {
@@ -1097,6 +1111,247 @@ TEST(CommandThreadReload, NoOfferIsTakenWhileTheThreadDrains) {
     EXPECT_NE(reload, nullptr);  // refused: left with the caller
     thread.stop();
     EXPECT_FALSE(thread.offer_reload(reload));
+}
+
+// --- A started thread fed by the test (TestPorts) -----------------------
+
+// A clock the test moves while the thread reads it.
+class SharedClock final : public Clock {
+public:
+    [[nodiscard]] std::int64_t monotonic_ns() const noexcept override {
+        return now_ns_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] std::int64_t realtime_ns() const noexcept override {
+        return monotonic_ns() + WALL;
+    }
+    void advance_to(std::int64_t time_ns) noexcept {
+        now_ns_.store(time_ns, std::memory_order_release);
+    }
+
+private:
+    std::atomic<std::int64_t> now_ns_{NOW};
+};
+
+// The results the thread posted, kept under a lock.
+class SharedResults final : public ResultPort {
+public:
+    int post(std::size_t /*source*/,
+             const scada_write_result& result) noexcept override {
+        const std::scoped_lock lock(mutex_);
+        posted_.push_back(result);
+        return SCADA_OK;
+    }
+    // The results of `request_id` so far.
+    [[nodiscard]] std::vector<scada_write_result> of(
+        std::uint64_t request_id) const {
+        const std::scoped_lock lock(mutex_);
+        std::vector<scada_write_result> found;
+        for (const scada_write_result& result : posted_) {
+            if (result.request_id == request_id) {
+                found.push_back(result);
+            }
+        }
+        return found;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::vector<scada_write_result> posted_;
+};
+
+// A thread over the pump and the fan (sbo, a selection of 30 s), whose
+// requests, reads and posts the test gives and sees; the test is the
+// worker of its one link.
+class FedThread {
+public:
+    explicit FedThread(WriteLimits limits = {})
+        : old_(make_config(false, limits)),
+          now_(make_config(true, limits)),
+          link_(4, 2),
+          thread_(nullptr, old_, {&link_}, clock_) {
+        EXPECT_TRUE(link_.open(thread_.outcome_wake()).ok());
+        link_.device(0).publish(DeviceStatus::RUNNING);
+        link_.device(1).publish(DeviceStatus::RUNNING);
+        thread_.add_target(PUMP_SPEED, target_of(old_, "pump"));
+        thread_.add_target(FAN_SPEED, target_of(old_, "fan"));
+        thread_.set_config_epoch(OLD_EPOCH);
+        thread_.set_test_ports(CommandThread::TestPorts{
+            .reads = &reads_,
+            .results = &results_,
+            .requests = [this](std::size_t& source,
+                               scada_write_request& request) {
+                const std::scoped_lock lock(mutex_);
+                if (queued_.empty()) {
+                    return false;
+                }
+                source = 0;
+                request = queued_.front();
+                queued_.pop_front();
+                return true;
+            }});
+        EXPECT_TRUE(thread_.start().ok());
+    }
+
+    // `operation` on `handle` (naming `names`), and its result once it
+    // came; nothing if none came within the bound.
+    std::optional<scada_write_result> ask(std::uint32_t handle,
+                                          std::uint8_t operation,
+                                          std::uint64_t request_id,
+                                          std::uint64_t names = 0) {
+        post(handle, operation, request_id, names);
+        std::optional<scada_write_result> got;
+        StartedThread::until([&] {
+            const std::vector<scada_write_result> found =
+                results_.of(request_id);
+            if (!found.empty()) {
+                got = found.front();
+            }
+            return got.has_value();
+        });
+        return got;
+    }
+    void post(std::uint32_t handle, std::uint8_t operation,
+              std::uint64_t request_id, std::uint64_t names = 0) {
+        {
+            const std::scoped_lock lock(mutex_);
+            queued_.push_back(Rig::request(handle, operation, 12.5, request_id,
+                                           names, SCADA_SOURCE_OPERATOR,
+                                           clock_.monotonic_ns()));
+        }
+        wake();
+    }
+    // The worker's next order, claimed; false if none came.
+    bool take(Order& order) {
+        return StartedThread::until([&] { return link_.take_order(order); }) &&
+               link_.claim(order.cell, order.sequence);
+    }
+    // The worker answers `order` sent and OK.
+    bool answer(const Order& order) {
+        return link_.answer(Outcome{.ticket = order.ticket,
+                                    .generation = order.generation,
+                                    .slot = order.slot,
+                                    .cell = order.cell,
+                                    .status = SCADA_RESULT_OK,
+                                    .sent = true,
+                                    .sent_ns = clock_.monotonic_ns(),
+                                    .last_sent_ns = clock_.monotonic_ns()});
+    }
+    // A reload to the swapped configuration at NEW_EPOCH, its targets
+    // named.
+    std::unique_ptr<CommandReload> reload() {
+        std::unique_ptr<CommandReload> made = thread_.prepare_reload(
+            now_, {&link_}, carry_of(old_, now_, {}), NEW_EPOCH);
+        made->add_target(PUMP_SPEED, target_of(now_, "pump"));
+        made->add_target(FAN_SPEED, target_of(now_, "fan"));
+        return made;
+    }
+    // Wakes the thread and waits for that wake's end.
+    bool wake() {
+        const std::uint64_t before = thread_.wakes();
+        const std::uint64_t one = 1;
+        if (::write(thread_.outcome_wake(), &one, sizeof(one)) !=
+            static_cast<ssize_t>(sizeof(one))) {
+            return false;
+        }
+        return StartedThread::until([&] { return thread_.wakes() > before; });
+    }
+
+    CommandThread& thread() { return thread_; }
+    SharedClock& clock() { return clock_; }
+    [[nodiscard]] const SharedResults& results() const { return results_; }
+
+private:
+    static TargetRef target_of(const CompiledConfig& config,
+                               const std::string& device) {
+        return TargetRef{.device = device_named(config.channels[0], device),
+                         .output = 0};
+    }
+
+    CompiledConfig old_;
+    CompiledConfig now_;
+    OrderLink link_;
+    SharedClock clock_;
+    Reads reads_;  // set before the start, read on the thread only
+    SharedResults results_;
+    std::mutex mutex_;
+    std::deque<scada_write_request> queued_;
+    CommandThread thread_;
+};
+
+// The selection's timeout passes while the reload is held: not swept then,
+// swept once at the first wake after the hold ends, by `end`.
+void a_selection_lapses_while_held(
+    const std::function<void(CommandThread&)>& end) {
+    FedThread rig;
+    CommandThread& thread = rig.thread();
+    ASSERT_TRUE(is_ok(rig.ask(PUMP_SPEED, SCADA_OP_SELECT, 5)));
+    std::unique_ptr<CommandReload> reload = rig.reload();
+    ASSERT_TRUE(thread.offer_reload(reload));
+    ASSERT_TRUE(StartedThread::until(
+        [&] { return thread.holding_epoch() == NEW_EPOCH; }));
+    ASSERT_TRUE(rig.wake());
+    const std::uint64_t sweeps = thread.sweeps();
+    rig.clock().advance_to(NOW + (40 * SECOND));  // past its 30 s
+    for (int wake = 0; wake < 3; ++wake) {
+        ASSERT_TRUE(rig.wake());
+    }
+    EXPECT_EQ(thread.sweeps(), sweeps);
+    end(thread);
+    ASSERT_TRUE(StartedThread::until([&] { return thread.sweeps() > sweeps; }));
+    thread.stop();
+    EXPECT_EQ(thread.selections_ended(SelectionEnd::TIMEOUT), 1U);
+}
+
+TEST(CommandThreadReload, ASelectionLapsingWhileHeldIsSweptOnceAfterRelease) {
+    a_selection_lapses_while_held([](CommandThread& thread) {
+        thread.release_reload();
+        EXPECT_TRUE(StartedThread::until(
+            [&] { return thread.acknowledged_epoch() == NEW_EPOCH; }));
+    });
+}
+
+TEST(CommandThreadReload, ASelectionLapsingWhileHeldIsSweptOnceAfterWithdraw) {
+    a_selection_lapses_while_held([](CommandThread& thread) {
+        EXPECT_NE(thread.withdraw_reload(), nullptr);
+    });
+}
+
+// What a withdraw keeps: a selection made before the offer is operated
+// after it, and an order in flight across it is answered once and its
+// write counted once (the day's one write is used).
+TEST(CommandThreadReload, AWithdrawKeepsSelectionsAndOrdersInFlight) {
+    FedThread rig(WriteLimits{.max_per_day = 1});
+    CommandThread& thread = rig.thread();
+    ASSERT_TRUE(is_ok(rig.ask(PUMP_SPEED, SCADA_OP_SELECT, 5)));
+    ASSERT_TRUE(is_ok(rig.ask(FAN_SPEED, SCADA_OP_SELECT, 7)));
+    rig.post(FAN_SPEED, SCADA_OP_OPERATE, 8, 7);
+    Order in_flight{};
+    ASSERT_TRUE(rig.take(in_flight));
+    std::unique_ptr<CommandReload> reload = rig.reload();
+    ASSERT_TRUE(thread.offer_reload(reload));
+    ASSERT_TRUE(StartedThread::until(
+        [&] { return thread.holding_epoch() == NEW_EPOCH; }));
+    ASSERT_NE(thread.withdraw_reload(), nullptr);
+    ASSERT_TRUE(rig.answer(in_flight));
+    ASSERT_TRUE(rig.wake());
+    ASSERT_TRUE(
+        StartedThread::until([&] { return !rig.results().of(8).empty(); }));
+    // The pump's selection survived: its OPERATE becomes an order.
+    rig.post(PUMP_SPEED, SCADA_OP_OPERATE, 6, 5);
+    Order operated{};
+    ASSERT_TRUE(rig.take(operated));
+    ASSERT_TRUE(rig.answer(operated));
+    // The fan's day is used: its next SELECT is refused (check 9 asks the
+    // limiter at a SELECT).
+    const std::optional<scada_write_result> again =
+        rig.ask(FAN_SPEED, SCADA_OP_SELECT, 9);
+    ASSERT_TRUE(again.has_value());
+    EXPECT_EQ(again->protocol_error, code_of(Reason::RATE_LIMITED));
+    thread.stop();
+    EXPECT_EQ(rig.results().of(8).size(), 1U);
+    EXPECT_EQ(rig.results().of(8).front().status, SCADA_RESULT_OK);
+    EXPECT_EQ(rig.results().of(6).size(), 1U);
+    EXPECT_EQ(rig.results().of(6).front().status, SCADA_RESULT_OK);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers,misc-non-private-member-variables-in-classes)

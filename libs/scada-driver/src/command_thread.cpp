@@ -302,8 +302,23 @@ void CommandThread::abort_queued() noexcept {
     }
 }
 
+std::optional<std::int64_t> CommandThread::sweep(std::int64_t now) noexcept {
+    sweeps_.fetch_add(1, std::memory_order_release);
+    return core_->sweep(now);
+}
+
 void CommandThread::take_requests() noexcept {
     scada_write_request request{};
+    if (test_ports_.requests) {
+        std::size_t source = 0;
+        for (int taken = 0;
+             taken < TAKES_PER_WAKE && test_ports_.requests(source, request);
+             ++taken) {
+            core_->take(source, request, clock_->monotonic_ns(),
+                        clock_->realtime_ns());
+        }
+        return;
+    }
     for (std::size_t source = 0; source < requests_.size(); ++source) {
         for (int taken = 0; taken < TAKES_PER_WAKE; ++taken) {
             const int code = scada_queue_next(requests_[source], &request,
@@ -330,10 +345,7 @@ void CommandThread::finish_wake(bool holding) noexcept {
     // now, and are logged (rule 3; Q4, Q6).
     // Not while a reload is held: a device view may show another device
     // until the thread takes the reload over (D-217).
-    next_selection_ = holding ? std::nullopt : core_->sweep(now);
-    if (!holding) {
-        sweeps_.fetch_add(1, std::memory_order_release);
-    }
+    next_selection_ = holding ? std::nullopt : sweep(now);
     if (selection_log_) {
         selection_log_->due(now);
     }
@@ -478,22 +490,34 @@ TagReading CommandThread::read(std::uint32_t handle) const noexcept {
 }
 
 TagReading CommandThread::mode(const CompiledOutput& output) noexcept {
+    if (test_ports_.reads != nullptr) {
+        return test_ports_.reads->mode(output);
+    }
     const OutputHandles* handles = handles_of(output);
     return handles == nullptr ? TagReading{} : read(handles->mode);
 }
 
 TagReading CommandThread::panel(const CompiledOutput& output) noexcept {
+    if (test_ports_.reads != nullptr) {
+        return test_ports_.reads->panel(output);
+    }
     const OutputHandles* handles = handles_of(output);
     return handles == nullptr ? TagReading{} : read(handles->panel);
 }
 
 TagReading CommandThread::target(const CompiledOutput& output) noexcept {
+    if (test_ports_.reads != nullptr) {
+        return test_ports_.reads->target(output);
+    }
     const OutputHandles* handles = handles_of(output);
     return handles == nullptr ? TagReading{} : read(handles->target);
 }
 
 int CommandThread::post(std::size_t source,
                         const scada_write_result& result) noexcept {
+    if (test_ports_.results != nullptr) {
+        return test_ports_.results->post(source, result);
+    }
     if (source >= results_.size()) {
         return SCADA_E_INVALID;
     }

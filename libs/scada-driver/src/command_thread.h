@@ -151,6 +151,17 @@ public:
     void set_take_gate(std::function<bool()> gate) {
         take_gate_ = std::move(gate);
     }
+    // For tests only, before `start`: the thread's tag reads, its posts and
+    // its requests go to these instead of the tag library and the queues,
+    // so that a unit test drives a started thread. Each is used on the
+    // thread; `requests` gives the next request and its source, false when
+    // there is none now. Borrowed; they outlive the thread.
+    struct TestPorts {
+        CommandReads* reads = nullptr;
+        ResultPort* results = nullptr;
+        std::function<bool(std::size_t&, scada_write_request&)> requests;
+    };
+    void set_test_ports(TestPorts ports) { test_ports_ = std::move(ports); }
 
     // Starts the thread. The calling thread must have blocked the stop
     // signals (2.4). UNAVAILABLE if it cannot be started.
@@ -215,15 +226,17 @@ public:
     // rule (D-217).
     [[nodiscard]] std::unique_ptr<CommandReload> withdraw_reload() noexcept;
     // The epoch of the reload the thread holds requests for; 0 for none
-    // yet, and again once it was taken over or withdrawn. Any thread.
+    // yet, and again from the thread's next wake once it was taken over or
+    // withdrawn (until then it may still show a withdrawn epoch). Any
+    // thread.
     [[nodiscard]] std::uint64_t holding_epoch() const noexcept {
         return holding_.load(std::memory_order_acquire);
     }
     // Main thread, second, once every worker took over: the thread takes
     // the offered reload over at its next wake and acknowledges its epoch.
     void release_reload() noexcept;
-    // Wakes ended, and those of them that ran the selections' sweep (none
-    // while a reload is held), for tests. Any thread.
+    // Wakes ended, and the selections' sweeps run (none while a reload is
+    // held), for tests. Any thread.
     [[nodiscard]] std::uint64_t wakes() const noexcept {
         // Acquire: what the wake did is seen once its count is.
         return wakes_.load(std::memory_order_acquire);
@@ -251,6 +264,13 @@ public:
     // or the stop's budget was spent; any number of times.
     void stop() noexcept;
 
+    // Selections ended for `why`, for tests: read only once `stop` returned
+    // (the join orders the thread's counts before it).
+    [[nodiscard]] std::uint64_t selections_ended(
+        SelectionEnd why) const noexcept {
+        return core_->selections_ended(why);
+    }
+
     // Results lost (8.8). Any thread.
     [[nodiscard]] std::uint64_t answers_dropped() const noexcept {
         return current_.load(std::memory_order_acquire)->answers_dropped();
@@ -274,6 +294,8 @@ private:
     // Takes over the reload offered once released (D-217); true while one
     // is offered and not released: requests are held.
     bool adopt_reload() noexcept;
+    // The selections' sweep, counted where it runs.
+    std::optional<std::int64_t> sweep(std::int64_t now) noexcept;
 
     // CommandReads, over the tag library.
     TagReading mode(const CompiledOutput& output) noexcept override;
@@ -324,6 +346,7 @@ private:
     // The drain is a generation change's (`begin_retire`).
     std::atomic<bool> retiring_{false};
     std::function<bool()> take_gate_;
+    TestPorts test_ports_;
     std::atomic<bool> stopping_{false};
     std::atomic<std::size_t> held_{0};
     std::jthread thread_;

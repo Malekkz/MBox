@@ -5340,17 +5340,18 @@ Decision:
   1. `offer_reload`: from its next wake, between requests, the command thread takes no request and ends no selection by its sweep. It says so through `holding_epoch`. Outcomes and retries go on.
   2. Once every worker has taken over, `release_reload`: the thread takes the new side over at its next wake, swapping configuration, links, output handles, core and selection log without allocating. It then publishes the epoch (`acknowledged_epoch`) and hands the replaced side back (`take_retired`) for the main thread to free.
   The counts read from other threads go through an atomic pointer to the running core.
-  - **The hold is bounded by 10b-3.** `withdraw_reload`, called instead of the release, ends the hold and gives the offered side back; the thread keeps its running core and takes requests again from its next wake, and a later offer is taken as any other. 10b-3 bounds the hold by the workers' stall limit: a worker that does not take its hand-over within it either has the reload withdrawn or the process exits under the stall rule (exit 4, D-216). After a release, a withdraw returns nothing: the thread takes the reload over. The thread never reads the offered side after a withdraw: the epoch it reports as held is stored apart.
-  - **No offer while the thread drains.** `offer_reload` returns false, and leaves the reload with the caller, while a stop or a generation change is in progress (`begin_stop`, `begin_retire`, `stop`). 10b-3 treats that false as the reload refused (driver-reload-refused), or as part of the stop in progress.
-  - **The sweep pauses while held.** A selection whose timeout passes during the hold is ended at the first wake after it, so only its TIMEOUT log is late: every use of a selection checks it is live (`lapse`) first, so an OPERATE during or after the hold never acts on a lapsed selection.
+  - **The hold is bounded by 10b-3.** `withdraw_reload`, called instead of the release, ends the hold and gives the offered side back; the thread keeps its running core and takes requests again from its next wake, and a later offer is taken as any other. 10b-3 bounds the hold by a deadline, the workers' stall limit, and withdraws the reload at the deadline whatever the cause, then exits under the stall rule (exit 4, D-142). A worker that keeps refusing `take_over` because an order is in progress is making progress, so it does not trip the stall rule on its own; only the deadline ends the hold. After a release, a withdraw returns nothing: the thread takes the reload over. The thread never reads the offered side after a withdraw: the epoch it reports as held is stored apart.
+  - **No offer while the thread drains.** `offer_reload` returns false, and leaves the reload with the caller, while a stop or a generation change is in progress (`begin_stop`, `begin_retire`, `stop`). 10b-3 treats that false as the reload refused (driver-reload-refused), or as part of the stop in progress. An offer accepted before `begin_stop` is never taken over or acknowledged (the thread adopts nothing while it drains): 10b-3 withdraws it rather than waiting for the acknowledgement.
+  - **`holding_epoch` lags a withdraw.** It can show a withdrawn epoch until the thread's next wake, which the withdraw raises; it reads 0 from then on.
+  - **The sweep pauses while held.** A selection whose timeout passes during the hold is ended at the first wake after it, so only its TIMEOUT log is late: every use of a selection checks it is live (`lapse`) first, so an OPERATE during or after the hold never acts on a lapsed selection. The sweeps are counted where the sweep runs (`CommandThread::sweeps`).
 - **Every old device and output has a place.** `command_carry` refuses (INVALID_ARGUMENT) a plan that leaves an old device or output with none. The take-over relies on it: an order a worker claimed for an object with no place could not be answered, and is only counted as unanswered (as at the end of the stop, 9.3).
-- **A limit added by a reload does not count a write already in flight.** A point without write limits has no limiter, so a reservation for an order accepted before the reload does not exist to carry: the new limiter starts from no history, and the write in flight is not counted against it. This happens at most once per reload and point, and is accepted.
+- **A limit added by a reload does not count a write already in flight.** A point without write limits has no limiter, so a reservation for an order accepted before the reload does not exist to carry: the new limiter starts from no history, and no write to that point in flight at the swap is counted against it: up to the channel's `max_pending_writes` writes go uncounted. This is accepted.
 - **A changed `max_pending_writes`** (the lead's Q1, option (a)). The links and slots keep their size, so the old and new cores have the same slots. Check 10 admits up to min(new value, the link's capacity): a decrease applies at once, and an increase applies up to the capacity until the next generation change. `capped_pending_writes` names the channels so capped, for the reload's one log record in 10b-3. The DI 12 deviation is recorded in D-214. Option (b) was rejected: it would leave a refused reload with no way out short of a generation change, which a `max_pending_writes` change alone never makes.
 
 Reason: as for the engine, rebuilding is the one way to be sure nothing points into a freed configuration. Claiming as the stop does reuses the mechanism that already guarantees an order is sent at most once and answered once (D-181). Holding requests while the workers take over keeps a device's state from being read under another device's position.
 
 Consequences:
-- Unit tests `CommandCarry.*`, `CommandCarryAuthority.*`, `CommandCarryPlan.*`, `CommandCarryPending.*`, `WriteLimiterHistory.*`, `CommandThreadReload.*` (33):
+- Unit tests `CommandCarry.*`, `CommandCarryAuthority.*`, `CommandCarryPlan.*`, `CommandCarryPending.*`, `WriteLimiterHistory.*`, `CommandThreadReload.*` (36):
   - a kept selection survives and its OPERATE passes, at the device's new place;
   - an ended output's selection ends as a reload, and the others stay;
   - a device reset ends its selections;
@@ -5364,12 +5365,13 @@ Consequences:
   - the latest writes are kept within a smaller capacity, and reservations are kept;
   - held results and counts are kept, and a held SELECT result follows its output: lost at its expiry, it ends the selection at the output's new place;
   - a kept output keeps its rate reference, and an ended one starts again from the first-write rule;
-  - an order a worker claimed for a device with no place is counted unanswered;
+  - an order a worker claimed for a device with no place is counted unanswered, and a later reload keeps the count;
   - the carry from a plan by name; a plan that does not pair, or leaves a device or output without a place, is refused;
   - one reload is offered at a time;
+  - on a started thread fed by the test (`CommandThread::TestPorts`): a selection whose timeout passes while held is not swept then, and is swept once after a release and once after a withdraw; a withdraw keeps a selection made before the offer (its OPERATE becomes an order) and an order in flight across it (answered once, its write counted: the day's one write is used);
   - on a started thread (also under TSan): an offer holds requests and the sweep until released, then the new epoch is acknowledged and the old side handed back; a withdrawn reload leaves the running core and a later offer is taken; no offer is taken while the thread drains;
   - a lower `max_pending_writes` applies at once, and a higher one stops at the link's capacity and is named for the log.
-- Mutants caught (22):
+- Mutants caught (24):
   - check 10 without the new value;
   - an ended selection not ended;
   - no R-23 check;
@@ -5391,6 +5393,8 @@ Consequences:
   - a held SELECT result's selection not re-pointed;
   - no rate reference carried;
   - a claimed order with no place not counted;
+  - the unanswered count not copied;
+  - the sweep run while held;
   - a plan leaving a device or output without a place accepted.
 - 10b-3 wires both sides into the driver: inotify, the epoch acknowledgement, the freeing, test 31.
 
