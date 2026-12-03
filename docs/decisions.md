@@ -5213,7 +5213,7 @@ Consequences:
   - the perf test `ReloadDigestPerf.ALargeEnumTableIsHashedOncePerDevice`: a 20,000-entry table with 2,000 outputs compiles in 34 ms, gated at 2 s; hashing the table per output takes 3.2 s and fails it.
 - 10b's tests check that a `poll_group` or read-rule change re-plans the device at the swap.
 
-## D-213: The boot oneshots (configuration schemas 0.16)
+## D-215: The boot oneshots (configuration schemas 0.16)
 Date: 2026-12-03
 Phase / issue: 2, #102 (P2-05, slice 102e, first part 102e-1); configuration schemas 0.16
 Status: proposed. The lead's rulings on #102 (2026-12-03, comment 7364158312) answer the plan of comment 7363685348. Three points are open with the product owner and marked so in 0.16. **Review by a person** (restart behaviour).
