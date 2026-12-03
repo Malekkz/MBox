@@ -50,6 +50,14 @@ public:
     // The table of the IANA zone `name`, or why there is none.
     [[nodiscard]] virtual Result<ZoneTable> zone(
         std::string_view name) const noexcept = 0;
+
+    // True once a `zone` failed in a way that passes (UNAVAILABLE: a busy
+    // directory, EIO, no memory or descriptors), so that the compile's
+    // refusal is not the tree's: a driver's load retries it, a check exits
+    // 2 (the lead's ruling on slice 9, Q6; D-213).
+    [[nodiscard]] virtual bool transient_failure() const noexcept {
+        return false;
+    }
 };
 
 // What the compile reads. `file` is borrowed. `sources` (CS 12.3) comes

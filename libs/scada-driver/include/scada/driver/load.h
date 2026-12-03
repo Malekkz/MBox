@@ -25,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -49,6 +50,9 @@ public:
     // `ZoneTable::build` makes it.
     [[nodiscard]] Result<ZoneTable> zone(
         std::string_view name) const noexcept override;
+    [[nodiscard]] bool transient_failure() const noexcept override {
+        return transient_;
+    }
 
     // The directory read.
     [[nodiscard]] const std::string& directory() const noexcept {
@@ -59,12 +63,15 @@ public:
     // order: the name, a NUL byte, the file's length as 8 bytes, its bytes.
     // The digest of nothing when no zone was read.
     [[nodiscard]] std::string digest() const;
+    // The names of the zone files read, in byte order. Allocates.
+    [[nodiscard]] std::vector<std::string> names() const;
 
 private:
     std::string directory_;
     // The files read, by name. `zone` is const in the interface; the
     // record is the reader's own, on one thread.
     mutable std::map<std::string, std::vector<std::byte>, std::less<>> read_;
+    mutable bool transient_ = false;
 };
 
 // How a load ended.
@@ -81,6 +88,14 @@ enum class LoadOutcome : std::uint8_t {
     // The file was read and checked, and the compile refused it: a fault of
     // this build, since `scada-conf` checked it (CS 13.1; DI 12).
     REFUSED,
+    // The version or its file could not be read for a reason that passes
+    // (the lead's ruling on slice 9, Q6; D-213): EIO, no memory, no
+    // descriptor (ENOMEM, EMFILE, ENFILE), a file that changed while it
+    // was read, a zone file not readable now. The driver retries it with
+    // its back-off, `config_state` 2 meanwhile. EACCES is DAMAGED
+    // ("permissions"); ENOENT is retried once inside the load (a version
+    // removed by retention under it), then DAMAGED.
+    UNREADABLE,
 };
 
 // What `load_generation` gives. `config_id` and `version` are what
@@ -96,8 +111,8 @@ struct Loaded {
     // Lower-case hex; empty: none.
     std::string config_id;
     std::string config_hash;
-    // Why, for the log: NO_MATCH and DAMAGED say what was found; REFUSED
-    // gives the count of errors.
+    // Why, for the log: NO_MATCH, DAMAGED and UNREADABLE say what was
+    // found; REFUSED gives the count of errors.
     std::string reason;
     // REFUSED: every diagnostic of the compile (`compile_file`), each placed
     // as validation places it; the log keeps the first MAX_LOAD_ERRORS
@@ -172,6 +187,10 @@ struct LoadContext {
     confstore::VersionNumber version = 0;
     std::string zone_directory;
     std::string zone_digest;
+    // The zones read, by name in byte order: what a reuse reads again to
+    // compare the digest (D-213).
+    // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
+    std::vector<std::string> zone_names{};
 };
 
 // The most records of each kind about single outputs in the start log;
@@ -188,12 +207,60 @@ inline constexpr std::size_t MAX_OUTPUT_RECORDS = 64;
 //   driver-control-loss-not-acted  WARNING, one per output whose
 //                                  `on_control_loss` is not `hold`: OUTPUT,
 //                                  ACTION, AFTER;
+//   driver-late-change-not-acted   WARNING, one per `hold` output with a
+//                                  safe write, which G6 would send safe at
+//                                  a late generation change (phase 5;
+//                                  D-213): OUTPUT;
 // each kind of output record capped at MAX_OUTPUT_RECORDS, with a summary
-// (`driver-output-held-more`, `driver-control-loss-more`: COUNT, WARNING)
-// for the rest. OUTPUT and TARGET can be longer than a field holds; the
-// message names them whole.
+// (`driver-output-held-more`, `driver-control-loss-more`,
+// `driver-late-change-more`: COUNT, WARNING) for the rest. OUTPUT and TARGET
+// can be longer than a field holds; the message names them whole.
 [[nodiscard]] std::vector<StartRecord> start_log(const CompiledConfig& config,
                                                  const LoadContext& context);
+
+// How a load ends when the version's expanded file at `path` cannot be
+// opened with errno `error` (the lead's ruling on slice 9, Q6; D-213):
+// ENOENT is DAMAGED, tried once more first (`retry_once`: the version may
+// have been removed by retention since it was chosen); EACCES is DAMAGED
+// with a reason that starts "permissions"; EIO, ENOMEM, EMFILE and ENFILE
+// are UNREADABLE, retried by the driver; anything else is DAMAGED.
+struct OpenFailure {
+    LoadOutcome outcome = LoadOutcome::DAMAGED;
+    std::string reason;
+    bool retry_once = false;
+};
+[[nodiscard]] OpenFailure open_failure(int error, std::string_view path);
+
+// What a generation change keeps of an output of the configuration it
+// leaves, which is freed before the new one loads (D-213).
+struct OutputShutdown {
+    std::string name;
+    FailSafeAction on_shutdown = FailSafeAction::NOT_COMPILED;
+    // `hold` at a generation change with a safe write: G6 would send it
+    // safe past the limit (CS 13.5).
+    bool late_safe = false;
+};
+
+// Every output of `config`, in the order of its channels and devices.
+[[nodiscard]] std::vector<OutputShutdown> output_shutdowns(
+    const CompiledConfig& config);
+
+// The records of the outputs of `old` that `now` no longer has (DI
+// 8.13.1: their old `on_shutdown` at G3, which phase 2 does not carry out;
+// D-213): `driver-output-removed` (OUTPUT, ON_SHUTDOWN), NOTICE for `hold`
+// and WARNING otherwise, capped at MAX_OUTPUT_RECORDS with the summary
+// `driver-output-removed-more` (COUNT).
+[[nodiscard]] std::vector<StartRecord> removed_output_records(
+    std::span<const OutputShutdown> old, const CompiledConfig& now);
+
+// The records of a generation change past `limit_ns` (reference 5.5, G6;
+// the lead's ruling on slice 9, Q2; D-213), all WARNING: first
+// `driver-generation-change-late` (LIMIT_MS, OUTPUTS), then one
+// `driver-generation-change-late-output` (OUTPUT) per output of `old`
+// with `late_safe`, left held, capped at MAX_OUTPUT_RECORDS with the
+// summary `driver-generation-change-late-more` (COUNT).
+[[nodiscard]] std::vector<StartRecord> late_change_records(
+    std::span<const OutputShutdown> old, std::int64_t limit_ns);
 
 // The most records one compile error is split into when its text is
 // longer than a message holds; the rest of a longer one is cut.
@@ -201,7 +268,8 @@ inline constexpr std::size_t MAX_ERROR_PARTS = 8;
 
 // The records of a load that ended without a configuration, all at ERROR
 // (the review of PR 252, S1): first `driver-config-refused` with CASE
-// (`no_matching_version`, `damaged_version`, `compile_refused`), CONFIG_ID,
+// (`no_matching_version`, `damaged_version`, `compile_refused`,
+// `unreadable` for a load retried, D-213), CONFIG_ID,
 // VERSION, CONFIG_HASH, REASON (whole in the message) and ERRORS (how many
 // the compile gave); then one `driver-config-refused-error` per kept error,
 // CONFIG_ID and INDEX (from 1), its full text the message. A text longer

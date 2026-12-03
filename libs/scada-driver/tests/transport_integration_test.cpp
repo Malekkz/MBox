@@ -589,6 +589,25 @@ TEST(TcpTransport, AnAbortiveCloseResetsAndAnOrderlyOneEnds) {
     EXPECT_EQ(::recv(second.get(), into.data(), into.size(), 0), 0);
 }
 
+TEST(TcpTransport, AnOrderlyCloseWithUnreadBytesIsStillAnEndOfFile) {
+    // The lead's ruling on slice 9 (D-213): the answer of an abandoned
+    // read, never read, must not turn the close into a reset; the FIN goes
+    // first and the unread bytes are dropped.
+    const Listener listener = Listener::open(1);
+    const SystemClock clock;
+    TcpTransport transport(loopback(listener.port), clock);
+    ASSERT_EQ(transport.connect(deadline_in(clock, SECOND)), IoStatus::OK);
+    const Fd peer = listener.accept();
+    const std::array<std::byte, 4> answer{};
+    ASSERT_EQ(::send(peer.get(), answer.data(), answer.size(), 0),
+              static_cast<ssize_t>(answer.size()));
+    ASSERT_TRUE(wait_ready(transport.poll_fd(), POLLIN, milliseconds{5'000}));
+    transport.close(false);
+    std::array<std::byte, 8> into{};
+    ASSERT_TRUE(wait_ready(peer.get(), POLLIN, milliseconds{5'000}));
+    EXPECT_EQ(::recv(peer.get(), into.data(), into.size(), 0), 0);
+}
+
 // The socket's SO_LINGER, or none if it cannot be read.
 std::optional<linger> linger_of(int descriptor) {
     linger value{};

@@ -70,6 +70,11 @@ struct DrvTestOptions {
     // byte from FIFO once the writer threads have started, before the wait
     // for their writes of 9.1 (the committee's delta on PR 254, item 2).
     std::string hold_written_fifo;
+    // `--gate-takes PATH`: the command thread takes no request while PATH
+    // exists (conformance test 30).
+    std::string gate_takes;
+    // `--unreadable-loads N`: the first N loads end UNREADABLE (D-213).
+    std::uint32_t unreadable_loads = 0;
     // `--unwritable-shapes`: the protocol reports no point's raw shape
     // writable (TestProtocol(bool)).
     bool unwritable_shapes = false;

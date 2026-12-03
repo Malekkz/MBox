@@ -54,7 +54,8 @@ TEST(LoaderThread, AStoreThatCannotBeOpenedIsDamaged) {
                                        .config_hash = std::string(64, '1'),
                                        .zone_dir = "/zones",
                                        .protocol = &protocol,
-                                       .hold = {}})
+                                       .hold = {},
+                                       .fault = {}})
                     .ok());
     const LoadResult result = take_within(loader);
     EXPECT_EQ(result.loaded.outcome, LoadOutcome::DAMAGED);
@@ -88,7 +89,8 @@ TEST(LoaderThread, OneLoadAtATimeAndNothingBeforeItEnds) {
                                 held.set_value(std::this_thread::get_id());
                                 std::unique_lock lock(mutex);
                                 released.wait(lock, [&] { return let_go; });
-                            }})
+                            },
+                        .fault = {}})
                     .ok());
     ASSERT_EQ(held_on.wait_for(LIMIT), std::future_status::ready);
     EXPECT_NE(held_on.get(), std::this_thread::get_id());

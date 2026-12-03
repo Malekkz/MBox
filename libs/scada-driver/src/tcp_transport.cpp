@@ -26,6 +26,11 @@ namespace {
 
 constexpr std::int64_t NS_PER_MS = 1'000'000;
 
+// The orderly close reads at most this much of what the peer sent, in
+// chunks of the second, before the descriptor is closed.
+constexpr std::size_t CLOSE_DRAIN_MAX = 65'536;
+constexpr std::size_t CLOSE_DRAIN_CHUNK = 512;
+
 // The longest literal `inet_pton` reads, with its terminating NUL.
 constexpr std::size_t LITERAL_CAPACITY = INET6_ADDRSTRLEN;
 
@@ -154,6 +159,7 @@ IoStatus TcpTransport::connect(std::int64_t deadline_ns) noexcept {
     }
     fd_ = Fd(::socket(address.family,
                       SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_TCP));
+    resets_ = false;  // a new socket lingers as the system's default
     if (!fd_.valid()) {
         return fail_connect(ConnectError::SYSTEM, errno, IoStatus::FAILED);
     }
@@ -216,11 +222,26 @@ void TcpTransport::close(bool abortive) noexcept {
     if (!fd_.valid()) {
         return;
     }
-    if (abortive) {
+    if (abortive || resets_) {
         // A reset: unsent and unacknowledged bytes are discarded (7.3).
         const linger reset{.l_onoff = 1, .l_linger = 0};
         (void)::setsockopt(fd_.get(), SOCKET_LEVEL, LINGER, &reset,
                            sizeof(reset));
+        fd_.reset();
+        resets_ = false;
+        return;
+    }
+    // An orderly close (the lead's ruling on slice 9; D-213): the FIN
+    // first, then what the peer already sent is read and dropped, so that
+    // the kernel does not answer unread bytes, an abandoned read's answer,
+    // with a reset. Bounded: what arrives later meets the closed socket.
+    (void)::shutdown(fd_.get(), SHUT_WR);
+    std::array<std::byte, CLOSE_DRAIN_CHUNK> sink{};
+    for (std::size_t drained = 0; drained < CLOSE_DRAIN_MAX;
+         drained += sink.size()) {
+        if (::recv(fd_.get(), sink.data(), sink.size(), MSG_DONTWAIT) <= 0) {
+            break;
+        }
     }
     fd_.reset();
 }
@@ -235,6 +256,7 @@ void TcpTransport::abort_on_close(bool abortive) noexcept {
     const linger chosen{.l_onoff = abortive ? 1 : 0, .l_linger = 0};
     (void)::setsockopt(fd_.get(), SOCKET_LEVEL, LINGER, &chosen,
                        sizeof(chosen));
+    resets_ = abortive;
 }
 
 bool TcpTransport::closed_by_peer() noexcept {

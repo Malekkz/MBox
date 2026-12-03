@@ -164,6 +164,19 @@ struct DriverSettings {
     // empty: none. A test holds the start here to retire the generation
     // during that wait (the committee's delta on PR 254, item 2).
     std::function<void()> written_hold;
+    // Asked by the command thread at each wake before it takes requests;
+    // false: none is taken at that wake. Empty: always taken. A test stops
+    // the takes so that a request is still queued when the generation
+    // retires (conformance test 30).
+    std::function<bool()> take_gate;
+    // Asked on the loader thread before each load; true: that load ends
+    // UNREADABLE, as one whose files cannot be read now would. Empty:
+    // never. A test sees the retry of a passing failure (D-213).
+    std::function<bool()> load_fault;
+    // The zone directory of the store mode's loads; empty: the build's
+    // (`zone_directory()`, D-185). For tests only: a test changes a zone
+    // file between two generations (D-213).
+    std::string zone_dir;
 };
 
 // Blocks the stop signals the main thread takes from its signalfd

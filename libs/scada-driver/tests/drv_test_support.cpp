@@ -106,6 +106,8 @@ constexpr std::int64_t SLOW_MS = 10'000;
 constexpr std::size_t MAX_LOG_QUEUE = LOG_MAX_QUEUE_CAPACITY;
 // CS 4.6 `max_pending_writes`: 1 to 256.
 constexpr std::size_t MAX_PENDING_WRITES = 256;
+// `--unreadable-loads`: a few are enough for any test.
+constexpr std::uint32_t MAX_UNREADABLE_LOADS = 100;
 // A queue name is at most 31 bytes (TD 1.3): `result.test.` takes 12.
 constexpr std::size_t MAX_SOURCE_NAME = 19;
 
@@ -114,7 +116,9 @@ constexpr std::string_view USAGE =
     "           [--heartbeat-ms N] [--refuse-write TAG VALUE SKIP]\n"
     "           [--worker-log-queue N] [--refuse-log MS] [--process NAME]\n"
     "         ( --store DIR [--hold-load FIFO] [--hold-start FIFO]\n"
-    "           [--hold-written FIFO] [--unwritable-shapes]\n"
+    "           [--hold-written FIFO] [--gate-takes PATH]\n"
+    "           [--unreadable-loads N] [--zone-dir DIR]\n"
+    "           [--unwritable-shapes]\n"
     "           (--endpoint CHANNEL (tcp HOST PORT | serial PATH BAUD))...\n"
     "         | [--source S]...\n"
     "         ( --channel NAME (tcp HOST PORT | serial PATH BAUD)\n"
@@ -149,13 +153,19 @@ constexpr std::string_view USAGE =
     "--store loads the configuration of the process (--process, by default\n"
     "drv-test) from the version store DIR, as a driver does (slice 8a-3b):\n"
     "the generation's file, checked and compiled; each channel connects\n"
-    "where its --endpoint says. --hold-load makes each load wait for one\n"
+    "where its --endpoint says. When the generation retires, it changes\n"
+    "to the next one and loads it; without --store the run ends with\n"
+    "status 1. --hold-load makes each load wait for one\n"
     "byte from the FIFO before its result is taken. --hold-start makes\n"
     "the start wait for one byte from its FIFO once config_state 1 is\n"
     "written, before any channel begins. --hold-written makes the start\n"
     "wait for one byte from its FIFO once the writer threads have started,\n"
-    "before the wait for their writes of 9.1. --unwritable-shapes makes the\n"
-    "protocol report no point's raw shape writable.\n"
+    "before the wait for their writes of 9.1. --gate-takes makes the\n"
+    "command thread take no request while PATH exists. --unreadable-loads\n"
+    "makes the first N loads end as loads of files not readable now.\n"
+    "--zone-dir loads the zone files from DIR instead of the build's.\n"
+    "--unwritable-shapes\n"
+    "makes the protocol report no point's raw shape writable.\n"
     "Without --store, the configuration is given by the options below.\n"
     "A driver of the test protocol. A point reads one unit of space 0 into\n"
     "an INT64 tag <device>.<point>; GROUP is 0 (200 ms), 1 (1 s) or 2\n"
@@ -308,11 +318,13 @@ public:
             options_.config.channels.empty() ||
             !options_.named_endpoints.empty() || !options_.hold_fifo.empty() ||
             !options_.hold_start_fifo.empty() ||
-            !options_.hold_written_fifo.empty() || options_.unwritable_shapes) {
+            !options_.hold_written_fifo.empty() ||
+            !options_.gate_takes.empty() || options_.unreadable_loads != 0 ||
+            !options_.settings.zone_dir.empty() || options_.unwritable_shapes) {
             *err_ << "scada-drv-test: --base-dir and a --channel are "
                      "required, --endpoint, --hold-load, --hold-start, "
-                     "--hold-written and --unwritable-shapes only with "
-                     "--store\n"
+                     "--hold-written, --gate-takes, --unreadable-loads, "
+                     "--zone-dir and --unwritable-shapes only with --store\n"
                   << USAGE;
             return std::nullopt;
         }
@@ -338,6 +350,49 @@ private:
         const bool valid = take(value, MAX_MS) && value > 0;
         out_ns = value * NS_PER_MS;
         return valid;
+    }
+
+    // An option of the store mode (8a-3b; D-213): whether it was valid, or
+    // nothing if `arg` is none of them.
+    std::optional<bool> store_option(std::string_view arg) {
+        if (arg == "--store") {
+            options_.from_store = true;
+            options_.settings.store_dir = next();
+            return !options_.settings.store_dir.empty();
+        }
+        if (arg == "--process") {
+            options_.settings.process = next();
+            return !options_.settings.process.empty();
+        }
+        if (arg == "--hold-load") {
+            options_.hold_fifo = next();
+            return !options_.hold_fifo.empty();
+        }
+        if (arg == "--hold-start") {
+            options_.hold_start_fifo = next();
+            return !options_.hold_start_fifo.empty();
+        }
+        if (arg == "--hold-written") {
+            options_.hold_written_fifo = next();
+            return !options_.hold_written_fifo.empty();
+        }
+        if (arg == "--unreadable-loads") {
+            return take(options_.unreadable_loads, MAX_UNREADABLE_LOADS) &&
+                   options_.unreadable_loads > 0;
+        }
+        if (arg == "--zone-dir") {
+            options_.settings.zone_dir = next();
+            return !options_.settings.zone_dir.empty();
+        }
+        if (arg == "--gate-takes") {
+            options_.gate_takes = next();
+            return !options_.gate_takes.empty();
+        }
+        if (arg == "--unwritable-shapes") {
+            options_.unwritable_shapes = true;
+            return true;
+        }
+        return std::nullopt;
     }
 
     bool option(std::string_view arg) {
@@ -382,30 +437,8 @@ private:
             options_.config.sources.emplace_back(source);
             return true;
         }
-        if (arg == "--store") {
-            options_.from_store = true;
-            options_.settings.store_dir = next();
-            return !options_.settings.store_dir.empty();
-        }
-        if (arg == "--process") {
-            options_.settings.process = next();
-            return !options_.settings.process.empty();
-        }
-        if (arg == "--hold-load") {
-            options_.hold_fifo = next();
-            return !options_.hold_fifo.empty();
-        }
-        if (arg == "--hold-start") {
-            options_.hold_start_fifo = next();
-            return !options_.hold_start_fifo.empty();
-        }
-        if (arg == "--hold-written") {
-            options_.hold_written_fifo = next();
-            return !options_.hold_written_fifo.empty();
-        }
-        if (arg == "--unwritable-shapes") {
-            options_.unwritable_shapes = true;
-            return true;
+        if (const std::optional<bool> taken = store_option(arg)) {
+            return *taken;
         }
         if (arg == "--endpoint") {
             return named_endpoint();

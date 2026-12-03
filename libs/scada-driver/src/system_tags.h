@@ -230,10 +230,9 @@ private:
 };
 
 // The `sys.proc.<process>.*` tags, written by the main thread (D-146). The
-// counters stay 0 until the slices that count them: the generation change
-// (`stale_outcomes`) and the fail-safe slice (`safe_unjournalled`);
+// counter `safe_unjournalled` stays 0 until the fail-safe slice;
 // `log_dropped` counts from 5b-3 on (D-148), `answers_dropped` from 6a-2
-// (D-151).
+// (D-151), `stale_outcomes` from the generation change (D-213).
 class ProcessTags {
 public:
     // One slot per ProcessSignal, in order, resolved by the main thread.
@@ -272,6 +271,10 @@ public:
     // request's expiry since the start (8.8), if it changed. True if it
     // wrote.
     bool answers_dropped(std::uint64_t count) noexcept;
+
+    // `stale_outcomes` with `count`, the outcomes of an older generation
+    // dropped (DI 9.2 step 7), if it changed. True if it wrote.
+    bool stale_outcomes(std::uint64_t count) noexcept;
 
     // Writes the library refused.
     [[nodiscard]] std::uint64_t refused() const noexcept { return refused_; }

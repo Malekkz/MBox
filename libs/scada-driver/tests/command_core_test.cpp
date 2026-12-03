@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <span>
 #include <utility>
@@ -1606,6 +1607,64 @@ TEST(CommandCoreSelect, AReloadEndsEverySelection) {
     EXPECT_EQ(rig.ended.ends[0].second, SelectionEnd::RELOAD);
     rig.send(SCADA_OP_OPERATE, 12.5, 6, 5, NOW + SECOND);
     EXPECT_EQ(rig.last().protocol_error, code_of(Reason::NOT_SELECTED));
+}
+
+// DI 9.2 step 7 (the lead's ruling on slice 9, Q4; D-213): every order
+// carries the generation it was taken in; an outcome of another one is
+// dropped and counted, never answered, and leaves the order in flight.
+TEST(CommandCore, AnOutcomeOfAnotherGenerationIsDroppedAndCounted) {
+    constexpr std::uint32_t GENERATION = 7;
+    Rig rig;
+    rig.core.set_generation(GENERATION);
+    rig.core.take(0, direct(12.5), NOW, WALL);
+    Order order{};
+    ASSERT_TRUE(rig.link.take_order(order));
+    EXPECT_EQ(order.generation, GENERATION);
+    ASSERT_TRUE(rig.link.answer(Outcome{.ticket = order.ticket,
+                                        .generation = GENERATION - 1,
+                                        .slot = order.slot,
+                                        .cell = order.cell,
+                                        .status = SCADA_RESULT_OK}));
+    rig.core.collect(NOW, WALL);
+    EXPECT_TRUE(rig.results.posted.empty());
+    EXPECT_EQ(rig.core.stale_outcomes(), 1U);
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+    // Its own generation's outcome is answered.
+    ASSERT_TRUE(rig.link.answer(Outcome{.ticket = order.ticket,
+                                        .generation = GENERATION,
+                                        .slot = order.slot,
+                                        .cell = order.cell,
+                                        .status = SCADA_RESULT_OK}));
+    rig.core.collect(NOW, WALL);
+    ASSERT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.results.posted[0].second.status, SCADA_RESULT_OK);
+    EXPECT_EQ(rig.core.stale_outcomes(), 1U);
+}
+
+// DI 9.2 step 1: a request handed over while the generation retires is
+// never dispatched; it is answered ABORTED NOT_STARTED.
+TEST(CommandCore, ARequestTakenWhileRetiringIsAbortedNotStarted) {
+    Rig rig;
+    rig.core.abort_retiring(2, direct(12.5), WALL);
+    ASSERT_EQ(rig.results.posted.size(), 1U);
+    const auto& [source, result] = rig.results.posted[0];
+    EXPECT_EQ(source, 2U);
+    EXPECT_EQ(result.request_id, 41U);
+    EXPECT_EQ(result.status, SCADA_RESULT_ABORTED);
+    EXPECT_EQ(result.protocol_error, code_of(Reason::NOT_STARTED));
+    Order order{};
+    EXPECT_FALSE(rig.link.take_order(order));
+    EXPECT_EQ(rig.core.in_flight(), 0U);
+}
+
+// The stamp is the generation's number, never 0, and a number an order's
+// 32 bits cannot hold is refused (Q4).
+TEST(OrderGeneration, IsTheNumberAndNeverZero) {
+    constexpr std::uint64_t MAX = std::numeric_limits<std::uint32_t>::max();
+    EXPECT_EQ(order_generation(0), std::nullopt);
+    EXPECT_EQ(order_generation(1), std::optional<std::uint32_t>(1));
+    EXPECT_EQ(order_generation(MAX), std::optional<std::uint32_t>(MAX));
+    EXPECT_EQ(order_generation(MAX + 1), std::nullopt);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers,misc-non-private-member-variables-in-classes)

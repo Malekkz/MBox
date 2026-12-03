@@ -35,6 +35,10 @@ struct LoadRequest {
     // handed over; empty: none. A test holds the load here (the review of
     // 8a-3, B2).
     std::function<void()> hold;
+    // Asked on the loader thread before the load; true: the load ends
+    // UNREADABLE as one whose files cannot be read now would. Empty: never.
+    // For tests only (DriverSettings::load_fault).
+    std::function<bool()> fault;
 };
 
 // What a load gives: its outcome and what the start log says beside it.

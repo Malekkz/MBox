@@ -36,6 +36,13 @@ Status open_failure(int error) noexcept {
         case EAGAIN:
             return {StatusCode::UNAVAILABLE,
                     "time zone lookup kept being interrupted by renames"};
+        // A failure that passes: retried by a driver's load, never a
+        // refusal of the tree (the lead's ruling on slice 9, Q6; D-213).
+        case EIO:
+        case ENOMEM:
+        case EMFILE:
+        case ENFILE:
+            return {StatusCode::UNAVAILABLE, "time zone file not readable now"};
         default:
             return {StatusCode::IO_ERROR, "time zone file not readable"};
     }
@@ -132,7 +139,12 @@ Result<std::vector<std::byte>> read_zone_file_beneath(
         if (got < 0 && errno == EINTR) {
             continue;
         }
-        if (got <= 0) {
+        if (got < 0) {
+            // EIO and the like pass: retried, never a refusal (D-213).
+            return Status(StatusCode::UNAVAILABLE,
+                          "time zone file not readable now");
+        }
+        if (got == 0) {
             return Status(StatusCode::IO_ERROR, "time zone file not readable");
         }
         done += static_cast<std::size_t>(got);

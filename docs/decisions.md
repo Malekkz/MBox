@@ -5041,3 +5041,89 @@ Consequences:
 - Tests: `ExecutableBuild.*` (the standard's vectors, a one-byte change past one read block, the offset left, a pipe refused); `Child.TheExecutableDescriptorRunsNotItsPath` (a path that names nothing still runs the descriptor; descriptors 0 to 3, NOFILE 16, NPROC 1), `Child.AnExecutableDescriptorNeedsSixOpenFiles`; `CheckRunProcess.TheBuildIsThatOfTheDriverThatRan` (the build is the file's digest; a changed executable gives another), `ACheckThatDidNotRunHasNoBuild`, `ALinkInThePlaceOfTheDriverIsCf1012`, `AScriptInThePlaceOfTheDriverIsCf1012`, `AFifoInThePlaceOfTheDriverIsCf1012` (promptly, offline too), `ADriverChangedDuringItsCheckIsCf1012` (its times changed while the check runs); `ExecutableBuild.ASparseFileJustOverTheBoundIsRefused`.
 - Each check reads the driver once more (a few MiB, a few ms).
 - The re-check after a driver update compares these values with the installed drivers' digests; that is #102's last slice or later.
+
+## D-213: The generation change in a running driver
+Date: 2026-12-02
+Phase / issue: 2, #104 (slice 9), #84; driver interface 9.2, 8.13.1, 10; configuration schemas 13.5 (G1 to G6); conformance test 30
+Status: accepted (the lead's rulings on the slice 9 plan, #104 comment 7355342164; the two interims, Q1 and Q2, approved by the product owner on 2026-12-02).
+
+Context: until now a driver ended with exit 1 when its generation retired ("the generation change comes with slice 8"). DI 9.2 lists what a driver does instead. Some of it needs parts that come later: keeping connections open across a change, the safe write past the limit (G6), and a device's cancel of a native selection.
+
+Decision:
+- **Interim of DI 9.2 step 8 (Q1; approved by the product owner, 2026-12-02).** A change rebuilds every worker and the command thread and reopens every connection, also for a channel the change did not touch. Keeping unchanged connections comes with the reload slice (#263).
+- **The sequence, store mode only.** The main thread sees RETIRING at its heartbeat. Then:
+  1. The command thread drains its `cmd` queues with `scada_queue_next` until RETIRING. The library answers what is still queued ABORTED. A request handed over before that is answered ABORTED NOT_STARTED and never dispatched (`CommandCore::abort_retiring`).
+  2. Selections end.
+  3. The workers stop at their next boundary, as at a stop (D-181). Orders not started are answered ABORTED NOT_STARTED. A write in flight completes within its deadline; a read is abandoned.
+  4. The outcomes are answered before the detach, within the stop budget. A worker that does not stop ends the run as at a stop (exit 4).
+  5. The driver detaches and attaches to `current` at once, with no back-off. While it cannot attach, it tries again each heartbeat period until the limit, then with the back-off.
+  6. The new generation is loaded, written as in 9.1, and started.
+  Phase 2 has no native selection and no refresh, so steps 4 and 5 of 9.2 have nothing more to do. When native selections come, the drain sends the device's cancel.
+- **Flag mode (Q3).** A driver started with `--config` keeps exit 1 at RETIRING: it has no next generation to load.
+- **Stamps (Q4).** Each order carries the generation's number, `scada_status.generation`, never 0. A number past UINT32_MAX fails the start (`order_generation`). An outcome of another generation is dropped and counted in `sys.proc.<process>.stale_outcomes`, never answered. A full rebuild never lets one reach a new command thread; the guard holds if that changes. `answers_dropped` and `stale_outcomes` add up over the process's life, across changes.
+- **Memory (B1; the committee on PR 265).** The old compiled configuration is kept only from the detach to the attach that follows. Every other path frees it at once and logs `driver-config-released` with REASON:
+  - an attach that waits for the tag database;
+  - a process that goes idle;
+  - a damaged `active`;
+  - a configuration that cannot be reused, which is freed before the new load starts. The refused and unreadable states follow a load, so they hold none either.
+  An idle, waiting or refused driver holds no compiled configuration.
+- **Reuse.** The configuration is reused only when four things match: the new generation's version number, `config_id` and `config_hash`, and the zone files it was compiled with. The zone check reads each named zone file again from the same directory and compares the digest. A version is never changed once written, so its expanded file has the same bytes; a changed zone directory recompiles. While a load of an older generation still runs, the configuration is freed instead. The version number decides: a version's `meta.json` carries one `config_id` and one `config_hash`. So the checks of those two can never fail when the number matches. They are kept as cheap guards; a mutant that removes either is equivalent.
+- **Timing.** `driver-generation-changed` carries DURATION_MS, from the first RETIRING to the write of `config_state` 1. A generation that retires again during the change keeps the first time. A change that ends past its limit is logged as late, also when it ends before any loop has seen the limit pass. The compile runs on the loader thread while the main loop feeds the watchdog.
+- **Interim of DI 9.2 step 9 (Q2; approved by the product owner, 2026-12-02).** Protocol drivers have no safe write at `generation_change_limit` until phase 5 (DI 16; G6 comes with the fail-safe state machine, #264). Past the limit, the driver logs once at WARNING:
+  - `driver-generation-change-late` (LIMIT_MS, OUTPUTS);
+  - one `driver-generation-change-late-output` (OUTPUT) per `hold` output with a safe write, which stays held;
+  - capped at 64, with `driver-generation-change-late-more`.
+  The start log adds `driver-late-change-not-acted` (WARNING) for each such output.
+- **Removed outputs (8.13.1).** At the end of a change, each output of the old configuration that the new one lacks is logged as `driver-output-removed` (OUTPUT, ON_SHUTDOWN): NOTICE for `hold`, WARNING with "not acted on until phase 5" otherwise. Capped as above. A refused new generation drives no output, so every output of the old one is logged then, once per change.
+- **Load outcomes (Q6).**
+  - EACCES is DAMAGED, with a reason that starts "permissions".
+  - ENOENT on the version's file is tried once more inside the load (retention may have removed the version), then DAMAGED.
+  - EIO, ENOMEM, EMFILE, ENFILE, a store or file read that fails with an I/O error or no memory, a file that changed while read, and a zone file not readable now are UNREADABLE (`LoadOutcome::UNREADABLE`), never CF-641. An UNREADABLE load writes `config_state` 2 with `driver-config-refused` CASE `unreadable` at ERROR (once per reason). It says `driver-load-retrying` and is tried again with the back-off (1 s doubling to 10 s); it does not wait for a change.
+- **Orderly close.** `TcpTransport::close(false)` sends the FIN first (`shutdown(SHUT_WR)`), then reads and drops what the peer sent (at most 64 KiB), then closes. An abandoned read's unread answer no longer turns the close into a reset. During a write's span (SO_LINGER 0, D-181) every close still resets.
+- **Kept across changes.** The workers' and the command thread's log queues are made once. The Logger keeps every queue it makes, and `Logger::queues_made` counts them; `driver-generation-changed` reports it as LOG_QUEUES.
+- **Logs.** `driver-generation-retiring` (NOTICE, LIMIT_MS) at the start of a change. `driver-config-reused` when the configuration is reused. `driver-load-dropped` gains REASON.
+- **Test hooks.** Three DriverSettings for tests only, with scada-drv-test options, store mode only:
+  - `take_gate` (`--gate-takes PATH`): the command thread takes nothing while PATH exists, so a request is still queued when the generation retires.
+  - `load_fault` (`--unreadable-loads N`).
+  - `zone_dir` (`--zone-dir DIR`): the loads read the zone files from DIR instead of the build's directory, so that a test can change a zone file between two generations. Empty, as in every driver, it is the build's (D-185).
+
+Reason: the drain is the stop of D-181 with the library's drain added. Reusing it keeps one tested path for "answer every order once, act on none after the detach". Rebuilding is the simplest correct interim; keeping connections needs per-channel comparison and is tracked. Freeing before loading keeps the change within the start budget instead of doubling it. Retrying a passing failure keeps a correct tree from being reported refused by a transient fault.
+
+Consequences:
+- Process tests, `GenerationChange` (test 30; review by a person):
+  - a request queued, one taken and not started, and one in flight: ABORTED by the library, ABORTED NOT_STARTED, and executed once and answered OK before the detach; nothing after it, nothing in the new generation;
+  - an old selection cannot be operated (NOT_SELECTED, no write);
+  - every tag is NOT_INIT after the reattach until the first poll, never the old GOOD;
+  - a refused new generation is `config_state` 2;
+  - a generation that retires again mid-change keeps its start and logs the late change once, naming the output;
+  - five changes keep the thread count and LOG_QUEUES flat.
+- Process tests, added for the committee on PR 265:
+  - `AChangeToIdleReleasesTheConfigurationLeft`, `AChangeToADamagedVersionReleasesTheConfigurationLeft`, and the refused change: the release comes before the refusal or the next load;
+  - `TheSameVersionInANewGenerationIsReused`: scada-tagd builds a new generation of the same `config_hash` when the current one's directory mode is not the one it reuses; the driver reuses the configuration, with no second load;
+  - `AnotherVersionOfTheSameTreeIsLoadedAgain`: the same tree as version 2 is loaded again.
+  - `AChangedZoneFileIsCompiledAgain`: the same version in a new generation, its zone file changed, is compiled again (the zone digest check; mutant R7).
+  - The late check at the end of a change has no process test. Every hold the test tools have leaves the main loop running past the limit, and the loop logs the late change first.
+  - Mutants that remove reuse, the version-number check, the release at idle, the release at damage, or the removed outputs' records at a refusal each fail one of these tests.
+- Process test `StoreStart.AnUnreadableLoadIsRetriedAndThenRuns`.
+- Unit tests:
+  - `CommandCore.AnOutcomeOfAnotherGenerationIsDroppedAndCounted`, `ARequestTakenWhileRetiringIsAbortedNotStarted`;
+  - `OrderGeneration.IsTheNumberAndNeverZero`;
+  - `OpenFailure.*`, `LoadStore.AFileMissingAtTheFirstTryIsTriedOnceMore`, `AZoneNotReadableNowIsUnreadableNotRefused`, `AZoneFileWithoutADescriptorIsATransientFailure`;
+  - `StartLog.AHoldOutputWithASafeWriteIsNotActedOnAtALateChange`, `ChangeRecords.*`;
+  - `TcpTransport.AnOrderlyCloseWithUnreadBytesIsStillAnEndOfFile`.
+- Perf test `GenerationChangeMemory` (the lead's ruling on the gate, option a): the real driver changes from the worst tree to the worst tree, another version, so nothing is reused.
+  - Gates: VmPeak after the change at most VmPeak after the start (no growth, which tests B1); VmHWM, the resident peak, at most 660 MiB; DURATION_MS at most 5 s.
+  - Then a change into a damaged version and its fixed version, the worst tree again: VmHWM after the fixed version's load at most VmHWM after the first change + 32 MiB (the lead's ruling on PR 265, option a). Measured on x86-64: +5.0 MiB (552,900 to 558,016 KiB); with the release at the damaged version removed, +360.8 MiB (922,300 KiB). The 32 MiB is a tenth of the configuration the gate guards against: it separates the two widely. The 5 MiB is not traced; allocator fragmentation or the third generation's slightly larger tag regions are likely.
+  - The in-process start child keeps its own 660 MiB VmPeak gate (D-185).
+  - The real process's VmPeak is higher than that child's. Its logger, loader, worker and writer threads' stacks and malloc arenas are reserved address space, not resident; the loader thread compiles in its own arena. So the real VmPeak is printed and not gated at 660 MiB.
+  - #105 sizes the unit's MemoryMax from resident memory.
+  - Figures, perf preset (MiB of 1,024 KiB):
+
+    | | x86-64 (local) | ARM64 (CI) |
+    |---|---|---|
+    | RETIRING to `config_state` 1 | 2,730 ms (2,839 and 3,028 ms in earlier runs) | 2,600 ms |
+    | VmPeak after the start | 761.1 MiB | 776.5 MiB |
+    | VmPeak after the change | 761.1 MiB | 776.5 MiB |
+    | VmHWM after the change | 540.1 MiB | 539.2 MiB |
+    | In-process start child, VmPeak with engines | 572.9 MiB | 572.0 MiB |
+- #84 stays open: keeping connections (#263) and the safe write past the limit (#264) remain.

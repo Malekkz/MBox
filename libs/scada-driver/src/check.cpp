@@ -98,6 +98,10 @@ int check(std::span<const std::string_view> arguments,
     if (compiled.status.code() == StatusCode::RESOURCE_EXHAUSTED) {
         return not_run(descriptors, "out of memory");
     }
+    if (!compiled.status.ok() && zones.transient_failure()) {
+        // A zone file not readable now is no refusal of the tree (D-213).
+        return not_run(descriptors, "a zone file cannot be read now");
+    }
     const bool refused =
         !compiled.status.ok() || compiled.report.error_count > 0;
     // The configuration is not needed: freed before the output is made.

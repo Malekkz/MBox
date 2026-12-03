@@ -44,8 +44,18 @@ void LoaderThread::run() noexcept {
         result_.context.zone_directory = request_.zone_dir;
         Result<confstore::Store> store =
             confstore::Store::open(request_.store_dir);
-        if (!store.ok()) {
-            result_.loaded.outcome = LoadOutcome::DAMAGED;
+        if (request_.fault && request_.fault()) {
+            result_.loaded.outcome = LoadOutcome::UNREADABLE;
+            result_.loaded.config_hash = request_.config_hash;
+            result_.loaded.reason = "a file cannot be read now (test)";
+        } else if (!store.ok()) {
+            // An I/O error or no memory passes; anything else is damage
+            // (D-213).
+            result_.loaded.outcome =
+                store.status().code() == StatusCode::IO_ERROR ||
+                        store.status().code() == StatusCode::RESOURCE_EXHAUSTED
+                    ? LoadOutcome::UNREADABLE
+                    : LoadOutcome::DAMAGED;
             result_.loaded.config_hash = request_.config_hash;
             result_.loaded.reason = "the version store cannot be opened: " +
                                     std::string(store.status().message());
@@ -56,6 +66,7 @@ void LoaderThread::run() noexcept {
                                              *request_.protocol, zones);
             result_.context.version = result_.loaded.version;
             result_.context.zone_digest = zones.digest();
+            result_.context.zone_names = zones.names();
         }
         if (request_.hold) {
             request_.hold();
@@ -63,7 +74,7 @@ void LoaderThread::run() noexcept {
     } catch (...) {
         // Memory, or the test's hold: the load is lost, never the process.
         result_.loaded = Loaded{};
-        result_.loaded.outcome = LoadOutcome::DAMAGED;
+        result_.loaded.outcome = LoadOutcome::UNREADABLE;
         result_.loaded.reason = "out of memory";
     }
     done_.store(true, std::memory_order_release);

@@ -38,6 +38,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -103,6 +104,13 @@ public:
     // std::bad_alloc.
     void set_log(std::shared_ptr<LogQueue> queue);
 
+    // Main thread, before `start`: asked at each wake before requests are
+    // taken; false: none is taken at that wake. Empty: always taken. For
+    // tests only (DriverSettings::take_gate).
+    void set_take_gate(std::function<bool()> gate) {
+        take_gate_ = std::move(gate);
+    }
+
     // Starts the thread. The calling thread must have blocked the stop
     // signals (2.4). UNAVAILABLE if it cannot be started.
     [[nodiscard]] Status start() noexcept;
@@ -113,7 +121,21 @@ public:
     // workers hold, a full result queue retried, until `stop`. Waits at
     // most a second for the first part; true when it was done. Main
     // thread, before the workers are stopped.
-    bool begin_stop() noexcept;
+    bool begin_stop() noexcept { return begin_drain(false); }
+    // The same at a generation change (DI 9.2 steps 1, 2 and 4; D-213):
+    // first `scada_queue_next` on every `cmd` queue until it says
+    // RETIRING, so that the library answers ABORTED what is still queued
+    // (TD 9.5), a request it hands over all the same answered ABORTED
+    // NOT_STARTED and never dispatched; then every selection ends. The
+    // drain as `begin_stop` follows. Main thread, once the heartbeat said
+    // RETIRING.
+    bool begin_retire() noexcept { return begin_drain(true); }
+
+    // The generation attached to, stamped on every order (DI 9.2 step 7;
+    // D-213). Main thread, before `start`.
+    void set_generation(std::uint32_t generation) noexcept {
+        core_.set_generation(generation);
+    }
     // Orders still in flight and results held for a retry, as of the
     // thread's last wake: the stop's second part waits for none. Any
     // thread.
@@ -129,8 +151,15 @@ public:
     [[nodiscard]] std::uint64_t answers_dropped() const noexcept {
         return core_.answers_dropped();
     }
+    // Outcomes of another generation dropped (DI 9.2 step 7). Any thread.
+    [[nodiscard]] std::uint64_t stale_outcomes() const noexcept {
+        return core_.stale_outcomes();
+    }
 
 private:
+    bool begin_drain(bool retiring) noexcept;
+    // At a generation change: every `cmd` queue read until RETIRING.
+    void abort_queued() noexcept;
     void run() noexcept;
     // Takes what each `cmd` queue holds now, at most its record count a
     // wake (a stopped queue returns at once, D-151).
@@ -166,6 +195,9 @@ private:
     // Release by `begin_stop` and `stop`, acquire by the thread at each
     // wake.
     std::atomic<bool> draining_{false};
+    // The drain is a generation change's (`begin_retire`).
+    std::atomic<bool> retiring_{false};
+    std::function<bool()> take_gate_;
     std::atomic<bool> stopping_{false};
     std::atomic<std::size_t> held_{0};
     std::jthread thread_;
