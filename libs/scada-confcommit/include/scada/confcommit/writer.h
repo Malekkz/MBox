@@ -25,6 +25,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -272,6 +273,65 @@ struct PreparedCommit {
                                  const StoreOwner& owner,
                                  FileOps& ops = system_file_ops());
 
+// The reason a `switch_back` history entry gives.
+inline constexpr std::string_view BOOT_SWITCH_REASON =
+    "scada-tagd refused the tag set of the active version at boot";
+
+// A switch back at boot (13.5, configuration schemas 0.16; D-215).
+struct BootSwitchRequest {
+    // The version `scada-tagd` refused: the one `active` names.
+    VersionNumber refused = 0;
+    // The newest version whose result was `applied` or `late`.
+    VersionNumber target = 0;
+    // This boot's `boot_id` (`confstore::is_boot_id`).
+    std::string boot_id;
+    std::int64_t now_ms = 0;
+    // Called after the history entry and before `active` moves: a last
+    // check that no generation exists (13.5). An error stops the move, with
+    // `apply.json` written back; none means no check.
+    std::function<Status()> before_move;
+};
+
+// How a switch back at boot went, when it raised no error.
+struct BootSwitchOutcome {
+    // `active` names the target and `apply.json` says `switched_back`.
+    bool moved = false;
+    // The history already holds this version's entry for this boot: done
+    // before, nothing written (once per boot).
+    bool already_done = false;
+    // The `switch_back` entry could not be written, so nothing moved and
+    // `apply.json` was written back (the owner's ruling of 2026-12-03);
+    // `history_status` says why.
+    bool history_failed = false;
+    Status history_status;
+};
+
+// The switch back at boot of the version `scada-tagd` refused (13.5, 0.16):
+// 1. `apply.json` in state `reverting_at_boot`, naming both versions;
+// 2. the `switch_back` history entry, with the boot id;
+// 3. `request.before_move`, and a check that the target still opens;
+// 4. `active` renamed to the target, then `apply.json` `switched_back`.
+// Each write is `fsync`ed with its directory. A failure at 2 or 3 writes
+// `apply.json` back. INVALID_ARGUMENT for a request outside its form;
+// FAILED_PRECONDITION when `active` does not name `refused`, the target
+// does not open, or an apply is unfinished (`APPLY_IN_PROGRESS`); a
+// failure at 4 is finished by `recover` or the next holder of the lock.
+[[nodiscard]] Result<BootSwitchOutcome> switch_back_at_boot(
+    const confstore::Store& store, const confstore::StoreLock& lock,
+    const BootSwitchRequest& request, const StoreOwner& owner,
+    FileOps& ops = system_file_ops());
+
+// Whether the history holds the `switch_back` entry of `refused` in the
+// boot `boot_id`: the switch back at boot runs once per boot (13.5).
+[[nodiscard]] Result<bool> switched_back_in_boot(const confstore::Store& store,
+                                                 VersionNumber refused,
+                                                 std::string_view boot_id);
+
+// The newest version whose result was `applied` or `late`, from the
+// history: the target of a switch back at boot; none if there is none.
+[[nodiscard]] Result<std::optional<VersionNumber>> last_good_version(
+    const confstore::Store& store);
+
 // Removes `version` in two steps (13.2): renamed to `<n>.del`, `versions/`
 // `fsync`ed, then its contents and the directory removed.
 [[nodiscard]] Status remove_version(const confstore::Store& store,
@@ -281,8 +341,9 @@ struct PreparedCommit {
 
 // Retention (13.2): keeps the newest `keep` versions, the active one, the
 // newest whose `config_hash` is `current_config_hash`, the last version
-// known to be good, and, while an apply is unfinished, its version and the
-// one before it; removes the others, oldest first. Returns the numbers
+// known to be good (always, 0.16), and, while an apply is unfinished, its
+// version, the one before it and the one it switches back to; removes the
+// others, oldest first. Returns the numbers
 // removed. A version that cannot be read is kept and not counted toward
 // `keep`, and a record that cannot be read stops it before any removal:
 // retention never deletes what it does not understand.
@@ -317,7 +378,8 @@ struct RecoveryReport {
     std::vector<VersionNumber> results_from_apply;
     // Versions removed without a `started` entry: only logged.
     std::vector<VersionNumber> removed_unreported;
-    // A switch back that `reverting` left, completed.
+    // A switch back that `reverting` or `reverting_at_boot` left,
+    // completed.
     std::optional<VersionNumber> switched_back_to;
 };
 

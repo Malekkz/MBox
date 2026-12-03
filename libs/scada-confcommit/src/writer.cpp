@@ -41,6 +41,7 @@ namespace scada::confcommit {
 
 namespace {
 
+using confstore::ApplyKind;
 using confstore::ApplyRecord;
 using confstore::ApplyState;
 using confstore::EntryKind;
@@ -48,6 +49,7 @@ using confstore::HistoryEntry;
 using confstore::ResultEntry;
 using confstore::StartedEntry;
 using confstore::Store;
+using confstore::SwitchBackEntry;
 
 constexpr Status NO_MEMORY{StatusCode::RESOURCE_EXHAUSTED,
                            "no memory to write the store"};
@@ -67,6 +69,13 @@ constexpr Status LOCK_NOT_THIS_STORE{
 constexpr Status NO_SWITCH_BACK_TARGET{
     StatusCode::FAILED_PRECONDITION,
     "the version apply.json switches back to cannot be opened"};
+constexpr Status NOT_THE_ACTIVE{
+    StatusCode::FAILED_PRECONDITION,
+    "the refused version is not the one active names"};
+constexpr Status BAD_BOOT_SWITCH{
+    StatusCode::INVALID_ARGUMENT,
+    "a switch back at boot needs a boot id and a target other than the "
+    "refused version"};
 constexpr Status TREE_TOO_LARGE{StatusCode::DATA_CORRUPT,
                                 "a stored tree is larger than its bound"};
 
@@ -484,6 +493,58 @@ Status finish_switch_back(const Store& store, const confstore::StoreLock& lock,
     return write_apply(store, lock, record, owner, ops);
 }
 
+// Whether the history holds the `switch_back` entry of `refused` in the
+// boot `boot_id` (13.2: once per refused version and boot).
+bool has_switch_back(const std::vector<HistoryEntry>& history,
+                     VersionNumber refused, std::string_view boot_id) {
+    return std::ranges::any_of(history, [&](const HistoryEntry& entry) {
+        const auto* back = std::get_if<SwitchBackEntry>(&entry);
+        return back != nullptr && back->refused == refused &&
+               back->boot_id == boot_id;
+    });
+}
+
+// Completes a switch back at boot that `reverting_at_boot` left (13.5,
+// 0.16), from the record alone: the `switch_back` entry if the history has
+// none for that version and boot, `active` to the target if it does not
+// name it, then `switched_back`. Each step finds itself done when a cut
+// brings it back here.
+Status finish_boot_switch(const Store& store, const confstore::StoreLock& lock,
+                          std::vector<HistoryEntry>& history,
+                          ApplyRecord record,
+                          std::optional<VersionNumber> active,
+                          const Stamp& stamp, const StoreOwner& owner,
+                          FileOps& ops, RecoveryReport& report) {
+    const VersionNumber target = record.revert_to.value_or(0);
+    const std::string boot_id = record.boot_id.value_or("");
+    if (!has_switch_back(history, record.version, boot_id)) {
+        SwitchBackEntry entry{.refused = record.version,
+                              .target = target,
+                              .time_ms = stamp.now_ms,
+                              .boot_id = boot_id,
+                              .reason = std::string(BOOT_SWITCH_REASON)};
+        if (const Status status =
+                append_history(store, lock, entry, owner, ops);
+            !status.ok()) {
+            return status;
+        }
+        history.emplace_back(std::move(entry));
+    }
+    if (active != target) {
+        if (!store.open_version(target).ok()) {
+            return NO_SWITCH_BACK_TARGET;
+        }
+        if (const Status status = switch_active(store, lock, target, ops);
+            !status.ok()) {
+            return status;
+        }
+    }
+    record.state = ApplyState::SWITCHED_BACK;
+    record.finished_ms = std::max(stamp.now_ms, record.started_ms);
+    report.switched_back_to = target;
+    return write_apply(store, lock, record, owner, ops);
+}
+
 // Commit step 3 not reached by the version `apply.json` says `started`:
 // `active` does not name it (13.4).
 Status finish_not_applied(const Store& store, const confstore::StoreLock& lock,
@@ -690,6 +751,10 @@ Status finish_apply(const Store& store, const confstore::StoreLock& lock,
     const ApplyRecord& record = apply.value();
     if (record.state == ApplyState::REVERTING) {
         return finish_switch_back(store, lock, &history, record, active, stamp,
+                                  owner, ops, report);
+    }
+    if (record.state == ApplyState::REVERTING_AT_BOOT) {
+        return finish_boot_switch(store, lock, history, record, active, stamp,
                                   owner, ops, report);
     }
     if (record.state == ApplyState::STARTED && active != record.version) {
@@ -902,8 +967,9 @@ Status read_tree_level(int dir, const std::string& prefix, std::size_t depth,
 }
 
 // What retention never removes, whatever `keep` is: the active version,
-// the last good one and, while an apply is unfinished, its version and the
-// one before it, which a switch back may need (13.5). Read before anything
+// the last good one (13.2, 0.16: the target of a switch back at boot) and,
+// while an apply is unfinished, its version, the one before it and the one
+// a switch back goes to (13.5). Read before anything
 // is removed: a record that cannot be read stops retention.
 Result<std::set<VersionNumber>> versions_always_kept(
     const Store& store, std::optional<VersionNumber> active) {
@@ -924,10 +990,13 @@ Result<std::set<VersionNumber>> versions_always_kept(
         }
     }
     if (const std::optional<ApplyRecord>& found = apply.value();
-        found.has_value() && !confstore::is_result(found.value().state)) {
+        found.has_value() && !confstore::is_final(found.value().state)) {
         kept.insert(found.value().version);
-        if (found.value().previous.has_value()) {
-            kept.insert(found.value().previous.value());
+        for (const std::optional<VersionNumber> number :
+             {found.value().previous, found.value().revert_to}) {
+            if (number.has_value()) {
+                kept.insert(number.value());
+            }
         }
     }
     return kept;
@@ -1391,7 +1460,7 @@ Result<CommitRecords> check_before_rename(const Store& store, int versions,
         return apply.status();
     }
     if (const std::optional<ApplyRecord>& found = apply.value();
-        found.has_value() && !confstore::is_result(found.value().state)) {
+        found.has_value() && !confstore::is_final(found.value().state)) {
         return APPLY_IN_PROGRESS;
     }
     const Result<std::optional<VersionNumber>> active = active_or_none(store);
@@ -1661,7 +1730,7 @@ Result<CommitOutcome> commit(const Store& store,
             return apply.status();
         }
         if (const std::optional<ApplyRecord>& found = apply.value();
-            found.has_value() && !confstore::is_result(found.value().state)) {
+            found.has_value() && !confstore::is_final(found.value().state)) {
             return APPLY_IN_PROGRESS;
         }
         const Result<std::optional<VersionNumber>> active =
@@ -2000,6 +2069,171 @@ Status switch_back(const Store& store, const confstore::StoreLock& lock,
                       reverting.started_ms),
              record.after_restart},
             owner, ops, report);
+    } catch (const std::bad_alloc&) {
+        return NO_MEMORY;
+    }
+}
+
+namespace {
+
+// What `apply.json` held before a switch back at boot, written back when
+// its history entry cannot be (13.5: nothing moves). With no record before,
+// `reverting_at_boot` stays, and the next holder of the lock finishes it,
+// entry first.
+Status restore_apply(const Store& store, const confstore::StoreLock& lock,
+                     const std::optional<ApplyRecord>& before,
+                     const StoreOwner& owner, FileOps& ops) {
+    if (!before.has_value()) {
+        return {};
+    }
+    return write_apply(store, lock, before.value(), owner, ops);
+}
+
+ApplyRecord reverting_at_boot(const std::optional<ApplyRecord>& before,
+                              const BootSwitchRequest& request) {
+    ApplyRecord record;
+    if (before.has_value() && before.value().version == request.refused) {
+        record.previous = before.value().previous;
+        record.kind = before.value().kind;
+        record.not_installed = before.value().not_installed;
+        record.started_ms = before.value().started_ms;
+    } else {
+        record.kind = ApplyKind::RESTART;
+        record.started_ms = request.now_ms;
+    }
+    record.version = request.refused;
+    record.state = ApplyState::REVERTING_AT_BOOT;
+    record.revert_to = request.target;
+    record.boot_id = request.boot_id;
+    record.after_restart = true;
+    record.started_ms = std::min(record.started_ms, request.now_ms);
+    return record;
+}
+
+Result<BootSwitchOutcome> switch_back_at_boot_unguarded(
+    const Store& store, const confstore::StoreLock& lock,
+    const BootSwitchRequest& request, const StoreOwner& owner, FileOps& ops) {
+    if (const Status status = check_lock(store, lock); !status.ok()) {
+        return status;
+    }
+    if (!confstore::is_boot_id(request.boot_id) ||
+        request.target == request.refused || request.target == 0) {
+        return BAD_BOOT_SWITCH;
+    }
+    const Result<std::optional<ApplyRecord>> before = read_apply(store);
+    if (!before.ok()) {
+        return before.status();
+    }
+    if (const std::optional<ApplyRecord>& found = before.value();
+        found.has_value() && !confstore::is_final(found->state)) {
+        return APPLY_IN_PROGRESS;
+    }
+    const Result<std::optional<VersionNumber>> active = active_or_none(store);
+    if (!active.ok()) {
+        return active.status();
+    }
+    if (active.value() != request.refused) {
+        return NOT_THE_ACTIVE;
+    }
+    if (!store.open_version(request.target).ok()) {
+        return NO_SWITCH_BACK_TARGET;
+    }
+    Result<std::vector<HistoryEntry>> history = detail::history_entries(store);
+    if (!history.ok()) {
+        return history.status();
+    }
+    BootSwitchOutcome outcome;
+    if (has_switch_back(history.value(), request.refused, request.boot_id)) {
+        outcome.already_done = true;
+        return outcome;
+    }
+    // 1. `reverting_at_boot`, on disk before anything else.
+    const ApplyRecord record = reverting_at_boot(before.value(), request);
+    if (const Status status = write_apply(store, lock, record, owner, ops);
+        !status.ok()) {
+        return status;
+    }
+    // 2. The history entry; without it, nothing moves (13.5, the owner's
+    // ruling of 2026-12-03).
+    const SwitchBackEntry entry{.refused = request.refused,
+                                .target = request.target,
+                                .time_ms = request.now_ms,
+                                .boot_id = request.boot_id,
+                                .reason = std::string(BOOT_SWITCH_REASON)};
+    if (const Status status = append_history(store, lock, entry, owner, ops);
+        !status.ok()) {
+        outcome.history_failed = true;
+        outcome.history_status = status;
+        if (const Status restored =
+                restore_apply(store, lock, before.value(), owner, ops);
+            !restored.ok()) {
+            return restored;
+        }
+        return outcome;
+    }
+    history.value().emplace_back(entry);
+    // 3. A last look before the move: a generation that exists now, or a
+    // target gone, stops it, with `apply.json` written back.
+    Status check = request.before_move ? request.before_move() : Status{};
+    if (check.ok() && !store.open_version(request.target).ok()) {
+        check = NO_SWITCH_BACK_TARGET;
+    }
+    if (!check.ok()) {
+        if (const Status restored =
+                restore_apply(store, lock, before.value(), owner, ops);
+            !restored.ok()) {
+            return restored;
+        }
+        return check;
+    }
+    // 4. `active`, then `switched_back`.
+    RecoveryReport unused;
+    if (const Status status = finish_boot_switch(
+            store, lock, history.value(), record, active.value(),
+            {request.now_ms, true}, owner, ops, unused);
+        !status.ok()) {
+        return status;
+    }
+    outcome.moved = true;
+    return outcome;
+}
+
+}  // namespace
+
+Result<BootSwitchOutcome> switch_back_at_boot(const Store& store,
+                                              const confstore::StoreLock& lock,
+                                              const BootSwitchRequest& request,
+                                              const StoreOwner& owner,
+                                              FileOps& ops) {
+    try {
+        return switch_back_at_boot_unguarded(store, lock, request, owner, ops);
+    } catch (const std::bad_alloc&) {
+        return NO_MEMORY;
+    }
+}
+
+Result<bool> switched_back_in_boot(const Store& store, VersionNumber refused,
+                                   std::string_view boot_id) {
+    try {
+        const Result<std::vector<HistoryEntry>> history =
+            detail::history_entries(store);
+        if (!history.ok()) {
+            return history.status();
+        }
+        return has_switch_back(history.value(), refused, boot_id);
+    } catch (const std::bad_alloc&) {
+        return NO_MEMORY;
+    }
+}
+
+Result<std::optional<VersionNumber>> last_good_version(const Store& store) {
+    try {
+        const Result<std::vector<HistoryEntry>> history =
+            detail::history_entries(store);
+        if (!history.ok()) {
+            return history.status();
+        }
+        return last_good(history.value());
     } catch (const std::bad_alloc&) {
         return NO_MEMORY;
     }
