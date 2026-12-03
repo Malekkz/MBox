@@ -518,6 +518,26 @@ TEST(ReloadPlan, AnAuthorityTableChangeAloneIsTheAuthorityRow) {
     EXPECT_FALSE(output(plan, after, "speed_sp").authority);
 }
 
+// R-23's new panel tag (the committee's delta on PR 266): `panel_input`
+// alone changes, the other authority fields as they were.
+TEST(ReloadPlan, APanelInputChangeAloneIsTheAuthorityRow) {
+    const auto with_panel = [](const char* input) {
+        return [input](conf::ExpandedConfig& file) {
+            file.authority.at(1).panel_input = input;
+            file.authority.at(1).panel_active = "true";
+        };
+    };
+    const CompiledConfig before = compiled_with(BASE, with_panel("d1.temp"));
+    const CompiledConfig after = compiled_with(BASE, with_panel("d2.level"));
+    const ReloadPlan plan = plan_between(before, after);
+    ASSERT_FALSE(plan.refusal.has_value()) << plan.refusal.value_or("");
+    const OutputPlan& speed = output(plan, after, "speed_sp");
+    EXPECT_TRUE(speed.authority);
+    EXPECT_FALSE(speed.ends);
+    EXPECT_FALSE(output(plan, after, "run_cmd").authority);
+    EXPECT_FALSE(output(plan, after, "flow_sp").authority);
+}
+
 // The fail-safe table alone changes, `on_shutdown` included (the
 // committee's SCADA S3): that output's own row.
 TEST(ReloadPlan, AFailSafeEntryChangeAloneEndsThatOutput) {

@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <span>
 
+#include <sys/types.h>
+
 namespace scada::driver::detail {
 
 inline constexpr std::size_t SIP_KEY_BYTES = 16;
@@ -46,10 +48,25 @@ private:
 };
 
 // The key of this process's reload digests, drawn once from the kernel's
-// random source: a process-wide resource, never changed after it is drawn.
-// Digests are compared only within one process (an old configuration's
-// with a new one's), so no two processes need the same key.
+// random source without waiting for it: a process-wide resource, never
+// changed after it is drawn. Digests are compared only within one process
+// (an old configuration's with a new one's), so no two processes need the
+// same key.
 [[nodiscard]] const SipKey& reload_digest_key() noexcept;
+
+// True when the kernel gave no random bytes for the key (early boot), so
+// that it was made from clocks and the process id; the driver logs it once.
+[[nodiscard]] bool reload_digest_key_weak() noexcept;
+
+// The kernel's random source as `getrandom` takes its arguments.
+using RandomSource = ssize_t (*)(void* buffer, std::size_t length,
+                                 unsigned flags) noexcept;
+
+// A key from `source`, asked without waiting; `weak` set when it gave
+// fewer than 16 bytes, and the key then mixed from the clocks, the process
+// id and a stack address with whatever it gave: never all zero, never
+// fixed. The function `reload_digest_key` uses; apart for tests.
+[[nodiscard]] SipKey draw_reload_key(RandomSource source, bool& weak) noexcept;
 
 }  // namespace scada::driver::detail
 
