@@ -1,5 +1,6 @@
 #include "scada/driver/driver.h"
 
+#include "active_watch.h"
 #include "command_core.h"
 #include "command_link.h"
 #include "command_thread.h"
@@ -580,9 +581,32 @@ private:
     // The `active` version's number, or nothing.
     [[nodiscard]] std::optional<confstore::VersionNumber> active_number()
         const noexcept;
-    // At the poll while running: `config_state` 3 for an `active` of
-    // another hash, 1 for one of the `config_id` running (DI 10).
-    void poll_running() noexcept;
+    // What made the driver look at `active` while running (D-222): the
+    // watch, the 5 s poll, or the look after a reload that deferred a move.
+    enum class Trigger : std::uint8_t { WATCH, POLL, AFTER_RELOAD };
+    [[nodiscard]] static std::string_view trigger_name(
+        Trigger trigger) noexcept;
+    // At a look while running: `config_state` 3 for an `active` of
+    // another hash, 1 for one of the `config_id` running (DI 10), a reload
+    // for one of the same hash and another `config_id` (DI 12).
+    void poll_running(Trigger trigger) noexcept;
+    // The watch of `active` (D-222), set up once for a driver run from the
+    // store; without it the 5 s poll alone serves, logged once.
+    void open_watch() noexcept;
+    // In the run loop: true when a reload through the detach is due (the
+    // loop ends for the drain, the stop and the detach, and the attach
+    // starts from the reload's configuration); otherwise the look the
+    // watch asked for, at once rather than at the next poll (D-222).
+    [[nodiscard]] bool fallback_or_look() noexcept;
+    // How the run loop ends between two beats: with a run's end, or with
+    // nothing for the detach (a generation change or a reload through it).
+    struct LoopEnd {
+        std::optional<RunEnd> end;
+    };
+    // At each wake of the run loop: the reload's step, then the reload
+    // through the detach or the watch's look; the loop's end, if any.
+    [[nodiscard]] std::optional<LoopEnd> between_beats(
+        std::int64_t now) noexcept;
 
     // --- The live reload (DI 12; D-218) ------------------------------------
     // A new active of the running `config_hash` under another `config_id`:
@@ -612,7 +636,7 @@ private:
         bool handed = false;
     };
     void begin_reload(confstore::VersionNumber active,
-                      const std::string& config_id) noexcept;
+                      const std::string& config_id, Trigger trigger) noexcept;
     // The main loop's next wake: the heartbeat's, or sooner while a reload
     // hands over.
     [[nodiscard]] std::int64_t next_wake(std::int64_t next_beat) const noexcept;
@@ -625,6 +649,24 @@ private:
         std::int64_t now) noexcept;
     // driver-reload-applied with its counts, and the capped channels.
     void log_applied(std::int64_t now) noexcept;
+
+    // --- The reload through the detach and reattach (D-222) ---------------
+    // Why the plan cannot be carried live, or nothing: a channel enabled or
+    // disabled changes its worker's loop (the owner's (b)).
+    [[nodiscard]] static std::optional<std::string_view> fallback_reason(
+        const ReloadPlan& plan) noexcept;
+    // The reload loaded, checked and planned goes through slice 9's path:
+    // its configuration is kept, and the run loop ends for the drain, the
+    // stop and the detach; the attach starts from it (`take_fallback`).
+    void begin_fallback(std::string_view reason) noexcept;
+    // At the attach: the kept configuration, if the generation and the
+    // active version are still the ones it was loaded for; otherwise it is
+    // dropped and the usual load runs.
+    [[nodiscard]] std::optional<detail::LoadResult> take_fallback() noexcept;
+    // Frees the kept configuration, if any, logging why.
+    void drop_fallback(std::string_view reason) noexcept;
+    // After the start from it: driver-reload-applied with FALLBACK=1.
+    void fallback_applied() noexcept;
     void reload_loaded(detail::LoadResult result) noexcept;
     void refuse_reload(std::string_view reason) noexcept;
     [[nodiscard]] Status build_reload() noexcept;
@@ -749,7 +791,8 @@ private:
     bool stopped_and_answered(std::int64_t until) noexcept;
     // A worker that did not stop within the stop's budget (D-181).
     RunEnd overrun(Worker& stuck, RunEnd end) noexcept;
-    // Waits for a signal up to `until`; true when a stop signal came.
+    // Waits for a signal or the watch of `active` up to `until`; true when
+    // a stop signal came. An event of the watch sets `watch_look_`.
     bool signalled(std::int64_t until) noexcept;
     void stop_all() noexcept;
     bool all_joined() noexcept;
@@ -829,6 +872,10 @@ private:
     Logger* logger_;
     bool ran_ = false;
     bool joined_ = true;
+    // A look the watch of `active` asked for that the loop has not made
+    // yet, and a reload through the detach due (D-222).
+    bool watch_look_ = false;
+    bool fallback_due_ = false;
     // The largest stop budget of the channels (D-181), set by `start`.
     std::int64_t stop_budget_ns_ = STOP_BUDGET_NS;
     std::optional<service::Notifier> notifier_;
@@ -840,6 +887,9 @@ private:
     // `driver-digest-key-weak` was logged (D-214).
     bool weak_key_logged_ = false;
     Fd signals_;
+    // The watch of the store's `active` (D-222), and a look it asked for
+    // that the loop has not made yet.
+    detail::ActiveWatch active_watch_;
     scada_ctx* ctx_ = nullptr;
     // Before the workers, so that they are freed after them.
     std::vector<std::unique_ptr<detail::OrderLink>> links_;  // per channel
@@ -861,6 +911,12 @@ private:
     // until the enclosing class is complete, which std::optional asks.
     std::unique_ptr<LiveReload> reload_;
     std::uint64_t config_epoch_ = 1;
+    // A reload going through the detach and reattach (D-222): the
+    // configuration loaded for it, kept until the attach; when the reload
+    // began, until it is applied (0: none); and the run loop's cue to end.
+    std::optional<detail::LoadResult> fallback_;
+    std::int64_t fallback_started_ns_ = 0;
+    std::string fallback_id_;
     // Per worker: the progress last seen and when it last moved.
     // After the settings, whose period it takes once they are valid.
     detail::StallWatch watch_{settings_status_.ok()
@@ -1938,7 +1994,11 @@ std::int64_t Driver::Impl::change_retry_ns(std::int64_t now) noexcept {
 std::optional<RunEnd> Driver::Impl::change_generation(
     Status& failure) noexcept {
     const std::int64_t now = scada::monotonic_ns();
-    begin_change(now);
+    if (!fallback_.has_value()) {
+        // A reload through the detach and reattach is not a generation
+        // change: no retirement, no limit (D-222).
+        begin_change(now);
+    }
     // Steps 1 to 5: no new request is dispatched, what is queued or taken
     // and not started is answered ABORTED, selections end; step 6: the
     // workers stop at their next boundary, a write in flight completing
@@ -1963,17 +2023,27 @@ std::optional<RunEnd> Driver::Impl::change_generation(
 }
 
 bool Driver::Impl::signalled(std::int64_t until) noexcept {
-    pollfd entry{.fd = signals_.get(), .events = POLLIN, .revents = 0};
+    std::array<pollfd, 2> entries{
+        pollfd{.fd = signals_.get(), .events = POLLIN, .revents = 0},
+        pollfd{.fd = active_watch_.fd(), .events = POLLIN, .revents = 0}};
+    // A watch that is not set up (-1) is skipped by poll.
     const timespec left = to_timespec(until - scada::monotonic_ns());
-    if (::ppoll(&entry, 1, &left, nullptr) <= 0) {
+    if (::ppoll(entries.data(), entries.size(), &left, nullptr) <= 0) {
         return false;  // the time came, or an interruption: the loop decides
+    }
+    if ((entries[1].revents & POLLIN) != 0 && active_watch_.take().look) {
+        watch_look_ = true;
+    }
+    if ((entries[0].revents & POLLIN) == 0) {
+        return false;
     }
     signalfd_siginfo info{};
     bool stop = false;
     while (::read(signals_.get(), &info, sizeof(info)) ==
            static_cast<ssize_t>(sizeof(info))) {
-        // SIGHUP is the reload of 12, which comes with slice 8: taken and
-        // ignored, so that it never stops the process.
+        // SIGHUP: no signal triggers a reload (ruling O-13; the watch of
+        // `active` does, D-222). Taken and ignored, so that it never stops
+        // the process.
         if (info.ssi_signo == SIGHUP) {
             log(LogLevel::INFO, "reload signal ignored",
                 {{"MESSAGE_ID", "driver-reload-ignored"}});
@@ -2474,6 +2544,7 @@ Status Driver::Impl::start_loaded(detail::LoadResult result) noexcept {
             {{"MESSAGE_ID", "driver-digest-key-weak"}});
     }
     changed();
+    fallback_applied();
     waiting_for("running", LogLevel::INFO, "driver-ready");
     return {};
 }
@@ -2526,7 +2597,8 @@ constexpr std::int64_t COMMAND_RELOAD_LIMIT_NS = 3'000'000'000;
 }  // namespace
 
 void Driver::Impl::begin_reload(confstore::VersionNumber active,
-                                const std::string& config_id) noexcept {
+                                const std::string& config_id,
+                                Trigger trigger) noexcept {
     try {
         reload_ = std::make_unique<LiveReload>();
         reload_->active = active;
@@ -2544,7 +2616,8 @@ void Driver::Impl::begin_reload(confstore::VersionNumber active,
         log(LogLevel::NOTICE, "reloading the configuration",
             {{"MESSAGE_ID", "driver-reload-loading"},
              {"CONFIG_ID", config_id},
-             {"RUNNING_CONFIG_ID", running_id_}});
+             {"RUNNING_CONFIG_ID", running_id_},
+             {"TRIGGER", std::string(trigger_name(trigger))}});
         detail::LoadRequest request{
             .store_dir = settings_.store_dir,
             .process = settings_.process,
@@ -2614,6 +2687,11 @@ void Driver::Impl::reload_loaded(detail::LoadResult result) noexcept {
         refuse_reload(why);
         return;
     }
+    if (const std::optional<std::string_view> why =
+            fallback_reason(reload_->plan)) {
+        begin_fallback(*why);
+        return;
+    }
     const Status built = build_reload();
     if (!built.ok()) {
         refuse_reload(built.message());
@@ -2652,10 +2730,10 @@ Status Driver::Impl::build_reload() noexcept {
             const CompiledChannel& after = now.channels[channel.new_index];
             if (before.enabled != after.enabled) {
                 // A channel enabled or disabled changes the worker's loop
-                // (an engine or none): not carried live yet (D-218).
+                // (an engine or none): it goes through the detach and
+                // reattach before this (`fallback_reason`; D-222).
                 return {StatusCode::FAILED_PRECONDITION,
-                        "a channel enabled or disabled is not reloaded live "
-                        "yet"};
+                        "a channel enabled or disabled is not reloaded live"};
             }
             reload.workers[channel.new_index] = workers_[channel.old_index];
             if (channel.old_index < links_.size()) {
@@ -2974,7 +3052,7 @@ void Driver::Impl::finish_reload(std::int64_t now) noexcept {
     // state just written is this `config_id`'s own; the poll writes the
     // next one.
     if (active_number() != active_at_load_) {
-        poll_running();
+        poll_running(Trigger::AFTER_RELOAD);
     }
 }
 
@@ -3029,11 +3107,156 @@ void Driver::Impl::drop_reload() noexcept {
     // already; `release` frees it once they are gone.
 }
 
-void Driver::Impl::poll_running() noexcept {
+std::optional<std::string_view> Driver::Impl::fallback_reason(
+    const ReloadPlan& plan) noexcept {
+    for (const ChannelPlan& channel : plan.channels) {
+        if (channel.enable != EnableChange::NONE) {
+            return "a channel enabled or disabled";
+        }
+    }
+    return std::nullopt;
+}
+
+void Driver::Impl::begin_fallback(std::string_view reason) noexcept {
+    LiveReload& reload = *reload_;
+    try {
+        detail::LoadResult result;
+        result.loaded.outcome = LoadOutcome::LOADED;
+        result.loaded.version = reload.context.version;
+        result.loaded.config_id = reload.config->config_id;
+        result.loaded.config_hash = reload.config->config_hash;
+        result.loaded.config = std::move(reload.config);
+        result.context = std::move(reload.context);
+        fallback_id_ = result.loaded.config_id;
+        fallback_ = std::move(result);
+    } catch (const std::bad_alloc&) {
+        refuse_reload("out of memory");
+        return;
+    }
+    fallback_started_ns_ = reload.started_ns;
+    fallback_due_ = true;
+    log(LogLevel::NOTICE,
+        "reload through a detach and reattach; selections end and queued "
+        "requests are aborted",
+        {{"MESSAGE_ID", "driver-reload-fallback"},
+         {"CONFIG_ID", fallback_id_},
+         {"RUNNING_CONFIG_ID", running_id_},
+         {"REASON", std::string(reason)}});
+    reload_.reset();
+}
+
+std::optional<detail::LoadResult> Driver::Impl::take_fallback() noexcept {
+    if (!fallback_.has_value()) {
+        return std::nullopt;
+    }
+    try {
+        const Result<std::string> hash = generation_hash(ctx_);
+        if (!hash.ok() || hash.value() != fallback_->loaded.config_hash) {
+            drop_fallback("the generation changed");
+            return std::nullopt;
+        }
+        if (active_number() != fallback_->context.version) {
+            drop_fallback("the active version moved");
+            return std::nullopt;
+        }
+    } catch (const std::bad_alloc&) {
+        drop_fallback("no memory");
+        return std::nullopt;
+    }
+    active_at_load_ = fallback_->context.version;
+    std::optional<detail::LoadResult> taken = std::move(fallback_);
+    fallback_.reset();
+    return taken;
+}
+
+void Driver::Impl::drop_fallback(std::string_view reason) noexcept {
+    if (!fallback_.has_value() && fallback_started_ns_ == 0) {
+        return;
+    }
+    fallback_.reset();
+    fallback_started_ns_ = 0;
+    fallback_due_ = false;
+    log(LogLevel::NOTICE, "load dropped: the reload is loaded again",
+        {{"MESSAGE_ID", "driver-load-dropped"},
+         {"CONFIG_ID", fallback_id_},
+         {"REASON", std::string(reason)}});
+}
+
+void Driver::Impl::fallback_applied() noexcept {
+    if (fallback_started_ns_ == 0) {
+        return;
+    }
+    log(LogLevel::NOTICE, "configuration reloaded",
+        {{"MESSAGE_ID", "driver-reload-applied"},
+         {"CONFIG_ID", running_id_},
+         {"DURATION_MS",
+          std::to_string((applied_ns_ - fallback_started_ns_) / NS_PER_MS)},
+         {"FALLBACK", "1"}});
+    fallback_started_ns_ = 0;
+}
+
+std::string_view Driver::Impl::trigger_name(Trigger trigger) noexcept {
+    switch (trigger) {
+        case Trigger::WATCH:
+            return "watch";
+        case Trigger::POLL:
+            return "poll";
+        case Trigger::AFTER_RELOAD:
+            return "after-reload";
+    }
+    return "poll";
+}
+
+std::optional<Driver::Impl::LoopEnd> Driver::Impl::between_beats(
+    std::int64_t now) noexcept {
+    if (reload_ != nullptr) {
+        if (const std::optional<RunEnd> end = reload_step(now);
+            end.has_value()) {
+            return LoopEnd{.end = end};
+        }
+    }
+    if (fallback_or_look()) {
+        return LoopEnd{};
+    }
+    return std::nullopt;
+}
+
+bool Driver::Impl::fallback_or_look() noexcept {
+    if (std::exchange(fallback_due_, false)) {
+        return true;
+    }
+    if (std::exchange(watch_look_, false) && from_store_) {
+        poll_running(Trigger::WATCH);
+    }
+    return false;
+}
+
+void Driver::Impl::open_watch() noexcept {
+    if (active_watch_.fd() >= 0) {
+        return;
+    }
+    try {
+        Result<detail::ActiveWatch> watch =
+            detail::ActiveWatch::open(settings_.store_dir);
+        if (watch.ok()) {
+            active_watch_ = std::move(watch).value();
+            return;
+        }
+        log(LogLevel::WARNING,
+            "the store cannot be watched; its active version is read every "
+            "5 s",
+            {{"MESSAGE_ID", "driver-watch-unavailable"},
+             {"REASON", std::string(watch.status().message())}});
+    } catch (const std::bad_alloc&) {
+        return;  // the poll alone serves
+    }
+}
+
+void Driver::Impl::poll_running(Trigger trigger) noexcept {
     // DI 10, Q2: an `active` of another hash is the next generation's:
     // `config_state` 3, the old `config_id` kept; one of the `config_id`
-    // running (the link switched back) is 1 again. A reload of the same
-    // hash comes with slice 8.
+    // running (the link switched back) is 1 again. One of the same hash
+    // under another `config_id` is a reload (D-218, D-222).
     const std::optional<confstore::VersionNumber> active = active_number();
     if (!active.has_value() || active == active_at_load_) {
         return;
@@ -3072,7 +3295,7 @@ void Driver::Impl::poll_running() noexcept {
         } else if (!workers_.empty()) {
             // The same tag set under another `config_id`: a reload (DI 12;
             // D-218).
-            begin_reload(*active, version.value().meta.config_id);
+            begin_reload(*active, version.value().meta.config_id, trigger);
             return;
         }
     } catch (const std::bad_alloc&) {
@@ -3226,6 +3449,9 @@ std::optional<RunEnd> Driver::Impl::connect_step(std::int64_t now,
         return std::nullopt;
     }
     store_phase_ = StorePhase::LOADING;
+    if (std::optional<detail::LoadResult> reloaded = take_fallback()) {
+        return run_loaded(now, std::move(*reloaded), failure);
+    }
     if (std::optional<detail::LoadResult> reused = reuse_kept()) {
         log(LogLevel::INFO, "configuration reused: the same version",
             {{"MESSAGE_ID", "driver-config-reused"},
@@ -3303,6 +3529,8 @@ bool Driver::Impl::reusable() {
 }
 
 void Driver::Impl::release_kept(std::string_view reason) noexcept {
+    // Not held through a wait either.
+    drop_fallback(reason);
     if (!kept_) {
         return;
     }
@@ -3449,6 +3677,7 @@ RunEnd Driver::Impl::run_store(Status& failure) noexcept {
     if (!failure.ok()) {
         return start_failed(RunEnd::FAILED, failure);
     }
+    open_watch();
     next_try_ = scada::monotonic_ns();
     next_beat_ = next_try_;
     next_poll_ = next_try_;
@@ -3470,6 +3699,13 @@ RunEnd Driver::Impl::run_store(Status& failure) noexcept {
         }
         feed_watchdog();
         const std::int64_t now = scada::monotonic_ns();
+        if (std::exchange(watch_look_, false)) {
+            // Refused or idle: the next look at `active` is now (D-222).
+            next_poll_ = now;
+            if (store_phase_ == StorePhase::IDLE) {
+                next_try_ = now;
+            }
+        }
         check_late(now);
         std::optional<RunEnd> end = store_beat(now, failure);
         if (!end.has_value()) {
@@ -3547,10 +3783,8 @@ std::optional<RunEnd> Driver::Impl::run_loop(Status& failure) noexcept {
             return finish(RunEnd::STOPPED);
         }
         const std::int64_t now = scada::monotonic_ns();
-        if (reload_ != nullptr) {
-            if (std::optional<RunEnd> end = reload_step(now); end.has_value()) {
-                return end;
-            }
+        if (std::optional<LoopEnd> ended = between_beats(now)) {
+            return ended->end;
         }
         if (now < next_beat) {
             continue;
@@ -3561,7 +3795,7 @@ std::optional<RunEnd> Driver::Impl::run_loop(Status& failure) noexcept {
         }
         if (from_store_ && now >= next_poll) {
             next_poll = add(now, detail::POLL_PERIOD_NS);
-            poll_running();
+            poll_running(Trigger::POLL);
         }
         log_refused(now);
         publish_counts();

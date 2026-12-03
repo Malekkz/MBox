@@ -35,6 +35,7 @@ scada_add_library(scada-driver
     src/sample_processing.cpp
     src/scheduler.cpp
     src/serial_transport.cpp
+    src/active_watch.cpp
     src/stall_watch.cpp
     src/system_clock.cpp
     src/system_tags.cpp
