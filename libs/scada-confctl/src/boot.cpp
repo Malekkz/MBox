@@ -459,6 +459,35 @@ int run_recover(const Context& context, Logger& log) {
     return first.value() ? first_commit(context, store, lock, log) : BOOT_OK;
 }
 
+namespace {
+
+// The unit's context for a oneshot, or none with the reason logged.
+template <typename Run>
+int on_unit(Logger& log, Run run) {
+    if (const Status status = require_root(process_credentials());
+        !status.ok()) {
+        note(log, LogLevel::ERROR, status.message());
+        return BOOT_FAILED;
+    }
+    UnitContext unit;
+    if (const Status status = unit.load(); !status.ok()) {
+        note(log, LogLevel::ERROR, "the unit's context cannot be loaded");
+        note(log, LogLevel::ERROR, status.message());
+        return BOOT_FAILED;
+    }
+    return run(unit.context(), log);
+}
+
+}  // namespace
+
+int run_recover_on_unit(Logger& log) {
+    return on_unit(log, run_recover);
+}
+
+int run_observe_on_unit(Logger& log) {
+    return on_unit(log, run_observe);
+}
+
 int run_observe(const Context& context, Logger& log) {
     if (context.reports == nullptr || context.observer_clock == nullptr) {
         note(log, LogLevel::ERROR, "no source of the apply's reports");

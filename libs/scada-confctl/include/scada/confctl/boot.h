@@ -73,6 +73,13 @@ inline constexpr std::string_view MESSAGE_FIRST_COMMIT_REFUSED =
 // `log`.
 [[nodiscard]] int run_observe(const Context& context, Logger& log);
 
+// The oneshots on the unit: C-1 on the process's own credentials first
+// (root, not set-user-id), then the unit's context (`UnitContext`), then
+// `run_recover` or `run_observe`. BOOT_FAILED, logged, when the context
+// cannot be loaded.
+[[nodiscard]] int run_recover_on_unit(Logger& log);
+[[nodiscard]] int run_observe_on_unit(Logger& log);
+
 }  // namespace scada::confctl
 
 #endif  // SCADA_CONFCTL_BOOT_H

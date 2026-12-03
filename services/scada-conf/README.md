@@ -1,37 +1,79 @@
 # scada-conf
 
 The configuration program of configuration schemas section 13: a thin
-executable over `libscada-conf`. It is installed in libexec
-(`usr/lib/scada/scada-conf`).
+executable over `libscada-conf` and `libscada-confctl`. It is installed in
+libexec (`usr/lib/scada/scada-conf`).
 
 ## What it does
 
-In this slice (102c-5) it has one mode: the validation child of 13.1
-(decision D-205).
-
 ```
+scada-conf --recover
+scada-conf --observe
 scada-conf --validate-child <process>=<uid> ...
 ```
 
-`scada-conf` starts it as `scada-check`, with the staged tree as descriptor 3
-and the uids of the service users as arguments. It runs stages 1 to 6, writes
-its framed stream to standard output, and exits:
-- 0: accepted;
-- 1: refused;
-- 2: it could not run, with a line on standard error.
+- `--recover` (decision D-215): the boot oneshot ordered before every
+  service. Under the store lock it finishes what a power cut or a kill left
+  in the store (`.tmp` and `.del` entries, `not applied`, a switch back left
+  `reverting` or `reverting_at_boot`), and in a store that never held a
+  version it commits the installed tree, `/usr/share/scada/initial-tree/`,
+  as version 1 (origin `initial`). It waits for no report.
+- `--observe` (D-215): the boot oneshot ordered after `scada-tagd`. Under
+  the store lock it records the apply `--recover` or a killed command left
+  `started`, switches `active` back from a version `scada-tagd` refused at
+  boot to the newest `applied` or `late` one (once per boot), and checks the
+  active version again for each protocol whose driver changed. The
+  automatic commits of a changed uid or expanded format come in a later
+  slice.
+- `--validate-child` (D-205): the validation child of 13.1. `scada-conf`
+  starts it as `scada-check`, with the staged tree as descriptor 3. It runs
+  stages 1 to 6, writes its framed stream to standard output, and exits 0
+  (accepted), 1 (refused) or 2 (it could not run, with a line on standard
+  error).
 
-Any other use exits 2 with a usage line. The commit path, `--recover` and
-`--observe` come in 102d and 102e.
+Any other use exits 2 with the usage text. `main()` only checks the mode
+and calls `scada::confctl::run_recover_on_unit`,
+`scada::confctl::run_observe_on_unit` or
+`scada::conf::validation_child_main`.
 
-`main()` only checks the mode and calls `scada::conf::validation_child_main`.
+### Exit statuses of the oneshots
+
+| Status | `--recover` | `--observe` | Restarted |
+|---|---|---|---|
+| 0 | done | done, a result recorded (`incomplete` included) | no |
+| 1 | a store it cannot read, a first-start tree refused | its own failure (the store, the lock, memory) | `--observe` only |
+| 2 | | a driver update refuses the active version | no |
+| 3 | | a version `scada-tagd` refused, and no version to go back to | no |
+| 4 | | an automatic commit refused (later slice) | no |
+| 5 | | a switch back whose history entry could not be written: nothing moved | no |
+
+### Journal records
+
+Each oneshot logs every step as `scada-conf`. A record that a query must
+find carries a fixed `MESSAGE_ID`:
+
+| `MESSAGE_ID` | Level | When |
+|---|---|---|
+| `a16d6d33329840be98b5f8ec075a89e5` | ERROR | a driver update refuses the active version (exit 2); fields `VERSION`, `PROTOCOLS` |
+| `5a5208374bdf4d59914ce9f859a25ef5` | ERROR | no version to switch back to (exit 3); field `VERSION` |
+| `718cd677c17e4f8b873e1410afe74b1a` | ERROR | an automatic commit refused (exit 4; later slice) |
+| `20d125a5651447138527d907a8f59ac5` | ERROR | a switch back not recorded, nothing moved (exit 5); fields `VERSION`, `TARGET` |
+| `851bbf980c9a4abdb267f7bf61d5bf51` | NOTICE | a switch back at boot done; fields `VERSION`, `TARGET` |
+| `814b9548b7254c62b404d948816d609f` | ERROR | the first commit refused (`--recover` exits 1) |
+
+For example: `journalctl MESSAGE_ID=5a5208374bdf4d59914ce9f859a25ef5`.
 
 ## How to run it
 
-It is not run by hand: `validate_in_child` (libscada-conf) runs it.
+Not by hand. Its units run `--recover` and `--observe` at boot (102e-3), and
+`validate_in_child` (libscada-conf) runs `--validate-child`.
 
 ## How to test it
 
 ```
-ctest --preset dev -R 'scada-conf-validation-child'
+ctest --preset dev -R 'scada-confctl|scada-conf-validation-child'
 ctest --preset perf -R 'scada-conf-validation-child-memory'
 ```
+
+The oneshots' logic is tested in `libscada-confctl` (`BootObserve.*`,
+`BootProcess.*`), the latter with the real validation child and checkers.
