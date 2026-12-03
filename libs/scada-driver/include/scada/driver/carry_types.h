@@ -53,6 +53,48 @@ struct ChannelCarry {
     bool reconnect = false;
 };
 
+// The command thread's side (D-217): where each old output, device and
+// point is in the new configuration, so that the orders in flight, the
+// selections, the rate references and the write limiters follow the name.
+
+// Where an output of the old configuration goes.
+struct CommandOutputMove {
+    // Its place in the new configuration; NOT_CARRIED when the plan has
+    // no output of its name (never in a plan that pairs).
+    std::uint32_t channel = NOT_CARRIED;
+    std::uint32_t device = 0;
+    std::uint32_t output = 0;
+    // Its own row, or a device or channel row of its device, in either
+    // configuration (OutputPlan::ends): its selection ends, and an order
+    // checked under the old configuration is answered ABORTED NOT_STARTED
+    // (the lead's B2).
+    bool ends = true;
+    // Its area authority changed (R-23): an AUTO selection the new entry
+    // refuses ends.
+    bool authority = false;
+};
+
+// Where a device of the old configuration goes.
+struct CommandDeviceMove {
+    std::uint32_t channel = NOT_CARRIED;
+    std::uint32_t device = 0;
+    // It starts again (its reset row, enabled or disabled), as
+    // DeviceCarry::reset: a READ_NOW checked before is not sent.
+    bool reset = true;
+    // NOLINTBEGIN(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs them where a designated initializer leaves the member out
+    // Per old point, its index in the new device; NOT_CARRIED for none.
+    std::vector<std::uint32_t> point_to{};
+    // Per old output of the device.
+    std::vector<CommandOutputMove> outputs{};
+    // NOLINTEND(readability-redundant-member-init)
+};
+
+struct CommandCarry {
+    // Per old channel, per old device.
+    // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
+    std::vector<std::vector<CommandDeviceMove>> devices{};
+};
+
 }  // namespace scada::driver
 
 #endif  // SCADA_DRIVER_CARRY_TYPES_H

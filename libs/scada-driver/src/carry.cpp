@@ -80,6 +80,82 @@ Result<ChannelCarry> build(const ReloadPlan& plan, std::size_t index,
     return carry;
 }
 
+Result<CommandCarry> build_command(const ReloadPlan& plan,
+                                   const CompiledConfig& old,
+                                   const CompiledConfig& now) {
+    if (plan.refusal || plan.channels.size() != now.channels.size() ||
+        old.channels.size() != now.channels.size()) {
+        return Status{StatusCode::INVALID_ARGUMENT,
+                      "the plan does not pair with the configurations"};
+    }
+    CommandCarry carry;
+    carry.devices.resize(old.channels.size());
+    for (std::size_t channel = 0; channel < old.channels.size(); ++channel) {
+        const CompiledChannel& before = old.channels[channel];
+        carry.devices[channel].resize(before.devices.size());
+        for (std::size_t device = 0; device < before.devices.size(); ++device) {
+            CommandDeviceMove& move = carry.devices[channel][device];
+            move.point_to.assign(before.devices[device].points.size(),
+                                 NOT_CARRIED);
+            move.outputs.resize(before.devices[device].outputs.size());
+        }
+    }
+    for (const ChannelPlan& channel : plan.channels) {
+        if (channel.old_index >= old.channels.size() ||
+            channel.new_index >= now.channels.size()) {
+            return Status{StatusCode::INVALID_ARGUMENT,
+                          "the plan does not pair with the channels"};
+        }
+        const CompiledChannel& after = now.channels[channel.new_index];
+        for (const DevicePlan& device : channel.devices) {
+            if (device.old_index >= carry.devices[channel.old_index].size() ||
+                device.new_index >= after.devices.size() ||
+                device.point_from.size() !=
+                    after.devices[device.new_index].points.size()) {
+                return Status{StatusCode::INVALID_ARGUMENT,
+                              "the plan does not pair with the devices"};
+            }
+            CommandDeviceMove& move =
+                carry.devices[channel.old_index][device.old_index];
+            move.channel = channel.new_index;
+            move.device = device.new_index;
+            move.reset = device.reset || device.enable != EnableChange::NONE;
+            for (std::size_t point = 0; point < device.point_from.size();
+                 ++point) {
+                const std::uint32_t from = device.point_from[point];
+                if (from >= move.point_to.size()) {
+                    return Status{StatusCode::INVALID_ARGUMENT,
+                                  "the plan does not pair with the points"};
+                }
+                move.point_to[from] = static_cast<std::uint32_t>(point);
+            }
+        }
+    }
+    for (const OutputPlan& output : plan.outputs) {
+        const OutputAt& from = output.old_place;
+        const OutputAt& into = output.new_place;
+        if (from.channel >= carry.devices.size() ||
+            from.device >= carry.devices[from.channel].size() ||
+            from.output >=
+                carry.devices[from.channel][from.device].outputs.size() ||
+            into.channel >= now.channels.size() ||
+            into.device >= now.channels[into.channel].devices.size() ||
+            into.output >= now.channels[into.channel]
+                               .devices[into.device]
+                               .outputs.size()) {
+            return Status{StatusCode::INVALID_ARGUMENT,
+                          "the plan does not pair with the outputs"};
+        }
+        carry.devices[from.channel][from.device].outputs[from.output] =
+            CommandOutputMove{.channel = into.channel,
+                              .device = into.device,
+                              .output = into.output,
+                              .ends = output.ends,
+                              .authority = output.authority};
+    }
+    return carry;
+}
+
 }  // namespace
 
 Result<ChannelCarry> channel_carry(const ReloadPlan& plan, std::size_t index,
@@ -87,6 +163,16 @@ Result<ChannelCarry> channel_carry(const ReloadPlan& plan, std::size_t index,
                                    const CompiledChannel& now) noexcept {
     try {
         return build(plan, index, old, now);
+    } catch (const std::bad_alloc&) {
+        return Status{StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
+    }
+}
+
+Result<CommandCarry> command_carry(const ReloadPlan& plan,
+                                   const CompiledConfig& old,
+                                   const CompiledConfig& now) noexcept {
+    try {
+        return build_command(plan, old, now);
     } catch (const std::bad_alloc&) {
         return Status{StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
     }

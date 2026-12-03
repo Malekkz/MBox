@@ -29,6 +29,7 @@
 #include "command_link.h"
 #include "scada/common/fd.h"
 #include "scada/common/status.h"
+#include "scada/driver/carry_types.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/transport.h"
@@ -65,6 +66,39 @@ struct OutputHandles {
                                              const std::string& source);
 [[nodiscard]] std::string result_queue_name(const std::string& process,
                                             const std::string& source);
+
+// The command side of a reload (DI 12; D-217), built aside by the main
+// thread with `CommandThread::prepare_reload` and handed over with
+// `offer_reload`: the new configuration, the links in its channel order,
+// a core built for it, its outputs' tags and its selection log, and the
+// carry from the running configuration. Review by a person: command
+// handling.
+class CommandReload {
+public:
+    // Main thread, before `offer_reload`: names the target of a handle in
+    // the new configuration, and the tags of a new output (a new panel
+    // input resolved here; R-23). Allocate.
+    void add_target(std::uint32_t handle, TargetRef target) {
+        core_->add_target(handle, target);
+    }
+    void add_output(const CompiledOutput& output, OutputHandles handles) {
+        outputs_.insert_or_assign(&output, handles);
+    }
+    // The configuration epoch it carries.
+    [[nodiscard]] std::uint64_t epoch() const noexcept { return epoch_; }
+
+private:
+    friend class CommandThread;
+    CommandReload() = default;
+
+    const CompiledConfig* config_ = nullptr;
+    std::vector<OrderLink*> links_;
+    std::unordered_map<const CompiledOutput*, OutputHandles> outputs_;
+    std::unique_ptr<CommandCore> core_;
+    std::unique_ptr<SelectionLogger> log_;
+    CommandCarry carry_;
+    std::uint64_t epoch_ = 0;
+};
 
 class CommandThread final : private CommandReads, private ResultPort {
 public:
@@ -134,8 +168,52 @@ public:
     // The generation attached to, stamped on every order (DI 9.2 step 7;
     // D-213). Main thread, before `start`.
     void set_generation(std::uint32_t generation) noexcept {
-        core_.set_generation(generation);
+        core_->set_generation(generation);
     }
+    // The configuration epoch of the start (D-217). Main thread, before
+    // `start`.
+    void set_config_epoch(std::uint64_t epoch) noexcept {
+        core_->set_config_epoch(epoch);
+        acknowledged_.store(epoch, std::memory_order_release);
+    }
+
+    // Main thread: the command side of a reload to `config` (epoch
+    // `epoch`), over the same links in `config`'s channel order, with
+    // `carry` from the running configuration (D-217). The caller adds its
+    // targets and outputs, then offers it. Allocates; may throw
+    // std::bad_alloc.
+    [[nodiscard]] std::unique_ptr<CommandReload> prepare_reload(
+        const CompiledConfig& config, std::vector<OrderLink*> links,
+        CommandCarry carry, std::uint64_t epoch);
+    // The hand-over is in two steps (D-217), because a link's device views
+    // are indexed by the device's position, which a reload may change:
+    // the workers publish by the new positions once they took over.
+    //
+    // Main thread, first: hands `reload` to the thread, which from its next
+    // wake, between requests, takes no request and ends no selection by
+    // its sweep (outcomes and retries go on), and says so through
+    // `holding_epoch`. False, and `reload` left with the caller, while an
+    // earlier one is not yet taken over or its retired side not yet taken
+    // back.
+    [[nodiscard]] bool offer_reload(
+        std::unique_ptr<CommandReload>& reload) noexcept;
+    // The epoch of the reload the thread holds requests for; 0 for none
+    // yet. Any thread.
+    [[nodiscard]] std::uint64_t holding_epoch() const noexcept {
+        return holding_.load(std::memory_order_acquire);
+    }
+    // Main thread, second, once every worker took over: the thread takes
+    // the offered reload over at its next wake and acknowledges its epoch.
+    void release_reload() noexcept;
+    // The configuration epoch the thread runs: the last one it took over.
+    // Any thread.
+    [[nodiscard]] std::uint64_t acknowledged_epoch() const noexcept {
+        return acknowledged_.load(std::memory_order_acquire);
+    }
+    // Main thread: the running side the last take-over replaced (its
+    // configuration, links, core and log), once the thread let go of it;
+    // null before. The caller frees it, and with it the old core.
+    [[nodiscard]] std::unique_ptr<CommandReload> take_retired() noexcept;
     // Orders still in flight and results held for a retry, as of the
     // thread's last wake: the stop's second part waits for none. Any
     // thread.
@@ -149,11 +227,11 @@ public:
 
     // Results lost (8.8). Any thread.
     [[nodiscard]] std::uint64_t answers_dropped() const noexcept {
-        return core_.answers_dropped();
+        return current_.load(std::memory_order_acquire)->answers_dropped();
     }
     // Outcomes of another generation dropped (DI 9.2 step 7). Any thread.
     [[nodiscard]] std::uint64_t stale_outcomes() const noexcept {
-        return core_.stale_outcomes();
+        return current_.load(std::memory_order_acquire)->stale_outcomes();
     }
 
 private:
@@ -164,8 +242,12 @@ private:
     // Takes what each `cmd` queue holds now, at most its record count a
     // wake (a stopped queue returns at once, D-151).
     void take_requests() noexcept;
-    // Ends the wake: outcomes, retries and the notify.
-    void finish_wake() noexcept;
+    // Ends the wake: outcomes, retries, the sweep unless `holding`, and the
+    // notify.
+    void finish_wake(bool holding = false) noexcept;
+    // Takes over the reload offered once released (D-217); true while one
+    // is offered and not released: requests are held.
+    bool adopt_reload() noexcept;
 
     // CommandReads, over the tag library.
     TagReading mode(const CompiledOutput& output) noexcept override;
@@ -191,7 +273,20 @@ private:
     Fd stop_fd_;
     Fd drained_fd_;  // raised by the thread when `begin_stop`'s part is done
     std::unordered_map<const CompiledOutput*, OutputHandles> outputs_;
-    CommandCore core_;
+    // Made in the constructor; replaced only by `adopt_reload`, on the
+    // thread. `current_` is the same core for the counts read from any
+    // thread: stored before the replaced one is handed back.
+    std::unique_ptr<CommandCore> core_;
+    std::atomic<const CommandCore*> current_{nullptr};
+    // The reload offered (release by `offer_reload`, acquire by the
+    // thread), and the side it replaced (release by the thread, acquire by
+    // `take_retired`). Each owns what it points to.
+    std::atomic<CommandReload*> offered_{nullptr};
+    std::atomic<CommandReload*> retired_{nullptr};
+    std::atomic<std::uint64_t> acknowledged_{0};
+    std::atomic<std::uint64_t> holding_{0};
+    std::atomic<bool> released_{false};
+    std::shared_ptr<LogQueue> log_queue_;  // for a reload's selection log
     // Release by `begin_stop` and `stop`, acquire by the thread at each
     // wake.
     std::atomic<bool> draining_{false};

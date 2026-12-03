@@ -1,0 +1,743 @@
+// The command thread's side of a reload (driver interface contract 12;
+// decision D-217; review by a person): a core built for the new
+// configuration takes the running core's orders in flight, selections,
+// rate references, write limiters, held results and counts, by name. An
+// order checked under the old configuration whose output ends, or whose
+// device starts again, is answered ABORTED NOT_STARTED and never sent (the
+// lead's B2); R-23 ends the AUTO selections the new authority entry
+// refuses.
+
+#include "../src/command_core.h"
+#include "../src/command_link.h"
+#include "../src/command_thread.h"
+#include "hold_fail_safe.h"
+#include "sim_transport.h"
+
+#include "scada/driver/carry.h"
+#include "scada/driver/carry_types.h"
+#include "scada/driver/command_check.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/plan.h"
+#include "scada/driver/point_rules.h"
+#include "scada/driver/raw_value.h"
+#include "scada/driver/reload.h"
+#include "scada/driver/tag_value.h"
+#include "scada/driver/write_conversion.h"
+#include "scada/tag/scada_tag.h"
+#include "scada/tag/types.h"
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace scada::driver::detail {
+namespace {
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers,misc-non-private-member-variables-in-classes)
+
+constexpr std::int64_t NOW = 1'000'000'000'000;
+constexpr std::int64_t SECOND = 1'000'000'000;
+constexpr std::int64_t WALL = 1'700'000'000'000'000'000;
+constexpr std::uint32_t PUMP_SPEED = 100;
+constexpr std::uint32_t PUMP_LEVEL = 101;
+constexpr std::uint32_t FAN_SPEED = 102;
+constexpr std::uint64_t OLD_EPOCH = 1;
+constexpr std::uint64_t NEW_EPOCH = 2;
+constexpr std::int64_t MODE_AUTO = 1;
+constexpr std::int64_t MODE_MANUAL = 2;
+
+TagReading good_int(std::int64_t value) {
+    TagReading reading{.code = SCADA_OK};
+    reading.value.type = SCADA_TYPE_INT64;
+    reading.value.value = std::bit_cast<std::uint64_t>(value);
+    reading.value.quality = SCADA_QUALITY_GOOD;
+    return reading;
+}
+
+TagReading good_bool(bool value) {
+    TagReading reading{.code = SCADA_OK};
+    reading.value.type = SCADA_TYPE_BOOL;
+    reading.value.value = value ? 1 : 0;
+    reading.value.quality = SCADA_QUALITY_GOOD;
+    return reading;
+}
+
+class Reads final : public CommandReads {
+public:
+    TagReading mode_reading = good_int(MODE_MANUAL);
+    TagReading panel_reading{};  // not found: blocks AUTO where it counts
+
+    TagReading mode(const CompiledOutput& /*output*/) noexcept override {
+        return mode_reading;
+    }
+    TagReading panel(const CompiledOutput& /*output*/) noexcept override {
+        return panel_reading;
+    }
+    TagReading target(const CompiledOutput& /*output*/) noexcept override {
+        return TagReading{};
+    }
+};
+
+class Results final : public ResultPort {
+public:
+    std::vector<scada_write_result> posted;
+    std::vector<int> codes;  // answered in turn, then OK
+
+    int post(std::size_t /*source*/,
+             const scada_write_result& result) noexcept override {
+        int code = SCADA_OK;
+        if (!codes.empty()) {
+            code = codes.front();
+            codes.erase(codes.begin());
+        }
+        if (code == SCADA_OK) {
+            posted.push_back(result);
+        }
+        return code;
+    }
+};
+
+class Ended final : public SelectionLog {
+public:
+    std::vector<std::pair<std::size_t, SelectionEnd>> ends;
+
+    void selection_ended(std::size_t output, const CompiledOutput& /*compiled*/,
+                         SelectionEnd why,
+                         std::int64_t /*now_ns*/) noexcept override {
+        ends.emplace_back(output, why);
+    }
+};
+
+// A device `name`: a FLOAT64 setpoint `speed` (raw int16, gain 0.1) with
+// the output `<name>.speed_cmd`, and a read-only `level`, both polled.
+CompiledDevice make_device(const std::string& name, WriteLimits limits) {
+    CompiledDevice device;
+    device.name = name;
+    CompiledPoint speed;
+    speed.name = "speed";
+    speed.access = Access::RW;
+    speed.poll_group = 0;
+    speed.rules.tag_type = tag::TagType::FLOAT64;
+    speed.rules.raw_kind = RawKind::SIGNED;
+    speed.rules.scale = ScaleRule{.gain = 0.1};
+    speed.write_limits = limits;
+    CompiledPoint level;
+    level.name = "level";
+    level.access = Access::RO;
+    level.poll_group = 0;
+    device.points.push_back(std::move(speed));
+    device.points.push_back(std::move(level));
+    device.plan.requests = {Request{.points = {0}},
+                            Request{.first = 1, .points = {1}}};
+    device.plan.by_group = {{0, 1}};
+    device.outputs.push_back(
+        CompiledOutput{.name = name + ".speed_cmd",
+                       .point = 0,
+                       .kind = OutputKind::SETPOINT,
+                       .model = ControlModel::SBO,
+                       .limits = OutputLimits{.min = float64_value(0.0),
+                                              .max = float64_value(100.0)},
+                       .raw_width = 16,
+                       .fail_safe = test::HOLD_FAIL_SAFE});
+    device.outputs[0].select_timeout_ns = 30 * SECOND;
+    return device;
+}
+
+// One channel of 4 orders, the devices `pump` and `fan`, in that order or
+// swapped.
+CompiledConfig make_config(bool swapped = false, WriteLimits limits = {}) {
+    CompiledChannel channel;
+    channel.name = "c";
+    channel.max_pending_writes = 4;
+    channel.poll_groups.push_back(
+        CompiledPollGroup{.name = "fast", .period_ns = SECOND});
+    channel.devices.push_back(make_device(swapped ? "fan" : "pump", limits));
+    channel.devices.push_back(make_device(swapped ? "pump" : "fan", limits));
+    CompiledConfig config;
+    config.channels.push_back(std::move(channel));
+    return config;
+}
+
+std::uint32_t device_named(const CompiledChannel& channel,
+                           const std::string& name) {
+    for (std::uint32_t index = 0; index < channel.devices.size(); ++index) {
+        if (channel.devices[index].name == name) {
+            return index;
+        }
+    }
+    return NOT_CARRIED;
+}
+
+// What a plan would say of each object, by name.
+struct Rows {
+    // NOLINTBEGIN(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs them where a designated initializer leaves the member out
+    std::set<std::string> ends{};       // outputs
+    std::set<std::string> authority{};  // outputs
+    std::set<std::string> reset{};      // devices
+    // NOLINTEND(readability-redundant-member-init)
+};
+
+// The carry of the one channel by name, as `command_carry` builds it.
+CommandCarry carry_of(const CompiledConfig& old, const CompiledConfig& now,
+                      const Rows& rows) {
+    CommandCarry carry;
+    const CompiledChannel& before = old.channels[0];
+    const CompiledChannel& after = now.channels[0];
+    carry.devices.resize(1);
+    for (const CompiledDevice& device : before.devices) {
+        const std::uint32_t into = device_named(after, device.name);
+        CommandDeviceMove move{.channel = 0,
+                               .device = into,
+                               .reset = rows.reset.contains(device.name)};
+        const CompiledDevice& found = after.devices[into];
+        for (const CompiledPoint& point : device.points) {
+            std::uint32_t at = NOT_CARRIED;
+            for (std::uint32_t index = 0; index < found.points.size();
+                 ++index) {
+                if (found.points[index].name == point.name) {
+                    at = index;
+                }
+            }
+            move.point_to.push_back(at);
+        }
+        for (const CompiledOutput& output : device.outputs) {
+            CommandOutputMove out{.channel = 0, .device = into, .output = 0};
+            for (std::uint32_t index = 0; index < found.outputs.size();
+                 ++index) {
+                if (found.outputs[index].name == output.name) {
+                    out.output = index;
+                }
+            }
+            out.ends = rows.ends.contains(output.name) ||
+                       rows.reset.contains(device.name);
+            out.authority = rows.authority.contains(output.name);
+            move.outputs.push_back(out);
+        }
+        carry.devices[0].push_back(std::move(move));
+    }
+    return carry;
+}
+
+void add_targets(CommandCore& core, const CompiledConfig& config) {
+    const CompiledChannel& channel = config.channels[0];
+    const std::uint32_t pump = device_named(channel, "pump");
+    const std::uint32_t fan = device_named(channel, "fan");
+    core.add_target(PUMP_SPEED, TargetRef{.device = pump, .output = 0});
+    core.add_target(PUMP_LEVEL,
+                    TargetRef{.device = pump, .point = 1, .output = NO_OUTPUT});
+    core.add_target(FAN_SPEED, TargetRef{.device = fan, .output = 0});
+}
+
+struct Rig {
+    explicit Rig(WriteLimits limits = {}, bool is_direct = false)
+        : old_config(is_direct ? direct(make_config(false, limits))
+                               : make_config(false, limits)),
+          link(4, 2),
+          old_core(old_config, std::span<OrderLink* const>(links), reads,
+                   results) {
+        EXPECT_TRUE(link.open(-1).ok());
+        link.device(0).publish(DeviceStatus::RUNNING);
+        link.device(1).publish(DeviceStatus::RUNNING);
+        add_targets(old_core, old_config);
+        old_core.set_selection_log(&ended);
+        old_core.set_config_epoch(OLD_EPOCH);
+    }
+
+    // The reload to `next`, with what the plan says in `rows`, at `at_ns`.
+    CommandCore& reload(CompiledConfig next, const Rows& rows = {},
+                        std::int64_t at_ns = NOW + SECOND) {
+        new_config = std::move(next);
+        now_core.emplace(new_config, std::span<OrderLink* const>(links), reads,
+                         results);
+        add_targets(*now_core, new_config);
+        now_core->set_selection_log(&ended);
+        now_core->set_config_epoch(NEW_EPOCH);
+        now_core->take_over(old_core, carry_of(old_config, new_config, rows),
+                            at_ns, WALL);
+        return *now_core;
+    }
+
+    // `operation` on `handle` with `value`, request `id`, naming `names`.
+    static scada_write_request request(
+        std::uint32_t handle, std::uint8_t operation, double value,
+        std::uint64_t id, std::uint64_t names = 0,
+        std::uint8_t source = SCADA_SOURCE_OPERATOR, std::int64_t at_ns = NOW) {
+        scada_write_request made{};
+        made.request_id = id;
+        made.select_request_id = names;
+        made.target_handle = handle;
+        made.operation = operation;
+        made.source = source;
+        made.user_id = source == SCADA_SOURCE_OPERATOR ? 1 : 0;
+        if (operation != SCADA_OP_CANCEL && operation != SCADA_OP_READ_NOW) {
+            made.value_type = SCADA_TYPE_FLOAT64;
+            made.value = std::bit_cast<std::uint64_t>(value);
+        }
+        made.expiry_mono_ns = at_ns + (10 * SECOND);
+        return made;
+    }
+
+    // The outputs made `direct`, so that a DIRECT is an order.
+    static CompiledConfig direct(CompiledConfig config) {
+        for (CompiledDevice& device : config.channels[0].devices) {
+            device.outputs[0].model = ControlModel::DIRECT;
+        }
+        return config;
+    }
+
+    // The worker takes the next order; with `claim`, its first byte.
+    bool take(Order& order, bool claim = false) {
+        if (!link.take_order(order)) {
+            return false;
+        }
+        return !claim || link.claim(order.cell, order.sequence);
+    }
+    bool answer(const Order& order, bool sent, std::uint8_t status) {
+        return link.answer(Outcome{.ticket = order.ticket,
+                                   .generation = order.generation,
+                                   .slot = order.slot,
+                                   .cell = order.cell,
+                                   .status = status,
+                                   .sent = sent,
+                                   .sent_ns = NOW,
+                                   .last_sent_ns = NOW});
+    }
+
+    [[nodiscard]] const scada_write_result& last() const {
+        return results.posted.back();
+    }
+
+    CompiledConfig old_config;
+    CompiledConfig new_config;
+    OrderLink link;
+    std::array<OrderLink*, 1> links{&link};
+    Reads reads;
+    Results results;
+    Ended ended;
+    CommandCore old_core;
+    std::optional<CommandCore> now_core;
+};
+
+std::int32_t code_of(Reason reason) {
+    return protocol_error(reason);
+}
+
+// --- Selections ----------------------------------------------------------
+
+TEST(CommandCarry, AKeptSelectionSurvivesAndItsOperatePasses) {
+    Rig rig;
+    rig.old_core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_SELECT, 12.5, 5),
+                      NOW, WALL);
+    ASSERT_EQ(rig.last().status, SCADA_RESULT_OK);
+    CommandCore& core = rig.reload(make_config(true));
+    EXPECT_TRUE(rig.ended.ends.empty());
+    EXPECT_EQ(core.selections_made(), 1U);
+    core.take(0,
+              Rig::request(PUMP_SPEED, SCADA_OP_OPERATE, 12.5, 6, 5,
+                           SCADA_SOURCE_OPERATOR, NOW + (2 * SECOND)),
+              NOW + (2 * SECOND), WALL);
+    Order order{};
+    ASSERT_TRUE(rig.take(order));
+    // The pump is the second device of the new channel.
+    EXPECT_EQ(order.device, 1U);
+    EXPECT_EQ(core.selections_ended(SelectionEnd::OPERATE), 1U);
+    EXPECT_EQ(core.selections_ended(SelectionEnd::RELOAD), 0U);
+}
+
+TEST(CommandCarry, AnEndedOutputsSelectionEndsAsAReload) {
+    Rig rig;
+    rig.old_core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_SELECT, 12.5, 5),
+                      NOW, WALL);
+    rig.old_core.take(0, Rig::request(FAN_SPEED, SCADA_OP_SELECT, 20.0, 7), NOW,
+                      WALL);
+    CommandCore& core =
+        rig.reload(make_config(true), Rows{.ends = {"pump.speed_cmd"}});
+    // Logged under the pump's output, the second of the new configuration.
+    ASSERT_EQ(rig.ended.ends.size(), 1U);
+    EXPECT_EQ(rig.ended.ends[0],
+              std::make_pair(std::size_t{1}, SelectionEnd::RELOAD));
+    EXPECT_EQ(core.selections_ended(SelectionEnd::RELOAD), 1U);
+    core.take(0,
+              Rig::request(PUMP_SPEED, SCADA_OP_OPERATE, 12.5, 6, 5,
+                           SCADA_SOURCE_OPERATOR, NOW + (2 * SECOND)),
+              NOW + (2 * SECOND), WALL);
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::NOT_SELECTED));
+    // The fan's stays.
+    core.take(0,
+              Rig::request(FAN_SPEED, SCADA_OP_OPERATE, 20.0, 8, 7,
+                           SCADA_SOURCE_OPERATOR, NOW + (2 * SECOND)),
+              NOW + (2 * SECOND), WALL);
+    EXPECT_EQ(core.in_flight(), 1U);
+}
+
+TEST(CommandCarry, ADeviceResetEndsItsSelections) {
+    Rig rig;
+    rig.old_core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_SELECT, 12.5, 5),
+                      NOW, WALL);
+    CommandCore& core = rig.reload(make_config(), Rows{.reset = {"pump"}});
+    EXPECT_EQ(core.selections_ended(SelectionEnd::RELOAD), 1U);
+}
+
+// --- R-23 ----------------------------------------------------------------
+
+// An AUTO selection of the pump's speed, in mode AUTO, then the reload to a
+// configuration whose pump output's area blocks AUTO in local.
+struct AutoRig : Rig {
+    AutoRig() {
+        reads.mode_reading = good_int(MODE_AUTO);
+        old_core.take(
+            0,
+            request(PUMP_SPEED, SCADA_OP_SELECT, 12.5, 5, 0, SCADA_SOURCE_AUTO),
+            NOW, WALL);
+        EXPECT_EQ(last().status, SCADA_RESULT_OK);
+    }
+    static CompiledConfig blocking() {
+        CompiledConfig config = make_config();
+        CompiledOutput& output = config.channels[0].devices[0].outputs[0];
+        output.local_blocks_auto = true;
+        output.panel_input = "area.panel";
+        output.panel_active = true;
+        return config;
+    }
+};
+
+TEST(CommandCarryAuthority, AnAutoSelectionTheNewEntryRefusesEnds) {
+    AutoRig rig;  // the new panel input not found yet: fails closed
+    CommandCore& core =
+        rig.reload(AutoRig::blocking(), Rows{.authority = {"pump.speed_cmd"}});
+    ASSERT_EQ(rig.ended.ends.size(), 1U);
+    EXPECT_EQ(rig.ended.ends[0].second, SelectionEnd::RELOAD);
+    EXPECT_EQ(core.selections_ended(SelectionEnd::RELOAD), 1U);
+}
+
+TEST(CommandCarryAuthority, AnAutoSelectionTheNewEntryAllowsStays) {
+    AutoRig rig;
+    rig.reads.panel_reading = good_bool(false);  // remote, not `active`
+    CommandCore& core =
+        rig.reload(AutoRig::blocking(), Rows{.authority = {"pump.speed_cmd"}});
+    EXPECT_TRUE(rig.ended.ends.empty());
+    core.take(0,
+              Rig::request(PUMP_SPEED, SCADA_OP_OPERATE, 12.5, 6, 5,
+                           SCADA_SOURCE_AUTO, NOW + (2 * SECOND)),
+              NOW + (2 * SECOND), WALL);
+    EXPECT_EQ(core.in_flight(), 1U);
+}
+
+TEST(CommandCarryAuthority, AnOperatorSelectionStaysWhateverThePanel) {
+    Rig rig;
+    rig.old_core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_SELECT, 12.5, 5),
+                      NOW, WALL);
+    rig.reload(AutoRig::blocking(), Rows{.authority = {"pump.speed_cmd"}});
+    EXPECT_TRUE(rig.ended.ends.empty());
+}
+
+TEST(CommandCarryAuthority, WithoutTheAuthorityRowNothingIsChecked) {
+    // The plan says the entry is unchanged: the take-over reads no panel.
+    AutoRig rig;
+    rig.reload(AutoRig::blocking());
+    EXPECT_TRUE(rig.ended.ends.empty());
+}
+
+// --- Orders in flight (B2) -----------------------------------------------
+
+TEST(CommandCarry, AQueuedOrderOfAnEndedOutputIsAbortedAndNeverSent) {
+    Rig rig(WriteLimits{.max_per_day = 1}, true);
+    rig.old_core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 12.5, 5),
+                      NOW, WALL);
+    ASSERT_EQ(rig.old_core.in_flight(), 1U);
+    CommandCore& core =
+        rig.reload(Rig::direct(make_config(false, {.max_per_day = 1})),
+                   Rows{.ends = {"pump.speed_cmd"}});
+    ASSERT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.last().request_id, 5U);
+    EXPECT_EQ(rig.last().status, SCADA_RESULT_ABORTED);
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::NOT_STARTED));
+    EXPECT_EQ(core.in_flight(), 0U);
+    // The worker finds it and may not send it.
+    Order order{};
+    ASSERT_TRUE(rig.link.take_order(order));
+    EXPECT_FALSE(rig.link.claim(order.cell, order.sequence));
+    // Its reservation was given back: the day's one write is still there.
+    core.take(0,
+              Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 13.0, 6, 0,
+                           SCADA_SOURCE_OPERATOR, NOW + (2 * SECOND)),
+              NOW + (2 * SECOND), WALL);
+    EXPECT_EQ(core.in_flight(), 1U);
+}
+
+TEST(CommandCarry, AQueuedReadNowOfADeviceResetIsAborted) {
+    Rig rig;
+    rig.old_core.take(0, Rig::request(PUMP_LEVEL, SCADA_OP_READ_NOW, 0, 5), NOW,
+                      WALL);
+    ASSERT_EQ(rig.old_core.in_flight(), 1U);
+    CommandCore& core = rig.reload(make_config(), Rows{.reset = {"pump"}});
+    ASSERT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.last().status, SCADA_RESULT_ABORTED);
+    EXPECT_EQ(core.in_flight(), 0U);
+}
+
+TEST(CommandCarry, AQueuedReadNowOfAKeptDeviceFollowsItsPoint) {
+    Rig rig;
+    rig.old_core.take(0, Rig::request(PUMP_LEVEL, SCADA_OP_READ_NOW, 0, 5), NOW,
+                      WALL);
+    CommandCore& core = rig.reload(make_config(true));
+    EXPECT_TRUE(rig.results.posted.empty());
+    EXPECT_EQ(core.in_flight(), 1U);
+    Order order{};
+    ASSERT_TRUE(rig.take(order, true));
+    ASSERT_TRUE(rig.answer(order, true, SCADA_RESULT_OK));
+    core.collect(NOW + SECOND, WALL);
+    ASSERT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.last().status, SCADA_RESULT_OK);
+}
+
+TEST(CommandCarry, AnOrderAWorkerClaimedIsAnsweredWithItsOutcome) {
+    Rig rig(WriteLimits{.max_per_day = 1}, true);
+    rig.old_core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 12.5, 5),
+                      NOW, WALL);
+    Order order{};
+    ASSERT_TRUE(rig.take(order, true));  // its first byte is on its way
+    CommandCore& core =
+        rig.reload(Rig::direct(make_config(false, {.max_per_day = 1})),
+                   Rows{.ends = {"pump.speed_cmd"}});
+    EXPECT_TRUE(rig.results.posted.empty());
+    EXPECT_EQ(core.in_flight(), 1U);
+    ASSERT_TRUE(rig.answer(order, true, SCADA_RESULT_OK));
+    core.collect(NOW + SECOND, WALL);
+    ASSERT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.last().status, SCADA_RESULT_OK);
+    // Counted in the new limiter: the day's one write is used.
+    core.take(0,
+              Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 13.0, 6, 0,
+                           SCADA_SOURCE_OPERATOR, NOW + (2 * SECOND)),
+              NOW + (2 * SECOND), WALL);
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::RATE_LIMITED));
+}
+
+TEST(CommandCarry, AKeptOrderFollowsItsOutputsName) {
+    Rig rig({}, true);
+    rig.old_core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 12.5, 5),
+                      NOW, WALL);
+    // The pump moves to the second place; its output is sbo now (a test of
+    // the indexes: a real plan would end it).
+    CommandCore& core = rig.reload(make_config(true));
+    EXPECT_TRUE(rig.results.posted.empty());
+    // The pump's write is in flight, at its new place: its SELECT is BUSY,
+    // the fan's is not.
+    const std::int64_t later = NOW + (2 * SECOND);
+    core.take(0,
+              Rig::request(PUMP_SPEED, SCADA_OP_SELECT, 12.5, 6, 0,
+                           SCADA_SOURCE_OPERATOR, later),
+              later, WALL);
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::BUSY));
+    core.take(0,
+              Rig::request(FAN_SPEED, SCADA_OP_SELECT, 20.0, 7, 0,
+                           SCADA_SOURCE_OPERATOR, later),
+              later, WALL);
+    EXPECT_EQ(rig.last().status, SCADA_RESULT_OK);
+    Order order{};
+    ASSERT_TRUE(rig.take(order, true));
+    ASSERT_TRUE(rig.answer(order, true, SCADA_RESULT_OK));
+    core.collect(later, WALL);
+    EXPECT_EQ(rig.last().request_id, 5U);
+    EXPECT_EQ(rig.last().status, SCADA_RESULT_OK);
+    core.take(0,
+              Rig::request(PUMP_SPEED, SCADA_OP_SELECT, 12.5, 8, 0,
+                           SCADA_SOURCE_OPERATOR, later),
+              later, WALL);
+    EXPECT_EQ(rig.last().status, SCADA_RESULT_OK);
+}
+
+TEST(CommandCarry, OrdersCarryTheirConfigurationsEpoch) {
+    Rig rig({}, true);
+    rig.old_core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 12.5, 5),
+                      NOW, WALL);
+    Order order{};
+    ASSERT_TRUE(rig.take(order));
+    EXPECT_EQ(order.config_epoch, OLD_EPOCH);
+    CommandCore& core = rig.reload(Rig::direct(make_config()));
+    core.take(0, Rig::request(FAN_SPEED, SCADA_OP_DIRECT, 20.0, 6), NOW, WALL);
+    ASSERT_TRUE(rig.take(order));
+    EXPECT_EQ(order.config_epoch, NEW_EPOCH);
+}
+
+// --- Write limits --------------------------------------------------------
+
+TEST(CommandCarry, AReloadGivesNoNewWriteBudget) {
+    Rig rig(WriteLimits{.max_per_day = 1}, true);
+    rig.old_core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 12.5, 5),
+                      NOW, WALL);
+    Order order{};
+    ASSERT_TRUE(rig.take(order, true));
+    ASSERT_TRUE(rig.answer(order, true, SCADA_RESULT_OK));
+    rig.old_core.collect(NOW, WALL);
+    // The new limits allow two a day: one more, not two.
+    CommandCore& core =
+        rig.reload(Rig::direct(make_config(false, {.max_per_day = 2})));
+    core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 13.0, 6), NOW, WALL);
+    EXPECT_EQ(core.in_flight(), 1U);
+    core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 14.0, 7), NOW, WALL);
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::RATE_LIMITED));
+}
+
+TEST(CommandCarry, ACarriedReservationIsReleasedOnce) {
+    Rig rig(WriteLimits{.max_per_day = 1}, true);
+    rig.old_core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 12.5, 5),
+                      NOW, WALL);
+    CommandCore& core =
+        rig.reload(Rig::direct(make_config(false, {.max_per_day = 1})));
+    // Reserved: the day's write is taken until the order ends.
+    core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 13.0, 6), NOW, WALL);
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::RATE_LIMITED));
+    Order order{};
+    ASSERT_TRUE(rig.take(order));
+    ASSERT_TRUE(rig.link.refuse(order, Reason::COMM_FAIL));  // nothing sent
+    core.collect(NOW, WALL);
+    core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 14.0, 7), NOW, WALL);
+    EXPECT_EQ(core.in_flight(), 1U);
+}
+
+TEST(WriteLimiterHistory, TheLatestWritesAreKeptWithinTheNewCapacity) {
+    WriteLimiter old(WriteLimits{.max_per_day = 3});
+    for (std::int64_t at = 1; at <= 3; ++at) {
+        old.commit(NOW + (at * SECOND), 0);
+    }
+    WriteLimiter smaller(WriteLimits{.max_per_day = 2});
+    smaller.take_history(old);
+    EXPECT_FALSE(smaller.allows(NOW + (4 * SECOND)));
+    WriteLimiter larger(WriteLimits{.max_per_day = 5});
+    larger.take_history(old);
+    EXPECT_TRUE(larger.reserve(NOW + (4 * SECOND), NOW + (9 * SECOND)));
+    EXPECT_TRUE(larger.reserve(NOW + (4 * SECOND), NOW + (10 * SECOND)));
+    EXPECT_FALSE(larger.allows(NOW + (4 * SECOND)));
+    // The oldest of the three falls out of the 24 h window first.
+    constexpr std::int64_t DAY = 86'400 * SECOND;
+    larger.release(NOW + (10 * SECOND));
+    EXPECT_TRUE(larger.allows(NOW + (4 * SECOND)));
+    WriteLimiter interval(WriteLimits{.min_interval_ns = 10 * SECOND});
+    interval.take_history(old);
+    EXPECT_FALSE(interval.allows(NOW + (5 * SECOND)));
+    EXPECT_TRUE(interval.allows(NOW + (13 * SECOND)));
+    // The latest two, not the oldest: both still in the day just before
+    // the second one leaves it.
+    EXPECT_FALSE(smaller.allows(NOW + SECOND + DAY + 1));
+    EXPECT_TRUE(smaller.allows(NOW + (2 * SECOND) + DAY));
+}
+
+TEST(WriteLimiterHistory, ReservationsAreKept) {
+    WriteLimiter old(WriteLimits{.max_per_day = 1});
+    ASSERT_TRUE(old.reserve(NOW, NOW + SECOND));
+    WriteLimiter now(WriteLimits{.max_per_day = 1});
+    now.take_history(old);
+    EXPECT_FALSE(now.allows(NOW));
+    now.release(NOW + SECOND);
+    EXPECT_TRUE(now.allows(NOW));
+}
+
+// --- Held results and counts ---------------------------------------------
+
+TEST(CommandCarry, HeldResultsAndCountsAreKept) {
+    Rig rig;
+    rig.old_core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_SELECT, 12.5, 5),
+                      NOW, WALL);
+    rig.results.codes = {SCADA_E_FULL};
+    // A DIRECT on an sbo output: refused at once; its answer is held.
+    rig.old_core.take(0, Rig::request(FAN_SPEED, SCADA_OP_DIRECT, 1.0, 9), NOW,
+                      WALL);
+    ASSERT_EQ(rig.old_core.held(), 1U);
+    CommandCore& core = rig.reload(make_config(true));
+    EXPECT_EQ(rig.old_core.held(), 0U);
+    EXPECT_EQ(core.held(), 1U);
+    EXPECT_EQ(core.selections_made(), 1U);
+    core.retry(NOW + SECOND);
+    EXPECT_EQ(core.held(), 0U);
+    EXPECT_EQ(rig.last().request_id, 9U);
+}
+
+// --- The carry from a plan -----------------------------------------------
+
+TEST(CommandCarryPlan, IsBuiltFromThePlanByName) {
+    const CompiledConfig old = make_config();
+    const CompiledConfig now = make_config(true);
+    ReloadPlan plan;
+    ChannelPlan channel{.old_index = 0, .new_index = 0};
+    channel.devices.push_back(
+        DevicePlan{.old_index = 0, .new_index = 1, .point_from = {0, 1}});
+    channel.devices.push_back(DevicePlan{
+        .old_index = 1, .new_index = 0, .reset = true, .point_from = {1, 0}});
+    plan.channels.push_back(channel);
+    plan.outputs.push_back(OutputPlan{
+        .old_place = {.device = 1}, .new_place = {.device = 0}, .ends = true});
+    plan.outputs.push_back(OutputPlan{.old_place = {.device = 0},
+                                      .new_place = {.device = 1},
+                                      .authority = true});
+    const Result<CommandCarry> carry = command_carry(plan, old, now);
+    ASSERT_TRUE(carry.ok());
+    const CommandDeviceMove& pump = carry.value().devices[0][0];
+    EXPECT_EQ(pump.device, 1U);
+    EXPECT_FALSE(pump.reset);
+    EXPECT_EQ(pump.point_to, (std::vector<std::uint32_t>{0, 1}));
+    EXPECT_EQ(pump.outputs[0].device, 1U);
+    EXPECT_FALSE(pump.outputs[0].ends);
+    EXPECT_TRUE(pump.outputs[0].authority);
+    const CommandDeviceMove& fan = carry.value().devices[0][1];
+    EXPECT_EQ(fan.device, 0U);
+    EXPECT_TRUE(fan.reset);
+    // Points by name: the new fan's first point is the old second.
+    EXPECT_EQ(fan.point_to, (std::vector<std::uint32_t>{1, 0}));
+    EXPECT_TRUE(fan.outputs[0].ends);
+}
+
+TEST(CommandCarryPlan, APlanThatDoesNotPairIsRefused) {
+    const CompiledConfig old = make_config();
+    ReloadPlan refused;
+    refused.refusal = "a point added";
+    EXPECT_EQ(command_carry(refused, old, old).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+    ReloadPlan wrong;
+    ChannelPlan channel{.old_index = 0, .new_index = 0};
+    channel.devices.push_back(
+        DevicePlan{.old_index = 0, .new_index = 7, .point_from = {0, 1}});
+    wrong.channels.push_back(channel);
+    EXPECT_EQ(command_carry(wrong, old, old).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+}
+
+// --- The thread's hand-over ----------------------------------------------
+
+TEST(CommandThreadReload, OneReloadIsOfferedAtATime) {
+    const CompiledConfig old = make_config();
+    const CompiledConfig now = make_config(true);
+    OrderLink link(4, 2);
+    test::SimClock clock;
+    CommandThread thread(nullptr, old, {&link}, clock);
+    thread.set_config_epoch(OLD_EPOCH);
+    EXPECT_EQ(thread.acknowledged_epoch(), OLD_EPOCH);
+    std::unique_ptr<CommandReload> first =
+        thread.prepare_reload(now, {&link}, CommandCarry{}, NEW_EPOCH);
+    EXPECT_EQ(first->epoch(), NEW_EPOCH);
+    ASSERT_TRUE(thread.offer_reload(first));
+    EXPECT_EQ(first, nullptr);
+    std::unique_ptr<CommandReload> second =
+        thread.prepare_reload(now, {&link}, CommandCarry{}, NEW_EPOCH + 1);
+    EXPECT_FALSE(thread.offer_reload(second));
+    EXPECT_NE(second, nullptr);  // left with the caller
+    EXPECT_EQ(thread.take_retired(), nullptr);
+    // Not started: nothing is taken over, and the destructor frees it.
+    EXPECT_EQ(thread.acknowledged_epoch(), OLD_EPOCH);
+}
+
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers,misc-non-private-member-variables-in-classes)
+
+}  // namespace
+}  // namespace scada::driver::detail

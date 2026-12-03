@@ -21,6 +21,7 @@
 // be read from any.
 
 #include "command_link.h"
+#include "scada/driver/carry_types.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/tag_value.h"
@@ -237,6 +238,31 @@ public:
         generation_ = generation;
     }
 
+    // The configuration's epoch (D-217), stamped on every order from now
+    // on, so that a worker knows which configuration its indexes are of.
+    void set_config_epoch(std::uint64_t epoch) noexcept {
+        config_epoch_ = epoch;
+    }
+    [[nodiscard]] std::uint64_t config_epoch() const noexcept {
+        return config_epoch_;
+    }
+
+    // At a reload (DI 12; D-217; review by a person): this core, built for
+    // the new configuration over the same links and with its targets
+    // added, takes `old`'s run-time state through `carry`, at `now_ns`
+    // (monotonic; `wall_ns` the realtime clock). An order in flight whose
+    // output ends or whose device starts again is claimed as at the stop
+    // and, if no worker claimed it first, answered ABORTED NOT_STARTED with
+    // nothing sent (the lead's B2); every other follows its names. A
+    // selection ends with RELOAD when its output ends, or, on the authority
+    // row, when it is AUTO and check 6 under the new entry refuses it
+    // (R-23); the others stay. Rate references follow a kept output; write
+    // limiters take their point's history; results held for a retry and
+    // the counts are kept. `old` keeps nothing in flight afterwards. The
+    // command thread, between requests; allocates nothing.
+    void take_over(CommandCore& old, const CommandCarry& carry,
+                   std::int64_t now_ns, std::int64_t wall_ns) noexcept;
+
     // A request taken from the `cmd` queue of `source` at `now_ns`
     // (monotonic; `wall_ns` the realtime clock, for the result's time):
     // answered at once, or an order to its channel's worker.
@@ -437,6 +463,19 @@ private:
     // D-180, D-181).
     void settle(const Slot& slot, bool sent, std::int64_t last_sent_ns,
                 std::int64_t now_ns) noexcept;
+    // `take_over`'s parts: the write limiters, the orders in flight, the
+    // outputs' state (references and selections), the results held.
+    void take_limiters(const CommandCore& old,
+                       const CommandCarry& carry) noexcept;
+    void take_slots(CommandCore& old, const CommandCarry& carry,
+                    std::int64_t wall_ns) noexcept;
+    void take_outputs(CommandCore& old, const CommandCarry& carry,
+                      std::int64_t now_ns) noexcept;
+    // The index among this core's outputs of `old`'s output `index`, by
+    // name; nothing when the carry has no place for it.
+    [[nodiscard]] std::optional<std::size_t> carried_output(
+        const CommandCore& old, const CommandCarry& carry,
+        std::size_t index) const noexcept;
 
     const CompiledConfig* config_;
     std::vector<OrderLink*> links_;
@@ -467,8 +506,9 @@ private:
     std::vector<std::uint32_t> free_;  // free slots; reserved to their count
     std::vector<Retry> retries_;       // reserved to RETRY_CAPACITY
     std::atomic<std::uint64_t> dropped_{0};
-    std::uint64_t last_ticket_ = 0;  // the last dispatch's (D-181)
-    std::uint32_t generation_ = 0;   // the generation attached to (D-213)
+    std::uint64_t last_ticket_ = 0;   // the last dispatch's (D-181)
+    std::uint32_t generation_ = 0;    // the generation attached to (D-213)
+    std::uint64_t config_epoch_ = 0;  // the configuration's (D-217)
     std::atomic<std::uint64_t> stale_{0};
     std::size_t unanswered_ = 0;
     bool posted_ = false;

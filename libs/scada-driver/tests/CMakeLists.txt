@@ -25,6 +25,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     selection_test.cpp
     selection_log_test.cpp
     command_core_test.cpp
+    command_core_carry_test.cpp
     write_outcome_test.cpp
     command_link_test.cpp
     event_log_test.cpp

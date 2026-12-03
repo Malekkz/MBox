@@ -90,9 +90,10 @@ CommandThread::CommandThread(scada_ctx* ctx, const CompiledConfig& config,
       stop_fd_(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)),
       drained_fd_(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)),
       // The bases are made before the members: the core may hold them.
-      core_(config, std::span<OrderLink* const>(links_),
-            static_cast<CommandReads&>(*this),
-            static_cast<ResultPort&>(*this)) {}
+      core_(std::make_unique<CommandCore>(
+          config, std::span<OrderLink* const>(links_),
+          static_cast<CommandReads&>(*this), static_cast<ResultPort&>(*this))),
+      current_(core_.get()) {}
 
 CommandThread::~CommandThread() {
     stop();
@@ -105,6 +106,12 @@ CommandThread::~CommandThread() {
     if (waitset_ != nullptr) {
         scada_waitset_destroy(waitset_);
     }
+    // What a reload left here: offered and never taken over, or retired
+    // and never taken back.
+    const std::unique_ptr<CommandReload> offered(
+        offered_.exchange(nullptr, std::memory_order_acquire));
+    const std::unique_ptr<CommandReload> retired(
+        retired_.exchange(nullptr, std::memory_order_acquire));
 }
 
 Status CommandThread::open(const std::string& process,
@@ -160,7 +167,7 @@ Status CommandThread::open(const std::string& process,
 }
 
 void CommandThread::add_target(std::uint32_t handle, TargetRef target) {
-    core_.add_target(handle, target);
+    core_->add_target(handle, target);
 }
 
 void CommandThread::add_output(const CompiledOutput& output,
@@ -213,7 +220,7 @@ void CommandThread::run() noexcept {
          {.fd = stop_fd_.get(), .events = POLLIN, .revents = 0}}};
     bool taking = true;
     while (!stopping_.load(std::memory_order_acquire)) {
-        int timeout = core_.held() > 0 ? RETRY_WAIT_MS : WAIT_MS;
+        int timeout = core_->held() > 0 ? RETRY_WAIT_MS : WAIT_MS;
         if (next_selection_) {
             // Woken at a selection's timeout, so that its end is logged
             // then (rule 5; Q6).
@@ -230,6 +237,10 @@ void CommandThread::run() noexcept {
         if (stopping_.load(std::memory_order_acquire)) {
             break;
         }
+        // Between requests: nothing is half taken (D-217).
+        const bool holding = taking &&
+                             !draining_.load(std::memory_order_acquire) &&
+                             adopt_reload();
         if (taking && draining_.load(std::memory_order_acquire)) {
             // The stop's first part (DI 10; D-181): no request is taken
             // from now on, the queued orders are answered ABORTED, and
@@ -239,22 +250,22 @@ void CommandThread::run() noexcept {
             clear(stop_fd_.get());
             if (retiring_.load(std::memory_order_acquire)) {
                 abort_queued();
-                core_.clear_selections(clock_->monotonic_ns());
+                core_->clear_selections(clock_->monotonic_ns());
             }
-            core_.stop_taking(clock_->monotonic_ns(), clock_->realtime_ns());
-            held_.store(core_.in_flight() + core_.held(),
+            core_->stop_taking(clock_->monotonic_ns(), clock_->realtime_ns());
+            held_.store(core_->in_flight() + core_->held(),
                         std::memory_order_release);
             (void)scada_tag_notify(ctx_);
             raise(drained_fd_.get());
         }
-        if (taking && (!take_gate_ || take_gate_())) {
+        if (taking && !holding && (!take_gate_ || take_gate_())) {
             take_requests();
         }
-        finish_wake();
+        finish_wake(holding);
     }
     // The end of the stop: what the workers answered is posted; an order
     // still held by a worker stays unanswered (D-151, D-181).
-    core_.abandon(clock_->monotonic_ns(), clock_->realtime_ns());
+    core_->abandon(clock_->monotonic_ns(), clock_->realtime_ns());
     if (selection_log_) {
         selection_log_->flush();
     }
@@ -284,7 +295,7 @@ void CommandThread::abort_queued() noexcept {
             if (code != SCADA_OK) {
                 break;
             }
-            core_.abort_retiring(source, request, clock_->realtime_ns());
+            core_->abort_retiring(source, request, clock_->realtime_ns());
         }
     }
 }
@@ -303,29 +314,112 @@ void CommandThread::take_requests() noexcept {
                 // this generation (the change is slice 9's).
                 break;
             }
-            core_.take(source, request, clock_->monotonic_ns(),
-                       clock_->realtime_ns());
+            core_->take(source, request, clock_->monotonic_ns(),
+                        clock_->realtime_ns());
         }
     }
 }
 
-void CommandThread::finish_wake() noexcept {
+void CommandThread::finish_wake(bool holding) noexcept {
     const std::int64_t now = clock_->monotonic_ns();
-    core_.collect(now, clock_->realtime_ns());
-    core_.retry(now);
+    core_->collect(now, clock_->realtime_ns());
+    core_->retry(now);
     // Selections whose timeout passed or whose mode or device changed end
     // now, and are logged (rule 3; Q4, Q6).
-    next_selection_ = core_.sweep(now);
+    // Not while a reload is held: a device view may show another device
+    // until the thread takes the reload over (D-217).
+    next_selection_ = holding ? std::nullopt : core_->sweep(now);
     if (selection_log_) {
         selection_log_->due(now);
     }
-    held_.store(core_.in_flight() + core_.held(), std::memory_order_release);
+    held_.store(core_->in_flight() + core_->held(), std::memory_order_release);
     // After the posts, and about once a second as a reader (TD 8.4).
-    if (core_.take_posted() || now - last_notify_ns_ >= NOTIFY_PERIOD_NS) {
+    if (core_->take_posted() || now - last_notify_ns_ >= NOTIFY_PERIOD_NS) {
         last_notify_ns_ = now;
         // A refused notify only delays the requesters to their next wake.
         (void)scada_tag_notify(ctx_);
     }
+}
+
+std::unique_ptr<CommandReload> CommandThread::prepare_reload(
+    const CompiledConfig& config, std::vector<OrderLink*> links,
+    CommandCarry carry, std::uint64_t epoch) {
+    std::unique_ptr<CommandReload> reload(new CommandReload());
+    reload->config_ = &config;
+    reload->links_ = std::move(links);
+    reload->core_ = std::make_unique<CommandCore>(
+        config, std::span<OrderLink* const>(reload->links_),
+        static_cast<CommandReads&>(*this), static_cast<ResultPort&>(*this));
+    reload->core_->set_config_epoch(epoch);
+    if (selection_log_) {
+        reload->log_ =
+            std::make_unique<SelectionLogger>(config, log_queue_, *clock_);
+        reload->core_->set_selection_log(reload->log_.get());
+    }
+    reload->carry_ = std::move(carry);
+    reload->epoch_ = epoch;
+    return reload;
+}
+
+bool CommandThread::offer_reload(
+    std::unique_ptr<CommandReload>& reload) noexcept {
+    if (!reload || offered_.load(std::memory_order_acquire) != nullptr ||
+        retired_.load(std::memory_order_acquire) != nullptr) {
+        return false;
+    }
+    released_.store(false, std::memory_order_relaxed);
+    offered_.store(reload.release(), std::memory_order_release);
+    // A wake like an outcome's: the thread clears it at every wake.
+    if (outcome_fd_.valid()) {
+        raise(outcome_fd_.get());
+    }
+    return true;
+}
+
+void CommandThread::release_reload() noexcept {
+    released_.store(true, std::memory_order_release);
+    if (outcome_fd_.valid()) {
+        raise(outcome_fd_.get());
+    }
+}
+
+std::unique_ptr<CommandReload> CommandThread::take_retired() noexcept {
+    return std::unique_ptr<CommandReload>(
+        retired_.exchange(nullptr, std::memory_order_acquire));
+}
+
+bool CommandThread::adopt_reload() noexcept {
+    const CommandReload* offered = offered_.load(std::memory_order_acquire);
+    if (offered == nullptr) {
+        return false;
+    }
+    if (!released_.load(std::memory_order_acquire)) {
+        holding_.store(offered->epoch_, std::memory_order_release);
+        return true;
+    }
+    released_.store(false, std::memory_order_relaxed);
+    std::unique_ptr<CommandReload> next(
+        offered_.exchange(nullptr, std::memory_order_acquire));
+    // The outcomes already posted end their orders under the configuration
+    // they were checked in.
+    core_->collect(clock_->monotonic_ns(), clock_->realtime_ns());
+    if (selection_log_) {
+        selection_log_->flush();  // the old outputs' summaries
+    }
+    // The reads of the take-over (R-23's panel) go through the new
+    // outputs' handles. Swaps, no allocation.
+    std::swap(config_, next->config_);
+    links_.swap(next->links_);
+    outputs_.swap(next->outputs_);
+    next->core_->take_over(*core_, next->carry_, clock_->monotonic_ns(),
+                           clock_->realtime_ns());
+    std::swap(core_, next->core_);
+    std::swap(selection_log_, next->log_);
+    current_.store(core_.get(), std::memory_order_release);
+    acknowledged_.store(next->epoch_, std::memory_order_release);
+    // `next` now holds the side replaced: the main thread frees it.
+    retired_.store(next.release(), std::memory_order_release);
+    return false;
 }
 
 const OutputHandles* CommandThread::handles_of(
@@ -335,9 +429,10 @@ const OutputHandles* CommandThread::handles_of(
 }
 
 void CommandThread::set_log(std::shared_ptr<LogQueue> queue) {
+    log_queue_ = queue;
     selection_log_ =
         std::make_unique<SelectionLogger>(*config_, std::move(queue), *clock_);
-    core_.set_selection_log(selection_log_.get());
+    core_->set_selection_log(selection_log_.get());
 }
 
 TagReading CommandThread::read(std::uint32_t handle) const noexcept {
