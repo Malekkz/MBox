@@ -8,6 +8,8 @@
 // read-backs, the scheduler's timing (the lead's Q5), and the take-over's
 // refusals (the committee on PR 267).
 
+#include "../src/command_link.h"
+#include "../src/worker.h"
 #include "channel_builder.h"
 #include "compile_fixture.h"
 #include "loopback.h"
@@ -249,6 +251,7 @@ struct Rig {
     // `reload`'s two halves: the main thread builds the engine, which the
     // worker takes over at a later boundary.
     void prepare(const Change& change, Transport* other = nullptr) {
+        other_transport = other;
         plan = plan_of(change);
         EXPECT_FALSE(plan.refusal.has_value()) << plan.refusal.value_or("");
         Result<ChannelCarry> made =
@@ -265,7 +268,16 @@ struct Rig {
         EXPECT_TRUE(new_engine->status().ok());
         new_engine->set_order_host(host);
     }
-    void take() { taken = new_engine->take_over(*old_engine, carry); }
+    // The worker's take-over, then what its host does after a reconnect:
+    // the old transport closed in order, off the worker's loop (D-218).
+    void take() {
+        taken = new_engine->take_over(*old_engine, carry);
+        closes_at_take =
+            transport.orderly_closes() + transport.abortive_closes();
+        if (taken && other_transport != nullptr) {
+            transport.close(false);
+        }
+    }
 
     void run_new_until(std::int64_t end_ns) {
         (void)run_engine(*new_engine, clock, end_ns);
@@ -345,6 +357,10 @@ struct Rig {
     ReloadPlan plan;
     ChannelCarry carry;
     bool taken = false;
+    // The transport of the reload, when another; the old transport's closes
+    // when the take-over returned (it closes none itself).
+    Transport* other_transport = nullptr;
+    int closes_at_take = 0;
     SimBus bus;
     SimClock clock;
     SimTransport transport;
@@ -639,6 +655,8 @@ TEST(EngineCarry, AReconnectClosesInOrderAndConnectsAtOnce) {
     const ChannelEngine& engine = rig.reload({.max_pending = "8"}, &other);
     ASSERT_TRUE(rig.taken);
     ASSERT_TRUE(rig.plan.channels[0].reconnect);
+    // The take-over makes no system call: its host closes the old one.
+    EXPECT_EQ(rig.closes_at_take, 0);
     EXPECT_EQ(rig.transport.abortive_closes(), 0);
     EXPECT_EQ(rig.transport.orderly_closes(), 1);
     rig.run_new_until(swap + 50 * MILLISECOND);
@@ -1031,6 +1049,77 @@ TEST(EngineCarryReadBack, IsDroppedUnderAChangedPlan) {
     const std::int64_t last = rig.last_read_of(1);
     rig.run_new_until(std::min(swap + 600 * MILLISECOND, last + SECOND - 1));
     EXPECT_TRUE(rig.reads_of(1, swap).empty());
+}
+
+// --- Orders still in the worker's ring at a take-over (D-218) -------------
+
+// A DIRECT to d1's output, checked under configuration epoch `epoch`, as
+// the command thread puts it in the ring.
+detail::Order ring_order(const CompiledChannel& channel, std::uint64_t epoch) {
+    detail::Order order{};
+    order.ticket = 21;
+    order.config_epoch = epoch;
+    order.device = device_named(channel, "d1");
+    order.output = 0;  // d1_sp
+    order.point = 0;   // its target, d1.p0
+    order.value.pattern = 125;
+    order.value.width = 16;
+    order.request.expiry_mono_ns = 30 * SECOND;
+    return order;
+}
+
+TEST(RingOrders, OneOfTheRunningConfigurationRunsAsIs) {
+    Rig rig;
+    rig.prepare({.swap_devices = true});
+    EngineOrder taken =
+        detail::engine_order_of(ring_order(rig.old_channel(), 2));
+    const std::uint32_t before = taken.device;
+    EXPECT_TRUE(detail::place_ring_order(2, 2, rig.carry, taken));
+    EXPECT_EQ(taken.device, before);
+    // An order made before epochs were stamped (0) is the running one's too.
+    EXPECT_TRUE(detail::place_ring_order(0, 2, rig.carry, taken));
+    EXPECT_EQ(taken.device, before);
+}
+
+TEST(RingOrders, OneOfTheConfigurationBeforeFollowsItsOutputsName) {
+    Rig rig;
+    rig.prepare({.swap_devices = true});
+    EngineOrder taken =
+        detail::engine_order_of(ring_order(rig.old_channel(), 1));
+    ASSERT_EQ(taken.device, device_named(rig.old_channel(), "d1"));
+    EXPECT_TRUE(detail::place_ring_order(1, 2, rig.carry, taken));
+    // d1 is the second device of the new configuration.
+    EXPECT_EQ(taken.device, device_named(rig.new_channel(), "d1"));
+    EXPECT_NE(taken.device, device_named(rig.old_channel(), "d1"));
+    EXPECT_EQ(taken.pattern, 125U);
+}
+
+TEST(RingOrders, OneWhoseOutputEndsIsAbortedOnceWithNothingSent) {
+    Rig rig;
+    rig.prepare({.d1_divide = "100"});  // d1_sp's own row: it ends
+    detail::OrderLink link(4, 1);
+    ASSERT_TRUE(link.open(-1).ok());
+    detail::Order queued = ring_order(rig.old_channel(), 1);
+    ASSERT_TRUE(link.admit(queued));
+    detail::Order order{};
+    ASSERT_TRUE(link.take_order(order));
+    EngineOrder taken = detail::engine_order_of(order);
+    EXPECT_FALSE(
+        detail::place_ring_order(order.config_epoch, 2, rig.carry, taken));
+    // What the worker does then: refused with that status, once.
+    EXPECT_TRUE(link.refuse(order, SCADA_RESULT_ABORTED, Reason::NOT_STARTED));
+    EXPECT_FALSE(link.refuse(order, SCADA_RESULT_ABORTED, Reason::NOT_STARTED));
+    detail::Outcome outcome{};
+    ASSERT_TRUE(link.take_outcome(outcome));
+    EXPECT_EQ(outcome.ticket, 21U);
+    EXPECT_FALSE(outcome.sent);
+    EXPECT_EQ(outcome.status, SCADA_RESULT_ABORTED);
+    EXPECT_EQ(outcome.reason, static_cast<std::uint16_t>(Reason::NOT_STARTED));
+    EXPECT_FALSE(link.take_outcome(outcome));
+    // Nothing of it reached the device.
+    EXPECT_TRUE(std::none_of(
+        rig.bus.log().begin(), rig.bus.log().end(),
+        [](const LoggedRequest& request) { return request.write; }));
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers,misc-non-private-member-variables-in-classes)

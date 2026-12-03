@@ -102,12 +102,12 @@ An added or removed object, or a changed tag, refuses the plan. A
 protocol's own keys reset their device or reconnect their channel (a
 phase-2 deviation).
 
-The engine's side of the swap is here too, not yet called (D-216): an
+The engine's side of the swap (D-216): an
 engine built for the new configuration takes the old one's connection and
 run-time objects by name (`ChannelEngine::take_over`), and its queued
 orders end ABORTED NOT_STARTED when their output's row ends.
 
-So is the command thread's side, not yet called (D-217): a core built for
+The command thread's side (D-217): a core built for
 the new configuration takes the old one's orders in flight, selections,
 rate references, write budgets and held results by name
 (`CommandCore::take_over`). An order of an ended output that no worker
@@ -117,7 +117,17 @@ refuses ends (R-23). The thread holds requests from the offer
 (`CommandThread::offer_reload`) until the workers took over
 (`release_reload`).
 
-Not yet here: the reload's swap in the driver (12), connections kept
+The driver carries a reload live (D-218): when the store's active
+version has the running hash and another `config_id`, it loads and
+compiles the new version aside, builds both sides, holds the command
+thread, hands each worker its new engine at a boundary, then releases the
+command thread. `config_state` is 0 while it loads, 1 once applied, and 2
+when refused (driver-reload-refused; the running configuration stays). A
+thread that does not acknowledge in time is a stall (driver-reload-stalled,
+exit 4); the restart loads the new configuration. A channel enabled or
+disabled is refused for now.
+
+Not yet here: inotify and the memory fallback of a reload, connections kept
 across a generation change, and the safe write past the change limit.
 `docs/decisions.md` D-130 to D-148 record the choices the contracts left
 open.

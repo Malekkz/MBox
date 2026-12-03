@@ -173,6 +173,20 @@ struct DriverSettings {
     // UNREADABLE, as one whose files cannot be read now would. Empty:
     // never. A test sees the retry of a passing failure (D-213).
     std::function<bool()> load_fault;
+    // For tests only: the workers never take a reload's hand-over, so that
+    // the main thread's bound is reached and the reload ends as a stall,
+    // which restarts onto the new configuration (the lead's C; D-218).
+    bool reload_ignore_offers = false;
+    // For tests only: asked by each worker at each boundary before it takes
+    // a reload's hand-over over; false holds the hand-over there, the main
+    // loop running on (the committee on PR 271, a newer active during a
+    // hand-over). Empty: never held. Called on the workers' threads.
+    std::function<bool()> offer_gate;
+    // For tests only: asked by the main thread once every worker took a
+    // reload over, before the command thread is released; false holds the
+    // release (a stop or a generation change after a take-over). Empty:
+    // never held.
+    std::function<bool()> release_gate;
     // The zone directory of the store mode's loads; empty: the build's
     // (`zone_directory()`, D-185). For tests only: a test changes a zone
     // file between two generations (D-213).
