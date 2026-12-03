@@ -92,20 +92,28 @@ rm -rf /var/lib/scada/interim
 systemctl daemon-reload
 ```
 
-Then recover the configuration store and start the service:
+Then enable the boot oneshots of the configuration store. This step is
+required: without them a commit or a switch back that a power cut cut short
+is never finished, and a version `scada-tagd` refuses at boot is never
+switched back. The tree ships a preset that enables both,
+`/usr/lib/systemd/system-preset/50-scada.preset`; apply it, then recover
+the store and start the service:
 
 ```
+systemctl preset scada-conf-recover.service scada-conf-observe.service
+systemctl is-enabled scada-conf-recover.service scada-conf-observe.service
 systemctl start scada-conf-recover.service
 systemctl start scada-hello.service
 systemctl status scada-hello.service
 ```
 
+`systemctl is-enabled` prints `enabled` twice.
+
 `scada-conf-recover.service` runs once per boot, before any service: every
 service is ordered after it. On a machine whose store holds no version yet,
 it commits the installed tree `/usr/share/scada/initial-tree/` as version 1
 (section 7 shows it). Its start timeout is 880 s; on the minimal tree it
-takes a few seconds. To run the oneshots at every boot, enable them:
-`systemctl enable scada-conf-recover.service scada-conf-observe.service`.
+takes a few seconds. Enabled, both oneshots run at every boot.
 
 The unit runs `scada-hello --service`. `systemctl start` returns only after
 the service has reported readiness, because the unit is of type `notify`. The status shows `active (running)` and

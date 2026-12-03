@@ -5547,7 +5547,9 @@ Decision:
   - A dependency would make every watchdog restart of a service start a failed `--recover` again: it would wait up to its start timeout and empty `check/` each time.
   - A service waits for `active` itself (13.5), so ordering is enough.
   - This form is chosen over a `Before=` list in the oneshot's unit, which every new service would have to join.
-- **`RemainAfterExit=yes` on both**, so that a successful oneshot stays active for the boot and a later `systemctl start` of a unit ordered after it does not run it again.
+- **`RemainAfterExit=yes` on both**, so that a successful oneshot stays active for the boot and a later start of it or of its target does not run it again.
+- **Both oneshots are enabled by a preset** that the install tree ships: `deploy/systemd/50-scada.preset`, with `enable scada-conf-recover.service` and `enable scada-conf-observe.service`, installed in `SCADA_INSTALL_SYSTEMD_PRESETDIR` (`usr/lib/systemd/system-preset`, a cache variable like the unit directory). A package, or `systemctl preset`, enables both, and `docs/install.md` makes it a required step (the PR 272 review). Without them, a commit or a switch back that a power cut cut short is never finished, and a version `scada-tagd` refused at boot is never switched back.
+- **No `SystemCallFilter=`** on either oneshot: the check children need `execveat`, `close_range` and `prctl`, and 13 gives no filter. The layout test forbids the key.
 - **The start timeouts** are `scada::confctl::boot_times()`. It sums `lock_times()`, the same figures as `scadactl`'s help text, adds the wait for the host lock of the checks (60 s, `confchild::DEFAULT_LOCK_WAIT`) before each run of the validation child or the checks, and adds an allowance of 60 s for the copy of a tree, its syncs and the start, which no limit bounds.
   - `--recover` waits for the store lock (60 s) and the host lock (60 s), then makes a first commit through stage 7: the validation child's 640 s and the checks' 60 s. The total is 880 s. A oneshot has no start timeout by default; 13 names none for `--recover`, and this one bounds a hung recovery so that it fails visibly.
   - `--observe` waits for the store lock (60 s) and observes an earlier apply again (30 s). It may then make an automatic commit: the host lock (60 s), 700 s, and its own 30 s of observation. Then it runs the checks after a driver update: the host lock again (60 s) and 60 s. The total is 1060 s.
@@ -5574,7 +5576,14 @@ Tests:
   - the store's tmpfiles line;
   - the installed `scada-conf` and first-start tree.
   
-  Staged units edited to set `RemainAfterExit=no`, `CapabilityBoundingSet=~CAP_KILL`, `PrivateNetwork=yes` or a second `TimeoutStartSec=`, a service given `Wants=` on `--recover`, and a sysusers file without one user each fail it.
+  `read_unit` clears the settings of the unit read before, so that none passes for the next one's.
+- **`install-layout-rejects-*`** are the negative cases: each copies the staged tree, makes one edit, and fails unless the layout check rejects the result. There are eleven:
+  - `scada-tagd.service` without its `After=` on `--recover`, or with `Wants=` on it;
+  - `--observe` without its `TimeoutStartSec=`, or with a second one;
+  - `--observe` with `RemainAfterExit=no`, `CapabilityBoundingSet=~CAP_KILL` or `PrivateNetwork=yes`;
+  - `--recover` with `Restart=` or `SystemCallFilter=`;
+  - the sysusers file without one user;
+  - the preset without `--observe`.
 - `install-units-verify` runs `systemd-analyze verify` on both units.
 - `BootTimes.*` and the process test above.
 

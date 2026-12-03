@@ -17,6 +17,9 @@ foreach(oneshot IN ITEMS recover observe)
     "${unit}" @ONLY)
   install(FILES "${unit}" DESTINATION "${SCADA_INSTALL_SYSTEMD_UNITDIR}")
 endforeach()
+# The preset that enables both oneshots (D-219).
+install(FILES "${PROJECT_SOURCE_DIR}/deploy/systemd/50-scada.preset"
+  DESTINATION "${SCADA_INSTALL_SYSTEMD_PRESETDIR}")
 install(FILES "${PROJECT_SOURCE_DIR}/deploy/initial-tree/system.yaml"
   DESTINATION "${SCADA_INSTALL_INITIAL_TREEDIR}")
 # For the install tests, which verify these units with the services'.

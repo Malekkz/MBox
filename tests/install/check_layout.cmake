@@ -1,7 +1,7 @@
 # Checks the staged tree at STAGE against the directory layout of reference
 # 4.4. BINDIR, UNITDIR, SYSUSERSDIR and TMPFILESDIR are relative to STAGE;
 # UNITS is the list of service units, ONESHOT_UNITS that of the boot
-# oneshots; LIBEXECDIR is relative to STAGE too.
+# oneshots; LIBEXECDIR and PRESETDIR are relative to STAGE too.
 
 # A script run with -P starts with old policies; IN_LIST needs 3.3's, and
 # this also ends the CMP0007 warnings of the list() calls below.
@@ -103,8 +103,14 @@ endif()
 
 # The settings of `unit` (lines `key=value`, comments left out) as the list
 # `<prefix>_keys` and one variable `<prefix>_<key>` per key. A key a unit
-# sets twice fails: a later line would override what the checks read.
+# sets twice fails: a later line would override what the checks read. The
+# settings of the unit read before under the same prefix are cleared first,
+# so that none of them passes for this unit's.
 function(read_unit unit prefix)
+  foreach(key IN LISTS ${prefix}_keys)
+    unset(${prefix}_${key} PARENT_SCOPE)
+    unset(${prefix}_${key})
+  endforeach()
   file(STRINGS "${STAGE}/${UNITDIR}/${unit}" lines REGEX "^[A-Za-z]+=")
   set(keys "")
   foreach(line IN LISTS lines)
@@ -140,12 +146,14 @@ endfunction()
 
 # One mount and PID namespace with every process that checks (13.1, D-203),
 # root so that the children can drop to scada-check, the network as the
-# host's, and no hard dependency; --recover is not restarted (13).
+# host's, no hard dependency, and no system call filter (the check children
+# need execveat, close_range and prctl, and 13 gives none); --recover is not
+# restarted (13).
 set(forbidden_keys
   PrivatePIDs PrivateMounts PrivateUsers PrivateNetwork PrivateIPC
   DynamicUser User Group RuntimeDirectory TemporaryFileSystem BindPaths
   BindReadOnlyPaths RootDirectory RootImage MountNamespacePath Requires
-  Requisite BindsTo PartOf)
+  Requisite BindsTo PartOf SystemCallFilter)
 set(recover_forbidden_keys ${forbidden_keys} Restart RestartSec
   RestartPreventExitStatus StartLimitIntervalSec StartLimitBurst)
 set(observe_forbidden_keys ${forbidden_keys})
@@ -201,6 +209,20 @@ foreach(unit IN LISTS UNITS)
     endforeach()
   endif()
 endforeach()
+
+# The preset enables both oneshots, so that a package or `systemctl preset`
+# turns them on (D-219).
+expect_file("${PRESETDIR}/50-scada.preset")
+if(EXISTS "${STAGE}/${PRESETDIR}/50-scada.preset")
+  file(STRINGS "${STAGE}/${PRESETDIR}/50-scada.preset" preset_lines
+    REGEX "^[^#]")
+  set(expected_preset
+    "enable scada-conf-recover.service" "enable scada-conf-observe.service")
+  if(NOT preset_lines STREQUAL expected_preset)
+    message(SEND_ERROR
+      "50-scada.preset does not enable both oneshots: ${preset_lines}")
+  endif()
+endif()
 
 # Every process of configuration schemas 12.2 has its system user, defined
 # once (12.2: the install tree creates them all, from phase 2 on).

@@ -17,7 +17,9 @@ Wants=systemd-tmpfiles-setup.service
 [Service]
 Type=oneshot
 # Active for the rest of the boot once it has succeeded, so that a later
-# `systemctl start` of a unit ordered after it does not run recovery again.
+# start of this unit or of its target finds it done and does not recover
+# again; the services are only ordered after it and never start it. A
+# failed run stays failed until a person starts it or the next boot.
 RemainAfterExit=yes
 ExecStart=@SCADA_CONF_EXECUTABLE@ --recover
 # No Restart=: exit 1 (a store it cannot read, a first-start tree refused)

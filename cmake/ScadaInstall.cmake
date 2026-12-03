@@ -33,6 +33,9 @@ set(SCADA_INSTALL_SYSUSERSDIR "usr/lib/sysusers.d" CACHE STRING
 set(SCADA_INSTALL_TMPFILESDIR "usr/lib/tmpfiles.d" CACHE STRING
   "Directory for tmpfiles.d files, relative to the root of the staged tree")
 
+set(SCADA_INSTALL_SYSTEMD_PRESETDIR "usr/lib/systemd/system-preset" CACHE
+  STRING "Directory for systemd preset files, relative to the root of the staged tree")
+
 # The group every service belongs to (reference 4.2).
 set(SCADA_GROUP "scada")
 
