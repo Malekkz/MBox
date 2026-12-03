@@ -4,6 +4,7 @@
 #include "command_link.h"
 #include "command_thread.h"
 #include "element.h"
+#include "event_log.h"
 #include "loader_thread.h"
 #include "scada/common/clock.h"
 #include "scada/common/fd.h"
@@ -13,11 +14,15 @@
 #include "scada/confstore/layout.h"
 #include "scada/confstore/records.h"
 #include "scada/confstore/store.h"
+#include "scada/driver/carry.h"
+#include "scada/driver/carry_types.h"
+#include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/load.h"
 #include "scada/driver/point_rules.h"
 #include "scada/driver/protocol.h"
+#include "scada/driver/reload.h"
 #include "scada/driver/timing.h"
 #include "scada/driver/transport.h"
 #include "scada/service/notify.h"
@@ -579,6 +584,51 @@ private:
     // At the poll while running: `config_state` 3 for an `active` of
     // another hash, 1 for one of the `config_id` running (DI 10).
     void poll_running() noexcept;
+
+    // --- The live reload (DI 12; D-218) ------------------------------------
+    // A new active of the running `config_hash` under another `config_id`:
+    // loaded aside, planned, built aside, handed to the command thread and
+    // the workers, acknowledged, then the old side freed.
+    struct LiveReload {
+        enum class Step : std::uint8_t { LOADING, HOLDING, HANDING, RELEASING };
+        Step step = Step::LOADING;
+        std::uint64_t epoch = 0;
+        std::int64_t started_ns = 0;
+        std::int64_t deadline_ns = 0;  // the bound of the current wait
+        confstore::VersionNumber active = 0;
+        std::string config_id;
+        std::unique_ptr<CompiledConfig> config;
+        LoadContext context;
+        ReloadPlan plan;
+        // Per new channel: its worker, and the hand-over before it is
+        // offered.
+        std::vector<Worker*> workers;
+        std::vector<std::unique_ptr<detail::EngineHandover>> handovers;
+        std::vector<detail::OrderLink*> links;
+        std::unique_ptr<detail::CommandReload> command;
+        std::vector<detail::CappedPendingWrites> capped;
+    };
+    void begin_reload(confstore::VersionNumber active,
+                      const std::string& config_id) noexcept;
+    // One step of the reload at `now`; a run's end when a thread did not
+    // acknowledge within its bound (a stall: the restart takes the new
+    // configuration, the lead's C).
+    [[nodiscard]] std::optional<RunEnd> reload_step(std::int64_t now) noexcept;
+    void reload_loaded(detail::LoadResult result) noexcept;
+    void refuse_reload(std::string_view reason) noexcept;
+    [[nodiscard]] Status build_reload() noexcept;
+    // May throw std::bad_alloc (caught by `build_reload`).
+    [[nodiscard]] Status build_handover(std::size_t channel);
+    void add_reload_target(const CompiledDevice& owner,
+                           detail::TargetRef target);
+    [[nodiscard]] Status build_command_reload() noexcept;
+    void offer_workers(std::int64_t now) noexcept;
+    void finish_reload(std::int64_t now) noexcept;
+    [[nodiscard]] RunEnd reload_stalled(Worker* worker,
+                                        std::string_view what) noexcept;
+    // The reload is dropped at a generation change: whatever it holds is
+    // freed with the rest by `release`.
+    void drop_reload() noexcept;
     // Stops the writers and detaches, so that a new attach can follow.
     // False if a writer did not stop within the stop budget.
     [[nodiscard]] bool release() noexcept;
@@ -789,6 +839,11 @@ private:
     std::unique_ptr<detail::CommandThread> command_;
     std::optional<std::uint16_t> process_owner_;  // the main thread's
     std::optional<detail::ProcessTags> process_tags_;
+    // After the workers and the command thread, so that it is freed first
+    // (its hand-overs borrow them); `release` frees it after them when a
+    // thread may hold its new configuration.
+    std::optional<LiveReload> reload_;
+    std::uint64_t config_epoch_ = 1;
     // Per worker: the progress last seen and when it last moved.
     // After the settings, whose period it takes once they are valid.
     detail::StallWatch watch_{settings_status_.ok()
@@ -1110,6 +1165,7 @@ Status Driver::Impl::assign_channels() noexcept {
         worker->assign(channel, *protocol_, std::move(transport),
                        caps_of(channel, *protocol_),
                        stall_limit_ns(channel, *protocol_));
+        worker->set_config_epoch(config_epoch_);
         workers_.push_back(worker);
     }
     Status every = every_owner_claimed(claimed);
@@ -1433,6 +1489,7 @@ Status Driver::Impl::make_links() noexcept {
         command_ = std::make_unique<detail::CommandThread>(
             ctx_, *config_, std::move(borrowed), *clock_);
         command_->set_generation(*generation);
+        command_->set_config_epoch(config_epoch_);
         command_->set_take_gate(settings_.take_gate);
         if (logger_ != nullptr && !command_queue_) {
             // The command thread's own queue: the ends of selections nobody
@@ -2427,6 +2484,455 @@ void Driver::Impl::changed() noexcept {
     change_.reset();
 }
 
+namespace {
+// How often the main thread looks at a reload in progress: the hand-over
+// waits for threads that answer within a boundary (reference 15.2: 2 s).
+constexpr std::int64_t RELOAD_STEP_NS = 5'000'000;
+// The command thread's bound to hold or take over a reload: it wakes at
+// least once a second (command_thread.cpp), so three wakes.
+constexpr std::int64_t COMMAND_RELOAD_LIMIT_NS = 3'000'000'000;
+}  // namespace
+
+void Driver::Impl::begin_reload(confstore::VersionNumber active,
+                                const std::string& config_id) noexcept {
+    try {
+        reload_.emplace();
+        reload_->active = active;
+        reload_->config_id = config_id;
+        reload_->started_ns = scada::monotonic_ns();
+        reload_->epoch = config_epoch_ + 1;
+        active_at_load_ = active;
+        // R1: the new `config_id`, state 0, while it is loaded aside.
+        running_state_ = detail::ConfigState::LOADING;
+        if (process_tags_.has_value() &&
+            process_tags_->configuration(config_id_tag(config_id).value_or(0),
+                                         running_state_)) {
+            (void)scada_tag_notify(ctx_);
+        }
+        log(LogLevel::NOTICE, "reloading the configuration",
+            {{"MESSAGE_ID", "driver-reload-loading"},
+             {"CONFIG_ID", config_id},
+             {"RUNNING_CONFIG_ID", running_id_}});
+        detail::LoadRequest request{
+            .store_dir = settings_.store_dir,
+            .process = settings_.process,
+            .config_hash = running_hash_,
+            .zone_dir = settings_.zone_dir.empty()
+                            ? std::string(zone_directory())
+                            : settings_.zone_dir,
+            .protocol = protocol_,
+            .hold = settings_.load_hold,
+            .fault = settings_.load_fault};
+        if (!loader_.begin(std::move(request)).ok()) {
+            refuse_reload("the load could not be started");
+        }
+    } catch (const std::bad_alloc&) {
+        refuse_reload("out of memory");
+    }
+}
+
+void Driver::Impl::refuse_reload(std::string_view reason) noexcept {
+    // The running configuration stays; the new one is refused (12): state
+    // 2 with its `config_id`, logged at ERROR naming the running one.
+    const std::string config_id =
+        reload_.has_value() ? reload_->config_id : std::string();
+    running_state_ = detail::ConfigState::REFUSED;
+    if (process_tags_.has_value() &&
+        process_tags_->configuration(config_id_tag(config_id).value_or(0),
+                                     running_state_)) {
+        (void)scada_tag_notify(ctx_);
+    }
+    log(LogLevel::ERROR, "reload refused; the running configuration stays",
+        {{"MESSAGE_ID", "driver-reload-refused"},
+         {"CONFIG_ID", config_id},
+         {"RUNNING_CONFIG_ID", running_id_},
+         {"REASON", std::string(reason)}});
+    reload_.reset();
+}
+
+void Driver::Impl::reload_loaded(detail::LoadResult result) noexcept {
+    if (active_number() != reload_->active) {
+        // A newer active came during the load (B2): this one is dropped,
+        // and the next poll starts the newer one's.
+        log(LogLevel::NOTICE, "load dropped: the active version moved",
+            {{"MESSAGE_ID", "driver-load-dropped"},
+             {"CONFIG_ID", reload_->config_id}});
+        active_at_load_.reset();
+        reload_.reset();
+        return;
+    }
+    if (result.loaded.outcome != LoadOutcome::LOADED ||
+        result.loaded.config == nullptr) {
+        refuse_reload(result.loaded.reason.empty() ? "the load failed"
+                                                   : result.loaded.reason);
+        return;
+    }
+    reload_->config = std::move(result.loaded.config);
+    reload_->config_id = result.loaded.config_id;
+    reload_->context = std::move(result.context);
+    Result<ReloadPlan> plan = reload_plan(*config_, *reload_->config);
+    if (!plan.ok()) {
+        refuse_reload(plan.status().message());
+        return;
+    }
+    reload_->plan = std::move(plan).value();
+    if (reload_->plan.refusal.has_value()) {
+        const std::string why = *reload_->plan.refusal;
+        refuse_reload(why);
+        return;
+    }
+    const Status built = build_reload();
+    if (!built.ok()) {
+        refuse_reload(built.message());
+        return;
+    }
+    const std::int64_t now = scada::monotonic_ns();
+    if (command_ && reload_->command) {
+        if (!command_->offer_reload(reload_->command)) {
+            refuse_reload("the command thread holds an earlier reload");
+            return;
+        }
+        reload_->step = LiveReload::Step::HOLDING;
+        reload_->deadline_ns = add(now, COMMAND_RELOAD_LIMIT_NS);
+        return;
+    }
+    offer_workers(now);
+}
+
+Status Driver::Impl::build_reload() noexcept {
+    LiveReload& reload = *reload_;
+    const CompiledConfig& now = *reload.config;
+    try {
+        reload.workers.assign(now.channels.size(), nullptr);
+        reload.handovers.resize(now.channels.size());
+        reload.links.assign(now.channels.size(), nullptr);
+        for (const ChannelPlan& channel : reload.plan.channels) {
+            if (channel.old_index >= workers_.size() ||
+                channel.new_index >= now.channels.size()) {
+                return {StatusCode::INVALID_ARGUMENT,
+                        "the plan does not pair with the workers"};
+            }
+            const CompiledChannel& before =
+                config_->channels[channel.old_index];
+            const CompiledChannel& after = now.channels[channel.new_index];
+            if (before.enabled != after.enabled) {
+                // A channel enabled or disabled changes the worker's loop
+                // (an engine or none): not carried live yet (D-218).
+                return {StatusCode::FAILED_PRECONDITION,
+                        "a channel enabled or disabled is not reloaded live "
+                        "yet"};
+            }
+            reload.workers[channel.new_index] = workers_[channel.old_index];
+            if (channel.old_index < links_.size()) {
+                reload.links[channel.new_index] =
+                    links_[channel.old_index].get();
+            }
+        }
+        for (std::size_t channel = 0; channel < now.channels.size();
+             ++channel) {
+            const Status built = build_handover(channel);
+            if (!built.ok()) {
+                return built;
+            }
+        }
+        return build_command_reload();
+    } catch (const std::bad_alloc&) {
+        return {StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
+    }
+}
+
+Status Driver::Impl::build_handover(std::size_t channel) {
+    LiveReload& reload = *reload_;
+    const CompiledChannel& after = reload.config->channels[channel];
+    const ChannelPlan* plan = nullptr;
+    for (const ChannelPlan& each : reload.plan.channels) {
+        if (each.new_index == channel) {
+            plan = &each;
+        }
+    }
+    Worker* worker = reload.workers[channel];
+    if (plan == nullptr || worker == nullptr) {
+        return {StatusCode::INVALID_ARGUMENT, "no worker for a channel"};
+    }
+    auto handover = std::make_unique<detail::EngineHandover>();
+    handover->epoch = reload.epoch;
+    handover->channel = &after;
+    Result<ChannelCarry> carry = channel_carry(
+        reload.plan,
+        static_cast<std::size_t>(&*plan - reload.plan.channels.data()),
+        config_->channels[plan->old_index], after);
+    if (!carry.ok()) {
+        return carry.status();
+    }
+    handover->carry = std::move(carry).value();
+    handover->caps = caps_of(after, *protocol_);
+    Status resolved = resolve(after, worker->owner(), handover->handles);
+    if (!resolved.ok()) {
+        return resolved;
+    }
+    SystemTagHandles system;
+    resolved = resolve_system(after, worker->owner(), system);
+    if (!resolved.ok()) {
+        return resolved;
+    }
+    handover->system.emplace(ctx_, std::move(system));
+    handover->events.emplace(after, worker->log_queue());
+    if (after.enabled) {
+        Transport* transport = worker->transport();
+        if (plan->reconnect) {
+            handover->transport = transport_of(after);
+            if (handover->transport == nullptr) {
+                return {StatusCode::INVALID_ARGUMENT,
+                        "no transport for a reconnect"};
+            }
+            transport = handover->transport.get();
+        }
+        if (transport == nullptr) {
+            return {StatusCode::FAILED_PRECONDITION, "no running transport"};
+        }
+        handover->engine = std::make_unique<ChannelEngine>(
+            after, *protocol_, *transport, *clock_, worker->sink(),
+            std::span<const DeviceCaps>(handover->caps), false);
+        if (!handover->engine->status().ok()) {
+            return handover->engine->status();
+        }
+    }
+    reload.handovers[channel] = std::move(handover);
+    return {};
+}
+
+Status Driver::Impl::build_command_reload() noexcept {
+    if (!command_) {
+        return {};
+    }
+    LiveReload& reload = *reload_;
+    const CompiledConfig& now = *reload.config;
+    Result<CommandCarry> carry = command_carry(reload.plan, *config_, now);
+    if (!carry.ok()) {
+        return carry.status();
+    }
+    try {
+        reload.command = command_->prepare_reload(
+            now, reload.links, std::move(carry).value(), reload.epoch);
+        for (std::uint32_t channel = 0; channel < now.channels.size();
+             ++channel) {
+            const CompiledChannel& compiled = now.channels[channel];
+            for (std::uint32_t device = 0; device < compiled.devices.size();
+                 ++device) {
+                const CompiledDevice& owner = compiled.devices[device];
+                for (std::uint32_t point = 0; point < owner.points.size();
+                     ++point) {
+                    add_reload_target(owner,
+                                      detail::TargetRef{.channel = channel,
+                                                        .device = device,
+                                                        .point = point});
+                }
+            }
+        }
+        reload.capped = detail::capped_pending_writes(
+            now, std::span<detail::OrderLink* const>(reload.links));
+    } catch (const std::bad_alloc&) {
+        return {StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
+    }
+    return {};
+}
+
+void Driver::Impl::add_reload_target(const CompiledDevice& owner,
+                                     detail::TargetRef target) {
+    std::uint32_t handle = SCADA_INVALID_HANDLE;
+    if (scada_tag_resolve(
+            ctx_, point_tag_name(owner, owner.points[target.point]).c_str(),
+            &handle) != SCADA_OK) {
+        return;
+    }
+    for (std::uint32_t output = 0; output < owner.outputs.size(); ++output) {
+        if (owner.outputs[output].point == target.point) {
+            target.output = output;
+        }
+    }
+    reload_->command->add_target(handle, target);
+    if (target.output == detail::NO_OUTPUT) {
+        return;
+    }
+    const CompiledOutput& out = owner.outputs[target.output];
+    // A new panel input is resolved here, before the swap; it reads as not
+    // found, and fails closed, until it is there (R-23).
+    reload_->command->add_output(
+        out, detail::OutputHandles{.mode = read_handle(out.name + ".mode"),
+                                   .panel = out.local_blocks_auto
+                                                ? read_handle(out.panel_input)
+                                                : SCADA_INVALID_HANDLE,
+                                   .target = handle});
+}
+
+void Driver::Impl::offer_workers(std::int64_t now) noexcept {
+    LiveReload& reload = *reload_;
+    std::int64_t limit = 0;
+    for (std::size_t channel = 0; channel < reload.handovers.size();
+         ++channel) {
+        Worker* worker = reload.workers[channel];
+        // The offer cannot be refused: a reload is offered only once the
+        // one before was taken back (`finish_reload`).
+        (void)worker->offer(reload.handovers[channel]);
+        limit = std::max(limit, worker->stall_limit_ns());
+    }
+    reload.step = LiveReload::Step::HANDING;
+    reload.deadline_ns = add(now, limit);
+}
+
+std::optional<RunEnd> Driver::Impl::reload_step(std::int64_t now) noexcept {
+    LiveReload& reload = *reload_;
+    switch (reload.step) {
+        case LiveReload::Step::LOADING: {
+            std::optional<detail::LoadResult> result = loader_.take();
+            if (result.has_value()) {
+                reload_loaded(std::move(*result));
+            }
+            return std::nullopt;
+        }
+        case LiveReload::Step::HOLDING:
+            if (command_->holding_epoch() == reload.epoch) {
+                offer_workers(now);
+            } else if (now > reload.deadline_ns) {
+                return reload_stalled(nullptr, "the command thread");
+            }
+            return std::nullopt;
+        case LiveReload::Step::HANDING: {
+            Worker* late = nullptr;
+            for (Worker* worker : reload.workers) {
+                if (worker->acknowledged_epoch() != reload.epoch) {
+                    late = worker;
+                }
+            }
+            if (late == nullptr) {
+                if (command_) {
+                    command_->release_reload();
+                    reload.step = LiveReload::Step::RELEASING;
+                    reload.deadline_ns = add(now, COMMAND_RELOAD_LIMIT_NS);
+                } else {
+                    finish_reload(now);
+                }
+            } else if (now > reload.deadline_ns) {
+                return reload_stalled(late, "a worker");
+            }
+            return std::nullopt;
+        }
+        case LiveReload::Step::RELEASING:
+            if (command_->acknowledged_epoch() == reload.epoch) {
+                finish_reload(now);
+            } else if (now > reload.deadline_ns) {
+                return reload_stalled(nullptr, "the command thread");
+            }
+            return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+void Driver::Impl::finish_reload(std::int64_t now) noexcept {
+    LiveReload& reload = *reload_;
+    // Every thread acknowledged: what they handed back is freed first (it
+    // borrows the old configuration), then the old configuration.
+    for (Worker* worker : reload.workers) {
+        const std::unique_ptr<detail::EngineHandover> retired =
+            worker->take_retired();
+    }
+    std::unique_ptr<detail::CommandReload> retired_command;
+    if (command_) {
+        retired_command = command_->take_retired();
+    }
+    // The threads and links in the new configuration's channel order.
+    std::vector<std::unique_ptr<detail::OrderLink>> links(links_.size());
+    for (const ChannelPlan& channel : reload.plan.channels) {
+        if (channel.old_index < links_.size() &&
+            channel.new_index < links.size()) {
+            links[channel.new_index] = std::move(links_[channel.old_index]);
+        }
+    }
+    links_.swap(links);
+    workers_.swap(reload.workers);
+    retired_command.reset();
+    owned_.swap(reload.config);
+    config_ = owned_.get();
+    reload.config.reset();  // the old configuration
+    ++config_epoch_;
+    running_id_ = reload.config_id;
+    running_context_ = std::move(reload.context);
+    running_state_ = detail::ConfigState::APPLIED;
+    if (process_tags_.has_value() &&
+        process_tags_->configuration(config_id_tag(running_id_).value_or(0),
+                                     running_state_)) {
+        (void)scada_tag_notify(ctx_);
+    }
+    std::size_t live = 0;
+    std::size_t reset = 0;
+    std::size_t reconnect = 0;
+    for (const ChannelPlan& channel : reload.plan.channels) {
+        reconnect += channel.reconnect ? 1 : 0;
+        for (const DevicePlan& device : channel.devices) {
+            reset +=
+                device.reset || device.enable != EnableChange::NONE ? 1 : 0;
+            live += device.live ? 1 : 0;
+        }
+    }
+    std::size_t ended = 0;
+    for (const OutputPlan& output : reload.plan.outputs) {
+        ended += output.ends ? 1 : 0;
+    }
+    log(LogLevel::NOTICE, "configuration reloaded",
+        {{"MESSAGE_ID", "driver-reload-applied"},
+         {"CONFIG_ID", running_id_},
+         {"DURATION_MS", std::to_string((now - reload.started_ns) / NS_PER_MS)},
+         {"DEVICES_LIVE", std::to_string(live)},
+         {"DEVICES_RESET", std::to_string(reset)},
+         {"CHANNELS_RECONNECTED", std::to_string(reconnect)},
+         {"OUTPUTS_ENDED", std::to_string(ended)}});
+    for (const detail::CappedPendingWrites& capped : reload.capped) {
+        log(LogLevel::NOTICE,
+            "max_pending_writes raised to " + std::to_string(capped.wanted) +
+                "; capacity " + std::to_string(capped.capacity) +
+                " until restart",
+            {{"MESSAGE_ID", "driver-pending-writes-capped"},
+             {"CHANNEL", config_->channels[capped.channel].name}});
+    }
+    reload_.reset();
+}
+
+RunEnd Driver::Impl::reload_stalled(Worker* worker,
+                                    std::string_view what) noexcept {
+    // The lead's C: no partial rollback. Logged naming the thread, the
+    // epoch and both configurations, then a stall as any other: the
+    // service manager restarts the process, which loads the active (new)
+    // configuration.
+    log(LogLevel::ERROR, "reload not acknowledged; restarting",
+        {{"MESSAGE_ID", "driver-reload-stalled"},
+         {"THREAD", worker != nullptr ? "channel " + worker->channel().name
+                                      : std::string(what)},
+         {"EPOCH", std::to_string(reload_->epoch)},
+         {"CONFIG_ID", reload_->config_id},
+         {"RUNNING_CONFIG_ID", running_id_}});
+    if (worker == nullptr && workers_.empty()) {
+        if (command_) {
+            command_->stop();
+        }
+        joined_ = false;
+        return RunEnd::STALLED;
+    }
+    return after_stall(worker != nullptr ? *worker : *workers_.front());
+}
+
+void Driver::Impl::drop_reload() noexcept {
+    if (!reload_.has_value()) {
+        return;
+    }
+    if (reload_->step == LiveReload::Step::LOADING) {
+        // The load in flight is the generation change's to discard.
+        stale_load_ = loader_.busy();
+        reload_.reset();
+    }
+    // A hand-over in progress: its new configuration may be some threads'
+    // already; `release` frees it once they are gone.
+}
+
 void Driver::Impl::poll_running() noexcept {
     // DI 10, Q2: an `active` of another hash is the next generation's:
     // `config_state` 3, the old `config_id` kept; one of the `config_id`
@@ -2452,6 +2958,11 @@ void Driver::Impl::poll_running() noexcept {
             state = detail::ConfigState::APPLIED;
         } else if (version.value().meta.config_hash != running_hash_) {
             state = detail::ConfigState::OLD;
+        } else if (!reload_.has_value() && workers_.size() > 0) {
+            // The same tag set under another `config_id`: a reload (DI 12;
+            // D-218).
+            begin_reload(*active, version.value().meta.config_id);
+            return;
         }
     } catch (const std::bad_alloc&) {
         return;
@@ -2496,6 +3007,9 @@ bool Driver::Impl::release() noexcept {
     }
     command_.reset();
     links_.clear();
+    // A reload cut short by the generation change: its new configuration
+    // is no thread's any more.
+    reload_.reset();
     watched_.clear();
     logged_refused_.clear();
     config_ = nullptr;
@@ -2901,7 +3415,14 @@ std::optional<RunEnd> Driver::Impl::run_loop(Status& failure) noexcept {
     std::int64_t next_beat = scada::monotonic_ns();
     std::int64_t next_poll = add(next_beat, detail::POLL_PERIOD_NS);
     for (;;) {
-        if (signalled(next_beat)) {
+        // A reload in progress is looked at often: its hand-over waits for
+        // threads that answer within a boundary.
+        const std::int64_t wake =
+            reload_.has_value() && reload_->step != LiveReload::Step::LOADING
+                ? std::min(next_beat,
+                           add(scada::monotonic_ns(), RELOAD_STEP_NS))
+                : next_beat;
+        if (signalled(wake)) {
             // The stop of 10: the workers stop at their next boundary and
             // disconnect; the heartbeat goes on until they have.
             log(LogLevel::INFO, "driver stopping",
@@ -2914,6 +3435,11 @@ std::optional<RunEnd> Driver::Impl::run_loop(Status& failure) noexcept {
             return finish(RunEnd::STOPPED);
         }
         const std::int64_t now = scada::monotonic_ns();
+        if (reload_.has_value()) {
+            if (const std::optional<RunEnd> end = reload_step(now)) {
+                return *end;
+            }
+        }
         if (now < next_beat) {
             continue;
         }
@@ -2929,6 +3455,7 @@ std::optional<RunEnd> Driver::Impl::run_loop(Status& failure) noexcept {
         publish_counts();
         const Beat said = beat();
         if (said == Beat::RETIRING && from_store_) {
+            drop_reload();
             return std::nullopt;  // the generation change (DI 9.2)
         }
         if (said == Beat::RETIRING) {

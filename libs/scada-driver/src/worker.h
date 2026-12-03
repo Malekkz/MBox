@@ -181,6 +181,10 @@ public:
     [[nodiscard]] Transport* transport() const noexcept {
         return transport_.get();
     }
+    // The queue it logs into, for a reload's event log. Main thread.
+    [[nodiscard]] const std::shared_ptr<LogQueue>& log_queue() const noexcept {
+        return log_queue_;
+    }
     // The configuration epoch of the start. Main thread, before `begin`.
     void set_config_epoch(std::uint64_t epoch) noexcept {
         config_epoch_ = epoch;
