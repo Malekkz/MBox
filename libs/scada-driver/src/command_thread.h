@@ -89,8 +89,15 @@ public:
 
 private:
     friend class CommandThread;
-    CommandReload() = default;
+    // Made by CommandThread::prepare_reload only.
+    struct Key {
+        explicit Key() = default;
+    };
 
+public:
+    explicit CommandReload(Key /*key*/) noexcept {}
+
+private:
     const CompiledConfig* config_ = nullptr;
     std::vector<OrderLink*> links_;
     std::unordered_map<const CompiledOutput*, OutputHandles> outputs_;
@@ -194,17 +201,36 @@ public:
     // its sweep (outcomes and retries go on), and says so through
     // `holding_epoch`. False, and `reload` left with the caller, while an
     // earlier one is not yet taken over or its retired side not yet taken
-    // back.
+    // back, or while the thread drains or stops (a stop or a generation
+    // change in progress): false means the reload was refused, and the
+    // caller reports it so (D-217).
     [[nodiscard]] bool offer_reload(
         std::unique_ptr<CommandReload>& reload) noexcept;
+    // Main thread, instead of `release_reload`: ends the hold and gives the
+    // offered reload back, the thread keeping its running core and taking
+    // requests again from its next wake; a later offer is taken as any
+    // other. Null when nothing is offered, or once `release_reload` was
+    // called (the thread takes it over). 10b-3 calls it when a worker does
+    // not take its hand-over within its bound, or exits under the stall
+    // rule (D-217).
+    [[nodiscard]] std::unique_ptr<CommandReload> withdraw_reload() noexcept;
     // The epoch of the reload the thread holds requests for; 0 for none
-    // yet. Any thread.
+    // yet, and again once it was taken over or withdrawn. Any thread.
     [[nodiscard]] std::uint64_t holding_epoch() const noexcept {
         return holding_.load(std::memory_order_acquire);
     }
     // Main thread, second, once every worker took over: the thread takes
     // the offered reload over at its next wake and acknowledges its epoch.
     void release_reload() noexcept;
+    // Wakes ended, and those of them that ran the selections' sweep (none
+    // while a reload is held), for tests. Any thread.
+    [[nodiscard]] std::uint64_t wakes() const noexcept {
+        // Acquire: what the wake did is seen once its count is.
+        return wakes_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] std::uint64_t sweeps() const noexcept {
+        return sweeps_.load(std::memory_order_acquire);
+    }
     // The configuration epoch the thread runs: the last one it took over.
     // Any thread.
     [[nodiscard]] std::uint64_t acknowledged_epoch() const noexcept {
@@ -285,6 +311,11 @@ private:
     std::atomic<CommandReload*> retired_{nullptr};
     std::atomic<std::uint64_t> acknowledged_{0};
     std::atomic<std::uint64_t> holding_{0};
+    // The offered reload's epoch, stored before `offered_` (and ordered by
+    // it), so that the thread never reads a reload a withdraw may free.
+    std::atomic<std::uint64_t> offered_epoch_{0};
+    std::atomic<std::uint64_t> wakes_{0};
+    std::atomic<std::uint64_t> sweeps_{0};
     std::atomic<bool> released_{false};
     std::shared_ptr<LogQueue> log_queue_;  // for a reload's selection log
     // Release by `begin_stop` and `stop`, acquire by the thread at each

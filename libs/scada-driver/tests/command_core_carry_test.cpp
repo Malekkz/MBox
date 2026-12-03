@@ -32,16 +32,23 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <set>
 #include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
+
+#include <sys/types.h>
+#include <unistd.h>
 
 namespace scada::driver::detail {
 namespace {
@@ -67,6 +74,14 @@ TagReading good_int(std::int64_t value) {
     return reading;
 }
 
+TagReading good_float(double value) {
+    TagReading reading{.code = SCADA_OK};
+    reading.value.type = SCADA_TYPE_FLOAT64;
+    reading.value.value = std::bit_cast<std::uint64_t>(value);
+    reading.value.quality = SCADA_QUALITY_GOOD;
+    return reading;
+}
+
 TagReading good_bool(bool value) {
     TagReading reading{.code = SCADA_OK};
     reading.value.type = SCADA_TYPE_BOOL;
@@ -78,7 +93,8 @@ TagReading good_bool(bool value) {
 class Reads final : public CommandReads {
 public:
     TagReading mode_reading = good_int(MODE_MANUAL);
-    TagReading panel_reading{};  // not found: blocks AUTO where it counts
+    TagReading panel_reading{};   // not found: blocks AUTO where it counts
+    TagReading target_reading{};  // not found: no first write for a rate
 
     TagReading mode(const CompiledOutput& /*output*/) noexcept override {
         return mode_reading;
@@ -87,7 +103,7 @@ public:
         return panel_reading;
     }
     TagReading target(const CompiledOutput& /*output*/) noexcept override {
-        return TagReading{};
+        return target_reading;
     }
 };
 
@@ -265,8 +281,11 @@ struct Rig {
         add_targets(*now_core, new_config);
         now_core->set_selection_log(&ended);
         now_core->set_config_epoch(NEW_EPOCH);
-        now_core->take_over(old_core, carry_of(old_config, new_config, rows),
-                            at_ns, WALL);
+        CommandCarry carry = carry_of(old_config, new_config, rows);
+        if (edit_carry) {
+            edit_carry(carry);
+        }
+        now_core->take_over(old_core, carry, at_ns, WALL);
         return *now_core;
     }
 
@@ -322,6 +341,9 @@ struct Rig {
 
     CompiledConfig old_config;
     CompiledConfig new_config;
+    // Changes the carry before the take-over: a plan `command_carry`
+    // would refuse.
+    std::function<void(CommandCarry&)> edit_carry;
     OrderLink link;
     std::array<OrderLink*, 1> links{&link};
     Reads reads;
@@ -529,6 +551,27 @@ TEST(CommandCarry, AnOrderAWorkerClaimedIsAnsweredWithItsOutcome) {
     EXPECT_EQ(rig.last().protocol_error, code_of(Reason::RATE_LIMITED));
 }
 
+TEST(CommandCarry, AClaimedOrderWithNoPlaceIsCountedUnanswered) {
+    Rig rig({}, true);
+    rig.old_core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 12.5, 5),
+                      NOW, WALL);
+    Order order{};
+    ASSERT_TRUE(rig.take(order, true));
+    // A carry without the pump, which `command_carry` refuses: the order's
+    // outcome cannot be matched, as at the end of the stop (9.3).
+    rig.edit_carry = [](CommandCarry& carry) {
+        CommandDeviceMove& pump = carry.devices[0][0];
+        pump.channel = NOT_CARRIED;
+        for (CommandOutputMove& output : pump.outputs) {
+            output.channel = NOT_CARRIED;
+        }
+    };
+    const CommandCore& core = rig.reload(Rig::direct(make_config()));
+    EXPECT_EQ(core.unanswered(), 1U);
+    EXPECT_EQ(core.in_flight(), 0U);
+    EXPECT_TRUE(rig.results.posted.empty());
+}
+
 TEST(CommandCarry, AKeptOrderFollowsItsOutputsName) {
     Rig rig({}, true);
     rig.old_core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 12.5, 5),
@@ -706,6 +749,63 @@ TEST(CommandCarryPending, AHigherValueStopsAtTheLinksCapacity) {
     EXPECT_TRUE(capped_pending_writes(rig.old_config, rig.links).empty());
 }
 
+// --- The rate's reference (D-150) ----------------------------------------
+
+// The pump's speed at 10 per second, `config` direct.
+CompiledConfig rated(CompiledConfig config) {
+    config.channels[0]
+        .devices[device_named(config.channels[0], "pump")]
+        .outputs[0]
+        .limits.rate = 10.0;
+    return config;
+}
+
+TEST(CommandCarry, AKeptOutputKeepsItsRateReference) {
+    Rig rig({}, true);
+    rig.old_config = rated(Rig::direct(make_config()));
+    rig.reads.mode_reading = good_int(MODE_AUTO);
+    rig.reads.target_reading = good_float(50.0);
+    rig.old_core.take(0,
+                      Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 50.0, 5, 0,
+                                   SCADA_SOURCE_AUTO),
+                      NOW, WALL);  // the first write: from the GOOD 50, 1 s
+    ASSERT_EQ(rig.old_core.in_flight(), 1U);
+    CommandCore& core = rig.reload(rated(Rig::direct(make_config(true))));
+    // 10 ms later, from the accepted 50: 0.1 at most. Without the
+    // reference, the first-write rule would allow 10.
+    const std::int64_t later = NOW + (SECOND / 100);
+    core.take(0,
+              Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 50.5, 6, 0,
+                           SCADA_SOURCE_AUTO, later),
+              later, WALL);
+    ASSERT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::INVALID_VALUE));
+}
+
+TEST(CommandCarry, AnEndedOutputsRateReferenceIsDropped) {
+    Rig rig({}, true);
+    rig.old_config = rated(Rig::direct(make_config()));
+    rig.reads.mode_reading = good_int(MODE_AUTO);
+    rig.reads.target_reading = good_float(50.0);
+    rig.old_core.take(0,
+                      Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 50.0, 5, 0,
+                                   SCADA_SOURCE_AUTO),
+                      NOW, WALL);
+    Order order{};
+    ASSERT_TRUE(rig.take(order, true));
+    ASSERT_TRUE(rig.answer(order, true, SCADA_RESULT_OK));
+    rig.old_core.collect(NOW, WALL);
+    CommandCore& core = rig.reload(rated(Rig::direct(make_config(true))),
+                                   Rows{.ends = {"pump.speed_cmd"}});
+    // The first-write rule again: from the GOOD 50, 1 s.
+    const std::int64_t later = NOW + (SECOND / 100);
+    core.take(0,
+              Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 50.5, 6, 0,
+                           SCADA_SOURCE_AUTO, later),
+              later, WALL);
+    EXPECT_EQ(core.in_flight(), 1U);
+}
+
 // --- Held results and counts ---------------------------------------------
 
 TEST(CommandCarry, HeldResultsAndCountsAreKept) {
@@ -724,6 +824,23 @@ TEST(CommandCarry, HeldResultsAndCountsAreKept) {
     core.retry(NOW + SECOND);
     EXPECT_EQ(core.held(), 0U);
     EXPECT_EQ(rig.last().request_id, 9U);
+}
+
+TEST(CommandCarry, AHeldSelectResultFollowsItsOutput) {
+    Rig rig;
+    rig.results.codes = {SCADA_E_FULL};
+    rig.old_core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_SELECT, 12.5, 5),
+                      NOW, WALL);
+    ASSERT_EQ(rig.old_core.held(), 1U);
+    // The pump's output is the second now.
+    CommandCore& core = rig.reload(make_config(true));
+    // Not posted by the request's expiry: its requester never learns the
+    // SELECT passed, so the pump's selection ends, under its new place.
+    core.retry(NOW + (11 * SECOND));
+    EXPECT_EQ(core.selections_ended(SelectionEnd::ANSWER_LOST), 1U);
+    ASSERT_EQ(rig.ended.ends.size(), 1U);
+    EXPECT_EQ(rig.ended.ends[0],
+              std::make_pair(std::size_t{1}, SelectionEnd::ANSWER_LOST));
 }
 
 // --- The carry from a plan -----------------------------------------------
@@ -775,6 +892,37 @@ TEST(CommandCarryPlan, APlanThatDoesNotPairIsRefused) {
               StatusCode::INVALID_ARGUMENT);
 }
 
+// The plan of IsBuiltFromThePlanByName, which places everything.
+ReloadPlan full_plan() {
+    ReloadPlan plan;
+    ChannelPlan channel{.old_index = 0, .new_index = 0};
+    channel.devices.push_back(
+        DevicePlan{.old_index = 0, .new_index = 1, .point_from = {0, 1}});
+    channel.devices.push_back(
+        DevicePlan{.old_index = 1, .new_index = 0, .point_from = {1, 0}});
+    plan.channels.push_back(channel);
+    plan.outputs.push_back(
+        OutputPlan{.old_place = {.device = 1}, .new_place = {.device = 0}});
+    plan.outputs.push_back(
+        OutputPlan{.old_place = {.device = 0}, .new_place = {.device = 1}});
+    return plan;
+}
+
+TEST(CommandCarryPlan, APlanThatLeavesADeviceOrOutputWithoutAPlaceIsRefused) {
+    const CompiledConfig old = make_config();
+    const CompiledConfig now = make_config(true);
+    ASSERT_TRUE(command_carry(full_plan(), old, now).ok());
+    // An order a worker claimed for it could not be answered.
+    ReloadPlan no_device = full_plan();
+    no_device.channels[0].devices.pop_back();
+    EXPECT_EQ(command_carry(no_device, old, now).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+    ReloadPlan no_output = full_plan();
+    no_output.outputs.pop_back();
+    EXPECT_EQ(command_carry(no_output, old, now).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+}
+
 // --- The thread's hand-over ----------------------------------------------
 
 TEST(CommandThreadReload, OneReloadIsOfferedAtATime) {
@@ -797,6 +945,158 @@ TEST(CommandThreadReload, OneReloadIsOfferedAtATime) {
     EXPECT_EQ(thread.take_retired(), nullptr);
     // Not started: nothing is taken over, and the destructor frees it.
     EXPECT_EQ(thread.acknowledged_epoch(), OLD_EPOCH);
+}
+
+// A started command thread over one link and no queues; its take gate
+// counts the wakes that would take requests.
+class StartedThread {
+public:
+    StartedThread()
+        : old_(make_config()),
+          now_(make_config(true)),
+          link_(4, 2),
+          thread_(nullptr, old_, {&link_}, clock_) {
+        thread_.set_config_epoch(OLD_EPOCH);
+        thread_.set_take_gate([this] {
+            takes_.fetch_add(1, std::memory_order_release);
+            return true;
+        });
+        EXPECT_TRUE(thread_.start().ok());
+    }
+
+    // A reload to the swapped configuration at `epoch`.
+    std::unique_ptr<CommandReload> reload(std::uint64_t epoch) {
+        return thread_.prepare_reload(now_, {&link_}, carry_of(old_, now_, {}),
+                                      epoch);
+    }
+    // Wakes the thread, as an outcome does, and waits for that wake's end.
+    bool wake() {
+        const std::uint64_t before = thread_.wakes();
+        const std::uint64_t one = 1;
+        if (::write(thread_.outcome_wake(), &one, sizeof(one)) !=
+            static_cast<ssize_t>(sizeof(one))) {
+            return false;
+        }
+        return until([&] { return thread_.wakes() > before; });
+    }
+    // Waits, with a bound, for `done`: the thread gives no signal for it.
+    template <typename Done>
+    static bool until(Done done) {
+        const auto limit =
+            std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!done()) {
+            if (std::chrono::steady_clock::now() > limit) {
+                return false;
+            }
+            std::this_thread::yield();
+        }
+        return true;
+    }
+    [[nodiscard]] std::uint64_t takes() const {
+        return takes_.load(std::memory_order_acquire);
+    }
+    CommandThread& thread() { return thread_; }
+
+private:
+    CompiledConfig old_;
+    CompiledConfig now_;
+    OrderLink link_;
+    test::SimClock clock_;
+    std::atomic<std::uint64_t> takes_{0};
+    CommandThread thread_;
+};
+
+// What a held thread did: requests taken and sweeps run, at the start of
+// the hold.
+struct Held {
+    std::uint64_t takes = 0;
+    std::uint64_t sweeps = 0;
+};
+
+// Three more wakes, all held: nothing taken, no sweep, not taken over.
+void still_held(StartedThread& rig, const Held& held) {
+    for (int wake = 0; wake < 3; ++wake) {
+        EXPECT_TRUE(rig.wake());
+    }
+    CommandThread& thread = rig.thread();
+    EXPECT_EQ(rig.takes(), held.takes);
+    EXPECT_EQ(thread.sweeps(), held.sweeps);
+    EXPECT_EQ(thread.acknowledged_epoch(), OLD_EPOCH);
+    EXPECT_EQ(thread.take_retired(), nullptr);
+}
+
+// Offers the reload of NEW_EPOCH and checks that the thread holds it.
+Held offer_and_hold(StartedThread& rig) {
+    CommandThread& thread = rig.thread();
+    std::unique_ptr<CommandReload> reload = rig.reload(NEW_EPOCH);
+    EXPECT_TRUE(thread.offer_reload(reload));
+    EXPECT_TRUE(StartedThread::until(
+        [&] { return thread.holding_epoch() == NEW_EPOCH; }));
+    EXPECT_TRUE(rig.wake());  // a wake that began holding has ended
+    const Held held{.takes = rig.takes(), .sweeps = thread.sweeps()};
+    still_held(rig, held);
+    return held;
+}
+
+TEST(CommandThreadReload, AnOfferHoldsRequestsAndTheSweep) {
+    StartedThread rig;
+    offer_and_hold(rig);
+}
+
+TEST(CommandThreadReload, AReleasedReloadIsTakenOverAndAcknowledged) {
+    StartedThread rig;
+    CommandThread& thread = rig.thread();
+    const Held held = offer_and_hold(rig);
+    thread.release_reload();
+    EXPECT_EQ(thread.withdraw_reload(), nullptr);  // released: too late
+    ASSERT_TRUE(StartedThread::until(
+        [&] { return thread.acknowledged_epoch() == NEW_EPOCH; }));
+    std::unique_ptr<CommandReload> retired;
+    ASSERT_TRUE(StartedThread::until([&] {
+        retired = thread.take_retired();
+        return retired != nullptr;
+    }));
+    EXPECT_EQ(thread.holding_epoch(), 0U);
+    EXPECT_TRUE(StartedThread::until([&] {
+        return rig.takes() > held.takes && thread.sweeps() > held.sweeps;
+    }));
+}
+
+TEST(CommandThreadReload, AWithdrawnReloadLeavesTheRunningCore) {
+    StartedThread rig;
+    CommandThread& thread = rig.thread();
+    std::unique_ptr<CommandReload> reload = rig.reload(NEW_EPOCH);
+    ASSERT_TRUE(thread.offer_reload(reload));
+    ASSERT_TRUE(StartedThread::until(
+        [&] { return thread.holding_epoch() == NEW_EPOCH; }));
+    ASSERT_TRUE(rig.wake());
+    const std::uint64_t takes = rig.takes();
+    std::unique_ptr<CommandReload> back = thread.withdraw_reload();
+    ASSERT_NE(back, nullptr);
+    EXPECT_EQ(back->epoch(), NEW_EPOCH);
+    EXPECT_EQ(thread.withdraw_reload(), nullptr);  // nothing offered now
+    // Requests taken again from the wake the withdraw raised.
+    EXPECT_TRUE(StartedThread::until(
+        [&] { return thread.holding_epoch() == 0 && rig.takes() > takes; }));
+    EXPECT_EQ(thread.acknowledged_epoch(), OLD_EPOCH);
+    EXPECT_EQ(thread.take_retired(), nullptr);
+    // A later offer is taken as any other.
+    std::unique_ptr<CommandReload> later = rig.reload(NEW_EPOCH + 1);
+    ASSERT_TRUE(thread.offer_reload(later));
+    thread.release_reload();
+    ASSERT_TRUE(StartedThread::until(
+        [&] { return thread.acknowledged_epoch() == NEW_EPOCH + 1; }));
+}
+
+TEST(CommandThreadReload, NoOfferIsTakenWhileTheThreadDrains) {
+    StartedThread rig;
+    CommandThread& thread = rig.thread();
+    ASSERT_TRUE(thread.begin_stop());
+    std::unique_ptr<CommandReload> reload = rig.reload(NEW_EPOCH);
+    EXPECT_FALSE(thread.offer_reload(reload));
+    EXPECT_NE(reload, nullptr);  // refused: left with the caller
+    thread.stop();
+    EXPECT_FALSE(thread.offer_reload(reload));
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers,misc-non-private-member-variables-in-classes)
