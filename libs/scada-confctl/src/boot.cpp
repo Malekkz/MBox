@@ -3,25 +3,38 @@
 #include "scada/confctl/boot.h"
 
 #include "commit.h"
+#include "scada/common/fd.h"
 #include "scada/common/log.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/conf/check_run.h"
+#include "scada/conf/diagnostic.h"
+#include "scada/conf/expanded_config.h"
+#include "scada/conf/validation_child.h"
+#include "scada/confchild/child.h"
 #include "scada/confcommit/observe.h"
 #include "scada/confcommit/refused.h"
 #include "scada/confcommit/writer.h"
 #include "scada/confctl/caller.h"
 #include "scada/confctl/commands.h"
 #include "scada/confctl/context.h"
+#include "scada/confctl/locks.h"
 #include "scada/confstore/layout.h"
 #include "scada/confstore/lock.h"
 #include "scada/confstore/records.h"
 #include "scada/confstore/store.h"
 
+#include <fcntl.h>
+
+#include <filesystem>
+#include <memory>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace scada::confctl {
 
@@ -30,6 +43,7 @@ namespace {
 constexpr std::string_view MESSAGE_ID_KEY = "MESSAGE_ID";
 constexpr std::string_view VERSION_KEY = "VERSION";
 constexpr std::string_view TARGET_KEY = "TARGET";
+constexpr std::string_view PROTOCOLS_KEY = "PROTOCOLS";
 
 void note(Logger& log, LogLevel level, std::string_view message) {
     log.log(level, message);
@@ -272,6 +286,153 @@ int switch_back_step(const Context& context, const confstore::Store& store,
     return BOOT_OK;
 }
 
+// The executable of `protocol`'s checker (13.1): `scada-io` for `io`,
+// `scada-drv-<protocol>` for a driver.
+std::filesystem::path checker_of(const Context& context,
+                                 std::string_view protocol) {
+    if (protocol == "io") {
+        return context.driver_dir / "scada-io";
+    }
+    return context.driver_dir / ("scada-drv-" + std::string(protocol));
+}
+
+// The build of the installed checker at `path` (D-212), none if it cannot be
+// read: a missing or unreadable driver counts as changed, and its check
+// then says why.
+std::optional<std::string> installed_build(const std::filesystem::path& path) {
+    constexpr int FLAGS =
+        O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd file(::open(path.c_str(), FLAGS));
+    if (!file.valid()) {
+        return std::nullopt;
+    }
+    Result<std::string> build = conf::executable_build(file.get());
+    if (!build.ok()) {
+        return std::nullopt;
+    }
+    return std::move(build).value();
+}
+
+// The expanded file of `process` in the version open on `version`, for its
+// table of files: the places its check may name.
+Result<conf::ReceivedExpanded> expanded_of(int version,
+                                           const std::string& process) {
+    const std::string name(confstore::EXPANDED_DIR);
+    constexpr int FLAGS = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
+    const Fd expanded(::openat(version, name.c_str(), FLAGS));
+    if (!expanded.valid()) {
+        return Status(StatusCode::IO_ERROR,
+                      "the active version's expanded/ cannot be opened");
+    }
+    const Result<std::string> text = confstore::read_file_at(
+        expanded.get(), process + ".json", conf::EXPANDED_MAX_BYTES);
+    if (!text.ok()) {
+        return text.status();
+    }
+    const Result<conf::ExpandedConfig> loaded =
+        conf::load_expanded_config(text.value(), process);
+    if (!loaded.ok()) {
+        return Status(StatusCode::DATA_CORRUPT,
+                      "an expanded file of the active version cannot be read");
+    }
+    const std::span<const std::string> files =
+        loaded.value().tree.document.files();
+    return conf::ReceivedExpanded{
+        .process = process,
+        .files = std::vector<std::string>(files.begin(), files.end()),
+        .generation_change_limit_ns = 0};
+}
+
+// The checks of `changed` on the active version open on `version`, under
+// the host lock (13.1).
+Result<conf::Report> check_again(
+    const Context& context, const confstore::Store& store,
+    const confstore::StoreLock& lock, int version,
+    const std::vector<conf::ReceivedExpanded>& changed, Logger& log) {
+    Result<confchild::HostLock> host = take_host_lock_under(
+        store, lock, context.host_lock, context.host_lock_wait);
+    if (!host.ok()) {
+        return host.status();
+    }
+    const Setups setup = setups(context, host.value());
+    Result<std::unique_ptr<conf::ProcessCheckRunner>> runner =
+        conf::ProcessCheckRunner::create(setup.checks);
+    if (!runner.ok()) {
+        return runner.status();
+    }
+    conf::Report report;
+    const Status checked =
+        conf::run_checks_from(report, version, changed, *runner.value(),
+                              /*offline=*/false);
+    note_lines(log, LogLevel::INFO, runner.value()->last_errors());
+    if (!checked.ok()) {
+        return checked;
+    }
+    return report;
+}
+
+// Step 4 of `--observe`: the check after a driver update (13.1). Each
+// protocol whose installed checker's build is not the one `meta.json`
+// records is checked again on the active version.
+int driver_update_step(const Context& context, const confstore::Store& store,
+                       const confstore::StoreLock& lock, Logger& log) {
+    const Result<confstore::Version> active = store.open_active();
+    if (!active.ok()) {
+        return active.status().code() == StatusCode::NOT_FOUND ? BOOT_OK
+                                                               : BOOT_FAILED;
+    }
+    std::vector<conf::ReceivedExpanded> changed;
+    std::string protocols;
+    for (const confstore::CheckedBuild& checked : active.value().meta.checked) {
+        if (installed_build(checker_of(context, checked.protocol)) ==
+            checked.build) {
+            continue;
+        }
+        const std::string process = checked.protocol == "io"
+                                        ? std::string("io")
+                                        : "drv-" + checked.protocol;
+        Result<conf::ReceivedExpanded> expanded =
+            expanded_of(active.value().dir.get(), process);
+        if (!expanded.ok()) {
+            note(log, LogLevel::ERROR, expanded.status().message());
+            return BOOT_FAILED;
+        }
+        changed.push_back(std::move(expanded).value());
+        protocols += (protocols.empty() ? "" : ", ") + checked.protocol;
+    }
+    if (changed.empty()) {
+        return BOOT_OK;
+    }
+    const std::string version = std::to_string(active.value().number);
+    note(log, LogLevel::NOTICE,
+         "the driver of " + protocols + " changed since version " + version +
+             " was checked: checking it again");
+    const Result<conf::Report> report = check_again(
+        context, store, lock, active.value().dir.get(), changed, log);
+    if (!report.ok()) {
+        note(log, LogLevel::ERROR, report.status().message());
+        return BOOT_FAILED;
+    }
+    if (conf::passed(report.value())) {
+        note(log, LogLevel::NOTICE,
+             "version " + version + " passes the check of the new driver of " +
+                 protocols);
+        return BOOT_OK;
+    }
+    for (const conf::Diagnostic& error : report.value().errors) {
+        note(log, LogLevel::ERROR, conf::format(error));
+    }
+    log.log(LogLevel::ERROR,
+            "the driver update refuses the active version: roll the update "
+            "back; the old driver ran the tree it checked",
+            {{MESSAGE_ID_KEY, MESSAGE_CHECK_REFUSED},
+             {VERSION_KEY, version},
+             {PROTOCOLS_KEY, protocols}});
+    return BOOT_CHECK_REFUSED;
+}
+
 }  // namespace
 
 int run_recover(const Context& context, Logger& log) {
@@ -324,7 +485,12 @@ int run_observe(const Context& context, Logger& log) {
         note(log, LogLevel::ERROR, status.message());
         return BOOT_FAILED;
     }
-    return switch_back_step(context, store, lock, log);
+    // Step 2, then step 4 whatever step 2 gave; the first failure is the
+    // exit status. Step 3, the automatic commits, comes with its source
+    // (the lead's ruling pending).
+    const int switched = switch_back_step(context, store, lock, log);
+    const int checked = driver_update_step(context, store, lock, log);
+    return switched != BOOT_OK ? switched : checked;
 }
 
 }  // namespace scada::confctl

@@ -64,8 +64,13 @@ inline constexpr std::string_view MESSAGE_FIRST_COMMIT_REFUSED =
 // 2. the switch back at boot (13.5, 0.16): a valid refusal record of
 //    `scada-tagd` for the tag set of `active`, with no generation (the
 //    report source's own reader), switches `active` back to the newest
-//    `applied` or `late` version, once per boot.
-// Returns one of the statuses above; logs each step to `log`.
+//    `applied` or `late` version, once per boot;
+// 4. the check after a driver update (13.1): each protocol whose installed
+//    checker's build differs from `meta.json`'s `checked` is checked again
+//    on the active version; a refusal is BOOT_CHECK_REFUSED.
+// Step 3, the automatic commits of a changed uid or format, comes later in
+// 102e. Every step runs; the first failure is the status. Logs each step to
+// `log`.
 [[nodiscard]] int run_observe(const Context& context, Logger& log);
 
 }  // namespace scada::confctl

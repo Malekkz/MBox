@@ -741,6 +741,21 @@ protected:
         return run_recover(context(), log_.value());
     }
 
+    int observe() {
+        if (!log_.has_value()) {
+            return -1;
+        }
+        return run_observe(context(), log_.value());
+    }
+
+    // The test checker as `scada-drv-modbus`, with `more` appended: another
+    // build of a driver that still runs.
+    void update_driver(std::string_view more) {
+        std::ofstream(context().driver_dir / "scada-drv-modbus",
+                      std::ios::binary | std::ios::app)
+            << more;
+    }
+
     // The `started` entry of `version` in the history.
     [[nodiscard]] std::optional<confstore::StartedEntry> started(
         confstore::VersionNumber version) const {
@@ -801,6 +816,28 @@ TEST_F(BootProcess, TheFirstStartCommitsTheInstalledTree) {
     // A second start commits nothing more.
     ASSERT_EQ(recover(), BOOT_OK);
     EXPECT_EQ(versions(), std::vector<std::string>{"1"});
+}
+
+// The check after a driver update (13.1): an unchanged build runs no
+// check; a changed one that still accepts the active version passes; one
+// that cannot run refuses it, exit 2 (13), and the store is not changed.
+TEST_F(BootProcess, ADriverUpdateIsCheckedAgain) {
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    EXPECT_EQ(observe(), BOOT_OK);
+    update_driver("another build");
+    EXPECT_EQ(observe(), BOOT_OK);
+    const fs::path driver = context().driver_dir / "scada-drv-modbus";
+    fs::remove(driver);
+    std::ofstream(driver, std::ios::binary) << "not a program\n";
+    fs::permissions(driver, fs::perms::owner_all | fs::perms::group_read |
+                                fs::perms::group_exec | fs::perms::others_read |
+                                fs::perms::others_exec);
+    EXPECT_EQ(observe(), BOOT_CHECK_REFUSED);
+    EXPECT_EQ(versions(), std::vector<std::string>{"1"});
+    EXPECT_EQ(active().number, 1U);
 }
 
 // A first-start tree that does not validate is not committed: exit 1, and
