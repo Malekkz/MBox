@@ -528,6 +528,33 @@ TEST(ChangedUids, WhatStageSixRefusesIsAChange) {
         1U);
 }
 
+// What the uid check finds when the tag set and the users agree on `uids`
+// (tagd's, then io's): only stage 6's checks can find a change.
+std::vector<std::string> changes_when_unchanged(std::uint32_t tagd,
+                                                std::uint32_t io_uid) {
+    scada::tag::TagSet set;
+    set.processes = {{.name = "tagd", .uid = tagd},
+                     {.name = "io", .uid = io_uid}};
+    const conf::FixedUidLookup lookup(
+        std::map<std::string, std::uint32_t, std::less<>>{
+            {"scada-tagd", tagd}, {"scada-io", io_uid}});
+    const Result<std::vector<std::string>> changed = changed_uids(lookup, set);
+    EXPECT_TRUE(changed.ok());
+    return changed.ok() ? changed.value() : std::vector<std::string>{};
+}
+
+// The C++ review of PR 270: uid 0 and a shared uid count as changed even
+// when the user still has the uid the tag set holds, as stage 6 refuses
+// both (12.2); dropping either check fails one of these.
+TEST(ChangedUids, UidZeroIsAChangeEvenWhenUnchanged) {
+    EXPECT_EQ(changes_when_unchanged(TAGD_ID, 0).size(), 1U);
+}
+
+TEST(ChangedUids, ASharedUidIsAChangeEvenWhenUnchanged) {
+    EXPECT_EQ(changes_when_unchanged(TAGD_ID, TAGD_ID).size(), 1U);
+    EXPECT_TRUE(changes_when_unchanged(TAGD_ID, IO_ID).empty());
+}
+
 // Step 1: an apply left `started` is observed again and recorded "after
 // restart" (13.5); nobody reports, so `incomplete`.
 TEST_F(BootObserve, AStartedApplyIsRecordedAfterRestart) {

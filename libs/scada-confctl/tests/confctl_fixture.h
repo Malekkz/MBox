@@ -65,13 +65,28 @@ inline std::map<std::string, std::string> tree_at(const fs::path& root) {
 class FakeReports final : public confcommit::ReportSource {
 public:
     Result<std::vector<std::string>> processes(
-        const confstore::Store& /*store*/,
-        confstore::VersionNumber /*version*/) override {
+        const confstore::Store& store,
+        confstore::VersionNumber version) override {
         if (!processes_status_.ok()) {
             return processes_status_;
         }
+        if (refuse_next_) {
+            // scada-tagd first shows another configuration, then refuses
+            // this one: a refusal that appears during the observation.
+            refuse_next_ = false;
+            const Result<confstore::Version> opened =
+                store.open_version(version);
+            refusing_ =
+                opened.ok()
+                    ? confcommit::config_id_tag(opened.value().meta.config_id)
+                    : std::nullopt;
+            refusal_reads_ = 0;
+        }
         return processes_;
     }
+    // The next apply observed is refused by scada-tagd (state 2 for its
+    // `config_id`), as a refused G2 is.
+    void refuse_next_apply() { refuse_next_ = true; }
     // From now on the processes of a version cannot be had: the observer
     // fails.
     void fail_processes(Status status) { processes_status_ = status; }
@@ -82,6 +97,14 @@ public:
         generation_ = std::move(hash);
     }
     confcommit::ProcessReading read(const std::string& process) override {
+        if (process == "tagd" && refusing_.has_value()) {
+            const std::uint64_t tag = refusing_.value_or(0);
+            return refusal_reads_++ == 0
+                       ? confcommit::ProcessReading{tag + 1,
+                                                    confcommit::STATE_APPLIED}
+                       : confcommit::ProcessReading{tag,
+                                                    confcommit::STATE_REFUSED};
+        }
         const auto found = readings_.find(process);
         return found == readings_.end() ? confcommit::ProcessReading{}
                                         : found->second;
@@ -96,6 +119,9 @@ private:
     Status processes_status_;
     std::optional<std::string> generation_;
     std::map<std::string, confcommit::ProcessReading> readings_;
+    bool refuse_next_ = false;
+    std::optional<std::uint64_t> refusing_;
+    std::size_t refusal_reads_ = 0;
 };
 
 // The operator, scripted: a terminal or not, the answers in order (none

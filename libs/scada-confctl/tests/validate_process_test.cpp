@@ -32,6 +32,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -40,6 +41,7 @@
 #include <ios>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -686,11 +688,37 @@ TEST_F(CommitProcess, NoExpandedFileMeansNoLimitLine) {
         << question;
 }
 
-// A sink that drops every record: the boot tests read the store, not the
-// log (boot_test.cpp reads the log).
-class DroppingSink final : public LogSink {
+// How long a test waits for the log to reach its sink.
+constexpr std::chrono::seconds FLUSH_WAIT{5};
+
+// Keeps each record's message and `MESSAGE_ID`, for the few boot tests that
+// read the log (boot_test.cpp reads it in full).
+class MessageSink final : public LogSink {
 public:
-    Status write(const LogRecord& /*record*/) noexcept override { return {}; }
+    using Kept = std::vector<std::pair<std::string, std::string>>;
+
+    explicit MessageSink(std::shared_ptr<Kept> kept) : kept_(std::move(kept)) {}
+
+    Status write(const LogRecord& record) noexcept override {
+        try {
+            std::string message_id;
+            for (const LogField& field : record.fields) {
+                if (field.key == "MESSAGE_ID") {
+                    message_id = std::string(field.value);
+                }
+            }
+            const std::lock_guard guard(mutex_);
+            kept_->emplace_back(std::string(record.message),
+                                std::move(message_id));
+        } catch (...) {
+            return {StatusCode::RESOURCE_EXHAUSTED, "no memory"};
+        }
+        return {};
+    }
+
+private:
+    std::mutex mutex_;
+    std::shared_ptr<Kept> kept_;
 };
 
 // `scada-conf --recover` at a unit's first start (13.5, 0.16): the
@@ -701,7 +729,7 @@ protected:
     void SetUp() override {
         CommitProcess::SetUp();
         Result<Logger> made = Logger::create(
-            std::make_unique<DroppingSink>(),
+            std::make_unique<MessageSink>(kept_),
             LoggerOptions{.component = "scada-conf-test",
                           .min_level = LogLevel::DEBUG,
                           .queue_capacity = LOG_DEFAULT_QUEUE_CAPACITY});
@@ -749,6 +777,22 @@ protected:
         return run_observe(context(), log_.value());
     }
 
+    // The messages logged with `message_id`, after a flush.
+    [[nodiscard]] std::vector<std::string> logged_with(
+        std::string_view message_id) {
+        std::vector<std::string> found;
+        if (!log_.has_value() || !log_->flush(FLUSH_WAIT).ok()) {
+            ADD_FAILURE() << "the log did not flush";
+            return found;
+        }
+        for (const auto& [message, id] : *kept_) {
+            if (id == message_id) {
+                found.push_back(message);
+            }
+        }
+        return found;
+    }
+
     // The test checker as `scada-drv-modbus`, with `more` appended: another
     // build of a driver that still runs.
     void update_driver(std::string_view more) {
@@ -786,6 +830,8 @@ protected:
     }
 
 private:
+    std::shared_ptr<MessageSink::Kept> kept_ =
+        std::make_shared<MessageSink::Kept>();
     std::optional<Logger> log_;
 };
 
@@ -930,6 +976,28 @@ TEST_F(BootProcess, ARefusedAutomaticCommitLeavesActive) {
     EXPECT_EQ(versions(), std::vector<std::string>{"1"});
     EXPECT_EQ(active().number, 1U);
     EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
+}
+
+// The C++ review of PR 270: an automatic commit whose apply scada-tagd
+// refuses is switched back by the observer (13.5) and logged as the failed
+// apply it is, not as a refused commit; `active` stays as it was, so the
+// exit is 4 (13: "active stays as it is").
+TEST_F(BootProcess, AnAutomaticCommitWhoseApplyFailsIsSwitchedBack) {
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    const conf::FixedUidLookup changed(users_with("io", 4321));
+    context().users = &changed;
+    reports().refuse_next_apply();
+    EXPECT_EQ(observe(), BOOT_AUTOMATIC_REFUSED);
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
+    EXPECT_EQ(active().number, 1U);
+    EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
+    const std::vector<std::string> lines =
+        logged_with(MESSAGE_AUTOMATIC_REFUSED);
+    ASSERT_EQ(lines.size(), 1U);
+    EXPECT_NE(lines[0].find("failed to apply"), std::string::npos) << lines[0];
 }
 
 // A first-start tree that does not validate is not committed: exit 1, and

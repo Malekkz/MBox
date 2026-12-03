@@ -5337,6 +5337,12 @@ Revision (the review of PR 270, the lead's rulings, 2026-12-03; a 0.16 erratum, 
   - `Root.TheRecheckedCopyHasTheStagingOwnerAndModes`, which checks `rechecked.tmp/`'s owner, group and modes;
   - the README notes that the uid check needs local user databases.
 - **Mutants caught:** the check run after step 1, once per version instead of per boot, and a missing target taken as exit 0.
+- **The C++ review:**
+  - Exit 5 comes from `RecoveryReport::boot_switch_not_recorded`, which `recover_into` fills also when it fails; the message text is no longer compared. Test: `BootSwitch.AnUnrecordedFinisherIsMarkedInTheReport`.
+  - `ChangedUids.UidZeroIsAChangeEvenWhenUnchanged` and `ASharedUidIsAChangeEvenWhenUnchanged` isolate stage 6's checks; the earlier cases also changed the uid.
+  - `BootSwitch.RetentionKeepsTheTargetOfAnUnfinishedSwitchBack` names a target that nothing else keeps.
+  - An automatic commit whose apply fails and is switched back is logged as a failed apply. It still exits 4, since `active` stays as it is (13's table), and the README says so. Test: `BootProcess.AnAutomaticCommitWhoseApplyFailsIsSwitchedBack`.
+  - Mutants of each check are caught.
 
 ## D-216: The engine's side of a reload
 

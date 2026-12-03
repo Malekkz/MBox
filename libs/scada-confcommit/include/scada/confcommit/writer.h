@@ -400,6 +400,10 @@ struct RecoveryReport {
     // A switch back that `reverting` or `reverting_at_boot` left,
     // completed.
     std::optional<VersionNumber> switched_back_to;
+    // Set, with an error, when the finisher of a `reverting_at_boot` could
+    // not write its `switch_back` entry: nothing moved (13.5, 0.16;
+    // `--observe` exits 5).
+    bool boot_switch_not_recorded = false;
 };
 
 // The part of start-time recovery that needs no service (13, `scada-conf
@@ -421,6 +425,15 @@ struct RecoveryReport {
                                              const StoreOwner& owner,
                                              bool after_boot = true,
                                              FileOps& ops = system_file_ops());
+
+// As `recover`, with what it did in `report` also when it fails, so that a
+// caller can tell a finisher's unwritten entry
+// (`report.boot_switch_not_recorded`) from any other error.
+[[nodiscard]] Status recover_into(const confstore::Store& store,
+                                  const confstore::StoreLock& lock,
+                                  std::int64_t now_ms, const StoreOwner& owner,
+                                  bool after_boot, RecoveryReport& report,
+                                  FileOps& ops = system_file_ops());
 
 // The tree of `version`, for a rollback (13.2: a new version whose tree
 // equals an older one). Its files are read as outside input, within the

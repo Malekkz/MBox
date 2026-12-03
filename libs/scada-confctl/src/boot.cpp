@@ -216,6 +216,25 @@ int no_target(Logger& log, confstore::VersionNumber refused,
     return BOOT_NO_TARGET;
 }
 
+// The record of a version newer than `before` whose apply failed, from
+// `apply.json`; none if it holds anything else or cannot be read.
+std::optional<confstore::ApplyRecord> failed_apply_after(
+    const confstore::Store& store, confstore::VersionNumber before) {
+    const Result<std::string> text = confstore::read_file_at(
+        store.descriptor(), std::string(confstore::APPLY_FILE),
+        confstore::MAX_APPLY_BYTES);
+    if (!text.ok()) {
+        return std::nullopt;
+    }
+    Result<confstore::ApplyRecord> record =
+        confstore::read_apply_record(text.value());
+    if (!record.ok() || record.value().version <= before ||
+        record.value().state != confstore::ApplyState::FAILED) {
+        return std::nullopt;
+    }
+    return std::move(record).value();
+}
+
 // Step 2 of `--observe`: the switch back at boot (13.5, 0.16).
 int switch_back_step(const Context& context, const confstore::Store& store,
                      const confstore::StoreLock& lock, Logger& log) {
@@ -624,6 +643,22 @@ int automatic_commit_step(const Context& context, const confstore::Store& store,
                  {VERSION_KEY, std::to_string(now.value())}});
         return BOOT_OK;
     }
+    // Committed, but its apply failed and the observer switched `active`
+    // back (13.5): the failed apply it is, not a refused commit. `active`
+    // stays as it was either way, which is status 4 (13).
+    if (const std::optional<confstore::ApplyRecord> failed =
+            failed_apply_after(store, before);
+        code == BOOT_OK && failed.has_value()) {
+        log.log(LogLevel::ERROR,
+                "the automatic commit made version " +
+                    std::to_string(failed->version) +
+                    ", which failed to apply: active was switched back and "
+                    "stays as it is; a service whose uid changed waits for a "
+                    "commit",
+                {{MESSAGE_ID_KEY, MESSAGE_AUTOMATIC_REFUSED},
+                 {VERSION_KEY, std::to_string(before)}});
+        return BOOT_AUTOMATIC_REFUSED;
+    }
     log.log(LogLevel::ERROR,
             "the automatic commit of the active tree was refused: active "
             "stays as it is; a service whose uid changed waits for a commit",
@@ -727,22 +762,21 @@ int run_observe(const Context& context, Logger& log) {
     const confstore::StoreLock& lock = *opened.lock;
     // As a command does (13.4): it also finishes a switch back at boot that
     // a crashed `--observe` of this boot left.
-    const Result<confcommit::RecoveryReport> recovered =
-        confcommit::recover(store, lock, context.now_ms(), context.owner,
-                            /*after_boot=*/false, *context.ops);
-    if (!recovered.ok()) {
+    confcommit::RecoveryReport recovered;
+    if (const Status status = confcommit::recover_into(
+            store, lock, context.now_ms(), context.owner,
+            /*after_boot=*/false, recovered, *context.ops);
+        !status.ok()) {
         // A switch back at boot left by a crash, whose entry this finisher
         // could not write either: nothing moved (13.5), exit 5.
-        if (recovered.status().message() ==
-            confcommit::BOOT_SWITCH_NOT_RECORDED.view()) {
-            note(log, LogLevel::ERROR, recovered.status().message(),
-                 MESSAGE_NOT_RECORDED);
+        if (recovered.boot_switch_not_recorded) {
+            note(log, LogLevel::ERROR, status.message(), MESSAGE_NOT_RECORDED);
             return BOOT_NOT_RECORDED;
         }
-        note(log, LogLevel::ERROR, recovered.status().message());
+        note(log, LogLevel::ERROR, status.message());
         return BOOT_FAILED;
     }
-    note_recovery(log, recovered.value());
+    note_recovery(log, recovered);
     if (const Status status = finish_started(context, store, lock, log);
         !status.ok()) {
         note(log, LogLevel::ERROR, status.message());

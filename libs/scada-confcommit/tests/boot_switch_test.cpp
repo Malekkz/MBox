@@ -346,5 +346,57 @@ TEST_F(BootSwitch, RetentionKeepsTheTarget) {
     EXPECT_EQ(version_names(), (std::vector<std::string>{"1", "2"}));
 }
 
+// The C++ review of PR 270: the target of an unfinished switch back is kept
+// for its own sake, not only as the newest applied version. Version 2
+// applied after all and version 3 refused; the switch back names version 1,
+// which nothing else keeps.
+TEST_F(BootSwitch, RetentionKeepsTheTargetOfAnUnfinishedSwitchBack) {
+    mark_applied(2);
+    ASSERT_EQ(commit_ok(sample_request(HASH_A, "a third")), 3U);
+    confstore::ApplyRecord record = apply();
+    record.state = confstore::ApplyState::INCOMPLETE;
+    record.finished_ms = COMMIT_MS + OBSERVED_MS;
+    ASSERT_TRUE(record_apply_result(store(), lock(), record, owner()).ok());
+    BootSwitchRequest older = request();
+    older.refused = 3;
+    older.target = 1;
+    CrashingOps ops;
+    ops.fail_next_after("rename apply.json.tmp apply.json");
+    static_cast<void>(
+        switch_back_at_boot(store(), lock(), older, owner(), ops));
+    ASSERT_EQ(apply().state, confstore::ApplyState::REVERTING_AT_BOOT);
+    ASSERT_EQ(apply().revert_to, 1U);
+    const Result<std::vector<VersionNumber>> removed =
+        apply_retention(store(), lock(), 1, std::string(HASH_B));
+    ASSERT_TRUE(removed.ok()) << removed.status().message();
+    EXPECT_EQ(version_names(), (std::vector<std::string>{"1", "2", "3"}));
+}
+
+// A finisher whose own `switch_back` entry cannot be written says so in the
+// report, not only in its message (the C++ review of PR 270): `--observe`
+// exits 5 on the field; any other error leaves it unset.
+TEST_F(BootSwitch, AnUnrecordedFinisherIsMarkedInTheReport) {
+    CrashingOps cut;
+    cut.fail_next_after("rename apply.json.tmp apply.json");
+    static_cast<void>(
+        switch_back_at_boot(store(), lock(), request(), owner(), cut));
+    ASSERT_EQ(apply().state, confstore::ApplyState::REVERTING_AT_BOOT);
+    CrashingOps ops;
+    ops.fail_once("open_append history");
+    RecoveryReport report;
+    EXPECT_FALSE(
+        recover_into(store(), lock(), BOOT_MS, owner(), true, report, ops)
+            .ok());
+    EXPECT_TRUE(report.boot_switch_not_recorded);
+    EXPECT_EQ(active(), 2U);
+    // The next recovery finishes it, and nothing is marked.
+    RecoveryReport done;
+    ASSERT_TRUE(
+        recover_into(store(), lock(), BOOT_MS, owner(), true, done).ok());
+    EXPECT_FALSE(done.boot_switch_not_recorded);
+    EXPECT_EQ(done.switched_back_to, 1U);
+    EXPECT_EQ(active(), 1U);
+}
+
 }  // namespace
 }  // namespace scada::confcommit

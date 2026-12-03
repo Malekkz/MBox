@@ -538,6 +538,7 @@ Status finish_boot_switch(const Store& store, const confstore::StoreLock& lock,
             !status.ok()) {
             // Nothing moves: `reverting_at_boot` stays for the next holder
             // of the lock (13.5, 0.16).
+            report.boot_switch_not_recorded = true;
             return {status.code(), BOOT_SWITCH_NOT_RECORDED};
         }
         history.emplace_back(std::move(entry));
@@ -825,15 +826,13 @@ Status remove_never_ran(const Store& store, const confstore::StoreLock& lock,
     return {};
 }
 
-Result<RecoveryReport> recover_unguarded(const Store& store,
-                                         const confstore::StoreLock& lock,
-                                         const Stamp& stamp,
-                                         const StoreOwner& owner,
-                                         FileOps& ops) {
+Status recover_into_unguarded(const Store& store,
+                              const confstore::StoreLock& lock,
+                              const Stamp& stamp, const StoreOwner& owner,
+                              FileOps& ops, RecoveryReport& report) {
     if (const Status status = check_lock(store, lock); !status.ok()) {
         return status;
     }
-    RecoveryReport report;
     // The records first: recovery decides nothing, and deletes nothing,
     // from a record it cannot read (D-196).
     const Result<std::optional<ApplyRecord>> apply = read_apply(store);
@@ -875,7 +874,7 @@ Result<RecoveryReport> recover_unguarded(const Store& store,
     if (!versions.ok()) {
         if (versions.status().code() == StatusCode::NOT_FOUND &&
             !active.value().has_value()) {
-            return report;  // nothing was ever committed
+            return {};  // nothing was ever committed
         }
         return versions.status();
     }
@@ -903,6 +902,20 @@ Result<RecoveryReport> recover_unguarded(const Store& store,
     if (const Status status = remove_never_ran(
             store, lock, history.value(), listing.value(), apply.value(),
             active.value(), stamp, owner, ops, report);
+        !status.ok()) {
+        return status;
+    }
+    return {};
+}
+
+Result<RecoveryReport> recover_unguarded(const Store& store,
+                                         const confstore::StoreLock& lock,
+                                         const Stamp& stamp,
+                                         const StoreOwner& owner,
+                                         FileOps& ops) {
+    RecoveryReport report;
+    if (const Status status =
+            recover_into_unguarded(store, lock, stamp, owner, ops, report);
         !status.ok()) {
         return status;
     }
@@ -2265,6 +2278,17 @@ Result<RecoveryReport> recover(const Store& store,
                                bool after_boot, FileOps& ops) {
     try {
         return recover_unguarded(store, lock, {now_ms, after_boot}, owner, ops);
+    } catch (const std::bad_alloc&) {
+        return NO_MEMORY;
+    }
+}
+
+Status recover_into(const Store& store, const confstore::StoreLock& lock,
+                    std::int64_t now_ms, const StoreOwner& owner,
+                    bool after_boot, RecoveryReport& report, FileOps& ops) {
+    try {
+        return recover_into_unguarded(store, lock, {now_ms, after_boot}, owner,
+                                      ops, report);
     } catch (const std::bad_alloc&) {
         return NO_MEMORY;
     }
