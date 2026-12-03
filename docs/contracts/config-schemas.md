@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.15 |
+| Contract version | 0.16 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -2491,17 +2491,45 @@ its start, split by whether a service must run for it:
 
 - `scada-conf --recover`, ordered before every service: the store only. It
   removes `.tmp` and `.del` entries (`staging.tmp/` among them, 13.2), records `not applied` (13.4),
-  completes a switch back left `reverting` (13.5), makes the automatic
-  commits (first start, a changed uid, a changed expanded format; 13.2,
-  13.3), and so leaves `active` naming a whole version before `scada-tagd`
-  reads it. It waits for no report.
+  completes a switch back left `reverting` or `reverting_at_boot` (13.5),
+  makes the first commit of a unit (origin `initial`, 13.5), and so leaves
+  `active` naming a whole version before `scada-tagd` reads it. It waits
+  for no report and runs no validation but that of the first commit, whose
+  tree holds no channel, so a boot is never held for a long validation.
 - `scada-conf --observe`, ordered after `scada-tagd` (and with the
-  drivers), holding the store lock: what needs reports from the services.
-  An `apply.json` left `started` is observed again for 30 s (R3, G5), a
-  refused G2 is switched back (13.5), the result of an automatic commit of
-  `--recover` is observed and recorded, and the check after a driver
-  update (13.1) runs. A result still `incomplete` after its 30 s stays so
-  until `scada-tagd` recovers (13.5).
+  drivers), holding the store lock: what needs reports from the services,
+  and the automatic commits that may need a long validation. In this
+  order:
+  1. an `apply.json` left `started` (also the first commit of
+     `--recover`) is observed again for 30 s (R3, G5) and recorded, and a
+     refused G2 is switched back (13.5);
+  2. the switch back at boot of a version `scada-tagd` refused (13.5);
+  3. the automatic commits of a changed uid or a changed expanded format
+     (13.2, 13.3), each validated through stage 7 and its apply observed;
+  4. the check after a driver update (13.1).
+
+  A result still `incomplete` after its 30 s stays so until `scada-tagd`
+  recovers (13.5). A uid change moved to `--observe` (ruled by the lead on
+  #102, 2026-12-03): a service whose uid changed waits for its version
+  (13.2) whichever oneshot commits it, and `--recover` stays short.
+
+**Exit status of the oneshots.** `--recover` exits 0 when the store is
+whole and `active` names a version or there is none yet, and 1 otherwise
+(a store it cannot read, a first-start tree that does not validate), with
+the reason logged. `--observe` exits:
+
+| Status | When | Restarted |
+| --- | --- | --- |
+| 0 | Every step done, a result recorded (`incomplete` included) | no |
+| 1 | A failure of the oneshot itself (the store, the lock, memory) | yes, `Restart=on-failure` |
+| 2 | The check after a driver update refused the active version (13.1) | no |
+| 3 | A version `scada-tagd` refused at boot, and no version to go back to (13.5) | no |
+| 4 | An automatic commit refused: `active` stays as it is (13.2, 13.3) | no |
+
+Statuses 2 to 4 are listed in the unit's `RestartPreventExitStatus=`, so
+the unit shows failed without a restart loop. Each is logged at ERROR with a
+`MESSAGE_ID` of its own (listed in `services/scada-conf/README.md`), so that
+a journal query finds it. A crash or a kill (a signal) is restarted.
 
 Both oneshots are ordered after `systemd-sysusers.service` and
 `systemd-tmpfiles-setup.service`, so that `scada-check` and the store's
@@ -2515,7 +2543,20 @@ its `TimeoutStartSec=` covers the wait for `scada-tagd` to be ready, the
 30 s of observation and the checks after a driver update (13.1), and a
 start that passes it is a failure, so the next start does the work again.
 `Restart=` on a oneshot needs systemd 244; MBox needs systemd 250 or newer
-(`docs/install.md`). `/run/scada` is created by the tmpfiles line
+(`docs/install.md`).
+
+**The units** (`deploy/systemd/scada-conf-recover.service`,
+`scada-conf-observe.service`) run as root, `Type=oneshot`, with
+`NoNewPrivileges=yes` (the children drop to `scada-check` with
+`setresuid` and need no gain of privilege), `ProtectSystem=strict` with
+`ReadWritePaths=/var/lib/scada/conf /run/scada`, and a capability bounding
+set of only what they use: `CAP_SETUID`, `CAP_SETGID`, `CAP_CHOWN`,
+`CAP_FOWNER`, `CAP_FSETID`, `CAP_DAC_OVERRIDE`, `CAP_DAC_READ_SEARCH` and
+`CAP_KILL`. They have no private `/run` and no PID namespace of their own
+(`PrivateTmp=yes` is allowed, `PrivatePIDs=` is not): the host lock of
+13.1 and the files in `check/` must be in one mount and PID namespace with
+every other process that checks (D-203), and each unit file says so in a
+comment. `/run/scada` is created by the tmpfiles line
 `d /run/scada 0755 root root -`. The step tables of 13.5 name which of the
 two does each row. In this section
 "`scada-conf`" names that code, in whichever process runs it. The command
@@ -2748,6 +2789,10 @@ scada-drv-<protocol> --check      (and scada-io --check): the expanded file on d
   whose driver changed it runs the check again on the active version. If
   that check fails, the update is reported failed and is to be rolled back
   (reference 14.5), so the old driver keeps running the tree it checked.
+  "Reported failed" is: each refusal logged at ERROR with its diagnostics
+  and the protocol named, and `--observe` exiting 2, which its unit does not
+  restart (section 13), so the unit shows failed. The store is not
+  changed.
   **A known gap:** because the check runs at the next commit or boot, the
   update's own health check (section 11) does not see it; tying the two
   together is left to #102's last slice or a later issue. The claim above therefore
@@ -2847,8 +2892,20 @@ scada-drv-<protocol> --check      (and scada-io --check): the expanded file on d
   The origin of a `started` entry is one of `commit`, `rollback` (with the
   version restored), `uid`, `format` and `initial` (automatic commits for a
   changed uid, a changed expanded format and the first start); a switch
-  back is not an origin but the result `failed` of the refused version,
-  with the version it went back to. **Framing.** Each entry is one line: a
+  back after a refused G2 is not an origin but the result `failed` of the
+  refused version, with the version it went back to. A third kind of entry,
+  **`switch_back`**, records the switch back at boot of 13.5: the refused
+  version, the version gone back to, the time, the `boot_id` of the boot
+  and the reason. It is written once per refused version and boot, and is
+  looked for before it is written, as a result entry is.
+  **Format versions.** Each record kind (`meta.json`, `apply.json`, a
+  history line, `refused.json`) keeps a `format_version` of its own. A
+  record is written in version 2 only when it uses what version 1 lacks:
+  an `apply.json` in state `reverting_at_boot` or `switched_back`, and a
+  `switch_back` history line. Every other record stays version 1, so a
+  build from before 0.16 still reads a store that has had no switch back
+  at boot, and a rolled-back build is never locked out of it. A reader
+  takes versions 1 and 2. **Framing.** Each entry is one line: a
   JSON object in the subset of 13.3, ending in a line feed, written with
   one `write` and then `fsync`ed. Bytes after the last line feed (an append
   a power cut cut short) are not an entry; the next append first truncates
@@ -2883,13 +2940,24 @@ scada-drv-<protocol> --check      (and scada-io --check): the expanded file on d
   before it copies a byte, so that no link in a tree can make root copy a
   file the operator could not read. Any error of stage 1 refuses the whole
   tree, and nothing is copied.
-- **A changed uid.** A reinstall can change a uid without a commit. At its
-  start, `scada-conf` builds the tag set of the active tree again; if its
-  `config_hash` differs from the stored one, it commits a new version whose
-  tree equals the active one (author root, the uid that runs `scada-conf
-  --recover`; origin `uid`; comment "service uid changed"; the old and new
-  uids logged), and applies it (13.5); `scada-conf --observe` records its
-  result. The old version is not changed.
+- **A changed uid.** A reinstall can change a uid without a commit.
+  `scada-conf --observe` (section 13, step 3) looks up, for every process
+  of the active `tag-set.json`, the uid of its user now, with the checks of
+  section 12.2; a missing user, uid 0 or a uid shared with another process
+  counts as changed. If any differs from the uid the tag set holds, it
+  validates the active tree again (stages 1 to 7) and commits it as a new
+  version (author root, uid 0; origin `uid`; comment "service uid changed";
+  the old and new uids logged), observes its apply (13.5) and records the
+  result. Since the uids are the only input of `config_hash` that comes from
+  the unit (12.8; group ids are not an input), this finds exactly what
+  building the tag set again would find, at the cost of a lookup; a test
+  compares the two. The commit passes an explicit flag that lets a tree
+  equal to the active one be committed; a manual commit of the active tree
+  stays refused ("nothing to commit"). If the validation or a check
+  refuses the tree, nothing is committed, `active` stays as it is, the
+  report is logged at ERROR and `--observe` exits 4 (section 13); the
+  services are not held, and a service whose uid changed waits, as above.
+  The old version is not changed.
 - **One command at a time.** `scadactl config` and both `scada-conf`
   oneshots take an exclusive lock (`flock`) on `lock` before they read or
   write the store, and hold it from staging to the end of the observation
@@ -3017,10 +3085,13 @@ library type of `libscada-conf`, `ExpandedConfig`, and by nothing else.
   of RFC 8259 and no others. The loader refuses anything else.
 - **Format version.** The loader reads its own `format_version` and the
   one before it. An update that changes the version makes `scada-conf
-  --recover`, at boot, write a new version of the active tree with the new
-  files (author root, the uid that runs it; origin `format`; comment
-  "expanded format changed"), as for a changed uid (13.2); until then
-  drivers read the old files.
+  --observe`, at boot (section 13, step 3), commit a new version of the
+  active tree with the new files when `meta.json`'s `expanded_format` is not
+  this build's (author root, uid 0; origin `format`; comment "expanded
+  format changed"), as for a changed uid (13.2), with its flag, its refusal
+  and its exit status 4; until then drivers read the old files. When both
+  a uid and the format changed, one commit is made, origin `uid`, with both
+  comments.
 - **Load time.** A driver loads and compiles the file on a thread of its
   own, never on the thread that writes the heartbeat (driver interface
   contract, process start), so that a large file delays the report, not the
@@ -3088,11 +3159,11 @@ Between steps 2 and 3 the `started` entry of the history is written
 
 Only one apply runs at a time, and only one command works on the store at
 a time (the lock, 13.2). A command that takes the lock and finds
-`apply.json` `started` or `reverting` finds an apply whose holder is gone,
-since the holder held the lock until its result: it finishes that record
-first (it completes a switch back, or observes the reports again for 30 s
-as R3 or G5 and records the result, 13.5), and only then goes on with its
-own work. A commit is refused with `APPLY_IN_PROGRESS` (not a CF code: it
+`apply.json` `started`, `reverting` or `reverting_at_boot` finds an apply
+whose holder is gone, since the holder held the lock until its result: it
+finishes that record first (it completes a switch back, or observes the
+reports again for 30 s as R3 or G5 and records the result, 13.5), and only
+then goes on with its own work. `switched_back` is final, like a result. A commit is refused with `APPLY_IN_PROGRESS` (not a CF code: it
 is not about the tree) only while another command holds the lock, after
 the bounded wait.
 
@@ -3198,6 +3269,50 @@ the `/etc/scada/tag-set.json` of D-26.
   generation exists, the reader switches `active` back as for a refused G2
   and records `failed`; with no record and no generation
   after 30 s, it records `incomplete`, as for a hung `scada-tagd` (below).
+- **A switch back at boot** (ruled by the product owner on #102,
+  2026-12-02; order and records ruled by the lead, 2026-12-03). The rule
+  above acts only while the apply is `started`. A version whose result is
+  already final (an `incomplete` after a hung `scada-tagd`, or a refusal
+  that `scada-tagd` reported before the observer's first read) can still be
+  refused by `scada-tagd` at the next boot, leaving the unit with no data
+  plane. So `--observe`, at its step 2 in each boot (section 13), takes a
+  valid refusal record for the tag set of `active`, with every check of the
+  bullet above, as a refusal **whatever state `apply.json` holds**, and
+  switches `active` back:
+  - **The target** is the newest version whose result was `applied` or
+    `late` (the last known good, which the history records). It must
+    still exist under `versions/` and must not be the refused version.
+    With no target, `active` stays, nothing is written, an ERROR with its
+    `MESSAGE_ID` names the refused version, and `--observe` exits 3 (not
+    restarted). **Open, with the product owner:** whether retention must
+    always keep that target (13.2), and which target serves before
+    `scada-tagd` reports (102g), when no version is ever `applied` or
+    `late`.
+  - **Once per boot.** The `switch_back` history entry (13.2) carries the
+    `boot_id`; `--observe` does nothing at step 2 when the history holds a
+    `switch_back` entry with this boot's `boot_id`, so a restarted
+    `--observe` never switches twice in one boot.
+  - **Order**, each write `fsync`ed with its directory before the next:
+    1. `apply.json` (by `apply.json.tmp` and a rename) in state
+       `reverting_at_boot`, naming the refused version and the target;
+    2. the `switch_back` history entry;
+    3. after checking again that no generation exists (with the tag
+       library's own reader) and that the target exists, a new
+       `active.tmp` renamed over `active`;
+    4. `apply.json` in state `switched_back`, naming both versions.
+
+    The refused version's result entry is not changed: a result is final.
+    **Open, with the product owner:** what happens when the history
+    append (2) fails: move nothing, or switch back and write the entry
+    later.
+  - **Who finishes it.** An `apply.json` left `reverting_at_boot` is
+    finished by whoever next takes the lock: the restarted `--observe` in
+    the same boot, `--recover` at the next boot (before `scada-tagd` reads
+    `active`), or a command (13.4). It appends the `switch_back` entry if
+    the history has none for that version and `boot_id`, renames `active`
+    if it does not name the target, and writes `switched_back`.
+  - `scada-tagd` then builds from the target, and every service sees a
+    change of `active` (13.5). The refused version stays on disk.
 - **Removed outputs.** An output whose channel, device or own entry the
   commit removes has no writer in the new generation. At G3 its writer
   applies the output's old `on_shutdown` to it, as at an orderly stop of
@@ -3238,7 +3353,10 @@ the `/etc/scada/tag-set.json` of D-26.
 | The committing command is killed during R3 or G5 | `apply.json` `started`, the lock free | the next command, or `--observe` at boot | The next command that takes the lock waits again for the reports, from the time it starts, records the result, then does its own work (13.4) |
 | A power cut after `scada-tagd` refused G2 and before the switch back | `active` on a version whose tag set does not build; `apply.json` `started`; no generation after the boot | `scada-tagd`, `--observe` | `scada-tagd` refuses the tag set at its start, has no generation to keep, and writes its refusal record (below); `--observe` sees `apply.json` `started` and a valid record for `active`, switches `active` back as above and records `failed`; `scada-tagd` then builds from the old version |
 | A power cut during the switch back | `apply.json` `reverting`, `active` on either version | `--recover` | Completes the switch back to the version `apply.json` names (renaming `active` again if it does not name it yet) and records `failed`, before `scada-tagd` reads `active` |
-| First start of a unit | No version and no `active` | `--recover`, then `--observe` | The package installs a minimal tree (`system.yaml` only, #105); `--recover` commits it as version 1 (origin `initial`, author root); `--observe` records its result; until `active` exists `scada-tagd` and the services wait for it |
+| A switch back at boot, after `reverting_at_boot` is written, before the `switch_back` entry | `apply.json` `reverting_at_boot`; `active` on the refused version; no `switch_back` entry | `--observe` restarted, or `--recover` at the next boot | Appends the `switch_back` entry, renames `active` to the target and writes `switched_back` |
+| The same, after the `switch_back` entry, before the rename of `active` | `apply.json` `reverting_at_boot`; `active` on the refused version; the entry written | the same | Writes no second entry; renames `active` to the target and writes `switched_back` |
+| The same, after the rename, before `switched_back` | `apply.json` `reverting_at_boot`; `active` on the target; the entry written | the same | Writes `switched_back` only |
+| First start of a unit | No version and no `active` | `--recover`, then `--observe` | The package installs a minimal tree (`system.yaml` only, #105) in `/usr/share/scada/initial-tree/` (under the install prefix; the package never writes the store); `--recover` reads it with the rules of stage 1, validates it through stage 7 and commits it as version 1 (origin `initial`, author root, comment "first start"); `--observe` records its result; until `active` exists `scada-tagd` and the services wait for it. A tree that does not validate is not committed, and `--recover` logs the report and exits 1 |
 
 ### 13.6 What the apply reports
 
@@ -3266,6 +3384,10 @@ returned to the command that committed if it still waits:
   executable the build does not ship, for example `control`, `cmd`,
   `alarm`, `hist`, `api` and `audit`; without it every apply of phase 2
   would end `incomplete`.
+
+`reverting_at_boot` and `switched_back` (13.5) are states of `apply.json`,
+not results: the refused version keeps the result it had, and the switch
+back is recorded by its own history entry, `switch_back` (13.2).
 
 The apply's history entry keeps the per-process times, so that the 2 s of
 reference 15.2 and the 5 s of reference 5.5 are measured on every apply
@@ -3707,6 +3829,7 @@ the reference finds it.
 | 0.15 | 2026-12-02 | `staging/` is replaced whole through a new store entry, `staging.tmp/` (13.2): the new tree is written there with its final owner and modes, exchanged with `staging` in one step (`renameat2` `RENAME_EXCHANGE`), the store's root `fsync`ed, and the old tree removed, so a power cut leaves the old or the new staged tree, never none; `stage`, `scada-conf --recover` and every command's recovery remove a `staging.tmp/` they find (13, 13.2). Any error of stage 1 refuses the whole tree before a byte is copied, and a hard link is CF-101 with its own message, `{path} has more than one link`, only when staging (10, 13.2). Ruled by the lead on #102 (slice 102d, 2026-12-02) and approved by the product owner on 2026-12-02 (D-208). **Migration:** no tree, key, default, code or file format changes; validation never sees the new message. Store layout: `staging.tmp/` is a new name beside `staging/`; no unit has a version store yet (#102 builds the first), and a store from before 0.15 holds no such entry, so nothing on disk moves. A store on a file system without `RENAME_EXCHANGE` cannot be staged from 0.15 on (D-208 lists the supported ones). |
 | 0.15 (erratum) | 2026-12-02 | 13.1's usage line of the check mode read `scada-drv-<protocol> --check <expanded-file>`; the check child reads its expanded file on descriptor 3 and the check mode refuses a path argument, as the text below the line already said. The line now names descriptor 3. An erratum found by the #104 committee (slice 8a-4): no behaviour change and no version bump. Migration: none. |
 | 0.14 | 2026-12-01 | A second message form of CF-1012 (10, 13.1), `validation could not run: {reason}` at `system.yaml` 1:1, for a validation child that crashed, exceeded its limits or could not run, or whose output the parent refused; approved by the product owner on 2026-12-01 (#102, D-205). **Migration:** none. No tree, key, default, code or file format changes; only a report that 0.13 had no words for now has them. |
+| 0.16 | 2026-12-03 | The boot oneshots of #102's slice 102e: the switch back at boot of a version `scada-tagd` refused, whatever `apply.json` holds (ruled by the product owner, 2026-12-02), with the states `reverting_at_boot` and `switched_back`, the history entry `switch_back` carrying the `boot_id` (once per boot), its order of writes, who finishes it and a power-cut row for each write (13.5, 13.2, 13.4, 13.6); a `format_version` per record kind, 2 only for a record that uses the new states or entry (13.2); the uid and format automatic commits moved from `--recover` to `--observe`, with an explicit flag past "nothing to commit", the uid check as a lookup of every process's uid with 12.2's checks instead of a rebuild, and a refused automatic commit leaving `active` (13, 13.2, 13.3); the first-start tree in `/usr/share/scada/initial-tree/` (13.5); the exit statuses of both oneshots, statuses 2 to 4 of `--observe` not restarted, each logged with a `MESSAGE_ID` (13, 13.1); the units' hardening and their one-namespace note (13, D-203). Ruled by the lead on #102, 2026-12-03. **Open, with the product owner:** a failed history append at the switch back at boot; whether retention always keeps its target; its target before `scada-tagd` reports (102g). **Migration:** no tree changes: no key, default, code or `config_hash` changes. Store: `apply.json` may hold two new states and `history` a new entry kind, each written in record version 2; every other record stays version 1, so a store without a switch back at boot reads as before, and a build from before 0.16 is locked out only of a store that holds one. No unit has a store yet before #102 ships, so nothing on disk moves. Expanded file: unchanged. Units: the oneshots' units are new (102e). |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with

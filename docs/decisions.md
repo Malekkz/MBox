@@ -5212,3 +5212,50 @@ Consequences:
   - `APanelInputChangeAloneIsTheAuthorityRow` (R-23's new panel tag) and `Sip128.AKeyWithoutRandomBytesIsWeakButNeverZero`;
   - the perf test `ReloadDigestPerf.ALargeEnumTableIsHashedOncePerDevice`: a 20,000-entry table with 2,000 outputs compiles in 34 ms, gated at 2 s; hashing the table per output takes 3.2 s and fails it.
 - 10b's tests check that a `poll_group` or read-rule change re-plans the device at the swap.
+
+## D-213: The boot oneshots (configuration schemas 0.16)
+Date: 2026-12-03
+Phase / issue: 2, #102 (P2-05, slice 102e, first part 102e-1); configuration schemas 0.16
+Status: proposed. The lead's rulings on #102 (2026-12-03, comment 7364158312) answer the plan of comment 7363685348. Three points are open with the product owner and marked so in 0.16. **Review by a person** (restart behaviour).
+
+Context: 13 gives `scada-conf --recover` and `--observe` their work at boot. The product owner ruled on 2026-12-02 that `--observe` switches back at boot a version that `scada-tagd` refuses, whatever `apply.json` holds. 102e builds both oneshots and their units, and the plan put nine questions to the committee.
+
+Decision (contract 0.16):
+- **The switch back at boot** (13.5):
+  - It targets the newest `applied` or `late` version. That version must exist and must not be the refused one.
+  - States `reverting_at_boot` then `switched_back`, and a history entry `switch_back` carrying the `boot_id`, so it happens once per boot.
+  - Writes in the order `apply.json`, history, `active`, `apply.json`, each `fsync`ed.
+  - Whoever next takes the lock finishes it, and each write has a power-cut row.
+  - The refused version's result is not changed.
+  - With no target: nothing moves, an ERROR is logged with a `MESSAGE_ID`, and the exit status is 3.
+- **Record formats** (13.2): each record kind keeps its own `format_version`. Version 2 is written only for a record that uses a new state or entry kind. So a build from before 0.16 still reads a store that has had no switch back at boot.
+- **The automatic commits** (13, 13.2, 13.3):
+  - The uid and format commits run in `--observe` (step 3), not `--recover`, so a boot never waits for a 640 s validation.
+  - A changed uid is found by looking up every process of the active tag set with 12.2's checks. A missing user, uid 0 or a shared uid counts as changed. This is exact, since uids are the only unit-dependent input of `config_hash`.
+  - An explicit flag lets the active tree be committed again.
+  - A refused automatic commit leaves `active`, is logged at ERROR, and exits 4.
+  - Both changes together give one commit, origin `uid`.
+- **The first start**: the tree comes from `/usr/share/scada/initial-tree/`, read with stage 1's rules. The package never writes the store.
+- **Exit statuses** (13): `--recover` exits 0 or 1. `--observe` exits:
+  - 0 when done;
+  - 1 for its own failure, which is restarted;
+  - 2 when the check after a driver update refused, not restarted;
+  - 3 when there is no switch-back target, not restarted;
+  - 4 when an automatic commit was refused, not restarted.
+
+  The unit lists 2 to 4 in `RestartPreventExitStatus=`, and each is logged with a `MESSAGE_ID`.
+- **The units** (13):
+  - root, `NoNewPrivileges=yes`, `ProtectSystem=strict` with `ReadWritePaths=/var/lib/scada/conf /run/scada`;
+  - capabilities bounded to SETUID, SETGID, CHOWN, FOWNER, FSETID, DAC_OVERRIDE, DAC_READ_SEARCH and KILL;
+  - no private `/run` and no PID namespace of their own (D-203's note), said in each unit file.
+
+Open, with the product owner:
+1. A failed history append at the switch back at boot: move nothing, or switch back and journal it later.
+2. Whether retention always keeps the newest `applied` or `late` version.
+3. Until 102g no version is `applied` or `late`, so the rule has no target. Either accept that and ship 102e with 102g, or fall back to the newest version `scada-tagd` built a generation from.
+
+Consequences: 102e-2 (libscada-confctl `boot.h`, `scada-conf --recover` and `--observe`) and 102e-3 (the units, the first-start tree, process tests) build it. The tests the rulings ask for:
+- a sweep of power cuts over each write of the switch back;
+- an old reader reading a store with no switch back at boot;
+- the uid check against a full rebuild;
+- the lead's case: an `incomplete` recorded because the refusal came before the first read, then switched back by `--observe` at the next boot.
