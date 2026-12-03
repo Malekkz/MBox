@@ -330,7 +330,8 @@ void add_identity_points(Reader& reader, NodeId device_node,
 
 // The framework's pass: every channel, device and point in the order of
 // the file, so that the protocol's `configure` meets the same objects.
-void compile_common(Reader& reader, NodeId root, CompiledConfig& out) {
+void compile_common(Reader& reader, detail::Digester& digester, NodeId root,
+                    CompiledConfig& out) {
     const Document& document = reader.document();
     const std::optional<NodeId> channels = reader.child(root, "channels");
     if (!channels) {
@@ -345,7 +346,7 @@ void compile_common(Reader& reader, NodeId root, CompiledConfig& out) {
             continue;
         }
         compile_channel_keys(reader, *keys, channel);
-        channel.digests = detail::channel_digests(document, item);
+        channel.digests = digester.channel(item);
         const std::optional<NodeId> devices = reader.child(item, "devices");
         if (!devices) {
             continue;
@@ -353,7 +354,8 @@ void compile_common(Reader& reader, NodeId root, CompiledConfig& out) {
         for (const NodeId device_node : document.items(*devices)) {
             CompiledDevice& device = channel.devices.emplace_back();
             compile_device_keys(reader, device_node, device);
-            device.digests = detail::device_digests(document, device_node);
+            device.digests = digester.device(device_node);
+            device.enums_digest = digester.enums(device_node);
             for (const NodeId point_node :
                  reader.items(device_node, "points")) {
                 CompiledPoint& point = device.points.emplace_back();
@@ -486,8 +488,8 @@ bool plan_devices(const FrameProtocol& protocol, std::vector<ToPlan>& plans,
 // The row digests of each output placed (D-214): its target point is the
 // file's point at the target's index, when it is one of the file's points
 // (an identity point is not).
-void digest_outputs(const Reader& reader, NodeId root,
-                    std::span<const detail::OutputPlace> places,
+void digest_outputs(const Reader& reader, detail::Digester& digester,
+                    NodeId root, std::span<const detail::OutputPlace> places,
                     const conf::ExpandedConfig& file, CompiledConfig& out) {
     const std::span<const NodeId> channels = reader.items(root, "channels");
     for (const detail::OutputPlace& place : places) {
@@ -511,13 +513,14 @@ void digest_outputs(const Reader& reader, NodeId root,
             output.point < points.size()
                 ? std::optional<NodeId>(points[output.point])
                 : std::nullopt;
-        output.digest = detail::output_digest(
-            reader.document(), place.node, point, device, root,
+        output.digest = digester.output(
+            place.node, point, channel.devices[place.device].enums_digest,
+            out.live_digest,
             place.item < file.fail_safe.size() ? &file.fail_safe[place.item]
                                                : nullptr);
-        output.authority_digest = detail::authority_digest(
-            reader.document(), place.node,
-            place.item < file.authority.size() ? &file.authority[place.item]
+        output.authority_digest =
+            digester.authority(place.node, place.item < file.authority.size()
+                                               ? &file.authority[place.item]
                                                : nullptr);
     }
 }
@@ -535,7 +538,10 @@ Status compile_all(const conf::ExpandedConfig& file,
     Reader reader(tree, errors);
     const NodeId root = tree.document.root();
     CompiledConfig built;
-    compile_common(reader, root, built);
+    // One Digester for the compile: its buffers are kept and reused.
+    detail::Digester digester(tree.document);
+    compile_common(reader, digester, root, built);
+    built.live_digest = digester.enums(root);
     // Each output on its target before `configure`, which compiles its
     // lists of writes (D-180); a refused output never reaches it.
     const std::vector<detail::OutputPlace> outputs =
@@ -558,8 +564,7 @@ Status compile_all(const conf::ExpandedConfig& file,
         compile_after_configure(reader, root, settings, built);
     detail::compile_outputs(reader, outputs, file.authority, file.fail_safe,
                             protocol, built);
-    digest_outputs(reader, root, outputs, file, built);
-    built.live_digest = detail::file_live_digest(tree.document, root);
+    digest_outputs(reader, digester, root, outputs, file, built);
     if (!reader.ok()) {
         return {StatusCode::INVALID_ARGUMENT, "the file is refused"};
     }

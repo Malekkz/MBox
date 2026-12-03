@@ -341,6 +341,8 @@ struct CompiledDevice {
     ReadRules read_rules{};
     ReadPlan plan;
     RowDigests digests{};
+    // Its own `enums` (D-214): hashed once, read by each output's digest.
+    RowDigest enums_digest{};
     std::unique_ptr<ProtocolData> protocol;
 };
 
