@@ -5127,3 +5127,88 @@ Consequences:
     | VmHWM after the change | 540.1 MiB | 539.2 MiB |
     | In-process start child, VmPeak with engines | 572.9 MiB | 572.0 MiB |
 - #84 stays open: keeping connections (#263) and the safe write past the limit (#264) remain.
+
+## D-214: The plan of a reload
+
+Context: issue #104, slice 10a. DI 12 lists which changes a reload applies live and what each resets, and 3.2 says run-time objects are kept and matched by name. Neither says how a driver tells which row a change falls under. A protocol's keys are opaque to the framework (CS 4.1), and the expanded file keeps every scalar as written (CS 13.3). The lead's rulings on the plan are on #104 (comment 7364310158): all or nothing (Q1), a structural change refused (Q2), conservative classification as a phase-2 deviation (Q4), NOT_INIT for a disabled device (Q6), and three PRs (Q7).
+
+Decision:
+- **Row digests at compile.** Each channel and device has two digests: the keys applied live and the keys whose change resets it. Each output has two: its own row and its area authority. Each device and the file have one for their `enums`.
+  - **The hash** is SipHash-2-4 with a 128-bit result (`src/siphash.h`), keyed with 16 bytes drawn once per process. Digests are compared only within one process, so the key need not be shared, and without it no file can be crafted to collide. It replaced SHA-256 for speed (the committee's item 4 on PR 266). It is tested against the reference implementation's vectors.
+  - **The key** (the committee's delta on PR 266) is asked of the kernel without waiting: `getrandom` with GRND_INSECURE where the headers have it, else GRND_NONBLOCK.
+    - If it gives fewer than 16 bytes (early boot, or no getrandom), the key is mixed from the clocks, the process id, a stack address and whatever bytes came. It is never all zero and never fixed.
+    - The driver logs `driver-digest-key-weak` at WARNING, once, after its first load.
+    - A weak key is acceptable: the digests only detect changes, and a weak key weakens only their resistance to a file crafted against this one process, not their detection of an ordinary change.
+  - **Framing:** every piece is framed by a kind byte and a length, the length as 7-bit groups.
+  - **Order does not count:** each map is hashed entry by entry, and the entries' digests are added modulo 2^128. A device's points are added the same way, one part per point and row, each framed by the point's name (names are unique in a device, CF-416). Neither key order nor point order counts. Nothing is sorted and nothing is allocated, which is what keeps the generation change's VmPeak flat (the committee's B2: a sort buffer, reused or not, moved the heap and failed the gate or the fixed version's VmHWM).
+  - **One walk per point** feeds both its live and reset parts.
+  - **`enums`** are hashed once per device and once for the file; each output's digest reads those two digests (the committee's B1: re-hashing a 20,000-entry table for each of 2,000 outputs took 23 s).
+  - No parsed tree is kept after the compile.
+- **Rows of the framework's keys** (`src/reload_digest.cpp`, each list commented where DI 12 does not name the key):
+  - Channel. Live: `poll_groups`, `min_request_interval`, `min_write_interval`, and `reconnect`, `lost_after_timeouts`, `connect_timeout` (timing, like a device's timeout). Reset (it reconnects): `max_pending_writes` (orders in the queue cross the swap), `role`, `process_group`, `change_ring_capacity`, the item's `protocol` and `file`, and every protocol key.
+  - Device. Live: the timing and pacing keys of CS 4.6, `keepalive`, `max_values_per_request`, `read`, `idle_timeout`, `enums`. Reset (INITIALISING): `device_time`, `time_sync`, `acquisition`, `on_mismatch`, `identify`, `health`, `restart_indication`, `bit_order`, `functions`, `address_base`, and every protocol key.
+  - Point (counted in its device). Live: `scale`, `range`, `raw_range`, `invert`, `on_invalid`, `invalid_values`, `counter`, `quality_from`, `max_age`, `poll_group`, `enum`, `states`. Reset: `address`, `value_type`, `storage`, `kind`, `tag`, `bits`, `exponent_from`, `source_time_from`, `device_time`. `access` is reset too, since it changes what is polled, even on a point no output targets (the committee's C++ item 3). Write side (only the outputs on it): `write_limits`, `dangerous`. Ignored, read by other services only: `alarms`, `logging`, `description`, `label`, `unit`, `retain`, `retain_max_age`, `update_period`, `when`, and the same keys of a bit.
+  - Output. Its own row: every key but `name` and `area`, its fail-safe entry, every key but the ignored ones of its target point, and the enumerations of its device and of the file. A gain change of the target therefore ends its selection, and an order checked under the old gain is answered ABORTED NOT_STARTED in 10b (the lead's B2). Authority row: `area` and its entry of the authority table (R-23).
+  - `enabled` is compared on the compiled flag, not hashed.
+- **`reload_plan(old, new)`** matches channels, devices within their channel, points within their device, and outputs by name. It gives for each the rows that apply:
+  - a channel reconnects when its reset digest changed and it stays enabled;
+  - a device is reset when its reset digest changed;
+  - enabled or disabled from the compiled flags;
+  - each point's old index by name;
+  - an output's selection ends for its own row, or for a reset, reconnect, enable or disable of its device or channel, in either configuration;
+  - the authority row apart (R-23).
+  The file's enumerations or `generation_change_limit` changed make the plan `live`.
+- **Refusal** (Q2): any of the following refuses the whole plan, with nothing else in it (Q1):
+  - a channel, device, point or output added or removed;
+  - a point whose tag type, `tag` or set of bit names differs;
+  - other command sources;
+  - two outputs of one name, in either configuration (never one of them dropped; the committee's item 7).
+- **Bits reordered:** the same bits in another order are no refusal, but reset their device, because a point's state keeps its bits by position.
+- **Phase-2 deviations** (Q4):
+  - A protocol key resets its device or reconnects its channel, also when it is protocol timing. That ends selections DI 12 would keep.
+  - A key rewritten in another form with the same value (`1s` and `1000ms`) counts as changed.
+  - A write-side or encoding key of an output's target ends that output's selection, where DI 12 lists only the output's own keys. This is what keeps a command from being written with the wrong conversion.
+  - A protocol hook that classifies its own keys would remove the first deviation. It is a DI change, left to a later contract version.
+  - A `max_age` change on an output's target ends that output's selection, more than DI 12 asks. This fails safe.
+
+Reason: digests keep the compile's memory flat and need no protocol hook, so no contract changes. Comparing as written errs toward a reset, never toward a missed one. Adding keyed parts is independent of order, needs no buffer, and gives a crafted file nothing to aim at.
+
+Cost: CI's perf jobs are the record (the committee's delta on PR 266). Main is `d6ac237`; this slice is `f4e4376`.
+
+| | x86-64, main | x86-64, this slice | ARM64, main | ARM64, this slice |
+|---|---|---|---|---|
+| Load and compile, worst tree | 1,607–1,621 ms | 1,835–1,867 ms (+14–15 %) | 1,911–1,967 ms | 2,256–2,265 ms (+15–18 %) |
+| Load and compile, health tree | 1,787–1,795 ms | 2,027–2,033 ms (+13 %) | 2,050–2,060 ms | 2,392–2,397 ms (+16–17 %) |
+| Load and compile, output-dense tree | 1,171–1,179 ms | 1,438–1,442 ms (+22–23 %) | 1,484–1,487 ms | 1,857–1,872 ms (+25–26 %) |
+| Generation change | 2,021 ms | 2,309 ms (+14 %) | 2,516 ms | 2,928 ms (+16 %) |
+| VmPeak after the start, after the change | 795,772 KiB, the same | 795,792 KiB, the same | 795,088 KiB, the same | 795,108 KiB, the same |
+| VmHWM, fixed version minus first change | +5.0 MiB | +1.1 MiB | +5.0 MiB | +1.1 MiB |
+| 20,000-entry `enums`, 2,000 outputs | | 33 ms | | 43 ms |
+
+The first push of PR 266 (SHA-256, sorted) was +34 to +55 % on CI and failed the VmPeak gate on both architectures. Local measurements on one machine, with the digest calls switched off and on, agreed with CI's ratios.
+
+The target of the committee's item 4, within 10 % of main, is not met: the keyed hash's finalisation of one part per map entry is most of what is left. The lead accepted these figures on PR 266 (2026-12-03): the generation change stays well under its 5 s limit, and SipHash-2-4 with the reference vectors stays; neither SipHash-1-3 nor 64-bit parts are to be used.
+
+Consequences:
+- Unit tests `ReloadPlan.*`:
+  - one per row of DI 12's table: device timing, poll period, the scaling of a read-only point, a target's gain, an output's own keys, a target's write limit, the area, an address, a device protocol key, identity, a channel protocol key, disable and enable;
+  - keys the driver ignores and the order of a map's keys change nothing;
+  - reordered channels, points and outputs match by name;
+  - a point, device or output added or removed, and a tag type changed, refuse the plan;
+  - `EveryFrameworkKeyHasARow` checks the lists against libscada-conf's schemas, so a key added there must be given a row here.
+- The swap (10b) reads the plan; keeping unchanged connections at a generation change (#263) is 10c.
+- DI change log: an erratum row (Q6) for the table in 5.2, no version bump.
+- Tests added for the committee on PR 266:
+  - `EachKeyIsInItsRow`: every key of each row list, one by one;
+  - an authority-table change alone (`local_blocks_auto`) is the authority row only;
+  - a fail-safe entry alone (`on_shutdown`) ends its output;
+  - other sources are refused, and `generation_change_limit` is live;
+  - a map's keys are hashed;
+  - bit names are structural, and bits reordered reset their device;
+  - an output moved onto a reset device ends;
+  - `access` resets the device;
+  - two outputs of one name are refused;
+  - `Sip128.MatchesTheReferenceVectors`;
+  - `APanelInputChangeAloneIsTheAuthorityRow` (R-23's new panel tag) and `Sip128.AKeyWithoutRandomBytesIsWeakButNeverZero`;
+  - the perf test `ReloadDigestPerf.ALargeEnumTableIsHashedOncePerDevice`: a 20,000-entry table with 2,000 outputs compiles in 34 ms, gated at 2 s; hashing the table per output takes 3.2 s and fails it.
+- 10b's tests check that a `poll_group` or read-rule change re-plans the device at the swap.

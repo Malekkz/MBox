@@ -21,6 +21,7 @@
 #include "scada/driver/zone_table.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -56,6 +57,22 @@ template <class T>
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast): only T is ever stored (above)
     return static_cast<const T&>(data);
 }
+
+// A digest of the keys of one row class of a channel, device or output
+// (DI 12; D-214): the first 16 bytes of a SHA-256 of the keys as written,
+// so that two configurations whose keys of that class are the same have
+// the same digest. Set by the compile step; all zero for a configuration
+// built in code, which therefore reloads as unchanged.
+inline constexpr std::size_t ROW_DIGEST_BYTES = 16;
+using RowDigest = std::array<std::uint8_t, ROW_DIGEST_BYTES>;
+
+// The two row classes of a channel or a device: the keys applied live, and
+// the keys whose change resets it (a device INITIALISING, a channel
+// reconnecting).
+struct RowDigests {
+    RowDigest live{};
+    RowDigest reset{};
+};
 
 // A poll group of a channel (CS 4.6): a period and a priority, 1 highest.
 struct CompiledPollGroup {
@@ -262,6 +279,10 @@ struct CompiledOutput {
     std::string panel_input{};
     bool panel_active = true;
     OutputFailSafe fail_safe{};
+    // The output's own keys, its fail-safe actions, its target's keys and
+    // the enumerations it may read (D-214), and its area authority.
+    RowDigest digest{};
+    RowDigest authority_digest{};
     // NOLINTEND(readability-redundant-member-init)
 };
 
@@ -319,6 +340,9 @@ struct CompiledDevice {
     // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
     ReadRules read_rules{};
     ReadPlan plan;
+    RowDigests digests{};
+    // Its own `enums` (D-214): hashed once, read by each output's digest.
+    RowDigest enums_digest{};
     std::unique_ptr<ProtocolData> protocol;
 };
 
@@ -365,6 +389,7 @@ struct CompiledChannel {
     Pacing pacing;
     std::vector<CompiledPollGroup> poll_groups;
     std::vector<CompiledDevice> devices;
+    RowDigests digests{};
     std::unique_ptr<ProtocolData> protocol;
 };
 
@@ -397,6 +422,8 @@ struct CompiledConfig {
     // code.
     std::int64_t generation_change_limit_ns =
         DEFAULT_GENERATION_CHANGE_LIMIT_NS;
+    // The file's own enumerations (CS 13.3), applied live (D-214).
+    RowDigest live_digest{};
 };
 
 }  // namespace scada::driver

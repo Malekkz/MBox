@@ -8,6 +8,7 @@
 #include "compile_outputs.h"
 #include "compile_reader.h"
 #include "compile_rules.h"
+#include "reload_digest.h"
 #include "scada/common/status.h"
 #include "scada/conf/defaults.h"
 #include "scada/conf/diagnostic.h"
@@ -329,7 +330,8 @@ void add_identity_points(Reader& reader, NodeId device_node,
 
 // The framework's pass: every channel, device and point in the order of
 // the file, so that the protocol's `configure` meets the same objects.
-void compile_common(Reader& reader, NodeId root, CompiledConfig& out) {
+void compile_common(Reader& reader, detail::Digester& digester, NodeId root,
+                    CompiledConfig& out) {
     const Document& document = reader.document();
     const std::optional<NodeId> channels = reader.child(root, "channels");
     if (!channels) {
@@ -344,6 +346,7 @@ void compile_common(Reader& reader, NodeId root, CompiledConfig& out) {
             continue;
         }
         compile_channel_keys(reader, *keys, channel);
+        channel.digests = digester.channel(item);
         const std::optional<NodeId> devices = reader.child(item, "devices");
         if (!devices) {
             continue;
@@ -351,6 +354,8 @@ void compile_common(Reader& reader, NodeId root, CompiledConfig& out) {
         for (const NodeId device_node : document.items(*devices)) {
             CompiledDevice& device = channel.devices.emplace_back();
             compile_device_keys(reader, device_node, device);
+            device.digests = digester.device(device_node);
+            device.enums_digest = digester.enums(device_node);
             for (const NodeId point_node :
                  reader.items(device_node, "points")) {
                 CompiledPoint& point = device.points.emplace_back();
@@ -480,6 +485,46 @@ bool plan_devices(const FrameProtocol& protocol, std::vector<ToPlan>& plans,
     return planned_all;
 }
 
+// The row digests of each output placed (D-214): its target point is the
+// file's point at the target's index, when it is one of the file's points
+// (an identity point is not).
+void digest_outputs(const Reader& reader, detail::Digester& digester,
+                    NodeId root, std::span<const detail::OutputPlace> places,
+                    const conf::ExpandedConfig& file, CompiledConfig& out) {
+    const std::span<const NodeId> channels = reader.items(root, "channels");
+    for (const detail::OutputPlace& place : places) {
+        if (place.channel >= channels.size() ||
+            place.channel >= out.channels.size()) {
+            continue;
+        }
+        const std::span<const NodeId> devices =
+            reader.items(channels[place.channel], "devices");
+        CompiledChannel& channel = out.channels[place.channel];
+        if (place.device >= devices.size() ||
+            place.device >= channel.devices.size() ||
+            place.output >= channel.devices[place.device].outputs.size()) {
+            continue;
+        }
+        const NodeId device = devices[place.device];
+        CompiledOutput& output =
+            channel.devices[place.device].outputs[place.output];
+        const std::span<const NodeId> points = reader.items(device, "points");
+        const std::optional<NodeId> point =
+            output.point < points.size()
+                ? std::optional<NodeId>(points[output.point])
+                : std::nullopt;
+        output.digest = digester.output(
+            place.node, point, channel.devices[place.device].enums_digest,
+            out.live_digest,
+            place.item < file.fail_safe.size() ? &file.fail_safe[place.item]
+                                               : nullptr);
+        output.authority_digest =
+            digester.authority(place.node, place.item < file.authority.size()
+                                               ? &file.authority[place.item]
+                                               : nullptr);
+    }
+}
+
 // The compile of `file` with the sources and zones of `settings` (whose
 // own `file` is not read). `owner`, when given, holds `file` and is freed
 // once nothing more is read from it, before the devices are planned, so
@@ -493,7 +538,10 @@ Status compile_all(const conf::ExpandedConfig& file,
     Reader reader(tree, errors);
     const NodeId root = tree.document.root();
     CompiledConfig built;
-    compile_common(reader, root, built);
+    // One Digester for the compile: its buffers are kept and reused.
+    detail::Digester digester(tree.document);
+    compile_common(reader, digester, root, built);
+    built.live_digest = digester.enums(root);
     // Each output on its target before `configure`, which compiles its
     // lists of writes (D-180); a refused output never reaches it.
     const std::vector<detail::OutputPlace> outputs =
@@ -516,6 +564,7 @@ Status compile_all(const conf::ExpandedConfig& file,
         compile_after_configure(reader, root, settings, built);
     detail::compile_outputs(reader, outputs, file.authority, file.fail_safe,
                             protocol, built);
+    digest_outputs(reader, digester, root, outputs, file, built);
     if (!reader.ok()) {
         return {StatusCode::INVALID_ARGUMENT, "the file is refused"};
     }
