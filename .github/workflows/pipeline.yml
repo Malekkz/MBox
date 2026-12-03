@@ -62,7 +62,8 @@ jobs:
     needs: events
     if: needs.events.outputs.run == 'true'
     runs-on: ${{ matrix.runner }}
-    # 40 minutes: the job already takes 24 to 29 on main (decision D-198).
+    # 40 minutes (D-198). The dev build and its tests only: the release
+    # build is a job of its own (D-221).
     timeout-minutes: 40
     # Conformance test 3 puts the writer and the readers on separate
     # processors; on a runner with one processor it fails instead of
@@ -102,6 +103,42 @@ jobs:
       # the job: a self-hosted runner must not run tests as root.
       - name: Test as root (dev)
         run: sudo "$(command -v ctest)" --preset root
+
+  # The release build, its tests and the staged install tree, in a job of
+  # its own on each architecture, so that each half has its own time limit:
+  # together they came to 37 minutes 47 s on main, against 40 (D-221).
+  release-build-test:
+    name: ${{ needs.events.outputs.prefix }}release build and test (${{ matrix.arch }})
+    needs: events
+    if: needs.events.outputs.run == 'true'
+    runs-on: ${{ matrix.runner }}
+    # 40 minutes, as `build-test` (D-198, D-221).
+    timeout-minutes: 40
+    # Conformance test 3 puts the writer and the readers on separate
+    # processors; on a runner with one processor it fails instead of
+    # skipping (decision D-57).
+    env:
+      SCADA_REQUIRE_SEPARATE_CORES: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86-64
+            runner: ubuntu-24.04
+            machine: x86_64
+          - arch: ARM64
+            runner: ubuntu-24.04-arm
+            machine: aarch64
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build-machine
+
+      # A runner label that resolved to the wrong architecture must not
+      # produce a green ARM64 check.
+      - name: Check the architecture
+        run: test "$(uname -m)" = "${{ matrix.machine }}"
 
       - name: Build (release)
         run: |
@@ -192,7 +229,7 @@ jobs:
   # sequence lock and the change ring against the Armv8 memory model, as
   # written and with each ordering taken away. The check that the ARM64
   # library compiles to what the model describes is a test of the release
-  # build, so it runs in `build and test (ARM64)`.
+  # build, so it runs in `release build and test (ARM64)`.
   model-check:
     name: ${{ needs.events.outputs.prefix }}model check
     needs: events
