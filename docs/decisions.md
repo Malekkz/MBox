@@ -5248,7 +5248,7 @@ Decision:
 - **Read-backs** follow their output when the source device is kept and its plan's cycles are the same. Otherwise they are dropped, and the next poll reads the feedback.
 - **A reconnect** (the channel's reset row): the new engine is built on the new endpoint's transport. `take_over` refuses a reconnect row given the old engine's own transport, which holds the old address (the committee's item 5 on PR 267), so another transport is what reconnects.
   - The old transport is closed in order (FIN, `close(false)`), also when it is not connected, so that a connect in progress is not left behind (the committee's S2).
-  - A connection that was up counts as an own close with the new reason `reconfigured` (`CloseReason::RECONFIGURED`), and the new transport is connected at once.
+  - The new transport is connected at once, also when the old one was in its back-off: that back-off was earned by the old address (the committee's note on PR 267). A connection that was up counts as an own close with the new reason `reconfigured` (`CloseReason::RECONFIGURED`).
   - The rules of the driver's own close apply (7.3, R-17): states are kept if the connect comes within `connect_timeout`.
 - **The old engine is marked taken:** its `step` does nothing, and a second take-over of it is refused.
 - **`take_over` is not real-time:** it reaches the transport and copies within capacity the constructor reserved. The main thread does every allocation.
@@ -5257,7 +5257,7 @@ Reason: rebuilding every engine is the one way to be sure that nothing points in
 
 Consequences:
 - The tests drive the path the driver takes (the committee's item 1 on PR 267): two configurations compiled from their files, `reload_plan`, `channel_carry`, `take_over`. Each row comes from a change in the file.
-- Unit tests `EngineCarry*` (31) and `ChannelCarry.IsBuiltFromThePlanByName`:
+- Unit tests `EngineCarry*` (32) and `ChannelCarry.IsBuiltFromThePlanByName`:
   - Live rows:
     - a live row keeps the connection, states, epochs and values;
     - a group is due its last start plus its new period (no double run);
@@ -5271,7 +5271,8 @@ Consequences:
     - reordered devices and points keep their own state;
     - a disabled device;
     - a reconnect closes in order and connects the new transport at once;
-    - a reconnect closes an old transport that is not connected.
+    - a reconnect closes an old transport that is not connected, and connects the new one at once rather than after the old back-off;
+    - a reset device's counter, moved to another register, starts again there rather than being held against the old register's last value (the committee's E3).
   - Each reason an order is ABORTED NOT_STARTED, with the other reasons absent (`EngineCarryAbort.*`):
     - the target's gain from 0.1 to 0.01 with its device kept (the committee's B1: never written as raw 125; a gain of 1 would make the point an integer, a generation change);
     - the output's own row;
@@ -5287,7 +5288,7 @@ Consequences:
     - an order in progress is not taken over, and is taken once it is done;
     - a reconnect on the old transport is refused;
     - a taken engine neither steps nor is taken again.
-- Mutants caught (19 of 20):
+- Mutants caught (21 of 22):
   - poll groups by position;
   - `ends` from the reset row only;
   - point state by index;
@@ -5301,6 +5302,8 @@ Consequences:
   - each of the three guards;
   - FIN only when connected;
   - the engine not marked taken, or stepping when taken;
-  - a reset device kept.
+  - a reset device kept;
+  - a reset device keeping its point and protocol state;
+  - a reconnect keeping the old back-off.
 - The survivor is equivalent: a read-back on a reset device kept by the carry is stopped by its epoch gate (D-183), since the reset moves the device's epoch.
 - 10b-2 (the command side) and 10b-3 (the driver, inotify, the epoch acknowledgement, test 31) follow; until then nothing calls `take_over`.

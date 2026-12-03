@@ -467,6 +467,25 @@ void counter_kept(bool swap) {
     }
 }
 
+// A reset device keeps no point state (the committee's E3 on PR 267): its
+// counter moved to another register starts again there, and the first
+// value read is not held against the old register's last value.
+TEST(EngineCarry, AResetDevicesCounterStartsAgain) {
+    const Change counting{.counter = true};
+    Rig rig(counting);
+    rig.bus.set(1, HOLDING, 1, 100);
+    rig.bus.set(1, HOLDING, 7, 50);
+    rig.start();
+    ASSERT_EQ(rig.tags.point(0, 1).value, 100);
+    Change moved = counting;
+    moved.d1_p1_register = "7";  // d1's reset row
+    rig.reload(moved);
+    ASSERT_TRUE(rig.taken);
+    ASSERT_TRUE(rig.plan.channels[0].devices[0].reset);
+    rig.run_new_until(rig.clock.monotonic_ns() + 3 * SECOND);
+    EXPECT_EQ(rig.tags.point(0, 1).value, 50);  // not held at 100
+}
+
 TEST(EngineCarry, ACountersPreviousValueIsKeptByName) {
     counter_kept(false);
     counter_kept(true);
@@ -644,10 +663,15 @@ TEST(EngineCarry, AReconnectClosesAnOldTransportThatIsNotConnected) {
     ASSERT_EQ(rig.old_engine->failures().state(0), DeviceStatus::CONNECTING);
     SimBus other_bus = bus_of();
     SimTransport other(other_bus, rig.clock, LATENCY);
+    const std::int64_t swap = rig.clock.monotonic_ns();
     rig.reload({.max_pending = "8"}, &other);
     ASSERT_TRUE(rig.taken);
     EXPECT_EQ(rig.transport.orderly_closes(), 1);
     EXPECT_EQ(rig.transport.abortive_closes(), 0);
+    // The new endpoint is connected at once, not after the old one's
+    // back-off.
+    rig.run_new_until(swap + 50 * MILLISECOND);
+    EXPECT_EQ(other.connects(), 1);
 }
 
 // --- Orders across the swap (the lead's B2) --------------------------------

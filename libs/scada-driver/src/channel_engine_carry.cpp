@@ -82,16 +82,20 @@ bool ChannelEngine::take_over(ChannelEngine& old,
         // S2 on PR 267).
         old.transport_->close(false);
     }
+    if (reconnect) {
+        // The new endpoint is connected at once: a back-off the old one
+        // was in was earned by the old address, not the new one (the
+        // committee's note on PR 267).
+        backoff_ns_ = channel_->connection.reconnect_min_ns;
+        next_connect_ns_ = now;
+    }
     if (reconnect && old.connected_) {
-        // The new endpoint is connected at once, and the rules of the
-        // driver's own close apply (7.3, R-17).
+        // The rules of the driver's own close apply (7.3, R-17).
         old.connected_ = false;
         ++counts_.own_closes;
         note_channel_event(ChannelEvent::CLOSED, CloseReason::RECONFIGURED);
         own_close_ = true;
         own_close_ns_ = now;
-        backoff_ns_ = channel_->connection.reconnect_min_ns;
-        next_connect_ns_ = now;
     }
     set_link(link);
     publish_states();
