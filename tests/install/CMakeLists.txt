@@ -3,6 +3,7 @@
 
 set(stage "${CMAKE_CURRENT_BINARY_DIR}/stage")
 get_property(units GLOBAL PROPERTY SCADA_SERVICE_UNITS)
+get_property(oneshot_units GLOBAL PROPERTY SCADA_ONESHOT_UNITS)
 
 add_test(NAME install-stage
   COMMAND "${CMAKE_COMMAND}"
@@ -18,6 +19,7 @@ add_test(NAME install-layout
     -DSYSUSERSDIR=${SCADA_INSTALL_SYSUSERSDIR}
     -DTMPFILESDIR=${SCADA_INSTALL_TMPFILESDIR}
     "-DUNITS=${units}"
+    "-DONESHOT_UNITS=${oneshot_units}"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/check_layout.cmake")
 set_tests_properties(install-layout PROPERTIES FIXTURES_REQUIRED staged-tree)
 
@@ -27,7 +29,7 @@ add_test(NAME install-units-verify
   COMMAND "${CMAKE_COMMAND}"
     -DSTAGE=${stage}
     -DUNITDIR=${SCADA_INSTALL_SYSTEMD_UNITDIR}
-    "-DUNITS=${units}"
+    "-DUNITS=${units};${oneshot_units}"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/verify_units.cmake")
 set_tests_properties(install-units-verify PROPERTIES
   FIXTURES_REQUIRED staged-tree)

@@ -13,6 +13,7 @@
 #include "scada/conf/tag_set.h"
 #include "scada/confcommit/writer.h"
 #include "scada/confctl/boot.h"
+#include "scada/confctl/commands.h"
 #include "scada/confstore/layout.h"
 #include "scada/confstore/lock.h"
 #include "scada/confstore/records.h"
@@ -506,6 +507,48 @@ std::vector<std::string> changes_with(
 }
 
 // The uid check (13.2, 0.16): the same uids are no change; another uid is.
+// The `TimeoutStartSec=` of `unit` in deploy/systemd, in seconds; nullopt
+// when the file lacks the line or holds another form.
+std::optional<std::uint64_t> start_timeout_of(std::string_view unit) {
+    std::ifstream file(fs::path(SCADA_CONFCTL_UNIT_DIR) / std::string(unit));
+    constexpr std::string_view KEY = "TimeoutStartSec=";
+    std::optional<std::uint64_t> found;
+    for (std::string line; std::getline(file, line);) {
+        if (!line.starts_with(KEY) || !line.ends_with('s')) {
+            continue;
+        }
+        const std::string digits =
+            line.substr(KEY.size(), line.size() - KEY.size() - 1);
+        if (digits.empty() ||
+            digits.find_first_not_of("0123456789") != std::string::npos ||
+            found.has_value()) {
+            return std::nullopt;
+        }
+        found = std::stoull(digits);
+    }
+    return found;
+}
+
+TEST(BootTimes, TheUnitsCarryTheTimeoutsOfThisBuild) {
+    const BootTimes times = boot_times();
+    EXPECT_EQ(start_timeout_of("scada-conf-recover.service"),
+              std::optional<std::uint64_t>(times.recover));
+    EXPECT_EQ(start_timeout_of("scada-conf-observe.service"),
+              std::optional<std::uint64_t>(times.observe));
+}
+
+TEST(BootTimes, EachCoversTheLimitsItWaitsFor) {
+    const LockTimes locks = lock_times();
+    const BootTimes times = boot_times();
+    EXPECT_GT(times.allowance, 0U);
+    // A first commit: the store lock, the child and the checks.
+    EXPECT_EQ(times.recover, locks.store_lock_wait + locks.validate_host_hold +
+                                 times.allowance);
+    // The automatic commit is observed and the driver checks come after it.
+    EXPECT_EQ(times.observe, times.recover + locks.earlier_observation +
+                                 locks.observation + locks.checks);
+}
+
 TEST(ChangedUids, AnotherUidIsAChange) {
     EXPECT_TRUE(
         changes_with({{"scada-tagd", TAGD_ID}, {"scada-io", IO_ID}}).empty());

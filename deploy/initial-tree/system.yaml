@@ -1,0 +1,6 @@
+# The tree `scada-conf --recover` commits as version 1 at a unit's first
+# start (configuration schemas 13.5; decision D-219). It names no site: the
+# unit id and name are placeholders, and the unit runs no channel until a
+# person stages, validates and commits its own tree with `scadactl config`.
+unit: { id: unconfigured, name: Unconfigured unit }
+time: { timezone: Etc/UTC, sync: { mode: none } }

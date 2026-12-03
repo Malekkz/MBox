@@ -1,0 +1,43 @@
+# The boot oneshot `scada-conf --recover` (configuration schemas 13, 0.16;
+# decisions D-215, D-219). Under the store lock it finishes what a power
+# cut left in the version store and, in a store that never held a version,
+# commits the installed tree /usr/share/scada/initial-tree/ as version 1.
+# Every service is ordered after it (the template of scada_install_service).
+# Do not edit the installed file; local changes belong in a drop-in under
+# /etc/systemd/system/scada-conf-recover.service.d/.
+
+[Unit]
+Description=SCADA configuration store recovery
+After=systemd-sysusers.service systemd-tmpfiles-setup.service
+Wants=systemd-tmpfiles-setup.service
+
+[Service]
+Type=oneshot
+# Once a boot: a service that restarts, and so pulls this unit in again,
+# does not run recovery a second time.
+RemainAfterExit=yes
+ExecStart=/usr/lib/scada/scada-conf --recover
+# No Restart=: exit 1 (a store it cannot read, a first-start tree refused)
+# is logged and waits for a person (13).
+# The store lock (60 s), a first commit through stage 7 (the validation
+# child's 640 s and each protocol's check, 60 s in all) and 60 s for the
+# copy and its syncs: confctl::boot_times(), which a unit test checks
+# against this line.
+TimeoutStartSec=820s
+
+# Root, with only the capabilities it uses (13): the validation and check
+# children drop to scada-check with setresuid and gain no privilege.
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_FSETID CAP_DAC_OVERRIDE CAP_KILL
+AmbientCapabilities=
+ProtectSystem=strict
+ReadWritePaths=/var/lib/scada/conf /run/scada
+PrivateTmp=yes
+# No private /run and no PID namespace of its own (PrivateTmp=yes is
+# allowed, PrivatePIDs= is not): the host lock /run/scada/check.lock and the
+# files in /var/lib/scada/conf/check/ must be the same files, and the
+# checks' processes the same processes, for every process that checks
+# (13.1, D-203). ProtectSystem= only makes the rest read-only.
+
+[Install]
+WantedBy=multi-user.target

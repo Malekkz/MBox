@@ -46,6 +46,9 @@ namespace scada::confctl {
 
 namespace {
 
+// The part of a oneshot's start that no limit bounds (BootTimes).
+constexpr std::uint64_t BOOT_ALLOWANCE_SECONDS = 60;
+
 constexpr std::string_view MESSAGE_ID_KEY = "MESSAGE_ID";
 constexpr std::string_view VERSION_KEY = "VERSION";
 constexpr std::string_view TARGET_KEY = "TARGET";
@@ -793,6 +796,18 @@ int run_observe(const Context& context, Logger& log) {
         return committed;
     }
     return driver_update_step(context, store, lock, log);
+}
+
+BootTimes boot_times() {
+    const LockTimes times = lock_times();
+    BootTimes boot;
+    boot.allowance = BOOT_ALLOWANCE_SECONDS;
+    boot.recover =
+        times.store_lock_wait + times.validate_host_hold + boot.allowance;
+    boot.observe = times.store_lock_wait + times.earlier_observation +
+                   times.validate_host_hold + times.observation + times.checks +
+                   boot.allowance;
+    return boot;
 }
 
 }  // namespace scada::confctl

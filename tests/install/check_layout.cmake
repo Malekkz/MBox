@@ -1,6 +1,7 @@
 # Checks the staged tree at STAGE against the directory layout of reference
 # 4.4. BINDIR, UNITDIR, SYSUSERSDIR and TMPFILESDIR are relative to STAGE;
-# UNITS is the list of service units.
+# UNITS is the list of service units, ONESHOT_UNITS that of the boot
+# oneshots.
 
 set(failures 0)
 
@@ -66,14 +67,78 @@ if(EXISTS "${STAGE}/${TMPFILESDIR}/scada-tagd.conf")
   endif()
 endif()
 
-# /run/scada is made at boot as configuration schemas 13.2 says.
+# /run/scada and the root of the version store are made at boot as
+# configuration schemas 13.2 says.
 expect_file("${TMPFILESDIR}/scada.conf")
 if(EXISTS "${STAGE}/${TMPFILESDIR}/scada.conf")
   file(STRINGS "${STAGE}/${TMPFILESDIR}/scada.conf" run_lines REGEX "^[^#]")
-  if(NOT run_lines STREQUAL "d /run/scada 0755 root root -")
-    message(SEND_ERROR "scada.conf does not create /run/scada: ${run_lines}")
+  set(expected_run_lines
+    "d /run/scada 0755 root root -"
+    "d /var/lib/scada/conf 2750 root scada -")
+  if(NOT run_lines STREQUAL expected_run_lines)
+    message(SEND_ERROR
+      "scada.conf does not create /run/scada and /var/lib/scada/conf: ${run_lines}")
   endif()
 endif()
+
+# The boot oneshots of scada-conf (configuration schemas 13; D-219) and the
+# tree --recover commits at the first start (13.5).
+expect_file("usr/lib/scada/scada-conf")
+expect_file("usr/share/scada/initial-tree/system.yaml")
+if(NOT ONESHOT_UNITS STREQUAL
+   "scada-conf-recover.service;scada-conf-observe.service")
+  message(SEND_ERROR "unexpected oneshot units: ${ONESHOT_UNITS}")
+endif()
+set(oneshot_lines
+  "Type=oneshot" "RemainAfterExit=yes" "NoNewPrivileges=yes"
+  "CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_FSETID CAP_DAC_OVERRIDE CAP_KILL"
+  "AmbientCapabilities=" "ProtectSystem=strict"
+  "ReadWritePaths=/var/lib/scada/conf /run/scada"
+  "After=systemd-sysusers.service systemd-tmpfiles-setup.service")
+set(recover_lines ${oneshot_lines}
+  "ExecStart=/usr/lib/scada/scada-conf --recover")
+set(observe_lines ${oneshot_lines}
+  "ExecStart=/usr/lib/scada/scada-conf --observe"
+  "Restart=on-failure" "RestartSec=5s" "RestartPreventExitStatus=2 3 4 5"
+  "Wants=scada-tagd.service" "After=scada-tagd.service"
+  "After=scada-conf-recover.service")
+foreach(oneshot IN ITEMS recover observe)
+  set(unit "scada-conf-${oneshot}.service")
+  expect_file("${UNITDIR}/${unit}")
+  if(NOT EXISTS "${STAGE}/${UNITDIR}/${unit}")
+    continue()
+  endif()
+  file(STRINGS "${STAGE}/${UNITDIR}/${unit}" unit_lines REGEX "^[^#]")
+  foreach(line IN LISTS ${oneshot}_lines)
+    list(FIND unit_lines "${line}" position)
+    if(position EQUAL -1)
+      message(SEND_ERROR "${unit} lacks the line: ${line}")
+    endif()
+  endforeach()
+  foreach(line IN LISTS unit_lines)
+    # One mount and PID namespace with every process that checks (13.1,
+    # D-203); a user other than root could not drop to scada-check; and
+    # --recover is not restarted (13).
+    if(line MATCHES "^(PrivatePIDs|PrivateMounts|PrivateUsers|DynamicUser|User|Group|RuntimeDirectory|TemporaryFileSystem|BindPaths|Requires)="
+       OR (oneshot STREQUAL "recover" AND line MATCHES "^Restart"))
+      message(SEND_ERROR "${unit} must not set: ${line}")
+    endif()
+  endforeach()
+endforeach()
+
+# Every service waits for the recovery of the store (13).
+foreach(unit IN LISTS UNITS)
+  if(EXISTS "${STAGE}/${UNITDIR}/${unit}")
+    file(STRINGS "${STAGE}/${UNITDIR}/${unit}" unit_lines REGEX "^[^#]")
+    foreach(line IN ITEMS "Wants=scada-conf-recover.service"
+                          "After=scada-conf-recover.service")
+      list(FIND unit_lines "${line}" position)
+      if(position EQUAL -1)
+        message(SEND_ERROR "${unit} lacks the line: ${line}")
+      endif()
+    endforeach()
+  endif()
+endforeach()
 
 # scada-tagd may write the retain directory (contract, section 12).
 expect_file("${UNITDIR}/scada-tagd.service.d/retain.conf")

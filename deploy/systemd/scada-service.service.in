@@ -4,6 +4,12 @@
 
 [Unit]
 Description=@SCADA_SERVICE_DESCRIPTION@
+# The configuration store is recovered, and at a unit's first start its
+# first version committed, before any service starts (configuration schemas
+# 13). Wants=, not Requires=: a recovery that fails is logged, and the
+# service waits for an active version itself.
+Wants=scada-conf-recover.service
+After=scada-conf-recover.service
 
 [Service]
 # The service reports readiness itself and must feed the watchdog, so systemd

@@ -3518,6 +3518,8 @@ Decision:
 Reason: one serializer beside the one parser keeps the format in one library; writing every field in name order makes the file a function of the tag set alone.
 Consequences: files written by hand stay as test input only (D-162). The text `scada-sim` writes is now in name order; its tests parse it and do not compare text.
 
+
+Revision (#102, D-219, 2026-12-03): the interim tag-set file and its drop-in are gone from `docs/install.md`; `scada-conf --recover` commits the first version at the first boot.
 ## D-165: Slice 101d: conformance tests 2, 13 and 14 of stage 6 in the corpus
 Date: 2026-11-29
 Phase / issue: 2, #101
@@ -5524,3 +5526,45 @@ Consequences:
   - a plan leaving a device or output without a place accepted.
 - 10b-3 wires both sides into the driver: inotify, the epoch acknowledgement, the freeing, test 31.
 
+
+## D-219: The units of the boot oneshots (slice 102e-3)
+
+Date: 2026-12-03
+Phase / issue: 2, #102 (P2-05, slice 102e-3)
+Status: proposed. **Review by a person** (restart behaviour, the store's permissions).
+
+Context: configuration schemas 13 (0.16, D-215) fixes the oneshots' order, hardening, exit statuses and restarts, and says that `--observe`'s start timeout is computed from the build's limits. It leaves open how the timeouts are kept in step with the limits, `--recover`'s timeout, what keeps a oneshot from running twice in a boot, what the first-start tree holds, and how the services are ordered after `--recover`.
+
+Decision:
+- **The units** `deploy/systemd/scada-conf-recover.service` and `scada-conf-observe.service` are static files, installed by `services/scada-conf`, with the lines of 13:
+  - `Type=oneshot`, root, `NoNewPrivileges=yes`;
+  - the seven capabilities, `ProtectSystem=strict` with `ReadWritePaths=/var/lib/scada/conf /run/scada`, and `PrivateTmp=yes`;
+  - the comment on no private `/run` and no PID namespace of their own.
+  - `--observe` adds `Wants=`/`After=scada-tagd.service`, `Restart=on-failure`, `RestartSec=5s` and `RestartPreventExitStatus=2 3 4 5`.
+  - `--recover` has no `Restart=`.
+- **`RemainAfterExit=yes` on both.** Every service has `Wants=` on `--recover`. Without this line, a service restarted by its watchdog would pull an exited `--recover` in again and recover the store a second time in the boot. `--observe` stays active for the same reason. A restart of `--observe` after exit 1 is still a restart of a failed unit.
+- **Every service is ordered after `--recover`** by the unit template of `scada_install_service`: `Wants=` and `After=scada-conf-recover.service`. This form is chosen over a `Before=` list in the oneshot's unit, which every new service would have to join. It uses `Wants=`, not `Requires=`, because a failed recovery is logged and the service waits for `active` itself (13.5).
+- **The start timeouts** are `scada::confctl::boot_times()`. It sums `lock_times()`, the same figures as `scadactl`'s help text, and adds an allowance of 60 s for the copy of a tree, its syncs and the start, which no limit bounds.
+  - `--recover` waits for the store lock (60 s), then makes a first commit through stage 7: the validation child's 640 s and the checks' 60 s. The total is 820 s. 13 does not name this timeout, but systemd's default of 90 s would end a first commit of a large tree.
+  - `--observe` waits for the store lock (60 s), observes an earlier apply again (30 s), may make an automatic commit (700 s plus its own 30 s of observation), then runs the checks after a driver update (60 s). The total is 940 s.
+  - The unit files carry the numbers. `BootTimes.TheUnitsCarryTheTimeoutsOfThisBuild` fails when a limit changes and a file does not.
+- **The first-start tree** `deploy/initial-tree/system.yaml`, installed in `/usr/share/scada/initial-tree/`, holds only the required keys:
+  - unit id `unconfigured` and name `Unconfigured unit`, so no site is named;
+  - `time.timezone: Etc/UTC` and `time.sync.mode: none`. `ntp`, the default, would need servers, and a placeholder server would be a real address.
+  - It has no channel, so its tag set holds `scada-tagd` alone. `BootProcess.TheTreeThePackageInstallsIsCommittedAtTheFirstStart` commits the shipped file through stage 7.
+- **The store's root** is created by the tmpfiles line `d /var/lib/scada/conf 2750 root scada -` (13.2), added to `deploy/tmpfiles.d/scada.conf`. `ReadWritePaths=` needs it to exist before either oneshot starts.
+- **The interim tag-set step of D-164 is gone** from `docs/install.md`. At the first boot, `scada-tagd` reads the `active` version that `--recover` commits. Until `scada-tagd` reports applies (slice 102g), `--observe` records `incomplete` after 30 s and exits 0. The guide says so.
+
+Tests:
+- `install-layout` checks:
+  - the oneshots' lines;
+  - the lines they must not set (`PrivatePIDs=`, `PrivateMounts=`, `User=` and others, and `Restart` on `--recover`);
+  - each service's `Wants=`/`After=` on `--recover`;
+  - the store's tmpfiles line;
+  - the installed `scada-conf` and first-start tree.
+  
+  A staged unit edited to add `PrivatePIDs=yes` or `Restart=` to `--recover`, or to drop `RemainAfterExit=`, fails it.
+- `install-units-verify` runs `systemd-analyze verify` on both units.
+- `BootTimes.*` and the process test above.
+
+Consequences: what remains of #102 is 102f (`config rollback`, `config history`), 102g (`scada-tagd` applies a commit and reports) and 102h (the acceptance test).

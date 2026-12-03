@@ -72,7 +72,25 @@ For example: `journalctl MESSAGE_ID=5a5208374bdf4d59914ce9f859a25ef5`.
 
 ## How to run it
 
-Not by hand. Its units run `--recover` and `--observe` at boot (102e-3), and
+Not by hand. Its units run the oneshots at boot (D-219):
+
+- `scada-conf-recover.service` runs `--recover`. Every service has
+  `Wants=` and `After=` on it (the unit template), and it stays
+  `active (exited)` for the boot, so that a service that restarts does
+  not run it again. It is not restarted; its start timeout is 820 s.
+- `scada-conf-observe.service` runs `--observe`, with `Wants=` and
+  `After=` on `scada-tagd.service`. Exit 1, a crash or a kill is restarted
+  after 5 s; 2 to 5 are not (`RestartPreventExitStatus=2 3 4 5`). Its
+  start timeout is 940 s.
+
+Both run as root with `NoNewPrivileges=yes`, `ProtectSystem=strict` with
+`ReadWritePaths=/var/lib/scada/conf /run/scada`, and seven capabilities.
+They have no private `/run` and no PID namespace of their own (13.1,
+D-203). The start timeouts are `scada::confctl::boot_times()`, and a unit
+test holds each file to it. `--recover` commits the tree the package
+installs in `/usr/share/scada/initial-tree/` (from `deploy/initial-tree/`)
+at a unit's first start.
+
 `validate_in_child` (libscada-conf) runs `--validate-child`.
 
 ## How to test it
@@ -83,4 +101,8 @@ ctest --preset perf -R 'scada-conf-validation-child-memory'
 ```
 
 The oneshots' logic is tested in `libscada-confctl` (`BootObserve.*`,
-`BootProcess.*`), the latter with the real validation child and checkers.
+`BootProcess.*`), the latter with the real validation child and checkers;
+the installed first-start tree in
+`BootProcess.TheTreeThePackageInstallsIsCommittedAtTheFirstStart`. The units
+are checked by `ctest --preset dev -R '^install-'` (their lines, and
+`systemd-analyze verify`) and by `BootTimes.*` (their start timeouts).

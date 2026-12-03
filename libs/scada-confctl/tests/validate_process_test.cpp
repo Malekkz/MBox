@@ -835,6 +835,27 @@ private:
     std::optional<Logger> log_;
 };
 
+TEST_F(BootProcess, TheTreeThePackageInstallsIsCommittedAtTheFirstStart) {
+    conf::Files files;
+    const fs::path source(SCADA_CONFCTL_INITIAL_TREE_SOURCE);
+    for (const fs::directory_entry& entry :
+         fs::recursive_directory_iterator(source)) {
+        if (entry.is_regular_file()) {
+            const std::ifstream file(entry.path(), std::ios::binary);
+            std::ostringstream text;
+            text << file.rdbuf();
+            files.emplace(fs::relative(entry.path(), source).string(),
+                          text.str());
+        }
+    }
+    ASSERT_EQ(files.size(), 1U);
+    install_tree(files);
+    ASSERT_EQ(recover(), BOOT_OK);
+    EXPECT_EQ(active().number, 1U);
+    EXPECT_EQ(tree_at(store() / "versions" / "1" / "tree"),
+              tree_at(context().initial_tree));
+}
+
 TEST_F(BootProcess, TheFirstStartCommitsTheInstalledTree) {
     install_tree({{"system.yaml", std::string(conf::SYSTEM)}});
     ASSERT_EQ(recover(), BOOT_OK);
