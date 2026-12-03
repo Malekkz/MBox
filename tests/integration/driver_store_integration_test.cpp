@@ -880,7 +880,33 @@ std::vector<std::int64_t> fields_of(const std::string& err,
 // --- The live reload (DI 12, conformance test 31; D-218) -----------------
 
 // A suite of its own, so that its CTest test has its own time.
-class LiveReload : public StoreStart {};
+class LiveReload : public StoreStart {
+protected:
+    // The driver started again comes up on version 2 with state 1, and
+    // stops cleanly.
+    ::testing::AssertionResult restarts_on_version_2() {
+        std::optional<ChildProcess> again = start_from_store(sim());
+        if (!again.has_value()) {
+            return ::testing::AssertionFailure() << "no restart";
+        }
+        ChildProcess& restarted = again.value();
+        if (!logs(restarted, R"(MESSAGE_ID="driver-running")")) {
+            return ::testing::AssertionFailure() << restarted.err();
+        }
+        observe();
+        if (!eventually(handle("sys.proc.drv-test.config_id"),
+                        [](const scada_value& value) {
+                            return value.value == ID_B_TAG;
+                        }) ||
+            read(handle("sys.proc.drv-test.config_state")).value != APPLIED) {
+            return ::testing::AssertionFailure() << "not on version 2";
+        }
+        if (!end_with(restarted, SIGTERM).has_value()) {
+            return ::testing::AssertionFailure() << "no stop";
+        }
+        return ::testing::AssertionSuccess();
+    }
+};
 
 // A version of the running tag set under another `config_id` is reloaded
 // live: the new `config_id` with state 0, then 1 within 2 s (reference
@@ -961,15 +987,7 @@ TEST_F(LiveReload, AReloadNotAcknowledgedRestartsOntoTheNewConfiguration) {
     EXPECT_TRUE(has(err, R"(THREAD="channel c1")")) << err;
     EXPECT_TRUE(has(err, R"(EPOCH="2")")) << err;
     EXPECT_TRUE(ends_with(driver(), EXIT_STALL));
-    std::optional<ChildProcess> again = start_from_store(sim());
-    ASSERT_TRUE(again.has_value());
-    ASSERT_TRUE(logs(*again, R"(MESSAGE_ID="driver-running")"));
-    observe();
-    EXPECT_TRUE(eventually(
-        handle("sys.proc.drv-test.config_id"),
-        [](const scada_value& value) { return value.value == ID_B_TAG; }));
-    EXPECT_EQ(read(handle("sys.proc.drv-test.config_state")).value, APPLIED);
-    EXPECT_TRUE(end_with(*again, SIGTERM).has_value());
+    EXPECT_TRUE(restarts_on_version_2());
 }
 
 class GenerationChange : public StoreStart {
@@ -1349,6 +1367,23 @@ protected:
         return ::testing::AssertionSuccess();
     }
 
+    // Generation 1 of an sbo output_yaml() running, the requester in
+    // `requester`, and the id of its SELECT answered OK; nothing (with a
+    // failure) if any of it did not happen.
+    std::optional<std::uint64_t> selected_at_start(
+        std::unique_ptr<Requester>& requester) {
+        requester = run_first(output_yaml(", sbo: true"));
+        if (requester == nullptr) {
+            ADD_FAILURE() << "no requester or driver";
+            return std::nullopt;
+        }
+        std::optional<std::uint64_t> selection = selected(*requester);
+        if (!selection.has_value()) {
+            ADD_FAILURE() << "no selection";
+        }
+        return selection;
+    }
+
     // The OPERATE naming `selection`, answered.
     static std::optional<scada_write_result> operate(Requester& requester,
                                                      std::uint64_t selection) {
@@ -1363,17 +1398,13 @@ protected:
 // A selection on an output the reload leaves alone is kept: its OPERATE
 // passes and is written once.
 TEST_F(LiveReloadCommands, AKeptOutputsSelectionIsOperatedAfterTheReload) {
-    const std::unique_ptr<Requester> requester =
-        run_first(output_yaml(", sbo: true"));
-    if (requester == nullptr) {
-        FAIL() << "no requester or driver";
-    }
-    const std::optional<std::uint64_t> selection = selected(*requester);
+    std::unique_ptr<Requester> requester;
+    const std::optional<std::uint64_t> selection = selected_at_start(requester);
     if (!selection.has_value()) {
-        FAIL() << "no selection";
+        return;
     }
     ASSERT_TRUE(reload_to(2, output_yaml(", sbo: true")));
-    EXPECT_TRUE(is(operate(*requester, *selection), SCADA_RESULT_OK, 0));
+    EXPECT_TRUE(is(operate(*requester, selection.value()), SCADA_RESULT_OK, 0));
     EXPECT_TRUE(prints(sim(), "write "));
     EXPECT_EQ(count_of(sim().out(), "accepted"), 1U) << sim().out();
     EXPECT_TRUE(stops_cleanly());
@@ -1383,18 +1414,14 @@ TEST_F(LiveReloadCommands, AKeptOutputsSelectionIsOperatedAfterTheReload) {
 // A selection whose output's own row changes ends at the swap: its
 // OPERATE is refused NOT_SELECTED and nothing is written.
 TEST_F(LiveReloadCommands, AnEndedOutputsSelectionCannotBeOperated) {
-    const std::unique_ptr<Requester> requester =
-        run_first(output_yaml(", sbo: true"));
-    if (requester == nullptr) {
-        FAIL() << "no requester or driver";
-    }
-    const std::optional<std::uint64_t> selection = selected(*requester);
+    std::unique_ptr<Requester> requester;
+    const std::optional<std::uint64_t> selection = selected_at_start(requester);
     if (!selection.has_value()) {
-        FAIL() << "no selection";
+        return;
     }
     ASSERT_TRUE(reload_to(2, output_yaml(", sbo: true, select_timeout: 20s")));
-    EXPECT_TRUE(is(operate(*requester, *selection), SCADA_RESULT_REJECTED,
-                   NOT_SELECTED));
+    EXPECT_TRUE(is(operate(*requester, selection.value()),
+                   SCADA_RESULT_REJECTED, NOT_SELECTED));
     EXPECT_TRUE(stops_cleanly());
     EXPECT_EQ(writes(), 0U) << sim().out();
 }

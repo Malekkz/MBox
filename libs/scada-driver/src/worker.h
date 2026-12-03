@@ -173,9 +173,11 @@ public:
     // --- A reload (DI 12; D-218) -------------------------------------------
 
     // The tag writer the running engine writes through, for the engine of
-    // a reload, which writes through it once taken over. Main thread, once
-    // the phase is RUNNING.
-    [[nodiscard]] TagSink& sink() noexcept { return *writer_; }
+    // a reload, which writes through it once taken over; null before the
+    // worker made it. Main thread, once the phase is RUNNING.
+    [[nodiscard]] TagSink* sink() noexcept {
+        return writer_.has_value() ? &*writer_ : nullptr;
+    }
     // The running transport, for the engine of a reload that keeps it.
     // Main thread, once RUNNING, while no hand-over is offered.
     [[nodiscard]] Transport* transport() const noexcept {

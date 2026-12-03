@@ -4,7 +4,6 @@
 #include "command_link.h"
 #include "command_thread.h"
 #include "element.h"
-#include "event_log.h"
 #include "loader_thread.h"
 #include "scada/common/clock.h"
 #include "scada/common/fd.h"
@@ -610,6 +609,9 @@ private:
     };
     void begin_reload(confstore::VersionNumber active,
                       const std::string& config_id) noexcept;
+    // The main loop's next wake: the heartbeat's, or sooner while a reload
+    // hands over.
+    [[nodiscard]] std::int64_t next_wake(std::int64_t next_beat) const noexcept;
     // One step of the reload at `now`; a run's end when a thread did not
     // acknowledge within its bound (a stall: the restart takes the new
     // configuration, the lead's C).
@@ -844,7 +846,10 @@ private:
     // After the workers and the command thread, so that it is freed first
     // (its hand-overs borrow them); `release` frees it after them when a
     // thread may hold its new configuration.
-    std::optional<LiveReload> reload_;
+    // A reload in progress; null for none. Held by pointer: clang judges a
+    // nested class with member initializers not default-constructible
+    // until the enclosing class is complete, which std::optional asks.
+    std::unique_ptr<LiveReload> reload_;
     std::uint64_t config_epoch_ = 1;
     // Per worker: the progress last seen and when it last moved.
     // After the settings, whose period it takes once they are valid.
@@ -2501,7 +2506,7 @@ constexpr std::int64_t COMMAND_RELOAD_LIMIT_NS = 3'000'000'000;
 void Driver::Impl::begin_reload(confstore::VersionNumber active,
                                 const std::string& config_id) noexcept {
     try {
-        reload_.emplace();
+        reload_ = std::make_unique<LiveReload>();
         reload_->active = active;
         reload_->config_id = config_id;
         reload_->started_ns = scada::monotonic_ns();
@@ -2540,7 +2545,7 @@ void Driver::Impl::refuse_reload(std::string_view reason) noexcept {
     // The running configuration stays; the new one is refused (12): state
     // 2 with its `config_id`, logged at ERROR naming the running one.
     const std::string config_id =
-        reload_.has_value() ? reload_->config_id : std::string();
+        reload_ != nullptr ? reload_->config_id : std::string();
     running_state_ = detail::ConfigState::REFUSED;
     if (process_tags_.has_value() &&
         process_tags_->configuration(config_id_tag(config_id).value_or(0),
@@ -2581,8 +2586,9 @@ void Driver::Impl::reload_loaded(detail::LoadResult result) noexcept {
         return;
     }
     reload_->plan = std::move(plan).value();
-    if (reload_->plan.refusal.has_value()) {
-        const std::string why = *reload_->plan.refusal;
+    if (const std::optional<std::string>& refusal = reload_->plan.refusal;
+        refusal.has_value()) {
+        const std::string why = refusal.value();
         refuse_reload(why);
         return;
     }
@@ -2694,11 +2700,13 @@ Status Driver::Impl::build_handover(std::size_t channel) {
             }
             transport = handover->transport.get();
         }
-        if (transport == nullptr) {
-            return {StatusCode::FAILED_PRECONDITION, "no running transport"};
+        TagSink* sink = worker->sink();
+        if (transport == nullptr || sink == nullptr) {
+            return {StatusCode::FAILED_PRECONDITION,
+                    "no running transport or tag writer"};
         }
         handover->engine = std::make_unique<ChannelEngine>(
-            after, *protocol_, *transport, *clock_, worker->sink(),
+            after, *protocol_, *transport, *clock_, *sink,
             std::span<const DeviceCaps>(handover->caps), false);
         if (!handover->engine->status().ok()) {
             return handover->engine->status();
@@ -2944,7 +2952,7 @@ void Driver::Impl::withdraw_command_reload() noexcept {
 }
 
 void Driver::Impl::drop_reload() noexcept {
-    if (!reload_.has_value()) {
+    if (reload_ == nullptr) {
         return;
     }
     if (reload_->step == LiveReload::Step::LOADING) {
@@ -2981,7 +2989,7 @@ void Driver::Impl::poll_running() noexcept {
             state = detail::ConfigState::APPLIED;
         } else if (version.value().meta.config_hash != running_hash_) {
             state = detail::ConfigState::OLD;
-        } else if (!reload_.has_value() && workers_.size() > 0) {
+        } else if (reload_ == nullptr && !workers_.empty()) {
             // The same tag set under another `config_id`: a reload (DI 12;
             // D-218).
             begin_reload(*active, version.value().meta.config_id);
@@ -3434,18 +3442,19 @@ RunEnd Driver::Impl::run(Status& failure) noexcept {
     return run_loop(failure).value_or(RunEnd::FAILED);
 }
 
+std::int64_t Driver::Impl::next_wake(std::int64_t next_beat) const noexcept {
+    // A reload in progress is looked at often: its hand-over waits for
+    // threads that answer within a boundary.
+    return reload_ != nullptr && reload_->step != LiveReload::Step::LOADING
+               ? std::min(next_beat, add(scada::monotonic_ns(), RELOAD_STEP_NS))
+               : next_beat;
+}
+
 std::optional<RunEnd> Driver::Impl::run_loop(Status& failure) noexcept {
     std::int64_t next_beat = scada::monotonic_ns();
     std::int64_t next_poll = add(next_beat, detail::POLL_PERIOD_NS);
     for (;;) {
-        // A reload in progress is looked at often: its hand-over waits for
-        // threads that answer within a boundary.
-        const std::int64_t wake =
-            reload_.has_value() && reload_->step != LiveReload::Step::LOADING
-                ? std::min(next_beat,
-                           add(scada::monotonic_ns(), RELOAD_STEP_NS))
-                : next_beat;
-        if (signalled(wake)) {
+        if (signalled(next_wake(next_beat))) {
             // The stop of 10: the workers stop at their next boundary and
             // disconnect; the heartbeat goes on until they have.
             log(LogLevel::INFO, "driver stopping",
@@ -3458,9 +3467,9 @@ std::optional<RunEnd> Driver::Impl::run_loop(Status& failure) noexcept {
             return finish(RunEnd::STOPPED);
         }
         const std::int64_t now = scada::monotonic_ns();
-        if (reload_.has_value()) {
-            if (const std::optional<RunEnd> end = reload_step(now)) {
-                return *end;
+        if (reload_ != nullptr) {
+            if (std::optional<RunEnd> end = reload_step(now); end.has_value()) {
+                return end;
             }
         }
         if (now < next_beat) {

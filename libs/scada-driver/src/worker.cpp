@@ -188,6 +188,14 @@ void Worker::adopt(std::unique_ptr<ChannelEngine>& engine) noexcept {
     if (offered == nullptr || ignore_offers_ || engine->order_in_progress()) {
         return;
     }
+    // Built by the main thread with both; without them the offer is never
+    // taken, and the reload ends as a stall (D-218).
+    if (!writer_.has_value() || !offered->system.has_value() ||
+        offered->engine == nullptr) {
+        return;
+    }
+    TagWriter& writer = *writer_;
+    SystemTags& system = *offered->system;
     offered->engine->set_order_host(*this);
     // Refused while an order is in progress; tried again at the next
     // boundary (D-216).
@@ -202,7 +210,7 @@ void Worker::adopt(std::unique_ptr<ChannelEngine>& engine) noexcept {
     std::swap(engine, offered->engine);
     std::swap(channel_, offered->channel);
     std::swap(caps_, offered->caps);
-    writer_->rebind(offered->handles, *offered->system);
+    writer.rebind(offered->handles, system);
     if (offered->events.has_value()) {
         std::swap(events_, offered->events);
     }
@@ -222,25 +230,28 @@ void Worker::adopt(std::unique_ptr<ChannelEngine>& engine) noexcept {
     // The device views by the new positions, at once (the C++ review of PR
     // 267: the host's epochs are indexed by position).
     publish_states(*engine);
-    writer_->publish_system(*engine, *channel_, clock_->monotonic_ns(), true);
-    writer_->notify();
+    writer.publish_system(*engine, *channel_, clock_->monotonic_ns(), true);
+    writer.notify();
     acknowledge(offered, config_epoch_);
 }
 
 void Worker::adopt_idle() noexcept {
     EngineHandover* offered = offered_.load(std::memory_order_acquire);
-    if (offered == nullptr || ignore_offers_) {
+    if (offered == nullptr || ignore_offers_ || !writer_.has_value() ||
+        !offered->system.has_value()) {
         return;
     }
+    TagWriter& writer = *writer_;
+    SystemTags& system = *offered->system;
     offered_.store(nullptr, std::memory_order_relaxed);
     std::swap(channel_, offered->channel);
     std::swap(caps_, offered->caps);
-    writer_->rebind(offered->handles, *offered->system);
+    writer.rebind(offered->handles, system);
     std::swap(older_carry_, offered->carry);
     carried_from_ = config_epoch_;
     config_epoch_ = offered->epoch;
-    writer_->publish_idle(*channel_);
-    writer_->notify();
+    writer.publish_idle(*channel_);
+    writer.notify();
     acknowledge(offered, config_epoch_);
 }
 
