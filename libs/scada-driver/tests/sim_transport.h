@@ -149,6 +149,10 @@ public:
     [[nodiscard]] int abortive_closes() const noexcept {
         return abortive_closes_;
     }
+    // Closes in order (FIN), counted whether or not it was open.
+    [[nodiscard]] int orderly_closes() const noexcept {
+        return orderly_closes_;
+    }
     [[nodiscard]] const std::vector<std::int64_t>& connect_times()
         const noexcept {
         return connect_times_;
@@ -179,6 +183,7 @@ private:
     int failed_sends_ = 0;
     int connects_ = 0;
     int abortive_closes_ = 0;
+    int orderly_closes_ = 0;
     std::vector<std::int64_t> connect_times_;
     std::vector<Delivery> deliveries_;  // in order of arrival
     std::vector<std::byte> trailing_;

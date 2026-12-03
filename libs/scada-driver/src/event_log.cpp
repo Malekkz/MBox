@@ -64,6 +64,8 @@ std::string_view close_reason_text(CloseReason reason) noexcept {
             return "unreachable";
         case CloseReason::OPEN_FAILED:
             return "open failed";
+        case CloseReason::RECONFIGURED:
+            return "reconfigured";
     }
     return "unknown";
 }

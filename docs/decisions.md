@@ -5262,3 +5262,98 @@ Consequences: 102e-2 (libscada-confctl `boot.h`, `scada-conf --recover` and `--o
 - an old reader reading a store with no switch back at boot;
 - the uid check against a full rebuild;
 - the lead's case: an `incomplete` recorded because the refusal came before the first read, then switched back by `--observe` at the next boot.
+
+## D-216: The engine's side of a reload
+
+Context: issue #104, slice 10b-1 (the split on #104, comment 7364814644, agreed by the lead with answers A to C). DI 3.2 keeps the run-time objects across a reload, matched by name, and frees the old configuration only after every thread has let go of it. The engine, its scheduler and its failure tracker hold their state by position in one `CompiledChannel`. This slice is dormant: nothing in the driver calls it until 10b-3.
+
+Decision:
+- **Every engine is rebuilt** (the lead's B1): the main thread builds a new `ChannelEngine` for the new `CompiledChannel` with `publish` false, so it writes no tag. The worker, at a boundary with no order in progress, calls `take_over(old, carry)`. Nothing of the new engine points into the old configuration, and the old engine can then be freed with it.
+- **`ChannelCarry`** (`channel_carry(plan, index, old, now)`) gives, from the reload's plan (D-214):
+  - per new device: its old device, whether it is reset, and each point's old point, all by name;
+  - per old device: its new index;
+  - per old output: its new place, and whether its row ends it;
+  - per new poll group: the old group of its name;
+  - whether the channel reconnects.
+  A device enabled or disabled is reset.
+- **What is kept:**
+  - The connection and its state: back-off, own close, quiet time, noise, the bytes carried.
+  - `ChannelState`, every count and channel event.
+  - Per device, by name: its failure-tracker run (state, demotion, back-off, probe schedule, epoch) and its unit's failure count, on a live row only (the lead's B).
+  - Per device: `DeviceState`, identity text and verdict, response window, events, restarts, request rests when its plan's cycles are the same (`same_cycles`).
+  - Per point, by name: `PointState` (the last value, STALE timers, a counter's previous value).
+  - Scheduler: the channel's and each unit's last request and write, so that no pacing interval is cut short.
+  - Per kept device: probe and identity timing and its mode.
+  - Per poll group, by name: cycles and achieved periods. The group is due its last cycle's start plus its new period, or now when that has passed (the lead's Q5). A cycle in progress goes on when the plan's cycles are the same, else starts again now.
+- **What starts again:**
+  - **A reset device:** its run is fresh with its epoch moved past the old one, so no order checked before it runs. It is INITIALISING with its grace and check when the channel is connected. Its points are written NOT_INIT, and a disabled device's stay so with `state` 0. Its diagnostic counts are kept (3.2).
+  - **A chain, a retry, a pending verdict and an identity round:** dropped; the identity round starts again from the carried mode.
+  - **The restart watch:** its baseline is reset (D-147's rule for a reload).
+  - **The run of consecutive time-outs (7.3):** starts empty.
+- **Orders** (the lead's B2), in arrival order:
+  - one whose output ends, whose device is reset, or which has no new place, is claimed and answered ABORTED NOT_STARTED with nothing sent;
+  - any other is queued in the new engine at its output's new place, with the raw value checked before. That value is still right, because any change of the output's conversion is its own row and ends it.
+  - A READ_NOW follows its point by name.
+  - An order in progress is never taken over. `take_over` refuses while `old.order_in_progress()`, returning false with nothing changed, and the worker tries again at its next boundary (the committee's S1 on PR 267). A write list half sent never starts again at its first step, and is never answered NOT_STARTED after bytes went out.
+- **Read-backs** follow their output when the source device is kept and its plan's cycles are the same. Otherwise they are dropped, and the next poll reads the feedback.
+- **A reconnect** (the channel's reset row): the new engine is built on the new endpoint's transport. `take_over` refuses a reconnect row given the old engine's own transport, which holds the old address (the committee's item 5 on PR 267), so another transport is what reconnects.
+  - The old transport is closed in order (FIN, `close(false)`), also when it is not connected, so that a connect in progress is not left behind (the committee's S2).
+  - The new transport is connected at once, also when the old one was in its back-off: that back-off was earned by the old address (the committee's note on PR 267). A connection that was up counts as an own close with the new reason `reconfigured` (`CloseReason::RECONFIGURED`).
+  - The rules of the driver's own close apply (7.3, R-17): states are kept if the connect comes within `connect_timeout`.
+- **The old engine is marked taken:** its `step` does nothing, and a second take-over of it is refused.
+- **`take_over` is not real-time:** it reaches the transport and copies within capacity the constructor reserved. The main thread does every allocation.
+
+Reason: rebuilding every engine is the one way to be sure that nothing points into a freed configuration. Carrying by name, and resetting only what a row resets, is DI 3.2 and 12 as written.
+
+Consequences:
+- The tests drive the path the driver takes (the committee's item 1 on PR 267): two configurations compiled from their files, `reload_plan`, `channel_carry`, `take_over`. Each row comes from a change in the file.
+- Unit tests `EngineCarry*` (32) and `ChannelCarry.IsBuiltFromThePlanByName`:
+  - Live rows:
+    - a live row keeps the connection, states, epochs and values;
+    - a group is due its last start plus its new period (no double run);
+    - poll groups written in another order match by name;
+    - no point goes STALE at the swap;
+    - a counter's previous value is kept by name, also with the points reordered;
+    - the channel's and a unit's pacing are kept from the last request before the swap, with the engine built before it.
+  - Reset rows:
+    - a reset row starts the device again with NOT_INIT and its epoch past the old one;
+    - a failure count is kept on a live row and reset by a reset row;
+    - reordered devices and points keep their own state;
+    - a disabled device;
+    - a reconnect closes in order and connects the new transport at once;
+    - a reconnect closes an old transport that is not connected, and connects the new one at once rather than after the old back-off;
+    - a reset device's counter, moved to another register, starts again there rather than being held against the old register's last value (the committee's E3).
+  - Each reason an order is ABORTED NOT_STARTED, with the other reasons absent (`EngineCarryAbort.*`):
+    - the target's gain from 0.1 to 0.01 with its device kept (the committee's B1: never written as raw 125; a gain of 1 would make the point an integer, a generation change);
+    - the output's own row;
+    - the device's reset;
+    - the channel's reconnect.
+    An output removed refuses the plan, so the order stays with the running engine.
+  - Orders and read-backs:
+    - a kept order is written once at its new place;
+    - a READ_NOW follows its point by name, and one of a reset device is aborted;
+    - a cycle in progress goes on under the same plan and starts again under a changed one;
+    - a read-back follows its output under the same plan, and is dropped on a reset device and under a changed plan.
+  - Refusals:
+    - an order in progress is not taken over, and is taken once it is done;
+    - a reconnect on the old transport is refused;
+    - a taken engine neither steps nor is taken again.
+- Mutants caught (21 of 22):
+  - poll groups by position;
+  - `ends` from the reset row only;
+  - point state by index;
+  - an order's end or its device's reset ignored;
+  - a READ_NOW by index;
+  - a read-back across a changed plan;
+  - a cycle in progress across a changed plan;
+  - the channel's or a unit's pacing not kept;
+  - the epoch not moved;
+  - the failure count not kept;
+  - each of the three guards;
+  - FIN only when connected;
+  - the engine not marked taken, or stepping when taken;
+  - a reset device kept;
+  - a reset device keeping its point and protocol state;
+  - a reconnect keeping the old back-off.
+- The survivor is equivalent: a read-back on a reset device kept by the carry is stopped by its epoch gate (D-183), since the reset moves the device's epoch.
+- 10b-2 (the command side) and 10b-3 (the driver, inotify, the epoch acknowledgement, test 31) follow; until then nothing calls `take_over`.

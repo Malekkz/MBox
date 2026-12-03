@@ -1,4 +1,5 @@
 #include "scada/driver/scheduler.h"
+#include "scada/driver/carry_types.h"
 
 #include "scada/common/static_string.h"
 #include "scada/common/status.h"
@@ -291,6 +292,106 @@ Scheduler::Scheduler(const CompiledChannel& channel,
                      device.pacing.min_request_interval_ns);
         pacing.min_write_interval_ns = std::max(
             pacing.min_write_interval_ns, device.pacing.min_write_interval_ns);
+    }
+}
+
+void Scheduler::take_over(const Scheduler& old,
+                          std::span<const DeviceCarry> devices,
+                          std::span<const std::uint32_t> group_from,
+                          std::int64_t now_ns) noexcept {
+    if (!status_.ok() || !old.status_.ok()) {
+        return;
+    }
+    has_request_ = old.has_request_;
+    last_request_ns_ = old.last_request_ns_;
+    has_write_ = old.has_write_;
+    last_write_ns_ = old.last_write_ns_;
+    floor_release_ns_ = old.floor_release_ns_;
+    const std::size_t count = std::min(devices.size(), devices_.size());
+    for (std::size_t index = 0; index < count; ++index) {
+        const DeviceCarry& carry = devices[index];
+        if (carry.from >= old.devices_.size()) {
+            continue;
+        }
+        const DeviceRun& before = old.devices_[carry.from];
+        // The unit's pacing, whatever the device's row: a reset device is
+        // the same unit, which must not be sent to sooner (6.4).
+        const UnitRun& old_unit = old.units_[before.unit];
+        UnitRun& unit = units_[devices_[index].unit];
+        if (old_unit.has_request) {
+            unit.last_request_ns =
+                unit.has_request
+                    ? std::max(unit.last_request_ns, old_unit.last_request_ns)
+                    : old_unit.last_request_ns;
+            unit.has_request = true;
+        }
+        if (old_unit.has_write) {
+            unit.last_write_ns =
+                unit.has_write
+                    ? std::max(unit.last_write_ns, old_unit.last_write_ns)
+                    : old_unit.last_write_ns;
+            unit.has_write = true;
+        }
+        if (carry.reset) {
+            continue;
+        }
+        take_device(index, before, old.channel_->devices[carry.from].plan,
+                    group_from, now_ns);
+    }
+}
+
+void Scheduler::take_device(std::size_t index, const DeviceRun& before,
+                            const ReadPlan& old_plan,
+                            std::span<const std::uint32_t> group_from,
+                            std::int64_t now_ns) noexcept {
+    DeviceRun& run = devices_[index];
+    const bool same = same_cycles(old_plan, channel_->devices[index].plan);
+    run.probe_due_ns = before.probe_due_ns;
+    run.probe_timeout_ns = before.probe_timeout_ns;
+    run.probe = before.probe;
+    run.windowed_tried = before.windowed_tried;
+    run.mode = before.mode;
+    run.identity_due_ns = before.identity_due_ns;
+    run.identity_start_ns = before.identity_start_ns;
+    // An identity cycle in progress is read again from its start, now.
+    run.identity_due = before.identity_due || before.identity_cycle;
+    run.identity_cycle_due_ns =
+        before.identity_cycle ? now_ns : before.identity_cycle_due_ns;
+    if (same) {
+        run.split = before.split;
+        run.absent = before.absent;
+        run.resting = before.resting;
+    }
+    for (std::size_t group = 0;
+         group < run.groups.size() && group < group_from.size(); ++group) {
+        if (group_from[group] >= before.groups.size()) {
+            continue;
+        }
+        const GroupState& was = before.groups[group_from[group]];
+        GroupState& state = run.groups[group];
+        state.cycle_start_ns = was.cycle_start_ns;
+        state.started = was.started;
+        state.periods = was.periods;
+        state.period_count = was.period_count;
+        state.period_head = was.period_head;
+        state.last_sent_ns = was.last_sent_ns;
+        state.waited = was.waited;
+        state.limited = was.limited;
+        if (was.in_cycle && same) {
+            // Its cycle goes on: the rest of it is read, once.
+            state.in_cycle = true;
+            state.next = was.next;
+            state.next_split = was.next_split;
+            state.due_ns = was.due_ns;
+        } else if (was.in_cycle) {
+            state.due_ns = now_ns;  // the rest is read now, in the new plan
+        } else if (was.started) {
+            state.due_ns =
+                std::max(now_ns, later(was.cycle_start_ns,
+                                       channel_->poll_groups[group].period_ns));
+        } else {
+            state.due_ns = was.due_ns;
+        }
     }
 }
 

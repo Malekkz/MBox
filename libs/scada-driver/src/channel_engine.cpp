@@ -208,7 +208,7 @@ ChannelEngine::ChannelEngine(const CompiledChannel& channel,
 ChannelEngine::ChannelEngine(const CompiledChannel& channel,
                              const FrameProtocol& protocol,
                              Transport& transport, Clock& clock, TagSink& tags,
-                             std::span<const DeviceCaps> caps)
+                             std::span<const DeviceCaps> caps, bool publish)
     : channel_(&channel),
       protocol_(&protocol),
       transport_(&transport),
@@ -259,7 +259,9 @@ ChannelEngine::ChannelEngine(const CompiledChannel& channel,
         set_up_identity(static_cast<std::uint32_t>(index), now);
         run.published =
             device.enabled ? DeviceStatus::CONNECTING : DeviceStatus::DISABLED;
-        tags.device_state(static_cast<std::uint32_t>(index), run.published);
+        if (publish) {
+            tags.device_state(static_cast<std::uint32_t>(index), run.published);
+        }
     }
     tx_.resize(frame);
     rx_.resize(frame);
@@ -284,6 +286,9 @@ void ChannelEngine::seed_point(std::uint32_t device, std::uint32_t point,
 }
 
 std::int64_t ChannelEngine::step() noexcept {
+    if (taken_) {
+        return NEVER;  // its state went to the engine that took it over
+    }
     const std::int64_t now = clock_->monotonic_ns();
     const std::int64_t stale_due =
         std::min(check_staleness(now), check_verdicts(now));
