@@ -1,0 +1,15 @@
+{
+"format":"scada-conf-apply",
+"format_version":"2",
+"version":"3",
+"previous":"2",
+"kind":"restart",
+"not_installed":["api","audit","hist"],
+"state":"reverting_at_boot",
+"started_ms":"1764460800000",
+"finished_ms":null,
+"revert_to":"1",
+"boot_id":"0f8fad5b-d9cb-469f-a165-70867728950e",
+"after_restart":"yes",
+"reports":{}
+}

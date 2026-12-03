@@ -35,6 +35,7 @@ constexpr Status NO_MEMORY{StatusCode::RESOURCE_EXHAUSTED,
                            "no memory for a store record"};
 constexpr std::string_view STARTED_ENTRY = "started";
 constexpr std::string_view RESULT_ENTRY = "result";
+constexpr std::string_view SWITCH_BACK_ENTRY = "switch_back";
 
 constexpr std::uint8_t MAX_CONFIG_STATE = 3;
 // The expanded file's `format_version`: decimal, 1 to this.
@@ -45,14 +46,16 @@ constexpr std::size_t LONGEST_STRING = MAX_COMMENT_BYTES;
 constexpr std::array<std::pair<ApplyKind, std::string_view>, 2> KIND_TEXTS = {
     {{ApplyKind::RELOAD, "reload"}, {ApplyKind::RESTART, "restart"}}};
 
-constexpr std::array<std::pair<ApplyState, std::string_view>, 7> STATE_TEXTS = {
+constexpr std::array<std::pair<ApplyState, std::string_view>, 9> STATE_TEXTS = {
     {{ApplyState::STARTED, "started"},
      {ApplyState::REVERTING, "reverting"},
      {ApplyState::APPLIED, "applied"},
      {ApplyState::LATE, "late"},
      {ApplyState::FAILED, "failed"},
      {ApplyState::NOT_APPLIED, "not applied"},
-     {ApplyState::INCOMPLETE, "incomplete"}}};
+     {ApplyState::INCOMPLETE, "incomplete"},
+     {ApplyState::REVERTING_AT_BOOT, "reverting_at_boot"},
+     {ApplyState::SWITCHED_BACK, "switched_back"}}};
 
 constexpr std::array<std::pair<Origin, std::string_view>, 5> ORIGIN_TEXTS = {
     {{Origin::COMMIT, "commit"},
@@ -178,8 +181,12 @@ bool valid_meta(const Meta& meta) {
 
 // The fields of 13.4 and 13.5 that must agree with the state.
 bool valid_apply_state(const ApplyRecord& record) {
-    const bool result = is_result(record.state);
-    if (record.finished_ms.has_value() != result) {
+    if (record.finished_ms.has_value() != is_final(record.state)) {
+        return false;
+    }
+    const bool boot = is_boot_switch(record.state);
+    if (record.boot_id.has_value() != boot ||
+        (boot && !is_boot_id(record.boot_id.value()))) {
         return false;
     }
     if (record.finished_ms.has_value() &&
@@ -189,6 +196,8 @@ bool valid_apply_state(const ApplyRecord& record) {
     }
     switch (record.state) {
         case ApplyState::REVERTING:
+        case ApplyState::REVERTING_AT_BOOT:
+        case ApplyState::SWITCHED_BACK:
             return record.revert_to.has_value();
         case ApplyState::FAILED:
             return true;
@@ -206,9 +215,12 @@ bool valid_apply_record(const ApplyRecord& record) {
     const bool distinct =
         record.previous != std::optional<VersionNumber>(record.version) &&
         record.revert_to != std::optional<VersionNumber>(record.version);
-    // A switch back goes to the version that was active before (13.5).
-    const bool back_to_previous =
-        !record.revert_to.has_value() || record.revert_to == record.previous;
+    // A switch back after a refused G2 goes to the version that was active
+    // before (13.5); one at boot goes to the newest `applied` or `late`
+    // version, whichever that is.
+    const bool back_to_previous = is_boot_switch(record.state) ||
+                                  !record.revert_to.has_value() ||
+                                  record.revert_to == record.previous;
     return valid_version(record.version) &&
            valid_optional_version(record.previous) &&
            valid_optional_version(record.revert_to) && distinct &&
@@ -248,12 +260,22 @@ bool valid_result(const ResultEntry& entry) {
             entry.last_good.value() <= entry.version);
 }
 
+bool valid_switch_back(const SwitchBackEntry& entry) {
+    return valid_version(entry.refused) && valid_version(entry.target) &&
+           entry.refused != entry.target && valid_time(entry.time_ms) &&
+           is_boot_id(entry.boot_id) &&
+           detail::is_free_text(entry.reason, MAX_COMMENT_BYTES);
+}
+
 bool valid_history_entry(const HistoryEntry& entry) {
     if (const auto* started = std::get_if<StartedEntry>(&entry)) {
         return valid_started(*started);
     }
     if (const auto* result = std::get_if<ResultEntry>(&entry)) {
         return valid_result(*result);
+    }
+    if (const auto* back = std::get_if<SwitchBackEntry>(&entry)) {
+        return valid_switch_back(*back);
     }
     return false;
 }
@@ -359,6 +381,16 @@ void write_result(json::Writer& writer, const ResultEntry& entry) {
                            optional_decimal(entry.switched_back_to));
     detail::write_optional(writer, "last_good",
                            optional_decimal(entry.last_good));
+}
+
+void write_switch_back(json::Writer& writer, const SwitchBackEntry& entry) {
+    detail::write_field(writer, "entry", SWITCH_BACK_ENTRY);
+    detail::write_field(writer, "refused", decimal(entry.refused));
+    detail::write_field(writer, "target", decimal(entry.target));
+    detail::write_field(writer, "time_ms",
+                        decimal(static_cast<std::uint64_t>(entry.time_ms)));
+    detail::write_field(writer, "boot_id", entry.boot_id);
+    detail::write_field(writer, "reason", entry.reason);
 }
 
 // --- Reading ----------------------------------------------------------------
@@ -626,7 +658,8 @@ Status read_checked(Decoder& decoder, std::vector<CheckedBuild>& out) {
 // Reads the object of `kind` with `fields`, then checks it with `valid`.
 template <typename Record, typename Fields, typename Valid>
 Result<Record> read_record(std::string_view text, std::size_t max_bytes,
-                           std::string_view kind, Fields fields, Valid valid) {
+                           std::string_view kind, Fields fields, Valid valid,
+                           bool version_2 = false) {
     if (text.size() > max_bytes) {
         return TOO_LARGE;
     }
@@ -634,7 +667,7 @@ Result<Record> read_record(std::string_view text, std::size_t max_bytes,
     Record record;
     Status status = decoder.begin_object();
     if (status.ok()) {
-        status = decoder.header(kind);
+        status = decoder.header(kind, version_2);
     }
     if (status.ok()) {
         status = fields(decoder, record);
@@ -707,11 +740,20 @@ Status apply_fields(Decoder& decoder, ApplyRecord& record) {
     if (status.ok()) {
         status = read_optional_version(decoder, "revert_to", record.revert_to);
     }
+    if (status.ok() && decoder.version_2()) {
+        std::string boot_id;
+        status = read_text(decoder, "boot_id", boot_id);
+        record.boot_id = std::move(boot_id);
+    }
     if (status.ok()) {
         status = read_yes_no(decoder, "after_restart", record.after_restart);
     }
     if (status.ok()) {
         status = read_reports(decoder, record.reports);
+    }
+    // Version 2 exactly for the states version 1 lacks (13.2).
+    if (status.ok() && decoder.version_2() != is_boot_switch(record.state)) {
+        status = CORRUPT;
     }
     return status;
 }
@@ -778,11 +820,33 @@ Status result_fields(Decoder& decoder, ResultEntry& entry) {
     return status;
 }
 
-// The `entry` field names which of the two follows.
+Status switch_back_fields(Decoder& decoder, SwitchBackEntry& entry) {
+    Status status = read_version(decoder, "refused", entry.refused);
+    if (status.ok()) {
+        status = read_version(decoder, "target", entry.target);
+    }
+    if (status.ok()) {
+        status = read_time(decoder, "time_ms", entry.time_ms);
+    }
+    if (status.ok()) {
+        status = read_text(decoder, "boot_id", entry.boot_id);
+    }
+    if (status.ok()) {
+        status = read_text(decoder, "reason", entry.reason);
+    }
+    return status;
+}
+
+// The `entry` field names which kind follows; version 2 exactly for the
+// kind version 1 lacks (13.2).
 Status history_fields(Decoder& decoder, HistoryEntry& entry) {
     const Result<std::string> which = decoder.field("entry");
     if (!which.ok()) {
         return which.status();
+    }
+    const bool switch_back = which.value() == SWITCH_BACK_ENTRY;
+    if (decoder.version_2() != switch_back) {
+        return CORRUPT;
     }
     if (which.value() == STARTED_ENTRY) {
         return started_fields(decoder, entry.emplace<StartedEntry>());
@@ -790,13 +854,56 @@ Status history_fields(Decoder& decoder, HistoryEntry& entry) {
     if (which.value() == RESULT_ENTRY) {
         return result_fields(decoder, entry.emplace<ResultEntry>());
     }
+    if (switch_back) {
+        return switch_back_fields(decoder, entry.emplace<SwitchBackEntry>());
+    }
     return CORRUPT;
 }
 
 }  // namespace
 
 bool is_result(ApplyState state) noexcept {
-    return state != ApplyState::STARTED && state != ApplyState::REVERTING;
+    switch (state) {
+        case ApplyState::APPLIED:
+        case ApplyState::LATE:
+        case ApplyState::FAILED:
+        case ApplyState::NOT_APPLIED:
+        case ApplyState::INCOMPLETE:
+            return true;
+        case ApplyState::STARTED:
+        case ApplyState::REVERTING:
+        case ApplyState::REVERTING_AT_BOOT:
+        case ApplyState::SWITCHED_BACK:
+            return false;
+    }
+    return false;
+}
+
+bool is_boot_switch(ApplyState state) noexcept {
+    return state == ApplyState::REVERTING_AT_BOOT ||
+           state == ApplyState::SWITCHED_BACK;
+}
+
+bool is_final(ApplyState state) noexcept {
+    return is_result(state) || state == ApplyState::SWITCHED_BACK;
+}
+
+bool is_boot_id(std::string_view text) noexcept {
+    // The groups of 8, 4, 4, 4 and 12 digits: a `-` at these places.
+    constexpr std::array<std::size_t, 4> DASHES = {8, 13, 18, 23};
+    if (text.size() != BOOT_ID_BYTES) {
+        return false;
+    }
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const bool dash_place = std::ranges::find(DASHES, i) != DASHES.end();
+        const char letter = text[i];
+        const bool lower_hex = (letter >= '0' && letter <= '9') ||
+                               (letter >= 'a' && letter <= 'f');
+        if (dash_place != (letter == '-') || (!dash_place && !lower_hex)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 std::string_view to_text(ApplyKind kind) noexcept {
@@ -845,7 +952,8 @@ Result<std::string> write_apply_record_unguarded(const ApplyRecord& record) {
     }
     json::Writer writer;
     writer.begin_object(true);
-    detail::write_header(writer, APPLY_KIND);
+    const bool version_2 = is_boot_switch(record.state);
+    detail::write_header(writer, APPLY_KIND, version_2);
     detail::write_field(writer, "version", decimal(record.version));
     detail::write_optional(writer, "previous",
                            optional_decimal(record.previous));
@@ -861,6 +969,9 @@ Result<std::string> write_apply_record_unguarded(const ApplyRecord& record) {
     detail::write_optional(writer, "finished_ms", optional_decimal(finished));
     detail::write_optional(writer, "revert_to",
                            optional_decimal(record.revert_to));
+    if (version_2) {
+        detail::write_field(writer, "boot_id", record.boot_id.value_or(""));
+    }
     detail::write_field(writer, "after_restart", yes_no(record.after_restart));
     write_reports(writer, record.reports, true);
     writer.end_object();
@@ -873,11 +984,14 @@ Result<std::string> write_history_entry_unguarded(const HistoryEntry& entry) {
     }
     json::Writer writer;
     writer.begin_object();
-    detail::write_header(writer, HISTORY_KIND);
+    const auto* back = std::get_if<SwitchBackEntry>(&entry);
+    detail::write_header(writer, HISTORY_KIND, back != nullptr);
     if (const auto* started = std::get_if<StartedEntry>(&entry)) {
         write_started(writer, *started);
     } else if (const auto* result = std::get_if<ResultEntry>(&entry)) {
         write_result(writer, *result);
+    } else if (back != nullptr) {
+        write_switch_back(writer, *back);
     }
     writer.end_object();
     // Every entry within the bounds of its fields fits
@@ -892,7 +1006,8 @@ Result<Meta> read_meta_unguarded(std::string_view text) {
 
 Result<ApplyRecord> read_apply_record_unguarded(std::string_view text) {
     return read_record<ApplyRecord>(text, MAX_APPLY_BYTES, APPLY_KIND,
-                                    apply_fields, valid_apply_record);
+                                    apply_fields, valid_apply_record,
+                                    /*version_2=*/true);
 }
 
 Result<History> read_history_unguarded(std::string_view text,
@@ -920,7 +1035,7 @@ Result<History> read_history_unguarded(std::string_view text,
         }
         Result<HistoryEntry> entry = read_record<HistoryEntry>(
             line, MAX_HISTORY_ENTRY_BYTES, HISTORY_KIND, history_fields,
-            valid_history_entry);
+            valid_history_entry, /*version_2=*/true);
         if (!entry.ok()) {
             error.offset = start;
             error.line = history.entries.size() + 1;

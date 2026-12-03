@@ -49,6 +49,22 @@ struct StageOutcome {
                                               const confstore::StoreLock& lock,
                                               int source);
 
+// The copy of the tree open on `tree` (the active version's `tree/`) that an
+// automatic commit validates (13.2, 0.16): read with the rules of `stage`
+// (hard links refused, stage 1's bounds; a refusal writes nothing and is in
+// the outcome's report), written below the store's `rechecked.tmp/` with
+// the owner and modes of `staging/`, each set before a byte is written. A
+// leftover `rechecked.tmp/` is removed first and never used. `staging/`
+// and `staging.tmp/` are not touched.
+[[nodiscard]] Result<StageOutcome> write_rechecked(
+    const Context& context, const confstore::Store& store,
+    const confstore::StoreLock& lock, int tree);
+
+// Removes `rechecked.tmp/` with what it holds; done if there is none.
+[[nodiscard]] Status remove_rechecked(const Context& context,
+                                      const confstore::Store& store,
+                                      const confstore::StoreLock& lock);
+
 // What a validation found.
 struct ValidateOutcome {
     // The child's report with stage 7's diagnostics added, or CF-1012.

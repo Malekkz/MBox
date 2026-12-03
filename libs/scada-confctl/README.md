@@ -45,6 +45,18 @@ decision 1 on #102).
   removes `<n>.tmp`. Exit 0 applied or late, 1 failed or refused, 2 refused
   before any work, 3 incomplete (`EXIT_INCOMPLETE`), also when the apply of
   a commit that stands could not be observed.
+- `boot.h` and `src/boot.cpp`: the boot oneshots (configuration schemas
+  13, 0.16; D-215). `run_recover` recovers the store after a boot and, in a
+  store that never held a version, commits the installed tree
+  (`Context::initial_tree`) as version 1, not observed. `run_observe`
+  recovers as a command does, records an apply left `started` "after
+  restart", switches back at boot a version `scada-tagd` refused (once per
+  boot, to the newest `applied` or `late` version), and checks the active
+  version again for each protocol whose driver changed. The exit statuses
+  (0 to 5) and the `MESSAGE_ID`s are in `boot.h` and
+  `services/scada-conf/README.md`. The commit path takes a `CommitSource`
+  (the tree, the origin, the explicit flag past "nothing to commit", and
+  whether the apply is observed); `config commit` passes `staging/`.
 - `locks.h`: the host lock of the children only with the store lock held,
   so the order of the two locks never reverses.
 - `context.h`: what a command needs (the store, the install tree, the
@@ -77,7 +89,7 @@ const int code = scada::confctl::run_config_on_unit(
 
 ```
 ctest --preset unit -R scada-confctl          # C-1, the help text, staging, power cuts, commit's refusals
-ctest --preset integration -R scada-confctl   # validate and commit with real children
+ctest --preset integration -R scada-confctl   # validate, commit and the boot oneshots with real children
 ```
 
 Run as root (`sudo ctest --preset integration -R scada-confctl`), the

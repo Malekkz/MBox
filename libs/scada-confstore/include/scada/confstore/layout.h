@@ -35,6 +35,10 @@ inline constexpr std::string_view STAGING_DIR = "staging";
 // The new staged tree while `scadactl config stage` writes it, then the old
 // one once the two are exchanged (13.2, 0.15); recovery removes it.
 inline constexpr std::string_view STAGING_TMP = "staging.tmp";
+// The copy of the active tree an automatic commit validates (0.16, 13.2):
+// made, validated and removed under the store lock; recovery removes a
+// leftover one.
+inline constexpr std::string_view RECHECKED_TMP = "rechecked.tmp";
 // The files of stage 7's checks while they run (13.1), one per check,
 // removed after it; what a process that died left, `--recover` removes.
 inline constexpr std::string_view CHECK_DIR = "check";

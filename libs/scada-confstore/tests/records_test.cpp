@@ -463,6 +463,211 @@ TEST(ApplyFile, TheBoundAndTheFormatVersion) {
               StatusCode::UNSUPPORTED);
 }
 
+// --- the switch back at boot (configuration schemas 0.16; D-215) ----------
+
+constexpr std::string_view BOOT_ID = "0f8fad5b-d9cb-469f-a165-70867728950e";
+constexpr std::int64_t BOOT_MS = 1'764'470'000'000;
+
+ApplyRecord boot_apply(ApplyState state) {
+    ApplyRecord record = sample_apply();
+    record.state = state;
+    record.reports.clear();
+    // Back to the newest applied or late version, not `previous`.
+    record.revert_to = 1;
+    record.boot_id = std::string(BOOT_ID);
+    if (state == ApplyState::SWITCHED_BACK) {
+        record.finished_ms = BOOT_MS;
+    } else {
+        record.finished_ms.reset();
+    }
+    return record;
+}
+
+SwitchBackEntry sample_switch_back() {
+    return SwitchBackEntry{
+        .refused = VERSION_THREE,
+        .target = 1,
+        .time_ms = BOOT_MS,
+        .boot_id = std::string(BOOT_ID),
+        .reason = "scada-tagd refused the tag set at boot",
+    };
+}
+
+TEST(ApplyFile, ABootSwitchIsWrittenInVersionTwo) {
+    EXPECT_EQ(
+        text_of(write_apply_record(boot_apply(ApplyState::REVERTING_AT_BOOT))),
+        R"({
+"format":"scada-conf-apply",
+"format_version":"2",
+"version":"3",
+"previous":"2",
+"kind":"restart",
+"not_installed":["api","audit","hist"],
+"state":"reverting_at_boot",
+"started_ms":"1764460800000",
+"finished_ms":null,
+"revert_to":"1",
+"boot_id":"0f8fad5b-d9cb-469f-a165-70867728950e",
+"after_restart":"yes",
+"reports":{}
+}
+)");
+    for (const ApplyState state :
+         {ApplyState::REVERTING_AT_BOOT, ApplyState::SWITCHED_BACK}) {
+        const ApplyRecord record = boot_apply(state);
+        const Result<ApplyRecord> again =
+            read_apply_record(text_of(write_apply_record(record)));
+        ASSERT_TRUE(again.ok()) << to_text(state);
+        EXPECT_EQ(again.value(), record) << to_text(state);
+    }
+}
+
+// `text` is a record of version 1, with no field version 1 lacks.
+void expect_version_one(const std::string& text, std::string_view what) {
+    EXPECT_NE(text.find(R"("format_version":"1")"), std::string::npos) << what;
+    EXPECT_EQ(text.find("boot_id"), std::string::npos) << what;
+}
+
+// Every state version 1 had is still written in version 1, byte for byte as
+// before 0.16, so a build from before it reads a store that never had a
+// switch back at boot (the lead's ruling B2).
+TEST(ApplyFile, EveryOtherStateStaysVersionOne) {
+    for (const ApplyState state :
+         {ApplyState::STARTED, ApplyState::REVERTING, ApplyState::APPLIED,
+          ApplyState::LATE, ApplyState::FAILED, ApplyState::NOT_APPLIED,
+          ApplyState::INCOMPLETE}) {
+        ApplyRecord record = sample_apply();
+        record.state = state;
+        if (!is_result(state)) {
+            record.finished_ms.reset();
+        }
+        if (state == ApplyState::REVERTING) {
+            record.revert_to = 2;
+        }
+        expect_version_one(text_of(write_apply_record(record)), to_text(state));
+    }
+    expect_version_one(meta_text(), "meta");
+    expect_version_one(started_text(), "started");
+    expect_version_one(result_text(), "result");
+}
+
+TEST(ApplyFile, ABootSwitchNeedsItsFields) {
+    const std::vector<std::function<void(ApplyRecord&)>> changes = {
+        [](ApplyRecord& record) { record.boot_id.reset(); },
+        [](ApplyRecord& record) {
+            record.boot_id = "0F8FAD5B-D9CB-469F-A165-70867728950E";
+        },
+        [](ApplyRecord& record) {
+            record.boot_id = std::string(BOOT_ID) + "0";
+        },
+        [](ApplyRecord& record) {
+            record.boot_id = "0f8fad5bd9cb-469f-a165-70867728950e-";
+        },
+        [](ApplyRecord& record) { record.revert_to.reset(); },
+        [](ApplyRecord& record) { record.revert_to = VERSION_THREE; },
+        [](ApplyRecord& record) { record.finished_ms = BOOT_MS; },
+    };
+    for (std::size_t i = 0; i < changes.size(); ++i) {
+        ApplyRecord record = boot_apply(ApplyState::REVERTING_AT_BOOT);
+        changes[i](record);
+        EXPECT_EQ(write_apply_record(record).status().code(),
+                  StatusCode::INVALID_ARGUMENT)
+            << "change " << i;
+    }
+    ApplyRecord done = boot_apply(ApplyState::SWITCHED_BACK);
+    done.finished_ms.reset();
+    EXPECT_EQ(write_apply_record(done).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+    // A state of version 1 never carries a boot id.
+    ApplyRecord late = sample_apply();
+    late.boot_id = std::string(BOOT_ID);
+    EXPECT_EQ(write_apply_record(late).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+}
+
+// Version 2 exactly for the states version 1 lacks: neither form of the
+// other is read.
+TEST(ApplyFile, VersionTwoOnlyForABootSwitch) {
+    const std::string boot =
+        text_of(write_apply_record(boot_apply(ApplyState::SWITCHED_BACK)));
+    EXPECT_EQ(apply_code(replaced(boot, R"("format_version":"2")",
+                                  R"("format_version":"1")")),
+              StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(apply_code(replaced(apply_text(), R"("format_version":"1")",
+                                  R"("format_version":"2")")),
+              StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(apply_code(replaced(boot, R"("format_version":"2")",
+                                  R"("format_version":"3")")),
+              StatusCode::UNSUPPORTED);
+    EXPECT_EQ(apply_code(replaced(boot, R"("boot_id":"0f8fad5b)",
+                                  R"("boot_id":"Xf8fad5b)")),
+              StatusCode::DATA_CORRUPT);
+    // meta.json has no version 2.
+    EXPECT_EQ(meta_code(replaced(meta_text(), R"("format_version":"1")",
+                                 R"("format_version":"2")")),
+              StatusCode::UNSUPPORTED);
+}
+
+TEST(HistoryFile, ASwitchBackEntryIsWrittenInVersionTwo) {
+    const std::string line = text_of(write_history_entry(sample_switch_back()));
+    EXPECT_EQ(line, R"({"format":"scada-conf-history","format_version":"2",)"
+                    R"("entry":"switch_back","refused":"3","target":"1",)"
+                    R"("time_ms":"1764470000000",)"
+                    R"("boot_id":"0f8fad5b-d9cb-469f-a165-70867728950e",)"
+                    R"("reason":"scada-tagd refused the tag set at boot"})"
+                    "\n");
+    const Result<History> history =
+        read_history(started_text() + line + result_text());
+    ASSERT_TRUE(history.ok());
+    ASSERT_EQ(history.value().entries.size(), 3U);
+    EXPECT_EQ(std::get<SwitchBackEntry>(history.value().entries[1]),
+              sample_switch_back());
+}
+
+TEST(HistoryFile, ASwitchBackEntryNeedsItsFieldsAndVersion) {
+    const std::string line = text_of(write_history_entry(sample_switch_back()));
+    for (const auto& change :
+         std::vector<std::function<void(SwitchBackEntry&)>>{
+             [](SwitchBackEntry& entry) { entry.target = entry.refused; },
+             [](SwitchBackEntry& entry) { entry.boot_id = "x"; },
+             [](SwitchBackEntry& entry) { entry.reason = "a\nb"; },
+             [](SwitchBackEntry& entry) { entry.refused = 0; },
+         }) {
+        SwitchBackEntry entry = sample_switch_back();
+        change(entry);
+        EXPECT_EQ(write_history_entry(entry).status().code(),
+                  StatusCode::INVALID_ARGUMENT);
+    }
+    // Version 2 exactly for the switch back entry.
+    EXPECT_EQ(read_history(replaced(line, R"("format_version":"2")",
+                                    R"("format_version":"1")"))
+                  .status()
+                  .code(),
+              StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(read_history(replaced(started_text(), R"("format_version":"1")",
+                                    R"("format_version":"2")"))
+                  .status()
+                  .code(),
+              StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(read_history(replaced(line, R"("format_version":"2")",
+                                    R"("format_version":"3")"))
+                  .status()
+                  .code(),
+              StatusCode::UNSUPPORTED);
+}
+
+TEST(ApplyState, TheKindsOfState) {
+    EXPECT_FALSE(is_result(ApplyState::REVERTING_AT_BOOT));
+    EXPECT_FALSE(is_result(ApplyState::SWITCHED_BACK));
+    EXPECT_TRUE(is_final(ApplyState::SWITCHED_BACK));
+    EXPECT_FALSE(is_final(ApplyState::REVERTING_AT_BOOT));
+    EXPECT_FALSE(is_final(ApplyState::REVERTING));
+    EXPECT_TRUE(is_final(ApplyState::INCOMPLETE));
+    EXPECT_TRUE(is_boot_switch(ApplyState::REVERTING_AT_BOOT));
+    EXPECT_FALSE(is_boot_switch(ApplyState::REVERTING));
+    EXPECT_EQ(to_text(ApplyState::SWITCHED_BACK), "switched_back");
+}
+
 // --- history ----------------------------------------------------------------
 
 TEST(HistoryFile, EachEntryIsOneLine) {
@@ -597,8 +802,17 @@ TEST(HistoryFile, ABadCompleteLineRefusesTheFile) {
                   StatusCode::DATA_CORRUPT)
             << into;
     }
+}
+
+// Version 2 is the switch back entry's alone (0.16): a `started` line in it
+// is outside the format; a version no build writes is another.
+TEST(HistoryFile, AnotherFormatVersion) {
+    const std::string line = started_text();
     EXPECT_EQ(history_code(replaced(line, R"("format_version":"1")",
                                     R"("format_version":"2")")),
+              StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(history_code(replaced(line, R"("format_version":"1")",
+                                    R"("format_version":"3")")),
               StatusCode::UNSUPPORTED);
 }
 

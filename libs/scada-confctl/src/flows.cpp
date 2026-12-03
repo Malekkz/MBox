@@ -28,6 +28,7 @@
 #include <ranges>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -196,20 +197,23 @@ bool exists(int dir, const std::string& name) {
     return ::fstatat(dir, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0;
 }
 
-Status write_staging_tmp(const Context& context, const confstore::Store& store,
-                         const conf::Tree& tree) {
+// Writes `tree` below the store's entry `name` (`staging.tmp`, or
+// `rechecked.tmp` for an automatic commit, 13.2), owned and moded as
+// `staging/` is before a byte is written.
+Status write_tree_entry(const Context& context, const confstore::Store& store,
+                        const conf::Tree& tree, std::string_view name) {
     confcommit::FileOps& ops = *context.ops;
     const int root = store.descriptor();
-    const std::string temporary(confstore::STAGING_TMP);
+    const std::string temporary(name);
     if (const int error =
             ops.make_directory(root, temporary, PRIVATE_DIRECTORY_MODE);
         error != 0) {
-        return failed(error, "staging.tmp cannot be made");
+        return failed(error, "a tree entry of the store cannot be made");
     }
     Fd staged;
     if (const int error = ops.open_directory(root, temporary, staged);
         error != 0) {
-        return failed(error, "staging.tmp cannot be opened");
+        return failed(error, "a tree entry of the store cannot be opened");
     }
     StagedWriter writer(ops, context.owner.uid, context.staging_group);
     if (const Status status = writer.own_directory(staged.get());
@@ -251,7 +255,8 @@ Result<StageOutcome> stage_tree(const Context& context,
         !status.ok()) {
         return status;
     }
-    if (const Status status = write_staging_tmp(context, store, tree.value());
+    if (const Status status = write_tree_entry(context, store, tree.value(),
+                                               confstore::STAGING_TMP);
         !status.ok()) {
         return status;
     }
@@ -291,6 +296,50 @@ Result<StageOutcome> stage_tree(const Context& context,
         outcome.bytes += file.content.size();
     }
     return outcome;
+}
+
+Result<StageOutcome> write_rechecked(const Context& context,
+                                     const confstore::Store& store,
+                                     const confstore::StoreLock& lock,
+                                     int tree) {
+    StageOutcome outcome;
+    conf::ScanLimits limits = context.scan_limits;
+    limits.refuse_hard_links = true;
+    conf::Diagnostics diagnostics;
+    Result<conf::Tree> scanned = conf::scan_tree(tree, diagnostics, limits);
+    if (!scanned.ok()) {
+        return scanned.status();
+    }
+    diagnostics.move_into(outcome.report);
+    if (!conf::passed(outcome.report)) {
+        return outcome;  // nothing is written
+    }
+    if (const Status status = remove_rechecked(context, store, lock);
+        !status.ok()) {
+        return status;
+    }
+    if (const Status status = write_tree_entry(context, store, scanned.value(),
+                                               confstore::RECHECKED_TMP);
+        !status.ok()) {
+        return status;
+    }
+    if (const int error = context.ops->sync(store.descriptor()); error != 0) {
+        return failed(error, "the store cannot be synced");
+    }
+    outcome.staged = true;
+    outcome.files = scanned.value().files.size();
+    for (const conf::TreeFile& file : scanned.value().files) {
+        outcome.bytes += file.content.size();
+    }
+    return outcome;
+}
+
+Status remove_rechecked(const Context& context, const confstore::Store& store,
+                        const confstore::StoreLock& lock) {
+    bool removed = false;
+    return confcommit::remove_root_entry(store, lock,
+                                         std::string(confstore::RECHECKED_TMP),
+                                         removed, *context.ops);
 }
 
 Result<ValidateOutcome> validate_staged(const Context& context,

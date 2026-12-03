@@ -12,6 +12,9 @@
 set(SCADA_INSTALL_BINDIR "usr/bin")
 set(SCADA_INSTALL_LIBEXECDIR "usr/lib/scada")
 set(SCADA_INSTALL_WEBDIR "usr/share/scada/web")
+# The tree `scada-conf --recover` commits at a unit's first start
+# (configuration schemas 13.5, 0.16); the package never writes the store.
+set(SCADA_INSTALL_INITIAL_TREEDIR "usr/share/scada/initial-tree")
 # Licence report and bill of materials (decision D-22).
 set(SCADA_INSTALL_DOCDIR "usr/share/doc/scada")
 set(SCADA_INSTALL_CONFDIR "etc/scada")

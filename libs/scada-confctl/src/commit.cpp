@@ -37,6 +37,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <optional>
@@ -198,6 +199,7 @@ struct Validated {
 Result<Validated> validate_into(const Context& context,
                                 const confstore::Store& store,
                                 const confstore::StoreLock& lock,
+                                const std::filesystem::path& tree,
                                 int prepared) {
     Result<confchild::HostLock> host = take_host_lock_under(
         store, lock, context.host_lock, context.host_lock_wait);
@@ -205,6 +207,7 @@ Result<Validated> validate_into(const Context& context,
         return host.status();
     }
     Setups setup = setups(context, host.value());
+    setup.child.staging = tree;
     setup.child.out_dir = prepared;
     Result<conf::ChildValidation> validated =
         conf::validate_in_child(setup.child);
@@ -483,10 +486,11 @@ std::string question(confstore::VersionNumber version,
     return text;
 }
 
-// The copy of `staging/` into `<n>.tmp/tree/`, with its `config_id`: the
-// bytes committed are the bytes validated (B1).
-Status copy_staged(const Context& context, const confstore::Store& store,
-                   int prepared, const std::string& validated_id) {
+// The copy of the source tree (`staging/`, or the tree of an automatic
+// commit) into `<n>.tmp/tree/`, with its `config_id`: the bytes committed
+// are the bytes validated (B1).
+Status copy_tree(const Context& context, const std::filesystem::path& source,
+                 int prepared, const std::string& validated_id) {
     if (::mkdirat(prepared, std::string(confstore::TREE_DIR).c_str(),
                   PRIVATE_DIRECTORY_MODE) != 0) {
         return failed(errno, "the version's tree/ cannot be made");
@@ -494,13 +498,12 @@ Status copy_staged(const Context& context, const confstore::Store& store,
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
     const Fd tree(::openat(prepared, std::string(confstore::TREE_DIR).c_str(),
                            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
-    const Fd staging(::openat(store.descriptor(),
-                              std::string(confstore::STAGING_DIR).c_str(),
-                              O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd staging(::open(source.c_str(),
+                            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     if (!tree.valid() || !staging.valid()) {
-        return failed(errno,
-                      "staging/ or the version's tree/ cannot be opened");
+        return failed(
+            errno, "the source tree or the version's tree/ cannot be opened");
     }
     TreeCopier copier(tree.get());
     conf::Diagnostics diagnostics;
@@ -741,6 +744,36 @@ int tell_unobserved(const ConfigRequest& request,
     return write_text(out, err, text, EXIT_INCOMPLETE);
 }
 
+// Why `source` cannot be committed before any work, or none.
+std::optional<std::string_view> missing_source(const CommitSource& source) {
+    struct stat found {};
+    if (::lstat(source.tree.c_str(), &found) == 0) {
+        return std::nullopt;
+    }
+    return source.origin == confstore::Origin::COMMIT
+               ? "nothing is staged: run scadactl config stage first"
+               : "the tree to commit cannot be found";
+}
+
+// An automatic commit commits the active tree again (13.2, 0.16) through
+// its explicit flag; a manual one may not.
+Status not_the_active_tree(const confstore::Store& store,
+                           const CommitSource& source,
+                           const Validated& validated) {
+    if (source.allow_active_tree) {
+        return {};
+    }
+    const Result<bool> same = is_active_tree(store, validated.config_id);
+    if (!same.ok()) {
+        return same.status();
+    }
+    if (same.value()) {
+        return {StatusCode::FAILED_PRECONDITION,
+                "nothing to commit: the staged tree is the active one"};
+    }
+    return {};
+}
+
 // What a stop of the operator between the answer and the commit gives.
 constexpr Status STOPPED{StatusCode::FAILED_PRECONDITION,
                          "interrupted: nothing was committed"};
@@ -750,17 +783,24 @@ constexpr Status STOPPED{StatusCode::FAILED_PRECONDITION,
 int run_commit(const ConfigRequest& request, const Context& context,
                const confstore::Store& store, const confstore::StoreLock& lock,
                std::ostream& out, std::ostream& err) {
+    return run_commit(
+        request, context, store, lock,
+        CommitSource{.tree = context.store_root / confstore::STAGING_DIR}, out,
+        err);
+}
+
+int run_commit(const ConfigRequest& request, const Context& context,
+               const confstore::Store& store, const confstore::StoreLock& lock,
+               const CommitSource& source, std::ostream& out,
+               std::ostream& err) {
     if (context.reports == nullptr || context.prompter == nullptr ||
         context.observer_clock == nullptr) {
         return fail(request, out, err,
                     "no source of reports, prompts or time was given");
     }
-    struct stat staged {};
-    if (::fstatat(store.descriptor(),
-                  std::string(confstore::STAGING_DIR).c_str(), &staged,
-                  AT_SYMLINK_NOFOLLOW) != 0) {
-        return fail(request, out, err,
-                    "nothing is staged: run scadactl config stage first");
+    if (const std::optional<std::string_view> missing = missing_source(source);
+        missing.has_value()) {
+        return fail(request, out, err, *missing);
     }
     const Result<confstore::VersionNumber> number =
         confcommit::next_version_number(store);
@@ -777,7 +817,7 @@ int run_commit(const ConfigRequest& request, const Context& context,
     const int dir = made.value().get();
 
     const Result<Validated> validation =
-        validate_into(context, store, lock, dir);
+        validate_into(context, store, lock, source.tree, dir);
     if (!validation.ok()) {
         return fail(request, out, err, validation.status());
     }
@@ -791,13 +831,9 @@ int run_commit(const ConfigRequest& request, const Context& context,
         !status.ok()) {
         return fail(request, out, err, status);
     }
-    const Result<bool> same = is_active_tree(store, validated.config_id);
-    if (!same.ok()) {
-        return fail(request, out, err, same.status());
-    }
-    if (same.value()) {
-        return fail(request, out, err,
-                    "nothing to commit: the staged tree is the active one");
+    if (const Status status = not_the_active_tree(store, source, validated);
+        !status.ok()) {
+        return fail(request, out, err, status);
     }
     const Result<Decision> decision = decide(context, validated, dir);
     if (!decision.ok()) {
@@ -822,7 +858,7 @@ int run_commit(const ConfigRequest& request, const Context& context,
                     EXIT_REFUSED);
     }
     if (const Status status =
-            copy_staged(context, store, dir, validated.config_id);
+            copy_tree(context, source.tree, dir, validated.config_id);
         !status.ok()) {
         return fail(request, out, err, status);
     }
@@ -840,6 +876,7 @@ int run_commit(const ConfigRequest& request, const Context& context,
     confcommit::PreparedCommit commit;
     commit.version = version;
     commit.processes = validated.processes;
+    commit.origin = source.origin;
     commit.kind = decision.value().kind;
     commit.not_installed = decision.value().not_installed;
     for (const conf::Diagnostic& warning : validated.report.warnings) {
@@ -857,6 +894,14 @@ int run_commit(const ConfigRequest& request, const Context& context,
         err << "scadactl: active names version " << version
             << ", but the store's directory could not be synced: a power cut "
                "now may bring back the version before it\n";
+    }
+    if (!source.observe) {
+        // `--recover` waits for no report: `--observe` records the result
+        // (13).
+        err << "scadactl: version " << version
+            << " is committed and active; scada-conf --observe observes its "
+               "apply\n";
+        return EXIT_OK;
     }
     err << "scadactl: version " << version
         << " is committed and active; Ctrl-C is safe now: it ends the "

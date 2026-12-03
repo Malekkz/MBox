@@ -148,6 +148,23 @@ TEST_F(RecoverTest, ALeftStagingTmpIsRemovedAndStagingKept) {
               "kept");
 }
 
+// A `rechecked.tmp` that an automatic commit left (13.2, 0.16) is removed
+// with what it holds, and is never used; `staging/` is kept.
+TEST_F(RecoverTest, ALeftRecheckedTmpIsRemovedAndStagingKept) {
+    const fs::path left = root() / "rechecked.tmp";
+    fs::create_directories(left / "drivers");
+    std::ofstream(left / "system.yaml") << "x";
+    fs::create_directory(root() / "staging");
+    std::ofstream(root() / "staging" / "system.yaml") << "kept";
+    const Result<RecoveryReport> report = run();
+    ASSERT_TRUE(report.ok()) << report.status().message();
+    EXPECT_EQ(report.value().removed_entries,
+              std::vector<std::string>{"rechecked.tmp"});
+    EXPECT_FALSE(fs::exists(left));
+    EXPECT_EQ(test_support::file_text(root() / "staging" / "system.yaml"),
+              "kept");
+}
+
 // What checks that died left in `check/` (13.1) is removed after a boot, a
 // link as a name, never followed, and a directory with what it holds;
 // before anything was ever committed too.

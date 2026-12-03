@@ -81,6 +81,9 @@ struct Context {
     // The name of `credentials.real_uid` in the user database: a commit's
     // author (13.2), never taken from the environment.
     std::string author_name;
+    // The tree `scada-conf --recover` commits at the first start (13.5):
+    // `/usr/share/scada/initial-tree` on the unit.
+    std::filesystem::path initial_tree;
 };
 
 // The unit's context: the process's credentials, the store at
