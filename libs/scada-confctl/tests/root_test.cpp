@@ -6,8 +6,14 @@
 
 #include "confctl_fixture.h"
 
+#include "scada/common/fd.h"
+#include "scada/common/result.h"
 #include "scada/confctl/commands.h"
 #include "scada/confctl/context.h"
+#include "scada/confctl/flows.h"
+#include "scada/confstore/layout.h"
+#include "scada/confstore/lock.h"
+#include "scada/confstore/store.h"
 
 #include <fcntl.h>
 #include <grp.h>
@@ -20,6 +26,7 @@
 
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdlib>
 #include <filesystem>
@@ -152,6 +159,20 @@ void expect_owned(const fs::path& path, gid_t group) {
     EXPECT_EQ(info.st_gid, group) << path;
 }
 
+// Root's, with group `group`, and the mode of `staging/`'s entries (13.2):
+// 2750 for a directory, 0640 for a file.
+void expect_staged(const fs::path& path, gid_t group) {
+    constexpr mode_t DIRECTORY_MODE = 02750;
+    constexpr mode_t FILE_MODE = 0640;
+    constexpr mode_t PERMISSION_BITS = 07777;
+    expect_owned(path, group);
+    struct stat info {};
+    ASSERT_EQ(::lstat(path.c_str(), &info), 0) << path;
+    EXPECT_EQ(info.st_mode & PERMISSION_BITS,
+              S_ISDIR(info.st_mode) ? DIRECTORY_MODE : FILE_MODE)
+        << path;
+}
+
 // The built scadactl as nobody, plain and set-user-id root: each config
 // command exits 2 with C-1's message, and the tree it names is never
 // opened (inotify sees no open of it, nor of anything in it).
@@ -195,6 +216,45 @@ TEST_F(Root, TheStagedTreeHasTheStagingGroup) {
         expect_owned(entry.path(), NOBODY_GID);
     }
     expect_owned(staging(), NOBODY_GID);
+}
+
+// Writes `rechecked.tmp/` from the operator's tree as `--observe` does
+// (13.2, 0.16): under the store lock, with the copy's own writer.
+void write_rechecked_of(const Context& context, const fs::path& store_path,
+                        const fs::path& tree_path) {
+    const Result<confstore::Store> store = confstore::Store::open(store_path);
+    ASSERT_TRUE(store.ok()) << store.status().message();
+    const Result<confstore::StoreLock> lock = confstore::StoreLock::acquire(
+        store.value(), "test", std::chrono::milliseconds(0));
+    ASSERT_TRUE(lock.ok());
+    const int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,hicpp-vararg): open(2)
+    const Fd tree(::open(tree_path.c_str(), flags));
+    ASSERT_TRUE(tree.valid());
+    const Result<StageOutcome> written =
+        write_rechecked(context, store.value(), lock.value(), tree.get());
+    ASSERT_TRUE(written.ok()) << written.status().message();
+    EXPECT_TRUE(written.value().staged);
+}
+
+// The PR 270 review: the copy an automatic commit validates has the owner,
+// group and modes of `staging/` (13.2, 0.16): root, the staging group,
+// directories 2750 and files 0640, whatever the umask.
+TEST_F(Root, TheRecheckedCopyHasTheStagingOwnerAndModes) {
+    context().owner = confcommit::StoreOwner{.uid = 0, .gid = 0};
+    context().staging_group = NOBODY_GID;
+    write_source(tree_a());
+    write_rechecked_of(context(), store(), source());
+    const fs::path copy = store() / confstore::RECHECKED_TMP;
+    ASSERT_EQ(tree_at(copy), tree_a());
+    expect_staged(copy, NOBODY_GID);
+    std::size_t files = 0;
+    for (const fs::directory_entry& entry :
+         fs::recursive_directory_iterator(copy)) {
+        expect_staged(entry.path(), NOBODY_GID);
+        files += entry.is_directory() ? 0U : 1U;
+    }
+    EXPECT_GT(files, 0U);
 }
 
 // The private directory's parent must be the caller's (the review of PR

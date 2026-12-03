@@ -10,11 +10,15 @@ reading the active version. It links `libscada-common` only, so that
 
 - `layout.h`: the names under `/var/lib/scada/conf/` and of a version
   (`<n>`, `<n>.tmp`, `<n>.del`, the target `versions/<n>` of `active`).
-- `records.h`: `meta.json`, `apply.json` and the `started` and result
-  entries of `history`, each
+- `records.h`: `meta.json`, `apply.json` and the `started`, result and
+  `switch_back` entries of `history`, each
   written and read in the strict strings-only JSON of `json_strings.h`
   (D-191). The readers take untrusted bytes and refuse a file whole. The
-  formats and their bounds: D-194.
+  formats and their bounds: D-194. Each kind keeps its own
+  `format_version`: version 2 only for an `apply.json` in
+  `reverting_at_boot` or `switched_back` and a `switch_back` line (the
+  switch back at boot, configuration schemas 0.16, D-215); every other
+  record is written in version 1, as before.
 - `store.h`: `Store` opens the store's root once. `open_active` reads the
   link once and opens the version it names once, so that two reads never mix
   versions (13.5). `version_for_generation` chooses, failing closed, the

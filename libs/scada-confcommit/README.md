@@ -36,6 +36,13 @@ service (`scada-conf --recover`). Decision D-196.
     first, then `apply.json`; `switch_back` moves `active` back after a
     refused G2 through `reverting` (13.5), which `recover` finishes after a
     cut;
+  - `switch_back_at_boot` moves `active` back at boot from a version
+    `scada-tagd` refused to the newest `applied` or `late` one
+    (configuration schemas 0.16, 13.5; D-215): `apply.json`
+    `reverting_at_boot`, the `switch_back` history entry, `active`, then
+    `switched_back`. A failed entry moves nothing and writes `apply.json`
+    back; `recover` finishes a cut after the first write, and
+    `switched_back_in_boot` keeps it to once per boot;
   - `read_tree` reads a version's tree back for a rollback;
   - `remove_root_entry` removes an entry of the store's root, such as the
     old staged tree that `scadactl config stage` leaves in `staging.tmp/`
@@ -84,7 +91,8 @@ ctest --preset dev -R scada-confcommit
 
 The unit test builds stores in temporary directories and needs no root. The
 power-cut tests (`scada-confcommit-power-cut-test`,
-`scada-confcommit-rotation-test`) stop a commit, a prepared commit, a
-recovery, a history rotation and retention after each of their calls.
+`scada-confcommit-rotation-test`, `scada-confcommit-boot-switch-power-cut-test`)
+stop a commit, a prepared commit, a recovery, a history rotation, retention
+and a switch back at boot after each of their calls.
 `scada-confcommit-root-test` (`sudo ctest --preset root`) gives an entry of
 a prepared version another owner, which `commit_prepared` refuses.

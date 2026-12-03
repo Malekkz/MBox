@@ -5293,6 +5293,57 @@ Revision (the lead's ruling on the tree an automatic commit validates, and the c
   - `CAP_DAC_READ_SEARCH` is dropped, as `CAP_DAC_OVERRIDE` covers it.
 - **The migration note** says that once a `switch_back` line is written, a build from before 0.16 refuses the whole history file until that line rotates out of `history.1`, more than 4 MiB of entries later.
 
+Implementation (102e-2):
+- **libscada-confstore:**
+  - the states `reverting_at_boot` and `switched_back`, with `boot_id`;
+  - the `switch_back` entry;
+  - `format_version` 2 only for those records, which `ApplyFile.EveryOtherStateStaysVersionOne` pins byte for byte;
+  - `RECHECKED_TMP`;
+  - fuzz seeds of version 2.
+- **libscada-confcommit:**
+  - `switch_back_at_boot` writes in the order of 13.5, and a failed entry writes `apply.json` back;
+  - recovery finishes a `reverting_at_boot` with the recorded `boot_id` and no new look for a generation. A finisher's failed entry is `BOOT_SWITCH_NOT_RECORDED`, with nothing moved;
+  - `switched_back_in_boot` and `last_good_version(store, other_than)`;
+  - `switched_back` is final for the commit paths and retention, which also keeps the target of an unfinished switch back;
+  - recovery removes `rechecked.tmp/`.
+- **libscada-confctl:**
+  - `boot.h`: `run_recover`, `run_observe`, `changed_uids`, the statuses 0 to 5 and the `MESSAGE_ID`s;
+  - the commit path takes a `CommitSource` (the tree, the origin, the explicit flag, whether the apply is observed);
+  - `write_rechecked` and `remove_rechecked` (flows.h) share `stage`'s writer.
+- **`scada-conf`:** `--recover` and `--observe` call `run_recover_on_unit` and `run_observe_on_unit`, logging to the journal.
+- **Tests:**
+  - `ApplyFile.*` and `HistoryFile.*` for version 2;
+  - `BootSwitch.*` and the power-cut sweep `PowerCut.EveryStepOfASwitchBackAtBootLeavesAWholeStore`;
+  - `RecoverTest.ALeftRecheckedTmpIsRemovedAndStagingKept`;
+  - `BootObserve.*`, among them the lead's case `AnIncompleteRefusalIsSwitchedBackAtTheNextBoot`, plus `ACascadeGoesOneVersionFurtherEachBoot` and `AFinisherThatCannotRecordMovesNothing`;
+  - `ChangedUids.*`;
+  - with the real validation child and checkers, `BootProcess.*`: the first start, a refused first tree, a driver update checked again, a changed uid (the rebuild's `config_hash` agrees, `staging/` survives), a changed format, and a refused automatic commit.
+- **Mutants caught:** the write-back after a failed entry, the finishing of `reverting_at_boot`, the once-per-entry rule.
+- **Left to 102e-3:** the units, the installed first-start tree, and the measured start timeouts.
+
+Revision (the review of PR 270, the lead's rulings, 2026-12-03; a 0.16 erratum, no version bump):
+- **Checks before the first write.** `switch_back_at_boot` checks under the lock, before step 1:
+  - a `switch_back` entry of this boot, whichever version (`already_done`);
+  - a target that does not open (`no_target`);
+  - `before_first_write`, the look for a generation (`withheld`).
+  
+  Each writes nothing. Once `reverting_at_boot` is written, steps 2 to 4 complete, as the finisher's do. The old last look after the entry is gone: it could leave a `switch_back` entry for a switch back that never happened.
+- **No target.** A target gone from `versions/` (retention, in a cascade) is no target. `--observe` logs the ERROR with `MESSAGE_ID` 5a5208374bdf4d59914ce9f859a25ef5 and exits 3. Before, any error gave exit 1 and a restart loop.
+- **At most one switch back per boot.** `switched_back_in_boot(store, boot_id)` looks for any version's entry; 13.2's sentence now says the same.
+- **Tests:**
+  - `BootSwitch.ASecondRefusalInTheSameBootWritesNothing`, `AGenerationAtTheDecisionWritesNothing`, `AMissingTargetWritesNothing` and `OnceDecidedItCompletes`;
+  - `BootObserve.ACascadeWhoseTargetIsGoneIsExitThree` and `ASecondRefusalInTheSameBootDoesNothing`;
+  - `PowerCut.EveryStepOfAnUnrecordedSwitchBackLeavesAWholeStore`, which cuts along the status-5 path, the write-back included;
+  - `Root.TheRecheckedCopyHasTheStagingOwnerAndModes`, which checks `rechecked.tmp/`'s owner, group and modes;
+  - the README notes that the uid check needs local user databases.
+- **Mutants caught:** the check run after step 1, once per version instead of per boot, and a missing target taken as exit 0.
+- **The C++ review:**
+  - Exit 5 comes from `RecoveryReport::boot_switch_not_recorded`, which `recover_into` fills also when it fails; the message text is no longer compared. Test: `BootSwitch.AnUnrecordedFinisherIsMarkedInTheReport`.
+  - `ChangedUids.UidZeroIsAChangeEvenWhenUnchanged` and `ASharedUidIsAChangeEvenWhenUnchanged` isolate stage 6's checks; the earlier cases also changed the uid.
+  - `BootSwitch.RetentionKeepsTheTargetOfAnUnfinishedSwitchBack` names a target that nothing else keeps.
+  - An automatic commit whose apply fails and is switched back is logged as a failed apply. It still exits 4, since `active` stays as it is (13's table), and the README says so. Test: `BootProcess.AnAutomaticCommitWhoseApplyFailsIsSwitchedBack`.
+  - Mutants of each check are caught.
+
 ## D-216: The engine's side of a reload
 
 Context: issue #104, slice 10b-1 (the split on #104, comment 7364814644, agreed by the lead with answers A to C). DI 3.2 keeps the run-time objects across a reload, matched by name, and frees the old configuration only after every thread has let go of it. The engine, its scheduler and its failure tracker hold their state by position in one `CompiledChannel`. This slice is dormant: nothing in the driver calls it until 10b-3.

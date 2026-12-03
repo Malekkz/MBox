@@ -39,6 +39,7 @@ constexpr std::string_view TAGD_USER = "scada-tagd";
 // install destinations with a leading `/`.
 constexpr const char* LIBEXEC_DIR = SCADA_CONFCTL_LIBEXEC_DIR;
 constexpr const char* BIN_DIR = SCADA_CONFCTL_BIN_DIR;
+constexpr const char* INITIAL_TREE_DIR = SCADA_CONFCTL_INITIAL_TREE_DIR;
 
 std::int64_t wall_clock_ms() {
     timespec now{};
@@ -100,6 +101,7 @@ Status UnitContext::load() {
     context_.validation_executable =
         std::filesystem::path(LIBEXEC_DIR) / "scada-conf";
     context_.driver_dir = BIN_DIR;
+    context_.initial_tree = INITIAL_TREE_DIR;
     context_.host_lock = std::string(confchild::HOST_LOCK_FILE);
     context_.store_lock_wait = confstore::DEFAULT_LOCK_WAIT;
     context_.host_lock_wait = confchild::DEFAULT_LOCK_WAIT;

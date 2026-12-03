@@ -5,6 +5,7 @@ scada_add_test(scada-confcommit-unit-test
     observe_test.cpp
     prepared_test.cpp
     refused_test.cpp
+    boot_switch_test.cpp
     reconcile_test.cpp
     recover_test.cpp
   DEPENDS scada::confcommit scada::test-support)
@@ -19,6 +20,11 @@ scada_add_test(scada-confcommit-power-cut-test
 scada_add_test(scada-confcommit-prepared-power-cut-test
   KIND unit
   SOURCES prepared_power_cut_test.cpp
+  DEPENDS scada::confcommit scada::test-support)
+
+scada_add_test(scada-confcommit-boot-switch-power-cut-test
+  KIND unit
+  SOURCES boot_switch_power_cut_test.cpp
   DEPENDS scada::confcommit scada::test-support)
 
 scada_add_test(scada-confcommit-rotation-test
@@ -38,4 +44,5 @@ set_tests_properties(scada-confcommit-root-test PROPERTIES LABELS root)
 # PR 257).
 set_tests_properties(scada-confcommit-power-cut-test
   scada-confcommit-prepared-power-cut-test scada-confcommit-rotation-test
+  scada-confcommit-boot-switch-power-cut-test
   PROPERTIES TIMEOUT 600 LABELS integration)

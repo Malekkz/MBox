@@ -7,7 +7,10 @@
 // strings-only JSON subset of `scada/common/json_strings.h` (D-191), with
 // its keys in a fixed order. The readers take untrusted bytes: a file
 // edited by hand, cut short or of another format is refused whole, never
-// half read. Decision D-194 records the formats.
+// half read. Decision D-194 records the formats. Each kind keeps its own
+// `format_version`: a record is written in version 2 only when it uses what
+// version 1 lacks (the switch back at boot of 0.16; D-215), so a store that
+// never had one stays readable by a build from before it.
 
 #include "scada/common/result.h"
 #include "scada/common/status.h"
@@ -39,6 +42,9 @@ inline constexpr std::uint64_t MAX_WARNINGS_OMITTED = 1'000'000'000;
 inline constexpr std::uint32_t MAX_UID = 4'294'967'294U;
 // 9999-12-31T23:59:59.999Z in milliseconds since the Unix epoch.
 inline constexpr std::int64_t MAX_TIME_MS = 253'402'300'799'999;
+// `/proc/sys/kernel/random/boot_id`: 36 characters, lower-case hexadecimal
+// in groups of 8, 4, 4, 4 and 12 separated by `-`.
+inline constexpr std::size_t BOOT_ID_BYTES = 36;
 // 24 hours: no apply step is waited for longer.
 inline constexpr std::uint64_t MAX_ELAPSED_MS = 86'400'000;
 
@@ -104,11 +110,21 @@ enum class ApplyState : std::uint8_t {
     FAILED,
     NOT_APPLIED,
     INCOMPLETE,
+    // The switch back at boot of a version `scada-tagd` refused (13.5,
+    // 0.16): moving, then done. Neither is a result; written in version 2.
+    REVERTING_AT_BOOT,
+    SWITCHED_BACK,
 };
 
-// True for the states that are a result of 13.6: every state but STARTED
-// and REVERTING.
+// True for the states that are a result of 13.6: APPLIED, LATE, FAILED,
+// NOT_APPLIED and INCOMPLETE.
 [[nodiscard]] bool is_result(ApplyState state) noexcept;
+// True for the states of a switch back at boot.
+[[nodiscard]] bool is_boot_switch(ApplyState state) noexcept;
+// True for the states no one finishes: a result, and SWITCHED_BACK (13.4).
+[[nodiscard]] bool is_final(ApplyState state) noexcept;
+// A `boot_id` in the form of BOOT_ID_BYTES.
+[[nodiscard]] bool is_boot_id(std::string_view text) noexcept;
 
 // How a process reported in an apply (13.5 R3, G5; 13.6).
 struct ProcessReport {
@@ -134,12 +150,17 @@ struct ApplyRecord {
     std::vector<std::string> not_installed;
     ApplyState state = ApplyState::STARTED;
     std::int64_t started_ms = 0;
-    // When the result was recorded: present exactly when `state` is a
-    // result.
+    // When the result was recorded: present exactly when `state` is final
+    // (`is_final`).
     std::optional<std::int64_t> finished_ms;
-    // The version a switch back goes to (13.5, G2 refused): present for
-    // REVERTING, and kept with the FAILED that follows it; absent otherwise.
+    // The version a switch back goes to: for REVERTING (G2 refused, the
+    // previous version), kept with the FAILED that follows it; for
+    // REVERTING_AT_BOOT and SWITCHED_BACK, the newest `applied` or `late`
+    // version. Absent otherwise.
     std::optional<VersionNumber> revert_to;
+    // The boot whose `scada-tagd` refused `version`: present exactly for
+    // REVERTING_AT_BOOT and SWITCHED_BACK.
+    std::optional<std::string> boot_id;
     // The result was waited for again after a restart (13.5, power cut).
     bool after_restart = false;
     // By process, in byte order, each once.
@@ -205,8 +226,23 @@ struct ResultEntry {
     friend bool operator==(const ResultEntry&, const ResultEntry&) = default;
 };
 
+// The switch back at boot of a version `scada-tagd` refused (13.2, 13.5;
+// 0.16): written in version 2, once per refused version and boot.
+struct SwitchBackEntry {
+    // The version `scada-tagd` refused, and the one `active` went back to.
+    VersionNumber refused = 0;
+    VersionNumber target = 0;
+    std::int64_t time_ms = 0;
+    std::string boot_id;
+    // Free text, at most MAX_COMMENT_BYTES.
+    std::string reason;
+
+    friend bool operator==(const SwitchBackEntry&,
+                           const SwitchBackEntry&) = default;
+};
+
 // One line of `history`.
-using HistoryEntry = std::variant<StartedEntry, ResultEntry>;
+using HistoryEntry = std::variant<StartedEntry, ResultEntry, SwitchBackEntry>;
 
 // The file's text: one object, ending in a line break. Every writer and
 // reader returns RESOURCE_EXHAUSTED when memory runs out. INVALID_ARGUMENT for

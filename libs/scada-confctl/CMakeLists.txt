@@ -13,6 +13,7 @@ scada_add_library(scada-confctl
     src/locks.cpp
     src/output.cpp
     src/prompt.cpp
+    src/boot.cpp
   DEPENDS scada::conf scada::confcommit scada::confcommit-tag scada::confchild
     scada::confstore)
 
@@ -20,7 +21,8 @@ scada_add_library(scada-confctl
 # ScadaInstall.cmake with a leading `/`.
 target_compile_definitions(libscada-confctl PRIVATE
   "SCADA_CONFCTL_LIBEXEC_DIR=\"/${SCADA_INSTALL_LIBEXECDIR}\""
-  "SCADA_CONFCTL_BIN_DIR=\"/${SCADA_INSTALL_BINDIR}\"")
+  "SCADA_CONFCTL_BIN_DIR=\"/${SCADA_INSTALL_BINDIR}\""
+  "SCADA_CONFCTL_INITIAL_TREE_DIR=\"/${SCADA_INSTALL_INITIAL_TREEDIR}\"")
 
 if(BUILD_TESTING)
   add_subdirectory(tests)

@@ -8,8 +8,10 @@
 #include "scada/confctl/commands.h"
 #include "scada/confctl/context.h"
 #include "scada/confstore/lock.h"
+#include "scada/confstore/records.h"
 #include "scada/confstore/store.h"
 
+#include <filesystem>
 #include <iosfwd>
 
 namespace scada::confctl::detail {
@@ -25,6 +27,29 @@ namespace scada::confctl::detail {
                              const confstore::Store& store,
                              const confstore::StoreLock& lock,
                              std::ostream& out, std::ostream& err);
+
+// What a commit takes as its tree, and how (13.2, 13.5; 0.16).
+struct CommitSource {
+    // The tree validated and committed: `staging/` for `config commit`, the
+    // first-start tree for `--recover`, the active tree for an automatic
+    // commit. The validation child reads it as `scada-check`.
+    std::filesystem::path tree;
+    confstore::Origin origin = confstore::Origin::COMMIT;
+    // The explicit flag of an automatic commit (13.2, 0.16): the active tree
+    // may be committed again; a manual commit of it is refused.
+    bool allow_active_tree = false;
+    // Whether the apply is observed: `--recover` waits for no report, and
+    // exits 0 once `active` names the version (13).
+    bool observe = true;
+};
+
+// As above, for `source`.
+[[nodiscard]] int run_commit(const ConfigRequest& request,
+                             const Context& context,
+                             const confstore::Store& store,
+                             const confstore::StoreLock& lock,
+                             const CommitSource& source, std::ostream& out,
+                             std::ostream& err);
 
 }  // namespace scada::confctl::detail
 

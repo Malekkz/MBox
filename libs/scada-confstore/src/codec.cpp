@@ -190,7 +190,7 @@ Result<std::optional<std::string>> Decoder::next_string() {
     return std::optional<std::string>(std::string(reader_.text()));
 }
 
-Status Decoder::header(std::string_view kind) {
+Status Decoder::header(std::string_view kind, bool version_2) {
     const Result<std::string> format = field("format");
     if (!format.ok()) {
         return format.status();
@@ -203,15 +203,17 @@ Status Decoder::header(std::string_view kind) {
     if (!version.ok()) {
         return version.status();
     }
-    if (version.value() != FORMAT_VERSION) {
+    version_2_ = version_2 && version.value() == FORMAT_VERSION_2;
+    if (version.value() != FORMAT_VERSION && !version_2_) {
         failed_ = OTHER_VERSION;
     }
     return failed_;
 }
 
-void write_header(json::Writer& writer, std::string_view kind) {
+void write_header(json::Writer& writer, std::string_view kind, bool version_2) {
     write_field(writer, "format", kind);
-    write_field(writer, "format_version", FORMAT_VERSION);
+    write_field(writer, "format_version",
+                version_2 ? FORMAT_VERSION_2 : FORMAT_VERSION);
 }
 
 void write_field(json::Writer& writer, std::string_view name,

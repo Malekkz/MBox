@@ -11,6 +11,7 @@
 #include "validation_child_cases.h"
 
 #include "scada/common/fd.h"
+#include "scada/common/log.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/check_run.h"
@@ -18,8 +19,11 @@
 #include "scada/conf/tag_set_names.h"
 #include "scada/confchild/child.h"
 #include "scada/confcommit/observe.h"
+#include "scada/confctl/boot.h"
 #include "scada/confctl/commands.h"
 #include "scada/confctl/prompt.h"
+#include "scada/confstore/layout.h"
+#include "scada/confstore/records.h"
 #include "scada/confstore/store.h"
 
 #include <fcntl.h>
@@ -28,18 +32,23 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <ios>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace scada::confctl {
@@ -677,6 +686,330 @@ TEST_F(CommitProcess, NoExpandedFileMeansNoLimitLine) {
     EXPECT_NE(question.find("a restart"), std::string::npos) << question;
     EXPECT_EQ(question.find("generation_change_limit"), std::string::npos)
         << question;
+}
+
+// How long a test waits for the log to reach its sink.
+constexpr std::chrono::seconds FLUSH_WAIT{5};
+
+// Keeps each record's message and `MESSAGE_ID`, for the few boot tests that
+// read the log (boot_test.cpp reads it in full).
+class MessageSink final : public LogSink {
+public:
+    using Kept = std::vector<std::pair<std::string, std::string>>;
+
+    explicit MessageSink(std::shared_ptr<Kept> kept) : kept_(std::move(kept)) {}
+
+    Status write(const LogRecord& record) noexcept override {
+        try {
+            std::string message_id;
+            for (const LogField& field : record.fields) {
+                if (field.key == "MESSAGE_ID") {
+                    message_id = std::string(field.value);
+                }
+            }
+            const std::lock_guard guard(mutex_);
+            kept_->emplace_back(std::string(record.message),
+                                std::move(message_id));
+        } catch (...) {
+            return {StatusCode::RESOURCE_EXHAUSTED, "no memory"};
+        }
+        return {};
+    }
+
+private:
+    std::mutex mutex_;
+    std::shared_ptr<Kept> kept_;
+};
+
+// `scada-conf --recover` at a unit's first start (13.5, 0.16): the
+// installed tree, validated through stage 7, is committed as version 1,
+// origin `initial`, and its apply left `started` for `--observe`.
+class BootProcess : public CommitProcess {
+protected:
+    void SetUp() override {
+        CommitProcess::SetUp();
+        Result<Logger> made = Logger::create(
+            std::make_unique<MessageSink>(kept_),
+            LoggerOptions{.component = "scada-conf-test",
+                          .min_level = LogLevel::DEBUG,
+                          .queue_capacity = LOG_DEFAULT_QUEUE_CAPACITY});
+        ASSERT_TRUE(made.ok());
+        log_.emplace(std::move(made).value());
+        context().initial_tree = store().parent_path() / "initial-tree";
+    }
+
+    // Installs `files` as the first-start tree, readable by the check user.
+    void install_tree(const conf::Files& files) {
+        const fs::path tree = context().initial_tree;
+        fs::remove_all(tree);
+        for (const auto& [path, text] : files) {
+            const fs::path full = tree / path;
+            fs::create_directories(full.parent_path());
+            std::ofstream(full, std::ios::binary) << text;
+        }
+        for (const fs::directory_entry& entry :
+             fs::recursive_directory_iterator(tree)) {
+            fs::permissions(
+                entry.path(),
+                fs::perms::others_read | fs::perms::group_read |
+                    (entry.is_directory()
+                         ? fs::perms::others_exec | fs::perms::group_exec
+                         : fs::perms::none),
+                fs::perm_options::add);
+        }
+        fs::permissions(tree,
+                        fs::perms::others_read | fs::perms::others_exec |
+                            fs::perms::group_read | fs::perms::group_exec,
+                        fs::perm_options::add);
+    }
+
+    int recover() {
+        if (!log_.has_value()) {
+            return -1;
+        }
+        return run_recover(context(), log_.value());
+    }
+
+    int observe() {
+        if (!log_.has_value()) {
+            return -1;
+        }
+        return run_observe(context(), log_.value());
+    }
+
+    // The messages logged with `message_id`, after a flush.
+    [[nodiscard]] std::vector<std::string> logged_with(
+        std::string_view message_id) {
+        std::vector<std::string> found;
+        if (!log_.has_value() || !log_->flush(FLUSH_WAIT).ok()) {
+            ADD_FAILURE() << "the log did not flush";
+            return found;
+        }
+        for (const auto& [message, id] : *kept_) {
+            if (id == message_id) {
+                found.push_back(message);
+            }
+        }
+        return found;
+    }
+
+    // The test checker as `scada-drv-modbus`, with `more` appended: another
+    // build of a driver that still runs.
+    void update_driver(std::string_view more) {
+        std::ofstream(context().driver_dir / "scada-drv-modbus",
+                      std::ios::binary | std::ios::app)
+            << more;
+    }
+
+    // The `started` entry of `version` in the history.
+    [[nodiscard]] std::optional<confstore::StartedEntry> started(
+        confstore::VersionNumber version) const {
+        const Result<confstore::Store> opened =
+            confstore::Store::open(store().string());
+        if (!opened.ok()) {
+            return std::nullopt;
+        }
+        const Result<std::string> text =
+            confstore::read_file_at(opened.value().descriptor(), "history",
+                                    confstore::MAX_HISTORY_BYTES);
+        if (!text.ok()) {
+            return std::nullopt;
+        }
+        const Result<confstore::History> history =
+            confstore::read_history(text.value());
+        if (!history.ok()) {
+            return std::nullopt;
+        }
+        for (const confstore::HistoryEntry& entry : history.value().entries) {
+            const auto* found = std::get_if<confstore::StartedEntry>(&entry);
+            if (found != nullptr && found->version == version) {
+                return *found;
+            }
+        }
+        return std::nullopt;
+    }
+
+private:
+    std::shared_ptr<MessageSink::Kept> kept_ =
+        std::make_shared<MessageSink::Kept>();
+    std::optional<Logger> log_;
+};
+
+TEST_F(BootProcess, TheFirstStartCommitsTheInstalledTree) {
+    install_tree({{"system.yaml", std::string(conf::SYSTEM)}});
+    ASSERT_EQ(recover(), BOOT_OK);
+    EXPECT_EQ(versions(), std::vector<std::string>{"1"});
+    const confstore::Version version = active();
+    EXPECT_EQ(version.number, 1U);
+    EXPECT_EQ(version.meta.comment, "first start");
+    EXPECT_EQ(version.meta.author.uid, 0U);
+    EXPECT_EQ(tree_at(store() / "versions" / "1" / "tree"),
+              tree_at(context().initial_tree));
+    const std::optional<confstore::StartedEntry> entry = started(1);
+    ASSERT_TRUE(entry.has_value());
+    EXPECT_EQ(entry.value_or(confstore::StartedEntry{}).origin,
+              confstore::Origin::INITIAL);
+    // Not observed: `--observe` records the result.
+    const Result<confstore::Store> opened =
+        confstore::Store::open(store().string());
+    ASSERT_TRUE(opened.ok());
+    const Result<std::string> apply = confstore::read_file_at(
+        opened.value().descriptor(), "apply.json", confstore::MAX_APPLY_BYTES);
+    ASSERT_TRUE(apply.ok());
+    const Result<confstore::ApplyRecord> record =
+        confstore::read_apply_record(apply.value());
+    ASSERT_TRUE(record.ok());
+    EXPECT_EQ(record.value().state, confstore::ApplyState::STARTED);
+    // A second start commits nothing more.
+    ASSERT_EQ(recover(), BOOT_OK);
+    EXPECT_EQ(versions(), std::vector<std::string>{"1"});
+}
+
+// The check after a driver update (13.1): an unchanged build runs no
+// check; a changed one that still accepts the active version passes; one
+// that cannot run refuses it, exit 2 (13), and the store is not changed.
+TEST_F(BootProcess, ADriverUpdateIsCheckedAgain) {
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    EXPECT_EQ(observe(), BOOT_OK);
+    update_driver("another build");
+    EXPECT_EQ(observe(), BOOT_OK);
+    const fs::path driver = context().driver_dir / "scada-drv-modbus";
+    fs::remove(driver);
+    std::ofstream(driver, std::ios::binary) << "not a program\n";
+    fs::permissions(driver, fs::perms::owner_all | fs::perms::group_read |
+                                fs::perms::group_exec | fs::perms::others_read |
+                                fs::perms::others_exec);
+    EXPECT_EQ(observe(), BOOT_CHECK_REFUSED);
+    EXPECT_EQ(versions(), std::vector<std::string>{"1"});
+    EXPECT_EQ(active().number, 1U);
+}
+
+// The users of the unit with `process`'s user given `uid`.
+std::map<std::string, std::uint32_t, std::less<>> users_with(
+    const std::string& process, std::uint32_t uid) {
+    std::map<std::string, std::uint32_t, std::less<>> users =
+        conf::unit_users();
+    users["scada-" + process] = uid;
+    return users;
+}
+
+// The automatic commit of a changed uid (13.2, 0.16): the active tree,
+// copied into rechecked.tmp/, validated again and committed with origin
+// `uid`; the full rebuild agrees (another `config_hash`), staging/ is not
+// touched, and rechecked.tmp/ is gone after.
+TEST_F(BootProcess, AChangedUidCommitsTheActiveTreeAgain) {
+    const conf::Files files = tree_checked_as("accept", "accept");
+    ASSERT_EQ(stage_and_commit(files, true, "ana"), EXIT_INCOMPLETE) << said();
+    // The same users: nothing changed, nothing committed.
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(versions(), std::vector<std::string>{"1"});
+    // An operator's staged edit, which must survive.
+    std::ofstream(staging() / "system.yaml", std::ios::app) << "# staged\n";
+    const auto staged = tree_at(staging());
+    const conf::FixedUidLookup changed(users_with("io", 4321));
+    context().users = &changed;
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
+    const confstore::Version two = active();
+    EXPECT_EQ(two.number, 2U);
+    EXPECT_EQ(two.meta.comment, "service uid changed");
+    EXPECT_EQ(tree_at(store() / "versions" / "2" / "tree"),
+              tree_at(store() / "versions" / "1" / "tree"));
+    const std::optional<confstore::StartedEntry> entry = started(2);
+    ASSERT_TRUE(entry.has_value());
+    EXPECT_EQ(entry.value_or(confstore::StartedEntry{}).origin,
+              confstore::Origin::UID);
+    // The rebuild of the tag set gives another hash: the lookup found
+    // exactly that change.
+    const Result<confstore::Store> opened =
+        confstore::Store::open(store().string());
+    ASSERT_TRUE(opened.ok());
+    const Result<confstore::Version> one = opened.value().open_version(1);
+    ASSERT_TRUE(one.ok());
+    EXPECT_NE(one.value().meta.config_hash, two.meta.config_hash);
+    EXPECT_EQ(tree_at(staging()), staged);
+    EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
+    // Once committed, the uids agree again: nothing more.
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
+}
+
+// A changed expanded format commits the active tree again with origin
+// `format` (13.3, 0.16).
+TEST_F(BootProcess, AChangedFormatCommitsTheActiveTreeAgain) {
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    const fs::path meta_path = store() / "versions" / "1" / "meta.json";
+    fs::permissions(meta_path, fs::perms::owner_write, fs::perm_options::add);
+    std::string text = tree_text(meta_path);
+    const std::string from = R"("expanded_format":"1")";
+    ASSERT_NE(text.find(from), std::string::npos) << text;
+    text.replace(text.find(from), from.size(), R"("expanded_format":"2")");
+    std::ofstream(meta_path, std::ios::trunc | std::ios::binary) << text;
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
+    EXPECT_EQ(active().meta.comment, "expanded format changed");
+    EXPECT_EQ(active().meta.expanded_format, "1");
+    const std::optional<confstore::StartedEntry> entry = started(2);
+    ASSERT_TRUE(entry.has_value());
+    EXPECT_EQ(entry.value_or(confstore::StartedEntry{}).origin,
+              confstore::Origin::FORMAT);
+}
+
+// A refused automatic commit leaves active as it is: exit 4 (13.2), and
+// rechecked.tmp/ is removed.
+TEST_F(BootProcess, ARefusedAutomaticCommitLeavesActive) {
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    const fs::path driver = context().driver_dir / "scada-drv-modbus";
+    fs::remove(driver);
+    const conf::FixedUidLookup changed(users_with("io", 4321));
+    context().users = &changed;
+    EXPECT_EQ(observe(), BOOT_AUTOMATIC_REFUSED);
+    EXPECT_EQ(versions(), std::vector<std::string>{"1"});
+    EXPECT_EQ(active().number, 1U);
+    EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
+}
+
+// The C++ review of PR 270: an automatic commit whose apply scada-tagd
+// refuses is switched back by the observer (13.5) and logged as the failed
+// apply it is, not as a refused commit; `active` stays as it was, so the
+// exit is 4 (13: "active stays as it is").
+TEST_F(BootProcess, AnAutomaticCommitWhoseApplyFailsIsSwitchedBack) {
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    const conf::FixedUidLookup changed(users_with("io", 4321));
+    context().users = &changed;
+    reports().refuse_next_apply();
+    EXPECT_EQ(observe(), BOOT_AUTOMATIC_REFUSED);
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
+    EXPECT_EQ(active().number, 1U);
+    EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
+    const std::vector<std::string> lines =
+        logged_with(MESSAGE_AUTOMATIC_REFUSED);
+    ASSERT_EQ(lines.size(), 1U);
+    EXPECT_NE(lines[0].find("failed to apply"), std::string::npos) << lines[0];
+}
+
+// A first-start tree that does not validate is not committed: exit 1, and
+// the services go on waiting for `active`.
+TEST_F(BootProcess, ARefusedFirstTreeCommitsNothing) {
+    install_tree({{"system.yaml", "unit: [\n"}});
+    EXPECT_EQ(recover(), BOOT_FAILED);
+    EXPECT_TRUE(versions().empty());
+    // No installed tree at all.
+    fs::remove_all(context().initial_tree);
+    EXPECT_EQ(recover(), BOOT_FAILED);
+    EXPECT_TRUE(versions().empty());
 }
 
 }  // namespace
