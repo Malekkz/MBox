@@ -1330,6 +1330,101 @@ protected:
     }
 };
 
+// --- The live reload's commands (DI 12, conformance test 31; D-217, D-218)
+
+// A live reload of generation 1 (same tag set, another `config_id`): its
+// own suite, beside GenerationChange whose helpers it uses.
+class LiveReloadCommands : public GenerationChange {
+protected:
+    // Version `number` of `yaml` under the running tag set, made active;
+    // true once the driver logged it applied.
+    ::testing::AssertionResult reload_to(std::size_t number,
+                                         const std::string& yaml) {
+        add_version(number, number == 2 ? ID_B : id_of(number),
+                    generation_hash(), yaml, {"cmd"});
+        set_active(number);
+        if (!logs(driver(), R"(MESSAGE_ID="driver-reload-applied")")) {
+            return ::testing::AssertionFailure() << driver().err();
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // The OPERATE naming `selection`, answered.
+    static std::optional<scada_write_result> operate(Requester& requester,
+                                                     std::uint64_t selection) {
+        scada_write_request named =
+            direct(requester.handle("d1.level"), SELECTED_VALUE);
+        named.operation = SCADA_OP_OPERATE;
+        named.select_request_id = selection;
+        return post_and_answer(requester, named);
+    }
+};
+
+// A selection on an output the reload leaves alone is kept: its OPERATE
+// passes and is written once.
+TEST_F(LiveReloadCommands, AKeptOutputsSelectionIsOperatedAfterTheReload) {
+    const std::unique_ptr<Requester> requester =
+        run_first(output_yaml(", sbo: true"));
+    if (requester == nullptr) {
+        FAIL() << "no requester or driver";
+    }
+    const std::optional<std::uint64_t> selection = selected(*requester);
+    if (!selection.has_value()) {
+        FAIL() << "no selection";
+    }
+    ASSERT_TRUE(reload_to(2, output_yaml(", sbo: true")));
+    EXPECT_TRUE(is(operate(*requester, *selection), SCADA_RESULT_OK, 0));
+    EXPECT_TRUE(prints(sim(), "write "));
+    EXPECT_EQ(count_of(sim().out(), "accepted"), 1U) << sim().out();
+    EXPECT_TRUE(stops_cleanly());
+    EXPECT_EQ(writes(), 1U) << sim().out();
+}
+
+// A selection whose output's own row changes ends at the swap: its
+// OPERATE is refused NOT_SELECTED and nothing is written.
+TEST_F(LiveReloadCommands, AnEndedOutputsSelectionCannotBeOperated) {
+    const std::unique_ptr<Requester> requester =
+        run_first(output_yaml(", sbo: true"));
+    if (requester == nullptr) {
+        FAIL() << "no requester or driver";
+    }
+    const std::optional<std::uint64_t> selection = selected(*requester);
+    if (!selection.has_value()) {
+        FAIL() << "no selection";
+    }
+    ASSERT_TRUE(reload_to(2, output_yaml(", sbo: true, select_timeout: 20s")));
+    EXPECT_TRUE(is(operate(*requester, *selection), SCADA_RESULT_REJECTED,
+                   NOT_SELECTED));
+    EXPECT_TRUE(stops_cleanly());
+    EXPECT_EQ(writes(), 0U) << sim().out();
+}
+
+// A channel key on the reconnect row (here `max_pending_writes`) closes
+// the connection and opens a new one: a second accept, and d1 runs again.
+TEST_F(LiveReloadCommands, AReconnectRowOpensANewConnection) {
+    ASSERT_TRUE(runs_first_plain());
+    ASSERT_TRUE(prints(sim(), "accepted"));
+    std::string yaml = output_yaml();
+    const std::string tcp = "type: tcp }";
+    yaml.replace(yaml.find(tcp), tcp.size(),
+                 "type: tcp, max_pending_writes: 8 }");
+    add_version(2, ID_B, generation_hash(), yaml);
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    EXPECT_TRUE(has(driver().err(), R"(CHANNELS_RECONNECTED="1")"))
+        << driver().err();
+    EXPECT_TRUE(sim().wait_for_output(
+        [](std::string_view out) {
+            return count_of(std::string(out), "accepted") >= 2;
+        },
+        WAIT_LIMIT))
+        << sim().out();
+    observe();
+    EXPECT_TRUE(device_runs());
+    EXPECT_TRUE(reports(ID_B_TAG, APPLIED));
+    EXPECT_TRUE(stops_cleanly());
+}
+
 // Conformance test 30, the requests: one in flight, one taken and not
 // started, one still queued when the generation retires. The queued one
 // is answered ABORTED by the library, the one not started ABORTED
