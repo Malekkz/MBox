@@ -12,6 +12,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     loopback.cpp
     plan_test.cpp
     reload_test.cpp
+    siphash_test.cpp
     point_rules_test.cpp
     sample_processing_test.cpp
     channel_engine_test.cpp
@@ -204,6 +205,14 @@ if(SCADA_SANITIZER STREQUAL "")
   set(memory_tagd_command ${CMAKE_CROSSCOMPILING_EMULATOR}
     "$<TARGET_FILE:scada-tagd>")
   list(JOIN memory_tagd_command "|" memory_tagd_command)
+  scada_add_test(scada-driver-reload-digest-perf-test KIND perf
+    SOURCES
+      reload_digest_perf_test.cpp
+      loopback.cpp
+      sim_transport.cpp
+      test_protocol.cpp
+      test_protocol_configure.cpp
+    DEPENDS scada::driver scada::test-support)
   scada_add_test(scada-driver-compile-memory-perf-test KIND perf
     SOURCES
       compile_memory_perf_test.cpp

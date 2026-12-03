@@ -1,9 +1,9 @@
 #include "reload_digest.h"
 
-#include "scada/common/sha256.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/conf/node.h"
 #include "scada/driver/compiled.h"
+#include "siphash.h"
 
 #include <algorithm>
 #include <array>
@@ -12,12 +12,10 @@
 #include <optional>
 #include <span>
 #include <string_view>
-#include <vector>
 
 namespace scada::driver::detail {
 namespace {
 
-using conf::Document;
 using conf::NodeId;
 using conf::NodeKind;
 
@@ -111,8 +109,9 @@ constexpr std::array POINT_ROWS{
     KeyEntry{"source_time_from", KeyClass::RESET},
     KeyEntry{"device_time", KeyClass::RESET},
     KeyEntry{"replace", KeyClass::RESET},
-    // The write side: the outputs on the point.
-    KeyEntry{"access", KeyClass::WRITE},
+    // `access` changes what is polled (`wo` is not): the read plan.
+    KeyEntry{"access", KeyClass::RESET},
+    // The write side: only the outputs on the point.
     KeyEntry{"write_limits", KeyClass::WRITE},
     KeyEntry{"dangerous", KeyClass::WRITE},
     // Read by other services, never by the driver.
@@ -136,173 +135,94 @@ constexpr std::array OUTPUT_ROWS{
 constexpr std::array<std::string_view, 5> BIT_IGNORED{
     "alarms", "logging", "description", "retain", "label"};
 
-// One accumulating digest. Every part is framed (a kind byte and a length)
-// so that two different sequences of parts never hash the same.
-class Hasher {
-    static constexpr std::size_t CHUNK = 256;
-    static constexpr std::uint64_t LOW_BYTE = 0xFFU;
-    static constexpr unsigned BYTE_BITS = 8U;
-
-public:
-    void bytes(char kind, std::string_view text) noexcept {
-        const std::array<std::uint8_t, 1> head{static_cast<std::uint8_t>(kind)};
-        sha_.update(head);
-        number(text.size());
-        // In chunks through a buffer: no cast of the text's characters.
-        std::array<std::uint8_t, CHUNK> chunk{};
-        while (!text.empty()) {
-            const std::size_t take = std::min(CHUNK, text.size());
-            std::transform(
-                text.begin(), text.begin() + static_cast<std::ptrdiff_t>(take),
-                chunk.begin(),
-                [](char each) { return static_cast<std::uint8_t>(each); });
-            sha_.update(std::span(chunk.data(), take));
-            text.remove_prefix(take);
-        }
-    }
-
-    void number(std::uint64_t value) noexcept {
-        std::array<std::uint8_t, sizeof(value)> out{};
-        for (std::uint8_t& byte : out) {
-            byte = static_cast<std::uint8_t>(value & LOW_BYTE);
-            value >>= BYTE_BITS;
-        }
-        sha_.update(out);
-    }
-
-    void digest(const RowDigest& part) noexcept { sha_.update(part); }
-
-    [[nodiscard]] RowDigest finish() noexcept {
-        const Sha256Digest full = sha_.finish();
-        RowDigest out{};
-        std::copy_n(full.begin(), out.size(), out.begin());
-        return out;
-    }
-
-private:
-    Sha256 sha_;
-};
-
-// The entries of the map `node` in byte order of key, so that the order
-// the file wrote them in does not count.
-std::vector<const conf::Entry*> sorted_entries(const Document& document,
-                                               NodeId node) {
-    std::vector<const conf::Entry*> out;
-    const std::span<const conf::Entry> entries = document.entries(node);
-    out.reserve(entries.size());
-    for (const conf::Entry& entry : entries) {
-        out.push_back(&entry);
-    }
-    std::sort(out.begin(), out.end(),
-              [&document](const conf::Entry* left, const conf::Entry* right) {
-                  return document.text(left->key) < document.text(right->key);
+// `rows` in byte order of key, for a binary search: the compile looks up
+// every key of the file (PR 266, item 4).
+template <std::size_t N>
+constexpr std::array<KeyEntry, N> by_key(std::array<KeyEntry, N> rows) {
+    std::sort(rows.begin(), rows.end(),
+              [](const KeyEntry& left, const KeyEntry& right) {
+                  return left.key < right.key;
               });
-    return out;
+    return rows;
 }
 
-bool skipped(std::span<const std::string_view> skip, std::string_view key) {
-    return std::find(skip.begin(), skip.end(), key) != skip.end();
+constexpr std::array CHANNEL_BY_KEY = by_key(CHANNEL_ROWS);
+constexpr std::array DEVICE_BY_KEY = by_key(DEVICE_ROWS);
+constexpr std::array POINT_BY_KEY = by_key(POINT_ROWS);
+constexpr std::array OUTPUT_BY_KEY = by_key(OUTPUT_ROWS);
+
+// The row of `key` in `sorted`, RESET when it is not there.
+KeyClass row_in(std::span<const KeyEntry> sorted,
+                std::string_view key) noexcept {
+    const auto found =
+        std::lower_bound(sorted.begin(), sorted.end(), key,
+                         [](const KeyEntry& entry, std::string_view wanted) {
+                             return entry.key < wanted;
+                         });
+    return found != sorted.end() && found->key == key ? found->row
+                                                      : KeyClass::RESET;
 }
 
-// The value at `node` as written, a map's keys in `skip` left out.
-// NOLINTNEXTLINE(misc-no-recursion): bounded by the expanded file's nesting depth of 32 (CS 13.3)
-void hash_value(Hasher& hasher, const Document& document, NodeId node,
-                std::span<const std::string_view> skip = {}) {
-    switch (document.kind(node)) {
-        case NodeKind::SCALAR:
-            hasher.bytes('S', document.text(node));
-            return;
-        case NodeKind::SEQUENCE: {
-            const std::span<const NodeId> items = document.items(node);
-            hasher.number(items.size());
-            hasher.bytes('L', {});
-            for (const NodeId item : items) {
-                hash_value(hasher, document, item, skip);
-            }
-            return;
-        }
-        case NodeKind::MAP: {
-            hasher.bytes('M', {});
-            for (const conf::Entry* entry : sorted_entries(document, node)) {
-                const std::string_view key = document.text(entry->key);
-                if (skipped(skip, key)) {
-                    continue;
-                }
-                hasher.bytes('K', key);
-                hash_value(hasher, document, entry->value, skip);
-            }
-            hasher.bytes('E', {});
-            return;
-        }
-    }
-}
-
-// The key and value of one entry; `bits` without the keys of a bit the
-// driver never reads.
-void hash_entry(Hasher& hasher, const Document& document,
-                const conf::Entry& entry) {
-    const std::string_view key = document.text(entry.key);
-    hasher.bytes('K', key);
-    hash_value(hasher, document, entry.value,
-               key == "bits" ? std::span<const std::string_view>(BIT_IGNORED)
-                             : std::span<const std::string_view>{});
-}
-
-// The keys of the map `node` whose row is `row` in `rows`.
-void hash_row(Hasher& hasher, const Document& document, NodeId node,
-              std::span<const KeyEntry> rows, KeyClass row) {
-    if (document.kind(node) != NodeKind::MAP) {
-        hash_value(hasher, document, node);
-        return;
-    }
-    for (const conf::Entry* entry : sorted_entries(document, node)) {
-        if (row_of(rows, document.text(entry->key)) == row) {
-            hash_entry(hasher, document, *entry);
-        }
-    }
-}
-
-void xor_into(RowDigest& into, const RowDigest& part) noexcept {
-    std::transform(into.begin(), into.end(), part.begin(), into.begin(),
-                   [](std::uint8_t left, std::uint8_t right) {
-                       return static_cast<std::uint8_t>(left ^ right);
-                   });
-}
-
-std::string_view name_of(const Document& document, NodeId map) {
-    if (document.kind(map) != NodeKind::MAP) {
-        return {};
-    }
-    const std::optional<NodeId> name = document.find(map, "name");
-    return name && document.kind(*name) == NodeKind::SCALAR
-               ? document.text(*name)
-               : std::string_view{};
-}
-
-// One point's keys of `row`, framed by its name, so that the device's
-// digest of all its points can combine them in any order (names are
-// unique within a device, CF-416, so no two parts cancel).
-RowDigest point_part(const Document& document, NodeId point, KeyClass row) {
-    Hasher hasher;
-    hasher.bytes('P', name_of(document, point));
-    hash_row(hasher, document, point, POINT_ROWS, row);
-    return hasher.finish();
-}
-
-void hash_optional_child(Hasher& hasher, const Document& document, NodeId map,
-                         std::string_view key) {
-    const std::optional<NodeId> child = document.kind(map) == NodeKind::MAP
-                                            ? document.find(map, key)
-                                            : std::nullopt;
-    if (child) {
-        hasher.bytes('C', key);
-        hash_value(hasher, document, *child);
-    } else {
-        hasher.bytes('N', key);
+// Parts are combined by addition modulo 2^128 (the committee's S2 on PR
+// 266): in any order, with nothing to sort, so that the digests allocate
+// nothing. The parts come from a keyed hash, so that no crafted set of them
+// sums to another.
+void add_into(RowDigest& sum, const RowDigest& part) noexcept {
+    constexpr unsigned BYTE_BITS = 8;
+    unsigned carry = 0;
+    for (std::size_t index = 0; index < sum.size(); ++index) {
+        const unsigned total =
+            unsigned{sum.at(index)} + unsigned{part.at(index)} + carry;
+        sum.at(index) = static_cast<std::uint8_t>(total);
+        carry = total >> BYTE_BITS;
     }
 }
 
 }  // namespace
+
+// One part's digest. Every piece is framed (a kind byte and a length) so
+// that two different sequences of pieces never hash the same.
+class Hasher {
+    static constexpr std::uint64_t LOW_BITS = 0x7FU;
+    static constexpr std::uint8_t MORE = 0x80U;
+    static constexpr unsigned SHIFT = 7U;
+    static constexpr std::size_t LENGTH_BYTES = 10;  // of a 64-bit number
+
+public:
+    void bytes(char kind, std::string_view text) noexcept {
+        const std::array<std::uint8_t, 1> head{static_cast<std::uint8_t>(kind)};
+        sip_.update(head);
+        number(text.size());
+        sip_.update(std::as_bytes(std::span(text)));
+    }
+
+    // `value` in 7-bit groups, low first: a short length takes one byte.
+    void number(std::uint64_t value) noexcept {
+        std::array<std::uint8_t, LENGTH_BYTES> out{};
+        std::size_t used = 0;
+        while (value > LOW_BITS) {
+            out.at(used++) =
+                static_cast<std::uint8_t>((value & LOW_BITS) | MORE);
+            value >>= SHIFT;
+        }
+        out.at(used++) = static_cast<std::uint8_t>(value);
+        sip_.update(std::span(out.data(), used));
+    }
+
+    void digest(const RowDigest& part) noexcept { sip_.update(part); }
+
+    // A sum of `count` parts.
+    void sum(std::size_t count, const RowDigest& total) noexcept {
+        number(count);
+        digest(total);
+    }
+
+    [[nodiscard]] RowDigest finish() noexcept { return sip_.finish(); }
+
+private:
+    // Keyed: a crafted file cannot aim at a collision (D-214).
+    Sip128 sip_{reload_digest_key()};
+};
 
 std::span<const KeyEntry> channel_key_rows() noexcept {
     return CHANNEL_ROWS;
@@ -326,61 +246,165 @@ KeyClass row_of(std::span<const KeyEntry> rows, std::string_view key) noexcept {
     return KeyClass::RESET;
 }
 
-RowDigests channel_digests(const Document& document, NodeId item) {
-    Hasher live;
-    Hasher reset;
-    if (document.kind(item) == NodeKind::MAP) {
-        for (const conf::Entry* entry : sorted_entries(document, item)) {
-            const std::string_view key = document.text(entry->key);
-            if (key == "devices") {
-                continue;
+Digester::Digester(const conf::Document& document) : document_(&document) {}
+
+// NOLINTNEXTLINE(misc-no-recursion): bounded by the expanded file's nesting depth of 32 (CS 13.3)
+void Digester::value(Hasher& hasher, NodeId node,
+                     std::span<const std::string_view> skip) {
+    switch (document_->kind(node)) {
+        case NodeKind::SCALAR:
+            hasher.bytes('S', document_->text(node));
+            return;
+        case NodeKind::SEQUENCE: {
+            const std::span<const NodeId> items = document_->items(node);
+            hasher.bytes('L', {});
+            hasher.number(items.size());
+            for (const NodeId item : items) {
+                value(hasher, item, skip);
             }
-            if (key == "channel") {
-                hash_row(live, document, entry->value, CHANNEL_ROWS,
-                         KeyClass::LIVE);
-                hash_row(reset, document, entry->value, CHANNEL_ROWS,
-                         KeyClass::RESET);
-                continue;
+            return;
+        }
+        case NodeKind::MAP: {
+            // Each entry a part, added: the order of the keys does not count.
+            RowDigest total{};
+            std::size_t count = 0;
+            for (const conf::Entry& each : document_->entries(node)) {
+                const std::string_view key = document_->text(each.key);
+                if (std::find(skip.begin(), skip.end(), key) != skip.end()) {
+                    continue;
+                }
+                Hasher part;
+                part.bytes('K', key);
+                value(part, each.value, skip);
+                add_into(total, part.finish());
+                ++count;
             }
-            // `protocol` and `file`: the channel file it came from.
-            hash_entry(reset, document, *entry);
+            hasher.bytes('M', {});
+            hasher.sum(count, total);
+            return;
         }
     }
+}
+
+RowDigest Digester::entry(const conf::Entry& entry) {
+    Hasher part;
+    const std::string_view key = document_->text(entry.key);
+    part.bytes('K', key);
+    // A bit's keys the driver never reads are left out.
+    value(part, entry.value,
+          key == "bits" ? std::span<const std::string_view>(BIT_IGNORED)
+                        : std::span<const std::string_view>{});
+    return part.finish();
+}
+
+void Digester::row(Hasher& hasher, NodeId map, std::span<const KeyEntry> sorted,
+                   KeyClass wanted) {
+    RowDigest total{};
+    std::size_t count = 0;
+    if (document_->kind(map) == NodeKind::MAP) {
+        for (const conf::Entry& each : document_->entries(map)) {
+            if (row_in(sorted, document_->text(each.key)) == wanted) {
+                add_into(total, entry(each));
+                ++count;
+            }
+        }
+    }
+    hasher.sum(count, total);
+}
+
+RowDigests Digester::channel(NodeId item) {
+    Hasher live;
+    Hasher reset;
+    RowDigest file{};
+    std::size_t count = 0;
+    if (document_->kind(item) == NodeKind::MAP) {
+        const std::optional<NodeId> keys = document_->find(item, "channel");
+        row(live, keys.value_or(item), CHANNEL_BY_KEY, KeyClass::LIVE);
+        row(reset, keys.value_or(item), CHANNEL_BY_KEY, KeyClass::RESET);
+        for (const conf::Entry& each : document_->entries(item)) {
+            const std::string_view key = document_->text(each.key);
+            if (key != "channel" && key != "devices") {
+                add_into(file, entry(each));  // `protocol`, `file`
+                ++count;
+            }
+        }
+    }
+    reset.sum(count, file);
     return RowDigests{.live = live.finish(), .reset = reset.finish()};
 }
 
-RowDigests device_digests(const Document& document, NodeId device) {
+RowDigests Digester::device(NodeId device) {
     Hasher live;
     Hasher reset;
-    hash_row(live, document, device, DEVICE_ROWS, KeyClass::LIVE);
-    hash_row(reset, document, device, DEVICE_ROWS, KeyClass::RESET);
+    row(live, device, DEVICE_BY_KEY, KeyClass::LIVE);
+    row(reset, device, DEVICE_BY_KEY, KeyClass::RESET);
+    // Per point and row, one part framed by the point's name, its entries
+    // added; the points' parts added: neither the order of the points nor
+    // of their keys counts. One walk per point.
     RowDigest live_points{};
     RowDigest reset_points{};
     std::size_t points = 0;
-    if (document.kind(device) == NodeKind::MAP) {
-        if (const std::optional<NodeId> list = document.find(device, "points");
-            list && document.kind(*list) == NodeKind::SEQUENCE) {
-            for (const NodeId point : document.items(*list)) {
-                xor_into(live_points,
-                         point_part(document, point, KeyClass::LIVE));
-                xor_into(reset_points,
-                         point_part(document, point, KeyClass::RESET));
-                ++points;
+    const std::optional<NodeId> list = document_->kind(device) == NodeKind::MAP
+                                           ? document_->find(device, "points")
+                                           : std::nullopt;
+    if (list && document_->kind(*list) == NodeKind::SEQUENCE) {
+        for (const NodeId point : document_->items(*list)) {
+            RowDigest live_keys{};
+            RowDigest reset_keys{};
+            std::size_t live_count = 0;
+            std::size_t reset_count = 0;
+            if (document_->kind(point) == NodeKind::MAP) {
+                for (const conf::Entry& each : document_->entries(point)) {
+                    const KeyClass row_of_key =
+                        row_in(POINT_BY_KEY, document_->text(each.key));
+                    if (row_of_key == KeyClass::LIVE) {
+                        add_into(live_keys, entry(each));
+                        ++live_count;
+                    } else if (row_of_key == KeyClass::RESET) {
+                        add_into(reset_keys, entry(each));
+                        ++reset_count;
+                    }
+                }
             }
+            const std::string_view name = name_of(point);
+            add_into(live_points, point_part(name, live_count, live_keys));
+            add_into(reset_points, point_part(name, reset_count, reset_keys));
+            ++points;
         }
     }
-    live.number(points);
-    live.digest(live_points);
-    reset.number(points);
-    reset.digest(reset_points);
+    live.sum(points, live_points);
+    reset.sum(points, reset_points);
     return RowDigests{.live = live.finish(), .reset = reset.finish()};
 }
 
-RowDigest output_digest(const Document& document, NodeId output,
-                        std::optional<NodeId> point, NodeId device, NodeId root,
-                        const conf::FailSafeActions* fail_safe) {
+RowDigest Digester::point_part(std::string_view name, std::size_t count,
+                               const RowDigest& keys) {
+    Hasher part;
+    part.bytes('P', name);
+    part.sum(count, keys);
+    return part.finish();
+}
+
+RowDigest Digester::enums(NodeId map) {
     Hasher hasher;
-    hash_row(hasher, document, output, OUTPUT_ROWS, KeyClass::RESET);
+    const std::optional<NodeId> table = document_->kind(map) == NodeKind::MAP
+                                            ? document_->find(map, "enums")
+                                            : std::nullopt;
+    if (table) {
+        hasher.bytes('C', "enums");
+        value(hasher, *table, {});
+    } else {
+        hasher.bytes('N', "enums");
+    }
+    return hasher.finish();
+}
+
+RowDigest Digester::output(NodeId output, std::optional<NodeId> point,
+                           const RowDigest& device_enums,
+                           const RowDigest& file_enums,
+                           const conf::FailSafeActions* fail_safe) {
+    Hasher hasher;
+    row(hasher, output, OUTPUT_BY_KEY, KeyClass::RESET);
     if (fail_safe != nullptr) {
         hasher.bytes('F', fail_safe->on_shutdown);
         hasher.bytes('F', fail_safe->on_control_loss);
@@ -393,40 +417,50 @@ RowDigest output_digest(const Document& document, NodeId output,
     }
     // The target's keys: a change of its scaling changes what raw value a
     // command writes (the lead's B2), so every key but the ignored ones.
-    if (point && document.kind(*point) == NodeKind::MAP) {
-        for (const conf::Entry* entry : sorted_entries(document, *point)) {
-            if (row_of(POINT_ROWS, document.text(entry->key)) !=
+    RowDigest target{};
+    std::size_t count = 0;
+    if (point && document_->kind(*point) == NodeKind::MAP) {
+        for (const conf::Entry& each : document_->entries(*point)) {
+            if (row_in(POINT_BY_KEY, document_->text(each.key)) !=
                 KeyClass::IGNORED) {
-                hash_entry(hasher, document, *entry);
+                add_into(target, entry(each));
+                ++count;
             }
         }
+        hasher.bytes('T', {});
     } else {
         hasher.bytes('N', "point");
     }
-    hash_optional_child(hasher, document, device, "enums");
-    hash_optional_child(hasher, document, root, "enums");
+    hasher.sum(count, target);
+    // The enumerations it may read, each hashed once (the committee's B1).
+    hasher.digest(device_enums);
+    hasher.digest(file_enums);
     return hasher.finish();
 }
 
-RowDigest authority_digest(const Document& document, NodeId output,
-                           const conf::OutputAuthority* entry) {
+RowDigest Digester::authority(NodeId output,
+                              const conf::OutputAuthority* entry_of) {
     Hasher hasher;
-    hash_row(hasher, document, output, OUTPUT_ROWS, KeyClass::AUTHORITY);
-    if (entry != nullptr) {
-        hasher.bytes('A', entry->area);
-        hasher.bytes('A', entry->local_blocks_auto);
-        hasher.bytes('A', entry->panel_input);
-        hasher.bytes('A', entry->panel_active);
+    row(hasher, output, OUTPUT_BY_KEY, KeyClass::AUTHORITY);
+    if (entry_of != nullptr) {
+        hasher.bytes('A', entry_of->area);
+        hasher.bytes('A', entry_of->local_blocks_auto);
+        hasher.bytes('A', entry_of->panel_input);
+        hasher.bytes('A', entry_of->panel_active);
     } else {
         hasher.bytes('N', "authority");
     }
     return hasher.finish();
 }
 
-RowDigest file_live_digest(const Document& document, NodeId root) {
-    Hasher hasher;
-    hash_optional_child(hasher, document, root, "enums");
-    return hasher.finish();
+std::string_view Digester::name_of(NodeId map) const {
+    if (document_->kind(map) != NodeKind::MAP) {
+        return {};
+    }
+    const std::optional<NodeId> name = document_->find(map, "name");
+    return name && document_->kind(*name) == NodeKind::SCALAR
+               ? document_->text(*name)
+               : std::string_view{};
 }
 
 }  // namespace scada::driver::detail

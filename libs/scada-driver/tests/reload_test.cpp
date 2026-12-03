@@ -7,11 +7,15 @@
 #include "../src/reload_digest.h"
 #include "compile_fixture.h"
 #include "scada/common/result.h"
+#include "scada/common/status.h"
 #include "scada/conf/diagnostic.h"
+#include "scada/conf/expanded_config.h"
 #include "scada/conf/node.h"
 #include "scada/conf/schema.h"
 #include "scada/conf/yaml.h"
+#include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
+#include "test_protocol.h"
 
 #include <gtest/gtest.h>
 
@@ -450,6 +454,284 @@ TEST(ReloadPlan, AStructuralChangeIsRefused) {
     }
     // And the other way round: an object removed from the new one.
     EXPECT_TRUE(plan_of(with({cases[0]}), BASE).refusal.has_value());
+}
+
+// The committee on PR 266 (C++): `access` changes what is polled, so it is
+// the device's reset row even on a point no output targets.
+TEST(ReloadPlan, AnAccessChangeResetsTheDevice) {
+    const std::string aux_rw =
+        "type: int16 } }\n          - { name: aux, access: rw, storage: "
+        "volatile, address: { table: holding, register: 3, type: int16 } }\n"
+        "  - protocol";
+    const std::string aux_wo =
+        "type: int16 } }\n          - { name: aux, access: wo, storage: "
+        "volatile, address: { table: holding, register: 3, type: int16 } }\n"
+        "  - protocol";
+    const std::string level_end = "type: int16 } }\n  - protocol";
+    const ReloadPlan plan =
+        plan_of(with({{level_end, aux_rw}}), with({{level_end, aux_wo}}));
+    ASSERT_FALSE(plan.refusal.has_value()) << plan.refusal.value_or("");
+    EXPECT_TRUE(device(plan, 0, 1).reset);
+    EXPECT_TRUE(nothing_but(plan, 0, 1));
+}
+
+// The configuration of `yaml` compiled with its authority, fail-safe and
+// sources tables changed by `edit` first.
+template <class Edit>
+CompiledConfig compiled_with(std::string_view yaml, const Edit& edit) {
+    std::optional<conf::ExpandedConfig> file = test::expanded_of(yaml);
+    CompiledConfig out;
+    if (!file) {
+        return out;
+    }
+    edit(*file);
+    conf::Diagnostics errors;
+    const Status status = compile_config(CompileSource{.file = &*file},
+                                         test::TestProtocol(), out, errors);
+    EXPECT_TRUE(status.ok()) << joined(test::lines_of(errors));
+    return out;
+}
+
+ReloadPlan plan_between(const CompiledConfig& before,
+                        const CompiledConfig& after) {
+    Result<ReloadPlan> plan = reload_plan(before, after);
+    EXPECT_TRUE(plan.ok());
+    return plan.ok() ? std::move(plan).value() : ReloadPlan{};
+}
+
+// R-23's guard (the committee's SCADA S1): the authority table alone
+// changes, `local_blocks_auto` included; that output's authority row only.
+TEST(ReloadPlan, AnAuthorityTableChangeAloneIsTheAuthorityRow) {
+    const CompiledConfig before = compiled(BASE);
+    const CompiledConfig after =
+        compiled_with(BASE, [](conf::ExpandedConfig& file) {
+            file.authority.at(2).local_blocks_auto = "true";
+            file.authority.at(2).panel_input = "d1.run";
+            file.authority.at(2).panel_active = "true";
+        });
+    const ReloadPlan plan = plan_between(before, after);
+    ASSERT_FALSE(plan.refusal.has_value()) << plan.refusal.value_or("");
+    const OutputPlan& flow = output(plan, after, "flow_sp");
+    EXPECT_TRUE(flow.authority);
+    EXPECT_FALSE(flow.ends);
+    EXPECT_FALSE(output(plan, after, "run_cmd").authority);
+    EXPECT_FALSE(output(plan, after, "speed_sp").authority);
+}
+
+// The fail-safe table alone changes, `on_shutdown` included (the
+// committee's SCADA S3): that output's own row.
+TEST(ReloadPlan, AFailSafeEntryChangeAloneEndsThatOutput) {
+    // run_cmd with a safe state, so that `safe` can be its shutdown action.
+    const std::string text =
+        with({{"name: run_cmd, area: a, safe_state: hold,",
+               "name: run_cmd, area: a, safe_state: off,"}});
+    const CompiledConfig before = compiled(text);
+    const CompiledConfig after =
+        compiled_with(text, [](conf::ExpandedConfig& file) {
+            file.fail_safe.at(0).on_shutdown = "safe";
+        });
+    const ReloadPlan plan = plan_between(before, after);
+    ASSERT_FALSE(plan.refusal.has_value()) << plan.refusal.value_or("");
+    EXPECT_TRUE(output(plan, after, "run_cmd").ends);
+    EXPECT_FALSE(output(plan, after, "speed_sp").ends);
+    EXPECT_FALSE(output(plan, after, "flow_sp").ends);
+}
+
+// Other command sources are refused; another `generation_change_limit` is
+// the plan's live flag.
+TEST(ReloadPlan, SourcesAreStructuralAndTheChangeLimitIsLive) {
+    const CompiledConfig before = compiled(BASE);
+    // The compile takes the sources from its settings (D-151).
+    CompiledConfig other_sources = compiled(BASE);
+    other_sources.sources = {"cmd"};
+    EXPECT_TRUE(plan_between(before, other_sources).refusal.has_value());
+    CompiledConfig limit = compiled(BASE);
+    limit.generation_change_limit_ns = 2 * before.generation_change_limit_ns;
+    const ReloadPlan plan = plan_between(before, limit);
+    EXPECT_FALSE(plan.refusal.has_value());
+    EXPECT_TRUE(plan.live);
+    EXPECT_FALSE(unchanged(plan));
+}
+
+// A map's keys are part of its digest, not only its values.
+TEST(ReloadPlan, AMapsKeysAreHashed) {
+    const ReloadPlan plan =
+        plan_of(with({{"channel: { name: c2, type: tcp }",
+                       "channel: { name: c2, type: tcp, x: { a: 1 } }"}}),
+                with({{"channel: { name: c2, type: tcp }",
+                       "channel: { name: c2, type: tcp, x: { b: 1 } }"}}));
+    EXPECT_TRUE(channel(plan, 1).reconnect);
+}
+
+// Bit names are tags: another name is structural; the same bits in
+// another order are no refusal, but reset their device, whose point state
+// keeps its bits by position.
+TEST(ReloadPlan, BitNamesAreStructural) {
+    const std::string level_end = "type: int16 } }\n  - protocol";
+    const auto with_bits = [&level_end](const std::string& bits) {
+        return with({{level_end,
+                      "type: int16 } }\n          - { name: word, address: "
+                      "{ table: holding, register: 8, type: uint16 }, bits: " +
+                          bits + " }\n  - protocol"}});
+    };
+    EXPECT_TRUE(
+        plan_of(with_bits("{ 0: b0, 1: b1 }"), with_bits("{ 0: b0, 1: c1 }"))
+            .refusal.has_value());
+    const ReloadPlan reordered =
+        plan_of(with_bits("{ 0: b0, 1: b1 }"), with_bits("{ 1: b1, 0: b0 }"));
+    EXPECT_FALSE(reordered.refusal.has_value());
+    EXPECT_TRUE(device(reordered, 0, 1).reset);
+}
+
+// An output moved onto a device that is reset ends, whatever its own row.
+TEST(ReloadPlan, AnOutputMovedOntoAResetDeviceEnds) {
+    // flow_sp's target moves from d3.flow to d2's new rw point, and d2 is
+    // reset by an address change of `level`.
+    const std::string level_end = "type: int16 } }\n  - protocol";
+    const std::string aux =
+        "type: int16 } }\n          - { name: aux, access: rw, storage: "
+        "volatile, address: { table: holding, register: 3, type: int16 } }\n"
+        "  - protocol";
+    const std::string before_text = with({{level_end, aux}});
+    std::string after_text = before_text;
+    after_text.replace(after_text.find("target: d3.flow"),
+                       std::string("target: d3.flow").size(), "target: d2.aux");
+    after_text.replace(
+        after_text.find(
+            "{ name: level, address: { table: holding, register: 1"),
+        std::string("{ name: level, address: { table: holding, register: 1")
+            .size(),
+        "{ name: level, address: { table: holding, register: 2");
+    const CompiledConfig after = compiled(after_text);
+    const ReloadPlan plan = plan_of(before_text, after_text);
+    ASSERT_FALSE(plan.refusal.has_value()) << plan.refusal.value_or("");
+    EXPECT_TRUE(device(plan, 0, 1).reset);
+    const OutputPlan& flow = output(plan, after, "flow_sp");
+    EXPECT_TRUE(flow.ends);
+    EXPECT_EQ(flow.old_place.channel, 1U);
+    EXPECT_EQ(flow.new_place.channel, 0U);
+}
+
+// Two outputs of one name are refused, in either configuration, never
+// one of them dropped (the committee's item 7; the compile refuses them
+// first: a second line).
+TEST(ReloadPlan, TwoOutputsOfOneNameAreRefused) {
+    const CompiledConfig base = compiled(BASE);
+    CompiledConfig twice = compiled(BASE);
+    twice.channels.at(0).devices.at(0).outputs.at(1).name = "run_cmd";
+    EXPECT_TRUE(plan_between(base, twice).refusal.has_value());
+    EXPECT_TRUE(plan_between(twice, base).refusal.has_value());
+}
+
+// Every key of each row list in its row, one by one (the committee's SCADA
+// S2): a key moved to another row fails here, `invert` filed as ignored
+// included.
+TEST(ReloadPlan, EachKeyIsInItsRow) {
+    using detail::KeyClass;
+    using Row = std::pair<std::string_view, KeyClass>;
+    const std::vector<Row> channel_rows{
+        {"name", KeyClass::NAME},
+        {"enabled", KeyClass::IGNORED},
+        {"poll_groups", KeyClass::LIVE},
+        {"min_request_interval", KeyClass::LIVE},
+        {"min_write_interval", KeyClass::LIVE},
+        {"reconnect", KeyClass::LIVE},
+        {"lost_after_timeouts", KeyClass::LIVE},
+        {"connect_timeout", KeyClass::LIVE},
+        {"max_pending_writes", KeyClass::RESET},
+        {"role", KeyClass::RESET},
+        {"process_group", KeyClass::RESET},
+        {"change_ring_capacity", KeyClass::RESET},
+        {"a_protocol_key", KeyClass::RESET}};
+    const std::vector<Row> device_rows{
+        {"name", KeyClass::NAME},
+        {"enabled", KeyClass::IGNORED},
+        {"points", KeyClass::CHILDREN},
+        {"timeout", KeyClass::LIVE},
+        {"write_timeout", KeyClass::LIVE},
+        {"write_timeout_per_value", KeyClass::LIVE},
+        {"retries", KeyClass::LIVE},
+        {"busy_retries", KeyClass::LIVE},
+        {"demote_after", KeyClass::LIVE},
+        {"backoff", KeyClass::LIVE},
+        {"backoff_max", KeyClass::LIVE},
+        {"startup_grace", KeyClass::LIVE},
+        {"min_request_interval", KeyClass::LIVE},
+        {"min_write_interval", KeyClass::LIVE},
+        {"keepalive", KeyClass::LIVE},
+        {"max_values_per_request", KeyClass::LIVE},
+        {"read", KeyClass::LIVE},
+        {"idle_timeout", KeyClass::LIVE},
+        {"enums", KeyClass::LIVE},
+        {"device_time", KeyClass::RESET},
+        {"time_sync", KeyClass::RESET},
+        {"acquisition", KeyClass::RESET},
+        {"on_mismatch", KeyClass::RESET},
+        {"identify", KeyClass::RESET},
+        {"health", KeyClass::RESET},
+        {"restart_indication", KeyClass::RESET},
+        {"bit_order", KeyClass::RESET},
+        {"functions", KeyClass::RESET},
+        {"address_base", KeyClass::RESET},
+        {"template", KeyClass::RESET},
+        {"params", KeyClass::RESET},
+        {"defaults", KeyClass::RESET},
+        {"overrides", KeyClass::RESET},
+        {"disable", KeyClass::RESET},
+        {"only", KeyClass::RESET},
+        {"unit_id", KeyClass::RESET}};
+    const std::vector<Row> point_rows{{"name", KeyClass::NAME},
+                                      {"scale", KeyClass::LIVE},
+                                      {"range", KeyClass::LIVE},
+                                      {"raw_range", KeyClass::LIVE},
+                                      {"invert", KeyClass::LIVE},
+                                      {"on_invalid", KeyClass::LIVE},
+                                      {"invalid_values", KeyClass::LIVE},
+                                      {"counter", KeyClass::LIVE},
+                                      {"quality_from", KeyClass::LIVE},
+                                      {"max_age", KeyClass::LIVE},
+                                      {"poll_group", KeyClass::LIVE},
+                                      {"enum", KeyClass::LIVE},
+                                      {"states", KeyClass::LIVE},
+                                      {"address", KeyClass::RESET},
+                                      {"value_type", KeyClass::RESET},
+                                      {"storage", KeyClass::RESET},
+                                      {"kind", KeyClass::RESET},
+                                      {"tag", KeyClass::RESET},
+                                      {"bits", KeyClass::RESET},
+                                      {"exponent_from", KeyClass::RESET},
+                                      {"source_time_from", KeyClass::RESET},
+                                      {"device_time", KeyClass::RESET},
+                                      {"replace", KeyClass::RESET},
+                                      {"access", KeyClass::RESET},
+                                      {"write_limits", KeyClass::WRITE},
+                                      {"dangerous", KeyClass::WRITE},
+                                      {"alarms", KeyClass::IGNORED},
+                                      {"logging", KeyClass::IGNORED},
+                                      {"description", KeyClass::IGNORED},
+                                      {"label", KeyClass::IGNORED},
+                                      {"unit", KeyClass::IGNORED},
+                                      {"retain", KeyClass::IGNORED},
+                                      {"retain_max_age", KeyClass::IGNORED},
+                                      {"update_period", KeyClass::IGNORED},
+                                      {"when", KeyClass::IGNORED}};
+    const auto check = [](const std::vector<Row>& expected,
+                          std::span<const detail::KeyEntry> rows,
+                          std::string_view what) {
+        for (const auto& [key, row] : expected) {
+            EXPECT_EQ(detail::row_of(rows, key), row) << what << ": " << key;
+        }
+        // And nothing listed that the table here does not name.
+        for (const detail::KeyEntry& entry : rows) {
+            EXPECT_TRUE(std::any_of(
+                expected.begin(), expected.end(),
+                [&entry](const Row& each) { return each.first == entry.key; }))
+                << what << ": " << entry.key << " is not in the test's table";
+        }
+    };
+    check(channel_rows, detail::channel_key_rows(), "channel");
+    check(device_rows, detail::device_key_rows(), "device");
+    check(point_rows, detail::point_key_rows(), "point");
 }
 
 // Every framework key of libscada-conf's schemas has a row, so that a key

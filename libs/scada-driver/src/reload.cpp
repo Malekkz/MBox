@@ -85,15 +85,31 @@ std::optional<std::string> tags_differ(const CompiledPoint& old,
         old.rules.has_tag != now.rules.has_tag) {
         return "the tag of point " + now.name + " changes";
     }
+    // The bits' tags by name, in any order.
     if (old.rules.bits.size() != now.rules.bits.size()) {
         return "the bits of point " + now.name + " change";
     }
-    for (std::size_t index = 0; index < now.rules.bits.size(); ++index) {
-        if (old.rules.bits[index].name != now.rules.bits[index].name) {
+    for (const BitRule& bit : now.rules.bits) {
+        if (std::none_of(old.rules.bits.begin(), old.rules.bits.end(),
+                         [&bit](const BitRule& each) {
+                             return each.name == bit.name;
+                         })) {
             return "the bits of point " + now.name + " change";
         }
     }
     return std::nullopt;
+}
+
+// The same bits in another order: the point's state keeps its bits by
+// position, so its device starts again (D-214).
+bool bits_reordered(const CompiledPoint& old,
+                    const CompiledPoint& now) noexcept {
+    for (std::size_t index = 0; index < now.rules.bits.size(); ++index) {
+        if (old.rules.bits[index].name != now.rules.bits[index].name) {
+            return true;
+        }
+    }
+    return false;
 }
 
 class Planner {
@@ -179,11 +195,14 @@ private:
             return std::nullopt;
         }
         for (std::size_t index = 0; index < now.points.size(); ++index) {
-            if (std::optional<std::string> differ = tags_differ(
-                    old.points[(*points)[index]], now.points[index])) {
+            const CompiledPoint& before = old.points[(*points)[index]];
+            if (std::optional<std::string> differ =
+                    tags_differ(before, now.points[index])) {
                 refusal_ = std::move(*differ);
                 return std::nullopt;
             }
+            plan.reset =
+                plan.reset || bits_reordered(before, now.points[index]);
         }
         plan.point_from = std::move(*points);
         return plan;
@@ -217,15 +236,29 @@ private:
             const CompiledOutput* output;
         };
         std::unordered_map<std::string_view, Old> old_outputs;
-        for_each_output(*old_, [&old_outputs](const OutputAt& place,
-                                              const CompiledOutput& output) {
-            old_outputs.emplace(output.name, Old{place, &output});
-        });
-        std::size_t matched = 0;
         bool good = true;
+        // Two outputs of one name are refused, never one of them dropped
+        // (the compile refuses them already: a second line).
+        for_each_output(*old_, [&](const OutputAt& place,
+                                   const CompiledOutput& output) {
+            if (!old_outputs.emplace(output.name, Old{place, &output}).second) {
+                good = false;
+            }
+        });
+        if (!good) {
+            refusal_ = "two outputs share a name";
+            return false;
+        }
+        std::unordered_map<std::string_view, bool> seen;
+        std::size_t matched = 0;
         for_each_output(
             *now_, [&](const OutputAt& place, const CompiledOutput& output) {
                 if (!good) {
+                    return;
+                }
+                if (!seen.emplace(output.name, true).second) {
+                    refusal_ = "two outputs share a name";
+                    good = false;
                     return;
                 }
                 const auto found = old_outputs.find(output.name);

@@ -13,6 +13,7 @@
 #include "scada/conf/node.h"
 #include "scada/driver/compiled.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -48,35 +49,57 @@ struct KeyEntry {
 [[nodiscard]] KeyClass row_of(std::span<const KeyEntry> rows,
                               std::string_view key) noexcept;
 
-// The digests of the channel item `item` of `channels` (its `channel` map
-// and the item's own keys but `devices`).
-[[nodiscard]] RowDigests channel_digests(const conf::Document& document,
-                                         conf::NodeId item);
+class Hasher;
 
-// The digests of the device `device`, its points' keys included, each
-// point's by its name so that the order of the points does not count.
-[[nodiscard]] RowDigests device_digests(const conf::Document& document,
-                                        conf::NodeId device);
+// The digests of one compile, over one Document. Maps are hashed entry by
+// entry, the entries' digests added modulo 2^128, so that the order the
+// file wrote them in does not count; a device's points likewise. The keyed
+// hash (siphash.h) keeps a crafted file from aiming at a collision, and
+// nothing here allocates (the memory gate of PR 266).
+class Digester {
+public:
+    explicit Digester(const conf::Document& document);
 
-// The digest of the output item `output`: its keys but `name` and `area`,
-// its fail-safe entry, every key but the ignored ones of its target point
-// `point` (none when the target is not a point of the file), and the
-// enumerations of its device `device` and of the file (`root`).
-[[nodiscard]] RowDigest output_digest(const conf::Document& document,
-                                      conf::NodeId output,
-                                      std::optional<conf::NodeId> point,
-                                      conf::NodeId device, conf::NodeId root,
-                                      const conf::FailSafeActions* fail_safe);
+    // The channel item `item` of `channels`: its `channel` map's rows, and
+    // the item's own keys but `devices` in its reset row.
+    [[nodiscard]] RowDigests channel(conf::NodeId item);
 
-// The digest of the output's area authority: its `area` and its entry of
-// the authority table.
-[[nodiscard]] RowDigest authority_digest(const conf::Document& document,
-                                         conf::NodeId output,
-                                         const conf::OutputAuthority* entry);
+    // The device `device`, its points' keys included; one walk per point.
+    [[nodiscard]] RowDigests device(conf::NodeId device);
 
-// The digest of the file's own enumerations (`enums` of the root).
-[[nodiscard]] RowDigest file_live_digest(const conf::Document& document,
-                                         conf::NodeId root);
+    // The `enums` of the map `map` (a device, or the file's root).
+    [[nodiscard]] RowDigest enums(conf::NodeId map);
+
+    // The output item `output`: its keys but `name` and `area`, its
+    // fail-safe entry, every key but the ignored ones of its target point
+    // `point` (none when the target is not a point of the file), and the
+    // digests of the enumerations of its device and of the file.
+    [[nodiscard]] RowDigest output(conf::NodeId output,
+                                   std::optional<conf::NodeId> point,
+                                   const RowDigest& device_enums,
+                                   const RowDigest& file_enums,
+                                   const conf::FailSafeActions* fail_safe);
+
+    // The output's area authority: its `area` and its authority entry.
+    [[nodiscard]] RowDigest authority(conf::NodeId output,
+                                      const conf::OutputAuthority* entry_of);
+
+private:
+    void value(Hasher& hasher, conf::NodeId node,
+               std::span<const std::string_view> skip);
+    // One entry's digest: its key and value.
+    [[nodiscard]] RowDigest entry(const conf::Entry& entry);
+    // The sum of the entries of `map` whose row in `sorted` (in byte order
+    // of key) is `wanted`.
+    void row(Hasher& hasher, conf::NodeId map, std::span<const KeyEntry> sorted,
+             KeyClass wanted);
+    [[nodiscard]] static RowDigest point_part(std::string_view name,
+                                              std::size_t count,
+                                              const RowDigest& keys);
+    [[nodiscard]] std::string_view name_of(conf::NodeId map) const;
+
+    const conf::Document* document_;
+};
 
 }  // namespace scada::driver::detail
 

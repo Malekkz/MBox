@@ -15,6 +15,7 @@ scada_add_library(scada-driver
     src/compile_outputs.cpp
     src/reload.cpp
     src/reload_digest.cpp
+    src/siphash.cpp
     src/compile_rules.cpp
     src/diagnostics.cpp
     src/driver.cpp
