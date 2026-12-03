@@ -27,8 +27,11 @@ inline constexpr Status BAD_RECORD{
     StatusCode::INVALID_ARGUMENT,
     "a store record is outside its format and is not written"};
 
-// The format version of every file this library writes.
+// The format version of every file this library writes, unless the record
+// uses what version 1 lacks (configuration schemas 0.16, 13.2: a switch back
+// at boot), when it is FORMAT_VERSION_2. Each record kind keeps its own.
 inline constexpr std::string_view FORMAT_VERSION = "1";
+inline constexpr std::string_view FORMAT_VERSION_2 = "2";
 
 // Reads one object whose keys come in the order the writer wrote them. Any
 // token other than the one asked for, and every limit of the reader, is
@@ -61,18 +64,23 @@ public:
     [[nodiscard]] Result<std::optional<std::string>> next_string();
 
     // `format` must be `kind` (CORRUPT otherwise) and `format_version` must
-    // be FORMAT_VERSION (OTHER_VERSION otherwise).
-    [[nodiscard]] Status header(std::string_view kind);
+    // be FORMAT_VERSION, or FORMAT_VERSION_2 when `version_2` allows it
+    // (OTHER_VERSION otherwise).
+    [[nodiscard]] Status header(std::string_view kind, bool version_2 = false);
+    // After `header`: whether the file is of FORMAT_VERSION_2.
+    [[nodiscard]] bool version_2() const noexcept { return version_2_; }
 
 private:
     Result<json::Token> next();
 
     json::Reader reader_;
     Status failed_;
+    bool version_2_ = false;
 };
 
-// The header every file starts with.
-void write_header(json::Writer& writer, std::string_view kind);
+// The header every file starts with, in FORMAT_VERSION unless `version_2`.
+void write_header(json::Writer& writer, std::string_view kind,
+                  bool version_2 = false);
 
 // A string field, and one that is `null` when absent.
 void write_field(json::Writer& writer, std::string_view name,
