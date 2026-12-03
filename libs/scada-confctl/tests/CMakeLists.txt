@@ -12,7 +12,8 @@ target_include_directories(scada-confctl-unit-test
   PRIVATE "${PROJECT_SOURCE_DIR}/libs/scada-confcommit/tests")
 # The units of the boot oneshots, held to `boot_times()` (D-219).
 target_compile_definitions(scada-confctl-unit-test PRIVATE
-  "SCADA_CONFCTL_UNIT_DIR=\"${PROJECT_SOURCE_DIR}/deploy/systemd\"")
+  "SCADA_CONFCTL_UNIT_DIR=\"${PROJECT_SOURCE_DIR}/deploy/systemd\""
+  "SCADA_CONFCTL_SYSUSERS_FILE=\"${PROJECT_SOURCE_DIR}/deploy/sysusers.d/scada-processes.conf\"")
 
 # `config validate` with real children: scada-conf's validation child and
 # the test checker as each driver (13.1). Not in a sanitizer build, where
@@ -33,7 +34,8 @@ if(SCADA_SANITIZER STREQUAL "")
     "${PROJECT_SOURCE_DIR}/libs/scada-conf/src")
   # The first-start tree the package installs (13.5, D-219).
   target_compile_definitions(scada-confctl-validate-test PRIVATE
-    "SCADA_CONFCTL_INITIAL_TREE_SOURCE=\"${PROJECT_SOURCE_DIR}/deploy/initial-tree\"")
+    "SCADA_CONFCTL_INITIAL_TREE_SOURCE=\"${PROJECT_SOURCE_DIR}/deploy/initial-tree\""
+    "SCADA_CONFCTL_SYSUSERS_FILE=\"${PROJECT_SOURCE_DIR}/deploy/sysusers.d/scada-processes.conf\"")
   add_dependencies(scada-confctl-validate-test scada-conf
     scada-conf-test-checker)
   set_tests_properties(scada-confctl-validate-test

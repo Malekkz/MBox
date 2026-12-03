@@ -6,9 +6,9 @@
 Description=@SCADA_SERVICE_DESCRIPTION@
 # The configuration store is recovered, and at a unit's first start its
 # first version committed, before any service starts (configuration schemas
-# 13). Wants=, not Requires=: a recovery that fails is logged, and the
-# service waits for an active version itself.
-Wants=scada-conf-recover.service
+# 13). After= only: the target pulls the recovery in once per boot, so that
+# a service's restart never starts a failed recovery again, and a service
+# waits for an active version itself (13.5).
 After=scada-conf-recover.service
 
 [Service]

@@ -40,6 +40,18 @@ set(SCADA_SERVICE_UNIT_TEMPLATE
   "${CMAKE_CURRENT_LIST_DIR}/../deploy/systemd/scada-service.service.in")
 set(SCADA_SERVICE_SYSUSERS_TEMPLATE
   "${CMAKE_CURRENT_LIST_DIR}/../deploy/sysusers.d/scada-service.conf.in")
+# The users of every process of configuration schemas 12.2, installed by
+# deploy/ in one file whatever services this tree builds (#102). A service
+# whose user is there gets no sysusers file of its own.
+set(SCADA_PROCESS_USERS_FILE
+  "${CMAKE_CURRENT_LIST_DIR}/../deploy/sysusers.d/scada-processes.conf")
+file(STRINGS "${SCADA_PROCESS_USERS_FILE}" _scada_process_user_lines
+  REGEX "^u ")
+set(SCADA_PROCESS_USERS "")
+foreach(_line IN LISTS _scada_process_user_lines)
+  string(REGEX REPLACE "^u ([^ ]+) .*$" "\\1" _user "${_line}")
+  list(APPEND SCADA_PROCESS_USERS "${_user}")
+endforeach()
 
 # scada_install_service(<name> DESCRIPTION <text> WATCHDOG_SEC <seconds>
 #                       [ARGUMENTS <arguments...>])
@@ -78,9 +90,11 @@ function(scada_install_service name)
   configure_file("${SCADA_SERVICE_UNIT_TEMPLATE}" "${unit}" @ONLY)
   install(FILES "${unit}" DESTINATION "${SCADA_INSTALL_SYSTEMD_UNITDIR}")
 
-  set(sysusers "${CMAKE_CURRENT_BINARY_DIR}/sysusers.d/${name}.conf")
-  configure_file("${SCADA_SERVICE_SYSUSERS_TEMPLATE}" "${sysusers}" @ONLY)
-  install(FILES "${sysusers}" DESTINATION "${SCADA_INSTALL_SYSUSERSDIR}")
+  if(NOT name IN_LIST SCADA_PROCESS_USERS)
+    set(sysusers "${CMAKE_CURRENT_BINARY_DIR}/sysusers.d/${name}.conf")
+    configure_file("${SCADA_SERVICE_SYSUSERS_TEMPLATE}" "${sysusers}" @ONLY)
+    install(FILES "${sysusers}" DESTINATION "${SCADA_INSTALL_SYSUSERSDIR}")
+  endif()
 
   # Lets the install test verify every unit without a list kept by hand.
   set_property(GLOBAL APPEND PROPERTY SCADA_SERVICE_UNITS "${name}.service")

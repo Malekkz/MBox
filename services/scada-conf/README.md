@@ -74,22 +74,30 @@ For example: `journalctl MESSAGE_ID=5a5208374bdf4d59914ce9f859a25ef5`.
 
 Not by hand. Its units run the oneshots at boot (D-219):
 
-- `scada-conf-recover.service` runs `--recover`. Every service has
-  `Wants=` and `After=` on it (the unit template), and it stays
-  `active (exited)` for the boot, so that a service that restarts does
-  not run it again. It is not restarted; its start timeout is 820 s.
+- `scada-conf-recover.service` runs `--recover`, once per boot: the target
+  the services hang off pulls it in (`WantedBy=multi-user.target`), and
+  every service is ordered after it with `After=` only (the unit template),
+  so that a service's restart never starts it again. It stays
+  `active (exited)` once it has succeeded. It is not restarted; its start
+  timeout is 880 s.
 - `scada-conf-observe.service` runs `--observe`, with `Wants=` and
   `After=` on `scada-tagd.service`. Exit 1, a crash or a kill is restarted
-  after 5 s; 2 to 5 are not (`RestartPreventExitStatus=2 3 4 5`). Its
-  start timeout is 940 s.
+  after 5 s; 2 to 5 are not (`RestartPreventExitStatus=2 3 4 5`). Five
+  failed starts in 10 min leave it failed (`StartLimitIntervalSec=600`,
+  `StartLimitBurst=5`). Its start timeout is 1060 s.
 
 Both run as root with `NoNewPrivileges=yes`, `ProtectSystem=strict` with
 `ReadWritePaths=/var/lib/scada/conf /run/scada`, and seven capabilities.
 They have no private `/run` and no PID namespace of their own (13.1,
-D-203). The start timeouts are `scada::confctl::boot_times()`, and a unit
-test holds each file to it. `--recover` commits the tree the package
-installs in `/usr/share/scada/initial-tree/` (from `deploy/initial-tree/`)
-at a unit's first start.
+D-203). They are generated from `deploy/systemd/scada-conf-*.service.in`,
+with the path of this executable. The start timeouts are
+`scada::confctl::boot_times()`: the store lock, the host lock of the checks
+before each run of the validation child or the checks, the limits of those
+runs, the observations, and 60 s for the copy and its syncs; a unit test
+holds each file to it. `--recover` commits the tree the package installs in
+`/usr/share/scada/initial-tree/` (from `deploy/initial-tree/`) at a unit's
+first start, with the uid of every process of 12.2, whose users
+`deploy/sysusers.d/scada-processes.conf` creates.
 
 `validate_in_child` (libscada-conf) runs `--validate-child`.
 

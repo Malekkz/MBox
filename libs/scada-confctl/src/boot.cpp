@@ -30,6 +30,7 @@
 
 #include <fcntl.h>
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -802,10 +803,15 @@ BootTimes boot_times() {
     const LockTimes times = lock_times();
     BootTimes boot;
     boot.allowance = BOOT_ALLOWANCE_SECONDS;
-    boot.recover =
-        times.store_lock_wait + times.validate_host_hold + boot.allowance;
+    boot.host_lock_wait = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            confchild::DEFAULT_LOCK_WAIT)
+            .count());
+    boot.recover = times.store_lock_wait + boot.host_lock_wait +
+                   times.validate_host_hold + boot.allowance;
     boot.observe = times.store_lock_wait + times.earlier_observation +
-                   times.validate_host_hold + times.observation + times.checks +
+                   boot.host_lock_wait + times.validate_host_hold +
+                   times.observation + boot.host_lock_wait + times.checks +
                    boot.allowance;
     return boot;
 }

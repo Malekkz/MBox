@@ -7,10 +7,16 @@ scada_add_executable(scada-conf SOURCES src/main.cpp
 
 # The units of the boot oneshots (configuration schemas 13; D-219), and the
 # tree `--recover` commits at a unit's first start (13.5).
-install(FILES
-  "${PROJECT_SOURCE_DIR}/deploy/systemd/scada-conf-recover.service"
-  "${PROJECT_SOURCE_DIR}/deploy/systemd/scada-conf-observe.service"
-  DESTINATION "${SCADA_INSTALL_SYSTEMD_UNITDIR}")
+# Generated, as the services' units are, so that ExecStart names the
+# executable where this tree installs it.
+set(SCADA_CONF_EXECUTABLE "/${SCADA_INSTALL_LIBEXECDIR}/scada-conf")
+foreach(oneshot IN ITEMS recover observe)
+  set(unit "${CMAKE_CURRENT_BINARY_DIR}/scada-conf-${oneshot}.service")
+  configure_file(
+    "${PROJECT_SOURCE_DIR}/deploy/systemd/scada-conf-${oneshot}.service.in"
+    "${unit}" @ONLY)
+  install(FILES "${unit}" DESTINATION "${SCADA_INSTALL_SYSTEMD_UNITDIR}")
+endforeach()
 install(FILES "${PROJECT_SOURCE_DIR}/deploy/initial-tree/system.yaml"
   DESTINATION "${SCADA_INSTALL_INITIAL_TREEDIR}")
 # For the install tests, which verify these units with the services'.

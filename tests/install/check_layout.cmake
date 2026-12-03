@@ -1,7 +1,11 @@
 # Checks the staged tree at STAGE against the directory layout of reference
 # 4.4. BINDIR, UNITDIR, SYSUSERSDIR and TMPFILESDIR are relative to STAGE;
 # UNITS is the list of service units, ONESHOT_UNITS that of the boot
-# oneshots.
+# oneshots; LIBEXECDIR is relative to STAGE too.
+
+# A script run with -P starts with old policies; IN_LIST needs 3.3's, and
+# this also ends the CMP0007 warnings of the list() calls below.
+cmake_policy(VERSION 3.21)
 
 set(failures 0)
 
@@ -42,7 +46,14 @@ foreach(unit IN LISTS UNITS)
   string(REGEX REPLACE "\\.service$" "" service "${unit}")
   expect_file("${BINDIR}/${service}")
   expect_file("${UNITDIR}/${unit}")
-  expect_file("${SYSUSERSDIR}/${service}.conf")
+  # A process of 12.2 has its user in scada-processes.conf (below).
+  if(NOT EXISTS "${STAGE}/${SYSUSERSDIR}/${service}.conf")
+    file(STRINGS "${STAGE}/${SYSUSERSDIR}/scada-processes.conf" own
+      REGEX "^u ${service} ")
+    if(NOT own)
+      message(SEND_ERROR "no system user for ${service}")
+    endif()
+  endif()
 endforeach()
 
 # Test tools are not part of the product image (decision D-41).
@@ -83,60 +94,134 @@ endif()
 
 # The boot oneshots of scada-conf (configuration schemas 13; D-219) and the
 # tree --recover commits at the first start (13.5).
-expect_file("usr/lib/scada/scada-conf")
+expect_file("${LIBEXECDIR}/scada-conf")
 expect_file("usr/share/scada/initial-tree/system.yaml")
 if(NOT ONESHOT_UNITS STREQUAL
    "scada-conf-recover.service;scada-conf-observe.service")
   message(SEND_ERROR "unexpected oneshot units: ${ONESHOT_UNITS}")
 endif()
-set(oneshot_lines
+
+# The settings of `unit` (lines `key=value`, comments left out) as the list
+# `<prefix>_keys` and one variable `<prefix>_<key>` per key. A key a unit
+# sets twice fails: a later line would override what the checks read.
+function(read_unit unit prefix)
+  file(STRINGS "${STAGE}/${UNITDIR}/${unit}" lines REGEX "^[A-Za-z]+=")
+  set(keys "")
+  foreach(line IN LISTS lines)
+    string(REGEX MATCH "^([A-Za-z]+)=(.*)$" matched "${line}")
+    set(key "${CMAKE_MATCH_1}")
+    set(value "${CMAKE_MATCH_2}")
+    # After= may be split over lines; every other key is set once.
+    if(key IN_LIST keys AND NOT key STREQUAL "After")
+      message(SEND_ERROR "${unit} sets ${key} more than once")
+    endif()
+    if(key IN_LIST keys)
+      set(${prefix}_${key} "${${prefix}_${key}} ${value}")
+    else()
+      list(APPEND keys "${key}")
+      set(${prefix}_${key} "${value}")
+    endif()
+  endforeach()
+  set(${prefix}_keys "${keys}" PARENT_SCOPE)
+  foreach(key IN LISTS keys)
+    set(${prefix}_${key} "${${prefix}_${key}}" PARENT_SCOPE)
+  endforeach()
+endfunction()
+
+# `unit` sets `key` to exactly `value`.
+function(expect_setting unit prefix key value)
+  if(NOT key IN_LIST ${prefix}_keys)
+    message(SEND_ERROR "${unit} lacks ${key}=${value}")
+  elseif(NOT "${${prefix}_${key}}" STREQUAL "${value}")
+    message(SEND_ERROR
+      "${unit} sets ${key}=${${prefix}_${key}}, not ${key}=${value}")
+  endif()
+endfunction()
+
+# One mount and PID namespace with every process that checks (13.1, D-203),
+# root so that the children can drop to scada-check, the network as the
+# host's, and no hard dependency; --recover is not restarted (13).
+set(forbidden_keys
+  PrivatePIDs PrivateMounts PrivateUsers PrivateNetwork PrivateIPC
+  DynamicUser User Group RuntimeDirectory TemporaryFileSystem BindPaths
+  BindReadOnlyPaths RootDirectory RootImage MountNamespacePath Requires
+  Requisite BindsTo PartOf)
+set(recover_forbidden_keys ${forbidden_keys} Restart RestartSec
+  RestartPreventExitStatus StartLimitIntervalSec StartLimitBurst)
+set(observe_forbidden_keys ${forbidden_keys})
+set(shared_settings
   "Type=oneshot" "RemainAfterExit=yes" "NoNewPrivileges=yes"
   "CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_FSETID CAP_DAC_OVERRIDE CAP_KILL"
   "AmbientCapabilities=" "ProtectSystem=strict"
-  "ReadWritePaths=/var/lib/scada/conf /run/scada"
-  "After=systemd-sysusers.service systemd-tmpfiles-setup.service")
-set(recover_lines ${oneshot_lines}
-  "ExecStart=/usr/lib/scada/scada-conf --recover")
-set(observe_lines ${oneshot_lines}
-  "ExecStart=/usr/lib/scada/scada-conf --observe"
-  "Restart=on-failure" "RestartSec=5s" "RestartPreventExitStatus=2 3 4 5"
-  "Wants=scada-tagd.service" "After=scada-tagd.service"
-  "After=scada-conf-recover.service")
+  "ReadWritePaths=/var/lib/scada/conf /run/scada" "PrivateTmp=yes")
+set(recover_settings ${shared_settings}
+  "ExecStart=/${LIBEXECDIR}/scada-conf --recover"
+  "After=systemd-sysusers.service systemd-tmpfiles-setup.service"
+  "WantedBy=multi-user.target")
+set(observe_settings ${shared_settings}
+  "ExecStart=/${LIBEXECDIR}/scada-conf --observe"
+  "After=systemd-sysusers.service systemd-tmpfiles-setup.service scada-conf-recover.service scada-tagd.service"
+  "Wants=scada-tagd.service" "Restart=on-failure" "RestartSec=5s"
+  "RestartPreventExitStatus=2 3 4 5" "StartLimitIntervalSec=600"
+  "StartLimitBurst=5" "WantedBy=multi-user.target")
 foreach(oneshot IN ITEMS recover observe)
   set(unit "scada-conf-${oneshot}.service")
   expect_file("${UNITDIR}/${unit}")
   if(NOT EXISTS "${STAGE}/${UNITDIR}/${unit}")
     continue()
   endif()
-  file(STRINGS "${STAGE}/${UNITDIR}/${unit}" unit_lines REGEX "^[^#]")
-  foreach(line IN LISTS ${oneshot}_lines)
-    list(FIND unit_lines "${line}" position)
-    if(position EQUAL -1)
-      message(SEND_ERROR "${unit} lacks the line: ${line}")
+  read_unit("${unit}" u)
+  foreach(setting IN LISTS ${oneshot}_settings)
+    string(REGEX MATCH "^([A-Za-z]+)=(.*)$" matched "${setting}")
+    expect_setting("${unit}" u "${CMAKE_MATCH_1}" "${CMAKE_MATCH_2}")
+  endforeach()
+  foreach(key IN LISTS ${oneshot}_forbidden_keys)
+    if(key IN_LIST u_keys)
+      message(SEND_ERROR "${unit} must not set ${key}=")
     endif()
   endforeach()
-  foreach(line IN LISTS unit_lines)
-    # One mount and PID namespace with every process that checks (13.1,
-    # D-203); a user other than root could not drop to scada-check; and
-    # --recover is not restarted (13).
-    if(line MATCHES "^(PrivatePIDs|PrivateMounts|PrivateUsers|DynamicUser|User|Group|RuntimeDirectory|TemporaryFileSystem|BindPaths|Requires)="
-       OR (oneshot STREQUAL "recover" AND line MATCHES "^Restart"))
-      message(SEND_ERROR "${unit} must not set: ${line}")
-    endif()
-  endforeach()
+  if(NOT u_TimeoutStartSec MATCHES "^[1-9][0-9]*s$")
+    message(SEND_ERROR "${unit} has no start timeout in seconds")
+  endif()
 endforeach()
 
-# Every service waits for the recovery of the store (13).
+# Every service is ordered after the recovery of the store, and only
+# ordered: a dependency would start a failed recovery again at each of the
+# service's restarts (13; D-219).
 foreach(unit IN LISTS UNITS)
   if(EXISTS "${STAGE}/${UNITDIR}/${unit}")
-    file(STRINGS "${STAGE}/${UNITDIR}/${unit}" unit_lines REGEX "^[^#]")
-    foreach(line IN ITEMS "Wants=scada-conf-recover.service"
-                          "After=scada-conf-recover.service")
-      list(FIND unit_lines "${line}" position)
-      if(position EQUAL -1)
-        message(SEND_ERROR "${unit} lacks the line: ${line}")
+    read_unit("${unit}" s)
+    if(NOT s_After MATCHES "(^| )scada-conf-recover\\.service( |$)")
+      message(SEND_ERROR "${unit} is not ordered after scada-conf-recover")
+    endif()
+    foreach(key IN ITEMS Wants Requires Requisite BindsTo)
+      if("${s_${key}}" MATCHES "scada-conf-recover")
+        message(SEND_ERROR "${unit} must not set ${key}= on the recovery")
       endif()
     endforeach()
+  endif()
+endforeach()
+
+# Every process of configuration schemas 12.2 has its system user, defined
+# once (12.2: the install tree creates them all, from phase 2 on).
+expect_file("${SYSUSERSDIR}/scada-processes.conf")
+file(GLOB sysusers_files "${STAGE}/${SYSUSERSDIR}/*.conf")
+set(defined_users "")
+foreach(path IN LISTS sysusers_files)
+  file(STRINGS "${path}" user_lines REGEX "^u ")
+  foreach(line IN LISTS user_lines)
+    string(REGEX REPLACE "^u ([^ ]+) .*$" "\\1" user "${line}")
+    if(user IN_LIST defined_users)
+      message(SEND_ERROR "the user ${user} is defined twice")
+    endif()
+    list(APPEND defined_users "${user}")
+  endforeach()
+endforeach()
+foreach(user IN ITEMS scada-tagd scada-control scada-cmd scada-alarm
+                      scada-hist scada-api scada-audit scada-io
+                      scada-drv-modbus)
+  if(NOT user IN_LIST defined_users)
+    message(SEND_ERROR "no system user ${user} (configuration schemas 12.2)")
   endif()
 endforeach()
 

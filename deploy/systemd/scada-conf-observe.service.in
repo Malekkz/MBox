@@ -4,7 +4,8 @@
 # scada-tagd refused at boot, commits the active tree again when a service
 # uid or the expanded format changed, and checks the active version again
 # after a driver update.
-# Do not edit the installed file; local changes belong in a drop-in under
+# Generated from deploy/systemd/scada-conf-observe.service.in. Do not edit the
+# installed file; local changes belong in a drop-in under
 # /etc/systemd/system/scada-conf-observe.service.d/.
 
 [Unit]
@@ -15,11 +16,16 @@ After=scada-conf-recover.service
 # recording `incomplete` (13).
 Wants=scada-tagd.service
 After=scada-tagd.service
+# Five failed starts in 10 min and the unit stays failed: a step that fails
+# again and again must surface as a failed unit, not as a restart every 5 s
+# that nobody sees (D-219).
+StartLimitIntervalSec=600
+StartLimitBurst=5
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/lib/scada/scada-conf --observe
+ExecStart=@SCADA_CONF_EXECUTABLE@ --observe
 # Exit 1 is its own failure, and a crash or a kill is restarted; 2 to 5 are
 # results that wait for a person, logged with a MESSAGE_ID each
 # (services/scada-conf/README.md), so the unit shows failed without a
@@ -28,12 +34,13 @@ Restart=on-failure
 RestartSec=5s
 RestartPreventExitStatus=2 3 4 5
 # The store lock (60 s), an earlier apply observed again (30 s), an
-# automatic commit (the validation child's 640 s, each protocol's check,
-# 60 s in all, and its own 30 s of observation), the checks after a driver
-# update (60 s) and 60 s for the copy and its syncs: confctl::boot_times(),
-# which a unit test checks against this line. A start that passes it fails,
-# and the next start does the work again.
-TimeoutStartSec=940s
+# automatic commit (the host lock, 60 s, the validation child's 640 s, each
+# protocol's check, 60 s in all, and its own 30 s of observation), the
+# checks after a driver update (the host lock again, 60 s, and 60 s) and
+# 60 s for the copy and its syncs: confctl::boot_times(), which a unit test
+# checks against this line. A start that passes it fails, and the next
+# start does the work again.
+TimeoutStartSec=1060s
 
 # Root, with only the capabilities it uses (13): the validation and check
 # children drop to scada-check with setresuid and gain no privilege.

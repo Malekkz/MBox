@@ -105,13 +105,17 @@ struct BootTimes {
     // The copy of a tree, its syncs and the start of the process, which no
     // limit bounds: a fixed allowance on top of each sum.
     std::uint64_t allowance = 0;
+    // The wait for the host lock of the checks (13.1), before each run of
+    // the validation child or of the checks.
+    std::uint64_t host_lock_wait = 0;
     // `--recover`: the store lock, then a first commit validated through
-    // stage 7 (the validation child and each protocol's check) and not
-    // observed.
+    // stage 7 (the host lock, the validation child and each protocol's
+    // check) and not observed.
     std::uint64_t recover = 0;
     // `--observe`: the store lock, an apply left `started` observed again,
-    // an automatic commit (the child, the checks and its own observation),
-    // then the checks after a driver update.
+    // an automatic commit (the host lock, the child, the checks and its own
+    // observation), then the checks after a driver update (the host lock
+    // again, and the checks).
     std::uint64_t observe = 0;
 };
 [[nodiscard]] BootTimes boot_times();

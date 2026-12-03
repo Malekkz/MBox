@@ -2,8 +2,11 @@
 # decisions D-215, D-219). Under the store lock it finishes what a power
 # cut left in the version store and, in a store that never held a version,
 # commits the installed tree /usr/share/scada/initial-tree/ as version 1.
-# Every service is ordered after it (the template of scada_install_service).
-# Do not edit the installed file; local changes belong in a drop-in under
+# Every service is ordered after it (the template of scada_install_service:
+# After= only, so that a service's restart never starts it again); the
+# target the services hang off pulls it in, once per boot.
+# Generated from deploy/systemd/scada-conf-recover.service.in. Do not edit the
+# installed file; local changes belong in a drop-in under
 # /etc/systemd/system/scada-conf-recover.service.d/.
 
 [Unit]
@@ -13,17 +16,18 @@ Wants=systemd-tmpfiles-setup.service
 
 [Service]
 Type=oneshot
-# Once a boot: a service that restarts, and so pulls this unit in again,
-# does not run recovery a second time.
+# Active for the rest of the boot once it has succeeded, so that a later
+# `systemctl start` of a unit ordered after it does not run recovery again.
 RemainAfterExit=yes
-ExecStart=/usr/lib/scada/scada-conf --recover
+ExecStart=@SCADA_CONF_EXECUTABLE@ --recover
 # No Restart=: exit 1 (a store it cannot read, a first-start tree refused)
 # is logged and waits for a person (13).
-# The store lock (60 s), a first commit through stage 7 (the validation
-# child's 640 s and each protocol's check, 60 s in all) and 60 s for the
-# copy and its syncs: confctl::boot_times(), which a unit test checks
-# against this line.
-TimeoutStartSec=820s
+# The store lock (60 s), the host lock of the checks (60 s), a first commit
+# through stage 7 (the validation child's 640 s and each protocol's check,
+# 60 s in all) and 60 s for the copy and its syncs: confctl::boot_times(),
+# which a unit test checks against this line. A oneshot has no start
+# timeout by default; this bounds a hung recovery.
+TimeoutStartSec=880s
 
 # Root, with only the capabilities it uses (13): the validation and check
 # children drop to scada-check with setresuid and gain no privilege.
