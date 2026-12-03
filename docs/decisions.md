@@ -5524,3 +5524,25 @@ Consequences:
   - a plan leaving a device or output without a place accepted.
 - 10b-3 wires both sides into the driver: inotify, the epoch acknowledgement, the freeing, test 31.
 
+## D-221: The release build and test is a job of its own
+
+Date: 2026-12-03
+Phase / issue: 2, #104 (P2-07, PR 271)
+Status: accepted (the lead's ruling on PR 271: split the job, do not raise its limit)
+
+Context: the `build-test` job built and tested the `dev` and `release` presets and ran the `root` tests, on x86-64 and ARM64, under the 40-minute limit of D-198. D-198 said that when the job comes near 40 minutes the answer is to split it, not a longer limit. It came near:
+- main at a80f39b: x86-64 37 min 47 s, ARM64 37 min;
+- PR 271 at 683a006: x86-64 35 min;
+- PR 271 at ec9b5cc (run 47185090311): x86-64 cancelled at 40 min, partway through `ctest --preset release` (test 108 of 159) with every test so far passed. Its steps: dev configure and build 7 min, dev ctest 14.5 min, dev `root` tests 1 min, release configure and build 8.5 min, then the release ctest was cut off.
+
+Decision: two jobs on the same matrix (x86-64 on `ubuntu-24.04`, ARM64 on `ubuntu-24.04-arm`), each under `timeout-minutes: 40` (`.github/workflows/pipeline.yml`):
+- `build and test (<arch>)` (`build-test`): the dev configure, build and ctest, and the dev `root` tests;
+- `release build and test (<arch>)` (`release-build-test`): the release configure, build and ctest, conformance test 26 as root, the staged install tree, and the licence report and bill of materials with their artifacts.
+
+Each keeps the architecture check and `SCADA_REQUIRE_SEPARATE_CORES` (D-57). No step, preset or test changes, and no limit is raised. No job needs either of them, and the artifact names stay the same.
+
+Consequences:
+- From the step times above, the dev job takes about 23 minutes and the release job about 20, each well under 40. Each job builds its preset on its own runner, so the pipeline uses about 2 to 3 more runner minutes per architecture for the second checkout and setup.
+- The ARM64 code-shape checks of the model (D-37) run in `release build and test (ARM64)`.
+- The protection rule of `main` must name the two new checks, `release build and test (x86-64)` and `release build and test (ARM64)`, as required (README, "Pipeline").
+

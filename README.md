@@ -149,8 +149,10 @@ else:
 
 | Check | Runs | Machine |
 | --- | --- | --- |
-| `build and test (x86-64)` | `dev` and `release`: build, tests, staged install tree; the `root` tests of `dev` with sudo, conformance test 26 of `release` with sudo | x86-64 |
+| `build and test (x86-64)` | `dev`: build, tests; the `root` tests with sudo | x86-64 |
 | `build and test (ARM64)` | The same, built and run natively | ARM64 |
+| `release build and test (x86-64)` | `release`: build, tests, staged install tree, licence report; conformance test 26 with sudo | x86-64 |
+| `release build and test (ARM64)` | The same, built and run natively | ARM64 |
 | `perf (x86-64)` | `perf`: build and the performance gate | x86-64 |
 | `perf (ARM64)` | The same, built and run natively | ARM64 |
 | `check` | Passes only if `check (format, banned, rt)` and every `check (tidy K of 4)` passed and the four shares together linted every selected translation unit exactly once; prints the totals | x86-64 |
@@ -215,11 +217,11 @@ tolerance catches a regression of a multiple, not of 10 %.
   on 10 fresh runners per architecture as well as the measurement jobs. The weekly run costs
   Actions minutes; to stop it, delete its `schedule` or disable the
   workflow on the Actions page.
-- `build and test (ARM64)` also checks, in `ctest --preset release`, that the
+- `release build and test (ARM64)` also checks, in `ctest --preset release`, that the
   ARM64 tag library compiles to the order of accesses the model check
   describes, and that edited copies of the sources, compiled with the
   runner's GCC, fail that check (`tests/model/README.md`).
-- All seven checks of the table must be marked as required in the protection
+- All the checks of the table must be marked as required in the protection
   rule of `main`. The jobs `check (format, banned, rt)` and `check (tidy K of
   4)` need not be: `check` fails when any of them does not pass.
   GitHub cannot read this from the repository; it is a repository setting.
