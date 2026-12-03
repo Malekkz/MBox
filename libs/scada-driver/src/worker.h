@@ -271,12 +271,16 @@ private:
     void publish_states(const ChannelEngine& engine) noexcept;
     // Takes over the offered hand-over at a boundary, if any and if no
     // order is in progress; `engine` is replaced by the new engine. Swaps
-    // only: allocates, frees, closes and notifies nothing (the old
-    // transport goes back to the main thread, which closes it; D-218).
+    // only: allocates, frees, closes and notifies nothing (a reconnect's
+    // old transport is closed by `close_retired` right after; D-218).
     SCADA_RT void adopt(std::unique_ptr<ChannelEngine>& engine) noexcept;
     // A disabled channel's hand-over: its new compiled channel only; true
     // when it was taken over (the caller notifies).
     SCADA_RT bool adopt_idle() noexcept;
+    // A reconnect's old transport, which `adopt` left in its hand-over:
+    // closed in order, then the hand-over is acknowledged. Right after
+    // `adopt`, before the new engine's first step; not real-time.
+    void close_retired() noexcept;
     // Hands `taken` back to the main thread and acknowledges `epoch`.
     SCADA_RT void acknowledge(EngineHandover* taken,
                               std::uint64_t epoch) noexcept;
@@ -354,6 +358,9 @@ private:
     ChannelCarry older_carry_;
     bool ignore_offers_ = false;
     std::function<bool()> offer_gate_;
+    // A hand-over taken over whose old transport is still to be closed
+    // (worker thread; never held across a loop pass).
+    EngineHandover* closing_ = nullptr;
     // The orders the engine holds, reserved to the link's capacity.
     HeldOrders held_;
     std::optional<EventLog> events_;

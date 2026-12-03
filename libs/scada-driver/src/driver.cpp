@@ -2932,13 +2932,10 @@ void Driver::Impl::finish_reload(std::int64_t now) noexcept {
     // Every thread acknowledged: what they handed back is freed first (it
     // borrows the old configuration), then the old configuration.
     for (Worker* worker : reload.workers) {
+        // A reconnect's old transport comes back closed: its worker closed
+        // it before its new engine's first step (D-218).
         const std::unique_ptr<detail::EngineHandover> retired =
             worker->take_retired();
-        if (retired != nullptr && retired->transport != nullptr) {
-            // A reconnect's old endpoint, closed in order here rather than
-            // on the worker's loop (D-218).
-            retired->transport->close(false);
-        }
     }
     std::unique_ptr<detail::CommandReload> retired_command;
     if (command_) {

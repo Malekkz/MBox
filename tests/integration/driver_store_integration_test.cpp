@@ -29,6 +29,7 @@
 #include <ios>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -219,6 +220,19 @@ protected:
             "tcp",     "127.0.0.1",     std::to_string(port)};
         args.insert(args.end(), extra.begin(), extra.end());
         std::optional<ChildProcess> driver = start_driver(args);
+        if (!driver.has_value()) {
+            return false;
+        }
+        driver_.emplace(std::move(*driver));
+        return true;
+    }
+
+    // scada-drv-test --store with channel c1 on the serial line `path`;
+    // false if it did not start.
+    bool launch_serial(const std::string& path) {
+        std::optional<ChildProcess> driver =
+            start_driver({"--store", store_.string(), "--endpoint", "c1",
+                          "serial", path, "19200"});
         if (!driver.has_value()) {
             return false;
         }
@@ -1049,6 +1063,73 @@ TEST_F(LiveReload, ARaisedConnectTimeoutWhileTheEndpointIsDownIsNoStall) {
     EXPECT_TRUE(stops_cleanly());
 }
 
+// The simulator on a pseudo-terminal, unit 1 holding SIM_VALUE; its line's
+// path in `path`.
+std::optional<ChildProcess> pty_sim(std::string& path) {
+    std::optional<ChildProcess> sim = ChildProcess::start(
+        command_from("SCADA_DRIVER_TEST_SIM_COMMAND",
+                     {"--pty", "--map", "1", "3", "0", "3", "--set", "1", "3",
+                      "1", std::to_string(SIM_VALUE)}));
+    if (!sim.has_value() || !sim->wait_for_output(
+                                [](std::string_view out) {
+                                    return out.find('\n') !=
+                                           std::string_view::npos;
+                                },
+                                WAIT_LIMIT)) {
+        return std::nullopt;
+    }
+    std::istringstream first(sim->out());
+    std::string word;
+    first >> word >> path;
+    if (word != "pty") {
+        return std::nullopt;
+    }
+    return sim;
+}
+
+// The committee on PR 271: a reconnect closes the old transport before the
+// new engine first uses its own. On a serial line the new open would meet
+// the old descriptor's exclusive lock (`flock`, 7.2) and back off; here it
+// opens at once, refused never.
+TEST_F(LiveReload, ASerialReconnectOpensTheLineAfterTheOldIsClosed) {
+    std::string path;
+    std::optional<ChildProcess> sim = pty_sim(path);
+    ASSERT_TRUE(sim.has_value());
+    const auto serial = [](std::string_view pending) {
+        std::string yaml = one_device(ONE_POINT);
+        const std::string tcp = "type: tcp }";
+        yaml.replace(yaml.find(tcp), tcp.size(),
+                     "type: rtu, device: /dev/ttyS0, max_pending_writes: " +
+                         std::string(pending) + " }");
+        return yaml;
+    };
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), serial("16"));
+    set_active(1);
+    ASSERT_TRUE(launch_serial(path));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    observe();
+    ASSERT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
+        return good_with(value, SIM_VALUE);
+    })) << driver().err();
+    add_version(2, ID_B, generation_hash(), serial("8"));  // a reconnect
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    EXPECT_TRUE(has(driver().err(), R"(CHANNELS_RECONNECTED="1")"))
+        << driver().err();
+    // The line answers again after the swap, through the new open.
+    const std::size_t before = count_of(sim->out(), "request ");
+    EXPECT_TRUE(sim->wait_for_output(
+        [&](std::string_view out) {
+            return count_of(std::string(out), "request ") > before;
+        },
+        WAIT_LIMIT));
+    EXPECT_FALSE(has(driver().err(), "driver-connection-refused"))
+        << driver().err();
+    EXPECT_TRUE(stops_cleanly());
+    EXPECT_TRUE(end_with(*sim, SIGTERM).has_value());
+}
+
 // R1 (D3): while the new version loads, its `config_id` reads state 0.
 TEST_F(LiveReload, TheNewConfigIdReadsState0WhileItLoads) {
     const HoldFifo hold(temp_dir() / "hold");
@@ -1767,6 +1848,82 @@ TEST_F(LiveReloadCommands, AGenerationChangeAfterTheWorkerTookOverCompletes) {
     EXPECT_TRUE(reports(ID_3_TAG, APPLIED));
     EXPECT_TRUE(stops_cleanly());
     EXPECT_FALSE(has(driver().err(), "driver-stall")) << driver().err();
+}
+
+// Check 8's refusal of a device that never answered, INITIALISING (DI 8.2).
+// The engine answers a write sent to a silent device COMM_FAIL instead,
+// and gives DEVICE_UNAVAILABLE only to a DEMOTED one.
+constexpr std::int32_t DEVICE_UNAVAILABLE = 27 << 16;
+
+// d1 (unit 1) and d2 (unit 2), each with its setpoint `p` the target of
+// out1 and out2, polled every 10 s; d2 first when `swapped`. A silent
+// device stays INITIALISING and is never DEMOTED (100 polls at 10 s are
+// beyond any test's length), and the worker passes only for its polls and
+// its system tags (each second): an idle worker.
+std::string idle_pair(bool swapped) {
+    const auto device = [](std::string_view name, std::string_view unit) {
+        return "      - name: " + std::string(name) +
+               "\n        unit_id: " + std::string(unit) +
+               "\n        timeout: 100ms\n        retries: 0\n"
+               "        demote_after: 100\n        points:\n"
+               "          - { name: p, access: rw, storage: volatile, "
+               "poll_group: slow, address: { table: holding, register: 1, "
+               "type: uint16 } }\n";
+    };
+    return "channels:\n  - protocol: modbus\n    file: "
+           "drivers/modbus/c1.yaml\n    channel: { name: c1, type: tcp, "
+           "connect_timeout: 10s, poll_groups: { slow: { period: 10s, "
+           "priority: 1 } } }\n    devices:\n" +
+           (swapped ? device("d2", "2") + device("d1", "1")
+                    : device("d1", "1") + device("d2", "2")) +
+           "outputs:\n"
+           "  - { name: out1, area: a, safe_state: { value: 0 }, kind: "
+           "setpoint, target: d1.p, no_feedback: true }\n"
+           "  - { name: out2, area: a, safe_state: { value: 0 }, kind: "
+           "setpoint, target: d2.p, no_feedback: true }\n";
+}
+
+// The committee on PR 271 (SCADA S5, C++ w04): the device views are
+// published by the new positions at the take-over. d1 runs and d2 does not;
+// they swap places. Right after the reload, before an idle worker's next
+// pass, a write to d2 is refused at check 8 (REJECTED DEVICE_UNAVAILABLE), not
+// taken under d1's RUNNING, which the view at d2's new position held
+// before the swap: taken, it would be sent and answered COMM_FAIL.
+TEST_F(LiveReloadCommands, AFailedDeviceMovedIntoARunningOnesSlotIsRefused) {
+    with_requester({.sources = {"cmd"},
+                    .tags = {{"out1.mode", "int64"}, {"out2.mode", "int64"}}});
+    start_tagd({{.name = "c1", .tags = {"d1.p", "d2.p"}}});
+    add_version(1, ID_A, generation_hash(), idle_pair(false), {"cmd"});
+    set_active(1);
+    std::unique_ptr<Requester> requester =
+        Requester::attach(base().string(), {"cmd"});
+    ASSERT_TRUE(requester != nullptr &&
+                requester->write_int("out1.mode", MANUAL) &&
+                requester->write_int("out2.mode", MANUAL));
+    ASSERT_TRUE(launch({}, {"--silent", "2"}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    observe();
+    const std::uint32_t target = requester->handle("d2.p");
+    // d2 is down first: its write refused at check 8.
+    const auto refused_at_check_8 = [&] {
+        const std::optional<scada_write_result> result =
+            post_and_answer(*requester, direct(target, 1));
+        return result.has_value() && result->status == SCADA_RESULT_REJECTED &&
+               result->protocol_error == DEVICE_UNAVAILABLE;
+    };
+    const auto until = SteadyClock::now() + WAIT_LIMIT;
+    bool down = refused_at_check_8();
+    while (!down && SteadyClock::now() < until) {
+        down = refused_at_check_8();
+    }
+    ASSERT_TRUE(down) << driver().err();
+    // d1 runs: its slot, d2's after the swap, holds RUNNING.
+    ASSERT_TRUE(device_runs());
+    add_version(2, ID_B, generation_hash(), idle_pair(true), {"cmd"});
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    EXPECT_TRUE(refused_at_check_8());
+    EXPECT_TRUE(stops_cleanly());
 }
 
 // Conformance test 30, the requests: one in flight, one taken and not

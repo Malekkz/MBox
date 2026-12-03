@@ -220,8 +220,9 @@ void Worker::adopt(std::unique_ptr<ChannelEngine>& engine) noexcept {
         std::swap(events_, offered->events);
     }
     if (offered->transport != nullptr) {
-        // A reconnect: the old transport goes back with the rest, still
-        // open; the main thread closes it in order (D-218).
+        // A reconnect: the old transport goes back with the rest, closed
+        // in order by this thread before the new one is first used
+        // (`close_retired`, the committee on PR 271; D-218).
         transport_->set_wake(-1);
         std::swap(transport_, offered->transport);
         transport_->set_wake(stop_fd_.get());
@@ -236,8 +237,25 @@ void Worker::adopt(std::unique_ptr<ChannelEngine>& engine) noexcept {
     // 267: the host's epochs are indexed by position).
     publish_states(*engine);
     writer.publish_system(*engine, *channel_, clock_->monotonic_ns(), true);
-    // The loop notifies once, right after (one notify a cycle; 5.3).
+    // The loop notifies once, right after (one notify a cycle; 5.3). With
+    // an old transport to close, the acknowledgement waits for the close.
+    if (offered->transport != nullptr) {
+        closing_ = offered;
+        return;
+    }
     acknowledge(offered, config_epoch_);
+}
+
+void Worker::close_retired() noexcept {
+    if (closing_ == nullptr) {
+        return;
+    }
+    // The old endpoint, closed in order (FIN, 7.3) before the new engine's
+    // first step, so that a serial port's lock is free and a device that
+    // takes one connection has none left over; then handed back, closed.
+    closing_->transport->close(false);
+    acknowledge(closing_, config_epoch_);
+    closing_ = nullptr;
 }
 
 bool Worker::adopt_idle() noexcept {
@@ -404,6 +422,9 @@ void Worker::serve(TagWriter& writer) noexcept {
         // A reload's hand-over, at this boundary (D-218); not at the stop.
         if (!stopping() && offers_open()) {
             adopt(engine);
+            // Not real-time: the close is the transport's own system call,
+            // in the loop as every other I/O of the channel.
+            close_retired();
         }
         writer.publish_system(*engine, *channel_, clock_->monotonic_ns(),
                               false);
