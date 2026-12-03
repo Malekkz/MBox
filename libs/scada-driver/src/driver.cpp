@@ -2217,13 +2217,16 @@ Status Driver::Impl::begin_load() noexcept {
     active_at_load_ = active_number();
     waiting_for("loading the configuration", LogLevel::INFO, "driver-loading");
     try {
-        detail::LoadRequest request{.store_dir = settings_.store_dir,
-                                    .process = settings_.process,
-                                    .config_hash = std::move(hash).value(),
-                                    .zone_dir = std::string(zone_directory()),
-                                    .protocol = protocol_,
-                                    .hold = settings_.load_hold,
-                                    .fault = settings_.load_fault};
+        detail::LoadRequest request{
+            .store_dir = settings_.store_dir,
+            .process = settings_.process,
+            .config_hash = std::move(hash).value(),
+            .zone_dir = settings_.zone_dir.empty()
+                            ? std::string(zone_directory())
+                            : settings_.zone_dir,
+            .protocol = protocol_,
+            .hold = settings_.load_hold,
+            .fault = settings_.load_fault};
         const Status begun = loader_.begin(std::move(request));
         if (!begun.ok()) {
             return fail_start(begun, "cannot start the load");

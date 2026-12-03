@@ -14,6 +14,7 @@
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/tag_set.h"
 #include "scada/tag/tag_set_json.h"
+#include "tzif_builder.h"
 
 #include <gtest/gtest.h>
 
@@ -1434,6 +1435,43 @@ TEST_F(GenerationChange, AnotherVersionOfTheSameTreeIsLoadedAgain) {
     EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-config-reused")"));
     EXPECT_TRUE(released_before(R"(MESSAGE_ID="driver-loading")", 2));
     EXPECT_TRUE(has(driver().err(), R"(VERSION="2")"));
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// The zone file `Test/Zone` under `dir`, a TZif of one type at `offset`
+// seconds east of UTC.
+void write_zone(const fs::path& dir, std::int32_t offset) {
+    fs::create_directories(dir / "Test");
+    const std::vector<std::byte> tzif = scada::driver::test::build_tzif(
+        {.transitions = {}, .type_of = {}, .offsets = {offset}});
+    std::string bytes;
+    for (const std::byte byte : tzif) {
+        bytes += static_cast<char>(std::to_integer<unsigned char>(byte));
+    }
+    std::ofstream(dir / "Test" / "Zone", std::ios::binary | std::ios::trunc)
+        << bytes;
+}
+
+// The committee on PR 265 (mutant R7): the same version in a new
+// generation is compiled again when a zone file it was compiled with
+// changed; the reuse compares the zone files' digest.
+TEST_F(GenerationChange, AChangedZoneFileIsCompiledAgain) {
+    constexpr std::int32_t ONE_HOUR_S = 3'600;
+    const fs::path zones = temp_dir() / "zones";
+    write_zone(zones, 0);
+    start_tagd(tags_of(1));
+    add_version(1, ID_A, generation_hash(),
+                one_device(ONE_POINT,
+                           "        device_time: { zone: local, tz: "
+                           "Test/Zone, trust: synced }\n"));
+    set_active(1);
+    ASSERT_TRUE(launch({"--zone-dir", zones.string()}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    write_zone(zones, ONE_HOUR_S);
+    same_hash_generation();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-generation-changed")"));
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-config-reused")"));
+    EXPECT_TRUE(released_before(R"(MESSAGE_ID="driver-loading")", 2));
     EXPECT_TRUE(stops_cleanly());
 }
 

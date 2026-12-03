@@ -5011,7 +5011,10 @@ Decision:
 - **Orderly close.** `TcpTransport::close(false)` sends the FIN first (`shutdown(SHUT_WR)`), then reads and drops what the peer sent (at most 64 KiB), then closes. An abandoned read's unread answer no longer turns the close into a reset. During a write's span (SO_LINGER 0, D-181) every close still resets.
 - **Kept across changes.** The workers' and the command thread's log queues are made once. The Logger keeps every queue it makes, and `Logger::queues_made` counts them; `driver-generation-changed` reports it as LOG_QUEUES.
 - **Logs.** `driver-generation-retiring` (NOTICE, LIMIT_MS) at the start of a change. `driver-config-reused` when the configuration is reused. `driver-load-dropped` gains REASON.
-- **Test hooks.** Two DriverSettings for tests only, with scada-drv-test options: `take_gate` (`--gate-takes PATH`: the command thread takes nothing while PATH exists, so a request is still queued when the generation retires) and `load_fault` (`--unreadable-loads N`).
+- **Test hooks.** Three DriverSettings for tests only, with scada-drv-test options, store mode only:
+  - `take_gate` (`--gate-takes PATH`): the command thread takes nothing while PATH exists, so a request is still queued when the generation retires.
+  - `load_fault` (`--unreadable-loads N`).
+  - `zone_dir` (`--zone-dir DIR`): the loads read the zone files from DIR instead of the build's directory, so that a test can change a zone file between two generations. Empty, as in every driver, it is the build's (D-185).
 
 Reason: the drain is the stop of D-181 with the library's drain added. Reusing it keeps one tested path for "answer every order once, act on none after the detach". Rebuilding is the simplest correct interim; keeping connections needs per-channel comparison and is tracked. Freeing before loading keeps the change within the start budget instead of doubling it. Retrying a passing failure keeps a correct tree from being reported refused by a transient fault.
 
@@ -5027,6 +5030,8 @@ Consequences:
   - `AChangeToIdleReleasesTheConfigurationLeft`, `AChangeToADamagedVersionReleasesTheConfigurationLeft`, and the refused change: the release comes before the refusal or the next load;
   - `TheSameVersionInANewGenerationIsReused`: scada-tagd builds a new generation of the same `config_hash` when the current one's directory mode is not the one it reuses; the driver reuses the configuration, with no second load;
   - `AnotherVersionOfTheSameTreeIsLoadedAgain`: the same tree as version 2 is loaded again.
+  - `AChangedZoneFileIsCompiledAgain`: the same version in a new generation, its zone file changed, is compiled again (the zone digest check; mutant R7).
+  - The late check at the end of a change has no process test. Every hold the test tools have leaves the main loop running past the limit, and the loop logs the late change first.
   - Mutants that remove reuse, the version-number check, the release at idle, the release at damage, or the removed outputs' records at a refusal each fail one of these tests.
 - Process test `StoreStart.AnUnreadableLoadIsRetriedAndThenRuns`.
 - Unit tests:

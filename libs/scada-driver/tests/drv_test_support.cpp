@@ -117,7 +117,7 @@ constexpr std::string_view USAGE =
     "           [--worker-log-queue N] [--refuse-log MS] [--process NAME]\n"
     "         ( --store DIR [--hold-load FIFO] [--hold-start FIFO]\n"
     "           [--hold-written FIFO] [--gate-takes PATH]\n"
-    "           [--unreadable-loads N]\n"
+    "           [--unreadable-loads N] [--zone-dir DIR]\n"
     "           [--unwritable-shapes]\n"
     "           (--endpoint CHANNEL (tcp HOST PORT | serial PATH BAUD))...\n"
     "         | [--source S]...\n"
@@ -163,6 +163,7 @@ constexpr std::string_view USAGE =
     "before the wait for their writes of 9.1. --gate-takes makes the\n"
     "command thread take no request while PATH exists. --unreadable-loads\n"
     "makes the first N loads end as loads of files not readable now.\n"
+    "--zone-dir loads the zone files from DIR instead of the build's.\n"
     "--unwritable-shapes\n"
     "makes the protocol report no point's raw shape writable.\n"
     "Without --store, the configuration is given by the options below.\n"
@@ -319,11 +320,11 @@ public:
             !options_.hold_start_fifo.empty() ||
             !options_.hold_written_fifo.empty() ||
             !options_.gate_takes.empty() || options_.unreadable_loads != 0 ||
-            options_.unwritable_shapes) {
+            !options_.settings.zone_dir.empty() || options_.unwritable_shapes) {
             *err_ << "scada-drv-test: --base-dir and a --channel are "
                      "required, --endpoint, --hold-load, --hold-start, "
-                     "--hold-written, --gate-takes, --unreadable-loads and "
-                     "--unwritable-shapes only with --store\n"
+                     "--hold-written, --gate-takes, --unreadable-loads, "
+                     "--zone-dir and --unwritable-shapes only with --store\n"
                   << USAGE;
             return std::nullopt;
         }
@@ -378,6 +379,10 @@ private:
         if (arg == "--unreadable-loads") {
             return take(options_.unreadable_loads, MAX_UNREADABLE_LOADS) &&
                    options_.unreadable_loads > 0;
+        }
+        if (arg == "--zone-dir") {
+            options_.settings.zone_dir = next();
+            return !options_.settings.zone_dir.empty();
         }
         if (arg == "--gate-takes") {
             options_.gate_takes = next();
