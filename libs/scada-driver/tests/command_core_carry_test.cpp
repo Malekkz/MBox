@@ -13,6 +13,7 @@
 #include "hold_fail_safe.h"
 #include "sim_transport.h"
 
+#include "scada/common/realtime.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 
@@ -26,6 +27,7 @@
 #include "scada/driver/raw_value.h"
 #include "scada/driver/reload.h"
 #include "scada/driver/tag_value.h"
+#include "scada/driver/transport.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
 
@@ -1118,10 +1120,10 @@ TEST(CommandThreadReload, NoOfferIsTakenWhileTheThreadDrains) {
 // A clock the test moves while the thread reads it.
 class SharedClock final : public Clock {
 public:
-    [[nodiscard]] std::int64_t monotonic_ns() const noexcept override {
+    SCADA_RT [[nodiscard]] std::int64_t monotonic_ns() const noexcept override {
         return now_ns_.load(std::memory_order_acquire);
     }
-    [[nodiscard]] std::int64_t realtime_ns() const noexcept override {
+    SCADA_RT [[nodiscard]] std::int64_t realtime_ns() const noexcept override {
         return monotonic_ns() + WALL;
     }
     void advance_to(std::int64_t time_ns) noexcept {
@@ -1278,24 +1280,46 @@ private:
     CommandThread thread_;
 };
 
+// The pump selected, then a reload offered and held.
+::testing::AssertionResult selected_and_held(FedThread& rig) {
+    CommandThread& thread = rig.thread();
+    if (!is_ok(rig.ask(PUMP_SPEED, SCADA_OP_SELECT, 5))) {
+        return ::testing::AssertionFailure() << "no selection";
+    }
+    std::unique_ptr<CommandReload> reload = rig.reload();
+    if (!thread.offer_reload(reload) || !StartedThread::until([&] {
+            return thread.holding_epoch() == NEW_EPOCH;
+        }) ||
+        !rig.wake()) {
+        return ::testing::AssertionFailure() << "not held";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// Three wakes past the selection's 30 s, none of which sweeps.
+::testing::AssertionResult lapsed_unswept(FedThread& rig,
+                                          std::uint64_t sweeps) {
+    rig.clock().advance_to(NOW + (40 * SECOND));
+    for (int wake = 0; wake < 3; ++wake) {
+        if (!rig.wake()) {
+            return ::testing::AssertionFailure() << "no wake";
+        }
+    }
+    if (rig.thread().sweeps() != sweeps) {
+        return ::testing::AssertionFailure() << "swept while held";
+    }
+    return ::testing::AssertionSuccess();
+}
+
 // The selection's timeout passes while the reload is held: not swept then,
 // swept once at the first wake after the hold ends, by `end`.
 void a_selection_lapses_while_held(
     const std::function<void(CommandThread&)>& end) {
     FedThread rig;
     CommandThread& thread = rig.thread();
-    ASSERT_TRUE(is_ok(rig.ask(PUMP_SPEED, SCADA_OP_SELECT, 5)));
-    std::unique_ptr<CommandReload> reload = rig.reload();
-    ASSERT_TRUE(thread.offer_reload(reload));
-    ASSERT_TRUE(StartedThread::until(
-        [&] { return thread.holding_epoch() == NEW_EPOCH; }));
-    ASSERT_TRUE(rig.wake());
+    ASSERT_TRUE(selected_and_held(rig));
     const std::uint64_t sweeps = thread.sweeps();
-    rig.clock().advance_to(NOW + (40 * SECOND));  // past its 30 s
-    for (int wake = 0; wake < 3; ++wake) {
-        ASSERT_TRUE(rig.wake());
-    }
-    EXPECT_EQ(thread.sweeps(), sweeps);
+    EXPECT_TRUE(lapsed_unswept(rig, sweeps));
     end(thread);
     ASSERT_TRUE(StartedThread::until([&] { return thread.sweeps() > sweeps; }));
     thread.stop();
@@ -1346,7 +1370,8 @@ TEST(CommandThreadReload, AWithdrawKeepsSelectionsAndOrdersInFlight) {
     const std::optional<scada_write_result> again =
         rig.ask(FAN_SPEED, SCADA_OP_SELECT, 9);
     ASSERT_TRUE(again.has_value());
-    EXPECT_EQ(again->protocol_error, code_of(Reason::RATE_LIMITED));
+    EXPECT_EQ(again.value_or(scada_write_result{}).protocol_error,
+              code_of(Reason::RATE_LIMITED));
     thread.stop();
     EXPECT_EQ(rig.results().of(8).size(), 1U);
     EXPECT_EQ(rig.results().of(8).front().status, SCADA_RESULT_OK);
