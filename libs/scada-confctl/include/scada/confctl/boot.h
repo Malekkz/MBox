@@ -7,9 +7,14 @@
 // step; `services/scada-conf` only parses its option and calls one of them.
 
 #include "scada/common/log.h"
+#include "scada/common/result.h"
+#include "scada/conf/tag_set.h"
 #include "scada/confctl/context.h"
+#include "scada/tag/tag_set.h"
 
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace scada::confctl {
 
@@ -44,9 +49,22 @@ inline constexpr std::string_view MESSAGE_NOT_RECORDED =
 // The switch back at boot, done (NOTICE).
 inline constexpr std::string_view MESSAGE_SWITCHED_BACK =
     "851bbf980c9a4abdb267f7bf61d5bf51";
+// An automatic commit of a changed uid or format, made (NOTICE).
+inline constexpr std::string_view MESSAGE_AUTOMATIC_COMMIT =
+    "740672cba29e4319899d2f9e53f78864";
 // The first commit, refused (`--recover` exits 1).
 inline constexpr std::string_view MESSAGE_FIRST_COMMIT_REFUSED =
     "814b9548b7254c62b404d948816d609f";
+
+// The processes of `tag_set` whose service user (`scada-<process>`) now has
+// another uid than the tag set holds, each as "<process>: <old> -> <new>"
+// for the log, in the tag set's order; empty if none (13.2, 0.16). A
+// missing user, uid 0, a uid past `scada::tag::MAX_UID` and a uid shared
+// with another process of the tag set count as changed, with the checks of
+// stage 6 (12.2), so this finds what building the tag set again would. An
+// error when the lookup itself fails.
+[[nodiscard]] Result<std::vector<std::string>> changed_uids(
+    const conf::UidLookup& users, const scada::tag::TagSet& tag_set);
 
 // `scada-conf --recover` (13): under the store lock, `confcommit::recover`
 // after a boot (it completes a `reverting` or `reverting_at_boot`), then,
@@ -65,12 +83,17 @@ inline constexpr std::string_view MESSAGE_FIRST_COMMIT_REFUSED =
 //    `scada-tagd` for the tag set of `active`, with no generation (the
 //    report source's own reader), switches `active` back to the newest
 //    `applied` or `late` version, once per boot;
+// 3. the automatic commit (13.2, 13.3, 0.16): when a service uid changed
+//    (`changed_uids`) or `meta.json`'s `expanded_format` is not this
+//    build's, the active tree is copied into `rechecked.tmp/`, validated
+//    through stage 7 and committed again (origin `uid`, else `format`),
+//    with the explicit flag past "nothing to commit", and its apply
+//    observed; a refusal leaves `active` and is BOOT_AUTOMATIC_REFUSED;
 // 4. the check after a driver update (13.1): each protocol whose installed
 //    checker's build differs from `meta.json`'s `checked` is checked again
 //    on the active version; a refusal is BOOT_CHECK_REFUSED.
-// Step 3, the automatic commits of a changed uid or format, comes later in
-// 102e. Every step runs; the first failure is the status. Logs each step to
-// `log`.
+// The first step that ends with a status other than BOOT_OK ends it, and
+// that status is returned. Logs each step to `log`.
 [[nodiscard]] int run_observe(const Context& context, Logger& log);
 
 // The oneshots on the unit: C-1 on the process's own credentials first

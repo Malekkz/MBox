@@ -36,6 +36,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <ios>
 #include <map>
 #include <memory>
@@ -838,6 +839,97 @@ TEST_F(BootProcess, ADriverUpdateIsCheckedAgain) {
     EXPECT_EQ(observe(), BOOT_CHECK_REFUSED);
     EXPECT_EQ(versions(), std::vector<std::string>{"1"});
     EXPECT_EQ(active().number, 1U);
+}
+
+// The users of the unit with `process`'s user given `uid`.
+std::map<std::string, std::uint32_t, std::less<>> users_with(
+    const std::string& process, std::uint32_t uid) {
+    std::map<std::string, std::uint32_t, std::less<>> users =
+        conf::unit_users();
+    users["scada-" + process] = uid;
+    return users;
+}
+
+// The automatic commit of a changed uid (13.2, 0.16): the active tree,
+// copied into rechecked.tmp/, validated again and committed with origin
+// `uid`; the full rebuild agrees (another `config_hash`), staging/ is not
+// touched, and rechecked.tmp/ is gone after.
+TEST_F(BootProcess, AChangedUidCommitsTheActiveTreeAgain) {
+    const conf::Files files = tree_checked_as("accept", "accept");
+    ASSERT_EQ(stage_and_commit(files, true, "ana"), EXIT_INCOMPLETE) << said();
+    // The same users: nothing changed, nothing committed.
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(versions(), std::vector<std::string>{"1"});
+    // An operator's staged edit, which must survive.
+    std::ofstream(staging() / "system.yaml", std::ios::app) << "# staged\n";
+    const auto staged = tree_at(staging());
+    const conf::FixedUidLookup changed(users_with("io", 4321));
+    context().users = &changed;
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
+    const confstore::Version two = active();
+    EXPECT_EQ(two.number, 2U);
+    EXPECT_EQ(two.meta.comment, "service uid changed");
+    EXPECT_EQ(tree_at(store() / "versions" / "2" / "tree"),
+              tree_at(store() / "versions" / "1" / "tree"));
+    const std::optional<confstore::StartedEntry> entry = started(2);
+    ASSERT_TRUE(entry.has_value());
+    EXPECT_EQ(entry.value_or(confstore::StartedEntry{}).origin,
+              confstore::Origin::UID);
+    // The rebuild of the tag set gives another hash: the lookup found
+    // exactly that change.
+    const Result<confstore::Store> opened =
+        confstore::Store::open(store().string());
+    ASSERT_TRUE(opened.ok());
+    const Result<confstore::Version> one = opened.value().open_version(1);
+    ASSERT_TRUE(one.ok());
+    EXPECT_NE(one.value().meta.config_hash, two.meta.config_hash);
+    EXPECT_EQ(tree_at(staging()), staged);
+    EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
+    // Once committed, the uids agree again: nothing more.
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
+}
+
+// A changed expanded format commits the active tree again with origin
+// `format` (13.3, 0.16).
+TEST_F(BootProcess, AChangedFormatCommitsTheActiveTreeAgain) {
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    const fs::path meta_path = store() / "versions" / "1" / "meta.json";
+    fs::permissions(meta_path, fs::perms::owner_write, fs::perm_options::add);
+    std::string text = tree_text(meta_path);
+    const std::string from = R"("expanded_format":"1")";
+    ASSERT_NE(text.find(from), std::string::npos) << text;
+    text.replace(text.find(from), from.size(), R"("expanded_format":"2")");
+    std::ofstream(meta_path, std::ios::trunc | std::ios::binary) << text;
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
+    EXPECT_EQ(active().meta.comment, "expanded format changed");
+    EXPECT_EQ(active().meta.expanded_format, "1");
+    const std::optional<confstore::StartedEntry> entry = started(2);
+    ASSERT_TRUE(entry.has_value());
+    EXPECT_EQ(entry.value_or(confstore::StartedEntry{}).origin,
+              confstore::Origin::FORMAT);
+}
+
+// A refused automatic commit leaves active as it is: exit 4 (13.2), and
+// rechecked.tmp/ is removed.
+TEST_F(BootProcess, ARefusedAutomaticCommitLeavesActive) {
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    const fs::path driver = context().driver_dir / "scada-drv-modbus";
+    fs::remove(driver);
+    const conf::FixedUidLookup changed(users_with("io", 4321));
+    context().users = &changed;
+    EXPECT_EQ(observe(), BOOT_AUTOMATIC_REFUSED);
+    EXPECT_EQ(versions(), std::vector<std::string>{"1"});
+    EXPECT_EQ(active().number, 1U);
+    EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
 }
 
 // A first-start tree that does not validate is not committed: exit 1, and

@@ -10,12 +10,15 @@
 #include "scada/common/log.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/conf/tag_set.h"
 #include "scada/confcommit/writer.h"
 #include "scada/confctl/boot.h"
 #include "scada/confstore/layout.h"
 #include "scada/confstore/lock.h"
 #include "scada/confstore/records.h"
 #include "scada/confstore/store.h"
+#include "scada/tag/tag_set.h"
+#include "scada/tag/tag_set_json.h"
 
 #include <gtest/gtest.h>
 
@@ -25,7 +28,9 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <ios>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -100,6 +105,20 @@ private:
     std::shared_ptr<std::vector<Logged>> kept_;
 };
 
+// The uid of `scada-tagd` in these tests.
+constexpr std::uint32_t TAGD_UID = 900;
+
+// A valid tag set of `scada-tagd` alone, with TAGD_UID.
+std::string tag_set_text() {
+    scada::tag::TagSet set;
+    set.processes = {{.name = "tagd", .uid = TAGD_UID}};
+    std::string detail;
+    const Result<std::string> text =
+        scada::tag::write_tag_set_json(set, detail);
+    EXPECT_TRUE(text.ok()) << detail;
+    return text.ok() ? text.value() : std::string();
+}
+
 // A commit of a one-file tree with `hash` as its `config_hash`.
 void commit_tree(const confstore::Store& store,
                  const confstore::StoreLock& lock,
@@ -107,7 +126,7 @@ void commit_tree(const confstore::Store& store,
                  const std::string& text) {
     confcommit::CommitRequest request;
     request.tree = {{"system.yaml", text}};
-    request.tag_set = "{}";
+    request.tag_set = tag_set_text();
     request.tag_set_names = "{}";
     request.author = {0, "root"};
     request.time_ms = NOW_MS;
@@ -139,6 +158,7 @@ class BootObserve : public ConfctlFixture {
 protected:
     void SetUp() override {
         ConfctlFixture::SetUp();
+        context().users = &users_;
         context().refused.boot_id_path =
             (store().parent_path() / "boot_id").string();
         std::ofstream(context().refused.boot_id_path) << BOOT << "\n";
@@ -253,6 +273,10 @@ private:
     std::shared_ptr<std::vector<Logged>> kept_ =
         std::make_shared<std::vector<Logged>>();
     std::optional<Logger> log_;
+    // The unit's users: the uid the tag sets of these tests hold.
+    conf::FixedUidLookup users_{
+        std::map<std::string, std::uint32_t, std::less<>>{
+            {"scada-tagd", TAGD_UID}}};
 };
 
 // The owner's rule (13.5, 0.16): a version whose result is final, refused
@@ -411,6 +435,45 @@ TEST_F(BootObserve, AFinisherThatCannotRecordMovesNothing) {
     EXPECT_EQ(active(), 2U);
     EXPECT_EQ(switch_backs(), 0U);
     EXPECT_EQ(with_id(MESSAGE_NOT_RECORDED).size(), 1U);
+}
+
+// The uids of `scada-tagd` and `scada-io` in the uid check's tests.
+constexpr std::uint32_t TAGD_ID = 900;
+constexpr std::uint32_t IO_ID = 907;
+
+// What the uid check finds for a tag set of tagd and io, against `users`.
+std::vector<std::string> changes_with(
+    std::map<std::string, std::uint32_t, std::less<>> users) {
+    scada::tag::TagSet set;
+    set.processes = {{.name = "tagd", .uid = TAGD_ID},
+                     {.name = "io", .uid = IO_ID}};
+    const conf::FixedUidLookup lookup(std::move(users));
+    const Result<std::vector<std::string>> changed = changed_uids(lookup, set);
+    EXPECT_TRUE(changed.ok());
+    return changed.ok() ? changed.value() : std::vector<std::string>{};
+}
+
+// The uid check (13.2, 0.16): the same uids are no change; another uid is.
+TEST(ChangedUids, AnotherUidIsAChange) {
+    EXPECT_TRUE(
+        changes_with({{"scada-tagd", TAGD_ID}, {"scada-io", IO_ID}}).empty());
+    EXPECT_EQ(changes_with({{"scada-tagd", TAGD_ID}, {"scada-io", IO_ID + 1}}),
+              std::vector<std::string>{"io: 907 -> 908"});
+}
+
+// A missing user, uid 0, a uid past the largest and a shared uid count as
+// changed, with the checks of stage 6.
+TEST(ChangedUids, WhatStageSixRefusesIsAChange) {
+    constexpr std::uint32_t NO_UID = 0xFFFF'FFFFU;
+    EXPECT_EQ(changes_with({{"scada-tagd", TAGD_ID}}).size(), 1U);
+    EXPECT_EQ(changes_with({{"scada-tagd", TAGD_ID}, {"scada-io", 0}}).size(),
+              1U);
+    EXPECT_EQ(
+        changes_with({{"scada-tagd", TAGD_ID}, {"scada-io", NO_UID}}).size(),
+        1U);
+    EXPECT_EQ(
+        changes_with({{"scada-tagd", TAGD_ID}, {"scada-io", TAGD_ID}}).size(),
+        1U);
 }
 
 // Step 1: an apply left `started` is observed again and recorded "after

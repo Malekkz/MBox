@@ -10,6 +10,7 @@
 #include "scada/conf/check_run.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expanded_config.h"
+#include "scada/conf/tag_set.h"
 #include "scada/conf/validation_child.h"
 #include "scada/confchild/child.h"
 #include "scada/confcommit/observe.h"
@@ -18,15 +19,20 @@
 #include "scada/confctl/caller.h"
 #include "scada/confctl/commands.h"
 #include "scada/confctl/context.h"
+#include "scada/confctl/flows.h"
 #include "scada/confctl/locks.h"
 #include "scada/confstore/layout.h"
 #include "scada/confstore/lock.h"
 #include "scada/confstore/records.h"
 #include "scada/confstore/store.h"
+#include "scada/tag/tag_set.h"
+#include "scada/tag/tag_set_json.h"
 
 #include <fcntl.h>
 
+#include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -433,7 +439,199 @@ int driver_update_step(const Context& context, const confstore::Store& store,
     return BOOT_CHECK_REFUSED;
 }
 
+// The tag set of the version open on `version`.
+Result<scada::tag::TagSet> tag_set_of(int version) {
+    const Result<std::string> text =
+        confstore::read_file_at(version, std::string(confstore::TAG_SET_FILE),
+                                scada::tag::MAX_TAG_SET_JSON_BYTES);
+    if (!text.ok()) {
+        return text.status();
+    }
+    std::string detail;
+    Result<scada::tag::TagSet> set =
+        scada::tag::parse_tag_set_json(text.value(), detail);
+    if (!set.ok()) {
+        return Status(StatusCode::DATA_CORRUPT,
+                      "the active version's tag set cannot be read");
+    }
+    return set;
+}
+
+// What an automatic commit commits for (13.2, 13.3): the uids that changed
+// and whether the format did.
+struct AutomaticReason {
+    std::vector<std::string> uids;
+    bool format = false;
+};
+
+bool any_reason(const AutomaticReason& reason) noexcept {
+    return !reason.uids.empty() || reason.format;
+}
+
+confstore::Origin origin_of(const AutomaticReason& reason) noexcept {
+    return reason.uids.empty() ? confstore::Origin::FORMAT
+                               : confstore::Origin::UID;
+}
+
+std::string comment_of(const AutomaticReason& reason) {
+    if (reason.uids.empty()) {
+        return "expanded format changed";
+    }
+    return reason.format ? "service uid changed; expanded format changed"
+                         : "service uid changed";
+}
+
+Result<AutomaticReason> automatic_reason(const Context& context,
+                                         const confstore::Version& active) {
+    AutomaticReason reason;
+    reason.format =
+        active.meta.expanded_format != conf::EXPANDED_FORMAT_VERSION;
+    if (context.users == nullptr) {
+        return Status(StatusCode::INVALID_ARGUMENT,
+                      "no user database to look the service uids up in");
+    }
+    const Result<scada::tag::TagSet> set = tag_set_of(active.dir.get());
+    if (!set.ok()) {
+        return set.status();
+    }
+    Result<std::vector<std::string>> uids =
+        changed_uids(*context.users, set.value());
+    if (!uids.ok()) {
+        return uids.status();
+    }
+    reason.uids = std::move(uids).value();
+    return reason;
+}
+
+// The active tree copied into `rechecked.tmp/`, or the exit status if not.
+int copy_active(const Context& context, const confstore::Store& store,
+                const confstore::StoreLock& lock,
+                const confstore::Version& active, Logger& log) {
+    const std::string name(confstore::TREE_DIR);
+    constexpr int FLAGS = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
+    const Fd tree(::openat(active.dir.get(), name.c_str(), FLAGS));
+    if (!tree.valid()) {
+        note(log, LogLevel::ERROR,
+             "the active version's tree cannot be opened");
+        return BOOT_FAILED;
+    }
+    const Result<StageOutcome> copied =
+        write_rechecked(context, store, lock, tree.get());
+    if (!copied.ok()) {
+        note(log, LogLevel::ERROR, copied.status().message());
+        return BOOT_FAILED;
+    }
+    if (!copied.value().staged) {
+        for (const conf::Diagnostic& error : copied.value().report.errors) {
+            note(log, LogLevel::ERROR, conf::format(error));
+        }
+        return BOOT_AUTOMATIC_REFUSED;
+    }
+    return BOOT_OK;
+}
+
+// Step 3 of `--observe`: the automatic commit of a changed uid or expanded
+// format (13.2, 13.3, 0.16), from `rechecked.tmp/`.
+int automatic_commit_step(const Context& context, const confstore::Store& store,
+                          const confstore::StoreLock& lock, Logger& log) {
+    const Result<confstore::Version> active = store.open_active();
+    if (!active.ok()) {
+        return active.status().code() == StatusCode::NOT_FOUND ? BOOT_OK
+                                                               : BOOT_FAILED;
+    }
+    const Result<AutomaticReason> reason =
+        automatic_reason(context, active.value());
+    if (!reason.ok()) {
+        note(log, LogLevel::ERROR, reason.status().message());
+        return BOOT_FAILED;
+    }
+    if (!any_reason(reason.value())) {
+        return BOOT_OK;
+    }
+    for (const std::string& uid : reason.value().uids) {
+        note(log, LogLevel::NOTICE, "service uid changed: " + uid);
+    }
+    if (reason.value().format) {
+        note(log, LogLevel::NOTICE,
+             "expanded format changed: " + active.value().meta.expanded_format +
+                 " -> " + std::string(conf::EXPANDED_FORMAT_VERSION));
+    }
+    const confstore::VersionNumber before = active.value().number;
+    const int code = copy_active(context, store, lock, active.value(), log);
+    if (code == BOOT_OK) {
+        const ConfigRequest request{.command = ConfigCommand::COMMIT,
+                                    .source = {},
+                                    .json = false,
+                                    .confirm = true,
+                                    .comment = comment_of(reason.value())};
+        std::ostringstream out;
+        std::ostringstream err;
+        static_cast<void>(detail::run_commit(
+            request, context, store, lock,
+            detail::CommitSource{
+                .tree = context.store_root / confstore::RECHECKED_TMP,
+                .origin = origin_of(reason.value()),
+                .allow_active_tree = true,
+                .observe = true},
+            out, err));
+        note_lines(log, LogLevel::INFO, out.str());
+        note_lines(log, LogLevel::INFO, err.str());
+    }
+    if (const Status removed = remove_rechecked(context, store, lock);
+        !removed.ok()) {
+        note(log, LogLevel::ERROR, removed.message());
+    }
+    if (code == BOOT_FAILED) {
+        return code;
+    }
+    // Committed if `active` moved to a new version; the apply's result,
+    // whatever it is, is recorded.
+    const Result<confstore::VersionNumber> now = store.active_number();
+    if (code == BOOT_OK && now.ok() && now.value() > before) {
+        log.log(LogLevel::NOTICE,
+                "automatic commit of the active tree: " +
+                    comment_of(reason.value()),
+                {{MESSAGE_ID_KEY, MESSAGE_AUTOMATIC_COMMIT},
+                 {VERSION_KEY, std::to_string(now.value())}});
+        return BOOT_OK;
+    }
+    log.log(LogLevel::ERROR,
+            "the automatic commit of the active tree was refused: active "
+            "stays as it is; a service whose uid changed waits for a commit",
+            {{MESSAGE_ID_KEY, MESSAGE_AUTOMATIC_REFUSED},
+             {VERSION_KEY, std::to_string(before)}});
+    return BOOT_AUTOMATIC_REFUSED;
+}
+
 }  // namespace
+
+Result<std::vector<std::string>> changed_uids(
+    const conf::UidLookup& users, const scada::tag::TagSet& tag_set) {
+    constexpr std::string_view SERVICE_PREFIX = "scada-";
+    std::vector<std::string> changed;
+    std::map<std::uint32_t, std::string> by_uid;
+    for (const scada::tag::ProcessDefinition& process : tag_set.processes) {
+        const Result<std::optional<std::uint32_t>> found =
+            users.uid_of(std::string(SERVICE_PREFIX) + process.name);
+        if (!found.ok()) {
+            return found.status();
+        }
+        const std::optional<std::uint32_t>& uid = found.value();
+        const bool usable =
+            uid.has_value() && uid.value_or(0) != 0 &&
+            uid.value_or(0) <= scada::tag::MAX_UID &&
+            by_uid.try_emplace(uid.value_or(0), process.name).second;
+        if (!usable || uid.value_or(0) != process.uid) {
+            changed.push_back(process.name + ": " +
+                              std::to_string(process.uid) + " -> " +
+                              (uid.has_value() ? std::to_string(uid.value_or(0))
+                                               : std::string("no user")) +
+                              (usable ? "" : " (not usable)"));
+        }
+    }
+    return changed;
+}
 
 int run_recover(const Context& context, Logger& log) {
     const Opened opened = open_store(context, "scada-conf --recover", log);
@@ -527,6 +725,10 @@ int run_observe(const Context& context, Logger& log) {
     if (const int switched = switch_back_step(context, store, lock, log);
         switched != BOOT_OK) {
         return switched;
+    }
+    if (const int committed = automatic_commit_step(context, store, lock, log);
+        committed != BOOT_OK) {
+        return committed;
     }
     return driver_update_step(context, store, lock, log);
 }
