@@ -207,7 +207,7 @@ inline constexpr std::uint32_t NO_READ_NOW =
 
 // True when two plans have the same requests by count and the same cycles
 // (`by_group`, `identity`): a position in a cycle and a mark per request
-// mean the same in both (a reload, D-215).
+// mean the same in both (a reload, D-216).
 [[nodiscard]] bool same_cycles(const ReadPlan& old,
                                const ReadPlan& now) noexcept;
 

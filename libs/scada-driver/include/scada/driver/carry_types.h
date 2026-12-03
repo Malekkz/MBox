@@ -2,7 +2,7 @@
 #define SCADA_DRIVER_CARRY_TYPES_H
 
 // The maps by which a channel's run-time objects pass to the engine of a
-// new configuration at a reload (DI 3.2, 12; D-215), apart from carry.h so
+// new configuration at a reload (DI 3.2, 12; D-216), apart from carry.h so
 // that the run-time classes (failure.h, scheduler.h) can take them without
 // the compiled configuration.
 

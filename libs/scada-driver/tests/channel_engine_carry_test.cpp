@@ -1,5 +1,5 @@
 // The engine's side of a reload over the loopback (DI 3.2, 12; decision
-// D-215): the connection and run-time objects kept by name, a reset device,
+// D-216): the connection and run-time objects kept by name, a reset device,
 // demotion counts on a live and a reset row (the lead's B on #104), orders
 // across the swap (the lead's B2), reordered devices and points, a
 // reconnect, and the scheduler's timing (the lead's Q5).

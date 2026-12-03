@@ -112,7 +112,7 @@ public:
     // demoted one stays demoted for the next connect.
     void lost() noexcept;
 
-    // A reload (DI 3.2, 12; D-215), at the worker's boundary: each device
+    // A reload (DI 3.2, 12; D-216), at the worker's boundary: each device
     // of `devices` (one per device of this tracker, by name from `old`)
     // takes its old device's state, demotion, back-off, probe schedule and
     // epoch, and its unit's failure count; one with `reset` starts again,

@@ -182,7 +182,7 @@ enum class CloseReason : std::uint8_t {
     TIMED_OUT,    // no connection within `connect_timeout`
     UNREACHABLE,  // a stream's connect failed otherwise (no route, ...)
     OPEN_FAILED,  // a serial port that would not open
-    // A reload changed the channel's endpoint (DI 12; D-215).
+    // A reload changed the channel's endpoint (DI 12; D-216).
     RECONFIGURED,
 };
 
@@ -231,7 +231,7 @@ public:
     // thread asked. Fewer caps than devices gives an engine whose `status`
     // is INVALID_ARGUMENT.
     // `publish` false: the engine of a reload, built on the main thread,
-    // publishes no device state until its `take_over` (D-215).
+    // publishes no device state until its `take_over` (D-216).
     ChannelEngine(const CompiledChannel& channel, const FrameProtocol& protocol,
                   Transport& transport, Clock& clock, TagSink& tags,
                   std::span<const DeviceCaps> caps, bool publish = true);
@@ -246,7 +246,7 @@ public:
 
     [[nodiscard]] Status status() const noexcept { return status_; }
 
-    // A reload (DI 3.2, 12; D-215), on the worker at a boundary: this
+    // A reload (DI 3.2, 12; D-216), on the worker at a boundary: this
     // engine, built for the channel's new configuration with `publish`
     // false, its order host set, and the clock and sink of `old`, takes
     // `old`'s run-time objects as `carry` maps them by name. `old` must

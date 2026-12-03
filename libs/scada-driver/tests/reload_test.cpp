@@ -435,7 +435,7 @@ void expect_refused(const ReloadPlan& plan, const std::string& what) {
     EXPECT_FALSE(unchanged(plan)) << what;
 }
 
-// The carry of a channel from its plan (D-215): devices, points and
+// The carry of a channel from its plan (D-216): devices, points and
 // outputs by name, the rows of each, and the poll groups by name.
 TEST(ChannelCarry, IsBuiltFromThePlanByName) {
     const std::string temp =

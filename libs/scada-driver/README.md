@@ -102,7 +102,7 @@ An added or removed object, or a changed tag, refuses the plan. A
 protocol's own keys reset their device or reconnect their channel (a
 phase-2 deviation).
 
-The engine's side of the swap is here too, not yet called (D-215): an
+The engine's side of the swap is here too, not yet called (D-216): an
 engine built for the new configuration takes the old one's connection and
 run-time objects by name (`ChannelEngine::take_over`), and its queued
 orders end ABORTED NOT_STARTED when their output's row ends.

@@ -148,7 +148,7 @@ public:
 
     [[nodiscard]] Status status() const noexcept { return status_; }
 
-    // A reload (DI 3.2, 12; D-215), at the worker's boundary, with no order
+    // A reload (DI 3.2, 12; D-216), at the worker's boundary, with no order
     // started in `old`: takes `old`'s pacing (the channel's and each unit's
     // last request and write, so that no interval is cut short) and, for
     // each device of `devices` that is not `reset`, its timing: each poll

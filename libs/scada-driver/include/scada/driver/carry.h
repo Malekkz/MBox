@@ -2,7 +2,7 @@
 #define SCADA_DRIVER_CARRY_H
 
 // What the engine of a channel's new configuration takes from the engine of
-// the configuration before, at a reload (DI 3.2, 12; decision D-215): the
+// the configuration before, at a reload (DI 3.2, 12; decision D-216): the
 // run-time objects matched by name, from the reload's plan (reload.h).
 
 #include "scada/common/result.h"
