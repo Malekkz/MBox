@@ -343,6 +343,76 @@ TEST_F(BootObserve, AnUnrecordedSwitchIsExitFive) {
     ASSERT_EQ(with_id(MESSAGE_NOT_RECORDED).size(), 1U);
 }
 
+// A cascade (0.16): the target is the newest applied version other than the
+// refused one; refused too at the next boot, it goes one further.
+TEST_F(BootObserve, ACascadeGoesOneVersionFurtherEachBoot) {
+    make_refused();
+    {
+        const Result<confstore::Store> store =
+            confstore::Store::open(this->store());
+        ASSERT_TRUE(store.ok());
+        const Result<confstore::StoreLock> lock = confstore::StoreLock::acquire(
+            store.value(), "test", std::chrono::milliseconds(0));
+        ASSERT_TRUE(lock.ok());
+        // Version 2 applied after all, then version 3, active, refused.
+        ASSERT_TRUE(
+            confcommit::switch_active(store.value(), lock.value(), 2).ok());
+        confstore::ResultEntry applied;
+        applied.version = 2;
+        applied.time_ms = NOW_MS;
+        applied.result = confstore::ApplyState::APPLIED;
+        ASSERT_TRUE(confcommit::append_history(store.value(), lock.value(),
+                                               applied, context().owner)
+                        .ok());
+        commit_tree(store.value(), lock.value(), context().owner,
+                    std::string(confstore::DIGEST_TEXT_BYTES, 'c'),
+                    "unit: { id: three }\n");
+        record_result(store.value(), lock.value(), context().owner,
+                      confstore::ApplyState::INCOMPLETE);
+    }
+    write_refusal(std::string(confstore::DIGEST_TEXT_BYTES, 'c'));
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(active(), 2U);
+    // The next boot: version 2 refused too.
+    std::ofstream(context().refused.boot_id_path, std::ios::trunc)
+        << OTHER_BOOT << "\n";
+    write_refusal(hash_two(), OTHER_BOOT);
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(active(), 1U);
+    EXPECT_EQ(switch_backs(), 2U);
+}
+
+// A switch back at boot left `reverting_at_boot` by a crash, whose entry the
+// finisher cannot write either: nothing moves, exit 5 (13.5, 0.16).
+TEST_F(BootObserve, AFinisherThatCannotRecordMovesNothing) {
+    make_refused();
+    {
+        const Result<confstore::Store> store =
+            confstore::Store::open(this->store());
+        ASSERT_TRUE(store.ok());
+        const Result<confstore::StoreLock> lock = confstore::StoreLock::acquire(
+            store.value(), "test", std::chrono::milliseconds(0));
+        ASSERT_TRUE(lock.ok());
+        confcommit::test_support::CrashingOps cut;
+        cut.fail_next_after("rename apply.json.tmp apply.json");
+        static_cast<void>(confcommit::switch_back_at_boot(
+            store.value(), lock.value(),
+            confcommit::BootSwitchRequest{.refused = 2,
+                                          .target = 1,
+                                          .boot_id = std::string(BOOT),
+                                          .now_ms = NOW_MS,
+                                          .before_move = {}},
+            context().owner, cut));
+    }
+    confcommit::test_support::CrashingOps ops;
+    ops.fail_once("open_append history");
+    context().ops = &ops;
+    EXPECT_EQ(observe(), BOOT_NOT_RECORDED);
+    EXPECT_EQ(active(), 2U);
+    EXPECT_EQ(switch_backs(), 0U);
+    EXPECT_EQ(with_id(MESSAGE_NOT_RECORDED).size(), 1U);
+}
+
 // Step 1: an apply left `started` is observed again and recorded "after
 // restart" (13.5); nobody reports, so `incomplete`.
 TEST_F(BootObserve, AStartedApplyIsRecordedAfterRestart) {

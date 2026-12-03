@@ -526,7 +526,9 @@ Status finish_boot_switch(const Store& store, const confstore::StoreLock& lock,
         if (const Status status =
                 append_history(store, lock, entry, owner, ops);
             !status.ok()) {
-            return status;
+            // Nothing moves: `reverting_at_boot` stays for the next holder
+            // of the lock (13.5, 0.16).
+            return {status.code(), BOOT_SWITCH_NOT_RECORDED};
         }
         history.emplace_back(std::move(entry));
     }
@@ -2226,14 +2228,24 @@ Result<bool> switched_back_in_boot(const Store& store, VersionNumber refused,
     }
 }
 
-Result<std::optional<VersionNumber>> last_good_version(const Store& store) {
+Result<std::optional<VersionNumber>> last_good_version(
+    const Store& store, VersionNumber other_than) {
     try {
         const Result<std::vector<HistoryEntry>> history =
             detail::history_entries(store);
         if (!history.ok()) {
             return history.status();
         }
-        return last_good(history.value());
+        std::optional<VersionNumber> good;
+        for (const HistoryEntry& entry : history.value()) {
+            const auto* result = std::get_if<ResultEntry>(&entry);
+            if (result != nullptr && result->version != other_than &&
+                (result->result == ApplyState::APPLIED ||
+                 result->result == ApplyState::LATE)) {
+                good = std::max(good.value_or(0), result->version);
+            }
+        }
+        return good;
     } catch (const std::bad_alloc&) {
         return NO_MEMORY;
     }

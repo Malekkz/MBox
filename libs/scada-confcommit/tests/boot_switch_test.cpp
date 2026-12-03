@@ -110,7 +110,7 @@ TEST_F(BootSwitch, ItMovesActiveAndRecordsIt) {
     // The refused version stays on disk.
     EXPECT_EQ(version_names(), (std::vector<std::string>{"1", "2"}));
     const Result<std::optional<VersionNumber>> good =
-        last_good_version(store());
+        last_good_version(store(), 2);
     ASSERT_TRUE(good.ok());
     EXPECT_EQ(good.value(), 1U);
 }

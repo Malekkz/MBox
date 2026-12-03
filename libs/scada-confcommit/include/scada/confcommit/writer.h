@@ -14,6 +14,7 @@
 
 #include "scada/common/fd.h"
 #include "scada/common/result.h"
+#include "scada/common/static_string.h"
 #include "scada/common/status.h"
 #include "scada/confcommit/file_ops.h"
 #include "scada/confstore/layout.h"
@@ -273,6 +274,12 @@ struct PreparedCommit {
                                  const StoreOwner& owner,
                                  FileOps& ops = system_file_ops());
 
+// The message of a status that a finisher of a switch back at boot gives
+// when its own history entry cannot be written: nothing moved (13.5, 0.16).
+inline constexpr StaticString BOOT_SWITCH_NOT_RECORDED =
+    "the switch back at boot could not be recorded in the history: nothing "
+    "moved";
+
 // The reason a `switch_back` history entry gives.
 inline constexpr std::string_view BOOT_SWITCH_REASON =
     "scada-tagd refused the tag set of the active version at boot";
@@ -327,10 +334,12 @@ struct BootSwitchOutcome {
                                                  VersionNumber refused,
                                                  std::string_view boot_id);
 
-// The newest version whose result was `applied` or `late`, from the
-// history: the target of a switch back at boot; none if there is none.
+// The newest version other than `other_than` whose result was `applied` or
+// `late`, from the history: the target of a switch back at boot of
+// `other_than` (13.5, 0.16: a cascade goes one version further each boot);
+// none if there is none.
 [[nodiscard]] Result<std::optional<VersionNumber>> last_good_version(
-    const confstore::Store& store);
+    const confstore::Store& store, VersionNumber other_than);
 
 // Removes `version` in two steps (13.2): renamed to `<n>.del`, `versions/`
 // `fsync`ed, then its contents and the directory removed.

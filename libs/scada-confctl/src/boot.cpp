@@ -235,13 +235,13 @@ int switch_back_step(const Context& context, const confstore::Store& store,
         return BOOT_OK;
     }
     const Result<std::optional<confstore::VersionNumber>> target =
-        confcommit::last_good_version(store);
+        confcommit::last_good_version(store, refused);
     if (!target.ok()) {
         note(log, LogLevel::ERROR, target.status().message());
         return BOOT_FAILED;
     }
     const std::optional<confstore::VersionNumber>& good = target.value();
-    if (!good.has_value() || good.value_or(refused) == refused) {
+    if (!good.has_value()) {
         log.log(LogLevel::ERROR,
                 "scada-tagd refused the tag set of the active version and no "
                 "version was ever applied: no switch back; the unit has no "
@@ -505,6 +505,14 @@ int run_observe(const Context& context, Logger& log) {
         confcommit::recover(store, lock, context.now_ms(), context.owner,
                             /*after_boot=*/false, *context.ops);
     if (!recovered.ok()) {
+        // A switch back at boot left by a crash, whose entry this finisher
+        // could not write either: nothing moved (13.5), exit 5.
+        if (recovered.status().message() ==
+            confcommit::BOOT_SWITCH_NOT_RECORDED.view()) {
+            note(log, LogLevel::ERROR, recovered.status().message(),
+                 MESSAGE_NOT_RECORDED);
+            return BOOT_NOT_RECORDED;
+        }
         note(log, LogLevel::ERROR, recovered.status().message());
         return BOOT_FAILED;
     }
@@ -514,12 +522,13 @@ int run_observe(const Context& context, Logger& log) {
         note(log, LogLevel::ERROR, status.message());
         return BOOT_FAILED;
     }
-    // Step 2, then step 4 whatever step 2 gave; the first failure is the
-    // exit status. Step 3, the automatic commits, comes with its source
-    // (the lead's ruling pending).
-    const int switched = switch_back_step(context, store, lock, log);
-    const int checked = driver_update_step(context, store, lock, log);
-    return switched != BOOT_OK ? switched : checked;
+    // The first step that ends with a status other than 0 ends
+    // `--observe` (13, 0.16): 3 or 5 here skip the automatic commits.
+    if (const int switched = switch_back_step(context, store, lock, log);
+        switched != BOOT_OK) {
+        return switched;
+    }
+    return driver_update_step(context, store, lock, log);
 }
 
 }  // namespace scada::confctl
