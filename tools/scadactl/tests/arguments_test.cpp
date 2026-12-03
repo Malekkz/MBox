@@ -161,17 +161,40 @@ TEST(Arguments, ConfigCommands) {
     EXPECT_TRUE(refused({"config", "stage", ""}));
     EXPECT_TRUE(refused({"config", "stage", "a", "b"}));
     EXPECT_TRUE(refused({"config", "validate", "extra"}));
-    EXPECT_TRUE(refused({"config", "commit"}));
+    EXPECT_TRUE(refused({"config", "commit", "extra"}));
     EXPECT_TRUE(refused({"config", "validate", "--base-dir", "/x"}));
     EXPECT_TRUE(refused({"config", "validate", "--tagd-uid", "5"}));
     EXPECT_TRUE(refused({"config", "validate", "--count", "1"}));
 }
 
+// `config commit` (D-210): --confirm and --comment, each once, for it only;
+// the comment is taken as given, also when it starts with dashes.
+TEST(Arguments, ConfigCommit) {
+    const Arguments bare = parse_ok({"config", "commit"});
+    EXPECT_EQ(bare.command, Command::CONFIG_COMMIT);
+    EXPECT_FALSE(bare.confirm);
+    EXPECT_FALSE(bare.comment.has_value());
+    const Arguments full = parse_ok({"--json", "config", "commit", "--confirm",
+                                     "--comment", "--ana: pump limits"});
+    EXPECT_TRUE(full.json);
+    EXPECT_TRUE(full.confirm);
+    EXPECT_EQ(full.comment, "--ana: pump limits");
+    EXPECT_TRUE(refused({"config", "commit", "--comment"}));
+    EXPECT_TRUE(refused({"config", "commit", "--comment", ""}));
+    EXPECT_TRUE(refused({"config", "commit", "--confirm", "--confirm"}));
+    EXPECT_TRUE(
+        refused({"config", "commit", "--comment", "a", "--comment", "b"}));
+    EXPECT_TRUE(refused({"config", "validate", "--confirm"}));
+    EXPECT_TRUE(refused({"status", "--comment", "a"}));
+    EXPECT_TRUE(refused({"config", "commit", "--base-dir", "/x"}));
+}
+
 TEST(Arguments, UsageNamesEveryCommandAndOption) {
     for (const std::string_view word :
          {"status", "tag list", "tag get", "tag watch", "config stage",
-          "config validate", "--json", "--count", "--base-dir", "--tagd-uid",
-          "--help", "Exit codes", "unaudited", "group scada"}) {
+          "config validate", "config commit", "--confirm", "--comment",
+          "--json", "--count", "--base-dir", "--tagd-uid", "--help",
+          "Exit codes", "unaudited", "group scada"}) {
         EXPECT_NE(USAGE.find(word), std::string_view::npos) << word;
     }
 }

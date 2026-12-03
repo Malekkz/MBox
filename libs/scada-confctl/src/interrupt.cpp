@@ -1,11 +1,13 @@
-// A Ctrl-C or SIGTERM while a config command observes an apply (decision
-// D-210).
+// A Ctrl-C, SIGTERM or SIGHUP while a config command observes an apply
+// (decision D-210).
 
 #include "scada/confctl/interrupt.h"
 
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): POSIX signal functions are declared here, not in <csignal>
 
+#include <array>
 #include <atomic>
+#include <cstddef>
 
 namespace scada::confctl {
 
@@ -18,11 +20,15 @@ namespace {
 constinit std::atomic<bool> config_interrupted{false};
 static_assert(std::atomic<bool>::is_always_lock_free);
 
-// The dispositions to restore.
+// The signals that interrupt a config command: Ctrl-C, a stop of the
+// service manager or of `kill`, and the hang-up of the terminal (an ssh
+// connection that drops; the review of PR 262).
+constexpr std::array<int, InterruptGuard::SIGNAL_COUNT> SIGNALS = {
+    SIGINT, SIGTERM, SIGHUP};
+
+// The dispositions to restore, one per signal of SIGNALS.
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): process-wide, as the dispositions are
-struct sigaction saved_interrupt {};
-// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): process-wide, as the dispositions are
-struct sigaction saved_terminate {};
+std::array<struct sigaction, InterruptGuard::SIGNAL_COUNT> saved{};
 
 extern "C" void on_interrupt(int /*signal*/) {
     config_interrupted.store(true, std::memory_order_relaxed);
@@ -37,17 +43,20 @@ InterruptGuard::InterruptGuard() noexcept {
     static_cast<void>(::sigemptyset(&action.sa_mask));
     // No SA_RESTART: a wait in progress returns early.
     action.sa_flags = 0;
-    restore_interrupt_ = ::sigaction(SIGINT, &action, &saved_interrupt) == 0;
-    restore_terminate_ = ::sigaction(SIGTERM, &action, &saved_terminate) == 0;
-    installed_ = restore_interrupt_ && restore_terminate_;
+    bool every = true;
+    for (std::size_t i = 0; i < SIGNAL_COUNT; ++i) {
+        restore_.at(i) = ::sigaction(SIGNALS.at(i), &action, &saved.at(i)) == 0;
+        every = every && restore_.at(i);
+    }
+    installed_ = every;
 }
 
 InterruptGuard::~InterruptGuard() {
-    if (restore_interrupt_) {
-        static_cast<void>(::sigaction(SIGINT, &saved_interrupt, nullptr));
-    }
-    if (restore_terminate_) {
-        static_cast<void>(::sigaction(SIGTERM, &saved_terminate, nullptr));
+    for (std::size_t i = 0; i < SIGNAL_COUNT; ++i) {
+        if (restore_.at(i)) {
+            static_cast<void>(
+                ::sigaction(SIGNALS.at(i), &saved.at(i), nullptr));
+        }
     }
 }
 

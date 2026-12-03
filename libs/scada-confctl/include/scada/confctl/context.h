@@ -16,6 +16,7 @@
 #include "scada/confcommit/tag_reports.h"
 #include "scada/confcommit/writer.h"
 #include "scada/confctl/caller.h"
+#include "scada/confctl/prompt.h"
 
 #include <chrono>
 #include <cstdint>
@@ -74,6 +75,12 @@ struct Context {
         &confcommit::system_observer_clock();
     // Where `scada-tagd`'s refusal record is, and its uid (13.5).
     confcommit::RefusedRecordPlace refused;
+    // Where a commit asks for its confirmation and comment; the process's
+    // terminal outside a test.
+    Prompter* prompter = &terminal_prompter();
+    // The name of `credentials.real_uid` in the user database: a commit's
+    // author (13.2), never taken from the environment.
+    std::string author_name;
 };
 
 // The unit's context: the process's credentials, the store at
@@ -82,7 +89,8 @@ struct Context {
 // owner root:scada and `staging/`'s group `scada-check` from the system's
 // user database, which `users` and `check_users` also read; the reports of
 // an apply from the tag database, and `scada-tagd`'s uid for its refusal
-// record. An error if a group or `scada-tagd` cannot be looked up. The
+// record; the author's name, the real uid's in the user database. An
+// error if a group, `scada-tagd` or the author cannot be looked up. The
 // credentials are read first and the rest only if they pass C-1, so a refused
 // caller opens nothing.
 class UnitContext {

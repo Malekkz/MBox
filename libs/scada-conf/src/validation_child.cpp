@@ -487,10 +487,17 @@ private:
         if (!problem.empty()) {
             return problem;
         }
+        const std::int64_t limit =
+            config.process_settings.generation_change_limit_ns;
+        if (!out.empty() && out.front().generation_change_limit_ns != limit) {
+            return "the generation_change_limit of its expanded file of " +
+                   process + " is not that of the other files";
+        }
         const std::span<const std::string> files = document.files();
         out.push_back(ReceivedExpanded{
             .process = process,
-            .files = std::vector<std::string>(files.begin(), files.end())});
+            .files = std::vector<std::string>(files.begin(), files.end()),
+            .generation_change_limit_ns = limit});
         return std::string();
     }
 

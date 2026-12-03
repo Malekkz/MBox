@@ -17,6 +17,9 @@ service (`scada-conf --recover`). Decision D-196.
     that there is a comment; then renames it, writes its `started` history entry before the
     link moves, and switches `active`. It runs no recovery: the caller
     recovers before it makes `<n>.tmp`;
+  - `make_prepared` makes the caller's `versions/<n>.tmp`, private until
+    `commit_prepared` settles it, and `discard_prepared` removes it when
+    the caller gives up before the commit (`scadactl config commit`);
   - `commit` writes a version from bytes in memory into `<n>.tmp`, then
     runs `commit_prepared` on it, so both take one path through steps 2
     and 3;

@@ -11,6 +11,7 @@
 #include "scada/confcommit/observe.h"
 #include "scada/confcommit/writer.h"
 #include "scada/confctl/context.h"
+#include "scada/confctl/prompt.h"
 #include "scada/confstore/layout.h"
 #include "scada/confstore/store.h"
 #include "scada/test/temp_directory.h"
@@ -28,6 +29,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -65,9 +67,20 @@ public:
     Result<std::vector<std::string>> processes(
         const confstore::Store& /*store*/,
         confstore::VersionNumber /*version*/) override {
+        if (!processes_status_.ok()) {
+            return processes_status_;
+        }
         return processes_;
     }
-    std::optional<std::string> generation_hash() override { return {}; }
+    // From now on the processes of a version cannot be had: the observer
+    // fails.
+    void fail_processes(Status status) { processes_status_ = status; }
+    std::optional<std::string> generation_hash() override {
+        return generation_;
+    }
+    void set_generation(std::optional<std::string> hash) {
+        generation_ = std::move(hash);
+    }
     confcommit::ProcessReading read(const std::string& process) override {
         const auto found = readings_.find(process);
         return found == readings_.end() ? confcommit::ProcessReading{}
@@ -80,7 +93,50 @@ public:
 
 private:
     std::vector<std::string> processes_{"tagd"};
+    Status processes_status_;
+    std::optional<std::string> generation_;
     std::map<std::string, confcommit::ProcessReading> readings_;
+};
+
+// The operator, scripted: a terminal or not, the answers in order (none
+// once they run out: end of input), and an action run at each question,
+// before its answer, for what happens while a question is open.
+class FakePrompter final : public Prompter {
+public:
+    bool interactive() override { return interactive_; }
+    std::optional<std::string> ask(std::string_view question,
+                                   std::chrono::milliseconds limit) override {
+        questions_.emplace_back(question);
+        limits_.push_back(limit);
+        if (on_ask_) {
+            on_ask_();
+        }
+        if (answers_.empty()) {
+            return std::nullopt;
+        }
+        std::optional<std::string> answer = std::move(answers_.front());
+        answers_.erase(answers_.begin());
+        return answer;
+    }
+
+    void set_interactive(bool interactive) { interactive_ = interactive; }
+    void answer(std::optional<std::string> text) {
+        answers_.push_back(std::move(text));
+    }
+    void on_ask(std::function<void()> action) { on_ask_ = std::move(action); }
+    [[nodiscard]] const std::vector<std::string>& questions() const {
+        return questions_;
+    }
+    [[nodiscard]] const std::vector<std::chrono::milliseconds>& limits() const {
+        return limits_;
+    }
+
+private:
+    bool interactive_ = false;
+    std::vector<std::optional<std::string>> answers_;
+    std::function<void()> on_ask_;
+    std::vector<std::string> questions_;
+    std::vector<std::chrono::milliseconds> limits_;
 };
 
 // Time that passes only when the observer waits.
@@ -129,9 +185,12 @@ protected:
         context_.observer_clock = &observer_clock_;
         context_.refused.path = (base_ / "refused.json").string();
         context_.refused.tagd_uid = ::geteuid();
+        context_.prompter = &prompter_;
+        context_.author_name = "root";
     }
 
     [[nodiscard]] FakeReports& reports() { return reports_; }
+    [[nodiscard]] FakePrompter& prompter() { return prompter_; }
     [[nodiscard]] FakeObserverClock& observer_clock() {
         return observer_clock_;
     }
@@ -158,6 +217,7 @@ private:
     fs::path base_;
     FakeReports reports_;
     FakeObserverClock observer_clock_;
+    FakePrompter prompter_;
     Context context_;
 };
 

@@ -183,7 +183,9 @@ TEST_F(Root, TheStagedTreeHasTheStagingGroup) {
     std::ostringstream err;
     ASSERT_EQ(run_config(ConfigRequest{.command = ConfigCommand::STAGE,
                                        .source = source().string(),
-                                       .json = false},
+                                       .json = false,
+                                       .confirm = false,
+                                       .comment = {}},
                          context(), out, err),
               EXIT_OK)
         << err.str();
@@ -205,7 +207,9 @@ TEST_F(Root, APrivateDirectorysParentOwnedByAnotherIsRefused) {
     std::ostringstream staged_err;
     ASSERT_EQ(run_config(ConfigRequest{.command = ConfigCommand::STAGE,
                                        .source = source().string(),
-                                       .json = false},
+                                       .json = false,
+                                       .confirm = false,
+                                       .comment = {}},
                          context(), staged, staged_err),
               EXIT_OK)
         << staged_err.str();
@@ -220,7 +224,9 @@ TEST_F(Root, APrivateDirectorysParentOwnedByAnotherIsRefused) {
     std::ostringstream err;
     EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
                                        .source = {},
-                                       .json = false},
+                                       .json = false,
+                                       .confirm = false,
+                                       .comment = {}},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_NE(err.str().find(refusal), std::string::npos) << err.str();
@@ -232,7 +238,9 @@ TEST_F(Root, APrivateDirectorysParentOwnedByAnotherIsRefused) {
     err.str({});
     EXPECT_EQ(run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
                                        .source = {},
-                                       .json = false},
+                                       .json = false,
+                                       .confirm = false,
+                                       .comment = {}},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_EQ(err.str().find(refusal), std::string::npos) << err.str();

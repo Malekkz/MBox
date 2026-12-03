@@ -23,10 +23,11 @@ enum class Command : std::uint8_t {
     TAG_LIST,
     TAG_GET,
     TAG_WATCH,
-    // `config stage <dir>` and `config validate` (configuration schemas
-    // 13; libscada-confctl, D-208): root only.
+    // `config stage <dir>`, `config validate` and `config commit`
+    // (configuration schemas 13; libscada-confctl, D-208, D-210): root only.
     CONFIG_STAGE,
     CONFIG_VALIDATE,
+    CONFIG_COMMIT,
 };
 
 struct Arguments {
@@ -47,6 +48,10 @@ struct Arguments {
     std::optional<std::uint64_t> count;
     // The tree of `config stage`.
     std::string config_source;
+    // --confirm and --comment of `config commit`: no prompt, and the
+    // comment; without --comment it is asked on the terminal.
+    bool confirm = false;
+    std::optional<std::string> comment;
 };
 
 // Parses the arguments `args` (without the program name), which are

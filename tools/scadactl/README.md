@@ -3,7 +3,8 @@
 The local command-line tool (reference section 11.5). It reads the
 shared-memory tag database directly, read-only: `status`, `tag list`, `tag
 get` and `tag watch`, which never write. Since #102 it also has the config
-commands, `config stage` and `config validate` (root only; below). It is the
+commands, `config stage`, `config validate` and `config commit` (root only;
+below). It is the
 seed of
 emergency direct mode (reference 11.6), which phase 10 completes; the API
 mode of section 11.5 comes with phase 4.
@@ -94,8 +95,20 @@ copied. `scadactl config validate` validates `staging/` in the validation
 child and runs each protocol's check on the result, writing nothing in the
 store. Both are `libscada-confctl`'s (configuration schemas 13, decision
 D-208); `scadactl --help` gives the longest each can hold the store's locks,
-computed from the limits of the build. `config commit` comes with the second
-part of slice 102d.
+computed from the limits of the build.
+
+`scadactl config commit` validates `staging/` the same way, says what the
+commit does (a reload or a restart of the data plane; for a restart each
+output it removes, with its `on_shutdown` action in the active version; the
+processes not installed) and asks `y`/`yes` on the terminal,
+then the comment; `--confirm` and `--comment <text>` give them instead, and
+`--json` needs both. It copies `staging/` into the new version checking that
+the bytes are the ones validated, makes the version active and observes its
+apply for up to 30 s. A Ctrl-C, SIGTERM or SIGHUP (an ssh connection that
+drops) before the commit commits nothing; after it, it ends the observation
+and records the apply `incomplete` (decision D-210). Ctrl-Z at a question
+stops the command with the store lock held, so other config commands wait
+until it goes on.
 
 ## Who may run it
 
@@ -122,11 +135,25 @@ scadactl --json tag watch 'plant.pump1.*'
 scadactl --base-dir /tmp/db --tagd-uid 1000 status   # a database of a test
 sudo scadactl config stage /home/op/tree
 sudo scadactl config validate
+sudo scadactl config commit --comment 'ana: pump 2 limits'
+sudo scadactl --json config commit --confirm --comment 'ana: pump 2 limits'
 ```
 
 Exit codes: 0 success, 1 error (no database, no such tag, no access; for
 the config commands, a refused tree or a failure), 2 wrong arguments (and,
 for the config commands, a caller that is not root).
+
+`config commit` has its own (D-210):
+
+| Exit | Meaning |
+|---|---|
+| 0 | `applied`, or `late`, with the time taken |
+| 1 | `failed` (a process refused it, or `scada-tagd` refused the tag set and `active` went back), or refused or failed before `active` moved: nothing committed |
+| 2 | refused before any work: not root, not confirmed (no, no answer within 5 min, end of input, Ctrl-C), no comment (or only spaces and tabs), `--json` without `--confirm` |
+| 3 | `incomplete`: committed and active, not applied by the running services; it takes effect when `scada-tagd` next starts. Also a commit whose apply could not be observed (`--json` outcome `unobserved`, with the version and the reason): the next config command observes it |
+
+In this build every successful commit ends with 3: no service applies a new
+version while it runs yet (102e and the reload slices).
 
 ## Structure
 

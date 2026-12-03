@@ -84,6 +84,10 @@ struct ReceivedExpanded {
     std::string process;
     // Its `files` table: the places its check may name (13.1).
     std::vector<std::string> files;
+    // `data_plane.generation_change_limit` as its header resolves it, in
+    // ns: one value for the tree, which root checks every file gives (the
+    // limit a commit's observer uses, D-210).
+    std::int64_t generation_change_limit_ns = 0;
 };
 
 // What root has of a validation in the child.

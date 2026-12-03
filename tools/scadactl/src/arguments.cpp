@@ -25,6 +25,7 @@ const std::string_view USAGE =
     "       scadactl [options] tag watch <pattern> [--count <n>]\n"
     "       scadactl [--json] config stage <dir>\n"
     "       scadactl [--json] config validate\n"
+    "       scadactl [--json] config commit [--confirm] [--comment <text>]\n"
     "       scadactl --help\n"
     "\n"
     "Reads the shared-memory tag database directly. It only reads: it\n"
@@ -69,6 +70,9 @@ const std::string_view USAGE =
     "  --tagd-uid <uid>     User id that must own the database directory\n"
     "                       and its header. Default: the uid of the user\n"
     "                       scada-tagd.\n"
+    "  --confirm            config commit only: commit without asking.\n"
+    "  --comment <text>     config commit only: the comment of the commit;\n"
+    "                       without it, it is asked on the terminal.\n"
     "  --help               Show this text and exit.\n"
     "\n"
     "Marks: in the human-readable form the first column of a tag is '!' for\n"
@@ -96,7 +100,8 @@ const std::string_view USAGE =
     "Exit codes: 0 success, also when scada-tagd is down or every tag is\n"
     "BAD (the output shows it); 1 error (no database, no such tag, no\n"
     "access, output that cannot be written, a change ring that does not\n"
-    "match the database); 2 wrong arguments.\n";
+    "match the database); 2 wrong arguments. The config commands have\n"
+    "their own, below.\n";
 
 namespace {
 
@@ -134,6 +139,14 @@ bool take_option_value(std::string_view option, std::string_view value,
         }
         scan.base_dir_given = true;
         result.base_dir = value;
+        return true;
+    }
+    if (option == "--comment") {
+        if (result.comment) {
+            detail = "--comment is given twice";
+            return false;
+        }
+        result.comment = std::string(value);
         return true;
     }
     if (option == "--tagd-uid") {
@@ -182,8 +195,14 @@ bool scan_arguments(std::span<const std::string_view> args, Arguments& result,
                 return false;
             }
             result.json = true;
+        } else if (arg == "--confirm") {
+            if (result.confirm) {
+                detail = "--confirm is given twice";
+                return false;
+            }
+            result.confirm = true;
         } else if (arg == "--base-dir" || arg == "--tagd-uid" ||
-                   arg == "--count") {
+                   arg == "--count" || arg == "--comment") {
             if (index + 1 >= args.size() || args[index + 1].empty()) {
                 detail.assign(arg);
                 detail.append(" needs a value");
@@ -263,7 +282,7 @@ bool parse_tag_command(std::span<const std::string_view> rest,
 bool parse_config_command(std::span<const std::string_view> rest,
                           Arguments& result, std::string& detail) {
     if (rest.empty()) {
-        detail = "config needs a command: stage or validate";
+        detail = "config needs a command: stage, validate or commit";
         return false;
     }
     const std::string_view sub = rest.front();
@@ -283,6 +302,14 @@ bool parse_config_command(std::span<const std::string_view> rest,
             return false;
         }
         result.command = Command::CONFIG_VALIDATE;
+        return true;
+    }
+    if (sub == "commit") {
+        if (!operands.empty()) {
+            detail = "config commit takes no arguments but its options";
+            return false;
+        }
+        result.command = Command::CONFIG_COMMIT;
         return true;
     }
     detail = "unknown config command ";
@@ -338,8 +365,14 @@ std::optional<Arguments> parse_arguments(std::span<const std::string_view> args,
         detail = "--count is an option of tag watch only";
         return std::nullopt;
     }
+    if ((result.confirm || result.comment) &&
+        result.command != Command::CONFIG_COMMIT) {
+        detail = "--confirm and --comment are options of config commit only";
+        return std::nullopt;
+    }
     const bool config = result.command == Command::CONFIG_STAGE ||
-                        result.command == Command::CONFIG_VALIDATE;
+                        result.command == Command::CONFIG_VALIDATE ||
+                        result.command == Command::CONFIG_COMMIT;
     if (config && (scan.base_dir_given || result.tagd_uid)) {
         detail =
             "--base-dir and --tagd-uid are options of the tag database "

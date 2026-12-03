@@ -16,13 +16,16 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <ios>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -279,6 +282,108 @@ TEST_F(TreeScan, ADigestFailsWhenTheTreeChangesBetweenThePasses) {
         EXPECT_EQ(digest.status().code(), StatusCode::IO_ERROR);
         EXPECT_EQ(digest.status().message(),
                   "the configuration tree changed while it was read");
+    }
+}
+
+// What a sink was handed: each file's path, its announced length and its
+// bytes; `fail_at` makes the call of that number fail.
+class KeepingSink : public TreeSink {
+public:
+    struct File {
+        std::string path;
+        std::uint64_t length = 0;
+        std::string bytes;
+        bool ended = false;
+    };
+
+    Status begin_file(std::string_view path, std::uint64_t length) override {
+        files_.push_back(File{.path = std::string(path),
+                              .length = length,
+                              .bytes = {},
+                              .ended = false});
+        return next();
+    }
+    Status write(std::string_view bytes) override {
+        files_.back().bytes.append(bytes);
+        return next();
+    }
+    Status end_file() override {
+        files_.back().ended = true;
+        return next();
+    }
+
+    [[nodiscard]] const std::vector<File>& files() const { return files_; }
+    [[nodiscard]] std::size_t calls() const { return calls_; }
+    void fail_at(std::size_t call) { fail_at_ = call; }
+
+private:
+    Status next() {
+        ++calls_;
+        return calls_ == fail_at_
+                   ? Status(StatusCode::RESOURCE_EXHAUSTED, "the disk is full")
+                   : Status();
+    }
+
+    std::vector<File> files_;
+    std::size_t calls_ = 0;
+    std::size_t fail_at_ = 0;
+};
+
+// `got` is the file `path` of `tree`, whole and ended.
+void expect_kept(const KeepingSink::File& got, const std::string& path,
+                 const Tree& tree) {
+    SCOPED_TRACE(got.path);
+    EXPECT_EQ(got.path, path);
+    const auto kept = std::ranges::find_if(
+        tree.files,
+        [&got](const TreeFile& file) { return file.path == got.path; });
+    ASSERT_NE(kept, tree.files.end());
+    EXPECT_EQ(got.bytes, kept->content);
+    EXPECT_EQ(got.length, kept->content.size());
+    EXPECT_TRUE(got.ended);
+}
+
+// A commit copies the tree as it digests it (D-210, B1): the sink gets the
+// files stage 1 kept, in byte order of their paths, each whole and ended.
+TEST_F(TreeScan, ADigestHandsTheSinkWhatItDigests) {
+    constexpr std::size_t LARGE = 200 * 1024 + 3;
+    write("system.yaml", "a: 1\n");
+    write_size("tags/large.yaml", LARGE);
+    write("tags/a_b.yaml", "x");
+    write("tags/a.yaml", "y");
+    write("notes.txt", "");
+    ASSERT_EQ(scan().size(), 1U);
+    const Fd dir = open_directory(root());
+    ASSERT_TRUE(dir.valid());
+    Diagnostics diagnostics;
+    KeepingSink sink;
+    const Result<TreeDigest> digest =
+        digest_tree(dir.get(), diagnostics, {}, sink);
+    ASSERT_TRUE(digest.ok()) << digest.status().message();
+    EXPECT_EQ(digest.value().config_id, config_id(tree()));
+    ASSERT_EQ(sink.files().size(), tree().files.size());
+    for (std::size_t i = 0; i < sink.files().size(); ++i) {
+        expect_kept(sink.files()[i], digest.value().files[i], tree());
+    }
+}
+
+// The sink's error is the result, and it is not called again.
+TEST_F(TreeScan, ASinksErrorStopsTheDigest) {
+    write("system.yaml", "a: 1\n");
+    write("tags/a.yaml", "y");
+    // Begin, write and end for each of the two files.
+    constexpr std::size_t SINK_CALLS = 6;
+    for (std::size_t call = 1; call <= SINK_CALLS; ++call) {
+        SCOPED_TRACE(call);
+        const Fd dir = open_directory(root());
+        Diagnostics diagnostics;
+        KeepingSink sink;
+        sink.fail_at(call);
+        const Result<TreeDigest> digest =
+            digest_tree(dir.get(), diagnostics, {}, sink);
+        ASSERT_FALSE(digest.ok());
+        EXPECT_EQ(digest.status().code(), StatusCode::RESOURCE_EXHAUSTED);
+        EXPECT_EQ(sink.calls(), call);
     }
 }
 

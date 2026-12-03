@@ -7,6 +7,7 @@
 #include "scada/common/config_id_stream.h"
 #include "scada/common/result.h"
 #include "scada/common/sha256.h"
+#include "scada/common/status.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/tree.h"
 
@@ -51,6 +52,35 @@ struct TreeDigest {
 // of an unchanged tree.
 [[nodiscard]] Result<TreeDigest> digest_tree(int dir, Diagnostics& diagnostics,
                                              const ScanLimits& limits = {});
+
+// Where `digest_tree` hands the bytes it digests in its second pass: each
+// file in byte order of its path, as `begin_file`, its bytes in chunks
+// through `write`, then `end_file`, so that what the sink keeps is exactly
+// what was digested (a commit's copy of `staging/`, D-210, B1). An error of
+// the sink stops the pass and is returned; the sink is not called again.
+class TreeSink {
+public:
+    TreeSink() = default;
+    virtual ~TreeSink() = default;
+    TreeSink(const TreeSink&) = delete;
+    TreeSink& operator=(const TreeSink&) = delete;
+    TreeSink(TreeSink&&) = delete;
+    TreeSink& operator=(TreeSink&&) = delete;
+
+    // The next file: its path below the tree, `/` between names, and its
+    // length in bytes, which `write` then gives in full.
+    [[nodiscard]] virtual Status begin_file(std::string_view path,
+                                            std::uint64_t length) = 0;
+    [[nodiscard]] virtual Status write(std::string_view bytes) = 0;
+    [[nodiscard]] virtual Status end_file() = 0;
+};
+
+// As above, handing the second pass to `sink` as well. A file that changed
+// fails as above, possibly after the sink took part of it: the caller
+// discards what the sink kept.
+[[nodiscard]] Result<TreeDigest> digest_tree(int dir, Diagnostics& diagnostics,
+                                             const ScanLimits& limits,
+                                             TreeSink& sink);
 
 // `bytes` as lower-case hexadecimal digits, two per byte: the form of
 // `config_id` and `config_hash` in the files beside a tree (13.2, 13.3).

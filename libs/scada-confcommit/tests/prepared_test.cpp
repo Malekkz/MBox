@@ -4,6 +4,7 @@
 
 #include "commit_fixture.h"
 
+#include "scada/common/fd.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/confcommit/file_ops.h"
@@ -510,6 +511,37 @@ TEST_F(PreparedTest, AFailedSettleRemovesThePreparedVersion) {
     EXPECT_EQ(commit_two(ops).status().code(), StatusCode::IO_ERROR);
     EXPECT_EQ(names_in(versions()), std::vector<std::string>{"1"});
     EXPECT_EQ(active_number_of(store()), 1U);
+}
+
+// The caller's `<n>.tmp` (D-210): made private and opened, refused when
+// the name is taken; discarded with all it holds, a planted file or link
+// too, and nothing there is no error.
+TEST_F(PreparedTest, APreparedVersionIsMadePrivateAndDiscarded) {
+    {
+        const Result<Fd> made = make_prepared(store(), lock(), 2, owner());
+        ASSERT_TRUE(made.ok()) << made.status().message();
+        struct stat info {};
+        ASSERT_EQ(::fstat(made.value().get(), &info), 0);
+        EXPECT_TRUE(S_ISDIR(info.st_mode));
+        // The set-group-id bit comes from `versions/`; no one but the owner
+        // has access.
+        constexpr mode_t ACCESS_BITS = 0777;
+        EXPECT_EQ(info.st_mode & ACCESS_BITS, 0700U);
+        EXPECT_EQ(make_prepared(store(), lock(), 2, owner()).status().code(),
+                  StatusCode::ALREADY_EXISTS);
+    }
+    fs::create_directories(versions() / "2.tmp" / "expanded");
+    write_text(versions() / "2.tmp" / "expanded" / "io.json", "{}");
+    fs::create_symlink(root(), versions() / "2.tmp" / "elsewhere");
+    ASSERT_TRUE(discard_prepared(store(), lock(), 2).ok());
+    EXPECT_EQ(names_in(versions()), std::vector<std::string>{"1"});
+    EXPECT_TRUE(fs::exists(root() / "history"));
+    EXPECT_TRUE(discard_prepared(store(), lock(), 2).ok());
+    write_text(versions() / "2.tmp", "not a directory");
+    EXPECT_TRUE(discard_prepared(store(), lock(), 2).ok());
+    EXPECT_EQ(names_in(versions()), std::vector<std::string>{"1"});
+    EXPECT_EQ(make_prepared(store(), lock(), 0, owner()).status().code(),
+              StatusCode::INVALID_ARGUMENT);
 }
 
 }  // namespace

@@ -342,6 +342,10 @@ TEST_F(ValidationChild, AValidTreeIsAcceptedAndItsFilesWritten) {
     EXPECT_EQ(got.expanded[0].process, "drv-modbus");
     EXPECT_EQ(got.expanded[1].process, "io");
     EXPECT_FALSE(got.expanded[0].files.empty());
+    // The default limit, 5 s, in every file (D-210).
+    constexpr std::int64_t DEFAULT_LIMIT_NS = 5'000'000'000;
+    EXPECT_EQ(got.expanded[0].generation_change_limit_ns, DEFAULT_LIMIT_NS);
+    EXPECT_EQ(got.expanded[1].generation_change_limit_ns, DEFAULT_LIMIT_NS);
     expect_files(out(), got.config_hash);
 }
 
@@ -397,6 +401,18 @@ TEST_F(ValidationChild, AnotherConfigIdIsCaught) {
                   })),
               "the config_id or config_hash of its expanded file of io is "
               "not the tree's");
+}
+
+// One limit for the tree: a file that gives another is caught (D-210).
+TEST_F(ValidationChild, AnotherGenerationChangeLimitIsCaught) {
+    EXPECT_EQ(could_not_run(change_expanded(
+                  "io",
+                  [](std::string& text) {
+                      replace_first(text, R"("generation_change_limit":"5s")",
+                                    R"("generation_change_limit":"6s")");
+                  })),
+              "the generation_change_limit of its expanded file of io is not "
+              "that of the other files");
 }
 
 TEST_F(ValidationChild, AnotherConfigHashIsCaught) {

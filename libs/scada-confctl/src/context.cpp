@@ -10,15 +10,18 @@
 #include "scada/confstore/layout.h"
 #include "scada/confstore/lock.h"
 
+#include <pwd.h>
 #include <sys/types.h>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <ctime>
 #include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace scada::confctl {
 
@@ -61,6 +64,22 @@ Result<gid_t> group_of(const confchild::UserDirectory& directory,
     return *gid;
 }
 
+// The name of `uid` in the user database (getpwuid_r), never from the
+// environment (C-1).
+Result<std::string> user_name(uid_t uid) {
+    constexpr std::size_t BUFFER_BYTES = std::size_t{16} * 1024;
+    std::vector<char> buffer(BUFFER_BYTES);
+    passwd entry{};
+    passwd* found = nullptr;
+    const int error =
+        ::getpwuid_r(uid, &entry, buffer.data(), buffer.size(), &found);
+    if (error != 0 || found == nullptr || found->pw_name == nullptr) {
+        return Status(StatusCode::NOT_FOUND,
+                      "the caller's user name cannot be looked up");
+    }
+    return std::string(found->pw_name);
+}
+
 }  // namespace
 
 Status UnitContext::load() {
@@ -100,6 +119,11 @@ Status UnitContext::load() {
     if (!tagd_uid.has_value()) {
         return {StatusCode::NOT_FOUND, "the user scada-tagd does not exist"};
     }
+    const Result<std::string> author = user_name(context_.credentials.real_uid);
+    if (!author.ok()) {
+        return author.status();
+    }
+    context_.author_name = author.value();
     context_.reports = &reports_;
     context_.refused.tagd_uid = *tagd_uid;
     return {};
