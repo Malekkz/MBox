@@ -1,0 +1,73 @@
+#ifndef SCADA_CONFCTL_BOOT_H
+#define SCADA_CONFCTL_BOOT_H
+
+// The boot oneshots of configuration schemas 13 (0.16; decision D-215):
+// `scada-conf --recover`, before every service, and `scada-conf --observe`,
+// after `scada-tagd`. Each runs as root under the store lock and logs every
+// step; `services/scada-conf` only parses its option and calls one of them.
+
+#include "scada/common/log.h"
+#include "scada/confctl/context.h"
+
+#include <string_view>
+
+namespace scada::confctl {
+
+// The exit statuses of the oneshots (13). `--recover` gives 0 or 1.
+// `--observe` gives all six; 2 to 5 are in its unit's
+// `RestartPreventExitStatus=`, so the unit shows failed without a restart
+// loop.
+inline constexpr int BOOT_OK = 0;
+// The oneshot's own failure: the store, the lock, memory. Restarted.
+inline constexpr int BOOT_FAILED = 1;
+// The check after a driver update refused the active version (13.1).
+inline constexpr int BOOT_CHECK_REFUSED = 2;
+// A version `scada-tagd` refused at boot, and no version to go back to
+// (13.5).
+inline constexpr int BOOT_NO_TARGET = 3;
+// An automatic commit was refused: `active` stays (13.2, 13.3).
+inline constexpr int BOOT_AUTOMATIC_REFUSED = 4;
+// The switch back at boot could not write its history entry: nothing moved
+// (13.5, the owner's ruling of 2026-12-03).
+inline constexpr int BOOT_NOT_RECORDED = 5;
+
+// The journal `MESSAGE_ID` of each record a query must find (13: each of
+// the statuses 2 to 5 logs one), listed in services/scada-conf/README.md.
+inline constexpr std::string_view MESSAGE_CHECK_REFUSED =
+    "a16d6d33329840be98b5f8ec075a89e5";
+inline constexpr std::string_view MESSAGE_NO_TARGET =
+    "5a5208374bdf4d59914ce9f859a25ef5";
+inline constexpr std::string_view MESSAGE_AUTOMATIC_REFUSED =
+    "718cd677c17e4f8b873e1410afe74b1a";
+inline constexpr std::string_view MESSAGE_NOT_RECORDED =
+    "20d125a5651447138527d907a8f59ac5";
+// The switch back at boot, done (NOTICE).
+inline constexpr std::string_view MESSAGE_SWITCHED_BACK =
+    "851bbf980c9a4abdb267f7bf61d5bf51";
+// The first commit, refused (`--recover` exits 1).
+inline constexpr std::string_view MESSAGE_FIRST_COMMIT_REFUSED =
+    "814b9548b7254c62b404d948816d609f";
+
+// `scada-conf --recover` (13): under the store lock, `confcommit::recover`
+// after a boot (it completes a `reverting` or `reverting_at_boot`), then,
+// in a store that never held a version, the first commit of
+// `context.initial_tree` (origin `initial`, comment "first start"),
+// validated through stage 7 and not observed. Returns BOOT_OK or
+// BOOT_FAILED (a store it cannot read, a first-start tree refused); logs
+// each step to `log`.
+[[nodiscard]] int run_recover(const Context& context, Logger& log);
+
+// `scada-conf --observe` (13): under the store lock, recovery as a command
+// does it, then
+// 1. an apply left `started` observed again for 30 s and recorded "after
+//    restart" (13.4, 13.5);
+// 2. the switch back at boot (13.5, 0.16): a valid refusal record of
+//    `scada-tagd` for the tag set of `active`, with no generation (the
+//    report source's own reader), switches `active` back to the newest
+//    `applied` or `late` version, once per boot.
+// Returns one of the statuses above; logs each step to `log`.
+[[nodiscard]] int run_observe(const Context& context, Logger& log);
+
+}  // namespace scada::confctl
+
+#endif  // SCADA_CONFCTL_BOOT_H

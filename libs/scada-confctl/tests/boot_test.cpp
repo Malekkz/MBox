@@ -1,0 +1,385 @@
+// The boot oneshots without children (configuration schemas 13, 0.16;
+// decision D-215): `--observe`'s switch back at boot, its exit statuses and
+// their MESSAGE_IDs, an apply observed after the boot, and `--recover` on a
+// store that holds a version. The first commit, with real children, is in
+// validate_process_test.cpp.
+
+#include "commit_fixture.h"
+#include "confctl_fixture.h"
+
+#include "scada/common/log.h"
+#include "scada/common/result.h"
+#include "scada/common/status.h"
+#include "scada/confcommit/writer.h"
+#include "scada/confctl/boot.h"
+#include "scada/confstore/layout.h"
+#include "scada/confstore/lock.h"
+#include "scada/confstore/records.h"
+#include "scada/confstore/store.h"
+
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <ios>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace scada::confctl {
+namespace {
+
+namespace fs = std::filesystem;
+using test_support::ConfctlFixture;
+using test_support::NOW_MS;
+
+constexpr std::string_view BOOT = "0f8fad5b-d9cb-469f-a165-70867728950e";
+constexpr std::string_view OTHER_BOOT = "1f8fad5b-d9cb-469f-a165-70867728950e";
+// The `config_hash` of version 1 and of version 2.
+std::string hash_one() {
+    std::string hash(confstore::DIGEST_TEXT_BYTES, 'a');
+    return hash;
+}
+std::string hash_two() {
+    std::string hash(confstore::DIGEST_TEXT_BYTES, 'b');
+    return hash;
+}
+constexpr std::int64_t OBSERVED_MS = 30'000;
+constexpr std::chrono::seconds FLUSH_WAIT{5};
+
+// One record as the sink got it.
+struct Logged {
+    LogLevel level = LogLevel::INFO;
+    std::string message;
+    std::vector<std::pair<std::string, std::string>> fields;
+};
+
+// The value of `logged`'s field `key`, empty if it has none.
+std::string field_of(const Logged& logged, std::string_view key) {
+    for (const auto& [name, value] : logged.fields) {
+        if (name == key) {
+            return value;
+        }
+    }
+    return {};
+}
+
+// Keeps every record, for the test to read after a flush.
+class KeepingSink final : public LogSink {
+public:
+    explicit KeepingSink(std::shared_ptr<std::vector<Logged>> kept)
+        : kept_(std::move(kept)) {}
+
+    Status write(const LogRecord& record) noexcept override {
+        try {
+            Logged logged{.level = record.level,
+                          .message = std::string(record.message),
+                          .fields = {}};
+            for (const LogField& field : record.fields) {
+                logged.fields.emplace_back(field.key, field.value);
+            }
+            const std::lock_guard guard(mutex_);
+            kept_->push_back(std::move(logged));
+        } catch (...) {
+            return {StatusCode::RESOURCE_EXHAUSTED, "no memory"};
+        }
+        return {};
+    }
+
+private:
+    std::mutex mutex_;
+    std::shared_ptr<std::vector<Logged>> kept_;
+};
+
+// A commit of a one-file tree with `hash` as its `config_hash`.
+void commit_tree(const confstore::Store& store,
+                 const confstore::StoreLock& lock,
+                 const confcommit::StoreOwner& owner, const std::string& hash,
+                 const std::string& text) {
+    confcommit::CommitRequest request;
+    request.tree = {{"system.yaml", text}};
+    request.tag_set = "{}";
+    request.tag_set_names = "{}";
+    request.author = {0, "root"};
+    request.time_ms = NOW_MS;
+    request.comment = "a version";
+    request.config_id = confcommit::config_id_of(request.tree);
+    request.config_hash = hash;
+    request.expanded_format = "1";
+    ASSERT_TRUE(confcommit::commit(store, lock, request, owner).ok());
+}
+
+// Records the result of the apply `apply.json` names.
+void record_result(const confstore::Store& store,
+                   const confstore::StoreLock& lock,
+                   const confcommit::StoreOwner& owner,
+                   confstore::ApplyState result) {
+    const Result<std::string> text = confstore::read_file_at(
+        store.descriptor(), "apply.json", confstore::MAX_APPLY_BYTES);
+    ASSERT_TRUE(text.ok());
+    Result<confstore::ApplyRecord> record =
+        confstore::read_apply_record(text.value());
+    ASSERT_TRUE(record.ok());
+    confstore::ApplyRecord done = std::move(record).value();
+    done.state = result;
+    done.finished_ms = done.started_ms + OBSERVED_MS;
+    ASSERT_TRUE(confcommit::record_apply_result(store, lock, done, owner).ok());
+}
+
+class BootObserve : public ConfctlFixture {
+protected:
+    void SetUp() override {
+        ConfctlFixture::SetUp();
+        context().refused.boot_id_path =
+            (store().parent_path() / "boot_id").string();
+        std::ofstream(context().refused.boot_id_path) << BOOT << "\n";
+        Result<Logger> made = Logger::create(
+            std::make_unique<KeepingSink>(kept_),
+            LoggerOptions{.component = "scada-conf-test",
+                          .min_level = LogLevel::DEBUG,
+                          .queue_capacity = LOG_DEFAULT_QUEUE_CAPACITY});
+        ASSERT_TRUE(made.ok());
+        log_.emplace(std::move(made).value());
+    }
+
+    // Version 1, `applied` when `one_applied`, then version 2, the active
+    // one, recorded `incomplete`: final, as after a hung scada-tagd or a
+    // refusal reported before the observer's first read.
+    void make_refused(bool one_applied = true) {
+        const Result<confstore::Store> store =
+            confstore::Store::open(this->store());
+        ASSERT_TRUE(store.ok());
+        const Result<confstore::StoreLock> lock = confstore::StoreLock::acquire(
+            store.value(), "test", std::chrono::milliseconds(0));
+        ASSERT_TRUE(lock.ok());
+        commit_tree(store.value(), lock.value(), context().owner, hash_one(),
+                    "unit: {}\n");
+        record_result(store.value(), lock.value(), context().owner,
+                      one_applied ? confstore::ApplyState::APPLIED
+                                  : confstore::ApplyState::INCOMPLETE);
+        commit_tree(store.value(), lock.value(), context().owner, hash_two(),
+                    "unit: { id: two }\n");
+        record_result(store.value(), lock.value(), context().owner,
+                      confstore::ApplyState::INCOMPLETE);
+    }
+
+    // scada-tagd's refusal record of the tag set `hash` in boot `boot`.
+    void write_refusal(const std::string& hash = hash_two(),
+                       std::string_view boot = BOOT) {
+        const fs::path path = context().refused.path;
+        std::ofstream(path, std::ios::trunc)
+            << R"({"format":"scada-tagd-refused","format_version":"1",)"
+            << R"("config_hash":")" << hash << R"(","boot_id":")" << boot
+            << R"(","time_ms":"1764633600000","reason":"too small"})" << "\n";
+        fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write |
+                                  fs::perms::group_read);
+    }
+
+    int observe() {
+        const int code = run_observe(context(), log());
+        EXPECT_TRUE(log().flush(FLUSH_WAIT).ok());
+        return code;
+    }
+
+    [[nodiscard]] Logger& log() {
+        if (!log_.has_value()) {
+            std::abort();
+        }
+        return log_.value();
+    }
+
+    // The records logged with `message_id`.
+    [[nodiscard]] std::vector<Logged> with_id(
+        std::string_view message_id) const {
+        std::vector<Logged> found;
+        for (const Logged& logged : *kept_) {
+            if (field_of(logged, "MESSAGE_ID") == message_id) {
+                found.push_back(logged);
+            }
+        }
+        return found;
+    }
+
+    [[nodiscard]] confstore::VersionNumber active() const {
+        const Result<confstore::Store> store =
+            confstore::Store::open(this->store());
+        EXPECT_TRUE(store.ok());
+        if (!store.ok()) {
+            return 0;
+        }
+        const Result<confstore::VersionNumber> number =
+            store.value().active_number();
+        EXPECT_TRUE(number.ok());
+        return number.ok() ? number.value() : 0;
+    }
+
+    // The `switch_back` entries of the history.
+    [[nodiscard]] std::size_t switch_backs() const {
+        const Result<confstore::Store> store =
+            confstore::Store::open(this->store());
+        if (!store.ok()) {
+            return 0;
+        }
+        const Result<std::string> text =
+            confstore::read_file_at(store.value().descriptor(), "history",
+                                    confstore::MAX_HISTORY_BYTES);
+        if (!text.ok()) {
+            return 0;
+        }
+        const Result<confstore::History> history =
+            confstore::read_history(text.value());
+        if (!history.ok()) {
+            return 0;
+        }
+        std::size_t count = 0;
+        for (const confstore::HistoryEntry& entry : history.value().entries) {
+            count += std::holds_alternative<confstore::SwitchBackEntry>(entry)
+                         ? 1U
+                         : 0U;
+        }
+        return count;
+    }
+
+private:
+    std::shared_ptr<std::vector<Logged>> kept_ =
+        std::make_shared<std::vector<Logged>>();
+    std::optional<Logger> log_;
+};
+
+// The owner's rule (13.5, 0.16): a version whose result is final, refused
+// by scada-tagd at boot, goes back to the newest applied version, once per
+// boot.
+TEST_F(BootObserve, ARefusedVersionIsSwitchedBackOncePerBoot) {
+    make_refused();
+    write_refusal();
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(active(), 1U);
+    EXPECT_EQ(switch_backs(), 1U);
+    const std::vector<Logged> done = with_id(MESSAGE_SWITCHED_BACK);
+    ASSERT_EQ(done.size(), 1U);
+    EXPECT_EQ(done[0].level, LogLevel::NOTICE);
+    EXPECT_EQ(field_of(done[0], "VERSION"), "2");
+    EXPECT_EQ(field_of(done[0], "TARGET"), "1");
+    // The same boot: active named version 2 again, and nothing moves.
+    write_refusal(hash_two());
+    {
+        const Result<confstore::Store> store =
+            confstore::Store::open(this->store());
+        ASSERT_TRUE(store.ok());
+        const Result<confstore::StoreLock> lock = confstore::StoreLock::acquire(
+            store.value(), "test", std::chrono::milliseconds(0));
+        ASSERT_TRUE(lock.ok());
+        ASSERT_TRUE(
+            confcommit::switch_active(store.value(), lock.value(), 2).ok());
+    }
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(active(), 2U);
+    EXPECT_EQ(switch_backs(), 1U);
+}
+
+// The lead's case (#102, after PR 258's second delta): a refusal that
+// scada-tagd reported before the observer's first read, with no record,
+// was recorded `incomplete` and not switched back; at the next boot,
+// `--observe` with a valid record for active's tag set switches back.
+TEST_F(BootObserve, AnIncompleteRefusalIsSwitchedBackAtTheNextBoot) {
+    make_refused();
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(active(), 2U);
+    write_refusal();
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(active(), 1U);
+}
+
+// No switch back while a generation exists (13.5), or for a record of
+// another boot or another tag set: anything but a valid record is none.
+TEST_F(BootObserve, OnlyAValidRecordWithNoGenerationSwitches) {
+    make_refused();
+    write_refusal();
+    reports().set_generation(hash_two());
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(active(), 2U);
+    reports().set_generation(std::nullopt);
+    write_refusal(hash_two(), OTHER_BOOT);
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(active(), 2U);
+    write_refusal(hash_one());
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(active(), 2U);
+    EXPECT_EQ(switch_backs(), 0U);
+}
+
+// No version ever applied: no target, exit 3 with its MESSAGE_ID (13).
+TEST_F(BootObserve, NoTargetIsExitThree) {
+    make_refused(/*one_applied=*/false);
+    write_refusal();
+    EXPECT_EQ(observe(), BOOT_NO_TARGET);
+    EXPECT_EQ(active(), 2U);
+    const std::vector<Logged> logged = with_id(MESSAGE_NO_TARGET);
+    ASSERT_EQ(logged.size(), 1U);
+    EXPECT_EQ(logged[0].level, LogLevel::ERROR);
+    EXPECT_EQ(field_of(logged[0], "VERSION"), "2");
+}
+
+// A history entry that cannot be written moves nothing: exit 5 with its
+// MESSAGE_ID (the owner's ruling of 2026-12-03).
+TEST_F(BootObserve, AnUnrecordedSwitchIsExitFive) {
+    make_refused();
+    write_refusal();
+    confcommit::test_support::CrashingOps ops;
+    ops.fail_once("open_append history");
+    context().ops = &ops;
+    EXPECT_EQ(observe(), BOOT_NOT_RECORDED);
+    EXPECT_EQ(active(), 2U);
+    EXPECT_EQ(switch_backs(), 0U);
+    ASSERT_EQ(with_id(MESSAGE_NOT_RECORDED).size(), 1U);
+}
+
+// Step 1: an apply left `started` is observed again and recorded "after
+// restart" (13.5); nobody reports, so `incomplete`.
+TEST_F(BootObserve, AStartedApplyIsRecordedAfterRestart) {
+    {
+        const Result<confstore::Store> store =
+            confstore::Store::open(this->store());
+        ASSERT_TRUE(store.ok());
+        const Result<confstore::StoreLock> lock = confstore::StoreLock::acquire(
+            store.value(), "test", std::chrono::milliseconds(0));
+        ASSERT_TRUE(lock.ok());
+        commit_tree(store.value(), lock.value(), context().owner, hash_one(),
+                    "unit: {}\n");
+    }
+    EXPECT_EQ(observe(), BOOT_OK);
+    const Result<confstore::Store> store =
+        confstore::Store::open(this->store());
+    ASSERT_TRUE(store.ok());
+    const Result<std::string> text = confstore::read_file_at(
+        store.value().descriptor(), "apply.json", confstore::MAX_APPLY_BYTES);
+    ASSERT_TRUE(text.ok());
+    const Result<confstore::ApplyRecord> record =
+        confstore::read_apply_record(text.value());
+    ASSERT_TRUE(record.ok());
+    EXPECT_EQ(record.value().state, confstore::ApplyState::INCOMPLETE);
+    EXPECT_TRUE(record.value().after_restart);
+}
+
+// `--recover` on a store that holds a version commits nothing; a caller
+// that is not root opens nothing.
+TEST_F(BootObserve, RecoverLeavesAStoreWithAVersion) {
+    make_refused();
+    EXPECT_EQ(run_recover(context(), log()), BOOT_OK);
+    EXPECT_EQ(active(), 2U);
+    context().credentials.real_uid = 1;
+    EXPECT_EQ(run_recover(context(), log()), BOOT_FAILED);
+    EXPECT_EQ(run_observe(context(), log()), BOOT_FAILED);
+}
+
+}  // namespace
+}  // namespace scada::confctl

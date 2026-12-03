@@ -11,6 +11,7 @@
 #include "validation_child_cases.h"
 
 #include "scada/common/fd.h"
+#include "scada/common/log.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/check_run.h"
@@ -18,8 +19,11 @@
 #include "scada/conf/tag_set_names.h"
 #include "scada/confchild/child.h"
 #include "scada/confcommit/observe.h"
+#include "scada/confctl/boot.h"
 #include "scada/confctl/commands.h"
 #include "scada/confctl/prompt.h"
+#include "scada/confstore/layout.h"
+#include "scada/confstore/records.h"
 #include "scada/confstore/store.h"
 
 #include <fcntl.h>
@@ -34,12 +38,14 @@
 #include <fstream>
 #include <ios>
 #include <map>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace scada::confctl {
@@ -677,6 +683,136 @@ TEST_F(CommitProcess, NoExpandedFileMeansNoLimitLine) {
     EXPECT_NE(question.find("a restart"), std::string::npos) << question;
     EXPECT_EQ(question.find("generation_change_limit"), std::string::npos)
         << question;
+}
+
+// A sink that drops every record: the boot tests read the store, not the
+// log (boot_test.cpp reads the log).
+class DroppingSink final : public LogSink {
+public:
+    Status write(const LogRecord& /*record*/) noexcept override { return {}; }
+};
+
+// `scada-conf --recover` at a unit's first start (13.5, 0.16): the
+// installed tree, validated through stage 7, is committed as version 1,
+// origin `initial`, and its apply left `started` for `--observe`.
+class BootProcess : public CommitProcess {
+protected:
+    void SetUp() override {
+        CommitProcess::SetUp();
+        Result<Logger> made = Logger::create(
+            std::make_unique<DroppingSink>(),
+            LoggerOptions{.component = "scada-conf-test",
+                          .min_level = LogLevel::DEBUG,
+                          .queue_capacity = LOG_DEFAULT_QUEUE_CAPACITY});
+        ASSERT_TRUE(made.ok());
+        log_.emplace(std::move(made).value());
+        context().initial_tree = store().parent_path() / "initial-tree";
+    }
+
+    // Installs `files` as the first-start tree, readable by the check user.
+    void install_tree(const conf::Files& files) {
+        const fs::path tree = context().initial_tree;
+        fs::remove_all(tree);
+        for (const auto& [path, text] : files) {
+            const fs::path full = tree / path;
+            fs::create_directories(full.parent_path());
+            std::ofstream(full, std::ios::binary) << text;
+        }
+        for (const fs::directory_entry& entry :
+             fs::recursive_directory_iterator(tree)) {
+            fs::permissions(
+                entry.path(),
+                fs::perms::others_read | fs::perms::group_read |
+                    (entry.is_directory()
+                         ? fs::perms::others_exec | fs::perms::group_exec
+                         : fs::perms::none),
+                fs::perm_options::add);
+        }
+        fs::permissions(tree,
+                        fs::perms::others_read | fs::perms::others_exec |
+                            fs::perms::group_read | fs::perms::group_exec,
+                        fs::perm_options::add);
+    }
+
+    int recover() {
+        if (!log_.has_value()) {
+            return -1;
+        }
+        return run_recover(context(), log_.value());
+    }
+
+    // The `started` entry of `version` in the history.
+    [[nodiscard]] std::optional<confstore::StartedEntry> started(
+        confstore::VersionNumber version) const {
+        const Result<confstore::Store> opened =
+            confstore::Store::open(store().string());
+        if (!opened.ok()) {
+            return std::nullopt;
+        }
+        const Result<std::string> text =
+            confstore::read_file_at(opened.value().descriptor(), "history",
+                                    confstore::MAX_HISTORY_BYTES);
+        if (!text.ok()) {
+            return std::nullopt;
+        }
+        const Result<confstore::History> history =
+            confstore::read_history(text.value());
+        if (!history.ok()) {
+            return std::nullopt;
+        }
+        for (const confstore::HistoryEntry& entry : history.value().entries) {
+            const auto* found = std::get_if<confstore::StartedEntry>(&entry);
+            if (found != nullptr && found->version == version) {
+                return *found;
+            }
+        }
+        return std::nullopt;
+    }
+
+private:
+    std::optional<Logger> log_;
+};
+
+TEST_F(BootProcess, TheFirstStartCommitsTheInstalledTree) {
+    install_tree({{"system.yaml", std::string(conf::SYSTEM)}});
+    ASSERT_EQ(recover(), BOOT_OK);
+    EXPECT_EQ(versions(), std::vector<std::string>{"1"});
+    const confstore::Version version = active();
+    EXPECT_EQ(version.number, 1U);
+    EXPECT_EQ(version.meta.comment, "first start");
+    EXPECT_EQ(version.meta.author.uid, 0U);
+    EXPECT_EQ(tree_at(store() / "versions" / "1" / "tree"),
+              tree_at(context().initial_tree));
+    const std::optional<confstore::StartedEntry> entry = started(1);
+    ASSERT_TRUE(entry.has_value());
+    EXPECT_EQ(entry.value_or(confstore::StartedEntry{}).origin,
+              confstore::Origin::INITIAL);
+    // Not observed: `--observe` records the result.
+    const Result<confstore::Store> opened =
+        confstore::Store::open(store().string());
+    ASSERT_TRUE(opened.ok());
+    const Result<std::string> apply = confstore::read_file_at(
+        opened.value().descriptor(), "apply.json", confstore::MAX_APPLY_BYTES);
+    ASSERT_TRUE(apply.ok());
+    const Result<confstore::ApplyRecord> record =
+        confstore::read_apply_record(apply.value());
+    ASSERT_TRUE(record.ok());
+    EXPECT_EQ(record.value().state, confstore::ApplyState::STARTED);
+    // A second start commits nothing more.
+    ASSERT_EQ(recover(), BOOT_OK);
+    EXPECT_EQ(versions(), std::vector<std::string>{"1"});
+}
+
+// A first-start tree that does not validate is not committed: exit 1, and
+// the services go on waiting for `active`.
+TEST_F(BootProcess, ARefusedFirstTreeCommitsNothing) {
+    install_tree({{"system.yaml", "unit: [\n"}});
+    EXPECT_EQ(recover(), BOOT_FAILED);
+    EXPECT_TRUE(versions().empty());
+    // No installed tree at all.
+    fs::remove_all(context().initial_tree);
+    EXPECT_EQ(recover(), BOOT_FAILED);
+    EXPECT_TRUE(versions().empty());
 }
 
 }  // namespace

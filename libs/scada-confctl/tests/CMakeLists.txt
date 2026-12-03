@@ -2,6 +2,7 @@ scada_add_test(scada-confctl-unit-test
   KIND unit
   SOURCES
     caller_test.cpp
+    boot_test.cpp
     commands_test.cpp
     commit_test.cpp
     stage_test.cpp
