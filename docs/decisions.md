@@ -5218,6 +5218,81 @@ Consequences:
   - the perf test `ReloadDigestPerf.ALargeEnumTableIsHashedOncePerDevice`: a 20,000-entry table with 2,000 outputs compiles in 34 ms, gated at 2 s; hashing the table per output takes 3.2 s and fails it.
 - 10b's tests check that a `poll_group` or read-rule change re-plans the device at the swap.
 
+## D-215: The boot oneshots (configuration schemas 0.16)
+Date: 2026-12-03
+Phase / issue: 2, #102 (P2-05, slice 102e, first part 102e-1); configuration schemas 0.16
+Status: proposed. The lead's rulings on #102 (2026-12-03, comment 7364158312) answer the plan of comment 7363685348; the product owner answered the three points left open the same day. **Review by a person** (restart behaviour).
+
+Context: 13 gives `scada-conf --recover` and `--observe` their work at boot. The product owner ruled on 2026-12-02 that `--observe` switches back at boot a version that `scada-tagd` refuses, whatever `apply.json` holds. 102e builds both oneshots and their units, and the plan put nine questions to the committee.
+
+Decision (contract 0.16):
+- **The switch back at boot** (13.5):
+  - It targets the newest `applied` or `late` version. That version must exist and must not be the refused one.
+  - States `reverting_at_boot` then `switched_back`, and a history entry `switch_back` carrying the `boot_id`, so it happens once per boot.
+  - Writes in the order `apply.json`, history, `active`, `apply.json`, each `fsync`ed.
+  - Whoever next takes the lock finishes it, and each write has a power-cut row.
+  - The refused version's result is not changed.
+  - With no target: nothing moves, an ERROR is logged with a `MESSAGE_ID`, and the exit status is 3.
+  - A failed history append moves nothing (the owner): `apply.json` is written back, an ERROR is logged with a `MESSAGE_ID`, and the exit status is 5. The unit stays on the refused version until an operator fixes the cause.
+  - Retention always keeps the newest `applied` or `late` version (the owner; 13.2), so there is no target only when no version ever applied.
+- **Record formats** (13.2): each record kind keeps its own `format_version`. Version 2 is written only for a record that uses a new state or entry kind. So a build from before 0.16 still reads a store that has had no switch back at boot.
+- **The automatic commits** (13, 13.2, 13.3):
+  - The uid and format commits run in `--observe` (step 3), not `--recover`, so a boot never waits for a 640 s validation.
+  - A changed uid is found by looking up every process of the active tag set with 12.2's checks. A missing user, uid 0 or a shared uid counts as changed. This is exact, since uids are the only unit-dependent input of `config_hash`.
+  - An explicit flag lets the active tree be committed again.
+  - A refused automatic commit leaves `active`, is logged at ERROR, and exits 4.
+  - Both changes together give one commit, origin `uid`.
+- **The first start**: the tree comes from `/usr/share/scada/initial-tree/`, read with stage 1's rules. The package never writes the store.
+- **Exit statuses** (13): `--recover` exits 0 or 1. `--observe` exits:
+  - 0 when done;
+  - 1 for its own failure, which is restarted;
+  - 2 when the check after a driver update refused, not restarted;
+  - 3 when there is no switch-back target, not restarted;
+  - 4 when an automatic commit was refused, not restarted;
+  - 5 when the switch back's history entry could not be written, not restarted.
+
+  The unit lists 2 to 5 in `RestartPreventExitStatus=`, and each is logged with a `MESSAGE_ID`.
+- **The units** (13):
+  - root, `NoNewPrivileges=yes`, `ProtectSystem=strict` with `ReadWritePaths=/var/lib/scada/conf /run/scada`;
+  - capabilities bounded to SETUID, SETGID, CHOWN, FOWNER, FSETID, DAC_OVERRIDE and KILL (DAC_READ_SEARCH dropped in the revision below);
+  - no private `/run` and no PID namespace of their own (D-203's note), said in each unit file.
+
+The product owner's answers (2026-12-03), recorded in 0.16:
+1. A failed history append at the switch back at boot moves nothing ("no audit, no action"): exit 5, not restarted, logged at ERROR with a `MESSAGE_ID`.
+2. Retention always keeps the newest `applied` or `late` version (13.2).
+3. Until `scada-tagd` reports (102g) no version is `applied` or `late`, so the rule has no target. That is accepted, with no stand-in: **102e and 102g reach a unit together.**
+
+Consequences: 102e-2 (libscada-confctl `boot.h`, `scada-conf --recover` and `--observe`, and retention in libscada-confcommit keeping the newest `applied` or `late` version) and 102e-3 (the units, the first-start tree, process tests) build it. The tests the rulings ask for:
+- a sweep of power cuts over each write of the switch back;
+- an old reader reading a store with no switch back at boot;
+- the uid check against a full rebuild;
+- the lead's case: an `incomplete` recorded because the refusal came before the first read, then switched back by `--observe` at the next boot.
+
+Revision (the lead's ruling on the tree an automatic commit validates, and the committee's review of PR 269, 2026-12-03; recorded in 0.16):
+- **`rechecked.tmp/`.** An automatic commit validates a copy of the active tree in the store, because the validation child (`scada-check`) may not read `versions/<n>/tree`.
+  - It is copied from the version's tree, opened by descriptor under the store lock, with `stage`'s rules: no links, no special files, stage 1's bounds.
+  - It has `staging.tmp/`'s modes: 2750 and 0640, root:`scada-check`, each set with `fchown` before a byte is written.
+  - It is made, validated and removed under the store lock. Recovery removes a leftover one, which is never reused.
+  - `staging/` and `staging.tmp/` are never touched.
+  - It beats the private `/var/tmp` directory of `config validate`: one file system with the store, the store's own modes and lock, and cleanup by the store's recovery.
+  - It is acceptable for security: the active tree was a staged tree, which `scada-check` read at its own commit.
+- **The order of `--observe`.** The first step that ends with a status other than 0 ends it, and that status is the exit status. So 3 or 5 at the switch back skip the automatic commits, which never commit the refused tree again.
+- **The finisher of a switch back at boot:**
+  - It writes the `boot_id` that `reverting_at_boot` records, the refusing boot's.
+  - It does not look for a generation again: the journalled decision stands.
+  - Its own failed append moves nothing: `--observe` exits 5, `--recover` exits 1.
+- **A cascade** (the target refused too) waits for the next boot. The target is the newest `applied` or `late` version other than the one refused then.
+- **New power-cut rows:**
+  - a cut before `reverting_at_boot` reaches the disk (nothing was decided);
+  - a cut during the write-back of status 5;
+  - a cut with `rechecked.tmp/` present (nothing committed, the copy removed at the next start).
+- **Each automatic commit** logs a NOTICE with its own `MESSAGE_ID`.
+- **The units:**
+  - `--observe`'s `TimeoutStartSec=` covers an automatic commit (up to 640 s of validation, the checks and its observation), with `RestartSec=5s`;
+  - `--recover` is not restarted;
+  - `CAP_DAC_READ_SEARCH` is dropped, as `CAP_DAC_OVERRIDE` covers it.
+- **The migration note** says that once a `switch_back` line is written, a build from before 0.16 refuses the whole history file until that line rotates out of `history.1`, more than 4 MiB of entries later.
+
 ## D-216: The engine's side of a reload
 
 Context: issue #104, slice 10b-1 (the split on #104, comment 7364814644, agreed by the lead with answers A to C). DI 3.2 keeps the run-time objects across a reload, matched by name, and frees the old configuration only after every thread has let go of it. The engine, its scheduler and its failure tracker hold their state by position in one `CompiledChannel`. This slice is dormant: nothing in the driver calls it until 10b-3.
@@ -5340,17 +5415,18 @@ Decision:
   1. `offer_reload`: from its next wake, between requests, the command thread takes no request and ends no selection by its sweep. It says so through `holding_epoch`. Outcomes and retries go on.
   2. Once every worker has taken over, `release_reload`: the thread takes the new side over at its next wake, swapping configuration, links, output handles, core and selection log without allocating. It then publishes the epoch (`acknowledged_epoch`) and hands the replaced side back (`take_retired`) for the main thread to free.
   The counts read from other threads go through an atomic pointer to the running core.
-  - **The hold is bounded by 10b-3.** `withdraw_reload`, called instead of the release, ends the hold and gives the offered side back; the thread keeps its running core and takes requests again from its next wake, and a later offer is taken as any other. 10b-3 bounds the hold by the workers' stall limit: a worker that does not take its hand-over within it either has the reload withdrawn or the process exits under the stall rule (exit 4, D-216). After a release, a withdraw returns nothing: the thread takes the reload over. The thread never reads the offered side after a withdraw: the epoch it reports as held is stored apart.
-  - **No offer while the thread drains.** `offer_reload` returns false, and leaves the reload with the caller, while a stop or a generation change is in progress (`begin_stop`, `begin_retire`, `stop`). 10b-3 treats that false as the reload refused (driver-reload-refused), or as part of the stop in progress.
-  - **The sweep pauses while held.** A selection whose timeout passes during the hold is ended at the first wake after it, so only its TIMEOUT log is late: every use of a selection checks it is live (`lapse`) first, so an OPERATE during or after the hold never acts on a lapsed selection.
+  - **The hold is bounded by 10b-3.** `withdraw_reload`, called instead of the release, ends the hold and gives the offered side back; the thread keeps its running core and takes requests again from its next wake, and a later offer is taken as any other. 10b-3 bounds the hold by a deadline, the workers' stall limit, and withdraws the reload at the deadline whatever the cause, then exits under the stall rule (exit 4, D-142). A worker that keeps refusing `take_over` because an order is in progress is making progress, so it does not trip the stall rule on its own; only the deadline ends the hold. After a release, a withdraw returns nothing: the thread takes the reload over. The thread never reads the offered side after a withdraw: the epoch it reports as held is stored apart.
+  - **No offer while the thread drains.** `offer_reload` returns false, and leaves the reload with the caller, while a stop or a generation change is in progress (`begin_stop`, `begin_retire`, `stop`). 10b-3 treats that false as the reload refused (driver-reload-refused), or as part of the stop in progress. An offer accepted before `begin_stop` is never taken over or acknowledged (the thread adopts nothing while it drains): 10b-3 withdraws it rather than waiting for the acknowledgement.
+  - **`holding_epoch` lags a withdraw.** It can show a withdrawn epoch until the thread's next wake, which the withdraw raises; it reads 0 from then on.
+  - **The sweep pauses while held.** A selection whose timeout passes during the hold is ended at the first wake after it, so only its TIMEOUT log is late: every use of a selection checks it is live (`lapse`) first, so an OPERATE during or after the hold never acts on a lapsed selection. The sweeps are counted where the sweep runs (`CommandThread::sweeps`).
 - **Every old device and output has a place.** `command_carry` refuses (INVALID_ARGUMENT) a plan that leaves an old device or output with none. The take-over relies on it: an order a worker claimed for an object with no place could not be answered, and is only counted as unanswered (as at the end of the stop, 9.3).
-- **A limit added by a reload does not count a write already in flight.** A point without write limits has no limiter, so a reservation for an order accepted before the reload does not exist to carry: the new limiter starts from no history, and the write in flight is not counted against it. This happens at most once per reload and point, and is accepted.
+- **A limit added by a reload does not count a write already in flight.** A point without write limits has no limiter, so a reservation for an order accepted before the reload does not exist to carry: the new limiter starts from no history, and no write to that point in flight at the swap is counted against it: up to the channel's `max_pending_writes` writes go uncounted. This is accepted.
 - **A changed `max_pending_writes`** (the lead's Q1, option (a)). The links and slots keep their size, so the old and new cores have the same slots. Check 10 admits up to min(new value, the link's capacity): a decrease applies at once, and an increase applies up to the capacity until the next generation change. `capped_pending_writes` names the channels so capped, for the reload's one log record in 10b-3. The DI 12 deviation is recorded in D-214. Option (b) was rejected: it would leave a refused reload with no way out short of a generation change, which a `max_pending_writes` change alone never makes.
 
 Reason: as for the engine, rebuilding is the one way to be sure nothing points into a freed configuration. Claiming as the stop does reuses the mechanism that already guarantees an order is sent at most once and answered once (D-181). Holding requests while the workers take over keeps a device's state from being read under another device's position.
 
 Consequences:
-- Unit tests `CommandCarry.*`, `CommandCarryAuthority.*`, `CommandCarryPlan.*`, `CommandCarryPending.*`, `WriteLimiterHistory.*`, `CommandThreadReload.*` (33):
+- Unit tests `CommandCarry.*`, `CommandCarryAuthority.*`, `CommandCarryPlan.*`, `CommandCarryPending.*`, `WriteLimiterHistory.*`, `CommandThreadReload.*` (36):
   - a kept selection survives and its OPERATE passes, at the device's new place;
   - an ended output's selection ends as a reload, and the others stay;
   - a device reset ends its selections;
@@ -5364,12 +5440,13 @@ Consequences:
   - the latest writes are kept within a smaller capacity, and reservations are kept;
   - held results and counts are kept, and a held SELECT result follows its output: lost at its expiry, it ends the selection at the output's new place;
   - a kept output keeps its rate reference, and an ended one starts again from the first-write rule;
-  - an order a worker claimed for a device with no place is counted unanswered;
+  - an order a worker claimed for a device with no place is counted unanswered, and a later reload keeps the count;
   - the carry from a plan by name; a plan that does not pair, or leaves a device or output without a place, is refused;
   - one reload is offered at a time;
+  - on a started thread fed by the test (`CommandThread::TestPorts`): a selection whose timeout passes while held is not swept then, and is swept once after a release and once after a withdraw; a withdraw keeps a selection made before the offer (its OPERATE becomes an order) and an order in flight across it (answered once, its write counted: the day's one write is used);
   - on a started thread (also under TSan): an offer holds requests and the sweep until released, then the new epoch is acknowledged and the old side handed back; a withdrawn reload leaves the running core and a later offer is taken; no offer is taken while the thread drains;
   - a lower `max_pending_writes` applies at once, and a higher one stops at the link's capacity and is named for the log.
-- Mutants caught (22):
+- Mutants caught (24):
   - check 10 without the new value;
   - an ended selection not ended;
   - no R-23 check;
@@ -5391,6 +5468,8 @@ Consequences:
   - a held SELECT result's selection not re-pointed;
   - no rate reference carried;
   - a claimed order with no place not counted;
+  - the unanswered count not copied;
+  - the sweep run while held;
   - a plan leaving a device or output without a place accepted.
 - 10b-3 wires both sides into the driver: inotify, the epoch acknowledgement, the freeing, test 31.
 
