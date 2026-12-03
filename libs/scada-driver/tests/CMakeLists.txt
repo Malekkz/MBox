@@ -11,6 +11,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     golden_write_test.cpp
     loopback.cpp
     plan_test.cpp
+    reload_test.cpp
     point_rules_test.cpp
     sample_processing_test.cpp
     channel_engine_test.cpp

@@ -94,8 +94,16 @@ the version store (D-207, amending D-142):
 `scada-drv-test --store DIR --endpoint CHANNEL tcp HOST PORT ...` starts
 the test protocol's driver this way.
 
-Not yet here: reload (12), connections kept across a generation change,
-and the safe write past the change limit.
+The plan of a reload (DI 12, D-214) is here, the swap that carries it out
+is not yet: `reload_plan(old, new)` matches channels, devices, points and
+outputs by name and gives each the row of DI 12's table its change falls
+under, from digests the compile step keeps per channel, device and output.
+An added or removed object, or a changed tag, refuses the plan. A
+protocol's own keys reset their device or reconnect their channel (a
+phase-2 deviation).
+
+Not yet here: the reload's swap (12), connections kept across a
+generation change, and the safe write past the change limit.
 `docs/decisions.md` D-130 to D-148 record the choices the contracts left
 open.
 

@@ -5127,3 +5127,42 @@ Consequences:
     | VmHWM after the change | 540.1 MiB | 539.2 MiB |
     | In-process start child, VmPeak with engines | 572.9 MiB | 572.0 MiB |
 - #84 stays open: keeping connections (#263) and the safe write past the limit (#264) remain.
+
+## D-214: The plan of a reload
+
+Context: issue #104, slice 10a. DI 12 lists which changes a reload applies live and what each resets, and 3.2 says run-time objects are kept and matched by name. Neither says how a driver tells which row a change falls under. A protocol's keys are opaque to the framework (CS 4.1), and the expanded file keeps every scalar as written (CS 13.3). The lead's rulings on the plan are on #104 (comment 7364310158): all or nothing (Q1), a structural change refused (Q2), conservative classification as a phase-2 deviation (Q4), NOT_INIT for a disabled device (Q6), and three PRs (Q7).
+
+Decision:
+- **Row digests at compile.** Each channel and device has two digests: the keys applied live and the keys whose change resets it. Each output has two: its own row and its area authority. The file has one for its own enumerations. A digest is the first 16 bytes of a SHA-256 over the keys of its row as written, a map's keys sorted, every part framed by a kind byte and a length. A device's points are combined by XOR of one digest per point, each framed by the point's name, so the order of the points does not count (point names are unique within a device, CF-416). No parsed tree is kept after the compile.
+- **Rows of the framework's keys** (`src/reload_digest.cpp`, each list commented where DI 12 does not name the key):
+  - Channel. Live: `poll_groups`, `min_request_interval`, `min_write_interval`, and `reconnect`, `lost_after_timeouts`, `connect_timeout` (timing, like a device's timeout). Reset (it reconnects): `max_pending_writes` (orders in the queue cross the swap), `role`, `process_group`, `change_ring_capacity`, the item's `protocol` and `file`, and every protocol key.
+  - Device. Live: the timing and pacing keys of CS 4.6, `keepalive`, `max_values_per_request`, `read`, `idle_timeout`, `enums`. Reset (INITIALISING): `device_time`, `time_sync`, `acquisition`, `on_mismatch`, `identify`, `health`, `restart_indication`, `bit_order`, `functions`, `address_base`, and every protocol key.
+  - Point (counted in its device). Live: `scale`, `range`, `raw_range`, `invert`, `on_invalid`, `invalid_values`, `counter`, `quality_from`, `max_age`, `poll_group`, `enum`, `states`. Reset: `address`, `value_type`, `storage`, `kind`, `tag`, `bits`, `exponent_from`, `source_time_from`, `device_time`. Write side (only the outputs on it): `access`, `write_limits`, `dangerous`. Ignored, read by other services only: `alarms`, `logging`, `description`, `label`, `unit`, `retain`, `retain_max_age`, `update_period`, `when`, and the same keys of a bit.
+  - Output. Its own row: every key but `name` and `area`, its fail-safe entry, every key but the ignored ones of its target point, and the enumerations of its device and of the file. A gain change of the target therefore ends its selection, and an order checked under the old gain is answered ABORTED NOT_STARTED in 10b (the lead's B2). Authority row: `area` and its entry of the authority table (R-23).
+  - `enabled` is compared on the compiled flag, not hashed.
+- **`reload_plan(old, new)`** matches channels, devices within their channel, points within their device, and outputs by name. It gives for each the rows that apply:
+  - a channel reconnects when its reset digest changed and it stays enabled;
+  - a device is reset when its reset digest changed;
+  - enabled or disabled from the compiled flags;
+  - each point's old index by name;
+  - an output's selection ends for its own row, or for a reset, reconnect, enable or disable of its device or channel, in either configuration;
+  - the authority row apart (R-23).
+  The file's enumerations or `generation_change_limit` changed make the plan `live`.
+- **Refusal** (Q2): a channel, device, point or output added or removed, a point whose tag type, `tag` or bit names differ, or other command sources, refuse the whole plan, with nothing else in it (Q1).
+- **Phase-2 deviations** (Q4):
+  - A protocol key resets its device or reconnects its channel, also when it is protocol timing. That ends selections DI 12 would keep.
+  - A key rewritten in another form with the same value (`1s` and `1000ms`) counts as changed.
+  - A write-side or encoding key of an output's target ends that output's selection, where DI 12 lists only the output's own keys. This is what keeps a command from being written with the wrong conversion.
+  - A protocol hook that classifies its own keys would remove the first deviation. It is a DI change, left to a later contract version.
+
+Reason: digests keep the compile's memory flat and need no protocol hook, so no contract changes. Comparing as written errs toward a reset, never toward a missed one. The XOR of named point parts makes the digest independent of order without a sort of the points.
+
+Consequences:
+- Unit tests `ReloadPlan.*`:
+  - one per row of DI 12's table: device timing, poll period, the scaling of a read-only point, a target's gain, an output's own keys, a target's write limit, the area, an address, a device protocol key, identity, a channel protocol key, disable and enable;
+  - keys the driver ignores and the order of a map's keys change nothing;
+  - reordered channels, points and outputs match by name;
+  - a point, device or output added or removed, and a tag type changed, refuse the plan;
+  - `EveryFrameworkKeyHasARow` checks the lists against libscada-conf's schemas, so a key added there must be given a row here.
+- The swap (10b) reads the plan; keeping unchanged connections at a generation change (#263) is 10c.
+- DI change log: an erratum row (Q6) for the table in 5.2, no version bump.
