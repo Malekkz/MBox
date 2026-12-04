@@ -77,6 +77,12 @@ struct DrvTestOptions {
     std::string gate_release;
     // `--unreadable-loads N`: the first N loads end UNREADABLE (D-213).
     std::uint32_t unreadable_loads = 0;
+    // `--fault-loads PATH`: while PATH holds a count above 0, a load ends
+    // UNREADABLE and the count goes down by one (D-223).
+    std::string fault_loads;
+    // `--fault-starts PATH`: as --fault-loads, for the start of a loaded
+    // configuration (D-223).
+    std::string fault_starts;
     // `--unwritable-shapes`: the protocol reports no point's raw shape
     // writable (TestProtocol(bool)).
     bool unwritable_shapes = false;
@@ -92,6 +98,10 @@ struct DrvTestOptions {
 // S1).
 [[nodiscard]] std::unique_ptr<LogSink> refusing_sink(
     std::unique_ptr<LogSink> inner, std::int64_t delay_ms);
+
+// `--fault-loads`: true when the count in `path` is above 0, which is then
+// written back one less; false when the file is missing or holds 0.
+[[nodiscard]] bool take_fault(const std::string& path);
 
 // The usage text of scada-drv-test.
 [[nodiscard]] std::string_view drv_test_usage() noexcept;

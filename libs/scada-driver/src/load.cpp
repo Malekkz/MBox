@@ -147,6 +147,12 @@ bool passing(const Status& status) noexcept {
            status.code() == StatusCode::RESOURCE_EXHAUSTED;
 }
 
+// The read, the checks and the compile of the expanded file open as
+// `opened`, of the version `out` names (its `config_id` and `config_hash`
+// set); `opened` stays the caller's.
+Loaded load_opened(Loaded out, int opened, std::string_view process,
+                   const FrameProtocol& protocol, const ZoneSource& zones);
+
 // One try of the load; `missing` set when the version's file was not
 // found, which `load` tries once more (D-213).
 Loaded load_once(const confstore::Store& store, std::string_view process,
@@ -178,13 +184,23 @@ Loaded load_once(const confstore::Store& store, std::string_view process,
                       "meta.json carries another config_hash");
     }
     int error = 0;
-    Fd opened = open_file(version, process, error);
+    const Fd opened = open_file(version, process, error);
     if (!opened.valid()) {
         OpenFailure failure =
             open_failure(error, confstore::expanded_file_path(process));
         missing = failure.retry_once;
         return ending(std::move(out), failure.outcome,
                       std::move(failure.reason));
+    }
+    return load_opened(std::move(out), opened.get(), process, protocol, zones);
+}
+
+Loaded load_opened(Loaded out, int opened, std::string_view process,
+                   const FrameProtocol& protocol, const ZoneSource& zones) {
+    const std::string_view config_hash = out.config_hash;
+    struct stat about {};
+    if (::fstat(opened, &about) == 0 && about.st_size > 0) {
+        out.file_bytes = static_cast<std::uint64_t>(about.st_size);
     }
     conf::ExpandedLoadError where;
     std::unique_ptr<conf::ExpandedConfig> file;
@@ -193,8 +209,7 @@ Loaded load_once(const confstore::Store& store, std::string_view process,
         // before the compile, so that the text, the Document and the
         // compiled configuration are never held together (S3).
         Result<conf::ExpandedConfig> read =
-            conf::read_expanded_file(opened.get(), process, {}, &where);
-        opened.reset();
+            conf::read_expanded_file(opened, process, {}, &where);
         if (!read.ok() && passing(read.status())) {
             return ending(std::move(out), LoadOutcome::UNREADABLE,
                           std::string(read.status().message()));
@@ -209,7 +224,7 @@ Loaded load_once(const confstore::Store& store, std::string_view process,
         }
         file = std::make_unique<conf::ExpandedConfig>(std::move(read.value()));
     }
-    if (file->config_id != version.meta.config_id) {
+    if (file->config_id != out.config_id) {
         return ending(std::move(out), LoadOutcome::DAMAGED,
                       "meta.json and the expanded file carry different "
                       "config_id (CS 13.5, R1)");
@@ -577,6 +592,55 @@ Loaded load_generation(const confstore::Store& store, std::string_view process,
         return load(store, process, config_hash, protocol, zones);
     } catch (const std::bad_alloc&) {
         // No memory passes: retried (D-213).
+        Loaded out;
+        out.outcome = LoadOutcome::UNREADABLE;
+        out.reason = "out of memory while loading";
+        return out;
+    }
+}
+
+Result<HeldFile> hold_version_file(const confstore::Store& store,
+                                   confstore::VersionNumber number,
+                                   std::string_view process) {
+    Result<confstore::Version> version = store.open_version(number);
+    if (!version.ok()) {
+        return version.status();
+    }
+    int error = 0;
+    Fd opened = open_file(version.value(), process, error);
+    if (!opened.valid()) {
+        return Status{StatusCode::NOT_FOUND,
+                      "the version's expanded file cannot be opened"};
+    }
+    struct stat about {};
+    if (::fstat(opened.get(), &about) != 0 || !S_ISREG(about.st_mode)) {
+        return Status{StatusCode::DATA_CORRUPT,
+                      "the version's expanded file is not a regular file"};
+    }
+    HeldFile held;
+    held.file = std::move(opened);
+    held.version = number;
+    held.config_id = version.value().meta.config_id;
+    held.config_hash = version.value().meta.config_hash;
+    held.bytes = static_cast<std::uint64_t>(about.st_size);
+    return held;
+}
+
+Loaded load_held(const HeldFile& held, std::string_view process,
+                 const FrameProtocol& protocol,
+                 const ZoneSource& zones) noexcept {
+    try {
+        Loaded out;
+        out.version = held.version;
+        out.config_id = held.config_id;
+        out.config_hash = held.config_hash;
+        if (!held.file.valid()) {
+            return ending(std::move(out), LoadOutcome::DAMAGED,
+                          "no file is held");
+        }
+        return load_opened(std::move(out), held.file.get(), process, protocol,
+                           zones);
+    } catch (const std::bad_alloc&) {
         Loaded out;
         out.outcome = LoadOutcome::UNREADABLE;
         out.reason = "out of memory while loading";

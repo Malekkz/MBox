@@ -93,6 +93,10 @@ struct ChannelTags {
     // BOOL tags of the channel's owner: the tags of bits (CS 5.4).
     // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
     std::vector<std::string> bool_tags{};
+    // Tags of the channel's owner of other types, as (name, type): the
+    // FLOAT64 and STRING tags of the reference load (D-223).
+    // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
+    std::vector<std::pair<std::string, std::string>> typed_tags{};
 };
 
 // One system tag of driver interface contract 11.1: its signal and type.
@@ -927,16 +931,12 @@ private:
             // The owner's change ring at least twice its tags (CF-1003).
             const std::size_t owned =
                 channel.tags.size() + channel.bool_tags.size() +
+                channel.typed_tags.size() +
                 (channel.system_tags && channel.system_owner.empty()
                      ? system_tags_of(channel).size()
                      : 0);
             add_owner(owners, owner, true, ring_for(owned));
-            for (const std::string& tag : channel.tags) {
-                add_tag(tags, tag, owner, "int64", channel.retain);
-            }
-            for (const std::string& tag : channel.bool_tags) {
-                add_tag(tags, tag, owner, "bool", channel.retain);
-            }
+            add_point_tags(tags, channel, owner);
             // With the channel's owner (CS 12.5), or the one the test gives.
             if (channel.system_tags) {
                 const std::string& system =
@@ -990,6 +990,20 @@ private:
             }
         }
         append_tag(tags, name, owner, type, retain);
+    }
+
+    // Adds the tags of `channel`'s points and bits, of `owner`, to `tags`.
+    void add_point_tags(std::string& tags, const ChannelTags& channel,
+                        const std::string& owner) {
+        for (const std::string& tag : channel.tags) {
+            add_tag(tags, tag, owner, "int64", channel.retain);
+        }
+        for (const std::string& tag : channel.bool_tags) {
+            add_tag(tags, tag, owner, "bool", channel.retain);
+        }
+        for (const auto& [tag, type] : channel.typed_tags) {
+            add_tag(tags, tag, owner, type, channel.retain);
+        }
     }
 
     // Adds `owner` of process drv-test to the JSON list `owners` once;

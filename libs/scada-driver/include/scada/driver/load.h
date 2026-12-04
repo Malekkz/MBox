@@ -9,6 +9,7 @@
 // directory. Not real-time: it reads files and allocates, on the loader
 // thread.
 
+#include "scada/common/fd.h"
 #include "scada/common/log.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
@@ -118,6 +119,8 @@ struct Loaded {
     // as validation places it; the log keeps the first MAX_LOAD_ERRORS
     // (`refused_records`).
     conf::Report report;
+    // The expanded file's size in bytes when it was opened; 0: not known.
+    std::uint64_t file_bytes = 0;
 };
 
 // The most compile errors the start's log record of a refused load carries.
@@ -156,6 +159,34 @@ struct FileCompile {
                                      std::string_view config_hash,
                                      const FrameProtocol& protocol,
                                      const ZoneSource& zones) noexcept;
+
+// A version's expanded file, held open so that it can be loaded again
+// after retention removed its version (D-223): an open file stays readable
+// after its name is gone.
+struct HeldFile {
+    Fd file;
+    confstore::VersionNumber version = 0;
+    // From the version's `meta.json`; lower-case hex.
+    std::string config_id;
+    std::string config_hash;
+    std::uint64_t bytes = 0;  // its size when opened
+};
+
+// Opens `expanded/<process>.json` of version `number`, beneath its
+// directory and never through a link, to be held (D-223). The store's
+// errors; NOT_FOUND when the file cannot be opened; DATA_CORRUPT when it is
+// no regular file. May throw std::bad_alloc.
+[[nodiscard]] Result<HeldFile> hold_version_file(
+    const confstore::Store& store, confstore::VersionNumber number,
+    std::string_view process);
+
+// Loads the configuration from `held` as `load_generation` loads the file
+// it opens: read whole from offset 0, its `config_id` and `config_hash`
+// checked against the version's, compiled. The descriptor stays open, so
+// the same file can be loaded again. Never throws.
+[[nodiscard]] Loaded load_held(const HeldFile& held, std::string_view process,
+                               const FrameProtocol& protocol,
+                               const ZoneSource& zones) noexcept;
 
 // Whether the version `active` names holds `expanded/<process>.json`: a
 // process without one has no channel and is in no generation's process

@@ -316,6 +316,78 @@ TEST_F(LoadStore, ALinkAtTheFileIsDamaged) {
     EXPECT_EQ(has.status().code(), StatusCode::DATA_CORRUPT);
 }
 
+// The held file loads as version 1 of ID_A, `size` bytes.
+::testing::AssertionResult loads_version_1(const HeldFile& held,
+                                           std::uintmax_t size,
+                                           const std::string& zone_dir) {
+    const test::TestProtocol protocol;
+    const DirectoryZones zones(zone_dir);
+    const Loaded loaded = load_held(held, PROCESS, protocol, zones);
+    if (loaded.outcome != LoadOutcome::LOADED || loaded.config == nullptr) {
+        return ::testing::AssertionFailure() << loaded.reason;
+    }
+    if (loaded.version != 1U || loaded.config->config_id != ID_A ||
+        loaded.file_bytes != size) {
+        return ::testing::AssertionFailure()
+               << "version " << loaded.version << ", "
+               << loaded.config->config_id << ", " << loaded.file_bytes
+               << " bytes";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// D-223 (C++ note on PR 277): the running version's file, held, carries its
+// version's identity and size, and loads from the descriptor alone once
+// the version is gone (retention), twice alike: each load reads from the
+// start.
+TEST_F(LoadStore, AHeldFileLoadsAfterItsVersionIsRemoved) {
+    add_version(1, ID_A, HASH_1,
+                expanded_text(test::one_device(ONE_POINT), ID_A, HASH_1));
+    const fs::path file = root() / "versions" / confstore::version_name(1) /
+                          confstore::expanded_file_path(PROCESS);
+    const std::uintmax_t size = fs::file_size(file);
+    Result<HeldFile> held = hold_version_file(store(), 1, PROCESS);
+    ASSERT_TRUE(held.ok()) << held.status().message();
+    EXPECT_EQ(held.value().version, 1U);
+    EXPECT_EQ(held.value().config_id, ID_A);
+    EXPECT_EQ(held.value().config_hash, HASH_1);
+    EXPECT_EQ(held.value().bytes, size);
+    fs::remove_all(root() / "versions" / confstore::version_name(1));
+    EXPECT_TRUE(loads_version_1(held.value(), size, root().string()));
+    // From the start again.
+    EXPECT_TRUE(loads_version_1(held.value(), size, root().string()));
+}
+
+// A held file whose own `config_id` is not its version's is damaged, as
+// the store's load finds it.
+TEST_F(LoadStore, AHeldFileOfAnotherConfigIdIsDamaged) {
+    add_version(1, ID_A, HASH_1,
+                expanded_text(test::one_device(ONE_POINT), ID_B, HASH_1));
+    Result<HeldFile> held = hold_version_file(store(), 1, PROCESS);
+    ASSERT_TRUE(held.ok()) << held.status().message();
+    const test::TestProtocol protocol;
+    const DirectoryZones zones(root().string());
+    const Loaded loaded = load_held(held.value(), PROCESS, protocol, zones);
+    EXPECT_EQ(loaded.outcome, LoadOutcome::DAMAGED) << loaded.reason;
+    EXPECT_EQ(loaded.config, nullptr);
+}
+
+// The file is held beneath its version, never through a link, and a
+// version or file that is not there cannot be held.
+TEST_F(LoadStore, OnlyAVersionsOwnFileIsHeld) {
+    add_version(1, ID_A, HASH_1,
+                expanded_text(test::one_device(ONE_POINT), ID_A, HASH_1));
+    const fs::path dir = root() / "versions" / confstore::version_name(1);
+    fs::rename(dir / confstore::expanded_file_path(PROCESS),
+               dir / "expanded" / "real.json");
+    fs::create_symlink("real.json",
+                       dir / confstore::expanded_file_path(PROCESS));
+    EXPECT_FALSE(hold_version_file(store(), 1, PROCESS).ok());
+    add_version(2, ID_B, HASH_2, std::nullopt);
+    EXPECT_FALSE(hold_version_file(store(), 2, PROCESS).ok());
+    EXPECT_FALSE(hold_version_file(store(), 3, PROCESS).ok());
+}
+
 // `active` naming a version that is not there (the store says UNAVAILABLE)
 // is a damaged load naming that version, never "no matching version" (S3).
 TEST_F(LoadStore, AnActiveVersionThatIsGoneIsDamaged) {

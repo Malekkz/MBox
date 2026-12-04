@@ -80,6 +80,16 @@ void set_holds(scada::driver::test::DrvTestOptions& options) {
                 return now > 0;
             };
     }
+    if (!options.fault_loads.empty()) {
+        options.settings.load_fault = [path = options.fault_loads] {
+            return driver::test::take_fault(path);
+        };
+    }
+    if (!options.fault_starts.empty()) {
+        options.settings.start_fault = [path = options.fault_starts] {
+            return driver::test::take_fault(path);
+        };
+    }
     if (!options.gate_takes.empty()) {
         options.settings.take_gate = [path = options.gate_takes] {
             std::error_code error;
