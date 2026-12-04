@@ -734,8 +734,9 @@ private:
     // Stops the writers and detaches, so that a new attach can follow.
     // False if a writer did not stop within the stop budget.
     [[nodiscard]] bool release() noexcept;
-    // The store phase `phase`, one that waits (IDLE, REFUSED, RETRYING):
-    // no start follows soon, so the connections kept are closed (D-226).
+    // The store phase `phase`, one that waits (IDLE, REFUSED, RETRYING, or
+    // CONNECTING after an attach that must wait): no start follows soon,
+    // so the connections kept are closed (D-226).
     void wait_in(StorePhase phase) noexcept;
     // Takes each stopped worker's kept connection (D-226), by its
     // channel's name and reconnect row. Before the workers go.
@@ -750,12 +751,12 @@ private:
     // `counts`; null when none is kept for it.
     std::unique_ptr<Transport> kept_for(
         const CompiledChannel& channel,
-        std::optional<KeptCounts>& counts) noexcept;
+        std::optional<KeptState>& counts) noexcept;
     // The transport of enabled `channel`: its kept connection (`counts`
     // set), or else a new one from the factory; null when none can be had.
     std::unique_ptr<Transport> transport_for(
         const CompiledChannel& channel,
-        std::optional<KeptCounts>& counts) noexcept;
+        std::optional<KeptState>& counts) noexcept;
     // A start record, at its level, with its fields (load.h).
     void log_record(const StartRecord& record) noexcept;
     [[nodiscard]] Status take_signals() noexcept;
@@ -931,7 +932,7 @@ private:
         std::string channel;
         RowDigest reset{};
         std::unique_ptr<Transport> transport;
-        KeptCounts counts;
+        KeptState counts;
     };
     std::vector<KeptConnection> kept_connections_;
     std::unique_ptr<CompiledConfig> kept_;
@@ -1324,7 +1325,7 @@ Status Driver::Impl::assign_channels() noexcept {
                               "no writer thread for channel " + channel.name);
         }
         std::unique_ptr<Transport> transport;
-        std::optional<KeptCounts> kept;
+        std::optional<KeptState> kept;
         if (channel.enabled) {
             transport = transport_for(channel, kept);
             if (transport == nullptr) {
@@ -3718,7 +3719,7 @@ void Driver::Impl::wait_in(StorePhase phase) noexcept {
 
 void Driver::Impl::collect_kept() noexcept {
     for (Worker* worker : workers_) {
-        KeptCounts counts;
+        KeptState counts;
         std::unique_ptr<Transport> transport = worker->take_kept(counts);
         if (transport == nullptr) {
             continue;
@@ -3767,8 +3768,7 @@ void Driver::Impl::close_unkept() noexcept {
 }
 
 std::unique_ptr<Transport> Driver::Impl::transport_for(
-    const CompiledChannel& channel,
-    std::optional<KeptCounts>& counts) noexcept {
+    const CompiledChannel& channel, std::optional<KeptState>& counts) noexcept {
     std::unique_ptr<Transport> kept = kept_for(channel, counts);
     if (kept != nullptr) {
         return kept;
@@ -3778,8 +3778,7 @@ std::unique_ptr<Transport> Driver::Impl::transport_for(
 }
 
 std::unique_ptr<Transport> Driver::Impl::kept_for(
-    const CompiledChannel& channel,
-    std::optional<KeptCounts>& counts) noexcept {
+    const CompiledChannel& channel, std::optional<KeptState>& counts) noexcept {
     const auto found =
         std::find_if(kept_connections_.begin(), kept_connections_.end(),
                      [&](const KeptConnection& kept) {
@@ -3858,7 +3857,7 @@ std::optional<RunEnd> Driver::Impl::connect_step(std::int64_t now,
             // Not held through a wait of unknown length (B1).
             release_kept("the tag database is waited for");
             next_try_ = add(now, change_retry_ns(now));
-            store_phase_ = StorePhase::CONNECTING;
+            wait_in(StorePhase::CONNECTING);
             return std::nullopt;
         case detail::AttachVerdict::IDLE:
             release_kept("idle");

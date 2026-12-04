@@ -8,6 +8,7 @@
 #include "loopback.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/diagnostics.h"
+#include "scada/driver/exchange.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/plan.h"
 #include "scada/driver/point_rules.h"
@@ -2717,6 +2718,100 @@ TEST(EngineEvents, AbsentPointsAreNotedOncePerConnection) {
     rig.transport.close_by_peer();
     rig.run_until(10 * FAST_PERIOD + 3 * SECOND);
     EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::POINT_ABSENT), 1U);
+}
+
+// --- A connection kept across a generation change (D-226) ---------------
+
+// A stale answer on a kept connection: transaction id `transaction`, unit
+// 1, OK, one unit, value 99.
+std::vector<std::byte> stale_answer(std::uint32_t transaction) {
+    constexpr unsigned BYTE_BITS = 8;
+    constexpr std::uint32_t LOW = 0xFFU;
+    return {
+        std::byte{static_cast<std::uint8_t>((transaction >> BYTE_BITS) & LOW)},
+        std::byte{static_cast<std::uint8_t>(transaction & LOW)},
+        std::byte{1},
+        std::byte{0},
+        std::byte{0},
+        std::byte{1},
+        std::byte{0},
+        std::byte{99}};
+}
+
+// Which request a stale answer names: the first new one (the test
+// protocol carries the id on every framing, so that is the case a framing
+// without one would meet), or the first of the earlier engine.
+enum class Stale : std::uint8_t { NEXT_ID, FIRST_ID };
+
+// The rig's engine reads the device (7) and is left idle at a boundary;
+// `kept` is what its worker would keep. The device then holds 8.
+void read_and_keep(Rig& rig, KeptState& kept) {
+    rig.bus.set(1, 0, 0, 7);
+    rig.run_until(FAST_PERIOD - MILLISECOND);
+    ASSERT_TRUE(rig.engine.idle_connection());
+    ASSERT_EQ(rig.tags.point(0, 0).value, 7);
+    kept = KeptState{.connects = rig.engine.counts().connects,
+                     .refused = rig.engine.counts().refused,
+                     .channel_state = rig.engine.channel_state()};
+    rig.bus.set(1, 0, 0, 8);
+}
+
+// Whether any point write from `from` on wrote the stale value 99.
+bool wrote_stale(const RecordingTags& tags, std::size_t from) {
+    const auto& history = tags.history();
+    return std::any_of(history.begin() + static_cast<std::ptrdiff_t>(from),
+                       history.end(), [](const RecordingTags::Logged& logged) {
+                           return logged.written.value == 99;
+                       });
+}
+
+// A new engine starts on the kept connection as the next generation's
+// does, after a stale answer was queued `stale_after_ns` from its start: it
+// must write the device's 8, never 99, on the one connection.
+void expect_the_real_answer(TransportKind transport, Stale which,
+                            std::int64_t stale_after_ns) {
+    Rig rig(channel_of(1, quick_failure(2, 10), transport), 1);
+    KeptState kept;
+    read_and_keep(rig, kept);
+    ChannelState next = kept.channel_state;
+    const std::uint32_t transaction =
+        which == Stale::NEXT_ID ? next.take_transaction_id() : 0;
+    const std::int64_t start = rig.clock.monotonic_ns();
+    rig.transport.inject(stale_answer(transaction), start + stale_after_ns);
+    const std::size_t before = rig.tags.history().size();
+    ChannelEngine engine(rig.channel, rig.protocol, rig.transport, rig.clock,
+                         rig.tags);
+    ASSERT_TRUE(engine.start_connected(kept));
+    (void)run_engine(engine, rig.clock, start + 50 * MILLISECOND);
+    EXPECT_GT(rig.tags.history().size(), before);
+    EXPECT_FALSE(wrote_stale(rig.tags, before));
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
+    EXPECT_EQ(rig.tags.point(0, 0).value, 8);
+    EXPECT_EQ(rig.transport.connects(), 1);
+}
+
+// The committee's B1: serial frames over a stream carry no transaction id,
+// so an answer that came during the detach would be taken for the first
+// request's. It is dropped before the first send, on every transport; the
+// stale frame carries the id of that first request, as a frame without an
+// id matches it.
+TEST(KeptConnection, StaleInputIsDroppedBeforeTheFirstSendOverRtuOverTcp) {
+    expect_the_real_answer(TransportKind::RTU_OVER_TCP, Stale::NEXT_ID, 0);
+}
+
+TEST(KeptConnection, StaleInputIsDroppedBeforeTheFirstSendOnASerialLine) {
+    expect_the_real_answer(TransportKind::SERIAL, Stale::NEXT_ID, 0);
+}
+
+TEST(KeptConnection, StaleInputIsDroppedBeforeTheFirstSendOverTcp) {
+    expect_the_real_answer(TransportKind::TCP, Stale::NEXT_ID, 0);
+}
+
+// The committee's S1: on `tcp` the transaction counter goes on from the
+// earlier engine's, so a late answer to an earlier request (id 0), arriving
+// after the drain and before the answer, is a stale frame, not an answer.
+TEST(KeptConnection, TheTransactionCounterGoesOnOverTcp) {
+    expect_the_real_answer(TransportKind::TCP, Stale::FIRST_ID, LATENCY / 2);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

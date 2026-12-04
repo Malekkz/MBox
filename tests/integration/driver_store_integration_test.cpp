@@ -3019,7 +3019,8 @@ constexpr std::int64_t LINK_CONNECTED = 2;
 // flight.
 std::string channel_yaml(std::string_view channel, std::string_view device,
                          std::string_view channel_keys,
-                         std::string_view device_keys) {
+                         std::string_view device_keys,
+                         std::string_view points = ONE_POINT) {
     return "  - protocol: modbus\n    file: drivers/modbus/c1.yaml\n"
            "    channel: { name: " +
            std::string(channel) +
@@ -3028,7 +3029,7 @@ std::string channel_yaml(std::string_view channel, std::string_view device,
            std::string(channel_keys) +
            " }\n    devices:\n      - name: " + std::string(device) +
            "\n        unit_id: 1\n" + std::string(device_keys) +
-           "        points:\n" + std::string(ONE_POINT);
+           "        points:\n" + std::string(points);
 }
 
 // What a version's channels are: c1 (device d1) always, c2 (device e1)
@@ -3039,12 +3040,15 @@ struct Channels {
     std::string_view c1_keys{};
     std::string_view c2_keys{};
     std::string_view d1_keys{};
+    std::string_view d1_points{};  // ONE_POINT when empty
     // NOLINTEND(readability-redundant-member-init)
 };
 
 std::string channels_yaml(const Channels& what) {
     std::string text =
-        "channels:\n" + channel_yaml("c1", "d1", what.c1_keys, what.d1_keys);
+        "channels:\n" +
+        channel_yaml("c1", "d1", what.c1_keys, what.d1_keys,
+                     what.d1_points.empty() ? ONE_POINT : what.d1_points);
     if (what.second) {
         text += channel_yaml("c2", "e1", what.c2_keys, "");
     }
@@ -3422,6 +3426,39 @@ TEST_F(KeptConnection, AMemoryFallbackKeepsTheConnections) {
     EXPECT_TRUE(kept(driver().err(), "c2")) << driver().err();
     EXPECT_EQ(accepts(sim()), 1U) << sim().out();
     EXPECT_EQ(accepts(second_sim()), 1U) << second_sim().out();
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// The committee's S2 (k08): a new generation the driver refuses, or that
+// has no file for it (idle), starts nothing, so the connections kept for
+// it are closed, in order.
+TEST_F(KeptConnection, ARefusedNewGenerationClosesTheKeptConnections) {
+    ASSERT_TRUE(runs_first({}));
+    prepare_tag_set(tags_of(2));
+    add_version(2, ID_B, generation_hash(),
+                channels_yaml({.d1_points = "          - { name: p, address: "
+                                            "{ table: holding, register: 1, "
+                                            "bit: 16 } }\n"}));
+    set_active(2);
+    restart_tagd();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-config-refused")"));
+    EXPECT_TRUE(prints(sim(), "peer closed"));
+    EXPECT_TRUE(prints(second_sim(), "peer closed"));
+    EXPECT_FALSE(has(driver().err(), "driver-connection-kept"))
+        << driver().err();
+    EXPECT_TRUE(stops_cleanly());
+}
+
+TEST_F(KeptConnection, AnIdleNewGenerationClosesTheKeptConnections) {
+    ASSERT_TRUE(runs_first({}));
+    prepare_tag_set(tags_of(2));
+    add_version(2, ID_B, generation_hash(), "");
+    set_active(2);
+    restart_tagd();
+    EXPECT_TRUE(prints(sim(), "peer closed"));
+    EXPECT_TRUE(prints(second_sim(), "peer closed"));
+    EXPECT_FALSE(has(driver().err(), "driver-connection-kept"))
+        << driver().err();
     EXPECT_TRUE(stops_cleanly());
 }
 

@@ -459,7 +459,7 @@ bool ChannelEngine::idle_connection() const noexcept {
     return connected_ && !exchange_open_ && carry_ == 0 && !order_in_progress();
 }
 
-bool ChannelEngine::start_connected(const KeptCounts& kept) noexcept {
+bool ChannelEngine::start_connected(const KeptState& kept) noexcept {
     if (stepped_ || connected_ || taken_ || !status_.ok()) {
         return false;
     }
@@ -468,12 +468,19 @@ bool ChannelEngine::start_connected(const KeptCounts& kept) noexcept {
     counts_.connects = kept.connects;
     counts_.refused = kept.refused;
     begin_connection();
-    if (channel_->transport == TransportKind::SERIAL) {
-        // What the line carried since the earlier engine's last answer is
-        // nobody's: dropped before the first send (7.2, G3).
-        discard_before_send_ = true;
-    }
+    channel_state_ = kept.channel_state;
+    // What came since the earlier engine's last answer is nobody's: a late
+    // or repeated answer, which a framing without a transaction id would
+    // take for the answer of the first request (the committee's B1).
+    drain_kept_ = true;
     return true;
+}
+
+void ChannelEngine::drain_kept() noexcept {
+    if (drain_kept_) {
+        drain_kept_ = false;
+        (void)transport_->discard_input();
+    }
 }
 
 CloseReason ChannelEngine::connect_failure(IoStatus status) const noexcept {
@@ -762,6 +769,7 @@ ChannelEngine::End ChannelEngine::attempt(const Choice& choice,
     if (transport_->closed_by_peer()) {
         return End::CLOSED;  // checked before a write (7.3)
     }
+    drain_kept();
     const std::int64_t sent_ns = clock_->monotonic_ns();
     exchange_open_ = true;  // until its whole answer is read (D-226)
     const IoStatus status =

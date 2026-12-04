@@ -729,6 +729,22 @@ TEST(KeptConnection, ATimedOutLastRequestIsNotIdle) {
     EXPECT_TRUE(rig.old_engine->idle_connection());
 }
 
+// The committee's S2 (k16): a live reload carries an exchange left open,
+// so that a later generation change does not keep a connection whose
+// timed-out request may still be answered.
+TEST(KeptConnection, ALiveReloadCarriesATimedOutRequest) {
+    Rig rig;
+    rig.start();
+    rig.bus.fault(1, SimBus::Fault::SILENT);
+    rig.bus.fault(2, SimBus::Fault::SILENT);
+    step_one_exchange(*rig.old_engine, rig.clock, rig.bus);
+    ASSERT_FALSE(rig.old_engine->idle_connection());
+    const ChannelEngine& engine = rig.reload({.timeout = "300ms"});
+    ASSERT_TRUE(rig.taken);
+    ASSERT_TRUE(engine.connected());
+    EXPECT_FALSE(engine.idle_connection());
+}
+
 TEST(KeptConnection, AnAbandonedReadIsNotIdle) {
     Rig rig;
     rig.start();
@@ -761,7 +777,7 @@ TEST(KeptConnection, ANewEngineStartsOnItConnectedWithItsCounts) {
     Rig rig;
     rig.start();
     ASSERT_TRUE(rig.old_engine->idle_connection());
-    const KeptCounts kept{.connects = 3, .refused = 2};
+    const KeptState kept{.connects = 3, .refused = 2};
     rig.old_engine.reset();
     const std::size_t links_before = rig.tags.links().size();
     const std::int64_t start = rig.clock.monotonic_ns();

@@ -102,7 +102,7 @@ void Worker::assign(const CompiledChannel& channel,
                     const FrameProtocol& protocol,
                     std::unique_ptr<Transport> transport,
                     std::vector<DeviceCaps> caps, std::int64_t stall_limit_ns,
-                    std::optional<KeptCounts> kept) noexcept {
+                    std::optional<KeptState> kept) noexcept {
     channel_ = &channel;
     protocol_ = &protocol;
     transport_ = std::move(transport);
@@ -174,7 +174,7 @@ bool Worker::offer(std::unique_ptr<EngineHandover>& handover) noexcept {
     return true;
 }
 
-std::unique_ptr<Transport> Worker::take_kept(KeptCounts& counts) noexcept {
+std::unique_ptr<Transport> Worker::take_kept(KeptState& counts) noexcept {
     if (!returned() || !kept_.has_value()) {
         return nullptr;
     }
@@ -469,8 +469,9 @@ void Worker::serve(TagWriter& writer) noexcept {
     // reader after the stop sees every request the channel sent (D-146).
     writer.flush_system(*engine, *channel_, clock_->monotonic_ns());
     if (keep) {
-        kept_ = KeptCounts{.connects = engine->counts().connects,
-                           .refused = engine->counts().refused};
+        kept_ = KeptState{.connects = engine->counts().connects,
+                          .refused = engine->counts().refused,
+                          .channel_state = engine->channel_state()};
     } else {
         // The channel's state says so (11.1), and its devices' as for a
         // channel not connected (3.5; review M3).

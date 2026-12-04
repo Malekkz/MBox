@@ -5829,18 +5829,24 @@ Decision:
   - the last exchange ended with its whole answer read, and no byte of a later frame is held (`ChannelEngine::idle_connection`). A read the stop gave up, a request that timed out and an answer that broke all leave the exchange open. Bytes of that exchange could still arrive, and the next engine would take them for its own.
 
   Otherwise it is closed at the stop, in order, as before.
-- **No state is carried.** The new engine carries nothing from the old one but the connection and two counts:
+- **No state is carried.** The new engine carries nothing from the old one but the connection, two counts and the transaction counter:
   - The transport holds no protocol state. `TcpTransport` holds `endpoint_`, `fd_`, `error_`, `errno_` and `resets_`. `SerialTransport` holds `settings_`, `fd_`, `error_`, `errno_` and `low_latency_`. Its wake is cleared at the stop and set to the new worker's stop eventfd.
-  - The receive buffer `rx_` and its carry, transaction numbers, timers, the scheduler, the failure tracker and every point's state live in the engine and start fresh. `ChannelEngine::start_connected` runs what a connect of its own runs (`begin_connection`) without making or counting one.
-  - On a serial line, what came since the old engine's last answer is dropped before the first send (7.2, G3).
+  - The receive buffer `rx_` and its carry, timers, the scheduler, the failure tracker and every point's state live in the engine and start fresh. `ChannelEngine::start_connected` runs what a connect of its own runs (`begin_connection`) without making or counting one.
+  - The transaction counter (`ChannelState`) goes on from the old engine's (`KeptState`; the committee's S1 on PR 280). On `tcp` no id of an earlier request is used again, so a late answer to one is a stale frame.
+- **Stale input is dropped (the committee's B1 on PR 280).** Whatever arrived on a kept connection since the old engine's last answer is dropped right before the new engine's first send, with a non-blocking drain (`Transport::discard_input`), on every transport and framing. Serial frames carry no transaction id, on a line or over a stream (`rtu_over_tcp`). A late or repeated answer that arrived during the detach would otherwise be taken for the answer of the first request and written GOOD.
 - **Close before open.** Every connection not kept is closed before any new connection opens. A worker that does not keep closes at its stop, before the detach. A kept connection the new configuration does not want is closed at the start of `assign_channels`, before any worker is given a transport. A device that takes one session, or a serial line under its lock (`flock`, 7.2), is free when the new connection opens. This holds for TCP and serial alike.
 - **Status tags.** A kept channel's `sys.drv.<channel>.state` shows CONNECTED throughout:
   - the old worker does not write the stopped state;
   - the 9.1 walk keeps the value and only marks it BAD NOT_INIT;
   - the new engine's first write is CONNECTED, never CONNECTING.
 
-  `connects` and `refused_connects` carry the old engine's counts (`KeptCounts`), so they do not move. The other counters start again as at any start (D-146).
-- **How long a connection is kept.** From the old workers' stop to the next start's `assign_channels`. It is closed when the driver ends (`finish`), when the start fails (`start_failed`), and when the driver waits instead of starting: the store phases IDLE, REFUSED and RETRYING (`wait_in`). While the driver waits for the tag database to come back (CONNECTING), a kept connection stays open. If the peer closes it meanwhile, the new engine's first step sees the close (`closed_by_peer`) and connects again by the rules of a lost connection (7.3).
+  `connects` and `refused_connects` carry the old engine's counts (`KeptState`), so they do not move. The other counters start again as at any start (D-146).
+- **What a client sees on a kept channel.** During the detach the state tag keeps CONNECTED with OWNER_DOWN, as every tag of a detached owner does. The 9.1 walk then marks it BAD NOT_INIT, and the new worker's first write makes it CONNECTED GOOD again. A client that reads quality sees both, and neither is a disconnect. The connects counter is the indicator: it does not move on a kept channel.
+- **How long a connection is kept.** From the old workers' stop to the next start's `assign_channels`. It is closed when the driver ends (`finish`), when the start fails (`start_failed`), and when the driver waits instead of starting (`wait_in`):
+  - the store phases IDLE, REFUSED and RETRYING;
+  - CONNECTING after an attach that must wait for the tag database, a wait of no bound, where the kept configuration is released too (D-213 B1; the committee's S3 on PR 280).
+
+  Between the stop and the start the peer may close it. The new engine's first step then sees the close (`closed_by_peer`) and connects again by the rules of a lost connection (7.3).
 - **Logs.** driver-connection-kept (INFO, CHANNEL) for each connection handed to a new worker.
 
 Tests:
@@ -5850,6 +5856,10 @@ Tests:
   - `AnEngineThatHasSteppedIsNotStartedConnected`.
 
   Mutants that drop the time-out mark, the held-bytes check or the connected check, or that skip the counts, each fail one of these.
+- Unit tests of the delta (the committee on PR 280):
+  - `StaleInputIsDroppedBeforeTheFirstSendOverRtuOverTcp`, `...OnASerialLine` and `...OverTcp` (`channel_engine_test.cpp`): an answer carrying the id of the new engine's first request is queued before it starts. The new engine writes the device's value, never the stale one. Without the drain all three fail.
+  - `TheTransactionCounterGoesOnOverTcp`: a late answer to the old engine's first request (id 0) arrives after the drain and before the answer, and is dropped as stale. Fails when the counter is reset.
+  - `ALiveReloadCarriesATimedOutRequest` (`channel_engine_carry_test.cpp`, k16): a time-out, then a live reload. The new engine is not idle, so the next generation change does not keep the connection. Fails when `take_over` drops the flag.
 - Process (`driver_store_integration_test.cpp`, suite `KeptConnection`): two channels, each on its own simulator, polled every 60 s so that only the rule decides.
   - `TheUnchangedChannelIsKeptAndTheChangedOneClosedFirst`: c1 has one accept and no close; c2, whose reconnect row changed, is closed before it opens again. The simulator now says `pending` when a connection waits while another is served, and says nothing here.
   - `ADeviceKeyChangeKeepsTheConnection` (`on_mismatch`, a reset row).
@@ -5859,6 +5869,8 @@ Tests:
   - `AnEnableFallbackKeepsTheOtherChannel`: c1's state and counter are read throughout the fallback, never other than CONNECTED and 1; c2 is closed.
   - `AMemoryFallbackKeepsTheConnections`.
   - `ASerialLineIsKept`: on a pseudo-terminal, no refused open, the counter unchanged, and the line answers on.
+  - `ARefusedNewGenerationClosesTheKeptConnections` and `AnIdleNewGenerationClosesTheKeptConnections` (k08): both simulators see their connection closed. Both fail when `wait_in` does not close.
+  - The tag database wait (CONNECTING) has no process test. Stopping scada-tagd and then detaching (an enable fallback) does not reach the wait in a way a test can rely on: the driver logs nothing after the reattach for 60 s. The change is the one line that closes, beside the release of the kept configuration on the same branch.
   - `GenerationChange.EachRequestIsAnsweredOnceAndNoneIsActedOnAfterIt` now also checks that the write outstanding at the stop closes its connection (a second accept).
 
   Process mutants: writing the stopped state for a kept channel fails the enable-fallback test. Ignoring the order rule fails `EachRequest...`. Not starting the engine connected fails seven of the nine.
