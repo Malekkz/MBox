@@ -147,8 +147,49 @@ TEST_F(ActiveWatchTest, AnOverflowIsALook) {
     }
     const ActiveWatch::Taken taken = watch.value().take();
     EXPECT_TRUE(taken.look);
-    EXPECT_GE(watch.value().fd(), 0);  // the watch stays
+    EXPECT_GE(watch.value().fd(), 0);  // set up again, and working
     EXPECT_FALSE(watch.value().take().look);
+    switch_active("v1");
+    EXPECT_TRUE(watch.value().take().look);
+}
+
+// An overflow can hide that the store was moved away and made again (its
+// IN_MOVE_SELF dropped with the queue full), so an overflow sets the watch
+// up again at the path: the new store's `active` is then seen.
+TEST_F(ActiveWatchTest, AnOverflowThatHidesAMovedStoreWatchesTheNewOne) {
+    std::ifstream limit_file("/proc/sys/fs/inotify/max_queued_events");
+    std::uint64_t limit = 0;
+    limit_file >> limit;
+    ASSERT_GT(limit, 0U);
+    ASSERT_LT(limit, 1'000'000U) << "too many files to make for this test";
+    Result<ActiveWatch> watch = ActiveWatch::open(store().string());
+    ASSERT_TRUE(watch.ok());
+    for (std::uint64_t i = 0; i <= limit; ++i) {
+        touch(store(), "f" + std::to_string(i));
+    }
+    fs::rename(store(), root() / "old");
+    fs::create_directory(store());
+    EXPECT_TRUE(watch.value().take().look);
+    ASSERT_GE(watch.value().fd(), 0);
+    switch_active("v1");
+    EXPECT_TRUE(watch.value().take().look);
+}
+
+// The store moved away and made again only after the event was read: the
+// watch cannot be set up again then and ends (fd -1); a new watch, as the
+// driver's next 5 s look opens, sees the store again (the committee on
+// PR 274).
+TEST_F(ActiveWatchTest, AStoreMadeAgainLateIsWatchedByANewWatch) {
+    Result<ActiveWatch> watch = ActiveWatch::open(store().string());
+    ASSERT_TRUE(watch.ok());
+    fs::rename(store(), root() / "old");
+    EXPECT_TRUE(watch.value().take().look);
+    EXPECT_EQ(watch.value().fd(), -1);
+    fs::create_directory(store());
+    Result<ActiveWatch> again = ActiveWatch::open(store().string());
+    ASSERT_TRUE(again.ok());
+    switch_active("v2");
+    EXPECT_TRUE(again.value().take().look);
 }
 
 TEST_F(ActiveWatchTest, AMissingStoreCannotBeWatched) {

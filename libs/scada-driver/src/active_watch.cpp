@@ -154,6 +154,8 @@ bool ActiveWatch::read_events(Taken& taken) noexcept {
             // `arm`) queues its own IN_IGNORED, which must not start
             // another round.
             rearm = rearm || ((event.mask & GONE) != 0 && event.wd == watch_);
+            // An overflow may have swallowed an IN_IGNORED: set up again.
+            rearm = rearm || (event.mask & IN_Q_OVERFLOW) != 0;
             offset = name_at + event.len;
         }
     }

@@ -593,6 +593,9 @@ private:
     // The watch of `active` (D-222), set up once for a driver run from the
     // store; without it the 5 s poll alone serves, logged once.
     void open_watch() noexcept;
+    // The watch ended (`ActiveWatch::take` could not set it up again):
+    // logged once; `open_watch` at the next 5 s look tries again.
+    void watch_lost() noexcept;
     // In the run loop: true when a reload through the detach is due (the
     // loop ends for the drain, the stop and the detach, and the attach
     // starts from the reload's configuration); otherwise the look the
@@ -876,6 +879,11 @@ private:
     // yet, and a reload through the detach due (D-222).
     bool watch_look_ = false;
     bool fallback_due_ = false;
+    // A version activated during a reload through the detach, looked at
+    // once it runs; and a watch of `active` lost or never set up, logged
+    // once until it is set up again (D-222).
+    bool look_after_fallback_ = false;
+    bool watch_warned_ = false;
     // The largest stop budget of the channels (D-181), set by `start`.
     std::int64_t stop_budget_ns_ = STOP_BUDGET_NS;
     std::optional<service::Notifier> notifier_;
@@ -2031,8 +2039,11 @@ bool Driver::Impl::signalled(std::int64_t until) noexcept {
     if (::ppoll(entries.data(), entries.size(), &left, nullptr) <= 0) {
         return false;  // the time came, or an interruption: the loop decides
     }
-    if ((entries[1].revents & POLLIN) != 0 && active_watch_.take().look) {
-        watch_look_ = true;
+    if ((entries[1].revents & POLLIN) != 0) {
+        if (active_watch_.take().look) {
+            watch_look_ = true;
+        }
+        watch_lost();
     }
     if ((entries[0].revents & POLLIN) == 0) {
         return false;
@@ -3151,12 +3162,11 @@ std::optional<detail::LoadResult> Driver::Impl::take_fallback() noexcept {
     }
     try {
         const Result<std::string> hash = generation_hash(ctx_);
+        // Kept whenever the generation is still its own, even if `active`
+        // moved meanwhile: the newer version is a reload of its own once
+        // this one runs (the committee on PR 274).
         if (!hash.ok() || hash.value() != fallback_->loaded.config_hash) {
             drop_fallback("the generation changed");
-            return std::nullopt;
-        }
-        if (active_number() != fallback_->context.version) {
-            drop_fallback("the active version moved");
             return std::nullopt;
         }
     } catch (const std::bad_alloc&) {
@@ -3193,6 +3203,9 @@ void Driver::Impl::fallback_applied() noexcept {
           std::to_string((applied_ns_ - fallback_started_ns_) / NS_PER_MS)},
          {"FALLBACK", "1"}});
     fallback_started_ns_ = 0;
+    // A version activated during the detach is looked at next, as after a
+    // live reload that deferred it (D-218).
+    look_after_fallback_ = active_number() != active_at_load_;
 }
 
 std::string_view Driver::Impl::trigger_name(Trigger trigger) noexcept {
@@ -3225,6 +3238,9 @@ bool Driver::Impl::fallback_or_look() noexcept {
     if (std::exchange(fallback_due_, false)) {
         return true;
     }
+    if (std::exchange(look_after_fallback_, false)) {
+        poll_running(Trigger::AFTER_RELOAD);
+    }
     if (std::exchange(watch_look_, false) && from_store_) {
         poll_running(Trigger::WATCH);
     }
@@ -3240,16 +3256,34 @@ void Driver::Impl::open_watch() noexcept {
             detail::ActiveWatch::open(settings_.store_dir);
         if (watch.ok()) {
             active_watch_ = std::move(watch).value();
+            if (std::exchange(watch_warned_, false)) {
+                log(LogLevel::NOTICE, "the store is watched again",
+                    {{"MESSAGE_ID", "driver-watch-restored"}});
+            }
             return;
         }
-        log(LogLevel::WARNING,
-            "the store cannot be watched; its active version is read every "
-            "5 s",
-            {{"MESSAGE_ID", "driver-watch-unavailable"},
-             {"REASON", std::string(watch.status().message())}});
+        // Once per loss: tried again at each 5 s look.
+        if (!std::exchange(watch_warned_, true)) {
+            log(LogLevel::WARNING,
+                "the store cannot be watched; its active version is read "
+                "every 5 s",
+                {{"MESSAGE_ID", "driver-watch-unavailable"},
+                 {"REASON", std::string(watch.status().message())}});
+        }
     } catch (const std::bad_alloc&) {
         return;  // the poll alone serves
     }
+}
+
+void Driver::Impl::watch_lost() noexcept {
+    if (active_watch_.fd() >= 0 || std::exchange(watch_warned_, true)) {
+        return;
+    }
+    log(LogLevel::WARNING,
+        "the store's directory could not be watched again; its active "
+        "version is read every 5 s until it can",
+        {{"MESSAGE_ID", "driver-watch-unavailable"},
+         {"REASON", "the watch could not be set up again"}});
 }
 
 void Driver::Impl::poll_running(Trigger trigger) noexcept {
@@ -3653,6 +3687,7 @@ std::optional<RunEnd> Driver::Impl::refused_step(std::int64_t now,
         return std::nullopt;
     }
     next_poll_ = add(now, detail::POLL_PERIOD_NS);
+    open_watch();  // a lost watch, set up again when it can be
     // A new `current` comes as RETIRING through the heartbeat; a new
     // `active` is loaded again (Q2).
     if (active_number() == active_at_load_) {
@@ -3705,6 +3740,8 @@ RunEnd Driver::Impl::run_store(Status& failure) noexcept {
             if (store_phase_ == StorePhase::IDLE) {
                 next_try_ = now;
             }
+            log(LogLevel::INFO, "the active version is looked at now",
+                {{"MESSAGE_ID", "driver-store-look"}, {"TRIGGER", "watch"}});
         }
         check_late(now);
         std::optional<RunEnd> end = store_beat(now, failure);
@@ -3795,6 +3832,7 @@ std::optional<RunEnd> Driver::Impl::run_loop(Status& failure) noexcept {
         }
         if (from_store_ && now >= next_poll) {
             next_poll = add(now, detail::POLL_PERIOD_NS);
+            open_watch();  // a lost watch, set up again when it can be
             poll_running(Trigger::POLL);
         }
         log_refused(now);

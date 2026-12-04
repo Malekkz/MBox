@@ -41,7 +41,8 @@ public:
 
     // Reads every queued event without blocking. A burst of renames is one
     // look. When the directory was removed (IN_DELETE_SELF), moved
-    // (IN_MOVE_SELF) or unmounted (IN_IGNORED), the watch is set up
+    // (IN_MOVE_SELF) or unmounted (IN_IGNORED), or the queue overflowed
+    // (which may have swallowed one of those), the watch is set up
     // again on `store_dir`, and that counts as a look too: what changed
     // meanwhile was not seen. If setting it up again fails, `fd()` is -1
     // from then on and the caller relies on its poll.
