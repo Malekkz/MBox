@@ -22,7 +22,9 @@
 
 #include <optional>
 #include <ostream>
+#include <ranges>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace scada::confctl::detail {
@@ -32,25 +34,38 @@ namespace {
 // The version to restore: the request's, or the one active before the
 // current one. A message, and nothing, when there is none.
 std::optional<confstore::VersionNumber> restored_version(
-    const ConfigRequest& request, const confstore::Store& store,
-    confstore::VersionNumber active, std::string& refusal, Status& failure) {
+    const ConfigRequest& request,
+    const std::vector<confstore::HistoryEntry>& history,
+    confstore::VersionNumber active, std::string& refusal) {
     if (request.version.has_value()) {
         return request.version;
     }
-    const Result<std::vector<confstore::HistoryEntry>> history =
-        confcommit::read_history_entries(store);
-    if (!history.ok()) {
-        failure = history.status();
-        return std::nullopt;
-    }
     const std::optional<confstore::VersionNumber> before =
-        active_before(history.value(), active);
+        active_before(history, active);
     if (!before.has_value()) {
         refusal = "no version was active before version " +
                   std::to_string(active) +
                   " in the history: name the version to restore";
     }
     return before;
+}
+
+// The newest `switch_back` entry that refused `restored`, said in words,
+// or empty: a rollback restores that tree knowingly (D-225).
+std::string refused_at_boot(const std::vector<confstore::HistoryEntry>& history,
+                            confstore::VersionNumber restored) {
+    for (const confstore::HistoryEntry& entry : std::views::reverse(history)) {
+        const auto* back = std::get_if<confstore::SwitchBackEntry>(&entry);
+        if (back != nullptr && back->refused == restored) {
+            return "Version " + std::to_string(restored) +
+                   " was refused by scada-tagd at boot " + back->boot_id +
+                   " (" + utc_text(back->time_ms) +
+                   "), which switched back "
+                   "to version " +
+                   std::to_string(back->target) + ": " + back->reason;
+        }
+    }
+    return {};
 }
 
 // Why `restored` cannot be rolled back to, or nothing (D-225): each refusal
@@ -68,12 +83,14 @@ std::optional<std::string> refusal_of(const confstore::Store& store,
                " is not in the store: retention removed it with its tree, "
                "or it never existed";
     }
-    if (opened.value().meta.config_hash == active.meta.config_hash) {
+    // The whole configuration, not only the tag set: a change that only a
+    // reload applies keeps `config_hash` and is rolled back.
+    if (opened.value().meta.config_id == active.meta.config_id) {
         return "version " + std::to_string(restored) +
-               " holds the same configuration as the active version " +
+               " holds the same configuration (config_id) as the active "
+               "version " +
                std::to_string(active.number) +
-               ": there is nothing to roll "
-               "back";
+               ": there is nothing to roll back";
     }
     return std::nullopt;
 }
@@ -129,13 +146,14 @@ int run_rollback(const ConfigRequest& request, const Context& context,
                           EXIT_REFUSED)
                    : fail(request, out, err, active.status());
     }
-    std::string refusal;
-    Status failure;
-    const std::optional<confstore::VersionNumber> restored = restored_version(
-        request, store, active.value().number, refusal, failure);
-    if (!failure.ok()) {
-        return fail(request, out, err, failure);
+    const Result<std::vector<confstore::HistoryEntry>> history =
+        confcommit::read_history_entries(store);
+    if (!history.ok()) {
+        return fail(request, out, err, history.status());
     }
+    std::string refusal;
+    const std::optional<confstore::VersionNumber> restored = restored_version(
+        request, history.value(), active.value().number, refusal);
     if (!restored.has_value()) {
         return fail(request, out, err, refusal, EXIT_REFUSED);
     }
@@ -150,17 +168,15 @@ int run_rollback(const ConfigRequest& request, const Context& context,
         static_cast<void>(remove_rechecked(context, store, lock));
         return *stopped;
     }
-    ConfigRequest rollback = request;
-    if (!rollback.comment.has_value()) {
-        rollback.comment = "rollback to version " + std::to_string(*restored);
-    }
     const int code = run_commit(
-        rollback, context, store, lock,
-        CommitSource{.tree = context.store_root / confstore::RECHECKED_TMP,
-                     .origin = confstore::Origin::ROLLBACK,
-                     .allow_active_tree = false,
-                     .observe = true,
-                     .rollback_of = restored},
+        request, context, store, lock,
+        CommitSource{
+            .tree = context.store_root / confstore::RECHECKED_TMP,
+            .origin = confstore::Origin::ROLLBACK,
+            .allow_active_tree = false,
+            .observe = true,
+            .rollback_of = restored,
+            .refused_at_boot = refused_at_boot(history.value(), *restored)},
         out, err);
     if (const Status removed = remove_rechecked(context, store, lock);
         !removed.ok()) {

@@ -163,7 +163,8 @@ int first_commit(const Context& context, const confstore::Store& store,
                              .origin = confstore::Origin::INITIAL,
                              .allow_active_tree = false,
                              .observe = false,
-                             .rollback_of = std::nullopt},
+                             .rollback_of = std::nullopt,
+                             .refused_at_boot = {}},
         out, err);
     const LogLevel level = code == EXIT_OK ? LogLevel::INFO : LogLevel::ERROR;
     note_lines(log, level, out.str());
@@ -631,7 +632,8 @@ int automatic_commit_step(const Context& context, const confstore::Store& store,
                 .origin = origin_of(reason.value()),
                 .allow_active_tree = true,
                 .observe = true,
-                .rollback_of = std::nullopt},
+                .rollback_of = std::nullopt,
+                .refused_at_boot = {}},
             out, err));
         note_lines(log, LogLevel::INFO, out.str());
         note_lines(log, LogLevel::INFO, err.str());

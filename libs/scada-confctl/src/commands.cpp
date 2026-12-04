@@ -166,7 +166,7 @@ std::string_view refused_commit(const ConfigRequest& request,
         return {};
     }
     if (request.json && !request.confirm) {
-        return rollback ? "rollback --json needs --confirm"
+        return rollback ? "rollback --json needs --confirm and --comment"
                         : "commit --json needs --confirm";
     }
     if (request.comment.has_value() && is_blank_comment(*request.comment)) {
@@ -180,10 +180,10 @@ std::string_view refused_commit(const ConfigRequest& request,
                         : "commit asks for confirmation on a terminal: run "
                           "it on one, or give --confirm";
     }
-    // A rollback's comment defaults to "rollback to version <n>" (D-225).
-    if (!rollback && !request.comment.has_value() &&
-        (request.json || !terminal)) {
-        return "a commit needs a comment: give --comment";
+    // A rollback takes its comment as a commit does (D-225).
+    if (!request.comment.has_value() && (request.json || !terminal)) {
+        return rollback ? "a rollback needs a comment: give --comment"
+                        : "a commit needs a comment: give --comment";
     }
     return {};
 }
@@ -398,13 +398,16 @@ std::string config_help() {
            "                       before the current one, as the history's\n"
            "                       last change of active gives it: after a\n"
            "                       switch back at boot, the version that ran\n"
-           "                       before it. The comment defaults to\n"
-           "                       \"rollback to version <n>\". It refuses,\n"
-           "                       writing nothing, a version no longer in\n"
-           "                       the store, the active version, and one\n"
-           "                       that holds the active configuration.\n"
-           "                       staging/ is not touched. --json needs\n"
-           "                       --confirm.\n"
+           "                       before it. The question names the\n"
+           "                       restored version and, if scada-tagd\n"
+           "                       refused it at boot, when and why. The\n"
+           "                       comment is asked for or given as for\n"
+           "                       commit. It refuses, writing nothing, a\n"
+           "                       version no longer in the store, the\n"
+           "                       active version, and one that holds the\n"
+           "                       active configuration (the same\n"
+           "                       config_id). staging/ is not touched.\n"
+           "                       --json needs --confirm and --comment.\n"
            "  config history [--limit <n>]\n"
            "                       The history, newest first: each version\n"
            "                       with its time (UTC), author, origin,\n"
@@ -433,7 +436,7 @@ std::string config_help() {
            seconds(times.commit_hold) + ": as validate, then " +
            seconds(times.prompt) +
            "\n"
-           "for each of commit's two questions (rollback asks one) and " +
+           "for each of their two questions and " +
            seconds(times.observation) +
            "\n"
            "for the observation, and the time to copy and sync the tree on\n"
@@ -447,8 +450,9 @@ std::string config_help() {
            "Exit status: 0 done (for commit: applied, or applied late,\n"
            "with the time taken), 1 the tree was refused, the apply failed\n"
            "or the command failed, 2 refused before any work (not root; for\n"
-           "commit also not confirmed, no comment, --json without\n"
-           "--confirm; for rollback also a version that cannot be restored),\n"
+           "commit and rollback also not confirmed, no comment, --json\n"
+           "without --confirm or --comment; for rollback also a version that\n"
+           "cannot be restored),\n"
            "3 committed and active but not applied by the\n"
            "running services: it takes effect when scada-tagd next starts\n"
            "(also when its apply could not be observed: the next config\n"

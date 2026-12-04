@@ -112,14 +112,15 @@ until it goes on.
 
 `scadactl config rollback [<version>]` makes a new version whose tree equals
 that of `<version>`, committed as `commit` does: validated again through
-each protocol's check of today, one question that names the restored
-version (or `--confirm`), and its apply observed. Without `<version>` it
+each protocol's check of today, a question that names the restored
+version and, if `scada-tagd` refused it at boot, when and why (or
+`--confirm`), the comment as for `commit`, and its apply observed. Without `<version>` it
 restores the version that was active before the current one, as the
 history's last change of `active` gives it; after a switch back at boot,
-that is the version that ran before it. The comment defaults to "rollback
-to version <n>". It refuses with exit 2, writing nothing, a version no
-longer in the store, the active version, and a version with the active
-configuration (decision D-225). `staging/` is not touched.
+that is the version that ran before it. It refuses with exit 2, writing
+nothing, a version no longer in the store, the active version, and a
+version with the active configuration, the same `config_id` (decision
+D-225). `staging/` is not touched.
 
 `scadactl config history [--limit <n>]` prints the history, newest first:
 each version with its time (UTC), author, origin, comment and the result of
@@ -153,7 +154,7 @@ sudo scadactl config stage /home/op/tree
 sudo scadactl config validate
 sudo scadactl config commit --comment 'ana: pump 2 limits'
 sudo scadactl --json config commit --confirm --comment 'ana: pump 2 limits'
-sudo scadactl config rollback
+sudo scadactl config rollback --comment 'ana: pump 2 trips since version 14'
 sudo scadactl config rollback 12 --confirm --comment 'ana: back to the March limits'
 sudo scadactl config history --limit 10
 ```
@@ -168,7 +169,7 @@ for the config commands, a caller that is not root).
 |---|---|
 | 0 | `applied`, or `late`, with the time taken |
 | 1 | `failed` (a process refused it, or `scada-tagd` refused the tag set and `active` went back), or refused or failed before `active` moved: nothing committed |
-| 2 | refused before any work: not root, not confirmed (no, no answer within 5 min, end of input, Ctrl-C), no comment (or only spaces and tabs; commit only), `--json` without `--confirm`; for a rollback also a version that cannot be restored (above) |
+| 2 | refused before any work: not root, not confirmed (no, no answer within 5 min, end of input, Ctrl-C), no comment (or only spaces and tabs), `--json` without `--confirm` and `--comment`; for a rollback also a version that cannot be restored (above) |
 | 3 | `incomplete`: committed and active, not applied by the running services; it takes effect when `scada-tagd` next starts. Also a commit whose apply could not be observed (`--json` outcome `unobserved`, with the version and the reason): the next config command observes it |
 
 In this build every successful commit ends with 3: no service applies a new

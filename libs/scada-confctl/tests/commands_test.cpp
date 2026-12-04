@@ -483,7 +483,7 @@ TEST(LockTimes, TheHelpTextSaysThem) {
           "never set-user-id",
           "the author of a change is the\nreal uid",
           "commit and rollback hold the store lock for up to 1360 s",
-          "300 s\nfor each of commit's two questions (rollback asks one)",
+          "300 s\nfor each of their two questions and 30 s",
           "name yourself",
           "--json needs --confirm and --comment",
           "3 committed and active but not applied",
@@ -496,13 +496,15 @@ TEST(LockTimes, TheHelpTextSaysThem) {
           "restores the version that was active\n",
           ("after a\n                       switch back at boot, the "
            "version that ran\n                       before it."),
-          "\"rollback to version <n>\"",
-          ("a version no longer in\n                       the store, the "
-           "active version, and one\n                       that holds the "
-           "active configuration."),
+          ("version no longer in the store, the\n                       active "
+           "version, and one that holds the\n                       active "
+           "configuration (the same\n                       config_id)."),
+          "refused it at boot, when and why.",
+          "--json needs --confirm and --comment.\n  config history",
           "config history [--limit <n>]",
           "It writes nothing.",
-          "for rollback also a version that cannot be restored"}) {
+          "commit and rollback also not confirmed, no comment",
+          "for rollback also a version that\ncannot be restored"}) {
         EXPECT_NE(help.find(said), std::string::npos) << said;
     }
 }

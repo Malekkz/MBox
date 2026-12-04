@@ -352,16 +352,21 @@ protected:
 
     // `config <command>` with `version`, `limit` and `json`: the exit code;
     // the output in `out()`, `err()`.
+    // A rollback gets a comment unless `with_comment` is false.
     int run(ConfigCommand command, std::optional<std::uint64_t> version = {},
             std::optional<std::size_t> limit = {}, bool json = false,
-            bool confirm = true) {
+            bool confirm = true, bool with_comment = true) {
         out_.str({});
         err_.str({});
+        std::optional<std::string> comment;
+        if (command == ConfigCommand::ROLLBACK && with_comment) {
+            comment = "ana: back";
+        }
         return run_config(ConfigRequest{.command = command,
                                         .source = {},
                                         .json = json,
                                         .confirm = confirm,
-                                        .comment = {},
+                                        .comment = std::move(comment),
                                         .version = version,
                                         .limit = limit},
                           context(), out_, err_);
@@ -487,8 +492,9 @@ TEST_F(HistoryCommand, EachRefusalWritesNothing) {
     EXPECT_EQ(snapshot(), before);
     // The same configuration as the active version, under another number.
     EXPECT_EQ(run(ConfigCommand::ROLLBACK, 1), EXIT_REFUSED);
-    EXPECT_NE(err().find("version 1 holds the same configuration as the "
-                         "active version 3: there is nothing to roll back"),
+    EXPECT_NE(err().find("version 1 holds the same configuration (config_id) "
+                         "as the active version 3: there is nothing to roll "
+                         "back"),
               std::string::npos)
         << err();
     EXPECT_EQ(snapshot(), before);
@@ -514,6 +520,41 @@ TEST_F(HistoryCommand, ARollbackNeedsAConfirmation) {
         run(ConfigCommand::ROLLBACK, {}, {}, /*json=*/true, /*confirm=*/false),
         EXIT_REFUSED);
     EXPECT_NE(err().find("--json needs --confirm"), std::string::npos) << err();
+    EXPECT_EQ(snapshot(), before);
+    EXPECT_TRUE(prompter().questions().empty());
+}
+
+// The lead's correction (D-225): only the same whole configuration, the
+// same `config_id`, is refused. A change that only a reload applies keeps
+// `config_hash` and is rolled back: here it goes on to the copy and the
+// validation child, which this fixture does not have.
+TEST_F(HistoryCommand, TheSameTagSetIsNotTheSameConfiguration) {
+    commit_tree(hash_of('a'), "unit: { id: one }\n");
+    commit_tree(hash_of('a'), "unit: { id: one, name: B }\n");
+    EXPECT_EQ(run(ConfigCommand::ROLLBACK, 1), EXIT_FAILED) << err();
+    EXPECT_EQ(err().find("nothing to roll back"), std::string::npos) << err();
+    EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
+}
+
+// The comment is taken as a commit takes it: with no terminal and no
+// --comment, refused before any work; --json needs --comment too.
+TEST_F(HistoryCommand, ARollbackNeedsAComment) {
+    commit_tree(hash_of('a'), "unit: { id: one }\n");
+    commit_tree(hash_of('b'), "unit: { id: two }\n");
+    const auto before = snapshot();
+    EXPECT_EQ(run(ConfigCommand::ROLLBACK, {}, {}, false, true,
+                  /*with_comment=*/false),
+              EXIT_REFUSED);
+    EXPECT_NE(err().find("a rollback needs a comment: give --comment"),
+              std::string::npos)
+        << err();
+    prompter().set_interactive(true);
+    EXPECT_EQ(run(ConfigCommand::ROLLBACK, {}, {}, /*json=*/true, true,
+                  /*with_comment=*/false),
+              EXIT_REFUSED);
+    EXPECT_NE(err().find("a rollback needs a comment: give --comment"),
+              std::string::npos)
+        << err();
     EXPECT_EQ(snapshot(), before);
     EXPECT_TRUE(prompter().questions().empty());
 }

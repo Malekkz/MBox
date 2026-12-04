@@ -450,16 +450,17 @@ std::string seconds_text(std::int64_t nanoseconds) {
 }
 
 // The question of Q3: what the commit does, then whether to go on. A
-// rollback's names the version whose tree it restores (D-225).
+// rollback's names the version whose tree it restores and, if that version
+// was refused at boot, when and why (D-225).
 std::string question(confstore::VersionNumber version,
-                     std::optional<confstore::VersionNumber> rollback_of,
-                     const Validated& validated, const Decision& decision,
+                     const CommitSource& source, const Validated& validated,
+                     const Decision& decision,
                      const std::vector<RemovedOutput>& removed) {
     std::string text = "Commit version " + std::to_string(version) +
                        " (config_id " + validated.config_id + ")";
-    if (rollback_of.has_value()) {
-        text +=
-            ", the tree of version " + std::to_string(*rollback_of) + " again";
+    if (source.rollback_of.has_value()) {
+        text += ", the tree of version " + std::to_string(*source.rollback_of) +
+                " again";
     }
     text += ": ";
     if (decision.kind == confstore::ApplyKind::RELOAD) {
@@ -483,6 +484,9 @@ std::string question(confstore::VersionNumber version,
                 "longer\n  than generation_change_limit (" +
                 seconds_text(validated.generation_change_limit_ns) + ").\n";
         }
+    }
+    if (!source.refused_at_boot.empty()) {
+        text += "  " + source.refused_at_boot + ".\n";
     }
     if (!decision.not_installed.empty()) {
         text += "  Not installed, not waited for: " +
@@ -670,8 +674,7 @@ int tell_refused(const ConfigRequest& request, const Validated& validated,
 std::optional<int> ask_to_go_on(
     const ConfigRequest& request, const Context& context,
     const confstore::Store& store, const Validated& validated, int dir,
-    confstore::VersionNumber version,
-    std::optional<confstore::VersionNumber> rollback_of,
+    confstore::VersionNumber version, const CommitSource& source,
     const Decision& decision, std::ostream& out, std::ostream& err) {
     std::vector<RemovedOutput> removed;
     if (decision.kind == confstore::ApplyKind::RESTART) {
@@ -685,8 +688,7 @@ std::optional<int> ask_to_go_on(
     out << std::flush;
     err << std::flush;
     const std::optional<std::string> answer = context.prompter->ask(
-        question(version, rollback_of, validated, decision, removed),
-        PROMPT_WAIT);
+        question(version, source, validated, decision, removed), PROMPT_WAIT);
     if (!answer.has_value() || !agrees(*answer)) {
         return fail(request, out, err, "not confirmed: nothing was committed",
                     EXIT_REFUSED);
@@ -704,15 +706,22 @@ std::optional<int> ask_to_go_on(
     return std::nullopt;
 }
 
-// The comment of --comment, or asked; empty if none was given.
-std::string take_comment(const ConfigRequest& request, const Context& context) {
+// The comment of --comment, or asked; empty if none was given. A
+// rollback's question offers a start the operator types or replaces
+// (D-225): nothing is taken without an answer.
+std::string take_comment(const ConfigRequest& request, const Context& context,
+                         const CommitSource& source) {
     if (request.comment.has_value()) {
         return *request.comment;
     }
-    return context.prompter
-        ->ask("Comment (what changed and why; name yourself under sudo): ",
-              PROMPT_WAIT)
-        .value_or("");
+    std::string asked =
+        "Comment (what changed and why; name yourself under sudo";
+    if (source.rollback_of.has_value()) {
+        asked += "; for example \"rollback to version " +
+                 std::to_string(*source.rollback_of) + ": <why>, <name>\"";
+    }
+    asked += "): ";
+    return context.prompter->ask(asked, PROMPT_WAIT).value_or("");
 }
 
 // The observation of the commit renamed at `renamed_ms` (steady clock).
@@ -800,7 +809,8 @@ int run_commit(const ConfigRequest& request, const Context& context,
                      .origin = confstore::Origin::COMMIT,
                      .allow_active_tree = false,
                      .observe = true,
-                     .rollback_of = std::nullopt},
+                     .rollback_of = std::nullopt,
+                     .refused_at_boot = {}},
         out, err);
 }
 
@@ -861,15 +871,18 @@ int run_commit(const ConfigRequest& request, const Context& context,
     if (!request.confirm) {
         if (const std::optional<int> refused =
                 ask_to_go_on(request, context, store, validated, dir, version,
-                             source.rollback_of, decision.value(), out, err);
+                             source, decision.value(), out, err);
             refused.has_value()) {
             return *refused;
         }
+    } else if (!source.refused_at_boot.empty()) {
+        err << "scadactl: " << source.refused_at_boot << "\n";
     }
-    const std::string comment = take_comment(request, context);
+    const std::string comment = take_comment(request, context, source);
     if (is_blank_comment(comment)) {
         return fail(request, out, err,
-                    "a commit needs a comment: nothing was committed",
+                    "a " + std::string(short_name(request.command)) +
+                        " needs a comment: nothing was committed",
                     EXIT_REFUSED);
     }
     if (const Status status =

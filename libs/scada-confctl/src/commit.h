@@ -44,6 +44,10 @@ struct CommitSource {
     bool observe = true;
     // A rollback's restored version (origin ROLLBACK, 13.2; D-225).
     std::optional<confstore::VersionNumber> rollback_of;
+    // A rollback of a version refused at boot: the `switch_back` entry's
+    // boot, time and reason, said in the question (or on standard error
+    // with --confirm) so that the operator knows (D-225).
+    std::string refused_at_boot;
 };
 
 // As above, for `source`.

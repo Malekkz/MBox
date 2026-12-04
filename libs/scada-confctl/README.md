@@ -61,10 +61,11 @@ decision 1 on #102).
 - `src/rollback.cpp`: `config rollback` (D-225). The version to restore is
   the one given, or `active_before` from the history; the refusals (no
   active version, no default target, the active version, a version not in
-  the store, the active `config_hash`) are checked before anything is
+  the store, the active `config_id`) are checked before anything is
   written. The restored `tree/` is copied into `rechecked.tmp/` (13.2,
   0.18) and committed from there through the commit path, origin
-  `rollback` with `rollback_of`, observed; `rechecked.tmp/` is removed on
+  `rollback` with `rollback_of`, its comment taken as a commit's, the
+  question naming a boot refusal of the restored version, observed; `rechecked.tmp/` is removed on
   every way out.
 - `history.h`: `history_text` and `history_json` format the history newest
   first; `active_before` gives a rollback's default target. `config history`

@@ -302,8 +302,8 @@ protected:
     // `config rollback`, confirmed, to `version` or to the one active
     // before (D-225): the exit code; the output in `said()`.
     int rollback(std::optional<std::uint64_t> version,
-                 std::optional<std::string> comment = {}, bool json = false,
-                 bool confirm = true) {
+                 std::optional<std::string> comment = "ana: roll back",
+                 bool json = false, bool confirm = true) {
         commit_out_.str({});
         commit_err_.str({});
         return run_config(ConfigRequest{.command = ConfigCommand::ROLLBACK,
@@ -1102,7 +1102,7 @@ TEST_F(BootProcess, ARollbackRestoresTheVersionActiveBefore) {
     const confstore::Version three = active();
     EXPECT_EQ(three.number, 3U);
     EXPECT_EQ(three.meta.parent, 2U);
-    EXPECT_EQ(three.meta.comment, "rollback to version 1");
+    EXPECT_EQ(three.meta.comment, "ana: roll back");
     EXPECT_EQ(tree_at(store() / "versions" / "3" / "tree"),
               tree_at(store() / "versions" / "1" / "tree"));
     const Result<confstore::Store> opened =
@@ -1149,8 +1149,9 @@ TEST_F(BootProcess, ANamedVersionIsRestored) {
     EXPECT_EQ(started(4).value_or(confstore::StartedEntry{}).rollback_of, 1U);
 }
 
-// On a terminal a rollback asks one question, which names the version it
-// restores; only a yes goes on, and no comment is asked for.
+// On a terminal a rollback asks, as a commit does, whether to go on (the
+// question names the version it restores) and then the comment, which it
+// offers an example for; only a yes and a comment go on (D-225).
 TEST_F(BootProcess, OnlyAYesRollsBack) {
     report_applied_at_first_wait();
     ASSERT_EQ(
@@ -1177,12 +1178,61 @@ TEST_F(BootProcess, OnlyAYesRollsBack) {
         << said();
     EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
     EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
+    // A yes and no comment: nothing is taken in its place.
     prompter().answer("yes");
+    prompter().answer("");
+    ASSERT_EQ(rollback(std::nullopt, {}, false, /*confirm=*/false),
+              EXIT_REFUSED)
+        << said();
+    EXPECT_NE(said().find("a rollback needs a comment: nothing was committed"),
+              std::string::npos)
+        << said();
+    ASSERT_EQ(prompter().questions().size(), 3U);
+    EXPECT_NE(prompter().questions()[2].find(
+                  "name yourself under sudo; for example \"rollback to "
+                  "version 1: <why>, <name>\"): "),
+              std::string::npos)
+        << prompter().questions()[2];
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
+    prompter().answer("yes");
+    prompter().answer("rollback to version 1: pump 2 trips, ana");
     ASSERT_EQ(rollback(std::nullopt, {}, false, /*confirm=*/false), EXIT_OK)
         << said();
-    EXPECT_EQ(prompter().questions().size(), 2U);
+    EXPECT_EQ(prompter().questions().size(), 5U);
     EXPECT_EQ(active().number, 3U);
-    EXPECT_EQ(active().meta.comment, "rollback to version 1");
+    EXPECT_EQ(active().meta.comment,
+              "rollback to version 1: pump 2 trips, ana");
+}
+
+// The lead's correction (D-225): a change only a reload applies (here a
+// comment line, the same tag set) keeps `config_hash` and is rolled back;
+// only the same `config_id` is refused.
+TEST_F(BootProcess, AReloadOnlyChangeIsRolledBack) {
+    report_applied_at_first_wait();
+    const conf::Files one = tree_checked_as("accept", "accept");
+    ASSERT_EQ(stage_and_commit(one, true, "ana: one"), EXIT_OK) << said();
+    conf::Files changed = one;
+    changed.at("system.yaml") += "# second\n";
+    ASSERT_EQ(stage_and_commit(changed, true, "ana: two"), EXIT_OK) << said();
+    const Result<confstore::Store> opened =
+        confstore::Store::open(store().string());
+    ASSERT_TRUE(opened.ok());
+    const Result<confstore::Version> first = opened.value().open_version(1);
+    ASSERT_TRUE(first.ok());
+    ASSERT_EQ(first.value().meta.config_hash, active().meta.config_hash);
+    ASSERT_NE(first.value().meta.config_id, active().meta.config_id);
+    ASSERT_EQ(rollback(std::nullopt), EXIT_OK) << said();
+    EXPECT_EQ(active().number, 3U);
+    EXPECT_EQ(active().meta.config_id, first.value().meta.config_id);
+    EXPECT_EQ(tree_at(store() / "versions" / "3" / "tree"),
+              tree_at(store() / "versions" / "1" / "tree"));
+    // The same tree again under another number: refused, nothing written.
+    ASSERT_EQ(rollback(1), EXIT_REFUSED) << said();
+    EXPECT_NE(said().find("version 1 holds the same configuration (config_id) "
+                          "as the active version 3"),
+              std::string::npos)
+        << said();
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2", "3"}));
 }
 
 // The lead's case (D-225): a tree that today's checker refuses is not
@@ -1263,7 +1313,23 @@ TEST_F(BootProcess, ARollbackToAVersionRefusedAtBootIsATarget) {
     std::ofstream(boot_id, std::ios::trunc) << SECOND_BOOT << "\n";
     fs::remove(refused);
     report_applied_at_first_wait();
+    // The question says that version 2 was refused at boot, when and why
+    // (D-225); so does standard error with --confirm.
+    const std::string refusal = "Version 2 was refused by scada-tagd at boot " +
+                                std::string(FIRST_BOOT) +
+                                " (2025-12-02T00:00:00.000Z), which " +
+                                "switched back to version 1: ";
+    prompter().set_interactive(true);
+    prompter().answer("n");
+    ASSERT_EQ(rollback(std::nullopt, {}, false, /*confirm=*/false),
+              EXIT_REFUSED)
+        << said();
+    ASSERT_EQ(prompter().questions().size(), 1U);
+    EXPECT_NE(prompter().questions()[0].find("  " + refusal), std::string::npos)
+        << prompter().questions()[0];
+    prompter().set_interactive(false);
     ASSERT_EQ(rollback(std::nullopt), EXIT_OK) << said();
+    EXPECT_NE(said().find("scadactl: " + refusal), std::string::npos) << said();
     EXPECT_EQ(active().number, 3U);
     EXPECT_EQ(tree_at(store() / "versions" / "3" / "tree"),
               tree_at(store() / "versions" / "2" / "tree"));
