@@ -186,6 +186,11 @@ TEST_F(Root, ScadactlAsNobodyOpensNothing) {
         expect_refused_as_nobody(program,
                                  {"config", "stage", source().string()});
         expect_refused_as_nobody(program, {"config", "validate"});
+        expect_refused_as_nobody(
+            program, {"config", "commit", "--confirm", "--comment", "ana"});
+        expect_refused_as_nobody(program,
+                                 {"config", "rollback", "1", "--confirm"});
+        expect_refused_as_nobody(program, {"config", "history"});
     }
     std::array<char, READ_BYTES> events{};
     EXPECT_LT(::read(watcher, events.data(), events.size()), 0)
@@ -206,7 +211,9 @@ TEST_F(Root, TheStagedTreeHasTheStagingGroup) {
                                        .source = source().string(),
                                        .json = false,
                                        .confirm = false,
-                                       .comment = {}},
+                                       .comment = {},
+                                       .version = {},
+                                       .limit = {}},
                          context(), out, err),
               EXIT_OK)
         << err.str();
@@ -269,7 +276,9 @@ TEST_F(Root, APrivateDirectorysParentOwnedByAnotherIsRefused) {
                                        .source = source().string(),
                                        .json = false,
                                        .confirm = false,
-                                       .comment = {}},
+                                       .comment = {},
+                                       .version = {},
+                                       .limit = {}},
                          context(), staged, staged_err),
               EXIT_OK)
         << staged_err.str();
@@ -286,7 +295,9 @@ TEST_F(Root, APrivateDirectorysParentOwnedByAnotherIsRefused) {
                                        .source = {},
                                        .json = false,
                                        .confirm = false,
-                                       .comment = {}},
+                                       .comment = {},
+                                       .version = {},
+                                       .limit = {}},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_NE(err.str().find(refusal), std::string::npos) << err.str();
@@ -300,7 +311,9 @@ TEST_F(Root, APrivateDirectorysParentOwnedByAnotherIsRefused) {
                                        .source = {},
                                        .json = false,
                                        .confirm = false,
-                                       .comment = {}},
+                                       .comment = {},
+                                       .version = {},
+                                       .limit = {}},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_EQ(err.str().find(refusal), std::string::npos) << err.str();

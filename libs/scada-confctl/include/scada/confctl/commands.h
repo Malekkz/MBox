@@ -8,6 +8,7 @@
 
 #include "scada/confctl/context.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <iosfwd>
 #include <optional>
@@ -33,6 +34,8 @@ enum class ConfigCommand : unsigned char {
     STAGE,
     VALIDATE,
     COMMIT,
+    ROLLBACK,
+    HISTORY,
 };
 
 // A config command and what it was given.
@@ -46,6 +49,11 @@ struct ConfigRequest {
     // (--comment); without one, the comment is asked on the terminal.
     bool confirm = false;
     std::optional<std::string> comment;
+    // `rollback`: the version restored; none restores the version active
+    // before the current one (D-225).
+    std::optional<std::uint64_t> version;
+    // `history`: at most this many items, the newest; none shows all.
+    std::optional<std::size_t> limit;
 };
 
 // Runs `request` with `context` and returns the exit code. Output goes to

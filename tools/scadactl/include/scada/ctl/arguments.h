@@ -5,6 +5,7 @@
 
 #include "scada/ctl/pattern.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -23,11 +24,14 @@ enum class Command : std::uint8_t {
     TAG_LIST,
     TAG_GET,
     TAG_WATCH,
-    // `config stage <dir>`, `config validate` and `config commit`
-    // (configuration schemas 13; libscada-confctl, D-208, D-210): root only.
+    // `config stage <dir>`, `config validate`, `config commit`, `config
+    // rollback [<version>]` and `config history` (configuration schemas 13;
+    // libscada-confctl, D-208, D-210, D-225): root only.
     CONFIG_STAGE,
     CONFIG_VALIDATE,
     CONFIG_COMMIT,
+    CONFIG_ROLLBACK,
+    CONFIG_HISTORY,
 };
 
 struct Arguments {
@@ -48,10 +52,16 @@ struct Arguments {
     std::optional<std::uint64_t> count;
     // The tree of `config stage`.
     std::string config_source;
-    // --confirm and --comment of `config commit`: no prompt, and the
-    // comment; without --comment it is asked on the terminal.
+    // --confirm and --comment of `config commit` and `config rollback`: no
+    // prompt, and the comment; without --comment a commit asks for it on
+    // the terminal, and a rollback takes "rollback to version <n>".
     bool confirm = false;
     std::optional<std::string> comment;
+    // The version of `config rollback`; nothing: the version active before
+    // the current one.
+    std::optional<std::uint64_t> version;
+    // --limit of `config history`: at most this many items, the newest.
+    std::optional<std::size_t> limit;
 };
 
 // Parses the arguments `args` (without the program name), which are

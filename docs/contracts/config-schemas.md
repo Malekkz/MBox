@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.17 |
+| Contract version | 0.18 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -2679,7 +2679,8 @@ scada-drv-<protocol> --check      (and scada-io --check): the expanded file on d
   resource limits are its own, recorded
   with measured figures in `docs/decisions.md` by #102, not the check
   child's 512 MiB, 10 s and 30 s. Its input is the tree to commit:
-  `staging/`, or for an automatic commit `rechecked.tmp/` (13.2), each
+  `staging/`, or for an automatic commit or a rollback `rechecked.tmp/`
+  (13.2), each
   belonging to root with group `scada-check` (that group alone, not
   `scada`; modes in 13.2), or the first-start tree the package installs
   (13.5), readable by every user; the parent opens it and passes the child that descriptor,
@@ -2844,7 +2845,7 @@ scada-drv-<protocol> --check      (and scada-io --check): the expanded file on d
   lock                              held by the one `scadactl config` or `scada-conf` oneshot that runs
   staging/                          the staged tree being edited (reference 12.4)
   staging.tmp/                      a new staged tree while `stage` writes it, then the old one (below)
-  rechecked.tmp/                    a copy of the active tree while an automatic commit validates it (below)
+  rechecked.tmp/                    a copy of a stored tree while an automatic commit or a rollback validates it (below)
   check/                            the files of stage 7's checks while they run (13.1)
 ```
 
@@ -2991,10 +2992,12 @@ scada-drv-<protocol> --check      (and scada-io --check): the expanded file on d
   services are not held, and a service whose uid changed waits, as above.
   The old version is not changed. A commit made gives a NOTICE with its own
   `MESSAGE_ID` (listed in `services/scada-conf/README.md`).
-- **`rechecked.tmp/`**, the tree an automatic commit validates (ruled by the
-  lead on #102, 2026-12-03). The validation child runs as `scada-check`,
-  which may not read `versions/<n>/tree`, so `--observe` copies the active
-  tree into `rechecked.tmp/` and validates and commits from the copy. It is
+- **`rechecked.tmp/`**, a copy of a stored tree that an automatic commit or
+  a rollback validates (ruled by the lead on #102, 2026-12-03; the rollback
+  in 0.18). The validation child runs as `scada-check`, which may not read
+  `versions/<n>/tree`, so `--observe` copies the active tree, and
+  `scadactl config rollback` the tree of the version it restores, into
+  `rechecked.tmp/`, and each validates and commits from the copy. It is
   a copy, never a link: read from `versions/<n>/tree` opened by descriptor
   under the store lock, and written with the rules of `stage` (symbolic
   links, hard links and special files refused, the size and count bounds of
@@ -3005,8 +3008,9 @@ scada-drv-<protocol> --check      (and scada-io --check): the expanded file on d
   command that runs recovery under the lock, removes one it finds, as it
   removes `staging.tmp/`, and a leftover copy is never used. `staging/` and
   `staging.tmp/` are never touched, so an operator's staged edits survive.
-  This gives the child nothing it could not read before: the active tree
-  was a staged tree, which `scada-check` read at its own commit.
+  This gives the child nothing it could not read before: every stored tree
+  was read by `scada-check` at its own commit, as a staged tree, as such a
+  copy, or as the first-start tree every user may read (13.5).
 - **One command at a time.** `scadactl config` and both `scada-conf`
   oneshots take an exclusive lock (`flock`) on `lock` before they read or
   write the store, and hold it from staging to the end of the observation
@@ -3446,7 +3450,7 @@ the `/etc/scada/tag-set.json` of D-26.
 | A switch back at boot, after `reverting_at_boot` is written, before the `switch_back` entry | `apply.json` `reverting_at_boot`; `active` on the refused version; no `switch_back` entry | `--observe` restarted, or `--recover` at the next boot | Appends the `switch_back` entry, renames `active` to the target and writes `switched_back` |
 | The same, after the `switch_back` entry, before the rename of `active` | `apply.json` `reverting_at_boot`; `active` on the refused version; the entry written | the same | Writes no second entry; renames `active` to the target and writes `switched_back` |
 | The same, after the rename, before `switched_back` | `apply.json` `reverting_at_boot`; `active` on the target; the entry written | the same | Writes `switched_back` only |
-| An automatic commit, with `rechecked.tmp/` present (13.2) | `active` on the version it was; `rechecked.tmp/`, whole or not; perhaps a `<n>.tmp` | `--recover` | Removes `rechecked.tmp/` and `<n>.tmp`; nothing was committed, and the next `--observe` makes the commit again |
+| An automatic commit or a rollback, with `rechecked.tmp/` present (13.2) | `active` on the version it was; `rechecked.tmp/`, whole or not; perhaps a `<n>.tmp` | `--recover`, or the next config command | Removes `rechecked.tmp/` and `<n>.tmp`; nothing was committed: the next `--observe` makes an automatic commit again, and a rollback is made only if the operator runs it again |
 | First start of a unit | No version and no `active` | `--recover`, then `--observe` | The package installs a minimal tree (`system.yaml` only, #105) in `/usr/share/scada/initial-tree/` (under the install prefix; the package never writes the store); `--recover` reads it with the rules of stage 1, validates it through stage 7 and commits it as version 1 (origin `initial`, author root, comment "first start"); `--observe` records its result; until `active` exists `scada-tagd` and the services wait for it. A tree that does not validate is not committed, and `--recover` logs the report and exits 1 |
 
 ### 13.6 What the apply reports
@@ -3924,6 +3928,7 @@ the reference finds it.
 | 0.16 (erratum) | 2026-12-03 | 13.5 R2 said a reload "applies what it can live", which read as a partial apply; it now says all or nothing, as driver interface contract 12 rules ("A refusal leaves the running configuration in force"), and names DI 12's table for what changes without a restart. From the review of #104's reload. No behaviour changes. **Migration:** none. |
 | 0.16 (erratum) | 2026-12-03 | The switch back at boot (13.5): its checks (no generation of the refused version, with the tag library's own reader; the target exists under `versions/`) run under the store lock before step 1, and a failed check writes nothing (a missing target is no target, exit 3); once step 1 is written, steps 2 to 4 complete, as a finisher's do, unless the history append fails. Step 3 no longer checks again. This resolves 13.5's order against its own finisher rule. At most one switch back per boot, whichever version (13.5), and 13.2's sentence reads "at most once per boot". From the review of PR 270, ruled by the lead. No change to any record or file. **Migration:** none. |
 | 0.17 | 2026-12-04 | A switch back at boot skips every version refused at boot before: the target is the newest `applied` or `late` version that no `switch_back` entry names as refused, so a cascade cannot alternate between two versions (13.5). No later result can make a refused version a target again, since a version has one result entry and a rollback is a new version. Retention keeps the target a switch back of the active version would go to, which may be older than the newest `applied` or `late` version (13.2). History rotation never makes a refused version a target again, since its result is older than the `switch_back` naming it and rotation drops the oldest entries first (13.2). Approved by the product owner on 2026-12-03 (#102). **Migration:** no tree, record or file format changes. Retention may keep a different version from 0.16's: the target of the active version instead of the newest `applied` or `late` one. After a software rollback from a 0.17 build to a 0.16 build, a switch back at boot can exit 3 where 0.16 would have switched back, because 0.17's retention may have removed the refused version 0.16 would aim for. An operator who has fixed the fault behind a refusal restores that tree by a rollback (`scadactl config rollback`), which makes a new version and so a new target. |
+| 0.18 | 2026-12-04 | `scadactl config rollback` validates the tree it restores through stage 7 from a copy in `rechecked.tmp/`, as an automatic commit does: `rechecked.tmp/` is now a copy of a stored tree that an automatic commit or a rollback validates, read from `versions/<n>/tree` by descriptor under the store lock, with the same rules, modes and lifecycle, and the same power-cut row (13.2, 13.1, 13.4). From #102's slice 102f (D-225). Approved by the product owner on 2026-12-04 (#102). No change to any record or file. **Migration:** none. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with

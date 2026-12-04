@@ -13,6 +13,7 @@
 
 #include <filesystem>
 #include <iosfwd>
+#include <optional>
 
 namespace scada::confctl::detail {
 
@@ -41,6 +42,8 @@ struct CommitSource {
     // Whether the apply is observed: `--recover` waits for no report, and
     // exits 0 once `active` names the version (13).
     bool observe = true;
+    // A rollback's restored version (origin ROLLBACK, 13.2; D-225).
+    std::optional<confstore::VersionNumber> rollback_of;
 };
 
 // As above, for `source`.
@@ -50,6 +53,21 @@ struct CommitSource {
                              const confstore::StoreLock& lock,
                              const CommitSource& source, std::ostream& out,
                              std::ostream& err);
+
+// `scadactl config rollback` (13.2; D-225) with the store lock held, after
+// recovery and an earlier apply were finished: the restored version (the
+// request's, or the one active before the current one, `active_before`)
+// checked, its tree copied into `rechecked.tmp/` (the validation child reads
+// it as `scada-check`, 0.18), then committed from there as a commit is
+// (origin `rollback`), and `rechecked.tmp/` removed. Refused with nothing
+// written (EXIT_REFUSED) when the version is not in the store, is the active
+// one, holds the active version's `config_hash`, or no version was active
+// before the current one. Returns the exit code (commands.h).
+[[nodiscard]] int run_rollback(const ConfigRequest& request,
+                               const Context& context,
+                               const confstore::Store& store,
+                               const confstore::StoreLock& lock,
+                               std::ostream& out, std::ostream& err);
 
 }  // namespace scada::confctl::detail
 

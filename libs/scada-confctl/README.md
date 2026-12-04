@@ -2,7 +2,8 @@
 
 The work of `scadactl config ...` (configuration schemas contract 13, 13.1,
 13.2, 13.4, 13.5; decisions D-208, D-210): staging an operator's tree,
-validating it with stage 7, and committing it. Phase 2's
+validating it with stage 7, committing it, rolling back to an older tree and
+printing the history (D-225). Phase 2's
 form: root only, the work done in the command itself, no service (owner
 decision 1 on #102).
 
@@ -57,6 +58,19 @@ decision 1 on #102).
   `services/scada-conf/README.md`. The commit path takes a `CommitSource`
   (the tree, the origin, the explicit flag past "nothing to commit", and
   whether the apply is observed); `config commit` passes `staging/`.
+- `src/rollback.cpp`: `config rollback` (D-225). The version to restore is
+  the one given, or `active_before` from the history; the refusals (no
+  active version, no default target, the active version, a version not in
+  the store, the active `config_hash`) are checked before anything is
+  written. The restored `tree/` is copied into `rechecked.tmp/` (13.2,
+  0.18) and committed from there through the commit path, origin
+  `rollback` with `rollback_of`, observed; `rechecked.tmp/` is removed on
+  every way out.
+- `history.h`: `history_text` and `history_json` format the history newest
+  first; `active_before` gives a rollback's default target. `config history`
+  reads both history files under the store lock
+  (`confcommit::read_history_entries`), releases it, then formats; it runs
+  no recovery and writes nothing.
 - `locks.h`: the host lock of the children only with the store lock held,
   so the order of the two locks never reverses.
 - `context.h`: what a command needs (the store, the install tree, the
@@ -73,7 +87,7 @@ decision 1 on #102).
 - Links libscada-conf, libscada-confcommit, libscada-confcommit-tag,
   libscada-confchild and libscada-confstore. Linked by `scadactl` (later also `scada-conf`);
   `scada-tagd` and libscada-driver must never link it (the link checks).
-- Configuration schemas contract 13 (version 0.15).
+- Configuration schemas contract 13 (version 0.18).
 
 ## How to use it
 
@@ -88,8 +102,8 @@ const int code = scada::confctl::run_config_on_unit(
 ## How to test it
 
 ```
-ctest --preset unit -R scada-confctl          # C-1, the help text, staging, power cuts, commit's refusals
-ctest --preset integration -R scada-confctl   # validate, commit and the boot oneshots with real children
+ctest --preset unit -R scada-confctl          # C-1, the help text, staging, power cuts, commit's and rollback's refusals, history
+ctest --preset integration -R scada-confctl   # validate, commit, rollback and the boot oneshots with real children
 ```
 
 Run as root (`sudo ctest --preset integration -R scada-confctl`), the

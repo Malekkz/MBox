@@ -15,6 +15,7 @@
 #include "scada/confctl/caller.h"
 #include "scada/confctl/context.h"
 #include "scada/confctl/flows.h"
+#include "scada/confctl/history.h"
 #include "scada/confctl/interrupt.h"
 #include "scada/confctl/prompt.h"
 #include "scada/confstore/layout.h"
@@ -30,6 +31,7 @@
 #include <ostream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace scada::confctl {
 
@@ -159,11 +161,13 @@ Status finish_earlier(const Context& context, const confstore::Store& store,
 // an empty comment. Empty for anything else.
 std::string_view refused_commit(const ConfigRequest& request,
                                 const Context& context) {
-    if (request.command != ConfigCommand::COMMIT) {
+    const bool rollback = request.command == ConfigCommand::ROLLBACK;
+    if (request.command != ConfigCommand::COMMIT && !rollback) {
         return {};
     }
     if (request.json && !request.confirm) {
-        return "commit --json needs --confirm";
+        return rollback ? "rollback --json needs --confirm"
+                        : "commit --json needs --confirm";
     }
     if (request.comment.has_value() && is_blank_comment(*request.comment)) {
         return "a commit needs a comment";
@@ -171,13 +175,45 @@ std::string_view refused_commit(const ConfigRequest& request,
     const bool terminal =
         context.prompter != nullptr && context.prompter->interactive();
     if (!request.confirm && !terminal) {
-        return "commit asks for confirmation on a terminal: run it on one, "
-               "or give --confirm";
+        return rollback ? "rollback asks for confirmation on a terminal: run "
+                          "it on one, or give --confirm"
+                        : "commit asks for confirmation on a terminal: run "
+                          "it on one, or give --confirm";
     }
-    if (!request.comment.has_value() && (request.json || !terminal)) {
+    // A rollback's comment defaults to "rollback to version <n>" (D-225).
+    if (!rollback && !request.comment.has_value() &&
+        (request.json || !terminal)) {
         return "a commit needs a comment: give --comment";
     }
     return {};
+}
+
+// `config history` (13.2; D-225): both history files read under the store
+// lock, which is released before anything is formatted, so a reader never
+// holds a writer up longer than the read. It repairs and writes nothing.
+int run_history(const ConfigRequest& request, const Context& context,
+                const confstore::Store& store, std::ostream& out,
+                std::ostream& err) {
+    Result<std::vector<confstore::HistoryEntry>> entries =
+        std::vector<confstore::HistoryEntry>{};
+    {
+        const Result<confstore::StoreLock> lock =
+            lock_store(context, store, request.command, err);
+        if (!lock.ok()) {
+            return lock.status().code() == StatusCode::TIMEOUT
+                       ? fail(request, out, err,
+                              "the configuration store is in use")
+                       : fail(request, out, err, lock.status());
+        }
+        entries = confcommit::read_history_entries(store);
+    }
+    if (!entries.ok()) {
+        return fail(request, out, err, entries.status());
+    }
+    const std::string text = request.json
+                                 ? history_json(entries.value(), request.limit)
+                                 : history_text(entries.value(), request.limit);
+    return write_text(out, err, text, EXIT_OK);
 }
 
 }  // namespace
@@ -206,6 +242,9 @@ int run_config(const ConfigRequest& request, const Context& context,
         confstore::Store::open(context.store_root.string());
     if (!store.ok()) {
         return fail(request, out, err, store.status());
+    }
+    if (request.command == ConfigCommand::HISTORY) {
+        return run_history(request, context, store.value(), out, err);
     }
     const Result<confstore::StoreLock> lock =
         lock_store(context, store.value(), request.command, err);
@@ -253,6 +292,12 @@ int run_config(const ConfigRequest& request, const Context& context,
         case ConfigCommand::COMMIT:
             return detail::run_commit(request, context, store.value(),
                                       lock.value(), out, err);
+        case ConfigCommand::ROLLBACK:
+            return detail::run_rollback(request, context, store.value(),
+                                        lock.value(), out, err);
+        case ConfigCommand::HISTORY:
+            // Handled before the lock of a writer is taken.
+            break;
     }
     return EXIT_FAILED;
 }
@@ -344,6 +389,28 @@ std::string config_help() {
            "                       with the store lock held until it goes\n"
            "                       on: the other config commands wait.\n"
            "                       --json needs --confirm and --comment.\n"
+           "  config rollback [<version>] [--confirm] [--comment <text>]\n"
+           "                       Makes a new version whose tree equals\n"
+           "                       that of <version>, committed as commit\n"
+           "                       does, validated again through each\n"
+           "                       protocol's check. Without <version> it\n"
+           "                       restores the version that was active\n"
+           "                       before the current one, as the history's\n"
+           "                       last change of active gives it: after a\n"
+           "                       switch back at boot, the version that ran\n"
+           "                       before it. The comment defaults to\n"
+           "                       \"rollback to version <n>\". It refuses,\n"
+           "                       writing nothing, a version no longer in\n"
+           "                       the store, the active version, and one\n"
+           "                       that holds the active configuration.\n"
+           "                       staging/ is not touched. --json needs\n"
+           "                       --confirm.\n"
+           "  config history [--limit <n>]\n"
+           "                       The history, newest first: each version\n"
+           "                       with its time (UTC), author, origin,\n"
+           "                       comment and the result of its apply, and\n"
+           "                       each switch back at boot. --limit shows\n"
+           "                       the newest <n> only. It writes nothing.\n"
            "\n"
            "The config commands run only as root, never set-user-id, and\n"
            "take nothing from the environment: the author of a change is the\n"
@@ -362,14 +429,15 @@ std::string config_help() {
            "hostile tree is refused; it holds the store lock for up to " +
            seconds(times.validate_hold) +
            ".\n"
-           "commit holds the store lock for up to " +
+           "commit and rollback hold the store lock for up to " +
            seconds(times.commit_hold) + ": as validate, then " +
            seconds(times.prompt) +
            "\n"
-           "for each of its two questions and " +
+           "for each of commit's two questions (rollback asks one) and " +
            seconds(times.observation) +
-           " for the observation, and the\n"
-           "time to copy and sync the tree on top.\n"
+           "\n"
+           "for the observation, and the time to copy and sync the tree on\n"
+           "top.\n"
            "Another config command waits at most " +
            seconds(times.store_lock_wait) +
            " for the store lock,\n"
@@ -380,7 +448,8 @@ std::string config_help() {
            "with the time taken), 1 the tree was refused, the apply failed\n"
            "or the command failed, 2 refused before any work (not root; for\n"
            "commit also not confirmed, no comment, --json without\n"
-           "--confirm), 3 committed and active but not applied by the\n"
+           "--confirm; for rollback also a version that cannot be restored),\n"
+           "3 committed and active but not applied by the\n"
            "running services: it takes effect when scada-tagd next starts\n"
            "(also when its apply could not be observed: the next config\n"
            "command observes it).\n"

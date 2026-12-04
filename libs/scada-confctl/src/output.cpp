@@ -44,6 +44,10 @@ std::string_view command_name(ConfigCommand command) noexcept {
             return "scadactl config validate";
         case ConfigCommand::COMMIT:
             return "scadactl config commit";
+        case ConfigCommand::ROLLBACK:
+            return "scadactl config rollback";
+        case ConfigCommand::HISTORY:
+            return "scadactl config history";
     }
     return "scadactl config";
 }
@@ -130,6 +134,10 @@ std::string_view short_name(ConfigCommand command) noexcept {
             return "validate";
         case ConfigCommand::COMMIT:
             return "commit";
+        case ConfigCommand::ROLLBACK:
+            return "rollback";
+        case ConfigCommand::HISTORY:
+            return "history";
     }
     return "config";
 }

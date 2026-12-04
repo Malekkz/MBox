@@ -54,7 +54,9 @@ protected:
                                         .source = {},
                                         .json = json,
                                         .confirm = confirm,
-                                        .comment = std::move(comment)},
+                                        .comment = std::move(comment),
+                                        .version = {},
+                                        .limit = {}},
                           context(), out_, err_);
     }
 
@@ -115,7 +117,9 @@ TEST_F(CommitCommand, AFailedValidationLeavesNoTemporaryVersion) {
                                        .source = source().string(),
                                        .json = false,
                                        .confirm = false,
-                                       .comment = {}},
+                                       .comment = {},
+                                       .version = {},
+                                       .limit = {}},
                          context(), staged, staged),
               EXIT_OK)
         << staged.str();

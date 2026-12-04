@@ -59,7 +59,9 @@ protected:
                                            .source = source().string(),
                                            .json = false,
                                            .confirm = false,
-                                           .comment = {}},
+                                           .comment = {},
+                                           .version = {},
+                                           .limit = {}},
                              context(), out, err),
                   EXIT_REFUSED);
         EXPECT_EQ(open_descriptors(), before);
@@ -82,6 +84,9 @@ TEST_F(Commands, ACallerThatIsNotRootOpensNothing) {
           Credentials{.real_uid = 0, .effective_uid = 0, .secure = true}}) {
         expect_refused(refused, ConfigCommand::STAGE);
         expect_refused(refused, ConfigCommand::VALIDATE);
+        expect_refused(refused, ConfigCommand::COMMIT);
+        expect_refused(refused, ConfigCommand::ROLLBACK);
+        expect_refused(refused, ConfigCommand::HISTORY);
     }
 }
 
@@ -92,7 +97,9 @@ TEST_F(Commands, NothingStagedIsNotValidated) {
                                        .source = {},
                                        .json = false,
                                        .confirm = false,
-                                       .comment = {}},
+                                       .comment = {},
+                                       .version = {},
+                                       .limit = {}},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_EQ(err.str(),
@@ -108,7 +115,9 @@ TEST_F(Commands, JsonTellsAFailureFromARefusal) {
                                        .source = {},
                                        .json = true,
                                        .confirm = false,
-                                       .comment = {}},
+                                       .comment = {},
+                                       .version = {},
+                                       .limit = {}},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_EQ(out.str(),
@@ -142,7 +151,9 @@ TEST_F(Commands, ACommitRecordedNotAppliedIsReported) {
                                  .source = {},
                                  .json = false,
                                  .confirm = false,
-                                 .comment = {}},
+                                 .comment = {},
+                                 .version = {},
+                                 .limit = {}},
                    context(), out, err));
     EXPECT_NE(err.str().find("recovery recorded version 1 as not applied"),
               std::string::npos)
@@ -163,7 +174,9 @@ TEST_F(Commands, ABusyStoreNamesItsHolder) {
                                        .source = source().string(),
                                        .json = false,
                                        .confirm = false,
-                                       .comment = {}},
+                                       .comment = {},
+                                       .version = {},
+                                       .limit = {}},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_NE(err.str().find("in use by scadactl config commit (pid "),
@@ -217,7 +230,9 @@ TEST_F(Commands, EveryCommandRecoversFirst) {
                                        .source = {},
                                        .json = false,
                                        .confirm = false,
-                                       .comment = {}},
+                                       .comment = {},
+                                       .version = {},
+                                       .limit = {}},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_FALSE(fs::exists(store() / "apply.json.tmp"));
@@ -305,7 +320,9 @@ TEST_F(Commands, AnEarlierApplyIsFinishedFirst) {
                                        .source = {},
                                        .json = false,
                                        .confirm = false,
-                                       .comment = {}},
+                                       .comment = {},
+                                       .version = {},
+                                       .limit = {}},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_NE(err.str().find("the apply of version 1, which an earlier "
@@ -327,7 +344,9 @@ TEST_F(Commands, AnIncompleteEarlierApplyIsToldPlainly) {
                                  .source = {},
                                  .json = false,
                                  .confirm = false,
-                                 .comment = {}},
+                                 .comment = {},
+                                 .version = {},
+                                 .limit = {}},
                    context(), out, err));
     EXPECT_NE(err.str().find("active as version 1; the running services do "
                              "not apply it now; it takes effect when "
@@ -379,7 +398,9 @@ TEST_F(Commands, AnInterruptRecordsIncompleteAndStops) {
                                        .source = {},
                                        .json = false,
                                        .confirm = false,
-                                       .comment = {}},
+                                       .comment = {},
+                                       .version = {},
+                                       .limit = {}},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_NE(err.str().find("interrupted"), std::string::npos) << err.str();
@@ -404,7 +425,9 @@ TEST_F(Commands, AHangUpRecordsIncompleteAndStops) {
                                        .source = {},
                                        .json = false,
                                        .confirm = false,
-                                       .comment = {}},
+                                       .comment = {},
+                                       .version = {},
+                                       .limit = {}},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_NE(err.str().find("interrupted"), std::string::npos) << err.str();
@@ -421,7 +444,9 @@ TEST_F(Commands, ACommandNeedsASourceOfReports) {
                                        .source = {},
                                        .json = false,
                                        .confirm = false,
-                                       .comment = {}},
+                                       .comment = {},
+                                       .version = {},
+                                       .limit = {}},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_NE(err.str().find("no source of the apply's reports"),
@@ -453,17 +478,31 @@ TEST(LockTimes, TheHelpTextSaysThem) {
           "and 60 s (each protocol's check), 700 s in all",
           "holds the store lock for up to 730 s",
           "waits at most 60 s for the store lock,\nthen fails, naming",
-          "A full disk refuses", "root only", "never set-user-id",
+          "A full disk refuses",
+          "root only",
+          "never set-user-id",
           "the author of a change is the\nreal uid",
-          "commit holds the store lock for up to 1360 s",
-          "300 s\nfor each of its two questions", "name yourself",
+          "commit and rollback hold the store lock for up to 1360 s",
+          "300 s\nfor each of commit's two questions (rollback asks one)",
+          "name yourself",
           "--json needs --confirm and --comment",
           "3 committed and active but not applied",
           "every successful commit ends with 3",
           "each output it removes, with its",
           "(SIGHUP) before the commit commits",
           "Ctrl-Z at a question stops the command",
-          "also when its apply could not be observed"}) {
+          "also when its apply could not be observed",
+          "config rollback [<version>] [--confirm] [--comment <text>]",
+          "restores the version that was active\n",
+          ("after a\n                       switch back at boot, the "
+           "version that ran\n                       before it."),
+          "\"rollback to version <n>\"",
+          ("a version no longer in\n                       the store, the "
+           "active version, and one\n                       that holds the "
+           "active configuration."),
+          "config history [--limit <n>]",
+          "It writes nothing.",
+          "for rollback also a version that cannot be restored"}) {
         EXPECT_NE(help.find(said), std::string::npos) << said;
     }
 }

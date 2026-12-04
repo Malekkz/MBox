@@ -5,6 +5,7 @@
 // otherwise as the caller (13.1, "A test build"). Not in a sanitizer build.
 // Invented names only.
 
+#include "commit_fixture.h"
 #include "confctl_fixture.h"
 #include "expand_cases.h"
 #include "tag_set_cases.h"
@@ -18,11 +19,14 @@
 #include "scada/conf/tag_set.h"
 #include "scada/conf/tag_set_names.h"
 #include "scada/confchild/child.h"
+#include "scada/confcommit/file_ops.h"
 #include "scada/confcommit/observe.h"
+#include "scada/confcommit/writer.h"
 #include "scada/confctl/boot.h"
 #include "scada/confctl/commands.h"
 #include "scada/confctl/prompt.h"
 #include "scada/confstore/layout.h"
+#include "scada/confstore/lock.h"
 #include "scada/confstore/records.h"
 #include "scada/confstore/store.h"
 
@@ -155,7 +159,9 @@ protected:
                                            .source = source().string(),
                                            .json = false,
                                            .confirm = false,
-                                           .comment = {}},
+                                           .comment = {},
+                                           .version = {},
+                                           .limit = {}},
                              context(), staged, staged_err),
                   EXIT_OK)
             << staged.str() << staged_err.str();
@@ -165,7 +171,9 @@ protected:
                                         .source = {},
                                         .json = false,
                                         .confirm = false,
-                                        .comment = {}},
+                                        .comment = {},
+                                        .version = {},
+                                        .limit = {}},
                           context(), out_, err_);
     }
 
@@ -268,7 +276,9 @@ protected:
                                            .source = source().string(),
                                            .json = false,
                                            .confirm = false,
-                                           .comment = {}},
+                                           .comment = {},
+                                           .version = {},
+                                           .limit = {}},
                              context(), staged, staged),
                   EXIT_OK)
             << staged.str();
@@ -283,7 +293,26 @@ protected:
                                         .source = {},
                                         .json = json,
                                         .confirm = confirm,
-                                        .comment = std::move(comment)},
+                                        .comment = std::move(comment),
+                                        .version = {},
+                                        .limit = {}},
+                          context(), commit_out_, commit_err_);
+    }
+
+    // `config rollback`, confirmed, to `version` or to the one active
+    // before (D-225): the exit code; the output in `said()`.
+    int rollback(std::optional<std::uint64_t> version,
+                 std::optional<std::string> comment = {}, bool json = false,
+                 bool confirm = true) {
+        commit_out_.str({});
+        commit_err_.str({});
+        return run_config(ConfigRequest{.command = ConfigCommand::ROLLBACK,
+                                        .source = {},
+                                        .json = json,
+                                        .confirm = confirm,
+                                        .comment = std::move(comment),
+                                        .version = version,
+                                        .limit = {}},
                           context(), commit_out_, commit_err_);
     }
 
@@ -801,6 +830,16 @@ protected:
             << more;
     }
 
+    // `tree_checked_as(modbus_mode, io_mode)` staged and committed,
+    // confirmed, with `exit` as its exit code.
+    void commit_tree(const std::string& modbus_mode, const std::string& io_mode,
+                     int exit = EXIT_OK) {
+        ASSERT_EQ(stage_and_commit(tree_checked_as(modbus_mode, io_mode), true,
+                                   "ana"),
+                  exit)
+            << said();
+    }
+
     // The `started` entry of `version` in the history.
     [[nodiscard]] std::optional<confstore::StartedEntry> started(
         confstore::VersionNumber version) const {
@@ -1040,6 +1079,295 @@ TEST_F(BootProcess, AnAutomaticCommitWhoseApplyFailsIsSwitchedBack) {
         logged_with(MESSAGE_AUTOMATIC_REFUSED);
     ASSERT_EQ(lines.size(), 1U);
     EXPECT_NE(lines[0].find("failed to apply"), std::string::npos) << lines[0];
+}
+
+// `scadactl config rollback` (13.2, 0.18; D-225): a new version whose
+// tree is the restored one's, byte for byte, committed as a commit is from
+// a copy in `rechecked.tmp/`, its origin and the version it restores in
+// the history, its apply observed; `staging/` is not touched and
+// `rechecked.tmp/` is gone after.
+TEST_F(BootProcess, ARollbackRestoresTheVersionActiveBefore) {
+    report_applied_at_first_wait();
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana: one"),
+        EXIT_OK)
+        << said();
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("warn", "accept"), true, "ana: two"),
+        EXIT_OK)
+        << said();
+    const auto staged = tree_at(staging());
+    ASSERT_EQ(rollback(std::nullopt), EXIT_OK) << said();
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2", "3"}));
+    const confstore::Version three = active();
+    EXPECT_EQ(three.number, 3U);
+    EXPECT_EQ(three.meta.parent, 2U);
+    EXPECT_EQ(three.meta.comment, "rollback to version 1");
+    EXPECT_EQ(tree_at(store() / "versions" / "3" / "tree"),
+              tree_at(store() / "versions" / "1" / "tree"));
+    const Result<confstore::Store> opened =
+        confstore::Store::open(store().string());
+    ASSERT_TRUE(opened.ok());
+    const Result<confstore::Version> one = opened.value().open_version(1);
+    ASSERT_TRUE(one.ok());
+    EXPECT_EQ(three.meta.config_id, one.value().meta.config_id);
+    EXPECT_EQ(three.meta.config_hash, one.value().meta.config_hash);
+    const std::optional<confstore::StartedEntry> entry = started(3);
+    ASSERT_TRUE(entry.has_value());
+    EXPECT_EQ(entry.value_or(confstore::StartedEntry{}).origin,
+              confstore::Origin::ROLLBACK);
+    EXPECT_EQ(entry.value_or(confstore::StartedEntry{}).rollback_of, 1U);
+    EXPECT_NE(said().find("version 3"), std::string::npos) << said();
+    EXPECT_EQ(tree_at(staging()), staged);
+    EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
+    // Again: back to version 2, the one active before 3.
+    ASSERT_EQ(rollback(std::nullopt), EXIT_OK) << said();
+    EXPECT_EQ(active().number, 4U);
+    EXPECT_EQ(tree_at(store() / "versions" / "4" / "tree"),
+              tree_at(store() / "versions" / "2" / "tree"));
+    EXPECT_EQ(started(4).value_or(confstore::StartedEntry{}).rollback_of, 2U);
+}
+
+// A version named on the command line, with the operator's comment; --json
+// gives the outcome and the new version.
+TEST_F(BootProcess, ANamedVersionIsRestored) {
+    report_applied_at_first_wait();
+    commit_tree("accept", "accept");
+    commit_tree("warn", "accept");
+    commit_tree("accept", "warn");
+    ASSERT_EQ(rollback(1, "ana: back to the first", /*json=*/true), EXIT_OK)
+        << said();
+    EXPECT_NE(said().find(R"({"command":"rollback","outcome":"applied",)"
+                          R"("version":4,)"),
+              std::string::npos)
+        << said();
+    const confstore::Version four = active();
+    EXPECT_EQ(four.number, 4U);
+    EXPECT_EQ(four.meta.comment, "ana: back to the first");
+    EXPECT_EQ(tree_at(store() / "versions" / "4" / "tree"),
+              tree_at(store() / "versions" / "1" / "tree"));
+    EXPECT_EQ(started(4).value_or(confstore::StartedEntry{}).rollback_of, 1U);
+}
+
+// On a terminal a rollback asks one question, which names the version it
+// restores; only a yes goes on, and no comment is asked for.
+TEST_F(BootProcess, OnlyAYesRollsBack) {
+    report_applied_at_first_wait();
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana: one"),
+        EXIT_OK)
+        << said();
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("warn", "accept"), true, "ana: two"),
+        EXIT_OK)
+        << said();
+    prompter().set_interactive(true);
+    prompter().answer("n");
+    ASSERT_EQ(rollback(std::nullopt, {}, false, /*confirm=*/false),
+              EXIT_REFUSED)
+        << said();
+    ASSERT_EQ(prompter().questions().size(), 1U);
+    const std::string first = prompter().questions().front();
+    EXPECT_NE(first.find("Commit version 3 (config_id "), std::string::npos)
+        << first;
+    EXPECT_NE(first.find("), the tree of version 1 again: "), std::string::npos)
+        << first;
+    EXPECT_NE(said().find("not confirmed: nothing was committed"),
+              std::string::npos)
+        << said();
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
+    EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
+    prompter().answer("yes");
+    ASSERT_EQ(rollback(std::nullopt, {}, false, /*confirm=*/false), EXIT_OK)
+        << said();
+    EXPECT_EQ(prompter().questions().size(), 2U);
+    EXPECT_EQ(active().number, 3U);
+    EXPECT_EQ(active().meta.comment, "rollback to version 1");
+}
+
+// The lead's case (D-225): a tree that today's checker refuses is not
+// restored. Version 1 was accepted by a driver build that checked
+// nothing; the one installed now refuses it in stage 7. Nothing is
+// committed, the output says why, and `rechecked.tmp/` is gone.
+TEST_F(BootProcess, ARollbackTodaysCheckerRefusesCommitsNothing) {
+    const fs::path driver = context().driver_dir / "scada-drv-modbus";
+    const fs::path checker = store().parent_path() / "checker";
+    fs::rename(driver, checker);
+    fs::copy_file("/bin/true", driver);
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("refuse", "accept"), true, "ana: one"),
+        EXIT_INCOMPLETE)
+        << said();
+    fs::remove(driver);
+    fs::rename(checker, driver);
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana: two"),
+        EXIT_INCOMPLETE)
+        << said();
+    EXPECT_EQ(rollback(std::nullopt), EXIT_FAILED) << said();
+    EXPECT_NE(said().find("error CF-650: no block plan for this channel"),
+              std::string::npos)
+        << said();
+    EXPECT_NE(said().find("nothing was committed"), std::string::npos)
+        << said();
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
+    EXPECT_EQ(active().number, 2U);
+    EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
+}
+
+// scada-tagd's refusal record of the tag set `hash` in boot `boot`, as
+// `--observe` reads it (13.5).
+void write_refusal(const fs::path& path, const std::string& hash,
+                   std::string_view boot) {
+    std::ofstream(path, std::ios::trunc)
+        << R"({"format":"scada-tagd-refused","format_version":"1",)"
+        << R"("config_hash":")" << hash << R"(","boot_id":")" << boot
+        << R"(","time_ms":"1764633600000","reason":"too small"})" << "\n";
+    fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write |
+                              fs::perms::group_read);
+}
+
+// The rule of 0.17 with a rollback (D-224, D-225): version 2, refused at
+// boot, is switched back to 1; a rollback from 1 restores 2's tree as
+// version 3, a new version, which is then a switch-back target although 2
+// is not: version 4, refused at the next boot, goes back to 3.
+TEST_F(BootProcess, ARollbackToAVersionRefusedAtBootIsATarget) {
+    constexpr std::string_view FIRST_BOOT =
+        "0f8fad5b-d9cb-469f-a165-70867728950e";
+    constexpr std::string_view SECOND_BOOT =
+        "1f8fad5b-d9cb-469f-a165-70867728950e";
+    constexpr std::string_view THIRD_BOOT =
+        "2f8fad5b-d9cb-469f-a165-70867728950e";
+    const fs::path boot_id = store().parent_path() / "boot_id";
+    context().refused.boot_id_path = boot_id.string();
+    std::ofstream(boot_id) << FIRST_BOOT << "\n";
+    const fs::path refused(context().refused.path);
+    report_applied_at_first_wait();
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana: one"),
+        EXIT_OK)
+        << said();
+    // No report: version 2 ends incomplete, then scada-tagd refuses it at
+    // boot.
+    observer_clock().on_wait(std::function<void()>{});
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("warn", "accept"), true, "ana: two"),
+        EXIT_INCOMPLETE)
+        << said();
+    reports().set_generation(std::nullopt);
+    write_refusal(refused, active().meta.config_hash, FIRST_BOOT);
+    ASSERT_EQ(observe(), BOOT_OK);
+    ASSERT_EQ(active().number, 1U);
+    // At the next boot, with no refusal: rolled back from the version the
+    // switch back reached, to version 2, which ran before it.
+    std::ofstream(boot_id, std::ios::trunc) << SECOND_BOOT << "\n";
+    fs::remove(refused);
+    report_applied_at_first_wait();
+    ASSERT_EQ(rollback(std::nullopt), EXIT_OK) << said();
+    EXPECT_EQ(active().number, 3U);
+    EXPECT_EQ(tree_at(store() / "versions" / "3" / "tree"),
+              tree_at(store() / "versions" / "2" / "tree"));
+    EXPECT_EQ(started(3).value_or(confstore::StartedEntry{}).rollback_of, 2U);
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "warn"), true, "ana: four"),
+        EXIT_OK)
+        << said();
+    ASSERT_EQ(active().number, 4U);
+    reports().set_generation(std::nullopt);
+    std::ofstream(boot_id, std::ios::trunc) << THIRD_BOOT << "\n";
+    write_refusal(refused, active().meta.config_hash, THIRD_BOOT);
+    ASSERT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(active().number, 3U);
+}
+
+// A power cut after any step of a rollback, then the next command's
+// recovery: `active` names the version it named before or the new one,
+// whose tree is the restored one's, whole; no `.tmp` and no
+// `rechecked.tmp/` is left (13.4, 0.18). Each rollback goes on from where
+// the one before left the store.
+class RollbackPowerCut : public BootProcess {
+protected:
+    // The store recovered as the next command would.
+    void recover_store() {
+        const Result<confstore::Store> opened =
+            confstore::Store::open(store().string());
+        ASSERT_TRUE(opened.ok());
+        const Result<confstore::StoreLock> lock = confstore::StoreLock::acquire(
+            opened.value(), "test", std::chrono::milliseconds(0));
+        ASSERT_TRUE(lock.ok());
+        const Result<confcommit::RecoveryReport> recovered =
+            confcommit::recover(opened.value(), lock.value(),
+                                test_support::NOW_MS, context().owner,
+                                /*after_boot=*/false);
+        ASSERT_TRUE(recovered.ok()) << recovered.status().message();
+    }
+
+    // A rollback cut after `crash` steps, then recovery: whether `active`
+    // moved, to a new version with the tree of `previous`, the version
+    // active before, which then becomes the one active before the new one.
+    bool cut_rollback(std::size_t crash, confstore::VersionNumber& previous) {
+        const confstore::Version before = active();
+        const auto restored =
+            tree_at(store() / "versions" / std::to_string(previous) / "tree");
+        confcommit::test_support::CrashingOps cut(crash);
+        context().ops = &cut;
+        static_cast<void>(rollback(std::nullopt));
+        context().ops = &confcommit::system_file_ops();
+        recover_store();
+        expect_no_leftovers();
+        const confstore::Version after = active();
+        if (after.number == before.number) {
+            return false;
+        }
+        EXPECT_GT(after.number, before.number);
+        EXPECT_EQ(tree_at(store() / "versions" / std::to_string(after.number) /
+                          "tree"),
+                  restored);
+        EXPECT_EQ(started(after.number)
+                      .value_or(confstore::StartedEntry{})
+                      .rollback_of,
+                  previous);
+        previous = before.number;
+        return true;
+    }
+
+    // No temporary name in the store's root or in `versions/`.
+    void expect_no_leftovers() {
+        for (const fs::path& dir : {store(), store() / "versions"}) {
+            for (const fs::directory_entry& entry :
+                 fs::directory_iterator(dir)) {
+                const std::string name = entry.path().filename().string();
+                EXPECT_FALSE(name.ends_with(".tmp") || name.ends_with(".del"))
+                    << entry.path();
+            }
+        }
+    }
+};
+
+TEST_F(RollbackPowerCut, ACutLeavesTheOldOrTheNewVersion) {
+    report_applied_at_first_wait();
+    commit_tree("accept", "accept");
+    commit_tree("warn", "accept");
+    confcommit::test_support::CrashingOps count;
+    context().ops = &count;
+    ASSERT_EQ(rollback(std::nullopt), EXIT_OK) << said();
+    const std::size_t steps = count.steps();
+    // The copy of the tree, the version, `active`, the history: far more.
+    constexpr std::size_t FEWEST_STEPS = 20;
+    ASSERT_GT(steps, FEWEST_STEPS);
+    // Version 3 (version 1's tree) is active, version 2 before it.
+    confstore::VersionNumber previous = 2;
+    std::size_t moved = 0;
+    for (std::size_t crash = 0; crash < steps; ++crash) {
+        SCOPED_TRACE(crash);
+        moved += cut_rollback(crash, previous) ? 1U : 0U;
+    }
+    // Some cuts come before `active` moves, some after.
+    EXPECT_GT(moved, 0U);
+    EXPECT_LT(moved, steps);
+    // The next rollback, uncut, still works.
+    ASSERT_EQ(rollback(std::nullopt), EXIT_OK) << said();
+    expect_no_leftovers();
 }
 
 // A first-start tree that does not validate is not committed: exit 1, and

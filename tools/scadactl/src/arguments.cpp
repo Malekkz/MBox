@@ -26,6 +26,9 @@ const std::string_view USAGE =
     "       scadactl [--json] config stage <dir>\n"
     "       scadactl [--json] config validate\n"
     "       scadactl [--json] config commit [--confirm] [--comment <text>]\n"
+    "       scadactl [--json] config rollback [<version>] [--confirm]\n"
+    "                [--comment <text>]\n"
+    "       scadactl [--json] config history [--limit <n>]\n"
     "       scadactl --help\n"
     "\n"
     "Reads the shared-memory tag database directly. It only reads: it\n"
@@ -70,9 +73,14 @@ const std::string_view USAGE =
     "  --tagd-uid <uid>     User id that must own the database directory\n"
     "                       and its header. Default: the uid of the user\n"
     "                       scada-tagd.\n"
-    "  --confirm            config commit only: commit without asking.\n"
-    "  --comment <text>     config commit only: the comment of the commit;\n"
-    "                       without it, it is asked on the terminal.\n"
+    "  --confirm            config commit and rollback only: commit without\n"
+    "                       asking.\n"
+    "  --comment <text>     config commit and rollback only: the comment of\n"
+    "                       the commit; without it a commit asks for it on\n"
+    "                       the terminal, and a rollback takes \"rollback to\n"
+    "                       version <n>\".\n"
+    "  --limit <n>          config history only: show at most <n> items,\n"
+    "                       the newest, 1 or more.\n"
     "  --help               Show this text and exit.\n"
     "\n"
     "Marks: in the human-readable form the first column of a tag is '!' for\n"
@@ -163,6 +171,20 @@ bool take_option_value(std::string_view option, std::string_view value,
         }
         return true;
     }
+    if (option == "--limit") {
+        if (result.limit) {
+            detail = "--limit is given twice";
+            return false;
+        }
+        const std::optional<std::uint64_t> limit =
+            parse_unsigned<std::uint64_t>(value, UINT32_MAX);
+        if (!limit || *limit == 0) {
+            detail = "--limit needs a whole number of 1 or more";
+            return false;
+        }
+        result.limit = static_cast<std::size_t>(*limit);
+        return true;
+    }
     // --count
     if (result.count) {
         detail = "--count is given twice";
@@ -202,7 +224,7 @@ bool scan_arguments(std::span<const std::string_view> args, Arguments& result,
             }
             result.confirm = true;
         } else if (arg == "--base-dir" || arg == "--tagd-uid" ||
-                   arg == "--count" || arg == "--comment") {
+                   arg == "--count" || arg == "--comment" || arg == "--limit") {
             if (index + 1 >= args.size() || args[index + 1].empty()) {
                 detail.assign(arg);
                 detail.append(" needs a value");
@@ -282,7 +304,9 @@ bool parse_tag_command(std::span<const std::string_view> rest,
 bool parse_config_command(std::span<const std::string_view> rest,
                           Arguments& result, std::string& detail) {
     if (rest.empty()) {
-        detail = "config needs a command: stage, validate or commit";
+        detail =
+            "config needs a command: stage, validate, commit, rollback or "
+            "history";
         return false;
     }
     const std::string_view sub = rest.front();
@@ -310,6 +334,31 @@ bool parse_config_command(std::span<const std::string_view> rest,
             return false;
         }
         result.command = Command::CONFIG_COMMIT;
+        return true;
+    }
+    if (sub == "rollback") {
+        if (operands.size() > 1) {
+            detail = "config rollback takes at most one version";
+            return false;
+        }
+        result.command = Command::CONFIG_ROLLBACK;
+        if (operands.empty()) {
+            return true;
+        }
+        result.version =
+            parse_unsigned<std::uint64_t>(operands.front(), UINT64_MAX);
+        if (!result.version || *result.version == 0) {
+            detail = "config rollback needs a version number of 1 or more";
+            return false;
+        }
+        return true;
+    }
+    if (sub == "history") {
+        if (!operands.empty()) {
+            detail = "config history takes no arguments but --limit";
+            return false;
+        }
+        result.command = Command::CONFIG_HISTORY;
         return true;
     }
     detail = "unknown config command ";
@@ -366,13 +415,22 @@ std::optional<Arguments> parse_arguments(std::span<const std::string_view> args,
         return std::nullopt;
     }
     if ((result.confirm || result.comment) &&
-        result.command != Command::CONFIG_COMMIT) {
-        detail = "--confirm and --comment are options of config commit only";
+        result.command != Command::CONFIG_COMMIT &&
+        result.command != Command::CONFIG_ROLLBACK) {
+        detail =
+            "--confirm and --comment are options of config commit and "
+            "rollback only";
+        return std::nullopt;
+    }
+    if (result.limit && result.command != Command::CONFIG_HISTORY) {
+        detail = "--limit is an option of config history only";
         return std::nullopt;
     }
     const bool config = result.command == Command::CONFIG_STAGE ||
                         result.command == Command::CONFIG_VALIDATE ||
-                        result.command == Command::CONFIG_COMMIT;
+                        result.command == Command::CONFIG_COMMIT ||
+                        result.command == Command::CONFIG_ROLLBACK ||
+                        result.command == Command::CONFIG_HISTORY;
     if (config && (scan.base_dir_given || result.tagd_uid)) {
         detail =
             "--base-dir and --tagd-uid are options of the tag database "

@@ -339,6 +339,15 @@ struct BootSwitchOutcome {
     const BootSwitchRequest& request, const StoreOwner& owner,
     FileOps& ops = system_file_ops());
 
+// Every entry of the history, `history.1` first, then `history`, each in
+// the order written (13.2): what `scadactl config history` shows. A torn
+// tail is not an entry. DATA_CORRUPT or UNSUPPORTED for a file a reader
+// refuses (`confstore::read_history`); RESOURCE_EXHAUSTED without memory.
+// The caller holds the store lock while it reads, so that both files are
+// seen whole and from one moment.
+[[nodiscard]] Result<std::vector<confstore::HistoryEntry>> read_history_entries(
+    const confstore::Store& store);
+
 // Whether the history holds a `switch_back` entry of the boot `boot_id`,
 // of any version: at most one switch back at boot per boot (13.5).
 [[nodiscard]] Result<bool> switched_back_in_boot(const confstore::Store& store,
