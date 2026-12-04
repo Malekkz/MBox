@@ -835,6 +835,48 @@ private:
     std::optional<Logger> log_;
 };
 
+// The users `deploy/sysusers.d/scada-processes.conf` defines, each with its
+// own uid from 20000 up.
+std::map<std::string, std::uint32_t, std::less<>> installed_users() {
+    constexpr std::uint32_t FIRST_UID = 20'000;
+    std::map<std::string, std::uint32_t, std::less<>> users;
+    std::ifstream file(SCADA_CONFCTL_SYSUSERS_FILE);
+    for (std::string line; std::getline(file, line);) {
+        if (line.starts_with("u ")) {
+            const auto uid =
+                static_cast<std::uint32_t>(FIRST_UID + users.size());
+            users.emplace(line.substr(2, line.find(' ', 2) - 2), uid);
+        }
+    }
+    return users;
+}
+
+TEST_F(BootProcess, TheTreeThePackageInstallsIsCommittedAtTheFirstStart) {
+    conf::Files files;
+    const fs::path source(SCADA_CONFCTL_INITIAL_TREE_SOURCE);
+    for (const fs::directory_entry& entry :
+         fs::recursive_directory_iterator(source)) {
+        if (entry.is_regular_file()) {
+            const std::ifstream file(entry.path(), std::ios::binary);
+            std::ostringstream text;
+            text << file.rdbuf();
+            files.emplace(fs::relative(entry.path(), source).string(),
+                          text.str());
+        }
+    }
+    ASSERT_EQ(files.size(), 1U);
+    install_tree(files);
+    // The users the install tree creates, not the fixture's table (the
+    // review of PR 272): each with a uid of its own, as systemd-sysusers
+    // gives them.
+    const conf::FixedUidLookup installed(installed_users());
+    context().users = &installed;
+    ASSERT_EQ(recover(), BOOT_OK);
+    EXPECT_EQ(active().number, 1U);
+    EXPECT_EQ(tree_at(store() / "versions" / "1" / "tree"),
+              tree_at(context().initial_tree));
+}
+
 TEST_F(BootProcess, TheFirstStartCommitsTheInstalledTree) {
     install_tree({{"system.yaml", std::string(conf::SYSTEM)}});
     ASSERT_EQ(recover(), BOOT_OK);

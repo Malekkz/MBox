@@ -1,0 +1,7 @@
+# Enables the boot oneshots of scada-conf (configuration schemas 13;
+# D-219) wherever presets are applied: by a package, or by
+# `systemctl preset`. Without them a commit or a switch back that a power
+# cut cut short is never finished, and a version scada-tagd refused at
+# boot is never switched back.
+enable scada-conf-recover.service
+enable scada-conf-observe.service

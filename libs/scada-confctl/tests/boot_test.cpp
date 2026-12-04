@@ -11,8 +11,10 @@
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/tag_set.h"
+#include "scada/conf/validation_child.h"
 #include "scada/confcommit/writer.h"
 #include "scada/confctl/boot.h"
+#include "scada/confctl/commands.h"
 #include "scada/confstore/layout.h"
 #include "scada/confstore/lock.h"
 #include "scada/confstore/records.h"
@@ -22,6 +24,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -506,6 +509,80 @@ std::vector<std::string> changes_with(
 }
 
 // The uid check (13.2, 0.16): the same uids are no change; another uid is.
+// The `TimeoutStartSec=` of `unit` in deploy/systemd, in seconds; nullopt
+// when the file lacks the line or holds another form.
+std::optional<std::uint64_t> start_timeout_of(std::string_view unit) {
+    std::ifstream file(fs::path(SCADA_CONFCTL_UNIT_DIR) / std::string(unit));
+    constexpr std::string_view KEY = "TimeoutStartSec=";
+    std::optional<std::uint64_t> found;
+    for (std::string line; std::getline(file, line);) {
+        if (!line.starts_with(KEY) || !line.ends_with('s')) {
+            continue;
+        }
+        const std::string digits =
+            line.substr(KEY.size(), line.size() - KEY.size() - 1);
+        if (digits.empty() ||
+            digits.find_first_not_of("0123456789") != std::string::npos ||
+            found.has_value()) {
+            return std::nullopt;
+        }
+        found = std::stoull(digits);
+    }
+    return found;
+}
+
+TEST(BootTimes, TheUnitsCarryTheTimeoutsOfThisBuild) {
+    const BootTimes times = boot_times();
+    EXPECT_EQ(start_timeout_of("scada-conf-recover.service.in"),
+              std::optional<std::uint64_t>(times.recover));
+    EXPECT_EQ(start_timeout_of("scada-conf-observe.service.in"),
+              std::optional<std::uint64_t>(times.observe));
+}
+
+TEST(BootTimes, EachCoversTheLimitsItWaitsFor) {
+    const LockTimes locks = lock_times();
+    const BootTimes times = boot_times();
+    EXPECT_GT(times.allowance, 0U);
+    // The host lock's wait (13.1), once before each run of the child or of
+    // the checks.
+    EXPECT_EQ(times.host_lock_wait, 60U);
+    // A first commit: the store lock, the host lock, the child and the
+    // checks.
+    EXPECT_EQ(times.recover, locks.store_lock_wait + times.host_lock_wait +
+                                 locks.validate_host_hold + times.allowance);
+    // The automatic commit is observed, and the driver checks come after it
+    // under the host lock again.
+    EXPECT_EQ(times.observe, times.recover + locks.earlier_observation +
+                                 locks.observation + times.host_lock_wait +
+                                 locks.checks);
+}
+
+// The users `deploy/sysusers.d/scada-processes.conf` defines, in its order.
+std::vector<std::string> sysusers_users() {
+    std::ifstream file(SCADA_CONFCTL_SYSUSERS_FILE);
+    std::vector<std::string> users;
+    for (std::string line; std::getline(file, line);) {
+        if (line.starts_with("u ")) {
+            users.push_back(line.substr(2, line.find(' ', 2) - 2));
+        }
+    }
+    return users;
+}
+
+// The PR 272 review: the install tree creates the user of every process
+// of 12.2, of later phases too, so that the first commit finds them all
+// (12.2; a missing one is CF-1005).
+TEST(SystemUsers, EveryProcessOfTheUnitHasItsUser) {
+    std::vector<std::string> expected;
+    for (const std::string& process : conf::unit_processes()) {
+        expected.push_back("scada-" + process);
+    }
+    std::vector<std::string> users = sysusers_users();
+    std::ranges::sort(expected);
+    std::ranges::sort(users);
+    EXPECT_EQ(users, expected);
+}
+
 TEST(ChangedUids, AnotherUidIsAChange) {
     EXPECT_TRUE(
         changes_with({{"scada-tagd", TAGD_ID}, {"scada-io", IO_ID}}).empty());

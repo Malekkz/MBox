@@ -1,0 +1,60 @@
+# The boot oneshot `scada-conf --observe` (configuration schemas 13, 0.16;
+# decisions D-215, D-219). After scada-tagd, under the store lock, it
+# records the apply --recover left started, switches back from a version
+# scada-tagd refused at boot, commits the active tree again when a service
+# uid or the expanded format changed, and checks the active version again
+# after a driver update.
+# Generated from deploy/systemd/scada-conf-observe.service.in. Do not edit the
+# installed file; local changes belong in a drop-in under
+# /etc/systemd/system/scada-conf-observe.service.d/.
+
+[Unit]
+Description=SCADA configuration apply observation
+After=systemd-sysusers.service systemd-tmpfiles-setup.service
+After=scada-conf-recover.service
+# Wants=, not Requires=: a failing scada-tagd must not stop this unit from
+# recording `incomplete` (13).
+Wants=scada-tagd.service
+After=scada-tagd.service
+# Five failed starts in 10 min and the unit stays failed: a step that fails
+# again and again must surface as a failed unit, not as a restart every 5 s
+# that nobody sees (D-219).
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=@SCADA_CONF_EXECUTABLE@ --observe
+# Exit 1 is its own failure, and a crash or a kill is restarted; 2 to 5 are
+# results that wait for a person, logged with a MESSAGE_ID each
+# (services/scada-conf/README.md), so the unit shows failed without a
+# restart loop (13).
+Restart=on-failure
+RestartSec=5s
+RestartPreventExitStatus=2 3 4 5
+# The store lock (60 s), an earlier apply observed again (30 s), an
+# automatic commit (the host lock, 60 s, the validation child's 640 s, each
+# protocol's check, 60 s in all, and its own 30 s of observation), the
+# checks after a driver update (the host lock again, 60 s, and 60 s) and
+# 60 s for the copy and its syncs: confctl::boot_times(), which a unit test
+# checks against this line. A start that passes it fails, and the next
+# start does the work again.
+TimeoutStartSec=1060s
+
+# Root, with only the capabilities it uses (13): the validation and check
+# children drop to scada-check with setresuid and gain no privilege.
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_FSETID CAP_DAC_OVERRIDE CAP_KILL
+AmbientCapabilities=
+ProtectSystem=strict
+ReadWritePaths=/var/lib/scada/conf /run/scada
+PrivateTmp=yes
+# No private /run and no PID namespace of its own (PrivateTmp=yes is
+# allowed, PrivatePIDs= is not): the host lock /run/scada/check.lock and the
+# files in /var/lib/scada/conf/check/ must be the same files, and the
+# checks' processes the same processes, for every process that checks
+# (13.1, D-203). ProtectSystem= only makes the rest read-only.
+
+[Install]
+WantedBy=multi-user.target

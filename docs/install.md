@@ -31,19 +31,21 @@ For ARM64 use the preset `release-arm64` and `build/release-arm64`.
 | Path under `stage/` | Content |
 | --- | --- |
 | `usr/bin/` | Service executables |
-| `usr/lib/scada/` | Driver plugins (empty for now) |
+| `usr/lib/scada/` | `scada-conf`, the configuration program the boot oneshots run |
+| `usr/share/scada/initial-tree/` | The tree committed as version 1 at a unit's first start |
 | `usr/share/scada/web/` | Web app static files (empty for now) |
 | `usr/share/doc/scada/` | Licence report and software bill of materials |
-| `usr/lib/systemd/system/` | One systemd unit per service |
-| `usr/lib/sysusers.d/` | The `scada` group and one system user per service |
-| `usr/lib/tmpfiles.d/` | Directories created at every boot: `/dev/shm/scada` |
+| `usr/lib/systemd/system/` | One systemd unit per service, and the units of the boot oneshots `scada-conf-recover` and `scada-conf-observe` |
+| `usr/lib/sysusers.d/` | The `scada` group, the user `scada-check`, and one system user per process of configuration schemas 12.2, also of services built in later phases |
+| `usr/lib/tmpfiles.d/` | Directories created at every boot: `/run/scada`, `/var/lib/scada/conf`, `/dev/shm/scada` |
 | `etc/scada/` | Active configuration (empty for now) |
 | `var/lib/scada/{config-history,hist,journal,retain}/` | Runtime data (empty) |
 
 `/run/scada` and `/dev/shm/scada` are on memory-backed filesystems and are
-not in the tree. `/dev/shm/scada` is created at every boot from
-`usr/lib/tmpfiles.d/scada-tagd.conf`; `/run/scada` is created at runtime by
-the services that use it.
+not in the tree. Both are created at every boot, as is the root of the
+configuration store, `/var/lib/scada/conf`: `/run/scada` and
+`/var/lib/scada/conf` from `usr/lib/tmpfiles.d/scada.conf`,
+`/dev/shm/scada` from `usr/lib/tmpfiles.d/scada-tagd.conf`.
 
 ## 2. Copy it to the test machine
 
@@ -56,30 +58,62 @@ Transfer `scada-stage.tar`, then on the test machine:
 ```
 tar -C / -xf scada-stage.tar --no-same-owner --no-overwrite-dir
 systemd-sysusers
-systemd-tmpfiles --create scada-tagd.conf
+systemd-tmpfiles --create scada.conf scada-tagd.conf
 systemctl daemon-reload
 ```
 
 `--no-same-owner` makes every file owned by root. `--no-overwrite-dir` keeps
 the permissions of directories that already exist, such as `/usr`.
-`systemd-sysusers` creates the group and the service users.
-`systemd-tmpfiles` creates `/dev/shm/scada` now; after a reboot systemd
-creates it by itself.
+`systemd-sysusers` creates the group, `scada-check` and the users of every
+process, also of services not built yet: the first commit looks up each
+one's uid.
+`systemd-tmpfiles` creates `/run/scada`, the root of the configuration store
+`/var/lib/scada/conf` and `/dev/shm/scada` now; after a reboot systemd
+creates them by itself.
 
 ## 3. Check the units
 
 ```
-systemd-analyze verify scada-hello.service scada-tagd.service
+systemd-analyze verify scada-hello.service scada-tagd.service \
+    scada-conf-recover.service scada-conf-observe.service
 ```
 
 It must print nothing and exit with code 0.
 
 ## 4. Start the service and see it report ready
 
+A machine set up with an earlier version of this guide has a drop-in that
+makes `scada-tagd` read an interim tag-set file. Remove it first; it would
+still override the unit's command line:
+
 ```
+rm -f /etc/systemd/system/scada-tagd.service.d/interim-tag-set.conf
+rm -rf /var/lib/scada/interim
+systemctl daemon-reload
+```
+
+Then enable the boot oneshots of the configuration store. This step is
+required: without them a commit or a switch back that a power cut cut short
+is never finished, and a version `scada-tagd` refuses at boot is never
+switched back. The tree ships a preset that enables both,
+`/usr/lib/systemd/system-preset/50-scada.preset`; apply it, then recover
+the store and start the service:
+
+```
+systemctl preset scada-conf-recover.service scada-conf-observe.service
+systemctl is-enabled scada-conf-recover.service scada-conf-observe.service
+systemctl start scada-conf-recover.service
 systemctl start scada-hello.service
 systemctl status scada-hello.service
 ```
+
+`systemctl is-enabled` prints `enabled` twice.
+
+`scada-conf-recover.service` runs once per boot, before any service: every
+service is ordered after it. On a machine whose store holds no version yet,
+it commits the installed tree `/usr/share/scada/initial-tree/` as version 1
+(section 7 shows it). Its start timeout is 880 s; on the minimal tree it
+takes a few seconds. Enabled, both oneshots run at every boot.
 
 The unit runs `scada-hello --service`. `systemctl start` returns only after
 the service has reported readiness, because the unit is of type `notify`. The status shows `active (running)` and
@@ -210,34 +244,19 @@ upper bounds: a queue file is replaced only after damage or removal.
 
 ### Start it
 
-`scada-tagd` creates the shared-memory tag database from a tag-set file
-(the format is in `libs/scada-tag/README.md`). By default it reads the file
+`scada-tagd` creates the shared-memory tag database from the tag-set file
 of the active configuration version, `/var/lib/scada/conf/active/tag-set.json`
-(configuration schemas contract 13.2), which only `scada-conf` writes, when
-a version is committed (#102). Until `scada-conf` is installed there is no
-active version, so give `scada-tagd` an interim file outside the version
-store, named with `--tag-set` in a drop-in of its unit; #102 removes this
-step. The file names users by number. The smallest one holds only
-`scada-tagd` itself, with its process owner:
+(configuration schemas contract 13.2), which only `scada-conf` writes.
+`scada-conf-recover.service` committed the installed tree as version 1 in
+section 4: a `system.yaml` with a placeholder unit id (`unconfigured`) and
+no channel. Its tag set holds every process that 12.2 puts in each tag set
+(`tagd`, `control`, `cmd`, `alarm`, `hist`, `api` and `audit`); the
+services this build does not ship are recorded as "not installed" (13.6)
+and not waited for. `scada-conf-observe.service` runs after `scada-tagd`
+and records how the apply went:
 
 ```
-install -d -m 2750 -o root -g scada /var/lib/scada/interim
-cat > /var/lib/scada/interim/tag-set.json <<END
-{"format": 1,
- "processes": [{"name": "tagd", "uid": $(id -u scada-tagd)}],
- "owners": [{"name": "tagd", "process": "tagd", "change_ring_capacity": 1024}],
- "queues": [], "tags": []}
-END
-chown root:scada /var/lib/scada/interim/tag-set.json
-chmod 0640 /var/lib/scada/interim/tag-set.json
-mkdir -p /etc/systemd/system/scada-tagd.service.d
-cat > /etc/systemd/system/scada-tagd.service.d/interim-tag-set.conf <<END
-[Service]
-ExecStart=
-ExecStart=/usr/bin/scada-tagd --tag-set /var/lib/scada/interim/tag-set.json
-END
-systemctl daemon-reload
-systemctl start scada-tagd.service
+systemctl start scada-tagd.service scada-conf-observe.service
 systemctl status scada-tagd.service
 ls -ln /dev/shm/scada /dev/shm/scada/current/
 ```
@@ -252,7 +271,24 @@ line `Generation 1`. The directory listing shows:
 | `gen-1` | `drwxrws--T` (3770) | `scada-tagd`, `scada` |
 | `gen-1/header`, `gen-1/proc.tagd` | `-rw-r-----` (0640) | `scada-tagd`, `scada` |
 
-Restart it and see that the generation is reused:
+Then look at the store and the oneshots' journal:
+
+```
+ls -ln /var/lib/scada/conf
+journalctl -u scada-conf-recover.service -u scada-conf-observe.service
+```
+
+The store's root is `drwxr-s---` (2750), owner root, group `scada`, and
+`active` is a symbolic link to `versions/1`. The journal of
+`scada-conf-recover.service` shows the first commit of version 1.
+`scada-tagd` does not report applies yet (#102), so
+`scada-conf-observe.service` records the result `incomplete` after 30 s and
+exits 0; both units stay `active (exited)` for the rest of the boot. A unit
+that fails shows its reason in its journal; `services/scada-conf/README.md`
+lists the exit statuses and the `MESSAGE_ID` of each record a query must
+find.
+
+Restart `scada-tagd` and see that the generation is reused:
 
 ```
 systemctl restart scada-tagd.service
@@ -261,11 +297,14 @@ readlink /dev/shm/scada/current
 ```
 
 The journal shows `generation reused` with `GENERATION=1`, and `current`
-still points to `gen-1`. After a change to the tag-set file, a restart shows
-`generation created` with the next number.
+still points to `gen-1`. A commit of another tree changes the tag-set file;
+the next restart then shows `generation created` with the next number.
 
 The service needs no capability: `systemctl show -p CapabilityBoundingSet
 scada-tagd.service` prints an empty value.
+
+Put the site's own tree in place with `scadactl config stage`,
+`config validate` and `config commit` (`tools/scadactl/README.md`).
 
 ## 8. Look at the tag database with scadactl
 
@@ -293,14 +332,15 @@ accounts to `scada` that are trusted that far (decision D-42).
 ## 9. Remove it again
 
 ```
-systemctl stop scada-hello.service scada-tagd.service
-rm -f /etc/systemd/system/scada-tagd.service.d/interim-tag-set.conf
+systemctl stop scada-hello.service scada-tagd.service \
+    scada-conf-observe.service scada-conf-recover.service
 rm -rf /dev/shm/scada
 tar -tf scada-stage.tar | grep -v '/$' | sed 's|^\./|/|' | xargs rm -f
 rm -rf /etc/scada /var/lib/scada /usr/lib/scada /usr/share/scada
 systemctl daemon-reload
 userdel scada-hello
 userdel scada-tagd
+userdel scada-check
 groupdel scada
 ```
 
