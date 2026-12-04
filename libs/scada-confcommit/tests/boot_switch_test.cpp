@@ -398,5 +398,109 @@ TEST_F(BootSwitch, AnUnrecordedFinisherIsMarkedInTheReport) {
     EXPECT_EQ(active(), 1U);
 }
 
+// Versions 3 and 4 applied after the fixture's 1 (applied) and 2
+// (incomplete); version 4, active, refused at this boot and switched back
+// to 3, the newest version that may be a target.
+class SkipRefused : public BootSwitch {
+protected:
+    void SetUp() override {
+        BootSwitch::SetUp();
+        ASSERT_EQ(commit_ok(sample_request(HASH_A, "three")), 3U);
+        mark_applied(3);
+        ASSERT_EQ(commit_ok(sample_request(HASH_B, "four")), 4U);
+        mark_applied(4);
+        BootSwitchRequest four = request();
+        four.refused = 4;
+        four.target = target_other_than(4);
+        ASSERT_EQ(four.target, 3U);
+        const Result<BootSwitchOutcome> outcome =
+            switch_back_at_boot(store(), lock(), four, owner());
+        ASSERT_TRUE(outcome.ok() && outcome.value().moved);
+    }
+
+    [[nodiscard]] VersionNumber target_other_than(VersionNumber refused) {
+        const Result<std::optional<VersionNumber>> target =
+            last_good_version(store(), refused);
+        EXPECT_TRUE(target.ok());
+        return target.ok() ? target.value().value_or(0) : 0;
+    }
+};
+
+// The owner's ruling (a) of 2026-12-03 (0.17): version 3 refused at the
+// next boot does not go back to 4, which was refused before, but to the
+// newest version never refused, 1 (2 was incomplete). With 0.16's rule the
+// two would alternate at each boot.
+TEST_F(SkipRefused, AVersionRefusedAtBootIsNeverATargetAgain) {
+    EXPECT_EQ(target_other_than(3), 1U);
+    BootSwitchRequest three = request(NEXT_BOOT);
+    three.refused = 3;
+    three.target = target_other_than(3);
+    const Result<BootSwitchOutcome> outcome =
+        switch_back_at_boot(store(), lock(), three, owner());
+    ASSERT_TRUE(outcome.ok()) << outcome.status().message();
+    EXPECT_TRUE(outcome.value().moved);
+    EXPECT_EQ(active(), 1U);
+}
+
+// The same, with version 1 gone: no target, and nothing is written (13.5:
+// `--observe` exits 3).
+TEST_F(SkipRefused, WithTheOlderTargetGoneThereIsNoTarget) {
+    ASSERT_TRUE(remove_version(store(), lock(), 1).ok());
+    BootSwitchRequest three = request(NEXT_BOOT);
+    three.refused = 3;
+    three.target = target_other_than(3);
+    ASSERT_EQ(three.target, 1U);
+    const Result<BootSwitchOutcome> outcome =
+        switch_back_at_boot(store(), lock(), three, owner());
+    ASSERT_TRUE(outcome.ok()) << outcome.status().message();
+    EXPECT_TRUE(outcome.value().no_target);
+    EXPECT_EQ(active(), 3U);
+}
+
+// Retention keeps the target a switch back of the active version would go
+// to: 1, older than 4, the newest applied version, which is all 0.16 kept
+// as a target. 4 stays as the newest version (`keep` 1), 3 as the active
+// one; only 2 goes.
+TEST_F(SkipRefused, RetentionKeepsTheTargetNotTheNewestApplied) {
+    const Result<std::vector<VersionNumber>> removed =
+        apply_retention(store(), lock(), 1, std::string(HASH_A));
+    ASSERT_TRUE(removed.ok()) << removed.status().message();
+    EXPECT_EQ(removed.value(), std::vector<VersionNumber>{2});
+    EXPECT_EQ(version_names(), (std::vector<std::string>{"1", "3", "4"}));
+}
+
+// The refused tree committed again is a new version, which may be a target
+// once applied.
+TEST_F(SkipRefused, TheSameTreeCommittedAgainIsANewTarget) {
+    constexpr VersionNumber AGAIN = 5;
+    ASSERT_EQ(commit_ok(sample_request(HASH_B, "four again")), AGAIN);
+    mark_applied(AGAIN);
+    ASSERT_TRUE(switch_active(store(), lock(), 3).ok());
+    EXPECT_EQ(target_other_than(3), AGAIN);
+}
+
+// History rotation never makes a refused version a target again (13.2,
+// 0.17): its result entry is older than any `switch_back` naming it, and
+// rotation drops the oldest entries first, so the two leave together.
+TEST_F(SkipRefused, RotationNeverMakesARefusedVersionATarget) {
+    CrashingOps ops;
+    constexpr std::size_t SMALL_HISTORY = 512;
+    ops.rotate_history_at(SMALL_HISTORY);
+    constexpr int PADDING = 40;
+    for (int entry = 0; entry < PADDING; ++entry) {
+        confstore::SwitchBackEntry padding{
+            .refused = NO_SUCH_VERSION,
+            .target = 1,
+            .time_ms = BOOT_MS + entry,
+            .boot_id = std::string(NEXT_BOOT),
+            .reason = std::string(BOOT_SWITCH_REASON)};
+        ASSERT_TRUE(
+            append_history(store(), lock(), padding, owner(), ops).ok());
+        EXPECT_NE(target_other_than(3), 4U) << "after " << entry << " entries";
+    }
+    // Everything of versions 1 to 4 has rotated out by now: no target.
+    EXPECT_EQ(target_other_than(3), 0U);
+}
+
 }  // namespace
 }  // namespace scada::confcommit

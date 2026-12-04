@@ -201,6 +201,7 @@ protected:
     }
 
     void make_cascade();
+    void make_three_applied();
     void next_boot_refuses_two();
 
     // scada-tagd's refusal record of the tag set `hash` in boot `boot`.
@@ -447,6 +448,64 @@ TEST_F(BootObserve, ACascadeWhoseTargetIsGoneIsExitThree) {
     ASSERT_EQ(logged.size(), 1U);
     EXPECT_EQ(logged[0].level, LogLevel::ERROR);
     EXPECT_EQ(field_of(logged[0], "VERSION"), "2");
+}
+
+// Versions 1, 2 and 3 applied, 3 active and refused at this boot: two
+// boots of refusals in a row then decide whether a cascade alternates.
+void BootObserve::make_three_applied() {
+    const Result<confstore::Store> store =
+        confstore::Store::open(this->store());
+    ASSERT_TRUE(store.ok());
+    const Result<confstore::StoreLock> lock = confstore::StoreLock::acquire(
+        store.value(), "test", std::chrono::milliseconds(0));
+    ASSERT_TRUE(lock.ok());
+    commit_tree(store.value(), lock.value(), context().owner, hash_one(),
+                "unit: {}\n");
+    record_result(store.value(), lock.value(), context().owner,
+                  confstore::ApplyState::APPLIED);
+    commit_tree(store.value(), lock.value(), context().owner, hash_two(),
+                "unit: { id: two }\n");
+    record_result(store.value(), lock.value(), context().owner,
+                  confstore::ApplyState::APPLIED);
+    commit_tree(store.value(), lock.value(), context().owner, hash_three(),
+                "unit: { id: three }\n");
+    record_result(store.value(), lock.value(), context().owner,
+                  confstore::ApplyState::APPLIED);
+    write_refusal(hash_three());
+}
+
+// The owner's ruling (a) of 2026-12-03 (0.17): 3 refused goes back to 2;
+// 2 refused at the next boot goes back to 1, not to 3, which was refused
+// before. With 0.16's rule the unit would alternate between 3 and 2.
+TEST_F(BootObserve, ACascadeNeverGoesBackToARefusedVersion) {
+    make_three_applied();
+    EXPECT_EQ(observe(), BOOT_OK);
+    ASSERT_EQ(active(), 2U);
+    next_boot_refuses_two();
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(active(), 1U);
+    EXPECT_EQ(switch_backs(), 2U);
+}
+
+// The same with version 1 gone: no target, exit 3 with its MESSAGE_ID.
+TEST_F(BootObserve, ACascadeWithOnlyRefusedVersionsLeftIsExitThree) {
+    make_three_applied();
+    EXPECT_EQ(observe(), BOOT_OK);
+    ASSERT_EQ(active(), 2U);
+    {
+        const Result<confstore::Store> store =
+            confstore::Store::open(this->store());
+        ASSERT_TRUE(store.ok());
+        const Result<confstore::StoreLock> lock = confstore::StoreLock::acquire(
+            store.value(), "test", std::chrono::milliseconds(0));
+        ASSERT_TRUE(lock.ok());
+        ASSERT_TRUE(
+            confcommit::remove_version(store.value(), lock.value(), 1).ok());
+    }
+    next_boot_refuses_two();
+    EXPECT_EQ(observe(), BOOT_NO_TARGET);
+    EXPECT_EQ(active(), 2U);
+    EXPECT_EQ(with_id(MESSAGE_NO_TARGET).size(), 1U);
 }
 
 // At most one switch back per boot (13.5, the 0.16 erratum): the target,

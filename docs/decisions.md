@@ -5770,3 +5770,44 @@ Consequences:
   - `ReloadMemory.TheWorstShapeJustUnderTheBoundReloadsLiveWithinTheBudget`: two unpadded files of 27.93 MiB (both 55.87 MiB, under B) reload live; VmHWM 297.1 MiB after the start and 548.6 MiB after the reload, 2,542 ms.
   - `ReloadMemory.AnEnableFallbackUnderTheBoundIsWithinTheBudget`: the same pair with the channel disabled by version 2, through the enable fallback (`REASON="a channel enabled or disabled"`): VmHWM 296.9 MiB after the start and 504.2 MiB after the reload, 2,947 ms.
   - `ReloadMemory.TheWorstTreeReloadsThroughTheDetachWithinTheBudget`: the worst tree (63.85 MiB, both 127.7 MiB, past B) reloads through the detach; VmHWM 539.9 MiB after the start and 540.0 MiB after the reload, 4,000 ms. A live reload of the same tree measured about 900 MiB (the lead's rulings on slice 10).
+
+## D-224: A switch back at boot skips versions refused at boot (configuration schemas 0.17)
+
+Date: 2026-12-04
+Phase / issue: 2, #102 (P2-05, slice 102e-4)
+Status: proposed. **Review by a person** (restart behaviour). The rule was approved by the product owner on 2026-12-03 (#102, answer (a)).
+
+Context: under 0.16 the target of a switch back at boot was the newest `applied` or `late` version other than the one refused. Take two such versions, 6 and 5. If both were refused at alternate boots, the unit would switch from 6 to 5 at one boot and from 5 back to 6 at the next, for ever (the C++ review of PR 270). The owner chose (a): a version refused at boot is never a target again.
+
+Decision:
+- **The target** is the newest version, other than the one refused now, whose result was `applied` or `late` and that no `switch_back` entry names as refused (13.5). `switch_back_target(history, other_than)` in libscada-confcommit computes it. `last_good_version` and retention both use it.
+- **No re-eligibility rule.** No later result can make a refused version a target again: a version has one result entry, written at its first apply (13.2), a switch back records no result for its target, and a rollback is a new version. The same tree committed again is a new version, and is a target once applied.
+- **Retention** keeps the target a switch back at boot of the active version would go to (the rule above with `other_than` = the active version), instead of 0.16's newest `applied` or `late` version. That target may be older, and a refused version is not kept as a target. The target of an unfinished switch back is kept as before (`revert_to`).
+- **History rotation is accepted.** A version's result entry is always older than any `switch_back` entry naming it, because recovery records the result before a switch back at boot can run (`APPLY_IN_PROGRESS` otherwise). Rotation drops the oldest entries first. A version whose `switch_back` entry has rotated out has therefore lost its result too, and is no target. No record outside the history is needed.
+- **Unchanged:**
+  - `ResultEntry::last_good`, which `record_result` writes, stays a history fact (the newest `applied` or `late` result before it, D-196);
+  - the finishers, which use the `revert_to` that `reverting_at_boot` recorded;
+  - exit 3 when there is no target, or it no longer opens.
+
+Tests:
+- `SkipRefused.AVersionRefusedAtBootIsNeverATargetAgain`: 4 refused goes to 3, then 3 refused goes to 1, not to 4.
+- `SkipRefused.WithTheOlderTargetGoneThereIsNoTarget`.
+- `SkipRefused.RetentionKeepsTheTargetNotTheNewestApplied`.
+- `SkipRefused.TheSameTreeCommittedAgainIsANewTarget`.
+- `SkipRefused.RotationNeverMakesARefusedVersionATarget`.
+- End to end: `BootObserve.ACascadeNeverGoesBackToARefusedVersion` (3 to 2, then 2 to 1, not 3) and `ACascadeWithOnlyRefusedVersionsLeftIsExitThree`.
+- Two tests change their expectation, since retention keeps one more version under 0.17:
+  - `CommitTest.RetentionKeepsWhatItCannotRead`, which now has four versions;
+  - `PowerCut.ACutRetentionIsFinishedByTheNextOne`, which now keeps version 2 as the target of the active version 3.
+- A mutant that ignores the `switch_back` entries fails six of these tests.
+
+Consequences: no record or file format changes. The migration note of 0.17 says three things:
+- retention may keep a different version from 0.16's;
+- after a software rollback to a 0.16 build, a switch back at boot can exit 3 where 0.16 would have switched back, since 0.17's retention may have removed the refused version 0.16 aims for;
+- an operator who has fixed the fault behind a refusal restores that tree by a rollback, which makes a new version and so a new target.
+
+Revision (the committee's review of PR 275, the lead, 2026-12-04):
+- 13.5 says that "no target only when nothing was ever applied" holds at the first switch back after a commit. In a cascade, retention has not run since the commit, so an older target may be gone, which is also exit 3.
+- 13.2 says retention keeps the target of the version active at the time of the commit.
+- The two exit-3 journal messages, and the README's `MESSAGE_ID` row, now cover a unit whose applied versions were all refused ("no version that was applied and not refused at boot remains").
+- `PowerCut.ACutRetentionIsFinishedByTheNextOne` has four applied versions, so retention removes two and the sweep cuts between two removals again.

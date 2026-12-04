@@ -61,7 +61,7 @@ find carries a fixed `MESSAGE_ID`:
 | `MESSAGE_ID` | Level | When |
 |---|---|---|
 | `a16d6d33329840be98b5f8ec075a89e5` | ERROR | a driver update refuses the active version (exit 2); fields `VERSION`, `PROTOCOLS` |
-| `5a5208374bdf4d59914ce9f859a25ef5` | ERROR | no version to switch back to (exit 3); field `VERSION` |
+| `5a5208374bdf4d59914ce9f859a25ef5` | ERROR | no version to switch back to: none that was applied and not refused at boot remains (exit 3); field `VERSION` |
 | `718cd677c17e4f8b873e1410afe74b1a` | ERROR | an automatic commit refused, or its version failed to apply and was switched back, as the message says (exit 4); field `VERSION` (the version `active` stays on) |
 | `740672cba29e4319899d2f9e53f78864` | NOTICE | an automatic commit made; field `VERSION` (the new version) |
 | `20d125a5651447138527d907a8f59ac5` | ERROR | a switch back not recorded, nothing moved (exit 5); fields `VERSION`, `TARGET` |
