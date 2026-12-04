@@ -314,7 +314,8 @@ scada_add_test(scada-driver-process-integration-test KIND integration
   # integration test has (the committee on #233, D-185).
   SUITES DriverProcess RestoredTag SystemTags HungChannel Identity
     RefusedJournal UnitRestarts Commands TagWriterTest StoreStart
-    GenerationChange LiveReload LiveReloadCommands ReferenceReload)
+    GenerationChange LiveReload LiveReloadCommands ReferenceReload
+    KeptConnection)
 add_dependencies(scada-driver-process-integration-test
   scada-tagd scada-drv-test scada-driver-test-sim)
 # The reload on the reference load (D-223) is a performance test: run by

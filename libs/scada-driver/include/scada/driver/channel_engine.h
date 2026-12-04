@@ -126,6 +126,17 @@ public:
 };
 
 // Counts of the engine, for the diagnostics of 11.1 and for the tests.
+// What a connection kept across a generation change carries to the next
+// engine (D-226): the counts of its system tags `connects` and
+// `refused_connects`, which do not move, and its transaction counter, so
+// that no id of an earlier request is used again on it.
+struct KeptState {
+    std::uint64_t connects = 0;
+    std::uint64_t refused = 0;
+    // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
+    ChannelState channel_state{};
+};
+
 struct EngineCounts {
     std::uint64_t requests = 0;      // frames sent
     std::uint64_t timeouts = 0;      // attempts with no answer in time
@@ -309,6 +320,22 @@ public:
         drop_read_backs();  // the stop runs no read-back (B3)
     }
 
+    // Whether the connection may be kept for the next engine at a
+    // generation change (D-226): connected, at a boundary with no order in
+    // progress, and the last exchange ended with its whole answer read (no
+    // read given up, no request timed out or broken, no byte of a later
+    // frame held), so that nothing of this engine's exchanges can still
+    // arrive on it.
+    [[nodiscard]] bool idle_connection() const noexcept;
+    // Starts on a connection an earlier engine kept (D-226): `transport`
+    // is open and was idle (`idle_connection`). As after a connect of its
+    // own (every device starts as at a connect), but nothing is counted:
+    // `kept` holds the earlier engine's counts and transaction counter.
+    // Whatever arrived on the connection since is dropped, without
+    // blocking, right before the first send, on every transport. Before
+    // the first `step`, once; false, and nothing changed, otherwise.
+    bool start_connected(const KeptState& kept) noexcept;
+
     // One transaction boundary: checks staleness, applies the rules of a
     // lost connection when a close's `connect_timeout` has passed, connects
     // when due, learns of a peer's close, or takes the next choice and runs
@@ -327,6 +354,10 @@ public:
     }
     [[nodiscard]] const EngineCounts& counts() const noexcept {
         return counts_;
+    }
+    // The connection's transaction counter (2.2).
+    [[nodiscard]] const ChannelState& channel_state() const noexcept {
+        return channel_state_;
     }
     [[nodiscard]] bool connected() const noexcept { return connected_; }
     [[nodiscard]] ChannelLink link() const noexcept { return link_; }
@@ -575,6 +606,12 @@ private:
     // The exchange and the connection: not real-time, since they reach the
     // transport (DI 2.5); the processing they call is.
     std::int64_t try_connect(std::int64_t now_ns) noexcept;
+    // The state of a fresh connection, after `try_connect`'s or a kept
+    // one's (`start_connected`).
+    void begin_connection() noexcept;
+    // Drops what a kept connection received before this engine's first
+    // send (D-226); nothing after that send.
+    void drain_kept() noexcept;
     void lose(std::int64_t now_ns) noexcept;
     void apply_loss(CloseReason reason) noexcept;
     // The reason of a failed connect's record.
@@ -753,6 +790,14 @@ private:
     // `response_ms`); set by `wait_answer`.
     std::int64_t first_byte_ns_ = 0;
     bool connected_ = false;
+    // From a send to its whole answer (D-226): true while bytes of the
+    // exchange may still arrive (a read given up, a time-out, a broken
+    // answer).
+    bool exchange_open_ = false;
+    // Once `step` ran: `start_connected` comes before.
+    bool stepped_ = false;
+    // A kept connection's input is dropped before the first send (D-226).
+    bool drain_kept_ = false;
     // `finish_started` was called: the stop.
     bool finishing_ = false;
     // A close the driver made itself, and when (7.3, R-17): the rules of a

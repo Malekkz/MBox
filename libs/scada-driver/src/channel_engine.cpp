@@ -289,6 +289,7 @@ std::int64_t ChannelEngine::step() noexcept {
     if (taken_) {
         return NEVER;  // its state went to the engine that took it over
     }
+    stepped_ = true;
     const std::int64_t now = clock_->monotonic_ns();
     const std::int64_t stale_due =
         std::min(check_staleness(now), check_verdicts(now));
@@ -404,29 +405,8 @@ std::int64_t ChannelEngine::try_connect(std::int64_t now_ns) noexcept {
             }
             failures_.connected(now);  // keeps counts and demotion
         }
-        own_close_ = false;
-        connected_ = true;
-        for (DeviceRun& run : devices_) {
-            run.absent_noted = false;  // a summary per connection (11.3)
-        }
-        set_link(ChannelLink::CONNECTED);
         ++counts_.connects;
-        channel_state_.reset();
-        answered_since_connect_ = false;
-        quiet_until_ns_ = 0;
-        discard_before_send_ = false;
-        noisy_ = false;
-        jammed_ = false;
-        carry_ = 0;
-        for (DeviceRun& run : devices_) {
-            drop_chain(run);  // a chain never spans a connect (P9)
-            // `reconnect` ends every rest: dead blocks are tried again.
-            std::fill(run.rests.begin(), run.rests.end(), RequestRest{});
-            run.any_resting = false;
-        }
-        end_reconnected(scheduler_.reconnect(ended_));
-        sync_scheduler();
-        publish_states();
+        begin_connection();
         return now;
     }
     set_link(ChannelLink::DISCONNECTED);
@@ -447,6 +427,60 @@ std::int64_t ChannelEngine::try_connect(std::int64_t now_ns) noexcept {
     next_connect_after_backoff(now);
     publish_states();
     return next_connect_ns_;
+}
+
+void ChannelEngine::begin_connection() noexcept {
+    own_close_ = false;
+    connected_ = true;
+    exchange_open_ = false;
+    for (DeviceRun& run : devices_) {
+        run.absent_noted = false;  // a summary per connection (11.3)
+    }
+    set_link(ChannelLink::CONNECTED);
+    channel_state_.reset();
+    answered_since_connect_ = false;
+    quiet_until_ns_ = 0;
+    discard_before_send_ = false;
+    noisy_ = false;
+    jammed_ = false;
+    carry_ = 0;
+    for (DeviceRun& run : devices_) {
+        drop_chain(run);  // a chain never spans a connect (P9)
+        // `reconnect` ends every rest: dead blocks are tried again.
+        std::fill(run.rests.begin(), run.rests.end(), RequestRest{});
+        run.any_resting = false;
+    }
+    end_reconnected(scheduler_.reconnect(ended_));
+    sync_scheduler();
+    publish_states();
+}
+
+bool ChannelEngine::idle_connection() const noexcept {
+    return connected_ && !exchange_open_ && carry_ == 0 && !order_in_progress();
+}
+
+bool ChannelEngine::start_connected(const KeptState& kept) noexcept {
+    if (stepped_ || connected_ || taken_ || !status_.ok()) {
+        return false;
+    }
+    const std::int64_t now = clock_->monotonic_ns();
+    failures_.connected(now);
+    counts_.connects = kept.connects;
+    counts_.refused = kept.refused;
+    begin_connection();
+    channel_state_ = kept.channel_state;
+    // What came since the earlier engine's last answer is nobody's: a late
+    // or repeated answer, which a framing without a transaction id would
+    // take for the answer of the first request (the committee's B1).
+    drain_kept_ = true;
+    return true;
+}
+
+void ChannelEngine::drain_kept() noexcept {
+    if (drain_kept_) {
+        drain_kept_ = false;
+        (void)transport_->discard_input();
+    }
 }
 
 CloseReason ChannelEngine::connect_failure(IoStatus status) const noexcept {
@@ -735,7 +769,9 @@ ChannelEngine::End ChannelEngine::attempt(const Choice& choice,
     if (transport_->closed_by_peer()) {
         return End::CLOSED;  // checked before a write (7.3)
     }
+    drain_kept();
     const std::int64_t sent_ns = clock_->monotonic_ns();
+    exchange_open_ = true;  // until its whole answer is read (D-226)
     const IoStatus status =
         transport_->send(std::span(tx_).first(encoded.length));
     ++counts_.requests;
@@ -824,6 +860,7 @@ ChannelEngine::End ChannelEngine::wait_answer(
         if (have > 0) {
             switch (scan(request, sent, have, frame_bytes)) {
                 case Scan::COMPLETE:
+                    exchange_open_ = false;
                     return End::ANSWER;
                 case Scan::BROKEN:
                     return End::BROKEN;

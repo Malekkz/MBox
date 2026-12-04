@@ -119,10 +119,13 @@ public:
     // thread (DI 2.3). Main thread only, once, before `set_log`,
     // `set_link`, `prepare` and `begin`; the thread reads none of it before
     // `begin`.
+    // `kept`: `transport` is a connection an earlier worker kept across a
+    // generation change (`take_kept`, D-226), open and idle, with that
+    // worker's counts; the engine starts on it connected.
     void assign(const CompiledChannel& channel, const FrameProtocol& protocol,
                 std::unique_ptr<Transport> transport,
-                std::vector<DeviceCaps> caps,
-                std::int64_t stall_limit_ns) noexcept;
+                std::vector<DeviceCaps> caps, std::int64_t stall_limit_ns,
+                std::optional<KeptState> kept = std::nullopt) noexcept;
 
     // The queue the worker logs into (11.3, D-148); none: it logs nothing.
     // After `assign`, before `prepare`, main thread only.
@@ -155,6 +158,20 @@ public:
     // order whose first step was sent completes its list first (DI 10;
     // D-181). Safe from any thread, any number of times.
     void request_stop() noexcept;
+
+    // Asks the thread to keep its connection at the next stop when it is
+    // idle there (D-226): connected, no order sent ended after the stop was
+    // asked, and the last exchange ended with its whole answer read
+    // (`ChannelEngine::idle_connection`). A kept connection is neither
+    // closed nor shown stopped. Main thread, before `request_stop`.
+    void keep_connection_at_stop() noexcept {
+        keep_at_stop_.store(true, std::memory_order_release);
+    }
+    // The connection the thread kept at its stop, open, with its engine's
+    // counts in `counts`; null when it kept none. Main thread, once the
+    // thread has returned.
+    [[nodiscard]] std::unique_ptr<Transport> take_kept(
+        KeptState& counts) noexcept;
 
     // Moved at every transaction boundary and every wake of a wait (2.6).
     [[nodiscard]] std::uint64_t progress() const noexcept {
@@ -309,6 +326,16 @@ private:
     const FrameProtocol* protocol_ = nullptr;
     std::unique_ptr<Transport> transport_;
     std::vector<DeviceCaps> caps_;
+    // `assign`'s `kept`: the engine starts connected on `transport_`.
+    std::optional<KeptState> start_kept_;
+    // Release by `keep_connection_at_stop`, acquire by the thread at its
+    // stop.
+    std::atomic<bool> keep_at_stop_{false};
+    // Written by the thread at its stop, before its last phase (release);
+    // read by `take_kept` once it has returned (acquire).
+    std::optional<KeptState> kept_;
+    // An order sent ended after the stop was asked (worker thread).
+    bool sent_at_stop_ = false;
     // Stored by `assign` and by a take-over (release); read by the main
     // thread's watchdog (acquire).
     std::atomic<std::int64_t> stall_limit_ns_{0};
