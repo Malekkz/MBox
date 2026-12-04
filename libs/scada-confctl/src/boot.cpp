@@ -30,6 +30,7 @@
 
 #include <fcntl.h>
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -45,6 +46,9 @@
 namespace scada::confctl {
 
 namespace {
+
+// The part of a oneshot's start that no limit bounds (BootTimes).
+constexpr std::uint64_t BOOT_ALLOWANCE_SECONDS = 60;
 
 constexpr std::string_view MESSAGE_ID_KEY = "MESSAGE_ID";
 constexpr std::string_view VERSION_KEY = "VERSION";
@@ -793,6 +797,23 @@ int run_observe(const Context& context, Logger& log) {
         return committed;
     }
     return driver_update_step(context, store, lock, log);
+}
+
+BootTimes boot_times() {
+    const LockTimes times = lock_times();
+    BootTimes boot;
+    boot.allowance = BOOT_ALLOWANCE_SECONDS;
+    boot.host_lock_wait = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            confchild::DEFAULT_LOCK_WAIT)
+            .count());
+    boot.recover = times.store_lock_wait + boot.host_lock_wait +
+                   times.validate_host_hold + boot.allowance;
+    boot.observe = times.store_lock_wait + times.earlier_observation +
+                   boot.host_lock_wait + times.validate_host_hold +
+                   times.observation + boot.host_lock_wait + times.checks +
+                   boot.allowance;
+    return boot;
 }
 
 }  // namespace scada::confctl

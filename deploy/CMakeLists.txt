@@ -1,6 +1,7 @@
 # Parts of the staged tree that belong to no single component.
 
 install(FILES sysusers.d/scada.conf sysusers.d/scada-check.conf
+  sysusers.d/scada-processes.conf
   DESTINATION "${SCADA_INSTALL_SYSUSERSDIR}")
 # /run/scada, made at every boot (configuration schemas 13.2), for the
 # host lock of the configuration checks (13.1) among others.

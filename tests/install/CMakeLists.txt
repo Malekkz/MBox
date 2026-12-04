@@ -3,6 +3,7 @@
 
 set(stage "${CMAKE_CURRENT_BINARY_DIR}/stage")
 get_property(units GLOBAL PROPERTY SCADA_SERVICE_UNITS)
+get_property(oneshot_units GLOBAL PROPERTY SCADA_ONESHOT_UNITS)
 
 add_test(NAME install-stage
   COMMAND "${CMAKE_COMMAND}"
@@ -17,9 +18,55 @@ add_test(NAME install-layout
     -DUNITDIR=${SCADA_INSTALL_SYSTEMD_UNITDIR}
     -DSYSUSERSDIR=${SCADA_INSTALL_SYSUSERSDIR}
     -DTMPFILESDIR=${SCADA_INSTALL_TMPFILESDIR}
+    -DLIBEXECDIR=${SCADA_INSTALL_LIBEXECDIR}
+    -DPRESETDIR=${SCADA_INSTALL_SYSTEMD_PRESETDIR}
     "-DUNITS=${units}"
+    "-DONESHOT_UNITS=${oneshot_units}"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/check_layout.cmake")
 set_tests_properties(install-layout PROPERTIES FIXTURES_REQUIRED staged-tree)
+
+# Negative cases: the staged tree with one edit that the layout check must
+# reject. Each is "<name>|<file>|DELETE|<regex>" or "<name>|<file>|APPEND|<line>".
+set(unitdir "${SCADA_INSTALL_SYSTEMD_UNITDIR}")
+set(rejected_cases
+  "tagd-not-after-recover|${unitdir}/scada-tagd.service|DELETE|^After=scada-conf-recover\\.service$"
+  "tagd-wants-recover|${unitdir}/scada-tagd.service|APPEND|Wants=scada-conf-recover.service"
+  "observe-no-timeout|${unitdir}/scada-conf-observe.service|DELETE|^TimeoutStartSec="
+  "observe-remain-no|${unitdir}/scada-conf-observe.service|APPEND|RemainAfterExit=no"
+  "observe-capability-override|${unitdir}/scada-conf-observe.service|APPEND|CapabilityBoundingSet=~CAP_KILL"
+  "observe-private-network|${unitdir}/scada-conf-observe.service|APPEND|PrivateNetwork=yes"
+  "observe-second-timeout|${unitdir}/scada-conf-observe.service|APPEND|TimeoutStartSec=1s"
+  "recover-restarted|${unitdir}/scada-conf-recover.service|APPEND|Restart=on-failure"
+  "recover-syscall-filter|${unitdir}/scada-conf-recover.service|APPEND|SystemCallFilter=@system-service"
+  "user-missing|${SCADA_INSTALL_SYSUSERSDIR}/scada-processes.conf|DELETE|scada-audit"
+  "preset-without-observe|${SCADA_INSTALL_SYSTEMD_PRESETDIR}/50-scada.preset|DELETE|scada-conf-observe")
+foreach(case IN LISTS rejected_cases)
+  string(REPLACE "|" ";" fields "${case}")
+  list(GET fields 0 name)
+  list(GET fields 1 edited)
+  list(GET fields 2 how)
+  list(GET fields 3 what)
+  add_test(NAME install-layout-rejects-${name}
+    COMMAND "${CMAKE_COMMAND}"
+      -DSTAGE=${stage}
+      -DCOPY=${CMAKE_CURRENT_BINARY_DIR}/rejects/${name}
+      -DFILE=${edited}
+      "-D${how}=${what}"
+      -DBINDIR=${SCADA_INSTALL_BINDIR}
+      -DUNITDIR=${SCADA_INSTALL_SYSTEMD_UNITDIR}
+      -DSYSUSERSDIR=${SCADA_INSTALL_SYSUSERSDIR}
+      -DTMPFILESDIR=${SCADA_INSTALL_TMPFILESDIR}
+      -DLIBEXECDIR=${SCADA_INSTALL_LIBEXECDIR}
+      -DPRESETDIR=${SCADA_INSTALL_SYSTEMD_PRESETDIR}
+      "-DUNITS=${units}"
+      "-DONESHOT_UNITS=${oneshot_units}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/check_layout_rejects.cmake")
+  set_tests_properties(install-layout-rejects-${name} PROPERTIES
+    FIXTURES_REQUIRED staged-tree
+    LABELS integration
+    TIMEOUT 300
+    ENVIRONMENT "${SCADA_TEST_ENVIRONMENT}")
+endforeach()
 
 # systemd-analyze is needed to run this test. Without it the test fails; it
 # is not skipped, because an unchecked unit must not pass for a checked one.
@@ -27,7 +74,7 @@ add_test(NAME install-units-verify
   COMMAND "${CMAKE_COMMAND}"
     -DSTAGE=${stage}
     -DUNITDIR=${SCADA_INSTALL_SYSTEMD_UNITDIR}
-    "-DUNITS=${units}"
+    "-DUNITS=${units};${oneshot_units}"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/verify_units.cmake")
 set_tests_properties(install-units-verify PROPERTIES
   FIXTURES_REQUIRED staged-tree)
