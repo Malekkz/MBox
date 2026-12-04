@@ -559,6 +559,22 @@ TEST_F(HistoryCommand, ARollbackNeedsAComment) {
     EXPECT_TRUE(prompter().questions().empty());
 }
 
+// The systems review of PR 279: a version that is there but cannot be
+// opened (here a damaged `meta.json`) is a failure of the store, told with
+// its own message and exit 1, not "not in the store"; nothing is written.
+TEST_F(HistoryCommand, AVersionThatCannotBeOpenedIsAFailure) {
+    commit_tree(hash_of('a'), "unit: { id: one }\n");
+    commit_tree(hash_of('b'), "unit: { id: two }\n");
+    const fs::path meta = store() / "versions" / "1" / "meta.json";
+    fs::permissions(meta, fs::perms::owner_write, fs::perm_options::add);
+    std::ofstream(meta, std::ios::trunc) << "{\"format\":";
+    const auto before = snapshot();
+    EXPECT_EQ(run(ConfigCommand::ROLLBACK, 1), EXIT_FAILED) << err();
+    EXPECT_EQ(err().find("not in the store"), std::string::npos) << err();
+    EXPECT_NE(err().find("scadactl: "), std::string::npos) << err();
+    EXPECT_EQ(snapshot(), before);
+}
+
 TEST_F(HistoryCommand, NotRootIsRefusedFirst) {
     commit_tree(hash_of('a'), "unit: { id: one }\n");
     commit_tree(hash_of('b'), "unit: { id: two }\n");

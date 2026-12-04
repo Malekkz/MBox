@@ -69,16 +69,22 @@ std::string refused_at_boot(const std::vector<confstore::HistoryEntry>& history,
 }
 
 // Why `restored` cannot be rolled back to, or nothing (D-225): each refusal
-// is told apart, and nothing is written.
+// is told apart, and nothing is written. A version that is there but cannot
+// be opened is no refusal but a failure of the store, in `failure`.
 std::optional<std::string> refusal_of(const confstore::Store& store,
                                       const confstore::Version& active,
-                                      confstore::VersionNumber restored) {
+                                      confstore::VersionNumber restored,
+                                      Status& failure) {
     if (restored == active.number) {
         return "version " + std::to_string(restored) +
                " is the active version: there is nothing to roll back";
     }
     const Result<confstore::Version> opened = store.open_version(restored);
     if (!opened.ok()) {
+        if (opened.status().code() != StatusCode::NOT_FOUND) {
+            failure = opened.status();
+            return std::nullopt;
+        }
         return "version " + std::to_string(restored) +
                " is not in the store: retention removed it with its tree, "
                "or it never existed";
@@ -157,10 +163,14 @@ int run_rollback(const ConfigRequest& request, const Context& context,
     if (!restored.has_value()) {
         return fail(request, out, err, refusal, EXIT_REFUSED);
     }
+    Status failure;
     if (const std::optional<std::string> refused =
-            refusal_of(store, active.value(), *restored);
+            refusal_of(store, active.value(), *restored, failure);
         refused.has_value()) {
         return fail(request, out, err, *refused, EXIT_REFUSED);
+    }
+    if (!failure.ok()) {
+        return fail(request, out, err, failure);
     }
     if (const std::optional<int> stopped =
             copy_restored(request, context, store, lock, *restored, out, err);
@@ -176,7 +186,8 @@ int run_rollback(const ConfigRequest& request, const Context& context,
             .allow_active_tree = false,
             .observe = true,
             .rollback_of = restored,
-            .refused_at_boot = refused_at_boot(history.value(), *restored)},
+            .refused_at_boot = refused_at_boot(history.value(), *restored),
+            .remove_rechecked = true},
         out, err);
     if (const Status removed = remove_rechecked(context, store, lock);
         !removed.ok()) {

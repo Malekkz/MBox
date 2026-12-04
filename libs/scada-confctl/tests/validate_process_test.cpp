@@ -1379,6 +1379,12 @@ protected:
         context().ops = &cut;
         static_cast<void>(rollback(std::nullopt));
         context().ops = &confcommit::system_file_ops();
+        // The systems review of PR 279: `rechecked.tmp/` left by a cut means
+        // `active` has not moved, so the power-cut row of 13.4 holds.
+        if (fs::exists(store() / "rechecked.tmp")) {
+            ++rechecked_left_;
+            EXPECT_EQ(active().number, before.number);
+        }
         recover_store();
         expect_no_leftovers();
         const confstore::Version after = active();
@@ -1396,6 +1402,9 @@ protected:
         previous = before.number;
         return true;
     }
+
+    // The cuts that left `rechecked.tmp/`.
+    std::size_t rechecked_left_ = 0;
 
     // No temporary name in the store's root or in `versions/`.
     void expect_no_leftovers() {
@@ -1428,9 +1437,10 @@ TEST_F(RollbackPowerCut, ACutLeavesTheOldOrTheNewVersion) {
         SCOPED_TRACE(crash);
         moved += cut_rollback(crash, previous) ? 1U : 0U;
     }
-    // Some cuts come before `active` moves, some after.
+    // Some cuts come before `active` moves, some after; some leave the copy.
     EXPECT_GT(moved, 0U);
     EXPECT_LT(moved, steps);
+    EXPECT_GT(rechecked_left_, 0U);
     // The next rollback, uncut, still works.
     ASSERT_EQ(rollback(std::nullopt), EXIT_OK) << said();
     expect_no_leftovers();

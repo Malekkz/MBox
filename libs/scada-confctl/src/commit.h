@@ -48,6 +48,11 @@ struct CommitSource {
     // boot, time and reason, said in the question (or on standard error
     // with --confirm) so that the operator knows (D-225).
     std::string refused_at_boot;
+    // The tree is `rechecked.tmp/` (13.2, 0.18): removed once it is copied
+    // into `<n>.tmp`, before `active` moves, so that `rechecked.tmp/`
+    // present always means `active` has not moved (the systems review of
+    // PR 279).
+    bool remove_rechecked = false;
 };
 
 // As above, for `source`.

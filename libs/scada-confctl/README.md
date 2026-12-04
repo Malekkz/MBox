@@ -65,8 +65,10 @@ decision 1 on #102).
   written. The restored `tree/` is copied into `rechecked.tmp/` (13.2,
   0.18) and committed from there through the commit path, origin
   `rollback` with `rollback_of`, its comment taken as a commit's, the
-  question naming a boot refusal of the restored version, observed; `rechecked.tmp/` is removed on
-  every way out.
+  question naming a boot refusal of the restored version, observed.
+  `rechecked.tmp/` is removed once its copy is in `<n>.tmp`, before
+  `active` moves (`CommitSource::remove_rechecked`, for `--observe`'s
+  automatic commits too), and on every other way out.
 - `history.h`: `history_text` and `history_json` format the history newest
   first; `active_before` gives a rollback's default target. `config history`
   reads both history files under the store lock

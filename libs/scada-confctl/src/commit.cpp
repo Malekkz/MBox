@@ -16,6 +16,7 @@
 #include "scada/confctl/commands.h"
 #include "scada/confctl/commit.h"
 #include "scada/confctl/context.h"
+#include "scada/confctl/flows.h"
 #include "scada/confctl/interrupt.h"
 #include "scada/confctl/locks.h"
 #include "scada/confctl/prompt.h"
@@ -810,7 +811,8 @@ int run_commit(const ConfigRequest& request, const Context& context,
                      .allow_active_tree = false,
                      .observe = true,
                      .rollback_of = std::nullopt,
-                     .refused_at_boot = {}},
+                     .refused_at_boot = {},
+                     .remove_rechecked = false},
         out, err);
 }
 
@@ -900,6 +902,14 @@ int run_commit(const ConfigRequest& request, const Context& context,
     }
     if (InterruptGuard::flag().load()) {
         return fail(request, out, err, STOPPED);
+    }
+    // A cut from here on may leave `<n>.tmp`, which recovery removes, but
+    // never `rechecked.tmp/` beside a moved `active`.
+    if (source.remove_rechecked) {
+        if (const Status removed = remove_rechecked(context, store, lock);
+            !removed.ok()) {
+            return fail(request, out, err, removed);
+        }
     }
     confcommit::PreparedCommit commit;
     commit.version = version;
