@@ -22,6 +22,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -34,6 +35,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace scada::confctl {
@@ -342,6 +344,34 @@ protected:
                     ApplyState::INCOMPLETE, ops);
     }
 
+    // The history as rotation leaves it once only the result of `version`
+    // is left: `history.1` gone, `history` that one entry.
+    void keep_only_result_of(confstore::VersionNumber version) {
+        const Result<confstore::Store> store =
+            confstore::Store::open(this->store());
+        ASSERT_TRUE(store.ok());
+        const Result<std::vector<HistoryEntry>> entries =
+            confcommit::read_history_entries(store.value());
+        ASSERT_TRUE(entries.ok());
+        std::optional<ResultEntry> kept;
+        for (const HistoryEntry& entry : entries.value()) {
+            if (const auto* found = std::get_if<ResultEntry>(&entry);
+                found != nullptr && found->version == version) {
+                kept = *found;
+            }
+        }
+        ASSERT_TRUE(kept.has_value());
+        fs::remove(this->store() / "history.1");
+        fs::remove(this->store() / "history");
+        const Result<confstore::StoreLock> lock = confstore::StoreLock::acquire(
+            store.value(), "test", std::chrono::milliseconds(0));
+        ASSERT_TRUE(lock.ok());
+        ASSERT_TRUE(confcommit::append_history(store.value(), lock.value(),
+                                               kept.value_or(ResultEntry{}),
+                                               context().owner)
+                        .ok());
+    }
+
     // The bytes of the history file `name`.
     [[nodiscard]] std::string history_file(const char* name) const {
         const std::ifstream file(store() / name, std::ios::binary);
@@ -469,7 +499,8 @@ TEST_F(HistoryCommand, EachRefusalWritesNothing) {
     auto before = snapshot();
     EXPECT_EQ(run(ConfigCommand::ROLLBACK), EXIT_REFUSED);
     EXPECT_NE(err().find("no version was active before version 1 in the "
-                         "history: name the version to restore"),
+                         "history, and it has no parent: name the version to "
+                         "restore"),
               std::string::npos)
         << err();
     EXPECT_EQ(snapshot(), before);
@@ -573,6 +604,65 @@ TEST_F(HistoryCommand, AVersionThatCannotBeOpenedIsAFailure) {
     EXPECT_EQ(err().find("not in the store"), std::string::npos) << err();
     EXPECT_NE(err().find("scadactl: "), std::string::npos) << err();
     EXPECT_EQ(snapshot(), before);
+}
+
+// The C++ review of PR 279: once rotation has dropped every entry that made
+// version 3 active (only its result is left), the default target is its
+// parent as its commit recorded it, and the command says so. The rollback
+// then goes on to the copy and the validation child, which this fixture
+// does not have.
+TEST_F(HistoryCommand, ARotatedOutChangeRestoresTheParent) {
+    commit_tree(hash_of('a'), "unit: { id: one }\n");
+    commit_tree(hash_of('b'), "unit: { id: two }\n");
+    commit_tree(hash_of('c'), "unit: { id: three }\n");
+    keep_only_result_of(3);
+    EXPECT_EQ(run(ConfigCommand::ROLLBACK), EXIT_FAILED) << err();
+    EXPECT_NE(err().find("scadactl: the history no longer shows how version "
+                         "3 became active: restoring its parent, version 2\n"),
+              std::string::npos)
+        << err();
+    EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
+}
+
+// The first version has no parent: with its entries rotated out too, the
+// rollback is refused and a version asked for.
+TEST_F(HistoryCommand, AVersionWithNoParentAndNoChangeIsRefused) {
+    commit_tree(hash_of('a'), "unit: { id: one }\n");
+    keep_only_result_of(1);
+    const auto before = snapshot();
+    EXPECT_EQ(run(ConfigCommand::ROLLBACK), EXIT_REFUSED);
+    EXPECT_NE(err().find("no version was active before version 1 in the "
+                         "history, and it has no parent: name the version to "
+                         "restore"),
+              std::string::npos)
+        << err();
+    EXPECT_EQ(snapshot(), before);
+}
+
+// The C++ review of PR 279: a copy into `rechecked.tmp/` that fails part
+// way leaves nothing behind; one stage 1 refuses writes nothing.
+TEST_F(HistoryCommand, AFailedCopyLeavesNoRecheckedTree) {
+    commit_tree(hash_of('a'), "unit: { id: one }\n");
+    commit_tree(hash_of('b'), "unit: { id: two }\n");
+    confcommit::test_support::CrashingOps ops;
+    ops.fail_once("create system.yaml");
+    context().ops = &ops;
+    EXPECT_EQ(run(ConfigCommand::ROLLBACK, 1), EXIT_FAILED) << err();
+    EXPECT_TRUE(
+        std::ranges::find(ops.calls(), "make_directory rechecked.tmp") !=
+        ops.calls().end());
+    EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
+    context().ops = &confcommit::system_file_ops();
+    // A link in the stored tree: stage 1 refuses the copy.
+    const fs::path tree = store() / "versions" / "1" / "tree";
+    fs::permissions(tree, fs::perms::owner_write, fs::perm_options::add);
+    fs::create_symlink("system.yaml", tree / "link.yaml");
+    EXPECT_EQ(run(ConfigCommand::ROLLBACK, 1), EXIT_FAILED) << err();
+    EXPECT_NE(err().find("is refused by the rules of stage 1: nothing was "
+                         "committed"),
+              std::string::npos)
+        << err();
+    EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
 }
 
 TEST_F(HistoryCommand, NotRootIsRefusedFirst) {

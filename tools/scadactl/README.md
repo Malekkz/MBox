@@ -117,7 +117,9 @@ version and, if `scada-tagd` refused it at boot, when and why (or
 `--confirm`), the comment as for `commit`, and its apply observed. Without `<version>` it
 restores the version that was active before the current one, as the
 history's last change of `active` gives it; after a switch back at boot,
-that is the version that ran before it. It refuses with exit 2, writing
+that is the version that ran before it. Once rotation has dropped that
+change, it restores the active version's parent as its commit recorded
+it, and says so. It refuses with exit 2, writing
 nothing, a version no longer in the store, the active version, and a
 version with the active configuration, the same `config_id` (decision
 D-225). `staging/` is not touched.

@@ -31,23 +31,58 @@ namespace scada::confctl::detail {
 
 namespace {
 
+// Whether a `started` entry, or a switch back, of the history made
+// `version` active: if so, the history still holds the change of `active`.
+bool history_shows_change_to(
+    const std::vector<confstore::HistoryEntry>& history,
+    confstore::VersionNumber version) {
+    for (const confstore::HistoryEntry& entry : history) {
+        if (const auto* begun = std::get_if<confstore::StartedEntry>(&entry);
+            begun != nullptr && begun->version == version) {
+            return true;
+        }
+        if (const auto* back = std::get_if<confstore::SwitchBackEntry>(&entry);
+            back != nullptr && back->target == version) {
+            return true;
+        }
+        if (const auto* result = std::get_if<confstore::ResultEntry>(&entry);
+            result != nullptr && result->switched_back_to == version) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // The version to restore: the request's, or the one active before the
-// current one. A message, and nothing, when there is none.
+// current one. Once rotation has dropped the history's change of `active`,
+// the active version's parent as its commit recorded it (`meta.json`, the
+// same as its `started` entry's), and `note` says so (the C++ review of
+// PR 279). A message, and nothing, when there is neither.
 std::optional<confstore::VersionNumber> restored_version(
     const ConfigRequest& request,
     const std::vector<confstore::HistoryEntry>& history,
-    confstore::VersionNumber active, std::string& refusal) {
+    const confstore::Version& active, std::string& refusal, std::string& note) {
     if (request.version.has_value()) {
         return request.version;
     }
-    const std::optional<confstore::VersionNumber> before =
-        active_before(history, active);
-    if (!before.has_value()) {
-        refusal = "no version was active before version " +
-                  std::to_string(active) +
-                  " in the history: name the version to restore";
+    if (const std::optional<confstore::VersionNumber> before =
+            active_before(history, active.number);
+        before.has_value()) {
+        return before;
     }
-    return before;
+    if (active.meta.parent.has_value() &&
+        !history_shows_change_to(history, active.number)) {
+        note = "the history no longer shows how version " +
+               std::to_string(active.number) +
+               " became active: restoring its parent, version " +
+               std::to_string(*active.meta.parent);
+        return active.meta.parent;
+    }
+    refusal = "no version was active before version " +
+              std::to_string(active.number) +
+              " in the history, and it has no parent: name the version to "
+              "restore";
+    return std::nullopt;
 }
 
 // The newest `switch_back` entry that refused `restored`, said in words,
@@ -158,10 +193,14 @@ int run_rollback(const ConfigRequest& request, const Context& context,
         return fail(request, out, err, history.status());
     }
     std::string refusal;
+    std::string note;
     const std::optional<confstore::VersionNumber> restored = restored_version(
-        request, history.value(), active.value().number, refusal);
+        request, history.value(), active.value(), refusal, note);
     if (!restored.has_value()) {
         return fail(request, out, err, refusal, EXIT_REFUSED);
+    }
+    if (!note.empty()) {
+        err << "scadactl: " << note << "\n";
     }
     Status failure;
     if (const std::optional<std::string> refused =

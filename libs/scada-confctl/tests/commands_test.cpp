@@ -496,10 +496,14 @@ TEST(LockTimes, TheHelpTextSaysThem) {
           "restores the version that was active\n",
           ("after a\n                       switch back at boot, the "
            "version that ran\n                       before it."),
-          ("version no longer in the store, the\n                       active "
-           "version, and one that holds the\n                       active "
-           "configuration (the same\n                       config_id)."),
-          "refused it at boot, when and why.",
+          ("a version no longer in the\n                       store, the "
+           "active version, and one that\n                       holds the "
+           "active configuration (the same\n                       config_id)."),
+          "if scada-tagd refused it at boot, when\n                       and why.",
+          ("Once the history has rotated\n                       that change "
+           "out, it restores the active\n                       version's parent "
+           "as its commit recorded\n                       it, and says which it "
+           "used."),
           "--json needs --confirm and --comment.\n  config history",
           "config history [--limit <n>]",
           "It writes nothing.",
