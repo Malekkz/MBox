@@ -5694,3 +5694,43 @@ Consequences:
 - Process tests: the live reload's test asserts `TRIGGER="watch"` (caught without the watch: the reload then starts from the poll, `TRIGGER="poll"`). `LiveReload.AChannelDisabledByAReloadGoesThroughTheDetach`: the new `config_id`, state 1, no RETIRING, the channel sends nothing more and its point reads BAD NOT_INIT; enabled again by a third version, it reads. `LiveReloadCommands.AChannelDisabledAbortsWhatAGenerationChangeAborts`: the write in flight completes once, the order not started and the queued request are answered ABORTED NOT_STARTED, nothing after. `LiveReloadCommands.AChannelDisabledAndEnabledEndsItsSelection`: the selection made before is NOT_SELECTED, nothing written. `LiveReload.AChannelDisabledByAReloadIsRefusedForNow` is gone with the refusal. `LiveReloadCommands.AVersionActivatedDuringTheDetachFollowsTheKeptOne`: the kept configuration applies with `FALLBACK=1`, then the look after it reloads to the version activated during the detach (caught by checking `active` at the attach again). `LiveReloadCommands.AGenerationChangedDuringTheDetachDropsTheKeptOne`: driver-load-dropped, then the usual load. `LiveReload.RefusedTheWatchBringsTheNextLookForward`: refused, a new version is looked at from the watch (driver-store-look before driver-running), not at the next 5 s poll. `LiveReload.ALostWatchIsSetUpAgainAtTheNextLook`: the store moved away and back, driver-watch-unavailable then driver-watch-restored, and the next reload is `TRIGGER="watch"` (caught without the retry at the 5 s look).
 - 10b-3b-2 adds the memory fallback through the same path, after a check in the check-mode child, and the performance test (D-223).
 
+## D-224: A switch back at boot skips versions refused at boot (configuration schemas 0.17)
+
+Date: 2026-12-04
+Phase / issue: 2, #102 (P2-05, slice 102e-4)
+Status: proposed. **Review by a person** (restart behaviour). The rule was approved by the product owner on 2026-12-03 (#102, answer (a)).
+
+Context: under 0.16 the target of a switch back at boot was the newest `applied` or `late` version other than the one refused. Take two such versions, 6 and 5. If both were refused at alternate boots, the unit would switch from 6 to 5 at one boot and from 5 back to 6 at the next, for ever (the C++ review of PR 270). The owner chose (a): a version refused at boot is never a target again.
+
+Decision:
+- **The target** is the newest version, other than the one refused now, whose result was `applied` or `late` and that no `switch_back` entry names as refused (13.5). `switch_back_target(history, other_than)` in libscada-confcommit computes it. `last_good_version` and retention both use it.
+- **No re-eligibility rule.** No later result can make a refused version a target again: a version has one result entry, written at its first apply (13.2), a switch back records no result for its target, and a rollback is a new version. The same tree committed again is a new version, and is a target once applied.
+- **Retention** keeps the target a switch back at boot of the active version would go to (the rule above with `other_than` = the active version), instead of 0.16's newest `applied` or `late` version. That target may be older, and a refused version is not kept as a target. The target of an unfinished switch back is kept as before (`revert_to`).
+- **History rotation is accepted.** A version's result entry is always older than any `switch_back` entry naming it, because recovery records the result before a switch back at boot can run (`APPLY_IN_PROGRESS` otherwise). Rotation drops the oldest entries first. A version whose `switch_back` entry has rotated out has therefore lost its result too, and is no target. No record outside the history is needed.
+- **Unchanged:**
+  - `ResultEntry::last_good`, which `record_result` writes, stays a history fact (the newest `applied` or `late` result before it, D-196);
+  - the finishers, which use the `revert_to` that `reverting_at_boot` recorded;
+  - exit 3 when there is no target, or it no longer opens.
+
+Tests:
+- `SkipRefused.AVersionRefusedAtBootIsNeverATargetAgain`: 4 refused goes to 3, then 3 refused goes to 1, not to 4.
+- `SkipRefused.WithTheOlderTargetGoneThereIsNoTarget`.
+- `SkipRefused.RetentionKeepsTheTargetNotTheNewestApplied`.
+- `SkipRefused.TheSameTreeCommittedAgainIsANewTarget`.
+- `SkipRefused.RotationNeverMakesARefusedVersionATarget`.
+- End to end: `BootObserve.ACascadeNeverGoesBackToARefusedVersion` (3 to 2, then 2 to 1, not 3) and `ACascadeWithOnlyRefusedVersionsLeftIsExitThree`.
+- Two tests change their expectation, since retention keeps one more version under 0.17:
+  - `CommitTest.RetentionKeepsWhatItCannotRead`, which now has four versions;
+  - `PowerCut.ACutRetentionIsFinishedByTheNextOne`, which now keeps version 2 as the target of the active version 3.
+- A mutant that ignores the `switch_back` entries fails six of these tests.
+
+Consequences: no record or file format changes. The migration note of 0.17 says three things:
+- retention may keep a different version from 0.16's;
+- after a software rollback to a 0.16 build, a switch back at boot can exit 3 where 0.16 would have switched back, since 0.17's retention may have removed the refused version 0.16 aims for;
+- an operator who has fixed the fault behind a refusal restores that tree by a rollback, which makes a new version and so a new target.
+
+Revision (the committee's review of PR 275, the lead, 2026-12-04):
+- 13.5 says that "no target only when nothing was ever applied" holds at the first switch back after a commit. In a cascade, retention has not run since the commit, so an older target may be gone, which is also exit 3.
+- 13.2 says retention keeps the target of the version active at the time of the commit.
+- The two exit-3 journal messages, and the README's `MESSAGE_ID` row, now cover a unit whose applied versions were all refused ("no version that was applied and not refused at boot remains").
+- `PowerCut.ACutRetentionIsFinishedByTheNextOne` has four applied versions, so retention removes two and the sweep cuts between two removals again.

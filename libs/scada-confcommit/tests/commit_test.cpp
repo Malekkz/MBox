@@ -249,19 +249,19 @@ TEST_F(CommitTest, RetentionKeepsTheNewestTheActiveAndTheCurrent) {
     EXPECT_EQ(version_names(), (std::vector<std::string>{"1", "3", "4", "5"}));
 }
 
+// Version 1 cannot be read and is kept; version 4 is active and version 3
+// the target a switch back of it would go to (0.17); version 2 goes.
 TEST_F(CommitTest, RetentionKeepsWhatItCannotRead) {
-    commit_ok(sample_request());
-    mark_applied(1);
-    commit_ok(sample_request());
-    mark_applied(2);
-    commit_ok(sample_request());
-    mark_applied(3);
+    for (VersionNumber version = 1; version <= 4; ++version) {
+        commit_ok(sample_request());
+        mark_applied(version);
+    }
     std::ofstream(versions() / "1" / "meta.json", std::ios::trunc) << "{}";
     const Result<std::vector<VersionNumber>> removed =
         apply_retention(store(), lock(), 1, std::string(HASH_B));
     ASSERT_TRUE(removed.ok());
     EXPECT_EQ(removed.value(), std::vector<VersionNumber>{2});
-    EXPECT_EQ(version_names(), (std::vector<std::string>{"1", "3"}));
+    EXPECT_EQ(version_names(), (std::vector<std::string>{"1", "3", "4"}));
 }
 
 TEST_F(CommitTest, TheTreeReadsBackForARollback) {

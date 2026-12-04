@@ -354,6 +354,33 @@ std::optional<VersionNumber> last_good(
     return good;
 }
 
+// The newest version a switch back at boot may go to (13.5, 0.17): its
+// result was `applied` or `late`, no `switch_back` entry names it as
+// refused, and it is not `other_than`. A version has one result entry, and
+// a rollback is a new version, so no later result can make a version
+// refused at boot a target again; none if there is none.
+std::optional<VersionNumber> switch_back_target(
+    const std::vector<HistoryEntry>& history,
+    std::optional<VersionNumber> other_than) {
+    std::set<VersionNumber> refused;
+    for (const HistoryEntry& entry : history) {
+        if (const auto* back = std::get_if<SwitchBackEntry>(&entry)) {
+            refused.insert(back->refused);
+        }
+    }
+    std::optional<VersionNumber> target;
+    for (const HistoryEntry& entry : history) {
+        const auto* result = std::get_if<ResultEntry>(&entry);
+        if (result != nullptr && result->version != other_than &&
+            !refused.contains(result->version) &&
+            (result->result == ApplyState::APPLIED ||
+             result->result == ApplyState::LATE)) {
+            target = std::max(target.value_or(0), result->version);
+        }
+    }
+    return target;
+}
+
 bool has_entry(const std::vector<HistoryEntry>& history, VersionNumber version,
                bool result) {
     return std::ranges::any_of(history, [&](const HistoryEntry& entry) {
@@ -992,7 +1019,7 @@ Status read_tree_level(int dir, const std::string& prefix, std::size_t depth,
 }
 
 // What retention never removes, whatever `keep` is: the active version,
-// the last good one (13.2, 0.16: the target of a switch back at boot) and,
+// the target a switch back at boot of it would go to (13.2, 0.17) and,
 // while an apply is unfinished, its version, the one before it and the one
 // a switch back goes to (13.5). Read before anything
 // is removed: a record that cannot be read stops retention.
@@ -1008,8 +1035,10 @@ Result<std::set<VersionNumber>> versions_always_kept(
         return history.status();
     }
     std::set<VersionNumber> kept;
+    // The target a switch back at boot of the active version would go to
+    // (13.2, 0.17).
     for (const std::optional<VersionNumber> number :
-         {active, last_good(history.value())}) {
+         {active, switch_back_target(history.value(), active)}) {
         if (number.has_value()) {
             kept.insert(number.value());
         }
@@ -2257,16 +2286,7 @@ Result<std::optional<VersionNumber>> last_good_version(
         if (!history.ok()) {
             return history.status();
         }
-        std::optional<VersionNumber> good;
-        for (const HistoryEntry& entry : history.value()) {
-            const auto* result = std::get_if<ResultEntry>(&entry);
-            if (result != nullptr && result->version != other_than &&
-                (result->result == ApplyState::APPLIED ||
-                 result->result == ApplyState::LATE)) {
-                good = std::max(good.value_or(0), result->version);
-            }
-        }
-        return good;
+        return switch_back_target(history.value(), other_than);
     } catch (const std::bad_alloc&) {
         return NO_MEMORY;
     }

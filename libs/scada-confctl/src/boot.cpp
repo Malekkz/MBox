@@ -285,8 +285,9 @@ int switch_back_step(const Context& context, const confstore::Store& store,
     if (!good.has_value()) {
         return no_target(log, refused,
                          "scada-tagd refused the tag set of the active version "
-                         "and no version was ever applied: no switch back; the "
-                         "unit has no data plane until a commit fixes it");
+                         "and no version that was applied and not refused at "
+                         "boot remains: no switch back; the unit has no data "
+                         "plane until a commit fixes it");
     }
     const confstore::VersionNumber back_to = good.value_or(refused);
     const confcommit::BootSwitchRequest request{
@@ -311,9 +312,9 @@ int switch_back_step(const Context& context, const confstore::Store& store,
                          "scada-tagd refused the tag set of the active version "
                          "and version " +
                              std::to_string(back_to) +
-                             ", the last one applied, no longer opens: no "
-                             "switch back; the unit has no data plane until a "
-                             "commit fixes it");
+                             ", the newest applied and not refused at boot, no "
+                             "longer opens: no switch back; the unit has no "
+                             "data plane until a commit fixes it");
     }
     if (outcome.value().withheld) {
         note(log, LogLevel::INFO,
