@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.16 |
+| Contract version | 0.17 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -2872,9 +2872,23 @@ scada-drv-<protocol> --check      (and scada-io --check): the expanded file on d
   `scada-conf` keeps the newest `conf.keep_versions` versions (section 3,
   default 50) and always the active one, the newest one whose
   `config_hash` is that of the `current` generation (13.5 needs it), and
-  the newest one whose result was `applied` or `late` (the target of a
-  switch back at boot, 13.5; ruled by the product owner, 2026-12-03); it
-  removes the others after a commit, oldest first. A version is removed in
+  the target a switch back at boot from the active version would choose:
+  the newest version other than the active one whose result was `applied`
+  or `late` and that no `switch_back` entry names as refused (13.5; ruled
+  by the product owner, 2026-12-03, and 0.17). It may be older than the
+  newest `applied` or `late` version, and a version refused at boot is not
+  kept as a target. While a switch back is unfinished (`reverting` or
+  `reverting_at_boot`), it also keeps that switch back's target, the
+  version `apply.json` names in `revert_to`, with the unfinished apply's
+  own version and the one before it. It removes the others after a commit,
+  oldest first.
+  **History rotation** never makes a version refused at boot a target
+  again: its result entry is always older than any `switch_back` entry
+  naming it (recovery records the result before a switch back at boot can
+  run, 13.5), and rotation drops the oldest entries first, so the result
+  leaves the history no later than the `switch_back` entry. A version whose
+  `switch_back` entry has rotated out has no `applied` or `late` result
+  left either. No record outside the history is needed. A version is removed in
   two steps, so that a power cut never leaves half a version under its own
   name: `versions/<k>` is renamed to `versions/<k>.del`, `versions/` is
   `fsync`ed, then `<k>.del` is removed. A version that a refused apply left
@@ -3315,9 +3329,14 @@ the `/etc/scada/tag-set.json` of D-26.
   switches `active` back:
   - **The target** is the newest version other than the refused one whose
     result was `applied` or `late` (the last known good, which the history
-    records). It must still exist under `versions/`.
-    Retention always keeps that version (13.2), so there is no target only
-    when no version was ever `applied` or `late`. Then `active` stays,
+    records) and that no `switch_back` entry names as refused: **a version
+    refused at boot is never a target again** (ruled by the product owner,
+    2026-12-03, 0.17). No later result can make it one: a version has one
+    result entry, written at its first apply (13.2), a switch back records
+    no result for its target, and a rollback is a new version. The target
+    must still exist under `versions/`. Retention always keeps the target
+    of the active version (13.2), so there is no target only when no
+    version that may be one was ever `applied` or `late`. Then `active` stays,
     nothing is written, an ERROR with its `MESSAGE_ID` names the refused
     version, and `--observe` exits 3 (not restarted). There is no stand-in
     target (ruled by the product owner, 2026-12-03): until `scada-tagd`
@@ -3368,11 +3387,14 @@ the `/etc/scada/tag-set.json` of D-26.
     `--recover` exits 1, and a command fails, each logged.
   - **A cascade.** If the target is refused too, it waits for the next
     boot, whose `--observe` switches back again by the same rule: to the
-    newest `applied` or `late` version other than the version refused then.
-    One switch back happens per boot, so a chain of refused versions is
-    undone one boot at a time; retention keeps only the newest `applied` or
-    `late` version for certain (13.2), so an older one may be gone, and then
-    there is no target.
+    newest `applied` or `late` version that no `switch_back` entry names as
+    refused, the version refused then included. A cascade therefore never
+    goes back to a version refused before, and cannot alternate between two
+    versions: each boot of refusals takes it to an older version, until
+    none is left. One switch back happens per boot, so a chain of refused
+    versions is undone one boot at a time; retention keeps only the target
+    of the active version for certain (13.2), so an older one may be gone,
+    and then there is no target.
   - `scada-tagd` then builds from the target, and every service sees a
     change of `active` (13.5). The refused version stays on disk.
 - **Removed outputs.** An output whose channel, device or own entry the
@@ -3897,6 +3919,7 @@ the reference finds it.
 | 0.16 | 2026-12-03 | The boot oneshots of #102's slice 102e: the switch back at boot of a version `scada-tagd` refused, whatever `apply.json` holds (ruled by the product owner, 2026-12-02), with the states `reverting_at_boot` and `switched_back`, the history entry `switch_back` carrying the `boot_id` (once per boot), its order of writes, who finishes it and a power-cut row for each write (13.5, 13.2, 13.4, 13.6); a `format_version` per record kind, 2 only for a record that uses the new states or entry (13.2); the uid and format automatic commits moved from `--recover` to `--observe`, with an explicit flag past "nothing to commit", the uid check as a lookup of every process's uid with 12.2's checks instead of a rebuild, and a refused automatic commit leaving `active` (13, 13.2, 13.3); the first-start tree in `/usr/share/scada/initial-tree/` (13.5); the exit statuses of both oneshots, statuses 2 to 5 of `--observe` not restarted, each logged with a `MESSAGE_ID` (13, 13.1); the units' hardening and their one-namespace note (13, D-203). The lead's ruling and the committee's review of PR 269 (2026-12-03): `rechecked.tmp/`, a copy of the active tree that an automatic commit validates, with the modes of `staging.tmp/`, made and removed under the store lock (13.2, 13.1, a power-cut row); the first non-zero status of `--observe` ends it, so 3 and 5 skip the automatic commits (13); the finisher of a switch back at boot writes the `boot_id` `reverting_at_boot` records and does not look for a generation again, and its own failed append moves nothing (13.5); power-cut rows for a cut before `reverting_at_boot` reaches the disk and during the write-back of status 5; a cascade waits for the next boot; a NOTICE with its own `MESSAGE_ID` for each automatic commit; `--observe`'s start timeout covers an automatic commit, with `RestartSec=5s`, and `--recover` is not restarted; `CAP_DAC_READ_SEARCH` dropped as covered by `CAP_DAC_OVERRIDE`. Ruled by the lead on #102, 2026-12-03. The product owner's answers of 2026-12-03: a failed history append at the switch back at boot moves nothing (`--observe` exits 5); retention always keeps the newest `applied` or `late` version (13.2); no stand-in target before `scada-tagd` reports, so 102e and 102g reach a unit together. **Migration:** no tree changes: no key, default, code or `config_hash` changes. Store: `apply.json` may hold two new states and `history` a new entry kind, each written in record version 2; every other record stays version 1, so a store without a switch back at boot reads as before. **Once a `switch_back` line is written, a build from before 0.16 refuses the whole history file**: after a software rollback it can neither commit nor recover until that line has rotated out of `history.1`, more than 4 MiB of entries later (an `apply.json` in a version-2 state locks it out the same way until the next result is written). `rechecked.tmp/` is a new transient entry of the store's root; nothing on disk moves. Retention keeps one version more than before when the newest `applied` or `late` version is older than the newest `conf.keep_versions`. No unit has a store yet before #102 ships, so nothing on disk moves. Expanded file: unchanged. Units: the oneshots' units are new (102e). |
 | 0.16 (erratum) | 2026-12-03 | 13.5 R2 said a reload "applies what it can live", which read as a partial apply; it now says all or nothing, as driver interface contract 12 rules ("A refusal leaves the running configuration in force"), and names DI 12's table for what changes without a restart. From the review of #104's reload. No behaviour changes. **Migration:** none. |
 | 0.16 (erratum) | 2026-12-03 | The switch back at boot (13.5): its checks (no generation of the refused version, with the tag library's own reader; the target exists under `versions/`) run under the store lock before step 1, and a failed check writes nothing (a missing target is no target, exit 3); once step 1 is written, steps 2 to 4 complete, as a finisher's do, unless the history append fails. Step 3 no longer checks again. This resolves 13.5's order against its own finisher rule. At most one switch back per boot, whichever version (13.5), and 13.2's sentence reads "at most once per boot". From the review of PR 270, ruled by the lead. No change to any record or file. **Migration:** none. |
+| 0.17 | 2026-12-04 | A switch back at boot skips every version refused at boot before: the target is the newest `applied` or `late` version that no `switch_back` entry names as refused, so a cascade cannot alternate between two versions (13.5). No later result can make a refused version a target again, since a version has one result entry and a rollback is a new version. Retention keeps the target a switch back of the active version would go to, which may be older than the newest `applied` or `late` version (13.2). History rotation never makes a refused version a target again, since its result is older than the `switch_back` naming it and rotation drops the oldest entries first (13.2). Approved by the product owner on 2026-12-03 (#102). **Migration:** no tree, record or file format changes. Retention may keep a different version from 0.16's: the target of the active version instead of the newest `applied` or `late` one. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with

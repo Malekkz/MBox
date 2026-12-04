@@ -5656,3 +5656,35 @@ Consequences:
 - Measured on this change's own run (PR 273 at 20444ce): `build and test` x86-64 20 min 26 s, ARM64 14 min 45 s; `release build and test` x86-64 15 min 22 s, ARM64 15 min 56 s. Each job builds its preset on its own runner, so the pipeline uses about 2 to 3 more runner minutes per architecture for the second checkout and setup.
 - The ARM64 code-shape checks of the model (D-37) run in `release build and test (ARM64)`.
 - The protection rule of `main` must name the two new checks, `release build and test (x86-64)` and `release build and test (ARM64)`, as required (README, "Pipeline").
+
+## D-224: A switch back at boot skips versions refused at boot (configuration schemas 0.17)
+
+Date: 2026-12-04
+Phase / issue: 2, #102 (P2-05, slice 102e-4)
+Status: proposed. **Review by a person** (restart behaviour). The rule was approved by the product owner on 2026-12-03 (#102, answer (a)).
+
+Context: under 0.16 the target of a switch back at boot was the newest `applied` or `late` version other than the one refused. Take two such versions, 6 and 5. If both were refused at alternate boots, the unit would switch from 6 to 5 at one boot and from 5 back to 6 at the next, for ever (the C++ review of PR 270). The owner chose (a): a version refused at boot is never a target again.
+
+Decision:
+- **The target** is the newest version, other than the one refused now, whose result was `applied` or `late` and that no `switch_back` entry names as refused (13.5). `switch_back_target(history, other_than)` in libscada-confcommit computes it. `last_good_version` and retention both use it.
+- **No re-eligibility rule.** No later result can make a refused version a target again: a version has one result entry, written at its first apply (13.2), a switch back records no result for its target, and a rollback is a new version. The same tree committed again is a new version, and is a target once applied.
+- **Retention** keeps the target a switch back at boot of the active version would go to (the rule above with `other_than` = the active version), instead of 0.16's newest `applied` or `late` version. That target may be older, and a refused version is not kept as a target. The target of an unfinished switch back is kept as before (`revert_to`).
+- **History rotation is accepted.** A version's result entry is always older than any `switch_back` entry naming it, because recovery records the result before a switch back at boot can run (`APPLY_IN_PROGRESS` otherwise). Rotation drops the oldest entries first. A version whose `switch_back` entry has rotated out has therefore lost its result too, and is no target. No record outside the history is needed.
+- **Unchanged:**
+  - `ResultEntry::last_good`, which `record_result` writes, stays a history fact (the newest `applied` or `late` result before it, D-196);
+  - the finishers, which use the `revert_to` that `reverting_at_boot` recorded;
+  - exit 3 when there is no target, or it no longer opens.
+
+Tests:
+- `SkipRefused.AVersionRefusedAtBootIsNeverATargetAgain`: 4 refused goes to 3, then 3 refused goes to 1, not to 4.
+- `SkipRefused.WithTheOlderTargetGoneThereIsNoTarget`.
+- `SkipRefused.RetentionKeepsTheTargetNotTheNewestApplied`.
+- `SkipRefused.TheSameTreeCommittedAgainIsANewTarget`.
+- `SkipRefused.RotationNeverMakesARefusedVersionATarget`.
+- End to end: `BootObserve.ACascadeNeverGoesBackToARefusedVersion` (3 to 2, then 2 to 1, not 3) and `ACascadeWithOnlyRefusedVersionsLeftIsExitThree`.
+- Two tests change their expectation, since retention keeps one more version under 0.17:
+  - `CommitTest.RetentionKeepsWhatItCannotRead`, which now has four versions;
+  - `PowerCut.ACutRetentionIsFinishedByTheNextOne`, which now keeps version 2 as the target of the active version 3.
+- A mutant that ignores the `switch_back` entries fails six of these tests.
+
+Consequences: retention may keep a different version from 0.16's (migration note of 0.17). No record or file format changes.

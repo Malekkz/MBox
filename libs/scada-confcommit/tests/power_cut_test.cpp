@@ -191,7 +191,8 @@ std::size_t stop_retention(const fs::path& root,
 }
 
 // Retention stopped after `steps` calls, then a recovery and a whole
-// retention: the newest version alone, nothing left over.
+// retention: the newest version and the target a switch back at boot of it
+// would go to (0.17), nothing left over.
 void expect_retention_finished(std::size_t steps) {
     SCOPED_TRACE("retention stopped after " + std::to_string(steps) + " steps");
     std::optional<test::TempDirectory> temp =
@@ -205,7 +206,8 @@ void expect_retention_finished(std::size_t steps) {
     ASSERT_TRUE(next.ok());
     ASSERT_TRUE(recover(next.store(), next.lock(), NOW_MS, owner()).ok());
     ASSERT_TRUE(apply_retention(next.store(), next.lock(), 1, "").ok());
-    EXPECT_EQ(names_in(root / "versions"), std::vector<std::string>{"3"});
+    EXPECT_EQ(names_in(root / "versions"),
+              (std::vector<std::string>{"2", "3"}));
 }
 
 TEST(PowerCut, ACutRetentionIsFinishedByTheNextOne) {

@@ -344,10 +344,11 @@ struct BootSwitchOutcome {
 [[nodiscard]] Result<bool> switched_back_in_boot(const confstore::Store& store,
                                                  std::string_view boot_id);
 
-// The newest version other than `other_than` whose result was `applied` or
-// `late`, from the history: the target of a switch back at boot of
-// `other_than` (13.5, 0.16: a cascade goes one version further each boot);
-// none if there is none.
+// The target of a switch back at boot of `other_than` (13.5, 0.17): the
+// newest version other than `other_than` whose result was `applied` or
+// `late` and that no `switch_back` entry names as refused, from the
+// history. A version refused at boot is never a target again, so a cascade
+// never alternates between two versions. None if there is none.
 [[nodiscard]] Result<std::optional<VersionNumber>> last_good_version(
     const confstore::Store& store, VersionNumber other_than);
 
@@ -359,8 +360,9 @@ struct BootSwitchOutcome {
                                     FileOps& ops = system_file_ops());
 
 // Retention (13.2): keeps the newest `keep` versions, the active one, the
-// newest whose `config_hash` is `current_config_hash`, the last version
-// known to be good (always, 0.16), and, while an apply is unfinished, its
+// newest whose `config_hash` is `current_config_hash`, the target a switch
+// back at boot of the active version would go to (always, 0.17:
+// `last_good_version`), and, while an apply is unfinished, its
 // version, the one before it and the one it switches back to; removes the
 // others, oldest first. Returns the numbers
 // removed. A version that cannot be read is kept and not counted toward
