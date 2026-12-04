@@ -73,8 +73,10 @@ the version store (D-207, amending D-142):
   now) is retried with the back-off, `config_state` 2 meanwhile; EACCES is
   a damaged version ("permissions"), and a missing file is tried once more
   before it is (D-213).
-- Running, `active` is read every 5 s: a version of another hash sets
-  `config_state` 3.
+- Running, `active` is looked at when the store's directory reports a
+  rename of it (an inotify watch, D-222) and every 5 s besides: a version
+  of another hash sets `config_state` 3. Without the watch
+  (driver-watch-unavailable, WARNING) the 5 s look alone serves.
 - When the generation retires, the driver changes generation (DI 9.2,
   D-213): what is queued is answered ABORTED by the library, what was
   taken and not started ABORTED NOT_STARTED, a write in flight completes
@@ -124,10 +126,18 @@ thread, hands each worker its new engine at a boundary, then releases the
 command thread. `config_state` is 0 while it loads, 1 once applied, and 2
 when refused (driver-reload-refused; the running configuration stays). A
 thread that does not acknowledge in time is a stall (driver-reload-stalled,
-exit 4); the restart loads the new configuration. A channel enabled or
-disabled is refused for now.
+exit 4); the restart loads the new configuration. driver-reload-loading
+names what started it (`TRIGGER`: watch, poll or after-reload).
 
-Not yet here: inotify and the memory fallback of a reload, connections kept
+A reload that enables or disables a channel goes through the detach and
+reattach of a generation change instead (D-222): the new configuration is
+loaded and checked first, then the drain, the stop and the detach, and
+the attach starts from it (driver-reload-fallback, then
+driver-reload-applied with `FALLBACK=1`). As at a generation change,
+selections end, what is queued or taken and not started is answered
+ABORTED NOT_STARTED, a write in flight completes, and connections reopen.
+
+Not yet here: the memory fallback of a reload, connections kept
 across a generation change, and the safe write past the change limit.
 `docs/decisions.md` D-130 to D-148 record the choices the contracts left
 open.
@@ -580,7 +590,7 @@ or a worker that did not stop within the budget, 1 when it cannot start or,
 started with `--config`, the generation retires (the reason on standard
 error; with `--store` it changes generation, D-213), 2 on a bad command
 line, 3 when a protocol call ran on the wrong thread. SIGHUP is ignored
-until reload; every other signal has its default.
+(no signal reloads, ruling O-13); every other signal has its default.
 
 - `scada-driver-compile-memory-perf-test` (`ctest --preset perf`, release
   flags only) loads and compiles the worst valid tree, the most coil
