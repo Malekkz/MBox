@@ -22,8 +22,10 @@
 // required"; 8a-3b).
 // A performance test, with release flags; not built under the sanitizers.
 
+#include "compile_fixture.h"
 #include "driver_fixture.h"
 #include "loopback.h"
+#include "reference_load.h"
 #include "scada/common/fd.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
@@ -70,6 +72,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <new>
 #include <optional>
@@ -1492,9 +1495,16 @@ std::optional<scada::test::ChildProcess> start_change_driver(
         "SCADA_DRV_TEST_COMMAND",
         {"--base-dir", change_base_dir(), "--retain-dir",
          scada::test::tagd::retain_dir_for(change_base_dir()), "--tagd-uid",
-         std::to_string(::geteuid()), "--store", change_store(), "--endpoint",
-         "c1", "tcp", "127.0.0.1", "1"});
+         std::to_string(::geteuid()), "--store", change_store()});
     command.insert(command.end(), drv.begin(), drv.end());
+    // An endpoint for each channel a test tree may have: `c1` of the
+    // generated trees, `c1` to `c10` of the reference load. A channel the
+    // tree does not have leaves its endpoint unused.
+    namespace ref = scada::test::driver_it::reference;
+    for (std::size_t channel = 0; channel < ref::CHANNELS; ++channel) {
+        command.insert(command.end(), {"--endpoint", ref::channel_name(channel),
+                                       "tcp", "127.0.0.1", "1"});
+    }
     command.insert(command.end(), extra.begin(), extra.end());
     return scada::test::ChildProcess::start(command);
 }
@@ -1749,6 +1759,70 @@ std::string scaled_file() {
     return file_of(root, "", "");
 }
 
+// The worst tree's shape with EIGHTHS eighths of its points and no
+// padding: the shortest names, the most nodes for each byte of the file
+// (the committee on PR 277: such trees measured 9.11 resident bytes per
+// byte against the padded tree's 7.5).
+template <std::size_t EIGHTHS>
+std::string unpadded_file() {
+    constexpr std::size_t PARTS = 8;
+    Root root = root_of(points_at_the_node_limit() * EIGHTHS / PARTS, 0);
+    return file_of(root, "", "");
+}
+
+// The unpadded shape at about `BYTES` bytes: as many points as fit them;
+// DISABLED: its channel disabled.
+template <std::uint64_t BYTES, bool DISABLED = false>
+std::string unpadded_sized() {
+    const std::size_t all = points_at_the_node_limit();
+    const std::size_t plain = root_of(all, 0).text().size();
+    const auto points = static_cast<std::size_t>(
+        static_cast<double>(all) * static_cast<double>(BYTES - ROOM) /
+        static_cast<double>(plain));
+    Root root = root_of(std::min(points, all), 0, 0, DISABLED);
+    return file_of(root, "", "");
+}
+
+// Each of two files of the worst shape whose sum is just under the bound.
+constexpr std::uint64_t UNDER_THE_BOUND =
+    (RELOAD_FALLBACK_BYTES / 2) - (std::uint64_t{64} << 10U);
+
+// The reference load (tests/integration/reference_load.h) of its first
+// CHANNELS channels, as the expanded file of `drv-modbus` that scada-conf
+// would write (D-223): a site's mix of kinds, names unpadded.
+template <std::size_t CHANNELS>
+std::string reference_file() {
+    namespace ref = scada::test::driver_it::reference;
+    std::optional<conf::ExpandedConfig> file =
+        test::expanded_of(ref::yaml("1s", CHANNELS));
+    if (!file.has_value()) {
+        std::cerr << "reference: the YAML is not expanded\n";
+        return {};
+    }
+    file->process = "drv-modbus";
+    file->config_id = std::string(HEX_ID_DIGITS, 'a');
+    file->config_hash = std::string(CONFIG_HASH);
+    for (conf::OutputAuthority& authority : file->authority) {
+        authority.at.file = "drivers/modbus/c1.yaml";
+        authority.at.line = 1;
+        authority.at.column = 1;
+    }
+    file->process_settings.generation_change_limit = "5s";
+    file->process_settings.control_attach_grace = "60s";
+    if (!conf::resolve_process_settings(file->process_settings,
+                                        file->process)) {
+        std::cerr << "reference: the process settings do not resolve\n";
+        return {};
+    }
+    Result<std::string> text = conf::write_expanded_config(*file);
+    if (!text.ok()) {
+        std::cerr << "reference: not written: " << text.status().message()
+                  << "\n";
+        return {};
+    }
+    return std::move(text).value();
+}
+
 // What one reload measured; `failure` says which step failed.
 struct ReloadFigures {
     std::string failure;
@@ -1866,42 +1940,106 @@ constexpr std::uint64_t NO_BOUND = std::uint64_t{1} << 40U;
 // The margin below the start's budget the bound keeps (D-223).
 constexpr std::int64_t BOUND_MARGIN_KIB = std::int64_t{64} << 10U;
 
-// The live reload's resident peak grows with the two files' size; a line
-// through a quarter and three quarters of the worst tree gives the size
-// at which it would reach the budget less the margin. The default bound
-// must be within it, and the live reloads measured below it must be within
-// the budget.
-TEST(ReloadMemory, TheBoundKeepsALiveReloadWithinTheBudget) {
-    const ReloadFigures quarter = run_reload(scaled_file<2>, NO_BOUND);
-    ASSERT_EQ(quarter.failure, "");
-    report_reload("quarter", quarter);
-    const ReloadFigures three = run_reload(scaled_file<6>, NO_BOUND);
-    ASSERT_EQ(three.failure, "");
-    report_reload("three_quarters", three);
-    ASSERT_FALSE(quarter.fallback);
-    ASSERT_FALSE(three.fallback);
-    ASSERT_GT(three.file_bytes, quarter.file_bytes);
-    const double kib_per_byte =
-        static_cast<double>(three.hwm_kib - quarter.hwm_kib) /
-        static_cast<double>(2 * (three.file_bytes - quarter.file_bytes));
-    const double base_kib =
-        static_cast<double>(quarter.hwm_kib) -
-        (kib_per_byte * 2.0 * static_cast<double>(quarter.file_bytes));
-    const double reach =
+// One shape's line: the resident peak of a live reload against the two
+// files' size, through two trees of the shape, and the size of both files
+// at which a live reload would reach the start's budget less the margin.
+struct ShapeLine {
+    double kib_per_byte = 0;
+    double base_kib = 0;
+    double reach_bytes = 0;
+};
+
+ShapeLine shape_line(const std::string& name, std::string (*small)(),
+                     std::string (*large)(), std::string& failure) {
+    const ReloadFigures low = run_reload(small, NO_BOUND);
+    const ReloadFigures high = run_reload(large, NO_BOUND);
+    if (!low.failure.empty() || !high.failure.empty()) {
+        failure = name + ": " + low.failure + high.failure;
+        return {};
+    }
+    report_reload(name + "_small", low);
+    report_reload(name + "_large", high);
+    if (low.fallback || high.fallback || high.file_bytes <= low.file_bytes) {
+        failure = name + ": not two live reloads of growing size";
+        return {};
+    }
+    constexpr double FILES = 2.0;  // the running one and the new one
+    ShapeLine line;
+    line.kib_per_byte =
+        static_cast<double>(high.hwm_kib - low.hwm_kib) /
+        (FILES * static_cast<double>(high.file_bytes - low.file_bytes));
+    line.base_kib =
+        static_cast<double>(low.hwm_kib) -
+        (line.kib_per_byte * FILES * static_cast<double>(low.file_bytes));
+    line.reach_bytes =
         (static_cast<double>(START_PEAK_LIMIT_KIB - BOUND_MARGIN_KIB) -
-         base_kib) /
-        kib_per_byte;
-    ::testing::Test::RecordProperty("resident_kib_per_file_byte",
-                                    std::to_string(kib_per_byte));
-    ::testing::Test::RecordProperty("bound_reach_bytes", std::to_string(reach));
+         line.base_kib) /
+        line.kib_per_byte;
     constexpr double BYTES_PER_KIB = 1024.0;
-    std::cout << "reload: " << kib_per_byte * BYTES_PER_KIB
-              << " resident bytes per byte of both files, base " << base_kib
-              << " KiB; both files may reach " << reach
-              << " bytes within the budget less the margin; the bound is "
-              << RELOAD_FALLBACK_BYTES << "\n";
-    EXPECT_LE(static_cast<double>(RELOAD_FALLBACK_BYTES), reach);
-    EXPECT_LE(quarter.hwm_kib, START_PEAK_LIMIT_KIB);
+    ::testing::Test::RecordProperty(
+        name + "_resident_bytes_per_byte",
+        std::to_string(line.kib_per_byte * BYTES_PER_KIB));
+    ::testing::Test::RecordProperty(name + "_reach_bytes",
+                                    std::to_string(line.reach_bytes));
+    std::cout << "reload shape " << name << ": "
+              << line.kib_per_byte * BYTES_PER_KIB
+              << " resident bytes per byte of both files, base "
+              << line.base_kib << " KiB; both files may reach "
+              << line.reach_bytes
+              << " bytes within the budget less the margin\n";
+    return line;
+}
+
+// The live reload's resident peak grows with the two files' size, at a
+// rate that depends on the tree's shape (the committee on PR 277). A line
+// through two trees of each shape gives the size at which a live reload
+// would reach the budget less the margin: the padded worst tree, the same
+// tree unpadded (the most nodes for each byte), and the reference load
+// (a site's mix of kinds). The default bound must be within the least.
+TEST(ReloadMemory, TheBoundKeepsALiveReloadOfEveryShapeWithinTheBudget) {
+    struct Shape {
+        const char* name;
+        std::string (*small)();
+        std::string (*large)();
+    };
+    const std::array<Shape, 3> shapes{{
+        {.name = "padded", .small = scaled_file<2>, .large = scaled_file<6>},
+        {.name = "unpadded",
+         .small = unpadded_file<2>,
+         .large = unpadded_file<6>},
+        {.name = "reference",
+         .small = reference_file<5>,
+         .large = reference_file<10>},
+    }};
+    double least = std::numeric_limits<double>::max();
+    for (const Shape& shape : shapes) {
+        std::string failure;
+        const ShapeLine line =
+            shape_line(shape.name, shape.small, shape.large, failure);
+        ASSERT_EQ(failure, "");
+        EXPECT_LE(static_cast<double>(RELOAD_FALLBACK_BYTES), line.reach_bytes)
+            << shape.name;
+        least = std::min(least, line.reach_bytes);
+    }
+    std::cout << "reload: the least reach is " << least
+              << " bytes of both files; the bound is " << RELOAD_FALLBACK_BYTES
+              << "\n";
+}
+
+// The worst shape just under the bound (the committee on PR 277): two
+// unpadded files whose sum is under RELOAD_FALLBACK_BYTES reload live
+// within the start's budget. The perf gate is the backstop of the line's
+// estimate.
+TEST(ReloadMemory, TheWorstShapeJustUnderTheBoundReloadsLiveWithinTheBudget) {
+    const ReloadFigures figures =
+        run_reload(unpadded_sized<UNDER_THE_BOUND>, RELOAD_FALLBACK_BYTES);
+    ASSERT_EQ(figures.failure, "");
+    report_reload("unpadded_at_bound", figures);
+    EXPECT_FALSE(figures.fallback);
+    EXPECT_LT(static_cast<std::uint64_t>(2 * figures.file_bytes),
+              RELOAD_FALLBACK_BYTES);
+    EXPECT_GT(figures.hwm_kib, 0);
+    EXPECT_LE(figures.hwm_kib, START_PEAK_LIMIT_KIB);
 }
 
 // The worst tree, past the bound, reloads through the detach and reattach
@@ -1915,15 +2053,16 @@ TEST(ReloadMemory, TheWorstTreeReloadsThroughTheDetachWithinTheBudget) {
     EXPECT_LE(figures.hwm_kib, START_PEAK_LIMIT_KIB);
 }
 
-// A channel's enable change (the owner's (b), D-222) on the largest tree
-// the bound leaves live, half the worst: the new configuration is loaded
-// and built aside while the running one stays, as a live reload's is, and
-// only then detached. Its peak must be within the start's budget.
+// A channel's enable change (the owner's (b), D-222) on the worst shape
+// just under the bound: the new configuration is loaded and built aside
+// while the running one stays, as a live reload's is, and only then
+// detached. Its peak must be within the start's budget.
 TEST(ReloadMemory, AnEnableFallbackUnderTheBoundIsWithinTheBudget) {
     const ReloadFigures figures =
-        run_reload(scaled_file<4>, RELOAD_FALLBACK_BYTES, scaled_file<4, true>);
+        run_reload(unpadded_sized<UNDER_THE_BOUND>, RELOAD_FALLBACK_BYTES,
+                   unpadded_sized<UNDER_THE_BOUND, true>);
     ASSERT_EQ(figures.failure, "");
-    report_reload("half_enable", figures);
+    report_reload("enable_at_bound", figures);
     EXPECT_TRUE(figures.fallback);
     EXPECT_TRUE(figures.by_enable) << "not the enable fallback";
     EXPECT_GT(figures.hwm_kib, 0);

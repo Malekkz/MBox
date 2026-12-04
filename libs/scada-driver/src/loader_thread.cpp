@@ -36,6 +36,10 @@ std::optional<LoadResult> LoaderThread::take() noexcept {
         return std::nullopt;
     }
     thread_.join();  // bounded: the thread has stored `done_` and returns
+    // The held file is the driver's to keep or release: the loader's copy
+    // must not keep it open once the load is taken (the committee on PR
+    // 277; a removed version's file stayed open).
+    request_.held.reset();
     return std::move(result_);
 }
 

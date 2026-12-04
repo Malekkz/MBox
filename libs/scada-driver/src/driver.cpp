@@ -633,6 +633,9 @@ private:
         std::string config_id;
         std::unique_ptr<CompiledConfig> config;
         LoadContext context;
+        // The new expanded file's size: the running size once it applies,
+        // for the memory bound of the next reload (D-223).
+        std::uint64_t file_bytes = 0;
         ReloadPlan plan;
         // Per new channel: its worker, and the hand-over before it is
         // offered.
@@ -923,6 +926,7 @@ private:
     bool fallback_memory_ = false;
     bool recovering_ = false;
     bool recover_after_attach_ = false;
+    bool retry_after_attach_ = false;
     // The largest stop budget of the channels (D-181), set by `start`.
     std::int64_t stop_budget_ns_ = STOP_BUDGET_NS;
     std::optional<service::Notifier> notifier_;
@@ -2547,9 +2551,9 @@ void Driver::Impl::refuse(const detail::LoadResult& result) noexcept {
 
 Status Driver::Impl::start_loaded(detail::LoadResult result) noexcept {
     // The compile refused any output its protocol cannot write (CF-641).
-    if (result.loaded.file_bytes != 0) {
-        running_bytes_ = result.loaded.file_bytes;
-    }
+    // Whatever starts is the running configuration now: the start, either
+    // fallback's attach and the recovery (the held file's size) alike.
+    running_bytes_ = result.loaded.file_bytes;
     owned_ = std::move(result.loaded.config);
     config_ = owned_.get();
     try {
@@ -2738,6 +2742,7 @@ void Driver::Impl::reload_loaded(detail::LoadResult result) noexcept {
     }
     reload_->loaded_ns = scada::monotonic_ns();
     reload_->config = std::move(result.loaded.config);
+    reload_->file_bytes = result.loaded.file_bytes;
     reload_->config_id = result.loaded.config_id;
     reload_->context = std::move(result.context);
     Result<ReloadPlan> plan = reload_plan(*config_, *reload_->config);
@@ -3109,6 +3114,7 @@ void Driver::Impl::finish_reload(std::int64_t now) noexcept {
     ++config_epoch_;
     running_id_ = reload.config_id;
     running_context_ = std::move(reload.context);
+    running_bytes_ = reload.file_bytes;
     running_state_ = detail::ConfigState::APPLIED;
     if (process_tags_.has_value() &&
         process_tags_->configuration(config_id_tag(running_id_).value_or(0),
@@ -3220,8 +3226,21 @@ void Driver::Impl::begin_fallback(std::string_view reason) noexcept {
 }
 
 std::optional<detail::LoadResult> Driver::Impl::take_fallback() noexcept {
-    // The memory bound: the usual load, of the generation's version.
-    fallback_memory_ = false;
+    // The memory bound: the usual load, of the generation's version. A
+    // generation changed meanwhile ends the reload as a generation change:
+    // the held file released, no recovery, no FALLBACK=1 apply (the
+    // committee on PR 277).
+    if (std::exchange(fallback_memory_, false)) {
+        try {
+            const Result<std::string> hash = generation_hash(ctx_);
+            if (!hash.ok() || hash.value() != running_hash_) {
+                drop_fallback("the generation changed");
+            }
+        } catch (const std::bad_alloc&) {
+            drop_fallback("no memory");
+        }
+        return std::nullopt;
+    }
     if (!fallback_.has_value()) {
         return std::nullopt;
     }
@@ -3256,6 +3275,7 @@ void Driver::Impl::drop_fallback(std::string_view reason) noexcept {
     held_running_.reset();
     recovering_ = false;
     recover_after_attach_ = false;
+    retry_after_attach_ = false;
     log(LogLevel::NOTICE, "load dropped: the reload is loaded again",
         {{"MESSAGE_ID", "driver-load-dropped"},
          {"CONFIG_ID", fallback_id_},
@@ -3380,8 +3400,10 @@ void Driver::Impl::start_recovery(std::string_view why) noexcept {
     log(LogLevel::NOTICE, "loading the running configuration again",
         {{"MESSAGE_ID", "driver-reload-recovering"},
          {"CONFIG_ID", held_running_->config_id}});
-    // The refused version is not loaded again until `active` moves.
-    active_at_load_ = active_number();
+    // The refused version is not loaded again until `active` moves:
+    // `active_at_load_` keeps its number, set when its load began (or at
+    // the enable fallback's). A version activated since is loaded next, so
+    // `active` is not read again here (the committee on PR 277).
     if (const Status begun = begin_held_load(); !begun.ok()) {
         log(LogLevel::ERROR, "the running configuration cannot be loaded",
             {{"MESSAGE_ID", "driver-reload-recovery-failed"},
@@ -3416,13 +3438,14 @@ Status Driver::Impl::begin_held_load() noexcept {
 }
 
 void Driver::Impl::reload_settled() noexcept {
+    // Released before any record of the outcome, which a reader may act on.
+    held_running_.reset();
     if (recovering_) {
         log(LogLevel::NOTICE, "the running configuration runs again",
             {{"MESSAGE_ID", "driver-reload-recovered"},
              {"CONFIG_ID", running_id_}});
         recovering_ = false;
     }
-    held_running_.reset();
 }
 
 std::string_view Driver::Impl::trigger_name(Trigger trigger) noexcept {
@@ -3459,6 +3482,10 @@ bool Driver::Impl::fallback_or_look() noexcept {
         poll_running(Trigger::AFTER_RELOAD);
     }
     if (std::exchange(watch_look_, false) && from_store_) {
+        // Logged as the store loop logs it: a look that finds `active`
+        // unchanged leaves no other record (the committee on PR 277).
+        log(LogLevel::INFO, "the active version is looked at now",
+            {{"MESSAGE_ID", "driver-store-look"}, {"TRIGGER", "watch"}});
         poll_running(Trigger::WATCH);
     }
     return false;
@@ -3704,6 +3731,20 @@ std::optional<RunEnd> Driver::Impl::connect_step(std::int64_t now,
         start_recovery(recovery_reason_);
         return std::nullopt;
     }
+    if (std::exchange(retry_after_attach_, false)) {
+        // After two failures (run_loaded): refused, retried with the
+        // back-off.
+        running_state_ = detail::ConfigState::REFUSED;
+        if (process_tags_.has_value() &&
+            process_tags_->configuration(config_id_tag(running_id_).value_or(0),
+                                         running_state_)) {
+            (void)scada_tag_notify(ctx_);
+        }
+        backoff_ = detail::next_backoff_ns(backoff_);
+        next_try_ = add(now, backoff_);
+        store_phase_ = StorePhase::RETRYING;
+        return std::nullopt;
+    }
     if (std::optional<detail::LoadResult> reloaded = take_fallback()) {
         return run_loaded(now, std::move(*reloaded), failure);
     }
@@ -3897,6 +3938,23 @@ std::optional<RunEnd> Driver::Impl::run_loaded(std::int64_t now,
     failure = start_loaded(std::move(result));
     if (!failure.ok() && start_retired_) {
         return retired_at_start(now, failure);
+    }
+    if (!failure.ok() && recovering_) {
+        // Two failures, the second the start of the configuration that ran:
+        // as two load failures, refused and retried from the store with the
+        // back-off, never an exit that would load the refused version again
+        // at each restart (the committee on PR 277).
+        log(LogLevel::ERROR,
+            "the running configuration could not be started again either",
+            {{"MESSAGE_ID", "driver-reload-recovery-failed"},
+             {"CONFIG_ID", running_id_},
+             {"REASON",
+              "the start failed: " + std::string(failure.message())}});
+        recovering_ = false;
+        held_running_.reset();
+        retry_after_attach_ = true;
+        failure = {};
+        return reconnect(now, failure);
     }
     if (!failure.ok() && recovery_armed()) {
         // The new configuration's start failed after the detach: detached

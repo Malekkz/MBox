@@ -110,10 +110,11 @@ inline constexpr std::int64_t DEFAULT_HEARTBEAT_PERIOD_NS = 100'000'000;
 // The memory bound of a live reload (the owner's (a); D-223): when the
 // running configuration's expanded file and the new one's together reach
 // this many bytes, the reload goes through the detach and reattach, so that
-// the two are never held at once. 64 MiB, one largest expanded file (CS
-// 13.3): a live reload measured 7.5 resident bytes per byte of both files,
-// so within the start's 660 MiB less 64 MiB they may reach 69 MiB (D-223).
-inline constexpr std::uint64_t RELOAD_FALLBACK_BYTES = std::uint64_t{64} << 20U;
+// the two are never held at once. 56 MiB, set from the worst tree shape
+// measured: unpadded trees took 8.24 resident bytes per byte of both files,
+// so within the start's 660 MiB less 64 MiB they may reach 60.2 MiB (D-223;
+// the perf gate is the backstop).
+inline constexpr std::uint64_t RELOAD_FALLBACK_BYTES = std::uint64_t{56} << 20U;
 
 // The least records of a worker's log queue (D-148): about 96 KiB a worker.
 // A worker logs only its devices' identity and restart events, at most one

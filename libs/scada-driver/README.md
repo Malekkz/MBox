@@ -137,7 +137,7 @@ driver-reload-applied with `FALLBACK=1`). As at a generation change,
 selections end, what is queued or taken and not started is answered
 ABORTED NOT_STARTED, a write in flight completes, and connections reopen.
 
-A reload whose two expanded files together reach 64 MiB
+A reload whose two expanded files together reach 56 MiB
 (`RELOAD_FALLBACK_BYTES`, the owner's (a), D-223) goes through the detach
 and reattach too, with no load aside: the attach loads the new version.
 Before any such detach the running version's expanded file is opened and
@@ -146,8 +146,13 @@ its `config_id` is refused (state 2, driver-reload-refused with
 `FALLBACK=1`) and the running configuration is loaded again from the held
 file and runs again (driver-reload-recovered). Only if that fails too is
 the driver left refused, retrying from the store with the back-off
-(driver-reload-recovery-failed). driver-reload-applied carries `LOAD_MS`
-and `BUILD_MS` (the load and the build aside).
+(driver-reload-recovery-failed), whether the second failure is a load or a
+start: it never exits. The bound counts the file of the configuration
+running now and is set from the worst tree shape measured; a generation
+change during the detach ends the reload as a generation change. The held
+file is released when the reload ends. driver-reload-applied carries
+`LOAD_MS` and `BUILD_MS` (the load and the build aside); a look the
+watch brings forward logs driver-store-look.
 
 Not yet here: connections kept
 across a generation change, and the safe write past the change limit.
