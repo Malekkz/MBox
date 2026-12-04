@@ -5687,4 +5687,13 @@ Tests:
   - `PowerCut.ACutRetentionIsFinishedByTheNextOne`, which now keeps version 2 as the target of the active version 3.
 - A mutant that ignores the `switch_back` entries fails six of these tests.
 
-Consequences: retention may keep a different version from 0.16's (migration note of 0.17). No record or file format changes.
+Consequences: no record or file format changes. The migration note of 0.17 says three things:
+- retention may keep a different version from 0.16's;
+- after a software rollback to a 0.16 build, a switch back at boot can exit 3 where 0.16 would have switched back, since 0.17's retention may have removed the refused version 0.16 aims for;
+- an operator who has fixed the fault behind a refusal restores that tree by a rollback, which makes a new version and so a new target.
+
+Revision (the committee's review of PR 275, the lead, 2026-12-04):
+- 13.5 says that "no target only when nothing was ever applied" holds at the first switch back after a commit. In a cascade, retention has not run since the commit, so an older target may be gone, which is also exit 3.
+- 13.2 says retention keeps the target of the version active at the time of the commit.
+- The two exit-3 journal messages, and the README's `MESSAGE_ID` row, now cover a unit whose applied versions were all refused ("no version that was applied and not refused at boot remains").
+- `PowerCut.ACutRetentionIsFinishedByTheNextOne` has four applied versions, so retention removes two and the sweep cuts between two removals again.

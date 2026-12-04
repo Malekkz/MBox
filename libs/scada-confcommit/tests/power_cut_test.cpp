@@ -156,9 +156,11 @@ TEST(PowerCut, ACutRecoveryIsRepeatedAndWritesOneResult) {
     }
 }
 
-// Versions 1 to 3 committed and applied, then retention to the newest
-// stopped after `steps` calls; `steps` empty runs it whole. Returns the
-// calls made.
+// Versions 1 to 4 committed and applied, then retention to the newest
+// stopped after `steps` calls; `steps` empty runs it whole. Retention keeps
+// 4 (the newest, active) and 3 (its target, 0.17) and removes two
+// versions, so the sweep also cuts between two removals. Returns the calls
+// made.
 std::size_t stop_retention(const fs::path& root,
                            std::optional<std::size_t> steps) {
     const OpenStore before(root, "before");
@@ -167,7 +169,8 @@ std::size_t stop_retention(const fs::path& root,
         return 0;
     }
     prepare(before.store(), before.lock());
-    for (VersionNumber version = 2; version <= 3; ++version) {
+    constexpr VersionNumber NEWEST = 4;
+    for (VersionNumber version = 2; version <= NEWEST; ++version) {
         const Result<CommitOutcome> outcome = commit(
             before.store(), before.lock(), sample_request(HASH_B), owner());
         EXPECT_TRUE(outcome.ok());
@@ -191,8 +194,8 @@ std::size_t stop_retention(const fs::path& root,
 }
 
 // Retention stopped after `steps` calls, then a recovery and a whole
-// retention: the newest version and the target a switch back at boot of it
-// would go to (0.17), nothing left over.
+// retention: the newest version and the target a switch back at boot from
+// it would choose (0.17), nothing left over.
 void expect_retention_finished(std::size_t steps) {
     SCOPED_TRACE("retention stopped after " + std::to_string(steps) + " steps");
     std::optional<test::TempDirectory> temp =
@@ -207,7 +210,7 @@ void expect_retention_finished(std::size_t steps) {
     ASSERT_TRUE(recover(next.store(), next.lock(), NOW_MS, owner()).ok());
     ASSERT_TRUE(apply_retention(next.store(), next.lock(), 1, "").ok());
     EXPECT_EQ(names_in(root / "versions"),
-              (std::vector<std::string>{"2", "3"}));
+              (std::vector<std::string>{"3", "4"}));
 }
 
 TEST(PowerCut, ACutRetentionIsFinishedByTheNextOne) {
