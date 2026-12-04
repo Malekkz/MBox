@@ -1487,10 +1487,9 @@ protected:
 
     // One write in flight, its answer held by the simulator.
     ::testing::AssertionResult held_write(Requester& requester) {
-        if (requester.post(0,
-                           direct(requester.handle("d1.level"),
-                                  IN_FLIGHT_VALUE),
-                           LONG_LIFETIME) != SCADA_OK ||
+        if (requester.post(
+                0, direct(requester.handle("d1.level"), IN_FLIGHT_VALUE),
+                LONG_LIFETIME) != SCADA_OK ||
             !prints(sim(), "held 1")) {
             return ::testing::AssertionFailure() << "no write in flight";
         }
@@ -1750,8 +1749,43 @@ protected:
 
 // A live reload of generation 1 (same tag set, another `config_id`): its
 // own suite, beside GenerationChange whose helpers it uses.
+std::string slow_output_yaml();
+
 class LiveReloadCommands : public GenerationChange {
 protected:
+    // Version 1 of slow_output_yaml() running with a write held in flight
+    // at the device, then version 2, its channel disabled, made active:
+    // true once the reload goes through the detach (driver-reload-fallback),
+    // the held write keeping the workers from stopping.
+    ::testing::AssertionResult detaching_with_a_held_write(
+        std::unique_ptr<Requester>& requester) {
+        requester = run_first(slow_output_yaml(), {}, {"--hold-writes", "1"});
+        if (requester == nullptr) {
+            return ::testing::AssertionFailure() << "no requester or driver";
+        }
+        if (const ::testing::AssertionResult held = held_write(*requester);
+            !held) {
+            return held;
+        }
+        add_version(2, ID_B, generation_hash(),
+                    with_channel_key(slow_output_yaml(), "enabled", "false"),
+                    {"cmd"});
+        set_active(2);
+        return logs(driver(), R"(MESSAGE_ID="driver-reload-fallback")");
+    }
+
+    // The driver ends on version 3: its `config_id`, then a clean stop.
+    ::testing::AssertionResult runs_version_3() {
+        observe();
+        if (!eventually(handle("sys.proc.drv-test.config_id"),
+                        [](const scada_value& value) {
+                            return value.value == ID_3_TAG;
+                        })) {
+            return ::testing::AssertionFailure() << driver().err();
+        }
+        return stops_cleanly();
+    }
+
     // Version `number` of `yaml` under the running tag set, made active;
     // true once the driver logged it applied.
     ::testing::AssertionResult reload_to(std::size_t number,
@@ -2045,17 +2079,8 @@ std::string slow_output_yaml() {
 // for it. The driver comes up on v2 (the channel disabled), state 1, and
 // then reloads v3 at its next look (TRIGGER="after-reload").
 TEST_F(LiveReloadCommands, AVersionActivatedDuringTheDetachFollowsTheKeptOne) {
-    const std::unique_ptr<Requester> requester =
-        run_first(slow_output_yaml(), {}, {"--hold-writes", "1"});
-    if (requester == nullptr) {
-        FAIL() << "no requester or driver";
-    }
-    ASSERT_TRUE(held_write(*requester));
-    add_version(2, ID_B, generation_hash(),
-                with_channel_key(slow_output_yaml(), "enabled", "false"),
-                {"cmd"});
-    set_active(2);
-    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-fallback")"));
+    std::unique_ptr<Requester> requester;
+    ASSERT_TRUE(detaching_with_a_held_write(requester));
     add_version(3, id_of(3), generation_hash(), slow_output_yaml(), {"cmd"});
     set_active(3);
     ASSERT_TRUE(sim().send_signal(SIGUSR1));  // the write's answer
@@ -2065,38 +2090,21 @@ TEST_F(LiveReloadCommands, AVersionActivatedDuringTheDetachFollowsTheKeptOne) {
                 has(err, R"(TRIGGER="after-reload")") &&
                 !has(err, "driver-load-dropped"))
         << err;
-    observe();
-    EXPECT_TRUE(eventually(
-        handle("sys.proc.drv-test.config_id"),
-        [](const scada_value& value) { return value.value == ID_3_TAG; }));
-    EXPECT_TRUE(stops_cleanly());
+    EXPECT_TRUE(runs_version_3());
 }
 
 // C++ f04: the generation changed during the detach: the kept
 // configuration, of another tag set, is dropped and the new generation's
 // version is loaded as usual, with no FALLBACK=1 record.
 TEST_F(LiveReloadCommands, AGenerationChangedDuringTheDetachDropsTheKeptOne) {
-    const std::unique_ptr<Requester> requester =
-        run_first(slow_output_yaml(), {}, {"--hold-writes", "1"});
-    if (requester == nullptr) {
-        FAIL() << "no requester or driver";
-    }
-    ASSERT_TRUE(held_write(*requester));
-    add_version(2, ID_B, generation_hash(),
-                with_channel_key(slow_output_yaml(), "enabled", "false"),
-                {"cmd"});
-    set_active(2);
-    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-fallback")"));
+    std::unique_ptr<Requester> requester;
+    ASSERT_TRUE(detaching_with_a_held_write(requester));
     change_to(3, slow_output_yaml(), {"cmd"});
     ASSERT_TRUE(sim().send_signal(SIGUSR1));  // the write's answer
     ASSERT_TRUE(logs(driver(), R"(REASON="the generation changed")"));
     ASSERT_TRUE(logs_times(R"(MESSAGE_ID="driver-running")", 2));
     EXPECT_FALSE(has(driver().err(), R"(FALLBACK="1")")) << driver().err();
-    observe();
-    EXPECT_TRUE(eventually(
-        handle("sys.proc.drv-test.config_id"),
-        [](const scada_value& value) { return value.value == ID_3_TAG; }));
-    EXPECT_TRUE(stops_cleanly());
+    EXPECT_TRUE(runs_version_3());
 }
 
 // Check 8's refusal of a device that never answered, INITIALISING (DI 8.2).

@@ -53,6 +53,23 @@ protected:
         fs::rename(aside, store_ / "active");
     }
 
+    // More files of other names made in the store than the inotify queue
+    // holds: `max_queued_events` + 1, so that the queue overflows.
+    [[nodiscard]] ::testing::AssertionResult overflow_queue() const {
+        std::ifstream limit_file("/proc/sys/fs/inotify/max_queued_events");
+        std::uint64_t limit = 0;
+        limit_file >> limit;
+        constexpr std::uint64_t MOST_FILES = 1'000'000;
+        if (limit == 0 || limit >= MOST_FILES) {
+            return ::testing::AssertionFailure()
+                   << "a queue limit of " << limit << " cannot be tested";
+        }
+        for (std::uint64_t i = 0; i <= limit; ++i) {
+            touch(store_, "f" + std::to_string(i));  // never `active`
+        }
+        return ::testing::AssertionSuccess();
+    }
+
 private:
     std::optional<scada::test::TempDirectory> temp_;
     fs::path root_;
@@ -135,16 +152,9 @@ TEST_F(ActiveWatchTest, AStoreRemovedEndsTheWatchAfterOneLook) {
 // More events than the queue holds: the overflow stands for the lost ones,
 // `active` among them perhaps, so it is a look.
 TEST_F(ActiveWatchTest, AnOverflowIsALook) {
-    std::ifstream limit_file("/proc/sys/fs/inotify/max_queued_events");
-    std::uint64_t limit = 0;
-    limit_file >> limit;
-    ASSERT_GT(limit, 0U);
-    ASSERT_LT(limit, 1'000'000U) << "too many files to make for this test";
     Result<ActiveWatch> watch = ActiveWatch::open(store().string());
     ASSERT_TRUE(watch.ok());
-    for (std::uint64_t i = 0; i <= limit; ++i) {
-        touch(store(), "f" + std::to_string(i));  // never `active`
-    }
+    ASSERT_TRUE(overflow_queue());
     const ActiveWatch::Taken taken = watch.value().take();
     EXPECT_TRUE(taken.look);
     EXPECT_GE(watch.value().fd(), 0);  // set up again, and working
@@ -157,16 +167,9 @@ TEST_F(ActiveWatchTest, AnOverflowIsALook) {
 // IN_MOVE_SELF dropped with the queue full), so an overflow sets the watch
 // up again at the path: the new store's `active` is then seen.
 TEST_F(ActiveWatchTest, AnOverflowThatHidesAMovedStoreWatchesTheNewOne) {
-    std::ifstream limit_file("/proc/sys/fs/inotify/max_queued_events");
-    std::uint64_t limit = 0;
-    limit_file >> limit;
-    ASSERT_GT(limit, 0U);
-    ASSERT_LT(limit, 1'000'000U) << "too many files to make for this test";
     Result<ActiveWatch> watch = ActiveWatch::open(store().string());
     ASSERT_TRUE(watch.ok());
-    for (std::uint64_t i = 0; i <= limit; ++i) {
-        touch(store(), "f" + std::to_string(i));
-    }
+    ASSERT_TRUE(overflow_queue());
     fs::rename(store(), root() / "old");
     fs::create_directory(store());
     EXPECT_TRUE(watch.value().take().look);
