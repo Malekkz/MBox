@@ -707,6 +707,33 @@ std::optional<int> ask_to_go_on(
     return std::nullopt;
 }
 
+// `rechecked.tmp/` removed if `source` was it (0.18): its copy is in
+// `<n>.tmp`, and `active` has not moved yet.
+Status drop_rechecked(const Context& context, const confstore::Store& store,
+                      const confstore::StoreLock& lock,
+                      const CommitSource& source) {
+    return source.remove_rechecked ? remove_rechecked(context, store, lock)
+                                   : Status();
+}
+
+// The confirmation: --confirm, or the question of Q3. With --confirm, a
+// boot refusal of a rollback's restored version is said on `err` instead
+// (D-225). The exit code if the commit must not go on, none if it may.
+std::optional<int> confirm_commit(
+    const ConfigRequest& request, const Context& context,
+    const confstore::Store& store, const Validated& validated, int dir,
+    confstore::VersionNumber version, const CommitSource& source,
+    const Decision& decision, std::ostream& out, std::ostream& err) {
+    if (!request.confirm) {
+        return ask_to_go_on(request, context, store, validated, dir, version,
+                            source, decision, out, err);
+    }
+    if (!source.refused_at_boot.empty()) {
+        err << "scadactl: " << source.refused_at_boot << "\n";
+    }
+    return std::nullopt;
+}
+
 // The comment of --comment, or asked; empty if none was given. A
 // rollback's question offers a start the operator types or replaces
 // (D-225): nothing is taken without an answer.
@@ -870,15 +897,11 @@ int run_commit(const ConfigRequest& request, const Context& context,
     // From here a Ctrl-C or SIGTERM never leaves the store half done: before
     // the commit it refuses, after it it ends the observation (Q1).
     const InterruptGuard interrupt;
-    if (!request.confirm) {
-        if (const std::optional<int> refused =
-                ask_to_go_on(request, context, store, validated, dir, version,
-                             source, decision.value(), out, err);
-            refused.has_value()) {
-            return *refused;
-        }
-    } else if (!source.refused_at_boot.empty()) {
-        err << "scadactl: " << source.refused_at_boot << "\n";
+    if (const std::optional<int> refused =
+            confirm_commit(request, context, store, validated, dir, version,
+                           source, decision.value(), out, err);
+        refused.has_value()) {
+        return *refused;
     }
     const std::string comment = take_comment(request, context, source);
     if (is_blank_comment(comment)) {
@@ -905,11 +928,9 @@ int run_commit(const ConfigRequest& request, const Context& context,
     }
     // A cut from here on may leave `<n>.tmp`, which recovery removes, but
     // never `rechecked.tmp/` beside a moved `active`.
-    if (source.remove_rechecked) {
-        if (const Status removed = remove_rechecked(context, store, lock);
-            !removed.ok()) {
-            return fail(request, out, err, removed);
-        }
+    if (const Status removed = drop_rechecked(context, store, lock, source);
+        !removed.ok()) {
+        return fail(request, out, err, removed);
     }
     confcommit::PreparedCommit commit;
     commit.version = version;

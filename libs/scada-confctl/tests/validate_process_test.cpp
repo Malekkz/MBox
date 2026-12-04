@@ -1404,7 +1404,7 @@ protected:
     }
 
     // The cuts that left `rechecked.tmp/`.
-    std::size_t rechecked_left_ = 0;
+    [[nodiscard]] std::size_t rechecked_left() const { return rechecked_left_; }
 
     // No temporary name in the store's root or in `versions/`.
     void expect_no_leftovers() {
@@ -1417,7 +1417,18 @@ protected:
             }
         }
     }
+
+private:
+    std::size_t rechecked_left_ = 0;
 };
+
+// Some cuts come before `active` moves, some after; some leave the copy.
+void expect_both_sides(std::size_t moved, std::size_t steps,
+                       std::size_t rechecked_left) {
+    EXPECT_GT(moved, 0U);
+    EXPECT_LT(moved, steps);
+    EXPECT_GT(rechecked_left, 0U);
+}
 
 TEST_F(RollbackPowerCut, ACutLeavesTheOldOrTheNewVersion) {
     report_applied_at_first_wait();
@@ -1437,10 +1448,7 @@ TEST_F(RollbackPowerCut, ACutLeavesTheOldOrTheNewVersion) {
         SCOPED_TRACE(crash);
         moved += cut_rollback(crash, previous) ? 1U : 0U;
     }
-    // Some cuts come before `active` moves, some after; some leave the copy.
-    EXPECT_GT(moved, 0U);
-    EXPECT_LT(moved, steps);
-    EXPECT_GT(rechecked_left_, 0U);
+    expect_both_sides(moved, steps, rechecked_left());
     // The next rollback, uncut, still works.
     ASSERT_EQ(rollback(std::nullopt), EXIT_OK) << said();
     expect_no_leftovers();
