@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <thread>
@@ -39,6 +40,11 @@ struct LoadRequest {
     // UNREADABLE as one whose files cannot be read now would. Empty: never.
     // For tests only (DriverSettings::load_fault).
     std::function<bool()> fault;
+    // Set: the load is of this held file (`load_held`), not of the store's
+    // version of `config_hash` (the recovery of a reload through the
+    // detach, D-223). Shared with the main thread, which keeps it open.
+    // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
+    std::shared_ptr<const HeldFile> held{};
 };
 
 // What a load gives: its outcome and what the start log says beside it.

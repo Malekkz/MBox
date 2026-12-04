@@ -48,6 +48,13 @@ void LoaderThread::run() noexcept {
             result_.loaded.outcome = LoadOutcome::UNREADABLE;
             result_.loaded.config_hash = request_.config_hash;
             result_.loaded.reason = "a file cannot be read now (test)";
+        } else if (request_.held != nullptr) {
+            const DirectoryZones zones(request_.zone_dir);
+            result_.loaded = load_held(*request_.held, request_.process,
+                                       *request_.protocol, zones);
+            result_.context.version = result_.loaded.version;
+            result_.context.zone_digest = zones.digest();
+            result_.context.zone_names = zones.names();
         } else if (!store.ok()) {
             // An I/O error or no memory passes; anything else is damage
             // (D-213).

@@ -252,7 +252,10 @@ std::size_t points_at_the_node_limit(std::size_t rules = 0) {
 // registers 0 up, each name padded with `pad` letters; with `rules`, each
 // device has that many health rules, rule k on health point k, each
 // applying to `all` (CS 4.9).
-Root root_of(std::size_t points, std::size_t pad, std::size_t rules = 0) {
+// `disabled`: the channel carries `enabled: false` (the enable fallback's
+// tree, D-222).
+Root root_of(std::size_t points, std::size_t pad, std::size_t rules = 0,
+             bool disabled = false) {
     Root root;
     root.text().reserve(conf::EXPANDED_MAX_BYTES);
     root.begin_map(1);
@@ -265,11 +268,15 @@ Root root_of(std::size_t points, std::size_t pad, std::size_t rules = 0) {
     root.key("file");
     root.scalar('s', "drivers/modbus/a.yaml");
     root.key("channel");
-    root.begin_map(2);
+    root.begin_map(disabled ? 3 : 2);
     root.key("name");
     root.scalar('s', "c1");
     root.key("type");
     root.scalar('s', "tcp");
+    if (disabled) {
+        root.key("enabled");
+        root.scalar('b', "false");
+    }
     root.end();
     root.key("devices");
     root.begin_sequence();
@@ -1371,9 +1378,10 @@ bool replace_same(std::string& text, std::string_view from,
 // file of drv-test of `config_id` and `hash`, its meta.json, then
 // `active`.
 bool write_change_version(confstore::VersionNumber number,
-                          std::string_view config_id, const std::string& hash) {
+                          std::string_view config_id, const std::string& hash,
+                          std::string (*make)() = worst_file) {
     namespace fs = std::filesystem;
-    std::string text = worst_file();
+    std::string text = make();
     // The process's name is in the header, which no count covers (as the
     // check's staged tree has it).
     constexpr std::string_view FROM = R"("process":"drv-modbus")";
@@ -1476,7 +1484,8 @@ struct ChangeFigures {
 
 // scada-drv-test --store on the change's store and base directory, its
 // channel at a port where nothing listens.
-std::optional<scada::test::ChildProcess> start_change_driver() {
+std::optional<scada::test::ChildProcess> start_change_driver(
+    const std::vector<std::string>& extra = {}) {
     std::vector<std::string> command{"env", "-u", "NOTIFY_SOCKET", "-u",
                                      "WATCHDOG_USEC"};
     const std::vector<std::string> drv = scada::test::tagd::command_from(
@@ -1486,20 +1495,21 @@ std::optional<scada::test::ChildProcess> start_change_driver() {
          std::to_string(::geteuid()), "--store", change_store(), "--endpoint",
          "c1", "tcp", "127.0.0.1", "1"});
     command.insert(command.end(), drv.begin(), drv.end());
+    command.insert(command.end(), extra.begin(), extra.end());
     return scada::test::ChildProcess::start(command);
 }
 
 // Generation `number`'s tag set (`run`) and its version of `config_id`
 // made active; the tag set's hash, or empty with `failure` set.
 std::string prepare_generation(confstore::VersionNumber number, Run run,
-                               std::string_view config_id,
-                               std::string& failure) {
-    if (measure_in_child(START_DATA_LIMIT, worst_file, run).done != 1) {
+                               std::string_view config_id, std::string& failure,
+                               std::string (*make)() = worst_file) {
+    if (measure_in_child(START_DATA_LIMIT, make, run).done != 1) {
         failure = "the tag set was not written";
         return {};
     }
     std::string hash = hash_of_tag_set(change_tag_set_path());
-    if (hash.empty() || !write_change_version(number, config_id, hash)) {
+    if (hash.empty() || !write_change_version(number, config_id, hash, make)) {
         failure = "the version was not written";
         return {};
     }
@@ -1715,6 +1725,209 @@ TEST(GenerationChangeMemory, TheWorstTreeToTheWorstTreeAddsNoMemory) {
     // removed.
     EXPECT_GT(figures.fixed_hwm_kib, 0);
     EXPECT_LE(figures.fixed_hwm_kib, figures.hwm_kib + FIXED_HWM_MARGIN_KIB);
+}
+
+// --- The reload's memory (the owner's (a); D-223) ---------------------------
+// A live reload holds the running configuration and the new one at once;
+// past a bound on the two expanded files together it goes through the
+// detach and reattach instead. These runs measure the live reload's
+// resident peak against the files' sizes, so that the bound is set from
+// figures, and check that the worst tree, past the bound, stays within the
+// start's budget of 660 MiB through the detach.
+
+// The worst tree's shape with EIGHTHS eighths of its points, their names
+// padded alike: a file of about EIGHTHS eighths of 64 MiB. DISABLED: its
+// channel disabled.
+template <std::size_t EIGHTHS, bool DISABLED = false>
+std::string scaled_file() {
+    constexpr std::size_t PARTS = 8;
+    const std::size_t all = points_at_the_node_limit();
+    const std::size_t plain = root_of(all, 0).text().size();
+    const std::size_t spare = conf::EXPANDED_MAX_BYTES - ROOM - plain;
+    const std::size_t pad = spare / all > 1 ? spare / all - 1 : 0;
+    Root root = root_of(all * EIGHTHS / PARTS, pad, 0, DISABLED);
+    return file_of(root, "", "");
+}
+
+// What one reload measured; `failure` says which step failed.
+struct ReloadFigures {
+    std::string failure;
+    std::int64_t start_hwm_kib = -1;
+    std::int64_t hwm_kib = -1;
+    std::int64_t took_ms = -1;
+    std::int64_t file_bytes = -1;  // one version's expanded file
+    bool fallback = false;
+    bool by_enable = false;  // the fallback of a channel's enable change
+};
+
+// The size of version `number`'s expanded file in the change's store, or -1.
+std::int64_t version_file_bytes(confstore::VersionNumber number) {
+    std::error_code error;
+    const std::uintmax_t size = std::filesystem::file_size(
+        std::filesystem::path(change_store()) / "versions" /
+            confstore::version_name(number) /
+            confstore::expanded_file_path("drv-test"),
+        error);
+    return error ? -1 : static_cast<std::int64_t>(size);
+}
+
+// The driver, started on version 1 of a tree with the reload bound,
+// reloads version 2: `next`'s tree under another `config_id`.
+ReloadFigures measure_reload(
+    std::optional<scada::test::tagd::RunningTagd>& tagd,
+    scada::test::ChildProcess& driver, const std::string& hash,
+    std::string (*next)()) {
+    ReloadFigures figures;
+    const auto stop_all = [&](std::string failure) {
+        (void)driver.send_signal(SIGTERM);
+        (void)driver.wait_for_ending(CHANGE_WAIT);
+        if (tagd.has_value()) {
+            scada::test::tagd::stop(*tagd);
+        }
+        figures.failure = std::move(failure);
+        return figures;
+    };
+    if (!driver_logs(driver, R"(MESSAGE_ID="driver-running")")) {
+        return stop_all("no start: " + driver.err());
+    }
+    figures.start_hwm_kib = status_kib_of(driver.pid(), "VmHWM");
+    if (!write_change_version(2, ID_TWO, hash, next)) {
+        return stop_all("version 2 was not written");
+    }
+    if (!driver_logs(driver, R"(MESSAGE_ID="driver-reload-applied")")) {
+        return stop_all("no reload: " + driver.err());
+    }
+    figures.hwm_kib = status_kib_of(driver.pid(), "VmHWM");
+    figures.took_ms =
+        record_field(driver.err(), "driver-reload-applied", "DURATION_MS");
+    figures.fallback =
+        driver.err().find(R"(FALLBACK="1")") != std::string::npos;
+    figures.by_enable =
+        driver.err().find(R"(REASON="a channel enabled or disabled")") !=
+        std::string::npos;
+    figures.file_bytes = version_file_bytes(2);
+    return stop_all({});
+}
+
+// Version 2 is `next`'s tree, or `make`'s again when `next` is null.
+ReloadFigures run_reload(std::string (*make)(), std::uint64_t bound,
+                         std::string (*next)() = nullptr) {
+    namespace fs = std::filesystem;
+    ReloadFigures figures;
+    std::error_code error;
+    fs::remove_all(change_store(), error);
+    const std::string hash =
+        prepare_generation(1, Run::DRIVER_TAGS, ID_ONE, figures.failure, make);
+    if (hash.empty()) {
+        return figures;
+    }
+    fs::create_directories(change_base_dir(), error);
+    constexpr mode_t BASE_DIR_MODE = 02750;
+    if (error || ::chmod(change_base_dir().c_str(), BASE_DIR_MODE) != 0) {
+        figures.failure = "no base directory";
+        return figures;
+    }
+    std::optional<scada::test::tagd::RunningTagd> tagd =
+        scada::test::tagd::ready_tagd(change_tag_set_path(), change_base_dir());
+    if (!tagd.has_value()) {
+        figures.failure = "scada-tagd did not start";
+        return figures;
+    }
+    std::optional<scada::test::ChildProcess> driver =
+        start_change_driver({"--reload-fallback-bytes", std::to_string(bound)});
+    if (!driver.has_value()) {
+        scada::test::tagd::stop(*tagd);
+        figures.failure = "the driver did not start";
+        return figures;
+    }
+    figures =
+        measure_reload(tagd, *driver, hash, next != nullptr ? next : make);
+    fs::remove_all(change_base_dir(), error);
+    return figures;
+}
+
+void report_reload(std::string_view name, const ReloadFigures& figures) {
+    ::testing::Test::RecordProperty(std::string(name) + "_file_bytes",
+                                    std::to_string(figures.file_bytes));
+    ::testing::Test::RecordProperty(std::string(name) + "_vm_hwm_kib",
+                                    std::to_string(figures.hwm_kib));
+    ::testing::Test::RecordProperty(std::string(name) + "_ms",
+                                    std::to_string(figures.took_ms));
+    std::cout << "reload " << name << ": file " << figures.file_bytes
+              << " bytes (both " << 2 * figures.file_bytes
+              << "), VmHWM after the start " << figures.start_hwm_kib
+              << " KiB, after the reload " << figures.hwm_kib << " KiB, "
+              << figures.took_ms << " ms, "
+              << (figures.fallback ? "through the detach" : "live") << "\n";
+}
+
+// A bound no test tree reaches: every reload live.
+constexpr std::uint64_t NO_BOUND = std::uint64_t{1} << 40U;
+// The margin below the start's budget the bound keeps (D-223).
+constexpr std::int64_t BOUND_MARGIN_KIB = std::int64_t{64} << 10U;
+
+// The live reload's resident peak grows with the two files' size; a line
+// through a quarter and three quarters of the worst tree gives the size
+// at which it would reach the budget less the margin. The default bound
+// must be within it, and the live reloads measured below it must be within
+// the budget.
+TEST(ReloadMemory, TheBoundKeepsALiveReloadWithinTheBudget) {
+    const ReloadFigures quarter = run_reload(scaled_file<2>, NO_BOUND);
+    ASSERT_EQ(quarter.failure, "");
+    report_reload("quarter", quarter);
+    const ReloadFigures three = run_reload(scaled_file<6>, NO_BOUND);
+    ASSERT_EQ(three.failure, "");
+    report_reload("three_quarters", three);
+    ASSERT_FALSE(quarter.fallback);
+    ASSERT_FALSE(three.fallback);
+    ASSERT_GT(three.file_bytes, quarter.file_bytes);
+    const double kib_per_byte =
+        static_cast<double>(three.hwm_kib - quarter.hwm_kib) /
+        static_cast<double>(2 * (three.file_bytes - quarter.file_bytes));
+    const double base_kib =
+        static_cast<double>(quarter.hwm_kib) -
+        (kib_per_byte * 2.0 * static_cast<double>(quarter.file_bytes));
+    const double reach =
+        (static_cast<double>(START_PEAK_LIMIT_KIB - BOUND_MARGIN_KIB) -
+         base_kib) /
+        kib_per_byte;
+    ::testing::Test::RecordProperty("resident_kib_per_file_byte",
+                                    std::to_string(kib_per_byte));
+    ::testing::Test::RecordProperty("bound_reach_bytes", std::to_string(reach));
+    constexpr double BYTES_PER_KIB = 1024.0;
+    std::cout << "reload: " << kib_per_byte * BYTES_PER_KIB
+              << " resident bytes per byte of both files, base " << base_kib
+              << " KiB; both files may reach " << reach
+              << " bytes within the budget less the margin; the bound is "
+              << RELOAD_FALLBACK_BYTES << "\n";
+    EXPECT_LE(static_cast<double>(RELOAD_FALLBACK_BYTES), reach);
+    EXPECT_LE(quarter.hwm_kib, START_PEAK_LIMIT_KIB);
+}
+
+// The worst tree, past the bound, reloads through the detach and reattach
+// within the start's budget.
+TEST(ReloadMemory, TheWorstTreeReloadsThroughTheDetachWithinTheBudget) {
+    const ReloadFigures figures = run_reload(worst_file, RELOAD_FALLBACK_BYTES);
+    ASSERT_EQ(figures.failure, "");
+    report_reload("worst", figures);
+    EXPECT_TRUE(figures.fallback);
+    EXPECT_GT(figures.hwm_kib, 0);
+    EXPECT_LE(figures.hwm_kib, START_PEAK_LIMIT_KIB);
+}
+
+// A channel's enable change (the owner's (b), D-222) on the largest tree
+// the bound leaves live, half the worst: the new configuration is loaded
+// and built aside while the running one stays, as a live reload's is, and
+// only then detached. Its peak must be within the start's budget.
+TEST(ReloadMemory, AnEnableFallbackUnderTheBoundIsWithinTheBudget) {
+    const ReloadFigures figures =
+        run_reload(scaled_file<4>, RELOAD_FALLBACK_BYTES, scaled_file<4, true>);
+    ASSERT_EQ(figures.failure, "");
+    report_reload("half_enable", figures);
+    EXPECT_TRUE(figures.fallback);
+    EXPECT_TRUE(figures.by_enable) << "not the enable fallback";
+    EXPECT_GT(figures.hwm_kib, 0);
+    EXPECT_LE(figures.hwm_kib, START_PEAK_LIMIT_KIB);
 }
 
 }  // namespace

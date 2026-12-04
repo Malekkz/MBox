@@ -137,7 +137,19 @@ driver-reload-applied with `FALLBACK=1`). As at a generation change,
 selections end, what is queued or taken and not started is answered
 ABORTED NOT_STARTED, a write in flight completes, and connections reopen.
 
-Not yet here: the memory fallback of a reload, connections kept
+A reload whose two expanded files together reach 64 MiB
+(`RELOAD_FALLBACK_BYTES`, the owner's (a), D-223) goes through the detach
+and reattach too, with no load aside: the attach loads the new version.
+Before any such detach the running version's expanded file is opened and
+held; if the new configuration then fails (its load, compile or start),
+its `config_id` is refused (state 2, driver-reload-refused with
+`FALLBACK=1`) and the running configuration is loaded again from the held
+file and runs again (driver-reload-recovered). Only if that fails too is
+the driver left refused, retrying from the store with the back-off
+(driver-reload-recovery-failed). driver-reload-applied carries `LOAD_MS`
+and `BUILD_MS` (the load and the build aside).
+
+Not yet here: connections kept
 across a generation change, and the safe write past the change limit.
 `docs/decisions.md` D-130 to D-148 record the choices the contracts left
 open.

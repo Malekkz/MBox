@@ -107,6 +107,14 @@ using TransportFactory = std::function<std::unique_ptr<Transport>(
 
 inline constexpr std::int64_t DEFAULT_HEARTBEAT_PERIOD_NS = 100'000'000;
 
+// The memory bound of a live reload (the owner's (a); D-223): when the
+// running configuration's expanded file and the new one's together reach
+// this many bytes, the reload goes through the detach and reattach, so that
+// the two are never held at once. 64 MiB, one largest expanded file (CS
+// 13.3): a live reload measured 7.5 resident bytes per byte of both files,
+// so within the start's 660 MiB less 64 MiB they may reach 69 MiB (D-223).
+inline constexpr std::uint64_t RELOAD_FALLBACK_BYTES = std::uint64_t{64} << 20U;
+
 // The least records of a worker's log queue (D-148): about 96 KiB a worker.
 // A worker logs only its devices' identity and restart events, at most one
 // per kind and device per 10 s.
@@ -173,10 +181,19 @@ struct DriverSettings {
     // UNREADABLE, as one whose files cannot be read now would. Empty:
     // never. A test sees the retry of a passing failure (D-213).
     std::function<bool()> load_fault;
+    // For tests only: asked on the main thread when a loaded configuration
+    // starts; true: that start fails, as one whose channels cannot be
+    // assigned would. Empty: never. A test sees the recovery after a start
+    // failure behind a detach (D-223).
+    std::function<bool()> start_fault;
     // For tests only: the workers never take a reload's hand-over, so that
     // the main thread's bound is reached and the reload ends as a stall,
     // which restarts onto the new configuration (the lead's C; D-218).
     bool reload_ignore_offers = false;
+    // The memory bound of a live reload (RELOAD_FALLBACK_BYTES); a test
+    // sets a small one to force the detach and reattach on a small tree.
+    // At least 1.
+    std::uint64_t reload_fallback_bytes = RELOAD_FALLBACK_BYTES;
     // For tests only: asked by each worker at each boundary before it takes
     // a reload's hand-over over; false holds the hand-over there, the main
     // loop running on (the committee on PR 271, a newer active during a

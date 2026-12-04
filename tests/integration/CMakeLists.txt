@@ -314,9 +314,15 @@ scada_add_test(scada-driver-process-integration-test KIND integration
   # integration test has (the committee on #233, D-185).
   SUITES DriverProcess RestoredTag SystemTags HungChannel Identity
     RefusedJournal UnitRestarts Commands TagWriterTest StoreStart
-    GenerationChange LiveReload LiveReloadCommands)
+    GenerationChange LiveReload LiveReloadCommands ReferenceReload)
 add_dependencies(scada-driver-process-integration-test
   scada-tagd scada-drv-test scada-driver-test-sim)
+# The reload on the reference load (D-223) is a performance test: run by
+# `ctest --preset perf`, with the release flags, and not by the
+# integration runs.
+set_tests_properties(
+  scada-driver-process-integration-test.ReferenceReload
+  PROPERTIES LABELS perf)
 # The check mode of the real scada-drv-test (CS 13.1, conformance test 22;
 # D-211): stage 7's runner on it, and its system calls traced. Not in a
 # sanitizer build: no program built with a sanitizer runs as a check child

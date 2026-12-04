@@ -26,6 +26,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <fstream>
+#include <ios>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -108,6 +110,8 @@ constexpr std::size_t MAX_LOG_QUEUE = LOG_MAX_QUEUE_CAPACITY;
 constexpr std::size_t MAX_PENDING_WRITES = 256;
 // `--unreadable-loads`: a few are enough for any test.
 constexpr std::uint32_t MAX_UNREADABLE_LOADS = 100;
+// `--reload-fallback-bytes`: up to 1 TiB.
+constexpr std::uint64_t MAX_FALLBACK_BYTES = std::uint64_t{1} << 40U;
 // A queue name is at most 31 bytes (TD 1.3): `result.test.` takes 12.
 constexpr std::size_t MAX_SOURCE_NAME = 19;
 
@@ -120,6 +124,8 @@ constexpr std::string_view USAGE =
     "           [--unreadable-loads N] [--zone-dir DIR]\n"
     "           [--unwritable-shapes] [--reload-ignore-offers]\n"
     "           [--gate-offers PATH] [--gate-release PATH]\n"
+    "           [--fault-loads PATH] [--fault-starts PATH]\n"
+    "           [--reload-fallback-bytes N]\n"
     "           (--endpoint CHANNEL (tcp HOST PORT | serial PATH BAUD))...\n"
     "         | [--source S]...\n"
     "         ( --channel NAME (tcp HOST PORT | serial PATH BAUD)\n"
@@ -173,6 +179,13 @@ constexpr std::string_view USAGE =
     "PATH exists; the main loop runs on. --gate-release makes the main\n"
     "thread hold the command thread's release of a reload, once every\n"
     "worker took it over, while PATH exists.\n"
+    "--fault-loads makes a load end as one of files not readable now while\n"
+    "PATH holds a count above 0, and takes one from the count.\n"
+    "--fault-starts does the same to the start of a loaded configuration,\n"
+    "which then fails.\n"
+    "--reload-fallback-bytes sets the memory bound of a live reload (both\n"
+    "expanded files together; default RELOAD_FALLBACK_BYTES): at or above\n"
+    "it a reload goes through the detach and reattach.\n"
     "Without --store, the configuration is given by the options below.\n"
     "A driver of the test protocol. A point reads one unit of space 0 into\n"
     "an INT64 tag <device>.<point>; GROUP is 0 (200 ms), 1 (1 s) or 2\n"
@@ -328,12 +341,15 @@ public:
             !options_.hold_written_fifo.empty() ||
             !options_.gate_takes.empty() || !options_.gate_offers.empty() ||
             !options_.gate_release.empty() || options_.unreadable_loads != 0 ||
+            !options_.fault_loads.empty() || !options_.fault_starts.empty() ||
+            options_.settings.reload_fallback_bytes != RELOAD_FALLBACK_BYTES ||
             !options_.settings.zone_dir.empty() || options_.unwritable_shapes) {
             *err_ << "scada-drv-test: --base-dir and a --channel are "
                      "required, --endpoint, --hold-load, --hold-start, "
                      "--hold-written, --gate-takes, --gate-offers, "
                      "--gate-release, "
-                     "--unreadable-loads, "
+                     "--unreadable-loads, --fault-loads, --fault-starts, "
+                     "--reload-fallback-bytes, "
                      "--zone-dir and --unwritable-shapes only with --store\n"
                   << USAGE;
             return std::nullopt;
@@ -389,6 +405,19 @@ private:
         if (arg == "--hold-written") {
             options_.hold_written_fifo = next();
             return !options_.hold_written_fifo.empty();
+        }
+        if (arg == "--fault-loads") {
+            options_.fault_loads = next();
+            return !options_.fault_loads.empty();
+        }
+        if (arg == "--fault-starts") {
+            options_.fault_starts = next();
+            return !options_.fault_starts.empty();
+        }
+        if (arg == "--reload-fallback-bytes") {
+            return take(options_.settings.reload_fallback_bytes,
+                        MAX_FALLBACK_BYTES) &&
+                   options_.settings.reload_fallback_bytes > 0;
         }
         if (arg == "--unreadable-loads") {
             return take(options_.unreadable_loads, MAX_UNREADABLE_LOADS) &&
@@ -883,6 +912,18 @@ private:
 };
 
 }  // namespace
+
+bool take_fault(const std::string& path) {
+    std::uint64_t left = 0;
+    {
+        std::ifstream count(path);
+        if (!(count >> left) || left == 0) {
+            return false;
+        }
+    }
+    std::ofstream(path, std::ios::trunc) << (left - 1) << '\n';
+    return true;
+}
 
 std::string_view drv_test_usage() noexcept {
     return USAGE;

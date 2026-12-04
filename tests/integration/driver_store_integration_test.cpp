@@ -6,6 +6,7 @@
 
 #include "compile_fixture.h"
 #include "driver_fixture.h"
+#include "reference_load.h"
 #include "requester.h"
 #include "scada/common/result.h"
 #include "scada/conf/expanded_config.h"
@@ -27,6 +28,7 @@
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -926,6 +928,71 @@ std::string with_channel_key(std::string yaml, std::string_view key,
 // A suite of its own, so that its CTest test has its own time.
 class LiveReload : public StoreStart {
 protected:
+    // Version 1 running, then version 2 made active with one start fault
+    // armed: a start that fails after the detach, behind the memory
+    // bound's detach or a channel's enable change. True once the driver
+    // logged the recovery.
+    ::testing::AssertionResult fails_to_start_after_the_detach(bool by_memory) {
+        const fs::path faults = temp_dir() / "faults";
+        start_tagd(channels());
+        add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+        set_active(1);
+        std::vector<std::string> args{"--fault-starts", faults.string()};
+        if (by_memory) {
+            args.insert(args.end(), {"--reload-fallback-bytes", "1"});
+        }
+        if (!launch(args)) {
+            return ::testing::AssertionFailure() << "not launched";
+        }
+        if (const ::testing::AssertionResult running =
+                logs(driver(), R"(MESSAGE_ID="driver-running")");
+            !running) {
+            return running;
+        }
+        std::ofstream(faults) << "1\n";
+        add_version(2, ID_B, generation_hash(),
+                    by_memory ? one_device(ONE_POINT, "        timeout: 2s\n")
+                              : with_channel_key(one_device(ONE_POINT),
+                                                 "enabled", "false"));
+        set_active(2);
+        return logs(driver(), R"(MESSAGE_ID="driver-reload-recovered")");
+    }
+
+    // After fails_to_start_after_the_detach(): version 2 refused behind
+    // the fallback, version 1 running again with state 1 and its point
+    // reading, then a clean stop.
+    void expect_version_1_recovered() {
+        const std::string err = driver().err();
+        EXPECT_TRUE(has(err, R"(MESSAGE_ID="driver-reload-fallback")") &&
+                    has(err, R"(MESSAGE_ID="driver-reload-refused")") &&
+                    has(err, R"(MESSAGE_ID="driver-reload-recovering")"))
+            << err;
+        EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-reload-applied")")) << err;
+        observe();
+        EXPECT_TRUE(eventually(
+            handle("sys.proc.drv-test.config_id"),
+            [](const scada_value& value) { return value.value == ID_A_TAG; }));
+        EXPECT_EQ(read(handle("sys.proc.drv-test.config_state")).value,
+                  APPLIED);
+        EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
+            return good_with(value, SIM_VALUE);
+        })) << driver().err();
+        EXPECT_TRUE(stops_cleanly());
+    }
+
+    // The driver has logged `line` `times` times.
+    ::testing::AssertionResult logs_times_of(std::string_view line,
+                                             std::size_t times) {
+        if (driver().wait_for_error(
+                [&](std::string_view err) {
+                    return count_of(err, line) >= times;
+                },
+                WAIT_LIMIT)) {
+            return ::testing::AssertionSuccess();
+        }
+        return ::testing::AssertionFailure() << driver().err();
+    }
+
     // The `times`th reload applied through the detach and reattach
     // (D-222), with `config_id` tag `id_tag` and state 1.
     ::testing::AssertionResult applied_through_the_detach(std::uint64_t id_tag,
@@ -1302,6 +1369,101 @@ TEST_F(LiveReload, AChannelDisabledByAReloadGoesThroughTheDetach) {
     EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
         return good_with(value, SIM_VALUE);
     })) << driver().err();
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// The owner's (a) (D-223): both expanded files together at the memory
+// bound (forced here by a bound of 1 byte) go through the detach and
+// reattach, with no load aside; the attach loads the new version.
+TEST_F(LiveReload, AReloadAtTheMemoryBoundGoesThroughTheDetach) {
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    ASSERT_TRUE(launch({"--reload-fallback-bytes", "1"}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    add_version(2, ID_B, generation_hash(),
+                one_device(ONE_POINT, "        timeout: 2s\n"));
+    set_active(2);
+    ASSERT_TRUE(applied_through_the_detach(ID_B_TAG, 1));
+    EXPECT_TRUE(has(driver().err(), "memory bound")) << driver().err();
+    EXPECT_TRUE(has(driver().err(), R"(BOUND_BYTES="1")")) << driver().err();
+    EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
+        return good_with(value, SIM_VALUE);
+    })) << driver().err();
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// D-223: the new configuration fails after the detach (one load fault):
+// its `config_id` is refused, state 2, and the running one, loaded again
+// from its file held since before the detach, runs again: state 1, its
+// point reading.
+TEST_F(LiveReload, ANewConfigurationThatFailsAfterTheDetachRecovers) {
+    const fs::path faults = temp_dir() / "faults";
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    ASSERT_TRUE(launch(
+        {"--reload-fallback-bytes", "1", "--fault-loads", faults.string()}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    std::ofstream(faults) << "1\n";
+    add_version(2, ID_B, generation_hash(),
+                one_device(ONE_POINT, "        timeout: 2s\n"));
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-recovered")"));
+    const std::string err = driver().err();
+    EXPECT_TRUE(has(err, R"(MESSAGE_ID="driver-reload-refused")") &&
+                has(err, R"(FALLBACK="1")") &&
+                has(err, R"(MESSAGE_ID="driver-reload-recovering")"))
+        << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-reload-applied")")) << err;
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_id"),
+        [](const scada_value& value) { return value.value == ID_A_TAG; }));
+    EXPECT_EQ(read(handle("sys.proc.drv-test.config_state")).value, APPLIED);
+    EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
+        return good_with(value, SIM_VALUE);
+    })) << driver().err();
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// D-223: a start that fails after the detach recovers as a load that
+// fails does, whichever fallback detached: a channel disabled by the
+// reload (the owner's (b)) or the memory bound. The new `config_id` is
+// refused; the running one, loaded again from its held file, runs again.
+TEST_F(LiveReload, AStartFailingAfterAnEnableFallbackRecovers) {
+    ASSERT_TRUE(fails_to_start_after_the_detach(false));
+    expect_version_1_recovered();
+}
+
+TEST_F(LiveReload, AStartFailingAfterAMemoryFallbackRecovers) {
+    ASSERT_TRUE(fails_to_start_after_the_detach(true));
+    expect_version_1_recovered();
+}
+
+// D-223: the new configuration fails after the detach and so does the
+// running one's reload (two faults): refused, as slice 9 does, and retried
+// from the store after the back-off, which then loads the new version.
+TEST_F(LiveReload, BothConfigurationsFailingIsRefusedThenRetried) {
+    const fs::path faults = temp_dir() / "faults";
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    ASSERT_TRUE(launch(
+        {"--reload-fallback-bytes", "1", "--fault-loads", faults.string()}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    std::ofstream(faults) << "2\n";
+    add_version(2, ID_B, generation_hash(),
+                one_device(ONE_POINT, "        timeout: 2s\n"));
+    set_active(2);
+    ASSERT_TRUE(
+        logs(driver(), R"(MESSAGE_ID="driver-reload-recovery-failed")"));
+    ASSERT_TRUE(logs_times_of(R"(MESSAGE_ID="driver-running")", 2));
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_id"),
+        [](const scada_value& value) { return value.value == ID_B_TAG; }));
+    EXPECT_EQ(read(handle("sys.proc.drv-test.config_state")).value, APPLIED);
     EXPECT_TRUE(stops_cleanly());
 }
 
@@ -2187,6 +2349,120 @@ TEST_F(LiveReloadCommands, AFailedDeviceMovedIntoARunningOnesSlotIsRefused) {
     ASSERT_TRUE(reload_to(2, idle_pair(true)));
     EXPECT_TRUE(refused_at_check_8(*requester, target));
     EXPECT_TRUE(stops_cleanly());
+}
+
+// The reload's performance on the reference load (reference 15.2; the
+// lead's Q3 on slice 10, D-223): 50,000 points over 10 channels, each
+// channel's 30 devices on a simulator of their own. A version whose only
+// change is the `normal` poll group's period is reloaded live; the time
+// from the rename of `active` to `config_state` 1 with the new `config_id`
+// is held to 2 s. A suite of its own, labelled perf (CMakeLists.txt).
+class ReferenceReload : public StoreStart {
+protected:
+    // The 10 simulators, then scada-drv-test --store with each channel at
+    // its simulator; false if any did not start.
+    bool launch_reference() {
+        namespace ref = reference;
+        std::vector<std::string> args{"--store", store().string()};
+        for (std::size_t channel = 0; channel < ref::CHANNELS; ++channel) {
+            std::optional<ChildProcess> sim = start_sim(ref::sim_args());
+            if (!sim.has_value()) {
+                return false;
+            }
+            args.insert(args.end(),
+                        {"--endpoint", ref::channel_name(channel), "tcp",
+                         "127.0.0.1", std::to_string(port_of(*sim))});
+            sims_.push_back(std::move(*sim));
+        }
+        std::optional<ChildProcess> driver = start_driver(args);
+        if (!driver.has_value()) {
+            return false;
+        }
+        reference_driver_.emplace(std::move(*driver));
+        return true;
+    }
+
+    ChildProcess& reference_driver() {
+        if (!reference_driver_.has_value()) {
+            std::abort();
+        }
+        return *reference_driver_;
+    }
+
+    // Version 2's `config_id` with state 1, seen within WAIT_LIMIT.
+    ::testing::AssertionResult applied_b() {
+        if (!eventually(handle("sys.proc.drv-test.config_id"),
+                        [](const scada_value& value) {
+                            return value.value == ID_B_TAG;
+                        }) ||
+            !eventually(handle("sys.proc.drv-test.config_state"),
+                        [](const scada_value& value) {
+                            return value.value == APPLIED;
+                        })) {
+            return ::testing::AssertionFailure() << reference_driver().err();
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // Version 1 of the reference load from the store, running, the last
+    // channel's last device answering.
+    ::testing::AssertionResult runs_reference() {
+        namespace ref = reference;
+        with_requester({.sources = {"cmd"}, .tags = ref::output_tags()});
+        start_tagd(ref::channels());
+        add_version(1, ID_A, generation_hash(), ref::yaml("1s"), {"cmd"});
+        set_active(1);
+        if (!launch_reference() ||
+            !logs(reference_driver(), R"(MESSAGE_ID="driver-running")")) {
+            return ::testing::AssertionFailure() << "not running";
+        }
+        observe();
+        if (!eventually(handle("c10d30.h99"), [](const scada_value& value) {
+                return value.quality == SCADA_QUALITY_GOOD;
+            })) {
+            return ::testing::AssertionFailure() << reference_driver().err();
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // The figures of the reload, for the log and the test's record.
+    static void report_reference(const std::string& err, std::int64_t took_ms) {
+        const auto field = [&](std::string_view key) {
+            const std::vector<std::int64_t> values =
+                fields_of(err, "driver-reload-applied", key);
+            return values.empty() ? std::int64_t{-1} : values.front();
+        };
+        ::testing::Test::RecordProperty("reload_ms", std::to_string(took_ms));
+        std::cout << "reference reload: rename to config_state 1 " << took_ms
+                  << " ms; driver-reload-applied " << field("DURATION_MS")
+                  << " ms (load " << field("LOAD_MS") << " ms, build aside "
+                  << field("BUILD_MS") << " ms)\n";
+    }
+
+private:
+    std::vector<ChildProcess> sims_;
+    std::optional<ChildProcess> reference_driver_;
+};
+
+TEST_F(ReferenceReload, ALiveReloadOfTheReferenceLoadTakesUnderTwoSeconds) {
+    namespace ref = reference;
+    constexpr std::int64_t LIMIT_MS = 2'000;
+    ASSERT_TRUE(runs_reference());
+    add_version(2, ID_B, generation_hash(), ref::yaml("2s"), {"cmd"});
+    const auto renamed = SteadyClock::now();
+    set_active(2);
+    ASSERT_TRUE(applied_b());
+    const auto took_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             SteadyClock::now() - renamed)
+                             .count();
+    ASSERT_TRUE(
+        logs(reference_driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    const std::string err = reference_driver().err();
+    report_reference(err, took_ms);
+    EXPECT_LE(took_ms, LIMIT_MS);
+    EXPECT_TRUE(has(err, R"(TRIGGER="watch")")) << err;
+    EXPECT_FALSE(has(err, R"(FALLBACK="1")")) << err;
+    EXPECT_TRUE(end_with(reference_driver(), SIGTERM).has_value());
 }
 
 // Conformance test 30, the requests: one in flight, one taken and not
