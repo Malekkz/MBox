@@ -419,6 +419,7 @@ StepEnd ChannelEngine::send_step(PendingOrder& pending, std::uint32_t step,
     // abandons the step, and a close in between is abortive (DI 10; the
     // committee's MUST 2 and 6; D-181).
     const WriteSpan span(*transport_);
+    exchange_open_ = true;  // until its whole answer is read (D-226)
     const IoStatus status =
         transport_->send(std::span(tx_).first(encoded.length));
     ++counts_.requests;

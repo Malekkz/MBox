@@ -81,17 +81,27 @@ the version store (D-207, amending D-142):
   D-213): what is queued is answered ABORTED by the library, what was
   taken and not started ABORTED NOT_STARTED, a write in flight completes
   and is answered before the detach, selections end; the workers stop
-  within the stop budget, every connection is closed in order (a FIN) and
-  the driver attaches to the new generation at once and loads it, the old
+  within the stop budget and the driver attaches to the new generation at
+  once and loads it, the old
   configuration freed first (reused when the version is the same). Every
   order carries its generation's number; an outcome of another is counted
   in `stale_outcomes`, never answered. `driver-generation-changed` gives
   DURATION_MS, from the RETIRING to `config_state` 1. Past
   `generation_change_limit` the late change is logged at WARNING with the
   hold outputs left held: the safe write past the limit (G6) comes with
-  phase 5. Every connection is closed and opened again at a change (the
-  phase-2 interim, #263): a device slow to free its single session may
-  read COMM_FAIL for a moment after a commit.
+  phase 5.
+- A connection the change did not alter is kept across it (DI 9.2 step 8,
+  D-226): same channel name, still enabled, the same reconnect row, and
+  idle when its worker stopped (connected, no order sent and answered
+  after the stop asked, the last exchange's whole answer read: no read
+  given up, no time-out). The new engine starts on it connected: its
+  devices start again as after a connect, `sys.drv.<channel>.state` stays
+  connected and `connects` and `refused_connects` do not move
+  (driver-connection-kept, CHANNEL). Every other connection is closed in
+  order (a FIN), at the stop or, if kept and not wanted, before any new
+  connection opens. Kept connections are closed when the driver ends, its
+  start fails, or it waits (idle, refused, retrying). The same holds for
+  the enable fallback and the memory fallback below.
 
 `scada-drv-test --store DIR --endpoint CHANNEL tcp HOST PORT ...` starts
 the test protocol's driver this way.
@@ -135,7 +145,8 @@ loaded and checked first, then the drain, the stop and the detach, and
 the attach starts from it (driver-reload-fallback, then
 driver-reload-applied with `FALLBACK=1`). As at a generation change,
 selections end, what is queued or taken and not started is answered
-ABORTED NOT_STARTED, a write in flight completes, and connections reopen.
+ABORTED NOT_STARTED, a write in flight completes, and connections are kept
+or reopened by the same rule (D-226).
 
 A reload whose two expanded files together reach 56 MiB
 (`RELOAD_FALLBACK_BYTES`, the owner's (a), D-223) goes through the detach
@@ -154,8 +165,7 @@ file is released when the reload ends. driver-reload-applied carries
 `LOAD_MS` and `BUILD_MS` (the load and the build aside); a look the
 watch brings forward logs driver-store-look.
 
-Not yet here: connections kept
-across a generation change, and the safe write past the change limit.
+Not yet here: the safe write past the change limit.
 `docs/decisions.md` D-130 to D-148 record the choices the contracts left
 open.
 

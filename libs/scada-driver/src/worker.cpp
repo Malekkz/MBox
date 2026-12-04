@@ -101,12 +101,13 @@ void Worker::set_log(std::shared_ptr<LogQueue> queue) noexcept {
 void Worker::assign(const CompiledChannel& channel,
                     const FrameProtocol& protocol,
                     std::unique_ptr<Transport> transport,
-                    std::vector<DeviceCaps> caps,
-                    std::int64_t stall_limit_ns) noexcept {
+                    std::vector<DeviceCaps> caps, std::int64_t stall_limit_ns,
+                    std::optional<KeptCounts> kept) noexcept {
     channel_ = &channel;
     protocol_ = &protocol;
     transport_ = std::move(transport);
     caps_ = std::move(caps);
+    start_kept_ = transport_ != nullptr ? kept : std::nullopt;
     stall_limit_ns_.store(stall_limit_ns, std::memory_order_release);
     named_channel_.store(&channel, std::memory_order_release);
 }
@@ -171,6 +172,15 @@ bool Worker::offer(std::unique_ptr<EngineHandover>& handover) noexcept {
         link_->wake_worker();
     }
     return true;
+}
+
+std::unique_ptr<Transport> Worker::take_kept(KeptCounts& counts) noexcept {
+    if (!returned() || !kept_.has_value()) {
+        return nullptr;
+    }
+    counts = *kept_;
+    kept_.reset();
+    return std::move(transport_);
 }
 
 std::unique_ptr<EngineHandover> Worker::take_retired() noexcept {
@@ -393,6 +403,11 @@ void Worker::serve(TagWriter& writer) noexcept {
         fail(engine->status());
         return;
     }
+    if (start_kept_.has_value()) {
+        // A connection kept across the generation change (D-226): connected
+        // from the first write of the system tags, its counts unchanged.
+        (void)engine->start_connected(*start_kept_);
+    }
     writer.seed(*engine, *channel_);
     // 9.1: "Diagnostic tags are written with their current values", after
     // the walk of the owner wrote them NOT_INIT (D-146).
@@ -439,17 +454,28 @@ void Worker::serve(TagWriter& writer) noexcept {
         moved();
     }
     engine_ = nullptr;
-    // Stopped at a boundary: nothing more is read. The close is orderly (a
-    // FIN), but on a stream with unread bytes, an abandoned read's answer,
-    // the kernel sends a reset instead.
-    transport_->close(false);
+    // Kept for the next generation's engine when asked and idle (D-226):
+    // open, its wake cleared, its state left showing connected.
+    const bool keep = keep_at_stop_.load(std::memory_order_acquire) &&
+                      !sent_at_stop_ && engine->idle_connection();
+    if (!keep) {
+        // Stopped at a boundary: nothing more is read. The close is orderly
+        // (a FIN), but on a stream with unread bytes, an abandoned read's
+        // answer, the kernel sends a reset instead.
+        transport_->close(false);
+    }
     transport_->set_wake(-1);
     // The counters' last values, which the period may have held back: a
     // reader after the stop sees every request the channel sent (D-146).
     writer.flush_system(*engine, *channel_, clock_->monotonic_ns());
-    // The channel's state says so (11.1), and its devices' as for a channel
-    // not connected (3.5; review M3).
-    writer.stopped_system(*channel_);
+    if (keep) {
+        kept_ = KeptCounts{.connects = engine->counts().connects,
+                           .refused = engine->counts().refused};
+    } else {
+        // The channel's state says so (11.1), and its devices' as for a
+        // channel not connected (3.5; review M3).
+        writer.stopped_system(*channel_);
+    }
     writer.notify();
     refused_.store(writer.refused(), std::memory_order_relaxed);
     hand_events(*engine);
@@ -507,6 +533,11 @@ bool Worker::claim(std::uint64_t ticket) noexcept {
 }
 
 void Worker::ended(const OrderEnd& end) noexcept {
+    if (end.sent && stopping()) {
+        // An order outstanding at the stop, answered after it: its
+        // connection is not kept (D-226).
+        sent_at_stop_ = true;
+    }
     if (held_.end(*link_, end)) {
         moved();
     }

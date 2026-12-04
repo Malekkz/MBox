@@ -5052,7 +5052,7 @@ Status: accepted (the lead's rulings on the slice 9 plan, #104 comment 735534216
 Context: until now a driver ended with exit 1 when its generation retired ("the generation change comes with slice 8"). DI 9.2 lists what a driver does instead. Some of it needs parts that come later: keeping connections open across a change, the safe write past the limit (G6), and a device's cancel of a native selection.
 
 Decision:
-- **Interim of DI 9.2 step 8 (Q1; approved by the product owner, 2026-12-02).** A change rebuilds every worker and the command thread and reopens every connection, also for a channel the change did not touch. Keeping unchanged connections comes with the reload slice (#263).
+- **Interim of DI 9.2 step 8 (Q1; approved by the product owner, 2026-12-02).** A change rebuilds every worker and the command thread and reopens every connection, also for a channel the change did not touch. Keeping unchanged connections comes with the reload slice (#263). Ended by D-226: a connection the change did not alter is kept.
 - **The sequence, store mode only.** The main thread sees RETIRING at its heartbeat. Then:
   1. The command thread drains its `cmd` queues with `scada_queue_next` until RETIRING. The library answers what is still queued ABORTED. A request handed over before that is answered ABORTED NOT_STARTED and never dispatched (`CommandCore::abort_retiring`).
   2. Selections end.
@@ -5811,3 +5811,58 @@ Revision (the committee's review of PR 275, the lead, 2026-12-04):
 - 13.2 says retention keeps the target of the version active at the time of the commit.
 - The two exit-3 journal messages, and the README's `MESSAGE_ID` row, now cover a unit whose applied versions were all refused ("no version that was applied and not refused at boot remains").
 - `PowerCut.ACutRetentionIsFinishedByTheNextOne` has four applied versions, so retention removes two and the sweep cuts between two removals again.
+
+## D-226: A connection the change did not alter is kept across a generation change
+
+Date: 2026-12-04
+Phase / issue: 2, #104 (slice 10c), #263; driver interface 9.2 step 8, 7.2, 7.3, 11.1; D-213, D-214, D-218, D-222, D-223
+Status: proposed (the plan approved by the lead, with the rulings Q1 to Q3). **Review by a person** (restart behaviour).
+
+Context: DI 9.2 step 8 says "connections stay open unless the change altered the channel". D-213's interim reopened every connection at a generation change. #263 asks to keep a connection when its channel and devices are unchanged.
+
+Decision:
+- **Scope (Q2).** A generation change, the enable fallback (D-222) and the memory fallback (D-223). All three stop the workers, detach and attach again, so one rule serves them. A live reload already keeps its connections (D-218).
+- **What is unaltered (Q1).** A connection is kept for a channel of the new configuration with the same name, enabled, and the same reconnect-row digest (`CompiledChannel::digests.reset`, D-214). The reconnect row holds every key whose change reopens a channel (its transport and endpoint keys among them), so nothing else needs comparing. #263's "the devices" is read as covered by each device's reset row, not by a reopen: the new engine starts every device again as after a connect, so a device key that changed takes effect on the kept connection. A changed device is not a changed connection, and a reopen would only cost the device its session. A channel removed, disabled, or whose reconnect row changed has its connection closed.
+- **Idle at a boundary (Q3).** A worker keeps its connection at the stop only when all of these hold:
+  - it is connected;
+  - no order it sent ended after the stop was asked (`Worker::ended` with `sent`). This covers a write in flight when the stop came and a list completing its steps;
+  - the last exchange ended with its whole answer read, and no byte of a later frame is held (`ChannelEngine::idle_connection`). A read the stop gave up, a request that timed out and an answer that broke all leave the exchange open. Bytes of that exchange could still arrive, and the next engine would take them for its own.
+
+  Otherwise it is closed at the stop, in order, as before.
+- **No state is carried.** The new engine carries nothing from the old one but the connection and two counts:
+  - The transport holds no protocol state. `TcpTransport` holds `endpoint_`, `fd_`, `error_`, `errno_` and `resets_`. `SerialTransport` holds `settings_`, `fd_`, `error_`, `errno_` and `low_latency_`. Its wake is cleared at the stop and set to the new worker's stop eventfd.
+  - The receive buffer `rx_` and its carry, transaction numbers, timers, the scheduler, the failure tracker and every point's state live in the engine and start fresh. `ChannelEngine::start_connected` runs what a connect of its own runs (`begin_connection`) without making or counting one.
+  - On a serial line, what came since the old engine's last answer is dropped before the first send (7.2, G3).
+- **Close before open.** Every connection not kept is closed before any new connection opens. A worker that does not keep closes at its stop, before the detach. A kept connection the new configuration does not want is closed at the start of `assign_channels`, before any worker is given a transport. A device that takes one session, or a serial line under its lock (`flock`, 7.2), is free when the new connection opens. This holds for TCP and serial alike.
+- **Status tags.** A kept channel's `sys.drv.<channel>.state` shows CONNECTED throughout:
+  - the old worker does not write the stopped state;
+  - the 9.1 walk keeps the value and only marks it BAD NOT_INIT;
+  - the new engine's first write is CONNECTED, never CONNECTING.
+
+  `connects` and `refused_connects` carry the old engine's counts (`KeptCounts`), so they do not move. The other counters start again as at any start (D-146).
+- **How long a connection is kept.** From the old workers' stop to the next start's `assign_channels`. It is closed when the driver ends (`finish`), when the start fails (`start_failed`), and when the driver waits instead of starting: the store phases IDLE, REFUSED and RETRYING (`wait_in`). While the driver waits for the tag database to come back (CONNECTING), a kept connection stays open. If the peer closes it meanwhile, the new engine's first step sees the close (`closed_by_peer`) and connects again by the rules of a lost connection (7.3).
+- **Logs.** driver-connection-kept (INFO, CHANNEL) for each connection handed to a new worker.
+
+Tests:
+- Unit (`channel_engine_carry_test.cpp`):
+  - `KeptConnection.AnAnsweredLastExchangeIsIdle`, `ATimedOutLastRequestIsNotIdle` (idle again after an answer), `AnAbandonedReadIsNotIdle`, `BytesOfALaterFrameHeldAreNotIdle` and `AConnectionNotMadeIsNotIdle`;
+  - `ANewEngineStartsOnItConnectedWithItsCounts`: no connect made or counted, the counts carried, the devices read again, and every link written CONNECTED;
+  - `AnEngineThatHasSteppedIsNotStartedConnected`.
+
+  Mutants that drop the time-out mark, the held-bytes check or the connected check, or that skip the counts, each fail one of these.
+- Process (`driver_store_integration_test.cpp`, suite `KeptConnection`): two channels, each on its own simulator, polled every 60 s so that only the rule decides.
+  - `TheUnchangedChannelIsKeptAndTheChangedOneClosedFirst`: c1 has one accept and no close; c2, whose reconnect row changed, is closed before it opens again. The simulator now says `pending` when a connection waits while another is served, and says nothing here.
+  - `ADeviceKeyChangeKeepsTheConnection` (`on_mismatch`, a reset row).
+  - `ARemovedChannelIsClosedAndAnAddedOneOpens`.
+  - `AReadInFlightAtTheStopReopens` and `ATimedOutLastRequestReopens`. The second cannot tell a time-out from a read given up at the stop; the unit tests can.
+  - `TheConnectsCounterOfAKeptChannelDoesNotMove`: 2 after a live reload's reconnect, still 2 after the change, where a fresh count would read 1.
+  - `AnEnableFallbackKeepsTheOtherChannel`: c1's state and counter are read throughout the fallback, never other than CONNECTED and 1; c2 is closed.
+  - `AMemoryFallbackKeepsTheConnections`.
+  - `ASerialLineIsKept`: on a pseudo-terminal, no refused open, the counter unchanged, and the line answers on.
+  - `GenerationChange.EachRequestIsAnsweredOnceAndNoneIsActedOnAfterIt` now also checks that the write outstanding at the stop closes its connection (a second accept).
+
+  Process mutants: writing the stopped state for a kept channel fails the enable-fallback test. Ignoring the order rule fails `EachRequest...`. Not starting the engine connected fails seven of the nine.
+
+Consequences:
+- A commit that changes only devices, points, outputs or another channel no longer costs a device its session, and no longer shows COMM_FAIL for a moment.
+- If the new configuration is refused, or the driver waits, a kept channel's state tag keeps the value CONNECTED, marked BAD NOT_INIT by the 9.1 walk. NOT_INIT says the value is no state.
