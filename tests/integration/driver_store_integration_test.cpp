@@ -1459,6 +1459,41 @@ TEST_F(LiveReload, TheBoundTakesTheSizeOfTheConfigurationRunningNow) {
     EXPECT_TRUE(stops_cleanly());
 }
 
+// The committee on PR 277 (systems): after a channel-enable fallback the
+// running size is the new configuration's, not 0. Version 2 disables the
+// channel (the enable fallback, under the bound); version 3, larger and
+// still disabled, must take the memory fallback, as 2 and 3 together
+// reach the bound. Caught when the kept load carries no size: 3 alone is
+// under it.
+TEST_F(LiveReload, AReloadAfterAnEnableFallbackCountsItsSize) {
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    add_version(2, ID_B, generation_hash(),
+                with_channel_key(one_device(ONE_POINT), "enabled", "false"));
+    add_version(3, std::string(ID_LENGTH, '3'), generation_hash(),
+                with_channel_key(one_device(ONE_POINT, "        timeout: 2s\n"),
+                                 "enabled", "false, connect_timeout: 6s"));
+    const std::uintmax_t one = expanded_bytes(store(), 1);
+    const std::uintmax_t two = expanded_bytes(store(), 2);
+    const std::uintmax_t three = expanded_bytes(store(), 3);
+    ASSERT_GT(three, one);
+    const std::uintmax_t bound = one + two + 1;  // > 1+2 and 3; <= 2+3
+    set_active(1);
+    ASSERT_TRUE(launch({"--reload-fallback-bytes", std::to_string(bound)}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    set_active(2);
+    ASSERT_TRUE(applied_through_the_detach(ID_B_TAG, 1));
+    EXPECT_TRUE(
+        has(driver().err(), R"(REASON="a channel enabled or disabled")"))
+        << driver().err();
+    set_active(3);
+    ASSERT_TRUE(applied_through_the_detach(ID_3_TAG, 2));
+    EXPECT_TRUE(has(driver().err(),
+                    R"(BYTES=")" + std::to_string(two + three) + R"(")"))
+        << driver().err();
+    EXPECT_TRUE(stops_cleanly());
+}
+
 // C++ S2 on PR 277: a bound that neither file reaches alone, only both
 // together, is reached: the reload goes through the detach. Caught when the
 // new file's size is left out.
@@ -1597,25 +1632,59 @@ TEST_F(LiveReload, BothConfigurationsFailingIsRefusedThenRetried) {
 // faults): refused and retried from the store with the back-off, as two
 // load failures are, never an exit; the retry then runs the new version.
 TEST_F(LiveReload, BothStartsFailingIsRefusedThenRetried) {
+    const HoldFifo hold(temp_dir() / "hold");
     const fs::path faults = temp_dir() / "faults";
     start_tagd(channels());
     add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
     set_active(1);
-    ASSERT_TRUE(launch(
-        {"--reload-fallback-bytes", "1", "--fault-starts", faults.string()}));
+    ASSERT_TRUE(launch({"--reload-fallback-bytes", "1", "--fault-starts",
+                        faults.string(), "--hold-load", hold.path()}));
+    ASSERT_TRUE(hold.release());  // the start's load
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
     std::ofstream(faults) << "2\n";
     add_version(2, ID_B, generation_hash(),
                 one_device(ONE_POINT, "        timeout: 2s\n"));
     set_active(2);
+    ASSERT_TRUE(hold.release());  // version 2's load; its start fails
+    // Each release after the record of the step before it: a release
+    // racing a load that has not yet closed the FIFO would be lost.
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-recovering")"));
+    ASSERT_TRUE(hold.release());  // the held file's load; its start fails
     ASSERT_TRUE(
         logs(driver(), R"(MESSAGE_ID="driver-reload-recovery-failed")"));
-    ASSERT_TRUE(logs_times_of(R"(MESSAGE_ID="driver-running")", 2));
+    // Refused at the attach, then the retry from the store after the
+    // back-off (at least 1 s); its load is held, so the refusal is
+    // readable meanwhile.
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-load-retrying")"));
+    const std::size_t loadings =
+        count_of(driver().err(), R"(MESSAGE_ID="driver-loading")");
+    ASSERT_TRUE(logs_times_of(R"(MESSAGE_ID="driver-loading")", loadings + 1));
+    // The configuration that failed last, the running one, is published
+    // refused (version 2's refusal was written before its recovery).
     observe();
     EXPECT_TRUE(eventually(
         handle("sys.proc.drv-test.config_id"),
+        [](const scada_value& value) { return value.value == ID_A_TAG; }));
+    EXPECT_EQ(read(handle("sys.proc.drv-test.config_state")).value, REFUSED);
+    // The retry's load comes after the back-off of at least 1 s, counted
+    // from the attach after the second failure (whose record comes before
+    // that attach).
+    const std::string err = driver().err();
+    const std::vector<std::int64_t> failed =
+        record_times_ms(err, R"(MESSAGE_ID="driver-reload-recovery-failed")");
+    const std::vector<std::int64_t> loading =
+        record_times_ms(err, R"(MESSAGE_ID="driver-loading")");
+    ASSERT_FALSE(failed.empty());
+    ASSERT_FALSE(loading.empty());
+    constexpr std::int64_t LEAST_BACKOFF_MS = 1000;
+    EXPECT_GE(loading.back() - failed.back(), LEAST_BACKOFF_MS) << err;
+    ASSERT_TRUE(hold.release());  // the retry's load: version 2 runs
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_id"),
         [](const scada_value& value) { return value.value == ID_B_TAG; }));
-    EXPECT_EQ(read(handle("sys.proc.drv-test.config_state")).value, APPLIED);
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_state"),
+        [](const scada_value& value) { return value.value == APPLIED; }));
     EXPECT_TRUE(stops_cleanly());
 }
 
@@ -2835,6 +2904,34 @@ TEST_F(GenerationChange, TheSameVersionInANewGenerationIsReused) {
     EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
         return good_with(value, SIM_VALUE);
     }));
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// The committee on PR 277 (C++): a configuration reused at a generation
+// change keeps its file's size. Version 1, reused in a new generation of
+// the same hash, then version 2, larger: the two together reach the bound
+// and 2 alone does not, so the reload goes through the detach. Caught when
+// the reused configuration carries no size, with the start's check of the
+// size removed (with it, the reused start is refused).
+TEST_F(GenerationChange, AReloadAfterAReusedConfigurationCountsItsSize) {
+    start_tagd(tags_of(1));
+    add_version(1, ID_A, generation_hash(), output_yaml());
+    add_version(2, ID_B, generation_hash(), slow_output_yaml());
+    const std::uintmax_t one = expanded_bytes(store(), 1);
+    const std::uintmax_t two = expanded_bytes(store(), 2);
+    const std::uintmax_t bound = two + 1;  // > 2, <= 1+2
+    set_active(1);
+    ASSERT_TRUE(launch({"--reload-fallback-bytes", std::to_string(bound)}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    same_hash_generation();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-config-reused")"));
+    ASSERT_TRUE(logs_times(R"(MESSAGE_ID="driver-running")", 2));
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    const std::string err = driver().err();
+    EXPECT_TRUE(has(err, R"(FALLBACK="1")")) << err;
+    EXPECT_TRUE(has(err, R"(BYTES=")" + std::to_string(one + two) + R"(")"))
+        << err;
     EXPECT_TRUE(stops_cleanly());
 }
 

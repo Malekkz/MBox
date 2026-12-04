@@ -574,6 +574,13 @@ private:
     // command thread, `config_id` and `config_state` 1, then the driver's
     // READY (the start log and `driver-running`).
     [[nodiscard]] Status start_loaded(detail::LoadResult result) noexcept;
+    // A load's result for a configuration compiled before (kept for a
+    // fallback or reused at a generation change), with its file's size,
+    // which the memory bound needs: a parameter, so it cannot be left out
+    // (the committee on PR 277).
+    static detail::LoadResult loaded_result(
+        std::unique_ptr<CompiledConfig> config, LoadContext context,
+        std::uint64_t file_bytes);
     // The end of a generation change, if one is under way, once the new
     // one runs: the removed outputs' records and `driver-generation-changed`
     // (D-213).
@@ -897,6 +904,7 @@ private:
     // known (`reuse_kept`), and the start log's context of the one running.
     std::unique_ptr<CompiledConfig> kept_;
     LoadContext kept_context_;
+    std::uint64_t kept_bytes_ = 0;  // its expanded file's size
     LoadContext running_context_;
     // The last unreadable load's reason, logged once until it changes.
     std::string unreadable_;
@@ -2549,7 +2557,27 @@ void Driver::Impl::refuse(const detail::LoadResult& result) noexcept {
                 LogLevel::NOTICE, "driver-waiting-change");
 }
 
+detail::LoadResult Driver::Impl::loaded_result(
+    std::unique_ptr<CompiledConfig> config, LoadContext context,
+    std::uint64_t file_bytes) {
+    detail::LoadResult result;
+    result.loaded.outcome = LoadOutcome::LOADED;
+    result.loaded.version = context.version;
+    result.loaded.config_id = config->config_id;
+    result.loaded.config_hash = config->config_hash;
+    result.loaded.file_bytes = file_bytes;
+    result.loaded.config = std::move(config);
+    result.context = std::move(context);
+    return result;
+}
+
 Status Driver::Impl::start_loaded(detail::LoadResult result) noexcept {
+    // Every configuration from the store comes with its file's size (the
+    // memory bound counts it); one without is a defect, never started.
+    if (from_store_ && result.loaded.file_bytes == 0) {
+        return {StatusCode::INTERNAL,
+                "a configuration without its file's size (a defect)"};
+    }
     // The compile refused any output its protocol cannot write (CF-641).
     // Whatever starts is the running configuration now: the start, either
     // fallback's attach and the recovery (the held file's size) alike.
@@ -3200,13 +3228,9 @@ void Driver::Impl::begin_fallback(std::string_view reason) noexcept {
     }
     LiveReload& reload = *reload_;
     try {
-        detail::LoadResult result;
-        result.loaded.outcome = LoadOutcome::LOADED;
-        result.loaded.version = reload.context.version;
-        result.loaded.config_id = reload.config->config_id;
-        result.loaded.config_hash = reload.config->config_hash;
-        result.loaded.config = std::move(reload.config);
-        result.context = std::move(reload.context);
+        detail::LoadResult result =
+            loaded_result(std::move(reload.config), std::move(reload.context),
+                          reload.file_bytes);
         fallback_id_ = result.loaded.config_id;
         fallback_ = std::move(result);
     } catch (const std::bad_alloc&) {
@@ -3630,6 +3654,7 @@ bool Driver::Impl::release() noexcept {
         // before any load (`reuse_kept`; D-213).
         kept_ = std::move(owned_);
         kept_context_ = running_context_;
+        kept_bytes_ = running_bytes_;
     }
     owned_.reset();
     running_state_ = detail::ConfigState::LOADING;
@@ -3743,6 +3768,8 @@ std::optional<RunEnd> Driver::Impl::connect_step(std::int64_t now,
         backoff_ = detail::next_backoff_ns(backoff_);
         next_try_ = add(now, backoff_);
         store_phase_ = StorePhase::RETRYING;
+        waiting_for("both configurations failed: retrying", LogLevel::NOTICE,
+                    "driver-load-retrying");
         return std::nullopt;
     }
     if (std::optional<detail::LoadResult> reloaded = take_fallback()) {
@@ -3779,13 +3806,8 @@ std::optional<detail::LoadResult> Driver::Impl::reuse_kept() noexcept {
             release_kept("not the same version and zones");
             return std::nullopt;
         }
-        detail::LoadResult result;
-        result.loaded.outcome = LoadOutcome::LOADED;
-        result.loaded.version = kept_context_.version;
-        result.loaded.config_id = kept_->config_id;
-        result.loaded.config_hash = kept_->config_hash;
-        result.loaded.config = std::move(kept_);
-        result.context = kept_context_;
+        detail::LoadResult result =
+            loaded_result(std::move(kept_), kept_context_, kept_bytes_);
         active_at_load_ = active_number();
         return result;
     } catch (const std::bad_alloc&) {
