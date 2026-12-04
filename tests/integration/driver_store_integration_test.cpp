@@ -926,6 +926,34 @@ std::string with_channel_key(std::string yaml, std::string_view key,
 // A suite of its own, so that its CTest test has its own time.
 class LiveReload : public StoreStart {
 protected:
+    // The `times`th reload applied through the detach and reattach
+    // (D-222), with `config_id` tag `id_tag` and state 1.
+    ::testing::AssertionResult applied_through_the_detach(std::uint64_t id_tag,
+                                                          std::size_t times) {
+        if (!driver().wait_for_error(
+                [&](std::string_view err) {
+                    return count_of(err, R"(FALLBACK="1")") >= times;
+                },
+                WAIT_LIMIT)) {
+            return ::testing::AssertionFailure() << driver().err();
+        }
+        const std::string err = driver().err();
+        if (count_of(err, R"(MESSAGE_ID="driver-reload-fallback")") < times ||
+            count_of(err, R"(MESSAGE_ID="driver-reattach")") < times ||
+            has(err, "driver-generation-retiring")) {
+            return ::testing::AssertionFailure() << err;
+        }
+        observe();
+        if (!eventually(handle("sys.proc.drv-test.config_id"),
+                        [&](const scada_value& value) {
+                            return value.value == id_tag;
+                        }) ||
+            read(handle("sys.proc.drv-test.config_state")).value != APPLIED) {
+            return ::testing::AssertionFailure() << "not applied: " << err;
+        }
+        return ::testing::AssertionSuccess();
+    }
+
     // The driver started on the serial line at `path`, running, its point
     // reading the simulator's value.
     ::testing::AssertionResult runs_serial(const std::string& path) {
@@ -990,6 +1018,8 @@ TEST_F(LiveReload, ASameHashVersionIsReloadedLiveOnTheSameConnection) {
         fields_of(driver().err(), "driver-reload-applied", "DURATION_MS");
     ASSERT_EQ(took.size(), 1U);
     EXPECT_LE(took.front(), 2000);
+    // Started by the watch of `active`, not by the poll 5 s later (D-222).
+    EXPECT_TRUE(has(driver().err(), R"(TRIGGER="watch")")) << driver().err();
     // A request after the reload, on the same connection: still one
     // accept.
     const std::size_t before = count_of(sim().out(), "request ");
@@ -1204,9 +1234,55 @@ TEST_F(LiveReload, ANewerActiveDuringTheLoadDropsItAndIsLoaded) {
     EXPECT_TRUE(stops_cleanly());
 }
 
-// d06: a channel enabled or disabled is refused for now (D-218): state 2,
-// the reason named, the running configuration kept.
-TEST_F(LiveReload, AChannelDisabledByAReloadIsRefusedForNow) {
+// D-222, the committee's f07 on PR 274: refused, the driver looks at
+// `active` when the watch reports its rename (driver-store-look,
+// TRIGGER="watch"), not at the next 5 s poll, and loads the new version.
+TEST_F(LiveReload, RefusedTheWatchBringsTheNextLookForward) {
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(),
+                one_device(ONE_POINT, "        demote_after: 1000\n"));
+    set_active(1);
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-config-refused")"));
+    add_version(2, ID_B, generation_hash(), one_device(ONE_POINT));
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    const std::string err = driver().err();
+    const std::size_t look = err.find(R"(MESSAGE_ID="driver-store-look")");
+    EXPECT_NE(look, std::string::npos) << err;
+    EXPECT_LT(look, err.find(R"(MESSAGE_ID="driver-running")")) << err;
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// D-222, the committee's f06 on PR 274: a watch lost with its store
+// (moved away) is set up again at a 5 s look once the store is back, and
+// the next reload is started by it, not by the poll.
+TEST_F(LiveReload, ALostWatchIsSetUpAgainAtTheNextLook) {
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    const fs::path away = store().string() + ".away";
+    fs::rename(store(), away);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-watch-unavailable")"));
+    fs::rename(away, store());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-watch-restored")"));
+    add_version(2, ID_B, generation_hash(),
+                one_device(ONE_POINT, "        timeout: 2s\n"));
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    const std::string err = driver().err();
+    EXPECT_TRUE(has(err, R"(TRIGGER="watch")")) << err;
+    EXPECT_FALSE(has(err, R"(TRIGGER="poll")")) << err;
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// The owner's (b) (D-222): a channel disabled by a reload goes through the
+// detach and reattach. The driver runs the new `config_id`, state 1; the
+// channel sends nothing more and its point reads BAD NOT_INIT; enabled
+// again by the next reload, it reads.
+TEST_F(LiveReload, AChannelDisabledByAReloadGoesThroughTheDetach) {
     start_tagd(channels());
     add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
     set_active(1);
@@ -1215,19 +1291,17 @@ TEST_F(LiveReload, AChannelDisabledByAReloadIsRefusedForNow) {
     add_version(2, ID_B, generation_hash(),
                 with_channel_key(one_device(ONE_POINT), "enabled", "false"));
     set_active(2);
-    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-refused")"));
-    EXPECT_TRUE(has(driver().err(), "a channel enabled or disabled"))
-        << driver().err();
-    observe();
-    EXPECT_TRUE(eventually(
-        handle("sys.proc.drv-test.config_state"),
-        [](const scada_value& value) { return value.value == REFUSED; }));
-    const std::size_t before = count_of(sim().out(), "request ");
-    EXPECT_TRUE(sim().wait_for_output(
-        [&](std::string_view out) {
-            return count_of(std::string(out), "request ") > before;
-        },
-        WAIT_LIMIT));
+    ASSERT_TRUE(applied_through_the_detach(ID_B_TAG, 1));
+    const std::size_t sent = count_of(sim().out(), "request ");
+    EXPECT_TRUE(eventually(handle("d1.p"), not_init)) << driver().err();
+    EXPECT_EQ(count_of(sim().out(), "request "), sent) << sim().out();
+    add_version(3, std::string(ID_LENGTH, '3'), generation_hash(),
+                one_device(ONE_POINT));
+    set_active(3);
+    ASSERT_TRUE(applied_through_the_detach(ID_3_TAG, 2));
+    EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
+        return good_with(value, SIM_VALUE);
+    })) << driver().err();
     EXPECT_TRUE(stops_cleanly());
 }
 
@@ -1360,6 +1434,22 @@ protected:
         return true;
     }
 
+    // `yaml` with its channel disabled as version 2, then as it is as
+    // version 3, each applied through the detach (D-222).
+    ::testing::AssertionResult disabled_then_enabled(const std::string& yaml) {
+        add_version(2, ID_B, generation_hash(),
+                    with_channel_key(yaml, "enabled", "false"), {"cmd"});
+        set_active(2);
+        if (const ::testing::AssertionResult first =
+                logs_times(R"(FALLBACK="1")", 1);
+            !first) {
+            return first;
+        }
+        add_version(3, id_of(3), generation_hash(), yaml, {"cmd"});
+        set_active(3);
+        return logs_times(R"(FALLBACK="1")", 2);
+    }
+
     // The driver has logged `line` `times` times.
     ::testing::AssertionResult logs_times(std::string_view line,
                                           std::size_t times) {
@@ -1391,6 +1481,17 @@ protected:
             read(handle("sys.proc.drv-test.config_id")).value;
         if (config_id != id_tag) {
             return ::testing::AssertionFailure() << "config_id " << config_id;
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // One write in flight, its answer held by the simulator.
+    ::testing::AssertionResult held_write(Requester& requester) {
+        if (requester.post(
+                0, direct(requester.handle("d1.level"), IN_FLIGHT_VALUE),
+                LONG_LIFETIME) != SCADA_OK ||
+            !prints(sim(), "held 1")) {
+            return ::testing::AssertionFailure() << "no write in flight";
         }
         return ::testing::AssertionSuccess();
     }
@@ -1428,17 +1529,21 @@ protected:
     }
 
     // The next two results are ABORTED: one the worker's NOT_STARTED, the
-    // other the library's.
-    static ::testing::AssertionResult two_aborted(Requester& requester) {
+    // other the library's. Without a retirement (a reload through the
+    // detach, D-222) the library drains nothing: both are the command
+    // thread's NOT_STARTED.
+    static ::testing::AssertionResult two_aborted(Requester& requester,
+                                                  bool retired = true) {
         const std::optional<scada_write_result> first = requester.result(0);
         const std::optional<scada_write_result> second = requester.result(0);
         if (!first.has_value() || !second.has_value()) {
             return ::testing::AssertionFailure() << "fewer than two results";
         }
+        const int not_started = (first->protocol_error == NOT_STARTED ? 1 : 0) +
+                                (second->protocol_error == NOT_STARTED ? 1 : 0);
         if (first->status != SCADA_RESULT_ABORTED ||
             second->status != SCADA_RESULT_ABORTED ||
-            (first->protocol_error == NOT_STARTED) ==
-                (second->protocol_error == NOT_STARTED)) {
+            not_started != (retired ? 1 : 2)) {
             return ::testing::AssertionFailure()
                    << "status " << int{first->status} << " and "
                    << int{second->status} << ", protocol_error "
@@ -1503,12 +1608,19 @@ protected:
 
     // While the write is held: the order not started and the queued request
     // answered ABORTED, one write only; then the write's answer, OK, before
-    // the detach, and nothing more in the old generation.
-    ::testing::AssertionResult answered_across(Requester& requester) {
-        if (!logs(driver(), R"(MESSAGE_ID="driver-generation-retiring")")) {
+    // the detach, and nothing more in the old generation. `begun` and
+    // `ended` are the records of the change: a generation change's, or a
+    // reload's through the detach (D-222).
+    ::testing::AssertionResult answered_across(
+        Requester& requester,
+        std::string_view begun = R"(MESSAGE_ID="driver-generation-retiring")",
+        std::string_view ended = R"(MESSAGE_ID="driver-generation-changed")",
+        bool retired = true) {
+        if (!logs(driver(), begun)) {
             return ::testing::AssertionFailure() << "no change";
         }
-        if (const ::testing::AssertionResult aborted = two_aborted(requester);
+        if (const ::testing::AssertionResult aborted =
+                two_aborted(requester, retired);
             !aborted) {
             return aborted;
         }
@@ -1520,7 +1632,7 @@ protected:
             !done) {
             return done;
         }
-        if (!logs(driver(), R"(MESSAGE_ID="driver-generation-changed")")) {
+        if (!logs(driver(), ended)) {
             return ::testing::AssertionFailure() << "the change did not end";
         }
         if (requester.result(0, NONE_WITHIN).has_value()) {
@@ -1637,8 +1749,43 @@ protected:
 
 // A live reload of generation 1 (same tag set, another `config_id`): its
 // own suite, beside GenerationChange whose helpers it uses.
+std::string slow_output_yaml();
+
 class LiveReloadCommands : public GenerationChange {
 protected:
+    // Version 1 of slow_output_yaml() running with a write held in flight
+    // at the device, then version 2, its channel disabled, made active:
+    // true once the reload goes through the detach (driver-reload-fallback),
+    // the held write keeping the workers from stopping.
+    ::testing::AssertionResult detaching_with_a_held_write(
+        std::unique_ptr<Requester>& requester) {
+        requester = run_first(slow_output_yaml(), {}, {"--hold-writes", "1"});
+        if (requester == nullptr) {
+            return ::testing::AssertionFailure() << "no requester or driver";
+        }
+        if (const ::testing::AssertionResult held = held_write(*requester);
+            !held) {
+            return held;
+        }
+        add_version(2, ID_B, generation_hash(),
+                    with_channel_key(slow_output_yaml(), "enabled", "false"),
+                    {"cmd"});
+        set_active(2);
+        return logs(driver(), R"(MESSAGE_ID="driver-reload-fallback")");
+    }
+
+    // The driver ends on version 3: its `config_id`, then a clean stop.
+    ::testing::AssertionResult runs_version_3() {
+        observe();
+        if (!eventually(handle("sys.proc.drv-test.config_id"),
+                        [](const scada_value& value) {
+                            return value.value == ID_3_TAG;
+                        })) {
+            return ::testing::AssertionFailure() << driver().err();
+        }
+        return stops_cleanly();
+    }
+
     // Version `number` of `yaml` under the running tag set, made active;
     // true once the driver logged it applied.
     ::testing::AssertionResult reload_to(std::size_t number,
@@ -1869,6 +2016,95 @@ TEST_F(LiveReloadCommands, AGenerationChangeAfterTheWorkerTookOverCompletes) {
     EXPECT_TRUE(reports(ID_3_TAG, APPLIED));
     EXPECT_TRUE(stops_cleanly());
     EXPECT_FALSE(has(driver().err(), "driver-stall")) << driver().err();
+}
+
+// The owner's (b) (D-222): a reload that disables the channel goes through
+// the detach and reattach, which ends what a generation change ends: the
+// write in flight completes once, the order not started and the queued
+// request are answered ABORTED NOT_STARTED (the command thread's: no
+// retirement, so the library drains nothing), and nothing is answered
+// after.
+TEST_F(LiveReloadCommands, AChannelDisabledAbortsWhatAGenerationChangeAborts) {
+    const fs::path gate = temp_dir() / "gate";
+    const std::unique_ptr<Requester> requester = run_first(
+        output_yaml(), {"--gate-takes", gate.string()}, {"--hold-writes", "1"});
+    if (requester == nullptr) {
+        FAIL() << "no requester or driver";
+    }
+    ASSERT_TRUE(three_requests(*requester, gate));
+    add_version(2, ID_B, generation_hash(),
+                with_channel_key(output_yaml(), "enabled", "false"), {"cmd"});
+    set_active(2);
+    ASSERT_TRUE(answered_across(*requester,
+                                R"(MESSAGE_ID="driver-reload-fallback")",
+                                R"(FALLBACK="1")", false));
+    fs::remove(gate);
+    EXPECT_TRUE(stops_cleanly());
+    EXPECT_EQ(writes(), 1U) << sim().out();
+}
+
+// The same, for a selection: disabled and enabled again by two reloads,
+// each through the detach, the channel's selection made before is
+// NOT_SELECTED, and nothing is written.
+TEST_F(LiveReloadCommands, AChannelDisabledAndEnabledEndsItsSelection) {
+    const std::unique_ptr<Requester> requester =
+        run_first(output_yaml(", sbo: true"));
+    if (requester == nullptr) {
+        FAIL() << "no requester or driver";
+    }
+    const std::optional<std::uint64_t> selection = selected(*requester);
+    if (!selection.has_value()) {
+        FAIL() << "no selection";
+    }
+    ASSERT_TRUE(disabled_then_enabled(output_yaml(", sbo: true")));
+    observe();
+    ASSERT_TRUE(device_runs());
+    EXPECT_TRUE(not_selected(*requester, *selection));
+    EXPECT_TRUE(stops_cleanly());
+    EXPECT_EQ(writes(), 0U) << sim().out();
+}
+
+// output_yaml() with a 10 s write timeout: the stop's budget holds a write
+// in flight long enough for a test to change `active` or the generation
+// during a reload's detach.
+std::string slow_output_yaml() {
+    std::string yaml = output_yaml();
+    const std::string unit = "        unit_id: 1\n";
+    yaml.replace(yaml.find(unit), unit.size(), unit + "        timeout: 10s\n");
+    return yaml;
+}
+
+// The committee on PR 274 (SCADA S1, C++ f03): a version activated during
+// the detach of a reload through it does not drop the configuration kept
+// for it. The driver comes up on v2 (the channel disabled), state 1, and
+// then reloads v3 at its next look (TRIGGER="after-reload").
+TEST_F(LiveReloadCommands, AVersionActivatedDuringTheDetachFollowsTheKeptOne) {
+    std::unique_ptr<Requester> requester;
+    ASSERT_TRUE(detaching_with_a_held_write(requester));
+    add_version(3, id_of(3), generation_hash(), slow_output_yaml(), {"cmd"});
+    set_active(3);
+    ASSERT_TRUE(sim().send_signal(SIGUSR1));  // the write's answer
+    ASSERT_TRUE(logs_times(R"(FALLBACK="1")", 2));
+    const std::string err = driver().err();
+    EXPECT_TRUE(has(err, R"(CONFIG_ID=")" + std::string(ID_B) + R"(" )") &&
+                has(err, R"(TRIGGER="after-reload")") &&
+                !has(err, "driver-load-dropped"))
+        << err;
+    EXPECT_TRUE(runs_version_3());
+}
+
+// C++ f04: the generation changed during the detach: the kept
+// configuration, of another tag set, is dropped and the new generation's
+// version is loaded as usual, with no FALLBACK=1 record.
+TEST_F(LiveReloadCommands, AGenerationChangedDuringTheDetachDropsTheKeptOne) {
+    std::unique_ptr<Requester> requester;
+    ASSERT_TRUE(detaching_with_a_held_write(requester));
+    change_to(3, slow_output_yaml(), {"cmd"});
+    ASSERT_TRUE(sim().send_signal(SIGUSR1));  // the write's answer
+    ASSERT_TRUE(logs(driver(), R"(REASON="the generation changed")"));
+    ASSERT_TRUE(logs_times(R"(MESSAGE_ID="driver-running")", 2));
+    EXPECT_FALSE(has(driver().err(), R"(FALLBACK="1")")) << driver().err();
+    EXPECT_TRUE(runs_version_3());
 }
 
 // Check 8's refusal of a device that never answered, INITIALISING (DI 8.2).
