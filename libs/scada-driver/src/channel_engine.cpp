@@ -473,6 +473,12 @@ bool ChannelEngine::start_connected(const KeptState& kept) noexcept {
     // or repeated answer, which a framing without a transaction id would
     // take for the answer of the first request (the committee's B1).
     drain_kept_ = true;
+    if (channel_->transport == TransportKind::SERIAL) {
+        // A device may still be sending on the line: the first send waits
+        // for the line's quiet time as after noise (7.2, G3; D-229), so
+        // that it does not collide. The drain drops what came before.
+        discard_before_send_ = true;
+    }
     return true;
 }
 

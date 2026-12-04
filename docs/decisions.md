@@ -5870,7 +5870,7 @@ Tests:
   - `AMemoryFallbackKeepsTheConnections`.
   - `ASerialLineIsKept`: on a pseudo-terminal, no refused open, the counter unchanged, and the line answers on.
   - `ARefusedNewGenerationClosesTheKeptConnections` and `AnIdleNewGenerationClosesTheKeptConnections` (k08): both simulators see their connection closed. Both fail when `wait_in` does not close.
-  - The tag database wait (CONNECTING) has no process test. Stopping scada-tagd and then detaching (an enable fallback) does not reach the wait in a way a test can rely on: the driver logs nothing after the reattach for 60 s. The change is the one line that closes, beside the release of the kept configuration on the same branch.
+  - The tag database wait (CONNECTING): `WaitingForTheTagDatabaseClosesTheKeptConnections`, added by D-229.
   - `GenerationChange.EachRequestIsAnsweredOnceAndNoneIsActedOnAfterIt` now also checks that the write outstanding at the stop closes its connection (a second accept).
 
   Process mutants: writing the stopped state for a kept channel fails the enable-fallback test. Ignoring the order rule fails `EachRequest...`. Not starting the engine connected fails seven of the nine.
@@ -5878,3 +5878,28 @@ Tests:
 Consequences:
 - A commit that changes only devices, points, outputs or another channel no longer costs a device its session, and no longer shows COMM_FAIL for a moment.
 - If the new configuration is refused, or the driver waits, a kept channel's state tag keeps the value CONNECTED, marked BAD NOT_INIT by the 9.1 walk. NOT_INIT says the value is no state.
+
+## D-229: The follow-ups of slice 10c, and #281
+
+Date: 2026-12-04
+Phase / issue: 2, #104; #281; D-226; tag database 10.1, 11.1, 11.2
+Status: proposed (the lead's list after PR 280, and the lead's rulings on #281 and on the serial line).
+
+Context: PR 280 (D-226) merged with four small items left, and with one gap: no process test of the kept connections closed while the driver waits for the tag database. The test that tried to reach that wait seemed to show a stall, filed as #281.
+
+Decision:
+- **#281 is not a defect** (closed). Thread stacks showed every thread of the driver in its normal wait. The full log showed the fallback complete 100 ms after `driver-reattach`. The "silence" came from the test, which printed a partial copy of the driver's stderr. The attach succeeds with scada-tagd stopped because TD 11.2 gives attach no "tagd down" result. A stopped scada-tagd's generation stays mapped and attachable (TD 10.1), and only `scada_tag_status` reports `SCADA_E_TAGD_DOWN`. A scada-tagd started again on the same tag set reuses the generation (TD 11.1), so nothing retires and a kept connection stays.
+  - `attach_verdict` keeps `SCADA_E_TAGD_DOWN` as WAIT, as a guard, with a comment that attach never returns it today.
+- **The test harness.** `ChildProcess::out()` and `err()` on a process that is not const now read what the process wrote and was not yet read, without waiting, before they return. A failure message that prints them then shows what the process had written, not an older copy of it. The const versions stay as they were.
+- **The wait for the tag database is reached through `ENOENT`** (TD 11.2: no `current`). The test moves `current` aside before an enable fallback's reattach and back after; the running scada-tagd is not touched. The driver logs `driver-waiting-tagd`, the kept connections close, and the kept load is dropped (D-213 B1). Once `current` is back, version 2 is loaded again from the store and runs, and c1 connects again.
+- **The drop before an order's first step** (`send_step`) is a guard, no path reaches it first. An order cannot be a kept engine's first send: its devices start again as after a connect, not RUNNING until a read answers, and check 8 refuses an order to a device that is not RUNNING, with nothing sent. The first send is a read, and the read drops what arrived (D-226).
+- **The serial line (the lead's ruling).** On a kept serial line (`rtu`) the first send waits for the line's quiet time, as after noise (7.2, G3), as well as the drain. A device still sending at the start would otherwise be talked over. `rtu_over_tcp` has no shared line to collide on, so the drain alone serves.
+- **`ChannelState::reset`'s comment** says a kept connection keeps its counter.
+- **The test simulator** says `transaction ID` after each request with `--transactions`, the id its frame carries.
+
+Tests:
+- `KeptConnection.WaitingForTheTagDatabaseClosesTheKeptConnections` (process): `driver-waiting-tagd`, both simulators see the close, then c1 accepts again and nothing is kept. Fails when the wait does not close (`wait_in` replaced by the bare phase). 3 of 3 runs passed.
+- `KeptConnection.TheWorkerPassesTheTransactionCounterOn` (process, `--transactions`): c1's first request has id 0, and the new engine's first has id 1. Fails when the worker keeps an empty `ChannelState`.
+- `KeptConnection.AnOrderIsNeverTheFirstSendOfAKeptEngine` (unit): an order added before the first step is REJECTED DEVICE_UNAVAILABLE, nothing sent, and the first request on the bus is a read.
+- `KeptConnection.AKeptSerialLineWaitsForQuietBeforeTheFirstSend` (unit): noise for 20 ms after the start; the first request comes at least the quiet time after the noise ends, and the device's value is read. Fails without the quiet-time wait.
+

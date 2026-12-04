@@ -27,7 +27,9 @@ public:
         return next_transaction_id_++;
     }
 
-    // Called by the framework at each connect.
+    // Called by the framework at each connect of its own. A connection kept
+    // across a generation change keeps its counter (D-226), so that no id
+    // of an earlier request is used again on it.
     void reset() noexcept { next_transaction_id_ = 0; }
 
 private:

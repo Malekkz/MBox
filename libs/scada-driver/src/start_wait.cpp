@@ -25,6 +25,10 @@ AttachVerdict attach_verdict(int code, int error_number) noexcept {
         case SCADA_E_NOT_FOUND:
             return AttachVerdict::IDLE;
         case SCADA_E_RETIRING:
+        // SCADA_E_TAGD_DOWN is a guard: attach never returns it today (TD
+        // 11.2 lists its codes). A stopped scada-tagd's generation stays
+        // attachable (TD 10.1), and only `scada_tag_status` reports it down
+        // (#281).
         case SCADA_E_TAGD_DOWN:
             return AttachVerdict::WAIT;
         case SCADA_E_IO:

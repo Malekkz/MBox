@@ -2810,6 +2810,31 @@ TEST(KeptConnection, StaleInputIsDroppedBeforeTheFirstSendOverTcp) {
 // The committee's S1: on `tcp` the transaction counter goes on from the
 // earlier engine's, so a late answer to an earlier request (id 0), arriving
 // after the drain and before the answer, is a stale frame, not an answer.
+// The lead's ruling on the serial quiet line (D-229): a device still
+// sending on a kept serial line at the start is not talked over; the first
+// request waits until the line has been quiet for its quiet time.
+TEST(KeptConnection, AKeptSerialLineWaitsForQuietBeforeTheFirstSend) {
+    CompiledChannel channel =
+        channel_of(1, quick_failure(2, 10), TransportKind::SERIAL);
+    channel.line = LineTiming{.bit_rate = 9600,
+                              .bits_per_char = bits_per_char(8, true, 1)};
+    Rig rig(std::move(channel), 1);
+    KeptState kept;
+    read_and_keep(rig, kept);
+    const std::int64_t start = rig.clock.monotonic_ns();
+    const std::int64_t noisy_until = start + 20 * MILLISECOND;
+    rig.transport.noise(start, noisy_until);
+    const std::size_t sent = rig.bus.log().size();
+    ChannelEngine engine(rig.channel, rig.protocol, rig.transport, rig.clock,
+                         rig.tags);
+    ASSERT_TRUE(engine.start_connected(kept));
+    (void)run_engine(engine, rig.clock, start + 200 * MILLISECOND);
+    ASSERT_GT(rig.bus.log().size(), sent);
+    EXPECT_GE(rig.bus.log()[sent].time_ns,
+              noisy_until + quiet_time_ns(rig.channel.line) - MILLISECOND);
+    EXPECT_EQ(rig.tags.point(0, 0).value, 8);
+}
+
 TEST(KeptConnection, TheTransactionCounterGoesOnOverTcp) {
     expect_the_real_answer(TransportKind::TCP, Stale::FIRST_ID, LATENCY / 2);
 }

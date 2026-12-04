@@ -1304,8 +1304,15 @@ TEST_F(Commands, AWriteOnlyTargetShowsTheValueWrittenUncertain) {
                value.quality == SCADA_QUALITY_UNCERTAIN &&
                (value.quality_flags & SCADA_FLAG_LOCAL_TIME) != 0;
     }));
-    EXPECT_EQ(request_at(running->sim.out(), 10).first, -1)
-        << "a wo point is never read: " << running->sim.out();
+    // The simulator says `request` for writes too: register 10's one
+    // request is the write. Read before #281's change to the harness, the
+    // output was a copy taken before the write's line came, so the old
+    // check, no request at all, held for the wrong reason.
+    const std::string out = running->sim.out();
+    const std::pair<std::int64_t, std::size_t> write = request_at(out, 10);
+    EXPECT_NE(write.first, -1) << out;
+    EXPECT_EQ(request_at(out, 10, write.second).first, -1)
+        << "a wo point is never read: " << out;
     EXPECT_TRUE(stops_cleanly(running->driver));
 }
 

@@ -112,7 +112,14 @@ public:
     // may belong to another process once this one has been reaped.
     [[nodiscard]] int pid() const noexcept { return pid_; }
 
-    // Everything captured so far.
+    // Everything captured so far, after reading what the process wrote and
+    // was not yet read, without waiting: what a failure message prints is
+    // then what the process had written when it was taken, not an older
+    // part of it (#281, where a partial copy looked like a stalled driver).
+    [[nodiscard]] const std::string& out();
+    [[nodiscard]] const std::string& err();
+    // Everything captured so far, without reading: from a const process,
+    // possibly short of what it has written.
     [[nodiscard]] const std::string& out() const noexcept { return out_; }
     [[nodiscard]] const std::string& err() const noexcept { return err_; }
 

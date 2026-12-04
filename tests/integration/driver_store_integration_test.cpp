@@ -3462,6 +3462,61 @@ TEST_F(KeptConnection, AnIdleNewGenerationClosesTheKeptConnections) {
     EXPECT_TRUE(stops_cleanly());
 }
 
+// The committee's S3 on PR 280: while the driver waits for the tag
+// database, the kept connections are closed. The wait is reached by the
+// attach finding no `current` (TD 11.2, SCADA_E_IO with ENOENT): it is moved
+// aside before an enable fallback's reattach, and back after. The running
+// scada-tagd is not touched (a stopped one would not do: an attach to its
+// generation succeeds, TD 10.1, 11.2; #281). Once `current` is back, the
+// driver attaches, loads version 2 and c1 connects again.
+TEST_F(KeptConnection, WaitingForTheTagDatabaseClosesTheKeptConnections) {
+    ASSERT_TRUE(runs_first({}));
+    const fs::path current = base() / "current";
+    const fs::path aside = base() / "current.aside";
+    fs::rename(current, aside);
+    add_version(2, ID_B, generation_hash(),
+                channels_yaml({.c2_keys = ", enabled: false"}));
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-waiting-tagd")"));
+    EXPECT_TRUE(prints(sim(), "peer closed"));
+    EXPECT_TRUE(prints(second_sim(), "peer closed"));
+    fs::rename(aside, current);
+    // The kept load was dropped at the wait (D-213 B1): version 2 is
+    // loaded again from the store and runs.
+    ASSERT_TRUE(logs_times_of(R"(MESSAGE_ID="driver-running")", 2));
+    EXPECT_TRUE(took(sim(), 2));
+    EXPECT_FALSE(has(driver().err(), "driver-connection-kept"))
+        << driver().err();
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// The lead's follow-up on PR 280 (D-229): the worker that keeps a
+// connection passes its transaction counter to the next generation's
+// engine. c1's first request had id 0; the new engine's first is id 1, not
+// 0 again.
+TEST_F(KeptConnection, TheWorkerPassesTheTransactionCounterOn) {
+    ASSERT_TRUE(runs_first({}, {}, {"--transactions"}));
+    ASSERT_TRUE(read_once());
+    ASSERT_TRUE(changes_to(2, {.d1_keys = "        on_mismatch: warn\n"}));
+    ASSERT_TRUE(read_once());
+    ASSERT_TRUE(requested(sim(), 2));
+    EXPECT_TRUE(kept(driver().err(), "c1")) << driver().err();
+    EXPECT_TRUE(sim().wait_for_output(
+        [](std::string_view out) { return count_of(out, "transaction ") >= 2; },
+        WAIT_LIMIT));
+    const std::string out = sim().out();
+    const std::size_t first = out.find("transaction ");
+    const std::size_t second = out.find("transaction ", first + 1);
+    ASSERT_NE(second, std::string::npos) << out;
+    EXPECT_EQ(out.substr(first, out.find('\n', first) - first), "transaction 0")
+        << out;
+    EXPECT_EQ(out.substr(second, out.find('\n', second) - second),
+              "transaction 1")
+        << out;
+    EXPECT_EQ(accepts(sim()), 1U) << out;
+    EXPECT_TRUE(stops_cleanly());
+}
+
 // A serial line is kept as a stream is: the generation change neither
 // closes nor opens it (no refused open, no connect counted: c1's counter
 // stays 2 after the live reload's reconnect), and the line answers on.
