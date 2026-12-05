@@ -2264,6 +2264,14 @@ Result<BootSwitchOutcome> switch_back_at_boot(const Store& store,
     }
 }
 
+Result<std::vector<HistoryEntry>> read_history_entries(const Store& store) {
+    try {
+        return detail::history_entries(store);
+    } catch (const std::bad_alloc&) {
+        return NO_MEMORY;
+    }
+}
+
 Result<bool> switched_back_in_boot(const Store& store,
                                    std::string_view boot_id) {
     try {

@@ -449,12 +449,20 @@ std::string seconds_text(std::int64_t nanoseconds) {
     return std::to_string(nanoseconds / NS_PER_S) + " s";
 }
 
-// The question of Q3: what the commit does, then whether to go on.
+// The question of Q3: what the commit does, then whether to go on. A
+// rollback's names the version whose tree it restores and, if that version
+// was refused at boot, when and why (D-225).
 std::string question(confstore::VersionNumber version,
-                     const Validated& validated, const Decision& decision,
+                     const CommitSource& source, const Validated& validated,
+                     const Decision& decision,
                      const std::vector<RemovedOutput>& removed) {
     std::string text = "Commit version " + std::to_string(version) +
-                       " (config_id " + validated.config_id + "): ";
+                       " (config_id " + validated.config_id + ")";
+    if (source.rollback_of.has_value()) {
+        text += ", the tree of version " + std::to_string(*source.rollback_of) +
+                " again";
+    }
+    text += ": ";
     if (decision.kind == confstore::ApplyKind::RELOAD) {
         text += "a reload: the tag set is that of the running generation.\n";
     } else {
@@ -476,6 +484,9 @@ std::string question(confstore::VersionNumber version,
                 "longer\n  than generation_change_limit (" +
                 seconds_text(validated.generation_change_limit_ns) + ").\n";
         }
+    }
+    if (!source.refused_at_boot.empty()) {
+        text += "  " + source.refused_at_boot + ".\n";
     }
     if (!decision.not_installed.empty()) {
         text += "  Not installed, not waited for: " +
@@ -606,9 +617,12 @@ int exit_code_of(confstore::ApplyState result) noexcept {
     }
 }
 
-std::string result_json(const confcommit::ObservedApply& observed,
+std::string result_json(const ConfigRequest& request,
+                        const confcommit::ObservedApply& observed,
                         const Validated& validated) {
-    std::string out = R"({"command":"commit","outcome":)";
+    std::string out = R"({"command":)";
+    append_json_string(out, short_name(request.command));
+    out += R"(,"outcome":)";
     append_json_string(out, confstore::to_text(observed.result));
     out += R"(,"version":)" + std::to_string(observed.version);
     out += R"(,"config_id":)";
@@ -643,10 +657,10 @@ std::string result_lines(const confcommit::ObservedApply& observed) {
 int tell_refused(const ConfigRequest& request, const Validated& validated,
                  std::ostream& out, std::ostream& err) {
     if (request.json) {
-        return write_text(
-            out, err,
-            report_json("commit", false, validated.report, validated.config_id),
-            EXIT_FAILED);
+        return write_text(out, err,
+                          report_json(short_name(request.command), false,
+                                      validated.report, validated.config_id),
+                          EXIT_FAILED);
     }
     return write_text(out, err,
                       report_lines(validated.report) + "refused: " +
@@ -657,13 +671,11 @@ int tell_refused(const ConfigRequest& request, const Validated& validated,
 
 // Asks the question of Q3, and takes the decision again after the answer:
 // the exit code if the commit must not go on, none if it may.
-std::optional<int> ask_to_go_on(const ConfigRequest& request,
-                                const Context& context,
-                                const confstore::Store& store,
-                                const Validated& validated, int dir,
-                                confstore::VersionNumber version,
-                                const Decision& decision, std::ostream& out,
-                                std::ostream& err) {
+std::optional<int> ask_to_go_on(
+    const ConfigRequest& request, const Context& context,
+    const confstore::Store& store, const Validated& validated, int dir,
+    confstore::VersionNumber version, const CommitSource& source,
+    const Decision& decision, std::ostream& out, std::ostream& err) {
     std::vector<RemovedOutput> removed;
     if (decision.kind == confstore::ApplyKind::RESTART) {
         Result<std::vector<RemovedOutput>> found =
@@ -676,7 +688,7 @@ std::optional<int> ask_to_go_on(const ConfigRequest& request,
     out << std::flush;
     err << std::flush;
     const std::optional<std::string> answer = context.prompter->ask(
-        question(version, validated, decision, removed), PROMPT_WAIT);
+        question(version, source, validated, decision, removed), PROMPT_WAIT);
     if (!answer.has_value() || !agrees(*answer)) {
         return fail(request, out, err, "not confirmed: nothing was committed",
                     EXIT_REFUSED);
@@ -694,15 +706,66 @@ std::optional<int> ask_to_go_on(const ConfigRequest& request,
     return std::nullopt;
 }
 
-// The comment of --comment, or asked; empty if none was given.
-std::string take_comment(const ConfigRequest& request, const Context& context) {
+// `rechecked.tmp/` removed if `source` was it (0.18): its copy is in
+// `<n>.tmp`, and `active` has not moved yet. The store's root is synced
+// before `active` is renamed: POSIX does not order the removal and the
+// rename on disk, and the power-cut row of 13.4 needs the removal first
+// (the systems review of PR 279).
+Status drop_rechecked(const Context& context, const confstore::Store& store,
+                      const confstore::StoreLock& lock,
+                      const CommitSource& source) {
+    if (!source.remove_rechecked) {
+        return {};
+    }
+    bool removed = false;
+    if (const Status status = confcommit::remove_root_entry(
+            store, lock, std::string(confstore::RECHECKED_TMP), removed,
+            *context.ops);
+        !status.ok() || !removed) {
+        return status;
+    }
+    if (const int error = context.ops->sync(store.descriptor()); error != 0) {
+        return failed(error,
+                      "the store's directory cannot be synced after "
+                      "rechecked.tmp/ was removed");
+    }
+    return {};
+}
+
+// The confirmation: --confirm, or the question of Q3. With --confirm, a
+// boot refusal of a rollback's restored version is said on `err` instead
+// (D-225). The exit code if the commit must not go on, none if it may.
+std::optional<int> confirm_commit(
+    const ConfigRequest& request, const Context& context,
+    const confstore::Store& store, const Validated& validated, int dir,
+    confstore::VersionNumber version, const CommitSource& source,
+    const Decision& decision, std::ostream& out, std::ostream& err) {
+    if (!request.confirm) {
+        return ask_to_go_on(request, context, store, validated, dir, version,
+                            source, decision, out, err);
+    }
+    if (!source.refused_at_boot.empty()) {
+        err << "scadactl: " << source.refused_at_boot << "\n";
+    }
+    return std::nullopt;
+}
+
+// The comment of --comment, or asked; empty if none was given. A
+// rollback's question offers a start the operator types or replaces
+// (D-225): nothing is taken without an answer.
+std::string take_comment(const ConfigRequest& request, const Context& context,
+                         const CommitSource& source) {
     if (request.comment.has_value()) {
         return *request.comment;
     }
-    return context.prompter
-        ->ask("Comment (what changed and why; name yourself under sudo): ",
-              PROMPT_WAIT)
-        .value_or("");
+    std::string asked =
+        "Comment (what changed and why; name yourself under sudo";
+    if (source.rollback_of.has_value()) {
+        asked += "; for example \"rollback to version " +
+                 std::to_string(*source.rollback_of) + ": <why>, <name>\"";
+    }
+    asked += "): ";
+    return context.prompter->ask(asked, PROMPT_WAIT).value_or("");
 }
 
 // The observation of the commit renamed at `renamed_ms` (steady clock).
@@ -734,8 +797,9 @@ int tell_unobserved(const ConfigRequest& request,
     if (!request.json) {
         return EXIT_INCOMPLETE;
     }
-    std::string text = R"({"command":"commit","outcome":"unobserved",)";
-    text += R"("version":)" + std::to_string(version);
+    std::string text = R"({"command":)";
+    append_json_string(text, short_name(request.command));
+    text += R"(,"outcome":"unobserved","version":)" + std::to_string(version);
     text += R"(,"config_id":)";
     append_json_string(text, validated.config_id);
     text += R"(,"error":)";
@@ -785,8 +849,14 @@ int run_commit(const ConfigRequest& request, const Context& context,
                std::ostream& out, std::ostream& err) {
     return run_commit(
         request, context, store, lock,
-        CommitSource{.tree = context.store_root / confstore::STAGING_DIR}, out,
-        err);
+        CommitSource{.tree = context.store_root / confstore::STAGING_DIR,
+                     .origin = confstore::Origin::COMMIT,
+                     .allow_active_tree = false,
+                     .observe = true,
+                     .rollback_of = std::nullopt,
+                     .refused_at_boot = {},
+                     .remove_rechecked = false},
+        out, err);
 }
 
 int run_commit(const ConfigRequest& request, const Context& context,
@@ -843,18 +913,17 @@ int run_commit(const ConfigRequest& request, const Context& context,
     // From here a Ctrl-C or SIGTERM never leaves the store half done: before
     // the commit it refuses, after it it ends the observation (Q1).
     const InterruptGuard interrupt;
-    if (!request.confirm) {
-        if (const std::optional<int> refused =
-                ask_to_go_on(request, context, store, validated, dir, version,
-                             decision.value(), out, err);
-            refused.has_value()) {
-            return *refused;
-        }
+    if (const std::optional<int> refused =
+            confirm_commit(request, context, store, validated, dir, version,
+                           source, decision.value(), out, err);
+        refused.has_value()) {
+        return *refused;
     }
-    const std::string comment = take_comment(request, context);
+    const std::string comment = take_comment(request, context, source);
     if (is_blank_comment(comment)) {
         return fail(request, out, err,
-                    "a commit needs a comment: nothing was committed",
+                    "a " + std::string(short_name(request.command)) +
+                        " needs a comment: nothing was committed",
                     EXIT_REFUSED);
     }
     if (const Status status =
@@ -873,10 +942,17 @@ int run_commit(const ConfigRequest& request, const Context& context,
     if (InterruptGuard::flag().load()) {
         return fail(request, out, err, STOPPED);
     }
+    // A cut from here on may leave `<n>.tmp`, which recovery removes, but
+    // never `rechecked.tmp/` beside a moved `active`.
+    if (const Status removed = drop_rechecked(context, store, lock, source);
+        !removed.ok()) {
+        return fail(request, out, err, removed);
+    }
     confcommit::PreparedCommit commit;
     commit.version = version;
     commit.processes = validated.processes;
     commit.origin = source.origin;
+    commit.rollback_of = source.rollback_of;
     commit.kind = decision.value().kind;
     commit.not_installed = decision.value().not_installed;
     for (const conf::Diagnostic& warning : validated.report.warnings) {
@@ -920,8 +996,8 @@ int run_commit(const ConfigRequest& request, const Context& context,
     tell_result(observed.value(), err);
     const int code = exit_code_of(observed.value().result);
     if (request.json) {
-        return write_text(out, err, result_json(observed.value(), validated),
-                          code);
+        return write_text(
+            out, err, result_json(request, observed.value(), validated), code);
     }
     return write_text(
         out, err,

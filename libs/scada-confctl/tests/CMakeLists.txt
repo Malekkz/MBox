@@ -5,6 +5,7 @@ scada_add_test(scada-confctl-unit-test
     boot_test.cpp
     commands_test.cpp
     commit_test.cpp
+    history_test.cpp
     stage_test.cpp
   DEPENDS scada::confctl scada::test-support)
 # commit_fixture.h: the file operations that stop as a power cut would.
@@ -20,25 +21,31 @@ target_compile_definitions(scada-confctl-unit-test PRIVATE
 # the children's code runs in-process (D-205). As root it drops to nobody,
 # so it shares the check user's lock.
 if(SCADA_SANITIZER STREQUAL "")
+  # The rollback's power-cut sweep runs a validation child per step: its
+  # own limit (D-185).
   scada_add_test(scada-confctl-validate-test
     KIND integration
     SOURCES validate_process_test.cpp
+    SUITES RollbackPowerCut
     DEPENDS scada::confctl scada::test-support
     ENVIRONMENT
       "SCADA_CONF_EXECUTABLE=$<TARGET_FILE:scada-conf>"
       "SCADA_CONF_TEST_CHECKER=$<TARGET_FILE:scada-conf-test-checker>")
   # The shared trees of libscada-conf's tests, and tag_set_builder.h they
-  # reach.
+  # reach; commit_fixture.h, the file operations that stop as a power cut
+  # would.
   target_include_directories(scada-confctl-validate-test PRIVATE
     "${PROJECT_SOURCE_DIR}/libs/scada-conf/tests"
-    "${PROJECT_SOURCE_DIR}/libs/scada-conf/src")
+    "${PROJECT_SOURCE_DIR}/libs/scada-conf/src"
+    "${PROJECT_SOURCE_DIR}/libs/scada-confcommit/tests")
   # The first-start tree the package installs (13.5, D-219).
   target_compile_definitions(scada-confctl-validate-test PRIVATE
     "SCADA_CONFCTL_INITIAL_TREE_SOURCE=\"${PROJECT_SOURCE_DIR}/deploy/initial-tree\""
     "SCADA_CONFCTL_SYSUSERS_FILE=\"${PROJECT_SOURCE_DIR}/deploy/sysusers.d/scada-processes.conf\"")
   add_dependencies(scada-confctl-validate-test scada-conf
     scada-conf-test-checker)
-  set_tests_properties(scada-confctl-validate-test
+  set_tests_properties(scada-confctl-validate-test.RollbackPowerCut
+    scada-confctl-validate-test.others
     PROPERTIES RESOURCE_LOCK scada-check-user)
 endif()
 

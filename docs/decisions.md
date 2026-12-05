@@ -5812,6 +5812,43 @@ Revision (the committee's review of PR 275, the lead, 2026-12-04):
 - The two exit-3 journal messages, and the README's `MESSAGE_ID` row, now cover a unit whose applied versions were all refused ("no version that was applied and not refused at boot remains").
 - `PowerCut.ACutRetentionIsFinishedByTheNextOne` has four applied versions, so retention removes two and the sweep cuts between two removals again.
 
+## D-225: `scadactl config rollback` and `config history` (configuration schemas 0.18)
+
+Date: 2026-12-04
+Phase / issue: 2, #102 (P2-05, slice 102f)
+Status: proposed. **Review by a person** (command handling, restart behaviour). The plan was approved by the lead on #102. The contract change of 0.18 (`rechecked.tmp/` for a rollback) was approved by the product owner on 2026-12-04 (#102).
+
+Context: 13.2 gives a rollback as "a new version whose tree equals an older one" with origin `rollback`, and names `scadactl config history` as the reader of the history. It leaves open the command forms, which version a rollback restores by default, what it refuses, how the restored tree reaches the validation child, and what the history prints. `config diff` is left to #278.
+
+Decision:
+- **Forms.** `scadactl [--json] config rollback [<version>] [--confirm] [--comment <text>]` and `scadactl [--json] config history [--limit <n>]`. `<version>` is a whole number of 1 or more. `--limit` is 1 to 4,294,967,295 and belongs to `history` only; `--confirm` and `--comment` belong to `commit` and `rollback` only.
+- **The default target** is the version that was active before the current one, as the history's last change of `active` gives it (`active_before` in libscada-confctl):
+  - a `started` entry moves `active` from the parent it records to the new one, so its own record decides even when the entries before it have rotated out (the C++ review of PR 279's delta);
+  - a result `not applied` for that version undoes the move (commit step 3 never ran);
+  - a result `failed` with a version it went back to moves `active` back;
+  - a `switch_back` entry moves it from the refused version to the target.
+  
+  The `from` of the last move that ends on the active version is restored. So after a switch back at boot, the default target is the version that ran before it, the refused one. If rotation has dropped every entry that made the active version active (its `started` entry included), the default is the active version's parent as its commit recorded it (`meta.json`, the same as its `started` entry's), and the command says on standard error which it used (the C++ review of PR 279). Only a version with neither, the first one, is refused and a version asked for.
+- **Refusals**, each with its own message, exit 2, nothing written: no active version; no version active before (no default target); `<version>` is the active version; `<version>` is not in the store (retention removed it, or it never existed); `<version>` has the active version's `config_id`, the same whole configuration, which also covers the active tree under another number. Not `config_hash`: it covers only the tag set, so a change that only a reload applies (an address, scaling, alarm limits, fail-safe keys) keeps it and must stay restorable (the lead's correction in the review of PR 279). They are checked under the store lock, after recovery, before any copy.
+- **The commit path.** A rollback copies the restored version's `tree/`, opened by descriptor under the store lock, into `rechecked.tmp/` with the rules of `stage`, then commits from that copy as `commit` does: the validation child and stage 7 with today's checkers, the question, the `started` entry with origin `rollback` and `rollback_of`, `active`, the observation and its exit statuses. A tree today's checkers refuse is not restored: exit 1 with the report and "nothing was committed". `rechecked.tmp/` is removed as soon as its copy is in `<n>.tmp`, before `active` moves, for `--observe`'s automatic commits too, so a copy left by a cut always means `active` has not moved (the systems review of PR 279). The store's root is synced right after the removal, before `active` is renamed: POSIX does not order the two on disk, and the row depends on it (the systems review of the delta); it is also removed on every other way out, and a leftover one by the next recovery (13.2, 0.18). A version that is there but cannot be opened (EACCES, a damaged `meta.json`) is not "not in the store": the store's own status and message, exit 1. `staging/` is not touched.
+- **Why `rechecked.tmp/`** (lead's option A): the validation child runs as `scada-check`, which may not read `versions/<n>/tree`. The copy reuses what automatic commits already do. Contract 0.18 widens 13.2's `rechecked.tmp/` to "a copy of a stored tree that an automatic commit or a rollback validates", with the same rules, modes, lifecycle and power-cut row. No record or file changes. Migration: none.
+- **Confirmation and comment.** Exactly as for `commit` (the review of PR 279): `--confirm`, or a terminal for the question; the comment from `--comment`, or asked on the terminal with the request to name yourself under sudo, and an example that starts "rollback to version <n>: "; a blank comment is refused and nothing is taken in its place; `--json` needs `--confirm` and `--comment`. The question names the restored version ("Commit version 4 (config_id …), the tree of version 1 again: …"). If a `switch_back` entry refused that version, the question says so with the boot, the time and the reason from the newest such entry ("Version 2 was refused by scada-tagd at boot <id> (<time>), which switched back to version 1: <reason>"), so the operator restores a refused tree knowingly; with `--confirm` the same line goes to standard error. The JSON document's `command` is `rollback`.
+- **History.** It reads `history.1`, then `history`, under the store lock, releases the lock, then formats, so it never holds the lock while it writes to a slow terminal. It runs no recovery and writes nothing. Items are shown newest first:
+  - a version: its `started` entry (time in UTC, author and uid, origin with the version a rollback restores, comment, kind of apply and parent, processes not installed, number of warnings) with its result wherever it is (result and time, "after restart", the version a refused G2 went back to, each process's time);
+  - a result whose `started` entry has rotated out, which says so;
+  - a switch back at boot (refused version, target, time, `boot_id`, reason).
+  
+  `--limit <n>` shows the newest `n` items. `--json` gives `{"command":"history","entries":[...]}`, each item with `kind` `version` or `switch_back` and the same fields. An empty history says so.
+
+Tests:
+- `HistoryText`, `HistoryJson`: golden text and JSON with each kind of item, `--limit`, the empty history, UTC times.
+- `ActiveBefore`: commits, `not applied`, a refused G2 switched back, a switch back at boot then a rollback.
+- `HistoryCommand`: both files read after a rotation, `--limit` and `--json`; history writes nothing; each refusal writes nothing; confirmation; not root.
+- With the real validation child: `BootProcess.ARollbackRestoresTheVersionActiveBefore` (tree byte-equal, `config_id` and `config_hash` equal, origin and `rollback_of`, observed, `staging/` unchanged); `ANamedVersionIsRestored` (with `--json` and a comment); `OnlyAYesRollsBack` (with the comment asked and a blank one refused); `AReloadOnlyChangeIsRolledBack` (the same `config_hash`, another `config_id`, then the same tree again refused); `ARollbackTodaysCheckerRefusesCommitsNothing` (a tree accepted by an earlier driver build, refused by today's in stage 7); `ARollbackToAVersionRefusedAtBootIsATarget` (the question and standard error name the boot refusal; the rolled-back copy of a refused version is a switch-back target, D-224); `RollbackPowerCut.ACutLeavesTheOldOrTheNewVersion` (a cut after every step, then recovery: the old or the new version, whole, nothing left over; at every cut, `rechecked.tmp/` present means `active` unchanged). `HistoryCommand.AVersionThatCannotBeOpenedIsAFailure`. The sweep has its own CTest entry and time limit (D-185).
+- The C-1 refusal of both commands, in-process and as nobody; the help text; `scadactl`'s argument parsing.
+
+Consequences: an operator restores an older tree in one command, checked against today's drivers. A version whose tree is gone cannot be restored; the help text says so. `config diff` (#278) is still to come.
+
 ## D-226: A connection the change did not alter is kept across a generation change
 
 Date: 2026-12-04

@@ -152,7 +152,9 @@ int first_commit(const Context& context, const confstore::Store& store,
                                 .source = {},
                                 .json = false,
                                 .confirm = true,
-                                .comment = std::string("first start")};
+                                .comment = std::string("first start"),
+                                .version = {},
+                                .limit = {}};
     std::ostringstream out;
     std::ostringstream err;
     const int code = detail::run_commit(
@@ -160,7 +162,10 @@ int first_commit(const Context& context, const confstore::Store& store,
         detail::CommitSource{.tree = context.initial_tree,
                              .origin = confstore::Origin::INITIAL,
                              .allow_active_tree = false,
-                             .observe = false},
+                             .observe = false,
+                             .rollback_of = std::nullopt,
+                             .refused_at_boot = {},
+                             .remove_rechecked = false},
         out, err);
     const LogLevel level = code == EXIT_OK ? LogLevel::INFO : LogLevel::ERROR;
     note_lines(log, level, out.str());
@@ -616,7 +621,9 @@ int automatic_commit_step(const Context& context, const confstore::Store& store,
                                     .source = {},
                                     .json = false,
                                     .confirm = true,
-                                    .comment = comment_of(reason.value())};
+                                    .comment = comment_of(reason.value()),
+                                    .version = {},
+                                    .limit = {}};
         std::ostringstream out;
         std::ostringstream err;
         static_cast<void>(detail::run_commit(
@@ -625,7 +632,10 @@ int automatic_commit_step(const Context& context, const confstore::Store& store,
                 .tree = context.store_root / confstore::RECHECKED_TMP,
                 .origin = origin_of(reason.value()),
                 .allow_active_tree = true,
-                .observe = true},
+                .observe = true,
+                .rollback_of = std::nullopt,
+                .refused_at_boot = {},
+                .remove_rechecked = true},
             out, err));
         note_lines(log, LogLevel::INFO, out.str());
         note_lines(log, LogLevel::INFO, err.str());

@@ -189,12 +189,62 @@ TEST(Arguments, ConfigCommit) {
     EXPECT_TRUE(refused({"config", "commit", "--base-dir", "/x"}));
 }
 
+// `config rollback` (D-225): at most one version, 1 or more; --confirm
+// and --comment as for commit.
+TEST(Arguments, ConfigRollback) {
+    const Arguments bare = parse_ok({"config", "rollback"});
+    EXPECT_EQ(bare.command, Command::CONFIG_ROLLBACK);
+    EXPECT_FALSE(bare.version.has_value());
+    EXPECT_FALSE(bare.confirm);
+    const Arguments full = parse_ok({"--json", "config", "rollback", "12",
+                                     "--confirm", "--comment", "ana: back"});
+    EXPECT_EQ(full.version, 12U);
+    EXPECT_TRUE(full.json);
+    EXPECT_TRUE(full.confirm);
+    EXPECT_EQ(full.comment, "ana: back");
+    EXPECT_EQ(parse_ok({"config", "rollback", "18446744073709551615"}).version,
+              UINT64_MAX);
+    EXPECT_TRUE(refused({"config", "rollback", "0"}));
+    EXPECT_TRUE(refused({"config", "rollback", "-1"}));
+    EXPECT_TRUE(refused({"config", "rollback", "1x"}));
+    EXPECT_TRUE(refused({"config", "rollback", "18446744073709551616"}));
+    EXPECT_TRUE(refused({"config", "rollback", "1", "2"}));
+    EXPECT_TRUE(refused({"config", "rollback", "--limit", "1"}));
+    EXPECT_TRUE(refused({"config", "rollback", "--count", "1"}));
+}
+
+// `config history` (D-225): no operand; --limit, once, 1 to 2^32 - 1, for
+// it only.
+TEST(Arguments, ConfigHistory) {
+    const Arguments bare = parse_ok({"config", "history"});
+    EXPECT_EQ(bare.command, Command::CONFIG_HISTORY);
+    EXPECT_FALSE(bare.limit.has_value());
+    const Arguments limited =
+        parse_ok({"config", "history", "--limit", "20", "--json"});
+    EXPECT_EQ(limited.limit, 20U);
+    EXPECT_TRUE(limited.json);
+    EXPECT_EQ(parse_ok({"config", "history", "--limit", "4294967295"}).limit,
+              4294967295U);
+    EXPECT_TRUE(refused({"config", "history", "--limit", "0"}));
+    EXPECT_TRUE(refused({"config", "history", "--limit", "4294967296"}));
+    EXPECT_TRUE(refused({"config", "history", "--limit"}));
+    EXPECT_TRUE(refused({"config", "history", "--limit", "1", "--limit", "2"}));
+    EXPECT_TRUE(refused({"config", "history", "3"}));
+    EXPECT_TRUE(refused({"config", "history", "--confirm"}));
+    EXPECT_TRUE(refused({"config", "history", "--comment", "a"}));
+    EXPECT_TRUE(refused({"config", "commit", "--limit", "1"}));
+    EXPECT_TRUE(refused({"tag", "list", "--limit", "1"}));
+}
+
 TEST(Arguments, UsageNamesEveryCommandAndOption) {
     for (const std::string_view word :
-         {"status", "tag list", "tag get", "tag watch", "config stage",
-          "config validate", "config commit", "--confirm", "--comment",
-          "--json", "--count", "--base-dir", "--tagd-uid", "--help",
-          "Exit codes", "unaudited", "group scada"}) {
+         {"status",        "tag list",        "tag get",
+          "tag watch",     "config stage",    "config validate",
+          "config commit", "config rollback", "config history",
+          "--limit",       "--confirm",       "--comment",
+          "--json",        "--count",         "--base-dir",
+          "--tagd-uid",    "--help",          "Exit codes",
+          "unaudited",     "group scada"}) {
         EXPECT_NE(USAGE.find(word), std::string_view::npos) << word;
     }
 }
