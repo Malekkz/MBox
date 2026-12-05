@@ -5953,10 +5953,11 @@ Context: #104 asks that `libscada-driver` pass the conformance tests of DI 15 wi
 Decision:
 - **`libs/scada-driver/conformance.md`** lists each of DI 15's 46 tests with the tests that run it and a status: covered, partial (the clauses with no test named), or elsewhere (#105 to #108, phase 5). A pull request that adds or removes a conformance test updates its row.
 - **What the index found** on main at 5e04132:
-  - covered: 1, 5, 7 to 18, 20, 23, 28 (PR #283), 30 to 32, 34, 39 to 41, 43, 46;
-  - partial: 2, 3, 4, 6, 19, 21, 22, 24 to 27, 33, 35, 36, 42. For 3, 5, 33 and 42 the missing part belongs to `scada-io` or a protocol (#105 to #107);
+  - covered: 1, 7 to 18, 20, 23, 28 (PR #283, which lands first), 30, 32, 34, 39 to 41, 43, 46;
+  - partial: 2 to 6, 19, 21, 22, 24 to 27, 31, 33, 35, 36, 42. For 3, 5, 33 and 42 the missing part belongs to `scada-io` or a protocol (#105 to #107);
   - elsewhere: 29, 37, 38 (#107), 44, 45 (phase 5).
 - **One gap is code, not a test:** R-21 (DI 8.2 check 11, version 0.9) is not implemented. Check 6 runs when an AUTO order is admitted, and is not run again before its first byte. DI 0.9's note put R-21 "with a slice of the command path after 8a-2c-2". It needs review by a person (command handling, authority), so it is not in this pull request.
+- Row 1 is covered, but no test makes the thread check fire on purpose. That test goes with the engine and failure tests.
 - The index changes no code and no contract.
 
 Also, the "known gap" of D-185 (the compile's health matching against validation) is marked ended: configuration schemas 0.13 (CF-617, D-204) and the alignment recorded under D-185 closed it.

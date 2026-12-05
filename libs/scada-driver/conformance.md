@@ -22,11 +22,11 @@ test per suite).
 
 | DI | Status | Tests | Gaps and notes |
 |----|--------|-------|----------------|
-| 1 | covered | Every process test: the test protocol's thread check (`drv_test_support.h`, `ThreadCheckedProtocol`) ends `scada-drv-test` with status 3 on a call from the wrong thread | No test makes the check fire on purpose. |
+| 1 | covered | Every process test: the test protocol's thread check (`drv_test_support.h`, `ThreadCheckedProtocol`) ends `scada-drv-test` with status 3 on a call from the wrong thread | No test makes the check fire on purpose (to be added with the engine and failure tests). |
 | 2 | partial | `DriverProcess.AStalledWorkerEndsTheProcessAtItsLimit`, `.AnIdleWorkerAndAConnectingOneDoNotStall`, `.ASpinningWorkerIsAStallToo`; `StallWatch.*` | The idle worker is idle for 10 s, not 60 s. The ending is asserted within the limit plus 2 s, not plus 1 s. |
 | 3 | partial | `EngineAllocation.TheWritePathAllocatesNothingOnAnyOfItsEnds`, `.TheReadNowPathAllocatesNothing` (`scada-driver-alloc-test`) | The scan-thread half is `scada-io`'s (#107). The test counts `operator new` only, not `malloc`, and steps the engine in the test's thread, not on a protocol worker. |
 | 4 | partial | `SampleProcessing.*` (each outcome's quality and flags), `ChannelEngine.AnAbsentAnswerWritesThePointsAbsentNotCommFail`, `Failure.AnAnswerEmptiesTheCountAndBusyCountsNeitherWay` | No test shows that `NO_VALUE` and `DEVICE_INVALID` answers count nothing toward demotion. |
-| 5 | covered | `GoldenVectors.EveryVectorOfTheSharedFile`, `GoldenSamples.*`, `GoldenWrite.*` | The framework's half. The raw-bytes half comes with each protocol (#105, #106). |
+| 5 | partial | `GoldenVectors.EveryVectorOfTheSharedFile`, `GoldenSamples.*`, `GoldenWrite.*` | The framework's half. The raw bytes and word order on the wire come with each protocol (#105, #106). |
 | 6 | partial | `SampleProcessing.SeveralSamplesAreProcessedOneByOneInOrder` | Values are fed to one point in turn. No test delivers several samples in one delivery and counts the change entries. |
 | 7 | covered | `SampleProcessing.ValueIsGoodWithLocalTime`, `.LocalDeviceTimeInTheRepeatedAndSkippedHour`, `.DeviceTimeWithTrustUnknownIsTimeUncertain`, `.DeviceTimeOlderThanTheLastIsWrittenAsReceived` | |
 | 8 | covered | `SampleProcessing.FailedCompanionMakesTheDependentBad`; `Plan.ACompanionThatDoesNotFitIsChainedBackToBack`, `.ASplitFormKeepsAValueWithItsCompanion`; `Scheduling.AChainOfCompanionsHasNoOtherPollToItsDeviceBetween`; the plan property test | |
@@ -49,10 +49,10 @@ test per suite).
 | 25 | partial | `EngineOrders.AWriteIsNeverRetriedWhateverItsEnd`, `.ASendThatFailsIsCommFailWithNothingSent`, `.APeerThatClosedBeforeTheWriteGetsNothing`, `.APartialSendMayHaveArrived`; `Commands.ABusyDeviceIsRejectedBusyAndNotRetried` | No test loses the connection while a write waits for its answer, and checks `NO_RESPONSE` and nothing sent after the reconnect. |
 | 26 | partial | `EngineOrders.ASingleWithoutEncodingsWritesTheWholeRegisterZeroOrOne`, `.ASetpointIsWrittenOnceWithTheOrdersValue` | One write is asserted. No request log shows the absence of a read before it. |
 | 27 | partial | `CommandCheck.Check9AWriteBeyondItsLimitsIsRateLimited`, `WriteLimiter.*`; `CommandCore.AnOutcomeWithAByteSentCountsTheWrite`, `.AnOutcomeWithNothingSentReleasesItsReservation` | Only OPERATOR goes over the limit. AUTO and REMOTE are not tried. |
-| 28 | covered (PR #283) | `KilledWithRequests.ARequestTakenByAKilledDriverIsNeverExecutedTwice`, `.AListCutByAKillIsNotResumedAfterTheRestart` | |
+| 28 | covered | `KilledWithRequests.ARequestTakenByAKilledDriverIsNeverExecutedTwice`, `.AListCutByAKillIsNotResumedAfterTheRestart` | |
 | 29 | elsewhere | | `scada-io`'s scan thread (#107). |
 | 30 | covered | `GenerationChange.EachRequestIsAnsweredOnceAndNoneIsActedOnAfterIt`, `.ASelectionOfTheOldGenerationCannotBeOperated`, `.EveryTagIsNotInitAfterTheReattachUntilItsFirstPoll`; `RestoredTag.TheWritesAfterAttachLeaveItAlone` | |
-| 31 | covered | `ReloadPlan.*` (each row of section 12); `LiveReload.ARefusedReloadKeepsTheRunningConfiguration`; `LiveReloadCommands.*`; `ReferenceReload.ALiveReloadOfTheReferenceLoadTakesUnderTwoSeconds` | Rows at the planner, with process tests of a subset. |
+| 31 | partial | `ReloadPlan.*` (each row of section 12); `LiveReload.ARefusedReloadKeepsTheRunningConfiguration`; `LiveReloadCommands.*`; `ReferenceReload.ALiveReloadOfTheReferenceLoadTakesUnderTwoSeconds` | Each row of section 12 is tested at the planner. Only some rows have a process test, and the 2 s bound is shown only for the reference reload. |
 | 32 | covered | `CompileKeys.TheTestProtocolRefusesWhatItCannotBind`, `.TheTestProtocolSaysWhenItRefuses`; `Compile.AProtocolRefusalStandsAtTheInstance`; `CheckMode.ARefusalIsExitOneInTheLineForm` | |
 | 33 | partial | Fuzz targets `expanded_config_fuzz` (`libscada-conf`) and `check_fuzz` (`libscada-driver`) | The loader of the expanded file is covered. The protocols' `frame_state`, `decode` and `configure` targets are #105's and #106's. |
 | 34 | covered | `SystemTags.ShowTheChannelAndItsDevices`, `.ACounterIsWrittenAtMostOnceASecond`; `DriverProcess.AMissingOrMistypedSystemTagFailsTheStart`; `SystemTags.ACounterIsWrittenAtMostOncePerPeriod` (unit) | |
