@@ -313,7 +313,7 @@ scada_add_test(scada-driver-process-integration-test KIND integration
   # One CTest test per suite: together they take 250 s of the 300 s an
   # integration test has (the committee on #233, D-185).
   SUITES DriverProcess RestoredTag SystemTags HungChannel Identity
-    RefusedJournal UnitRestarts Commands TagWriterTest StoreStart
+    RefusedJournal UnitRestarts Commands KilledWithRequests TagWriterTest StoreStart
     GenerationChange LiveReload LiveReloadCommands ReferenceReload
     KeptConnection)
 add_dependencies(scada-driver-process-integration-test
