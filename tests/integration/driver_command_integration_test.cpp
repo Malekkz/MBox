@@ -399,6 +399,72 @@ protected:
         return ::testing::AssertionSuccess();
     }
 
+    // The next result is `status` with `error`.
+    static ::testing::AssertionResult next_answer_is(Requester& requester,
+                                                     std::uint8_t status,
+                                                     std::int32_t error) {
+        const std::optional<scada_write_result> result = requester.result(0);
+        if (!result.has_value()) {
+            return ::testing::AssertionFailure()
+                   << "no result (expected status " << int{status}
+                   << ", protocol_error " << error << ")";
+        }
+        if (result->status == status && result->protocol_error == error) {
+            return ::testing::AssertionSuccess();
+        }
+        return ::testing::AssertionFailure()
+               << "status " << int{result->status} << ", protocol_error "
+               << result->protocol_error;
+    }
+
+    // The panel goes local and A's answer is released: A is OK, B is
+    // NOT_AUTHORISED LOCAL_AUTHORITY at its first byte (R-21), nothing more
+    // is answered, and the device saw A's write only.
+    static ::testing::AssertionResult refused_once_the_panel_is_local(
+        Running& running) {
+        Requester& requester = *running.requester;
+        if (!requester.write_bool("area.panel", true) ||
+            !running.sim.send_signal(SIGUSR1)) {
+            return ::testing::AssertionFailure() << "no panel or release";
+        }
+        if (const ::testing::AssertionResult first =
+                next_answer_is(requester, SCADA_RESULT_OK, 0);
+            !first) {
+            return first;
+        }
+        if (const ::testing::AssertionResult second = next_answer_is(
+                requester, SCADA_RESULT_NOT_AUTHORISED, LOCAL_AUTHORITY);
+            !second) {
+            return second;
+        }
+        if (!nothing_more(requester)) {
+            return ::testing::AssertionFailure() << "a result more";
+        }
+        return wrote(running.sim, 1);
+    }
+
+    // Out1 in AUTO; A, an AUTO write of 50 to `target`, sent and its answer
+    // held; B, an AUTO write of 51, admitted behind it.
+    static ::testing::AssertionResult auto_held_and_queued(
+        Running& running, std::uint32_t target) {
+        Requester& requester = *running.requester;
+        if (!requester.write_int("out1.mode", AUTO)) {
+            return ::testing::AssertionFailure() << "no mode";
+        }
+        if (const int code =
+                requester.post(0, direct(target, 50, SCADA_SOURCE_AUTO));
+            code != SCADA_OK) {
+            return ::testing::AssertionFailure() << "post refused: " << code;
+        }
+        if (!says(running.sim, "held 1")) {
+            return ::testing::AssertionFailure() << running.sim.out();
+        }
+        constexpr std::int64_t QUEUED_VALUE = 51;
+        return admitted(requester,
+                        {direct(target, QUEUED_VALUE, SCADA_SOURCE_AUTO)},
+                        target);
+    }
+
     // Posts `request` and takes its result; true when it is `status` with
     // `error`.
     static ::testing::AssertionResult answered(
@@ -1489,25 +1555,9 @@ TEST_F(Commands, Check11AQueuedAutoOrderWhosePanelWentLocalSendsNothing) {
     if (!running.has_value()) {
         FAIL() << "no simulator, driver or requester";
     }
-    Requester& requester = *running->requester;
-    const std::uint32_t target = requester.handle("d1.v");
-    ASSERT_TRUE(requester.write_int("out1.mode", AUTO));
-    ASSERT_EQ(requester.post(0, direct(target, 50, SCADA_SOURCE_AUTO)),
-              SCADA_OK);
-    ASSERT_TRUE(says(running->sim, "held 1")) << running->sim.out();
     ASSERT_TRUE(
-        admitted(requester, {direct(target, 51, SCADA_SOURCE_AUTO)}, target));
-    ASSERT_TRUE(requester.write_bool("area.panel", true));
-    ASSERT_TRUE(running->sim.send_signal(SIGUSR1));
-    const std::optional<scada_write_result> first = requester.result(0);
-    ASSERT_TRUE(first.has_value());
-    EXPECT_EQ(first->status, SCADA_RESULT_OK);
-    const std::optional<scada_write_result> second = requester.result(0);
-    ASSERT_TRUE(second.has_value());
-    EXPECT_EQ(second->status, SCADA_RESULT_NOT_AUTHORISED);
-    EXPECT_EQ(second->protocol_error, LOCAL_AUTHORITY);
-    EXPECT_TRUE(nothing_more(requester));
-    EXPECT_TRUE(wrote(running->sim, 1));
+        auto_held_and_queued(*running, running->requester->handle("d1.v")));
+    EXPECT_TRUE(refused_once_the_panel_is_local(*running));
     EXPECT_TRUE(stops_cleanly(running->driver)) << running->driver.err();
 }
 

@@ -3592,13 +3592,10 @@ protected:
         return yaml;
     }
 
-    // Version 1 with `panel_1` (none when empty) running, out1 in AUTO,
-    // area.panel reading true (local) and area.panel2 false (remote); an
-    // AUTO write answered OK; a second AUTO write queued behind its pacing;
-    // then version 2 with `panel_2` applied. The second write is refused
-    // NOT_AUTHORISED LOCAL_AUTHORITY, and the device saw one write.
-    void queued_auto_refused_after_reload(const std::string& panel_1,
-                                          const std::string& panel_2) {
+    // Version 1 with `panel_1` (none when empty) running with out1 in
+    // AUTO, area.panel reading true (local) and area.panel2 false (remote):
+    // the requester, or nothing (a failure is added).
+    std::unique_ptr<Requester> runs_paced(const std::string& panel_1) {
         with_requester({.sources = {"cmd"},
                         .tags = {{"out1.mode", "int64"},
                                  {"area.panel", "bool"},
@@ -3607,35 +3604,76 @@ protected:
         add_version(1, ID_A, generation_hash(), paced_yaml(), {"cmd"}, "5s",
                     panel_1);
         set_active(1);
-        const std::unique_ptr<Requester> requester = attach_requester();
-        ASSERT_NE(requester, nullptr);
-        ASSERT_TRUE(requester->write_bool("area.panel", true));
-        ASSERT_TRUE(requester->write_bool("area.panel2", false));
-        ASSERT_TRUE(requester->write_int("out1.mode", AUTO));
-        ASSERT_TRUE(launch());
-        ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+        std::unique_ptr<Requester> requester = attach_requester();
+        if (requester == nullptr ||
+            !requester->write_bool("area.panel", true) ||
+            !requester->write_bool("area.panel2", false) ||
+            !requester->write_int("out1.mode", AUTO) || !launch() ||
+            !logs(driver(), R"(MESSAGE_ID="driver-running")")) {
+            ADD_FAILURE() << "no requester or driver";
+            return nullptr;
+        }
         observe();
-        ASSERT_TRUE(device_runs());
-        const std::uint32_t target = requester->handle("d1.level");
+        if (!device_runs()) {
+            return nullptr;
+        }
+        return requester;
+    }
+
+    // An AUTO write answered OK, then a second AUTO write posted: held
+    // back by the device's pacing.
+    static ::testing::AssertionResult second_auto_write_queued(
+        Requester& requester) {
+        const std::uint32_t target = requester.handle("d1.level");
         scada_write_request first = direct(target, IN_FLIGHT_VALUE);
         first.source = SCADA_SOURCE_AUTO;
         first.user_id = 0;
-        ASSERT_TRUE(is(post_and_answer(*requester, first), SCADA_RESULT_OK, 0));
+        if (const ::testing::AssertionResult answered =
+                is(post_and_answer(requester, first), SCADA_RESULT_OK, 0);
+            !answered) {
+            return answered;
+        }
         scada_write_request second = direct(target, IN_FLIGHT_VALUE + 1);
         second.source = SCADA_SOURCE_AUTO;
         second.user_id = 0;
-        ASSERT_EQ(requester->post(0, second, LONG_LIFETIME), SCADA_OK);
+        if (const int code = requester.post(0, second, LONG_LIFETIME);
+            code != SCADA_OK) {
+            return ::testing::AssertionFailure() << "post refused: " << code;
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // Once version 2 is applied, the queued write was not answered before
+    // it (its pacing held it back), and is then NOT_AUTHORISED
+    // LOCAL_AUTHORITY.
+    ::testing::AssertionResult refused_after_the_reload(Requester& requester) {
+        if (const ::testing::AssertionResult applied =
+                logs(driver(), R"(MESSAGE_ID="driver-reload-applied")");
+            !applied) {
+            return applied;
+        }
+        if (requester.result(0, NONE_WITHIN).has_value()) {
+            return ::testing::AssertionFailure()
+                   << "answered before the reload: " << sim().out();
+        }
+        constexpr milliseconds PACED{30'000};
+        return is(requester.result(0, PACED), SCADA_RESULT_NOT_AUTHORISED,
+                  LOCAL_AUTHORITY);
+    }
+
+    // Version 1 with `panel_1` running, an AUTO write answered and a second
+    // queued behind its pacing, then version 2 with `panel_2` applied. The
+    // second write is refused NOT_AUTHORISED LOCAL_AUTHORITY, and the
+    // device saw one write.
+    void queued_auto_refused_after_reload(const std::string& panel_1,
+                                          const std::string& panel_2) {
+        const std::unique_ptr<Requester> requester = runs_paced(panel_1);
+        ASSERT_NE(requester, nullptr);
+        ASSERT_TRUE(second_auto_write_queued(*requester));
         add_version(2, ID_B, generation_hash(), paced_yaml(), {"cmd"}, "5s",
                     panel_2);
         set_active(2);
-        ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
-        // The precondition: the second write was not started before the
-        // reload (its pacing holds it back).
-        ASSERT_FALSE(requester->result(0, NONE_WITHIN).has_value())
-            << "answered before the reload: " << sim().out();
-        constexpr milliseconds PACED{30'000};
-        EXPECT_TRUE(is(requester->result(0, PACED), SCADA_RESULT_NOT_AUTHORISED,
-                       LOCAL_AUTHORITY));
+        EXPECT_TRUE(refused_after_the_reload(*requester));
         EXPECT_TRUE(stops_cleanly());
         EXPECT_EQ(writes(), 1U) << sim().out();
     }
