@@ -15,15 +15,22 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): SIGUSR1 is POSIX's, declared here
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1027,6 +1034,275 @@ TEST_F(Commands, ARequestPostedAfterTheStopIsNeverTakenAndWaitsForTheDrain) {
     // The next attach drains it; still no write.
     EXPECT_TRUE(drained_at_next_attach(requester, last_args()));
     EXPECT_TRUE(wrote(running->sim, 1));
+}
+
+// DI conformance test 28, tag database conformance test 17 with a driver:
+// requests the driver has taken die with it, and are never executed
+// again; requests left in its queue are answered ABORTED at its next
+// attach and never executed.
+// Heartbeats `requester` every 100 ms from a thread of its own until it
+// goes out of scope. The test does not use the requester meanwhile.
+class KeepBeating {
+public:
+    explicit KeepBeating(Requester& requester)
+        : thread_([&requester](const std::stop_token& stop) {
+              constexpr std::chrono::milliseconds BEAT{100};
+              std::mutex mutex;
+              std::condition_variable_any wake;
+              std::unique_lock lock(mutex);
+              while (!stop.stop_requested()) {
+                  requester.heartbeat();
+                  (void)wake.wait_for(lock, stop, BEAT, [] { return false; });
+              }
+          }) {}
+
+private:
+    std::jthread thread_;
+};
+
+class KilledWithRequests : public Commands {
+protected:
+    // The request ids of queue 0, in order of posting (TD 9.1).
+    // The value of the request posted after the restart.
+    static constexpr std::int64_t NEW_VALUE = 70;
+
+    static constexpr std::uint64_t id_of(std::uint64_t posted) {
+        return FIRST_ID_OF_QUEUE_ZERO + posted;
+    }
+
+    // True once every thread of process `pid` is stopped (state T in
+    // /proc/<pid>/task/*/stat), within WAIT_LIMIT.
+    static bool every_thread_stopped(int pid) {
+        const std::filesystem::path tasks =
+            std::filesystem::path("/proc") / std::to_string(pid) / "task";
+        const auto end = std::chrono::steady_clock::now() + WAIT_LIMIT;
+        while (std::chrono::steady_clock::now() < end) {
+            bool all = true;
+            std::error_code error;
+            for (const auto& task :
+                 std::filesystem::directory_iterator(tasks, error)) {
+                std::ifstream stat(task.path() / "stat");
+                std::string line;
+                std::getline(stat, line);
+                // The state follows the command name, which ends with the
+                // last ')' and may hold spaces or parentheses.
+                const std::size_t close = line.rfind(')');
+                if (close == std::string::npos || close + 2 >= line.size() ||
+                    line[close + 2] != 'T') {
+                    all = false;
+                    break;
+                }
+            }
+            if (!error && all) {
+                return true;
+            }
+            std::this_thread::yield();
+        }
+        return false;
+    }
+
+    // Stops the driver, posts `request` while the library still counts the
+    // driver up (its heartbeat timeout, 3 s, has not passed: TD 9.3's
+    // residual window), and kills it. The post is accepted into the
+    // driver's queue, and no thread of the driver can take it.
+    static ::testing::AssertionResult killed_after_posting(
+        Running& running, const scada_write_request& request) {
+        if (!running.driver.send_signal(SIGSTOP)) {
+            return ::testing::AssertionFailure() << "no SIGSTOP sent";
+        }
+        // A SIGSTOP stops the threads one by one: until each shows it, the
+        // command thread may still take the post (the C++ review of PR 283).
+        if (!every_thread_stopped(running.driver.pid())) {
+            return ::testing::AssertionFailure()
+                   << "the driver's threads did not all stop";
+        }
+        if (const int code = running.requester->post(0, request);
+            code != SCADA_OK) {
+            return ::testing::AssertionFailure() << "post refused: " << code;
+        }
+        if (!running.driver.send_signal(SIGKILL) ||
+            !running.driver.wait_for_ending(WAIT_LIMIT).has_value()) {
+            return ::testing::AssertionFailure() << "did not end on SIGKILL";
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // The driver started again with the same arguments, once its command
+    // thread runs and d1 is RUNNING in this life (not the value the killed
+    // driver left, which reads OWNER_DOWN).
+    std::optional<ChildProcess> restarted() {
+        std::optional<ChildProcess> again = start_driver(last_args());
+        if (!again.has_value() ||
+            !logs(*again, R"(MESSAGE_ID="driver-commands-running")")) {
+            ADD_FAILURE() << "no second driver";
+            return std::nullopt;
+        }
+        if (!eventually(
+                handle("sys.dev.d1.state"), [](const scada_value& value) {
+                    return !owner_down(value) &&
+                           std::bit_cast<std::int64_t>(value.value) == RUNNING;
+                })) {
+            ADD_FAILURE() << "d1 did not run again: " << again->err();
+            return std::nullopt;
+        }
+        return again;
+    }
+
+    // The next result is request `request_id`'s, with `status` and
+    // `protocol_error`.
+    static ::testing::AssertionResult next_is(Requester& requester,
+                                              std::uint64_t request_id,
+                                              std::uint8_t status,
+                                              std::int32_t protocol_error) {
+        const std::optional<scada_write_result> result = requester.result(0);
+        if (!result.has_value()) {
+            return ::testing::AssertionFailure()
+                   << "no result for request " << request_id
+                   << " (expected status " << int{status} << ", protocol_error "
+                   << protocol_error << ")";
+        }
+        if (result->request_id != request_id || result->status != status ||
+            result->protocol_error != protocol_error) {
+            return ::testing::AssertionFailure()
+                   << "request " << result->request_id << ": status "
+                   << int{result->status} << ", protocol_error "
+                   << result->protocol_error;
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // Releases the held answers `first` to `last` (`held N` lines), each
+    // once the simulator holds it.
+    static ::testing::AssertionResult released(ChildProcess& sim,
+                                               std::size_t first,
+                                               std::size_t last) {
+        for (std::size_t held = first; held <= last; ++held) {
+            if (!says(sim, "held " + std::to_string(held)) ||
+                !sim.send_signal(SIGUSR1)) {
+                return ::testing::AssertionFailure() << sim.out();
+            }
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // After the restart: `queued`, left in the queue, is answered ABORTED
+    // by the library at the attach; a new write of 70, request `next`, is
+    // executed (its answers held as `held` lines `first` to `last`, and
+    // released) and answered OK; nothing else is answered, the requests
+    // the killed driver took included; and d1.v reads 70.
+    ::testing::AssertionResult only_the_new_request_executed(
+        Running& running, std::uint64_t queued, std::uint64_t next,
+        std::size_t first, std::size_t last) {
+        Requester& requester = *running.requester;
+        if (const ::testing::AssertionResult aborted =
+                next_is(requester, queued, SCADA_RESULT_ABORTED, 0);
+            !aborted) {
+            return aborted;
+        }
+        if (const int code =
+                requester.post(0, direct(requester.handle("d1.v"), NEW_VALUE));
+            code != SCADA_OK) {
+            return ::testing::AssertionFailure() << "post refused: " << code;
+        }
+        if (const ::testing::AssertionResult answered =
+                released(running.sim, first, last);
+            !answered) {
+            return answered;
+        }
+        if (const ::testing::AssertionResult done =
+                next_is(requester, next, SCADA_RESULT_OK, 0);
+            !done) {
+            return done;
+        }
+        if (!nothing_more(requester)) {
+            return ::testing::AssertionFailure() << "a result more";
+        }
+        if (!eventually(handle("d1.v"), [](const scada_value& value) {
+                return std::bit_cast<std::int64_t>(value.value) == NEW_VALUE;
+            })) {
+            return ::testing::AssertionFailure() << "d1.v is not 70";
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // The driver is started again; only_the_new_request_executed holds,
+    // the device saw `writes` writes in all, and the driver stops cleanly.
+    ::testing::AssertionResult after_the_restart(
+        Running& running, std::uint64_t queued, std::uint64_t next,
+        std::size_t first, std::size_t last, std::size_t writes) {
+        // Under load the restart can outlast the requester's heartbeat
+        // timeout: judged down, its queued request would be dropped and
+        // the ABORTED answer lost (the systems review of PR 283).
+        std::optional<ChildProcess> again = [this, &running] {
+            const KeepBeating beating(*running.requester);
+            return restarted();
+        }();
+        if (!again.has_value()) {
+            return ::testing::AssertionFailure()
+                   << "the driver did not run again";
+        }
+        if (const ::testing::AssertionResult only =
+                only_the_new_request_executed(running, queued, next, first,
+                                              last);
+            !only) {
+            return ::testing::AssertionFailure() << only.message() << "\n"
+                                                 << again->err();
+        }
+        if (const ::testing::AssertionResult count = wrote(running.sim, writes);
+            !count) {
+            return count;
+        }
+        if (const ::testing::AssertionResult stopped = stops_cleanly(*again);
+            !stopped) {
+            return ::testing::AssertionFailure() << stopped.message() << "\n"
+                                                 << again->err();
+        }
+        // Counted again once the driver has ended, so that a duplicate
+        // sent late is not missed.
+        return wrote(running.sim, writes);
+    }
+};
+
+TEST_F(KilledWithRequests, ARequestTakenByAKilledDriverIsNeverExecutedTwice) {
+    // A is sent and executed, its answer held; B and C are taken and
+    // admitted behind it, not sent; D is posted while the driver is
+    // stopped, and stays in the queue. The driver is killed. Started
+    // again, it is never offered A, B or C: none is sent again or
+    // answered. D is answered ABORTED at the attach and not sent; a new
+    // request E is executed. The device saw two writes: A's and E's.
+    std::optional<Running> running =
+        run({}, {}, RESULTS, "1000", {"--hold-writes", "1"},
+            {"--timeout-ms", "1500"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    Requester& requester = *running->requester;
+    const std::uint32_t target = requester.handle("d1.v");
+    ASSERT_TRUE(held_write(*running, target));  // A, request 0
+    // B and C, and the refusal that says they were admitted: 1 to 3.
+    ASSERT_TRUE(
+        admitted(requester, {direct(target, 51), direct(target, 52)}, target));
+    ASSERT_TRUE(killed_after_posting(*running, direct(target, 53)));  // D, 4
+    EXPECT_TRUE(after_the_restart(*running, id_of(4), id_of(5), 2, 2, 2));
+}
+
+TEST_F(KilledWithRequests, AListCutByAKillIsNotResumedAfterTheRestart) {
+    // A is a list of two writes: its first step is sent and executed, its
+    // answer held, when the driver is killed. The second step is never
+    // sent, by the dead driver or by the next one. D, left in the queue,
+    // is answered ABORTED, and only the new request E, a list of two too,
+    // is executed: three writes in all.
+    std::optional<Running> running =
+        run({"--write-list", "2"}, {}, RESULTS, "1000", {"--hold-writes", "1"},
+            {"--timeout-ms", "1500"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    const Requester& requester = *running->requester;
+    const std::uint32_t target = requester.handle("d1.v");
+    ASSERT_TRUE(held_write(*running, target));                        // A, 0
+    ASSERT_TRUE(killed_after_posting(*running, direct(target, 53)));  // D, 1
+    EXPECT_TRUE(after_the_restart(*running, id_of(1), id_of(2), 2, 3, 3));
 }
 
 TEST_F(Commands, ADeviceRefusalIsRejectedWithItsReasonAndCodeOnce) {

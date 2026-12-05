@@ -122,6 +122,10 @@ public:
         return scada_tag_notify(ctx_);
     }
 
+    // Marks the requester alive, so that the library does not judge it
+    // down while a test waits for something else (TD 9.3).
+    void heartbeat() { (void)scada_tag_heartbeat(ctx_); }
+
     // The next result of source `source`, waiting up to `limit`;
     // acknowledged. Nothing when none came.
     std::optional<scada_write_result> result(
