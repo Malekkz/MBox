@@ -29,6 +29,7 @@
 #include <fstream>
 #include <ios>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -132,15 +133,15 @@ protected:
 
     // `versions/<number>` with its meta.json and, unless `yaml` is empty,
     // the expanded file of process drv-test, as scada-conf writes them.
-    // With `panel`, every output's area blocks AUTO while that BOOL tag
-    // reads true (`local_blocks_auto`, `local_panel: { input, active:
-    // true }`; CS 7.1).
+    // With `panels`, the area of each output it names blocks AUTO while
+    // that output's BOOL tag reads true (`local_blocks_auto`, `local_panel:
+    // { input, active: true }`; CS 7.1).
     void add_version(scada::confstore::VersionNumber number,
                      std::string_view config_id, const std::string& hash,
                      std::string_view yaml,
                      const std::vector<std::string>& sources = {},
                      const std::string& change_limit = "5s",
-                     const std::string& panel = "") {
+                     const std::map<std::string, std::string>& panels = {}) {
         const fs::path dir =
             store_ / "versions" / scada::confstore::version_name(number);
         fs::create_directories(dir / "expanded");
@@ -172,9 +173,10 @@ protected:
             authority.at.file = "drivers/modbus/c1.yaml";
             authority.at.line = 1;
             authority.at.column = 1;
-            if (!panel.empty()) {
+            if (const auto panel = panels.find(authority.output);
+                panel != panels.end()) {
                 authority.local_blocks_auto = "true";
-                authority.panel_input = panel;
+                authority.panel_input = panel->second;
                 authority.panel_active = "true";
             }
         }
@@ -3592,6 +3594,95 @@ protected:
         return yaml;
     }
 
+    // d1 and d2 both read RUNNING.
+    bool both_run() {
+        for (const std::string device : {"d1", "d2"}) {
+            if (!eventually(handle("sys.dev." + device + ".state"),
+                            [](const scada_value& value) {
+                                return std::bit_cast<std::int64_t>(
+                                           value.value) == DEVICE_RUNNING;
+                            })) {
+                ADD_FAILURE() << device << " did not run: " << driver().err();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // An AUTO DIRECT of `value` to `target`.
+    static scada_write_request auto_write(std::uint32_t target,
+                                          std::uint64_t value) {
+        scada_write_request request = direct(target, value);
+        request.source = SCADA_SOURCE_AUTO;
+        request.user_id = 0;
+        return request;
+    }
+
+    // A, an AUTO write to d1.p, held in flight; B to d2.p and C to d1.p
+    // admitted behind it (a request to no tag, posted with them, is
+    // answered first, so both were taken); out1's panel goes local and A's
+    // answer is released. A and B are OK, C is NOT_AUTHORISED
+    // LOCAL_AUTHORITY, and the device saw A's and B's writes.
+    ::testing::AssertionResult only_the_other_panel_is_written(
+        Requester& requester) {
+        constexpr std::uint64_t A_VALUE = 50;
+        constexpr std::uint64_t B_VALUE = 60;
+        constexpr std::uint64_t C_VALUE = 51;
+        constexpr std::uint32_t NO_TAG = 0xFFFF'FFF0U;
+        constexpr std::uint64_t FIRST_ID = std::uint64_t{1} << 48U;
+        const std::uint32_t on_d1 = requester.handle("d1.p");
+        const std::uint32_t on_d2 = requester.handle("d2.p");
+        if (requester.post(0, auto_write(on_d1, A_VALUE), LONG_LIFETIME) !=
+                SCADA_OK ||
+            !prints(sim(), "held 1")) {
+            return ::testing::AssertionFailure()
+                   << "A not held: " << sim().out();
+        }
+        if (requester.post_all(
+                0, {auto_write(on_d2, B_VALUE), auto_write(on_d1, C_VALUE),
+                    auto_write(NO_TAG, 1)}) != SCADA_OK) {
+            return ::testing::AssertionFailure() << "B and C not posted";
+        }
+        const std::optional<scada_write_result> refused = requester.result(0);
+        if (!refused.has_value() || refused->request_id != FIRST_ID + 3) {
+            return ::testing::AssertionFailure() << "B and C not taken";
+        }
+        if (!requester.write_bool("area.panel", true) ||
+            !sim().send_signal(SIGUSR1)) {
+            return ::testing::AssertionFailure() << "no panel or release";
+        }
+        std::map<std::uint64_t, std::pair<int, std::int32_t>> got;
+        for (int each = 0; each < 3; ++each) {
+            const std::optional<scada_write_result> result =
+                requester.result(0);
+            if (!result.has_value()) {
+                return ::testing::AssertionFailure()
+                       << "a result missing: " << sim().out();
+            }
+            got[result->request_id] = {result->status, result->protocol_error};
+        }
+        const std::map<std::uint64_t, std::pair<int, std::int32_t>> want{
+            {FIRST_ID, {SCADA_RESULT_OK, 0}},
+            {FIRST_ID + 1, {SCADA_RESULT_OK, 0}},
+            {FIRST_ID + 2, {SCADA_RESULT_NOT_AUTHORISED, LOCAL_AUTHORITY}}};
+        if (got != want) {
+            return ::testing::AssertionFailure() << "results differ";
+        }
+        if (writes() != 2) {
+            return ::testing::AssertionFailure() << sim().out();
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // out1 on `panel`, or on no panel when it is empty.
+    static std::map<std::string, std::string> out1_on(
+        const std::string& panel) {
+        if (panel.empty()) {
+            return {};
+        }
+        return {{"out1", panel}};
+    }
+
     // Version 1 with `panel_1` (none when empty) running with out1 in
     // AUTO, area.panel reading true (local) and area.panel2 false (remote):
     // the requester, or nothing (a failure is added).
@@ -3602,7 +3693,7 @@ protected:
                                  {"area.panel2", "bool"}}});
         start_tagd(tags_of(1));
         add_version(1, ID_A, generation_hash(), paced_yaml(), {"cmd"}, "5s",
-                    panel_1);
+                    out1_on(panel_1));
         set_active(1);
         std::unique_ptr<Requester> requester = attach_requester();
         if (requester == nullptr ||
@@ -3671,7 +3762,7 @@ protected:
         ASSERT_NE(requester, nullptr);
         ASSERT_TRUE(second_auto_write_queued(*requester));
         add_version(2, ID_B, generation_hash(), paced_yaml(), {"cmd"}, "5s",
-                    panel_2);
+                    out1_on(panel_2));
         set_active(2);
         EXPECT_TRUE(refused_after_the_reload(*requester));
         EXPECT_TRUE(stops_cleanly());
@@ -3690,6 +3781,46 @@ TEST_F(AutoAcrossAReload, AReloadToAnotherPanelTagRefusesAQueuedAutoOrder) {
     // Version 1: the panel is area.panel2, remote. Version 2: area.panel,
     // local.
     queued_auto_refused_after_reload("area.panel2", "area.panel");
+}
+
+TEST_F(AutoAcrossAReload,
+       AReloadToAPanelTagTheSetLacksRefusesAQueuedAutoOrder) {
+    // SCADA S1 on PR 286: version 2 names a panel input the tag set does
+    // not have. Its handle does not resolve, and the worker's check fails
+    // closed: LOCAL_AUTHORITY, nothing sent.
+    queued_auto_refused_after_reload("", "area.nopanel");
+}
+
+// SCADA S2 on PR 286: two outputs on two devices, each on a panel of its
+// own (out1 on area.panel, out2 on area.panel2), both remote. An AUTO write
+// to out1 is held in flight; an AUTO write to out2 and a second to out1
+// are admitted behind it. out1's panel goes local, and the held answer is
+// released: the order to out2 is written, the second to out1 is refused
+// NOT_AUTHORISED LOCAL_AUTHORITY. A worker that took another output's or
+// device's panel would refuse the one or write the other.
+TEST_F(AutoAcrossAReload, EachOutputIsCheckedAgainstItsOwnPanel) {
+    with_requester({.sources = {"cmd"},
+                    .tags = {{"out1.mode", "int64"},
+                             {"out2.mode", "int64"},
+                             {"area.panel", "bool"},
+                             {"area.panel2", "bool"}}});
+    start_tagd({{.name = "c1", .tags = {"d1.p", "d2.p"}}});
+    add_version(1, ID_A, generation_hash(), idle_pair(false), {"cmd"}, "5s",
+                {{"out1", "area.panel"}, {"out2", "area.panel2"}});
+    set_active(1);
+    const std::unique_ptr<Requester> requester =
+        Requester::attach(base().string(), {"cmd"});
+    ASSERT_NE(requester, nullptr);
+    ASSERT_TRUE(requester->write_bool("area.panel", false) &&
+                requester->write_bool("area.panel2", false) &&
+                requester->write_int("out1.mode", AUTO) &&
+                requester->write_int("out2.mode", AUTO));
+    ASSERT_TRUE(launch({}, {"--hold-writes", "1"}) &&
+                logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    observe();
+    ASSERT_TRUE(both_run());
+    EXPECT_TRUE(only_the_other_panel_is_written(*requester));
+    EXPECT_TRUE(stops_cleanly());
 }
 
 }  // namespace

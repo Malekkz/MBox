@@ -1376,6 +1376,17 @@ Status Driver::Impl::assign_channels() noexcept {
 Status Driver::Impl::resolve(const CompiledChannel& channel,
                              std::optional<std::uint16_t> owner,
                              PointHandles& out) noexcept {
+    // The panel handles (R-21) take their room once, before the point
+    // handles grow: grown a device at a time between the reallocations of
+    // `handles`, their small blocks pinned the heap, and a later compile
+    // reused none of the room freed below them (+36 MiB at the worst tree's
+    // fixed version, GenerationChangeMemory; D-233).
+    std::size_t outputs = 0;
+    for (const CompiledDevice& device : channel.devices) {
+        outputs += device.outputs.size();
+    }
+    out.panel_first.reserve(channel.devices.size());
+    out.panels.reserve(outputs);
     // Every device, disabled ones too: their tags are the channel's.
     std::size_t count = 0;
     for (const CompiledDevice& device : channel.devices) {
