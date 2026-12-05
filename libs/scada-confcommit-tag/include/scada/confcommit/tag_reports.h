@@ -38,7 +38,8 @@ struct TagDatabasePlace {
 // call: the context is detached, observed again and its handles resolved
 // again. With no generation there is nothing to read. A value counts only
 // if it reads without error, with the tag's type, and not BAD (a dead
-// owner's last value is no report).
+// owner's last value is no report). A process's id and state are taken
+// together only as `consistent_reading` allows (#289, decision D-232).
 class TagReportSource final : public ReportSource {
 public:
     explicit TagReportSource(TagDatabasePlace place = {});
@@ -60,9 +61,9 @@ private:
     // False if there is none.
     bool ensure_observed();
     void detach() noexcept;
-    // The value of `name` if it reads as a value of `type`.
-    std::optional<std::uint64_t> read_tag(const std::string& name,
-                                          std::uint8_t type);
+    // The handle of `name` in this context, resolved once; none if the
+    // generation does not hold it.
+    std::optional<std::uint32_t> handle_of(const std::string& name);
 
     TagDatabasePlace place_;
     scada_ctx* ctx_ = nullptr;

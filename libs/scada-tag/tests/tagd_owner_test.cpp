@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -200,32 +201,52 @@ TEST_F(TagdOwner, EachChangeIsOneRingEntry) {
     EXPECT_EQ(stats.gaps, 0U);
 }
 
-// The order of #289: a reader between the two writes, reading the id and
-// then the state as the observer does (TagReportSource::read), sees the
-// old id beside the new state, which counts for nothing (12.5). Written id
-// first, it would see the new id with the old state: a false report.
-TEST_F(TagdOwner, ABetweenTheWritesReaderSeesTheOldIdWithTheNewState) {
-    bool called = false;
-    std::uint64_t id_between = 0;
-    std::int64_t state_between = 0;
-    use_between_config_writes([&] {
-        called = true;
-        id_between = read(config_id()).value;
-        state_between = std::bit_cast<std::int64_t>(read(config_state()).value);
+// The writes of #289, as a reader sees them after each one. The first
+// report (the id never set): the state, then the id. Another id: 0, then
+// the state, then the new id. The same id: the state alone. An id 0 is
+// never reported.
+TEST_F(TagdOwner, AnIdThatMovesGoesThroughZero) {
+    struct Seen {
+        std::uint32_t write;
+        std::uint64_t id;
+        std::int64_t state;
+    };
+    std::vector<Seen> seen;
+    use_after_config_write([&](std::uint32_t write) {
+        seen.push_back(
+            {write, read(config_id()).value,
+             std::bit_cast<std::int64_t>(read(config_state()).value)});
     });
     start_host(with_tagd_owner());
     attach_reader();
-    ASSERT_TRUE(host().set_config(FIRST_ID, APPLIED).ok());
-    ASSERT_TRUE(called);
-    EXPECT_EQ(id_between, 0U);
-    EXPECT_EQ(state_between, APPLIED);
 
-    called = false;
+    ASSERT_TRUE(host().set_config(FIRST_ID, APPLIED).ok());
+    ASSERT_EQ(seen.size(), 2U);
+    EXPECT_EQ(seen[0].id, 0U);  // NOT_INIT: no value yet
+    EXPECT_EQ(seen[0].state, APPLIED);
+    EXPECT_EQ(seen[1].id, FIRST_ID);
+
+    seen.clear();
     ASSERT_TRUE(host().set_config(SECOND_ID, REFUSED).ok());
-    ASSERT_TRUE(called);
-    EXPECT_EQ(id_between, FIRST_ID);
-    EXPECT_EQ(state_between, REFUSED);
-    EXPECT_EQ(read(config_id()).value, SECOND_ID);
+    ASSERT_EQ(seen.size(), 3U);
+    EXPECT_EQ(seen[0].write, 1U);
+    EXPECT_EQ(seen[0].id, 0U);
+    EXPECT_EQ(seen[0].state, APPLIED);
+    EXPECT_EQ(seen[1].id, 0U);
+    EXPECT_EQ(seen[1].state, REFUSED);
+    EXPECT_EQ(seen[2].id, SECOND_ID);
+    EXPECT_EQ(seen[2].state, REFUSED);
+
+    seen.clear();
+    ASSERT_TRUE(host().set_config(SECOND_ID, APPLIED).ok());
+    ASSERT_EQ(seen.size(), 1U);
+    EXPECT_EQ(seen[0].id, SECOND_ID);
+    EXPECT_EQ(seen[0].state, APPLIED);
+
+    seen.clear();
+    EXPECT_EQ(host().set_config(0, APPLIED).code(),
+              StatusCode::INVALID_ARGUMENT);
+    EXPECT_TRUE(seen.empty());
 }
 
 // A restart of scada-tagd that reuses the generation keeps the values, as

@@ -1,0 +1,110 @@
+// The reader's side of #289 (decision D-232) with scripted reads: a torn
+// pass is read again, a pass that stays torn is "not yet", and only two
+// equal non-zero ids with equal change counts give a report.
+
+#include "consistent_reading.h"
+
+#include "scada/confcommit/observe.h"
+
+#include <gtest/gtest.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <vector>
+
+namespace scada::confcommit {
+namespace {
+
+constexpr std::uint64_t OLD_ID = 0x1111;
+constexpr std::uint64_t NEW_ID = 0x2222;
+constexpr std::int64_t OLD_STATE = STATE_APPLIED;
+constexpr std::int64_t NEW_STATE = STATE_REFUSED;
+
+// Reads that return what the script says, in order.
+struct Script {
+    std::vector<IdRead> ids;
+    std::vector<std::optional<std::int64_t>> states;
+    std::size_t id_reads = 0;
+    std::size_t state_reads = 0;
+
+    [[nodiscard]] ProcessReading read(int attempts = READING_ATTEMPTS) {
+        return consistent_reading([this] { return ids.at(id_reads++); },
+                                  [this] { return states.at(state_reads++); },
+                                  attempts);
+    }
+};
+
+TEST(ConsistentReading, TwoEqualIdsGiveTheReport) {
+    Script script{.ids = {{NEW_ID, 4}, {NEW_ID, 4}}, .states = {NEW_STATE}};
+    const ProcessReading reading = script.read();
+    EXPECT_EQ(reading.config_id, NEW_ID);
+    EXPECT_EQ(reading.config_state, NEW_STATE);
+    EXPECT_EQ(script.id_reads, 2U);
+}
+
+// The writer between the reads (old id, the new state, then 0): torn, read
+// again, and the second pass gives the new report.
+TEST(ConsistentReading, ATornPassIsReadAgain) {
+    Script script{.ids = {{OLD_ID, 3}, {0, 4}, {NEW_ID, 5}, {NEW_ID, 5}},
+                  .states = {NEW_STATE, NEW_STATE}};
+    const ProcessReading reading = script.read();
+    EXPECT_EQ(reading.config_id, NEW_ID);
+    EXPECT_EQ(reading.config_state, NEW_STATE);
+    EXPECT_EQ(script.id_reads, 4U);
+}
+
+// Torn at every pass: "not yet", never a guess, after READING_ATTEMPTS.
+TEST(ConsistentReading, StillTornIsNotYet) {
+    Script script;
+    for (int pass = 0; pass < READING_ATTEMPTS; ++pass) {
+        const auto count = static_cast<std::uint32_t>(pass * 2);
+        script.ids.push_back({OLD_ID, count});
+        script.ids.push_back({NEW_ID, count + 1});
+        script.states.emplace_back(NEW_STATE);
+    }
+    const ProcessReading reading = script.read();
+    EXPECT_FALSE(reading.config_id.has_value());
+    EXPECT_FALSE(reading.config_state.has_value());
+    EXPECT_EQ(script.id_reads, std::size_t{READING_ATTEMPTS} * 2);
+}
+
+// The id moved away and back between the reads: the same value, another
+// change count. Torn.
+TEST(ConsistentReading, AnIdThatCameBackIsTorn) {
+    Script script{.ids = {{OLD_ID, 3}, {OLD_ID, 7}}, .states = {NEW_STATE}};
+    const ProcessReading reading = script.read(1);
+    EXPECT_FALSE(reading.config_id.has_value());
+    EXPECT_FALSE(reading.config_state.has_value());
+}
+
+// An id read once and not the other time (0, or no value) is torn.
+TEST(ConsistentReading, AnIdOnlyOnceIsTorn) {
+    for (const IdRead missing : {IdRead{0, 4}, IdRead{std::nullopt, 0}}) {
+        Script before{.ids = {{OLD_ID, 3}, missing}, .states = {NEW_STATE}};
+        EXPECT_FALSE(before.read(1).config_state.has_value());
+        Script after{.ids = {missing, {NEW_ID, 5}}, .states = {NEW_STATE}};
+        EXPECT_FALSE(after.read(1).config_state.has_value());
+    }
+}
+
+// No id at either read: the state belongs to no configuration. It is kept
+// for the report and never taken for an id's.
+TEST(ConsistentReading, NoIdKeepsTheStateAlone) {
+    Script script{.ids = {{0, 4}, {std::nullopt, 0}}, .states = {NEW_STATE}};
+    const ProcessReading reading = script.read();
+    EXPECT_FALSE(reading.config_id.has_value());
+    EXPECT_EQ(reading.config_state, NEW_STATE);
+    EXPECT_EQ(script.id_reads, 2U);
+}
+
+// The old pair read whole before the writer started is the old report.
+TEST(ConsistentReading, TheOldPairReadWholeIsTheOldReport) {
+    Script script{.ids = {{OLD_ID, 3}, {OLD_ID, 3}}, .states = {OLD_STATE}};
+    const ProcessReading reading = script.read();
+    EXPECT_EQ(reading.config_id, OLD_ID);
+    EXPECT_EQ(reading.config_state, OLD_STATE);
+}
+
+}  // namespace
+}  // namespace scada::confcommit

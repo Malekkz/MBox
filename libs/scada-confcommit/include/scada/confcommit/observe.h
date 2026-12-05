@@ -65,7 +65,8 @@ public:
     // `scada-tagd` built one, or when it refused at its start).
     [[nodiscard]] virtual std::optional<std::string> generation_hash() = 0;
     // `sys.proc.<process>.config_id` and `config_state` in the generation
-    // now current, the id read before the state (#289, decision D-232).
+    // now current. An id only with its own state (#289, decision D-232);
+    // nothing while the pair cannot be read whole.
     [[nodiscard]] virtual ProcessReading read(const std::string& process) = 0;
 };
 

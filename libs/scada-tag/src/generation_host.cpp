@@ -680,6 +680,8 @@ private:
     // records live in the mapped regions, not in this object.
     void write_own(const OwnTag& tag, std::uint64_t bits, std::int64_t time_ns,
                    std::int64_t mono_ns) const noexcept;
+    // The record of `tag` in the own owner's `tags` region.
+    [[nodiscard]] TagRecord& own_record(const OwnTag& tag) const noexcept;
 
     // Watches the current generation and every other generation in the
     // base directory for retained values and removal (decision D-45); sets
@@ -723,8 +725,8 @@ private:
     OwnedOwner own_owner_;
     std::uint32_t own_ring_capacity_ = 0;
     std::optional<OwnConfigTags> config_;
-    // HostOptions::between_config_writes.
-    std::function<void()> between_config_writes_;
+    // HostOptions::after_config_write.
+    std::function<void(std::uint32_t)> after_config_write_;
     bool reused_ = false;
     bool checked_ = false;  // `check` ran at least once
     std::vector<std::string> notes_;
@@ -1069,12 +1071,9 @@ void GenerationHost::Impl::write_own(const OwnTag& tag, std::uint64_t bits,
     // 6), by the same rule, `update_of`.
     const RecordUpdate update =
         update_of(to_raw(Quality::GOOD), 0, bits, 0, time_ns, mono_ns);
-    auto& record = shared_at<TagRecord>(
-        own_owner_.tags.memory.bytes(),
-        sizeof(RegionHeader) + (std::size_t{tag.slot} * sizeof(TagRecord)));
     // Section 6.1: the change entry follows the write, and only a change
     // has one.
-    if (!write_record(record, update)) {
+    if (!write_record(own_record(tag), update)) {
         return;
     }
     ChangeEntry entry;
@@ -1088,26 +1087,61 @@ void GenerationHost::Impl::write_own(const OwnTag& tag, std::uint64_t bits,
     append_change(own_owner_.changes.memory.bytes(), own_ring_capacity_, entry);
 }
 
+TagRecord& GenerationHost::Impl::own_record(const OwnTag& tag) const noexcept {
+    return shared_at<TagRecord>(
+        own_owner_.tags.memory.bytes(),
+        sizeof(RegionHeader) + (std::size_t{tag.slot} * sizeof(TagRecord)));
+}
+
 Status GenerationHost::Impl::set_config(std::uint64_t config_id,
                                         std::int64_t state) noexcept {
     if (!config_.has_value()) {
         return {StatusCode::NOT_FOUND,
                 "the tag set gives scada-tagd no config_id and config_state"};
     }
-    // One instant for both, as one report. The state first, then the id
-    // (decision D-232, #289): a reader reads the id, then the state, so a
-    // reader that sees the new id also sees its state (the id's record is
-    // published with release after the state's). A reader between the two
-    // writes sees the new state beside the old id, which counts for nothing
-    // (configuration schemas 12.5).
+    if (config_id == 0) {
+        return {StatusCode::INVALID_ARGUMENT,
+                "config_id 0 means no report; it is never reported"};
+    }
+    // The protocol of #289 (decision D-232). A reader reads the id, the
+    // state, then the id again, and takes the pair only if both ids are the
+    // same non-zero value with the same change count. So an id that moves
+    // goes through 0 first: 0, then the new state, then the new id. Each
+    // record is published with release after the one before (6.1), so a
+    // reader that sees the new id twice sees the state written before it,
+    // and one that sees the old id twice read no state of the new one. A
+    // change of the state alone writes the state alone. An id never read as
+    // a value (NOT_INIT) needs no 0.
+    // A record that cannot be read counts as one that may hold any id.
+    RecordCopy current;
+    const bool read = read_record(own_record(config_->config_id), current);
+    const bool never_set =
+        read && (current.quality_flags & to_raw(QualityFlag::NOT_INIT)) != 0;
+    const bool same_id = read && !never_set &&
+                         current.quality == to_raw(Quality::GOOD) &&
+                         current.value == config_id;
+    const bool through_zero = !never_set && !same_id;
+    // One instant for the whole report.
     const std::int64_t time_ns = realtime_ns();
     const std::int64_t mono_ns = monotonic_ns();
+    std::uint32_t step = 0;
+    const auto after_write = [&] {
+        ++step;
+        if (after_config_write_) {
+            after_config_write_(step);
+        }
+    };
+    if (through_zero) {
+        write_own(config_->config_id, 0, time_ns, mono_ns);
+        after_write();
+    }
     write_own(config_->config_state, std::bit_cast<std::uint64_t>(state),
               time_ns, mono_ns);
-    if (between_config_writes_) {
-        between_config_writes_();
+    after_write();
+    if (!same_id) {
+        write_own(config_->config_id, config_id, time_ns, mono_ns);
+        after_write();
     }
-    write_own(config_->config_id, config_id, time_ns, mono_ns);
     return {};
 }
 
@@ -1161,7 +1195,7 @@ Result<std::unique_ptr<GenerationHost::Impl>> GenerationHost::Impl::start(
         return keeper.status();
     }
     impl->keeper_ = std::move(keeper).value();
-    impl->between_config_writes_ = options.between_config_writes;
+    impl->after_config_write_ = options.after_config_write;
     impl->wait_for_clock(options, current.value().has_value());
     if (impl->clock_wait_.stopped) {
         failure = HostStartFailure::STOPPED;

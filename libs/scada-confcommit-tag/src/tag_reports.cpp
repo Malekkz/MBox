@@ -3,6 +3,8 @@
 
 #include "scada/confcommit/tag_reports.h"
 
+#include "consistent_reading.h"
+
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/confcommit/observe.h"
@@ -14,6 +16,7 @@
 #include "scada/tag/tag_set_json.h"
 
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <new>
 #include <optional>
@@ -123,8 +126,8 @@ std::optional<std::string> TagReportSource::generation_hash() {
     return hex_of(hash);
 }
 
-std::optional<std::uint64_t> TagReportSource::read_tag(const std::string& name,
-                                                       std::uint8_t type) {
+std::optional<std::uint32_t> TagReportSource::handle_of(
+    const std::string& name) {
     auto found = handles_.find(name);
     if (found == handles_.end()) {
         std::uint32_t resolved_handle = 0;
@@ -135,39 +138,47 @@ std::optional<std::uint64_t> TagReportSource::read_tag(const std::string& name,
         }
         found = handles_.emplace(name, resolved).first;
     }
-    const std::optional<std::uint32_t> handle = found->second;
-    if (!handle.has_value()) {
-        return std::nullopt;
-    }
-    scada_value value{};
-    if (scada_tag_read(ctx_, *handle, &value) != SCADA_OK ||
-        value.type != type || value.quality == SCADA_QUALITY_BAD) {
-        return std::nullopt;
-    }
-    return value.value;
+    return found->second;
 }
 
 ProcessReading TagReportSource::read(const std::string& process) {
-    ProcessReading reading;
     try {
         if (!ensure_observed()) {
-            return reading;
+            return {};
         }
         const std::string prefix = std::string(PROCESS_PREFIX) + process;
-        // The id first, then the state (#289, decision D-232): writers write
-        // the state first, so a new id read here comes with its own state,
-        // and a new state beside the old id counts for nothing. Keep this
-        // order.
-        reading.config_id = read_tag(prefix + ".config_id", SCADA_TYPE_UINT64);
-        if (const std::optional<std::uint64_t> state =
-                read_tag(prefix + ".config_state", SCADA_TYPE_INT64)) {
-            reading.config_state = static_cast<std::int64_t>(*state);
-        }
+        const std::optional<std::uint32_t> id_handle =
+            handle_of(prefix + ".config_id");
+        const std::optional<std::uint32_t> state_handle =
+            handle_of(prefix + ".config_state");
+        // Id, state, id, as #289 asks; never reordered (decision D-232).
+        const auto read_id = [&]() -> IdRead {
+            if (!id_handle.has_value()) {
+                return {};
+            }
+            scada_value value{};
+            const int code = scada_tag_read(ctx_, *id_handle, &value);
+            return {.value = report_value(code, value, SCADA_TYPE_UINT64),
+                    .change_count = value.change_count};
+        };
+        const auto read_state = [&]() -> std::optional<std::int64_t> {
+            if (!state_handle.has_value()) {
+                return std::nullopt;
+            }
+            scada_value value{};
+            const int code = scada_tag_read(ctx_, *state_handle, &value);
+            const std::optional<std::uint64_t> bits =
+                report_value(code, value, SCADA_TYPE_INT64);
+            if (!bits.has_value()) {
+                return std::nullopt;
+            }
+            return std::bit_cast<std::int64_t>(*bits);
+        };
+        return consistent_reading(read_id, read_state);
     } catch (const std::bad_alloc&) {
         // Nothing read is no report: the window decides.
         return {};
     }
-    return reading;
 }
 
 }  // namespace scada::confcommit
