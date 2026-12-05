@@ -1,9 +1,18 @@
 scada_add_test(scada-tagd-unit-test KIND unit
-  SOURCES late_log_test.cpp report_log_test.cpp suspend_test.cpp tagd_test.cpp
-    wait_test.cpp
-  DEPENDS scada::tagd)
+  SOURCES active_watch_test.cpp late_log_test.cpp report_log_test.cpp
+    suspend_test.cpp tagd_test.cpp wait_test.cpp
+  DEPENDS scada::tagd scada::test-support)
 # The headers in src/ are private to the library.
 target_include_directories(scada-tagd-unit-test
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+
+# The refusal record read back with scada-conf's own reader (13.5, D-227).
+# Only this test links libscada-confcommit; libscada-tagd and scada-tagd
+# never do (D-190's link checks).
+scada_add_test(scada-tagd-refused-test KIND unit
+  SOURCES refused_record_test.cpp
+  DEPENDS scada::tagd scada::confcommit)
+target_include_directories(scada-tagd-refused-test
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
 
 # scada-tagd with a retain writer that hangs in fsync, for the integration

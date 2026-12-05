@@ -13,6 +13,11 @@ install(FILES "${PROJECT_SOURCE_DIR}/deploy/tmpfiles.d/scada-tagd.conf"
 install(FILES "${PROJECT_SOURCE_DIR}/deploy/systemd/scada-tagd.service.d/retain.conf"
   DESTINATION "${SCADA_INSTALL_SYSTEMD_UNITDIR}/scada-tagd.service.d")
 
+# Configuration schemas 13.5: scada-tagd writes /run/scada/tagd/refused.json,
+# in a file system the unit makes read-only otherwise (D-227).
+install(FILES "${PROJECT_SOURCE_DIR}/deploy/systemd/scada-tagd.service.d/refused.conf"
+  DESTINATION "${SCADA_INSTALL_SYSTEMD_UNITDIR}/scada-tagd.service.d")
+
 # Decision D-59: the stop of scada-tagd is bounded (5 s for the retain
 # writer, then an exit at once); systemd waits 15 s for it.
 install(FILES "${PROJECT_SOURCE_DIR}/deploy/systemd/scada-tagd.service.d/stop.conf"
