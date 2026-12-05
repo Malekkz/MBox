@@ -1065,15 +1065,10 @@ Status GenerationHost::Impl::attach_own_owner(std::string& detail) {
 void GenerationHost::Impl::write_own(const OwnTag& tag, std::uint64_t bits,
                                      std::int64_t time_ns,
                                      std::int64_t mono_ns) const noexcept {
-    // GOOD, source time the update time with LOCAL_TIME: as a process
-    // writes a value with no device time (section 6).
-    RecordUpdate update;
-    update.quality = to_raw(Quality::GOOD);
-    update.quality_flags = to_raw(QualityFlag::LOCAL_TIME);
-    update.value = bits;
-    update.source_time_ns = time_ns;
-    update.update_time_ns = time_ns;
-    update.update_mono_ns = mono_ns;
+    // GOOD with no device time: as a process writes such a value (section
+    // 6), by the same rule, `update_of`.
+    const RecordUpdate update =
+        update_of(to_raw(Quality::GOOD), 0, bits, 0, time_ns, mono_ns);
     auto& record = shared_at<TagRecord>(
         own_owner_.tags.memory.bytes(),
         sizeof(RegionHeader) + (std::size_t{tag.slot} * sizeof(TagRecord)));

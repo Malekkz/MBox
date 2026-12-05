@@ -141,6 +141,25 @@ bool read_string_record(TagRecord& record, StringSlot& slot, RecordCopy& out,
     return false;
 }
 
+SCADA_RT RecordUpdate update_of(std::uint8_t quality, std::uint16_t flags,
+                                std::uint64_t value,
+                                std::int64_t source_time_ns,
+                                std::int64_t time_ns,
+                                std::int64_t mono_ns) noexcept {
+    RecordUpdate update;
+    update.quality = quality;
+    update.quality_flags = flags;
+    update.value = value;
+    update.source_time_ns = source_time_ns;
+    update.update_time_ns = time_ns;
+    update.update_mono_ns = mono_ns;
+    if (source_time_ns == 0) {
+        update.source_time_ns = time_ns;
+        update.quality_flags |= to_raw(QualityFlag::LOCAL_TIME);
+    }
+    return update;
+}
+
 bool write_record(TagRecord& record, const RecordUpdate& update) noexcept {
     const bool changed = changes_record(record, update);
     const std::uint32_t seq = begin_write(record);

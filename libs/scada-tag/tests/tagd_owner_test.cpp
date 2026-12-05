@@ -272,4 +272,22 @@ TEST_F(TagdOwner, ATagOfAnotherOwnerIsNeverWritten) {
     EXPECT_NE(read(config_state()).quality, SCADA_QUALITY_GOOD);
 }
 
+// A tag of the right name and owner but of another type is not taken:
+// the report needs `config_id` UINT64 and `config_state` INT64, and the
+// call then writes neither.
+TEST_F(TagdOwner, ATagOfAnotherTypeIsNeverWritten) {
+    TagSet set = with_tagd_owner();
+    for (TagDefinition& tag : set.tags) {
+        if (tag.name == CONFIG_STATE) {
+            tag.type = TagType::UINT64;
+        }
+    }
+    start_host(set);
+    attach_reader();
+    EXPECT_EQ(host().set_config(FIRST_ID, APPLIED).code(),
+              StatusCode::NOT_FOUND);
+    EXPECT_NE(read(config_id()).quality_flags & SCADA_FLAG_NOT_INIT, 0);
+    EXPECT_NE(read(config_state()).quality_flags & SCADA_FLAG_NOT_INIT, 0);
+}
+
 }  // namespace
