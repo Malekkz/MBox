@@ -233,6 +233,9 @@ private:
             if (seen.elapsed_ms.has_value()) {
                 continue;
             }
+            // `read` takes the id, then the state (#289, D-232; the order is
+            // in TagReportSource::read): with writers writing the state
+            // first, a new id is only ever seen with its own state.
             const ProcessReading reading = source_->read(process);
             if (reading.config_state.has_value()) {
                 seen.last_state = reading.config_state;

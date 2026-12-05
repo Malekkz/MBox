@@ -225,8 +225,10 @@ D-27 records the choices the contract left open.
 | Owner `tagd` | Its `tags`, `changes` (and `strings`, if any) regions created or reused as any process attaches its owners, by the same code (`attach_owner_regions`); a reused `tags` region repaired. A tag set without the owner starts as before (D-232) |
 
 `GenerationHost::set_config(config_id, state)` writes scada-tagd's own
-report, `sys.proc.tagd.config_id` and then `sys.proc.tagd.config_state`
-(configuration schemas 12.5, 13.5): GOOD with LOCAL_TIME, both at one
+report, `sys.proc.tagd.config_state` and then `sys.proc.tagd.config_id`
+(configuration schemas 12.5, 13.5; the order is #289's: readers read the
+id, then the state, so the new id is never seen with an old state): GOOD
+with LOCAL_TIME, both at one
 instant, with the protocol of sections 6.1 and 8.1, so a value that changed
 gets one change entry and an unchanged one none. Those two tags of the owner
 `tagd` are all it can write: a tag of that name under another owner is not

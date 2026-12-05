@@ -161,7 +161,8 @@ TEST_F(TagdOwner, TheReportIsReadThroughTheCApi) {
 }
 
 // A reader's ring gets exactly one change for each value that changed,
-// the id before the state; a value written again unchanged gets none.
+// the state before the id (#289); a value written again unchanged gets
+// none.
 TEST_F(TagdOwner, EachChangeIsOneRingEntry) {
     start_host(with_tagd_owner());
     attach_reader();
@@ -172,13 +173,13 @@ TEST_F(TagdOwner, EachChangeIsOneRingEntry) {
     host().heartbeat(scada::monotonic_ns());
     scada_change change{};
     ASSERT_EQ(scada_sub_next(sub.get(), &change, 0), SCADA_OK);
-    EXPECT_EQ(change.handle, config_id());
-    EXPECT_EQ(change.value, FIRST_ID);
+    EXPECT_EQ(change.handle, config_state());
+    EXPECT_EQ(std::bit_cast<std::int64_t>(change.value), APPLIED);
     EXPECT_EQ(change.quality, SCADA_QUALITY_GOOD);
     EXPECT_EQ(change.quality_flags, SCADA_FLAG_LOCAL_TIME);
     ASSERT_EQ(scada_sub_next(sub.get(), &change, 0), SCADA_OK);
-    EXPECT_EQ(change.handle, config_state());
-    EXPECT_EQ(std::bit_cast<std::int64_t>(change.value), APPLIED);
+    EXPECT_EQ(change.handle, config_id());
+    EXPECT_EQ(change.value, FIRST_ID);
     EXPECT_EQ(scada_sub_next(sub.get(), &change, 0), SCADA_E_TIMEOUT);
 
     // The same report again: nothing changed, no entry.
@@ -197,6 +198,34 @@ TEST_F(TagdOwner, EachChangeIsOneRingEntry) {
     ASSERT_EQ(scada_sub_stats(sub.get(), &stats), SCADA_OK);
     EXPECT_EQ(stats.received, 3U);
     EXPECT_EQ(stats.gaps, 0U);
+}
+
+// The order of #289: a reader between the two writes, reading the id and
+// then the state as the observer does (TagReportSource::read), sees the
+// old id beside the new state, which counts for nothing (12.5). Written id
+// first, it would see the new id with the old state: a false report.
+TEST_F(TagdOwner, ABetweenTheWritesReaderSeesTheOldIdWithTheNewState) {
+    bool called = false;
+    std::uint64_t id_between = 0;
+    std::int64_t state_between = 0;
+    use_between_config_writes([&] {
+        called = true;
+        id_between = read(config_id()).value;
+        state_between = std::bit_cast<std::int64_t>(read(config_state()).value);
+    });
+    start_host(with_tagd_owner());
+    attach_reader();
+    ASSERT_TRUE(host().set_config(FIRST_ID, APPLIED).ok());
+    ASSERT_TRUE(called);
+    EXPECT_EQ(id_between, 0U);
+    EXPECT_EQ(state_between, APPLIED);
+
+    called = false;
+    ASSERT_TRUE(host().set_config(SECOND_ID, REFUSED).ok());
+    ASSERT_TRUE(called);
+    EXPECT_EQ(id_between, FIRST_ID);
+    EXPECT_EQ(state_between, REFUSED);
+    EXPECT_EQ(read(config_id()).value, SECOND_ID);
 }
 
 // A restart of scada-tagd that reuses the generation keeps the values, as

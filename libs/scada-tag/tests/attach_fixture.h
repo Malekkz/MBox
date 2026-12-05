@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -116,7 +117,8 @@ protected:
              .tagd_uid = uid(),
              .retain_dir = host_retain_dir_,
              .retain_interval_ms = DEFAULT_RETAIN_INTERVAL_MS,
-             .retain_file_ops = ops},
+             .retain_file_ops = ops,
+             .between_config_writes = between_config_writes_},
             detail);
         ASSERT_TRUE(host.ok()) << host.status().message() << ": " << detail;
         host_ = std::make_unique<GenerationHost>(std::move(host).value());
@@ -157,8 +159,15 @@ protected:
         host_retain_dir_ = std::move(path);
     }
 
+    // Sets the hook `start_host` gives the host between the two writes of
+    // `set_config` (decision D-232); unset: none.
+    void use_between_config_writes(std::function<void()> hook) {
+        between_config_writes_ = std::move(hook);
+    }
+
 private:
     std::string host_retain_dir_;
+    std::function<void()> between_config_writes_;
     std::unique_ptr<GenerationHost> host_;
 };
 

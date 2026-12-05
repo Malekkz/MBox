@@ -80,6 +80,9 @@ struct HostOptions {
     std::function<bool(std::int64_t timeout_ns)> clock_wait_pause = nullptr;
     // Tests only: the period of the alive file in ns; 0: ALIVE_PERIOD_NS.
     std::int64_t alive_period_ns = 0;
+    // Tests only: called by `set_config` between its two writes, after the
+    // state's and before the id's (decision D-232). Unset: nothing.
+    std::function<void()> between_config_writes = nullptr;
 };
 
 // How often `start` looks at the clock while it waits, in ns.
@@ -457,8 +460,10 @@ public:
         std::string_view process) const noexcept;
 
     // Writes scada-tagd's own report of a configuration (configuration
-    // schemas 12.5, 13.5; decision D-232): `sys.proc.tagd.config_id`, then
-    // `sys.proc.tagd.config_state`, GOOD with LOCAL_TIME at one instant, as
+    // schemas 12.5, 13.5; decision D-232): `sys.proc.tagd.config_state`,
+    // then `sys.proc.tagd.config_id` (#289: a reader reads the id first and
+    // so never takes the new id with an old state), GOOD with LOCAL_TIME at
+    // one instant, as
     // the owner `tagd` writes them (sections 6.1, 8.1): a value that
     // changed gets one change entry, an unchanged one none. These two tags
     // are the only ones scada-tagd writes; no other tag can be reached

@@ -723,6 +723,8 @@ private:
     OwnedOwner own_owner_;
     std::uint32_t own_ring_capacity_ = 0;
     std::optional<OwnConfigTags> config_;
+    // HostOptions::between_config_writes.
+    std::function<void()> between_config_writes_;
     bool reused_ = false;
     bool checked_ = false;  // `check` ran at least once
     std::vector<std::string> notes_;
@@ -1097,14 +1099,20 @@ Status GenerationHost::Impl::set_config(std::uint64_t config_id,
         return {StatusCode::NOT_FOUND,
                 "the tag set gives scada-tagd no config_id and config_state"};
     }
-    // One instant for both, as one report; the id first, so that a reader
-    // never sees the new state beside the old id (configuration schemas
-    // 13.5, R1).
+    // One instant for both, as one report. The state first, then the id
+    // (decision D-232, #289): a reader reads the id, then the state, so a
+    // reader that sees the new id also sees its state (the id's record is
+    // published with release after the state's). A reader between the two
+    // writes sees the new state beside the old id, which counts for nothing
+    // (configuration schemas 12.5).
     const std::int64_t time_ns = realtime_ns();
     const std::int64_t mono_ns = monotonic_ns();
-    write_own(config_->config_id, config_id, time_ns, mono_ns);
     write_own(config_->config_state, std::bit_cast<std::uint64_t>(state),
               time_ns, mono_ns);
+    if (between_config_writes_) {
+        between_config_writes_();
+    }
+    write_own(config_->config_id, config_id, time_ns, mono_ns);
     return {};
 }
 
@@ -1158,6 +1166,7 @@ Result<std::unique_ptr<GenerationHost::Impl>> GenerationHost::Impl::start(
         return keeper.status();
     }
     impl->keeper_ = std::move(keeper).value();
+    impl->between_config_writes_ = options.between_config_writes;
     impl->wait_for_clock(options, current.value().has_value());
     if (impl->clock_wait_.stopped) {
         failure = HostStartFailure::STOPPED;

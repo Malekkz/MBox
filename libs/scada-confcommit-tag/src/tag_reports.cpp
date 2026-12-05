@@ -154,6 +154,10 @@ ProcessReading TagReportSource::read(const std::string& process) {
             return reading;
         }
         const std::string prefix = std::string(PROCESS_PREFIX) + process;
+        // The id first, then the state (#289, decision D-232): writers write
+        // the state first, so a new id read here comes with its own state,
+        // and a new state beside the old id counts for nothing. Keep this
+        // order.
         reading.config_id = read_tag(prefix + ".config_id", SCADA_TYPE_UINT64);
         if (const std::optional<std::uint64_t> state =
                 read_tag(prefix + ".config_state", SCADA_TYPE_INT64)) {
