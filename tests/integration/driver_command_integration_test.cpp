@@ -1188,8 +1188,7 @@ protected:
     }
 };
 
-TEST_F(KilledWithRequests,
-       Conformance28ARequestTakenByAKilledDriverIsNeverExecutedTwice) {
+TEST_F(KilledWithRequests, ARequestTakenByAKilledDriverIsNeverExecutedTwice) {
     // A is sent and executed, its answer held; B and C are taken and
     // admitted behind it, not sent; D is posted while the driver is
     // stopped, and stays in the queue. The driver is killed. Started

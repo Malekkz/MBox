@@ -5919,7 +5919,7 @@ Decision:
 - **What is checked.** The restarted driver runs (its d1 RUNNING, not the value the killed one left), and the library answers the request left in the queue ABORTED. A new request is executed and answered OK, nothing else is answered, and the simulator counts exactly the writes of the first request and the new one (in the list case, the first step and the new list's two).
 
 Tests:
-- `KilledWithRequests.Conformance28ARequestTakenByAKilledDriverIsNeverExecutedTwice` and `AListCutByAKillIsNotResumedAfterTheRestart`. 10 of 10 runs passed in the dev build.
+- `KilledWithRequests.ARequestTakenByAKilledDriverIsNeverExecutedTwice` and `AListCutByAKillIsNotResumedAfterTheRestart`. 10 of 10 runs passed in the dev build.
 - Mutants, each in libscada-tag and each failing both tests:
   - the attach's drain of a `cmd` queue leaves the cursor where it was: the request left in the queue is executed, a third write;
   - a `cmd` request taken without moving the cursor at the take. Both tests fail before the kill: the running driver is offered its requests again, and they are executed again.
