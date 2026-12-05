@@ -251,9 +251,10 @@ public:
     // `config_state` APPLIED, once READY=1 is sent. True if it wrote.
     bool applied() noexcept;
 
-    // `config_id` with `config_id` (the first 64 bits of the `config_id`, 0 for
-    // none), then `config_state` with `state`: a state counts only with its
-    // `config_id` (DI 10, 11.1), so the id is written first. True if it
+    // `config_state` with `state`, then `config_id` with `config_id` (the
+    // first 64 bits of the `config_id`, 0 for none): a state counts only
+    // with its `config_id` (DI 10, 11.1), and a reader takes the id before
+    // the state, so the state is written first (#289, D-234). True if it
     // wrote.
     bool configuration(std::uint64_t config_id, ConfigState state) noexcept;
 

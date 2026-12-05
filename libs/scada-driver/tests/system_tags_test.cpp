@@ -35,6 +35,7 @@ namespace {
 
 using detail::CHANNEL_SIGNALS;
 using detail::ChannelSignal;
+using detail::ConfigState;
 using detail::DEVICE_SIGNALS;
 using detail::DeviceSignal;
 using detail::ProcessSignal;
@@ -515,6 +516,88 @@ TEST(ProcessTags, ARefusedWriteIsCounted) {
     recorder().refuse = CONFIG_STATE;
     EXPECT_FALSE(tags.applied());
     EXPECT_EQ(tags.refused(), 2U);
+}
+
+// The (config_id, config_state) a reader finds after each prefix of the
+// writes from `from` on, starting from `start`.
+std::vector<std::pair<std::uint64_t, std::uint64_t>> values_after_each_write(
+    const std::vector<Recorded>& writes, std::size_t from,
+    std::pair<std::uint64_t, std::uint64_t> start) {
+    constexpr auto CONFIG_ID =
+        static_cast<std::uint32_t>(ProcessSignal::CONFIG_ID);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> after{start};
+    for (std::size_t each = from; each < writes.size(); ++each) {
+        std::pair<std::uint64_t, std::uint64_t> next = after.back();
+        if (writes[each].slot == CONFIG_ID) {
+            next.first = writes[each].bits;
+        } else if (writes[each].slot == CONFIG_STATE) {
+            next.second = writes[each].bits;
+        }
+        after.push_back(next);
+    }
+    return after;
+}
+
+// Success when no reader that takes the id after one prefix and the state
+// after the same or a longer one sees `new_id` with a state other than
+// `new_state`.
+::testing::AssertionResult never_new_id_with_old_state(
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>>& after,
+    std::uint64_t new_id, std::uint64_t new_state) {
+    for (std::size_t id_at = 0; id_at < after.size(); ++id_at) {
+        if (after[id_at].first != new_id) {
+            continue;
+        }
+        for (std::size_t state_at = id_at; state_at < after.size();
+             ++state_at) {
+            if (after[state_at].second != new_state) {
+                return ::testing::AssertionFailure()
+                       << "the new id read after " << id_at
+                       << " writes with state " << after[state_at].second
+                       << " read after " << state_at;
+            }
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
+
+TEST(ProcessTags, AnObserverNeverSeesTheNewIdWithAnOldState) {
+    // #289 (D-234): scada-conf reads config_id, then config_state, and
+    // counts a state only with the config_id it waits for (DI 10, 11.1).
+    // Whatever the interleaving, a reader that sees the new id sees its
+    // state: the state is written first. A refused new configuration is
+    // the case: the stale APPLIED must not be read with the new id.
+    constexpr std::uint64_t OLD_ID = 0x1111;
+    constexpr std::uint64_t NEW_ID = 0x2222;
+    constexpr auto APPLIED = static_cast<std::uint64_t>(ConfigState::APPLIED);
+    constexpr auto REFUSED = static_cast<std::uint64_t>(ConfigState::REFUSED);
+    ProcessTags tags = recorded_process_tags();
+    (void)tags.publish_start();
+    EXPECT_TRUE(tags.configuration(OLD_ID, ConfigState::APPLIED));
+    const std::size_t before = recorder().writes.size();
+    EXPECT_TRUE(tags.configuration(NEW_ID, ConfigState::REFUSED));
+    const auto after =
+        values_after_each_write(recorder().writes, before, {OLD_ID, APPLIED});
+    EXPECT_TRUE(never_new_id_with_old_state(after, NEW_ID, REFUSED));
+    EXPECT_EQ(after.back(), std::make_pair(NEW_ID, REFUSED));
+}
+
+TEST(ProcessTags, TheStartWritesTheStateBeforeTheId) {
+    // #289 (D-234): the start's LOADING comes before its `config_id` 0, as
+    // configuration() writes them.
+    constexpr auto CONFIG_ID =
+        static_cast<std::uint32_t>(ProcessSignal::CONFIG_ID);
+    ProcessTags tags = recorded_process_tags();
+    EXPECT_TRUE(tags.publish_start());
+    const std::vector<Recorded>& writes = recorder().writes;
+    const auto position_of = [&writes](std::uint32_t slot) {
+        return std::find_if(
+                   writes.begin(), writes.end(),
+                   [slot](const Recorded& each) { return each.slot == slot; }) -
+               writes.begin();
+    };
+    EXPECT_LT(position_of(CONFIG_STATE), position_of(CONFIG_ID));
+    EXPECT_EQ(writes.size(), detail::PROCESS_SIGNALS);
 }
 
 TEST(ProcessTags, TheStopWritesLoadingAgain) {

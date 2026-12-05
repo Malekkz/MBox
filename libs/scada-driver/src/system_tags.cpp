@@ -151,9 +151,16 @@ ProcessTags::ProcessTags(scada_ctx* ctx, const Slots& slots,
 bool ProcessTags::publish_start() noexcept {
     static_assert(static_cast<int>(ConfigState::LOADING) == 0);
     // Every signal 0 at the start: false, no `config_id`, LOADING, no count.
-    bool wrote = false;
+    // `config_state` before `config_id`, as `configuration` writes them
+    // (#289, D-234): the previous life's state is never read with the new
+    // id.
+    SystemSlot& state =
+        element(slots_, static_cast<std::size_t>(ProcessSignal::CONFIG_STATE));
+    bool wrote = write_slot(write_, ctx_, state, 0, true, refused_);
     for (SystemSlot& slot : slots_) {
-        wrote = write_slot(write_, ctx_, slot, 0, true, refused_) || wrote;
+        if (&slot != &state) {
+            wrote = write_slot(write_, ctx_, slot, 0, true, refused_) || wrote;
+        }
     }
     return wrote;
 }
@@ -172,12 +179,17 @@ bool ProcessTags::configuration(std::uint64_t config_id,
         element(slots_, static_cast<std::size_t>(ProcessSignal::CONFIG_ID));
     SystemSlot& config_state =
         element(slots_, static_cast<std::size_t>(ProcessSignal::CONFIG_STATE));
-    const bool id_written =
-        write_slot(write_, ctx_, id_slot, config_id, false, refused_);
+    // The state first, then the id (#289, D-234): a reader takes the id,
+    // then the state, so one that sees the new id finds its state already
+    // written. The other order let a read between the two writes pair the
+    // new id with the old state: a false "applied", or a restart read as a
+    // refusal.
     const bool state_written =
         write_slot(write_, ctx_, config_state,
                    bits_of(static_cast<std::int64_t>(state)), false, refused_);
-    return id_written || state_written;
+    const bool id_written =
+        write_slot(write_, ctx_, id_slot, config_id, false, refused_);
+    return state_written || id_written;
 }
 
 bool ProcessTags::log_dropped(std::uint64_t count) noexcept {

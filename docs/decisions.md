@@ -5982,3 +5982,20 @@ Decision:
 - The index changes no code and no contract.
 
 Also, the "known gap" of D-185 (the compile's health matching against validation) is marked ended: configuration schemas 0.13 (CF-617, D-204) and the alignment recorded under D-185 closed it.
+
+## D-234: `config_state` is written before `config_id` (#289)
+
+Date: 2026-12-05
+Phase / issue: 2, #104, #289; DI 10, 11.1
+Status: proposed (the lead's ruling on #289). **Review by a person**: restart behaviour (`CLAUDE.md`).
+
+Context: a state counts only together with its `config_id` (DI 10, 11.1), and `scada-conf` reads `config_id`, then `config_state`. `ProcessTags::configuration` wrote the id first, then the state. So a read between the two writes paired the new id with the old state: a false "applied" for a configuration that was refused, or a restart's LOADING read as a refusal. The comment in `system_tags.h` gave the opposite reason ("the id is written first"); DI does not fix a write order, so this changes no contract.
+
+Decision:
+- `configuration()` writes `config_state`, then `config_id`. A reader that sees the new id finds its state already written. A reader that sees the new state with the old id waits, as it waits for any state of another id.
+- `publish_start()` writes `config_state` (LOADING) before `config_id` (0) for the same reason, and then the other signals as before.
+- Every other write of the pair goes through `configuration()`. `applied()` and `stopped()` write the state alone, for the id already written.
+
+Tests (`system_tags_test.cpp`):
+- `ProcessTags.AnObserverNeverSeesTheNewIdWithAnOldState`: the change from an applied configuration to a refused new one, read at every interleaving. The id is read after any prefix of the writes and the state after the same or a longer one; no reader sees the new id with the old state. It fails on the old order (the new id read after one write, with APPLIED).
+- `ProcessTags.TheStartWritesTheStateBeforeTheId`: the start's LOADING precedes its `config_id`. It fails on the old order.
