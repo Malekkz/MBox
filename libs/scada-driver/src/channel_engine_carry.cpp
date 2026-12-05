@@ -66,6 +66,9 @@ bool ChannelEngine::take_over(ChannelEngine& old,
     const ChannelLink link = connected_ ? old.link_ : ChannelLink::DISCONNECTED;
     link_ = old.link_;  // what the sink shows; `set_link` writes a change
     if (connected_) {
+        // An exchange left open stays open: a later generation change
+        // does not keep this connection (D-226).
+        exchange_open_ = old.exchange_open_;
         carry_ = std::min({old.carry_, rx_.size(), old.rx_.size()});
         std::copy_n(old.rx_.begin(), carry_, rx_.begin());
     }
@@ -97,6 +100,7 @@ bool ChannelEngine::take_over(ChannelEngine& old,
     set_link(link);
     publish_states();
     old.taken_ = true;
+    stepped_ = old.stepped_;
     return true;
 }
 

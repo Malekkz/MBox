@@ -734,6 +734,29 @@ private:
     // Stops the writers and detaches, so that a new attach can follow.
     // False if a writer did not stop within the stop budget.
     [[nodiscard]] bool release() noexcept;
+    // The store phase `phase`, one that waits (IDLE, REFUSED, RETRYING, or
+    // CONNECTING after an attach that must wait): no start follows soon,
+    // so the connections kept are closed (D-226).
+    void wait_in(StorePhase phase) noexcept;
+    // Takes each stopped worker's kept connection (D-226), by its
+    // channel's name and reconnect row. Before the workers go.
+    void collect_kept() noexcept;
+    // Closes every kept connection, in order (a FIN, 7.3).
+    void close_kept() noexcept;
+    // At a start, before any connection opens: closes each kept connection
+    // the new configuration does not keep (D-226), so that a device that
+    // takes one connection has it free, and a serial line its lock.
+    void close_unkept() noexcept;
+    // The kept connection of `channel`, enabled, with its counts in
+    // `counts`; null when none is kept for it.
+    std::unique_ptr<Transport> kept_for(
+        const CompiledChannel& channel,
+        std::optional<KeptState>& counts) noexcept;
+    // The transport of enabled `channel`: its kept connection (`counts`
+    // set), or else a new one from the factory; null when none can be had.
+    std::unique_ptr<Transport> transport_for(
+        const CompiledChannel& channel,
+        std::optional<KeptState>& counts) noexcept;
     // A start record, at its level, with its fields (load.h).
     void log_record(const StartRecord& record) noexcept;
     [[nodiscard]] Status take_signals() noexcept;
@@ -902,6 +925,16 @@ private:
     std::int64_t applied_ns_ = 0;
     // The configuration left, until the new generation's `config_hash` is
     // known (`reuse_kept`), and the start log's context of the one running.
+    // The connections the workers kept at the last stop of a generation
+    // change (D-226), until the next start hands each to its channel's
+    // worker or closes it, or the driver waits or ends.
+    struct KeptConnection {
+        std::string channel;
+        RowDigest reset{};
+        std::unique_ptr<Transport> transport;
+        KeptState counts;
+    };
+    std::vector<KeptConnection> kept_connections_;
     std::unique_ptr<CompiledConfig> kept_;
     LoadContext kept_context_;
     std::uint64_t kept_bytes_ = 0;  // its expanded file's size
@@ -1263,6 +1296,7 @@ Status Driver::Impl::assign_channels() noexcept {
     // channels on one owner would be two writers: refused before either is
     // given its channel (review M3).
     std::map<std::uint16_t, const CompiledChannel*> claimed;
+    close_unkept();
     for (const CompiledChannel& channel : config_->channels) {
         std::optional<std::uint16_t> owner;
         Status found = owner_of(channel, owner);
@@ -1291,8 +1325,9 @@ Status Driver::Impl::assign_channels() noexcept {
                               "no writer thread for channel " + channel.name);
         }
         std::unique_ptr<Transport> transport;
+        std::optional<KeptState> kept;
         if (channel.enabled) {
-            transport = transport_of(channel);
+            transport = transport_for(channel, kept);
             if (transport == nullptr) {
                 return fail_start(
                     {StatusCode::INVALID_ARGUMENT, "no transport"},
@@ -1303,7 +1338,7 @@ Status Driver::Impl::assign_channels() noexcept {
             std::max(stop_budget_ns_, stop_budget_ns(channel, *protocol_));
         worker->assign(channel, *protocol_, std::move(transport),
                        caps_of(channel, *protocol_),
-                       stall_limit_ns(channel, *protocol_));
+                       stall_limit_ns(channel, *protocol_), kept);
         worker->set_config_epoch(config_epoch_);
         worker->set_ignore_offers(settings_.reload_ignore_offers);
         worker->set_offer_gate(settings_.offer_gate);
@@ -1974,6 +2009,7 @@ RunEnd Driver::Impl::finish(RunEnd end) noexcept {
     // The answers dropped during the stop: no heartbeat publishes them
     // after it (found by the test of SHOULD 9 on PR 214).
     publish_counts();
+    close_kept();
     process_stopped();
     abandon_load();
     drain_logs();
@@ -2072,6 +2108,12 @@ std::optional<RunEnd> Driver::Impl::change_generation(
     // before the detach (DI 9.2).
     const bool began = !command_ || command_->begin_retire();
     withdraw_command_reload();
+    // The connections idle at the stop are kept for the next generation
+    // (D-226): a generation change, an enable fallback and a memory
+    // fallback alike.
+    for (Worker* worker : workers_) {
+        worker->keep_connection_at_stop();
+    }
     stop_all();
     if (command_ && !began) {
         log(LogLevel::WARNING, "command thread late to the generation change",
@@ -3437,7 +3479,7 @@ void Driver::Impl::start_recovery(std::string_view why) noexcept {
         held_running_.reset();
         backoff_ = detail::next_backoff_ns(backoff_);
         next_try_ = add(scada::monotonic_ns(), backoff_);
-        store_phase_ = StorePhase::RETRYING;
+        wait_in(StorePhase::RETRYING);
     }
 }
 
@@ -3632,6 +3674,7 @@ bool Driver::Impl::release() noexcept {
         }
         pause_for(settings_.heartbeat_period_ns);
     }
+    collect_kept();
     workers_.clear();
     writers_.clear();
     // A start the generation's retirement cut short (item 2 of the review
@@ -3669,7 +3712,91 @@ bool Driver::Impl::release() noexcept {
     return true;
 }
 
+void Driver::Impl::wait_in(StorePhase phase) noexcept {
+    store_phase_ = phase;
+    close_kept();
+}
+
+void Driver::Impl::collect_kept() noexcept {
+    for (Worker* worker : workers_) {
+        KeptState counts;
+        std::unique_ptr<Transport> transport = worker->take_kept(counts);
+        if (transport == nullptr) {
+            continue;
+        }
+        try {
+            kept_connections_.push_back(
+                {.channel = worker->channel().name,
+                 .reset = worker->channel().digests.reset,
+                 .transport = std::move(transport),
+                 .counts = counts});
+        } catch (const std::bad_alloc&) {
+            // Not kept: the connection went with the entry not added, its
+            // descriptor closed as at a stop.
+            log(LogLevel::WARNING, "connection not kept: no memory",
+                {{"MESSAGE_ID", "driver-connection-not-kept"},
+                 {"CHANNEL", worker->channel().name}});
+        }
+    }
+}
+
+void Driver::Impl::close_kept() noexcept {
+    for (KeptConnection& kept : kept_connections_) {
+        kept.transport->close(false);
+    }
+    kept_connections_.clear();
+}
+
+void Driver::Impl::close_unkept() noexcept {
+    // Kept: the same channel name, enabled, with the same reconnect row
+    // (the keys whose change reopens a connection, D-214); a change of its
+    // devices starts them again on it, as a reload does (D-226).
+    const auto kept_by = [this](const KeptConnection& kept) {
+        return std::any_of(config_->channels.begin(), config_->channels.end(),
+                           [&](const CompiledChannel& channel) {
+                               return channel.enabled &&
+                                      channel.name == kept.channel &&
+                                      channel.digests.reset == kept.reset;
+                           });
+    };
+    const auto unkept = std::stable_partition(kept_connections_.begin(),
+                                              kept_connections_.end(), kept_by);
+    for (auto it = unkept; it != kept_connections_.end(); ++it) {
+        it->transport->close(false);
+    }
+    kept_connections_.erase(unkept, kept_connections_.end());
+}
+
+std::unique_ptr<Transport> Driver::Impl::transport_for(
+    const CompiledChannel& channel, std::optional<KeptState>& counts) noexcept {
+    std::unique_ptr<Transport> kept = kept_for(channel, counts);
+    if (kept != nullptr) {
+        return kept;
+    }
+    counts.reset();
+    return transport_of(channel);
+}
+
+std::unique_ptr<Transport> Driver::Impl::kept_for(
+    const CompiledChannel& channel, std::optional<KeptState>& counts) noexcept {
+    const auto found =
+        std::find_if(kept_connections_.begin(), kept_connections_.end(),
+                     [&](const KeptConnection& kept) {
+                         return kept.channel == channel.name;
+                     });
+    if (found == kept_connections_.end()) {
+        return nullptr;
+    }
+    std::unique_ptr<Transport> transport = std::move(found->transport);
+    counts = found->counts;
+    kept_connections_.erase(found);
+    log(LogLevel::INFO, "connection kept across the generation change",
+        {{"MESSAGE_ID", "driver-connection-kept"}, {"CHANNEL", channel.name}});
+    return transport;
+}
+
 RunEnd Driver::Impl::start_failed(RunEnd end, Status& failure) noexcept {
+    close_kept();
     if (detail_.empty()) {
         detail_ = std::string(failure.message());
     }
@@ -3730,12 +3857,12 @@ std::optional<RunEnd> Driver::Impl::connect_step(std::int64_t now,
             // Not held through a wait of unknown length (B1).
             release_kept("the tag database is waited for");
             next_try_ = add(now, change_retry_ns(now));
-            store_phase_ = StorePhase::CONNECTING;
+            wait_in(StorePhase::CONNECTING);
             return std::nullopt;
         case detail::AttachVerdict::IDLE:
             release_kept("idle");
             next_try_ = add(now, detail::POLL_PERIOD_NS);
-            store_phase_ = StorePhase::IDLE;
+            wait_in(StorePhase::IDLE);
             return std::nullopt;
         case detail::AttachVerdict::ATTACHED:
             break;
@@ -3747,7 +3874,7 @@ std::optional<RunEnd> Driver::Impl::connect_step(std::int64_t now,
         release_kept("a damaged version");
         active_at_load_ = active_number();
         refuse(damaged_result());
-        store_phase_ = StorePhase::REFUSED;
+        wait_in(StorePhase::REFUSED);
         next_poll_ = add(now, detail::POLL_PERIOD_NS);
         return std::nullopt;
     }
@@ -3767,7 +3894,7 @@ std::optional<RunEnd> Driver::Impl::connect_step(std::int64_t now,
         }
         backoff_ = detail::next_backoff_ns(backoff_);
         next_try_ = add(now, backoff_);
-        store_phase_ = StorePhase::RETRYING;
+        wait_in(StorePhase::RETRYING);
         waiting_for("both configurations failed: retrying", LogLevel::NOTICE,
                     "driver-load-retrying");
         return std::nullopt;
@@ -3922,7 +4049,7 @@ std::optional<RunEnd> Driver::Impl::loading_step(std::int64_t now,
         refuse(*result);
         backoff_ = detail::next_backoff_ns(backoff_);
         next_try_ = add(now, backoff_);
-        store_phase_ = StorePhase::RETRYING;
+        wait_in(StorePhase::RETRYING);
         return std::nullopt;
     }
     if (result->loaded.outcome == LoadOutcome::UNREADABLE) {
@@ -3940,14 +4067,14 @@ std::optional<RunEnd> Driver::Impl::loading_step(std::int64_t now,
         }
         backoff_ = detail::next_backoff_ns(backoff_);
         next_try_ = add(now, backoff_);
-        store_phase_ = StorePhase::RETRYING;
+        wait_in(StorePhase::RETRYING);
         return std::nullopt;
     }
     unreadable_.clear();
     backoff_ = 0;
     if (result->loaded.outcome != LoadOutcome::LOADED) {
         refuse(*result);
-        store_phase_ = StorePhase::REFUSED;
+        wait_in(StorePhase::REFUSED);
         next_poll_ = add(now, detail::POLL_PERIOD_NS);
         return std::nullopt;
     }

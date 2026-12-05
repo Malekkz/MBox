@@ -37,7 +37,11 @@
 //
 // Output lines: `tcp PORT` or `pty PATH` once ready; `request TIME UNIT
 // FIRST` when a request's last byte was read; `answer TIME` just before its
-// answer was written; `closed` when it closed a connection after
+// answer was written; `accepted` for each connection taken; `pending`
+// once a connection served sees another one waiting to be taken, read
+// after what the served one sent, so that a test sees whether a new
+// connection was opened before the old one was closed (D-226); `closed`
+// when it closed a connection after
 // `--close-after` answers (it then accepts the next one); `peer closed`
 // or `peer reset` when the driver ended a TCP connection with a FIN or a
 // reset (the stop's orderly close, DI 10). A connection the driver resets
@@ -475,12 +479,15 @@ bool write_due(int client, Options& options, int& timeout_ms) {
 
 // Serves one connection until it ends: MORE when `--close-after` closed
 // it, END or RESET when the peer did.
-Input serve_client(int client, int release, SimBus& bus, Options& options) {
+Input serve_client(int client, int release, int listener, SimBus& bus,
+                   Options& options) {
     std::vector<std::byte> pending;
     std::size_t answered = 0;
-    std::array<pollfd, 2> waits{
+    // The listener is watched until a connection waits on it, said once.
+    std::array<pollfd, 3> waits{
         pollfd{.fd = client, .events = POLLIN, .revents = 0},
-        pollfd{.fd = release, .events = POLLIN, .revents = 0}};
+        pollfd{.fd = release, .events = POLLIN, .revents = 0},
+        pollfd{.fd = listener, .events = POLLIN, .revents = 0}};
     for (;;) {
         int timeout_ms = -1;
         if (!write_due(client, options, timeout_ms)) {
@@ -493,12 +500,20 @@ Input serve_client(int client, int release, SimBus& bus, Options& options) {
             !release_one(client, release, options)) {
             return Input::RESET;
         }
+        if (waits[0].revents != 0) {
+            // The served connection first: its close, read in the same
+            // wake as a new connection, is said before it.
+            const Input input = take_input(client, pending);
+            if (input != Input::MORE) {
+                return input;
+            }
+        }
+        if ((waits[2].revents & POLLIN) != 0) {
+            say("pending");
+            waits[2].fd = -1;
+        }
         if (waits[0].revents == 0) {
             continue;
-        }
-        const Input input = take_input(client, pending);
-        if (input != Input::MORE) {
-            return input;
         }
         answered += serve(pending, bus, client, options);
         if (options.close_after && answered >= *options.close_after) {
@@ -546,7 +561,8 @@ int run_tcp(SimBus& bus, Options& options) {
         // Each connection said, so that a test counts them (a reload that
         // keeps the connection, D-218).
         say("accepted");
-        const Input input = serve_client(client.get(), release, bus, options);
+        const Input input =
+            serve_client(client.get(), release, listener.get(), bus, options);
         // A held or delayed answer goes with its connection.
         options.held.clear();
         options.delayed.clear();

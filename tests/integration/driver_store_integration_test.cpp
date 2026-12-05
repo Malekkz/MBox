@@ -1732,6 +1732,18 @@ TEST_F(LiveReload, ReorderedDevicesWriteTheirOwnTagsAfterTheSwap) {
     EXPECT_TRUE(stops_cleanly());
 }
 
+// Waits until `sim` took `accepts` connections.
+::testing::AssertionResult took(ChildProcess& sim, std::size_t accepts) {
+    if (sim.wait_for_output(
+            [&](std::string_view out) {
+                return count_of(out, "accepted") >= accepts;
+            },
+            WAIT_LIMIT)) {
+        return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure() << sim.out();
+}
+
 class GenerationChange : public StoreStart {
 protected:
     // The tags of generation `number`: d1.p and d1.level, then one more
@@ -1805,6 +1817,14 @@ protected:
 
     // d1 reads RUNNING in the observed generation (check 8 takes writes
     // only then).
+    // The connection was not kept across the change, and opened again.
+    ::testing::AssertionResult reopened() {
+        if (has(driver().err(), "driver-connection-kept")) {
+            return ::testing::AssertionFailure() << driver().err();
+        }
+        return took(sim(), 2);
+    }
+
     bool device_runs() {
         if (!eventually(handle("sys.dev.d1.state"),
                         [](const scada_value& value) {
@@ -2723,7 +2743,8 @@ TEST_F(ReferenceReload, ALiveReloadOfTheReferenceLoadTakesUnderTwoSeconds) {
 // is answered ABORTED by the library, the one not started ABORTED
 // NOT_STARTED, the write in flight executed once and answered OK before
 // the detach; nothing is answered in the new generation, and nothing more
-// reaches the device.
+// reaches the device. The write outstanding at the stop closes its
+// connection, which the new generation opens again (the lead's Q3; D-226).
 TEST_F(GenerationChange, EachRequestIsAnsweredOnceAndNoneIsActedOnAfterIt) {
     const fs::path gate = temp_dir() / "gate";
     const std::unique_ptr<Requester> requester = run_first(
@@ -2736,7 +2757,7 @@ TEST_F(GenerationChange, EachRequestIsAnsweredOnceAndNoneIsActedOnAfterIt) {
     ASSERT_TRUE(answered_across(*requester));
     fs::remove(gate);
     EXPECT_TRUE(nothing_answered_anew());
-    EXPECT_TRUE(runs_anew());
+    EXPECT_TRUE(runs_anew() && reopened());
     EXPECT_TRUE(stops_cleanly());
     EXPECT_EQ(writes(), 1U) << sim().out();
 }
@@ -2984,6 +3005,481 @@ TEST_F(GenerationChange, AChangedZoneFileIsCompiledAgain) {
     EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-config-reused")"));
     EXPECT_TRUE(released_before(R"(MESSAGE_ID="driver-loading")", 2));
     EXPECT_TRUE(stops_cleanly());
+}
+
+// --- A connection kept across a generation change (#263, D-226) ---------
+
+// `ChannelLink::CONNECTED` in `sys.drv.<channel>.state` (DI 11.1).
+constexpr std::int64_t LINK_CONNECTED = 2;
+
+// The test protocol's point of a device, as ONE_POINT, on unit 1 of a
+// channel of its own simulator. The `normal` group polls every 60 s, so
+// that after the first poll a channel is idle at any later stop: whether
+// it is kept depends on the rule, never on a read that happened to be in
+// flight.
+std::string channel_yaml(std::string_view channel, std::string_view device,
+                         std::string_view channel_keys,
+                         std::string_view device_keys,
+                         std::string_view points = ONE_POINT) {
+    return "  - protocol: modbus\n    file: drivers/modbus/c1.yaml\n"
+           "    channel: { name: " +
+           std::string(channel) +
+           ", type: tcp, poll_groups: { normal: { period: 60s, priority: 2 "
+           "} }" +
+           std::string(channel_keys) +
+           " }\n    devices:\n      - name: " + std::string(device) +
+           "\n        unit_id: 1\n" + std::string(device_keys) +
+           "        points:\n" + std::string(points);
+}
+
+// What a version's channels are: c1 (device d1) always, c2 (device e1)
+// when `second`, each with its own keys.
+struct Channels {
+    bool second = true;
+    // NOLINTBEGIN(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs them
+    std::string_view c1_keys{};
+    std::string_view c2_keys{};
+    std::string_view d1_keys{};
+    std::string_view d1_points{};  // ONE_POINT when empty
+    // NOLINTEND(readability-redundant-member-init)
+};
+
+std::string channels_yaml(const Channels& what) {
+    std::string text =
+        "channels:\n" +
+        channel_yaml("c1", "d1", what.c1_keys, what.d1_keys,
+                     what.d1_points.empty() ? ONE_POINT : what.d1_points);
+    if (what.second) {
+        text += channel_yaml("c2", "e1", what.c2_keys, "");
+    }
+    return text;
+}
+
+// True when one line of `err` is the log of a kept connection of `channel`.
+bool kept(const std::string& err, std::string_view channel) {
+    std::istringstream lines(err);
+    std::string line;
+    const std::string named = R"(CHANNEL=")" + std::string(channel) + R"(")";
+    while (std::getline(lines, line)) {
+        if (has(line, R"(MESSAGE_ID="driver-connection-kept")") &&
+            has(line, named)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Waits until `sim` said its `requests`th request: what it said before,
+// its connections taken and closed, is then captured.
+::testing::AssertionResult requested(ChildProcess& sim, std::size_t requests) {
+    if (sim.wait_for_output(
+            [&](std::string_view out) {
+                return count_of(out, "request ") >= requests;
+            },
+            WAIT_LIMIT)) {
+        return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure() << sim.out();
+}
+
+// The connections a simulator took, and whether it saw one closed by the
+// driver.
+std::size_t accepts(ChildProcess& sim) {
+    return count_of(sim.out(), "accepted");
+}
+bool closed_by_driver(ChildProcess& sim) {
+    return has(sim.out(), "peer closed") || has(sim.out(), "peer reset");
+}
+// Waits until `sim` saw a connection closed by the driver.
+::testing::AssertionResult closes(ChildProcess& sim) {
+    if (sim.wait_for_output(
+            [](std::string_view out) {
+                return out.find("peer closed") != std::string_view::npos ||
+                       out.find("peer reset") != std::string_view::npos;
+            },
+            WAIT_LIMIT)) {
+        return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure() << sim.out();
+}
+
+class KeptConnection : public LiveReload {
+protected:
+    // The tags of generation `number`: d1.p, e1.p when `second`, and one
+    // tag that names the generation, so that each tag set is a new one.
+    static std::vector<ChannelTags> tags_of(std::size_t number,
+                                            bool second = true) {
+        std::vector<ChannelTags> tags{
+            {.name = "c1",
+             .tags = {"d1.p", "d1.gen" + std::to_string(number)}}};
+        if (second) {
+            tags.push_back({.name = "c2", .tags = {"e1.p"}});
+        }
+        return tags;
+    }
+
+    // Version 1 of `what` running from the store, c1 at `sim()` (with
+    // `c1_sim`) and c2 at `second_sim()`, every device read once.
+    ::testing::AssertionResult runs_first(
+        const Channels& what, const std::vector<std::string>& extra = {},
+        const std::vector<std::string>& c1_sim = {}) {
+        start_tagd(tags_of(1, what.second));
+        add_version(1, ID_A, generation_hash(), channels_yaml(what));
+        set_active(1);
+        std::optional<ChildProcess> second = sim_with_value();
+        if (!second.has_value()) {
+            return ::testing::AssertionFailure() << "no second simulator";
+        }
+        second_sim_.emplace(std::move(*second));
+        std::vector<std::string> args{"--endpoint", "c2", "tcp", "127.0.0.1",
+                                      std::to_string(port_of(second_sim()))};
+        args.insert(args.end(), extra.begin(), extra.end());
+        if (!launch(args, c1_sim) ||
+            !logs(driver(), R"(MESSAGE_ID="driver-running")")) {
+            return ::testing::AssertionFailure() << "not running";
+        }
+        return c1_sim.empty() ? read_once(what.second)
+                              : ::testing::AssertionSuccess();
+    }
+
+    // Generation `number`: its tag set, version `number` of `what` made
+    // `active`, scada-tagd started again; the change logged.
+    ::testing::AssertionResult changes_to(std::size_t number,
+                                          const Channels& what) {
+        prepare_tag_set(tags_of(number, what.second));
+        add_version(number,
+                    number == 2 ? std::string(ID_B)
+                                : std::string(ID_LENGTH,
+                                              static_cast<char>('0' + number)),
+                    generation_hash(), channels_yaml(what));
+        set_active(number);
+        restart_tagd();
+        ++changes_;
+        return logs_times_of(R"(MESSAGE_ID="driver-generation-changed")",
+                             changes_);
+    }
+
+    // Each device's point GOOD in the observed generation.
+    ::testing::AssertionResult read_once(bool second = true) {
+        observe();
+        const auto good = [](const scada_value& value) {
+            return good_with(value, SIM_VALUE);
+        };
+        if (!eventually(handle("d1.p"), good) ||
+            (second && !eventually(handle("e1.p"), good))) {
+            return ::testing::AssertionFailure() << driver().err();
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // c1's state CONNECTED and its counter `connects`, read now.
+    ::testing::AssertionResult c1_connected(std::uint64_t connects) {
+        const scada_value state = read(handle("sys.drv.c1.state"));
+        const scada_value counter = read(handle("sys.drv.c1.connects"));
+        if (std::bit_cast<std::int64_t>(state.value) != LINK_CONNECTED ||
+            counter.value != connects) {
+            return ::testing::AssertionFailure()
+                   << "state " << state.value << ", connects " << counter.value;
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // c1_connected at every read, as fast as the reads go, until the
+    // driver logs a reload applied through the detach.
+    ::testing::AssertionResult c1_connected_until_applied(
+        std::uint64_t connects) {
+        const auto applied = [](std::string_view err) {
+            return err.find(R"(FALLBACK="1")") != std::string_view::npos;
+        };
+        const auto until = std::chrono::steady_clock::now() + WAIT_LIMIT;
+        std::size_t reads = 0;
+        while (
+            !driver().wait_for_error(applied, std::chrono::milliseconds(0))) {
+            if (std::chrono::steady_clock::now() >= until) {
+                return ::testing::AssertionFailure() << "not applied";
+            }
+            if (::testing::AssertionResult now = c1_connected(connects); !now) {
+                return now << " at read " << reads;
+            }
+            ++reads;
+        }
+        if (reads == 0) {
+            return ::testing::AssertionFailure() << "never read";
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // Version 1 of the serial channel on `path`, then version 2 by a live
+    // reload whose reconnect row changed: c1's counter reads 2.
+    ::testing::AssertionResult serial_reconnected(const std::string& path) {
+        start_tagd({{.name = "c1", .tags = {"d1.p", "d1.gen1"}}});
+        add_version(1, ID_A, generation_hash(), serial("16"));
+        set_active(1);
+        if (const ::testing::AssertionResult running = runs_serial(path);
+            !running) {
+            return running;
+        }
+        add_version(2, ID_B, generation_hash(), serial("8"));  // a reconnect
+        set_active(2);
+        if (!logs(driver(), R"(MESSAGE_ID="driver-reload-applied")") ||
+            !eventually(
+                handle("sys.drv.c1.connects"),
+                [](const scada_value& value) { return value.value == 2U; })) {
+            return ::testing::AssertionFailure() << driver().err();
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // Generation 3 with version 3 the line of version 2, its point read.
+    ::testing::AssertionResult serial_generation_3() {
+        prepare_tag_set({{.name = "c1", .tags = {"d1.p", "d1.gen3"}}});
+        add_version(3, std::string(ID_LENGTH, '3'), generation_hash(),
+                    serial("8"));
+        set_active(3);
+        restart_tagd();
+        if (const ::testing::AssertionResult changed =
+                logs(driver(), R"(MESSAGE_ID="driver-generation-changed")");
+            !changed) {
+            return changed;
+        }
+        return read_once(false);
+    }
+
+    ChildProcess& second_sim() {
+        if (!second_sim_.has_value()) {
+            std::abort();
+        }
+        return *second_sim_;
+    }
+
+private:
+    std::optional<ChildProcess> second_sim_;
+    std::size_t changes_ = 0;
+};
+
+// The lead's Q1 and the order of closes and opens: c1 unchanged is kept
+// (one connection, never closed, its point read again in the new
+// generation); c2, whose reconnect row changed (`max_pending_writes`), is
+// closed before its new connection opens: its simulator saw no connection
+// waiting while the old one was open.
+TEST_F(KeptConnection, TheUnchangedChannelIsKeptAndTheChangedOneClosedFirst) {
+    ASSERT_TRUE(runs_first({}));
+    ASSERT_TRUE(changes_to(2, {.c2_keys = ", max_pending_writes: 8"}));
+    ASSERT_TRUE(read_once());
+    ASSERT_TRUE(requested(sim(), 2));
+    ASSERT_TRUE(requested(second_sim(), 2));
+    const std::string err = driver().err();
+    EXPECT_TRUE(kept(err, "c1")) << err;
+    EXPECT_FALSE(kept(err, "c2")) << err;
+    EXPECT_EQ(accepts(sim()), 1U) << sim().out();
+    EXPECT_FALSE(closed_by_driver(sim())) << sim().out();
+    const std::string out = second_sim().out();
+    EXPECT_EQ(count_of(out, "accepted"), 2U) << out;
+    EXPECT_FALSE(has(out, "pending")) << out;
+    const std::size_t again = out.find("accepted", out.find("accepted") + 1);
+    EXPECT_LT(out.find("peer closed"), again) << out;
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// The lead's Q1: #263's "the devices" is the reset row's, not a reopen: a
+// device key on the reset row (`on_mismatch`) keeps the connection, and
+// the device is read again on it.
+TEST_F(KeptConnection, ADeviceKeyChangeKeepsTheConnection) {
+    ASSERT_TRUE(runs_first({}));
+    ASSERT_TRUE(changes_to(2, {.d1_keys = "        on_mismatch: warn\n"}));
+    ASSERT_TRUE(read_once());
+    ASSERT_TRUE(requested(sim(), 2));
+    ASSERT_TRUE(requested(second_sim(), 2));
+    EXPECT_TRUE(kept(driver().err(), "c1")) << driver().err();
+    EXPECT_TRUE(kept(driver().err(), "c2")) << driver().err();
+    EXPECT_EQ(accepts(sim()), 1U) << sim().out();
+    EXPECT_EQ(accepts(second_sim()), 1U) << second_sim().out();
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// A channel added opens its connection; a channel removed has its
+// connection closed; c1 is kept through both.
+TEST_F(KeptConnection, ARemovedChannelIsClosedAndAnAddedOneOpens) {
+    ASSERT_TRUE(runs_first({.second = false}));
+    EXPECT_EQ(accepts(second_sim()), 0U);
+    ASSERT_TRUE(changes_to(2, {}));
+    ASSERT_TRUE(read_once());
+    ASSERT_TRUE(requested(second_sim(), 1));
+    EXPECT_EQ(accepts(second_sim()), 1U) << second_sim().out();
+    ASSERT_TRUE(changes_to(3, {.second = false}));
+    ASSERT_TRUE(read_once(false));
+    EXPECT_TRUE(prints(second_sim(), "peer closed"));
+    ASSERT_TRUE(requested(sim(), 3));
+    EXPECT_EQ(accepts(sim()), 1U) << sim().out();
+    EXPECT_FALSE(closed_by_driver(sim())) << sim().out();
+    EXPECT_EQ(count_of(driver().err(), "driver-connection-kept"), 2U)
+        << driver().err();
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// The lead's Q3: a read in flight at the stop is given up, and its
+// connection is closed and opened again; c2, idle, is kept.
+TEST_F(KeptConnection, AReadInFlightAtTheStopReopens) {
+    ASSERT_TRUE(runs_first({.d1_keys = "        timeout: 10s\n"}, {},
+                           {"--silent", "1"}));
+    ASSERT_TRUE(prints(sim(), "request "));  // d1 never answers it
+    observe();
+    ASSERT_TRUE(eventually(handle("e1.p"), [](const scada_value& value) {
+        return good_with(value, SIM_VALUE);
+    }));
+    ASSERT_TRUE(changes_to(2, {.d1_keys = "        timeout: 10s\n"}));
+    EXPECT_TRUE(closes(sim()));
+    EXPECT_TRUE(took(sim(), 2));
+    EXPECT_FALSE(kept(driver().err(), "c1")) << driver().err();
+    EXPECT_TRUE(kept(driver().err(), "c2")) << driver().err();
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// The lead's Q3: a channel whose last request timed out is not kept, for
+// its answer may still come; its connection is opened again.
+TEST_F(KeptConnection, ATimedOutLastRequestReopens) {
+    ASSERT_TRUE(runs_first({.d1_keys = "        timeout: 100ms\n"}, {},
+                           {"--silent", "1"}));
+    observe();
+    ASSERT_TRUE(eventually(handle("e1.p"), [](const scada_value& value) {
+        return good_with(value, SIM_VALUE);
+    }));
+    // A second request: the first timed out. The stop finds the last one
+    // timed out, or in flight and given up: neither is kept.
+    ASSERT_TRUE(sim().wait_for_output(
+        [](std::string_view out) { return count_of(out, "request ") >= 2; },
+        WAIT_LIMIT))
+        << sim().out();
+    ASSERT_TRUE(changes_to(2, {.d1_keys = "        timeout: 100ms\n"}));
+    EXPECT_TRUE(closes(sim()));
+    EXPECT_TRUE(took(sim(), 2));
+    EXPECT_FALSE(kept(driver().err(), "c1")) << driver().err();
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// The lead's status tags: a kept channel's connects counter does not
+// move, and it shows connected. c1 reconnects once by a live reload
+// (`max_pending_writes`), so its counter is 2; a new engine counting
+// its own connect would show 1.
+TEST_F(KeptConnection, TheConnectsCounterOfAKeptChannelDoesNotMove) {
+    ASSERT_TRUE(runs_first({}));
+    add_version(2, ID_B, generation_hash(),
+                channels_yaml({.c1_keys = ", max_pending_writes: 8"}));
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    ASSERT_TRUE(
+        eventually(handle("sys.drv.c1.connects"),
+                   [](const scada_value& value) { return value.value == 2U; }))
+        << driver().err();
+    ASSERT_TRUE(changes_to(3, {.c1_keys = ", max_pending_writes: 8"}));
+    ASSERT_TRUE(read_once());
+    // The live reload kept the group's timing: the new generation's read
+    // is the second request.
+    ASSERT_TRUE(requested(sim(), 2));
+    EXPECT_TRUE(kept(driver().err(), "c1")) << driver().err();
+    EXPECT_TRUE(c1_connected(2));
+    EXPECT_EQ(accepts(sim()), 2U) << sim().out();
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// The lead's Q2 and the status tags: the enable fallback (c2 disabled)
+// keeps c1 through the detach and reattach. Read throughout, in the one
+// generation, c1's state shows connected and its counter does not move;
+// c2's connection is closed.
+TEST_F(KeptConnection, AnEnableFallbackKeepsTheOtherChannel) {
+    ASSERT_TRUE(runs_first({}));
+    ASSERT_TRUE(
+        eventually(handle("sys.drv.c1.state"), [](const scada_value& value) {
+            return std::bit_cast<std::int64_t>(value.value) == LINK_CONNECTED;
+        }));
+    // The counters are written at their period (D-146): read once 1.
+    ASSERT_TRUE(
+        eventually(handle("sys.drv.c1.connects"),
+                   [](const scada_value& value) { return value.value == 1U; }));
+    const std::uint64_t connects = 1;
+    add_version(2, ID_B, generation_hash(),
+                channels_yaml({.c2_keys = ", enabled: false"}));
+    set_active(2);
+    EXPECT_TRUE(c1_connected_until_applied(connects));
+    ASSERT_TRUE(applied_through_the_detach(ID_B_TAG, 1));
+    EXPECT_TRUE(c1_connected(connects));
+    EXPECT_TRUE(kept(driver().err(), "c1")) << driver().err();
+    ASSERT_TRUE(read_once(false));
+    ASSERT_TRUE(requested(sim(), 2));
+    EXPECT_EQ(accepts(sim()), 1U) << sim().out();
+    EXPECT_TRUE(prints(second_sim(), "peer closed"));
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// The lead's Q2: the memory fallback (forced by a bound of 1 byte) keeps
+// both channels, whose reconnect rows are unchanged.
+TEST_F(KeptConnection, AMemoryFallbackKeepsTheConnections) {
+    ASSERT_TRUE(runs_first({}, {"--reload-fallback-bytes", "1"}));
+    add_version(2, ID_B, generation_hash(),
+                channels_yaml({.d1_keys = "        timeout: 2s\n"}));
+    set_active(2);
+    ASSERT_TRUE(applied_through_the_detach(ID_B_TAG, 1));
+    ASSERT_TRUE(read_once());
+    ASSERT_TRUE(requested(sim(), 2));
+    ASSERT_TRUE(requested(second_sim(), 2));
+    EXPECT_TRUE(kept(driver().err(), "c1")) << driver().err();
+    EXPECT_TRUE(kept(driver().err(), "c2")) << driver().err();
+    EXPECT_EQ(accepts(sim()), 1U) << sim().out();
+    EXPECT_EQ(accepts(second_sim()), 1U) << second_sim().out();
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// The committee's S2 (k08): a new generation the driver refuses, or that
+// has no file for it (idle), starts nothing, so the connections kept for
+// it are closed, in order.
+TEST_F(KeptConnection, ARefusedNewGenerationClosesTheKeptConnections) {
+    ASSERT_TRUE(runs_first({}));
+    prepare_tag_set(tags_of(2));
+    add_version(2, ID_B, generation_hash(),
+                channels_yaml({.d1_points = "          - { name: p, address: "
+                                            "{ table: holding, register: 1, "
+                                            "bit: 16 } }\n"}));
+    set_active(2);
+    restart_tagd();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-config-refused")"));
+    EXPECT_TRUE(prints(sim(), "peer closed"));
+    EXPECT_TRUE(prints(second_sim(), "peer closed"));
+    EXPECT_FALSE(has(driver().err(), "driver-connection-kept"))
+        << driver().err();
+    EXPECT_TRUE(stops_cleanly());
+}
+
+TEST_F(KeptConnection, AnIdleNewGenerationClosesTheKeptConnections) {
+    ASSERT_TRUE(runs_first({}));
+    prepare_tag_set(tags_of(2));
+    add_version(2, ID_B, generation_hash(), "");
+    set_active(2);
+    restart_tagd();
+    EXPECT_TRUE(prints(sim(), "peer closed"));
+    EXPECT_TRUE(prints(second_sim(), "peer closed"));
+    EXPECT_FALSE(has(driver().err(), "driver-connection-kept"))
+        << driver().err();
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// A serial line is kept as a stream is: the generation change neither
+// closes nor opens it (no refused open, no connect counted: c1's counter
+// stays 2 after the live reload's reconnect), and the line answers on.
+TEST_F(KeptConnection, ASerialLineIsKept) {
+    std::string path;
+    std::optional<ChildProcess> started = pty_sim(path);
+    if (!started.has_value()) {
+        FAIL() << "no simulator on a pseudo-terminal";
+    }
+    ChildProcess& line = *started;
+    ASSERT_TRUE(serial_reconnected(path));
+    ASSERT_TRUE(serial_generation_3());
+    EXPECT_TRUE(asked_again(line));
+    const std::string err = driver().err();
+    EXPECT_TRUE(kept(err, "c1") && !has(err, "driver-connection-refused"))
+        << err;
+    EXPECT_TRUE(c1_connected(2));
+    EXPECT_TRUE(stops_cleanly() && end_with(line, SIGTERM).has_value());
 }
 
 }  // namespace

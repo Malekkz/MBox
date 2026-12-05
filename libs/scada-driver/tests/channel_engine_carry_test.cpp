@@ -20,6 +20,7 @@
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/diagnostics.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/reload.h"
@@ -690,6 +691,130 @@ TEST(EngineCarry, AReconnectClosesAnOldTransportThatIsNotConnected) {
     // back-off.
     rig.run_new_until(swap + 50 * MILLISECOND);
     EXPECT_EQ(other.connects(), 1);
+}
+
+// --- A connection kept across a generation change (D-226) ---------------
+
+// Steps `engine` until one more request reached the bus.
+void step_one_exchange(ChannelEngine& engine, SimClock& clock,
+                       const SimBus& bus) {
+    const std::size_t before = bus.log().size();
+    for (int steps = 0; steps < 1000 && bus.log().size() == before; ++steps) {
+        const std::int64_t next = engine.step();
+        clock.advance_to(std::max(next, clock.monotonic_ns()));
+    }
+    ASSERT_GT(bus.log().size(), before);
+}
+
+// The rule's every part, at a boundary of the running engine: answered,
+// idle; a time-out, a read given up, bytes of a later frame held: not.
+TEST(KeptConnection, AnAnsweredLastExchangeIsIdle) {
+    Rig rig;
+    rig.start();
+    EXPECT_TRUE(rig.old_engine->idle_connection());
+}
+
+TEST(KeptConnection, ATimedOutLastRequestIsNotIdle) {
+    Rig rig;
+    rig.start();
+    rig.bus.fault(1, SimBus::Fault::SILENT);
+    rig.bus.fault(2, SimBus::Fault::SILENT);
+    step_one_exchange(*rig.old_engine, rig.clock, rig.bus);
+    ASSERT_TRUE(rig.old_engine->connected());
+    EXPECT_FALSE(rig.old_engine->idle_connection());
+    // An answer after it closes the exchange: idle again.
+    rig.bus.fault(1, SimBus::Fault::NONE);
+    rig.bus.fault(2, SimBus::Fault::NONE);
+    step_one_exchange(*rig.old_engine, rig.clock, rig.bus);
+    EXPECT_TRUE(rig.old_engine->idle_connection());
+}
+
+// The committee's S2 (k16): a live reload carries an exchange left open,
+// so that a later generation change does not keep a connection whose
+// timed-out request may still be answered.
+TEST(KeptConnection, ALiveReloadCarriesATimedOutRequest) {
+    Rig rig;
+    rig.start();
+    rig.bus.fault(1, SimBus::Fault::SILENT);
+    rig.bus.fault(2, SimBus::Fault::SILENT);
+    step_one_exchange(*rig.old_engine, rig.clock, rig.bus);
+    ASSERT_FALSE(rig.old_engine->idle_connection());
+    const ChannelEngine& engine = rig.reload({.timeout = "300ms"});
+    ASSERT_TRUE(rig.taken);
+    ASSERT_TRUE(engine.connected());
+    EXPECT_FALSE(engine.idle_connection());
+}
+
+TEST(KeptConnection, AnAbandonedReadIsNotIdle) {
+    Rig rig;
+    rig.start();
+    rig.transport.abandon();
+    step_one_exchange(*rig.old_engine, rig.clock, rig.bus);
+    ASSERT_TRUE(rig.old_engine->connected());
+    EXPECT_FALSE(rig.old_engine->idle_connection());
+}
+
+TEST(KeptConnection, BytesOfALaterFrameHeldAreNotIdle) {
+    Rig rig;
+    rig.start();
+    rig.transport.trailing({std::byte{0x01}, std::byte{0x02}});
+    step_one_exchange(*rig.old_engine, rig.clock, rig.bus);
+    ASSERT_TRUE(rig.old_engine->connected());
+    EXPECT_FALSE(rig.old_engine->idle_connection());
+}
+
+TEST(KeptConnection, AConnectionNotMadeIsNotIdle) {
+    Rig rig;
+    rig.transport.refuse_connects(100, MILLISECOND);
+    (void)run_engine(*rig.old_engine, rig.clock, 500 * MILLISECOND);
+    EXPECT_FALSE(rig.old_engine->idle_connection());
+}
+
+// A new engine on the kept connection: connected at once with the earlier
+// counts, no connect made or counted, its devices started as after a
+// connect (each reads again), and once only, before its first step.
+TEST(KeptConnection, ANewEngineStartsOnItConnectedWithItsCounts) {
+    Rig rig;
+    rig.start();
+    ASSERT_TRUE(rig.old_engine->idle_connection());
+    const KeptState kept{.connects = 3, .refused = 2};
+    rig.old_engine.reset();
+    const std::size_t links_before = rig.tags.links().size();
+    const std::int64_t start = rig.clock.monotonic_ns();
+    ChannelEngine engine(rig.old_channel(), rig.protocol, rig.transport,
+                         rig.clock, rig.tags);
+    ASSERT_TRUE(engine.status().ok());
+    engine.set_order_host(rig.host);
+    ASSERT_TRUE(engine.start_connected(kept));
+    EXPECT_FALSE(engine.start_connected(kept));
+    EXPECT_TRUE(engine.connected());
+    EXPECT_EQ(engine.link(), ChannelLink::CONNECTED);
+    EXPECT_EQ(engine.counts().connects, 3U);
+    EXPECT_EQ(engine.counts().refused, 2U);
+    (void)run_engine(engine, rig.clock, start + 1500 * MILLISECOND);
+    EXPECT_EQ(rig.transport.connects(), 1);
+    EXPECT_EQ(rig.transport.orderly_closes(), 0);
+    EXPECT_EQ(rig.transport.abortive_closes(), 0);
+    EXPECT_EQ(engine.counts().connects, 3U);
+    EXPECT_EQ(engine.failures().state(0), DeviceStatus::RUNNING);
+    EXPECT_EQ(engine.failures().state(1), DeviceStatus::RUNNING);
+    EXPECT_FALSE(rig.reads_of(1, start).empty());
+    EXPECT_FALSE(rig.reads_of(2, start).empty());
+    // The link it shows was connected throughout: never connecting.
+    const std::vector<ChannelLink>& links = rig.tags.links();
+    ASSERT_GT(links.size(), links_before);
+    EXPECT_TRUE(std::all_of(
+        links.begin() + static_cast<std::ptrdiff_t>(links_before), links.end(),
+        [](ChannelLink link) { return link == ChannelLink::CONNECTED; }));
+    EXPECT_FALSE(engine.start_connected(kept));
+}
+
+// Started once it has stepped: refused, nothing changed.
+TEST(KeptConnection, AnEngineThatHasSteppedIsNotStartedConnected) {
+    Rig rig;
+    (void)rig.old_engine->step();
+    EXPECT_FALSE(rig.old_engine->start_connected({.connects = 5}));
+    EXPECT_NE(rig.old_engine->counts().connects, 5U);
 }
 
 // --- Orders across the swap (the lead's B2) --------------------------------
