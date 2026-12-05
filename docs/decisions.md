@@ -3901,7 +3901,7 @@ Consequences (8a-2b): `compile_rules_test.cpp` on fixtures written as YAML (`com
   - **a health rule never applies to a health point**, its own or another rule's, whether named by `all`, by name or by pattern (the lead's ruling on the review of #242). Applied to its own point, the rule made the point its own companion: the ring check refused a file validation accepts, and at run time the point would have held itself BAD after the device recovered. `all` is every point of the device's file except its health points;
   - names are resolved as validation resolves them, and patterns are 2.5 **name** patterns, `*` within one segment (`conf::matches_name_pattern`, now in `libscada-conf`'s public headers). The first version used the identity checks' text matcher, whose `*` crosses `.`, so `inv*.power` took `inv1.dc.power`, which validation does not (found while fixing the review of #242);
   - a pattern that matches no point of the device is refused again (CF-644), behind validation's CF-311 (CS 2.5). It is not a warning, because the contract refuses it. It is matched against all the device's points, health points included, as validation matches it: the names are walked in validation's order, by name, to the first match. This check therefore does validation's own work, spends none of the budget below, and never refuses a tree validation accepts (the lead's ruling);
-  - the patterns of one compile share one budget of matching work, counted as validation counts it (D-120: 32 units per name compared, one per matcher step, checked before each comparison, `CompileSource::health_pattern_work`, default 1,000,000,000). Past it, CF-113 is given once and the file is refused. Validation stops at a pattern's first match outside the health point's group, but the compile must mark every point a pattern matches. So with the same budget, the compile can refuse a tree that validation accepts: about 2e9 units, for example 1,000 patterns over 65,536 points. **This is a known gap, held open for a contract question** (issue #104, comment 7300287973). The lead's rule is that the compile never refuses a tree validation accepts, and the contract does not bound health rules: one device of 65,536 points and 65,536 rules, each `applies_to: all` on one shared health point (about 460,000 rule nodes), gives 4.3e9 compiled health rules (about 200 GB), and as many rule evaluations per scan. The question proposes a limit on the health rules that apply to one point, checked at stage 5 with the same resolution and budget the compile uses (option A, recommended). Until it is answered, the budget stays as it is. No running system meets the gap: the compile is still marked partial and the driver does not call it. The memory gate of #241 is the worst valid tree *without* this blow-up, and stays so until the limit exists;
+  - the patterns of one compile share one budget of matching work, counted as validation counts it (D-120: 32 units per name compared, one per matcher step, checked before each comparison, `CompileSource::health_pattern_work`, default 1,000,000,000). Past it, CF-113 is given once and the file is refused. Validation stops at a pattern's first match outside the health point's group, but the compile must mark every point a pattern matches. So with the same budget, the compile can refuse a tree that validation accepts: about 2e9 units, for example 1,000 patterns over 65,536 points. **This is a known gap, held open for a contract question** (issue #104, comment 7300287973). The lead's rule is that the compile never refuses a tree validation accepts, and the contract does not bound health rules: one device of 65,536 points and 65,536 rules, each `applies_to: all` on one shared health point (about 460,000 rule nodes), gives 4.3e9 compiled health rules (about 200 GB), and as many rule evaluations per scan. The question proposes a limit on the health rules that apply to one point, checked at stage 5 with the same resolution and budget the compile uses (option A, recommended). Until it is answered, the budget stays as it is. No running system meets the gap: the compile is still marked partial and the driver does not call it. The memory gate of #241 is the worst valid tree *without* this blow-up, and stays so until the limit exists. Ended by configuration schemas 0.13 (CF-617, at most 16 health rules apply to one point; D-204) and "The health limit and `applies_to` as validation resolves it" below: the compile resolves and counts as validation does, so it refuses no tree that validation accepts;
   - `good_when` is a value, a list, or `{ field, equals }`, sorted. A value that is not an integer is refused (CF-641).
 - **A list in another form**: `identify`, `restart_indication` or `health` written as anything but a list is refused (CF-641), never read as an empty list. A device that should be identity-checked must never run unchecked (the review of #242).
 - **The device's points must be the file's, then one per address check.** Any other count after the protocol's `configure` is refused at the device (CF-641). Before, a point the protocol added was compiled as an identity point, and the checks of a missing one were skipped (the review of #242).
@@ -5941,6 +5941,48 @@ Tests:
 - `KeptConnection.AKeptSerialLineWaitsForQuietBeforeTheFirstSend` and `AKeptRtuOverTcpWaitsForQuietBeforeTheFirstSend` (unit): noise for 20 ms after the start; the first request comes at least the quiet time after the noise ends, and the device's value is read. Fails without the quiet-time wait.
 - The test of the wait for the tag database puts `current` back in a guard (`PutBack`, the `std::error_code` form), so that a failed assertion between the two renames leaves no database without it.
 
+## D-230: Tag database conformance test 17 with a driver (DI test 28)
+
+Date: 2026-12-05
+Phase / issue: 2, #104; DI 15 test 28; tag database 9.2, 9.3, conformance test 17
+Status: proposed (the lead's plan for the rest of #104).
+
+Context: #104 asks that a request taken by a driver killed before it answered is never executed twice. The tag database's own test 17 (`QueueProcesses.Conformance17ARequestIsNeverExecutedTwice`) uses a helper in place of a driver. DI test 28 asks for it with a driver.
+
+Decision:
+- **The test is a process test of `scada-drv-test`**, suite `KilledWithRequests`, against scada-tagd and the test simulator, with no change to the driver: none was needed.
+- **The kill points.** A request whose write was sent and executed, its answer held (`--hold-writes`). Two requests taken by the command thread and admitted behind it, not sent. A list whose first step was sent and its second not. In each case the killed driver's taken requests get no result, as TD test 17 has it: the requester's expiry ends its wait.
+- **A request left in the queue.** The driver is stopped with SIGSTOP, a request is posted, and the driver is killed. The library still counts the driver up for its heartbeat timeout, 3 s (TD 9.3's residual window). So the post is accepted, and no thread of the driver can take it. The next attach answers it ABORTED. A post made after the kill could be refused `PEER_DOWN` or accepted, depending on when the death is seen. The stop makes the case certain without a sleep.
+- **What is checked.** The restarted driver runs (its d1 RUNNING, not the value the killed one left), and the library answers the request left in the queue ABORTED. A new request is executed and answered OK, nothing else is answered, and the simulator counts exactly the writes of the first request and the new one (in the list case, the first step and the new list's two).
+- **Not in this suite: TD 17's EXPIRED clause** (an expired or over-long request is answered EXPIRED). It is the library's, at the take, and the library's own test 17 covers it (`Queues.AnExpiredOrOverLongRequestIsAnsweredExpired`, `tests/conformance.md`); a driver adds nothing to it.
+- **Against races under load** (the reviews of PR 283): after SIGSTOP the test waits, bounded, until every thread of the driver shows state T in `/proc/<pid>/task/*/stat` before it posts, so that the command thread cannot take the request meant to stay queued. The requester heartbeats from a thread of its own through the restart (`KeepBeating`), so that the library does not judge it down and drop the ABORTED answer. The writes are counted again after the restarted driver ends, so that a late duplicate is not missed.
+
+Tests:
+- `KilledWithRequests.ARequestTakenByAKilledDriverIsNeverExecutedTwice` and `AListCutByAKillIsNotResumedAfterTheRestart`. 10 of 10 runs passed in the dev build.
+- Mutants, each in libscada-tag and each failing both tests:
+  - the attach's drain of a `cmd` queue leaves the cursor where it was: the request left in the queue is executed, a third write;
+  - a `cmd` request taken without moving the cursor at the take. Both tests fail before the kill: the running driver is offered its requests again, and they are executed again.
+
+## D-231: An index of the driver interface's conformance tests
+
+Date: 2026-12-05
+Phase / issue: 2, #104; DI 15
+Status: proposed (the lead's plan for the rest of #104, item 2).
+
+Context: #104 asks that `libscada-driver` pass the conformance tests of DI 15 with the test protocol. Tests cite their DI test in comments, but nothing lists which tests are covered and which are not, and some comments cite other contracts' tests by the same number.
+
+Decision:
+- **`libs/scada-driver/conformance.md`** lists each of DI 15's 46 tests with the tests that run it and a status: covered, partial (the clauses with no test named), or elsewhere (#105 to #108, phase 5). A pull request that adds or removes a conformance test updates its row.
+- **What the index found** on main at 5e04132:
+  - covered: 1, 7 to 18, 20, 23, 28 (PR #283, which lands first), 30, 32, 34, 39 to 41, 43, 46;
+  - partial: 2 to 6, 19, 21, 22, 24 to 27, 31, 33, 35, 36, 42. For 3, 5, 33 and 42 the missing part belongs to `scada-io` or a protocol (#105 to #107);
+  - elsewhere: 29, 37, 38 (#107), 44, 45 (phase 5).
+- **One gap is code, not a test:** R-21 (DI 8.2 check 11, version 0.9) is not implemented. Check 6 runs when an AUTO order is admitted, and is not run again before its first byte. DI 0.9's note put R-21 "with a slice of the command path after 8a-2c-2". It needs review by a person (command handling, authority), so it is not in this pull request.
+- Row 1 is covered, but no test makes the thread check fire on purpose. That test goes with the engine and failure tests.
+- The index changes no code and no contract.
+
+Also, the "known gap" of D-185 (the compile's health matching against validation) is marked ended: configuration schemas 0.13 (CF-617, D-204) and the alignment recorded under D-185 closed it.
+
 ## D-232: scada-tagd writes its own `config_id` and `config_state`
 
 Date: 2026-12-05
@@ -5963,4 +6005,3 @@ Reason: the lead's ruling. Factoring the attach keeps one implementation of sect
 Consequences:
 - Tests (`TagdOwner.*`, read through the C API as another process reads them): both values GOOD with LOCAL_TIME, the source time within the call and equal to the update time, one monotonic instant; a subscription gets one entry per changed value (state, then id), none for a repeated report and one for a change of the state alone; a reused generation keeps the values and the next report goes on from them; a tag set without the owner writes nothing; a `config_state` under another owner is never written (a mutant without that check ends the test at the library's bound check); a `config_state` of another type is never written (caught without the type check). A mutant without the ring append fails the ring test. `ABetweenTheWritesReaderSeesTheOldIdWithTheNewState` reads through the C API from a test hook (`HostOptions::between_config_writes`) between the two writes, id first as the observer does: the old id beside the new state. It fails with the id written first. The existing tag library tests pass unchanged with the refactored attach.
 - Slice 102g-1 (D-227) uses `set_config` for R1 and the reports at the start; 102g-2 (D-228) for a refused G2.
-
