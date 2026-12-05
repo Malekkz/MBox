@@ -86,6 +86,9 @@ struct EngineOrder {
     OrderList list = OrderList::VALUE;
     std::uint8_t width = 0;
     bool read_now = false;
+    // An AUTO request's order: check 6 again right before its first byte
+    // (8.2 check 11, R-21).
+    bool auto_source = false;
     // The value the device holds after the write (OrderValue::written).
     TagValue written{};
 };
@@ -121,6 +124,11 @@ public:
     // nothing of it is sent, and it is not ended.
     SCADA_RT [[nodiscard]] virtual bool claim(
         std::uint64_t ticket) noexcept = 0;
+    // Check 6 for an AUTO order of `output` (an index into `device`'s
+    // outputs) under the configuration running now, its panel input read
+    // now (8.2 check 11, R-21). False fails the order closed.
+    SCADA_RT [[nodiscard]] virtual bool auto_allowed(
+        std::uint32_t device, std::uint32_t output) noexcept = 0;
     // The end of a claimed order, once.
     SCADA_RT virtual void ended(const OrderEnd& end) noexcept = 0;
 };

@@ -2,6 +2,7 @@
 
 #include "scada/common/status.h"
 #include "scada/driver/channel_engine.h"
+#include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/diagnostics.h"
 #include "scada/driver/sample_processing.h"
@@ -142,6 +143,27 @@ TagWriter::TagWriter(scada_ctx* ctx, PointHandles handles, std::size_t strings,
 void TagWriter::rebind(PointHandles& handles, SystemTags& system) noexcept {
     std::swap(handles_, handles);
     std::swap(system_, system);
+}
+
+TagReading TagWriter::panel(std::uint32_t device,
+                            std::uint32_t output) noexcept {
+    TagReading reading{};
+    if (device >= handles_.panel_first.size()) {
+        return reading;
+    }
+    const std::size_t first = handles_.panel_first[device];
+    const std::size_t end = device + 1 < handles_.panel_first.size()
+                                ? handles_.panel_first[device + 1]
+                                : handles_.panels.size();
+    if (output >= end - first) {
+        return reading;
+    }
+    const std::uint32_t handle = handles_.panels[first + output];
+    if (handle == SCADA_INVALID_HANDLE) {
+        return reading;
+    }
+    reading.code = scada_tag_read(ctx_, handle, &reading.value);
+    return reading;
 }
 
 void TagWriter::channel_link(ChannelLink link) noexcept {

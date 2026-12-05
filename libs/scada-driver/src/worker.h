@@ -310,6 +310,8 @@ private:
     SCADA_RT [[nodiscard]] std::uint64_t epoch(
         std::uint32_t device) const noexcept override;
     SCADA_RT [[nodiscard]] bool claim(std::uint64_t ticket) noexcept override;
+    SCADA_RT [[nodiscard]] bool auto_allowed(
+        std::uint32_t device, std::uint32_t output) noexcept override;
     SCADA_RT void ended(const OrderEnd& end) noexcept override;
 
     // Claims `order`'s cell and posts its end with nothing sent; nothing

@@ -4,11 +4,12 @@
 // An order is an output's list of writes, sent in order as an exclusive
 // sequence. At its first step, in this order and with nothing that waits in
 // between: the device's state and epoch (refuse_at_execution), the peer's
-// close, the expiry (check 11), the encode, the host's claim, the clock,
-// the send. A later step checks the expiry and encodes again. Each step is
-// sent once and never retried (8.9); its deadline is the device's
-// `write_timeout` plus `write_timeout_per_value` per unit, and never later
-// than the expiry (8.7). judge_step gives the verdict of each step.
+// close, an AUTO order's check 6 (check 11, R-21), the expiry (check 11), the
+// encode, the host's claim, the clock, the send. A later step checks the expiry
+// and encodes again. Each step is sent once and never retried (8.9); its
+// deadline is the device's `write_timeout` plus `write_timeout_per_value` per
+// unit, and never later than the expiry (8.7). judge_step gives the verdict of
+// each step.
 
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/command_check.h"
@@ -339,6 +340,15 @@ void ChannelEngine::run_order(const Choice& choice) noexcept {
                               static_cast<std::ptrdiff_t>(index));
                 lose(clock_->monotonic_ns());
             }
+            return;
+        }
+        // Check 6 again for an AUTO order, right before its first byte and
+        // never between the steps of a list (8.2 check 11, R-21): local
+        // control taken while it was queued wins, and nothing is sent.
+        if (pending.order.auto_source &&
+            !host_->auto_allowed(device, pending.order.output)) {
+            refuse_order(index, Answer{.status = SCADA_RESULT_NOT_AUTHORISED,
+                                       .reason = Reason::LOCAL_AUTHORITY});
             return;
         }
     }
