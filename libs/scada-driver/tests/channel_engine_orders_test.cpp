@@ -58,6 +58,9 @@ public:
     std::vector<std::pair<bool, std::uint64_t>> events;
     std::function<void(const OrderEnd&)> on_end;
     bool grant = true;
+    bool authority = true;
+    bool local_after_ask = false;
+    std::vector<std::uint32_t> authority_asked;
 
     // Every ticket claimed at most once, ended at most once, and claimed
     // before it was ended.
@@ -86,6 +89,17 @@ public:
         std::uint32_t device) const noexcept override {
         const auto found = epochs.find(device);
         return found == epochs.end() ? 0 : found->second;
+    }
+    // Check 6 at an AUTO order's first byte (R-21): what the panel allows
+    // now, and each check asked, by output.
+    SCADA_RT bool auto_allowed(std::uint32_t /*device*/,
+                               std::uint32_t output) noexcept override {
+        authority_asked.push_back(output);
+        const bool allowed = authority;
+        if (local_after_ask) {
+            authority = false;  // the panel goes local right after
+        }
+        return allowed;
     }
     SCADA_RT bool claim(std::uint64_t ticket) noexcept override {
         const bool again =
@@ -548,6 +562,70 @@ TEST(EngineOrders, AListThatExpiresPartWayIsPartial) {
     ASSERT_EQ(rig.host.ends.size(), 1U);
     EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_DEVICE_ERROR, Reason::PARTIAL));
     EXPECT_EQ(rig.writes().size(), 2U);
+}
+
+// --- Check 6 again at the first byte (8.2 check 11, R-21) ----------------
+
+TEST(EngineOrders,
+     AnAutoOrderWhosePanelWentLocalIsNotAuthorisedAndSendsNothing) {
+    // Admitted while the panel was remote, the panel local at its first
+    // byte: NOT_AUTHORISED LOCAL_AUTHORITY, claimed and ended, nothing sent.
+    Rig rig;
+    rig.start();
+    rig.host.authority = false;
+    EngineOrder order = rig.order(1);
+    order.auto_source = true;
+    rig.engine.add_order(order);
+    rig.run_until(2 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer,
+              of(SCADA_RESULT_NOT_AUTHORISED, Reason::LOCAL_AUTHORITY));
+    EXPECT_FALSE(rig.end().sent);
+    EXPECT_TRUE(rig.writes().empty());
+    EXPECT_EQ(rig.host.authority_asked, (std::vector<std::uint32_t>{0}));
+    rig.host.expect_once_each();
+}
+
+TEST(EngineOrders, AnAutoOrderWhosePanelIsRemoteIsSent) {
+    Rig rig;
+    rig.start();
+    EngineOrder order = rig.order(1);
+    order.auto_source = true;
+    rig.engine.add_order(order);
+    rig.run_until(2 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, Answer{});
+    EXPECT_EQ(rig.writes().size(), 1U);
+    EXPECT_EQ(rig.host.authority_asked.size(), 1U);
+}
+
+TEST(EngineOrders, AnOrderOfAnotherSourceIsNotCheckedAgain) {
+    // OPERATOR and REMOTE are not blocked by the panel (check 6 is AUTO's).
+    Rig rig;
+    rig.start();
+    rig.host.authority = false;
+    rig.engine.add_order(rig.order(1));
+    rig.run_until(2 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, Answer{});
+    EXPECT_EQ(rig.writes().size(), 1U);
+    EXPECT_TRUE(rig.host.authority_asked.empty());
+}
+
+TEST(EngineOrders, AnAutoListIsCheckedOnceAndNeverBetweenItsSteps) {
+    // The panel goes local after the first byte: the list goes on, all
+    // three writes sent and the order OK (8.5: a list is not cut by it).
+    Rig rig(3);
+    rig.start();
+    rig.host.local_after_ask = true;
+    EngineOrder order = rig.order(1);
+    order.auto_source = true;
+    rig.engine.add_order(order);
+    rig.run_until(3 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, Answer{});
+    EXPECT_EQ(rig.writes().size(), 3U);
+    EXPECT_EQ(rig.host.authority_asked.size(), 1U);
 }
 
 TEST(EngineOrders, AClaimTheStopTookSendsAndPostsNothing) {

@@ -222,6 +222,10 @@ public:
         std::uint32_t /*device*/) const noexcept override {
         return 0;
     }
+    SCADA_RT bool auto_allowed(std::uint32_t /*device*/,
+                               std::uint32_t /*output*/) noexcept override {
+        return true;
+    }
     SCADA_RT bool claim(std::uint64_t ticket) noexcept override {
         if (ticket == lose) {
             ++settled;
