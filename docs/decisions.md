@@ -5983,19 +5983,22 @@ Decision:
 
 Also, the "known gap" of D-185 (the compile's health matching against validation) is marked ended: configuration schemas 0.13 (CF-617, D-204) and the alignment recorded under D-185 closed it.
 
-## D-234: `config_state` is written before `config_id` (#289)
+## D-234: `config_id` and `config_state` change through `config_id` 0 (#289)
 
 Date: 2026-12-05
 Phase / issue: 2, #104, #289; DI 10, 11.1
-Status: proposed (the lead's ruling on #289). **Review by a person**: restart behaviour (`CLAUDE.md`).
+Status: proposed (the lead's corrected ruling on #289). **Review by a person**: restart behaviour (`CLAUDE.md`).
 
-Context: a state counts only together with its `config_id` (DI 10, 11.1), and `scada-conf` reads `config_id`, then `config_state`. `ProcessTags::configuration` wrote the id first, then the state. So a read between the two writes paired the new id with the old state: a false "applied" for a configuration that was refused, or a restart's LOADING read as a refusal. The comment in `system_tags.h` gave the opposite reason ("the id is written first"); DI does not fix a write order, so this changes no contract.
+Context: a state counts only together with its `config_id` (DI 10, 11.1), and `scada-conf` reads the two tags one after the other. `ProcessTags::configuration` wrote the id, then the state, so a read between the two writes paired the new id with the old state: a false "applied" for a refused configuration, or a restart's LOADING read as a refusal. Writing the state first only moves the gap: the old id is then read with the new state, a refusal or LOADING put on the configuration before. No order of two writes closes it for a reader of one pass; the writer and the reader have to agree on a protocol. DI fixes neither a write order nor a read order, and 0 is already the start's "no id", so this changes no contract.
 
 Decision:
-- `configuration()` writes `config_state`, then `config_id`. A reader that sees the new id finds its state already written. A reader that sees the new state with the old id waits, as it waits for any state of another id.
-- `publish_start()` writes `config_state` (LOADING) before `config_id` (0) for the same reason, and then the other signals as before.
-- Every other write of the pair goes through `configuration()`. `applied()` and `stopped()` write the state alone, for the id already written.
+- Writer (`ProcessTags`): when `config_id` changes, write `config_id` 0, then `config_state`, then the new `config_id`. A change of the state alone, for the id already written, writes the state alone (`applied()`, `stopped()`, and `configuration()` with the same id).
+- `publish_start()` writes `config_id` 0 first, then `config_state` LOADING and the other signals. The previous life's id is gone before its state changes.
+- Fail closed: if a step's write fails, the change stops there. A refused 0 leaves the old pair whole; a refused state leaves the id at 0, which no reader counts. The next change writes the pair again from the 0.
+- Every place that writes the pair (the first load, a reload, the refusal of a new configuration, the fallback's refusal, the switch back and the recovery to the former id) goes through `configuration()`.
+- Reader (#102's `TagReportSource::read`, not this pull request): read the id, the state, the id again; count the pair only if both ids are equal and not 0, otherwise read again. Between a 0 and the new id the reader sees 0 and waits; a state read while the old id is still there was written for the old id, because the 0 precedes every state of a new id.
 
 Tests (`system_tags_test.cpp`):
-- `ProcessTags.AnObserverNeverSeesTheNewIdWithAnOldState`: the change from an applied configuration to a refused new one, read at every interleaving. The id is read after any prefix of the writes and the state after the same or a longer one; no reader sees the new id with the old state. It fails on the old order (the new id read after one write, with APPLIED).
-- `ProcessTags.TheStartWritesTheStateBeforeTheId`: the start's LOADING precedes its `config_id`. It fails on the old order.
+- `ProcessTags.NoReaderCountsAMixedPairInAnyChange`: each change on the real `ProcessTags` (first load, refused new id, reload, switch back, state alone, refusal without an id, and the start after a previous life), replayed against an id-state-id reader at every interleaving (reads after prefixes a <= b <= c of the writes). It never counts a pair that is neither the one before nor the one after. It fails with the id-first writer (`main`) and with the state-first writer.
+- `ProcessTags.TheOldOrdersLetAReaderCountAMixedPair`: on recorded write sequences, a single-pass reader counts a mixed pair with the id-first and with the state-first order, and the id-state-id reader does too with the state-first order (both reads before the id moves). With the protocol it counts none.
+- `ProcessTags.AFailedStepEndsTheChangeWithNoMixedPair`: a refused state write leaves the id at 0 and counts the refusal; a refused 0 writes nothing more.

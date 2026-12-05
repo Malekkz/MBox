@@ -121,6 +121,15 @@ double rounded_ms(double average_ms) noexcept {
     return std::round(average_ms * TENTHS_PER_MS) / TENTHS_PER_MS;
 }
 
+namespace {
+
+// True when `slot` was written and holds `bits`.
+bool holds(const SystemSlot& slot, std::uint64_t bits) noexcept {
+    return slot.written && slot.last == bits;
+}
+
+}  // namespace
+
 bool write_slot(TagWriteFn write, scada_ctx* ctx, SystemSlot& slot,
                 std::uint64_t bits, bool all, std::uint64_t& refused) noexcept {
     if (slot.handle == SCADA_INVALID_HANDLE ||
@@ -151,14 +160,19 @@ ProcessTags::ProcessTags(scada_ctx* ctx, const Slots& slots,
 bool ProcessTags::publish_start() noexcept {
     static_assert(static_cast<int>(ConfigState::LOADING) == 0);
     // Every signal 0 at the start: false, no `config_id`, LOADING, no count.
-    // `config_state` before `config_id`, as `configuration` writes them
-    // (#289, D-234): the previous life's state is never read with the new
-    // id.
-    SystemSlot& state =
-        element(slots_, static_cast<std::size_t>(ProcessSignal::CONFIG_STATE));
-    bool wrote = write_slot(write_, ctx_, state, 0, true, refused_);
+    // The id moves from the previous life's to 0, so 0 first, then the
+    // state (#289, D-234): a reader that takes id, state, id again never
+    // pairs the previous life's id with LOADING. If the id cannot be
+    // cleared, nothing more is written: the previous life's pair stays
+    // whole.
+    SystemSlot& id_slot =
+        element(slots_, static_cast<std::size_t>(ProcessSignal::CONFIG_ID));
+    bool wrote = write_slot(write_, ctx_, id_slot, 0, true, refused_);
+    if (!holds(id_slot, 0)) {
+        return wrote;
+    }
     for (SystemSlot& slot : slots_) {
-        if (&slot != &state) {
+        if (&slot != &id_slot) {
             wrote = write_slot(write_, ctx_, slot, 0, true, refused_) || wrote;
         }
     }
@@ -175,21 +189,34 @@ bool ProcessTags::applied() noexcept {
 
 bool ProcessTags::configuration(std::uint64_t config_id,
                                 ConfigState state) noexcept {
+    // The protocol of #289 (D-234): a reader takes `config_id`, the state,
+    // and `config_id` again, and counts the state only when both ids are
+    // equal and not 0. When the id moves, it is cleared to 0 first, then
+    // the state is written, then the new id: no reader sees the old id
+    // with the new state or the new id with the old one. A state alone,
+    // for the id it already has, is written alone. A step that fails ends
+    // the change, leaving an id a reader does not count (0) or the old
+    // pair whole.
     SystemSlot& id_slot =
         element(slots_, static_cast<std::size_t>(ProcessSignal::CONFIG_ID));
     SystemSlot& config_state =
         element(slots_, static_cast<std::size_t>(ProcessSignal::CONFIG_STATE));
-    // The state first, then the id (#289, D-234): a reader takes the id,
-    // then the state, so one that sees the new id finds its state already
-    // written. The other order let a read between the two writes pair the
-    // new id with the old state: a false "applied", or a restart read as a
-    // refusal.
-    const bool state_written =
-        write_slot(write_, ctx_, config_state,
-                   bits_of(static_cast<std::int64_t>(state)), false, refused_);
-    const bool id_written =
-        write_slot(write_, ctx_, id_slot, config_id, false, refused_);
-    return state_written || id_written;
+    const auto state_bits = bits_of(static_cast<std::int64_t>(state));
+    bool wrote = false;
+    if (!holds(id_slot, config_id)) {
+        wrote = write_slot(write_, ctx_, id_slot, 0, false, refused_);
+        if (!holds(id_slot, 0)) {
+            return wrote;
+        }
+    }
+    wrote =
+        write_slot(write_, ctx_, config_state, state_bits, false, refused_) ||
+        wrote;
+    if (!holds(config_state, state_bits)) {
+        return wrote;
+    }
+    return write_slot(write_, ctx_, id_slot, config_id, false, refused_) ||
+           wrote;
 }
 
 bool ProcessTags::log_dropped(std::uint64_t count) noexcept {
