@@ -456,6 +456,19 @@ public:
     [[nodiscard]] std::optional<bool> is_down(
         std::string_view process) const noexcept;
 
+    // Writes scada-tagd's own report of a configuration (configuration
+    // schemas 12.5, 13.5; decision D-232): `sys.proc.tagd.config_id`, then
+    // `sys.proc.tagd.config_state`, GOOD with LOCAL_TIME at one instant, as
+    // the owner `tagd` writes them (sections 6.1, 8.1): a value that
+    // changed gets one change entry, an unchanged one none. These two tags
+    // are the only ones scada-tagd writes; no other tag can be reached
+    // through this call. NOT_FOUND, writing nothing, if the tag set gives
+    // the owner `tagd` neither tag. Called from one thread only, the one
+    // that runs the checks: it is the owner thread of `tagd`. Not
+    // real-time; it neither allocates nor blocks.
+    [[nodiscard]] Status set_config(std::uint64_t config_id,
+                                    std::int64_t state) noexcept;
+
     // Marks scada-tagd as stopping in `proc.tagd` (a clean stop is seen at
     // once, section 10.1). The generation keeps running.
     void stop() noexcept;

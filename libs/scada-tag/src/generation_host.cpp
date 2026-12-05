@@ -1,6 +1,9 @@
 #include "scada/tag/generation_host.h"
 
 #include "alive_file.h"
+#include "attachment.h"
+#include "change_ring.h"
+#include "header_view.h"
 #include "layout.h"
 #include "proc_region.h"
 #include "queue_region.h"
@@ -9,6 +12,7 @@
 #include "retain_file.h"
 #include "retain_keeper.h"
 #include "shared_memory.h"
+#include "tag_record.h"
 
 #include "scada/common/clock.h"
 #include "scada/common/fd.h"
@@ -32,6 +36,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -574,6 +579,24 @@ std::string_view region_of_temporary(std::string_view entry) noexcept {
 
 }  // namespace
 
+// One tag of the owner `tagd`: where its record is, and what its change
+// entries name (decision D-232).
+struct OwnTag {
+    std::uint32_t handle = 0;
+    std::uint32_t slot = 0;
+    TagType type = TagType::UINT64;
+};
+
+// The two tags `scada-tagd` writes (configuration schemas 12.5, 13.5).
+struct OwnConfigTags {
+    OwnTag config_id;
+    OwnTag config_state;
+};
+
+// The names of those tags.
+constexpr std::string_view CONFIG_ID_TAG = "sys.proc.tagd.config_id";
+constexpr std::string_view CONFIG_STATE_TAG = "sys.proc.tagd.config_state";
+
 // Everything a GenerationHost holds. The public class forwards to it.
 class GenerationHost::Impl {
 public:
@@ -612,6 +635,8 @@ public:
     [[nodiscard]] std::optional<bool> is_down(
         std::string_view process) const noexcept;
     void stop() noexcept { proc_.set_state(ProcessState::STOPPING); }
+    [[nodiscard]] Status set_config(std::uint64_t config_id,
+                                    std::int64_t state) noexcept;
     void set_check_period(std::int64_t period_ns) noexcept {
         keeper_->set_check_period(period_ns);
     }
@@ -641,6 +666,20 @@ private:
 
     // Attaches `proc.tagd`, sets it RUNNING and writes the first heartbeat.
     [[nodiscard]] Status attach_own_region(std::string& detail);
+
+    // Attaches the regions of the owner `tagd` (configuration schemas 12.3,
+    // decision D-162) as any process attaches its owners, and finds its
+    // two tags `sys.proc.tagd.config_id` and `config_state` (decision
+    // D-232). A tag set whose `tagd` has no owner, or whose owner lacks
+    // those two tags, leaves `config_` empty: `set_config` then writes
+    // nothing.
+    [[nodiscard]] Status attach_own_owner(std::string& detail);
+
+    // Writes `bits` to the record of `slot` of the own owner and appends
+    // its change, if it changed (sections 6.1, 8.1). Const because the
+    // records live in the mapped regions, not in this object.
+    void write_own(const OwnTag& tag, std::uint64_t bits, std::int64_t time_ns,
+                   std::int64_t mono_ns) const noexcept;
 
     // Watches the current generation and every other generation in the
     // base directory for retained values and removal (decision D-45); sets
@@ -679,6 +718,11 @@ private:
     Fd base_;  // holds the lock of this instance
     OpenGeneration open_;
     OwnProcRegion proc_;
+    // The regions of the owner `tagd` and its two tags (D-232); written
+    // from the thread that calls `set_config` only.
+    OwnedOwner own_owner_;
+    std::uint32_t own_ring_capacity_ = 0;
+    std::optional<OwnConfigTags> config_;
     bool reused_ = false;
     bool checked_ = false;  // `check` ran at least once
     std::vector<std::string> notes_;
@@ -939,6 +983,131 @@ Status GenerationHost::Impl::attach_own_region(std::string& detail) {
     return {};
 }
 
+Status GenerationHost::Impl::attach_own_owner(std::string& detail) {
+    const std::span<std::byte> header = open_.header.bytes();
+    const Result<HeaderContents> contents =
+        read_header(header, open_.generation, detail);
+    if (!contents.ok()) {
+        return contents.status();
+    }
+    const std::vector<ProcessInfo>& processes = contents.value().processes;
+    const auto process = std::ranges::find_if(
+        processes,
+        [](const ProcessInfo& info) { return info.name == TAGD_PROCESS_NAME; });
+    const std::vector<OwnerInfo>& owners = contents.value().owners;
+    const auto owner = std::ranges::find_if(
+        owners, [&processes, &process](const OwnerInfo& info) {
+            return process != processes.end() &&
+                   info.name == TAGD_PROCESS_NAME &&
+                   info.process_index == process - processes.begin();
+        });
+    if (owner == owners.end()) {
+        return {};  // a tag set without the owner (before D-162): no tags
+    }
+    const std::size_t owner_index =
+        static_cast<std::size_t>(owner - owners.begin());
+    std::vector<TagType> types;
+    types.reserve(owner->tag_count);
+    for (std::uint32_t slot = 0; slot < owner->tag_count; ++slot) {
+        const std::optional<TagType> type =
+            slot_type(header, contents.value(), owner_index, slot);
+        if (!type.has_value()) {
+            detail = "the slot table of owner tagd is not valid";
+            return {StatusCode::DATA_CORRUPT, "the header is not valid"};
+        }
+        types.push_back(*type);
+    }
+    OwnerRegionsSpec spec;
+    spec.generation = open_.generation;
+    spec.owner_index = owner_index;
+    spec.name = owner->name;
+    spec.uid = owner->uid;
+    spec.tag_count = owner->tag_count;
+    spec.string_slots = owner->string_slots;
+    spec.ring_capacity = owner->change_ring_capacity;
+    spec.types = types;
+    // `sys.proc.*` tags are never retained (configuration schemas 12.5):
+    // nothing to restore.
+    std::uint32_t repaired = 0;
+    Result<OwnedOwner> owned =
+        attach_owner_regions(open_.directory.get(), spec, repaired, detail);
+    if (!owned.ok()) {
+        return owned.status();
+    }
+    own_owner_ = std::move(owned).value();
+    own_ring_capacity_ = owner->change_ring_capacity;
+    // Only a tag of this owner, of the type 12.5 gives it, is written: the
+    // API cannot reach a tag of another owner (tag database section 6).
+    const auto own_tag = [&](std::string_view name,
+                             TagType type) -> std::optional<OwnTag> {
+        const std::optional<TagEntry> entry =
+            find_tag(header, contents.value(), name);
+        if (!entry.has_value() || entry->owner_index != owner_index ||
+            entry->type != type) {
+            return std::nullopt;
+        }
+        return OwnTag{
+            .handle = entry->handle, .slot = entry->slot, .type = type};
+    };
+    const std::optional<OwnTag> id_tag =
+        own_tag(CONFIG_ID_TAG, TagType::UINT64);
+    const std::optional<OwnTag> state_tag =
+        own_tag(CONFIG_STATE_TAG, TagType::INT64);
+    if (id_tag.has_value() && state_tag.has_value()) {
+        config_ =
+            OwnConfigTags{.config_id = *id_tag, .config_state = *state_tag};
+    }
+    return {};
+}
+
+void GenerationHost::Impl::write_own(const OwnTag& tag, std::uint64_t bits,
+                                     std::int64_t time_ns,
+                                     std::int64_t mono_ns) const noexcept {
+    // GOOD, source time the update time with LOCAL_TIME: as a process
+    // writes a value with no device time (section 6).
+    RecordUpdate update;
+    update.quality = to_raw(Quality::GOOD);
+    update.quality_flags = to_raw(QualityFlag::LOCAL_TIME);
+    update.value = bits;
+    update.source_time_ns = time_ns;
+    update.update_time_ns = time_ns;
+    update.update_mono_ns = mono_ns;
+    auto& record = shared_at<TagRecord>(
+        own_owner_.tags.memory.bytes(),
+        sizeof(RegionHeader) + (std::size_t{tag.slot} * sizeof(TagRecord)));
+    // Section 6.1: the change entry follows the write, and only a change
+    // has one.
+    if (!write_record(record, update)) {
+        return;
+    }
+    ChangeEntry entry;
+    entry.update_mono_ns = update.update_mono_ns;
+    entry.handle = tag.handle;
+    entry.type = to_raw(tag.type);
+    entry.quality = update.quality;
+    entry.quality_flags = update.quality_flags;
+    entry.value = update.value;
+    entry.source_time_ns = update.source_time_ns;
+    append_change(own_owner_.changes.memory.bytes(), own_ring_capacity_, entry);
+}
+
+Status GenerationHost::Impl::set_config(std::uint64_t config_id,
+                                        std::int64_t state) noexcept {
+    if (!config_.has_value()) {
+        return {StatusCode::NOT_FOUND,
+                "the tag set gives scada-tagd no config_id and config_state"};
+    }
+    // One instant for both, as one report; the id first, so that a reader
+    // never sees the new state beside the old id (configuration schemas
+    // 13.5, R1).
+    const std::int64_t time_ns = realtime_ns();
+    const std::int64_t mono_ns = monotonic_ns();
+    write_own(config_->config_id, config_id, time_ns, mono_ns);
+    write_own(config_->config_state, std::bit_cast<std::uint64_t>(state),
+              time_ns, mono_ns);
+    return {};
+}
+
 Result<std::unique_ptr<GenerationHost::Impl>> GenerationHost::Impl::start(
     const TagSet& tag_set, const HostOptions& options, std::string& detail,
     HostStartFailure& failure) {
@@ -1014,6 +1183,9 @@ Result<std::unique_ptr<GenerationHost::Impl>> GenerationHost::Impl::start(
     if (const Status attached = impl->attach_own_region(detail);
         !attached.ok()) {
         return attached;
+    }
+    if (const Status owned = impl->attach_own_owner(detail); !owned.ok()) {
+        return owned;
     }
     if (const Status watched = impl->watch_generations(detail); !watched.ok()) {
         return watched;
@@ -1388,6 +1560,11 @@ CheckReport GenerationHost::wait_retained_written() {
 
 void GenerationHost::set_check_period(std::int64_t period_ns) noexcept {
     impl_->set_check_period(period_ns);
+}
+
+Status GenerationHost::set_config(std::uint64_t config_id,
+                                  std::int64_t state) noexcept {
+    return impl_->set_config(config_id, state);
 }
 
 void GenerationHost::stop() noexcept {

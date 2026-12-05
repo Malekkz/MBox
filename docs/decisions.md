@@ -5941,3 +5941,25 @@ Tests:
 - `KeptConnection.AKeptSerialLineWaitsForQuietBeforeTheFirstSend` and `AKeptRtuOverTcpWaitsForQuietBeforeTheFirstSend` (unit): noise for 20 ms after the start; the first request comes at least the quiet time after the noise ends, and the device's value is read. Fails without the quiet-time wait.
 - The test of the wait for the tag database puts `current` back in a guard (`PutBack`, the `std::error_code` form), so that a failed assertion between the two renames leaves no database without it.
 
+## D-232: scada-tagd writes its own `config_id` and `config_state`
+
+Date: 2026-12-05
+Phase / issue: 2, #102 (slice 102g-0); D-162; configuration schemas 12.3, 12.5, 13.5; tag database 6, 8, 11.2
+Status: proposed (the lead's ruling on the shape, 2026-12-05)
+
+Context: D-162 gives `tagd` its process owner and says `scada-tagd` writes `sys.proc.tagd.*` and no other tag, and `scada-conf` reads `sys.proc.tagd.config_id` and `config_state` in the apply (13.5, R1 and G2). Nothing wrote them, and nothing could. `GenerationHost` attached only `proc.tagd`, so no generation had a `tags.tagd` region. `scada-tagd` cannot attach as a client either: `scada_tag_attach("tagd")` takes the lock of `proc.tagd`, which the host holds. Slice 102g-1 needs the report, so this slice comes first, as its own pull request.
+
+Decision:
+- **One way to own an owner.** The per-owner attach of section 11.2, step 3, moves out of `Attachment::attach_owner` into `attach_owner_regions` (private to libscada-tag): `tags.<owner>`, `strings.<owner>` if it has string slots, and `changes.<owner>`, each reused if usable or created, a reused `tags` region repaired (6.3), a reused ring's `epoch` incremented, every region brought into memory. A process's attach and `GenerationHost` both call it.
+- **The host attaches the owner `tagd`** at its start, right after `proc.tagd`, from its own header (`read_header`, `slot_type`): the owner named `tagd` whose process is `tagd`. A tag set without it (one written by hand, or before D-162) starts as before.
+- **A narrow write.** `GenerationHost::set_config(config_id, state)` writes only `sys.proc.tagd.config_id` (UINT64) and then `sys.proc.tagd.config_state` (INT64). Each must be a tag of the owner `tagd` with that type, or neither is taken and the call writes nothing (`NOT_FOUND`). So the API, not care, keeps scada-tagd to its two tags (tag database 6, "never writes a tag record of another owner"). There is no general `write_own`.
+- **As any owner writes.** GOOD, LOCAL_TIME, source time = update time, both tags at one instant, the id first (13.5: a state counts only with its id), with the record protocol of 6.1 and the ring protocol of 8.1: a value that changed gets exactly one change entry, an unchanged one none.
+- **Thread.** Only the thread that runs the checks calls it; it is the owner thread of `tagd` (13.2). Not real-time; it neither allocates nor blocks.
+- **Unchanged:** the shared-memory layout, the header and its states, region names, sizes and modes, and every access permission. The regions are those section 3.2 already defines for any owner; the sweep already expects them.
+
+Reason: the lead's ruling. Factoring the attach keeps one implementation of section 11.2 step 3, and the narrow call enforces the D-162 rule.
+
+Consequences:
+- Tests (`TagdOwner.*`, read through the C API as another process reads them): both values GOOD with LOCAL_TIME, the source time within the call and equal to the update time, one monotonic instant; a subscription gets one entry per changed value (id, then state), none for a repeated report and one for a change of the state alone; a reused generation keeps the values and the next report goes on from them; a tag set without the owner writes nothing; a `config_state` under another owner is never written (a mutant without that check ends the test at the library's bound check). A mutant without the ring append fails the ring test. The existing tag library tests pass unchanged with the refactored attach.
+- Slice 102g-1 (D-227) uses `set_config` for R1 and the reports at the start; 102g-2 (D-228) for a refused G2.
+

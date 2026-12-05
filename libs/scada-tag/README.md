@@ -222,6 +222,17 @@ D-27 records the choices the contract left open.
 | New generation | Number: the highest found plus 1. Directory mode `3770`, files `0640`, set explicitly. `header` is written under `.tmp.header.<pid>`, set ready, renamed, set RUNNING; then `current` is switched by renaming a link over it |
 | Old generation | Its state is set to RETIRING |
 | `proc.tagd` | Created or reused, locked, RUNNING, first heartbeat |
+| Owner `tagd` | Its `tags`, `changes` (and `strings`, if any) regions created or reused as any process attaches its owners, by the same code (`attach_owner_regions`); a reused `tags` region repaired. A tag set without the owner starts as before (D-232) |
+
+`GenerationHost::set_config(config_id, state)` writes scada-tagd's own
+report, `sys.proc.tagd.config_id` and then `sys.proc.tagd.config_state`
+(configuration schemas 12.5, 13.5): GOOD with LOCAL_TIME, both at one
+instant, with the protocol of sections 6.1 and 8.1, so a value that changed
+gets one change entry and an unchanged one none. Those two tags of the owner
+`tagd` are all it can write: a tag of that name under another owner is not
+taken, and the call then writes nothing (`NOT_FOUND`), as it does when the
+tag set has no such owner. Only the thread that runs the checks calls it
+(D-232).
 
 `GenerationHost::check`, called every `heartbeat_check_ms`:
 

@@ -29,6 +29,7 @@ scada_add_test(scada-tag-unit-test KIND unit
     tag_set_json_test.cpp
     tag_set_json_writer_test.cpp
     tag_set_test.cpp
+    tagd_owner_test.cpp
     types_test.cpp
   DEPENDS scada::tag)
 # The count limits of a tag set: a time limit of their own, apart from the
