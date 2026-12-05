@@ -418,6 +418,8 @@ StepEnd ChannelEngine::send_step(PendingOrder& pending, std::uint32_t step,
     // From the first byte to the answer or the deadline: no stop wake
     // abandons the step, and a close in between is abortive (DI 10; the
     // committee's MUST 2 and 6; D-181).
+    // A guard: an order is never a kept engine's first send, its devices
+    // INITIALISING until a read answers, which the engine refuses (D-229).
     drain_kept();
     const WriteSpan span(*transport_);
     exchange_open_ = true;  // until its whole answer is read (D-226)

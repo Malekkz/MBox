@@ -332,8 +332,10 @@ public:
     // own (every device starts as at a connect), but nothing is counted:
     // `kept` holds the earlier engine's counts and transaction counter.
     // Whatever arrived on the connection since is dropped, without
-    // blocking, right before the first send, on every transport. Before
-    // the first `step`, once; false, and nothing changed, otherwise.
+    // blocking, right before the first send, on every transport; with
+    // serial frames (a line, or over a stream) the first send also keeps
+    // the quiet time, as after a bad frame (D-229). Before the first `step`,
+    // once; false, and nothing changed, otherwise.
     bool start_connected(const KeptState& kept) noexcept;
 
     // One transaction boundary: checks staleness, applies the rules of a

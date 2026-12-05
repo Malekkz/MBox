@@ -98,9 +98,10 @@ the version store (D-207, amending D-142):
   devices start again as after a connect, `sys.drv.<channel>.state` stays
   connected and `connects` and `refused_connects` do not move
   (driver-connection-kept, CHANNEL). Its transaction counter goes on, and
-  whatever arrived on it meanwhile is dropped before the first send. Every
-  other connection is closed in order (a FIN), at the stop or, if kept and
-  not wanted, before any new connection opens. Kept connections are closed
+  whatever arrived on it meanwhile is dropped before the first send; with
+  serial frames the first send also keeps the quiet time (D-229).
+  Every other connection is closed in order (a FIN), at the stop or, if
+  kept and not wanted, before any new connection opens. Kept connections are closed
   when the driver ends, its start fails, or it waits (idle, refused,
   retrying, or waiting for the tag database). The same holds for
   the enable fallback and the memory fallback below.

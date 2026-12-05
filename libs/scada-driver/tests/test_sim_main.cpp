@@ -16,8 +16,11 @@
 //       [--hold-writes UNIT] [--target-silent-write UNIT]
 //       [--unreachable-write UNIT] [--delay-writes UNIT MS]
 //       [--delay-writes-from UNIT MS N]
-//       [--refuse-write UNIT CODE] [--busy-write UNIT]
+//       [--refuse-write UNIT CODE] [--busy-write UNIT] [--transactions]
 //
+// `--transactions`: after each `request` line, a `transaction ID` line
+// with the id its frame carries (a connection kept across a generation
+// change goes on with its ids, D-226).
 // `--target-silent-write` and `--unreachable-write`: the next write to UNIT
 // is answered as a gateway's 0x0B (forwarded, executed, the unit did not
 // answer) or 0x0A (not forwarded, not executed) would be (R-19, D-182).
@@ -141,6 +144,7 @@ struct SilentFor {
 struct Options {
     bool tcp = false;
     bool pty = false;
+    bool transactions = false;  // `--transactions`
     std::optional<std::size_t> close_after;
     std::vector<LaterSet> later;
     std::vector<SilentFor> silent_for;
@@ -260,6 +264,8 @@ bool parse(std::span<char*> args, SimBus& bus, Options& options) {
             options.tcp = true;
         } else if (arg == "--pty") {
             options.pty = true;
+        } else if (arg == "--transactions") {
+            options.transactions = true;
         } else if (!apply(args, index, bus, options)) {
             return false;
         }
@@ -389,6 +395,14 @@ std::size_t serve(std::vector<std::byte>& pending, SimBus& bus, int descriptor,
                            (std::to_integer<std::uint32_t>(request[7]) << 8U) |
                            std::to_integer<std::uint32_t>(request[8]);
         note_request(now, unit, first);
+        if (options.transactions) {
+            // The id the frame's first two bytes carry (test protocol).
+            constexpr unsigned BYTE_BITS = 8;
+            const unsigned transaction =
+                (std::to_integer<unsigned>(request[0]) << BYTE_BITS) |
+                std::to_integer<unsigned>(request[1]);
+            say("transaction " + std::to_string(transaction));
+        }
         apply_later(later, unit, bus);
         const std::vector<std::byte> answer = answer_counted(bus, request, now);
         count_silent(options.silent_for, unit, bus);

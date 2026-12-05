@@ -295,6 +295,16 @@ bool ChildProcess::wait_until(const std::function<bool()>& done,
     }
 }
 
+const std::string& ChildProcess::out() {
+    drain(out_fd_, out_);
+    return out_;
+}
+
+const std::string& ChildProcess::err() {
+    drain(err_fd_, err_);
+    return err_;
+}
+
 bool ChildProcess::wait_for_output(
     const std::function<bool(std::string_view)>& condition,
     std::chrono::milliseconds timeout) {

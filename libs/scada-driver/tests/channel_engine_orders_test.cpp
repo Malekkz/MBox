@@ -266,6 +266,37 @@ Answer of(std::uint8_t status, Reason reason, std::uint32_t raw = 0) {
 
 // --- One write, its value, sent once -------------------------------------
 
+// The lead's follow-up on PR 280 (D-229): an order cannot be the first
+// send of an engine started on a kept connection. Its devices start again
+// as after a connect, INITIALISING until a read answers, and the engine
+// refuses an order to an INITIALISING device with nothing sent (the
+// failure tracker; check 8 would let a CONNECTING one through). The first send
+// is a read, which drops what arrived (D-226); the drop before an order's
+// first step (`send_step`) is kept as a guard, no path reaches it first.
+TEST(KeptConnection, AnOrderIsNeverTheFirstSendOfAKeptEngine) {
+    Rig rig;
+    rig.start();
+    ASSERT_TRUE(rig.engine.idle_connection());
+    const KeptState kept{.connects = rig.engine.counts().connects,
+                         .refused = rig.engine.counts().refused,
+                         .channel_state = rig.engine.channel_state()};
+    const std::size_t requests = rig.bus.log().size();
+    ChannelEngine engine(rig.channel, rig.protocol, rig.transport, rig.clock,
+                         rig.tags);
+    engine.set_order_host(rig.host);
+    ASSERT_TRUE(engine.start_connected(kept));
+    ASSERT_NE(engine.failures().state(0), DeviceStatus::RUNNING);
+    engine.add_order(rig.order(7, 0, 0x1234));
+    (void)run_engine(engine, rig.clock, rig.clock.monotonic_ns() + SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer,
+              of(SCADA_RESULT_REJECTED, Reason::DEVICE_UNAVAILABLE));
+    EXPECT_FALSE(rig.end().sent);
+    EXPECT_TRUE(rig.writes().empty());
+    ASSERT_GT(rig.bus.log().size(), requests);
+    EXPECT_FALSE(rig.bus.log()[requests].write);
+}
+
 TEST(EngineOrders, ASetpointIsWrittenOnceWithTheOrdersValue) {
     Rig rig;
     rig.start();
