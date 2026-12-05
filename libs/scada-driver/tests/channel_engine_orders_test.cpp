@@ -268,8 +268,9 @@ Answer of(std::uint8_t status, Reason reason, std::uint32_t raw = 0) {
 
 // The lead's follow-up on PR 280 (D-229): an order cannot be the first
 // send of an engine started on a kept connection. Its devices start again
-// as after a connect, not RUNNING until a read answers, and an order to a
-// device not RUNNING is refused with nothing sent (check 8). The first send
+// as after a connect, INITIALISING until a read answers, and the engine
+// refuses an order to an INITIALISING device with nothing sent (the
+// failure tracker; check 8 would let a CONNECTING one through). The first send
 // is a read, which drops what arrived (D-226); the drop before an order's
 // first step (`send_step`) is kept as a guard, no path reaches it first.
 TEST(KeptConnection, AnOrderIsNeverTheFirstSendOfAKeptEngine) {

@@ -3462,6 +3462,28 @@ TEST_F(KeptConnection, AnIdleNewGenerationClosesTheKeptConnections) {
     EXPECT_TRUE(stops_cleanly());
 }
 
+// Renames `from` back to `to` when it goes, whatever ends the test, with
+// the error_code form, which does not throw.
+class PutBack {
+public:
+    PutBack(fs::path from, fs::path back_to)
+        : from_(std::move(from)), to_(std::move(back_to)) {}
+    PutBack(const PutBack&) = delete;
+    PutBack& operator=(const PutBack&) = delete;
+    PutBack(PutBack&&) = delete;
+    PutBack& operator=(PutBack&&) = delete;
+    ~PutBack() {
+        std::error_code ignored;
+        if (fs::exists(from_, ignored)) {
+            fs::rename(from_, to_, ignored);
+        }
+    }
+
+private:
+    fs::path from_;
+    fs::path to_;
+};
+
 // The committee's S3 on PR 280: while the driver waits for the tag
 // database, the kept connections are closed. The wait is reached by the
 // attach finding no `current` (TD 11.2, SCADA_E_IO with ENOENT): it is moved
@@ -3474,13 +3496,19 @@ TEST_F(KeptConnection, WaitingForTheTagDatabaseClosesTheKeptConnections) {
     const fs::path current = base() / "current";
     const fs::path aside = base() / "current.aside";
     fs::rename(current, aside);
+    // Put back whatever ends the test: an ASSERT between the two renames
+    // would otherwise leave the database without `current` (the systems
+    // review of PR 282).
+    const PutBack put_back(aside, current);
     add_version(2, ID_B, generation_hash(),
                 channels_yaml({.c2_keys = ", enabled: false"}));
     set_active(2);
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-waiting-tagd")"));
     EXPECT_TRUE(prints(sim(), "peer closed"));
     EXPECT_TRUE(prints(second_sim(), "peer closed"));
-    fs::rename(aside, current);
+    std::error_code renamed;
+    fs::rename(aside, current, renamed);
+    ASSERT_FALSE(renamed) << renamed.message();
     // The kept load was dropped at the wait (D-213 B1): version 2 is
     // loaded again from the store and runs.
     ASSERT_TRUE(logs_times_of(R"(MESSAGE_ID="driver-running")", 2));

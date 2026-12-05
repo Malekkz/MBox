@@ -473,11 +473,14 @@ bool ChannelEngine::start_connected(const KeptState& kept) noexcept {
     // or repeated answer, which a framing without a transaction id would
     // take for the answer of the first request (the committee's B1).
     drain_kept_ = true;
-    if (channel_->transport == TransportKind::SERIAL) {
-        // A device may still be sending on the line: the first send waits
-        // for the line's quiet time as after noise (7.2, G3; D-229), so
-        // that it does not collide. The drain drops what came before.
+    if (channel_->transport != TransportKind::TCP) {
+        // Serial frames, on a line or over a stream: the first send follows
+        // the rule of the send after a bad frame (`after_bad_frame`). It
+        // waits the quiet time and discards again before it, so that a
+        // device still sending, or a late answer a gateway forwards, is not
+        // taken for the first reply (7.2, 7.3; D-229).
         discard_before_send_ = true;
+        quiet_until_ns_ = later(now, quiet_time_ns(channel_->line));
     }
     return true;
 }
