@@ -1477,6 +1477,40 @@ TEST_F(Commands, Check6ThePanelInRemoteLetsAutoThrough) {
     EXPECT_TRUE(stops_cleanly(running->driver)) << running->driver.err();
 }
 
+TEST_F(Commands, Check11AQueuedAutoOrderWhosePanelWentLocalSendsNothing) {
+    // R-21 (8.2 check 11; D-233): A, an AUTO write, is sent and its answer
+    // held (a write time-out of 5 s keeps it in flight until released); B, an
+    // AUTO write, is admitted behind it while the panel is remote. The panel
+    // goes local, and A's answer is released: B is NOT_AUTHORISED
+    // LOCAL_AUTHORITY at its first byte, and the device saw A's write only.
+    std::optional<Running> running =
+        run({"--local-panel", "area.panel"}, {}, RESULTS, "1000",
+            {"--hold-writes", "1"}, {"--timeout-ms", "5000"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    Requester& requester = *running->requester;
+    const std::uint32_t target = requester.handle("d1.v");
+    ASSERT_TRUE(requester.write_int("out1.mode", AUTO));
+    ASSERT_EQ(requester.post(0, direct(target, 50, SCADA_SOURCE_AUTO)),
+              SCADA_OK);
+    ASSERT_TRUE(says(running->sim, "held 1")) << running->sim.out();
+    ASSERT_TRUE(
+        admitted(requester, {direct(target, 51, SCADA_SOURCE_AUTO)}, target));
+    ASSERT_TRUE(requester.write_bool("area.panel", true));
+    ASSERT_TRUE(running->sim.send_signal(SIGUSR1));
+    const std::optional<scada_write_result> first = requester.result(0);
+    ASSERT_TRUE(first.has_value());
+    EXPECT_EQ(first->status, SCADA_RESULT_OK);
+    const std::optional<scada_write_result> second = requester.result(0);
+    ASSERT_TRUE(second.has_value());
+    EXPECT_EQ(second->status, SCADA_RESULT_NOT_AUTHORISED);
+    EXPECT_EQ(second->protocol_error, LOCAL_AUTHORITY);
+    EXPECT_TRUE(nothing_more(requester));
+    EXPECT_TRUE(wrote(running->sim, 1));
+    EXPECT_TRUE(stops_cleanly(running->driver)) << running->driver.err();
+}
+
 TEST_F(Commands, AFullChannelAnswersBusy) {
     // Check 10 (2.4): one order in flight per channel. Requests that come
     // in one wake are taken before any outcome is read, so all but the

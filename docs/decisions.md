@@ -5941,3 +5941,22 @@ Tests:
 - `KeptConnection.AKeptSerialLineWaitsForQuietBeforeTheFirstSend` and `AKeptRtuOverTcpWaitsForQuietBeforeTheFirstSend` (unit): noise for 20 ms after the start; the first request comes at least the quiet time after the noise ends, and the device's value is read. Fails without the quiet-time wait.
 - The test of the wait for the tag database puts `current` back in a guard (`PutBack`, the `std::error_code` form), so that a failed assertion between the two renames leaves no database without it.
 
+
+## D-233: Check 6 again at an AUTO order's first byte (R-21)
+
+Date: 2026-12-05
+Phase / issue: 2, #104; DI 8.2 check 11, R-21 (DI 0.9)
+Status: proposed. **Review by a person**: command handling and control authority (`CLAUDE.md`).
+
+Context: DI 0.9 made check 11 run check 6 again for an AUTO order right before its first byte, never between the steps of a list (R-21). On failure the order is NOT_AUTHORISED `LOCAL_AUTHORITY` with nothing sent: local control wins the moment it is taken. The driver ran check 6 only at admission, on the command thread, so an AUTO order queued before an operator took the panel to local was still sent. The conformance index (D-231) found the gap.
+
+Decision:
+- **Where.** In the engine's order path, at the first step, after the device's state and epoch and the peer's close, before the expiry and the encode, with nothing that waits in between (`run_order`). The answer goes through `refuse_order`: the order is claimed and ended, its write-limit reservation released, and the pacing is untouched. Later steps of a list are not checked. DI says so in two places: check 11's row in 8.2, "for AUTO, check 6 again right before the first byte, never between the steps of a list (R-21)", and R-21's row in 18, "Check 6 again right before the first byte, as check 11 checks the expiry, never between a list's steps".
+- **Which orders.** `EngineOrder::auto_source`, set by the worker for an order whose request's source is AUTO; a READ_NOW never. OPERATOR and REMOTE are not blocked by the panel (check 6 is AUTO's).
+- **The read.** The engine asks its host (`OrderHost::auto_allowed`). The worker looks up the output in the configuration it is running now and applies check 6's rule (`auto_allowed_by`, shared with the command thread's check) to a reading of the panel input made now with `scada_tag_read`, a real-time call of the tag library. The panel handles are resolved with the point handles (`PointHandles::panels`), as the command thread resolves them, and are swapped in with them at a reload's hand-over. An order carried over a reload is therefore checked under the new entry, as R-23 says. A panel tag the set lacks, or an index out of range, fails closed.
+
+Tests:
+- Unit (`EngineOrders`): an AUTO order whose panel went local is NOT_AUTHORISED `LOCAL_AUTHORITY`, claimed and ended once, nothing sent; one whose panel is remote is sent, checked once; an OPERATOR order is not checked; an AUTO list of three is checked once and sent whole, the panel going local after its first byte.
+- Process (`Commands.Check11AQueuedAutoOrderWhosePanelWentLocalSendsNothing`): A, an AUTO write, is held in flight; B, an AUTO write, is admitted behind it with the panel remote; the panel goes local and A is released. A is OK, B is NOT_AUTHORISED `LOCAL_AUTHORITY`, nothing more is answered, and the simulator counts one write.
+- Process, through a reload (`AutoAcrossAReload`, #285): an AUTO write answered OK, a second AUTO write queued behind the device's `min_write_interval` of 20 s, then version 2 applied. In one test version 2 makes the area block AUTO with a panel that reads local; in the other it moves the output from a remote panel tag to a local one. The test checks that the second write was not answered before the reload. It is then NOT_AUTHORISED `LOCAL_AUTHORITY`, and the device saw one write.
+- Mutants: the worker allowing every AUTO order fails the process tests, those through a reload included; the engine skipping the check fails three unit tests; a check at every step fails the list test.

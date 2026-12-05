@@ -302,6 +302,12 @@ bool auto_allowed(const CompiledOutput& output, CommandReads& reads) noexcept {
            panel_allows(reads.panel(output), output.panel_active);
 }
 
+bool auto_allowed_by(const CompiledOutput& output,
+                     const TagReading& panel) noexcept {
+    return !output.local_blocks_auto ||
+           panel_allows(panel, output.panel_active);
+}
+
 namespace {
 
 // Check 8 (3.5; R-12): the device's state. A device in INITIALISING or

@@ -48,6 +48,10 @@ struct Host final : OrderHost {
         const auto found = epochs.find(device);
         return found == epochs.end() ? 0 : found->second;
     }
+    SCADA_RT bool auto_allowed(std::uint32_t /*device*/,
+                               std::uint32_t /*output*/) noexcept override {
+        return true;
+    }
     SCADA_RT bool claim(std::uint64_t /*ticket*/) noexcept override {
         return true;
     }

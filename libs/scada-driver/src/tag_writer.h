@@ -9,6 +9,7 @@
 #include "scada/common/realtime.h"
 #include "scada/common/status.h"
 #include "scada/driver/channel_engine.h"
+#include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/diagnostics.h"
 #include "scada/driver/failure.h"
@@ -37,6 +38,12 @@ struct PointHandles {
     // NOLINTBEGIN(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs them where a designated initializer leaves the member out
     std::vector<std::uint32_t> bits{};
     std::vector<std::size_t> bit_first{};
+    // The panel input of each output whose area blocks AUTO, by device and
+    // output (SCADA_INVALID_HANDLE otherwise, or when the tag set has no
+    // such tag): the worker's check 6 at an AUTO order's first byte
+    // (8.2 check 11, R-21).
+    std::vector<std::uint32_t> panels{};
+    std::vector<std::size_t> panel_first{};  // one per device of the channel
     // NOLINTEND(readability-redundant-member-init)
 };
 
@@ -137,6 +144,12 @@ public:
     // are left in `handles` and `system` for the main thread to free.
     // Allocates and frees nothing. The worker's thread.
     SCADA_RT void rebind(PointHandles& handles, SystemTags& system) noexcept;
+
+    // Reads the panel input of `device`'s output `output` now. Not found
+    // (no handle, or an index out of range) when it has none: check 6 then
+    // fails closed.
+    SCADA_RT [[nodiscard]] TagReading panel(std::uint32_t device,
+                                            std::uint32_t output) noexcept;
 
     // Writes and notifies the library refused since the writer was made,
     // the system tags' included.

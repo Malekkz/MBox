@@ -443,6 +443,11 @@ longest group's period without a restart. When each rule is wrong:
   not `hold`, or that has a `refresh`, refuses DIRECT, SELECT and
   OPERATE at check 3 with REJECTED `NOT_SUPPORTED`. CANCEL and READ_NOW
   are unaffected.
+- An AUTO order is checked against its area's local panel twice: at
+  admission (check 6) and again by the worker right before its first byte
+  (check 11, R-21; D-233). Local control taken while it was queued ends
+  it NOT_AUTHORISED `LOCAL_AUTHORITY` with nothing sent. A list is checked
+  once, never between its steps.
 - A `single` output without `on` and `off` encodings writes its state
   with the target's `invert` applied and in the target's raw width (CS
   4.7). An encoding is written as configured.

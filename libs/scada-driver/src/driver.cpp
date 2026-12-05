@@ -1400,6 +1400,14 @@ Status Driver::Impl::resolve(const CompiledChannel& channel,
             }
             out.handles.push_back(handle);
         }
+        // Resolved as the command thread resolves them (add_target): a
+        // panel tag the set lacks fails closed at the re-check (R-21).
+        out.panel_first.push_back(out.panels.size());
+        for (const CompiledOutput& output : device.outputs) {
+            out.panels.push_back(output.local_blocks_auto
+                                     ? read_handle(output.panel_input)
+                                     : SCADA_INVALID_HANDLE);
+        }
     }
     return {};
 }

@@ -15,6 +15,7 @@
 // from the request, its resolved target and what `CommandReads` reads at
 // the check, and the command thread acts on the answer.
 
+#include "scada/common/realtime.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/write_conversion.h"
@@ -295,6 +296,13 @@ struct CheckOutcome {
 // panel input only when the area blocks AUTO. Anything else fails closed.
 [[nodiscard]] bool auto_allowed(const CompiledOutput& output,
                                 CommandReads& reads) noexcept;
+
+// Check 6 on a reading of `output`'s panel input that the caller made, the
+// rule of auto_allowed: the worker's re-check of an AUTO order right
+// before its first byte (8.2 check 11, R-21). `panel` is not looked at when
+// the area does not block AUTO.
+SCADA_RT [[nodiscard]] bool auto_allowed_by(const CompiledOutput& output,
+                                            const TagReading& panel) noexcept;
 
 // The rules that convert a request's value for `output` on its target
 // `point` (8.4): the point's tag type, `invert` and scaling, and the raw
