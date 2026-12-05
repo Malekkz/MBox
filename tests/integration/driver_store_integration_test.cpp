@@ -68,6 +68,9 @@ constexpr std::uint64_t OLD = 3;
 // 9.4: the reason in the upper 16 bits).
 constexpr std::int64_t MANUAL = 2;
 constexpr std::int32_t NOT_SUPPORTED = 24 << 16;
+// The mode AUTO, and the reason LOCAL_AUTHORITY (DI 8.2 check 6).
+constexpr std::int64_t AUTO = 1;
+constexpr std::int32_t LOCAL_AUTHORITY = 70 << 16;
 // A value the previous life of the driver left GOOD.
 constexpr std::int64_t OLD_VALUE = 77;
 // What the simulator holds at unit 1, holding register 1.
@@ -129,11 +132,15 @@ protected:
 
     // `versions/<number>` with its meta.json and, unless `yaml` is empty,
     // the expanded file of process drv-test, as scada-conf writes them.
+    // With `panel`, every output's area blocks AUTO while that BOOL tag
+    // reads true (`local_blocks_auto`, `local_panel: { input, active:
+    // true }`; CS 7.1).
     void add_version(scada::confstore::VersionNumber number,
                      std::string_view config_id, const std::string& hash,
                      std::string_view yaml,
                      const std::vector<std::string>& sources = {},
-                     const std::string& change_limit = "5s") {
+                     const std::string& change_limit = "5s",
+                     const std::string& panel = "") {
         const fs::path dir =
             store_ / "versions" / scada::confstore::version_name(number);
         fs::create_directories(dir / "expanded");
@@ -165,6 +172,11 @@ protected:
             authority.at.file = "drivers/modbus/c1.yaml";
             authority.at.line = 1;
             authority.at.column = 1;
+            if (!panel.empty()) {
+                authority.local_blocks_auto = "true";
+                authority.panel_input = panel;
+                authority.panel_active = "true";
+            }
         }
         file->process_settings.generation_change_limit = change_limit;
         file->process_settings.control_attach_grace = "60s";
@@ -3563,6 +3575,121 @@ TEST_F(KeptConnection, ASerialLineIsKept) {
         << err;
     EXPECT_TRUE(c1_connected(2));
     EXPECT_TRUE(stops_cleanly() && end_with(line, SIGTERM).has_value());
+}
+
+// R-21 through a reload (DI 12, R-23; D-233, #285): an AUTO order queued
+// before a reload that makes its output's panel block AUTO is checked
+// under the new entry at its first byte, and refused with nothing sent.
+// The device's `min_write_interval` of 20 s holds the second write back,
+// so the reload is applied before it can start.
+class AutoAcrossAReload : public LiveReloadCommands {
+protected:
+    static std::string paced_yaml() {
+        std::string yaml = output_yaml();
+        const std::string unit = "        unit_id: 1\n";
+        yaml.replace(yaml.find(unit), unit.size(),
+                     unit + "        min_write_interval: 20s\n");
+        return yaml;
+    }
+
+    // Version 1 with `panel_1` (none when empty) running with out1 in
+    // AUTO, area.panel reading true (local) and area.panel2 false (remote):
+    // the requester, or nothing (a failure is added).
+    std::unique_ptr<Requester> runs_paced(const std::string& panel_1) {
+        with_requester({.sources = {"cmd"},
+                        .tags = {{"out1.mode", "int64"},
+                                 {"area.panel", "bool"},
+                                 {"area.panel2", "bool"}}});
+        start_tagd(tags_of(1));
+        add_version(1, ID_A, generation_hash(), paced_yaml(), {"cmd"}, "5s",
+                    panel_1);
+        set_active(1);
+        std::unique_ptr<Requester> requester = attach_requester();
+        if (requester == nullptr ||
+            !requester->write_bool("area.panel", true) ||
+            !requester->write_bool("area.panel2", false) ||
+            !requester->write_int("out1.mode", AUTO) || !launch() ||
+            !logs(driver(), R"(MESSAGE_ID="driver-running")")) {
+            ADD_FAILURE() << "no requester or driver";
+            return nullptr;
+        }
+        observe();
+        if (!device_runs()) {
+            return nullptr;
+        }
+        return requester;
+    }
+
+    // An AUTO write answered OK, then a second AUTO write posted: held
+    // back by the device's pacing.
+    static ::testing::AssertionResult second_auto_write_queued(
+        Requester& requester) {
+        const std::uint32_t target = requester.handle("d1.level");
+        scada_write_request first = direct(target, IN_FLIGHT_VALUE);
+        first.source = SCADA_SOURCE_AUTO;
+        first.user_id = 0;
+        if (const ::testing::AssertionResult answered =
+                is(post_and_answer(requester, first), SCADA_RESULT_OK, 0);
+            !answered) {
+            return answered;
+        }
+        scada_write_request second = direct(target, IN_FLIGHT_VALUE + 1);
+        second.source = SCADA_SOURCE_AUTO;
+        second.user_id = 0;
+        if (const int code = requester.post(0, second, LONG_LIFETIME);
+            code != SCADA_OK) {
+            return ::testing::AssertionFailure() << "post refused: " << code;
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // Once version 2 is applied, the queued write was not answered before
+    // it (its pacing held it back), and is then NOT_AUTHORISED
+    // LOCAL_AUTHORITY.
+    ::testing::AssertionResult refused_after_the_reload(Requester& requester) {
+        if (const ::testing::AssertionResult applied =
+                logs(driver(), R"(MESSAGE_ID="driver-reload-applied")");
+            !applied) {
+            return applied;
+        }
+        if (requester.result(0, NONE_WITHIN).has_value()) {
+            return ::testing::AssertionFailure()
+                   << "answered before the reload: " << sim().out();
+        }
+        constexpr milliseconds PACED{30'000};
+        return is(requester.result(0, PACED), SCADA_RESULT_NOT_AUTHORISED,
+                  LOCAL_AUTHORITY);
+    }
+
+    // Version 1 with `panel_1` running, an AUTO write answered and a second
+    // queued behind its pacing, then version 2 with `panel_2` applied. The
+    // second write is refused NOT_AUTHORISED LOCAL_AUTHORITY, and the
+    // device saw one write.
+    void queued_auto_refused_after_reload(const std::string& panel_1,
+                                          const std::string& panel_2) {
+        const std::unique_ptr<Requester> requester = runs_paced(panel_1);
+        ASSERT_NE(requester, nullptr);
+        ASSERT_TRUE(second_auto_write_queued(*requester));
+        add_version(2, ID_B, generation_hash(), paced_yaml(), {"cmd"}, "5s",
+                    panel_2);
+        set_active(2);
+        EXPECT_TRUE(refused_after_the_reload(*requester));
+        EXPECT_TRUE(stops_cleanly());
+        EXPECT_EQ(writes(), 1U) << sim().out();
+    }
+};
+
+TEST_F(AutoAcrossAReload,
+       AReloadThatTurnsThePanelLocalRefusesAQueuedAutoOrder) {
+    // Version 1: the area blocks nothing. Version 2: it blocks AUTO while
+    // area.panel reads true, which it does.
+    queued_auto_refused_after_reload("", "area.panel");
+}
+
+TEST_F(AutoAcrossAReload, AReloadToAnotherPanelTagRefusesAQueuedAutoOrder) {
+    // Version 1: the panel is area.panel2, remote. Version 2: area.panel,
+    // local.
+    queued_auto_refused_after_reload("area.panel2", "area.panel");
 }
 
 }  // namespace
