@@ -591,6 +591,9 @@ database in development, configure a build with `-DSCADA_ZONEINFO_DIR=...`.
 
 ## Testing
 
+`conformance.md` lists, for each conformance test of driver interface
+section 15, the tests that run it and what is still missing (D-231).
+
 ```
 cmake --build --preset dev --target scada-driver-unit-test \
   scada-driver-engine-property-test scada-driver-plan-property-test \

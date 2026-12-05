@@ -1,0 +1,71 @@
+# Conformance index of `libscada-driver`
+
+Each test of driver interface section 15 (DI 15), with the tests that run it
+for `libscada-driver` and its test protocol, as of the index's date
+(2026-12-05; D-231). Keep it current: a pull request that adds or removes a
+conformance test updates its row.
+
+Status:
+
+- **covered**: every clause of the DI text has a test.
+- **partial**: the row names the clauses that have none.
+- **elsewhere**: another issue or phase owns the test.
+
+Unit tests are in `libs/scada-driver/tests`. Process tests are suites of
+`scada-driver-process-integration-test` in `tests/integration` (one CTest
+test per suite).
+
+| DI | Status | Tests | Gaps and notes |
+|----|--------|-------|----------------|
+| 1 | covered | Every process test: the test protocol's thread check (`drv_test_support.h`, `ThreadCheckedProtocol`) ends `scada-drv-test` with status 3 on a call from the wrong thread | No test makes the check fire on purpose. |
+| 2 | partial | `DriverProcess.AStalledWorkerEndsTheProcessAtItsLimit`, `.AnIdleWorkerAndAConnectingOneDoNotStall`, `.ASpinningWorkerIsAStallToo`; `StallWatch.*` | The idle worker is idle for 10 s, not 60 s. The ending is asserted within the limit plus 2 s, not plus 1 s. |
+| 3 | partial | `EngineAllocation.TheWritePathAllocatesNothingOnAnyOfItsEnds`, `.TheReadNowPathAllocatesNothing` (`scada-driver-alloc-test`) | The scan-thread half is `scada-io`'s (#107). The test counts `operator new` only, not `malloc`, and steps the engine in the test's thread, not on a protocol worker. |
+| 4 | partial | `SampleProcessing.*` (each outcome's quality and flags), `ChannelEngine.AnAbsentAnswerWritesThePointsAbsentNotCommFail`, `Failure.AnAnswerEmptiesTheCountAndBusyCountsNeitherWay` | No test shows that `NO_VALUE` and `DEVICE_INVALID` answers count nothing toward demotion. |
+| 5 | covered | `GoldenVectors.EveryVectorOfTheSharedFile`, `GoldenSamples.*`, `GoldenWrite.*` | The framework's half. The raw-bytes half comes with each protocol (#105, #106). |
+| 6 | partial | `SampleProcessing.SeveralSamplesAreProcessedOneByOneInOrder` | Values are fed to one point in turn. No test delivers several samples in one delivery and counts the change entries. |
+| 7 | covered | `SampleProcessing.ValueIsGoodWithLocalTime`, `.LocalDeviceTimeInTheRepeatedAndSkippedHour`, `.DeviceTimeWithTrustUnknownIsTimeUncertain`, `.DeviceTimeOlderThanTheLastIsWrittenAsReceived` | |
+| 8 | covered | `SampleProcessing.FailedCompanionMakesTheDependentBad`; `Plan.ACompanionThatDoesNotFitIsChainedBackToBack`, `.ASplitFormKeepsAValueWithItsCompanion`; `Scheduling.AChainOfCompanionsHasNoOtherPollToItsDeviceBetween`; the plan property test | |
+| 9 | covered | `Scheduling.OrdersComeBeforeDuePolls`, `.DuePollGroupsGoByPriority`, `.AtEqualPriorityTheEarlierDueGoesFirst` | |
+| 10 | covered | `Scheduling.AdjacentPointsSendThePlannedNumberOfRequests`, `.NoReadRegistersAreNeverOnTheWire`; `Plan.AnAtomicRangeIsReadWholeAndNeverSplit`, `.AnExclusiveRangeIsReadAloneAndNeverBridged`, `.ASideEffectRangeIsReadOverItsPointsOnceAndMayBeMerged` | `atomic`, `exclusive` and `side_effect` at the planner. |
+| 11 | covered | `Scheduling.ARefusedMergedRequestUsesItsSplitFormOnce`, `.PointsRefusedAgainAreNotReadUntilReconnect` | |
+| 12 | covered | `Scheduling.NoTwoRequestsToADeviceCloserThanItsInterval`, `.WritesFirstKeepTheWriteInterval`; `ChannelEngine.DeadDevicesDoNotStarveALiveOne`, `.TheProbeBudgetKeepsTheLivePeriod` | With 5 and 20 dead devices. The 300-device part is #108's. |
+| 13 | covered | `Scheduling.AnIdleDeviceGetsAKeepAliveOutsideEverySideEffect`; `Plan.KeepAliveIsTheShortestRequestOutsideEverySideEffect` | |
+| 14 | covered | `Scheduling.ASideEffectRangeIsReadOncePerPoll`, `.ASideEffectReadIsNeverRetried`; `ChannelEngine.ALostSideEffectReadOnTcpClosesAndIsNotReadAgain` (and on a serial line); `Plan.AnIdentityPointIsNeverReadWithASideEffect`; `EngineReadNow.ARequestWithASideEffectIsNeverSent` | The probe is the keep-alive request. |
+| 15 | covered | `ChannelEngine.ADeadDeviceIsDemotedAfterItsRetriesAndProbedThenRecovers`, `.TimeOutsWithinStartupGraceDoNotCount`, `.DevicesSharingAUnitIdShareTheirCount`; `Failure.ProbesBackOffDoublingToTheMaximumThenRecover` | |
+| 16 | covered | `ChannelEngine.ALostConnectionFailsEveryDeviceAtOnce`, `.ARefusedConnectionIsConnectingWithCommFail`, `.TheBackOffResetsAfterTheFirstValidAnswerNotAfterConnect`; `DriverProcess.ALostConnectionSetsEveryDeviceBadWithCommFail`, `.ARefusedConnectionIsCommFail` | |
+| 17 | covered | `ChannelEngine.StaleAfterMaxAgeClearedByTheNextGoodRead`; `SampleProcessing.StaleAfterMaxAgeOnceAndClearedByTheNextGoodRead`; `DriverProcess.StaleAfterMaxAgeAndClearedByTheNextRead` | |
+| 18 | covered | `EngineIdentity.AMismatchWithRefuseIsMismatchAndReadsOnlyTheCycle`; `Identity.AMismatchRefusesTheDeviceAndIsLogged`; `CommandCheck.Check8ADisabledOrMismatchedDeviceIsAConfigMismatch` | `CONFIG_MISMATCH` at the check only. |
+| 19 | partial | `ChannelEngine.AGatewayThatCannotReachAUnitDemotesThatUnitOnly`, `.AGatewaysUnitThatDidNotAnswerIsUnreachableForReads`, `.BusyAnswersNeverDemoteAndAreNotRetried`; `SampleProcessing.HealthRuleWithCommFail` | No test of a sentinel-only answer not demoting. |
+| 20 | covered | `EngineIdentity.ARestartChecksTheDeviceAgain`; `Identity.ARestartIsCountedLoggedAndCheckedAgain`; `CommandCoreSelect.AModeChangeOwnerDownOrRestartEndsIt` | |
+| 21 | partial | `CommandCheck.Check2*` to `Check9*`; `CommandCore.Check10AFullChannelIsBusy`; `EngineOrders.AnOrderExpiredInTheQueueSendsNothing`, `.ASendThatFailsIsCommFailWithNothingSent`; `Commands.ChecksTwoToFourAnswerWithTheirReasons`, `.Check5AutoInManualIsNotAuthorised`, `.AFullChannelAnswersBusy` | Check 11's re-check of check 6 for an AUTO order at its first byte (R-21) is not implemented yet, so it has no test. Check 1 is the tag library's (tag database tests). |
+| 22 | partial | `SelectionRule.Check7Table`, `SelectionLapse.Table`; `CommandCoreSelect.*`; `Commands.AChangeOfTheModeTagEndsTheSelection`, `.ASelectionEndsAtItsTimeoutAndTheEndIsLogged`; `GenerationChange.ASelectionOfTheOldGenerationCannotBeOperated` | No test of a driver restart ending a selection. Native select is room. |
+| 23 | covered | `EngineOrders.AnOrderExpiredInTheQueueSendsNothing`, `.AListThatExpiresPartWayIsPartial`, `.AListStepAfterTheExpiryIsNotSent` | |
+| 24 | partial | `Commands.AWriteNotAnsweredTimesOutAndIsNeverSentAgain`; `EngineOrders.AWriteThatTimesOutClosesTheStreamAndIsNotSentAgain` | The test simulator executes the write and holds its answer (`--hold-writes`). It has no mode that stops reading during the write and resumes after the expiry, so "never sees the frame" is not shown. |
+| 25 | partial | `EngineOrders.AWriteIsNeverRetriedWhateverItsEnd`, `.ASendThatFailsIsCommFailWithNothingSent`, `.APeerThatClosedBeforeTheWriteGetsNothing`, `.APartialSendMayHaveArrived`; `Commands.ABusyDeviceIsRejectedBusyAndNotRetried` | No test loses the connection while a write waits for its answer, and checks `NO_RESPONSE` and nothing sent after the reconnect. |
+| 26 | partial | `EngineOrders.ASingleWithoutEncodingsWritesTheWholeRegisterZeroOrOne`, `.ASetpointIsWrittenOnceWithTheOrdersValue` | One write is asserted. No request log shows the absence of a read before it. |
+| 27 | partial | `CommandCheck.Check9AWriteBeyondItsLimitsIsRateLimited`, `WriteLimiter.*`; `CommandCore.AnOutcomeWithAByteSentCountsTheWrite`, `.AnOutcomeWithNothingSentReleasesItsReservation` | Only OPERATOR goes over the limit. AUTO and REMOTE are not tried. |
+| 28 | covered (PR #283) | `KilledWithRequests.Conformance28ARequestTakenByAKilledDriverIsNeverExecutedTwice`, `.AListCutByAKillIsNotResumedAfterTheRestart` | |
+| 29 | elsewhere | | `scada-io`'s scan thread (#107). |
+| 30 | covered | `GenerationChange.EachRequestIsAnsweredOnceAndNoneIsActedOnAfterIt`, `.ASelectionOfTheOldGenerationCannotBeOperated`, `.EveryTagIsNotInitAfterTheReattachUntilItsFirstPoll`; `RestoredTag.TheWritesAfterAttachLeaveItAlone` | |
+| 31 | covered | `ReloadPlan.*` (each row of section 12); `LiveReload.ARefusedReloadKeepsTheRunningConfiguration`; `LiveReloadCommands.*`; `ReferenceReload.ALiveReloadOfTheReferenceLoadTakesUnderTwoSeconds` | Rows at the planner, with process tests of a subset. |
+| 32 | covered | `CompileKeys.TheTestProtocolRefusesWhatItCannotBind`, `.TheTestProtocolSaysWhenItRefuses`; `Compile.AProtocolRefusalStandsAtTheInstance`; `CheckMode.ARefusalIsExitOneInTheLineForm` | |
+| 33 | partial | Fuzz targets `expanded_config_fuzz` (`libscada-conf`) and `check_fuzz` (`libscada-driver`) | The loader of the expanded file is covered. The protocols' `frame_state`, `decode` and `configure` targets are #105's and #106's. |
+| 34 | covered | `SystemTags.ShowTheChannelAndItsDevices`, `.ACounterIsWrittenAtMostOnceASecond`; `DriverProcess.AMissingOrMistypedSystemTagFailsTheStart`; `SystemTags.ACounterIsWrittenAtMostOncePerPeriod` (unit) | |
+| 35 | partial | `Failure.ADeadUnitAmongLiveOnesIsDemotedWithoutLosingTheConnection`, `.ARunOfTimeoutsOverEveryLiveUnitLosesTheConnection`; `ChannelEngine.AGatewayThatCannotReachAUnitDemotesThatUnitOnly`, `.ARunOfTimeOutsOverEveryUnitClosesTheConnection` | The rules are shown with 2 or 3 units. No test runs N = 5 and N = 20 units on one TCP channel and checks that the live ones stay GOOD, keep their periods and see no reconnect. The 300-device part is #108's. |
+| 36 | partial | `ChannelEngine.ABrokenFrameOnTcpClosesAndAQuickReconnectKeepsTheTags`; `EngineOrders.AWriteThatTimesOutClosesTheStreamAndIsNotSentAgain` | The other devices' values, states and identity across the reconnect are checked after a broken frame, not after a write time-out. |
+| 37 | elsewhere | | `scada-io`'s fail-safe (#107); the remote half in phase 5. |
+| 38 | elsewhere | | `scada-io`'s local outputs (#107). |
+| 39 | covered | `Commands.AReadNowRecoversADemotedDeviceBeforeItsBackOff`, `.OneReadNowProbeOfADemotedDeviceIn10Seconds`; `EngineReadNow.ARequestWithASideEffectIsNeverSent`, `.OneProbeOfAUnitIn10Seconds` | |
+| 40 | covered | `SampleProcessing.KeepLastIsUncertainStaleThenBadAfterMaxAge`, `.KeepLastWithoutAValidValueIsBad` | |
+| 41 | covered | `EngineOrders.AnOrderQueuedAcrossAReconnectRunsOnceAfterIt`, `.AnOrderQueuedWhileNoReconnectComesIsCommFailAtItsExpiry`; `Commands.AnOrderQueuedAcrossAReconnectIsWrittenOnceAfterIt` | |
+| 42 | partial | `ChannelEngine.OnRtuOverTcpAReadTimeOutNeverClosesTheConnection` | An answer with another unit id, and a late answer of an abandoned write, are Modbus RTU framing (#106). |
+| 43 | covered | `CommandCheck.Check8ADemotedRefusingOrInitialisingDeviceIsUnavailable`; `Failure.AConnectOrARecoveryStartsTheCheckAndResumingDoesNot`; `EngineIdentity.ARecoveredDeviceIsCheckedBeforeItIsPolled` | In two steps: a recovery is INITIALISING, and INITIALISING is refused. |
+| 44 | elsewhere | | Phase 5. |
+| 45 | elsewhere | | Phase 5. |
+| 46 | covered | `Commands.AWriteAGatewayForwardedWithoutAnswerIsATimeOut`, `.AWriteAGatewayDidNotForwardIsCommFail`; `EngineOrders.AWriteAGatewayForwardedKeepsItsConnection`, `.AWriteIsNeverRetriedWhateverItsEnd` | |
+
+Comments in the tests that say "conformance test N" may count another
+contract's tests: `compile_test.cpp`, `driver_check_integration_test.cpp` and
+`check_trace.h` cite configuration schemas test 22 (check mode), and
+`queue_integration_test.cpp` and `tagd_integration_test.cpp` cite tag
+database tests.
