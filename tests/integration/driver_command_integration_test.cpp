@@ -23,7 +23,6 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -1083,8 +1082,8 @@ protected:
             for (const auto& task :
                  std::filesystem::directory_iterator(tasks, error)) {
                 std::ifstream stat(task.path() / "stat");
-                const std::string line((std::istreambuf_iterator<char>(stat)),
-                                       std::istreambuf_iterator<char>());
+                std::string line;
+                std::getline(stat, line);
                 // The state follows the command name, which ends with the
                 // last ')' and may hold spaces or parentheses.
                 const std::size_t close = line.rfind(')');
