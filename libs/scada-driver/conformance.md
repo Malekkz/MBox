@@ -11,6 +11,11 @@ Status:
 - **partial**: the row names the clauses that have none.
 - **elsewhere**: another issue or phase owns the test.
 
+The tag database's conformance tests have their own index,
+`tests/conformance.md`, which `scada-conformance-index` checks. A test
+named `Conformance<NN>...` belongs to that index, so the tests listed here
+do not use the prefix.
+
 Unit tests are in `libs/scada-driver/tests`. Process tests are suites of
 `scada-driver-process-integration-test` in `tests/integration` (one CTest
 test per suite).
@@ -44,7 +49,7 @@ test per suite).
 | 25 | partial | `EngineOrders.AWriteIsNeverRetriedWhateverItsEnd`, `.ASendThatFailsIsCommFailWithNothingSent`, `.APeerThatClosedBeforeTheWriteGetsNothing`, `.APartialSendMayHaveArrived`; `Commands.ABusyDeviceIsRejectedBusyAndNotRetried` | No test loses the connection while a write waits for its answer, and checks `NO_RESPONSE` and nothing sent after the reconnect. |
 | 26 | partial | `EngineOrders.ASingleWithoutEncodingsWritesTheWholeRegisterZeroOrOne`, `.ASetpointIsWrittenOnceWithTheOrdersValue` | One write is asserted. No request log shows the absence of a read before it. |
 | 27 | partial | `CommandCheck.Check9AWriteBeyondItsLimitsIsRateLimited`, `WriteLimiter.*`; `CommandCore.AnOutcomeWithAByteSentCountsTheWrite`, `.AnOutcomeWithNothingSentReleasesItsReservation` | Only OPERATOR goes over the limit. AUTO and REMOTE are not tried. |
-| 28 | covered (PR #283) | `KilledWithRequests.Conformance28ARequestTakenByAKilledDriverIsNeverExecutedTwice`, `.AListCutByAKillIsNotResumedAfterTheRestart` | |
+| 28 | covered (PR #283) | `KilledWithRequests.ARequestTakenByAKilledDriverIsNeverExecutedTwice`, `.AListCutByAKillIsNotResumedAfterTheRestart` | |
 | 29 | elsewhere | | `scada-io`'s scan thread (#107). |
 | 30 | covered | `GenerationChange.EachRequestIsAnsweredOnceAndNoneIsActedOnAfterIt`, `.ASelectionOfTheOldGenerationCannotBeOperated`, `.EveryTagIsNotInitAfterTheReattachUntilItsFirstPoll`; `RestoredTag.TheWritesAfterAttachLeaveItAlone` | |
 | 31 | covered | `ReloadPlan.*` (each row of section 12); `LiveReload.ARefusedReloadKeepsTheRunningConfiguration`; `LiveReloadCommands.*`; `ReferenceReload.ALiveReloadOfTheReferenceLoadTakesUnderTwoSeconds` | Rows at the planner, with process tests of a subset. |
