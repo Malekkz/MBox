@@ -596,6 +596,9 @@ database in development, configure a build with `-DSCADA_ZONEINFO_DIR=...`.
 
 ## Testing
 
+`conformance.md` lists, for each conformance test of driver interface
+section 15, the tests that run it and what is still missing (D-231).
+
 ```
 cmake --build --preset dev --target scada-driver-unit-test \
   scada-driver-engine-property-test scada-driver-plan-property-test \
@@ -714,3 +717,10 @@ line, 3 when a protocol call ran on the wrong thread. SIGHUP is ignored
   restart records it held, a spinning worker, a
   pause of the whole process, and the start's exit statuses (test 2). It
   takes about 2 minutes; the idle case alone runs 20 s.
+  `driver_command_integration_test.cpp`, suite `KilledWithRequests`
+  (test 28, tag database conformance test 17 with a driver; D-230): the
+  driver is killed with a write sent and unanswered, two more taken and not
+  sent, and one left in its queue; or with a list cut after its first step.
+  Started again, it sends none of the taken requests and answers none, the
+  library answers the one left in the queue ABORTED, and only a new request
+  is executed. The simulator's write count shows each.
