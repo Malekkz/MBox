@@ -5941,6 +5941,27 @@ Tests:
 - `KeptConnection.AKeptSerialLineWaitsForQuietBeforeTheFirstSend` and `AKeptRtuOverTcpWaitsForQuietBeforeTheFirstSend` (unit): noise for 20 ms after the start; the first request comes at least the quiet time after the noise ends, and the device's value is read. Fails without the quiet-time wait.
 - The test of the wait for the tag database puts `current` back in a guard (`PutBack`, the `std::error_code` form), so that a failed assertion between the two renames leaves no database without it.
 
+## D-230: Tag database conformance test 17 with a driver (DI test 28)
+
+Date: 2026-12-05
+Phase / issue: 2, #104; DI 15 test 28; tag database 9.2, 9.3, conformance test 17
+Status: proposed (the lead's plan for the rest of #104).
+
+Context: #104 asks that a request taken by a driver killed before it answered is never executed twice. The tag database's own test 17 (`QueueProcesses.Conformance17ARequestIsNeverExecutedTwice`) uses a helper in place of a driver. DI test 28 asks for it with a driver.
+
+Decision:
+- **The test is a process test of `scada-drv-test`**, suite `KilledWithRequests`, against scada-tagd and the test simulator, with no change to the driver: none was needed.
+- **The kill points.** A request whose write was sent and executed, its answer held (`--hold-writes`). Two requests taken by the command thread and admitted behind it, not sent. A list whose first step was sent and its second not. In each case the killed driver's taken requests get no result, as TD test 17 has it: the requester's expiry ends its wait.
+- **A request left in the queue.** The driver is stopped with SIGSTOP, a request is posted, and the driver is killed. The library still counts the driver up for its heartbeat timeout, 3 s (TD 9.3's residual window). So the post is accepted, and no thread of the driver can take it. The next attach answers it ABORTED. A post made after the kill could be refused `PEER_DOWN` or accepted, depending on when the death is seen. The stop makes the case certain without a sleep.
+- **What is checked.** The restarted driver runs (its d1 RUNNING, not the value the killed one left), and the library answers the request left in the queue ABORTED. A new request is executed and answered OK, nothing else is answered, and the simulator counts exactly the writes of the first request and the new one (in the list case, the first step and the new list's two).
+- **Not in this suite: TD 17's EXPIRED clause** (an expired or over-long request is answered EXPIRED). It is the library's, at the take, and the library's own test 17 covers it (`Queues.AnExpiredOrOverLongRequestIsAnsweredExpired`, `tests/conformance.md`); a driver adds nothing to it.
+- **Against races under load** (the reviews of PR 283): after SIGSTOP the test waits, bounded, until every thread of the driver shows state T in `/proc/<pid>/task/*/stat` before it posts, so that the command thread cannot take the request meant to stay queued. The requester heartbeats from a thread of its own through the restart (`KeepBeating`), so that the library does not judge it down and drop the ABORTED answer. The writes are counted again after the restarted driver ends, so that a late duplicate is not missed.
+
+Tests:
+- `KilledWithRequests.ARequestTakenByAKilledDriverIsNeverExecutedTwice` and `AListCutByAKillIsNotResumedAfterTheRestart`. 10 of 10 runs passed in the dev build.
+- Mutants, each in libscada-tag and each failing both tests:
+  - the attach's drain of a `cmd` queue leaves the cursor where it was: the request left in the queue is executed, a third write;
+  - a `cmd` request taken without moving the cursor at the take. Both tests fail before the kill: the running driver is offered its requests again, and they are executed again.
 
 ## D-231: An index of the driver interface's conformance tests
 
