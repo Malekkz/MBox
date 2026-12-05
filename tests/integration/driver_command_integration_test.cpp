@@ -15,15 +15,23 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): SIGUSR1 is POSIX's, declared here
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1033,6 +1041,26 @@ TEST_F(Commands, ARequestPostedAfterTheStopIsNeverTakenAndWaitsForTheDrain) {
 // requests the driver has taken die with it, and are never executed
 // again; requests left in its queue are answered ABORTED at its next
 // attach and never executed.
+// Heartbeats `requester` every 100 ms from a thread of its own until it
+// goes out of scope. The test does not use the requester meanwhile.
+class KeepBeating {
+public:
+    explicit KeepBeating(Requester& requester)
+        : thread_([&requester](const std::stop_token& stop) {
+              constexpr std::chrono::milliseconds BEAT{100};
+              std::mutex mutex;
+              std::condition_variable_any wake;
+              std::unique_lock lock(mutex);
+              while (!stop.stop_requested()) {
+                  requester.heartbeat();
+                  (void)wake.wait_for(lock, stop, BEAT, [] { return false; });
+              }
+          }) {}
+
+private:
+    std::jthread thread_;
+};
+
 class KilledWithRequests : public Commands {
 protected:
     // The request ids of queue 0, in order of posting (TD 9.1).
@@ -1043,6 +1071,37 @@ protected:
         return FIRST_ID_OF_QUEUE_ZERO + posted;
     }
 
+    // True once every thread of process `pid` is stopped (state T in
+    // /proc/<pid>/task/*/stat), within WAIT_LIMIT.
+    static bool every_thread_stopped(int pid) {
+        const std::filesystem::path tasks =
+            std::filesystem::path("/proc") / std::to_string(pid) / "task";
+        const auto end = std::chrono::steady_clock::now() + WAIT_LIMIT;
+        while (std::chrono::steady_clock::now() < end) {
+            bool all = true;
+            std::error_code error;
+            for (const auto& task :
+                 std::filesystem::directory_iterator(tasks, error)) {
+                std::ifstream stat(task.path() / "stat");
+                const std::string line((std::istreambuf_iterator<char>(stat)),
+                                       std::istreambuf_iterator<char>());
+                // The state follows the command name, which ends with the
+                // last ')' and may hold spaces or parentheses.
+                const std::size_t close = line.rfind(')');
+                if (close == std::string::npos || close + 2 >= line.size() ||
+                    line[close + 2] != 'T') {
+                    all = false;
+                    break;
+                }
+            }
+            if (!error && all) {
+                return true;
+            }
+            std::this_thread::yield();
+        }
+        return false;
+    }
+
     // Stops the driver, posts `request` while the library still counts the
     // driver up (its heartbeat timeout, 3 s, has not passed: TD 9.3's
     // residual window), and kills it. The post is accepted into the
@@ -1051,6 +1110,12 @@ protected:
         Running& running, const scada_write_request& request) {
         if (!running.driver.send_signal(SIGSTOP)) {
             return ::testing::AssertionFailure() << "no SIGSTOP sent";
+        }
+        // A SIGSTOP stops the threads one by one: until each shows it, the
+        // command thread may still take the post (the C++ review of PR 283).
+        if (!every_thread_stopped(running.driver.pid())) {
+            return ::testing::AssertionFailure()
+                   << "the driver's threads did not all stop";
         }
         if (const int code = running.requester->post(0, request);
             code != SCADA_OK) {
@@ -1092,7 +1157,10 @@ protected:
                                               std::int32_t protocol_error) {
         const std::optional<scada_write_result> result = requester.result(0);
         if (!result.has_value()) {
-            return ::testing::AssertionFailure() << "no result";
+            return ::testing::AssertionFailure()
+                   << "no result for request " << request_id
+                   << " (expected status " << int{status} << ", protocol_error "
+                   << protocol_error << ")";
         }
         if (result->request_id != request_id || result->status != status ||
             result->protocol_error != protocol_error) {
@@ -1163,7 +1231,13 @@ protected:
     ::testing::AssertionResult after_the_restart(
         Running& running, std::uint64_t queued, std::uint64_t next,
         std::size_t first, std::size_t last, std::size_t writes) {
-        std::optional<ChildProcess> again = restarted();
+        // Under load the restart can outlast the requester's heartbeat
+        // timeout: judged down, its queued request would be dropped and
+        // the ABORTED answer lost (the systems review of PR 283).
+        std::optional<ChildProcess> again = [this, &running] {
+            const KeepBeating beating(*running.requester);
+            return restarted();
+        }();
         if (!again.has_value()) {
             return ::testing::AssertionFailure()
                    << "the driver did not run again";
@@ -1184,7 +1258,9 @@ protected:
             return ::testing::AssertionFailure() << stopped.message() << "\n"
                                                  << again->err();
         }
-        return ::testing::AssertionSuccess();
+        // Counted again once the driver has ended, so that a duplicate
+        // sent late is not missed.
+        return wrote(running.sim, writes);
     }
 };
 
