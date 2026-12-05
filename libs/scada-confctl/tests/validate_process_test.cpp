@@ -43,6 +43,7 @@
 #include <fstream>
 #include <functional>
 #include <ios>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1422,6 +1423,22 @@ private:
     std::size_t rechecked_left_ = 0;
 };
 
+// The systems review of PR 279: the store's root is synced as soon as
+// `rechecked.tmp/` is removed, before `active` is renamed, so that the disk
+// never holds a moved `active` beside the copy. The removal's own sync,
+// not a later one of the commit path.
+void expect_removal_synced_before_active(const std::vector<std::string>& calls,
+                                         const std::string& root) {
+    const auto removal = std::ranges::find(calls, "remove rechecked.tmp");
+    ASSERT_NE(removal, calls.end());
+    ASSERT_NE(std::next(removal), calls.end());
+    EXPECT_EQ(*std::next(removal), "sync " + root);
+    const auto moved = std::find_if(removal, calls.end(), [](const auto& call) {
+        return call.starts_with("rename ") && call.ends_with(" active");
+    });
+    EXPECT_NE(moved, calls.end());
+}
+
 // Some cuts come before `active` moves, some after; some leave the copy.
 void expect_both_sides(std::size_t moved, std::size_t steps,
                        std::size_t rechecked_left) {
@@ -1438,6 +1455,8 @@ TEST_F(RollbackPowerCut, ACutLeavesTheOldOrTheNewVersion) {
     context().ops = &count;
     ASSERT_EQ(rollback(std::nullopt), EXIT_OK) << said();
     const std::size_t steps = count.steps();
+    expect_removal_synced_before_active(count.calls(),
+                                        store().filename().string());
     // The copy of the tree, the version, `active`, the history: far more.
     constexpr std::size_t FEWEST_STEPS = 20;
     ASSERT_GT(steps, FEWEST_STEPS);

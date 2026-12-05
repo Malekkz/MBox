@@ -37,10 +37,10 @@ namespace scada::confctl {
     std::optional<std::size_t> limit);
 
 // The version that was active before `active`, from the history's changes
-// of `active` (D-225): a commit's `started` entry moves it from its parent
-// to the new version, undone by a result `not applied`; a result `failed`
-// with a version it went back to moves it back; a `switch_back` entry moves
-// it from the refused version to its target. The version reached by the
+// of `active` (D-225): a commit's `started` entry moves it from the parent
+// it records to the new version, undone by a result `not applied`; a result
+// `failed` with a version it went back to moves it back; a `switch_back` entry
+// moves it from the refused version to its target. The version reached by the
 // last of these changes that ended on `active` is left out; the one it
 // came from is returned. None if no change ends on `active` (the first
 // version, or one whose entries have rotated out).

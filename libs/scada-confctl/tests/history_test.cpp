@@ -257,6 +257,42 @@ TEST(ActiveBefore, AVersionReachedAtBootRollsBackToTheRefusedOne) {
     EXPECT_EQ(active_before(entries, 4), 1U);
 }
 
+// The C++ review of PR 279: once rotation has left the active version's
+// own `started` entry the oldest, the parent it records is the version
+// active before; a switch back at boot whose target's entries rotated out
+// still restores the refused version.
+TEST(ActiveBefore, TheOldestEntryLeftRecordsItsParent) {
+    std::vector<HistoryEntry> entries;
+    entries.emplace_back(started(3, 2, "c", 2));
+    entries.emplace_back(result(3, ApplyState::APPLIED, 2));
+    EXPECT_EQ(active_before(entries, 3), 2U);
+    entries.clear();
+    entries.emplace_back(result(3, ApplyState::INCOMPLETE, 2));
+    entries.emplace_back(SwitchBackEntry{.refused = 3,
+                                         .target = 1,
+                                         .time_ms = NOW_MS,
+                                         .boot_id = "b",
+                                         .reason = "too small"});
+    EXPECT_EQ(active_before(entries, 1), 3U);
+}
+
+// The entries of `version` in `entries`, in their order: its result, and
+// with `with_started` its `started` entry too.
+std::vector<HistoryEntry> entries_of(const std::vector<HistoryEntry>& entries,
+                                     confstore::VersionNumber version,
+                                     bool with_started) {
+    std::vector<HistoryEntry> kept;
+    for (const HistoryEntry& entry : entries) {
+        const auto* result = std::get_if<ResultEntry>(&entry);
+        const auto* begun = std::get_if<StartedEntry>(&entry);
+        if ((result != nullptr && result->version == version) ||
+            (with_started && begun != nullptr && begun->version == version)) {
+            kept.push_back(entry);
+        }
+    }
+    return kept;
+}
+
 // The `config_hash` of the versions of these tests.
 std::string hash_of(char digit) {
     std::string hash(confstore::DIGEST_TEXT_BYTES, digit);
@@ -345,31 +381,36 @@ protected:
     }
 
     // The history as rotation leaves it once only the result of `version`
-    // is left: `history.1` gone, `history` that one entry.
-    void keep_only_result_of(confstore::VersionNumber version) {
+    // is left: `history.1` gone, `history` that one entry. With
+    // `with_started`, its `started` entry is left too, before it.
+    void keep_only_result_of(confstore::VersionNumber version,
+                             bool with_started = false) {
         const Result<confstore::Store> store =
             confstore::Store::open(this->store());
         ASSERT_TRUE(store.ok());
         const Result<std::vector<HistoryEntry>> entries =
             confcommit::read_history_entries(store.value());
         ASSERT_TRUE(entries.ok());
-        std::optional<ResultEntry> kept;
-        for (const HistoryEntry& entry : entries.value()) {
-            if (const auto* found = std::get_if<ResultEntry>(&entry);
-                found != nullptr && found->version == version) {
-                kept = *found;
-            }
-        }
-        ASSERT_TRUE(kept.has_value());
+        const std::vector<HistoryEntry> kept =
+            entries_of(entries.value(), version, with_started);
+        ASSERT_FALSE(kept.empty());
+        ASSERT_TRUE(std::holds_alternative<ResultEntry>(kept.back()));
+        rewrite_history(store.value(), kept);
+    }
+
+    // Both history files replaced by `history` holding `kept`.
+    void rewrite_history(const confstore::Store& store,
+                         const std::vector<HistoryEntry>& kept) {
         fs::remove(this->store() / "history.1");
         fs::remove(this->store() / "history");
         const Result<confstore::StoreLock> lock = confstore::StoreLock::acquire(
-            store.value(), "test", std::chrono::milliseconds(0));
+            store, "test", std::chrono::milliseconds(0));
         ASSERT_TRUE(lock.ok());
-        ASSERT_TRUE(confcommit::append_history(store.value(), lock.value(),
-                                               kept.value_or(ResultEntry{}),
-                                               context().owner)
-                        .ok());
+        for (const HistoryEntry& entry : kept) {
+            ASSERT_TRUE(confcommit::append_history(store, lock.value(), entry,
+                                                   context().owner)
+                            .ok());
+        }
     }
 
     // The bytes of the history file `name`.
@@ -620,6 +661,28 @@ TEST_F(HistoryCommand, ARotatedOutChangeRestoresTheParent) {
     EXPECT_NE(err().find("scadactl: the history no longer shows how version "
                          "3 became active: restoring its parent, version 2\n"),
               std::string::npos)
+        << err();
+    EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
+}
+
+// The C++ review of PR 279: rotation has left the active version's own
+// `started` entry the oldest. The history still records its parent, which
+// the rollback restores without a note: version 2's tree, which alone holds
+// a link, so stage 1 refuses the copy and nothing is committed.
+TEST_F(HistoryCommand, TheOldestStartedEntryLeftNamesTheParent) {
+    commit_tree(hash_of('a'), "unit: { id: one }\n");
+    commit_tree(hash_of('b'), "unit: { id: two }\n");
+    commit_tree(hash_of('c'), "unit: { id: three }\n");
+    keep_only_result_of(3, /*with_started=*/true);
+    const fs::path tree = store() / "versions" / "2" / "tree";
+    fs::permissions(tree, fs::perms::owner_write, fs::perm_options::add);
+    fs::create_symlink("system.yaml", tree / "link.yaml");
+    EXPECT_EQ(run(ConfigCommand::ROLLBACK), EXIT_FAILED) << err();
+    EXPECT_NE(err().find("is refused by the rules of stage 1: nothing was "
+                         "committed"),
+              std::string::npos)
+        << err();
+    EXPECT_EQ(err().find("the history no longer shows"), std::string::npos)
         << err();
     EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
 }

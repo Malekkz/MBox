@@ -3005,8 +3005,9 @@ scada-drv-<protocol> --check      (and scada-io --check): the expanded file on d
   root, group `scada-check`, each set with `fchown` before a byte is
   written. Nothing in `versions/` changes mode or group. It is made,
   validated and removed under the store lock, removed as soon as its copy
-  is in `<n>.tmp` and before `active` moves, so that one left by a cut
-  means `active` has not moved (0.18); `--recover`, and every
+  is in `<n>.tmp` and before `active` moves, the store's root `fsync`ed
+  between the removal and the rename of `active`, so that one left by a
+  cut means `active` has not moved (0.18); `--recover`, and every
   command that runs recovery under the lock, removes one it finds, as it
   removes `staging.tmp/`, and a leftover copy is never used. `staging/` and
   `staging.tmp/` are never touched, so an operator's staged edits survive.

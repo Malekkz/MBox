@@ -16,7 +16,6 @@
 #include "scada/confctl/commands.h"
 #include "scada/confctl/commit.h"
 #include "scada/confctl/context.h"
-#include "scada/confctl/flows.h"
 #include "scada/confctl/interrupt.h"
 #include "scada/confctl/locks.h"
 #include "scada/confctl/prompt.h"
@@ -708,12 +707,29 @@ std::optional<int> ask_to_go_on(
 }
 
 // `rechecked.tmp/` removed if `source` was it (0.18): its copy is in
-// `<n>.tmp`, and `active` has not moved yet.
+// `<n>.tmp`, and `active` has not moved yet. The store's root is synced
+// before `active` is renamed: POSIX does not order the removal and the
+// rename on disk, and the power-cut row of 13.4 needs the removal first
+// (the systems review of PR 279).
 Status drop_rechecked(const Context& context, const confstore::Store& store,
                       const confstore::StoreLock& lock,
                       const CommitSource& source) {
-    return source.remove_rechecked ? remove_rechecked(context, store, lock)
-                                   : Status();
+    if (!source.remove_rechecked) {
+        return {};
+    }
+    bool removed = false;
+    if (const Status status = confcommit::remove_root_entry(
+            store, lock, std::string(confstore::RECHECKED_TMP), removed,
+            *context.ops);
+        !status.ok() || !removed) {
+        return status;
+    }
+    if (const int error = context.ops->sync(store.descriptor()); error != 0) {
+        return failed(error,
+                      "the store's directory cannot be synced after "
+                      "rechecked.tmp/ was removed");
+    }
+    return {};
 }
 
 // The confirmation: --confirm, or the question of Q3. With --confirm, a

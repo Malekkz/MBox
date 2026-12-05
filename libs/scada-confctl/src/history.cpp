@@ -261,7 +261,10 @@ std::optional<VersionNumber> active_before(
     std::optional<VersionNumber> current;
     for (const HistoryEntry& entry : entries) {
         if (const auto* begun = std::get_if<StartedEntry>(&entry)) {
-            moves.emplace_back(current, begun->version);
+            // The parent its commit recorded: the history's own record, even
+            // when the entries before it have rotated out (the C++ review of
+            // PR 279).
+            moves.emplace_back(begun->parent, begun->version);
             current = begun->version;
         } else if (const auto* result = std::get_if<ResultEntry>(&entry)) {
             if (result->result == confstore::ApplyState::NOT_APPLIED &&

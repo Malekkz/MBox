@@ -31,30 +31,8 @@ namespace scada::confctl::detail {
 
 namespace {
 
-// Whether a `started` entry, or a switch back, of the history made
-// `version` active: if so, the history still holds the change of `active`.
-bool history_shows_change_to(
-    const std::vector<confstore::HistoryEntry>& history,
-    confstore::VersionNumber version) {
-    for (const confstore::HistoryEntry& entry : history) {
-        if (const auto* begun = std::get_if<confstore::StartedEntry>(&entry);
-            begun != nullptr && begun->version == version) {
-            return true;
-        }
-        if (const auto* back = std::get_if<confstore::SwitchBackEntry>(&entry);
-            back != nullptr && back->target == version) {
-            return true;
-        }
-        if (const auto* result = std::get_if<confstore::ResultEntry>(&entry);
-            result != nullptr && result->switched_back_to == version) {
-            return true;
-        }
-    }
-    return false;
-}
-
 // The version to restore: the request's, or the one active before the
-// current one. Once rotation has dropped the history's change of `active`,
+// current one. If no change of `active` to it is left in the history,
 // the active version's parent as its commit recorded it (`meta.json`, the
 // same as its `started` entry's), and `note` says so (the C++ review of
 // PR 279). A message, and nothing, when there is neither.
@@ -70,8 +48,7 @@ std::optional<confstore::VersionNumber> restored_version(
         before.has_value()) {
         return before;
     }
-    if (active.meta.parent.has_value() &&
-        !history_shows_change_to(history, active.number)) {
+    if (active.meta.parent.has_value()) {
         note = "the history no longer shows how version " +
                std::to_string(active.number) +
                " became active: restoring its parent, version " +
