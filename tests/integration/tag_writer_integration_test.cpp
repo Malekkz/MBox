@@ -9,12 +9,15 @@
 #include "tagd_fixture.h"
 
 #include "scada/common/status.h"
+#include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/plan.h"
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
 #include "scada/test/temp_directory.h"
+#include "system_tags.h"
 #include "tag_writer.h"
 
 #include <gtest/gtest.h>
@@ -24,6 +27,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <csignal>
@@ -85,8 +89,23 @@ using Sub = std::unique_ptr<scada_sub, CloseSub>;
 struct Change {
     std::uint32_t handle = SCADA_INVALID_HANDLE;
     std::int64_t source_time_ns = 0;
-    bool operator==(const Change&) const = default;
 };
+
+bool operator==(const Change& lhs, const Change& rhs) {
+    return lhs.handle == rhs.handle && lhs.source_time_ns == rhs.source_time_ns;
+}
+
+// The changes of `all` whose tag is one of `tags`, in order.
+std::vector<Change> of_tags(const std::vector<Change>& all,
+                            std::initializer_list<std::uint32_t> tags) {
+    std::vector<Change> kept;
+    for (const Change& change : all) {
+        if (std::find(tags.begin(), tags.end(), change.handle) != tags.end()) {
+            kept.push_back(change);
+        }
+    }
+    return kept;
+}
 
 // The changes `sub` holds now; written by this thread, so none is still on
 // its way. A gap or an error ends the list with a change of handle 0.
@@ -334,15 +353,20 @@ TEST_F(TagWriterTest, AFullDeliveryMixingStringsKeepsEveryRepeat) {
     // Points by sample; 3 is d1.v.
     constexpr std::array<std::uint32_t, DELIVERY> POINTS{0, 1, 0, 2, 3, 0,
                                                          1, 1, 2, 0, 3, 2};
+    // Sample `index`: d1.v's value is the index, a string's text "s" and
+    // the index, its source time 100 + index.
+    std::array<std::string, DELIVERY> texts;
+    const auto sample = [&](std::size_t index) {
+        const auto number = static_cast<std::int64_t>(index);
+        if (POINTS.at(index) == 3) {
+            return good(scada::driver::int64_value(number));
+        }
+        texts.at(index) = "s" + std::to_string(index);
+        return text_sample(texts.at(index), 100 + number);
+    };
     tags.delivery_begins();
     for (std::size_t index = 0; index < POINTS.size(); ++index) {
-        tags.write_point(
-            0, POINTS.at(index),
-            POINTS.at(index) == 3
-                ? good(scada::driver::int64_value(
-                      static_cast<std::int64_t>(index)))
-                : text_sample("s" + std::to_string(index),
-                              static_cast<std::int64_t>(100 + index)));
+        tags.write_point(0, POINTS.at(index), sample(index));
     }
     tags.delivery_ends();
     tags.write_point(0, 2, text_sample("after", 999));  // replaces s11
@@ -350,18 +374,11 @@ TEST_F(TagWriterTest, AFullDeliveryMixingStringsKeepsEveryRepeat) {
     EXPECT_EQ(tags.refused(), 0U);
     // The number point's changes are written at once, the strings' at the
     // notify, in the order of their pending writes.
-    std::vector<Change> strings;
-    for (const Change& change : changes(sub.get())) {
-        if (change.handle != text_handle(0) &&
-            change.handle != text_handle(1) &&
-            change.handle != text_handle(2)) {
-            continue;
-        }
-        strings.push_back(change);
-    }
     const std::uint32_t first = text_handle(0);
     const std::uint32_t second = text_handle(1);
     const std::uint32_t third = text_handle(2);
+    const std::vector<Change> strings =
+        of_tags(changes(sub.get()), {first, second, third});
     // The three earlier writes were replaced in place by each point's
     // first sample (indexes 0, 1, 3), then the repeats follow in order.
     EXPECT_EQ(strings, (std::vector<Change>{{first, 100},
@@ -429,6 +446,53 @@ TEST_F(TagWriterTest, ARebindKeepsThePendingWritesInTheLargerRoom) {
     EXPECT_EQ(changes(sub.get()),
               (std::vector<Change>{
                   {first, 1}, {second, 2}, {second, 3}, {second, 4}}));
+    EXPECT_EQ(tags.refused(), 0U);
+}
+
+// A STRING point written in two steps in a row is two changes: the notify
+// of the first step forgets the point's pending write, so the second step
+// gets a write of its own (the committee on PR 295, C++ S1).
+TEST_F(TagWriterTest, AStringWrittenInTwoStepsIsTwoChanges) {
+    TagWriter tags = text_writer(1 + 1);
+    const Sub sub = subscribe();
+    tags.delivery_begins();
+    tags.write_point(0, 0, text_sample("one", 1));
+    tags.delivery_ends();
+    tags.notify();
+    tags.delivery_begins();
+    tags.write_point(0, 0, text_sample("two", 2));
+    tags.delivery_ends();
+    tags.notify();
+    tags.write_point(0, 0, text_sample("three", 3));  // outside a delivery
+    tags.notify();
+    const std::uint32_t tag = text_handle(0);
+    EXPECT_EQ(changes(sub.get()),
+              (std::vector<Change>{{tag, 1}, {tag, 2}, {tag, 3}}));
+    EXPECT_EQ(text(), "three");
+    EXPECT_EQ(tags.refused(), 0U);
+}
+
+// A reload to fewer points while a STRING write of a point past the new
+// ones is pending: the write is still written by its handle at the notify,
+// and the new, shorter index is not touched at the old position (the
+// committee on PR 295, C++ S2; the sanitizer runs see an access past it).
+TEST_F(TagWriterTest, AReloadToFewerPointsKeepsAPendingWrite) {
+    TagWriter tags = text_writer(3 + 1);
+    const Sub sub = subscribe();
+    tags.write_point(0, 2, text_sample("old", 1));  // d1.s3, slot 2
+    PointHandles handles{.handles = {text_handle(0)}, .first = {0}};
+    SystemTags system(ctx(), {});
+    PendingRoom room;
+    room.texts.reserve(1 + 1);
+    room.last.assign(handles.handles.size(), scada::driver::detail::NO_PENDING);
+    tags.rebind(handles, system, room);
+    tags.notify();
+    tags.write_point(0, 0, text_sample("new", 2));
+    tags.notify();
+    EXPECT_EQ(changes(sub.get()),
+              (std::vector<Change>{{text_handle(2), 1}, {text_handle(0), 2}}));
+    EXPECT_EQ(text(text_handle(2)), "old");
+    EXPECT_EQ(text(), "new");
     EXPECT_EQ(tags.refused(), 0U);
 }
 

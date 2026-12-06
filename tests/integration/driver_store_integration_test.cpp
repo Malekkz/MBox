@@ -1746,6 +1746,94 @@ TEST_F(LiveReload, ReorderedDevicesWriteTheirOwnTagsAfterTheSwap) {
     EXPECT_TRUE(stops_cleanly());
 }
 
+// D-237 at a reload (the committee on PR 295, SCADA S1): the hand-over
+// carries a pending room sized for the new configuration. Without it, the
+// worker kept the room of the old one, and its first STRING write after
+// the reload ended the process.
+
+// Point `s` of d1, a STRING of 2 bytes at holding register 2, which the
+// simulator holds as "AB"; `s2` at register 3, "CD".
+constexpr std::string_view TEXT_POINT =
+    "          - { name: s, address: { table: holding, register: 2, type: "
+    "string, length: 2 } }\n";
+constexpr std::string_view TEXT_POINT_2 =
+    "          - { name: s2, address: { table: holding, register: 3, type: "
+    "string, length: 2 } }\n";
+constexpr std::string_view TEXT_AB = "16706";  // 0x4142
+constexpr std::string_view TEXT_CD = "17220";  // 0x4344
+
+class ReloadedStrings : public LiveReload {
+protected:
+    // The driver runs `first`, then reloads live onto `second` (another
+    // poll timeout, so the plan is the same connection's).
+    ::testing::AssertionResult reloads(const std::string& first,
+                                       const std::string& second) {
+        start_tagd({{.name = "c1",
+                     .tags = {"d1.p"},
+                     .typed_tags = {{"d1.s", "string"}, {"d1.s2", "string"}}}});
+        add_version(1, ID_A, generation_hash(), first);
+        set_active(1);
+        if (!launch({}, {"--set", "1", "3", "2", std::string(TEXT_AB), "--set",
+                         "1", "3", "3", std::string(TEXT_CD)}) ||
+            !logs(driver(), R"(MESSAGE_ID="driver-running")")) {
+            return ::testing::AssertionFailure() << "not running";
+        }
+        add_version(2, ID_B, generation_hash(), second);
+        set_active(2);
+        return logs(driver(), R"(MESSAGE_ID="driver-reload-applied")");
+    }
+
+    // The STRING tag `name` is written after now, GOOD with `text`.
+    ::testing::AssertionResult written_after_now(const std::string& name,
+                                                 std::string_view text) {
+        const std::int64_t now =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                SteadyClock::now().time_since_epoch())
+                .count();
+        observe();
+        const std::uint32_t tag = handle(name);
+        if (!eventually(tag, [&](const scada_value& value) {
+                return value.update_mono_ns > now;
+            })) {
+            return ::testing::AssertionFailure()
+                   << name << " not written: " << driver().err();
+        }
+        std::uint8_t quality = SCADA_QUALITY_BAD;
+        const std::string found = read_text(tag, quality);
+        if (found != text || quality != SCADA_QUALITY_GOOD) {
+            return ::testing::AssertionFailure()
+                   << name << " reads \"" << found << "\" quality "
+                   << int{quality} << " flags " << read(tag).quality_flags;
+        }
+        return ::testing::AssertionSuccess();
+    }
+};
+
+TEST_F(ReloadedStrings, AReloadThatKeepsAStringPointGoesOnWritingIt) {
+    const std::string points = std::string(ONE_POINT) + std::string(TEXT_POINT);
+    ASSERT_TRUE(reloads(one_device(points),
+                        one_device(points, "        timeout: 2s\n")));
+    EXPECT_TRUE(written_after_now("d1.s", "AB"));
+    EXPECT_TRUE(written_after_now("d1.s", "AB"));  // and the step after
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// A live reload cannot add a STRING point (reload_plan refuses an added
+// point or a changed tag type), so the room grows only with the largest
+// delivery: one value per request, then all three points in one, a room
+// of 2 + 1 then 2 + 3.
+TEST_F(ReloadedStrings, AReloadThatGrowsTheLargestDeliveryWritesEveryString) {
+    const std::string points = std::string(ONE_POINT) +
+                               std::string(TEXT_POINT) +
+                               std::string(TEXT_POINT_2);
+    ASSERT_TRUE(
+        reloads(one_device(points, "        max_values_per_request: 1\n"),
+                one_device(points)));
+    EXPECT_TRUE(written_after_now("d1.s", "AB"));
+    EXPECT_TRUE(written_after_now("d1.s2", "CD"));
+    EXPECT_TRUE(stops_cleanly());
+}
+
 // Waits until `sim` took `accepts` connections.
 ::testing::AssertionResult took(ChildProcess& sim, std::size_t accepts) {
     if (sim.wait_for_output(

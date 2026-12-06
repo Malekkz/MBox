@@ -305,6 +305,16 @@ DecodeResult TestProtocol::decode(const CompiledDevice& device,
             binding.first + binding.count > request.first + request.count) {
             return DecodeResult{.kind = Kind::BROKEN};
         }
+        const std::size_t first =
+            ANSWER_HEADER_BYTES + (2 * (binding.first - request.first));
+        if (device.points[index].rules.raw_kind == RawKind::STRING) {
+            // The units' bytes in order, as the frame holds them: the
+            // sample views the frame, which outlives its processing.
+            (void)out.add(index, RawSample{.outcome = outcome,
+                                           .raw = raw_string(frame.subspan(
+                                               first, 2 * binding.count))});
+            continue;
+        }
         std::uint64_t value = 0;
         for (std::uint64_t unit = 0; unit < binding.count; ++unit) {
             const std::size_t offset =
