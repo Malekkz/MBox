@@ -328,22 +328,26 @@ protected:
             WAIT_LIMIT);
     }
 
-    // After SIGUSR2 ended the simulator's stop of reading: it dropped the
-    // reset connection unread, took a new one and was polled on it, and no
-    // write reached it.
-    static ::testing::AssertionResult dropped_unread(ChildProcess& sim) {
-        if (!sim.send_signal(SIGUSR2) || !says(sim, "peer reset") ||
-            has(sim.out(), "reading again")) {
+    // After SIGUSR2 ended the simulator's stop of reading: the driver's
+    // reset had arrived (`reading again, reset`), the simulator read on to
+    // the connection's end, took a new one and was polled on it, and the
+    // write was executed at most once: the frame its kernel took before the
+    // reset, never a copy sent again (D-235).
+    static ::testing::AssertionResult reset_and_never_sent_again(
+        ChildProcess& sim) {
+        if (!sim.send_signal(SIGUSR2) || !says(sim, "reading again, reset")) {
             return ::testing::AssertionFailure()
-                   << "the connection was read again: " << sim.out();
+                   << "no reset before the result: " << sim.out();
         }
-        if (!polled_after(sim, "peer reset")) {
+        // Linux hands over the data queued before the reset, then the end
+        // of the stream: `peer closed` or `peer reset`.
+        if (!polled_after(sim, "reading again, reset")) {
             return ::testing::AssertionFailure()
                    << "no new connection polled: " << sim.out();
         }
-        if (count_of(sim.out(), "write ") != 0) {
+        if (count_of(sim.out(), "write ") > 1) {
             return ::testing::AssertionFailure()
-                   << "the write arrived: " << sim.out();
+                   << "the write was sent again: " << sim.out();
         }
         return ::testing::AssertionSuccess();
     }
@@ -981,12 +985,17 @@ TEST_F(Commands, AWriteNotAnsweredTimesOutAndIsNeverSentAgain) {
     EXPECT_TRUE(stops_cleanly(running->driver)) << running->driver.err();
 }
 
-TEST_F(Commands, AWriteThatTimesOutIsNeverDeliveredLater) {
-    // DI conformance test 24 (7.3, D-235): the simulator stops reading with
-    // the write waiting in its socket, unread, and reads again only after
-    // the result. The result is TIMEOUT NO_RESPONSE; the driver reset the
-    // connection before it, so the simulator drops the write unread; the
-    // driver connects again and polls on; the write is never sent again.
+TEST_F(Commands, AWriteThatTimesOutIsResetBeforeItsResultAndNotSentAgain) {
+    // DI conformance test 24 (7.3, D-235), what loopback can show: the
+    // simulator stops reading with the write in its socket and reads again
+    // only after the result. The result is TIMEOUT NO_RESPONSE, outcome
+    // unknown; the driver reset the connection before it; the driver
+    // connects again and polls on; the write is executed at most once, the
+    // frame the simulator's kernel had acknowledged, and never sent again.
+    // A device that acknowledged a frame can still execute it late: hence
+    // the unknown outcome. That the reset discards a frame not yet
+    // acknowledged is not shown: loopback acknowledges a small frame at
+    // once (D-235).
     std::optional<Running> running =
         run({}, {}, RESULTS, "1000", {"--stop-reading-at-write", "1"});
     if (!running.has_value()) {
@@ -998,11 +1007,10 @@ TEST_F(Commands, AWriteThatTimesOutIsNeverDeliveredLater) {
                          SCADA_RESULT_TIMEOUT, NO_RESPONSE))
         << running->driver.err();
     ASSERT_TRUE(says(sim, "stopped reading")) << sim.out();
-    // Reset before the result (7.3): dropped, never read again.
-    EXPECT_TRUE(dropped_unread(sim));
+    EXPECT_TRUE(reset_and_never_sent_again(sim));
     EXPECT_TRUE(stops_cleanly(running->driver)) << running->driver.err();
     // Counted again once the driver has ended: no late copy.
-    EXPECT_EQ(count_of(sim.out(), "write "), 0U) << sim.out();
+    EXPECT_LE(count_of(sim.out(), "write "), 1U) << sim.out();
 }
 
 TEST_F(Commands, AConnectionLostWhileAWriteWaitsIsNoResponseAndNotSentAgain) {

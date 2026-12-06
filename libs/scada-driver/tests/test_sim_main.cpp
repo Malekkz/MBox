@@ -22,11 +22,11 @@
 // `--stop-reading-at-write` (TCP): once the next frame waiting on the
 // connection is a write to UNIT (its first bytes looked at, not taken), the
 // simulator stops reading that connection, with a `stopped reading` line,
-// until a SIGUSR2. Then, if the driver reset the connection meanwhile, it
-// is dropped unread (`peer reset`): a device's stack drops what it had not
-// read of a connection reset (DI conformance test 24, D-235). Linux would
-// still hand over the bytes queued before the reset, so the simulator asks
-// the socket's error first. Otherwise it reads on.
+// until a SIGUSR2, and then reads on as usual, with a `reading again`
+// line, or `reading again, reset` when the driver reset the connection
+// while it was stopped (the socket's TCP state, read without taking its
+// error). The write the kernel took before the reset is read and executed
+// then: a device acknowledged it (DI conformance test 24, D-235).
 // `--close-at-write` (TCP): the next write to UNIT is executed (its `write
 // N` line) and the connection closed without an answer, with a `closed`
 // line: a connection lost while a write waits (DI conformance test 25).
@@ -89,6 +89,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
@@ -556,28 +557,21 @@ bool write_waits(int client, const std::vector<std::byte>& pending,
            head[3] == scada::driver::test::WRITE_KIND;
 }
 
-// The C library defines these in kernel headers (asm/...) that the POSIX
-// headers above include; the names are POSIX's.
-// NOLINTBEGIN(misc-include-cleaner): reached through <sys/socket.h>
-constexpr int SOCKET_LEVEL = SOL_SOCKET;
-constexpr int PENDING_ERROR = SO_ERROR;
-// NOLINTEND(misc-include-cleaner)
-
-// True when the peer reset `client` (its pending error); the error is taken.
-bool was_reset(int client) {
-    int error = 0;
-    socklen_t length = sizeof(error);
-    return ::getsockopt(client, SOCKET_LEVEL, PENDING_ERROR, &error, &length) ==
-               0 &&
-           error == ECONNRESET;
+// True when `client`'s TCP state is closed: the peer reset it (a FIN alone
+// leaves it in CLOSE_WAIT). Nothing of the socket is taken: its data and
+// its error are read as usual after.
+bool reset_arrived(int client) {
+    tcp_info info{};
+    socklen_t length = sizeof(info);
+    return ::getsockopt(client, IPPROTO_TCP, TCP_INFO, &info, &length) == 0 &&
+           info.tcpi_state == TCP_CLOSE;
 }
 
 // What a signal did to the connection `served` watches.
 enum class AfterSignal : std::uint8_t { GO_ON = 1, RESET, READ_AGAIN };
 
 // Takes the signal waiting on `release`: releases a held answer, or ends a
-// stop of reading (`served` watched again), unless the peer reset the
-// connection meanwhile.
+// stop of reading (`served` watched again).
 AfterSignal on_signal(int client, int release, pollfd& served,
                       Options& options) {
     const Signal signal = take_signal(release);
@@ -587,11 +581,8 @@ AfterSignal on_signal(int client, int release, pollfd& served,
     if (signal != Signal::READ_AGAIN || served.fd >= 0) {
         return AfterSignal::GO_ON;
     }
-    if (was_reset(client)) {
-        return AfterSignal::RESET;  // dropped unread
-    }
+    say(reset_arrived(client) ? "reading again, reset" : "reading again");
     served.fd = client;
-    say("reading again");
     return AfterSignal::READ_AGAIN;
 }
 
