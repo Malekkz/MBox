@@ -513,20 +513,33 @@ TEST(EngineAllocation, TheWritePathAllocatesNothingOnAnyOfItsEnds) {
     expect_every_path(bench.host);
 }
 
+// Where the count's own check puts each address it allocates: an
+// allocation whose result is never used may be dropped by the optimiser (a
+// new-expression may be elided, and a `malloc` freed unused removed), which
+// the release build did (3 of 4 counted on ARM64).
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): the volatile sink the optimiser must write to
+void* volatile escaped = nullptr;
+
 TEST(EngineAllocation, TheCountSeesTheCLibrarysAllocator) {
     // The count's own check: a `malloc`, a `calloc` and a `realloc` on the
-    // worker thread are three allocations, and `operator new` one.
+    // worker thread are three allocations, and `operator new`, called as a
+    // function (which is never elided), one.
     const std::uint64_t counted = allocations_on_a_worker([] {
         // NOLINTBEGIN(cppcoreguidelines-no-malloc,hicpp-no-malloc,cppcoreguidelines-owning-memory): what the count must see
-        void* memory = std::malloc(8);                 // NOLINT(scada-banned)
-        void* zeroed = std::calloc(2, 8);              // NOLINT(scada-banned)
-        void* grown = std::realloc(memory, 64);        // NOLINT(scada-banned)
+        void* memory = std::malloc(8);  // NOLINT(scada-banned)
+        escaped = memory;
+        void* zeroed = std::calloc(2, 8);  // NOLINT(scada-banned)
+        escaped = zeroed;
+        void* grown = std::realloc(memory, 64);  // NOLINT(scada-banned)
+        escaped = grown;
         std::free(zeroed);                             // NOLINT(scada-banned)
         std::free(grown != nullptr ? grown : memory);  // NOLINT(scada-banned)
+        void* boxed = ::operator new(sizeof(int));
+        escaped = boxed;
+        ::operator delete(boxed);
         // NOLINTEND(cppcoreguidelines-no-malloc,hicpp-no-malloc,cppcoreguidelines-owning-memory)
-        const auto boxed = std::make_unique<int>(1);
-        (void)boxed;
     });
+    escaped = nullptr;
     EXPECT_EQ(counted, 4U);
 }
 
