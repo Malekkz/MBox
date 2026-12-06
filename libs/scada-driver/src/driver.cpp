@@ -2944,6 +2944,8 @@ Status Driver::Impl::build_handover(std::size_t channel) {
     if (!resolved.ok()) {
         return resolved;
     }
+    handover->room =
+        detail::pending_room(after, handover->handles.handles.size());
     SystemTagHandles system;
     resolved = resolve_system(after, worker->owner(), system);
     if (!resolved.ok()) {

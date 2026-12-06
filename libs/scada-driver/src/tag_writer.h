@@ -79,23 +79,75 @@ public:
     int (*write)(scada_ctx*, std::uint32_t,
                  const scada_value*) = &scada_tag_write) noexcept;
 
+// No pending write: an entry of PendingRoom::last.
+constexpr std::uint32_t NO_PENDING = UINT32_MAX;
+
+// A STRING write that waits for TagWriter::notify, since
+// `scada_tag_write_string` is not real-time. 280 bytes: one is reserved
+// for each sample of a channel's largest delivery (pending_capacity), so
+// its fields are packed.
+struct PendingText {
+    std::int64_t source_time_ns = 0;
+    std::uint32_t handle = SCADA_INVALID_HANDLE;
+    // The point's index in the writer's handles, NO_PENDING once a rebind
+    // has given the handles new positions.
+    std::uint32_t slot = NO_PENDING;
+    // The delivery that wrote it (TagWriter::delivery_begins), 0 for a
+    // write outside one. Wraps after 2^32 deliveries, long after the
+    // write is gone: `notify` empties the pending writes at every step.
+    std::uint32_t delivery = 0;
+    std::uint16_t flags = 0;
+    std::uint8_t quality = 0;
+    std::uint8_t length = 0;  // at most SCADA_STRING_MAX
+    std::array<char, SCADA_STRING_MAX> text{};
+};
+
+// The pending STRING writes a tag writer of `channel` can hold in one step:
+// one per STRING point, and, with any, one more per sample of the
+// channel's largest delivery (delivery_capacity), for the repeats of a
+// point within it (#293, D-237).
+[[nodiscard]] std::size_t pending_capacity(
+    const CompiledChannel& channel) noexcept;
+
+// The room of a tag writer's pending STRING writes: `texts` empty with the
+// capacity of pending_capacity, and `last`, for each point handle, its
+// last pending write in `texts` or NO_PENDING, so that a write finds it
+// at once (D-237).
+struct PendingRoom {
+    std::vector<PendingText> texts;
+    std::vector<std::uint32_t> last;
+};
+
+// The room for `channel`, whose writer has `handles` point handles; none
+// for a channel without a STRING point. Allocates: a std::bad_alloc goes
+// to the caller.
+[[nodiscard]] PendingRoom pending_room(const CompiledChannel& channel,
+                                       std::size_t handles);
+
 class TagWriter final : public TagSink {
 public:
     // `ctx` is borrowed and outlives the writer; it must only ever be used
-    // for these tags from the thread that calls the writer. `strings` is the
-    // number of STRING points of the channel: room for one pending write of
-    // each is allocated here. `system` holds the channel's system tags.
-    TagWriter(scada_ctx* ctx, PointHandles handles, std::size_t strings,
+    // for these tags from the thread that calls the writer. Room for
+    // `texts` pending STRING writes, pending_capacity of the channel, is
+    // allocated here. `system` holds the channel's system tags.
+    TagWriter(scada_ctx* ctx, PointHandles handles, std::size_t texts,
               SystemTagHandles system);
 
     // Writes the point's own tag, then one BOOL tag per bit of the sample
     // (CS 5.4) with the quality, flags and time of the point's value, a
-    // point with `tag: false` too. A STRING value is copied into its pending
-    // write, since `scada_tag_write_string` is not real-time; `notify` writes
-    // it. A point without a tag is skipped; a write the library refuses is
-    // counted, never retried.
+    // point with `tag: false` too. A STRING value is copied into a pending
+    // write, which `notify` writes: within one delivery, each sample of a
+    // point gets its own, in order, so that a consumer sees every change
+    // (#293); any other write replaces the tag's last pending one. A point
+    // without a tag is skipped; a write the library refuses is counted,
+    // never retried. Room for more pending writes than pending_capacity
+    // allows is a broken invariant: the process ends (scada::panic).
     SCADA_RT void write_point(std::uint32_t device, std::uint32_t point,
                               const ProcessedSample& sample) noexcept override;
+
+    // The samples of one delivery follow (D-237).
+    SCADA_RT void delivery_begins() noexcept override;
+    SCADA_RT void delivery_ends() noexcept override { in_delivery_ = false; }
 
     // `sys.dev.<device>.state` is written by `publish_system` after the
     // step that changed it (D-146).
@@ -142,8 +194,13 @@ public:
     // At a reload (D-218): the handles of the new configuration's points
     // and its system tags, by the new positions, swapped in; the old ones
     // are left in `handles` and `system` for the main thread to free.
-    // Allocates and frees nothing. The worker's thread.
-    SCADA_RT void rebind(PointHandles& handles, SystemTags& system) noexcept;
+    // `room` is pending_room of the new configuration: its `last` is
+    // swapped in, and its `texts` too when it holds more than the
+    // writer's, the writes pending now moved into it (D-237); what is
+    // left in `room` goes back to be freed. Allocates and frees nothing.
+    // The worker's thread.
+    SCADA_RT void rebind(PointHandles& handles, SystemTags& system,
+                         PendingRoom& room) noexcept;
 
     // Reads the panel input of `device`'s output `output` now. Not found
     // (no handle, or an index out of range) when it has none: check 6 then
@@ -168,20 +225,17 @@ private:
     SCADA_RT void write_value(std::uint32_t target,
                               const scada_value& value) noexcept;
 
-    // A STRING write that waits for `notify`.
-    struct PendingText {
-        std::uint32_t handle = SCADA_INVALID_HANDLE;
-        std::uint8_t quality = 0;
-        std::uint16_t flags = 0;
-        std::int64_t source_time_ns = 0;
-        std::size_t length = 0;
-        std::array<char, SCADA_STRING_MAX> text{};
-    };
+    // The pending write the STRING sample of the point at `slot` goes to
+    // (write_point).
+    SCADA_RT [[nodiscard]] PendingText& pending_of(std::size_t slot) noexcept;
 
     scada_ctx* ctx_;
     PointHandles handles_;
-    std::vector<PendingText> pending_;  // capacity: the STRING points
+    std::vector<PendingText> pending_;  // capacity: pending_capacity
+    std::vector<std::uint32_t> last_;   // PendingRoom::last
     SystemTags system_;
+    std::uint32_t delivery_ = 0;  // the last delivery's number
+    bool in_delivery_ = false;
     bool written_ = false;
     std::uint64_t refused_ = 0;
 };

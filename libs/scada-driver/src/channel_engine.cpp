@@ -228,7 +228,6 @@ ChannelEngine::ChannelEngine(const CompiledChannel& channel,
     }
     const std::int64_t now = clock.monotonic_ns();
     std::size_t frame = 0;
-    std::size_t request_points = 0;
     std::size_t device_points = 0;
     std::size_t companions = 0;
     for (std::size_t index = 0; index < channel.devices.size(); ++index) {
@@ -248,9 +247,6 @@ ChannelEngine::ChannelEngine(const CompiledChannel& channel,
             point_run.polled = compiled.poll_group.has_value();
             companions = std::max(companions, compiled.rules.companions.size());
         }
-        for (const Request& request : device.plan.requests) {
-            request_points = std::max(request_points, request.points.size());
-        }
         device_points = std::max(device_points, device.points.size());
         run.chain.reserve(device.points.size());
         run.rests.resize(device.plan.requests.size());
@@ -265,7 +261,9 @@ ChannelEngine::ChannelEngine(const CompiledChannel& channel,
     }
     tx_.resize(frame);
     rx_.resize(frame);
-    sink_storage_.resize(std::max(request_points, device_points));
+    // One figure for the sink and the tag writer's pending STRING writes
+    // (D-237).
+    sink_storage_.resize(delivery_capacity(channel));
     batch_.reserve(device_points);
     companions_.reserve(companions);
     // The order path builds nothing: its Requests, its queue and the list
@@ -283,6 +281,18 @@ void ChannelEngine::seed_point(std::uint32_t device, std::uint32_t point,
         seed_point_state(devices_[device].points[point].state, stored,
                          substituted);
     }
+}
+
+std::size_t delivery_capacity(const CompiledChannel& channel) noexcept {
+    std::size_t request_points = 0;
+    std::size_t device_points = 0;
+    for (const CompiledDevice& device : channel.devices) {
+        for (const Request& request : device.plan.requests) {
+            request_points = std::max(request_points, request.points.size());
+        }
+        device_points = std::max(device_points, device.points.size());
+    }
+    return std::max(request_points, device_points);
 }
 
 std::int64_t ChannelEngine::step() noexcept {
@@ -1384,6 +1394,7 @@ void ChannelEngine::process(std::uint32_t device,
         restarted(device);
         return;
     }
+    tags_->delivery_begins();
     for (std::size_t index = 0; index < batch_.size(); ++index) {
         const DeliveredSample& sample = batch_[index];
         gather_companions(device, index);
@@ -1398,6 +1409,7 @@ void ChannelEngine::process(std::uint32_t device,
         }
         tags_->write_point(device, sample.point, processed_);
     }
+    tags_->delivery_ends();
     run.comm_failed = false;
 }
 

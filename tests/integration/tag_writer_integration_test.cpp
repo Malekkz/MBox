@@ -3,7 +3,8 @@
 // contract 9.1; decision D-142; delta 5 of the review of PR 150): a STRING
 // write waits for the notify, a point without a tag is skipped, a refused
 // write is counted, and 9.1 by owner slot keeps every value as stored, with
-// SUBSTITUTED on a kept substitute (D-145).
+// SUBSTITUTED on a kept substitute (D-145). Within one delivery, every
+// sample of a STRING point reaches the change ring, in order (#293, D-237).
 
 #include "tagd_fixture.h"
 
@@ -20,14 +21,18 @@
 
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <array>
 #include <bit>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -42,8 +47,10 @@ namespace {
 using scada::driver::ProcessedSample;
 using scada::driver::TagValue;
 using scada::driver::TagWrite;
+using scada::driver::detail::PendingRoom;
 using scada::driver::detail::PointHandles;
 using scada::driver::detail::PointSeeds;
+using scada::driver::detail::SystemTags;
 using scada::driver::detail::TagWriter;
 using scada::driver::detail::write_owner_not_initialised;
 using scada::test::tagd::RunningTagd;
@@ -55,6 +62,48 @@ ProcessedSample good(TagValue value) {
     sample.write_tag = true;
     sample.tag = TagWrite{.value = value, .quality = tag::Quality::GOOD};
     return sample;
+}
+
+// A GOOD STRING sample with source time `time_ns`.
+ProcessedSample text_sample(std::string_view text, std::int64_t time_ns) {
+    ProcessedSample sample;
+    sample.write_tag = true;
+    sample.tag = TagWrite{.value = TagValue{.type = tag::TagType::STRING,
+                                            .text = std::string(text)},
+                          .quality = tag::Quality::GOOD,
+                          .source_time_ns = time_ns};
+    return sample;
+}
+
+struct CloseSub {
+    void operator()(scada_sub* sub) const noexcept { scada_sub_close(sub); }
+};
+using Sub = std::unique_ptr<scada_sub, CloseSub>;
+
+// One change of the ring: its tag and source time.
+struct Change {
+    std::uint32_t handle = SCADA_INVALID_HANDLE;
+    std::int64_t source_time_ns = 0;
+    bool operator==(const Change&) const = default;
+};
+
+// The changes `sub` holds now; written by this thread, so none is still on
+// its way. A gap or an error ends the list with a change of handle 0.
+std::vector<Change> changes(scada_sub* sub) {
+    std::vector<Change> out;
+    scada_change change{};
+    for (;;) {
+        const int code = scada_sub_next(sub, &change, 0);
+        if (code == SCADA_E_TIMEOUT) {
+            return out;
+        }
+        if (code != SCADA_OK) {
+            out.push_back(Change{.handle = 0, .source_time_ns = code});
+            return out;
+        }
+        out.push_back(Change{.handle = change.handle,
+                             .source_time_ns = change.source_time_ns});
+    }
 }
 
 class TagWriterTest : public ::testing::Test {
@@ -84,6 +133,8 @@ protected:
              << R"("change_ring_capacity": 1024}], "queues": [], "tags": [)"
              << R"({"name": "d1.v", "owner": "drv-test", "type": "int64"}, )"
              << R"({"name": "d1.s", "owner": "drv-test", "type": "string"}, )"
+             << R"({"name": "d1.s2", "owner": "drv-test", "type": "string"}, )"
+             << R"({"name": "d1.s3", "owner": "drv-test", "type": "string"}, )"
              << R"({"name": "o.v", "owner": "other", "type": "int64"}]})"
              << "\n";
         file.close();
@@ -99,6 +150,7 @@ protected:
         ASSERT_EQ(scada_tag_attach_opts("drv-test", &options, &ctx_), SCADA_OK);
         for (auto [name, out] :
              {std::pair{"d1.v", &number_}, std::pair{"d1.s", &text_},
+              std::pair{"d1.s2", &text2_}, std::pair{"d1.s3", &text3_},
               std::pair{"o.v", &theirs_}}) {
             ASSERT_EQ(scada_tag_resolve(ctx_, name, out), SCADA_OK) << name;
         }
@@ -128,15 +180,33 @@ protected:
                          strings, {});
     }
 
-    [[nodiscard]] std::string text() const {
+    // The writer of device 0's points d1.s, d1.s2, d1.s3 and d1.v, with
+    // room for `texts` STRING writes a step.
+    TagWriter text_writer(std::size_t texts) {
+        return TagWriter(
+            ctx_,
+            PointHandles{.handles = {text_, text2_, text3_, number_},
+                         .first = {0}},
+            texts, {});
+    }
+
+    // A subscription to the changes of this process's tags from now on.
+    [[nodiscard]] Sub subscribe() const {
+        scada_sub* sub = nullptr;
+        EXPECT_EQ(scada_sub_open(ctx_, "drv-test", &sub), SCADA_OK);
+        return Sub(sub);
+    }
+
+    [[nodiscard]] std::string text(std::uint32_t tag) const {
         std::array<char, SCADA_STRING_MAX> buffer{};
         std::size_t length = 0;
-        if (scada_tag_read_string(ctx_, text_, buffer.data(), buffer.size(),
+        if (scada_tag_read_string(ctx_, tag, buffer.data(), buffer.size(),
                                   &length, nullptr) != SCADA_OK) {
             return "<unreadable>";
         }
         return {buffer.data(), length};
     }
+    [[nodiscard]] std::string text() const { return text(text_); }
 
     [[nodiscard]] scada_value value(std::uint32_t tag) const {
         scada_value out{};
@@ -145,6 +215,10 @@ protected:
     }
 
     [[nodiscard]] scada_value number() const { return value(number_); }
+    [[nodiscard]] scada_ctx* ctx() const { return ctx_; }
+    [[nodiscard]] std::uint32_t text_handle(std::size_t which) const {
+        return std::array{text_, text2_, text3_}.at(which);
+    }
     [[nodiscard]] scada_value text_value() const { return value(text_); }
     [[nodiscard]] Status not_initialise_ours() const {
         return write_owner_not_initialised(ctx_, owner_);
@@ -159,6 +233,8 @@ private:
     scada_ctx* ctx_ = nullptr;
     std::uint32_t number_ = SCADA_INVALID_HANDLE;
     std::uint32_t text_ = SCADA_INVALID_HANDLE;
+    std::uint32_t text2_ = SCADA_INVALID_HANDLE;
+    std::uint32_t text3_ = SCADA_INVALID_HANDLE;
     std::uint32_t theirs_ = SCADA_INVALID_HANDLE;
     std::uint16_t owner_ = 0;
     std::uint16_t other_ = 0;
@@ -187,16 +263,196 @@ TEST_F(TagWriterTest, AWriteTheLibraryRefusesIsCounted) {
     EXPECT_EQ(tags.refused(), 1U);
 }
 
-TEST_F(TagWriterTest, AStringPastTheReservedRoomIsRefused) {
-    // The room is reserved at construction, so that a write never
-    // allocates: a STRING write past it is refused and counted, and the
-    // tag keeps what it had.
-    TagWriter tags = writer(0);
-    tags.write_point(
-        0, 2, good(TagValue{.type = tag::TagType::STRING, .text = "lost"}));
+// D-237: the room is the STRING points plus the largest delivery, the
+// larger of a request's points and a device's points (the engine's sink);
+// none without a STRING point.
+TEST_F(TagWriterTest, ThePendingRoomIsTheStringsAndTheLargestDelivery) {
+    using scada::driver::CompiledChannel;
+    using scada::driver::CompiledDevice;
+    using scada::driver::CompiledPoint;
+    using scada::driver::Request;
+    // A device of points of these types.
+    const auto device = [](std::initializer_list<tag::TagType> types) {
+        CompiledDevice made;
+        for (const tag::TagType type : types) {
+            CompiledPoint& point = made.points.emplace_back();
+            point.rules.tag_type = type;
+        }
+        return made;
+    };
+    constexpr tag::TagType NUMBER = tag::TagType::INT64;
+    constexpr tag::TagType TEXT = tag::TagType::STRING;
+    CompiledChannel channel;
+    channel.devices.push_back(device({NUMBER, NUMBER, NUMBER, NUMBER, NUMBER}));
+    channel.devices[0].plan.requests.push_back(Request{.points = {0, 1}});
+    channel.devices.push_back(device({TEXT, NUMBER, TEXT}));
+    EXPECT_EQ(scada::driver::delivery_capacity(channel), 5U);
+    EXPECT_EQ(scada::driver::detail::pending_capacity(channel), 2U + 5U);
+    // A request larger than its device (a protocol's own answer).
+    channel.devices[1].plan.requests.push_back(
+        Request{.points = {0, 1, 2, 0, 1, 2, 0}});
+    EXPECT_EQ(scada::driver::detail::pending_capacity(channel), 2U + 7U);
+    channel.devices[1] = device({NUMBER});
+    EXPECT_EQ(scada::driver::detail::pending_capacity(channel), 0U);
+}
+
+// #293: three samples of one STRING point in one delivery are three
+// changes of its tag, in the order of the samples; the tag ends with the
+// last.
+TEST_F(TagWriterTest, EverySampleOfAStringInOneDeliveryIsAChange) {
+    TagWriter tags = text_writer(1 + 3);  // pending_capacity: 1 + delivery 3
+    const Sub sub = subscribe();
+    tags.delivery_begins();
+    tags.write_point(0, 0, text_sample("first", 101));
+    tags.write_point(0, 0, text_sample("second", 102));
+    tags.write_point(0, 0, text_sample("third", 103));
+    tags.delivery_ends();
+    EXPECT_TRUE(changes(sub.get()).empty());  // not before the notify
     tags.notify();
-    EXPECT_EQ(tags.refused(), 1U);
-    EXPECT_NE(text(), "lost");
+    const std::uint32_t tag = text_handle(0);
+    EXPECT_EQ(changes(sub.get()),
+              (std::vector<Change>{{tag, 101}, {tag, 102}, {tag, 103}}));
+    EXPECT_EQ(text(), "third");
+    EXPECT_EQ(tags.refused(), 0U);
+}
+
+// D-237 at the sink's full capacity: every STRING point already has a
+// pending write from outside the delivery, then a delivery as large as the
+// sink mixes the three points, with repeats, and a number point. The
+// first sample of a point replaces its earlier write; each repeat gets its
+// own; a write after the delivery replaces the point's last. The room of
+// pending_capacity holds it, and nothing is refused.
+TEST_F(TagWriterTest, AFullDeliveryMixingStringsKeepsEveryRepeat) {
+    constexpr std::size_t STRINGS = 3;
+    constexpr std::size_t DELIVERY = 12;  // the sink's capacity
+    TagWriter tags = text_writer(STRINGS + DELIVERY);
+    const Sub sub = subscribe();
+    for (std::uint32_t point = 0; point < STRINGS; ++point) {
+        tags.write_point(0, point, text_sample("before", 1));  // replaced
+    }
+    // Points by sample; 3 is d1.v.
+    constexpr std::array<std::uint32_t, DELIVERY> POINTS{0, 1, 0, 2, 3, 0,
+                                                         1, 1, 2, 0, 3, 2};
+    tags.delivery_begins();
+    for (std::size_t index = 0; index < POINTS.size(); ++index) {
+        tags.write_point(
+            0, POINTS.at(index),
+            POINTS.at(index) == 3
+                ? good(scada::driver::int64_value(
+                      static_cast<std::int64_t>(index)))
+                : text_sample("s" + std::to_string(index),
+                              static_cast<std::int64_t>(100 + index)));
+    }
+    tags.delivery_ends();
+    tags.write_point(0, 2, text_sample("after", 999));  // replaces s11
+    tags.notify();
+    EXPECT_EQ(tags.refused(), 0U);
+    // The number point's changes are written at once, the strings' at the
+    // notify, in the order of their pending writes.
+    std::vector<Change> strings;
+    for (const Change& change : changes(sub.get())) {
+        if (change.handle != text_handle(0) &&
+            change.handle != text_handle(1) &&
+            change.handle != text_handle(2)) {
+            continue;
+        }
+        strings.push_back(change);
+    }
+    const std::uint32_t first = text_handle(0);
+    const std::uint32_t second = text_handle(1);
+    const std::uint32_t third = text_handle(2);
+    // The three earlier writes were replaced in place by each point's
+    // first sample (indexes 0, 1, 3), then the repeats follow in order.
+    EXPECT_EQ(strings, (std::vector<Change>{{first, 100},
+                                            {second, 101},
+                                            {third, 103},
+                                            {first, 102},
+                                            {first, 105},
+                                            {second, 106},
+                                            {second, 107},
+                                            {third, 108},
+                                            {first, 109},
+                                            {third, 999}}));
+    EXPECT_EQ(text(first), "s9");
+    EXPECT_EQ(text(second), "s7");
+    EXPECT_EQ(text(third), "after");
+}
+
+// A write outside a delivery, and one in another delivery of the same
+// step, replace the tag's last pending write.
+TEST_F(TagWriterTest, AWriteOutsideTheDeliveryReplacesTheLast) {
+    TagWriter tags = text_writer(1 + 2);
+    const Sub sub = subscribe();
+    tags.delivery_begins();
+    tags.write_point(0, 0, text_sample("one", 1));
+    tags.write_point(0, 0, text_sample("two", 2));
+    tags.delivery_ends();
+    tags.delivery_begins();
+    tags.write_point(0, 0, text_sample("three", 3));  // replaces "two"
+    tags.delivery_ends();
+    tags.write_point(0, 0, text_sample("four", 4));  // replaces "three"
+    tags.notify();
+    const std::uint32_t tag = text_handle(0);
+    EXPECT_EQ(changes(sub.get()), (std::vector<Change>{{tag, 1}, {tag, 4}}));
+    EXPECT_EQ(text(), "four");
+}
+
+// At a reload, a larger room is swapped in with the writes still pending
+// (D-237); a smaller one is left to the main thread.
+TEST_F(TagWriterTest, ARebindKeepsThePendingWritesInTheLargerRoom) {
+    TagWriter tags = text_writer(1);
+    const Sub sub = subscribe();
+    tags.write_point(0, 0, text_sample("kept", 1));
+    PointHandles handles{.handles = {text_handle(0), text_handle(1)},
+                         .first = {0}};
+    SystemTags system(ctx(), {});
+    PendingRoom room;
+    room.texts.reserve(4);
+    room.last.assign(handles.handles.size(), scada::driver::detail::NO_PENDING);
+    tags.rebind(handles, system, room);
+    EXPECT_EQ(room.texts.capacity(), 1U);  // the old room, back to the caller
+    tags.delivery_begins();
+    tags.write_point(0, 1, text_sample("x", 2));
+    tags.write_point(0, 1, text_sample("y", 3));
+    tags.write_point(0, 1, text_sample("z", 4));
+    tags.delivery_ends();
+    PendingRoom smaller;
+    smaller.texts.reserve(2);
+    smaller.last.assign(handles.handles.size(),
+                        scada::driver::detail::NO_PENDING);
+    tags.rebind(handles, system, smaller);
+    EXPECT_EQ(smaller.texts.capacity(), 2U);  // not taken
+    tags.notify();
+    const std::uint32_t first = text_handle(0);
+    const std::uint32_t second = text_handle(1);
+    EXPECT_EQ(changes(sub.get()),
+              (std::vector<Change>{
+                  {first, 1}, {second, 2}, {second, 3}, {second, 4}}));
+    EXPECT_EQ(tags.refused(), 0U);
+}
+
+// More pending writes than the room pending_capacity gives is a broken
+// invariant, not outside input: the process ends (scada::panic). A plain
+// fork, since the checks ban the `goto` of a gtest death test.
+TEST_F(TagWriterTest, AStringPastTheReservedRoomEndsTheProcess) {
+    // `texts` of room, then `writes` samples of d1.s in one delivery.
+    const auto ends = [this](std::size_t texts, int writes) {
+        const pid_t child = ::fork();
+        if (child == 0) {
+            TagWriter tags = text_writer(texts);
+            tags.delivery_begins();
+            for (int write = 0; write < writes; ++write) {
+                tags.write_point(0, 0, text_sample("text", write));
+            }
+            ::_exit(0);
+        }
+        int status = 0;
+        return child > 0 && ::waitpid(child, &status, 0) == child &&
+               !WIFEXITED(status) && WTERMSIG(status) == SIGABRT;
+    };
+    EXPECT_FALSE(ends(2, 2));  // within the room
+    EXPECT_TRUE(ends(1, 2));   // a repeat past it
+    EXPECT_TRUE(ends(0, 1));   // a writer made without a STRING point
 }
 
 TEST_F(TagWriterTest, NineOneByOwnerSlotKeepsEveryValueAsStored) {

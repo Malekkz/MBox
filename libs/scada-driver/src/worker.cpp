@@ -225,7 +225,7 @@ void Worker::adopt(std::unique_ptr<ChannelEngine>& engine) noexcept {
                               std::memory_order_release);
     }
     std::swap(caps_, offered->caps);
-    writer.rebind(offered->handles, system);
+    writer.rebind(offered->handles, system, offered->room);
     if (offered->events.has_value()) {
         std::swap(events_, offered->events);
     }
@@ -284,7 +284,7 @@ bool Worker::adopt_idle() noexcept {
                               std::memory_order_release);
     }
     std::swap(caps_, offered->caps);
-    writer.rebind(offered->handles, system);
+    writer.rebind(offered->handles, system, offered->room);
     std::swap(older_carry_, offered->carry);
     carried_from_ = config_epoch_;
     config_epoch_ = offered->epoch;
@@ -615,14 +615,8 @@ void Worker::run() noexcept {
         phase_.store(Phase::DONE, std::memory_order_release);
         return;
     }
-    std::size_t strings = 0;
-    for (const CompiledDevice& device : channel_->devices) {
-        strings += static_cast<std::size_t>(std::count_if(
-            device.points.begin(), device.points.end(), [](const auto& point) {
-                return point.rules.tag_type == tag::TagType::STRING;
-            }));
-    }
-    writer_.emplace(ctx_, std::move(handles_), strings, std::move(system_));
+    writer_.emplace(ctx_, std::move(handles_), pending_capacity(*channel_),
+                    std::move(system_));
     TagWriter& writer = *writer_;
     if (!channel_->enabled || transport_ == nullptr) {
         // A disabled channel: its tags are this thread's and written (9.1);

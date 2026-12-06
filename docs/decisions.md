@@ -6048,3 +6048,38 @@ Decision:
 - Test 22, the restart (`Commands.ADriverRestartEndsASelection`): select, stop the driver, start it again with the same arguments, operate: `NOT_SELECTED`, no write. The requester's heartbeat is kept during the restart, as in the tests of D-230. The restart helper moves from `KilledWithRequests` to `Commands`. Native select is room: the test protocol has none.
 - Test 27 (`CommandCore.EverySourcesWriteCountsAtItsFirstByteSent`, `.TheLimitRefusesTheRequestOverItFromEverySource`): OPERATOR, REMOTE and AUTO, each in its mode. A write with nothing sent gives its room back and one with a byte sent is counted. A write counted from any source puts every source over the output's limit. These are unit tests: the limit and its count are the command thread's, and the process tests cover the path to them.
 - The index's rows 22 and 25 to 27 are covered; row 24 is partial, its gap stated.
+
+## D-237: Every sample of a STRING point reaches the change ring (#293)
+
+Date: 2026-12-06
+Phase / issue: 2, #104, #293; DI 5.3, 9; reference 5.3
+Status: proposed (the lead's ruling on #293: option 1, a reservation sized from the sink's capacity, measured against every memory gate).
+
+Context: a STRING write waits for the worker's `notify`, since `scada_tag_write_string` is not real-time. The tag writer held one pending write per STRING point, and a second sample of the point in the same step replaced the first. A protocol that delivers several samples of one point in one answer (an event buffer, a burst) lost all but the last for a STRING point, while every other type wrote each sample at once. A consumer of the change ring saw fewer changes than the device gave.
+
+Decision:
+- The engine marks each delivery to its sink: `TagSink::delivery_begins()` before the samples of one `process()`, `delivery_ends()` after. A delivery is an answer's samples, or the COMM_FAIL of a request or a chain. The engine's own writes (a point going STALE) are in none.
+- `TagWriter`: within one delivery, a repeat sample of a STRING point appends a pending write of its own. Any other STRING write replaces the point's last pending write, or appends one if it has none. `notify` writes them in order, so the ring gets each sample's change in the order the device gave them.
+- The room is reserved when the writer is made, and again for a reload's hand-over: `pending_capacity(channel)` = the channel's STRING points + `delivery_capacity(channel)`, and 0 without a STRING point. `delivery_capacity` is the largest delivery the engine's sink holds: the most points of a request or of a device. The engine sizes its sink from the same function.
+- Why it is enough: a step makes at most one exchange, so at most one delivery of an answer, whose repeats are fewer than its samples. The step's other deliveries are COMM_FAIL, one sample per point. Each STRING point has at most one pending write that is not a repeat. `EngineRandom` checks, for every step of its 100 seeds, that no delivery is larger than `delivery_capacity`, that a step's repeats are fewer, and that no delivery begins inside another.
+- Nothing allocates in the step. More pending writes than the room is a broken invariant, not outside input: the process ends through `scada::panic` (coding standard, section 7).
+- A write finds its point's last pending write through an index by point (`PendingRoom::last`), not by a search. The search made a step quadratic in the STRING points, since a lost connection writes every point at once. With 65,536 STRING points that step outlasted the 2 s stop budget: the strings tree's generation change below fails on `main` with `driver-stop-overrun`.
+- At a reload the hand-over carries `pending_room` of the new configuration (`EngineHandover::room`, allocated by the main thread). `rebind` swaps its index in, and its room too when it holds more than the writer's, moving the writes still pending into it; what is left goes back to be freed. Before, the room kept the start's size, and a reload that added STRING points had their writes refused.
+- A channel without a STRING point gets no room and no index: its trees cost what they did.
+- `PendingText` is packed to 280 bytes: 250 bytes of text, the source time, handle, index slot, delivery number, flags, quality and length. No compiled maximum length of a STRING point exists, so the slot is the tag's maximum.
+
+Measurements (perf build, this container, x86-64). The strings tree is a new perf tree: the worst tree whose largest device holds 65,536 STRING points (`length: 2`, one register each), the rest coils, padded to 64 MiB: 415,310 points, 3,999,999 nodes, 67,058,210 bytes. "Without" is the branch with `pending_capacity` = the STRING points alone, the reservation before this change: `main` cannot run the strings tree's change (the stop overrun above).
+
+| Gate | Tree | Without | With | Margin with |
+|---|---|---|---|---|
+| Check child, 480 MiB | worst | 408,708 KiB VmPeak (`main`) | 408,716 KiB | 16.8 % |
+| Check child, 480 MiB | strings | 392,504 KiB (`main`) | 392,512 KiB | 20.1 % |
+| Start, 660 MiB (VmHWM of the real driver) | worst | 553,216 KiB (`main`) | 553,232 KiB | 18.1 % |
+| Start, 660 MiB (VmHWM of the real driver) | strings | 564,488 KiB | 564,496 KiB | 16.5 % |
+| Start child with the engines (VmPeak, no tag writer) | strings | 571,052 KiB (`main`) | 571,060 KiB | 15.5 % |
+| Generation change, fixed version +32 MiB | worst | +1,088 KiB (`main`) | +1,088 KiB | 30.9 of 32 MiB left |
+| Generation change, fixed version +32 MiB | strings | +232 KiB | +5,240 KiB | 26.9 of 32 MiB left |
+
+- Virtual memory: the strings tree's VmPeak after the start is 813,364 KiB with the change and 795,440 KiB without. The difference of 17.9 MiB is the reservation, 65,536 × 280 bytes. Its pages stay untouched until a delivery fills them, so it does not show in VmHWM. If one burst filled it, the start's VmHWM would be at most 564,496 + 17,920 = 582,416 KiB, a margin of 13.8 % on 660 MiB.
+- Not measured: a tree of several channels, each with STRING points and a device of 65,536 points. Each such channel reserves its own 17.5 MiB, about 6 at the node limit. Resident memory grows only by the part a burst fills, on each channel at once.
+- `GenerationChangeMemory.TheStringsTreeToTheStringsTreeAddsNoMemory` and `CompileMemory.TheStringsTreeFitsTheCheckModesLimit` hold the strings tree to the gates. The first is the regression test of the quadratic step.

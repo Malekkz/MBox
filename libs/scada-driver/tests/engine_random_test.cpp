@@ -46,6 +46,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -700,17 +701,54 @@ void scan(const Harness& run, std::vector<UnitState>& units,
     }
 }
 
+// The samples of the deliveries [first, end) of `tags` that repeat a point
+// of their own delivery: what a tag writer needs room for beyond one
+// pending write per point (D-237).
+std::size_t repeats(const RecordingTags& tags, std::size_t first,
+                    std::size_t end) {
+    std::size_t count = 0;
+    for (std::size_t index = first; index < end; ++index) {
+        const auto [begin, stop] = tags.deliveries()[index];
+        std::set<std::pair<std::uint32_t, std::uint32_t>> seen;
+        for (std::size_t write = begin; write < stop; ++write) {
+            if (!seen.insert(tags.order()[write]).second) {
+                ++count;
+            }
+        }
+    }
+    return count;
+}
+
 // Steps the engine until the clock passes `end_ns`, as `run_engine` does,
 // and checks that every wake it returns is not before the step began
-// (invariant 7; review M2). Returns the steps taken.
+// (invariant 7; review M2), and that no delivery is larger than
+// delivery_capacity and the repeats of a step's deliveries are fewer
+// (D-237). Returns the steps taken.
 std::size_t run_checked(Harness& run, std::int64_t end_ns,
                         std::vector<std::string>& violations) {
     constexpr std::size_t MAX_STEPS = 1'000'000;
     std::size_t steps = 0;
     while (run.clock.monotonic_ns() <= end_ns && steps < MAX_STEPS) {
         const std::int64_t start = run.clock.monotonic_ns();
+        const std::size_t delivered = run.tags.deliveries().size();
         const std::int64_t next = run.engine.step();
         ++steps;
+        const std::size_t capacity = delivery_capacity(run.scenario.channel);
+        for (std::size_t index = delivered;
+             index < run.tags.deliveries().size(); ++index) {
+            const auto [begin, stop] = run.tags.deliveries()[index];
+            if (stop - begin > capacity) {
+                violations.push_back("a delivery of " +
+                                     std::to_string(stop - begin) + " samples");
+            }
+        }
+        if (repeats(run.tags, delivered, run.tags.deliveries().size()) >=
+            std::max<std::size_t>(capacity, 1)) {
+            violations.push_back("more repeats in a step than a delivery");
+        }
+        if (run.tags.nested()) {
+            violations.push_back("a delivery inside another");
+        }
         if (next < start) {
             violations.push_back("a wake " +
                                  std::to_string((start - next) / MILLISECOND) +

@@ -45,6 +45,13 @@
 namespace scada::driver {
 
 // Where the engine's tag writes go: the channel's tag owner (5.1, 3.5).
+// The most samples one delivery of `channel` holds: the engine's sink, the
+// largest of a request's points and a device's points (a chain publishes at
+// most its device's points). A tag writer sizes its pending STRING writes
+// from it (#293, D-237).
+[[nodiscard]] std::size_t delivery_capacity(
+    const CompiledChannel& channel) noexcept;
+
 class TagSink {
 public:
     TagSink() = default;
@@ -63,6 +70,14 @@ public:
     // `sys.dev.<device>.state` (3.5) changed.
     SCADA_RT virtual void device_state(std::uint32_t device,
                                        DeviceStatus state) noexcept = 0;
+
+    // The writes between these two calls are the samples of one delivery,
+    // in order (DI 5.3): several samples of one point there are that many
+    // writes and change entries (conformance test 6; #293, D-237). An
+    // engine step makes at most one delivery. A sink that writes at once
+    // ignores them.
+    SCADA_RT virtual void delivery_begins() noexcept {}
+    SCADA_RT virtual void delivery_ends() noexcept {}
 
     // `sys.drv.<channel>.state` (11.1) changed. It is called before a
     // connect is begun, so a sink that wants CONNECTING seen while the

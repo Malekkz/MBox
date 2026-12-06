@@ -229,6 +229,28 @@ void point(Root& root, std::size_t index, std::size_t pad) {
     root.end();
 }
 
+// One STRING point, `{ name, address: { table: holding, register, type:
+// string, length: 2 } }`: 13 nodes, the densest STRING point, on one
+// register so that a device of 65,536 fits its registers.
+constexpr std::size_t STRING_POINT_NODES = 13;
+void string_point(Root& root, std::size_t index, std::size_t pad) {
+    root.begin_map(2);
+    root.key("name");
+    root.scalar('s', point_name(index, pad));
+    root.key("address");
+    root.begin_map(4);
+    root.key("table");
+    root.scalar('s', "holding");
+    root.key("register");
+    root.scalar('i', std::to_string(index));
+    root.key("type");
+    root.scalar('s', "string");
+    root.key("length");
+    root.scalar('i', "2");
+    root.end();
+    root.end();
+}
+
 // The nodes a device's `health` key adds with `rules` rules, each
 // `{ point, good_when, applies_to: all }` (7 nodes).
 constexpr std::size_t HEALTH_RULE_NODES = 7;
@@ -237,13 +259,16 @@ constexpr std::size_t health_nodes(std::size_t rules) {
 }
 
 // The points the node limit allows: 9 nodes each, after the file's and
-// each device's own nodes, with `rules` health rules a device.
-std::size_t points_at_the_node_limit(std::size_t rules = 0) {
+// each device's own nodes, with `rules` health rules a device; `strings`
+// of them STRING points of 13.
+std::size_t points_at_the_node_limit(std::size_t rules = 0,
+                                     std::size_t strings = 0) {
     std::size_t points = 0;
     for (std::size_t devices = 1;; ++devices) {
         const std::size_t room =
             conf::MAX_EXPANDED_NODES - FILE_NODES -
-            (devices * (DEVICE_NODES + health_nodes(rules)));
+            (devices * (DEVICE_NODES + health_nodes(rules))) -
+            (strings * (STRING_POINT_NODES - POINT_NODES));
         points = room / POINT_NODES;
         if (points <= devices * POINTS_PER_DEVICE) {
             return points;
@@ -256,9 +281,10 @@ std::size_t points_at_the_node_limit(std::size_t rules = 0) {
 // device has that many health rules, rule k on health point k, each
 // applying to `all` (CS 4.9).
 // `disabled`: the channel carries `enabled: false` (the enable fallback's
-// tree, D-222).
+// tree, D-222). `strings`: the first points of the first device, the
+// largest, are STRING points (#293, D-237).
 Root root_of(std::size_t points, std::size_t pad, std::size_t rules = 0,
-             bool disabled = false) {
+             bool disabled = false, std::size_t strings = 0) {
     Root root;
     root.text().reserve(conf::EXPANDED_MAX_BYTES);
     root.begin_map(1);
@@ -310,7 +336,11 @@ Root root_of(std::size_t points, std::size_t pad, std::size_t rules = 0,
         root.key("points");
         root.begin_sequence();
         for (std::size_t index = 0; index < count; ++index) {
-            point(root, index, pad);
+            if (first + index < strings) {
+                string_point(root, index, pad);
+            } else {
+                point(root, index, pad);
+            }
         }
         root.add_items(count);
         root.end();
@@ -355,6 +385,20 @@ std::string worst_file() {
     const std::size_t spare = conf::EXPANDED_MAX_BYTES - ROOM - plain;
     const std::size_t pad = spare / points > 1 ? spare / points - 1 : 0;
     Root root = root_of(points, pad);
+    return file_of(root, "", "");
+}
+
+// The worst file with STRING points (#293, D-237): the worst tree whose
+// largest device holds 65,536 STRING points, the most a delivery has, so
+// that a tag writer reserves the most pending STRING writes; the rest
+// coils, their names padded to 64 MiB.
+std::string strings_file() {
+    const std::size_t points = points_at_the_node_limit(0, POINTS_PER_DEVICE);
+    const std::size_t plain =
+        root_of(points, 0, 0, false, POINTS_PER_DEVICE).text().size();
+    const std::size_t spare = conf::EXPANDED_MAX_BYTES - ROOM - plain;
+    const std::size_t pad = spare / points > 1 ? spare / points - 1 : 0;
+    Root root = root_of(points, pad, 0, false, POINTS_PER_DEVICE);
     return file_of(root, "", "");
 }
 
@@ -1250,6 +1294,26 @@ TEST(CompileMemory, TheWorstValidTreeFitsTheCheckModesLimit) {
     expect_real_check_within_gate(worst_file);
 }
 
+// The worst tree with 65,536 STRING points on its largest device (#293,
+// D-237): within the check child's limit and the start's budget.
+TEST(CompileMemory, TheStringsTreeFitsTheCheckModesLimit) {
+    const Measured measured =
+        measure_in_child(DATA_LIMIT, strings_file, Run::CHECK);
+    report(measured);
+    ASSERT_EQ(measured.done, 1) << "the load and compile did not finish "
+                                   "under RLIMIT_DATA of 512 MiB";
+    EXPECT_LE(measured.nodes,
+              static_cast<std::int64_t>(conf::MAX_EXPANDED_NODES));
+    EXPECT_LE(measured.bytes,
+              static_cast<std::int64_t>(conf::EXPANDED_MAX_BYTES));
+    EXPECT_EQ(measured.points,
+              static_cast<std::int64_t>(
+                  points_at_the_node_limit(0, POINTS_PER_DEVICE)));
+    EXPECT_LE(measured.peak_kib, PEAK_LIMIT_KIB);
+    expect_start_within_budget(strings_file);
+    expect_real_check_within_gate(strings_file);
+}
+
 // The health tree: every point but the health points under 16 rules.
 TEST(CompileMemory, TheHealthTreeFitsTheCheckModesLimit) {
     const Measured measured =
@@ -1587,17 +1651,19 @@ void restart_change_tagd(std::optional<scada::test::tagd::RunningTagd>& tagd) {
     }
 }
 
-// Generation 3 into a damaged version, then its fixed version (the worst
-// tree again) loaded at the driver's poll of `active`; VmHWM after it.
+// Generation 3 into a damaged version, then its fixed version (the tree
+// `make` gives again) loaded at the driver's poll of `active`; VmHWM after
+// it.
 std::string damaged_then_fixed(
     std::optional<scada::test::tagd::RunningTagd>& tagd,
-    scada::test::ChildProcess& driver, ChangeFigures& figures) {
+    scada::test::ChildProcess& driver, ChangeFigures& figures,
+    std::string (*make)()) {
     constexpr std::string_view ID_THREE =
         "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
     constexpr std::string_view ID_FOUR =
         "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
-    if (measure_in_child(START_DATA_LIMIT, worst_file, Run::DRIVER_TAGS_MOST)
-            .done != 1) {
+    if (measure_in_child(START_DATA_LIMIT, make, Run::DRIVER_TAGS_MOST).done !=
+        1) {
         return "the third tag set was not written";
     }
     const std::string third = hash_of_tag_set(change_tag_set_path());
@@ -1611,7 +1677,7 @@ std::string damaged_then_fixed(
     if (!driver_logs(driver, R"(CASE="damaged_version")")) {
         return "the damaged version was not refused: " + driver.err();
     }
-    if (!write_change_version(4, ID_FOUR, third)) {
+    if (!write_change_version(4, ID_FOUR, third, make)) {
         return "the fixed version was not written";
     }
     // The start, the change and the fixed version: three runs.
@@ -1625,10 +1691,10 @@ std::string damaged_then_fixed(
 // The driver's start on generation 1, scada-tagd started again on
 // generation 2 and the change, then the change into a damaged version and
 // its fixed version; the driver stopped. Measured from its /proc status
-// and its records.
+// and its records. Every generation is the tree `make` gives.
 ChangeFigures measure_change(
     std::optional<scada::test::tagd::RunningTagd>& tagd,
-    scada::test::ChildProcess& driver) {
+    scada::test::ChildProcess& driver, std::string (*make)()) {
     ChangeFigures figures;
     // A step that failed leaves neither process running.
     const auto stop_all = [&](std::string failure) {
@@ -1645,7 +1711,8 @@ ChangeFigures measure_change(
     }
     figures.start_peak_kib = status_kib_of(driver.pid(), "VmPeak");
     std::string failure;
-    if (prepare_generation(2, Run::DRIVER_TAGS_MORE, ID_TWO, failure).empty()) {
+    if (prepare_generation(2, Run::DRIVER_TAGS_MORE, ID_TWO, failure, make)
+            .empty()) {
         return stop_all(failure);
     }
     restart_change_tagd(tagd);
@@ -1661,15 +1728,15 @@ ChangeFigures measure_change(
         driver.err().find("driver-config-reused") != std::string::npos;
     figures.took_ms =
         record_field(driver.err(), "driver-generation-changed", "DURATION_MS");
-    return stop_all(damaged_then_fixed(tagd, driver, figures));
+    return stop_all(damaged_then_fixed(tagd, driver, figures, make));
 }
 
 // Generation 1 prepared, scada-tagd and the driver started, the change
 // measured, the base directory removed.
-ChangeFigures run_change() {
+ChangeFigures run_change(std::string (*make)() = worst_file) {
     namespace fs = std::filesystem;
     ChangeFigures figures;
-    if (prepare_generation(1, Run::DRIVER_TAGS, ID_ONE, figures.failure)
+    if (prepare_generation(1, Run::DRIVER_TAGS, ID_ONE, figures.failure, make)
             .empty()) {
         return figures;
     }
@@ -1692,12 +1759,13 @@ ChangeFigures run_change() {
         figures.failure = "the driver did not start";
         return figures;
     }
-    figures = measure_change(tagd, *driver);
+    figures = measure_change(tagd, *driver, make);
     fs::remove_all(change_base_dir(), error);
     return figures;
 }
 
-void report_change(const ChangeFigures& figures) {
+void report_change(const ChangeFigures& figures,
+                   std::string_view tree = "the worst tree") {
     ::testing::Test::RecordProperty("change_ms",
                                     std::to_string(figures.took_ms));
     ::testing::Test::RecordProperty("start_vm_peak_kib",
@@ -1708,7 +1776,8 @@ void report_change(const ChangeFigures& figures) {
                                     std::to_string(figures.hwm_kib));
     ::testing::Test::RecordProperty("fixed_vm_hwm_kib",
                                     std::to_string(figures.fixed_hwm_kib));
-    std::cout << "generation change of the worst tree: RETIRING to "
+    std::cout << "generation change of " << tree
+              << ": RETIRING to "
                  "config_state 1 "
               << figures.took_ms << " ms, VmPeak after the start "
               << figures.start_peak_kib << " KiB, after the change "
@@ -1733,6 +1802,23 @@ TEST(GenerationChangeMemory, TheWorstTreeToTheWorstTreeAddsNoMemory) {
     // tenth of the configuration it guards against (the lead's ruling on
     // PR 265, option a): +5.0 MiB measured, +360.8 MiB with the release
     // removed.
+    EXPECT_GT(figures.fixed_hwm_kib, 0);
+    EXPECT_LE(figures.fixed_hwm_kib, figures.hwm_kib + FIXED_HWM_MARGIN_KIB);
+}
+
+// The same change on the worst tree with STRING points (#293, D-237): the
+// real driver's tag writer reserves a pending STRING write for each of
+// them and for each sample of the largest delivery; within the start's
+// budget, and adding no memory at the change.
+TEST(GenerationChangeMemory, TheStringsTreeToTheStringsTreeAddsNoMemory) {
+    const ChangeFigures figures = run_change(strings_file);
+    ASSERT_EQ(figures.failure, "");
+    report_change(figures, "the strings tree");
+    EXPECT_FALSE(figures.reused);
+    EXPECT_GT(figures.start_peak_kib, 0);
+    EXPECT_LE(figures.peak_kib, figures.start_peak_kib);
+    EXPECT_GT(figures.hwm_kib, 0);
+    EXPECT_LE(figures.hwm_kib, START_PEAK_LIMIT_KIB);
     EXPECT_GT(figures.fixed_hwm_kib, 0);
     EXPECT_LE(figures.fixed_hwm_kib, figures.hwm_kib + FIXED_HWM_MARGIN_KIB);
 }
