@@ -1767,14 +1767,16 @@ protected:
     // The driver runs `first`, then reloads live onto `second` (another
     // poll timeout, so the plan is the same connection's).
     ::testing::AssertionResult reloads(const std::string& first,
-                                       const std::string& second) {
+                                       const std::string& second,
+                                       std::vector<std::string> extra = {}) {
         start_tagd({{.name = "c1",
                      .tags = {"d1.p"},
                      .typed_tags = {{"d1.s", "string"}, {"d1.s2", "string"}}}});
         add_version(1, ID_A, generation_hash(), first);
         set_active(1);
-        if (!launch({}, {"--set", "1", "3", "2", std::string(TEXT_AB), "--set",
-                         "1", "3", "3", std::string(TEXT_CD)}) ||
+        if (!launch(std::move(extra),
+                    {"--set", "1", "3", "2", std::string(TEXT_AB), "--set", "1",
+                     "3", "3", std::string(TEXT_CD)}) ||
             !logs(driver(), R"(MESSAGE_ID="driver-running")")) {
             return ::testing::AssertionFailure() << "not running";
         }
@@ -1815,6 +1817,21 @@ TEST_F(ReloadedStrings, AReloadThatKeepsAStringPointGoesOnWritingIt) {
                         one_device(points, "        timeout: 2s\n")));
     EXPECT_TRUE(written_after_now("d1.s", "AB"));
     EXPECT_TRUE(written_after_now("d1.s", "AB"));  // and the step after
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// The hand-over at a step whose STRING writes are still pending, every
+// time (--offer-with-strings-pending): the worker writes them while the
+// old engine, whose texts they view, is alive, then rebinds. Without
+// `write_pending` in Worker::adopt the rebind ends the process, and the
+// reload is never applied (D-238; the C++ review of PR 295).
+TEST_F(ReloadedStrings, AHandOverWithAStringWritePendingWritesItFirst) {
+    const std::string points = std::string(ONE_POINT) + std::string(TEXT_POINT);
+    ASSERT_TRUE(reloads(one_device(points),
+                        one_device(points, "        timeout: 2s\n"),
+                        {"--offer-with-strings-pending"}))
+        << driver().err();
+    EXPECT_TRUE(written_after_now("d1.s", "AB"));
     EXPECT_TRUE(stops_cleanly());
 }
 

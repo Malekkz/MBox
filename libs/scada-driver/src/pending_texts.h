@@ -6,6 +6,7 @@
 // does and checks each write against the text it was given.
 
 #include "scada/common/realtime.h"
+#include "scada/common/result.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/protocol.h"
@@ -78,6 +79,13 @@ struct PendingRoom {
 [[nodiscard]] PendingRoom pending_room(const CompiledChannel& channel,
                                        std::span<const DeviceCaps> caps,
                                        std::size_t handles);
+
+// pending_room for a worker's start, which may not throw: RESOURCE_EXHAUSTED
+// without memory, a clean start failure. The room is up to about 17 MiB
+// at a 1 MiB decoded-text bound (D-238).
+[[nodiscard]] Result<PendingRoom> try_pending_room(
+    const CompiledChannel& channel, std::span<const DeviceCaps> caps,
+    std::size_t handles) noexcept;
 
 // The pending STRING writes of one channel, in a room made at the start or
 // at a reload; nothing here allocates. Within one delivery, each sample of

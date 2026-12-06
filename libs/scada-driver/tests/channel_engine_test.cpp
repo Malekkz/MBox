@@ -3175,14 +3175,15 @@ TEST(KeptConnection, TheTransactionCounterGoesOnOverTcp) {
 
 // One device: STRING p0 of two units ("abcd"), STRING p1 ("ef"), a number
 // p2 (7) and STRING p3 ("gh"), in one request.
-CompiledChannel text_bound_channel() {
+CompiledChannel text_bound_channel(std::uint8_t second) {
+    const std::uint32_t after = 2U + second;
     CompiledChannel channel =
         make_channel({{.name = "d1",
                        .unit_id = 1,
                        .points = {{.first = 0, .count = 2, .group = FAST},
-                                  {.first = 2, .group = FAST},
-                                  {.first = 3, .group = FAST},
-                                  {.first = 4, .group = FAST}}}},
+                                  {.first = 2, .count = second, .group = FAST},
+                                  {.first = after, .group = FAST},
+                                  {.first = after + 1, .group = FAST}}}},
                      ReadRules{.max_units = LARGE});
     channel.transport = TransportKind::TCP;
     channel.devices[0].failure = quick_failure(0, 3);
@@ -3205,8 +3206,9 @@ std::vector<DeviceCaps> text_bound_caps(const CompiledChannel& channel,
 
 // NOLINTBEGIN(misc-non-private-member-variables-in-classes): a test rig whose parts are its interface
 struct TextBoundRig {
-    explicit TextBoundRig(std::size_t bound)
-        : channel(text_bound_channel()),
+    // `second`: the registers of the second STRING point, "ef" then "xy".
+    explicit TextBoundRig(std::size_t bound, std::uint8_t second = 1)
+        : channel(text_bound_channel(second)),
           bus(bus_of_units(1)),
           transport(bus, clock, LATENCY),
           caps(text_bound_caps(channel, bound)),
@@ -3215,8 +3217,11 @@ struct TextBoundRig {
         bus.set(1, 0, 0, 0x6162);  // "ab"
         bus.set(1, 0, 1, 0x6364);  // "cd"
         bus.set(1, 0, 2, 0x6566);  // "ef"
-        bus.set(1, 0, 3, 7);
-        bus.set(1, 0, 4, 0x6768);  // "gh"
+        if (second > 1) {
+            bus.set(1, 0, 3, 0x7879);  // "xy"
+        }
+        bus.set(1, 0, 2U + second, 7);
+        bus.set(1, 0, 3U + second, 0x6768);  // "gh"
     }
 
     CompiledChannel channel;
@@ -3237,7 +3242,8 @@ bool out_of_range(const TextBoundRig& rig, std::uint32_t point) {
 }
 
 // In order: "abcd" takes 4 of 5 bytes, "ef" would pass the bound, so it and
-// the later STRING "gh" are BAD with OUT_OF_RANGE and counted; the number
+// the later STRING "gh" are BAD with OUT_OF_RANGE and counted, in
+// `invalid` as well; the number
 // between them is written as usual, and nothing is a broken answer.
 TEST(EngineTextBound,
      TheSampleOverTheBoundAndLaterStringsAreBadTheRestWritten) {
@@ -3252,6 +3258,23 @@ TEST(EngineTextBound,
     EXPECT_EQ(rig.engine.counts().broken, 0U);
     const std::uint64_t counted = rig.engine.device_counts(0).text_over_bound;
     EXPECT_TRUE(counted >= 2 && counted % 2 == 0) << counted;  // two an answer
+    // A DEVICE_INVALID sample: in sys.dev.<device>.invalid too (11.1).
+    EXPECT_EQ(rig.engine.device_counts(0).invalid, counted);
+}
+
+// Every STRING VALUE sample after the one past the bound is BAD, even one
+// that would fit by itself: "abcd" takes 4 of 6 bytes, "efxy" would pass,
+// and "gh" alone (4 + 2) would not; it is BAD with OUT_OF_RANGE all the
+// same (the C++ review of PR 295).
+TEST(EngineTextBound, AStringAfterTheBoundIsBadEvenIfItWouldFitAlone) {
+    TextBoundRig rig(6, 2);
+    ASSERT_TRUE(rig.engine.status().ok());
+    (void)run_engine(rig.engine, rig.clock, 300 * MILLISECOND);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
+    EXPECT_TRUE(out_of_range(rig, 1));
+    EXPECT_TRUE(rig.tags.point(0, 2).quality == tag::Quality::GOOD &&
+                rig.tags.point(0, 2).value == 7);
+    EXPECT_TRUE(out_of_range(rig, 3));
 }
 
 // The record is noted once for the device, with the bound, however many

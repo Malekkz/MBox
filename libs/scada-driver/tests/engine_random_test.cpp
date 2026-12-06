@@ -32,6 +32,7 @@
 #include "pending_texts.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/exchange.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/plan.h"
 #include "scada/driver/point_rules.h"
@@ -51,6 +52,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -1048,6 +1050,106 @@ TEST(EngineTexts, EveryPendingWriteWritesTheTextItWasGiven) {
         EXPECT_EQ(text_seed(seed, written), 0U) << "seed " << seed;
     }
     EXPECT_GT(written, 10'000U);
+}
+
+// The test protocol, with every sample of its answers delivered twice: first
+// as NO_VALUE, then as it was read. A device whose buffer holds a point's
+// "no value" before its new value (5.3).
+class NoValueFirstProtocol final : public FrameProtocol {
+public:
+    [[nodiscard]] Status configure(
+        const DriverConfig& config, CompiledConfig& out,
+        ConfigErrors& errors) const noexcept override {
+        return inner_.configure(config, out, errors);
+    }
+    [[nodiscard]] DeviceCaps device_caps(
+        const CompiledDevice& device) const noexcept override {
+        return inner_.device_caps(device);
+    }
+    [[nodiscard]] PointCaps point_caps(
+        const CompiledPoint& point) const noexcept override {
+        return inner_.point_caps(point);
+    }
+    [[nodiscard]] Status plan(const CompiledDevice& device,
+                              const ReadRules& read_rules,
+                              ReadPlan& out) const noexcept override {
+        return inner_.plan(device, read_rules, out);
+    }
+    SCADA_RT [[nodiscard]] EncodeResult encode(
+        const CompiledDevice& device, ChannelState& channel,
+        const Request& request, Attempt& attempt,
+        TxBuffer& out) const noexcept override {
+        return inner_.encode(device, channel, request, attempt, out);
+    }
+    SCADA_RT [[nodiscard]] FrameState frame_state(
+        const Request& request, const Attempt& attempt,
+        std::span<const std::byte> received) const noexcept override {
+        return inner_.frame_state(request, attempt, received);
+    }
+    SCADA_RT [[nodiscard]] DecodeResult decode(
+        const CompiledDevice& device, DeviceState& state,
+        const Request& request, const Attempt& attempt,
+        std::span<const std::byte> frame,
+        SampleSink& out) const noexcept override {
+        std::array<DeliveredSample, 4> storage{};
+        SampleSink once(storage);
+        const DecodeResult result =
+            inner_.decode(device, state, request, attempt, frame, once);
+        for (const DeliveredSample& delivered : once.samples()) {
+            (void)out.add(delivered.point,
+                          RawSample{.outcome = Outcome::NO_VALUE});
+            (void)out.add(delivered.point, delivered.sample);
+        }
+        return result;
+    }
+
+private:
+    TestProtocol inner_;
+};
+
+// One delivery of [p: NO_VALUE, p: VALUE "CD"] after p read "AB": the
+// NO_VALUE write keeps "AB", although the VALUE sample changes the
+// engine's text it views before the writes are drained. The engine copies
+// it first (TagSink::sample_begins; D-238, the C++ review of PR 295).
+TEST(EngineTexts, ANoValueWriteBeforeAValueInOneDeliveryKeepsTheOldText) {
+    // The STRING point, polled, and one more in no group, so that the
+    // engine's sink has room for two samples.
+    CompiledChannel channel = make_channel(
+        {DeviceSpec{.name = "d1",
+                    .unit_id = 1,
+                    .points = {PointSpec{.first = 0, .group = 0},
+                               PointSpec{.first = 1, .group = std::nullopt}}}},
+        ReadRules{.max_units = 125});
+    channel.transport = TransportKind::TCP;
+    PointRules& rules = channel.devices[0].points[0].rules;
+    rules.tag_type = tag::TagType::STRING;
+    rules.raw_kind = RawKind::STRING;
+    const NoValueFirstProtocol protocol;
+    const std::vector<DeviceCaps> caps{
+        protocol.device_caps(channel.devices[0])};
+    SimBus bus;
+    bus.map(1, 0, 0, 1);
+    bus.set(1, 0, 0, 0x4142);  // "AB"
+    SimClock clock;
+    SimTransport transport(bus, clock, MILLISECOND);
+    CheckedTexts tags(channel, caps);
+    ChannelEngine engine(channel, protocol, transport, clock, tags, caps);
+    ASSERT_TRUE(engine.status().ok()) << engine.status().message();
+    std::size_t written = 0;
+    std::size_t wrong = 0;
+    std::uint16_t text = 0x4142;
+    while (clock.monotonic_ns() <= 5 * SECOND) {
+        const std::int64_t next = engine.step();
+        const std::size_t before = written;
+        wrong += tags.check(written);
+        if (written > before) {
+            // Each answer brings a new text: "AB", "AC", "AD"...
+            bus.set(1, 0, 0, ++text);
+        }
+        clock.advance_to(std::max(next, clock.monotonic_ns() + 1));
+    }
+    EXPECT_EQ(wrong, 0U);
+    EXPECT_GT(written, 4U);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

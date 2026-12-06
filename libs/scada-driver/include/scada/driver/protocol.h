@@ -91,7 +91,8 @@ struct DeviceCaps {
     std::size_t max_frame_bytes = 0;    // largest legal answer (7.1)
     // The bytes of decoded text one answer may give its STRING VALUE
     // samples, an empty string counting as one (5.1, D-238); 0:
-    // `max_frame_bytes`. More than MAX_DECODED_TEXT_BYTES is refused.
+    // `max_frame_bytes`. More than MAX_DECODED_TEXT_BYTES is refused when
+    // the channel's engine is built, at its start or at a reload.
     std::size_t max_decoded_text_bytes = 0;
 };
 

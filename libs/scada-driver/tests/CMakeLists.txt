@@ -217,6 +217,13 @@ if(NOT SCADA_SANITIZER)
   # The C library's allocator counted too (DI conformance test 3, D-236).
   target_link_options(scada-driver-alloc-test PRIVATE
     "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc")
+  # A worker's start without memory for its pending STRING writes fails
+  # cleanly (D-238): a program whose allocator refuses on demand.
+  scada_add_test(scada-driver-room-alloc-test KIND unit
+    SOURCES pending_room_alloc_test.cpp
+    DEPENDS scada::driver)
+  target_include_directories(scada-driver-room-alloc-test PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/scada-driver/src)
 endif()
 
 # The memory of the load and compile of the worst valid tree under the

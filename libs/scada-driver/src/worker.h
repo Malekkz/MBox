@@ -251,6 +251,12 @@ public:
     // over, so that the main thread's bound is reached (a stall during a
     // swap). Main thread, before `begin`.
     void set_ignore_offers(bool ignore) noexcept { ignore_offers_ = ignore; }
+    // For tests only (DriverSettings::offer_with_strings_pending): a running
+    // channel takes an offer over only at a boundary where its writer holds
+    // a pending STRING write. Main thread, before `begin`.
+    void set_offer_with_strings_pending(bool only) noexcept {
+        offer_with_strings_pending_ = only;
+    }
     // For tests only (DriverSettings::offer_gate): asked at each boundary
     // before an offer is taken over; false: not at that boundary. Main
     // thread, before `begin`.
@@ -388,6 +394,7 @@ private:
     std::uint64_t carried_from_ = 0;
     ChannelCarry older_carry_;
     bool ignore_offers_ = false;
+    bool offer_with_strings_pending_ = false;
     std::function<bool()> offer_gate_;
     // A hand-over taken over whose old transport is still to be closed
     // (worker thread; never held across a loop pass).

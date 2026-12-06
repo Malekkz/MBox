@@ -166,6 +166,9 @@ public:
     // engine, whose texts they view, is still alive. Not real-time.
     void write_pending() noexcept;
 
+    // A STRING write waits for write_pending (for a test hook, D-238).
+    [[nodiscard]] bool has_pending() const noexcept { return !texts_.empty(); }
+
     // At a reload (D-218): the handles of the new configuration's points
     // and its system tags, by the new positions, swapped in; the old ones
     // are left in `handles` and `system` for the main thread to free.

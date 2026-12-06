@@ -6,6 +6,7 @@
 
 #include "pending_texts.h"
 #include "scada/common/fd.h"
+#include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/driver/carry_types.h"
 #include "scada/driver/channel_engine.h"
@@ -442,7 +443,8 @@ void Worker::serve(TagWriter& writer) noexcept {
         publish_states(*engine);
         answer_orders(engine.get());
         // A reload's hand-over, at this boundary (D-218); not at the stop.
-        if (!stopping() && offers_open()) {
+        if (!stopping() && offers_open() &&
+            (!offer_with_strings_pending_ || writer.has_pending())) {
             adopt(engine);
             // Not real-time: the close is the transport's own system call,
             // in the loop as every other I/O of the channel.
@@ -620,8 +622,15 @@ void Worker::run() noexcept {
         phase_.store(Phase::DONE, std::memory_order_release);
         return;
     }
-    PendingRoom room = pending_room(*channel_, caps_, handles_.handles.size());
-    writer_.emplace(ctx_, std::move(handles_), std::move(room),
+    // Built here, on the thread whose writer holds it, as the engine is;
+    // without memory the start fails as for the engine (serve).
+    Result<PendingRoom> room =
+        try_pending_room(*channel_, caps_, handles_.handles.size());
+    if (!room.ok()) {
+        fail(room.status());
+        return;
+    }
+    writer_.emplace(ctx_, std::move(handles_), std::move(room).value(),
                     std::move(system_));
     TagWriter& writer = *writer_;
     if (!channel_->enabled || transport_ == nullptr) {

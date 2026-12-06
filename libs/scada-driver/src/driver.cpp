@@ -1342,6 +1342,8 @@ Status Driver::Impl::assign_channels() noexcept {
                        stall_limit_ns(channel, *protocol_), kept);
         worker->set_config_epoch(config_epoch_);
         worker->set_ignore_offers(settings_.reload_ignore_offers);
+        worker->set_offer_with_strings_pending(
+            settings_.offer_with_strings_pending);
         worker->set_offer_gate(settings_.offer_gate);
         workers_.push_back(worker);
     }

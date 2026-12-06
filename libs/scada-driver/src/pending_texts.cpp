@@ -1,6 +1,8 @@
 #include "pending_texts.h"
 
 #include "scada/common/panic.h"
+#include "scada/common/result.h"
+#include "scada/common/status.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/protocol.h"
@@ -14,6 +16,7 @@
 #include <functional>
 #include <iterator>
 #include <limits>
+#include <new>
 #include <span>
 #include <utility>
 
@@ -81,6 +84,17 @@ PendingRoom pending_room(const CompiledChannel& channel,
         room.last.assign(handles, NO_PENDING);
     }
     return room;
+}
+
+Result<PendingRoom> try_pending_room(const CompiledChannel& channel,
+                                     std::span<const DeviceCaps> caps,
+                                     std::size_t handles) noexcept {
+    try {
+        return pending_room(channel, caps, handles);
+    } catch (const std::bad_alloc&) {
+        return Status{StatusCode::RESOURCE_EXHAUSTED,
+                      "no memory for the pending STRING writes"};
+    }
 }
 
 PendingTexts::PendingTexts(PendingRoom room) noexcept
