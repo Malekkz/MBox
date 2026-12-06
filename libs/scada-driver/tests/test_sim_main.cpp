@@ -17,6 +17,19 @@
 //       [--unreachable-write UNIT] [--delay-writes UNIT MS]
 //       [--delay-writes-from UNIT MS N]
 //       [--refuse-write UNIT CODE] [--busy-write UNIT] [--transactions]
+//       [--stop-reading-at-write UNIT] [--close-at-write UNIT]
+//
+// `--stop-reading-at-write` (TCP): once the next frame waiting on the
+// connection is a write to UNIT (its first bytes looked at, not taken), the
+// simulator stops reading that connection, with a `stopped reading` line,
+// until a SIGUSR2, and then reads on as usual, with a `reading again`
+// line, or `reading again, reset` when the driver reset the connection
+// while it was stopped (the socket's TCP state, read without taking its
+// error). The write the kernel took before the reset is read and executed
+// then: a device acknowledged it (DI conformance test 24, D-235).
+// `--close-at-write` (TCP): the next write to UNIT is executed (its `write
+// N` line) and the connection closed without an answer, with a `closed`
+// line: a connection lost while a write waits (DI conformance test 25).
 //
 // `--transactions`: after each `request` line, a `transaction ID` line
 // with the id its frame carries (a connection kept across a generation
@@ -76,6 +89,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
@@ -164,6 +178,12 @@ struct Options {
     // The answers delayed, oldest first, each with its time.
     std::vector<std::pair<std::int64_t, std::vector<std::byte>>> delayed;
     std::size_t delayed_count = 0;
+    // `--stop-reading-at-write`: the unit, until it has stopped once.
+    std::optional<std::uint8_t> stop_at_write;
+    // `--close-at-write`: the unit, until its write closed the connection;
+    // `close_now` once it did.
+    std::optional<std::uint8_t> close_at_write;
+    bool close_now = false;
 };
 
 // The `count` numbers after `args[index]`; empty when they are not there.
@@ -181,6 +201,31 @@ std::vector<std::uint32_t> numbers_after(std::span<char*> args,
         values.push_back(*value);
     }
     return values;
+}
+
+// Applies an option of what a write to a unit meets (`values[0]` the
+// unit); false when `arg` is none of them.
+bool apply_write_fault(std::string_view arg,
+                       const std::vector<std::uint32_t>& values, SimBus& bus,
+                       Options& options) {
+    const auto unit = static_cast<std::uint8_t>(values[0]);
+    if (arg == "--target-silent-write") {
+        bus.script_writes(unit, {{SimBus::WriteAnswer::TARGET_SILENT, 0}});
+    } else if (arg == "--unreachable-write") {
+        bus.script_writes(unit, {{SimBus::WriteAnswer::UNREACHABLE, 0}});
+    } else if (arg == "--refuse-write") {
+        bus.script_writes(unit, {{SimBus::WriteAnswer::REFUSED,
+                                  static_cast<std::uint16_t>(values[1])}});
+    } else if (arg == "--busy-write") {
+        bus.script_writes(unit, {{SimBus::WriteAnswer::BUSY, 0}});
+    } else if (arg == "--stop-reading-at-write") {
+        options.stop_at_write = unit;
+    } else if (arg == "--close-at-write") {
+        options.close_at_write = unit;
+    } else {
+        return false;
+    }
+    return true;
 }
 
 // Applies the option at `args[index]` that takes numbers, and moves `index`
@@ -241,17 +286,8 @@ bool apply(std::span<char*> args, std::size_t& index, SimBus& bus,
             Options::Delay{.unit = unit,
                            .ns = std::int64_t{values[1]} * MS_NS,
                            .from = arg == "--delay-writes" ? 1U : values[2]});
-    } else if (arg == "--target-silent-write") {
-        bus.script_writes(unit, {{SimBus::WriteAnswer::TARGET_SILENT, 0}});
-    } else if (arg == "--unreachable-write") {
-        bus.script_writes(unit, {{SimBus::WriteAnswer::UNREACHABLE, 0}});
-    } else if (arg == "--refuse-write") {
-        bus.script_writes(unit, {{SimBus::WriteAnswer::REFUSED,
-                                  static_cast<std::uint16_t>(values[1])}});
-    } else if (arg == "--busy-write") {
-        bus.script_writes(unit, {{SimBus::WriteAnswer::BUSY, 0}});
     } else {
-        return false;
+        return apply_write_fault(arg, values, bus, options);
     }
     return true;
 }
@@ -412,6 +448,12 @@ std::size_t serve(std::vector<std::byte>& pending, SimBus& bus, int descriptor,
             continue;  // a silent unit
         }
         const bool write = request[3] == scada::driver::test::WRITE_KIND;
+        if (write && options.close_at_write == unit) {
+            // Executed, its answer never written: the connection ends here.
+            options.close_at_write.reset();
+            options.close_now = true;
+            return answered;
+        }
         if (write && options.hold_writes && *options.hold_writes == unit) {
             options.held.push_back(answer);
             ++options.held_count;
@@ -455,13 +497,21 @@ Input take_input(int descriptor, std::vector<std::byte>& pending) {
     return Input::MORE;
 }
 
-// Writes the oldest held answer, after a SIGUSR1 on `release`; false when
-// the connection failed.
-bool release_one(int client, int release, Options& options) {
+// What a signal taken on the signalfd asks for.
+enum class Signal : std::uint8_t { NONE = 1, RELEASE, READ_AGAIN };
+
+// The signal waiting on `signals`: SIGUSR1 releases a held answer, SIGUSR2
+// ends a stop of reading.
+Signal take_signal(int signals) {
     signalfd_siginfo info{};
-    if (::read(release, &info, sizeof(info)) < 0) {
-        return true;  // EAGAIN: no signal after all
+    if (::read(signals, &info, sizeof(info)) < 0) {
+        return Signal::NONE;  // EAGAIN: no signal after all
     }
+    return info.ssi_signo == SIGUSR2 ? Signal::READ_AGAIN : Signal::RELEASE;
+}
+
+// Writes the oldest held answer; false when the connection failed.
+bool release_one(int client, Options& options) {
     if (options.held.empty()) {
         return true;
     }
@@ -491,8 +541,86 @@ bool write_due(int client, Options& options, int& timeout_ms) {
     return true;
 }
 
-// Serves one connection until it ends: MORE when `--close-after` closed
-// it, END or RESET when the peer did.
+// True when the next frame waiting on `client`, `pending` empty, is a write
+// to `unit`: its first bytes are looked at and left in the socket.
+bool write_waits(int client, const std::vector<std::byte>& pending,
+                 std::uint8_t unit) {
+    constexpr std::size_t HEAD = 4;  // id (2), unit, kind
+    if (!pending.empty()) {
+        return false;
+    }
+    std::array<std::byte, HEAD> head{};
+    const ssize_t got =
+        ::recv(client, head.data(), head.size(), MSG_PEEK | MSG_DONTWAIT);
+    return got == static_cast<ssize_t>(HEAD) &&
+           std::to_integer<unsigned>(head[2]) == unit &&
+           head[3] == scada::driver::test::WRITE_KIND;
+}
+
+// True when `client`'s TCP state is closed: the peer reset it (a FIN alone
+// leaves it in CLOSE_WAIT). Nothing of the socket is taken: its data and
+// its error are read as usual after.
+bool reset_arrived(int client) {
+    tcp_info info{};
+    socklen_t length = sizeof(info);
+    return ::getsockopt(client, IPPROTO_TCP, TCP_INFO, &info, &length) == 0 &&
+           info.tcpi_state == TCP_CLOSE;
+}
+
+// What a signal did to the connection `served` watches.
+enum class AfterSignal : std::uint8_t { GO_ON = 1, RESET, READ_AGAIN };
+
+// Takes the signal waiting on `release`: releases a held answer, or ends a
+// stop of reading (`served` watched again).
+AfterSignal on_signal(int client, int release, pollfd& served,
+                      Options& options) {
+    const Signal signal = take_signal(release);
+    if (signal == Signal::RELEASE && !release_one(client, options)) {
+        return AfterSignal::RESET;
+    }
+    if (signal != Signal::READ_AGAIN || served.fd >= 0) {
+        return AfterSignal::GO_ON;
+    }
+    say(reset_arrived(client) ? "reading again, reset" : "reading again");
+    served.fd = client;
+    return AfterSignal::READ_AGAIN;
+}
+
+// Stops reading `client` (`served` not watched, so that a reset does not
+// show as POLLERR) when the next frame is the write `--stop-reading-at-write`
+// waits for; true when it did.
+bool stopped_at_write(int client, const std::vector<std::byte>& pending,
+                      pollfd& served, Options& options) {
+    if (served.revents == 0 || !options.stop_at_write.has_value() ||
+        !write_waits(client, pending, *options.stop_at_write)) {
+        return false;
+    }
+    options.stop_at_write.reset();
+    served.fd = -1;
+    say("stopped reading");
+    return true;
+}
+
+// Says `pending` once a connection waits on `listener`, then stops
+// watching it.
+void note_pending(pollfd& listener) {
+    if ((listener.revents & POLLIN) != 0) {
+        say("pending");
+        listener.fd = -1;
+    }
+}
+
+// True when the simulator ends the connection here: `--close-at-write`
+// met its write, or `--close-after` its count of answers.
+bool closes_now(Options& options, std::size_t answered) {
+    const bool close = options.close_now || (options.close_after &&
+                                             answered >= *options.close_after);
+    options.close_now = false;
+    return close;
+}
+
+// Serves one connection until it ends: MORE when `--close-after` or
+// `--close-at-write` closed it, END or RESET when the peer did.
 Input serve_client(int client, int release, int listener, SimBus& bus,
                    Options& options) {
     std::vector<std::byte> pending;
@@ -510,9 +638,18 @@ Input serve_client(int client, int release, int listener, SimBus& bus,
         if (::poll(waits.data(), waits.size(), timeout_ms) < 0) {
             continue;  // EINTR: wait again
         }
-        if ((waits[1].revents & POLLIN) != 0 &&
-            !release_one(client, release, options)) {
-            return Input::RESET;
+        if ((waits[1].revents & POLLIN) != 0) {
+            const AfterSignal after =
+                on_signal(client, release, waits[0], options);
+            if (after == AfterSignal::RESET) {
+                return Input::RESET;
+            }
+            if (after == AfterSignal::READ_AGAIN) {
+                continue;
+            }
+        }
+        if (stopped_at_write(client, pending, waits[0], options)) {
+            continue;
         }
         if (waits[0].revents != 0) {
             // The served connection first: its close, read in the same
@@ -522,15 +659,12 @@ Input serve_client(int client, int release, int listener, SimBus& bus,
                 return input;
             }
         }
-        if ((waits[2].revents & POLLIN) != 0) {
-            say("pending");
-            waits[2].fd = -1;
-        }
+        note_pending(waits[2]);
         if (waits[0].revents == 0) {
             continue;
         }
         answered += serve(pending, bus, client, options);
-        if (options.close_after && answered >= *options.close_after) {
+        if (closes_now(options, answered)) {
             return Input::MORE;
         }
     }
@@ -553,10 +687,12 @@ int run_tcp(SimBus& bus, Options& options) {
         ::getsockname(listener.get(), generic, &length) != 0) {
         return 1;
     }
-    // SIGUSR1, blocked in main, releases a held answer (`--hold-writes`).
+    // SIGUSR1, blocked in main, releases a held answer (`--hold-writes`);
+    // SIGUSR2 ends a stop of reading (`--stop-reading-at-write`).
     sigset_t released{};
     (void)::sigemptyset(&released);
     (void)::sigaddset(&released, SIGUSR1);
+    (void)::sigaddset(&released, SIGUSR2);
     const scada::Fd release_fd(::signalfd(-1, &released, SFD_CLOEXEC));
     if (!release_fd.valid()) {
         return 1;
@@ -622,10 +758,11 @@ int main(int argc, char** argv) {
     // (DI 10): the write of an answer then fails with EPIPE, and the
     // simulator goes on to the next connection. Blocked, as the driver
     // blocks it (D-142): the simulator has one thread.
-    // SIGUSR1 too, taken through a signalfd (`--hold-writes`).
+    // SIGUSR1 and SIGUSR2 too, taken through a signalfd (`--hold-writes`,
+    // `--stop-reading-at-write`).
     sigset_t pipe{};
     if (::sigemptyset(&pipe) != 0 || ::sigaddset(&pipe, SIGPIPE) != 0 ||
-        ::sigaddset(&pipe, SIGUSR1) != 0 ||
+        ::sigaddset(&pipe, SIGUSR1) != 0 || ::sigaddset(&pipe, SIGUSR2) != 0 ||
         ::pthread_sigmask(SIG_BLOCK, &pipe, nullptr) != 0) {
         return 1;
     }
@@ -639,7 +776,8 @@ int main(int argc, char** argv) {
             "[--close-after N] [--hold-writes U] [--target-silent-write U] "
             "[--unreachable-write U] [--delay-writes U MS] "
             "[--delay-writes-from U MS N] "
-            "[--refuse-write U CODE] [--busy-write U]");
+            "[--refuse-write U CODE] [--busy-write U] "
+            "[--stop-reading-at-write U] [--close-at-write U]");
         return EXIT_USAGE;
     }
     return options.tcp ? run_tcp(bus, options) : run_pty(bus, options);
