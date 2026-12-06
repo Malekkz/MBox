@@ -222,7 +222,7 @@ D-27 records the choices the contract left open.
 | New generation | Number: the highest found plus 1. Directory mode `3770`, files `0640`, set explicitly. `header` is written under `.tmp.header.<pid>`, set ready, renamed, set RUNNING; then `current` is switched by renaming a link over it |
 | Old generation | Its state is set to RETIRING |
 | `proc.tagd` | Created or reused, locked, RUNNING, first heartbeat |
-| Owner `tagd` | Its `tags`, `changes` (and `strings`, if any) regions created or reused as any process attaches its owners, by the same code (`attach_owner_regions`); a reused `tags` region repaired. A tag set without the owner starts as before (D-232) |
+| Owner `tagd` | Its `tags`, `changes` (and `strings`, if any) regions created or reused as any process attaches its owners, by the same steps (`attach_owner_regions`; a process's attach keeps its own copy until #294, and a test keeps the two the same, D-232); a reused `tags` region repaired. A tag set without the owner starts as before (D-232) |
 
 `GenerationHost::set_config(config_id, state)` writes scada-tagd's own
 report, `sys.proc.tagd.config_id` and `sys.proc.tagd.config_state`

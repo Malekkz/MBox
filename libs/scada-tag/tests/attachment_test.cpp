@@ -39,7 +39,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <ios>
+#include <iterator>
 #include <memory>
+#include <ostream>
 #include <span>
 #include <sstream>
 #include <string>
@@ -58,6 +61,7 @@ using scada::tag::testing::inode_of;
 using scada::tag::testing::IO_TAG_COUNT;
 using scada::tag::testing::mode_of;
 using scada::tag::testing::names_in;
+using scada::tag::testing::open_directory;
 using scada::tag::testing::OWNER_IO;
 using scada::tag::testing::PROCESS_IO;
 using scada::tag::testing::QUEUE_CMD;
@@ -172,6 +176,100 @@ TEST_F(Attach, Conformance11RegionsGetMode0640UnderUmask077) {
         EXPECT_EQ(mode_of(generation_dir() / name), REGION_MODE) << name;
     }
     EXPECT_EQ(mode_of(generation_dir()), GENERATION_MODE);
+}
+
+// One region file as found on disk: what both ways to own an owner must
+// make alike.
+struct RegionFile {
+    std::string name;
+    std::uintmax_t size = 0;
+    mode_t mode = 0;
+    std::vector<char> bytes;
+
+    friend bool operator==(const RegionFile&, const RegionFile&) = default;
+    friend std::ostream& operator<<(std::ostream& out, const RegionFile& file) {
+        return out << file.name << ": " << file.size << " bytes, mode "
+                   << std::oct << file.mode << std::dec;
+    }
+};
+
+std::vector<RegionFile> region_files(const std::filesystem::path& dir,
+                                     std::span<const std::string> names) {
+    std::vector<RegionFile> files;
+    for (const std::string& name : names) {
+        const std::filesystem::path path = dir / name;
+        std::ifstream stream(path, std::ios::binary);
+        files.push_back({.name = name,
+                         .size = std::filesystem::file_size(path),
+                         .mode = mode_of(path),
+                         .bytes = {std::istreambuf_iterator<char>(stream),
+                                   std::istreambuf_iterator<char>()}});
+    }
+    return files;
+}
+
+// The spec scada-tagd would give `attach_owner_regions` for the owner `io`
+// of the test configuration; its slots in name order are label, level,
+// note, running.
+OwnerRegionsSpec io_regions_spec(std::uint32_t uid,
+                                 std::span<const TagType> types) {
+    return {.generation = 1,
+            .owner_index = OWNER_IO,
+            .name = "io",
+            .uid = uid,
+            .tag_count = IO_TAG_COUNT,
+            .string_slots = 2,
+            .ring_capacity = MIN_CHANGE_RING_CAPACITY,
+            .types = types,
+            .restore = nullptr};
+}
+
+// Owns `io` the way scada-tagd does, from new files, and gives the files it
+// made in `files`.
+::testing::AssertionResult own_io_by_regions(const std::filesystem::path& dir,
+                                             std::uint32_t uid,
+                                             std::span<const std::string> names,
+                                             std::vector<RegionFile>& files) {
+    const std::array<TagType, IO_TAG_COUNT> types{
+        TagType::STRING, TagType::FLOAT64, TagType::STRING, TagType::BOOL};
+    const scada::Fd directory = open_directory(dir);
+    std::uint32_t repaired = 0;
+    std::string failure;
+    const Result<OwnedOwner> owned = attach_owner_regions(
+        directory.get(), io_regions_spec(uid, types), repaired, failure);
+    if (!owned.ok()) {
+        return ::testing::AssertionFailure()
+               << owned.status().message() << ": " << failure;
+    }
+    if (repaired != 0 || owned.value().tags.reused) {
+        return ::testing::AssertionFailure()
+               << "repaired " << repaired << ", reused "
+               << owned.value().tags.reused;
+    }
+    files = region_files(dir, names);
+    return ::testing::AssertionSuccess();
+}
+
+// A process's attach and scada-tagd's `attach_owner_regions` are two
+// copies of the same steps until #294 (decision D-232): for the same owner
+// they make the same files, with the same names, sizes, modes and contents.
+TEST_F(Attach, BothWaysToOwnAnOwnerMakeTheSameRegions) {
+    start_host();
+    const std::array<std::string, 3> names{"tags.io", "strings.io",
+                                           "changes.io"};
+    std::vector<RegionFile> by_attach;
+    {
+        const Attached feeder = attached("io");
+        ASSERT_NE(feeder, nullptr);
+        by_attach = region_files(generation_dir(), names);
+    }
+    for (const std::string& name : names) {
+        ASSERT_TRUE(std::filesystem::remove(generation_dir() / name)) << name;
+    }
+
+    std::vector<RegionFile> by_regions;
+    EXPECT_TRUE(own_io_by_regions(generation_dir(), uid(), names, by_regions));
+    EXPECT_EQ(by_regions, by_attach);
 }
 
 // Success if `found` is in the initial state of a record of type `type`

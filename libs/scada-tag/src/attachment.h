@@ -949,11 +949,13 @@ struct OwnerRegionsSpec {
 // `strings.<owner>` if it has string slots, and `changes.<owner>`, each
 // reused if usable, else created (section 3.2). A reused `tags` region is
 // repaired (section 6.3; `repaired` counts the records) and the `epoch` of
-// a reused ring incremented; every region is brought into memory. Shared by
-// a process's attach (`Attachment`) and by scada-tagd for its own owner
-// (`GenerationHost`, decision D-232), so that there is one way to own an
-// owner. The errors of `attach_own_region`, and IO_ERROR if a region
-// cannot be brought into memory, with `detail`.
+// a reused ring incremented; every region is brought into memory. Used by
+// scada-tagd for its own owner (`GenerationHost`, decision D-232). A
+// process's attach (`Attachment::attach_owner`) keeps its own copy of the
+// same steps until #294: through this function it moved the driver's heap
+// layout enough to fail the generation change's memory bound. A test keeps
+// the two the same. The errors of `attach_own_region`, and IO_ERROR if a
+// region cannot be brought into memory, with `detail`.
 [[nodiscard]] Result<OwnedOwner> attach_owner_regions(
     int dir_fd, const OwnerRegionsSpec& spec, std::uint32_t& repaired,
     std::string& detail);
