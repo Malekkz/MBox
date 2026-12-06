@@ -64,14 +64,15 @@ ProcessedSample good(TagValue value) {
     return sample;
 }
 
-// A GOOD STRING sample with source time `time_ns`.
+// A GOOD STRING sample with source time `time_ns`. The sample views `text`,
+// so the caller keeps it alive until the write.
 ProcessedSample text_sample(std::string_view text, std::int64_t time_ns) {
     ProcessedSample sample;
     sample.write_tag = true;
-    sample.tag = TagWrite{.value = TagValue{.type = tag::TagType::STRING,
-                                            .text = std::string(text)},
-                          .quality = tag::Quality::GOOD,
-                          .source_time_ns = time_ns};
+    sample.tag =
+        TagWrite{.value = TagValue{.type = tag::TagType::STRING, .text = text},
+                 .quality = tag::Quality::GOOD,
+                 .source_time_ns = time_ns};
     return sample;
 }
 
