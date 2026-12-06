@@ -75,6 +75,22 @@ void SimBus::side_effect(std::uint8_t unit_id, std::uint8_t space,
     }
 }
 
+namespace {
+
+// The status of an answer that carries its data: OK, or the outcome every
+// point has under `fault` (NO_VALUE, VALUES_INVALID).
+AnswerStatus data_status(SimBus::Fault fault) noexcept {
+    if (fault == SimBus::Fault::NO_VALUE) {
+        return AnswerStatus::NO_VALUE;
+    }
+    if (fault == SimBus::Fault::VALUES_INVALID) {
+        return AnswerStatus::VALUES_INVALID;
+    }
+    return AnswerStatus::OK;
+}
+
+}  // namespace
+
 std::vector<std::byte> SimBus::answer(std::span<const std::byte> request,
                                       std::int64_t now_ns) {
     const auto tid = get(request, 0, 2);
@@ -153,7 +169,7 @@ std::vector<std::byte> SimBus::answer(std::span<const std::byte> request,
     if (clears) {
         ++side_effect_reads_;
     }
-    append(out, static_cast<std::uint8_t>(AnswerStatus::OK), 1);
+    append(out, static_cast<std::uint8_t>(data_status(now_fault)), 1);
     append(out, count, 2);
     for (std::uint32_t address = first; address < first + count; ++address) {
         const Key key{key_of(unit_id, space), address};
@@ -204,6 +220,8 @@ std::vector<std::byte> SimBus::answer_write(std::span<const std::byte> request,
             break;
         case Fault::NONE:
         case Fault::ABSENT:
+        case Fault::NO_VALUE:
+        case Fault::VALUES_INVALID:
             break;
     }
     std::vector<std::byte> out;

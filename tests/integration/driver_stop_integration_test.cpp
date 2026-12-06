@@ -421,8 +421,9 @@ TEST_F(HungChannel, ShortPausesOfTheProcessDoNotHideAStall) {
 TEST_F(DriverProcess, AStalledWorkerEndsTheProcessAtItsLimit) {
     // 2.6: the stall limit of the channel is three times its longest wait,
     // here `connect_timeout` 1 s, so 3 s; the process ends with its own
-    // status no sooner and not much later, the stall logged with the
-    // channel's name, and no heartbeat after it.
+    // status no sooner than 3 s after its start, and within the limit plus
+    // 1 s of the connection the worker hangs on (DI conformance test 2),
+    // the stall logged with the channel's name, and no heartbeat after it.
     start_tagd({{.name = "line1", .tags = {"d1.v"}}});
     auto sim = start_sim({});
     if (!sim.has_value()) {
@@ -435,13 +436,19 @@ TEST_F(DriverProcess, AStalledWorkerEndsTheProcessAtItsLimit) {
     if (!driver.has_value()) {
         FAIL() << "no driver";
     }
+    // The worker's counter last moved at the connect, read here a little
+    // after it: the upper bound is, if anything, the looser by that.
+    ASSERT_TRUE(prints_times(*sim, "accepted", 1)) << sim->out();
+    const auto hung = SteadyClock::now();
     ASSERT_TRUE(
         logs(*driver,
              R"(channel stalled MESSAGE_ID="driver-stall" CHANNEL="line1")"));
     const std::uint64_t at_stall = driver_status().heartbeat;
     EXPECT_TRUE(ends_with(*driver, EXIT_STALL));
-    EXPECT_TRUE(
-        between(since(started), milliseconds{3000}, milliseconds{5000}));
+    // No sooner than the limit after the start, within it plus 1 s of the
+    // hang.
+    EXPECT_TRUE(since(started) >= milliseconds{3000} &&
+                since(hung) < milliseconds{4000});
     EXPECT_EQ(driver_status().heartbeat, at_stall);
 }
 
@@ -638,6 +645,34 @@ TEST_F(DriverProcess, AnIdleWorkerAndAConnectingOneDoNotStall) {
     EXPECT_FALSE(driver->wait_for_ending(milliseconds{0}).has_value());
     EXPECT_TRUE(stops_cleanly(*driver));
     EXPECT_FALSE(has(driver->err(), "stalled"));
+}
+
+// A suite of its own (one CTest test): the minute it waits would crowd the
+// others' share of an integration test's time.
+class IdleWorker : public DriverProcess {};
+
+TEST_F(IdleWorker, AWorkerIdleForAMinuteDoesNotStall) {
+    // DI conformance test 2: d1 is polled every 60 s (group 3 of the test
+    // tool), its channel's stall limit 3 s. The worker waits a minute
+    // between its first two polls, and the process does not end.
+    start_tagd({{.name = "idle", .tags = {"d1.v"}}});
+    auto sim = start_sim({"--set", "1", "0", "0", "3"});
+    if (!sim.has_value()) {
+        FAIL() << "no simulator";
+    }
+    auto driver = start_driver(
+        joined(tcp_channel("idle", port_of(*sim)), device("d1", 1, "3")));
+    if (!driver.has_value()) {
+        FAIL() << "no driver";
+    }
+    ASSERT_TRUE(prints_times(*sim, "request ", 1)) << driver->err();
+    const auto first = SteadyClock::now();
+    ASSERT_TRUE(prints_times(*sim, "request ", 2, milliseconds{65'000}))
+        << driver->err();
+    EXPECT_GE(since(first), milliseconds{59'000});
+    EXPECT_FALSE(driver->wait_for_ending(milliseconds{0}).has_value());
+    EXPECT_TRUE(stops_cleanly(*driver) && !has(driver->err(), "stalled"))
+        << driver->err();
 }
 
 // --- The start (review M11) -------------------------------------------------

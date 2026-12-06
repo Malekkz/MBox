@@ -3,8 +3,11 @@
 // decision D-180): 10,000 orders over every end of a step and every
 // refusal, a lost claim, a reconnect in the middle of a list and an expiry
 // while unconnected included, with the polls between them. Every allocation of
-// this program is counted while the engine steps; the transport, clock, tags
-// and host here allocate nothing themselves. Not registered in the sanitizer
+// this program is counted while the engine steps, `operator new` and the C
+// library's `malloc`, `calloc` and `realloc` (wrapped by the linker,
+// `--wrap`, D-236); the transport, clock, tags and host here allocate nothing
+// themselves. The engine steps on a thread of its own, as a protocol
+// worker's does (DI conformance test 3). Not registered in the sanitizer
 // builds, whose runtime allocates on its own.
 
 #include "scada/driver/channel_engine.h"
@@ -31,29 +34,63 @@
 #include <memory>
 #include <new>
 #include <span>
+#include <thread>
+
+// The C library's allocator under the linker's --wrap: every call of this
+// program and of the static libraries linked into it reaches the
+// `__wrap_` functions below, which count and call the `__real_` ones.
+// NOLINTBEGIN(readability-identifier-naming,bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp): the linker's names
+extern "C" {
+void* __real_malloc(std::size_t size);
+void* __real_calloc(std::size_t count, std::size_t size);
+void* __real_realloc(void* memory, std::size_t size);
+void* __wrap_malloc(std::size_t size);
+void* __wrap_calloc(std::size_t count, std::size_t size);
+void* __wrap_realloc(void* memory, std::size_t size);
+}
+// NOLINTEND(readability-identifier-naming,bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
 
 namespace {
 
 // Allocations made while `armed`, by any thread: the counter of this test
 // program, which the replaced allocator below must reach.
-// NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables,cppcoreguidelines-owning-memory)
+// NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables)
 std::atomic<bool> armed{false};
 std::atomic<std::uint64_t> allocations{0};
+// NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
 
-void* counted(std::size_t size) {
+void count_if_armed() noexcept {
     if (armed.load(std::memory_order_relaxed)) {
         allocations.fetch_add(1, std::memory_order_relaxed);
     }
-    // NOLINTNEXTLINE(scada-banned,cppcoreguidelines-no-malloc,hicpp-no-malloc): the replaced global allocator itself
-    void* memory = std::malloc(size == 0 ? 1 : size);
+}
+
+// `operator new`: counted once, from the C library's allocator itself.
+void* counted(std::size_t size) {
+    count_if_armed();
+    void* memory = __real_malloc(size == 0 ? 1 : size);
     if (memory == nullptr) {
         throw std::bad_alloc();
     }
     return memory;
 }
-// NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables,cppcoreguidelines-owning-memory)
 
 }  // namespace
+
+// NOLINTBEGIN(readability-identifier-naming,bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp): the linker's names
+void* __wrap_malloc(std::size_t size) {
+    count_if_armed();
+    return __real_malloc(size);
+}
+void* __wrap_calloc(std::size_t count, std::size_t size) {
+    count_if_armed();
+    return __real_calloc(count, size);
+}
+void* __wrap_realloc(void* memory, std::size_t size) {
+    count_if_armed();
+    return __real_realloc(memory, size);
+}
+// NOLINTEND(readability-identifier-naming,bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
 
 // NOLINTBEGIN(cppcoreguidelines-no-malloc,hicpp-no-malloc,misc-new-delete-overloads,readability-inconsistent-declaration-parameter-name,cppcoreguidelines-owning-memory): the replaced global allocator of this test program
 void* operator new(std::size_t size) {
@@ -429,6 +466,23 @@ private:
     }
 };
 
+// Runs `rounds` on a thread of their own, as a protocol worker runs its
+// engine, counting the allocations of every thread from its start to its
+// end: the thread's own creation and end are outside.
+template <class Rounds>
+std::uint64_t allocations_on_a_worker(const Rounds& rounds) {
+    std::uint64_t counted = 0;
+    std::thread worker([&rounds, &counted] {
+        const std::uint64_t before = allocations.load();
+        armed.store(true);
+        rounds();
+        armed.store(false);
+        counted = allocations.load() - before;
+    });
+    worker.join();
+    return counted;
+}
+
 // Every path ran: each case is about 700 rounds.
 void expect_every_path(const CountingHost& host) {
     EXPECT_GT(host.lost_claims, 100U);
@@ -449,15 +503,44 @@ TEST(EngineAllocation, TheWritePathAllocatesNothingOnAnyOfItsEnds) {
     ASSERT_NE(bench.engine.failures().state(1), DeviceStatus::RUNNING);
     constexpr auto CASES = static_cast<std::uint64_t>(Case::CASES);
     constexpr std::uint64_t ROUNDS = 10'000;
-    const std::uint64_t before = allocations.load();
-    armed.store(true);
-    for (std::uint64_t round = 0; round < ROUNDS; ++round) {
-        bench.round(static_cast<Case>(round % CASES));
-    }
-    armed.store(false);
+    const std::uint64_t counted = allocations_on_a_worker([&bench] {
+        for (std::uint64_t round = 0; round < ROUNDS; ++round) {
+            bench.round(static_cast<Case>(round % CASES));
+        }
+    });
     EXPECT_EQ(bench.host.settled, bench.ticket);
-    EXPECT_EQ(allocations.load() - before, 0U);
+    EXPECT_EQ(counted, 0U);
     expect_every_path(bench.host);
+}
+
+// Where the count's own check puts each address it allocates: an
+// allocation whose result is never used may be dropped by the optimiser (a
+// new-expression may be elided, and a `malloc` freed unused removed), which
+// the release build did (3 of 4 counted on ARM64).
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): the volatile sink the optimiser must write to
+void* volatile escaped = nullptr;
+
+TEST(EngineAllocation, TheCountSeesTheCLibrarysAllocator) {
+    // The count's own check: a `malloc`, a `calloc` and a `realloc` on the
+    // worker thread are three allocations, and `operator new`, called as a
+    // function (which is never elided), one.
+    const std::uint64_t counted = allocations_on_a_worker([] {
+        // NOLINTBEGIN(cppcoreguidelines-no-malloc,hicpp-no-malloc,cppcoreguidelines-owning-memory): what the count must see
+        void* memory = std::malloc(8);  // NOLINT(scada-banned)
+        escaped = memory;
+        void* zeroed = std::calloc(2, 8);  // NOLINT(scada-banned)
+        escaped = zeroed;
+        void* grown = std::realloc(memory, 64);  // NOLINT(scada-banned)
+        escaped = grown;
+        std::free(zeroed);                             // NOLINT(scada-banned)
+        std::free(grown != nullptr ? grown : memory);  // NOLINT(scada-banned)
+        void* boxed = ::operator new(sizeof(int));
+        escaped = boxed;
+        ::operator delete(boxed);
+        // NOLINTEND(cppcoreguidelines-no-malloc,hicpp-no-malloc,cppcoreguidelines-owning-memory)
+    });
+    escaped = nullptr;
+    EXPECT_EQ(counted, 4U);
 }
 
 TEST(EngineAllocation, TheReadNowPathAllocatesNothing) {
@@ -467,14 +550,13 @@ TEST(EngineAllocation, TheReadNowPathAllocatesNothing) {
     bench.run(1'000);
     ASSERT_EQ(bench.engine.failures().state(0), DeviceStatus::RUNNING);
     constexpr std::uint64_t ROUNDS = 5'000;
-    const std::uint64_t before = allocations.load();
-    armed.store(true);
-    for (std::uint64_t round = 0; round < ROUNDS; ++round) {
-        bench.read_round(round);
-    }
-    armed.store(false);
+    const std::uint64_t counted = allocations_on_a_worker([&bench] {
+        for (std::uint64_t round = 0; round < ROUNDS; ++round) {
+            bench.read_round(round);
+        }
+    });
     EXPECT_EQ(bench.host.settled, bench.ticket);
-    EXPECT_EQ(allocations.load() - before, 0U);
+    EXPECT_EQ(counted, 0U);
     for (const Reason reason :
          {Reason::NONE, Reason::BUSY, Reason::DEVICE_UNAVAILABLE,
           Reason::EXPIRED_BEFORE_SEND}) {
