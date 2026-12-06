@@ -89,7 +89,22 @@ struct DeviceCaps {
     std::uint64_t max_read_units = 1;   // protocol units in one read
     std::uint64_t max_write_units = 1;  // protocol units in one write
     std::size_t max_frame_bytes = 0;    // largest legal answer (7.1)
+    // The bytes of decoded text one answer may give its STRING VALUE
+    // samples, an empty string counting as one (5.1, D-238); 0:
+    // `max_frame_bytes`. More than MAX_DECODED_TEXT_BYTES is refused when
+    // the channel's engine is built, at its start or at a reload.
+    std::size_t max_decoded_text_bytes = 0;
 };
+
+// The largest decoded-text bound a device may declare (5.1, D-238).
+inline constexpr std::size_t MAX_DECODED_TEXT_BYTES = std::size_t{1} << 20U;
+
+// The decoded-text bound of a device with `caps` (5.1, D-238).
+[[nodiscard]] constexpr std::size_t decoded_text_bound(
+    const DeviceCaps& caps) noexcept {
+    return caps.max_decoded_text_bytes != 0 ? caps.max_decoded_text_bytes
+                                            : caps.max_frame_bytes;
+}
 
 // Static facts of a point (2.8).
 struct PointCaps {

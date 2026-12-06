@@ -4,7 +4,9 @@
 #include "event_log.h"
 #include "scada/common/log.h"
 
+#include "pending_texts.h"
 #include "scada/common/fd.h"
+#include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/driver/carry_types.h"
 #include "scada/driver/channel_engine.h"
@@ -14,7 +16,6 @@
 #include "scada/driver/protocol.h"
 #include "scada/driver/transport.h"
 #include "scada/tag/scada_tag.h"
-#include "scada/tag/types.h"
 #include "system_tags.h"
 #include "tag_writer.h"
 
@@ -215,6 +216,10 @@ void Worker::adopt(std::unique_ptr<ChannelEngine>& engine) noexcept {
     offered_.store(nullptr, std::memory_order_relaxed);
     // The old engine's events, logged under its own positions first.
     hand_events(*engine);
+    // The pending STRING writes view the old engine's texts: written now,
+    // while it is alive, before it goes back to be freed, on every path
+    // below (D-238). The loop's notify follows. Not real-time.
+    writer.write_pending();
     // Swaps only: the old side goes back to the main thread, which frees it
     // (nothing is allocated or freed here).
     std::swap(engine, offered->engine);
@@ -225,7 +230,7 @@ void Worker::adopt(std::unique_ptr<ChannelEngine>& engine) noexcept {
                               std::memory_order_release);
     }
     std::swap(caps_, offered->caps);
-    writer.rebind(offered->handles, system);
+    writer.rebind(offered->handles, system, offered->room);
     if (offered->events.has_value()) {
         std::swap(events_, offered->events);
     }
@@ -284,7 +289,8 @@ bool Worker::adopt_idle() noexcept {
                               std::memory_order_release);
     }
     std::swap(caps_, offered->caps);
-    writer.rebind(offered->handles, system);
+    writer.write_pending();  // none without an engine; rebind wants none
+    writer.rebind(offered->handles, system, offered->room);
     std::swap(older_carry_, offered->carry);
     carried_from_ = config_epoch_;
     config_epoch_ = offered->epoch;
@@ -437,7 +443,8 @@ void Worker::serve(TagWriter& writer) noexcept {
         publish_states(*engine);
         answer_orders(engine.get());
         // A reload's hand-over, at this boundary (D-218); not at the stop.
-        if (!stopping() && offers_open()) {
+        if (!stopping() && offers_open() &&
+            (!offer_with_strings_pending_ || writer.has_pending())) {
             adopt(engine);
             // Not real-time: the close is the transport's own system call,
             // in the loop as every other I/O of the channel.
@@ -615,14 +622,16 @@ void Worker::run() noexcept {
         phase_.store(Phase::DONE, std::memory_order_release);
         return;
     }
-    std::size_t strings = 0;
-    for (const CompiledDevice& device : channel_->devices) {
-        strings += static_cast<std::size_t>(std::count_if(
-            device.points.begin(), device.points.end(), [](const auto& point) {
-                return point.rules.tag_type == tag::TagType::STRING;
-            }));
+    // Built here, on the thread whose writer holds it, as the engine is;
+    // without memory the start fails as for the engine (serve).
+    Result<PendingRoom> room =
+        try_pending_room(*channel_, caps_, handles_.handles.size());
+    if (!room.ok()) {
+        fail(room.status());
+        return;
     }
-    writer_.emplace(ctx_, std::move(handles_), strings, std::move(system_));
+    writer_.emplace(ctx_, std::move(handles_), std::move(room).value(),
+                    std::move(system_));
     TagWriter& writer = *writer_;
     if (!channel_->enabled || transport_ == nullptr) {
         // A disabled channel: its tags are this thread's and written (9.1);

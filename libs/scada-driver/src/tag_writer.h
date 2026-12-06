@@ -6,6 +6,7 @@
 // owns the channel's tags (DI 2.4, CS 12.3), the writes of 9.1, and the
 // system tags of the channel and its devices (11.1, D-146).
 
+#include "pending_texts.h"
 #include "scada/common/realtime.h"
 #include "scada/common/status.h"
 #include "scada/driver/channel_engine.h"
@@ -13,6 +14,7 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/diagnostics.h"
 #include "scada/driver/failure.h"
+#include "scada/driver/protocol.h"
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/scada_tag.h"
@@ -82,20 +84,40 @@ public:
 class TagWriter final : public TagSink {
 public:
     // `ctx` is borrowed and outlives the writer; it must only ever be used
-    // for these tags from the thread that calls the writer. `strings` is the
-    // number of STRING points of the channel: room for one pending write of
-    // each is allocated here. `system` holds the channel's system tags.
-    TagWriter(scada_ctx* ctx, PointHandles handles, std::size_t strings,
+    // for these tags from the thread that calls the writer. `room` is the
+    // channel's pending_room, taken over. `system` holds the channel's
+    // system tags.
+    TagWriter(scada_ctx* ctx, PointHandles handles, PendingRoom room,
               SystemTagHandles system);
 
     // Writes the point's own tag, then one BOOL tag per bit of the sample
     // (CS 5.4) with the quality, flags and time of the point's value, a
-    // point with `tag: false` too. A STRING value is copied into its pending
-    // write, since `scada_tag_write_string` is not real-time; `notify` writes
-    // it. A point without a tag is skipped; a write the library refuses is
-    // counted, never retried.
+    // point with `tag: false` too. A STRING value goes to a pending write,
+    // which `notify` writes: within one delivery, each sample of a point
+    // gets its own, in order, so that a consumer sees every change (#293);
+    // any other write replaces the tag's last pending one. The text is
+    // copied into the arena for a VALUE sample of a delivery (D-238);
+    // otherwise it is viewed where the sample has it, the engine's text of
+    // the point, which stays as it is until the point is processed again.
+    // A point without a tag is skipped; a write the library refuses is
+    // counted, never retried. More pending writes than pending_capacity,
+    // or more bytes than the arena, is a broken invariant: the process ends
+    // (scada::panic).
     SCADA_RT void write_point(std::uint32_t device, std::uint32_t point,
                               const ProcessedSample& sample) noexcept override;
+
+    // The samples of one delivery follow (D-237).
+    SCADA_RT void delivery_begins() noexcept override {
+        texts_.delivery_begins();
+    }
+    SCADA_RT void delivery_ends() noexcept override { texts_.delivery_ends(); }
+
+    // Before a STRING sample of the delivery is processed (D-238): when it
+    // changes the point's text (`text_bytes` is not NO_TEXT) and the
+    // point's last pending write of this delivery views that text, the
+    // view is copied into the arena first.
+    SCADA_RT void sample_begins(std::uint32_t device, std::uint32_t point,
+                                std::size_t text_bytes) noexcept override;
 
     // `sys.dev.<device>.state` is written by `publish_system` after the
     // step that changed it (D-146).
@@ -139,11 +161,23 @@ public:
     // with the refused writes. Not real-time.
     void notify() noexcept;
 
+    // Writes the pending STRING values without the notify, which the
+    // cycle's `notify` gives (D-238): before a hand-over, while the old
+    // engine, whose texts they view, is still alive. Not real-time.
+    void write_pending() noexcept;
+
+    // A STRING write waits for write_pending (for a test hook, D-238).
+    [[nodiscard]] bool has_pending() const noexcept { return !texts_.empty(); }
+
     // At a reload (D-218): the handles of the new configuration's points
     // and its system tags, by the new positions, swapped in; the old ones
     // are left in `handles` and `system` for the main thread to free.
+    // `room` is pending_room of the new configuration, swapped in; the old
+    // room goes back to be freed. No write may be pending (write_pending
+    // first, D-238): one is a broken invariant, and the process ends.
     // Allocates and frees nothing. The worker's thread.
-    SCADA_RT void rebind(PointHandles& handles, SystemTags& system) noexcept;
+    SCADA_RT void rebind(PointHandles& handles, SystemTags& system,
+                         PendingRoom& room) noexcept;
 
     // Reads the panel input of `device`'s output `output` now. Not found
     // (no handle, or an index out of range) when it has none: check 6 then
@@ -168,19 +202,9 @@ private:
     SCADA_RT void write_value(std::uint32_t target,
                               const scada_value& value) noexcept;
 
-    // A STRING write that waits for `notify`.
-    struct PendingText {
-        std::uint32_t handle = SCADA_INVALID_HANDLE;
-        std::uint8_t quality = 0;
-        std::uint16_t flags = 0;
-        std::int64_t source_time_ns = 0;
-        std::size_t length = 0;
-        std::array<char, SCADA_STRING_MAX> text{};
-    };
-
     scada_ctx* ctx_;
     PointHandles handles_;
-    std::vector<PendingText> pending_;  // capacity: the STRING points
+    PendingTexts texts_;  // the pending STRING writes (D-237, D-238)
     SystemTags system_;
     bool written_ = false;
     std::uint64_t refused_ = 0;

@@ -6,6 +6,7 @@
 #include "command_thread.h"
 #include "element.h"
 #include "loader_thread.h"
+#include "pending_texts.h"
 #include "scada/common/clock.h"
 #include "scada/common/fd.h"
 #include "scada/common/log.h"
@@ -1341,6 +1342,8 @@ Status Driver::Impl::assign_channels() noexcept {
                        stall_limit_ns(channel, *protocol_), kept);
         worker->set_config_epoch(config_epoch_);
         worker->set_ignore_offers(settings_.reload_ignore_offers);
+        worker->set_offer_with_strings_pending(
+            settings_.offer_with_strings_pending);
         worker->set_offer_gate(settings_.offer_gate);
         workers_.push_back(worker);
     }
@@ -2944,6 +2947,8 @@ Status Driver::Impl::build_handover(std::size_t channel) {
     if (!resolved.ok()) {
         return resolved;
     }
+    handover->room = detail::pending_room(after, handover->caps,
+                                          handover->handles.handles.size());
     SystemTagHandles system;
     resolved = resolve_system(after, worker->owner(), system);
     if (!resolved.ok()) {

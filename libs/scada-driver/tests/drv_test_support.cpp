@@ -126,6 +126,7 @@ constexpr std::string_view USAGE =
     "           [--hold-written FIFO] [--gate-takes PATH]\n"
     "           [--unreadable-loads N] [--zone-dir DIR]\n"
     "           [--unwritable-shapes] [--reload-ignore-offers]\n"
+    "           [--offer-with-strings-pending]\n"
     "           [--gate-offers PATH] [--gate-release PATH]\n"
     "           [--fault-loads PATH] [--fault-starts PATH]\n"
     "           [--reload-fallback-bytes N]\n"
@@ -178,6 +179,9 @@ constexpr std::string_view USAGE =
     "makes the protocol report no point's raw shape writable.\n"
     "--reload-ignore-offers makes the workers never take a reload's\n"
     "hand-over, so that the reload ends as a stall (exit 4).\n"
+    "--offer-with-strings-pending makes a running channel's worker take a\n"
+    "reload's hand-over only at a step whose STRING writes are still\n"
+    "pending, so that the hand-over writes them first.\n"
     "--gate-offers makes the workers take no reload's hand-over while\n"
     "PATH exists; the main loop runs on. --gate-release makes the main\n"
     "thread hold the command thread's release of a reload, once every\n"
@@ -347,14 +351,16 @@ public:
             !options_.gate_release.empty() || options_.unreadable_loads != 0 ||
             !options_.fault_loads.empty() || !options_.fault_starts.empty() ||
             options_.settings.reload_fallback_bytes != RELOAD_FALLBACK_BYTES ||
-            !options_.settings.zone_dir.empty() || options_.unwritable_shapes) {
+            !options_.settings.zone_dir.empty() || options_.unwritable_shapes ||
+            options_.settings.offer_with_strings_pending) {
             *err_ << "scada-drv-test: --base-dir and a --channel are "
                      "required, --endpoint, --hold-load, --hold-start, "
                      "--hold-written, --gate-takes, --gate-offers, "
                      "--gate-release, "
                      "--unreadable-loads, --fault-loads, --fault-starts, "
                      "--reload-fallback-bytes, "
-                     "--zone-dir and --unwritable-shapes only with --store\n"
+                     "--zone-dir, --unwritable-shapes and "
+                     "--offer-with-strings-pending only with --store\n"
                   << USAGE;
             return std::nullopt;
         }
@@ -396,6 +402,10 @@ private:
         }
         if (arg == "--reload-ignore-offers") {
             options_.settings.reload_ignore_offers = true;
+            return true;
+        }
+        if (arg == "--offer-with-strings-pending") {
+            options_.settings.offer_with_strings_pending = true;
             return true;
         }
         if (arg == "--hold-load") {

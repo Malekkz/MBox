@@ -14,6 +14,7 @@
 #include "scada/driver/plan.h"
 #include "scada/driver/point_rules.h"
 #include "scada/driver/protocol.h"
+#include "scada/driver/raw_value.h"
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/tag_value.h"
 #include "scada/driver/timing.h"
@@ -765,6 +766,58 @@ TEST(ChannelEngine, StaleAfterMaxAgeClearedByTheNextGoodRead) {
     rig.run_until(10 * SECOND + 10 * MILLISECOND);
     EXPECT_FALSE(rig.tags.has_flag(0, 0, Flag::STALE));
     EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
+}
+
+// Whether write `write` of `tags` is inside one of its deliveries.
+bool delivered(const RecordingTags& tags, std::size_t write) {
+    const auto& deliveries = tags.deliveries();
+    return std::any_of(deliveries.begin(), deliveries.end(),
+                       [&](const auto& range) {
+                           return write >= range.first && write < range.second;
+                       });
+}
+
+// The STALE marks and GOOD values `tags` wrote, and the writes of either
+// kind on the wrong side of a delivery: a mark inside one, a value outside.
+struct Placement {
+    std::size_t stale = 0;
+    std::size_t good = 0;
+    std::vector<std::size_t> misplaced;
+};
+
+Placement placement(const RecordingTags& tags) {
+    Placement found;
+    const auto& history = tags.history();
+    for (std::size_t write = 0; write < history.size(); ++write) {
+        const auto& written = history[write].written;
+        const bool stale =
+            (written.flags & static_cast<std::uint16_t>(Flag::STALE)) != 0;
+        if (!stale && written.quality != tag::Quality::GOOD) {
+            continue;
+        }
+        ++(stale ? found.stale : found.good);
+        if (delivered(tags, write) == stale) {
+            found.misplaced.push_back(write);
+        }
+    }
+    return found;
+}
+
+// #293 (D-237): the samples of an answer are one delivery, and a write of
+// the engine's own, a point going STALE, is in none: a tag writer keeps
+// every sample of a delivery and coalesces the rest.
+TEST(ChannelEngine, AnAnswerIsOneDeliveryAndAStaleWriteIsInNone) {
+    CompiledChannel channel =
+        channel_of(1, quick_failure(2, 3), TransportKind::TCP, SLOW);
+    channel.devices[0].points[0].rules.max_age_ns = 2 * SECOND;
+    Rig rig(std::move(channel), 1);
+    rig.run_until(2 * SECOND + 2 * MILLISECOND);
+    ASSERT_TRUE(rig.tags.has_flag(0, 0, Flag::STALE));
+    EXPECT_FALSE(rig.tags.nested());
+    const Placement found = placement(rig.tags);
+    EXPECT_GT(found.good, 0U);
+    EXPECT_GT(found.stale, 0U);
+    EXPECT_EQ(found.misplaced, std::vector<std::size_t>{});
 }
 
 // --- PR 137 review: P1 a lost connection is never skipped -----------------
@@ -3116,6 +3169,146 @@ TEST(KeptConnection, AKeptRtuOverTcpWaitsForQuietBeforeTheFirstSend) {
 
 TEST(KeptConnection, TheTransactionCounterGoesOnOverTcp) {
     expect_the_real_answer(TransportKind::TCP, Stale::FIRST_ID, LATENCY / 2);
+}
+
+// --- D-238: a device's decoded-text bound (DI 5.1) -------------------------
+
+// One device: STRING p0 of two units ("abcd"), STRING p1 ("ef"), a number
+// p2 (7) and STRING p3 ("gh"), in one request.
+CompiledChannel text_bound_channel(std::uint8_t second) {
+    const std::uint32_t after = 2U + second;
+    CompiledChannel channel =
+        make_channel({{.name = "d1",
+                       .unit_id = 1,
+                       .points = {{.first = 0, .count = 2, .group = FAST},
+                                  {.first = 2, .count = second, .group = FAST},
+                                  {.first = after, .group = FAST},
+                                  {.first = after + 1, .group = FAST}}}},
+                     ReadRules{.max_units = LARGE});
+    channel.transport = TransportKind::TCP;
+    channel.devices[0].failure = quick_failure(0, 3);
+    for (const std::size_t point : {0U, 1U, 3U}) {
+        PointRules& rules = channel.devices[0].points[point].rules;
+        rules.tag_type = tag::TagType::STRING;
+        rules.raw_kind = RawKind::STRING;
+    }
+    return channel;
+}
+
+// The device's caps, with `bound` its decoded-text bound.
+std::vector<DeviceCaps> text_bound_caps(const CompiledChannel& channel,
+                                        std::size_t bound) {
+    const TestProtocol protocol;
+    std::vector<DeviceCaps> caps{protocol.device_caps(channel.devices[0])};
+    caps.back().max_decoded_text_bytes = bound;
+    return caps;
+}
+
+// NOLINTBEGIN(misc-non-private-member-variables-in-classes): a test rig whose parts are its interface
+struct TextBoundRig {
+    // `second`: the registers of the second STRING point, "ef" then "xy".
+    explicit TextBoundRig(std::size_t bound, std::uint8_t second = 1)
+        : channel(text_bound_channel(second)),
+          bus(bus_of_units(1)),
+          transport(bus, clock, LATENCY),
+          caps(text_bound_caps(channel, bound)),
+          engine(channel, protocol, transport, clock, tags,
+                 std::span<const DeviceCaps>(caps)) {
+        bus.set(1, 0, 0, 0x6162);  // "ab"
+        bus.set(1, 0, 1, 0x6364);  // "cd"
+        bus.set(1, 0, 2, 0x6566);  // "ef"
+        if (second > 1) {
+            bus.set(1, 0, 3, 0x7879);  // "xy"
+        }
+        bus.set(1, 0, 2U + second, 7);
+        bus.set(1, 0, 3U + second, 0x6768);  // "gh"
+    }
+
+    CompiledChannel channel;
+    SimBus bus;
+    SimClock clock;
+    SimTransport transport;
+    RecordingTags tags;
+    TestProtocol protocol;
+    std::vector<DeviceCaps> caps;
+    ChannelEngine engine;
+};
+// NOLINTEND(misc-non-private-member-variables-in-classes)
+
+// Point `point` of the rig's device was written BAD with OUT_OF_RANGE.
+bool out_of_range(const TextBoundRig& rig, std::uint32_t point) {
+    return rig.tags.point(0, point).quality == tag::Quality::BAD &&
+           rig.tags.has_flag(0, point, Flag::OUT_OF_RANGE);
+}
+
+// In order: "abcd" takes 4 of 5 bytes, "ef" would pass the bound, so it and
+// the later STRING "gh" are BAD with OUT_OF_RANGE and counted, in
+// `invalid` as well; the number
+// between them is written as usual, and nothing is a broken answer.
+TEST(EngineTextBound,
+     TheSampleOverTheBoundAndLaterStringsAreBadTheRestWritten) {
+    TextBoundRig rig(5);
+    ASSERT_TRUE(rig.engine.status().ok());
+    (void)run_engine(rig.engine, rig.clock, 300 * MILLISECOND);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
+    EXPECT_TRUE(out_of_range(rig, 1));
+    EXPECT_TRUE(rig.tags.point(0, 2).quality == tag::Quality::GOOD &&
+                rig.tags.point(0, 2).value == 7);
+    EXPECT_TRUE(out_of_range(rig, 3));
+    EXPECT_EQ(rig.engine.counts().broken, 0U);
+    const std::uint64_t counted = rig.engine.device_counts(0).text_over_bound;
+    EXPECT_TRUE(counted >= 2 && counted % 2 == 0) << counted;  // two an answer
+    // A DEVICE_INVALID sample: in sys.dev.<device>.invalid too (11.1).
+    EXPECT_EQ(rig.engine.device_counts(0).invalid, counted);
+}
+
+// Every STRING VALUE sample after the one past the bound is BAD, even one
+// that would fit by itself: "abcd" takes 4 of 6 bytes, "efxy" would pass,
+// and "gh" alone (4 + 2) would not; it is BAD with OUT_OF_RANGE all the
+// same (the C++ review of PR 295).
+TEST(EngineTextBound, AStringAfterTheBoundIsBadEvenIfItWouldFitAlone) {
+    TextBoundRig rig(6, 2);
+    ASSERT_TRUE(rig.engine.status().ok());
+    (void)run_engine(rig.engine, rig.clock, 300 * MILLISECOND);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
+    EXPECT_TRUE(out_of_range(rig, 1));
+    EXPECT_TRUE(rig.tags.point(0, 2).quality == tag::Quality::GOOD &&
+                rig.tags.point(0, 2).value == 7);
+    EXPECT_TRUE(out_of_range(rig, 3));
+}
+
+// The record is noted once for the device, with the bound, however many
+// answers pass it; the count goes on.
+TEST(EngineTextBound, TheRecordIsNotedOnceWithTheBound) {
+    TextBoundRig rig(5);
+    (void)run_engine(rig.engine, rig.clock, 300 * MILLISECOND);
+    const std::uint64_t counted = rig.engine.device_counts(0).text_over_bound;
+    EventRecord record;
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::TEXT_OVER_BOUND, &record), 1U);
+    EXPECT_EQ(record.check, 5U);
+    (void)run_engine(rig.engine, rig.clock, 2 * SECOND);
+    EXPECT_GT(rig.engine.device_counts(0).text_over_bound, counted);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::TEXT_OVER_BOUND), 0U);
+}
+
+// Within the bound, every string is written GOOD and nothing is counted
+// (a bound of 8 holds the 8 bytes here).
+TEST(EngineTextBound, StringsWithinTheBoundAreWritten) {
+    TextBoundRig rig(8);
+    (void)run_engine(rig.engine, rig.clock, 300 * MILLISECOND);
+    for (const std::uint32_t point : {0U, 1U, 3U}) {
+        EXPECT_EQ(rig.tags.point(0, point).quality, tag::Quality::GOOD)
+            << point;
+    }
+    EXPECT_EQ(rig.engine.device_counts(0).text_over_bound, 0U);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::TEXT_OVER_BOUND), 0U);
+}
+
+// `configure` refuses a decoded-text bound over 1 MiB (DI 5.1): the engine
+// is not built; 1 MiB itself is allowed.
+TEST(EngineTextBound, ABoundOverOneMebibyteIsRefused) {
+    EXPECT_FALSE(TextBoundRig(MAX_DECODED_TEXT_BYTES + 1).engine.status().ok());
+    EXPECT_TRUE(TextBoundRig(MAX_DECODED_TEXT_BYTES).engine.status().ok());
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

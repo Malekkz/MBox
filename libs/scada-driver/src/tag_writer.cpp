@@ -1,5 +1,6 @@
 #include "tag_writer.h"
 
+#include "pending_texts.h"
 #include "scada/common/status.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/command_check.h"
@@ -134,15 +135,23 @@ Status write_owner_not_initialised(scada_ctx* ctx, std::uint16_t owner,
     return {};
 }
 
-TagWriter::TagWriter(scada_ctx* ctx, PointHandles handles, std::size_t strings,
+TagWriter::TagWriter(scada_ctx* ctx, PointHandles handles, PendingRoom room,
                      SystemTagHandles system)
-    : ctx_(ctx), handles_(std::move(handles)), system_(ctx, std::move(system)) {
-    pending_.reserve(strings);
-}
+    : ctx_(ctx),
+      handles_(std::move(handles)),
+      texts_(std::move(room)),
+      system_(ctx, std::move(system)) {}
 
-void TagWriter::rebind(PointHandles& handles, SystemTags& system) noexcept {
+void TagWriter::rebind(PointHandles& handles, SystemTags& system,
+                       PendingRoom& room) noexcept {
+    texts_.rebind(room);  // ends the process with a write pending (D-238)
     std::swap(handles_, handles);
     std::swap(system_, system);
+}
+
+void TagWriter::sample_begins(std::uint32_t device, std::uint32_t point,
+                              std::size_t text_bytes) noexcept {
+    texts_.sample_begins(index(device, point).value_or(NO_PENDING), text_bytes);
 }
 
 TagReading TagWriter::panel(std::uint32_t device,
@@ -238,24 +247,7 @@ void TagWriter::write_point(std::uint32_t device, std::uint32_t point,
     }
     const TagWrite& write = sample.tag;
     if (write.value.type == tag::TagType::STRING) {
-        // A second write of the same tag in one step replaces the first;
-        // the others fit the capacity reserved at construction, so nothing
-        // allocates.
-        auto found = std::find_if(
-            pending_.begin(), pending_.end(),
-            [&](const PendingText& text) { return text.handle == target; });
-        if (found == pending_.end() && pending_.size() == pending_.capacity()) {
-            ++refused_;
-            return;
-        }
-        PendingText& text =
-            found != pending_.end() ? *found : pending_.emplace_back();
-        text.handle = target;
-        text.quality = static_cast<std::uint8_t>(write.quality);
-        text.flags = write.flags;
-        text.source_time_ns = write.source_time_ns;
-        text.length = std::min(write.value.text.size(), text.text.size());
-        std::copy_n(write.value.text.data(), text.length, text.text.data());
+        texts_.add(*slot, write);
         return;
     }
     write_value(target, to_scada_value(write));
@@ -348,17 +340,24 @@ void TagWriter::seed(PointSeeds& seeds,
     }
 }
 
-void TagWriter::notify() noexcept {
-    for (const PendingText& text : pending_) {
-        if (scada_tag_write_string(ctx_, text.handle, text.text.data(),
-                                   text.length, text.quality, text.flags,
+void TagWriter::write_pending() noexcept {
+    texts_.drain([this](const PendingText& text) {
+        // The slot is of these handles: a rebind follows the drain.
+        const std::uint32_t target = text.slot < handles_.handles.size()
+                                         ? handles_.handles[text.slot]
+                                         : SCADA_INVALID_HANDLE;
+        if (scada_tag_write_string(ctx_, target, text.text, text.length,
+                                   text.quality, text.flags,
                                    text.source_time_ns) == SCADA_OK) {
             written_ = true;
         } else {
             ++refused_;
         }
-    }
-    pending_.clear();  // keeps its capacity
+    });
+}
+
+void TagWriter::notify() noexcept {
+    write_pending();
     if (!written_) {
         return;
     }
