@@ -17,6 +17,8 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <chrono>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -29,6 +31,8 @@
 #include <thread>
 #include <vector>
 
+#include <poll.h>
+#include <signal.h>  // NOLINT(modernize-deprecated-headers): kill is POSIX's, declared here
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -482,8 +486,35 @@ void decode_on_this_thread(const ThreadCheckedProtocol& checked,
 // EXIT_THREAD_CHECK and "thread check failed: <name>" on its standard
 // error. A fork, not a GoogleTest death test, so that the child may start
 // threads of its own.
+// Reads `descriptor` into `out` until its end; false when no end came
+// within 10 s.
+bool read_until_end(int descriptor, std::string& out) {
+    constexpr int DEADLINE_MS = 10'000;
+    constexpr std::size_t CHUNK = 256;
+    const auto until = std::chrono::steady_clock::now() +
+                       std::chrono::milliseconds{DEADLINE_MS};
+    std::array<char, CHUNK> chunk{};
+    for (;;) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            until - std::chrono::steady_clock::now());
+        pollfd wait{.fd = descriptor, .events = POLLIN, .revents = 0};
+        if (left.count() <= 0 ||
+            ::poll(&wait, 1, static_cast<int>(left.count())) == 0) {
+            return false;
+        }
+        const ssize_t got = ::read(descriptor, chunk.data(), chunk.size());
+        if (got == 0) {
+            return true;
+        }
+        if (got > 0) {
+            out.append(chunk.data(), static_cast<std::size_t>(got));
+        }
+    }
+}
+
 ::testing::AssertionResult ends_with_thread_check(
     const std::function<void()>& call, std::string_view name) {
+    std::string err_of_child;
     std::array<int, 2> ends{};
     if (::pipe(ends.data()) != 0) {
         return ::testing::AssertionFailure() << "no pipe";
@@ -497,18 +528,22 @@ void decode_on_this_thread(const ThreadCheckedProtocol& checked,
         ::_exit(0);
     }
     (void)::close(ends[1]);
-    std::string err;
-    constexpr std::size_t CHUNK = 256;
-    std::array<char, CHUNK> chunk{};
-    for (ssize_t got = ::read(ends[0], chunk.data(), chunk.size()); got > 0;
-         got = ::read(ends[0], chunk.data(), chunk.size())) {
-        err.append(chunk.data(), static_cast<std::size_t>(got));
-    }
-    (void)::close(ends[0]);
-    int status = 0;
-    if (child < 0 || ::waitpid(child, &status, 0) != child) {
+    if (child < 0) {
+        (void)::close(ends[0]);
         return ::testing::AssertionFailure() << "no child";
     }
+    // Its standard error until it ends, within a deadline: a hung child is
+    // killed and fails the test at once (the review of PR 292).
+    const bool ended = read_until_end(ends[0], err_of_child);
+    (void)::close(ends[0]);
+    if (!ended) {
+        (void)::kill(child, SIGKILL);
+    }
+    int status = 0;
+    if (::waitpid(child, &status, 0) != child || !ended) {
+        return ::testing::AssertionFailure() << "the child hung or was lost";
+    }
+    const std::string& err = err_of_child;
     const std::string expected = "thread check failed: " + std::string(name);
     if (!WIFEXITED(status) || WEXITSTATUS(status) != EXIT_THREAD_CHECK ||
         err.find(expected) == std::string::npos) {

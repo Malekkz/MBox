@@ -640,9 +640,29 @@ TEST(ChannelEngine, SeveralSamplesOfOnePointInOneDeliveryAreWrittenInOrder) {
 
 constexpr std::array<std::uint8_t, 2> GATEWAY_SIZES{5, 20};
 
-// The live units 1 to `units` - 1 of `rig` are RUNNING and GOOD, each read
-// at its period after `from_ns` (no gap longer than a period and the dead
-// unit's time-out), and the connection never closed.
+// True when no write of `device`'s point after its first GOOD one carried
+// COMM_FAIL: the point never went bad between two reads (the review of
+// PR 292).
+bool never_comm_failed_after_its_first_read(const RecordingTags& tags,
+                                            std::uint32_t device) {
+    bool read = false;
+    for (const RecordingTags::Logged& logged : tags.history()) {
+        if (logged.device != device || logged.point != 0) {
+            continue;
+        }
+        if (read && (logged.written.flags &
+                     static_cast<std::uint16_t>(Flag::COMM_FAIL)) != 0) {
+            return false;
+        }
+        read = read || logged.written.quality == tag::Quality::GOOD;
+    }
+    return read;
+}
+
+// The live units 1 to `units` - 1 of `rig` are RUNNING and GOOD, never
+// COMM_FAIL after their first read, each read at its period after
+// `from_ns` (no gap longer than a period and the dead unit's time-out), and
+// the connection never closed.
 ::testing::AssertionResult live_units_kept(const Rig& rig, std::uint8_t units,
                                            std::int64_t from_ns) {
     constexpr std::int64_t SLACK = 100 * MILLISECOND;  // one time-out
@@ -650,7 +670,8 @@ constexpr std::array<std::uint8_t, 2> GATEWAY_SIZES{5, 20};
         const std::uint32_t device = unit - 1U;
         if (rig.state(device) != DeviceStatus::RUNNING ||
             rig.tags.point(device, 0).quality != tag::Quality::GOOD ||
-            rig.tags.has_flag(device, 0, Flag::COMM_FAIL)) {
+            rig.tags.has_flag(device, 0, Flag::COMM_FAIL) ||
+            !never_comm_failed_after_its_first_read(rig.tags, device)) {
             return ::testing::AssertionFailure() << "unit " << int{unit};
         }
         const std::int64_t gap =
