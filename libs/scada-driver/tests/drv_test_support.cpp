@@ -92,7 +92,7 @@ constexpr std::uint64_t MAX_REFUSED = std::uint64_t{1} << 32;
 constexpr std::uint8_t MAX_UNIT_ID = 247;
 constexpr std::uint8_t MAX_RETRIES = 10;
 constexpr std::uint32_t MAX_REGISTER = 1'000'000;
-constexpr std::uint32_t MAX_GROUP = 2;
+constexpr std::uint32_t MAX_GROUP = 3;
 // A unit of the test protocol is 16 bits; a substitute is any INT64 the
 // command line can give.
 constexpr std::uint64_t MAX_RAW = 0xFFFFU;
@@ -105,6 +105,9 @@ constexpr std::uint32_t MAX_BAUD = 4'000'000;
 constexpr std::int64_t FAST_MS = 200;
 constexpr std::int64_t NORMAL_MS = 1'000;
 constexpr std::int64_t SLOW_MS = 10'000;
+// Group 3: a worker idle for a minute between polls (DI conformance test 2,
+// D-236).
+constexpr std::int64_t IDLE_MS = 60'000;
 constexpr std::size_t MAX_LOG_QUEUE = LOG_MAX_QUEUE_CAPACITY;
 // CS 4.6 `max_pending_writes`: 1 to 256.
 constexpr std::size_t MAX_PENDING_WRITES = 256;
@@ -188,8 +191,9 @@ constexpr std::string_view USAGE =
     "it a reload goes through the detach and reattach.\n"
     "Without --store, the configuration is given by the options below.\n"
     "A driver of the test protocol. A point reads one unit of space 0 into\n"
-    "an INT64 tag <device>.<point>; GROUP is 0 (200 ms), 1 (1 s) or 2\n"
-    "(10 s). --hang and --spin make the channel's first receive block or\n"
+    "an INT64 tag <device>.<point>; GROUP is 0 (200 ms), 1 (1 s), 2\n"
+    "(10 s) or 3 (60 s). --hang and --spin make the channel's first receive "
+    "block or\n"
     "spin for good, deaf to the stop; --hang-after makes the receive after\n"
     "N exchanges block so. --refuse-write refuses the writes of\n"
     "VALUE to the system tag TAG once SKIP of them were written.\n"
@@ -544,7 +548,8 @@ private:
             {.name = "normal",
              .period_ns = NORMAL_MS * NS_PER_MS,
              .priority = 2},
-            {.name = "slow", .period_ns = SLOW_MS * NS_PER_MS, .priority = 3}};
+            {.name = "slow", .period_ns = SLOW_MS * NS_PER_MS, .priority = 3},
+            {.name = "idle", .period_ns = IDLE_MS * NS_PER_MS, .priority = 4}};
         Endpoint endpoint;
         const std::string_view kind = next();
         endpoint.host_or_path = next();

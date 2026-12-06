@@ -321,6 +321,70 @@ TEST(CommandCore, AnOutcomeWithAByteSentCountsTheWrite) {
               code_of(Reason::RATE_LIMITED));
 }
 
+// A source and the mode its requests need (check 5).
+struct SourceInMode {
+    std::uint8_t source;
+    std::int64_t mode;
+};
+constexpr std::array<SourceInMode, 3> EVERY_SOURCE{
+    SourceInMode{.source = SCADA_SOURCE_OPERATOR, .mode = 2},
+    SourceInMode{.source = SCADA_SOURCE_REMOTE, .mode = 3},
+    SourceInMode{.source = SCADA_SOURCE_AUTO, .mode = 1}};
+
+TEST(CommandCore, EverySourcesWriteCountsAtItsFirstByteSent) {
+    // DI conformance test 27: whichever the source, a write with nothing
+    // sent gives its room back and a write with a byte sent is counted.
+    for (const SourceInMode from : EVERY_SOURCE) {
+        Rig rig(1, WriteLimits{.max_per_day = 1});
+        rig.reads.mode_reading = good_int(from.mode);
+        rig.core.take(0, direct(1.0, SPEED, from.source), NOW, WALL);
+        ASSERT_TRUE(rig.answer_next(false));  // nothing sent
+        rig.core.collect(NOW, WALL);
+        rig.core.take(0, direct(2.0, SPEED, from.source), NOW, WALL);
+        ASSERT_TRUE(rig.answer_next(true, SCADA_RESULT_OK, Reason::NONE));
+        rig.core.collect(NOW, WALL);
+        ASSERT_EQ(rig.results.posted.size(), 2U) << int{from.source};
+        EXPECT_EQ(rig.results.posted[1].second.status, SCADA_RESULT_OK);
+    }
+}
+
+// After a write counted from `counted`, a request from every source is
+// over the limit, and nothing more goes out.
+::testing::AssertionResult every_source_over_after(SourceInMode counted) {
+    Rig rig(1, WriteLimits{.max_per_day = 1});
+    rig.reads.mode_reading = good_int(counted.mode);
+    rig.core.take(0, direct(1.0, SPEED, counted.source), NOW, WALL);
+    if (!rig.answer_next(true, SCADA_RESULT_OK, Reason::NONE)) {
+        return ::testing::AssertionFailure() << "no order";
+    }
+    rig.core.collect(NOW, WALL);
+    for (const SourceInMode over : EVERY_SOURCE) {
+        rig.reads.mode_reading = good_int(over.mode);
+        rig.core.take(0, direct(2.0, SPEED, over.source), NOW + SECOND, WALL);
+        if (rig.results.posted.back().second.protocol_error !=
+            code_of(Reason::RATE_LIMITED)) {
+            return ::testing::AssertionFailure()
+                   << "not over the limit from " << int{over.source};
+        }
+    }
+    Order order{};
+    if (rig.results.posted.size() != 1U + EVERY_SOURCE.size() ||
+        rig.link.take_order(order)) {
+        return ::testing::AssertionFailure() << "a request went out";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+TEST(CommandCore, TheLimitRefusesTheRequestOverItFromEverySource) {
+    // DI conformance test 27: the limit is the output's. A write counted
+    // from one source puts every source over it, AUTO and REMOTE as the
+    // operator.
+    for (const SourceInMode counted : EVERY_SOURCE) {
+        EXPECT_TRUE(every_source_over_after(counted))
+            << "counted from " << int{counted.source};
+    }
+}
+
 TEST(CommandCore, AReadNowIsAnOrderOfItsPointWithNoOutput) {
     Rig rig(1, WriteLimits{.max_per_day = 1});
     scada_write_request read_now{};

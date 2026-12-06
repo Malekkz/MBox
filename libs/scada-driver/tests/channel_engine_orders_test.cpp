@@ -682,6 +682,55 @@ TEST(EngineOrders, AWriteThatTimesOutClosesTheStreamAndIsNotSentAgain) {
     EXPECT_EQ(rig.writes().size(), 1U);
 }
 
+// Device 1 of `rig` is as it was: RUNNING in the same epoch (no loss, no
+// identity check again), its point GOOD without COMM_FAIL.
+bool second_device_kept(const Rig& rig, std::uint64_t epoch) {
+    const RecordingTags::Written point = rig.tags.point(1, 0);
+    return rig.engine.failures().state(1) == DeviceStatus::RUNNING &&
+           rig.engine.failures().epoch(1) == epoch &&
+           point.quality == tag::Quality::GOOD &&
+           !rig.tags.has_flag(1, 0, tag::QualityFlag::COMM_FAIL);
+}
+
+// Runs `rig` for 2 s a millisecond at a time: whether device 1 was kept at
+// every step, and its point's writes when the reconnect was first seen.
+std::pair<bool, int> watch_the_reconnect(Rig& rig, std::uint64_t epoch,
+                                         int connects) {
+    bool kept = true;
+    int polled_at_reconnect = 0;
+    const std::int64_t until = rig.clock.monotonic_ns() + (2 * SECOND);
+    while (rig.clock.monotonic_ns() < until) {
+        rig.run_until(rig.clock.monotonic_ns() + MILLISECOND);
+        kept = kept && second_device_kept(rig, epoch);
+        if (polled_at_reconnect == 0 && rig.transport.connects() > connects) {
+            polled_at_reconnect = rig.tags.point(1, 0).writes;
+        }
+    }
+    return {kept, polled_at_reconnect};
+}
+
+TEST(EngineOrders, AWriteTimeOutsReconnectKeepsTheOtherDevices) {
+    // Conformance test 36: the write to unit 1 times out, the connection is
+    // closed abortively and reopened at once, well within one request
+    // deadline. Unit 2's device keeps its value, state and epoch at every
+    // millisecond, and is polled again after the reconnect.
+    Rig rig(1, 2);
+    rig.start();
+    const std::uint64_t epoch = rig.engine.failures().epoch(1);
+    rig.bus.script_writes(1, {{WriteAnswer::SILENT, 0}});
+    const int connects = rig.transport.connects();
+    rig.engine.add_order(rig.order(1));
+    const auto [kept, polled_at_reconnect] =
+        watch_the_reconnect(rig, epoch, connects);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE));
+    EXPECT_EQ(rig.transport.abortive_closes(), 1);
+    EXPECT_GT(rig.transport.connects(), connects);
+    EXPECT_TRUE(kept);
+    EXPECT_GT(rig.tags.point(1, 0).writes, polled_at_reconnect);
+    EXPECT_EQ(rig.engine.counts().losses, 0U);
+}
+
 TEST(EngineOrders, AWriteThatTimesOutOnASerialLineKeepsTheLine) {
     Rig rig(1, 1, TransportKind::SERIAL);
     rig.start();
