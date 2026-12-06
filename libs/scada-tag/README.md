@@ -307,7 +307,11 @@ NOT_INIT and all times 0. The value of a STRING record is its string slot:
 its rank among the owner's STRING tags in slot order.
 
 `scada_tag_heartbeat` writes the heartbeat and returns `SCADA_E_RETIRING`
-when the generation is retiring. It makes no system call. `scada_tag_status`
+when the generation is retiring. It makes no system call. That return does
+not mean the process's queues are drained: a consumer drains each queue it
+consumes with `scada_queue_next` until that returns `SCADA_E_RETIRING`
+(contract 11.3, step 2) before it detaches, or the records it has not taken
+are lost (D-239). `scada_tag_status`
 fills a `scada_status` (generation, its state, the process index, whether
 `scada-tagd` is down, and what attach created, reused and repaired) and
 returns `SCADA_E_RETIRING` or `SCADA_E_TAGD_DOWN` when that is the case.
@@ -722,7 +726,10 @@ memcpy(&out.value, &measured, sizeof out.value);   /* the bits of a double */
 scada_tag_write(ctx, flow, &out);
 
 /* in the main loop, at most every third of the heartbeat timeout: */
-if (scada_tag_heartbeat(ctx) == SCADA_E_RETIRING) { /* detach, attach again */ }
+if (scada_tag_heartbeat(ctx) == SCADA_E_RETIRING) {
+    /* a consumer first calls scada_queue_next on each of its queues until
+       it returns SCADA_E_RETIRING; then detach, attach again */
+}
 scada_tag_detach(ctx);
 ```
 
@@ -889,7 +896,11 @@ ctest --preset perf -R scada-tag-wake-perf-test
   `scada-tagd` with another tag set, every event a post accepted is
   delivered, and no request of the old generation is executed in the new
   one. Its processes are `scada-tag-test-crosser` (in `tests/crosser/`),
-  which reattaches when a queue call returns `SCADA_E_RETIRING`. The queue
+  which reattaches when a queue call returns `SCADA_E_RETIRING`; a
+  producer also when its heartbeat does, a consumer only once
+  `scada_queue_next` has drained the old generation (contract 11.3, step
+  2; D-239). A third test runs a consumer that sees RETIRING first at its
+  heartbeat. The queue
   rules of a RETIRING generation are in `Queues.*` (refusal, drains, the
   handshake stress) and `Keeper.*` (ids after a change, unconsumed records
   counted at removal).

@@ -245,6 +245,31 @@ TEST_F(RetiringQueues,
     end_in_generation_2(*feed, *hist, *second);
 }
 
+// #296: a consumer that sees RETIRING at its heartbeat, before it calls
+// scada_queue_next again, still drains the old generation before it
+// reattaches (contract 11.3, step 2). In CI the plain consumer hit this
+// window by chance and lost every record of the first generation.
+TEST_F(RetiringQueues,
+       Conformance21AConsumerThatSeesRetiringAtItsHeartbeatDrainsFirst) {
+    std::optional<RunningTagd> first = tagd();
+    std::optional<ChildProcess> hist =
+        crosser("hist", "consume-late", "events.feed", "");
+    std::optional<ChildProcess> feed =
+        crosser("feed", "post", "events.feed", std::to_string(EVENTS));
+    if (!first.has_value() || !hist.has_value() || !feed.has_value()) {
+        ADD_FAILURE() << "the processes did not start";
+        return;
+    }
+    ASSERT_TRUE(prints(*feed, EVENTS_BEFORE));
+    std::optional<RunningTagd> second = change_generation(*first);
+    if (!second.has_value()) {
+        ADD_FAILURE() << "the second scada-tagd did not start";
+        return;
+    }
+    EXPECT_TRUE(every_accepted_event_delivered(*feed, *hist));
+    end_in_generation_2(*feed, *hist, *second);
+}
+
 TEST_F(RetiringQueues,
        Conformance21NoRequestOfTheOldGenerationIsExecutedInTheNewOne) {
     std::optional<RunningTagd> first = tagd();

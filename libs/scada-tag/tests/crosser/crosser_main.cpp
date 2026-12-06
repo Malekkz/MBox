@@ -16,6 +16,10 @@
 //                          "done" at the end and then idles.
 //   consume <events>       consumes and acknowledges events, printing
 //                          "got <time_ns>" for each.
+//   consume-late <events>  as consume, but calls only the heartbeat until
+//                          it returns SCADA_E_RETIRING: a consumer busy
+//                          elsewhere that sees RETIRING at its heartbeat
+//                          before its next scada_queue_next (#296).
 //   request <cmd> <n>      posts n write requests with a lifetime of 10 s,
 //                          one about every 5 ms, printing "posted <stamp>
 //                          gen <generation>" for each that returned
@@ -147,11 +151,18 @@ public:
         return attach();
     }
 
-    // True once SIGTERM has arrived. Writes the heartbeat, and reattaches
-    // when the generation retires.
+    // True once SIGTERM has arrived. Writes the heartbeat. When the
+    // generation retires, a producer reattaches at once; a consumer does
+    // not: its next scada_queue_next drains the old generation and then
+    // returns SCADA_E_RETIRING, on which it reattaches (contract 11.3,
+    // step 2). Reattaching here lost every record the consumer had not
+    // taken yet (#296).
     [[nodiscard]] bool stopping() {
-        if (scada_tag_heartbeat(ctx_) == SCADA_E_RETIRING && !reattach()) {
-            return true;
+        if (scada_tag_heartbeat(ctx_) == SCADA_E_RETIRING) {
+            retiring_seen_ = true;
+            if (!consumer_ && !reattach()) {
+                return true;
+            }
         }
         const timespec none{};
         return ::sigtimedwait(&signals_, nullptr, &none) >= 0;
@@ -191,7 +202,17 @@ public:
         return 0;
     }
 
-    int consume() {
+    // `late`: the consume-late mode.
+    int consume(bool late) {
+        consumer_ = true;
+        // Each heartbeat gets a time to come: the heartbeat period of the
+        // test's tag set is 50 ms.
+        while (late && !retiring_seen_) {
+            if (stopping()) {
+                return 0;
+            }
+            pause_ns(RETRY_PAUSE_NS);
+        }
         for (;;) {
             scada_event_record record{};
             const int code =
@@ -257,6 +278,7 @@ public:
     }
 
     int drive() {
+        consumer_ = true;
         for (;;) {
             scada_write_request request{};
             const int code =
@@ -328,6 +350,10 @@ private:
     scada_queue* first_ = nullptr;
     scada_queue* second_ = nullptr;
     std::uint64_t generation_ = 0;
+    // A heartbeat returned SCADA_E_RETIRING at least once.
+    bool retiring_seen_ = false;
+    // The process consumes its first queue (consume, consume-late, drive).
+    bool consumer_ = false;
 };
 
 int run(std::span<const std::string_view> args) {
@@ -339,7 +365,8 @@ int run(std::span<const std::string_view> args) {
         count = parse_number(args[ARG_LAST]);
     } else if (mode == "drive" && args.size() == MAX_ARGUMENTS) {
         second = std::string(args[ARG_LAST]);
-    } else if (mode != "consume" || args.size() != MIN_ARGUMENTS) {
+    } else if ((mode != "consume" && mode != "consume-late") ||
+               args.size() != MIN_ARGUMENTS) {
         std::cerr << "scada-tag-test-crosser: bad arguments\n";
         return EXIT_USAGE;
     }
@@ -366,7 +393,7 @@ int run(std::span<const std::string_view> args) {
     if (mode == "drive") {
         return crosser.drive();
     }
-    return crosser.consume();
+    return crosser.consume(mode == "consume-late");
 }
 
 }  // namespace
