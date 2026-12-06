@@ -52,6 +52,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     identity_test.cpp
     identity_text_test.cpp
     check_test.cpp
+    pending_texts_test.cpp
     load_test.cpp
     loader_thread_test.cpp
     log_limit_test.cpp
@@ -83,6 +84,9 @@ target_compile_definitions(scada-driver-unit-test PRIVATE
 # test's own multiply and add and the expected value differs in the last
 # bit.
 target_compile_options(scada-driver-unit-test PRIVATE -ffp-contract=off)
+# The pending STRING writes are the library's own (src/pending_texts.h).
+target_include_directories(scada-driver-unit-test PRIVATE
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/src)
 target_compile_definitions(scada-driver-unit-test PRIVATE
   "SCADA_DRIVER_GOLDEN_VECTORS=\"${CMAKE_CURRENT_SOURCE_DIR}/golden/driver-vectors.txt\""
   # The loader's zone directory is the build's (load_test.cpp).
@@ -101,6 +105,8 @@ scada_add_test(scada-driver-engine-property-test KIND unit
   DEPENDS scada::driver)
 target_compile_options(scada-driver-engine-property-test
   PRIVATE -ffp-contract=off)
+target_include_directories(scada-driver-engine-property-test PRIVATE
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/src)
 # Validation against the compile on random devices (the review of PR 248):
 # a test of its own, apart from the unit tests' time limit. Under the
 # sanitizers it runs fewer devices of the same seed.
@@ -211,6 +217,13 @@ if(NOT SCADA_SANITIZER)
   # The C library's allocator counted too (DI conformance test 3, D-236).
   target_link_options(scada-driver-alloc-test PRIVATE
     "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc")
+  # A worker's start without memory for its pending STRING writes fails
+  # cleanly (D-238): a program whose allocator refuses on demand.
+  scada_add_test(scada-driver-room-alloc-test KIND unit
+    SOURCES pending_room_alloc_test.cpp
+    DEPENDS scada::driver)
+  target_include_directories(scada-driver-room-alloc-test PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/scada-driver/src)
 endif()
 
 # The memory of the load and compile of the worst valid tree under the
@@ -247,7 +260,8 @@ if(SCADA_SANITIZER STREQUAL "")
   add_dependencies(scada-driver-compile-memory-perf-test scada-tagd
     scada-drv-test)
   target_include_directories(scada-driver-compile-memory-perf-test PRIVATE
-    ${PROJECT_SOURCE_DIR}/tests/integration)
+    ${PROJECT_SOURCE_DIR}/tests/integration
+    ${PROJECT_SOURCE_DIR}/libs/scada-driver/src)
   # The real check child takes the host lock of the check user, as every
   # test that starts one does (the review of PR 260): run alone, it never
   # times out on the lock.

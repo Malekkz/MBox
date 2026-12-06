@@ -191,6 +191,10 @@ struct DriverSettings {
     // the main thread's bound is reached and the reload ends as a stall,
     // which restarts onto the new configuration (the lead's C; D-218).
     bool reload_ignore_offers = false;
+    // For tests only: a running channel's worker takes a reload's hand-over
+    // only at a boundary where a STRING write is pending, so that a test
+    // reloads with one pending at the swap every time (D-238).
+    bool offer_with_strings_pending = false;
     // The memory bound of a live reload (RELOAD_FALLBACK_BYTES); a test
     // sets a small one to force the detach and reattach on a small tree.
     // At least 1.

@@ -17,6 +17,7 @@
 #include "scada/driver/tag_value.h"
 #include "scada/driver/timing.h"
 #include "scada/driver/transport.h"
+#include "scada/tag/types.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -228,7 +229,6 @@ ChannelEngine::ChannelEngine(const CompiledChannel& channel,
     }
     const std::int64_t now = clock.monotonic_ns();
     std::size_t frame = 0;
-    std::size_t request_points = 0;
     std::size_t device_points = 0;
     std::size_t companions = 0;
     for (std::size_t index = 0; index < channel.devices.size(); ++index) {
@@ -237,6 +237,11 @@ ChannelEngine::ChannelEngine(const CompiledChannel& channel,
         run.max_frame = index < caps.size() ? caps[index].max_frame_bytes : 0;
         if (device.enabled && run.max_frame == 0 && status_.ok()) {
             status_ = invalid("a device's protocol gives no frame size");
+        }
+        run.text_bound = index < caps.size() ? decoded_text_bound(caps[index])
+                                             : run.max_frame;
+        if (run.text_bound > MAX_DECODED_TEXT_BYTES && status_.ok()) {
+            status_ = invalid("a device's decoded-text bound is over 1 MiB");
         }
         frame = std::max(frame, run.max_frame);
         run.points.resize(device.points.size());
@@ -247,9 +252,6 @@ ChannelEngine::ChannelEngine(const CompiledChannel& channel,
             reset_point_state(point_run.state, compiled.rules.tag_type, now);
             point_run.polled = compiled.poll_group.has_value();
             companions = std::max(companions, compiled.rules.companions.size());
-        }
-        for (const Request& request : device.plan.requests) {
-            request_points = std::max(request_points, request.points.size());
         }
         device_points = std::max(device_points, device.points.size());
         run.chain.reserve(device.points.size());
@@ -265,7 +267,9 @@ ChannelEngine::ChannelEngine(const CompiledChannel& channel,
     }
     tx_.resize(frame);
     rx_.resize(frame);
-    sink_storage_.resize(std::max(request_points, device_points));
+    // One figure for the sink and the tag writer's pending STRING writes
+    // (D-237).
+    sink_storage_.resize(delivery_capacity(channel));
     batch_.reserve(device_points);
     companions_.reserve(companions);
     // The order path builds nothing: its Requests, its queue and the list
@@ -283,6 +287,18 @@ void ChannelEngine::seed_point(std::uint32_t device, std::uint32_t point,
         seed_point_state(devices_[device].points[point].state, stored,
                          substituted);
     }
+}
+
+std::size_t delivery_capacity(const CompiledChannel& channel) noexcept {
+    std::size_t request_points = 0;
+    std::size_t device_points = 0;
+    for (const CompiledDevice& device : channel.devices) {
+        for (const Request& request : device.plan.requests) {
+            request_points = std::max(request_points, request.points.size());
+        }
+        device_points = std::max(device_points, device.points.size());
+    }
+    return std::max(request_points, device_points);
 }
 
 std::int64_t ChannelEngine::step() noexcept {
@@ -1371,6 +1387,54 @@ void ChannelEngine::gather_companions(std::uint32_t device,
     }
 }
 
+std::size_t ChannelEngine::text_bytes(const DeliveredSample& sample) noexcept {
+    if (sample.sample.outcome != Outcome::VALUE) {
+        return TagSink::NO_TEXT;
+    }
+    // A raw value that is not a string leaves the text (take_string); its
+    // size here is 0, so a sink copies at most an empty text.
+    return sample.sample.raw.kind == RawKind::STRING
+               ? sample.sample.raw.bytes.size()
+               : 0;
+}
+
+void ChannelEngine::bound_text(std::uint32_t device) noexcept {
+    DeviceRun& run = devices_[device];
+    const CompiledDevice& compiled = channel_->devices[device];
+    // In the samples' order, an empty string counting as one byte: the
+    // sample that would pass the bound, and each later STRING VALUE sample
+    // of the answer, is BAD with OUT_OF_RANGE; the others are written as
+    // usual (DI 5.1, D-238).
+    std::size_t used = 0;
+    bool over = false;
+    for (DeliveredSample& sample : batch_) {
+        if (sample.sample.outcome != Outcome::VALUE ||
+            compiled.points[sample.point].rules.tag_type !=
+                tag::TagType::STRING) {
+            continue;
+        }
+        const std::size_t cost = std::max<std::size_t>(text_bytes(sample), 1);
+        if (!over && cost <= run.text_bound - used) {
+            used += cost;
+            continue;
+        }
+        over = true;
+        sample.sample =
+            RawSample{.outcome = Outcome::DEVICE_INVALID,
+                      .mark = {.quality = tag::Quality::BAD,
+                               .flags = static_cast<std::uint16_t>(
+                                   tag::QualityFlag::OUT_OF_RANGE)}};
+        ++run.diag.text_over_bound;
+    }
+    if (over && !run.text_noted) {
+        run.text_noted = true;
+        note_event(device, DeviceEvent::TEXT_OVER_BOUND, 0,
+                   static_cast<std::uint32_t>(
+                       std::min<std::size_t>(run.text_bound, UINT32_MAX)),
+                   {});
+    }
+}
+
 void ChannelEngine::process(std::uint32_t device,
                             std::span<const DeliveredSample> samples) noexcept {
     DeviceRun& run = devices_[device];
@@ -1384,9 +1448,15 @@ void ChannelEngine::process(std::uint32_t device,
         restarted(device);
         return;
     }
+    bound_text(device);
+    tags_->delivery_begins();
     for (std::size_t index = 0; index < batch_.size(); ++index) {
         const DeliveredSample& sample = batch_[index];
         gather_companions(device, index);
+        const PointRules& rules = compiled.points[sample.point].rules;
+        if (rules.tag_type == tag::TagType::STRING) {
+            tags_->sample_begins(device, sample.point, text_bytes(sample));
+        }
         process_sample(compiled.points[sample.point].rules,
                        run.points[sample.point].state, sample.sample,
                        companions_, times, processed_);
@@ -1398,6 +1468,7 @@ void ChannelEngine::process(std::uint32_t device,
         }
         tags_->write_point(device, sample.point, processed_);
     }
+    tags_->delivery_ends();
     run.comm_failed = false;
 }
 

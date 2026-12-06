@@ -6063,7 +6063,7 @@ Decision:
 - **Test 2.** `scada-drv-test` gets poll group 3, 60 s, and the fixture its `period.idle` tag. `IdleWorker.AWorkerIdleForAMinuteDoesNotStall` (a suite of its own, for its minute) waits for the second poll a minute after the first, the process alive. `DriverProcess.AStalledWorkerEndsTheProcessAtItsLimit` asserts the end within the limit plus 1 s of the simulator's `accepted`, read a little after the connect the worker hangs on.
 - **Test 3.** `scada-driver-alloc-test` counts `malloc`, `calloc` and `realloc` too, through the linker's `--wrap` (the driver library is static, so its calls are wrapped), and `operator new` once, from `__real_malloc`. The engine steps on a thread of its own, as a protocol worker's does; `EngineAllocation.TheCountSeesTheCLibrarysAllocator` checks the count. The scan-thread half is #287's.
 - **Tests 4 and 19.** The test protocol answers `NO_VALUE` and `VALUES_INVALID` (the data of OK, every point's outcome `NO_VALUE` or `DEVICE_INVALID`), on the loopback's faults of those names. `ChannelEngine.NoValueAndDeviceInvalidAnswersNeverDemote` and `.ASentinelOnlyAnswerNeverDemotes` (an invalid marker on every value): 19 such answers with `demote_after` 2, the device RUNNING, no failure counted, the point BAD without COMM_FAIL.
-- **Test 6.** `ChannelEngine.SeveralSamplesOfOnePointInOneDeliveryAreWrittenInOrder`: a protocol that wraps the test protocol delivers three samples of one point in one answer; the point is written three times, in order. A numeric tag gets one change entry per change (TD 6.2). Row 6 is partial for string points: the tag writer keeps one pending text per tag within a step (`tag_writer.cpp`), so several samples of one string point give one change entry; #293 fixes it (the review of PR 292).
+- **Test 6.** `ChannelEngine.SeveralSamplesOfOnePointInOneDeliveryAreWrittenInOrder`: a protocol that wraps the test protocol delivers three samples of one point in one answer; the point is written three times, in order. A numeric tag gets one change entry per change (TD 6.2). Row 6 is partial for string points: the tag writer keeps one pending text per tag within a step (`tag_writer.cpp`), so several samples of one string point give one change entry; #293 fixes it (the review of PR 292). Since D-237, row 6 is covered.
 - **Test 35.** N = 5 and N = 20 units on the engine with a TCP channel's rules over the loopback and its clock: one silent unit is demoted alone, the others GOOD with no gap longer than a period and a time-out, no close or reconnect; a "no route" unit the same; a silent gateway closes once every unit has had its time-out, nobody demoted by then. The real socket's part is the process tests' of 7.3; the 300-device run is #108's.
 - **Test 36.** `EngineOrders.AWriteTimeOutsReconnectKeepsTheOtherDevices`: unit 1's write times out, the connection is closed abortively and reopened at once; unit 2's device stays RUNNING in the same epoch (no loss, no identity check again), its point GOOD at every millisecond, and is polled after the reconnect. With the close after a write time-out counted as a loss, the test fails.
 - Rows 3, 29, 37 and 38 name #287 for their scan-thread and local fail-safe halves.
@@ -6072,3 +6072,87 @@ Decision:
   - row 3's count does not see aligned `operator new`, `aligned_alloc`, `posix_memalign`, or allocations inside shared libraries (the wrap reaches only what is linked statically), which row 3's gap names;
   - the 60 s idle test shows that an idle worker does not stall; it does not show the cap on a worker's wait;
   - the DI 35 tests assert no COMM_FAIL in any write of a live unit's point after its first read, not only at the end; the thread-check parent waits for its child with a 10 s deadline and kills it, so that a hung child fails at once.
+
+## D-237: Every sample of a STRING point reaches the change ring (#293)
+
+Date: 2026-12-06
+Phase / issue: 2, #104, #293; DI 5.3, 9; reference 5.3
+Status: proposed (the lead's ruling on #293: option 1, a reservation sized from the sink's capacity, measured against every memory gate).
+
+D-238 keeps this decision's rule, every sample of a delivery its own change, and replaces its 280-byte room: a pending write views the engine's text or a copy in a byte arena, and a device's decoded text per answer is bounded (DI 0.11). The measurements below are of this decision's room.
+
+Context: a STRING write waits for the worker's `notify`, since `scada_tag_write_string` is not real-time. The tag writer held one pending write per STRING point, and a second sample of the point in the same step replaced the first. A protocol that delivers several samples of one point in one answer (an event buffer, a burst) lost all but the last for a STRING point, while every other type wrote each sample at once. A consumer of the change ring saw fewer changes than the device gave.
+
+Decision:
+- The engine marks each delivery to its sink: `TagSink::delivery_begins()` before the samples of one `process()`, `delivery_ends()` after. A delivery is an answer's samples, or the COMM_FAIL of a request or a chain. The engine's own writes (a point going STALE) are in none.
+- `TagWriter`: within one delivery, a repeat sample of a STRING point appends a pending write of its own. Any other STRING write replaces the point's last pending write, or appends one if it has none. `notify` writes them in order, so the ring gets each sample's change in the order the device gave them.
+- The room is reserved when the writer is made, and again for a reload's hand-over: `pending_capacity(channel)` = the channel's STRING points + `delivery_capacity(channel)`, and 0 without a STRING point. `delivery_capacity` is the largest delivery the engine's sink holds: the most points of a request or of a device. The engine sizes its sink from the same function.
+- Why it is enough: a step makes at most one exchange, so at most one delivery of an answer, whose repeats are fewer than its samples. The step's other deliveries are COMM_FAIL, one sample per point. Each STRING point has at most one pending write that is not a repeat. `EngineRandom` checks, for every step of its 100 seeds, that no delivery is larger than `delivery_capacity`, that a step's repeats are fewer, and that no delivery begins inside another.
+- Nothing allocates in the step. More pending writes than the room is a broken invariant, not outside input: the process ends through `scada::panic` (coding standard, section 7).
+- A write finds its point's last pending write through an index by point (`PendingRoom::last`), not by a search. The search made a step quadratic in the STRING points, since a lost connection writes every point at once. With 65,536 STRING points that step outlasted the 2 s stop budget: the strings tree's generation change below fails on `main` with `driver-stop-overrun`.
+- At a reload the hand-over carries `pending_room` of the new configuration (`EngineHandover::room`, allocated by the main thread). `rebind` swaps its index in, and its room too when it holds more than the writer's, moving the writes still pending into it; what is left goes back to be freed. Before, the room kept the start's size, and a reload that added STRING points had their writes refused.
+- A channel without a STRING point gets no room and no index: its trees cost what they did.
+- `PendingText` is packed to 280 bytes: 250 bytes of text, the source time, handle, index slot, delivery number, flags, quality and length. No compiled maximum length of a STRING point exists, so the slot is the tag's maximum.
+
+Measurements (perf build, this container, x86-64). The strings tree is a new perf tree: the worst tree whose largest device holds 65,536 STRING points (`length: 2`, one register each), the rest coils, padded to 64 MiB: 415,310 points, 3,999,999 nodes, 67,058,210 bytes. "Without" is the branch with `pending_capacity` = the STRING points alone, the reservation before this change: `main` cannot run the strings tree's change (the stop overrun above).
+
+| Gate | Tree | Without | With | Margin with |
+|---|---|---|---|---|
+| Check child, 480 MiB | worst | 408,708 KiB VmPeak (`main`) | 408,716 KiB | 16.8 % |
+| Check child, 480 MiB | strings | 392,504 KiB (`main`) | 392,512 KiB | 20.1 % |
+| Start, 660 MiB (VmHWM of the real driver) | worst | 553,216 KiB (`main`) | 553,232 KiB | 18.1 % |
+| Start, 660 MiB (VmHWM of the real driver) | strings | 564,488 KiB | 564,496 KiB | 16.5 % |
+| Start child with the engines (VmPeak, no tag writer) | strings | 571,052 KiB (`main`) | 571,060 KiB | 15.5 % |
+| Generation change, fixed version +32 MiB | worst | +1,088 KiB (`main`) | +1,088 KiB | 30.9 of 32 MiB left |
+| Generation change, fixed version +32 MiB | strings | +232 KiB | +5,240 KiB | 26.9 of 32 MiB left |
+
+- Virtual memory: the strings tree's VmPeak after the start is 813,364 KiB with the change and 795,440 KiB without. The difference of 17.9 MiB is the reservation, 65,536 × 280 bytes. Its pages stay untouched until a delivery fills them, so it does not show in VmHWM. If one burst filled it, the start's VmHWM would be at most 564,496 + 17,920 = 582,416 KiB, a margin of 13.8 % on 660 MiB.
+- Not measured: a tree of several channels, each with STRING points and a device of 65,536 points. Each such channel reserves its own 17.5 MiB, about 6 at the node limit. Resident memory grows only by the part a burst fills, on each channel at once.
+- `GenerationChangeMemory.TheStringsTreeToTheStringsTreeAddsNoMemory` and `CompileMemory.TheStringsTreeFitsTheCheckModesLimit` hold the strings tree to the gates. The first is the regression test of the quadratic step.
+
+## D-238: Pending STRING writes view the engine's text; a device's decoded text per answer is bounded (DI 0.11)
+
+Date: 2026-12-06
+Phase / issue: 2, #104, #293, PR 295; DI 2.8, 5.1, 11.3
+Status: accepted (the committee's ruling on PR 295, comment 7455518036; the owner delegated the decision, the contract change included).
+
+Context: D-237's room held a copy of every pending text, 280 bytes for each STRING point and each sample of the largest delivery. The start gate, with the room built and filled, failed on the all-STRING tree in channels of one device: 740,620 KiB against 660 MiB. The engine already holds each STRING point's text (`PointState::text`, 250 bytes reserved), and nothing bounded a delivery's text.
+
+Decision:
+- A: a pending STRING write holds a view, not its text (`PendingText::text`). `detail::PendingTexts` keeps the pending writes apart from the tag library, so that a test's sink keeps them as the writer does.
+  - A write outside a delivery (COMM_FAIL, stale, withhold) views the engine's text of the point. That text changes only when the point is processed again (`store_text`), which writes the point again: outside a delivery that write replaces this one (D-237's merge rule); inside one, the engine calls `TagSink::sample_begins` first.
+  - In a delivery, a VALUE sample whose text came from its bytes is copied into the channel's arena. A later write of the point in the same delivery, a sample that is not VALUE, shows that copy, the same text.
+  - `sample_begins(device, point, text_bytes)`, before each STRING sample of a delivery: when the sample changes the text, the point's writes of this delivery that view the old text are pointed to one copy of it, found by `PendingText::prev`. That is at most once per point and delivery.
+  - The arena is bytes, reserved when the writer is made and in a reload's room: the largest decoded-text bound B of the channel's devices, for the VALUE copies, plus 250 bytes × min(B, `delivery_capacity`, STRING points) for the copies of viewed texts (the lead accepted this second part, PR 295). A viewed text is copied at most once per point and answer, and only before a VALUE sample of that point within the bound, which costs at least one byte: so at most min(B, samples, points) copies.
+  - That second part is not charged to the running sum of B: charging it would write BAD a sample that DI 5.1 calls within the bound. A device that declares a bound above `max_frame_bytes` raises this part too; its memory falls on the protocol that declares it, and the start gate measures it.
+  - The entries stay one per STRING point plus `delivery_capacity` (D-237), at 32 bytes each: source time, text, slot, prev, delivery, flags, quality, length. The tag's handle comes from the slot when the write is made.
+  - The hand-over: `Worker::adopt` calls `TagWriter::write_pending` after `take_over` succeeds, before the engines are swapped and before `acknowledge`, on every path, the one that closes the old transport included. It writes the pending writes without `scada_tag_notify`; the cycle's one notify follows. It is not `SCADA_RT`. A failed take-over keeps the old engine, whose texts the views still show. `adopt_idle` calls it too, with nothing pending. `rebind` takes the new room whole; a write still pending there is a broken invariant and ends the process (`scada::panic`). The stop and the detach notify while the engine is alive, as before.
+  - The start: the worker builds its room on its own thread, as it builds the engine, through `try_pending_room`, which returns RESOURCE_EXHAUSTED without memory. `Worker::run` is noexcept, so a `std::bad_alloc` there would end the process instead of failing the start; the room is up to about 17 MiB at a 1 MiB bound (systems review, PR 295). The hand-over builds its room on the main thread inside `build_reload`, which already turns `std::bad_alloc` into a refused reload.
+- B: a device's decoded text per answer is bounded (DI 5.1, 0.11).
+  - `DeviceCaps::max_decoded_text_bytes`, 0 for `max_frame_bytes`; more than 1 MiB is refused when the channel's engine is built: at the channel's start, which fails, or at a live reload, which is refused (DI 5.1; the C++ review of PR 295 asked the contract to say so instead of `configure`). It is not refused in check mode, since today the bound comes from protocol code, not configuration. A protocol that derives the bound from configuration must refuse a bound over 1 MiB in its own `configure`, so that check mode refuses it too.
+  - `ChannelEngine::bound_text`, before the samples are processed: in order, an empty string counting as one byte, the STRING VALUE sample that would pass the bound and every later one of the answer are made DEVICE_INVALID, BAD with OUT_OF_RANGE (5.2; the flag of a STRING sample that is not a string, a protocol fault; no new flag, the lead's ruling), and counted in `DeviceCounts::text_over_bound`. The other samples are written as usual; the answer is not BROKEN.
+  - `text_over_bound` is not a system tag of its own. Each such sample is DEVICE_INVALID, so it is also counted in `sys.dev.<device>.invalid` (DI 11.1, written from `DeviceCounts::invalid`), which users see; the log record says the bound was the cause. The record `driver-text-over-bound` (WARNING, with BOUND) is noted once per device, the first time, and written by the worker after the step.
+  - A view points at the engine's text, so no pointer check of the frame is made: the running sum, before any copy, is what bounds the arena.
+- The test protocol gives a STRING point the bytes of its registers (PR 295); before, every STRING point of a process test read BAD.
+
+Tests:
+- `PendingTexts.*`: a repeat after NO_VALUE or BAD keeps the old text; a write outside a delivery is a view the delivery replaces; a VALUE sample that kept the text is a view; the arena's size; and 100 seeds of random steps with repeats, each pending write checked against the text it was given (it found a run of views that only the last copied, fixed with `prev`).
+- `EngineTexts.EveryPendingWriteWritesTheTextItWasGiven`: the engine with STRING points over 100 seeds, values that change, bytes that are not UTF-8, silent and busy units and lost connections, into a sink that keeps its writes as the writer does and checks each.
+- `EngineTexts.ANoValueWriteBeforeAValueInOneDeliveryKeepsTheOldText`: a protocol that delivers each sample first as NO_VALUE, then as read, so every answer is [p: NO_VALUE, p: VALUE] with a new text; each NO_VALUE write keeps the old text. Without the engine's `sample_begins` call it finds 25 wrong texts; the random test does not, since its protocol never repeats a point (the C++ review's S2).
+- `EngineTextBound.AStringAfterTheBoundIsBadEvenIfItWouldFitAlone`: "abcd" of a 6-byte bound, "efxy" passes it, "gh" would fit by itself and is BAD with OUT_OF_RANGE. It kills the mutant that writes only the first over-bound sample BAD (S1).
+- `ReloadedStrings.AHandOverWithAStringWritePendingWritesItFirst`, a process test in the asan job: a live reload whose hand-over always comes at a step with a STRING write pending, through the test-only setting `DriverSettings::offer_with_strings_pending` (`scada-drv-test --offer-with-strings-pending`). Without `write_pending` in `Worker::adopt`, the rebind ends the process ("a rebind with STRING writes pending") in 5 runs of 5; with it, it passes 5 of 5. `ReloadedStrings.AReloadThatKeepsAStringPointGoesOnWritingIt` also fails 5 of 5 under that mutant, but only because a write happens to be pending; the new test makes it certain (the C++ review's B1).
+- `PendingRoomAllocation.*` (`scada-driver-room-alloc-test`, its own program, whose `operator new` refuses on demand; not in the sanitizer builds): without memory `try_pending_room` returns RESOURCE_EXHAUSTED and does not throw; with memory the room is made.
+- `EngineTextBound.*`: the sample over the bound and the later STRING samples are BAD and counted, in `invalid` too, the number between them written, no broken answer, the record noted once with the bound; within the bound all are written; a bound over 1 MiB is refused, 1 MiB is not.
+- `TagWriterTest.ARepeatAfterANonValueSampleKeepsTheOldText`, `.AReloadWritesThePendingWritesThenTakesTheNewRoom`, `.ARebindWithAWritePendingOrAFullArenaEndsTheProcess`; `ReloadedStrings.*` under ASan, a reload with views pending at the swap.
+
+Measurements (perf build, this container, x86-64; the start child attached to a real generation, every channel's room built by `pending_room` and filled whole, entries and arena; the gate is 660 MiB = 675,840 KiB, its 10 % line 608,256 KiB):
+
+| Tree | Start VmPeak with the engines | Rooms | Margin | Before (D-237's room) |
+|---|---|---|---|---|
+| worst (no STRING point) | 586,980 KiB | 0 KiB | 13.1 % | 586,976 KiB |
+| strings (one channel, 65,536 STRING points) | 576,792 KiB | 5,751 KiB | 14.7 % | 608,536 KiB |
+| all-STRING, 307,684 points in 5 channels of one device | 591,732 KiB | 20,596 KiB | 12.4 % | 740,620 KiB, failed |
+
+- The real driver (`GenerationChangeMemory`): VmHWM after the start 553,152 KiB on the worst tree and 550,672 KiB on the strings tree (18.2 % and 18.5 % on 660 MiB); a fixed version after a damaged one adds 1,088 KiB and 128 KiB, within 32 MiB. The check child's VmPeak is unchanged: 408,728 KiB on the worst tree (16.8 % on 480 MiB), 392,524 KiB on the strings tree, 316,600 KiB on the all-STRING tree.
+- The all-STRING tree is bound by the node limit: 3,999,995 nodes, 54,043,154 bytes, one 65,536-point device per channel (`CompileMemory.TheStringChannelsTreeFitsTheStartBudget`).
+

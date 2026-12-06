@@ -303,6 +303,16 @@ bool EventLog::push_device(std::size_t device, DeviceEvent kind,
                                  {"POINTS", points.view()},
                                  {"COUNT", count.view()}});
         }
+        case DeviceEvent::TEXT_OVER_BOUND: {
+            // Once per device: the bound in BOUND (DI 5.1, D-238).
+            const Number bound(events.check);
+            return queue_->push(LogLevel::WARNING, wall_ns,
+                                "decoded text over the device's bound",
+                                {{"MESSAGE_ID", "driver-text-over-bound"},
+                                 {"CHANNEL", channel},
+                                 {"DEVICE", name},
+                                 {"BOUND", bound.view()}});
+        }
         case DeviceEvent::RESTART:
             return queue_->push(LogLevel::WARNING, wall_ns, "device restart",
                                 {{"MESSAGE_ID", "driver-device-restart"},

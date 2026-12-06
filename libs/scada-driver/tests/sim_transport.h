@@ -197,8 +197,8 @@ private:
     std::int64_t burst_length_ns_ = 0;
 };
 
-// What the engine wrote: the last write of each point, and every device
-// state in order.
+// What the engine wrote: the last write of each point, every device state
+// in order, and which writes were the samples of one delivery.
 class RecordingTags final : public TagSink {
 public:
     struct Written {
@@ -215,6 +215,23 @@ public:
                                DeviceStatus state) noexcept override {
         states_.emplace_back(device, state);
     }
+    SCADA_RT void delivery_begins() noexcept override {
+        nested_ = nested_ || delivering_;
+        delivering_ = true;
+        begun_ = order_.size();
+    }
+    SCADA_RT void delivery_ends() noexcept override {
+        nested_ = nested_ || !delivering_;
+        delivering_ = false;
+        deliveries_.emplace_back(begun_, order_.size());
+    }
+    // The deliveries, in order, as [first, end) ranges of order().
+    [[nodiscard]] const std::vector<std::pair<std::size_t, std::size_t>>&
+    deliveries() const noexcept {
+        return deliveries_;
+    }
+    // A delivery began inside another, or one ended that had not begun.
+    [[nodiscard]] bool nested() const noexcept { return nested_; }
 
     [[nodiscard]] Written point(std::uint32_t device,
                                 std::uint32_t point) const {
@@ -257,6 +274,10 @@ private:
     std::vector<ChannelLink> links_;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> order_;
     std::vector<Logged> history_;
+    std::vector<std::pair<std::size_t, std::size_t>> deliveries_;
+    std::size_t begun_ = 0;
+    bool delivering_ = false;
+    bool nested_ = false;
 };
 
 // Steps `engine` until the clock passes `end_ns`, moving the clock to each

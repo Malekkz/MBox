@@ -29,12 +29,18 @@
 
 #include "channel_builder.h"
 #include "loopback.h"
+#include "pending_texts.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/exchange.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/plan.h"
 #include "scada/driver/point_rules.h"
+#include "scada/driver/protocol.h"
+#include "scada/driver/raw_value.h"
+#include "scada/driver/sample_processing.h"
 #include "scada/driver/scheduler.h"
+#include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
 #include "sim_transport.h"
 #include "test_protocol.h"
@@ -46,7 +52,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
+#include <set>
+#include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -700,17 +710,55 @@ void scan(const Harness& run, std::vector<UnitState>& units,
     }
 }
 
+// The samples of the deliveries [first, end) of `tags` that repeat a point
+// of their own delivery: what a tag writer needs room for beyond one
+// pending write per point (D-237).
+std::size_t repeats(const RecordingTags& tags, std::size_t first,
+                    std::size_t end) {
+    std::size_t count = 0;
+    for (std::size_t index = first; index < end; ++index) {
+        const auto [begin, stop] = tags.deliveries()[index];
+        std::set<std::pair<std::uint32_t, std::uint32_t>> seen;
+        for (std::size_t write = begin; write < stop; ++write) {
+            if (!seen.insert(tags.order()[write]).second) {
+                ++count;
+            }
+        }
+    }
+    return count;
+}
+
 // Steps the engine until the clock passes `end_ns`, as `run_engine` does,
 // and checks that every wake it returns is not before the step began
-// (invariant 7; review M2). Returns the steps taken.
+// (invariant 7; review M2), and that no delivery is larger than
+// delivery_capacity and the repeats of a step's deliveries are fewer
+// (D-237). Returns the steps taken.
 std::size_t run_checked(Harness& run, std::int64_t end_ns,
                         std::vector<std::string>& violations) {
     constexpr std::size_t MAX_STEPS = 1'000'000;
     std::size_t steps = 0;
     while (run.clock.monotonic_ns() <= end_ns && steps < MAX_STEPS) {
         const std::int64_t start = run.clock.monotonic_ns();
+        const std::size_t delivered = run.tags.deliveries().size();
         const std::int64_t next = run.engine.step();
         ++steps;
+        const std::size_t capacity = delivery_capacity(run.scenario.channel);
+        for (std::size_t index = delivered;
+             index < run.tags.deliveries().size(); ++index) {
+            const auto [begin, stop] = run.tags.deliveries()[index];
+            if (stop - begin > capacity) {
+                violations.emplace_back("a delivery of " +
+                                        std::to_string(stop - begin) +
+                                        " samples");
+            }
+        }
+        if (repeats(run.tags, delivered, run.tags.deliveries().size()) >=
+            std::max<std::size_t>(capacity, 1)) {
+            violations.emplace_back("more repeats in a step than a delivery");
+        }
+        if (run.tags.nested()) {
+            violations.emplace_back("a delivery inside another");
+        }
         if (next < start) {
             violations.push_back("a wake " +
                                  std::to_string((start - next) / MILLISECOND) +
@@ -813,6 +861,295 @@ TEST(EngineRandom, TheInvariantsHoldForEverySeed) {
             << " violations, the first: " << violations.front();
     }
     EXPECT_GT(steps, 200'000U);
+}
+
+// --- D-238: every pending STRING write writes the text it was given -----
+
+// A sink that keeps its STRING writes as the tag writer does (PendingTexts:
+// views of the engine's texts, copies in the arena) and checks, after each
+// step, that each writes exactly the text it was given (the committee's
+// ruling on PR 295).
+class CheckedTexts final : public TagSink {
+public:
+    CheckedTexts(const CompiledChannel& channel,
+                 std::span<const DeviceCaps> caps) {
+        std::size_t handles = 0;
+        for (const CompiledDevice& device : channel.devices) {
+            first_.push_back(handles);
+            handles += device.points.size();
+        }
+        texts_ =
+            detail::PendingTexts(detail::pending_room(channel, caps, handles));
+    }
+
+    SCADA_RT void write_point(std::uint32_t device, std::uint32_t point,
+                              const ProcessedSample& sample) noexcept override {
+        if (!sample.write_tag ||
+            sample.tag.value.type != tag::TagType::STRING) {
+            return;
+        }
+        given_.emplace_back(sample.tag.value.text);
+        // The write's index in `given_` as its source time, to find it.
+        TagWrite write = sample.tag;
+        write.source_time_ns = static_cast<std::int64_t>(given_.size() - 1);
+        texts_.add(first_[device] + point, write);
+    }
+    SCADA_RT void device_state(std::uint32_t /*device*/,
+                               DeviceStatus /*state*/) noexcept override {}
+    SCADA_RT void delivery_begins() noexcept override {
+        texts_.delivery_begins();
+    }
+    SCADA_RT void delivery_ends() noexcept override { texts_.delivery_ends(); }
+    SCADA_RT void sample_begins(std::uint32_t device, std::uint32_t point,
+                                std::size_t text_bytes) noexcept override {
+        texts_.sample_begins(first_[device] + point, text_bytes);
+    }
+
+    // The pending writes written: the count whose text is not the one
+    // given; `written` counts them all.
+    std::size_t check(std::size_t& written) {
+        std::size_t wrong = 0;
+        texts_.drain([&](const detail::PendingText& text) {
+            const std::string_view given(
+                given_[static_cast<std::size_t>(text.source_time_ns)]);
+            if (std::string_view(text.text, text.length) !=
+                given.substr(0, SCADA_STRING_MAX)) {
+                ++wrong;
+            }
+            ++written;
+        });
+        given_.clear();
+        return wrong;
+    }
+
+private:
+    std::vector<std::size_t> first_;
+    std::vector<std::string> given_;
+    detail::PendingTexts texts_;
+};
+
+// A channel of 1 to 4 units of 1 to 5 STRING points each, of 1 or 2
+// registers, some with a `max_age` (staleness writes outside deliveries).
+CompiledChannel text_channel(Random& random, std::uint8_t units) {
+    std::vector<DeviceSpec> specs;
+    for (std::uint8_t unit = 1; unit <= units; ++unit) {
+        std::vector<PointSpec> points;
+        const auto count = static_cast<std::uint32_t>(pick(random, 1, 5));
+        for (std::uint32_t index = 0; index < count; ++index) {
+            points.push_back(PointSpec{
+                .first = 2 * index,
+                .count = static_cast<std::uint8_t>(pick(random, 1, 2)),
+                .group = static_cast<std::uint32_t>(pick(random, 0, 1))});
+        }
+        specs.push_back({.name = "d" + std::to_string(unit),
+                         .unit_id = unit,
+                         .points = points});
+    }
+    CompiledChannel channel = make_channel(specs, ReadRules{.max_units = 4});
+    channel.transport = TransportKind::TCP;
+    channel.connection.reconnect_min_ns = 200 * MILLISECOND;
+    channel.connection.reconnect_max_ns = SECOND;
+    channel.connection.connect_timeout_ns = 500 * MILLISECOND;
+    for (CompiledDevice& device : channel.devices) {
+        device.failure.timeout_ns = pick(random, 50, 200) * MILLISECOND;
+        device.failure.write_timeout_ns = device.failure.timeout_ns;
+        device.failure.demote_after = 2;
+        device.failure.backoff_ns = 500 * MILLISECOND;
+        device.failure.backoff_max_ns = 2 * SECOND;
+        for (CompiledPoint& point : device.points) {
+            point.rules.tag_type = tag::TagType::STRING;
+            point.rules.raw_kind = RawKind::STRING;
+            if (pick(random, 0, 2) == 0) {
+                point.rules.max_age_ns = pick(random, 1, 3) * SECOND;
+            }
+        }
+    }
+    return channel;
+}
+
+// A register's two bytes: mostly printable ASCII, now and then a byte that
+// is not UTF-8 (the sample is then BAD and keeps the point's old text).
+std::uint16_t text_register(Random& random) {
+    const auto byte = [&random]() -> std::uint16_t {
+        return pick(random, 0, 9) == 0
+                   ? 0xFF
+                   : static_cast<std::uint16_t>(pick(random, 'a', 'z'));
+    };
+    return static_cast<std::uint16_t>((byte() << 8U) | byte());
+}
+
+// Changes the values of a random unit of `units` on `bus`, and now and then
+// silences it, makes it busy or has the peer close the connection.
+void disturb(Random& random, std::uint8_t units, SimBus& bus,
+             SimTransport& transport) {
+    const auto unit = static_cast<std::uint8_t>(pick(random, 1, units));
+    for (std::uint32_t address = 0; address < 16; ++address) {
+        bus.set(unit, 0, address, text_register(random));
+    }
+    const std::int64_t roll = pick(random, 0, 9);
+    Fault fault = Fault::NONE;
+    if (roll == 0) {
+        fault = Fault::SILENT;
+    } else if (roll == 1) {
+        fault = Fault::BUSY;
+    }
+    bus.fault(unit, fault);
+    if (roll == 2) {
+        transport.close_by_peer();
+    }
+}
+
+// One seed of 30 s: the pending writes whose text was not the one given;
+// `written` counts them all.
+std::size_t text_seed(std::uint64_t seed, std::size_t& written) {
+    constexpr std::int64_t END = 30 * SECOND;
+    Random random{seed};
+    const auto units = static_cast<std::uint8_t>(pick(random, 1, 4));
+    const CompiledChannel channel = text_channel(random, units);
+    const TestProtocol protocol;
+    std::vector<DeviceCaps> caps;
+    caps.reserve(channel.devices.size());
+    for (const CompiledDevice& device : channel.devices) {
+        caps.push_back(protocol.device_caps(device));
+    }
+    SimBus bus;
+    SimClock clock;
+    SimTransport transport(bus, clock, MILLISECOND);
+    CheckedTexts tags(channel, caps);
+    ChannelEngine engine(channel, protocol, transport, clock, tags, caps);
+    if (!engine.status().ok()) {
+        ADD_FAILURE() << engine.status().message();
+        return 1;
+    }
+    for (std::uint8_t unit = 1; unit <= units; ++unit) {
+        bus.map(unit, 0, 0, 15);
+    }
+    std::size_t wrong = 0;
+    std::int64_t next_change = 0;
+    while (clock.monotonic_ns() <= END) {
+        if (clock.monotonic_ns() >= next_change) {
+            disturb(random, units, bus, transport);
+            next_change = clock.monotonic_ns() +
+                          (pick(random, 1, 20) * 100 * MILLISECOND);
+        }
+        const std::int64_t next = engine.step();
+        wrong += tags.check(written);
+        clock.advance_to(std::max(next, clock.monotonic_ns() + 1));
+    }
+    return wrong;
+}
+
+// Over 100 seeds of 30 s each: values that change, silent and busy units
+// and lost connections (COMM_FAIL and stale writes outside deliveries, BAD
+// samples inside them), the engine writing into CheckedTexts: every
+// pending write writes exactly the text given (D-238).
+TEST(EngineTexts, EveryPendingWriteWritesTheTextItWasGiven) {
+    constexpr std::uint64_t SEEDS = 100;
+    std::size_t written = 0;
+    for (std::uint64_t seed = 1; seed <= SEEDS; ++seed) {
+        EXPECT_EQ(text_seed(seed, written), 0U) << "seed " << seed;
+    }
+    EXPECT_GT(written, 10'000U);
+}
+
+// The test protocol, with every sample of its answers delivered twice: first
+// as NO_VALUE, then as it was read. A device whose buffer holds a point's
+// "no value" before its new value (5.3).
+class NoValueFirstProtocol final : public FrameProtocol {
+public:
+    [[nodiscard]] Status configure(
+        const DriverConfig& config, CompiledConfig& out,
+        ConfigErrors& errors) const noexcept override {
+        return inner_.configure(config, out, errors);
+    }
+    [[nodiscard]] DeviceCaps device_caps(
+        const CompiledDevice& device) const noexcept override {
+        return inner_.device_caps(device);
+    }
+    [[nodiscard]] PointCaps point_caps(
+        const CompiledPoint& point) const noexcept override {
+        return inner_.point_caps(point);
+    }
+    [[nodiscard]] Status plan(const CompiledDevice& device,
+                              const ReadRules& read_rules,
+                              ReadPlan& out) const noexcept override {
+        return inner_.plan(device, read_rules, out);
+    }
+    SCADA_RT [[nodiscard]] EncodeResult encode(
+        const CompiledDevice& device, ChannelState& channel,
+        const Request& request, Attempt& attempt,
+        TxBuffer& out) const noexcept override {
+        return inner_.encode(device, channel, request, attempt, out);
+    }
+    SCADA_RT [[nodiscard]] FrameState frame_state(
+        const Request& request, const Attempt& attempt,
+        std::span<const std::byte> received) const noexcept override {
+        return inner_.frame_state(request, attempt, received);
+    }
+    SCADA_RT [[nodiscard]] DecodeResult decode(
+        const CompiledDevice& device, DeviceState& state,
+        const Request& request, const Attempt& attempt,
+        std::span<const std::byte> frame,
+        SampleSink& out) const noexcept override {
+        std::array<DeliveredSample, 4> storage{};
+        SampleSink once(storage);
+        const DecodeResult result =
+            inner_.decode(device, state, request, attempt, frame, once);
+        for (const DeliveredSample& delivered : once.samples()) {
+            (void)out.add(delivered.point,
+                          RawSample{.outcome = Outcome::NO_VALUE});
+            (void)out.add(delivered.point, delivered.sample);
+        }
+        return result;
+    }
+
+private:
+    TestProtocol inner_;
+};
+
+// One delivery of [p: NO_VALUE, p: VALUE "CD"] after p read "AB": the
+// NO_VALUE write keeps "AB", although the VALUE sample changes the
+// engine's text it views before the writes are drained. The engine copies
+// it first (TagSink::sample_begins; D-238, the C++ review of PR 295).
+TEST(EngineTexts, ANoValueWriteBeforeAValueInOneDeliveryKeepsTheOldText) {
+    // The STRING point, polled, and one more in no group, so that the
+    // engine's sink has room for two samples.
+    CompiledChannel channel = make_channel(
+        {DeviceSpec{.name = "d1",
+                    .unit_id = 1,
+                    .points = {PointSpec{.first = 0, .group = 0},
+                               PointSpec{.first = 1, .group = std::nullopt}}}},
+        ReadRules{.max_units = 125});
+    channel.transport = TransportKind::TCP;
+    PointRules& rules = channel.devices[0].points[0].rules;
+    rules.tag_type = tag::TagType::STRING;
+    rules.raw_kind = RawKind::STRING;
+    const NoValueFirstProtocol protocol;
+    const std::vector<DeviceCaps> caps{
+        protocol.device_caps(channel.devices[0])};
+    SimBus bus;
+    bus.map(1, 0, 0, 1);
+    bus.set(1, 0, 0, 0x4142);  // "AB"
+    SimClock clock;
+    SimTransport transport(bus, clock, MILLISECOND);
+    CheckedTexts tags(channel, caps);
+    ChannelEngine engine(channel, protocol, transport, clock, tags, caps);
+    ASSERT_TRUE(engine.status().ok()) << engine.status().message();
+    std::size_t written = 0;
+    std::size_t wrong = 0;
+    std::uint16_t text = 0x4142;
+    while (clock.monotonic_ns() <= 5 * SECOND) {
+        const std::int64_t next = engine.step();
+        const std::size_t before = written;
+        wrong += tags.check(written);
+        if (written > before) {
+            // Each answer brings a new text: "AB", "AC", "AD"...
+            bus.set(1, 0, 0, ++text);
+        }
+        clock.advance_to(std::max(next, clock.monotonic_ns() + 1));
+    }
+    EXPECT_EQ(wrong, 0U);
+    EXPECT_GT(written, 4U);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

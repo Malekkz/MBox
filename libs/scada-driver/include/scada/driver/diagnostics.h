@@ -29,6 +29,9 @@ struct DeviceCounts {
     std::uint64_t refusals = 0;    // busy and gateway answers
     std::uint64_t sentinels = 0;   // NO_VALUE samples and markers
     std::uint64_t invalid = 0;     // DEVICE_INVALID samples, non-finite values
+    // STRING VALUE samples written BAD past the decoded-text bound (5.1,
+    // D-238); not a system tag of 11.1.
+    std::uint64_t text_over_bound = 0;
     std::int64_t last_ok_time_ns = 0;  // ns UTC of the last valid answer; 0
                                        // before the first
     std::int64_t last_status = 0;      // raw code of the last error answer
