@@ -247,7 +247,8 @@ if(SCADA_SANITIZER STREQUAL "")
   add_dependencies(scada-driver-compile-memory-perf-test scada-tagd
     scada-drv-test)
   target_include_directories(scada-driver-compile-memory-perf-test PRIVATE
-    ${PROJECT_SOURCE_DIR}/tests/integration)
+    ${PROJECT_SOURCE_DIR}/tests/integration
+    ${PROJECT_SOURCE_DIR}/libs/scada-driver/src)
   # The real check child takes the host lock of the check user, as every
   # test that starts one does (the review of PR 260): run alone, it never
   # times out on the lock.

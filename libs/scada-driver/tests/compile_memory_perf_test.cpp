@@ -50,6 +50,7 @@
 #include "scada/test/child_process.h"
 #include "scada/test/temp_directory.h"
 #include "sim_transport.h"
+#include "tag_writer.h"
 #include "tagd_fixture.h"
 #include "test_protocol.h"
 
@@ -87,6 +88,8 @@ namespace scada::driver {
 namespace {
 
 constexpr unsigned MIB_BITS = 20;
+// The bits from KiB to bytes.
+constexpr unsigned KIB_BITS = 10;
 constexpr std::size_t POINTS_PER_DEVICE = 65'536;
 // Room left in the file for its header and the closing brackets: more than
 // they take.
@@ -171,6 +174,7 @@ public:
     }
 
     [[nodiscard]] std::string& text() { return out_; }
+    [[nodiscard]] std::size_t nodes() const { return nodes_; }
     [[nodiscard]] std::string counts() const {
         return "\"" + std::to_string(nodes_) + "\",\"" + std::to_string(text_) +
                "\",\"" + std::to_string(items_) + "\",\"" +
@@ -402,6 +406,90 @@ std::string strings_file() {
     return file_of(root, "", "");
 }
 
+// The root of `points` STRING points in channels of one device each, a
+// device as large as a device may be, the last the rest (the committee on
+// PR 295, item 4). A channel's tag writer reserves room for its STRING
+// points and its largest delivery, its one device (D-237): this shape
+// reserves the most the limits allow.
+Root string_channels_root(std::size_t points) {
+    Root root;
+    root.text().reserve(conf::EXPANDED_MAX_BYTES);
+    root.begin_map(1);
+    root.key("channels");
+    root.begin_sequence();
+    std::size_t channels = 0;
+    for (std::size_t first = 0; first < points; first += POINTS_PER_DEVICE) {
+        const std::size_t count = std::min(POINTS_PER_DEVICE, points - first);
+        root.begin_map(4);
+        root.key("protocol");
+        root.scalar('s', "modbus");
+        root.key("file");
+        root.scalar('s', "drivers/modbus/a.yaml");
+        root.key("channel");
+        root.begin_map(2);
+        root.key("name");
+        root.scalar('s', "c" + std::to_string(channels + 1));
+        root.key("type");
+        root.scalar('s', "tcp");
+        root.end();
+        root.key("devices");
+        root.begin_sequence();
+        root.begin_map(3);
+        root.key("name");
+        root.scalar('s', "d" + std::to_string(channels));
+        root.key("unit_id");
+        root.scalar('i', std::to_string(DEVICE_UNIT_BASE));
+        root.key("points");
+        root.begin_sequence();
+        for (std::size_t index = 0; index < count; ++index) {
+            string_point(root, index, 0);
+        }
+        root.add_items(count);
+        root.end();
+        root.end();
+        root.add_items(1);
+        root.end();
+        root.end();
+        ++channels;
+    }
+    root.add_items(channels);
+    root.end();
+    root.end();
+    return root;
+}
+
+// Whether a file of string_channels_root(points) is within the node limit
+// (CF-113) and the file's bytes (CF-1016).
+bool string_channels_fit(std::size_t points) {
+    Root root = string_channels_root(points);
+    return root.nodes() <= conf::MAX_EXPANDED_NODES &&
+           root.text().size() <= conf::EXPANDED_MAX_BYTES - ROOM;
+}
+
+// The most STRING points string_channels_root fits in a valid file; the
+// file's nodes and bytes both grow with them.
+std::size_t string_channels_points() {
+    std::size_t low = 1;  // fits
+    std::size_t high = conf::MAX_EXPANDED_NODES / STRING_POINT_NODES + 1;
+    while (high - low > 1) {
+        const std::size_t middle = low + ((high - low) / 2);
+        (string_channels_fit(middle) ? low : high) = middle;
+    }
+    return low;
+}
+
+// The all-STRING tree in channels of one device (item 4 of the committee
+// on PR 295), its points' count worked out once, before the children fork.
+std::size_t string_channels_count() {
+    static const std::size_t COUNT = string_channels_points();
+    return COUNT;
+}
+
+std::string string_channels_file() {
+    Root root = string_channels_root(string_channels_count());
+    return file_of(root, "", "");
+}
+
 // The health tree (the review of PR 248): the coil tree with 16 health
 // rules a device, each on its own health point and applying to `all`, so
 // that every other point carries the most rules a point may (CF-617) and
@@ -570,8 +658,12 @@ struct Measured {
     std::int64_t peak_kib = -1;
     std::int64_t hwm_kib = -1;
     // After the channel engines are built, as at the driver's start: their
-    // read and write requests (build_writes) beside the compiled file.
+    // read and write requests (build_writes) beside the compiled file, and
+    // the tag writers' rooms for pending STRING writes, filled (D-237).
     std::int64_t engine_peak_kib = -1;
+    std::int64_t engine_hwm_kib = -1;
+    // Those rooms' bytes as reserved.
+    std::int64_t rooms_kib = -1;
     // VmPeak right after the attach, the tag database's regions mapped.
     std::int64_t attach_peak_kib = -1;
     // The tag database's regions the start maps, from /proc/self/maps.
@@ -1000,7 +1092,29 @@ Measured load_and_compile(std::string (*make)(), Run run) {
                 return measured;
             }
         }
+        // Each channel's tag writer reserves its room for pending STRING
+        // writes at the start (D-237): the room as pending_room makes it,
+        // filled whole, more than any step fills it (a loss of every
+        // channel at once writes one a STRING point), so that the room is
+        // resident and counted (the committee on PR 295, item 4).
+        std::vector<detail::PendingRoom> rooms;
+        rooms.reserve(compiled.channels.size());
+        std::size_t room_bytes = 0;
+        for (const CompiledChannel& channel : compiled.channels) {
+            std::size_t channel_points = 0;
+            for (const CompiledDevice& device : channel.devices) {
+                channel_points += device.points.size();
+            }
+            detail::PendingRoom& room = rooms.emplace_back(
+                detail::pending_room(channel, channel_points));
+            room.texts.resize(room.texts.capacity());
+            room_bytes +=
+                (room.texts.capacity() * sizeof(detail::PendingText)) +
+                (room.last.capacity() * sizeof(std::uint32_t));
+        }
+        measured.rooms_kib = static_cast<std::int64_t>(room_bytes >> KIB_BITS);
         measured.engine_peak_kib = status_kib("VmPeak");
+        measured.engine_hwm_kib = status_kib("VmHWM");
         if (run == Run::START) {
             measured.mapped_kib = mapped_regions_kib();
         }
@@ -1017,8 +1131,8 @@ std::string line_of(const Measured& measured) {
          {measured.bytes, measured.nodes, measured.points, measured.outputs,
           measured.data_before_load_kib, measured.data_after_kib,
           measured.peak_kib, measured.hwm_kib, measured.engine_peak_kib,
-          measured.attach_peak_kib, measured.mapped_kib, measured.load_ms,
-          measured.done}) {
+          measured.engine_hwm_kib, measured.rooms_kib, measured.attach_peak_kib,
+          measured.mapped_kib, measured.load_ms, measured.done}) {
         line += std::to_string(value) + " ";
     }
     line += "\n";
@@ -1070,8 +1184,9 @@ Measured measure_in_child(std::size_t data_limit, std::string (*make)(),
     values >> measured.bytes >> measured.nodes >> measured.points >>
         measured.outputs >> measured.data_before_load_kib >>
         measured.data_after_kib >> measured.peak_kib >> measured.hwm_kib >>
-        measured.engine_peak_kib >> measured.attach_peak_kib >>
-        measured.mapped_kib >> measured.load_ms >> measured.done;
+        measured.engine_peak_kib >> measured.engine_hwm_kib >>
+        measured.rooms_kib >> measured.attach_peak_kib >> measured.mapped_kib >>
+        measured.load_ms >> measured.done;
     return measured;
 }
 
@@ -1086,6 +1201,8 @@ void report(const Measured& measured) {
              {"vm_peak_kib", measured.peak_kib},
              {"vm_hwm_kib", measured.hwm_kib},
              {"vm_peak_with_engines_kib", measured.engine_peak_kib},
+             {"vm_hwm_with_engines_kib", measured.engine_hwm_kib},
+             {"string_rooms_kib", measured.rooms_kib},
              {"vm_peak_after_attach_kib", measured.attach_peak_kib},
              {"mapped_tag_regions_kib", measured.mapped_kib},
              {"private_peak_kib",
@@ -1103,7 +1220,9 @@ void report(const Measured& measured) {
               << measured.data_after_kib << " KiB, VmPeak " << measured.peak_kib
               << " KiB, VmHWM " << measured.hwm_kib
               << " KiB, VmPeak with the engines " << measured.engine_peak_kib
-              << " KiB, VmPeak after the attach " << measured.attach_peak_kib
+              << " KiB (VmHWM " << measured.engine_hwm_kib
+              << " KiB, STRING rooms " << measured.rooms_kib
+              << " KiB), VmPeak after the attach " << measured.attach_peak_kib
               << " KiB, tag regions mapped " << measured.mapped_kib
               << " KiB, private part "
               << (measured.mapped_kib < 0
@@ -1146,9 +1265,6 @@ void expect_start_within_budget(std::string (*make)()) {
     // The regions were mapped and counted.
     EXPECT_GT(started.mapped_kib, 0);
 }
-
-// The bits from KiB to bytes.
-constexpr unsigned KIB_BITS = 10;
 
 // The tree `make` gives, for drv-test (the check of scada-drv-test takes
 // the file of drv-test, 13.1), written read-only to `dir` beside a copy of
@@ -1312,6 +1428,27 @@ TEST(CompileMemory, TheStringsTreeFitsTheCheckModesLimit) {
     EXPECT_LE(measured.peak_kib, PEAK_LIMIT_KIB);
     expect_start_within_budget(strings_file);
     expect_real_check_within_gate(strings_file);
+}
+
+// The all-STRING tree in channels of one device each (the committee on PR
+// 295, item 4): the tag writers reserve the most room for pending STRING
+// writes the limits allow, and the start's peak with it filled stays within
+// the start's budget.
+TEST(CompileMemory, TheStringChannelsTreeFitsTheStartBudget) {
+    const std::size_t points = string_channels_count();  // before the forks
+    const Measured measured =
+        measure_in_child(DATA_LIMIT, string_channels_file, Run::CHECK);
+    report(measured);
+    ASSERT_EQ(measured.done, 1) << "the load and compile did not finish "
+                                   "under RLIMIT_DATA of 512 MiB";
+    EXPECT_LE(measured.nodes,
+              static_cast<std::int64_t>(conf::MAX_EXPANDED_NODES));
+    EXPECT_LE(measured.bytes,
+              static_cast<std::int64_t>(conf::EXPANDED_MAX_BYTES));
+    EXPECT_EQ(measured.points, static_cast<std::int64_t>(points));
+    EXPECT_GT(points, 3 * POINTS_PER_DEVICE);  // four channels or more
+    EXPECT_LE(measured.peak_kib, PEAK_LIMIT_KIB);
+    expect_start_within_budget(string_channels_file);
 }
 
 // The health tree: every point but the health points under 16 rules.
