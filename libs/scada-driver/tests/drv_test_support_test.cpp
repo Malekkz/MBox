@@ -2,10 +2,13 @@
 // unsigned and in range, `--help`, a disabled channel and its faults.
 
 #include "drv_test_support.h"
+#include "channel_builder.h"
 #include "scada/common/log.h"
 #include "scada/common/status.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/exchange.h"
 #include "scada/driver/identity.h"
+#include "scada/driver/plan.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/types.h"
 
@@ -13,12 +16,26 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <chrono>
+#include <csignal>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <vector>
+
+#include <poll.h>
+#include <signal.h>  // NOLINT(modernize-deprecated-headers): kill is POSIX's, declared here
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 namespace scada::driver::test {
 namespace {
@@ -443,6 +460,163 @@ TEST(DrvTestArgs, SignsAndNumbersOutOfRangeAreRefused) {
         EXPECT_FALSE(parse(args, err).has_value()) << args[2];
         EXPECT_NE(err.find("usage:"), std::string::npos);
     }
+}
+
+// --- DI conformance test 1: the thread check fires ------------------------
+
+// One channel of one device, d1, with one point.
+CompiledConfig one_device() {
+    CompiledConfig config;
+    config.channels.push_back(make_channel(
+        {DeviceSpec{.name = "d1", .unit_id = 1, .points = adjacent(0, 1, 0)}},
+        ReadRules{.max_units = 4}));
+    return config;
+}
+
+// A worker's call for `device` on the calling thread: a decode of nothing.
+void decode_on_this_thread(const ThreadCheckedProtocol& checked,
+                           const CompiledDevice& device) {
+    DeviceState state;
+    std::array<DeliveredSample, 1> storage{};
+    SampleSink sink(storage);
+    (void)checked.decode(device, state, Request{}, Attempt{}, {}, sink);
+}
+
+// Runs `call` in a child process: success when the child ends with
+// EXIT_THREAD_CHECK and "thread check failed: <name>" on its standard
+// error. A fork, not a GoogleTest death test, so that the child may start
+// threads of its own.
+// Reads `descriptor` into `out` until its end; false when no end came
+// within 10 s.
+bool read_until_end(int descriptor, std::string& out) {
+    constexpr int DEADLINE_MS = 10'000;
+    constexpr std::size_t CHUNK = 256;
+    const auto until = std::chrono::steady_clock::now() +
+                       std::chrono::milliseconds{DEADLINE_MS};
+    std::array<char, CHUNK> chunk{};
+    for (;;) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            until - std::chrono::steady_clock::now());
+        pollfd wait{.fd = descriptor, .events = POLLIN, .revents = 0};
+        if (left.count() <= 0 ||
+            ::poll(&wait, 1, static_cast<int>(left.count())) == 0) {
+            return false;
+        }
+        const ssize_t got = ::read(descriptor, chunk.data(), chunk.size());
+        if (got == 0) {
+            return true;
+        }
+        if (got > 0) {
+            out.append(chunk.data(), static_cast<std::size_t>(got));
+        }
+    }
+}
+
+::testing::AssertionResult ends_with_thread_check(
+    const std::function<void()>& call, std::string_view name) {
+    std::string err_of_child;
+    std::array<int, 2> ends{};
+    if (::pipe(ends.data()) != 0) {
+        return ::testing::AssertionFailure() << "no pipe";
+    }
+    const pid_t child = ::fork();
+    if (child == 0) {
+        (void)::dup2(ends[1], STDERR_FILENO);
+        (void)::close(ends[0]);
+        (void)::close(ends[1]);
+        call();
+        ::_exit(0);
+    }
+    (void)::close(ends[1]);
+    if (child < 0) {
+        (void)::close(ends[0]);
+        return ::testing::AssertionFailure() << "no child";
+    }
+    // Its standard error until it ends, within a deadline: a hung child is
+    // killed and fails the test at once (the review of PR 292).
+    const bool ended = read_until_end(ends[0], err_of_child);
+    (void)::close(ends[0]);
+    if (!ended) {
+        (void)::kill(child, SIGKILL);
+    }
+    int status = 0;
+    if (::waitpid(child, &status, 0) != child || !ended) {
+        return ::testing::AssertionFailure() << "the child hung or was lost";
+    }
+    const std::string& err = err_of_child;
+    const std::string expected = "thread check failed: " + std::string(name);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != EXIT_THREAD_CHECK ||
+        err.find(expected) == std::string::npos) {
+        return ::testing::AssertionFailure()
+               << "status " << status << ", standard error: " << err;
+    }
+    return ::testing::AssertionSuccess();
+}
+
+TEST(ThreadCheck, AWorkersCallOnTheMainThreadEndsTheProcess) {
+    // The check the process tests rely on (DI conformance test 1) fires: a
+    // decode on the thread that built the protocol ends the process with
+    // EXIT_THREAD_CHECK.
+    const CompiledConfig config = one_device();
+    EXPECT_TRUE(ends_with_thread_check(
+        [&config] {
+            const ThreadCheckedProtocol checked(config);
+            decode_on_this_thread(checked, config.channels[0].devices[0]);
+        },
+        "decode"));
+}
+
+TEST(ThreadCheck, AMainCallOnAnotherThreadEndsTheProcess) {
+    const CompiledConfig config = one_device();
+    EXPECT_TRUE(ends_with_thread_check(
+        [&config] {
+            const ThreadCheckedProtocol checked(config);
+            std::thread other([&checked, &config] {
+                (void)checked.device_caps(config.channels[0].devices[0]);
+            });
+            other.join();
+        },
+        "device_caps"));
+}
+
+// Two worker threads call for one device, the first still alive when the
+// second calls: a thread id is reused once its thread has ended.
+void two_workers_for_one_device(const CompiledConfig& config) {
+    const ThreadCheckedProtocol checked(config);
+    const CompiledDevice& device = config.channels[0].devices[0];
+    std::promise<void> called;
+    std::promise<void> release;
+    std::thread first([&] {
+        decode_on_this_thread(checked, device);
+        called.set_value();
+        release.get_future().wait();
+    });
+    called.get_future().wait();
+    std::thread second(
+        [&checked, &device] { decode_on_this_thread(checked, device); });
+    second.join();
+    release.set_value();
+    first.join();
+}
+
+TEST(ThreadCheck, ASecondWorkerThreadForOneDeviceEndsTheProcess) {
+    const CompiledConfig config = one_device();
+    EXPECT_TRUE(ends_with_thread_check(
+        [&config] { two_workers_for_one_device(config); }, "decode"));
+}
+
+TEST(ThreadCheck, EachCallOnItsThreadGoesOn) {
+    // The negative tests' control: the same calls, each on its thread.
+    const CompiledConfig config = one_device();
+    const ThreadCheckedProtocol checked(config);
+    const CompiledDevice& device = config.channels[0].devices[0];
+    (void)checked.device_caps(device);
+    std::thread worker([&checked, &device] {
+        decode_on_this_thread(checked, device);
+        decode_on_this_thread(checked, device);
+    });
+    worker.join();
+    SUCCEED();
 }
 
 }  // namespace

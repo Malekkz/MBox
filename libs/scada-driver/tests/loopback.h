@@ -61,6 +61,11 @@ public:
         // A gateway's answer that it forwarded the request and the unit did
         // not answer (R-19); to a write, the write was executed.
         TARGET_SILENT,
+        // A read answered with its data, every point "no value", or
+        // reported invalid (AnswerStatus NO_VALUE, VALUES_INVALID); a write
+        // as mapped.
+        NO_VALUE,
+        VALUES_INVALID,
     };
     void fault(std::uint8_t unit_id, Fault fault) { faults_[unit_id] = fault; }
     // Requests of `unit_id` that start at a register from `first` to `last`
