@@ -5,6 +5,7 @@
 
 #include "scada/common/cpu_relax.h"
 #include "scada/common/panic.h"
+#include "scada/tag/types.h"
 
 #include <algorithm>
 #include <atomic>

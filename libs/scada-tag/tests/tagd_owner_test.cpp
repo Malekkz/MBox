@@ -18,6 +18,7 @@
 
 #include <bit>
 #include <cstdint>
+#include <ostream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -25,6 +26,7 @@
 namespace {
 
 using scada::StatusCode;
+using scada::tag::GenerationHost;
 using scada::tag::OwnerDefinition;
 using scada::tag::TagDefinition;
 using scada::tag::TagSet;
@@ -36,6 +38,19 @@ constexpr std::uint64_t FIRST_ID = 0x1234'5678'9abc'def0;
 constexpr std::uint64_t SECOND_ID = 0x0fed'cba9'8765'4321;
 constexpr std::int64_t APPLIED = 1;
 constexpr std::int64_t REFUSED = 2;
+
+// Both tags as a reader sees them after write number `write` of `set_config`.
+struct Seen {
+    std::uint32_t write = 0;
+    std::uint64_t id = 0;
+    std::int64_t state = 0;
+
+    friend bool operator==(const Seen&, const Seen&) = default;
+    friend std::ostream& operator<<(std::ostream& out, const Seen& seen) {
+        return out << "write " << seen.write << ": id " << seen.id << ", state "
+                   << seen.state;
+    }
+};
 
 // A context of the C API, detached at the end of the scope.
 class Context {
@@ -201,16 +216,19 @@ TEST_F(TagdOwner, EachChangeIsOneRingEntry) {
     EXPECT_EQ(stats.gaps, 0U);
 }
 
+// The writes of one report, as `seen` records them.
+std::vector<Seen> writes_of(GenerationHost& host, std::vector<Seen>& seen,
+                            std::uint64_t config_id, std::int64_t state) {
+    seen.clear();
+    EXPECT_TRUE(host.set_config(config_id, state).ok());
+    return seen;
+}
+
 // The writes of #289, as a reader sees them after each one. The first
 // report (the id never set): the state, then the id. Another id: 0, then
 // the state, then the new id. The same id: the state alone. An id 0 is
 // never reported.
 TEST_F(TagdOwner, AnIdThatMovesGoesThroughZero) {
-    struct Seen {
-        std::uint32_t write;
-        std::uint64_t id;
-        std::int64_t state;
-    };
     std::vector<Seen> seen;
     use_after_config_write([&](std::uint32_t write) {
         seen.push_back(
@@ -220,28 +238,14 @@ TEST_F(TagdOwner, AnIdThatMovesGoesThroughZero) {
     start_host(with_tagd_owner());
     attach_reader();
 
-    ASSERT_TRUE(host().set_config(FIRST_ID, APPLIED).ok());
-    ASSERT_EQ(seen.size(), 2U);
-    EXPECT_EQ(seen[0].id, 0U);  // NOT_INIT: no value yet
-    EXPECT_EQ(seen[0].state, APPLIED);
-    EXPECT_EQ(seen[1].id, FIRST_ID);
-
-    seen.clear();
-    ASSERT_TRUE(host().set_config(SECOND_ID, REFUSED).ok());
-    ASSERT_EQ(seen.size(), 3U);
-    EXPECT_EQ(seen[0].write, 1U);
-    EXPECT_EQ(seen[0].id, 0U);
-    EXPECT_EQ(seen[0].state, APPLIED);
-    EXPECT_EQ(seen[1].id, 0U);
-    EXPECT_EQ(seen[1].state, REFUSED);
-    EXPECT_EQ(seen[2].id, SECOND_ID);
-    EXPECT_EQ(seen[2].state, REFUSED);
-
-    seen.clear();
-    ASSERT_TRUE(host().set_config(SECOND_ID, APPLIED).ok());
-    ASSERT_EQ(seen.size(), 1U);
-    EXPECT_EQ(seen[0].id, SECOND_ID);
-    EXPECT_EQ(seen[0].state, APPLIED);
+    // The id has no value yet (NOT_INIT, read as 0).
+    EXPECT_EQ(writes_of(host(), seen, FIRST_ID, APPLIED),
+              (std::vector<Seen>{{1, 0, APPLIED}, {2, FIRST_ID, APPLIED}}));
+    EXPECT_EQ(writes_of(host(), seen, SECOND_ID, REFUSED),
+              (std::vector<Seen>{
+                  {1, 0, APPLIED}, {2, 0, REFUSED}, {3, SECOND_ID, REFUSED}}));
+    EXPECT_EQ(writes_of(host(), seen, SECOND_ID, APPLIED),
+              (std::vector<Seen>{{1, SECOND_ID, APPLIED}}));
 
     seen.clear();
     EXPECT_EQ(host().set_config(0, APPLIED).code(),

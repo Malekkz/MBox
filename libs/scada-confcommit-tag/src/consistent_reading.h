@@ -52,7 +52,7 @@ inline constexpr int READING_ATTEMPTS = 3;
 //   "not yet", never a guess.
 template <typename ReadId, typename ReadState>
 [[nodiscard]] ProcessReading consistent_reading(
-    ReadId&& read_id, ReadState&& read_state, int attempts = READING_ATTEMPTS) {
+    ReadId read_id, ReadState read_state, int attempts = READING_ATTEMPTS) {
     const auto no_id = [](const IdRead& read) {
         return !read.value.has_value() || *read.value == 0;
     };

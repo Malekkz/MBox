@@ -30,6 +30,7 @@
 
 #include <bit>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -284,27 +285,28 @@ protected:
         resolve();
     }
 
-    // The writes of one report from `from` (none: never reported) to `to`,
-    // every placement checked. Returns the pairs a reader of one id and the
-    // state would have taken that are neither report.
-    int transition(std::optional<Report> from, Report to) {
+    // The writes of one report from `from` (none: never reported) after
+    // `after`, every placement checked. Returns the pairs a reader of one id
+    // and the state would have taken that are neither report.
+    int transition(std::optional<Report> from, Report after) {
         points_.clear();
         points_.push_back(snapshot());
-        EXPECT_TRUE(host().set_config(to.id, to.state).ok());
+        EXPECT_TRUE(host().set_config(after.id, after.state).ok());
         const std::size_t count = points_.size();
         int naive_mixed = 0;
-        for (std::size_t p1 = 0; p1 < count; ++p1) {
-            for (std::size_t p2 = p1; p2 < count; ++p2) {
-                for (std::size_t p3 = p2; p3 < count; ++p3) {
-                    check_pass(p1, p2, p3, from, to);
-                    naive_mixed += naive_is_mixed(p1, p2, from, to) ? 1 : 0;
+        for (std::size_t first = 0; first < count; ++first) {
+            for (std::size_t middle = first; middle < count; ++middle) {
+                for (std::size_t last = middle; last < count; ++last) {
+                    check_pass(first, middle, last, from, after);
+                    naive_mixed +=
+                        naive_is_mixed(first, middle, from, after) ? 1 : 0;
                 }
             }
         }
         if (from.has_value()) {
             expect_pass(0, *from);
         }
-        expect_pass(count - 1, to);
+        expect_pass(count - 1, after);
         return naive_mixed;
     }
 
@@ -331,14 +333,15 @@ private:
     // scada-tagd's heartbeat fresh so that its owner is not down.
     Snapshot snapshot() {
         host().heartbeat(monotonic_ns());
-        scada_value id{};
-        const int id_code = scada_tag_read(observer_.get(), id_handle_, &id);
+        scada_value id_value{};
+        const int id_code =
+            scada_tag_read(observer_.get(), id_handle_, &id_value);
         scada_value state{};
         const int state_code =
             scada_tag_read(observer_.get(), state_handle_, &state);
         Snapshot point;
-        point.id = {.value = report_value(id_code, id, SCADA_TYPE_UINT64),
-                    .change_count = id.change_count};
+        point.id = {.value = report_value(id_code, id_value, SCADA_TYPE_UINT64),
+                    .change_count = id_value.change_count};
         if (const std::optional<std::uint64_t> bits =
                 report_value(state_code, state, SCADA_TYPE_INT64)) {
             point.state = std::bit_cast<std::int64_t>(*bits);
@@ -346,29 +349,29 @@ private:
         return point;
     }
 
-    [[nodiscard]] ProcessReading pass(std::size_t p1, std::size_t p2,
-                                      std::size_t p3) const {
+    [[nodiscard]] ProcessReading pass(std::size_t first, std::size_t middle,
+                                      std::size_t last) const {
         bool second = false;
         return consistent_reading(
             [&] {
-                const std::size_t point = second ? p3 : p1;
+                const std::size_t point = second ? last : first;
                 second = true;
                 return points_[point].id;
             },
-            [&] { return points_[p2].state; }, 1);
+            [&] { return points_[middle].state; }, 1);
     }
 
-    void check_pass(std::size_t p1, std::size_t p2, std::size_t p3,
-                    std::optional<Report> from, Report to) const {
-        const ProcessReading reading = pass(p1, p2, p3);
+    void check_pass(std::size_t first, std::size_t middle, std::size_t last,
+                    std::optional<Report> from, Report after) const {
+        const ProcessReading reading = pass(first, middle, last);
         if (!reading.config_id.has_value()) {
             return;  // "not yet", or a state of no configuration
         }
         const Report taken{*reading.config_id,
                            reading.config_state.value_or(-1)};
-        EXPECT_TRUE(taken == to || (from.has_value() && taken == *from))
-            << "reads at " << p1 << ", " << p2 << ", " << p3 << " took "
-            << taken.id << " with " << taken.state;
+        EXPECT_TRUE(taken == after || (from.has_value() && taken == *from))
+            << "reads at " << first << ", " << middle << ", " << last
+            << " took " << taken.id << " with " << taken.state;
     }
 
     void expect_pass(std::size_t point, Report expected) const {
@@ -378,15 +381,16 @@ private:
     }
 
     // A reader of the id and then the state, once, as before #289.
-    [[nodiscard]] bool naive_is_mixed(std::size_t p1, std::size_t p2,
+    [[nodiscard]] bool naive_is_mixed(std::size_t first, std::size_t middle,
                                       std::optional<Report> from,
-                                      Report to) const {
-        const std::optional<std::uint64_t> id = points_[p1].id.value;
-        if (!id.has_value() || *id == 0 || !points_[p2].state.has_value()) {
+                                      Report after) const {
+        const std::optional<std::uint64_t>& id_value = points_[first].id.value;
+        const std::optional<std::int64_t>& state = points_[middle].state;
+        if (!id_value.has_value() || *id_value == 0 || !state.has_value()) {
             return false;
         }
-        const Report taken{*id, *points_[p2].state};
-        return !(taken == to || (from.has_value() && taken == *from));
+        const Report taken{*id_value, *state};
+        return !(taken == after || (from.has_value() && taken == *from));
     }
 
     Context observer_;
