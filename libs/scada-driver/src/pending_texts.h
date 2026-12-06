@@ -114,7 +114,7 @@ public:
     // Hands each pending write to `write`, in order, then empties them and
     // the arena. `write` must not call back into this object.
     template <class Write>
-    void drain(Write&& write) noexcept {
+    void drain(const Write& write) noexcept {
         for (const PendingText& text : texts_) {
             if (text.slot < last_.size()) {
                 last_[text.slot] = NO_PENDING;

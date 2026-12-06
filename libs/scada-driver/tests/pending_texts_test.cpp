@@ -141,7 +141,54 @@ TEST(PendingTexts, AValueSampleThatKeptTheTextIsAView) {
     EXPECT_EQ(drain(texts), (std::vector<Drained>{{"held", 1}}));
 }
 
-// A small random source for the property test below.
+// [p: NO_VALUE, p: VALUE "x"] for each STRING point up to min(bound,
+// delivery, points), the most copies of viewed texts the arena's second
+// part holds: each NO_VALUE write keeps its point's old text of 250
+// bytes, the arena is filled to its last byte and not past it. One more
+// point's VALUE sample would pass the bound, so the engine makes it a
+// sample that keeps the text, which copies nothing (the lead's ruling on
+// PR 295; D-238).
+TEST(PendingTexts, ViewsCopiedAcrossPointsFillTheArenaExactly) {
+    constexpr std::size_t POINTS = 5;
+    constexpr std::size_t BOUND = 3;  // min(3, delivery 10, points 5)
+    constexpr std::size_t DELIVERY = 10;
+    const std::size_t arena = BOUND + (BOUND * SCADA_STRING_MAX);
+    PendingTexts texts(room_of(POINTS + DELIVERY, POINTS, arena));
+    std::vector<HeldText> held(POINTS);
+    std::vector<std::string> old;
+    for (std::size_t point = 0; point < POINTS; ++point) {
+        old.emplace_back(SCADA_STRING_MAX, static_cast<char>('a' + point));
+        held[point].set(old.back());
+    }
+    texts.delivery_begins();
+    std::int64_t time = 0;
+    for (std::size_t point = 0; point <= BOUND; ++point) {
+        texts.sample_begins(point, NO_TEXT);  // NO_VALUE
+        texts.add(point, held[point].write(tag::Quality::BAD, ++time));
+        if (point < BOUND) {
+            texts.sample_begins(point, 1);  // VALUE "x", one byte
+            held[point].set("x");
+            texts.add(point, held[point].write(tag::Quality::GOOD, ++time));
+        } else {
+            texts.sample_begins(point, NO_TEXT);  // past the bound: BAD
+            texts.add(point, held[point].write(tag::Quality::BAD, ++time));
+        }
+    }
+    texts.delivery_ends();
+    EXPECT_EQ(texts.arena_used(), texts.arena_size());
+    EXPECT_EQ(drain(texts), (std::vector<Drained>{{old[0], 1},
+                                                  {"x", 2},
+                                                  {old[1], 3},
+                                                  {"x", 4},
+                                                  {old[2], 5},
+                                                  {"x", 6},
+                                                  {old[3], 7},
+                                                  {old[3], 8}}));
+}
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers): the mixer's constants and the ranges of the random steps are the test data
+
+// A small random source for the property test below (splitmix64).
 class Random {
 public:
     explicit Random(std::uint64_t seed) noexcept : state_(seed) {}
@@ -159,86 +206,126 @@ private:
     std::uint64_t state_;
 };
 
-// Over 100 seeds, steps as the engine makes them: writes outside a
-// delivery (COMM_FAIL, stale) that keep each point's text, then a delivery
-// with repeats whose samples are VALUE samples with new text (within the
+// One seed's steps, as the engine makes them: writes outside a delivery
+// (COMM_FAIL, stale) that keep each point's text, then a delivery with
+// repeats whose samples are VALUE samples with new text (within the
 // bound, as the engine holds them), VALUE samples that kept the text, and
 // samples that are not VALUE. Each point's text is one buffer that only a
-// VALUE sample with new text overwrites, as the engine's is. Every pending
-// write writes exactly the text it was given, within pending_capacity and
-// pending_text_bytes (D-238).
+// VALUE sample with new text overwrites, as the engine's is.
+class RandomSteps {
+public:
+    static constexpr std::size_t MAX_TEXT = 8;
+
+    explicit RandomSteps(std::size_t seed)
+        : random_(seed),
+          points_(random_.pick(1, 4)),
+          delivery_(random_.pick(1, 12)),
+          bound_(random_.pick(1, 3 * MAX_TEXT)),
+          texts_(room_of(points_ + delivery_, points_,
+                         bound_ + (std::min({bound_, delivery_, points_}) *
+                                   SCADA_STRING_MAX))),
+          held_(points_) {}
+
+    // One step; the pending writes whose text was not the one given.
+    std::size_t step() {
+        for (std::size_t point = 0; point < points_; ++point) {
+            if (random_.pick(0, 3) == 0) {
+                add(point, tag::Quality::BAD);  // outside: keeps the text
+            }
+        }
+        texts_.delivery_begins();
+        used_ = 0;
+        const std::size_t samples = random_.pick(0, delivery_);
+        for (std::size_t sample = 0; sample < samples; ++sample) {
+            delivered();
+        }
+        texts_.delivery_ends();
+        copied_ = std::max(copied_, texts_.arena_used());
+        std::size_t wrong = 0;
+        texts_.drain([&](const PendingText& text) {
+            const std::string& expected =
+                given_[static_cast<std::size_t>(text.source_time_ns)];
+            if (std::string(text.text, text.length) != expected) {
+                ++wrong;
+            }
+            ++written_;
+        });
+        given_.clear();
+        return wrong;
+    }
+
+    [[nodiscard]] std::size_t written() const noexcept { return written_; }
+    [[nodiscard]] std::size_t copied() const noexcept { return copied_; }
+
+private:
+    // The point's write with its text now; its index in `given_` as its
+    // source time.
+    void add(std::size_t point, tag::Quality quality) {
+        given_.emplace_back(held_[point].write(quality, 0).value.text);
+        const TagWrite write = held_[point].write(
+            quality, static_cast<std::int64_t>(given_.size() - 1));
+        texts_.add(point, write);
+    }
+
+    // One sample of the delivery, of a random point and kind.
+    void delivered() {
+        const std::size_t point = random_.pick(0, points_ - 1);
+        const std::size_t kind = random_.pick(0, 2);
+        std::string text(random_.pick(0, MAX_TEXT), 'a');
+        for (char& each : text) {
+            each = static_cast<char>('a' + random_.pick(0, 25));
+        }
+        const std::size_t cost = std::max<std::size_t>(text.size(), 1);
+        if (kind == 2 || cost > bound_ - used_) {
+            texts_.sample_begins(point, NO_TEXT);  // not VALUE, or past it
+            add(point, tag::Quality::BAD);
+            return;
+        }
+        used_ += cost;
+        if (kind == 0) {
+            texts_.sample_begins(point, text.size());
+            held_[point].set(text);
+            add(point, tag::Quality::GOOD);
+        } else {
+            texts_.sample_begins(point, 0);  // a raw value that kept it
+            add(point, tag::Quality::BAD);
+        }
+    }
+
+    Random random_;
+    std::size_t points_;
+    std::size_t delivery_;
+    std::size_t bound_;
+    PendingTexts texts_;
+    std::vector<HeldText> held_;
+    std::vector<std::string> given_;
+    std::size_t used_ = 0;
+    std::size_t written_ = 0;
+    std::size_t copied_ = 0;
+};
+
+// Over 100 seeds of 200 steps: every pending write writes exactly the text
+// it was given, within pending_capacity and pending_text_bytes (D-238).
 TEST(PendingTexts, RandomStepsWriteEveryTextGiven) {
     constexpr std::size_t SEEDS = 100;
     constexpr std::size_t STEPS = 200;
-    constexpr std::size_t MAX_TEXT = 8;
     std::size_t written = 0;
     std::size_t copied = 0;
     for (std::size_t seed = 1; seed <= SEEDS; ++seed) {
-        Random random(seed);
-        const std::size_t points = random.pick(1, 4);
-        const std::size_t delivery = random.pick(1, 12);
-        const std::size_t bound = random.pick(1, 3 * MAX_TEXT);
-        const std::size_t arena =
-            bound + (std::min({bound, delivery, points}) * SCADA_STRING_MAX);
-        PendingTexts texts(room_of(points + delivery, points, arena));
-        std::vector<HeldText> held(points);
-        std::vector<std::string> given;
+        RandomSteps steps(seed);
         std::size_t wrong = 0;
-        const auto add = [&](std::size_t point, tag::Quality quality) {
-            given.emplace_back(
-                std::string(held[point].write(quality, 0).value.text));
-            TagWrite write = held[point].write(
-                quality, static_cast<std::int64_t>(given.size() - 1));
-            texts.add(point, write);
-        };
         for (std::size_t step = 0; step < STEPS; ++step) {
-            for (std::size_t point = 0; point < points; ++point) {
-                if (random.pick(0, 3) == 0) {
-                    add(point, tag::Quality::BAD);  // outside: keeps the text
-                }
-            }
-            texts.delivery_begins();
-            std::size_t used = 0;
-            const std::size_t samples = random.pick(0, delivery);
-            for (std::size_t sample = 0; sample < samples; ++sample) {
-                const std::size_t point = random.pick(0, points - 1);
-                const std::size_t kind = random.pick(0, 2);
-                std::string text(random.pick(0, MAX_TEXT), 'a');
-                for (char& each : text) {
-                    each = static_cast<char>('a' + random.pick(0, 25));
-                }
-                const std::size_t cost = std::max<std::size_t>(text.size(), 1);
-                if (kind == 0 && cost <= bound - used) {
-                    used += cost;
-                    texts.sample_begins(point, text.size());
-                    held[point].set(text);
-                    add(point, tag::Quality::GOOD);
-                } else if (kind == 1 && cost <= bound - used) {
-                    used += cost;
-                    texts.sample_begins(point, 0);  // a raw value kept it
-                    add(point, tag::Quality::BAD);
-                } else {
-                    texts.sample_begins(point, NO_TEXT);
-                    add(point, tag::Quality::BAD);
-                }
-            }
-            texts.delivery_ends();
-            copied = std::max(copied, texts.arena_used());
-            texts.drain([&](const PendingText& text) {
-                const std::string& expected =
-                    given[static_cast<std::size_t>(text.source_time_ns)];
-                if (std::string(text.text, text.length) != expected) {
-                    ++wrong;
-                }
-                ++written;
-            });
-            given.clear();
+            wrong += steps.step();
         }
         EXPECT_EQ(wrong, 0U) << "seed " << seed;
+        written += steps.written();
+        copied = std::max(copied, steps.copied());
     }
     EXPECT_GT(written, 20'000U);
     EXPECT_GT(copied, 0U);
 }
+
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
 // A channel of `strings` STRING points and `numbers` others, one device,
 // one request of all its points.

@@ -310,9 +310,10 @@ DecodeResult TestProtocol::decode(const CompiledDevice& device,
         if (device.points[index].rules.raw_kind == RawKind::STRING) {
             // The units' bytes in order, as the frame holds them: the
             // sample views the frame, which outlives its processing.
-            (void)out.add(index, RawSample{.outcome = outcome,
-                                           .raw = raw_string(frame.subspan(
-                                               first, 2 * binding.count))});
+            (void)out.add(
+                index, RawSample{.outcome = outcome,
+                                 .raw = raw_string(frame.subspan(
+                                     first, std::size_t{2} * binding.count))});
             continue;
         }
         std::uint64_t value = 0;

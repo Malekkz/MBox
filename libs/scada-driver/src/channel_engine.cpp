@@ -17,6 +17,7 @@
 #include "scada/driver/tag_value.h"
 #include "scada/driver/timing.h"
 #include "scada/driver/transport.h"
+#include "scada/tag/types.h"
 
 #include <algorithm>
 #include <cstddef>

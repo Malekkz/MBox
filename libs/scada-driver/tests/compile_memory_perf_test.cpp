@@ -25,6 +25,7 @@
 #include "compile_fixture.h"
 #include "driver_fixture.h"
 #include "loopback.h"
+#include "pending_texts.h"
 #include "reference_load.h"
 #include "scada/common/fd.h"
 #include "scada/common/result.h"
@@ -43,6 +44,7 @@
 #include "scada/driver/driver.h"
 #include "scada/driver/load.h"
 #include "scada/driver/point_rules.h"
+#include "scada/driver/protocol.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/tag_set.h"
 #include "scada/tag/tag_set_json.h"
@@ -50,7 +52,6 @@
 #include "scada/test/child_process.h"
 #include "scada/test/temp_directory.h"
 #include "sim_transport.h"
-#include "tag_writer.h"
 #include "tagd_fixture.h"
 #include "test_protocol.h"
 
@@ -1011,6 +1012,35 @@ std::optional<std::size_t> driver_tags_more(Run run) {
     }
 }
 
+// Each channel's tag writer reserves its room for pending STRING writes at
+// the start (D-237, D-238): the rooms as pending_room makes them, into
+// `rooms`, their entries and arenas filled whole, more than any step fills
+// them, so that they are resident and counted (the committee on PR 295,
+// item 4). Their bytes.
+std::size_t filled_rooms(const CompiledConfig& compiled,
+                         const test::TestProtocol& protocol,
+                         std::vector<detail::PendingRoom>& rooms) {
+    rooms.reserve(compiled.channels.size());
+    std::size_t room_bytes = 0;
+    for (const CompiledChannel& channel : compiled.channels) {
+        std::size_t channel_points = 0;
+        std::vector<DeviceCaps> caps;
+        caps.reserve(channel.devices.size());
+        for (const CompiledDevice& device : channel.devices) {
+            channel_points += device.points.size();
+            caps.push_back(protocol.device_caps(device));
+        }
+        detail::PendingRoom& room = rooms.emplace_back(
+            detail::pending_room(channel, caps, channel_points));
+        room.texts.resize(room.texts.capacity());
+        std::fill(room.bytes.begin(), room.bytes.end(), 'x');
+        room_bytes += (room.texts.capacity() * sizeof(detail::PendingText)) +
+                      room.bytes.size() +
+                      (room.last.capacity() * sizeof(std::uint32_t));
+    }
+    return room_bytes;
+}
+
 // In the child: as `run` says, make the file with `make`, load it, free
 // the text, compile, and build the channel engines; measure.
 Measured load_and_compile(std::string (*make)(), Run run) {
@@ -1092,33 +1122,8 @@ Measured load_and_compile(std::string (*make)(), Run run) {
                 return measured;
             }
         }
-        // Each channel's tag writer reserves its room for pending STRING
-        // writes at the start (D-237, D-238): the room as pending_room
-        // makes it, its entries and arena filled whole, more than any step
-        // fills them, so that the room is resident and counted (the
-        // committee on PR 295, item 4).
         std::vector<detail::PendingRoom> rooms;
-        rooms.reserve(compiled.channels.size());
-        std::size_t room_bytes = 0;
-        for (const CompiledChannel& channel : compiled.channels) {
-            std::size_t channel_points = 0;
-            for (const CompiledDevice& device : channel.devices) {
-                channel_points += device.points.size();
-            }
-            std::vector<DeviceCaps> caps;
-            caps.reserve(channel.devices.size());
-            for (const CompiledDevice& device : channel.devices) {
-                caps.push_back(protocol.device_caps(device));
-            }
-            detail::PendingRoom& room = rooms.emplace_back(
-                detail::pending_room(channel, caps, channel_points));
-            room.texts.resize(room.texts.capacity());
-            std::fill(room.bytes.begin(), room.bytes.end(), 'x');
-            room_bytes +=
-                (room.texts.capacity() * sizeof(detail::PendingText)) +
-                room.bytes.size() +
-                (room.last.capacity() * sizeof(std::uint32_t));
-        }
+        const std::size_t room_bytes = filled_rooms(compiled, protocol, rooms);
         measured.rooms_kib = static_cast<std::int64_t>(room_bytes >> KIB_BITS);
         measured.engine_peak_kib = status_kib("VmPeak");
         measured.engine_hwm_kib = status_kib("VmHWM");

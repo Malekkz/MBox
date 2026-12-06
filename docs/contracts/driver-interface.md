@@ -650,7 +650,7 @@ A device declares the bound in its capabilities at `configure` (2.8). It
 defaults to `max_frame_bytes` and is at most 1 MiB; `configure` rejects a
 larger value. Samples are counted in order. The sample that would pass the
 bound, and every later STRING VALUE sample of that answer, is written BAD
-with a protocol-error indication (OUT_OF_RANGE) and counted. The device's
+with OUT_OF_RANGE (5.2) and counted. The device's
 other samples are written as usual, and the answer does not count as
 BROKEN. The count is the device's own; its log record is written once per
 device (11.3), outside the real-time step (D-238).

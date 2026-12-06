@@ -100,7 +100,7 @@ void PendingTexts::sample_begins(std::size_t slot,
         last_[slot] == NO_PENDING) {
         return;  // the point's text stays, or no write of it waits
     }
-    PendingText& last = texts_[last_[slot]];
+    const PendingText& last = texts_[last_[slot]];
     // Only writes of this delivery are kept beside the coming one; an
     // earlier one is replaced by it (D-237). They view the text the point
     // had before the delivery, all the same bytes: one copy for them all,

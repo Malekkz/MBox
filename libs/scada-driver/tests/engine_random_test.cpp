@@ -976,56 +976,76 @@ std::uint16_t text_register(Random& random) {
     return static_cast<std::uint16_t>((byte() << 8U) | byte());
 }
 
+// Changes the values of a random unit of `units` on `bus`, and now and then
+// silences it, makes it busy or has the peer close the connection.
+void disturb(Random& random, std::uint8_t units, SimBus& bus,
+             SimTransport& transport) {
+    const auto unit = static_cast<std::uint8_t>(pick(random, 1, units));
+    for (std::uint32_t address = 0; address < 16; ++address) {
+        bus.set(unit, 0, address, text_register(random));
+    }
+    const std::int64_t roll = pick(random, 0, 9);
+    Fault fault = Fault::NONE;
+    if (roll == 0) {
+        fault = Fault::SILENT;
+    } else if (roll == 1) {
+        fault = Fault::BUSY;
+    }
+    bus.fault(unit, fault);
+    if (roll == 2) {
+        transport.close_by_peer();
+    }
+}
+
+// One seed of 30 s: the pending writes whose text was not the one given;
+// `written` counts them all.
+std::size_t text_seed(std::uint64_t seed, std::size_t& written) {
+    constexpr std::int64_t END = 30 * SECOND;
+    Random random{seed};
+    const auto units = static_cast<std::uint8_t>(pick(random, 1, 4));
+    const CompiledChannel channel = text_channel(random, units);
+    const TestProtocol protocol;
+    std::vector<DeviceCaps> caps;
+    caps.reserve(channel.devices.size());
+    for (const CompiledDevice& device : channel.devices) {
+        caps.push_back(protocol.device_caps(device));
+    }
+    SimBus bus;
+    SimClock clock;
+    SimTransport transport(bus, clock, MILLISECOND);
+    CheckedTexts tags(channel, caps);
+    ChannelEngine engine(channel, protocol, transport, clock, tags, caps);
+    if (!engine.status().ok()) {
+        ADD_FAILURE() << engine.status().message();
+        return 1;
+    }
+    for (std::uint8_t unit = 1; unit <= units; ++unit) {
+        bus.map(unit, 0, 0, 15);
+    }
+    std::size_t wrong = 0;
+    std::int64_t next_change = 0;
+    while (clock.monotonic_ns() <= END) {
+        if (clock.monotonic_ns() >= next_change) {
+            disturb(random, units, bus, transport);
+            next_change = clock.monotonic_ns() +
+                          (pick(random, 1, 20) * 100 * MILLISECOND);
+        }
+        const std::int64_t next = engine.step();
+        wrong += tags.check(written);
+        clock.advance_to(std::max(next, clock.monotonic_ns() + 1));
+    }
+    return wrong;
+}
+
 // Over 100 seeds of 30 s each: values that change, silent and busy units
 // and lost connections (COMM_FAIL and stale writes outside deliveries, BAD
 // samples inside them), the engine writing into CheckedTexts: every
 // pending write writes exactly the text given (D-238).
 TEST(EngineTexts, EveryPendingWriteWritesTheTextItWasGiven) {
     constexpr std::uint64_t SEEDS = 100;
-    constexpr std::int64_t END = 30 * SECOND;
     std::size_t written = 0;
     for (std::uint64_t seed = 1; seed <= SEEDS; ++seed) {
-        Random random{seed};
-        const auto units = static_cast<std::uint8_t>(pick(random, 1, 4));
-        const CompiledChannel channel = text_channel(random, units);
-        const TestProtocol protocol;
-        std::vector<DeviceCaps> caps;
-        for (const CompiledDevice& device : channel.devices) {
-            caps.push_back(protocol.device_caps(device));
-        }
-        SimBus bus;
-        SimClock clock;
-        SimTransport transport(bus, clock, MILLISECOND);
-        CheckedTexts tags(channel, caps);
-        ChannelEngine engine(channel, protocol, transport, clock, tags, caps);
-        ASSERT_TRUE(engine.status().ok()) << engine.status().message();
-        for (std::uint8_t unit = 1; unit <= units; ++unit) {
-            bus.map(unit, 0, 0, 15);
-        }
-        std::size_t wrong = 0;
-        std::int64_t next_change = 0;
-        while (clock.monotonic_ns() <= END) {
-            if (clock.monotonic_ns() >= next_change) {
-                const auto unit =
-                    static_cast<std::uint8_t>(pick(random, 1, units));
-                for (std::uint32_t address = 0; address < 16; ++address) {
-                    bus.set(unit, 0, address, text_register(random));
-                }
-                const std::int64_t roll = pick(random, 0, 9);
-                bus.fault(unit, roll == 0   ? Fault::SILENT
-                                : roll == 1 ? Fault::BUSY
-                                            : Fault::NONE);
-                if (roll == 2) {
-                    transport.close_by_peer();
-                }
-                next_change = clock.monotonic_ns() +
-                              (pick(random, 1, 20) * 100 * MILLISECOND);
-            }
-            const std::int64_t next = engine.step();
-            wrong += tags.check(written);
-            clock.advance_to(std::max(next, clock.monotonic_ns() + 1));
-        }
-        EXPECT_EQ(wrong, 0U) << "seed " << seed;
+        EXPECT_EQ(text_seed(seed, written), 0U) << "seed " << seed;
     }
     EXPECT_GT(written, 10'000U);
 }

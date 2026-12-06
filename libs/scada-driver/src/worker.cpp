@@ -4,6 +4,7 @@
 #include "event_log.h"
 #include "scada/common/log.h"
 
+#include "pending_texts.h"
 #include "scada/common/fd.h"
 #include "scada/common/status.h"
 #include "scada/driver/carry_types.h"

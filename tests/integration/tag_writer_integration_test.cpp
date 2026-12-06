@@ -8,6 +8,7 @@
 
 #include "tagd_fixture.h"
 
+#include "pending_texts.h"
 #include "scada/common/status.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"

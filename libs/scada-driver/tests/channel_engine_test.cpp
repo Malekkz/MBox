@@ -3174,36 +3174,49 @@ TEST(KeptConnection, TheTransactionCounterGoesOnOverTcp) {
 // --- D-238: a device's decoded-text bound (DI 5.1) -------------------------
 
 // One device: STRING p0 of two units ("abcd"), STRING p1 ("ef"), a number
-// p2 (7) and STRING p3 ("gh"), in one request; `bound` its decoded-text
-// bound.
+// p2 (7) and STRING p3 ("gh"), in one request.
+CompiledChannel text_bound_channel() {
+    CompiledChannel channel =
+        make_channel({{.name = "d1",
+                       .unit_id = 1,
+                       .points = {{.first = 0, .count = 2, .group = FAST},
+                                  {.first = 2, .group = FAST},
+                                  {.first = 3, .group = FAST},
+                                  {.first = 4, .group = FAST}}}},
+                     ReadRules{.max_units = LARGE});
+    channel.transport = TransportKind::TCP;
+    channel.devices[0].failure = quick_failure(0, 3);
+    for (const std::size_t point : {0U, 1U, 3U}) {
+        PointRules& rules = channel.devices[0].points[point].rules;
+        rules.tag_type = tag::TagType::STRING;
+        rules.raw_kind = RawKind::STRING;
+    }
+    return channel;
+}
+
+// The device's caps, with `bound` its decoded-text bound.
+std::vector<DeviceCaps> text_bound_caps(const CompiledChannel& channel,
+                                        std::size_t bound) {
+    const TestProtocol protocol;
+    std::vector<DeviceCaps> caps{protocol.device_caps(channel.devices[0])};
+    caps.back().max_decoded_text_bytes = bound;
+    return caps;
+}
+
+// NOLINTBEGIN(misc-non-private-member-variables-in-classes): a test rig whose parts are its interface
 struct TextBoundRig {
     explicit TextBoundRig(std::size_t bound)
-        : channel(
-              make_channel({{.name = "d1",
-                             .unit_id = 1,
-                             .points = {{.first = 0, .count = 2, .group = FAST},
-                                        {.first = 2, .group = FAST},
-                                        {.first = 3, .group = FAST},
-                                        {.first = 4, .group = FAST}}}},
-                           ReadRules{.max_units = LARGE})),
+        : channel(text_bound_channel()),
           bus(bus_of_units(1)),
-          transport(bus, clock, LATENCY) {
-        channel.transport = TransportKind::TCP;
-        channel.devices[0].failure = quick_failure(0, 3);
-        for (const std::size_t point : {0U, 1U, 3U}) {
-            PointRules& rules = channel.devices[0].points[point].rules;
-            rules.tag_type = tag::TagType::STRING;
-            rules.raw_kind = RawKind::STRING;
-        }
-        caps.push_back(protocol.device_caps(channel.devices[0]));
-        caps.back().max_decoded_text_bytes = bound;
+          transport(bus, clock, LATENCY),
+          caps(text_bound_caps(channel, bound)),
+          engine(channel, protocol, transport, clock, tags,
+                 std::span<const DeviceCaps>(caps)) {
         bus.set(1, 0, 0, 0x6162);  // "ab"
         bus.set(1, 0, 1, 0x6364);  // "cd"
         bus.set(1, 0, 2, 0x6566);  // "ef"
         bus.set(1, 0, 3, 7);
         bus.set(1, 0, 4, 0x6768);  // "gh"
-        engine.emplace(channel, protocol, transport, clock, tags,
-                       std::span<const DeviceCaps>(caps));
     }
 
     CompiledChannel channel;
@@ -3213,58 +3226,66 @@ struct TextBoundRig {
     RecordingTags tags;
     TestProtocol protocol;
     std::vector<DeviceCaps> caps;
-    std::optional<ChannelEngine> engine;
+    ChannelEngine engine;
 };
+// NOLINTEND(misc-non-private-member-variables-in-classes)
+
+// Point `point` of the rig's device was written BAD with OUT_OF_RANGE.
+bool out_of_range(const TextBoundRig& rig, std::uint32_t point) {
+    return rig.tags.point(0, point).quality == tag::Quality::BAD &&
+           rig.tags.has_flag(0, point, Flag::OUT_OF_RANGE);
+}
 
 // In order: "abcd" takes 4 of 5 bytes, "ef" would pass the bound, so it and
 // the later STRING "gh" are BAD with OUT_OF_RANGE and counted; the number
-// between them is written as usual, and nothing is a broken answer. The
-// log record is noted once for the device, with the bound.
+// between them is written as usual, and nothing is a broken answer.
 TEST(EngineTextBound,
      TheSampleOverTheBoundAndLaterStringsAreBadTheRestWritten) {
     TextBoundRig rig(5);
-    ASSERT_TRUE(rig.engine->status().ok());
-    (void)run_engine(*rig.engine, rig.clock, 300 * MILLISECOND);
-    const auto out_of_range = [&rig](std::uint32_t point) {
-        return rig.tags.point(0, point).quality == tag::Quality::BAD &&
-               rig.tags.has_flag(0, point, Flag::OUT_OF_RANGE);
-    };
+    ASSERT_TRUE(rig.engine.status().ok());
+    (void)run_engine(rig.engine, rig.clock, 300 * MILLISECOND);
     EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
-    EXPECT_TRUE(out_of_range(1));
-    EXPECT_EQ(rig.tags.point(0, 2).quality, tag::Quality::GOOD);
-    EXPECT_EQ(rig.tags.point(0, 2).value, 7);
-    EXPECT_TRUE(out_of_range(3));
-    EXPECT_EQ(rig.engine->counts().broken, 0U);
-    const std::uint64_t answers = rig.engine->device_counts(0).text_over_bound;
-    EXPECT_GE(answers, 2U);
-    EXPECT_EQ(answers % 2, 0U);  // two a answer
-    EventRecord record;
-    EXPECT_EQ(taken(*rig.engine, 0, DeviceEvent::TEXT_OVER_BOUND, &record), 1U);
-    EXPECT_EQ(record.check, 5U);
-    (void)run_engine(*rig.engine, rig.clock, 2 * SECOND);
-    EXPECT_GT(rig.engine->device_counts(0).text_over_bound, answers);
-    EXPECT_EQ(taken(*rig.engine, 0, DeviceEvent::TEXT_OVER_BOUND), 0U);
+    EXPECT_TRUE(out_of_range(rig, 1));
+    EXPECT_TRUE(rig.tags.point(0, 2).quality == tag::Quality::GOOD &&
+                rig.tags.point(0, 2).value == 7);
+    EXPECT_TRUE(out_of_range(rig, 3));
+    EXPECT_EQ(rig.engine.counts().broken, 0U);
+    const std::uint64_t counted = rig.engine.device_counts(0).text_over_bound;
+    EXPECT_TRUE(counted >= 2 && counted % 2 == 0) << counted;  // two an answer
 }
 
-// Within the bound, every string is written GOOD and nothing is counted;
-// an empty string counts one byte (a bound of 8 holds the 8 bytes here).
+// The record is noted once for the device, with the bound, however many
+// answers pass it; the count goes on.
+TEST(EngineTextBound, TheRecordIsNotedOnceWithTheBound) {
+    TextBoundRig rig(5);
+    (void)run_engine(rig.engine, rig.clock, 300 * MILLISECOND);
+    const std::uint64_t counted = rig.engine.device_counts(0).text_over_bound;
+    EventRecord record;
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::TEXT_OVER_BOUND, &record), 1U);
+    EXPECT_EQ(record.check, 5U);
+    (void)run_engine(rig.engine, rig.clock, 2 * SECOND);
+    EXPECT_GT(rig.engine.device_counts(0).text_over_bound, counted);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::TEXT_OVER_BOUND), 0U);
+}
+
+// Within the bound, every string is written GOOD and nothing is counted
+// (a bound of 8 holds the 8 bytes here).
 TEST(EngineTextBound, StringsWithinTheBoundAreWritten) {
     TextBoundRig rig(8);
-    (void)run_engine(*rig.engine, rig.clock, 300 * MILLISECOND);
+    (void)run_engine(rig.engine, rig.clock, 300 * MILLISECOND);
     for (const std::uint32_t point : {0U, 1U, 3U}) {
         EXPECT_EQ(rig.tags.point(0, point).quality, tag::Quality::GOOD)
             << point;
     }
-    EXPECT_EQ(rig.engine->device_counts(0).text_over_bound, 0U);
-    EXPECT_EQ(taken(*rig.engine, 0, DeviceEvent::TEXT_OVER_BOUND), 0U);
+    EXPECT_EQ(rig.engine.device_counts(0).text_over_bound, 0U);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::TEXT_OVER_BOUND), 0U);
 }
 
 // `configure` refuses a decoded-text bound over 1 MiB (DI 5.1): the engine
 // is not built; 1 MiB itself is allowed.
 TEST(EngineTextBound, ABoundOverOneMebibyteIsRefused) {
-    EXPECT_FALSE(
-        TextBoundRig(MAX_DECODED_TEXT_BYTES + 1).engine->status().ok());
-    EXPECT_TRUE(TextBoundRig(MAX_DECODED_TEXT_BYTES).engine->status().ok());
+    EXPECT_FALSE(TextBoundRig(MAX_DECODED_TEXT_BYTES + 1).engine.status().ok());
+    EXPECT_TRUE(TextBoundRig(MAX_DECODED_TEXT_BYTES).engine.status().ok());
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
