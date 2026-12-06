@@ -35,6 +35,7 @@ namespace {
 
 using detail::CHANNEL_SIGNALS;
 using detail::ChannelSignal;
+using detail::ConfigState;
 using detail::DEVICE_SIGNALS;
 using detail::DeviceSignal;
 using detail::ProcessSignal;
@@ -515,6 +516,291 @@ TEST(ProcessTags, ARefusedWriteIsCounted) {
     recorder().refuse = CONFIG_STATE;
     EXPECT_FALSE(tags.applied());
     EXPECT_EQ(tags.refused(), 2U);
+}
+
+// --- #289 (D-234): config_id and config_state, read whole ------------------
+
+using Pair = std::pair<std::uint64_t, std::uint64_t>;  // (config_id, state)
+constexpr auto CONFIG_ID = static_cast<std::uint32_t>(ProcessSignal::CONFIG_ID);
+constexpr std::uint64_t ID_ONE = 0x1111;
+constexpr std::uint64_t ID_TWO = 0x2222;
+constexpr auto LOADING = static_cast<std::uint64_t>(ConfigState::LOADING);
+constexpr auto APPLIED = static_cast<std::uint64_t>(ConfigState::APPLIED);
+constexpr auto REFUSED = static_cast<std::uint64_t>(ConfigState::REFUSED);
+constexpr auto OLD = static_cast<std::uint64_t>(ConfigState::OLD);
+
+// The pair a reader finds after each prefix of `writes` from `from` on,
+// starting from `start`.
+std::vector<Pair> pairs_after_each_write(const std::vector<Recorded>& writes,
+                                         std::size_t from, Pair start) {
+    std::vector<Pair> after{start};
+    for (std::size_t each = from; each < writes.size(); ++each) {
+        Pair next = after.back();
+        if (writes[each].slot == CONFIG_ID) {
+            next.first = writes[each].bits;
+        } else if (writes[each].slot == CONFIG_STATE) {
+            next.second = writes[each].bits;
+        }
+        after.push_back(next);
+    }
+    return after;
+}
+
+// The pair a reader may count is the one before or the one after.
+bool whole(Pair pair, Pair start, Pair end) {
+    return pair == start || pair == end;
+}
+
+// #102's reader (TagReportSource::read): the id after the first `id_at`
+// writes, the state after `state_at`, the id again after `again_at`, in that
+// order; counted only when both ids are equal and not 0. Success when no
+// counted pair is mixed.
+::testing::AssertionResult three_read_reader_counts_only_whole(
+    const std::vector<Pair>& after, Pair start, Pair end) {
+    for (std::size_t id_at = 0; id_at < after.size(); ++id_at) {
+        for (std::size_t state_at = id_at; state_at < after.size();
+             ++state_at) {
+            for (std::size_t again_at = state_at; again_at < after.size();
+                 ++again_at) {
+                const std::uint64_t first = after[id_at].first;
+                const bool counted =
+                    first != 0 && first == after[again_at].first;
+                if (counted &&
+                    !whole({first, after[state_at].second}, start, end)) {
+                    return ::testing::AssertionFailure()
+                           << "counted id " << first << " with state "
+                           << after[state_at].second << " (reads after "
+                           << id_at << ", " << state_at << ", " << again_at
+                           << " writes)";
+                }
+            }
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// A reader of one pass (the id, then the state), counting any id not 0:
+// true when it can count a mixed pair.
+bool single_pass_reader_counts_a_mix(const std::vector<Pair>& after, Pair start,
+                                     Pair end) {
+    for (std::size_t id_at = 0; id_at < after.size(); ++id_at) {
+        for (std::size_t state_at = id_at; state_at < after.size();
+             ++state_at) {
+            const Pair read{after[id_at].first, after[state_at].second};
+            if (read.first != 0 && !whole(read, start, end)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// The pairs a reader finds while `change` runs on `tags`, whose tags hold
+// `start` before it.
+template <class Change>
+std::vector<Pair> pairs_during(ProcessTags& tags, Pair start,
+                               const Change& change) {
+    const std::size_t before = recorder().writes.size();
+    change(tags);
+    return pairs_after_each_write(recorder().writes, before, start);
+}
+
+// Process tags holding `pair`, written as the driver writes it.
+ProcessTags tags_holding(Pair pair) {
+    ProcessTags tags = recorded_process_tags();
+    (void)tags.publish_start();
+    (void)tags.configuration(pair.first, static_cast<ConfigState>(pair.second));
+    return tags;
+}
+
+TEST(ProcessTags, NoReaderCountsAMixedPairInAnyChange) {
+    // Every change the driver makes to the pair: a first load, a refused
+    // new configuration, a reload, a switch back or recovery to the
+    // former id, a state alone, a refusal without an id, and the start
+    // after a previous life. A reader that takes id, state, id never
+    // counts a mixed pair, whatever the interleaving.
+    struct Change {
+        const char* name;
+        Pair start;
+        Pair end;
+    };
+    const std::vector<Change> changes{
+        {"first load", {0, LOADING}, {ID_ONE, APPLIED}},
+        {"refused new id", {ID_ONE, APPLIED}, {ID_TWO, REFUSED}},
+        {"reload", {ID_ONE, APPLIED}, {ID_TWO, APPLIED}},
+        {"switch back", {ID_TWO, REFUSED}, {ID_ONE, APPLIED}},
+        {"state alone", {ID_ONE, APPLIED}, {ID_ONE, OLD}},
+        {"refused without an id", {ID_ONE, APPLIED}, {0, REFUSED}},
+    };
+    for (const Change& change : changes) {
+        ProcessTags tags = tags_holding(change.start);
+        const std::vector<Pair> after =
+            pairs_during(tags, change.start, [&change](ProcessTags& each) {
+                (void)each.configuration(
+                    change.end.first,
+                    static_cast<ConfigState>(change.end.second));
+            });
+        EXPECT_EQ(after.back(), change.end) << change.name;
+        EXPECT_TRUE(three_read_reader_counts_only_whole(after, change.start,
+                                                        change.end))
+            << change.name;
+    }
+    // The start: the previous life's pair in the tags, LOADING and 0 after.
+    ProcessTags fresh = recorded_process_tags();
+    const Pair previous{ID_ONE, APPLIED};
+    const std::vector<Pair> started = pairs_during(
+        fresh, previous, [](ProcessTags& each) { (void)each.publish_start(); });
+    EXPECT_EQ(started.back(), std::make_pair(std::uint64_t{0}, LOADING));
+    EXPECT_TRUE(
+        three_read_reader_counts_only_whole(started, previous, started.back()));
+}
+
+TEST(ProcessTags, TheOldOrdersLetAReaderCountAMixedPair) {
+    // Why the protocol is what it is (D-234), on a refused new id:
+    // (ID_ONE, APPLIED) to (ID_TWO, REFUSED).
+    const Pair start{ID_ONE, APPLIED};
+    const Pair end{ID_TWO, REFUSED};
+    const auto replay = [start](const std::vector<Recorded>& writes) {
+        return pairs_after_each_write(writes, 0, start);
+    };
+    // The code before #289: the id, then the state. A single pass counts
+    // the new id with APPLIED: a refused configuration read as applied.
+    const std::vector<Pair> id_first =
+        replay({{.slot = CONFIG_ID, .bits = ID_TWO},
+                {.slot = CONFIG_STATE, .bits = REFUSED}});
+    EXPECT_TRUE(single_pass_reader_counts_a_mix(id_first, start, end));
+    // The state first: a single pass counts the old id with REFUSED, and
+    // so does id, state, id, both reads before the id moves.
+    const std::vector<Pair> state_first =
+        replay({{.slot = CONFIG_STATE, .bits = REFUSED},
+                {.slot = CONFIG_ID, .bits = ID_TWO}});
+    EXPECT_TRUE(single_pass_reader_counts_a_mix(state_first, start, end));
+    EXPECT_FALSE(three_read_reader_counts_only_whole(state_first, start, end));
+    // The protocol: 0, the state, the new id. id, state, id counts no mix.
+    const std::vector<Pair> protocol =
+        replay({{.slot = CONFIG_ID, .bits = 0},
+                {.slot = CONFIG_STATE, .bits = REFUSED},
+                {.slot = CONFIG_ID, .bits = ID_TWO}});
+    EXPECT_TRUE(three_read_reader_counts_only_whole(protocol, start, end));
+}
+
+TEST(ProcessTags, AFailedStepEndsTheChangeWithNoMixedPair) {
+    // The state's write refused: the id stays 0, never the new id over the
+    // old state. The 0's write refused: nothing more, the old pair whole.
+    {
+        ProcessTags tags = tags_holding({ID_ONE, APPLIED});
+        recorder().refuse = CONFIG_STATE;
+        const std::vector<Pair> after =
+            pairs_during(tags, {ID_ONE, APPLIED}, [](ProcessTags& each) {
+                (void)each.configuration(ID_TWO, ConfigState::REFUSED);
+            });
+        EXPECT_EQ(after.back(), std::make_pair(std::uint64_t{0}, APPLIED));
+        EXPECT_EQ(tags.refused(), 1U);
+    }
+    {
+        ProcessTags tags = tags_holding({ID_ONE, APPLIED});
+        recorder().refuse = CONFIG_ID;
+        const std::vector<Pair> after =
+            pairs_during(tags, {ID_ONE, APPLIED}, [](ProcessTags& each) {
+                (void)each.configuration(ID_TWO, ConfigState::REFUSED);
+            });
+        EXPECT_EQ(after.back(), std::make_pair(ID_ONE, APPLIED));
+        EXPECT_EQ(after.size(), 1U);  // nothing written
+    }
+}
+
+TEST(ProcessTags, AStartWhoseZeroIsRefusedWritesNothingMore) {
+    // The start, its 0 refused: nothing more, above all no LOADING
+    // under the previous life's id, which a reader would count.
+    ProcessTags fresh = recorded_process_tags();
+    recorder().refuse = CONFIG_ID;
+    const Pair previous{ID_ONE, APPLIED};
+    const std::vector<Pair> after = pairs_during(
+        fresh, previous, [](ProcessTags& each) { (void)each.publish_start(); });
+    EXPECT_EQ(after.back(), previous);
+    EXPECT_EQ(after.size(), 1U);  // nothing written
+    EXPECT_EQ(fresh.refused(), 1U);
+}
+
+// What a reader sees of the tags: the pair and how often `config_id`
+// changed (the tag's `change_count`, TD 6.2), which a write of the value
+// it already holds does not move.
+struct Seen {
+    Pair pair;
+    std::uint32_t id_changes;
+};
+
+std::vector<Seen> seen_after_each_write(const std::vector<Recorded>& writes,
+                                        std::size_t from, Pair start) {
+    std::vector<Seen> after{{.pair = start, .id_changes = 0}};
+    for (std::size_t each = from; each < writes.size(); ++each) {
+        Seen next = after.back();
+        if (writes[each].slot == CONFIG_ID) {
+            if (writes[each].bits != next.pair.first) {
+                ++next.id_changes;
+            }
+            next.pair.first = writes[each].bits;
+        } else if (writes[each].slot == CONFIG_STATE) {
+            next.pair.second = writes[each].bits;
+        }
+        after.push_back(next);
+    }
+    return after;
+}
+
+// #102's reader with the id's `change_count`: id, state, id again, counted
+// only when both ids are equal, not 0, and the id did not change between
+// them (without it, false). The pairs in `whole` are the ones a reader may
+// count. Success when no counted pair is outside them.
+::testing::AssertionResult reader_counts_only(const std::vector<Seen>& after,
+                                              const std::vector<Pair>& whole,
+                                              bool with_changes) {
+    for (std::size_t id_at = 0; id_at < after.size(); ++id_at) {
+        for (std::size_t state_at = id_at; state_at < after.size();
+             ++state_at) {
+            for (std::size_t again_at = state_at; again_at < after.size();
+                 ++again_at) {
+                const Seen& first = after[id_at];
+                const Seen& again = after[again_at];
+                const bool counted =
+                    first.pair.first != 0 &&
+                    first.pair.first == again.pair.first &&
+                    (!with_changes || first.id_changes == again.id_changes);
+                const Pair read{first.pair.first, after[state_at].pair.second};
+                if (counted && std::find(whole.begin(), whole.end(), read) ==
+                                   whole.end()) {
+                    return ::testing::AssertionFailure()
+                           << "counted id " << read.first << " with state "
+                           << read.second << " (reads after " << id_at << ", "
+                           << state_at << ", " << again_at << " writes)";
+                }
+            }
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
+
+TEST(ProcessTags, TwoChangesInARowCountNoMixedPair) {
+    // ID_ONE applied, ID_TWO refused, back to ID_ONE applied: the id goes
+    // ID_ONE, 0, ID_TWO, 0, ID_ONE. A reader whose first id read is before
+    // the first change and whose second is after the second finds ID_ONE
+    // both times, with REFUSED (ID_TWO's state) read in between.
+    const Pair start{ID_ONE, APPLIED};
+    const Pair middle{ID_TWO, REFUSED};
+    const Pair end{ID_ONE, APPLIED};
+    ProcessTags tags = tags_holding(start);
+    const std::size_t before = recorder().writes.size();
+    (void)tags.configuration(middle.first,
+                             static_cast<ConfigState>(middle.second));
+    (void)tags.configuration(end.first, static_cast<ConfigState>(end.second));
+    const std::vector<Seen> after =
+        seen_after_each_write(recorder().writes, before, start);
+    EXPECT_EQ(after.back().pair, end);
+    EXPECT_EQ(after.back().id_changes, 4U);
+    // With `change_count`, as #102's reader has it: no mixed pair.
+    EXPECT_TRUE(reader_counts_only(after, {start, middle, end}, true));
+    // Without it, the equal ids hide the two changes: (ID_ONE, REFUSED).
+    EXPECT_FALSE(reader_counts_only(after, {start, middle, end}, false));
 }
 
 TEST(ProcessTags, TheStopWritesLoadingAgain) {

@@ -296,17 +296,19 @@ bool Worker::adopt_idle() noexcept {
 EngineOrder engine_order_of(const Order& order) noexcept {
     // A READ_NOW names its point (8.14; D-183).
     const bool read_now = order.output == NO_OUTPUT;
-    return EngineOrder{.ticket = order.ticket,
-                       .expiry_ns = order.request.expiry_mono_ns,
-                       .epoch = order.epoch,
-                       .pattern = order.value.pattern,
-                       .device = order.device,
-                       .output = read_now ? 0 : order.output,
-                       .point = order.point,
-                       .list = order.list,
-                       .width = order.value.width,
-                       .read_now = read_now,
-                       .written = order.value.written};
+    return EngineOrder{
+        .ticket = order.ticket,
+        .expiry_ns = order.request.expiry_mono_ns,
+        .epoch = order.epoch,
+        .pattern = order.value.pattern,
+        .device = order.device,
+        .output = read_now ? 0 : order.output,
+        .point = order.point,
+        .list = order.list,
+        .width = order.value.width,
+        .read_now = read_now,
+        .auto_source = !read_now && order.request.source == SCADA_SOURCE_AUTO,
+        .written = order.value.written};
 }
 
 bool place_ring_order(std::uint64_t order_epoch, std::uint64_t running_epoch,
@@ -531,6 +533,21 @@ std::uint64_t Worker::epoch(std::uint32_t device) const noexcept {
 
 bool Worker::claim(std::uint64_t ticket) noexcept {
     return held_.claim(*link_, ticket);
+}
+
+bool Worker::auto_allowed(std::uint32_t device, std::uint32_t output) noexcept {
+    // The output as the running configuration has it: an order moved over
+    // a reload is checked under the new entry (R-23).
+    if (channel_ == nullptr || device >= channel_->devices.size() ||
+        output >= channel_->devices[device].outputs.size()) {
+        return false;  // fail closed
+    }
+    const CompiledOutput& out = channel_->devices[device].outputs[output];
+    if (!out.local_blocks_auto) {
+        return true;
+    }
+    return writer_.has_value() &&
+           auto_allowed_by(out, writer_->panel(device, output));
 }
 
 void Worker::ended(const OrderEnd& end) noexcept {

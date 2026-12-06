@@ -565,6 +565,48 @@ TagReading flagged(TagReading reading, std::uint16_t flags) {
     return reading;
 }
 
+// --- R-21: the worker's check 6 at an AUTO order's first byte -------------
+
+TEST(CommandCheck, TheWorkersCheck6RefusesEveryPanelThatIsNotGoodAndRemote) {
+    // auto_allowed_by, the rule the worker applies to the panel it reads
+    // right before an AUTO order's first byte (8.2 check 11, D-233), fails
+    // closed as check 6 does: only a GOOD BOOL read without flags, other
+    // than `active`, lets the order go.
+    CompiledOutput output;
+    output.local_blocks_auto = true;
+    output.panel_active = true;
+    const TagReading remote = Reads::good_bool(false);
+    EXPECT_TRUE(auto_allowed_by(output, remote));
+    EXPECT_FALSE(auto_allowed_by(output, Reads::good_bool(true)));  // local
+    TagReading bad = remote;
+    bad.value.quality = SCADA_QUALITY_BAD;
+    EXPECT_FALSE(auto_allowed_by(output, bad));
+    TagReading uncertain = remote;
+    uncertain.value.quality = SCADA_QUALITY_UNCERTAIN;
+    EXPECT_FALSE(auto_allowed_by(output, uncertain));
+    EXPECT_FALSE(auto_allowed_by(output, flagged(remote, SCADA_FLAG_STALE)));
+    EXPECT_FALSE(
+        auto_allowed_by(output, flagged(remote, SCADA_FLAG_OWNER_DOWN)));
+    TagReading missing = remote;
+    missing.code = SCADA_E_NOT_FOUND;  // no handle: TagWriter::panel
+    EXPECT_FALSE(auto_allowed_by(output, missing));
+    TagReading busy = remote;
+    busy.code = SCADA_E_BUSY;  // the library could not read it
+    EXPECT_FALSE(auto_allowed_by(output, busy));
+    TagReading wrong_type = remote;
+    wrong_type.value.type = SCADA_TYPE_INT64;
+    EXPECT_FALSE(auto_allowed_by(output, wrong_type));
+    EXPECT_FALSE(auto_allowed_by(output, TagReading{}));  // never read
+    // An area that does not block AUTO is never refused, whatever the panel.
+    output.local_blocks_auto = false;
+    EXPECT_TRUE(auto_allowed_by(output, missing));
+    // `active: false`: local reads false.
+    output.local_blocks_auto = true;
+    output.panel_active = false;
+    EXPECT_FALSE(auto_allowed_by(output, remote));
+    EXPECT_TRUE(auto_allowed_by(output, Reads::good_bool(true)));
+}
+
 TEST(CommandCheck, Check5IgnoresLocalTimeOnly) {
     // A mode tag its owner wrote without a device time carries LOCAL_TIME
     // (TD 6): it passes; STALE and TIME_UNCERTAIN still fail.
