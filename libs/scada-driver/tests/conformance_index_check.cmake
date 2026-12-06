@@ -1,0 +1,199 @@
+# Checks libs/scada-driver/conformance.md against section 15 of the driver
+# interface contract and the sources (D-231, D-236). Run as a CTest test:
+#
+#   cmake -DCONTRACT=<contract> -DINDEX=<index> -DSOURCE_DIR=<source dir>
+#         -P conformance_index_check.cmake
+#
+# Fails, naming each problem, when
+# - section 15 of the contract does not number its tests 1, 2, 3, ...,
+# - a test of section 15 has no row in the index, or two rows,
+# - the index has a row for a test the contract does not have,
+# - a row's status is not `covered`, `partial` or `elsewhere`,
+# - a `covered` or `partial` row names no test, a `partial` row names no
+#   gap, or an `elsewhere` row names neither an issue (`#<number>`) nor a
+#   phase (`phase <number>`),
+# - a test the row names is no GoogleTest test (TEST, TEST_F or TEST_P in a
+#   .cpp file), or a `fuzz:<name>` is no fuzz target
+#   (scada_add_fuzz_target in a CMakeLists.txt).
+#
+# The names checked are those in backticks in the Tests column that have a
+# test's shape: `Suite.Name`, `Suite.Prefix*` or `Suite.*`, and `.Name` or
+# `Prefix*` for another test of the suite named before it in the row. Other
+# names in backticks (files, programs, symbols) are text.
+
+cmake_minimum_required(VERSION 3.21)
+
+foreach(variable CONTRACT INDEX SOURCE_DIR)
+  if(NOT DEFINED ${variable})
+    message(FATAL_ERROR "${variable} is not set")
+  endif()
+endforeach()
+
+set(problems "")
+macro(problem text)
+  list(APPEND problems "${text}")
+endmacro()
+
+# The tests of section 15: the numbered items between its heading and the
+# next section.
+file(READ "${CONTRACT}" contract)
+string(FIND "${contract}" "\n## 15. Conformance tests" start)
+string(FIND "${contract}" "\n## 16." end)
+if(start EQUAL -1 OR end EQUAL -1 OR end LESS start)
+  message(FATAL_ERROR "${CONTRACT}: no section 15 followed by section 16")
+endif()
+math(EXPR length "${end} - ${start}")
+string(SUBSTRING "${contract}" ${start} ${length} section)
+string(REGEX MATCHALL "\n[0-9]+\\. " items "${section}")
+set(count 0)
+foreach(item IN LISTS items)
+  string(REGEX REPLACE "[^0-9]" "" number "${item}")
+  math(EXPR count "${count} + 1")
+  if(NOT number EQUAL count)
+    problem("contract section 15: test ${number} where ${count} was expected")
+  endif()
+endforeach()
+if(count EQUAL 0)
+  message(FATAL_ERROR "${CONTRACT}: section 15 numbers no tests")
+endif()
+
+# Every fuzz target of the sources.
+file(GLOB_RECURSE listfiles "${SOURCE_DIR}/libs/CMakeLists.txt"
+  "${SOURCE_DIR}/services/CMakeLists.txt")
+set(fuzzers "")
+foreach(listfile IN LISTS listfiles)
+  file(READ "${listfile}" text)
+  string(REGEX MATCHALL "scada_add_fuzz_target\\([ \t\r\n]*[A-Za-z0-9_]+"
+    found "${text}")
+  foreach(match IN LISTS found)
+    string(REGEX REPLACE "^.*[( \t\r\n]" "" match "${match}")
+    list(APPEND fuzzers "${match}")
+  endforeach()
+endforeach()
+
+# Every GoogleTest test of the sources, as `Suite.Name`.
+file(GLOB_RECURSE sources
+  "${SOURCE_DIR}/libs/*.cpp" "${SOURCE_DIR}/services/*.cpp"
+  "${SOURCE_DIR}/tests/*.cpp")
+set(gtests "")
+foreach(source IN LISTS sources)
+  file(READ "${source}" text)
+  string(REGEX MATCHALL
+    "TEST(_F|_P)?\\([ \t\r\n]*[A-Za-z0-9_]+[ \t\r\n]*,[ \t\r\n]*[A-Za-z0-9_]+"
+    found "${text}")
+  foreach(match IN LISTS found)
+    string(REGEX REPLACE "^TEST(_F|_P)?\\(" "" match "${match}")
+    string(REGEX REPLACE "[ \t\r\n]" "" match "${match}")
+    string(REPLACE "," "." match "${match}")
+    list(APPEND gtests "${match}")
+  endforeach()
+endforeach()
+
+# True in `out` when a GoogleTest test is `name`, or starts with `name`
+# before its `*`.
+function(test_exists name out)
+  if(name MATCHES "^(.*)\\*$")
+    string(LENGTH "${CMAKE_MATCH_1}" prefix_length)
+    foreach(test IN LISTS gtests)
+      string(SUBSTRING "${test}" 0 ${prefix_length} head)
+      if(head STREQUAL CMAKE_MATCH_1)
+        set(${out} TRUE PARENT_SCOPE)
+        return()
+      endif()
+    endforeach()
+    set(${out} FALSE PARENT_SCOPE)
+  elseif(name IN_LIST gtests)
+    set(${out} TRUE PARENT_SCOPE)
+  else()
+    set(${out} FALSE PARENT_SCOPE)
+  endif()
+endfunction()
+
+# The rows of the index: `| <number> | <status> | <tests> | <notes> |`.
+file(STRINGS "${INDEX}" rows REGEX "^\\| [0-9]+ \\|")
+set(listed_numbers "")
+foreach(row IN LISTS rows)
+  # The columns, without the outer bars. A bar inside backticks would split
+  # a column; the index has none.
+  string(REGEX REPLACE "^\\|(.*)\\|[ \t]*$" "\\1" inner "${row}")
+  string(REPLACE ";" "," inner "${inner}")
+  string(REPLACE "|" ";" columns "${inner}")
+  list(LENGTH columns column_count)
+  if(NOT column_count EQUAL 4)
+    problem("index: a row with ${column_count} columns: ${row}")
+    continue()
+  endif()
+  list(GET columns 0 number)
+  list(GET columns 1 status)
+  list(GET columns 2 tests)
+  list(GET columns 3 notes)
+  string(STRIP "${number}" number)
+  string(STRIP "${status}" status)
+  string(STRIP "${notes}" notes)
+  if(number IN_LIST listed_numbers)
+    problem("index: test ${number} has two rows")
+  endif()
+  list(APPEND listed_numbers "${number}")
+  if(number LESS 1 OR number GREATER count)
+    problem("index: test ${number} is not in contract section 15")
+  endif()
+  if(NOT status MATCHES "^(covered|partial|elsewhere)$")
+    problem("index: test ${number}: status `${status}`")
+  endif()
+  if(status STREQUAL "partial" AND notes STREQUAL "")
+    problem("index: test ${number} is partial and names no gap")
+  endif()
+  if(status STREQUAL "elsewhere" AND
+     NOT notes MATCHES "#[0-9]+|[Pp]hase [0-9]+")
+    problem("index: test ${number} is elsewhere and names no issue or phase")
+  endif()
+  string(REGEX MATCHALL "`[^`]+`" names "${tests}")
+  set(suite "")
+  set(checked 0)
+  foreach(name IN LISTS names)
+    string(REPLACE "`" "" name "${name}")
+    if(name MATCHES "^fuzz:(.+)$")
+      math(EXPR checked "${checked} + 1")
+      if(NOT CMAKE_MATCH_1 IN_LIST fuzzers)
+        problem("index: test ${number}: no fuzz target ${CMAKE_MATCH_1}")
+      endif()
+      continue()
+    elseif(name MATCHES "^([A-Z][A-Za-z0-9_]*)\\.([A-Za-z0-9_]+\\*?|\\*)$")
+      set(suite "${CMAKE_MATCH_1}")
+    elseif(name MATCHES "^\\.([A-Za-z0-9_]+\\*?)$")
+      # One test at a time: CMake's OR evaluates both matches, and the
+      # second would clear CMAKE_MATCH_1.
+      set(name "${suite}.${CMAKE_MATCH_1}")
+    elseif(name MATCHES "^([A-Z][A-Za-z0-9_]*\\*)$")
+      set(name "${suite}.${CMAKE_MATCH_1}")
+    else()
+      continue()  # a file, a program or a symbol
+    endif()
+    if(name MATCHES "^\\.")
+      problem("index: test ${number}: `${name}` follows no suite")
+      continue()
+    endif()
+    math(EXPR checked "${checked} + 1")
+    test_exists("${name}" found)
+    if(NOT found)
+      problem("index: test ${number}: no GoogleTest test ${name}")
+    endif()
+  endforeach()
+  if(status MATCHES "^(covered|partial)$" AND checked EQUAL 0)
+    problem("index: test ${number} is ${status} and names no test")
+  endif()
+endforeach()
+foreach(number RANGE 1 ${count})
+  if(NOT number IN_LIST listed_numbers)
+    problem("index: contract test ${number} has no row")
+  endif()
+endforeach()
+
+if(problems)
+  list(REMOVE_DUPLICATES problems)
+  list(JOIN problems "\n  " text)
+  message(FATAL_ERROR "${INDEX} does not match:\n  ${text}")
+endif()
+list(LENGTH gtests gtest_count)
+message(STATUS "driver conformance index: ${count} tests of section 15 "
+  "(${gtest_count} GoogleTest tests looked at)")

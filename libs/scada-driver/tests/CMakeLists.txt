@@ -1,3 +1,15 @@
+# The conformance index of libscada-driver (conformance.md) matches section
+# 15 of the driver interface contract and names tests that exist (D-231,
+# D-236).
+add_test(NAME scada-driver-conformance-index
+  COMMAND "${CMAKE_COMMAND}"
+    "-DCONTRACT=${PROJECT_SOURCE_DIR}/docs/contracts/driver-interface.md"
+    "-DINDEX=${CMAKE_CURRENT_SOURCE_DIR}/../conformance.md"
+    "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/conformance_index_check.cmake")
+set_tests_properties(scada-driver-conformance-index PROPERTIES
+  LABELS unit TIMEOUT 60)
+
 scada_add_test(scada-driver-unit-test KIND unit
   SOURCES
     compile_health_limit_test.cpp
@@ -196,6 +208,9 @@ if(NOT SCADA_SANITIZER)
       test_protocol.cpp
       test_protocol_configure.cpp
     DEPENDS scada::driver)
+  # The C library's allocator counted too (DI conformance test 3, D-236).
+  target_link_options(scada-driver-alloc-test PRIVATE
+    "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc")
 endif()
 
 # The memory of the load and compile of the worst valid tree under the

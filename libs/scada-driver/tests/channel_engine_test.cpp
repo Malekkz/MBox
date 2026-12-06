@@ -6,6 +6,7 @@
 #include "scada/driver/channel_engine.h"
 #include "channel_builder.h"
 #include "loopback.h"
+#include "scada/common/realtime.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/diagnostics.h"
 #include "scada/driver/exchange.h"
@@ -13,6 +14,7 @@
 #include "scada/driver/plan.h"
 #include "scada/driver/point_rules.h"
 #include "scada/driver/protocol.h"
+#include "scada/driver/sample_processing.h"
 #include "scada/driver/tag_value.h"
 #include "scada/driver/timing.h"
 #include "scada/tag/types.h"
@@ -28,6 +30,8 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -477,6 +481,251 @@ TEST(ChannelEngine, BusyAnswersNeverDemoteAndAreNotRetried) {
     EXPECT_EQ(rig.state(0), DeviceStatus::RUNNING);
     EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
     EXPECT_FALSE(rig.tags.has_flag(0, 0, Flag::COMM_FAIL));
+}
+
+// --- Conformance tests 4 and 19: only COMM_FAIL counts --------------------
+
+// After a good read, unit 1 answers every poll whatever `answer` makes it
+// for 20 periods: true when the device stayed RUNNING with no failure
+// counted and its point BAD without COMM_FAIL (5.2: the outcome's quality,
+// not a failed answer).
+::testing::AssertionResult answers_count_nothing(
+    Rig& rig, const std::function<void(Rig&)>& answer) {
+    rig.run_until(FAST_PERIOD - MILLISECOND);
+    if (rig.tags.point(0, 0).quality != tag::Quality::GOOD) {
+        return ::testing::AssertionFailure() << "no good read first";
+    }
+    answer(rig);
+    rig.run_until(20 * FAST_PERIOD - MILLISECOND);
+    if (requests_of(rig.bus, 1) != 20U) {
+        return ::testing::AssertionFailure()
+               << requests_of(rig.bus, 1) << " requests";
+    }
+    if (rig.state(0) != DeviceStatus::RUNNING ||
+        rig.engine.failures().failures(0) != 0) {
+        return ::testing::AssertionFailure()
+               << "counted toward demotion: "
+               << rig.engine.failures().failures(0) << " failures";
+    }
+    if (rig.tags.point(0, 0).quality != tag::Quality::BAD ||
+        rig.tags.has_flag(0, 0, Flag::COMM_FAIL)) {
+        return ::testing::AssertionFailure() << "not BAD without COMM_FAIL";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+TEST(ChannelEngine, NoValueAndDeviceInvalidAnswersNeverDemote) {
+    // Conformance test 4 (5.2): only COMM_FAIL counts toward demotion. A
+    // device that answers every point "no value", or reports them invalid,
+    // answered: demote_after 2 is never reached in 19 answers.
+    for (const Fault fault : {Fault::NO_VALUE, Fault::VALUES_INVALID}) {
+        Rig rig(channel_of(1, quick_failure(0, 2), TransportKind::TCP), 1);
+        EXPECT_TRUE(answers_count_nothing(rig, [fault](Rig& each) {
+            each.bus.fault(1, fault);
+        })) << static_cast<int>(fault);
+    }
+}
+
+TEST(ChannelEngine, ASentinelOnlyAnswerNeverDemotes) {
+    // Conformance test 19: every value of the answer is an invalid marker
+    // (CS 4.7) of action BAD. The answer counts as answered.
+    CompiledChannel channel =
+        channel_of(1, quick_failure(0, 2), TransportKind::TCP);
+    constexpr std::uint16_t MARKER = 0xDEAD;
+    channel.devices[0].points[0].rules.markers.push_back(
+        InvalidMarker{.pattern = MARKER, .action = InvalidAction::BAD});
+    Rig rig(std::move(channel), 1);
+    EXPECT_TRUE(answers_count_nothing(
+        rig, [](Rig& each) { each.bus.set(1, 0, 0, MARKER); }));
+    EXPECT_GT(rig.engine.device_counts(0).sentinels, 0U);
+}
+
+// --- Conformance test 6: several samples of one point in one delivery ----
+
+// The test protocol, with every sample of its answers delivered three times
+// in a row, its raw number one higher each time: a device that answers with
+// a buffer of a point's last three values (5.3).
+class BurstProtocol final : public FrameProtocol {
+public:
+    static constexpr std::size_t SAMPLES = 3;
+
+    [[nodiscard]] Status configure(
+        const DriverConfig& config, CompiledConfig& out,
+        ConfigErrors& errors) const noexcept override {
+        return inner_.configure(config, out, errors);
+    }
+    [[nodiscard]] DeviceCaps device_caps(
+        const CompiledDevice& device) const noexcept override {
+        return inner_.device_caps(device);
+    }
+    [[nodiscard]] PointCaps point_caps(
+        const CompiledPoint& point) const noexcept override {
+        return inner_.point_caps(point);
+    }
+    [[nodiscard]] Status plan(const CompiledDevice& device,
+                              const ReadRules& read_rules,
+                              ReadPlan& out) const noexcept override {
+        return inner_.plan(device, read_rules, out);
+    }
+    SCADA_RT [[nodiscard]] EncodeResult encode(
+        const CompiledDevice& device, ChannelState& channel,
+        const Request& request, Attempt& attempt,
+        TxBuffer& out) const noexcept override {
+        return inner_.encode(device, channel, request, attempt, out);
+    }
+    SCADA_RT [[nodiscard]] FrameState frame_state(
+        const Request& request, const Attempt& attempt,
+        std::span<const std::byte> received) const noexcept override {
+        return inner_.frame_state(request, attempt, received);
+    }
+    SCADA_RT [[nodiscard]] DecodeResult decode(
+        const CompiledDevice& device, DeviceState& state,
+        const Request& request, const Attempt& attempt,
+        std::span<const std::byte> frame,
+        SampleSink& out) const noexcept override {
+        std::array<DeliveredSample, 4> storage{};
+        SampleSink once(storage);
+        const DecodeResult result =
+            inner_.decode(device, state, request, attempt, frame, once);
+        for (const DeliveredSample& delivered : once.samples()) {
+            RawSample sample = delivered.sample;
+            for (std::size_t each = 0; each < SAMPLES; ++each) {
+                (void)out.add(delivered.point, sample);
+                ++sample.raw.pattern;
+                ++sample.raw.number_u;
+            }
+        }
+        return result;
+    }
+
+private:
+    TestProtocol inner_;
+};
+
+TEST(ChannelEngine, SeveralSamplesOfOnePointInOneDeliveryAreWrittenInOrder) {
+    // Conformance test 6: one answer delivers three samples of d1's polled
+    // point (its device has two more points, in no group, so that the
+    // engine's sink has room for three). Each sample is one write of the
+    // point, in order: the tag writer writes each to the tag database, one
+    // change entry per change (TD 6.2).
+    const std::vector<PointSpec> points{
+        PointSpec{.first = 0, .group = FAST},
+        PointSpec{.first = 1, .group = std::nullopt},
+        PointSpec{.first = 2, .group = std::nullopt}};
+    CompiledChannel channel =
+        make_channel({DeviceSpec{.name = "d1", .unit_id = 1, .points = points}},
+                     ReadRules{.max_units = LARGE});
+    channel.transport = TransportKind::TCP;
+    channel.devices[0].failure = quick_failure(0, 2);
+    SimBus bus = bus_of_units(1);
+    bus.set(1, 0, 0, 5);
+    SimClock clock;
+    SimTransport transport(bus, clock, LATENCY);
+    RecordingTags tags;
+    const BurstProtocol protocol;
+    ChannelEngine engine(channel, protocol, transport, clock, tags);
+    (void)run_engine(engine, clock, FAST_PERIOD - MILLISECOND);
+    ASSERT_EQ(requests_of(bus, 1), 1U);
+    std::vector<std::int64_t> written;
+    for (const RecordingTags::Logged& logged : tags.history()) {
+        if (logged.device == 0 && logged.point == 0) {
+            written.push_back(logged.written.value);
+        }
+    }
+    EXPECT_EQ(written, (std::vector<std::int64_t>{5, 6, 7}));
+    EXPECT_EQ(tags.point(0, 0).quality, tag::Quality::GOOD);
+}
+
+// --- Conformance test 35: one dead unit behind a gateway of N --------------
+
+constexpr std::array<std::uint8_t, 2> GATEWAY_SIZES{5, 20};
+
+// The live units 1 to `units` - 1 of `rig` are RUNNING and GOOD, each read
+// at its period after `from_ns` (no gap longer than a period and the dead
+// unit's time-out), and the connection never closed.
+::testing::AssertionResult live_units_kept(const Rig& rig, std::uint8_t units,
+                                           std::int64_t from_ns) {
+    constexpr std::int64_t SLACK = 100 * MILLISECOND;  // one time-out
+    for (std::uint8_t unit = 1; unit < units; ++unit) {
+        const std::uint32_t device = unit - 1U;
+        if (rig.state(device) != DeviceStatus::RUNNING ||
+            rig.tags.point(device, 0).quality != tag::Quality::GOOD ||
+            rig.tags.has_flag(device, 0, Flag::COMM_FAIL)) {
+            return ::testing::AssertionFailure() << "unit " << int{unit};
+        }
+        const std::int64_t gap =
+            longest_gap_after(times_of(rig.bus, unit), from_ns);
+        if (gap > FAST_PERIOD + SLACK) {
+            return ::testing::AssertionFailure()
+                   << "unit " << int{unit} << " waited " << gap << " ns";
+        }
+    }
+    if (rig.engine.counts().own_closes != 0 ||
+        rig.engine.counts().losses != 0 || rig.transport.connects() != 1) {
+        return ::testing::AssertionFailure() << "the connection was closed";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+TEST(ChannelEngine, OneDeadUnitOfAGatewayOfNIsDemotedAlone) {
+    // Conformance test 35 (7.3): N = 5 and N = 20 units on one TCP channel,
+    // the last silent. The others stay GOOD at their periods, with no
+    // reconnect; the dead unit is demoted by its own count.
+    for (const std::uint8_t units : GATEWAY_SIZES) {
+        Rig rig(channel_of(units, quick_failure(0, 3), TransportKind::TCP),
+                units);
+        rig.bus.fault(units, Fault::SILENT);
+        rig.run_until(10 * SECOND);
+        EXPECT_EQ(rig.state(units - 1U), DeviceStatus::DEMOTED) << int{units};
+        EXPECT_TRUE(live_units_kept(rig, units, SECOND)) << int{units};
+    }
+}
+
+TEST(ChannelEngine, ANoRouteUnitOfAGatewayOfNIsDemotedAndTheConnectionKept) {
+    // Conformance test 35: the gateway answers "no route" for the last
+    // unit; that unit is demoted and the connection never closes.
+    for (const std::uint8_t units : GATEWAY_SIZES) {
+        Rig rig(channel_of(units, quick_failure(0, 3), TransportKind::TCP),
+                units);
+        rig.bus.fault(units, Fault::UNREACHABLE);
+        rig.run_until(10 * SECOND);
+        EXPECT_EQ(rig.state(units - 1U), DeviceStatus::DEMOTED) << int{units};
+        EXPECT_TRUE(live_units_kept(rig, units, SECOND)) << int{units};
+    }
+}
+
+// Every unit of a gateway of `units` silent: at the first close, every unit
+// has had its request and none is demoted.
+::testing::AssertionResult closes_once_every_unit_timed_out(
+    std::uint8_t units) {
+    Rig rig(channel_of(units, quick_failure(0, 3), TransportKind::TCP), units);
+    for (std::uint8_t unit = 1; unit <= units; ++unit) {
+        rig.bus.fault(unit, Fault::SILENT);
+    }
+    while (rig.engine.counts().own_closes == 0 &&
+           rig.clock.monotonic_ns() < 10 * SECOND) {
+        rig.run_until(rig.clock.monotonic_ns() + MILLISECOND);
+    }
+    if (rig.engine.counts().own_closes != 1U) {
+        return ::testing::AssertionFailure() << "no close";
+    }
+    for (std::uint8_t unit = 1; unit <= units; ++unit) {
+        if (requests_of(rig.bus, unit) == 0 ||
+            rig.state(unit - 1U) == DeviceStatus::DEMOTED) {
+            return ::testing::AssertionFailure()
+                   << "closed before unit " << int{unit} << " timed out";
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
+
+TEST(ChannelEngine, ASilentGatewayOfNClosesOnceTheRunCoversEveryUnit) {
+    // Conformance test 35: every unit silent. The connection is closed
+    // once the run of time-outs has covered every unit (7.3), not before,
+    // and nobody is demoted by then.
+    for (const std::uint8_t units : GATEWAY_SIZES) {
+        EXPECT_TRUE(closes_once_every_unit_timed_out(units)) << int{units};
+    }
 }
 
 // --- Conformance test 17: STALE -------------------------------------------

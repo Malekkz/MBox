@@ -222,7 +222,10 @@ FrameState TestProtocol::frame_state(
     }
     const std::uint64_t status = get(received, STATUS_AT, 1);
     const std::uint64_t count = get(received, ANSWER_COUNT_AT, 2);
-    const bool answered = status == static_cast<std::uint8_t>(AnswerStatus::OK);
+    const bool answered =
+        status == static_cast<std::uint8_t>(AnswerStatus::OK) ||
+        status == static_cast<std::uint8_t>(AnswerStatus::NO_VALUE) ||
+        status == static_cast<std::uint8_t>(AnswerStatus::VALUES_INVALID);
     const bool write = request.kind == Request::Kind::WRITE;
     const bool refused =
         status == static_cast<std::uint8_t>(AnswerStatus::REFUSED);
@@ -266,8 +269,15 @@ DecodeResult TestProtocol::decode(const CompiledDevice& device,
     if (request.kind == Request::Kind::WRITE) {
         return decode_write(frame);
     }
+    Outcome outcome = Outcome::VALUE;
     switch (static_cast<AnswerStatus>(get(frame, STATUS_AT, 1))) {
         case AnswerStatus::OK:
+            break;
+        case AnswerStatus::NO_VALUE:
+            outcome = Outcome::NO_VALUE;
+            break;
+        case AnswerStatus::VALUES_INVALID:
+            outcome = Outcome::DEVICE_INVALID;
             break;
         case AnswerStatus::ILLEGAL_ADDRESS:
             return DecodeResult{.kind = Kind::SPLIT};
@@ -303,7 +313,7 @@ DecodeResult TestProtocol::decode(const CompiledDevice& device,
             value = (value << UNIT_BITS) | get(frame, offset, 2);
         }
         (void)out.add(index,
-                      RawSample{.outcome = Outcome::VALUE,
+                      RawSample{.outcome = outcome,
                                 .raw = raw_unsigned(
                                     value, static_cast<std::uint8_t>(
                                                UNIT_BITS * binding.count))});

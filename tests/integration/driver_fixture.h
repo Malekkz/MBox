@@ -124,9 +124,9 @@ inline constexpr std::array<SystemTag, 7> PROCESS_SYSTEM_TAGS{{
     {.signal = "safe_unjournalled", .type = "uint64"},
     {.signal = "log_dropped", .type = "uint64"},
 }};
-// scada-drv-test's poll groups.
-inline constexpr std::array<std::string_view, 3> POLL_GROUPS{"fast", "normal",
-                                                             "slow"};
+// scada-drv-test's poll groups; "idle" polls every 60 s (D-236).
+inline constexpr std::array<std::string_view, 4> POLL_GROUPS{"fast", "normal",
+                                                             "slow", "idle"};
 inline constexpr std::array<SystemTag, 15> DEVICE_SYSTEM_TAGS{{
     {.signal = "state", .type = "int64"},
     {.signal = "last_ok_time", .type = "int64"},

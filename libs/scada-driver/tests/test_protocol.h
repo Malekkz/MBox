@@ -54,6 +54,11 @@ enum class AnswerStatus : std::uint8_t {
     REFUSED = 6,
     // A gateway forwarded it and the unit did not answer (R-19).
     TARGET_SILENT = 7,
+    // OK's data, every point of it the device's "no value" marker, or
+    // reported invalid by the device (outcomes NO_VALUE and DEVICE_INVALID
+    // of 5.2; DI conformance tests 4 and 19, D-236).
+    NO_VALUE = 8,
+    VALUES_INVALID = 9,
 };
 
 // The binding of a device: its unit id.
