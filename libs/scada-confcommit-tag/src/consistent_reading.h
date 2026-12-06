@@ -46,8 +46,8 @@ inline constexpr int READING_ATTEMPTS = 3;
 // optional state), in at most `attempts` passes of id, state, id:
 // - two equal non-zero ids with equal change counts: that id and the
 //   state;
-// - no id in either read (none, or 0): no id, and the state, which then
-//   belongs to no configuration and only shows in the report;
+// - no id in either read (none, or 0): no id, and the state. That state is
+//   never paired with any id; it only feeds the report's last state;
 // - otherwise the pass is torn and is tried again; after the last, nothing:
 //   "not yet", never a guess.
 template <typename ReadId, typename ReadState>
