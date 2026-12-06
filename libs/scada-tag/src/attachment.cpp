@@ -405,6 +405,106 @@ void Attachment::count(const OwnRegion& region) noexcept {
     }
 }
 
+// scada-tagd's way to own its owner; `Attachment::attach_owner` keeps its own
+// copy of these steps until #294 (decision D-232).
+Result<OwnedOwner> attach_owner_regions(int dir_fd,
+                                        const OwnerRegionsSpec& spec,
+                                        std::uint32_t& repaired,
+                                        std::string& detail) {
+    OwnedOwner owned;
+    owned.owner_index = spec.owner_index;
+
+    OwnRegionSpec region;
+    region.identity.generation = spec.generation;
+    // Below MAX_OWNERS, which fits 16 bits.
+    region.identity.owner_index = static_cast<std::uint16_t>(spec.owner_index);
+    region.identity.uid = spec.uid;
+
+    const std::span<const TagType> slots = spec.types;
+    region.name = tags_region_name(spec.name);
+    region.identity.kind = RegionKind::TAGS;
+    region.identity.size_bytes = tags_region_size(spec.tag_count);
+    region.initialise = [slots, &spec](std::span<std::byte> bytes) {
+        initialise_tag_records(bytes, slots);
+        if (spec.restore) {
+            spec.restore(bytes);
+        }
+    };
+    region.usable = [slots](std::span<std::byte> bytes) {
+        return has_tag_types(bytes, slots);
+    };
+    Result<OwnRegion> tags = attach_own_region(dir_fd, region, detail);
+    if (!tags.ok()) {
+        return tags.status();
+    }
+    owned.tags = std::move(tags).value();
+
+    if (spec.string_slots != 0) {
+        region.name = strings_region_name(spec.name);
+        region.identity.kind = RegionKind::STRINGS;
+        region.identity.size_bytes = strings_region_size(spec.string_slots);
+        region.initialise = nullptr;  // a new region is zero: every length 0
+        region.usable = nullptr;
+        Result<OwnRegion> strings = attach_own_region(dir_fd, region, detail);
+        if (!strings.ok()) {
+            return strings.status();
+        }
+        owned.strings = std::move(strings).value();
+    }
+
+    const std::uint32_t capacity = spec.ring_capacity;
+    region.name = changes_region_name(spec.name);
+    region.identity.kind = RegionKind::CHANGES;
+    region.identity.size_bytes = changes_region_size(capacity);
+    region.initialise = [capacity](std::span<std::byte> bytes) {
+        shared_at<ChangeRingHeader>(bytes, sizeof(RegionHeader)).capacity =
+            capacity;
+    };
+    region.usable = [capacity](std::span<std::byte> bytes) {
+        return shared_at<ChangeRingHeader>(bytes, sizeof(RegionHeader))
+                   .capacity == capacity;
+    };
+    Result<OwnRegion> changes = attach_own_region(dir_fd, region, detail);
+    if (!changes.ok()) {
+        return changes.status();
+    }
+    owned.changes = std::move(changes).value();
+
+    // Section 6.3: repair, then tell the consumers of the ring that the
+    // owner started again.
+    repaired = 0;
+    if (owned.tags.reused) {
+        repaired = repair_tag_records(owned.tags.memory.bytes(),
+                                      owned.strings.memory.bytes(), slots);
+    }
+    if (owned.changes.reused) {
+        auto& ring = shared_at<ChangeRingHeader>(owned.changes.memory.bytes(),
+                                                 sizeof(RegionHeader));
+        // Relaxed: the caller is the only writer of its ring.
+        const std::uint32_t epoch =
+            load_shared(ring.epoch, std::memory_order_relaxed);
+        // Release: consumers load with acquire.
+        store_shared(ring.epoch, epoch + 1, std::memory_order_release);
+    }
+
+    for (const OwnRegion* own : {&owned.tags, &owned.strings, &owned.changes}) {
+        if (own->memory.valid() && !own->memory.prefault().ok()) {
+            detail = "cannot bring the regions of owner " + spec.name +
+                     " into memory: " + errno_text(errno);
+            return Status{StatusCode::IO_ERROR,
+                          "cannot bring a region into memory"};
+        }
+    }
+    return owned;
+}
+
+// The same regions as `attach_owner_regions`, kept as its own copy (#294,
+// decision D-232): with the client attach through the shared function, the
+// driver's resident peak after a damaged version and its fix rose by
+// 36.9 MiB (`GenerationChangeMemory`), only from where the attach's
+// transient heap blocks fell. The tests `Attach.BothWaysToOwnAnOwner*` keep
+// the two the same, for new, reused and unusable regions; #294 makes the
+// driver robust and removes the copy.
 Status Attachment::attach_owner(std::size_t owner_index, std::string& detail) {
     const HeaderContents& contents = header_.contents();
     const OwnerInfo& owner = contents.owners.at(owner_index);

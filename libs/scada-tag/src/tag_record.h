@@ -11,6 +11,7 @@
 #include "layout.h"
 
 #include "scada/common/realtime.h"
+#include "scada/tag/types.h"
 
 #include <array>
 #include <cstdint>
@@ -65,6 +66,30 @@ SCADA_RT [[nodiscard]] bool read_record(TagRecord& record,
 [[nodiscard]] bool read_string_record(TagRecord& record, StringSlot& slot,
                                       RecordCopy& out,
                                       StringCopy& text) noexcept;
+
+// What a write stores for quality, flags and source time `source_time_ns`
+// at the times `time_ns` and `mono_ns` (section 6: without a device time
+// the source time is the update time, and LOCAL_TIME is set). The one
+// place these rules live: a process's writes and scada-tagd's own report
+// both use it. Inline, as it was in the write path before D-232, so that
+// the write loops keep it inlined.
+SCADA_RT [[nodiscard]] inline RecordUpdate update_of(
+    std::uint8_t quality, std::uint16_t flags, std::uint64_t value,
+    std::int64_t source_time_ns, std::int64_t time_ns,
+    std::int64_t mono_ns) noexcept {
+    RecordUpdate update;
+    update.quality = quality;
+    update.quality_flags = flags;
+    update.value = value;
+    update.source_time_ns = source_time_ns;
+    update.update_time_ns = time_ns;
+    update.update_mono_ns = mono_ns;
+    if (source_time_ns == 0) {
+        update.source_time_ns = time_ns;
+        update.quality_flags |= to_raw(QualityFlag::LOCAL_TIME);
+    }
+    return update;
+}
 
 // Writes `update` to `record` with the protocol of section 6.1 and returns
 // whether value, quality or quality flags changed, in which case

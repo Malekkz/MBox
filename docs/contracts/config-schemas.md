@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.18 |
+| Contract version | 0.19 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -3239,13 +3239,41 @@ mix versions. `scada-tagd` is started with the tag set path
 `/var/lib/scada/conf/active/tag-set.json` (its unit passes it, #105), not
 the `/etc/scada/tag-set.json` of D-26.
 
+**The pair `config_id` and `config_state`** (#289). A process reports
+through two tags, written and read one after the other, so a reader
+between two writes could pair one configuration's `config_id` with
+another's state: a false "applied" for a refused configuration, or a
+restart's state 0 taken as a refusal. No order of two writes closes that
+for a reader of one pass, so the writer and the reader keep these rules.
+
+- **Writer** (every process, for its own two tags; `scada-tagd` for
+  `sys.proc.tagd.*`): when `config_id` changes, it writes `config_id` 0,
+  then `config_state`, then the new `config_id`. A change of
+  `config_state` alone, for the `config_id` already written, writes
+  `config_state` alone. A `config_id` never written yet (NOT_INIT) may go
+  without the 0; a writer that cannot tell what its `config_id` holds
+  writes the 0. `config_id` 0 is never a report. If a write of a change
+  fails, the change ends there and the next change writes the pair again
+  from the 0. So every state of a new `config_id` is written after a 0
+  that replaced the old one.
+- **Reader** (`scada-conf`, at R3 and G5 and wherever it reads a
+  report): it reads `config_id`, then `config_state`, then `config_id`
+  again (tag database contract 11.4, as an observer). It counts the pair
+  only when both reads of `config_id` give the same non-zero value with
+  the same `change_count` (the count also rejects an id that moved away
+  and back between the reads). When neither read gives an id (no GOOD
+  value, or 0), the state is the process's last state with no
+  `config_id`: it is never paired with any `config_id`. Anything else is
+  torn and is read again, at most 3 passes in one look; after the third,
+  the look has no reading ("not yet"), never a guess.
+
 **Reload** (same `config_hash`):
 
 | Step | Who | What |
 | --- | --- | --- |
-| R1 | Every service in the tag set | Sees the change, reads `active/meta.json` and its own `active/expanded/<process>.json`, checks that both carry the same `config_id` and that the file's `config_hash` equals the generation's, writes `config_id` (the new one) and `config_state` 0 |
-| R2 | The same | Applies the new configuration as a whole or not at all (driver interface contract 12): the new compiled configuration is built aside and swapped in one step, and writes `sys.proc.<process>.config_id` and `config_state` 1; a refusal leaves the running configuration in force, and the process writes `config_state` 2 with a log record. Which changes take effect without a restart of a channel or device is DI 12's table |
-| R3 | `scada-conf` | Observes the tags (tag database contract 11.4; it does not attach) until every process in the tag set reports state 1 or 2 together with the new `config_id`, or 30 s have passed; then reports (13.6). A `config_state` read next to another `config_id` is a report of an earlier apply and is ignored, so a stale state 2 is never taken for this one |
+| R1 | Every service in the tag set | Sees the change, reads `active/meta.json` and its own `active/expanded/<process>.json`, checks that both carry the same `config_id` and that the file's `config_hash` equals the generation's, and reports the new `config_id` with `config_state` 0 by the writer rule above |
+| R2 | The same | Applies the new configuration as a whole or not at all (driver interface contract 12): the new compiled configuration is built aside and swapped in one step, and writes `config_state` 1 for the new `config_id` by the writer rule above (the state alone, the id already written at R1); a refusal leaves the running configuration in force, and the process writes `config_state` 2 with a log record. Which changes take effect without a restart of a channel or device is DI 12's table |
+| R3 | `scada-conf` | Observes the tags (tag database contract 11.4; it does not attach) until every process in the tag set reports state 1 or 2 together with the new `config_id`, read by the reader rule above, or 30 s have passed; then reports (13.6). A `config_state` read next to another `config_id` is a report of an earlier apply and is ignored, so a stale state 2 is never taken for this one |
 
 **Restart** (another `config_hash`):
 
@@ -3932,6 +3960,7 @@ the reference finds it.
 | 0.16 (erratum) | 2026-12-03 | The switch back at boot (13.5): its checks (no generation of the refused version, with the tag library's own reader; the target exists under `versions/`) run under the store lock before step 1, and a failed check writes nothing (a missing target is no target, exit 3); once step 1 is written, steps 2 to 4 complete, as a finisher's do, unless the history append fails. Step 3 no longer checks again. This resolves 13.5's order against its own finisher rule. At most one switch back per boot, whichever version (13.5), and 13.2's sentence reads "at most once per boot". From the review of PR 270, ruled by the lead. No change to any record or file. **Migration:** none. |
 | 0.17 | 2026-12-04 | A switch back at boot skips every version refused at boot before: the target is the newest `applied` or `late` version that no `switch_back` entry names as refused, so a cascade cannot alternate between two versions (13.5). No later result can make a refused version a target again, since a version has one result entry and a rollback is a new version. Retention keeps the target a switch back of the active version would go to, which may be older than the newest `applied` or `late` version (13.2). History rotation never makes a refused version a target again, since its result is older than the `switch_back` naming it and rotation drops the oldest entries first (13.2). Approved by the product owner on 2026-12-03 (#102). **Migration:** no tree, record or file format changes. Retention may keep a different version from 0.16's: the target of the active version instead of the newest `applied` or `late` one. After a software rollback from a 0.17 build to a 0.16 build, a switch back at boot can exit 3 where 0.16 would have switched back, because 0.17's retention may have removed the refused version 0.16 would aim for. An operator who has fixed the fault behind a refusal restores that tree by a rollback (`scadactl config rollback`), which makes a new version and so a new target. |
 | 0.18 | 2026-12-04 | `scadactl config rollback` validates the tree it restores through stage 7 from a copy in `rechecked.tmp/`, as an automatic commit does: `rechecked.tmp/` is now a copy of a stored tree that an automatic commit or a rollback validates, read from `versions/<n>/tree` by descriptor under the store lock, with the same rules, modes and lifecycle, and the same power-cut row (13.2, 13.1, 13.4). The review of PR 279 (ruled by the lead): `rechecked.tmp/` is removed once its copy is in `<n>.tmp`, before `active` moves, for an automatic commit too, so the power-cut row's "`active` on the version it was" holds; a version that cannot be opened for another reason than its absence is a failure of the store, not a refusal. From #102's slice 102f (D-225). Approved by the product owner on 2026-12-04 (#102). No change to any record or file. **Migration:** none. |
+| 0.19 | 2026-12-06 | The pair `config_id` and `config_state` (13.5, #289): the writer rule (a `config_id` that changes goes through 0: 0, the state, then the new id; a state alone for the id already written is written alone; a failed write ends the change) and the reader rule of `scada-conf` (`config_id`, `config_state`, `config_id` again; the pair counts only with equal non-zero ids of equal `change_count`; a state with no id is never paired with any id; at most 3 passes, then "not yet"). R1 no longer gives an order of its own; R2 and R3 cite the rules. Driver interface contract 0.10 states the driver's side. Approved by the product owner on 2026-12-06 (#289). **Migration:** none (the code already implements it: the drivers in PR 290, `scada-tagd` and `scada-conf` in PR 288). |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
