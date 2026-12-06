@@ -1093,10 +1093,10 @@ Measured load_and_compile(std::string (*make)(), Run run) {
             }
         }
         // Each channel's tag writer reserves its room for pending STRING
-        // writes at the start (D-237): the room as pending_room makes it,
-        // filled whole, more than any step fills it (a loss of every
-        // channel at once writes one a STRING point), so that the room is
-        // resident and counted (the committee on PR 295, item 4).
+        // writes at the start (D-237, D-238): the room as pending_room
+        // makes it, its entries and arena filled whole, more than any step
+        // fills them, so that the room is resident and counted (the
+        // committee on PR 295, item 4).
         std::vector<detail::PendingRoom> rooms;
         rooms.reserve(compiled.channels.size());
         std::size_t room_bytes = 0;
@@ -1105,11 +1105,18 @@ Measured load_and_compile(std::string (*make)(), Run run) {
             for (const CompiledDevice& device : channel.devices) {
                 channel_points += device.points.size();
             }
+            std::vector<DeviceCaps> caps;
+            caps.reserve(channel.devices.size());
+            for (const CompiledDevice& device : channel.devices) {
+                caps.push_back(protocol.device_caps(device));
+            }
             detail::PendingRoom& room = rooms.emplace_back(
-                detail::pending_room(channel, channel_points));
+                detail::pending_room(channel, caps, channel_points));
             room.texts.resize(room.texts.capacity());
+            std::fill(room.bytes.begin(), room.bytes.end(), 'x');
             room_bytes +=
                 (room.texts.capacity() * sizeof(detail::PendingText)) +
+                room.bytes.size() +
                 (room.last.capacity() * sizeof(std::uint32_t));
         }
         measured.rooms_kib = static_cast<std::int64_t>(room_bytes >> KIB_BITS);

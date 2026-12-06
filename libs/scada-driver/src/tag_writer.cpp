@@ -1,6 +1,6 @@
 #include "tag_writer.h"
 
-#include "scada/common/panic.h"
+#include "pending_texts.h"
 #include "scada/common/status.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/command_check.h"
@@ -17,7 +17,6 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -136,69 +135,23 @@ Status write_owner_not_initialised(scada_ctx* ctx, std::uint16_t owner,
     return {};
 }
 
-// A length fits its byte, and the entry stays as small as D-237 states.
-constexpr std::size_t PENDING_TEXT_BYTES = 280;
-static_assert(SCADA_STRING_MAX <= std::numeric_limits<std::uint8_t>::max());
-static_assert(sizeof(PendingText) <= PENDING_TEXT_BYTES);
-
-std::size_t pending_capacity(const CompiledChannel& channel) noexcept {
-    std::size_t strings = 0;
-    for (const CompiledDevice& device : channel.devices) {
-        strings += static_cast<std::size_t>(std::count_if(
-            device.points.begin(), device.points.end(), [](const auto& point) {
-                return point.rules.tag_type == tag::TagType::STRING;
-            }));
-    }
-    // Each STRING point has at most one pending write that is not a repeat
-    // within a delivery, and a step makes at most one delivery, whose
-    // repeats are fewer than its samples (D-237).
-    return strings == 0 ? 0 : strings + delivery_capacity(channel);
-}
-
-PendingRoom pending_room(const CompiledChannel& channel, std::size_t handles) {
-    PendingRoom room;
-    const std::size_t texts = pending_capacity(channel);
-    // A channel without a STRING point writes no pending write: it gets no
-    // room at all, and its tree costs what it did before D-237.
-    if (texts > 0) {
-        room.texts.reserve(texts);
-        room.last.assign(handles, NO_PENDING);
-    }
-    return room;
-}
-
-TagWriter::TagWriter(scada_ctx* ctx, PointHandles handles, std::size_t texts,
+TagWriter::TagWriter(scada_ctx* ctx, PointHandles handles, PendingRoom room,
                      SystemTagHandles system)
-    : ctx_(ctx), handles_(std::move(handles)), system_(ctx, std::move(system)) {
-    if (texts > 0) {  // as pending_room
-        pending_.reserve(texts);
-        last_.assign(handles_.handles.size(), NO_PENDING);
-    }
-}
+    : ctx_(ctx),
+      handles_(std::move(handles)),
+      texts_(std::move(room)),
+      system_(ctx, std::move(system)) {}
 
 void TagWriter::rebind(PointHandles& handles, SystemTags& system,
                        PendingRoom& room) noexcept {
+    texts_.rebind(room);  // ends the process with a write pending (D-238)
     std::swap(handles_, handles);
     std::swap(system_, system);
-    // The writes pending now are of the old positions: the new index
-    // knows none of them, and `notify` writes them by their handles.
-    for (PendingText& text : pending_) {
-        text.slot = NO_PENDING;
-    }
-    std::swap(last_, room.last);
-    if (room.texts.capacity() > pending_.capacity()) {
-        // Within the capacity: fewer than it, so nothing allocates.
-        for (const PendingText& text : pending_) {
-            room.texts.push_back(text);
-        }
-        pending_.clear();
-        std::swap(pending_, room.texts);
-    }
 }
 
-void TagWriter::delivery_begins() noexcept {
-    ++delivery_;
-    in_delivery_ = true;
+void TagWriter::sample_begins(std::uint32_t device, std::uint32_t point,
+                              std::size_t text_bytes) noexcept {
+    texts_.sample_begins(index(device, point).value_or(NO_PENDING), text_bytes);
 }
 
 TagReading TagWriter::panel(std::uint32_t device,
@@ -294,47 +247,10 @@ void TagWriter::write_point(std::uint32_t device, std::uint32_t point,
     }
     const TagWrite& write = sample.tag;
     if (write.value.type == tag::TagType::STRING) {
-        PendingText& text = pending_of(*slot);
-        text.handle = target;
-        text.delivery = in_delivery_ ? delivery_ : 0;
-        text.quality = static_cast<std::uint8_t>(write.quality);
-        text.flags = write.flags;
-        text.source_time_ns = write.source_time_ns;
-        const std::size_t length =
-            std::min(write.value.text.size(), text.text.size());
-        text.length = static_cast<std::uint8_t>(length);
-        std::copy_n(write.value.text.data(), length, text.text.data());
+        texts_.add(*slot, write);
         return;
     }
     write_value(target, to_scada_value(write));
-}
-
-PendingText& TagWriter::pending_of(std::size_t slot) noexcept {
-    // Found at once: a loss writes every point of a channel in one step,
-    // and a search of the pending writes for each made that step
-    // quadratic in its STRING points (D-237).
-    if (slot >= last_.size()) {
-        // A STRING write on a writer made without a STRING point.
-        panic("more pending STRING writes than pending_capacity");
-    }
-    std::uint32_t& last = last_[slot];
-    // A repeat within the delivery gets a write of its own; any other
-    // write replaces the point's last one (D-237).
-    if (last != NO_PENDING) {
-        PendingText& found = pending_[last];
-        if (!in_delivery_ || found.delivery != delivery_) {
-            return found;
-        }
-    }
-    if (pending_.size() == pending_.capacity()) {
-        // pending_capacity bounds every step: the writer was made, or
-        // rebound, for another channel than the engine's.
-        panic("more pending STRING writes than pending_capacity");
-    }
-    last = static_cast<std::uint32_t>(pending_.size());
-    PendingText& text = pending_.emplace_back();
-    text.slot = static_cast<std::uint32_t>(slot);
-    return text;
 }
 
 void TagWriter::write_bits(std::size_t point,
@@ -424,20 +340,24 @@ void TagWriter::seed(PointSeeds& seeds,
     }
 }
 
-void TagWriter::notify() noexcept {
-    for (const PendingText& text : pending_) {
-        if (text.slot != NO_PENDING) {
-            last_[text.slot] = NO_PENDING;
-        }
-        if (scada_tag_write_string(ctx_, text.handle, text.text.data(),
-                                   text.length, text.quality, text.flags,
+void TagWriter::write_pending() noexcept {
+    texts_.drain([this](const PendingText& text) {
+        // The slot is of these handles: a rebind follows the drain.
+        const std::uint32_t target = text.slot < handles_.handles.size()
+                                         ? handles_.handles[text.slot]
+                                         : SCADA_INVALID_HANDLE;
+        if (scada_tag_write_string(ctx_, target, text.text, text.length,
+                                   text.quality, text.flags,
                                    text.source_time_ns) == SCADA_OK) {
             written_ = true;
         } else {
             ++refused_;
         }
-    }
-    pending_.clear();  // keeps its capacity
+    });
+}
+
+void TagWriter::notify() noexcept {
+    write_pending();
     if (!written_) {
         return;
     }

@@ -72,7 +72,7 @@ struct EngineHandover {
     std::unique_ptr<ChannelEngine> engine;
     ChannelCarry carry;
     PointHandles handles;
-    // pending_room of `channel` (D-237).
+    // pending_room of `channel` (D-237, D-238).
     PendingRoom room;
     std::optional<SystemTags> system;
     std::optional<EventLog> events;

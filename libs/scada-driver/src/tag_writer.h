@@ -6,6 +6,7 @@
 // owns the channel's tags (DI 2.4, CS 12.3), the writes of 9.1, and the
 // system tags of the channel and its devices (11.1, D-146).
 
+#include "pending_texts.h"
 #include "scada/common/realtime.h"
 #include "scada/common/status.h"
 #include "scada/driver/channel_engine.h"
@@ -13,6 +14,7 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/diagnostics.h"
 #include "scada/driver/failure.h"
+#include "scada/driver/protocol.h"
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/scada_tag.h"
@@ -79,75 +81,43 @@ public:
     int (*write)(scada_ctx*, std::uint32_t,
                  const scada_value*) = &scada_tag_write) noexcept;
 
-// No pending write: an entry of PendingRoom::last.
-constexpr std::uint32_t NO_PENDING = UINT32_MAX;
-
-// A STRING write that waits for TagWriter::notify, since
-// `scada_tag_write_string` is not real-time. 280 bytes: one is reserved
-// for each sample of a channel's largest delivery (pending_capacity), so
-// its fields are packed.
-struct PendingText {
-    std::int64_t source_time_ns = 0;
-    std::uint32_t handle = SCADA_INVALID_HANDLE;
-    // The point's index in the writer's handles, NO_PENDING once a rebind
-    // has given the handles new positions.
-    std::uint32_t slot = NO_PENDING;
-    // The delivery that wrote it (TagWriter::delivery_begins), 0 for a
-    // write outside one. Wraps after 2^32 deliveries, long after the
-    // write is gone: `notify` empties the pending writes at every step.
-    std::uint32_t delivery = 0;
-    std::uint16_t flags = 0;
-    std::uint8_t quality = 0;
-    std::uint8_t length = 0;  // at most SCADA_STRING_MAX
-    std::array<char, SCADA_STRING_MAX> text{};
-};
-
-// The pending STRING writes a tag writer of `channel` can hold in one step:
-// one per STRING point, and, with any, one more per sample of the
-// channel's largest delivery (delivery_capacity), for the repeats of a
-// point within it (#293, D-237).
-[[nodiscard]] std::size_t pending_capacity(
-    const CompiledChannel& channel) noexcept;
-
-// The room of a tag writer's pending STRING writes: `texts` empty with the
-// capacity of pending_capacity, and `last`, for each point handle, its
-// last pending write in `texts` or NO_PENDING, so that a write finds it
-// at once (D-237).
-struct PendingRoom {
-    std::vector<PendingText> texts;
-    std::vector<std::uint32_t> last;
-};
-
-// The room for `channel`, whose writer has `handles` point handles; none
-// for a channel without a STRING point. Allocates: a std::bad_alloc goes
-// to the caller.
-[[nodiscard]] PendingRoom pending_room(const CompiledChannel& channel,
-                                       std::size_t handles);
-
 class TagWriter final : public TagSink {
 public:
     // `ctx` is borrowed and outlives the writer; it must only ever be used
-    // for these tags from the thread that calls the writer. Room for
-    // `texts` pending STRING writes, pending_capacity of the channel, is
-    // allocated here. `system` holds the channel's system tags.
-    TagWriter(scada_ctx* ctx, PointHandles handles, std::size_t texts,
+    // for these tags from the thread that calls the writer. `room` is the
+    // channel's pending_room, taken over. `system` holds the channel's
+    // system tags.
+    TagWriter(scada_ctx* ctx, PointHandles handles, PendingRoom room,
               SystemTagHandles system);
 
     // Writes the point's own tag, then one BOOL tag per bit of the sample
     // (CS 5.4) with the quality, flags and time of the point's value, a
-    // point with `tag: false` too. A STRING value is copied into a pending
-    // write, which `notify` writes: within one delivery, each sample of a
-    // point gets its own, in order, so that a consumer sees every change
-    // (#293); any other write replaces the tag's last pending one. A point
-    // without a tag is skipped; a write the library refuses is counted,
-    // never retried. Room for more pending writes than pending_capacity
-    // allows is a broken invariant: the process ends (scada::panic).
+    // point with `tag: false` too. A STRING value goes to a pending write,
+    // which `notify` writes: within one delivery, each sample of a point
+    // gets its own, in order, so that a consumer sees every change (#293);
+    // any other write replaces the tag's last pending one. The text is
+    // copied into the arena for a VALUE sample of a delivery (D-238);
+    // otherwise it is viewed where the sample has it, the engine's text of
+    // the point, which stays as it is until the point is processed again.
+    // A point without a tag is skipped; a write the library refuses is
+    // counted, never retried. More pending writes than pending_capacity,
+    // or more bytes than the arena, is a broken invariant: the process ends
+    // (scada::panic).
     SCADA_RT void write_point(std::uint32_t device, std::uint32_t point,
                               const ProcessedSample& sample) noexcept override;
 
     // The samples of one delivery follow (D-237).
-    SCADA_RT void delivery_begins() noexcept override;
-    SCADA_RT void delivery_ends() noexcept override { in_delivery_ = false; }
+    SCADA_RT void delivery_begins() noexcept override {
+        texts_.delivery_begins();
+    }
+    SCADA_RT void delivery_ends() noexcept override { texts_.delivery_ends(); }
+
+    // Before a STRING sample of the delivery is processed (D-238): when it
+    // changes the point's text (`text_bytes` is not NO_TEXT) and the
+    // point's last pending write of this delivery views that text, the
+    // view is copied into the arena first.
+    SCADA_RT void sample_begins(std::uint32_t device, std::uint32_t point,
+                                std::size_t text_bytes) noexcept override;
 
     // `sys.dev.<device>.state` is written by `publish_system` after the
     // step that changed it (D-146).
@@ -191,14 +161,18 @@ public:
     // with the refused writes. Not real-time.
     void notify() noexcept;
 
+    // Writes the pending STRING values without the notify, which the
+    // cycle's `notify` gives (D-238): before a hand-over, while the old
+    // engine, whose texts they view, is still alive. Not real-time.
+    void write_pending() noexcept;
+
     // At a reload (D-218): the handles of the new configuration's points
     // and its system tags, by the new positions, swapped in; the old ones
     // are left in `handles` and `system` for the main thread to free.
-    // `room` is pending_room of the new configuration: its `last` is
-    // swapped in, and its `texts` too when it holds more than the
-    // writer's, the writes pending now moved into it (D-237); what is
-    // left in `room` goes back to be freed. Allocates and frees nothing.
-    // The worker's thread.
+    // `room` is pending_room of the new configuration, swapped in; the old
+    // room goes back to be freed. No write may be pending (write_pending
+    // first, D-238): one is a broken invariant, and the process ends.
+    // Allocates and frees nothing. The worker's thread.
     SCADA_RT void rebind(PointHandles& handles, SystemTags& system,
                          PendingRoom& room) noexcept;
 
@@ -225,17 +199,10 @@ private:
     SCADA_RT void write_value(std::uint32_t target,
                               const scada_value& value) noexcept;
 
-    // The pending write the STRING sample of the point at `slot` goes to
-    // (write_point).
-    SCADA_RT [[nodiscard]] PendingText& pending_of(std::size_t slot) noexcept;
-
     scada_ctx* ctx_;
     PointHandles handles_;
-    std::vector<PendingText> pending_;  // capacity: pending_capacity
-    std::vector<std::uint32_t> last_;   // PendingRoom::last
+    PendingTexts texts_;  // the pending STRING writes (D-237, D-238)
     SystemTags system_;
-    std::uint32_t delivery_ = 0;  // the last delivery's number
-    bool in_delivery_ = false;
     bool written_ = false;
     std::uint64_t refused_ = 0;
 };

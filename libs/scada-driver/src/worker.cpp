@@ -214,6 +214,10 @@ void Worker::adopt(std::unique_ptr<ChannelEngine>& engine) noexcept {
     offered_.store(nullptr, std::memory_order_relaxed);
     // The old engine's events, logged under its own positions first.
     hand_events(*engine);
+    // The pending STRING writes view the old engine's texts: written now,
+    // while it is alive, before it goes back to be freed, on every path
+    // below (D-238). The loop's notify follows. Not real-time.
+    writer.write_pending();
     // Swaps only: the old side goes back to the main thread, which frees it
     // (nothing is allocated or freed here).
     std::swap(engine, offered->engine);
@@ -283,6 +287,7 @@ bool Worker::adopt_idle() noexcept {
                               std::memory_order_release);
     }
     std::swap(caps_, offered->caps);
+    writer.write_pending();  // none without an engine; rebind wants none
     writer.rebind(offered->handles, system, offered->room);
     std::swap(older_carry_, offered->carry);
     carried_from_ = config_epoch_;
@@ -614,7 +619,8 @@ void Worker::run() noexcept {
         phase_.store(Phase::DONE, std::memory_order_release);
         return;
     }
-    writer_.emplace(ctx_, std::move(handles_), pending_capacity(*channel_),
+    PendingRoom room = pending_room(*channel_, caps_, handles_.handles.size());
+    writer_.emplace(ctx_, std::move(handles_), std::move(room),
                     std::move(system_));
     TagWriter& writer = *writer_;
     if (!channel_->enabled || transport_ == nullptr) {

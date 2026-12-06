@@ -189,6 +189,19 @@ protected:
         temp_.reset();
     }
 
+    // A room for `texts` STRING writes a step and `bytes` bytes of copied
+    // text, for a writer of `handles` point handles; none for no text.
+    static PendingRoom room_of(std::size_t texts, std::size_t handles,
+                               std::size_t bytes) {
+        PendingRoom room;
+        if (texts > 0) {
+            room.texts.reserve(texts);
+            room.bytes.resize(bytes);
+            room.last.assign(handles, scada::driver::detail::NO_PENDING);
+        }
+        return room;
+    }
+
     // The writer of device 0's points: d1.v, a point without a tag, d1.s
     // and a tag of another process, with room for `strings` STRING writes
     // a step.
@@ -197,17 +210,18 @@ protected:
                          PointHandles{.handles = {number_, SCADA_INVALID_HANDLE,
                                                   text_, theirs_},
                                       .first = {0}},
-                         strings, {});
+                         room_of(strings, 4, strings * SCADA_STRING_MAX), {});
     }
 
     // The writer of device 0's points d1.s, d1.s2, d1.s3 and d1.v, with
-    // room for `texts` STRING writes a step.
-    TagWriter text_writer(std::size_t texts) {
+    // room for `texts` STRING writes a step and `bytes` of copied text.
+    TagWriter text_writer(std::size_t texts,
+                          std::size_t bytes = SCADA_STRING_MAX) {
         return TagWriter(
             ctx_,
             PointHandles{.handles = {text_, text2_, text3_, number_},
                          .first = {0}},
-            texts, {});
+            room_of(texts, 4, bytes), {});
     }
 
     // A subscription to the changes of this process's tags from now on.
@@ -415,18 +429,18 @@ TEST_F(TagWriterTest, AWriteOutsideTheDeliveryReplacesTheLast) {
     EXPECT_EQ(text(), "four");
 }
 
-// At a reload, a larger room is swapped in with the writes still pending
-// (D-237); a smaller one is left to the main thread.
-TEST_F(TagWriterTest, ARebindKeepsThePendingWritesInTheLargerRoom) {
+// At a reload the pending writes are written first, while the old
+// engine's texts they view are alive, and the new room is swapped in
+// (D-238); the old room goes back to the main thread.
+TEST_F(TagWriterTest, AReloadWritesThePendingWritesThenTakesTheNewRoom) {
     TagWriter tags = text_writer(1);
     const Sub sub = subscribe();
     tags.write_point(0, 0, text_sample("kept", 1));
     PointHandles handles{.handles = {text_handle(0), text_handle(1)},
                          .first = {0}};
     SystemTags system(ctx(), {});
-    PendingRoom room;
-    room.texts.reserve(4);
-    room.last.assign(handles.handles.size(), scada::driver::detail::NO_PENDING);
+    PendingRoom room = room_of(4, handles.handles.size(), SCADA_STRING_MAX);
+    tags.write_pending();
     tags.rebind(handles, system, room);
     EXPECT_EQ(room.texts.capacity(), 1U);  // the old room, back to the caller
     tags.delivery_begins();
@@ -434,18 +448,13 @@ TEST_F(TagWriterTest, ARebindKeepsThePendingWritesInTheLargerRoom) {
     tags.write_point(0, 1, text_sample("y", 3));
     tags.write_point(0, 1, text_sample("z", 4));
     tags.delivery_ends();
-    PendingRoom smaller;
-    smaller.texts.reserve(2);
-    smaller.last.assign(handles.handles.size(),
-                        scada::driver::detail::NO_PENDING);
-    tags.rebind(handles, system, smaller);
-    EXPECT_EQ(smaller.texts.capacity(), 2U);  // not taken
     tags.notify();
     const std::uint32_t first = text_handle(0);
     const std::uint32_t second = text_handle(1);
     EXPECT_EQ(changes(sub.get()),
               (std::vector<Change>{
                   {first, 1}, {second, 2}, {second, 3}, {second, 4}}));
+    EXPECT_EQ(text(first), "kept");
     EXPECT_EQ(tags.refused(), 0U);
 }
 
@@ -473,7 +482,7 @@ TEST_F(TagWriterTest, AStringWrittenInTwoStepsIsTwoChanges) {
 }
 
 // A reload to fewer points while a STRING write of a point past the new
-// ones is pending: the write is still written by its handle at the notify,
+// ones is pending: the write is written before the rebind, by its handle,
 // and the new, shorter index is not touched at the old position (the
 // committee on PR 295, C++ S2; the sanitizer runs see an access past it).
 TEST_F(TagWriterTest, AReloadToFewerPointsKeepsAPendingWrite) {
@@ -482,9 +491,8 @@ TEST_F(TagWriterTest, AReloadToFewerPointsKeepsAPendingWrite) {
     tags.write_point(0, 2, text_sample("old", 1));  // d1.s3, slot 2
     PointHandles handles{.handles = {text_handle(0)}, .first = {0}};
     SystemTags system(ctx(), {});
-    PendingRoom room;
-    room.texts.reserve(1 + 1);
-    room.last.assign(handles.handles.size(), scada::driver::detail::NO_PENDING);
+    PendingRoom room = room_of(1 + 1, handles.handles.size(), SCADA_STRING_MAX);
+    tags.write_pending();
     tags.rebind(handles, system, room);
     tags.notify();
     tags.write_point(0, 0, text_sample("new", 2));
@@ -493,6 +501,66 @@ TEST_F(TagWriterTest, AReloadToFewerPointsKeepsAPendingWrite) {
               (std::vector<Change>{{text_handle(2), 1}, {text_handle(0), 2}}));
     EXPECT_EQ(text(text_handle(2)), "old");
     EXPECT_EQ(text(), "new");
+    EXPECT_EQ(tags.refused(), 0U);
+}
+
+// The engine's text of a point, as the writer sees it: one buffer that
+// each VALUE sample overwrites in place, as PointState::text is (D-238).
+class HeldText {
+public:
+    // The sample that writes the held text as it is now, with `quality`.
+    [[nodiscard]] ProcessedSample sample(tag::Quality quality,
+                                         std::int64_t time_ns) const {
+        ProcessedSample out;
+        out.write_tag = true;
+        out.tag = TagWrite{
+            .value = TagValue{.type = tag::TagType::STRING,
+                              .text = std::string_view(text_.data(), length_)},
+            .quality = quality,
+            .source_time_ns = time_ns};
+        return out;
+    }
+    // A VALUE sample's text replaces it, in the same bytes.
+    void set(std::string_view text) {
+        length_ = std::min(text.size(), text_.size());
+        std::copy_n(text.data(), length_, text_.data());
+    }
+
+private:
+    std::array<char, SCADA_STRING_MAX> text_{};
+    std::size_t length_ = 0;
+};
+
+// A repeat after a NO_VALUE or BAD sample of the same point in one
+// delivery keeps the old text in the earlier write: sample_begins copies
+// the view before the VALUE sample overwrites the engine's text, and the
+// VALUE samples' texts are copies of their own (the committee's ruling on
+// PR 295, A; D-238).
+TEST_F(TagWriterTest, ARepeatAfterANonValueSampleKeepsTheOldText) {
+    constexpr std::size_t NO_TEXT = scada::driver::TagSink::NO_TEXT;
+    TagWriter tags = text_writer(1 + 4, (2 * 3) + SCADA_STRING_MAX);
+    const Sub sub = subscribe();
+    HeldText held;
+    held.set("old");
+    tags.write_point(0, 0, held.sample(tag::Quality::GOOD, 1));  // a view
+    tags.delivery_begins();
+    tags.sample_begins(0, 0, NO_TEXT);  // NO_VALUE: the text stays
+    tags.write_point(0, 0, held.sample(tag::Quality::BAD, 2));
+    tags.sample_begins(0, 0, 3);  // VALUE "new": the view above is copied
+    held.set("new");
+    tags.write_point(0, 0, held.sample(tag::Quality::GOOD, 3));
+    tags.sample_begins(0, 0, NO_TEXT);  // BAD from processing
+    tags.write_point(0, 0, held.sample(tag::Quality::BAD, 4));
+    tags.sample_begins(0, 0, 3);  // VALUE "two"
+    held.set("two");
+    tags.write_point(0, 0, held.sample(tag::Quality::GOOD, 5));
+    tags.delivery_ends();
+    held.set("xyz");  // overwritten after the delivery, as no engine does
+    tags.notify();
+    const std::uint32_t tag = text_handle(0);
+    EXPECT_EQ(changes(sub.get()),
+              (std::vector<Change>{{tag, 2}, {tag, 3}, {tag, 4}, {tag, 5}}));
+    EXPECT_EQ(text(), "two");  // a copy: the engine's text is "xyz" now
     EXPECT_EQ(tags.refused(), 0U);
 }
 
@@ -518,6 +586,34 @@ TEST_F(TagWriterTest, AStringPastTheReservedRoomEndsTheProcess) {
     EXPECT_FALSE(ends(2, 2));  // within the room
     EXPECT_TRUE(ends(1, 2));   // a repeat past it
     EXPECT_TRUE(ends(0, 1));   // a writer made without a STRING point
+}
+
+// A rebind with a write pending, and more copied text than the arena: each
+// a broken invariant that ends the process (D-238).
+TEST_F(TagWriterTest, ARebindWithAWritePendingOrAFullArenaEndsTheProcess) {
+    const auto ends = [this](bool rebind) {
+        const pid_t child = ::fork();
+        if (child == 0) {
+            TagWriter tags = text_writer(4, 3);
+            if (rebind) {
+                tags.write_point(0, 0, text_sample("pending", 1));
+                PointHandles handles{.handles = {text_handle(0)}, .first = {0}};
+                SystemTags system(ctx(), {});
+                PendingRoom room = room_of(2, 1, 3);
+                tags.rebind(handles, system, room);
+            } else {
+                tags.delivery_begins();
+                tags.sample_begins(0, 0, 4);
+                tags.write_point(0, 0, text_sample("four", 1));  // 4 > 3
+            }
+            ::_exit(0);
+        }
+        int status = 0;
+        return child > 0 && ::waitpid(child, &status, 0) == child &&
+               !WIFEXITED(status) && WTERMSIG(status) == SIGABRT;
+    };
+    EXPECT_TRUE(ends(true));
+    EXPECT_TRUE(ends(false));
 }
 
 TEST_F(TagWriterTest, NineOneByOwnerSlotKeepsEveryValueAsStored) {

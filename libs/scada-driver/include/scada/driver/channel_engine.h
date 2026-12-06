@@ -79,6 +79,16 @@ public:
     SCADA_RT virtual void delivery_begins() noexcept {}
     SCADA_RT virtual void delivery_ends() noexcept {}
 
+    // Within a delivery, before a sample of a STRING point is processed
+    // (D-238): `text_bytes` is the byte count of its decoded text when it
+    // is a VALUE sample within the device's decoded-text bound, or NO_TEXT
+    // when its processing leaves the point's text as it is. A sink that
+    // holds a view of a point's text copies it here, before it changes.
+    static constexpr std::size_t NO_TEXT = SIZE_MAX;
+    SCADA_RT virtual void sample_begins(std::uint32_t /*device*/,
+                                        std::uint32_t /*point*/,
+                                        std::size_t /*text_bytes*/) noexcept {}
+
     // `sys.drv.<channel>.state` (11.1) changed. It is called before a
     // connect is begun, so a sink that wants CONNECTING seen while the
     // connect blocks wakes its readers here. Called only from the exchange,
@@ -188,8 +198,12 @@ enum class DeviceEvent : std::uint8_t {
     // Points of the device are absent (5.2): the first answer that said so
     // since the connect, once per connection; `check` holds its points.
     POINT_ABSENT,
+    // An answer of the device gave its STRING VALUE samples more decoded
+    // text than its bound (5.1, D-238): the first time, once per device;
+    // `check` holds the bound.
+    TEXT_OVER_BOUND,
 };
-inline constexpr std::size_t DEVICE_EVENTS = 6;
+inline constexpr std::size_t DEVICE_EVENTS = 7;
 
 // An event of the channel's connection, for the log (11.3; D-149).
 enum class ChannelEvent : std::uint8_t {
@@ -579,8 +593,9 @@ private:
     static constexpr std::uint32_t NO_REQUEST =
         std::numeric_limits<std::uint32_t>::max();
     struct DeviceRun {
-        std::uint64_t answers = 0;  // its polls that answered
-        std::size_t max_frame = 0;  // `DeviceCaps::max_frame_bytes`
+        std::uint64_t answers = 0;   // its polls that answered
+        std::size_t max_frame = 0;   // `DeviceCaps::max_frame_bytes`
+        std::size_t text_bound = 0;  // decoded_text_bound (D-238)
         // The request whose first attempt timed out, retries pending: its
         // points are written COMM_FAIL at `verdict_ns` if they are still
         // pending then (review J2).
@@ -621,6 +636,7 @@ private:
         std::array<EventRecord, DEVICE_EVENTS> events{};
         bool logged_demoted = false;  // a DEMOTED event not yet RECOVERED
         bool absent_noted = false;    // POINT_ABSENT since the connect
+        bool text_noted = false;      // TEXT_OVER_BOUND, once (D-238)
         // When a READ_NOW last probed it (monotonic), or none (8.14).
         std::optional<std::int64_t> read_probe_ns;
         // Per point, the request a READ_NOW of it sends, found once at the
@@ -698,6 +714,12 @@ private:
                           std::span<const DeliveredSample> samples) noexcept;
     SCADA_RT void process(std::uint32_t device,
                           std::span<const DeliveredSample> samples) noexcept;
+    // Holds `batch_`'s STRING VALUE samples within the device's decoded-
+    // text bound (DI 5.1, D-238).
+    SCADA_RT void bound_text(std::uint32_t device) noexcept;
+    // TagSink::sample_begins' `text_bytes` of `sample`.
+    SCADA_RT [[nodiscard]] static std::size_t text_bytes(
+        const DeliveredSample& sample) noexcept;
     // `samples` into `batch_` in the order `process` takes them: restart
     // rules' points, then points without companions, then the rest.
     SCADA_RT void order_batch(

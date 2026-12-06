@@ -52,6 +52,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     identity_test.cpp
     identity_text_test.cpp
     check_test.cpp
+    pending_texts_test.cpp
     load_test.cpp
     loader_thread_test.cpp
     log_limit_test.cpp
@@ -83,6 +84,9 @@ target_compile_definitions(scada-driver-unit-test PRIVATE
 # test's own multiply and add and the expected value differs in the last
 # bit.
 target_compile_options(scada-driver-unit-test PRIVATE -ffp-contract=off)
+# The pending STRING writes are the library's own (src/pending_texts.h).
+target_include_directories(scada-driver-unit-test PRIVATE
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/src)
 target_compile_definitions(scada-driver-unit-test PRIVATE
   "SCADA_DRIVER_GOLDEN_VECTORS=\"${CMAKE_CURRENT_SOURCE_DIR}/golden/driver-vectors.txt\""
   # The loader's zone directory is the build's (load_test.cpp).
@@ -101,6 +105,8 @@ scada_add_test(scada-driver-engine-property-test KIND unit
   DEPENDS scada::driver)
 target_compile_options(scada-driver-engine-property-test
   PRIVATE -ffp-contract=off)
+target_include_directories(scada-driver-engine-property-test PRIVATE
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/src)
 # Validation against the compile on random devices (the review of PR 248):
 # a test of its own, apart from the unit tests' time limit. Under the
 # sanitizers it runs fewer devices of the same seed.
