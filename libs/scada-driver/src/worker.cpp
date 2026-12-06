@@ -14,7 +14,6 @@
 #include "scada/driver/protocol.h"
 #include "scada/driver/transport.h"
 #include "scada/tag/scada_tag.h"
-#include "scada/tag/types.h"
 #include "system_tags.h"
 #include "tag_writer.h"
 

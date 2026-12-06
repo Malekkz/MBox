@@ -738,16 +738,17 @@ std::size_t run_checked(Harness& run, std::int64_t end_ns,
              index < run.tags.deliveries().size(); ++index) {
             const auto [begin, stop] = run.tags.deliveries()[index];
             if (stop - begin > capacity) {
-                violations.push_back("a delivery of " +
-                                     std::to_string(stop - begin) + " samples");
+                violations.emplace_back("a delivery of " +
+                                        std::to_string(stop - begin) +
+                                        " samples");
             }
         }
         if (repeats(run.tags, delivered, run.tags.deliveries().size()) >=
             std::max<std::size_t>(capacity, 1)) {
-            violations.push_back("more repeats in a step than a delivery");
+            violations.emplace_back("more repeats in a step than a delivery");
         }
         if (run.tags.nested()) {
-            violations.push_back("a delivery inside another");
+            violations.emplace_back("a delivery inside another");
         }
         if (next < start) {
             violations.push_back("a wake " +

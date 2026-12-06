@@ -137,8 +137,9 @@ Status write_owner_not_initialised(scada_ctx* ctx, std::uint16_t owner,
 }
 
 // A length fits its byte, and the entry stays as small as D-237 states.
+constexpr std::size_t PENDING_TEXT_BYTES = 280;
 static_assert(SCADA_STRING_MAX <= std::numeric_limits<std::uint8_t>::max());
-static_assert(sizeof(PendingText) <= 280);
+static_assert(sizeof(PendingText) <= PENDING_TEXT_BYTES);
 
 std::size_t pending_capacity(const CompiledChannel& channel) noexcept {
     std::size_t strings = 0;

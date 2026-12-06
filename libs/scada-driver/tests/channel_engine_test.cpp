@@ -767,6 +767,41 @@ TEST(ChannelEngine, StaleAfterMaxAgeClearedByTheNextGoodRead) {
     EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
 }
 
+// Whether write `write` of `tags` is inside one of its deliveries.
+bool delivered(const RecordingTags& tags, std::size_t write) {
+    const auto& deliveries = tags.deliveries();
+    return std::any_of(deliveries.begin(), deliveries.end(),
+                       [&](const auto& range) {
+                           return write >= range.first && write < range.second;
+                       });
+}
+
+// The STALE marks and GOOD values `tags` wrote, and the writes of either
+// kind on the wrong side of a delivery: a mark inside one, a value outside.
+struct Placement {
+    std::size_t stale = 0;
+    std::size_t good = 0;
+    std::vector<std::size_t> misplaced;
+};
+
+Placement placement(const RecordingTags& tags) {
+    Placement found;
+    const auto& history = tags.history();
+    for (std::size_t write = 0; write < history.size(); ++write) {
+        const auto& written = history[write].written;
+        const bool stale =
+            (written.flags & static_cast<std::uint16_t>(Flag::STALE)) != 0;
+        if (!stale && written.quality != tag::Quality::GOOD) {
+            continue;
+        }
+        ++(stale ? found.stale : found.good);
+        if (delivered(tags, write) == stale) {
+            found.misplaced.push_back(write);
+        }
+    }
+    return found;
+}
+
 // #293 (D-237): the samples of an answer are one delivery, and a write of
 // the engine's own, a point going STALE, is in none: a tag writer keeps
 // every sample of a delivery and coalesces the rest.
@@ -778,28 +813,10 @@ TEST(ChannelEngine, AnAnswerIsOneDeliveryAndAStaleWriteIsInNone) {
     rig.run_until(2 * SECOND + 2 * MILLISECOND);
     ASSERT_TRUE(rig.tags.has_flag(0, 0, Flag::STALE));
     EXPECT_FALSE(rig.tags.nested());
-    const auto& deliveries = rig.tags.deliveries();
-    const auto& history = rig.tags.history();
-    const auto delivered = [&](std::size_t write) {
-        return std::any_of(
-            deliveries.begin(), deliveries.end(), [&](const auto& range) {
-                return write >= range.first && write < range.second;
-            });
-    };
-    bool good_seen = false;
-    bool stale_seen = false;
-    for (std::size_t write = 0; write < history.size(); ++write) {
-        const auto& written = history[write].written;
-        if ((written.flags & static_cast<std::uint16_t>(Flag::STALE)) != 0) {
-            stale_seen = true;
-            EXPECT_FALSE(delivered(write)) << "write " << write;
-        } else if (written.quality == tag::Quality::GOOD) {
-            good_seen = true;
-            EXPECT_TRUE(delivered(write)) << "write " << write;
-        }
-    }
-    EXPECT_TRUE(good_seen);
-    EXPECT_TRUE(stale_seen);
+    const Placement found = placement(rig.tags);
+    EXPECT_GT(found.good, 0U);
+    EXPECT_GT(found.stale, 0U);
+    EXPECT_EQ(found.misplaced, std::vector<std::size_t>{});
 }
 
 // --- PR 137 review: P1 a lost connection is never skipped -----------------
