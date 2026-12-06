@@ -6028,3 +6028,22 @@ Tests (`system_tags_test.cpp`):
 - `ProcessTags.AFailedStepEndsTheChangeWithNoMixedPair`: a refused state write leaves the id at 0 and counts the refusal; a refused 0 writes nothing more.
 - `ProcessTags.AStartWhoseZeroIsRefusedWritesNothingMore`: the start's 0 refused, nothing more is written (a start that went on would write LOADING under the previous life's id).
 - `ProcessTags.TwoChangesInARowCountNoMixedPair`: ID_ONE applied, ID_TWO refused, ID_ONE applied again, so the id goes ID_ONE, 0, ID_TWO, 0, ID_ONE. The reader model includes the id's `change_count`, as #102's reader does: with it no mixed pair is counted; without it the equal ids hide both changes and (ID_ONE, REFUSED) is counted.
+
+## D-235: Process tests of the command path: DI conformance tests 22, 24 to 27
+
+Date: 2026-12-06
+Phase / issue: 2, #104; DI 7.3, 8.6, 8.9, 15 (tests 22, 24 to 27)
+Status: proposed (the lead's plan for #104, test pull request (a)).
+
+Context: the conformance index (D-231) left rows 22 and 24 to 27 partial. Test 24 needs a device that "stops reading during a write, resumes after the expiry, and never sees the frame"; test 25 a connection lost while a write waits. The test simulator had neither.
+
+Decision:
+- The test simulator gets two modes (test-only code, `test_sim_main.cpp`):
+  - `--stop-reading-at-write UNIT`: once the next frame waiting on the connection is a write to UNIT, the simulator stops reading that connection. It looks at the frame's first 4 bytes with `MSG_PEEK` and does not take them. It reads again on SIGUSR2. If the driver reset the connection meanwhile, the simulator drops it unread. Linux still hands over bytes queued before a reset, so the simulator asks the socket's pending error (`SO_ERROR`) first. An embedded device's stack frees a reset connection's unread data with it; the simulator does the same.
+  - `--close-at-write UNIT`: the next write to UNIT is executed (its `write N` line) and the connection closed with no answer.
+- Test 24 (`Commands.AWriteThatTimesOutIsNeverDeliveredLater`): the write times out (TIMEOUT `NO_RESPONSE`); the driver resets the connection before the result (7.3); SIGUSR2 after the result; the simulator drops the connection unread, takes the next one, and is polled; no `write` line before or after the driver's stop. With the engine's close made orderly (a FIN instead of the reset), the simulator reads the frame after SIGUSR2, the late write arrives, and the test fails.
+- Test 25 (`Commands.AConnectionLostWhileAWriteWaitsIsNoResponseAndNotSentAgain`): TIMEOUT `NO_RESPONSE`, a new connection polled, one write in all.
+- Test 26 (`Commands.AWholeWordCommandReadsNothingBeforeItsOneWrite`): a double command on the whole of register 30, polled every 10 s. A single needs a BOOL tag, which the test tool's whole-register points are not; a double is written as one word as well (8.3). After the register's first poll the command is posted; the next request to the register is the write (`write 1` follows it), and it is the only write.
+- Test 22, the restart (`Commands.ADriverRestartEndsASelection`): select, stop the driver, start it again with the same arguments, operate: `NOT_SELECTED`, no write. The requester's heartbeat is kept during the restart, as in the tests of D-230. The restart helper moves from `KilledWithRequests` to `Commands`. Native select is room: the test protocol has none.
+- Test 27 (`CommandCore.EverySourcesWriteCountsAtItsFirstByteSent`, `.TheLimitRefusesTheRequestOverItFromEverySource`): OPERATOR, REMOTE and AUTO, each in its mode. A write with nothing sent gives its room back and one with a byte sent is counted. A write counted from any source puts every source over the output's limit. These are unit tests: the limit and its count are the command thread's, and the process tests cover the path to them.
+- The index's rows 22 and 24 to 27 are covered.

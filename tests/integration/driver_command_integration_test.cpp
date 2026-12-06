@@ -79,6 +79,8 @@ private:
     std::vector<std::string> last_args_;
     bool identified_ = false;                // d1 has `identify`
     std::vector<std::string> extra_points_;  // tags of d1's further points
+    // out1's kind and its options, after `--output out1`.
+    std::vector<std::string> output_kind_{"setpoint", "--max", "100"};
 
 protected:
     // The next `run` has d2 too, on line1, with `extra` after its output
@@ -105,6 +107,11 @@ protected:
     // which its `device_extra` declares.
     void with_points(std::vector<std::string> names) {
         extra_points_ = std::move(names);
+    }
+    // The next `run`'s out1 is of `kind` (its kind and options) instead of
+    // a setpoint at most 100.
+    void with_output_kind(std::vector<std::string> kind) {
+        output_kind_ = std::move(kind);
     }
     // The tags of d1's points: d1.v and those of `with_points`.
     [[nodiscard]] std::vector<std::string> d1_points() const {
@@ -193,9 +200,8 @@ protected:
         std::vector<std::string> args{"--source", "cmd"};
         args = joined(args, tcp_channel("line1", port_of(*sim), connect_ms),
                       channel_extra, device("d1", 1, "0"), device_extra,
-                      std::vector<std::string>{"--output", "out1", "setpoint",
-                                               "--max", "100"},
-                      output_extra, second);
+                      std::vector<std::string>{"--output", "out1"},
+                      output_kind_, output_extra, second);
         last_args_ = args;
         std::optional<ChildProcess> driver = start_driver(args);
         if (!driver.has_value()) {
@@ -307,6 +313,39 @@ protected:
             },
             WAIT_LIMIT);
         return count_of(sim.out(), "write ");
+    }
+
+    // True once the simulator took a connection after its line `after`
+    // and was sent a request on it, within the wait's limit.
+    static bool polled_after(ChildProcess& sim, std::string_view after) {
+        return sim.wait_for_output(
+            [after](std::string_view out) {
+                const std::size_t accepted =
+                    out.find("accepted", out.find(after));
+                return accepted != std::string_view::npos &&
+                       out.find("request ", accepted) != std::string_view::npos;
+            },
+            WAIT_LIMIT);
+    }
+
+    // After SIGUSR2 ended the simulator's stop of reading: it dropped the
+    // reset connection unread, took a new one and was polled on it, and no
+    // write reached it.
+    static ::testing::AssertionResult dropped_unread(ChildProcess& sim) {
+        if (!sim.send_signal(SIGUSR2) || !says(sim, "peer reset") ||
+            has(sim.out(), "reading again")) {
+            return ::testing::AssertionFailure()
+                   << "the connection was read again: " << sim.out();
+        }
+        if (!polled_after(sim, "peer reset")) {
+            return ::testing::AssertionFailure()
+                   << "no new connection polled: " << sim.out();
+        }
+        if (count_of(sim.out(), "write ") != 0) {
+            return ::testing::AssertionFailure()
+                   << "the write arrived: " << sim.out();
+        }
+        return ::testing::AssertionSuccess();
     }
 
     // True once the simulator's output holds `text`, within `limit`.
@@ -510,6 +549,27 @@ protected:
     }
     // The driver run with `options` and an operator's selection of 42 on
     // d1.v made: where it is, and its id. Nothing if any step failed.
+    // The driver started again with the same arguments, once its command
+    // thread runs and d1 is RUNNING in this life (not the value the killed
+    // driver left, which reads OWNER_DOWN).
+    std::optional<ChildProcess> restarted() {
+        std::optional<ChildProcess> again = start_driver(last_args());
+        if (!again.has_value() ||
+            !logs(*again, R"(MESSAGE_ID="driver-commands-running")")) {
+            ADD_FAILURE() << "no second driver";
+            return std::nullopt;
+        }
+        if (!eventually(
+                handle("sys.dev.d1.state"), [](const scada_value& value) {
+                    return !owner_down(value) &&
+                           std::bit_cast<std::int64_t>(value.value) == RUNNING;
+                })) {
+            ADD_FAILURE() << "d1 did not run again: " << again->err();
+            return std::nullopt;
+        }
+        return again;
+    }
+
     struct Selected {
         Running running;
         std::uint32_t target = 0;
@@ -921,6 +981,52 @@ TEST_F(Commands, AWriteNotAnsweredTimesOutAndIsNeverSentAgain) {
     EXPECT_TRUE(stops_cleanly(running->driver)) << running->driver.err();
 }
 
+TEST_F(Commands, AWriteThatTimesOutIsNeverDeliveredLater) {
+    // DI conformance test 24 (7.3, D-235): the simulator stops reading with
+    // the write waiting in its socket, unread, and reads again only after
+    // the result. The result is TIMEOUT NO_RESPONSE; the driver reset the
+    // connection before it, so the simulator drops the write unread; the
+    // driver connects again and polls on; the write is never sent again.
+    std::optional<Running> running =
+        run({}, {}, RESULTS, "1000", {"--stop-reading-at-write", "1"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    Requester& requester = *running->requester;
+    ChildProcess& sim = running->sim;
+    EXPECT_TRUE(answered(requester, direct(requester.handle("d1.v"), 50),
+                         SCADA_RESULT_TIMEOUT, NO_RESPONSE))
+        << running->driver.err();
+    ASSERT_TRUE(says(sim, "stopped reading")) << sim.out();
+    // Reset before the result (7.3): dropped, never read again.
+    EXPECT_TRUE(dropped_unread(sim));
+    EXPECT_TRUE(stops_cleanly(running->driver)) << running->driver.err();
+    // Counted again once the driver has ended: no late copy.
+    EXPECT_EQ(count_of(sim.out(), "write "), 0U) << sim.out();
+}
+
+TEST_F(Commands, AConnectionLostWhileAWriteWaitsIsNoResponseAndNotSentAgain) {
+    // DI conformance test 25: the device executes the write and the
+    // connection ends before its answer. TIMEOUT NO_RESPONSE, executed or
+    // not unknown; the driver connects again and polls on; the write is
+    // not sent again.
+    std::optional<Running> running =
+        run({}, {}, RESULTS, "1000", {"--close-at-write", "1"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    Requester& requester = *running->requester;
+    ChildProcess& sim = running->sim;
+    EXPECT_TRUE(answered(requester, direct(requester.handle("d1.v"), 50),
+                         SCADA_RESULT_TIMEOUT, NO_RESPONSE))
+        << running->driver.err();
+    ASSERT_TRUE(says(sim, "closed")) << sim.out();
+    EXPECT_TRUE(polled_after(sim, "closed")) << sim.out();
+    EXPECT_EQ(writes(sim, 1U), 1U) << sim.out();
+    EXPECT_TRUE(stops_cleanly(running->driver)) << running->driver.err();
+    EXPECT_EQ(count_of(sim.out(), "write "), 1U) << sim.out();
+}
+
 TEST_F(Commands, AWriteAGatewayForwardedWithoutAnswerIsATimeOut) {
     // R-19 (D-182), conformance test 46: the gateway forwarded the write and
     // its unit did not answer (0x0B). TIMEOUT NO_RESPONSE, the write sent
@@ -1191,27 +1297,6 @@ protected:
             return ::testing::AssertionFailure() << "did not end on SIGKILL";
         }
         return ::testing::AssertionSuccess();
-    }
-
-    // The driver started again with the same arguments, once its command
-    // thread runs and d1 is RUNNING in this life (not the value the killed
-    // driver left, which reads OWNER_DOWN).
-    std::optional<ChildProcess> restarted() {
-        std::optional<ChildProcess> again = start_driver(last_args());
-        if (!again.has_value() ||
-            !logs(*again, R"(MESSAGE_ID="driver-commands-running")")) {
-            ADD_FAILURE() << "no second driver";
-            return std::nullopt;
-        }
-        if (!eventually(
-                handle("sys.dev.d1.state"), [](const scada_value& value) {
-                    return !owner_down(value) &&
-                           std::bit_cast<std::int64_t>(value.value) == RUNNING;
-                })) {
-            ADD_FAILURE() << "d1 did not run again: " << again->err();
-            return std::nullopt;
-        }
-        return again;
     }
 
     // The next result is request `request_id`'s, with `status` and
@@ -1658,6 +1743,56 @@ TEST_F(Commands, AWriteOnlyTargetShowsTheValueWrittenUncertain) {
     EXPECT_TRUE(stops_cleanly(running->driver));
 }
 
+// The first request to register `first` after `from` in the simulator's
+// output is a write: its `write N` line follows it.
+::testing::AssertionResult next_request_is_a_write(const std::string& out,
+                                                   std::uint32_t first,
+                                                   std::size_t from) {
+    const std::size_t next = request_at(out, first, from).second;
+    if (next == std::string::npos) {
+        return ::testing::AssertionFailure() << "no request: " << out;
+    }
+    if (out.compare(next + 1, std::string_view("write ").size(), "write ") !=
+        0) {
+        return ::testing::AssertionFailure()
+               << "the next request is not a write: " << out;
+    }
+    return ::testing::AssertionSuccess();
+}
+
+TEST_F(Commands, AWholeWordCommandReadsNothingBeforeItsOneWrite) {
+    // DI conformance test 26: out1 is a double command on the whole of
+    // register 30 (no bit; the test tool writes 1 for on, 8.3), polled every
+    // 10 s. After its first poll the command is posted: the next request to
+    // register 30 is its write, with no read before it (no read-modify-
+    // write), and it is the only write.
+    with_points({"c"});
+    with_output_kind({"double"});
+    std::optional<Running> running =
+        run({}, {}, RESULTS, "1000", {"--set", "1", "0", "30", "0"},
+            {"--point", "c", "30", "2"});
+    if (!running.has_value()) {
+        FAIL() << "no simulator, driver or requester";
+    }
+    Requester& requester = *running->requester;
+    ChildProcess& sim = running->sim;
+    ASSERT_TRUE(sim.wait_for_output(
+        [](std::string_view out) {
+            return request_at(std::string(out), 30).first >= 0;
+        },
+        WAIT_LIMIT))
+        << sim.out();
+    const std::size_t polled = request_at(sim.out(), 30).second;
+    constexpr std::int64_t CLOSE = 2;  // DOUBLE on (8.3)
+    EXPECT_TRUE(answered(requester, direct(requester.handle("d1.c"), CLOSE),
+                         SCADA_RESULT_OK, 0))
+        << running->driver.err();
+    EXPECT_EQ(writes(sim, 1U), 1U) << sim.out();
+    EXPECT_TRUE(next_request_is_a_write(sim.out(), 30, polled));
+    EXPECT_TRUE(stops_cleanly(running->driver));
+    EXPECT_EQ(count_of(sim.out(), "write "), 1U) << sim.out();
+}
+
 TEST_F(Commands, TheFeedbackIsReadBackSettleAfterTheWrite) {
     // 8.10 (D-183): d1.f, in the 10 s group, is the feedback of the output
     // on d1.w; it is read once 300 ms after the write's OK, before its next
@@ -1753,6 +1888,33 @@ TEST_F(Commands, AChangeOfTheModeTagEndsTheSelection) {
         logs(made->running.driver, R"(OUTPUT="out1" REASON="mode change")"));
     EXPECT_EQ(writes(made->running.sim, 0U), 0U) << made->running.sim.out();
     EXPECT_TRUE(stops_cleanly(made->running.driver));
+}
+
+TEST_F(Commands, ADriverRestartEndsASelection) {
+    // DI conformance test 22, 8.6 rule 3: a selection lives in the driver
+    // that made it. After a restart its OPERATE names no selection:
+    // NOT_SELECTED, and nothing is written.
+    std::optional<Selected> made = run_selected({"--sbo"});
+    if (!made.has_value()) {
+        FAIL() << "no simulator, driver, requester or selection";
+    }
+    Requester& requester = *made->running.requester;
+    ASSERT_TRUE(stops_cleanly(made->running.driver));
+    std::optional<ChildProcess> again = [this, &requester] {
+        // The requester stays alive across the restart (the review of
+        // PR 283).
+        const KeepBeating beating(requester);
+        return restarted();
+    }();
+    if (!again.has_value()) {
+        FAIL() << "the driver did not run again";
+    }
+    EXPECT_TRUE(answered(requester, operate(made->target, 42, made->selection),
+                         SCADA_RESULT_REJECTED, NOT_SELECTED))
+        << again->err();
+    EXPECT_TRUE(stops_cleanly(*again)) << again->err();
+    EXPECT_EQ(count_of(made->running.sim.out(), "write "), 0U)
+        << made->running.sim.out();
 }
 
 TEST_F(Commands, ChecksTwoToFourAnswerWithTheirReasons) {
