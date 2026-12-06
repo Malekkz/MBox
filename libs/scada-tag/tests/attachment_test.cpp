@@ -29,6 +29,7 @@
 
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -194,12 +195,12 @@ struct RegionFile {
 };
 
 std::vector<RegionFile> region_files(const std::filesystem::path& dir,
-                                     std::span<const std::string> names) {
+                                     std::span<const std::string_view> names) {
     std::vector<RegionFile> files;
-    for (const std::string& name : names) {
+    for (const std::string_view name : names) {
         const std::filesystem::path path = dir / name;
         std::ifstream stream(path, std::ios::binary);
-        files.push_back({.name = name,
+        files.push_back({.name = std::string(name),
                          .size = std::filesystem::file_size(path),
                          .mode = mode_of(path),
                          .bytes = {std::istreambuf_iterator<char>(stream),
@@ -222,54 +223,6 @@ OwnerRegionsSpec io_regions_spec(std::uint32_t uid,
             .ring_capacity = MIN_CHANGE_RING_CAPACITY,
             .types = types,
             .restore = nullptr};
-}
-
-// Owns `io` the way scada-tagd does, from new files, and gives the files it
-// made in `files`.
-::testing::AssertionResult own_io_by_regions(const std::filesystem::path& dir,
-                                             std::uint32_t uid,
-                                             std::span<const std::string> names,
-                                             std::vector<RegionFile>& files) {
-    const std::array<TagType, IO_TAG_COUNT> types{
-        TagType::STRING, TagType::FLOAT64, TagType::STRING, TagType::BOOL};
-    const scada::Fd directory = open_directory(dir);
-    std::uint32_t repaired = 0;
-    std::string failure;
-    const Result<OwnedOwner> owned = attach_owner_regions(
-        directory.get(), io_regions_spec(uid, types), repaired, failure);
-    if (!owned.ok()) {
-        return ::testing::AssertionFailure()
-               << owned.status().message() << ": " << failure;
-    }
-    if (repaired != 0 || owned.value().tags.reused) {
-        return ::testing::AssertionFailure()
-               << "repaired " << repaired << ", reused "
-               << owned.value().tags.reused;
-    }
-    files = region_files(dir, names);
-    return ::testing::AssertionSuccess();
-}
-
-// A process's attach and scada-tagd's `attach_owner_regions` are two
-// copies of the same steps until #294 (decision D-232): for the same owner
-// they make the same files, with the same names, sizes, modes and contents.
-TEST_F(Attach, BothWaysToOwnAnOwnerMakeTheSameRegions) {
-    start_host();
-    const std::array<std::string, 3> names{"tags.io", "strings.io",
-                                           "changes.io"};
-    std::vector<RegionFile> by_attach;
-    {
-        const Attached feeder = attached("io");
-        ASSERT_NE(feeder, nullptr);
-        by_attach = region_files(generation_dir(), names);
-    }
-    for (const std::string& name : names) {
-        ASSERT_TRUE(std::filesystem::remove(generation_dir() / name)) << name;
-    }
-
-    std::vector<RegionFile> by_regions;
-    EXPECT_TRUE(own_io_by_regions(generation_dir(), uid(), names, by_regions));
-    EXPECT_EQ(by_regions, by_attach);
 }
 
 // Success if `found` is in the initial state of a record of type `type`
@@ -568,6 +521,165 @@ void leave_mid_write(const OwnedOwner& owner) {
                       << "seq " << found.seq << ", quality "
                       << int{found.quality} << ", flags "
                       << found.quality_flags;
+}
+
+// What `attach_owner_regions` did for the owner `io`: the files it left,
+// the records it repaired and which regions it reused.
+struct OwnedByRegions {
+    std::vector<RegionFile> files;
+    std::uint32_t repaired = 0;
+    bool tags_reused = false;
+    bool changes_reused = false;
+};
+
+// Owns `io` the way scada-tagd does, as the user `uid`, and says what it did
+// in `owned_by`.
+::testing::AssertionResult own_io_by_regions(
+    const std::filesystem::path& dir, std::uint32_t uid,
+    std::span<const std::string_view> names, OwnedByRegions& owned_by) {
+    const std::array<TagType, IO_TAG_COUNT> types{
+        TagType::STRING, TagType::FLOAT64, TagType::STRING, TagType::BOOL};
+    const scada::Fd directory = open_directory(dir);
+    std::string failure;
+    const Result<OwnedOwner> owned =
+        attach_owner_regions(directory.get(), io_regions_spec(uid, types),
+                             owned_by.repaired, failure);
+    if (!owned.ok()) {
+        return ::testing::AssertionFailure()
+               << owned.status().message() << ": " << failure;
+    }
+    owned_by.tags_reused = owned.value().tags.reused;
+    owned_by.changes_reused = owned.value().changes.reused;
+    owned_by.files = region_files(dir, names);
+    return ::testing::AssertionSuccess();
+}
+
+// Writes `files` back in place, owned by `uid`.
+void put_back(const std::filesystem::path& dir,
+              std::span<const RegionFile> files, std::uint32_t uid) {
+    for (const RegionFile& file : files) {
+        const std::filesystem::path path = dir / file.name;
+        std::ofstream(path, std::ios::binary | std::ios::trunc)
+            .write(file.bytes.data(),
+                   static_cast<std::streamsize>(file.bytes.size()));
+        ASSERT_EQ(::chown(path.c_str(), uid, static_cast<gid_t>(-1)), 0)
+            << file.name;
+    }
+}
+
+// Removes the files `names` of `dir`.
+void remove_files(const std::filesystem::path& dir,
+                  std::span<const std::string_view> names) {
+    for (const std::string_view name : names) {
+        EXPECT_TRUE(std::filesystem::remove(dir / name)) << name;
+    }
+}
+
+// The epoch of the change ring in the file `changes`.
+std::uint32_t epoch_in(const RegionFile& changes) {
+    std::array<char, sizeof(std::uint32_t)> raw{};
+    std::ranges::copy(
+        std::span<const char>(changes.bytes)
+            .subspan(sizeof(RegionHeader) + offsetof(ChangeRingHeader, epoch),
+                     raw.size()),
+        raw.begin());
+    return std::bit_cast<std::uint32_t>(raw);
+}
+
+// A user other than 0 to own the regions of scada-tagd's attach: this user,
+// or another one when the test runs as root, since uid 0 would hide a
+// region given to user 0 by mistake.
+std::uint32_t non_root_owner(std::uint32_t self, std::uint32_t other) {
+    return self != 0 ? self : other;
+}
+
+constexpr std::array<std::string_view, 3> IO_REGION_NAMES{
+    "tags.io", "strings.io", "changes.io"};
+
+// A process's attach and scada-tagd's `attach_owner_regions` are two
+// copies of the same steps until #294 (decision D-232): for the same owner
+// they make the same files, with the same names, sizes, modes and contents.
+TEST_F(Attach, BothWaysToOwnAnOwnerMakeTheSameRegions) {
+    start_host();
+    std::vector<RegionFile> by_attach;
+    {
+        const Attached feeder = attached("io");
+        ASSERT_NE(feeder, nullptr);
+        by_attach = region_files(generation_dir(), IO_REGION_NAMES);
+    }
+    remove_files(generation_dir(), IO_REGION_NAMES);
+
+    OwnedByRegions by_regions;
+    ASSERT_TRUE(own_io_by_regions(generation_dir(), uid(), IO_REGION_NAMES,
+                                  by_regions));
+    // All new: nothing reused, nothing to repair.
+    EXPECT_FALSE(by_regions.tags_reused || by_regions.changes_reused ||
+                 by_regions.repaired != 0);
+    EXPECT_EQ(by_regions.files, by_attach);
+}
+
+// After a restart in the middle of two writes, both ways reuse the regions,
+// repair the same two records (section 6.3; for scada-tagd, a `set_config`
+// cut short) and increment the ring's epoch once.
+TEST_F(Attach, BothWaysToOwnAnOwnerRepairAReusedRegionAlike) {
+    start_host();
+    {
+        const Attached feeder = attached("io");
+        ASSERT_NE(feeder, nullptr);
+        leave_mid_write(feeder->owners()[0]);
+    }
+    const std::vector<RegionFile> left =
+        region_files(generation_dir(), IO_REGION_NAMES);
+    std::uint32_t repaired_by_attach = 0;
+    std::vector<RegionFile> by_attach;
+    {
+        const Attached feeder = attached("io");
+        ASSERT_NE(feeder, nullptr);
+        repaired_by_attach = feeder->status().records_repaired;
+        by_attach = region_files(generation_dir(), IO_REGION_NAMES);
+    }
+
+    const std::uint32_t owner = non_root_owner(uid(), other_uid());
+    put_back(generation_dir(), left, owner);
+    OwnedByRegions by_regions;
+    ASSERT_TRUE(own_io_by_regions(generation_dir(), owner, IO_REGION_NAMES,
+                                  by_regions));
+    EXPECT_TRUE(by_regions.tags_reused);
+    EXPECT_TRUE(by_regions.changes_reused);
+    EXPECT_EQ(repaired_by_attach, 2U);
+    EXPECT_EQ(by_regions.repaired, repaired_by_attach);
+    EXPECT_EQ(epoch_in(by_attach.back()), epoch_in(left.back()) + 1);
+    EXPECT_EQ(by_regions.files, by_attach);
+}
+
+// A tags region whose record types no longer match is not reused: both ways
+// replace it with the same new one.
+TEST_F(Attach, BothWaysToOwnAnOwnerReplaceAnUnusableRegionAlike) {
+    start_host();
+    {
+        const Attached feeder = attached("io");
+        ASSERT_NE(feeder, nullptr);
+        TagRecord& level =
+            record(feeder->owners()[0].tags.memory.bytes(), SLOT_LEVEL);
+        level.type = to_raw(TagType::INT64);
+        level.quality = to_raw(Quality::GOOD);
+    }
+    const std::vector<RegionFile> left =
+        region_files(generation_dir(), IO_REGION_NAMES);
+    std::vector<RegionFile> by_attach;
+    {
+        const Attached feeder = attached("io");
+        ASSERT_NE(feeder, nullptr);
+        EXPECT_FALSE(feeder->owners()[0].tags.reused);
+        by_attach = region_files(generation_dir(), IO_REGION_NAMES);
+    }
+
+    put_back(generation_dir(), left, uid());
+    OwnedByRegions by_regions;
+    ASSERT_TRUE(own_io_by_regions(generation_dir(), uid(), IO_REGION_NAMES,
+                                  by_regions));
+    EXPECT_FALSE(by_regions.tags_reused);
+    EXPECT_EQ(by_regions.files, by_attach);
 }
 
 TEST_F(Attach, Conformance07AnOwnerRestartRepairsItsRegion) {

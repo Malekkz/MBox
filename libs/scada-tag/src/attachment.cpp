@@ -502,8 +502,9 @@ Result<OwnedOwner> attach_owner_regions(int dir_fd,
 // decision D-232): with the client attach through the shared function, the
 // driver's resident peak after a damaged version and its fix rose by
 // 36.9 MiB (`GenerationChangeMemory`), only from where the attach's
-// transient heap blocks fell. `Attach.BothWaysToOwnAnOwnerMakeTheSameRegions`
-// keeps the two the same; #294 makes the driver robust and removes the copy.
+// transient heap blocks fell. The tests `Attach.BothWaysToOwnAnOwner*` keep
+// the two the same, for new, reused and unusable regions; #294 makes the
+// driver robust and removes the copy.
 Status Attachment::attach_owner(std::size_t owner_index, std::string& detail) {
     const HeaderContents& contents = header_.contents();
     const OwnerInfo& owner = contents.owners.at(owner_index);
