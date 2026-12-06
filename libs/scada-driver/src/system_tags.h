@@ -251,9 +251,12 @@ public:
     // `config_state` APPLIED, once READY=1 is sent. True if it wrote.
     bool applied() noexcept;
 
-    // `config_id` with `config_id` (the first 64 bits of the `config_id`, 0 for
-    // none), then `config_state` with `state`: a state counts only with its
-    // `config_id` (DI 10, 11.1), so the id is written first. True if it
+    // `config_id` (the first 64 bits of the `config_id`, 0 for none) and
+    // `config_state`, as a pair a reader can take whole (DI 10, 11.1; #289,
+    // D-234): when the id moves, `config_id` 0, then the state, then the
+    // new id; for the same id, the state alone. A reader takes the id, the
+    // state, and the id again, and counts the state only when both ids are
+    // equal and not 0. A write that fails ends the change. True if it
     // wrote.
     bool configuration(std::uint64_t config_id, ConfigState state) noexcept;
 
