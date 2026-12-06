@@ -249,6 +249,12 @@ TEST_F(RetiringQueues,
 // scada_queue_next again, still drains the old generation before it
 // reattaches (contract 11.3, step 2). In CI the plain consumer hit this
 // window by chance and lost every record of the first generation.
+// consume-late takes nothing before the change, so every event posted
+// before it waits in the queue: `events.feed` has the default capacity of
+// 1,024 records (DEFAULT_QUEUE_CAPACITY), and about 500 events are posted
+// before the change (EVENTS_BEFORE, plus those posted while scada-tagd
+// stops: 505 to 548 in the runs of #296). With more than the capacity, the
+// feed would get SCADA_E_FULL and wait for the drain.
 TEST_F(RetiringQueues,
        Conformance21AConsumerThatSeesRetiringAtItsHeartbeatDrainsFirst) {
     std::optional<RunningTagd> first = tagd();
