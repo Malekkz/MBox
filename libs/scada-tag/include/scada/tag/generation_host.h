@@ -80,6 +80,9 @@ struct HostOptions {
     std::function<bool(std::int64_t timeout_ns)> clock_wait_pause = nullptr;
     // Tests only: the period of the alive file in ns; 0: ALIVE_PERIOD_NS.
     std::int64_t alive_period_ns = 0;
+    // Tests only: called by `set_config` after each of its writes, with the
+    // number of the write, from 1 (decision D-232). Unset: nothing.
+    std::function<void(std::uint32_t write)> after_config_write = nullptr;
 };
 
 // How often `start` looks at the clock while it waits, in ns.
@@ -455,6 +458,24 @@ public:
     // the tag set has no such process.
     [[nodiscard]] std::optional<bool> is_down(
         std::string_view process) const noexcept;
+
+    // Writes scada-tagd's own report of a configuration (configuration
+    // schemas 12.5, 13.5; decision D-232): `sys.proc.tagd.config_id` and
+    // `sys.proc.tagd.config_state`, GOOD with LOCAL_TIME at one instant, as
+    // the owner `tagd` writes them (sections 6.1, 8.1): a value that
+    // changed gets one change entry, an unchanged one none. In the order of
+    // #289: an id that changes is written 0 first, then the state, then the
+    // new id; the same id gets the state alone. A reader that reads the id,
+    // the state and the id again, and takes only two equal non-zero ids,
+    // never pairs an id with another one's state. These two tags are the
+    // only ones scada-tagd writes; no other tag can be reached through this
+    // call. NOT_FOUND, writing nothing, if the tag set gives the owner
+    // `tagd` neither tag; INVALID_ARGUMENT, writing nothing, for
+    // `config_id` 0, which means "no report". Called from one thread only,
+    // the one that runs the checks: it is the owner thread of `tagd`. Not
+    // real-time; it neither allocates nor blocks.
+    [[nodiscard]] Status set_config(std::uint64_t config_id,
+                                    std::int64_t state) noexcept;
 
     // Marks scada-tagd as stopping in `proc.tagd` (a clean stop is seen at
     // once, section 10.1). The generation keeps running.
