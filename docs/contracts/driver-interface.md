@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.9 |
+| Contract version | 0.11 |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests. Ruled by the product owner on 2026-11-23 (section 18; issue #99, P2-02) |
 | Implements | Reference architecture 1.2, sections 6, 8.1 and 14.4; tag database contract 2.0, sections 6, 6.3, 9 and 9.5 |
 | Owners of this contract | `libscada-driver`; every `scada-drv-<protocol>` and `scada-io` |
@@ -446,6 +446,7 @@ a phase 2 protocol sets only what applies.
 | --- | --- | --- | --- | --- |
 | `max_read_units`, `max_write_units` | Device | Count of protocol units in one request | The protocol's limit | 6.3 |
 | `max_frame_bytes` | Device | Largest legal answer | Protocol limit (Modbus TCP 260, RTU 256) | 7.1 |
+| `max_decoded_text_bytes` | Device | Bytes of decoded text one answer may give its STRING VALUE samples, an empty string counting as one; at most 1 MiB | `max_frame_bytes` | 5.1 |
 | `select` | Point | `gateway`, `native` | `gateway` | 8.6 |
 | `native_select_window` | Point with native select | Duration | None | 8.6 |
 | `write_completion` | Point | `immediate`, `two_phase` | `immediate` | 8.8 |
@@ -642,6 +643,17 @@ order (CS owns the keys):
 
 The bounds of the sink are set at configure from the plan: a delivery never
 grows a container.
+
+The bytes of the STRING VALUE samples of one answer, summed, with an empty
+string counting as one byte, are at most the device's decoded-text bound.
+A device declares the bound in its capabilities at `configure` (2.8). It
+defaults to `max_frame_bytes` and is at most 1 MiB; `configure` rejects a
+larger value. Samples are counted in order. The sample that would pass the
+bound, and every later STRING VALUE sample of that answer, is written BAD
+with a protocol-error indication (OUT_OF_RANGE) and counted. The device's
+other samples are written as usual, and the answer does not count as
+BROKEN. The count is the device's own; its log record is written once per
+device (11.3), outside the real-time step (D-238).
 
 Golden vectors (conformance test 5) fix this arithmetic: raw bytes plus a
 binding give value bits, quality and flags, bit-identical on both
@@ -2016,6 +2028,7 @@ log at configure), counts per exception code (the log).
 - Each record has a fixed `MESSAGE_ID`, a level and named fields: device
   demoted, recovered, connection lost, connection refused, connection closed
   by the driver, identity mismatch, point absent (summary per connection),
+  decoded text over the device's bound (once per device, 5.1),
   stall (with the channel, surviving the restart in the log), deadline
   overrun, reload refused, configuration loaded, fail-safe action taken,
   fail-safe action pending, fail-safe action unjournalled, slow I/O channel
@@ -2642,6 +2655,7 @@ match, so these are no longer differences from the reference in force.
 | 0.9 | 2026-12-01 | With configuration schemas 0.11 (#102, approved by the product owner): 17.1 lists the codes of the framework's compile in the block CS 10.6 reserves, CF-641 (a value out of range or not allowed), CF-642 (a missing key the framework does not default), CF-643 (a fail-safe entry its output cannot express) and CF-644 (a reference not on this driver), each placed as validation places it; CF-645 to CF-649 and CW-641 to CW-649 stay reserved (#104, D-199). Rulings of the product owner of 2026-12-01 (R-20 to R-23): check 6 before each AUTO refresh's first write, ending the refresh on failure (8.12, an erratum to match R-16); check 6 again for an AUTO order right before its first byte (8.2 check 11); outputs whose fail-safe cannot run yet refuse every command and are logged at start, and no tree is refused for them (8.13, 8.2); a reload that changes an output's area authority ends only what the new entry would refuse (12). Migration: no key, default, validation code or `config_hash` changes, and no tree validation accepts is refused. A requester sees two new refusals: NOT_AUTHORISED `LOCAL_AUTHORITY` for an AUTO order whose panel went local while it was queued, and REJECTED `NOT_SUPPORTED` for a `DIRECT`, `SELECT` or `OPERATE` to an output of R-22 until its fail-safe is carried out. A refreshed AUTO setpoint stops refreshing (`<output>.refresh` 2) when its panel goes local, and an operator writes it again. In `libscada-driver`: R-22's refusal comes with slice 8a-2c-2 of #104 (the outputs' fail-safe data) and its start log with 8a-3 (the load at start); R-21 with a slice of the command path after 8a-2c-2; R-20 with the refresh slice (8.12); R-23 with the reload slice. No driver reads the expanded file before 8a-3. |
 | 0.9 (erratum) | 2026-12-03 | Editorial, no version bump and no change of behaviour (the lead's ruling Q6 on #104, D-214): the row "Device disabled, failed, in local mode" of the table in 5.2 ("What does not fit the frozen tag database") reads as a device that reports itself so; a device disabled by configuration is written BAD with NOT_INIT, as 3.5 and 12 say. |
 | 0.9 (erratum) | 2026-12-06 | Editorial, no version bump and no change of behaviour (the lead's rulings on the review of PR 291, D-235): conformance test 24 asks what 7.3 gives, an abortive close before the result, TIMEOUT `NO_RESPONSE` (executed or not unknown), a reconnect and no second send, and says that bytes the device's stack has already acknowledged can still be executed late; it no longer promises that the device never sees the frame. Check 8 of 8.2 names `initialising` among the states answered `DEVICE_UNAVAILABLE`, as its condition column already refused `INITIALISING` before the identity check. |
+| 0.11 | 2026-12-06 | The committee's ruling on the string-sample bound (#293, PR 295; the owner delegated the decision, contract change included; D-238): 5.1 bounds the decoded text of one answer's STRING VALUE samples by the device's decoded-text bound, `max_decoded_text_bytes` of 2.8, which defaults to `max_frame_bytes` and is at most 1 MiB; the sample past the bound and every later STRING VALUE sample of the answer are written BAD (OUT_OF_RANGE) and counted, the other samples as usual, and the answer is not BROKEN; 11.3 lists the record. Migration: a protocol that produces more decoded text per answer than its frame holds must declare a decoded-text bound. Existing protocols (Modbus, the test protocol) declare nothing and are unaffected. |
 | 0.4 | 2026-11-23 | Third pass of the committee on 0.3. The fail-safe state machine (8.13.1 to 8.13.5): the definition of control lost with its grace (`control_attach_grace`), what ends a condition (a mode change, an accepted request, control back), states and `<output>.failsafe`, a writer restart, which checks of 8.2 a fail-safe write passes, repeats with back-off, refusals and budgets (`failsafe_max_refusals`), the journal; removed outputs and slow writers at a generation change (O-18); tests 37 and 38 row by row. The run of consecutive timeouts as one determinate rule (7.3); a reconnect within `connect_timeout`; `TCP_USER_TIMEOUT` from the loss rule; a broken frame on `tcp` closes; a wrong unit id on `rtu_over_tcp` is dropped. `DecodeResult` with read-side kinds; the transaction id in a per-attempt record; run-time objects in the object table. Check 8 refuses a device before its identity check. Inverse scaling cites CS 7.2. Rulings R-18, O-18 to O-20; consequences of R-11, R-16, R-17. Tests 40 to 43. Migration: none |
 | 0.3 | 2026-11-23 | Delta check of 0.2 by the committee. Consecutive timeouts close a connection only when they span every live unit; a close the driver makes itself keeps tags and states; `rtu_over_tcp` read timeouts do not close; a side-effect read timeout closes (7.3, R-15). Two-stage timeout with a margin of 3.5 characters or 20 ms (7.1). Transaction ids per connection; `EncodeResult`, `FrameState`, `DecodeResult` defined; IEC 104 and DNP3 stated as room (2.2). Outcome-queue admission rule (2.4). Stall rule: waits capped, connect counted (2.6). Run-time state kept across a reload (3.2, 12). Non-finite values BAD with OUT_OF_RANGE; `keep_last` UNCERTAIN and STALE then BAD; health point as CS (5). Command kinds with target types and safe actions; master-timed pulses refused (8.3, O-16). Exact integer conversion (8.4). Local-panel input for `local_blocks_auto` (8.2, R-16). Fail-safe actions repeated until confirmed, `<output>.failsafe`; warning for remote switching outputs left at `hold` (8.13, R-11, O-12). `READ_NOW` as a probe on a demoted device (8.14, R-12). Apply as CS 13; a driver without a channel idles (10). A logger thread writes the journal (11.3). Local I/O: helper channels by bus, AO reserved, `hold` keeps direction, the stop step's scope and what it promises (13). Tests 35 to 39; the #108 composition is CS's. One ruling id across both contracts (18). Migration: none; no code depends on 0.2 |
 | 0.2 | 2026-11-22 | Committee review of 0.1 (C++, SCADA and Linux reviewers). The protocol interface is one request per call, the framework owns the exchange (2.2, D-93). Keys, defaults and codes are CS's; this contract cites them. Real-time tier in phase 2 is `scada-io` only; the `SCADA_RT` check stated as it is; allocation and system-call tests (2.5). Request queues per process and source, as reference 5.1. Watchdog ends the process (2.6). Reload builds aside and swaps (3.2). Raw pattern after byte and word order; non-finite values; exponent and integer arithmetic; counters (5). Side effects on register ranges (6.6). Timeout defined, frame time, serial lines, TCP rules: abortive close on a write timeout, consecutive timeouts, idle close, back-off, literal addresses (7). Command kinds, value conversion, selection on mode change, DIRECT on a selected output, `local_blocks_auto`, demoted devices refused, results retried, rate count at the first byte, refresh setpoint only and visible, one fail-safe table, fail-safe without waiting for audit (8). Process start and stop (10). Logging (11.3). Local I/O (13). Simulators and conformance tests extended; a composition for #108 (14, 15). Replayed events deferred (5.9). Decisions D-82 to D-99. Migration: none; no code depends on 0.1 |

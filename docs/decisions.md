@@ -6079,6 +6079,8 @@ Date: 2026-12-06
 Phase / issue: 2, #104, #293; DI 5.3, 9; reference 5.3
 Status: proposed (the lead's ruling on #293: option 1, a reservation sized from the sink's capacity, measured against every memory gate).
 
+D-238 keeps this decision's rule, every sample of a delivery its own change, and replaces its 280-byte room: a pending write views the engine's text or a copy in a byte arena, and a device's decoded text per answer is bounded (DI 0.11). The measurements below are of this decision's room.
+
 Context: a STRING write waits for the worker's `notify`, since `scada_tag_write_string` is not real-time. The tag writer held one pending write per STRING point, and a second sample of the point in the same step replaced the first. A protocol that delivers several samples of one point in one answer (an event buffer, a burst) lost all but the last for a STRING point, while every other type wrote each sample at once. A consumer of the change ring saw fewer changes than the device gave.
 
 Decision:
@@ -6107,3 +6109,44 @@ Measurements (perf build, this container, x86-64). The strings tree is a new per
 - Virtual memory: the strings tree's VmPeak after the start is 813,364 KiB with the change and 795,440 KiB without. The difference of 17.9 MiB is the reservation, 65,536 × 280 bytes. Its pages stay untouched until a delivery fills them, so it does not show in VmHWM. If one burst filled it, the start's VmHWM would be at most 564,496 + 17,920 = 582,416 KiB, a margin of 13.8 % on 660 MiB.
 - Not measured: a tree of several channels, each with STRING points and a device of 65,536 points. Each such channel reserves its own 17.5 MiB, about 6 at the node limit. Resident memory grows only by the part a burst fills, on each channel at once.
 - `GenerationChangeMemory.TheStringsTreeToTheStringsTreeAddsNoMemory` and `CompileMemory.TheStringsTreeFitsTheCheckModesLimit` hold the strings tree to the gates. The first is the regression test of the quadratic step.
+
+## D-238: Pending STRING writes view the engine's text; a device's decoded text per answer is bounded (DI 0.11)
+
+Date: 2026-12-06
+Phase / issue: 2, #104, #293, PR 295; DI 2.8, 5.1, 11.3
+Status: accepted (the committee's ruling on PR 295, comment 7455518036; the owner delegated the decision, the contract change included).
+
+Context: D-237's room held a copy of every pending text, 280 bytes for each STRING point and each sample of the largest delivery. The start gate, with the room built and filled, failed on the all-STRING tree in channels of one device: 740,620 KiB against 660 MiB. The engine already holds each STRING point's text (`PointState::text`, 250 bytes reserved), and nothing bounded a delivery's text.
+
+Decision:
+- A: a pending STRING write holds a view, not its text (`PendingText::text`). `detail::PendingTexts` keeps the pending writes apart from the tag library, so that a test's sink keeps them as the writer does.
+  - A write outside a delivery (COMM_FAIL, stale, withhold) views the engine's text of the point. That text changes only when the point is processed again (`store_text`), which writes the point again: outside a delivery that write replaces this one (D-237's merge rule); inside one, the engine calls `TagSink::sample_begins` first.
+  - In a delivery, a VALUE sample whose text came from its bytes is copied into the channel's arena. A later write of the point in the same delivery, a sample that is not VALUE, shows that copy, the same text.
+  - `sample_begins(device, point, text_bytes)`, before each STRING sample of a delivery: when the sample changes the text, the point's writes of this delivery that view the old text are pointed to one copy of it, found by `PendingText::prev`. That is at most once per point and delivery.
+  - The arena is bytes, reserved when the writer is made and in a reload's room: the largest decoded-text bound of the channel's devices, for the VALUE copies, plus 250 bytes for each copy of a viewed text, at most min(bound, `delivery_capacity`, STRING points), since each comes before a VALUE sample within the bound. A protocol that declares a large bound pays for it.
+  - The entries stay one per STRING point plus `delivery_capacity` (D-237), at 32 bytes each: source time, text, slot, prev, delivery, flags, quality, length. The tag's handle comes from the slot when the write is made.
+  - The hand-over: `Worker::adopt` calls `TagWriter::write_pending` after `take_over` succeeds, before the engines are swapped and before `acknowledge`, on every path, the one that closes the old transport included. It writes the pending writes without `scada_tag_notify`; the cycle's one notify follows. It is not `SCADA_RT`. A failed take-over keeps the old engine, whose texts the views still show. `adopt_idle` calls it too, with nothing pending. `rebind` takes the new room whole; a write still pending there is a broken invariant and ends the process (`scada::panic`). The stop and the detach notify while the engine is alive, as before.
+- B: a device's decoded text per answer is bounded (DI 5.1, 0.11).
+  - `DeviceCaps::max_decoded_text_bytes`, 0 for `max_frame_bytes`; more than 1 MiB is refused when the engine is built (`configure`).
+  - `ChannelEngine::bound_text`, before the samples are processed: in order, an empty string counting as one byte, the STRING VALUE sample that would pass the bound and every later one of the answer are made DEVICE_INVALID, BAD with OUT_OF_RANGE (the flag of a STRING sample that is not a string, a protocol fault), and counted in `DeviceCounts::text_over_bound`. The other samples are written as usual; the answer is not BROKEN.
+  - The count is not a system tag of DI 11.1. The record `driver-text-over-bound` (WARNING, with BOUND) is noted once per device, the first time, and written by the worker after the step.
+  - A view points at the engine's text, so no pointer check of the frame is made: the running sum, before any copy, is what bounds the arena.
+- The test protocol gives a STRING point the bytes of its registers (PR 295); before, every STRING point of a process test read BAD.
+
+Tests:
+- `PendingTexts.*`: a repeat after NO_VALUE or BAD keeps the old text; a write outside a delivery is a view the delivery replaces; a VALUE sample that kept the text is a view; the arena's size; and 100 seeds of random steps with repeats, each pending write checked against the text it was given (it found a run of views that only the last copied, fixed with `prev`).
+- `EngineTexts.EveryPendingWriteWritesTheTextItWasGiven`: the engine with STRING points over 100 seeds, values that change, bytes that are not UTF-8, silent and busy units and lost connections, into a sink that keeps its writes as the writer does and checks each.
+- `EngineTextBound.*`: the sample over the bound and the later STRING samples are BAD and counted, the number between them written, no broken answer, the record noted once with the bound; within the bound all are written; a bound over 1 MiB is refused, 1 MiB is not.
+- `TagWriterTest.ARepeatAfterANonValueSampleKeepsTheOldText`, `.AReloadWritesThePendingWritesThenTakesTheNewRoom`, `.ARebindWithAWritePendingOrAFullArenaEndsTheProcess`; `ReloadedStrings.*` under ASan, a reload with views pending at the swap.
+
+Measurements (perf build, this container, x86-64; the start child attached to a real generation, every channel's room built by `pending_room` and filled whole, entries and arena; the gate is 660 MiB = 675,840 KiB, its 10 % line 608,256 KiB):
+
+| Tree | Start VmPeak with the engines | Rooms | Margin | Before (D-237's room) |
+|---|---|---|---|---|
+| worst (no STRING point) | 586,980 KiB | 0 KiB | 13.1 % | 586,976 KiB |
+| strings (one channel, 65,536 STRING points) | 576,792 KiB | 5,751 KiB | 14.7 % | 608,536 KiB |
+| all-STRING, 307,684 points in 5 channels of one device | 591,732 KiB | 20,596 KiB | 12.4 % | 740,620 KiB, failed |
+
+- The real driver (`GenerationChangeMemory`): VmHWM after the start 553,152 KiB on the worst tree and 550,672 KiB on the strings tree (18.2 % and 18.5 % on 660 MiB); a fixed version after a damaged one adds 1,088 KiB and 128 KiB, within 32 MiB. The check child's VmPeak is unchanged: 408,728 KiB on the worst tree (16.8 % on 480 MiB), 392,524 KiB on the strings tree, 316,600 KiB on the all-STRING tree.
+- The all-STRING tree is bound by the node limit: 3,999,995 nodes, 54,043,154 bytes, one 65,536-point device per channel (`CompileMemory.TheStringChannelsTreeFitsTheStartBudget`).
+
