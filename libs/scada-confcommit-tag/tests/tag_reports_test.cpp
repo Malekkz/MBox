@@ -6,6 +6,7 @@
 #include "scada/confcommit/tag_reports.h"
 
 #include "commit_fixture.h"
+#include "consistent_reading.h"
 
 #include "scada/common/clock.h"
 #include "scada/common/result.h"
@@ -27,9 +28,12 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <bit>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -98,14 +102,16 @@ protected:
         ASSERT_EQ(::chmod(base_.c_str(), BASE_MODE), 0);
     }
 
-    void start_host() {
+    // `after_write`: the host's hook after each write of `set_config`.
+    void start_host(std::function<void(std::uint32_t)> after_write = nullptr) {
         std::string detail;
-        Result<tag::GenerationHost> host =
-            tag::GenerationHost::start(tag_set(),
-                                       {.base_dir = base_.string(),
-                                        .tagd_uid = ::geteuid(),
-                                        .retain_dir = {}},
-                                       detail);
+        Result<tag::GenerationHost> host = tag::GenerationHost::start(
+            tag_set(),
+            {.base_dir = base_.string(),
+             .tagd_uid = ::geteuid(),
+             .retain_dir = {},
+             .after_config_write = std::move(after_write)},
+            detail);
         ASSERT_TRUE(host.ok()) << host.status().message() << ": " << detail;
         host_ = std::make_unique<tag::GenerationHost>(std::move(host).value());
         host_->heartbeat(monotonic_ns());
@@ -125,6 +131,10 @@ protected:
         write(context, prefix + ".config_state", SCADA_TYPE_INT64,
               static_cast<std::uint64_t>(state));
     }
+
+    // Stops the side of scada-tagd as a crash would.
+    void drop_host() { host_.reset(); }
+    [[nodiscard]] tag::GenerationHost& host() { return *host_; }
 
     [[nodiscard]] TagDatabasePlace place() const {
         return {.base_dir = base_.string(), .tagd_uid = ::geteuid()};
@@ -239,6 +249,186 @@ TEST_F(TagReportsTest, TheProcessesComeFromTheVersionsTagSet) {
     ASSERT_TRUE(commit(store.value(), lock.value(), request, owner).ok());
     EXPECT_EQ(reports.processes(store.value(), 2).status().code(),
               StatusCode::DATA_CORRUPT);
+}
+
+// A report as a pair.
+struct Report {
+    std::uint64_t id = 0;
+    std::int64_t state = 0;
+
+    friend bool operator==(const Report&, const Report&) = default;
+};
+
+// What one read of each tag gives at one point of the writer's sequence.
+struct Snapshot {
+    IdRead id;
+    std::optional<std::int64_t> state;
+};
+
+// The reader of #289 against scada-tagd's writer (decision D-232),
+// exhaustively: for each transition, what the two tags read before the
+// report and after each of its writes, and every placement of the reader's
+// three reads (id, state, id) among those points. A pass the reader takes
+// is always the old report or the new one, never an id with another's
+// state; reading after the last write gives the new one.
+class ReaderAgainstWriter : public TagReportsTest {
+protected:
+    void SetUp() override {
+        TagReportsTest::SetUp();
+        start_host(
+            [this](std::uint32_t /*write*/) { points_.push_back(snapshot()); });
+        const std::string base_dir = place().base_dir;
+        const scada_attach_opts options{.base_dir = base_dir.c_str(),
+                                        .retain_dir = nullptr,
+                                        .tagd_uid = std::int64_t{::geteuid()}};
+        ASSERT_EQ(scada_tag_observe_opts(&options, observer_.out()), SCADA_OK);
+        resolve();
+    }
+
+    // The writes of one report from `from` (none: never reported) after
+    // `after`, every placement checked. Returns the pairs a reader of one id
+    // and the state would have taken that are neither report.
+    int transition(std::optional<Report> from, Report after) {
+        points_.clear();
+        points_.push_back(snapshot());
+        EXPECT_TRUE(host().set_config(after.id, after.state).ok());
+        const std::size_t count = points_.size();
+        int naive_mixed = 0;
+        for (std::size_t first = 0; first < count; ++first) {
+            for (std::size_t middle = first; middle < count; ++middle) {
+                for (std::size_t last = middle; last < count; ++last) {
+                    check_pass(first, middle, last, from, after);
+                    naive_mixed +=
+                        naive_is_mixed(first, middle, from, after) ? 1 : 0;
+                }
+            }
+        }
+        if (from.has_value()) {
+            expect_pass(0, *from);
+        }
+        expect_pass(count - 1, after);
+        return naive_mixed;
+    }
+
+    // After a restart of scada-tagd that reuses the generation.
+    void restart() {
+        drop_host();
+        start_host(
+            [this](std::uint32_t /*write*/) { points_.push_back(snapshot()); });
+        ASSERT_TRUE(host().reused());
+    }
+
+private:
+    void resolve() {
+        ASSERT_EQ(scada_tag_resolve(observer_.get(), "sys.proc.tagd.config_id",
+                                    &id_handle_),
+                  SCADA_OK);
+        ASSERT_EQ(
+            scada_tag_resolve(observer_.get(), "sys.proc.tagd.config_state",
+                              &state_handle_),
+            SCADA_OK);
+    }
+
+    // The two tags as TagReportSource reads them (`report_value`), with
+    // scada-tagd's heartbeat fresh so that its owner is not down.
+    Snapshot snapshot() {
+        host().heartbeat(monotonic_ns());
+        scada_value id_value{};
+        const int id_code =
+            scada_tag_read(observer_.get(), id_handle_, &id_value);
+        scada_value state{};
+        const int state_code =
+            scada_tag_read(observer_.get(), state_handle_, &state);
+        Snapshot point;
+        point.id = {.value = report_value(id_code, id_value, SCADA_TYPE_UINT64),
+                    .change_count = id_value.change_count};
+        if (const std::optional<std::uint64_t> bits =
+                report_value(state_code, state, SCADA_TYPE_INT64)) {
+            point.state = std::bit_cast<std::int64_t>(*bits);
+        }
+        return point;
+    }
+
+    [[nodiscard]] ProcessReading pass(std::size_t first, std::size_t middle,
+                                      std::size_t last) const {
+        bool second = false;
+        return consistent_reading(
+            [&] {
+                const std::size_t point = second ? last : first;
+                second = true;
+                return points_[point].id;
+            },
+            [&] { return points_[middle].state; }, 1);
+    }
+
+    void check_pass(std::size_t first, std::size_t middle, std::size_t last,
+                    std::optional<Report> from, Report after) const {
+        const ProcessReading reading = pass(first, middle, last);
+        if (!reading.config_id.has_value()) {
+            return;  // "not yet", or a state of no configuration
+        }
+        const Report taken{*reading.config_id,
+                           reading.config_state.value_or(-1)};
+        EXPECT_TRUE(taken == after || (from.has_value() && taken == *from))
+            << "reads at " << first << ", " << middle << ", " << last
+            << " took " << taken.id << " with " << taken.state;
+    }
+
+    void expect_pass(std::size_t point, Report expected) const {
+        const ProcessReading reading = pass(point, point, point);
+        EXPECT_EQ(reading.config_id, expected.id) << "at " << point;
+        EXPECT_EQ(reading.config_state, expected.state) << "at " << point;
+    }
+
+    // A reader of the id and then the state, once, as before #289.
+    [[nodiscard]] bool naive_is_mixed(std::size_t first, std::size_t middle,
+                                      std::optional<Report> from,
+                                      Report after) const {
+        const std::optional<std::uint64_t>& id_value = points_[first].id.value;
+        const std::optional<std::int64_t>& state = points_[middle].state;
+        if (!id_value.has_value() || *id_value == 0 || !state.has_value()) {
+            return false;
+        }
+        const Report taken{*id_value, *state};
+        return !(taken == after || (from.has_value() && taken == *from));
+    }
+
+    Context observer_;
+    std::uint32_t id_handle_ = 0;
+    std::uint32_t state_handle_ = 0;
+    std::vector<Snapshot> points_;
+};
+
+constexpr std::uint64_t ID_A = 0x0a0a0a0a0a0a0a0aULL;
+constexpr std::uint64_t ID_B = 0x0b0b0b0b0b0b0b0bULL;
+constexpr std::uint64_t ID_C = 0x0c0c0c0c0c0c0c0cULL;
+
+TEST_F(ReaderAgainstWriter, EveryTransitionReadsWholeOrNotYet) {
+    int naive_mixed = 0;
+    // The start: never reported before.
+    naive_mixed += transition(std::nullopt, {ID_A, STATE_LOADING});
+    // The same id: the state alone (loaded, then refused by a later look).
+    naive_mixed +=
+        transition(Report{ID_A, STATE_LOADING}, {ID_A, STATE_APPLIED});
+    naive_mixed +=
+        transition(Report{ID_A, STATE_APPLIED}, {ID_A, STATE_REFUSED});
+    // A new id applied, and one refused.
+    naive_mixed +=
+        transition(Report{ID_A, STATE_REFUSED}, {ID_B, STATE_APPLIED});
+    naive_mixed +=
+        transition(Report{ID_B, STATE_APPLIED}, {ID_C, STATE_REFUSED});
+    // A recovery to an older id, and a switch back to the one before.
+    naive_mixed +=
+        transition(Report{ID_C, STATE_REFUSED}, {ID_A, STATE_APPLIED});
+    naive_mixed +=
+        transition(Report{ID_A, STATE_APPLIED}, {ID_B, STATE_APPLIED});
+    // A restart that reuses the generation, then another id.
+    restart();
+    naive_mixed +=
+        transition(Report{ID_B, STATE_APPLIED}, {ID_C, STATE_WAITING});
+    // A single read of the id, then the state, would have taken a mixed
+    // pair: the transitions above do reach the torn placements.
+    EXPECT_GT(naive_mixed, 0);
 }
 
 }  // namespace

@@ -927,6 +927,37 @@ private:
     std::atomic<bool> moved_{false};
 };
 
+// What `attach_owner_regions` attaches: one owner of the generation, from
+// its entry in the owner table and its slots' types.
+struct OwnerRegionsSpec {
+    std::uint64_t generation = 0;
+    std::size_t owner_index = 0;  // below MAX_OWNERS
+    std::string name;
+    std::uint32_t uid = 0;
+    std::uint32_t tag_count = 0;
+    std::uint32_t string_slots = 0;
+    std::uint32_t ring_capacity = 0;
+    // The type of each slot, `tag_count` of them; borrowed for the call.
+    std::span<const TagType> types;
+    // Called with a new `tags` region after its records were initialised:
+    // the retained values restored (section 12). Empty: nothing restored.
+    std::function<void(std::span<std::byte>)> restore;
+};
+
+// Attaches the regions of one owner the caller writes (section 11.2, step
+// 3), in the generation directory open as `dir_fd`: `tags.<owner>`,
+// `strings.<owner>` if it has string slots, and `changes.<owner>`, each
+// reused if usable, else created (section 3.2). A reused `tags` region is
+// repaired (section 6.3; `repaired` counts the records) and the `epoch` of
+// a reused ring incremented; every region is brought into memory. Shared by
+// a process's attach (`Attachment`) and by scada-tagd for its own owner
+// (`GenerationHost`, decision D-232), so that there is one way to own an
+// owner. The errors of `attach_own_region`, and IO_ERROR if a region
+// cannot be brought into memory, with `detail`.
+[[nodiscard]] Result<OwnedOwner> attach_owner_regions(
+    int dir_fd, const OwnerRegionsSpec& spec, std::uint32_t& repaired,
+    std::string& detail);
+
 // Initial state of the `tags` region `tags` of an owner whose slots have
 // the types `types` (section 6): `seq` 0, quality BAD, flag NOT_INIT, times
 // 0. The value of a STRING record is its string slot: its rank among the
