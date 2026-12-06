@@ -6019,7 +6019,8 @@ Decision:
 - `publish_start()` writes `config_id` 0 first, then `config_state` LOADING and the other signals. The previous life's id is gone before its state changes.
 - Fail closed: if a step's write fails, the change stops there. A refused 0 leaves the old pair whole; a refused state leaves the id at 0, which no reader counts. The next change writes the pair again from the 0.
 - Every place that writes the pair (the first load, a reload, the refusal of a new configuration, the fallback's refusal, the switch back and the recovery to the former id) goes through `configuration()`.
-- Reader (#102's `TagReportSource::read`, not this pull request): read the id, the state, the id again; count the pair only if both ids are equal and not 0, otherwise read again. Between a 0 and the new id the reader sees 0 and waits; a state read while the old id is still there was written for the old id, because the 0 precedes every state of a new id.
+- Reader (#102's `TagReportSource::read`, PR #288, not this pull request): read the id, the state, the id again; count the pair only if both ids are equal and not 0, otherwise read again. Between a 0 and the new id the reader sees 0 and waits; a state read while the old id is still there was written for the old id, because the 0 precedes every state of a new id.
+- #289 is closed by both halves: this writer and #102's reader. It stays open until #288 merges.
 
 Tests (`system_tags_test.cpp`):
 - `ProcessTags.NoReaderCountsAMixedPairInAnyChange`: each change on the real `ProcessTags` (first load, refused new id, reload, switch back, state alone, refusal without an id, and the start after a previous life), replayed against an id-state-id reader at every interleaving (reads after prefixes a <= b <= c of the writes). It never counts a pair that is neither the one before nor the one after. It fails with the id-first writer (`main`) and with the state-first writer.
