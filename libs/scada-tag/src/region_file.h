@@ -214,11 +214,14 @@ struct OpenedRegion {
 // wrong; UNAVAILABLE if it is not ready; DATA_CORRUPT if it is not a regular
 // file or its size or header differ; IO_ERROR otherwise. Every outcome but
 // success means "region missing" to a reader.
-[[nodiscard]] Result<OpenedRegion> open_region(int dir_fd,
-                                               std::string_view name,
-                                               const RegionIdentity& identity,
-                                               MapAccess access,
-                                               std::string& detail);
+//
+// If `os_error` is not null, it is set to the errno of a failed `open`,
+// `fstat` or `mmap` other than ENOENT (no such entry) and ELOOP (a symbolic
+// link, a check of section 3.1), and to 0 for any other outcome: what
+// section 3.3 counts as a refusal (#117).
+[[nodiscard]] Result<OpenedRegion> open_region(
+    int dir_fd, std::string_view name, const RegionIdentity& identity,
+    MapAccess access, std::string& detail, int* os_error = nullptr);
 
 // Removes the temporary files ".tmp.<name>.<digits>" owned by `uid` from the
 // directory open as `dir_fd` (section 3.2: a process removes its own stale

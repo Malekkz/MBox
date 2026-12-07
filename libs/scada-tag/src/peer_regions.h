@@ -45,6 +45,17 @@ struct PeerMapping {
     mutable std::atomic<bool> whole{true};
 };
 
+// The regions of other processes a context could not map (contract 3.3,
+// 2.2; #117): the values of scada_map_status_t.
+struct MapRefusals {
+    std::uint64_t refused = 0;      // refusals since construction; wraps
+    std::int64_t last_mono_ns = 0;  // of the latest; 0 if none
+    int last_errno = 0;             // of the latest; 0 if none
+    std::uint8_t last_kind = 0;     // SCADA_REGION_* of the latest; 0 if none
+    std::uint16_t last_index = 0;   // owner, queue or process index
+    std::uint32_t refused_now = 0;  // regions whose latest look was refused
+};
+
 // One slot for every region the header of a generation lists. Safe to use
 // from several threads: `bytes` from any thread at any time, `want` and
 // `refresh` from threads that may block.
@@ -122,6 +133,12 @@ public:
     // slot that was not asked for. Not real-time.
     bool look_now(int dir_fd, std::size_t slot);
 
+    // The refusals so far: a region whose name a look found but that could
+    // not be opened, examined, mapped or pre-faulted, for an error of the
+    // operating system other than ENOENT and ELOOP (contract 3.3). Takes
+    // the mutex, so it can wait for a look in progress. Not real-time.
+    [[nodiscard]] MapRefusals refusals();
+
 private:
     struct Slot {
         std::string name;
@@ -138,6 +155,8 @@ private:
         std::atomic<bool> asked{false};
         // Written by `look` under `mutex_`, read without it.
         std::atomic<bool> at_limit{false};
+        // The latest look was a refusal. Guarded by `mutex_`.
+        bool refused = false;
     };
 
     [[nodiscard]] std::size_t checked(std::size_t slot) const;
@@ -159,6 +178,9 @@ private:
     // Marks every kept mapping of the queue slot `slot` whose file changed
     // size (`PeerMapping::whole`). Under `mutex_`.
     void check_kept(const Slot& slot) noexcept;
+    // Records a refusal of `slot` with `error`, or, for `error` 0, that its
+    // latest look was none. Under `mutex_`.
+    void note_look(Slot& slot, int error) noexcept;
 
     std::size_t process_count_ = 0;
     std::size_t owner_count_ = 0;
@@ -169,6 +191,7 @@ private:
     std::vector<std::size_t> wanted_;    // guarded by mutex_
     // Every mapping ever made, kept until destruction. Guarded by mutex_.
     std::vector<std::unique_ptr<PeerMapping>> mappings_;
+    MapRefusals refusals_;  // guarded by mutex_
 };
 
 }  // namespace scada::tag

@@ -6303,3 +6303,29 @@ Tests:
 - `PlanAllocation.NoMemoryIsAStatusAndAnEmptyPlan` (`scada-driver-room-alloc-test`, whose `operator new` refuses on demand): `plan_blocks` returns RESOURCE_EXHAUSTED and an empty plan, then plans the same point with memory. A `static_assert` in the plan tests checks it is `noexcept`. That program replaces the global allocator, so it is not built in the sanitizer jobs (whose runtime replaces it), and `plan_blocks`' catch is covered by the dev and release builds only; the sanitizer jobs cover the `TestProtocol` hooks' path, which allocates through the mapping no system grants.
 - Process tests: `StoreStart.APlanOutOfMemoryAtTheStartIsRetried` and `StoreStart.AConfigureOutOfMemoryAtTheStartIsRetried` (`driver-load-retrying`, "out of memory while loading", no wait for a change, a clean stop); `LiveReload.APlanOutOfMemoryRefusesTheReloadAndTheRunningOneGoesOn` (`driver-reload-refused` with the reason, `config_state` 2 for the new `config_id`, requests go on, a clean stop).
 - Mutants checked: without the catch in the test protocol's `plan`, the unit test and both process tests that use it terminate or fail; without the catch in `configure`, its unit test terminates; without the catch in `plan_blocks`, its test terminates; with `plan_devices` treating RESOURCE_EXHAUSTED as a refusal, the compile ends INVALID_ARGUMENT and the plan test fails.
+
+## D-248: A region of another process that cannot be mapped is counted, and `scada_tag_map_status` shows why (#117)
+Date: 2026-12-07
+Phase / issue: 2, #117
+Status: proposed. The lead's ruling on #117 (2026-12-07): option A, a new read-only call as TD 2.2 (minor). Contract 2.2 pending the committee's reading and the product owner's approval; not to be merged before.
+
+Context: `PeerRegions` drops a region of another process when its open, map or pre-fault fails, whatever the reason, and TD 3.3 said "the library reports no cause". An observer under `mlockall` with a locked-memory limit too small for a peer's region read that peer's tags as BAD with OWNER_DOWN, while `scada_proc_status` showed the process up; no return code, counter or log record gave the cause (the issue's experiment). `scada_status` is full at 32 bytes, the free bytes of `scada_owner_info_t` are reserved (their use is itself a minor version), and the library has no logger.
+
+Decision:
+- A new call, `scada_tag_map_status`, fills the 32-byte `scada_map_status_t`:
+  - `refused`: the count of refusals;
+  - `last_errno`, `last_kind` (`SCADA_REGION_*`), `last_index` and `last_mono_ns`: the latest refusal;
+  - `refused_now`: the regions whose latest look was a refusal.
+- A refusal is an error of `open`, `fstat`, `mmap` or `madvise` for a region whose name the look found, other than ENOENT (removed meanwhile) and ELOOP (a symbolic link in its place, a check of section 3.1). The checks of 3.1 failing and the queue mapping limit are not refusals.
+- `open_region` reports the errno of such a failure through a new optional parameter. The errno of a failed pre-fault is read just after `MappedRegion::prefault`, which leaves it set as `madvise` did; `MappedRegion::map` documents the same for `mmap`.
+- `PeerRegions` keeps the counts under its look mutex. Every look first clears the slot's refused state, so a region that is not found, is mapped, or reaches the mapping limit is not refused now. The call takes the mutex, so it can wait for a look and is not real-time.
+- The library itself does not log; a service logs when `refused` grows.
+- The service unit template (LimitMEMLOCK, LimitRTPRIO, ordering after `scada-tagd`) is not part of this change: the lead put it to the #102 session as an open point on #117 (restart behaviour, a person's review).
+
+Consequences:
+- Tests: `MapStatus.*` in `scada-tag-unit-test`.
+  - An observer child maps the owner's `proc` region, then lowers its own limit: of descriptors (`EMFILE`), or of locked memory to 1 byte under `mlockall(MCL_FUTURE)` (`EAGAIN`; as root the child first drops CAP_IPC_LOCK from its effective set, which otherwise overrides the limit).
+  - The owner reads as up while its tags read BAD with OWNER_DOWN, and the call shows the count, the errno and the owner's region.
+  - With the limit raised again, a resolve maps the region: `refused_now` falls to 0 and the count stays.
+  - A new context reports nothing; NULL arguments are invalid.
+- No layout change; the layout version stays 2.

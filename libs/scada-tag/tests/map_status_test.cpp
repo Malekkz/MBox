@@ -1,0 +1,289 @@
+// scada_tag_map_status (contract 2.2, section 3.3; #117): a region of
+// another process that cannot be mapped reads as missing, and the call
+// shows why. The refusals are made real: an observer child lowers its own
+// limit of descriptors, or of locked memory under mlockall, after it has
+// mapped the owner's `proc` region, so the owner reads as up while its
+// tags cannot be mapped.
+
+#include "scada/tag/scada_tag.h"
+
+#include "attach_fixture.h"
+
+#include <fcntl.h>
+#include <gtest/gtest.h>
+#include <linux/capability.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <array>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+namespace {
+
+using scada::tag::testing::AttachFixture;
+
+// The owner `io`'s index in the tag set of the fixture.
+constexpr std::uint16_t OWNER_IO = 0;
+
+// What the observer child saw, sent to the parent through a pipe.
+struct Seen {
+    int observe = -1;
+    int proc_status = -1;
+    std::uint8_t proc_down = 1;
+    int lowered = -1;  // 0 once the limit was lowered
+    int resolve = -1;
+    int read = -1;
+    std::uint8_t quality = 0;
+    std::uint16_t flags = 0;
+    int first_status = -1;
+    scada_map_status_t first{};
+    int raised = -1;  // 0 once the limit was raised again
+    int resolve_again = -1;
+    int read_again = -1;
+    std::uint16_t flags_again = 0;
+    scada_map_status_t second{};
+};
+
+// The limit an observer child lowers.
+enum class Limit : std::uint8_t { DESCRIPTORS, LOCKED_MEMORY };
+
+// Drops CAP_IPC_LOCK from the effective set, so that the limit of locked
+// memory holds for this process even as root. 0 on success.
+int drop_ipc_lock() {
+    __user_cap_header_struct header{.version = _LINUX_CAPABILITY_VERSION_3,
+                                    .pid = 0};
+    std::array<__user_cap_data_struct, 2> data{};
+    // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): syscall has no other form
+    if (::syscall(SYS_capget, &header, data.data()) != 0) {
+        return -1;
+    }
+    constexpr unsigned BITS = 32;
+    data.at(CAP_IPC_LOCK / BITS).effective &= ~(1U << (CAP_IPC_LOCK % BITS));
+    const long result = ::syscall(SYS_capset, &header, data.data());
+    // NOLINTEND(cppcoreguidelines-pro-type-vararg)
+    return result == 0 ? 0 : -1;
+}
+
+// Lowers `limit` so that the next region cannot be mapped. 0 on success.
+int lower(Limit limit) {
+    rlimit now{};
+    if (limit == Limit::DESCRIPTORS) {
+        // The lowest free descriptor becomes the limit: no new one fits.
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+        const int probe = ::open("/", O_RDONLY | O_CLOEXEC);
+        if (probe < 0 || ::close(probe) != 0 ||
+            ::getrlimit(RLIMIT_NOFILE, &now) != 0) {
+            return -1;
+        }
+        now.rlim_cur = static_cast<rlim_t>(probe);
+        return ::setrlimit(RLIMIT_NOFILE, &now);
+    }
+    // Every later mapping is locked, and none more may be: the mapping of
+    // the owner's tags is refused (EAGAIN). What is mapped now stays
+    // unlocked, so the limit does not count it.
+    if (drop_ipc_lock() != 0 || ::getrlimit(RLIMIT_MEMLOCK, &now) != 0) {
+        return -1;
+    }
+    // 1 byte: mlockall needs a limit above 0, and no page fits in it.
+    now.rlim_cur = 1;
+    if (::setrlimit(RLIMIT_MEMLOCK, &now) != 0) {
+        return -1;
+    }
+    // The system call itself: the sanitizers' runtimes replace mlockall
+    // and munlockall with calls that do nothing.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): syscall has no other form
+    return static_cast<int>(::syscall(SYS_mlockall, MCL_FUTURE));
+}
+
+// Gives `limit` back its hard value (and ends mlockall). 0 on success.
+int raise(Limit limit) {
+    rlimit now{};
+    const int resource =
+        limit == Limit::DESCRIPTORS ? RLIMIT_NOFILE : RLIMIT_MEMLOCK;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): as in `lower`
+    if (limit == Limit::LOCKED_MEMORY && ::syscall(SYS_munlockall) != 0) {
+        return -1;
+    }
+    if (::getrlimit(resource, &now) != 0) {
+        return -1;
+    }
+    now.rlim_cur = now.rlim_max;
+    return ::setrlimit(resource, &now);
+}
+
+// The steps of the observer child. Nothing here may allocate after the
+// limit is lowered beyond what the library does itself.
+void observe_with_limit(const scada_attach_opts& options, Limit limit,
+                        Seen& seen) {
+    scada_ctx* ctx = nullptr;
+    seen.observe = scada_tag_observe_opts(&options, &ctx);
+    if (seen.observe != SCADA_OK) {
+        return;
+    }
+    std::uint16_t io = 0;
+    scada_proc_status_t status{};
+    seen.proc_status = scada_proc_resolve(ctx, "io", &io);
+    if (seen.proc_status == SCADA_OK) {
+        seen.proc_status = scada_proc_status(ctx, io, &status);
+    }
+    seen.proc_down = status.down;
+    seen.lowered = lower(limit);
+    std::uint32_t level = SCADA_INVALID_HANDLE;
+    seen.resolve = scada_tag_resolve(ctx, "plant.level", &level);
+    scada_value value{};
+    seen.read = scada_tag_read(ctx, level, &value);
+    seen.quality = value.quality;
+    seen.flags = value.quality_flags;
+    seen.first_status = scada_tag_map_status(ctx, &seen.first);
+    seen.raised = raise(limit);
+    // A resolve looks again at a region still missing (section 11.2).
+    seen.resolve_again = scada_tag_resolve(ctx, "plant.level", &level);
+    value = scada_value{};
+    seen.read_again = scada_tag_read(ctx, level, &value);
+    seen.flags_again = value.quality_flags;
+    static_cast<void>(scada_tag_map_status(ctx, &seen.second));
+    scada_tag_detach(ctx);
+}
+
+// Runs `observe_with_limit` in a child and returns what it saw; `ok` is
+// false if the child did not report.
+Seen in_child(const scada_attach_opts& options, Limit limit, bool& ok) {
+    ok = false;
+    Seen seen;
+    std::array<int, 2> pipe{-1, -1};
+    if (::pipe2(pipe.data(), O_CLOEXEC) != 0) {
+        return seen;
+    }
+    const pid_t child = ::fork();
+    if (child == 0) {
+        ::close(pipe[0]);
+        Seen mine;
+        observe_with_limit(options, limit, mine);
+        const ssize_t sent = ::write(pipe[1], &mine, sizeof(mine));
+        ::_exit(sent == static_cast<ssize_t>(sizeof(mine)) ? 0 : 1);
+    }
+    ::close(pipe[1]);
+    const ssize_t got = child > 0 ? ::read(pipe[0], &seen, sizeof(seen)) : -1;
+    ::close(pipe[0]);
+    int status = 0;
+    ok = child > 0 && ::waitpid(child, &status, 0) == child &&
+         WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+         got == static_cast<ssize_t>(sizeof(seen));
+    return seen;
+}
+
+class MapStatus : public AttachFixture {
+protected:
+    [[nodiscard]] scada_attach_opts opts() const {
+        return {.base_dir = base().c_str(),
+                .retain_dir = nullptr,
+                .tagd_uid = std::int64_t{uid()}};
+    }
+
+    // `io` attached and beating, as the owner of plant.level.
+    [[nodiscard]] scada_ctx* start_owner() {
+        start_host();
+        const scada_attach_opts options = opts();
+        if (scada_tag_attach_opts("io", &options, &owner_) != SCADA_OK) {
+            return nullptr;
+        }
+        static_cast<void>(scada_tag_heartbeat(owner_));
+        return owner_;
+    }
+
+    [[nodiscard]] scada_ctx* owner_ctx() const { return owner_; }
+
+    void TearDown() override {
+        scada_tag_detach(owner_);
+        owner_ = nullptr;
+        AttachFixture::TearDown();
+    }
+
+    // The checks every refusal shares, with `error` the errno expected.
+    static void expect_refused(const Seen& seen, int error) {
+        ASSERT_EQ(seen.observe, SCADA_OK);
+        ASSERT_EQ(seen.proc_status, SCADA_OK);
+        ASSERT_EQ(seen.lowered, 0) << std::strerror(errno);
+        // The owner is up, its tags read as missing (section 3.3).
+        EXPECT_EQ(seen.proc_down, 0);
+        EXPECT_EQ(seen.resolve, SCADA_OK);
+        EXPECT_EQ(seen.read, SCADA_OK);
+        EXPECT_EQ(seen.quality, SCADA_QUALITY_BAD);
+        EXPECT_NE(seen.flags & SCADA_FLAG_OWNER_DOWN, 0);
+        // The call shows why.
+        EXPECT_EQ(seen.first_status, SCADA_OK);
+        EXPECT_GE(seen.first.refused, 1U);
+        EXPECT_EQ(seen.first.last_errno, error);
+        // A resolve asks for the owner's tags, then its strings: both are
+        // refused, the latest is one of them.
+        EXPECT_TRUE(seen.first.last_kind == SCADA_REGION_TAGS ||
+                    seen.first.last_kind == SCADA_REGION_STRINGS)
+            << int{seen.first.last_kind};
+        EXPECT_EQ(seen.first.last_index, OWNER_IO);
+        EXPECT_GT(seen.first.last_mono_ns, 0);
+        EXPECT_GE(seen.first.refused_now, 1U);
+        EXPECT_EQ(seen.first.reserved0, 0);
+        EXPECT_EQ(seen.first.reserved1, 0U);
+        // With the limit raised the region is mapped: refused now no more,
+        // and the count stays.
+        ASSERT_EQ(seen.raised, 0);
+        EXPECT_EQ(seen.resolve_again, SCADA_OK);
+        EXPECT_EQ(seen.read_again, SCADA_OK);
+        // The tag was never written, so it is BAD, but no longer as down.
+        EXPECT_EQ(seen.flags_again & SCADA_FLAG_OWNER_DOWN, 0);
+        EXPECT_EQ(seen.second.refused_now, 0U);
+        EXPECT_EQ(seen.second.refused, seen.first.refused);
+        EXPECT_EQ(seen.second.last_errno, error);
+    }
+
+private:
+    scada_ctx* owner_ = nullptr;
+};
+
+TEST_F(MapStatus, ADescriptorLimitIsShownAsEmfile) {
+    ASSERT_NE(start_owner(), nullptr);
+    bool ok = false;
+    const Seen seen = in_child(opts(), Limit::DESCRIPTORS, ok);
+    ASSERT_TRUE(ok);
+    expect_refused(seen, EMFILE);
+}
+
+// The issue's case: a process under mlockall whose locked-memory limit has
+// no room for another process's region. mmap refuses with EAGAIN.
+TEST_F(MapStatus, ALockedMemoryLimitIsShownAsEagain) {
+    ASSERT_NE(start_owner(), nullptr);
+    bool ok = false;
+    const Seen seen = in_child(opts(), Limit::LOCKED_MEMORY, ok);
+    ASSERT_TRUE(ok);
+    expect_refused(seen, EAGAIN);
+}
+
+TEST_F(MapStatus, ANewContextHasNoRefusal) {
+    ASSERT_NE(start_owner(), nullptr);
+    scada_map_status_t status{};
+    status.refused = 1;
+    EXPECT_EQ(scada_tag_map_status(owner_ctx(), &status), SCADA_OK);
+    EXPECT_EQ(status.refused, 0U);
+    EXPECT_EQ(status.last_errno, 0);
+    EXPECT_EQ(status.last_kind, SCADA_REGION_NONE);
+    EXPECT_EQ(status.last_index, 0U);
+    EXPECT_EQ(status.last_mono_ns, 0);
+    EXPECT_EQ(status.refused_now, 0U);
+}
+
+TEST_F(MapStatus, NullArgumentsAreInvalid) {
+    ASSERT_NE(start_owner(), nullptr);
+    scada_map_status_t status{};
+    EXPECT_EQ(scada_tag_map_status(nullptr, &status), SCADA_E_INVALID);
+    EXPECT_EQ(scada_tag_map_status(owner_ctx(), nullptr), SCADA_E_INVALID);
+    EXPECT_EQ(sizeof(scada_map_status_t), 32U);
+}
+
+}  // namespace
