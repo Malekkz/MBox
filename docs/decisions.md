@@ -3603,6 +3603,7 @@ Context: `read_zone_file_beneath` opens a zone file with `openat2` and `RESOLVE_
 Decision: `open_with_openat2` calls `openat2` up to `OPENAT2_ATTEMPTS` = 8 times for one file, again only after EAGAIN, with no pause between attempts (the loader thread reads zone files when a configuration is compiled; it is not real-time code, and a lookup takes microseconds). If the 8th still gives EAGAIN, the read fails with UNAVAILABLE, "time zone lookup kept being interrupted by renames" (trying again later may work), not IO_ERROR. The user-space fallback (ENOSYS) is unchanged; it does not see EAGAIN.
 Reason: 8 is more than twice the longest run measured, and at the worst measured rate all 8 fail about twice in 10^10 reads (0.061^8), while the bound keeps the time of a read under a continuous rename storm at 8 lookups. A separate code tells a caller that the file exists and may be read later, which IO_ERROR does not.
 Consequences: `ZoneTable::build` can fail with UNAVAILABLE (documented in `zone_table.h`). Tests: `open_retrying` with a fake open (success at the 8th attempt, UNAVAILABLE after 8, no retry for another error), and a read of a `..` link 20,000 times while a thread renames a file in a loop, which fails about 550 reads without the retry and none with it.
+Amended by D-246 (#276): the lookups are not independent, so the figure 0.061^8 above does not hold; the bound stands on a different argument, and the test bounds its renames per read.
 
 ## D-180: The worker executes writes (slice 6b-1: the engine's order path)
 Date: 2026-11-29
@@ -6323,6 +6324,39 @@ Decision:
 - **Not in this slice**: the write faults of item 8, and writes at all (functions 5, 6, 15 and 16 are answered 01), come with the write path (slice g); the RTU simulator is #106's.
 
 Consequences: unit tests `SimFrame.*`, `SimCommand.*`, `SimDevice.*`, `SimOptions.*`; process tests `SimProcess.*` (`scada-modbus-sim-process-test`, integration) over real sockets: a read answered and reported, each exception code, a late answer no earlier than its delay, a refused connection then accepted on its port, a fault that closes, a silent listener, a stop of reading, an idle close and a connection past the limit, a map file, and the exit on SIGTERM. Fuzz target `request_fuzz` for the request parse (each accepted request's answer is a whole frame) and the command parser. The driver's own process tests use the simulator from slice e on.
+
+## D-246: A zone file read survives up to 7 renames during it; the rename test bounds its renames per read (#276)
+Date: 2026-12-07
+Phase / issue: 2, #276; follows D-173
+Status: accepted for review
+
+Context: `ZoneFile.AZoneBehindAParentLinkIsReadWhileFilesAreRenamed` failed once in CI (release build and test, x86-64, job 144750244680, the first attempt of run 47246264911): 2 of 20,000 reads failed during 6,274 rename pairs, in 157 ms. ctest runs the tests one after another, so no other test ran at the time; the load was the shared runner. The test passed 60 of 60 times on the 4-core build machine, idle and with 8 busy loops.
+
+Measured on the 4-core build machine with a harness that retries `openat2` without a limit and counts the runs of consecutive EAGAIN through a `..` link:
+- 10,000,000 reads, one thread renaming in a loop (about 210,000 rename pairs/s): 8.3 % of first lookups gave EAGAIN; runs of 1: 900,713, of 2: 158, of 3: 3, of 5: 1.
+- 3 or 6 threads renaming in separate directories (up to about 410,000 rename pairs/s): runs up to 5. With busy loops on every core, or reader and renamer on one core: runs up to 2, or no EAGAIN.
+
+D-173's figure, 0.061^8 or about 2 in 10^10 reads, takes the lookups as independent. They are not. A lookup right after a failed one rarely fails (P(at least 2 | at least 1) = 0.0002, far below the rate of 0.083), but the tail is heavy: runs of 3 and 5 appear where independence predicts none. When the reader is slowed, as on a shared runner, a lookup can last longer than the gap between renames (about 12 µs in the failed job), and 8 lookups in a row fail.
+
+What the bound does guarantee: a lookup reads the rename and mount sequence counts at its start, waiting while a write is in progress, and fails with EAGAIN if either count changed when it reaches `..`. So one rename fails at most one lookup, and a read fails only when at least `OPENAT2_ATTEMPTS` = 8 renames (or mount changes) anywhere on the system fall inside that one read. Checked with a renamer allowed exactly B renames per read, the next read starting only after they finished: over 3,000,000 reads for each of B = 1, 2 and 3, the longest run of EAGAIN was exactly B.
+
+Decision:
+- `OPENAT2_ATTEMPTS` stays 8 and the reader is unchanged. A unit's own renames (atomic writes of `scada-conf` and `scada-tagd`) are far below 8 inside a read that takes microseconds.
+- Past the bound, the read fails with UNAVAILABLE, "time zone lookup kept being interrupted by renames" (D-173), which a driver's load treats as transient and tries again (D-213); it is never a refusal of the configuration.
+- The test gives its renamer a budget of `OPENAT2_ATTEMPTS / 2` = 4 renames for each read, set before the read. With at most one rename still in flight from the read before, at most 5 of the test's renames overlap a read, whatever the speed of the machine; the remaining 3 are margin for renames elsewhere on the system. It no longer waits, without a time limit, for a first rename.
+- The test reads until it has made 20,000 reads and its renamer has made at least 10,000 renames (the committee's review of PR 304), within 60 s, so that it cannot pass with a renamer that was late or starved. It never waits for the renamer read by read: a handover of the CPU on every read, or on every other read, took 36 s and more than 60 s on the build machine with 8 busy loops on 4 cores. Reading on until the count is reached took 55 ms idle and 0.1 s to 5 s under that load.
+
+Residual risk (the committee's review of PR 304):
+- The rename sequence count is global: a rename of any directory entry anywhere on the system counts towards the 8, not only the unit's own atomic writes.
+- A scoped lookup also checks the mount lock's sequence count, so a mount or unmount anywhere on the system counts the same way.
+- The test's margin of 3 is shared with every other process. Run by a parallel ctest beside tests that write files by rename, a read can still see 8 renames, which is unlikely but possible. In the product the result is UNAVAILABLE, which a driver's load treats as transient (D-213).
+
+Reason: the test asserted that a read survives an unbounded rename storm, which D-173 never promised ("the bound keeps the time of a read under a continuous rename storm at 8 lookups"). It now asserts the promise: a read survives fewer than 8 renames during it. Raising the bound would only move the point at which an unbounded storm wins.
+
+Consequences:
+- The test still fails without the retry. Built with one attempt and the same budget, it failed 20 of 20 runs, with 194 to 1,549 of 20,000 reads failing.
+- The tests of `open_retrying` with a fake open are unchanged.
+- No code, contract or interface change.
 
 ## D-247: A heartbeat more than the timeout ahead is judged again against a second clock reading; `pid` is stored shared; the header is pre-faulted (#118)
 Date: 2026-12-07
