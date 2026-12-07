@@ -87,8 +87,8 @@ SCADA_RT [[nodiscard]] std::size_t read_answer_bytes(
 // Writes the frame of `request` into the front of `out`. Returns its length,
 // READ_REQUEST_BYTES, or 0 when the request is not valid (`valid_read`) or
 // `out` is shorter than the frame; on 0, `out` is not written.
-SCADA_RT [[nodiscard]] std::size_t encode_read(const ReadRequest& request,
-                                               std::span<std::byte> out) noexcept;
+SCADA_RT [[nodiscard]] std::size_t encode_read(
+    const ReadRequest& request, std::span<std::byte> out) noexcept;
 
 // What a frame answering `request` must hold, beyond the header's own
 // rules: the transaction id, the unit id and function echoed, and the

@@ -2,8 +2,8 @@
 // "Frame checks"; D-241). The byte vectors follow the PDU examples of the
 // public Modbus application protocol specification, wrapped in a TCP header.
 
-#include "scada/driver/protocol.h"
 #include "scada/drv_modbus/frame.h"
+#include "scada/driver/protocol.h"
 
 #include <gtest/gtest.h>
 
@@ -14,6 +14,7 @@
 #include <span>
 #include <vector>
 
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers): the frames, addresses and quantities are the test data, each written out byte by byte beside the rule it checks
 namespace scada::drv_modbus {
 namespace {
 
@@ -112,6 +113,7 @@ TEST(Frame, ARangeThatEndsBeyondTheTableIsNotEncoded) {
 
 TEST(Frame, AnUnknownFunctionIsNotEncoded) {
     ReadRequest request = HOLDING;
+    // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): a value outside the enumeration is what the guard is for
     request.function = static_cast<Function>(5);
     std::array<std::byte, READ_REQUEST_BYTES> out{};
     EXPECT_EQ(encode_read(request, out), 0U);
@@ -133,19 +135,24 @@ TEST(Frame, TheAnswerLengthFollowsTheQuantity) {
     EXPECT_EQ(read_answer_bytes(Function::READ_COILS, 2000), 259U);
 }
 
+// Every prefix of `frame` needs more, and never more than the frame holds.
+void expect_prefixes_need_more(const ExpectedAnswer& expected,
+                               std::span<const std::byte> frame) {
+    for (std::size_t have = 0; have < frame.size(); ++have) {
+        const FrameState part = tcp_frame_state(expected, frame.first(have));
+        EXPECT_EQ(part.kind, Kind::NEED_MORE) << have;
+        EXPECT_GE(part.need, 1U);
+        EXPECT_LE(have + part.need, frame.size()) << have;
+    }
+}
+
 TEST(Frame, AWholeAnswerIsCompleteAndEveryPrefixNeedsMore) {
     const std::vector<std::byte> frame = holding_answer();
     const ExpectedAnswer expected = expected_answer(HOLDING);
     const FrameState whole = tcp_frame_state(expected, frame);
     EXPECT_EQ(whole.kind, Kind::COMPLETE);
     EXPECT_EQ(whole.length, frame.size());
-    for (std::size_t have = 0; have < frame.size(); ++have) {
-        const FrameState part =
-            tcp_frame_state(expected, std::span(frame).first(have));
-        EXPECT_EQ(part.kind, Kind::NEED_MORE) << have;
-        EXPECT_GE(part.need, 1U);
-        EXPECT_LE(have + part.need, frame.size()) << have;
-    }
+    expect_prefixes_need_more(expected, frame);
 }
 
 TEST(Frame, BytesAfterTheFrameAreNotPartOfIt) {
@@ -176,15 +183,13 @@ TEST(Frame, ACoilAnswerParsesToItsBitsLeastSignificantFirst) {
                             .function = Function::READ_COILS,
                             .address = 19,
                             .quantity = 19};
-    const std::vector<std::byte> frame =
-        bytes({0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 1, 0x01, 0x03, 0xCD, 0x6B,
-               0x05});
+    const std::vector<std::byte> frame = bytes(
+        {0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 1, 0x01, 0x03, 0xCD, 0x6B, 0x05});
     const ReadAnswer answer = parse_read_answer(expected_answer(coils), frame);
     ASSERT_EQ(answer.kind, ReadAnswer::Kind::DATA);
-    const std::array<bool, 19> expected{true,  false, true,  true, false,
-                                        false, true,  true,  true, true,
-                                        false, true,  false, true, true,
-                                        false, true,  false, true};
+    const std::array<bool, 19> expected{
+        true,  false, true,  true, false, false, true, true,  true, true,
+        false, true,  false, true, true,  false, true, false, true};
     for (std::size_t index = 0; index < expected.size(); ++index) {
         EXPECT_EQ(bit_at(answer.data, index), expected.at(index)) << index;
     }
@@ -192,8 +197,8 @@ TEST(Frame, ACoilAnswerParsesToItsBitsLeastSignificantFirst) {
 
 TEST(Frame, AnExceptionAnswerIsCompleteAndParsesToItsCode) {
     const ExpectedAnswer expected = expected_answer(HOLDING);
-    for (const unsigned code : {0x01U, 0x02U, 0x03U, 0x04U, 0x06U, 0x0AU,
-                                0x0BU, 0x00U, 0x7FU, 0xFFU}) {
+    for (const unsigned code : {0x01U, 0x02U, 0x03U, 0x04U, 0x06U, 0x0AU, 0x0BU,
+                                0x00U, 0x7FU, 0xFFU}) {
         const std::vector<std::byte> frame =
             bytes({0x12, 0x34, 0x00, 0x00, 0x00, 0x03, 17, 0x83, code});
         const FrameState state = tcp_frame_state(expected, frame);
@@ -260,8 +265,7 @@ TEST(Frame, TheLongestLegalFrameIsAccepted) {
     const ExpectedAnswer expected = expected_answer(request);
     EXPECT_EQ(tcp_frame_state(expected, frame).kind, Kind::COMPLETE);
     // A stale frame of the longest length the header allows: 260 bytes.
-    std::vector<std::byte> stale =
-        bytes({0x00, 0x06, 0x00, 0x00, 0x00, 254});
+    std::vector<std::byte> stale = bytes({0x00, 0x06, 0x00, 0x00, 0x00, 254});
     stale.resize(MAX_TCP_FRAME_BYTES);
     const FrameState state = tcp_frame_state(expected, stale);
     EXPECT_EQ(state.kind, Kind::STALE);
@@ -277,7 +281,8 @@ TEST(Frame, AnotherUnitWithTheSameTransactionIsBroken) {
 
 TEST(Frame, AnotherFunctionIsBroken) {
     const ExpectedAnswer expected = expected_answer(HOLDING);
-    for (const unsigned function : {0x04U, 0x84U, 0x00U, 0x80U, 0x03U | 0x40U}) {
+    for (const unsigned function :
+         {0x04U, 0x84U, 0x00U, 0x80U, 0x03U | 0x40U}) {
         std::vector<std::byte> frame = holding_answer();
         frame[7] = static_cast<std::byte>(function);
         EXPECT_EQ(tcp_frame_state(expected, frame).kind, Kind::BROKEN)
@@ -329,3 +334,4 @@ TEST(Frame, TheLowBitsOfTheTransactionIdAreCompared) {
 
 }  // namespace
 }  // namespace scada::drv_modbus
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

@@ -44,7 +44,8 @@ std::uint16_t get16(std::span<const std::byte> bytes, std::size_t offset) {
         std::to_integer<unsigned>(bytes[offset + 1]));
 }
 
-void check(const ExpectedAnswer& expected, std::span<const std::byte> received) {
+void check(const ExpectedAnswer& expected,
+           std::span<const std::byte> received) {
     const FrameState state =
         scada::drv_modbus::tcp_frame_state(expected, received);
     const bool whole = state.kind == FrameState::Kind::COMPLETE ||
@@ -87,10 +88,11 @@ void check(const ExpectedAnswer& expected, std::span<const std::byte> received) 
 
 }  // namespace
 
+// NOLINTNEXTLINE(readability-identifier-naming): the name is set by libFuzzer
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
                                       std::size_t size) {
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): the libFuzzer interface passes a pointer and a length
-    const std::span input(reinterpret_cast<const std::byte*>(data), size);
+    const std::span<const std::byte> input =
+        std::as_bytes(std::span(data, size));
     if (input.size() < HEADER) {
         return 0;
     }
