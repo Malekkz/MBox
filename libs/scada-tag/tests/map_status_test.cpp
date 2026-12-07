@@ -21,9 +21,7 @@
 
 #include <array>
 #include <cerrno>
-#include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <fstream>
 #include <string>
 
@@ -146,11 +144,11 @@ void observe_with_limit(const scada_attach_opts& options, Limit limit,
     if (seen.observe != SCADA_OK) {
         return;
     }
-    std::uint16_t io = 0;
+    std::uint16_t io_index = 0;
     scada_proc_status_t status{};
-    seen.proc_status = scada_proc_resolve(ctx, "io", &io);
+    seen.proc_status = scada_proc_resolve(ctx, "io", &io_index);
     if (seen.proc_status == SCADA_OK) {
-        seen.proc_status = scada_proc_status(ctx, io, &status);
+        seen.proc_status = scada_proc_status(ctx, io_index, &status);
     }
     seen.proc_down = status.down;
     rlimit saved{};
@@ -172,10 +170,10 @@ void observe_with_limit(const scada_attach_opts& options, Limit limit,
     scada_tag_detach(ctx);
 }
 
-// Runs `observe_with_limit` in a child and returns what it saw; `ok` is
-// false if the child did not report.
-Seen in_child(const scada_attach_opts& options, Limit limit, bool& ok) {
-    ok = false;
+// Runs `observe_with_limit` in a child and returns what it saw; `reported`
+// is false if the child did not report.
+Seen in_child(const scada_attach_opts& options, Limit limit, bool& reported) {
+    reported = false;
     Seen seen;
     std::array<int, 2> pipe{-1, -1};
     if (::pipe2(pipe.data(), O_CLOEXEC) != 0) {
@@ -193,9 +191,9 @@ Seen in_child(const scada_attach_opts& options, Limit limit, bool& ok) {
     const ssize_t got = child > 0 ? ::read(pipe[0], &seen, sizeof(seen)) : -1;
     ::close(pipe[0]);
     int status = 0;
-    ok = child > 0 && ::waitpid(child, &status, 0) == child &&
-         WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
-         got == static_cast<ssize_t>(sizeof(seen));
+    reported = child > 0 && ::waitpid(child, &status, 0) == child &&
+               WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+               got == static_cast<ssize_t>(sizeof(seen));
     return seen;
 }
 
@@ -230,33 +228,50 @@ protected:
     static void expect_refused(const Seen& seen, int error) {
         ASSERT_EQ(seen.observe, SCADA_OK);
         ASSERT_EQ(seen.proc_status, SCADA_OK);
-        ASSERT_EQ(seen.lowered, 0) << std::strerror(errno);
-        // The owner is up, its tags read as missing (section 3.3).
+        ASSERT_EQ(seen.lowered, 0);
+        expect_read_as_missing(seen);
+        expect_first_refusal(seen.first_status, seen.first, error);
+        ASSERT_EQ(seen.raised, 0);
+        expect_mapped_again(seen, error);
+    }
+
+    // The owner is up, its tags read as missing (section 3.3).
+    static void expect_read_as_missing(const Seen& seen) {
         EXPECT_EQ(seen.proc_down, 0);
         EXPECT_EQ(seen.resolve, SCADA_OK);
         EXPECT_EQ(seen.read, SCADA_OK);
         EXPECT_EQ(seen.quality, SCADA_QUALITY_BAD);
         EXPECT_NE(seen.flags & SCADA_FLAG_OWNER_DOWN, 0);
-        // The call shows why.
-        EXPECT_EQ(seen.first_status, SCADA_OK);
-        EXPECT_GE(seen.first.refused, 1U);
-        EXPECT_EQ(seen.first.last_errno, error);
-        // A resolve asks for the owner's tags, then its strings: both are
-        // refused, the latest is one of them.
-        EXPECT_TRUE(seen.first.last_kind == SCADA_REGION_TAGS ||
-                    seen.first.last_kind == SCADA_REGION_STRINGS)
-            << int{seen.first.last_kind};
-        EXPECT_EQ(seen.first.last_index, OWNER_IO);
-        EXPECT_GT(seen.first.last_mono_ns, 0);
-        EXPECT_GE(seen.first.refused_now, 1U);
-        EXPECT_EQ(seen.first.reserved0, 0);
-        EXPECT_EQ(seen.first.reserved1, 0U);
-        // With the limit raised the region is mapped: refused now no more,
-        // and the count stays.
-        ASSERT_EQ(seen.raised, 0);
+    }
+
+    // The call shows why: the counts.
+    static void expect_first_refusal(int status, const scada_map_status& got,
+                                     int error) {
+        EXPECT_EQ(status, SCADA_OK);
+        EXPECT_GE(got.refused, 1U);
+        EXPECT_GE(got.refused_now, 1U);
+        EXPECT_EQ(got.reserved0, 0);
+        EXPECT_EQ(got.reserved1, 0U);
+        expect_latest(got, error);
+    }
+
+    // The latest refusal. A resolve asks for the owner's tags, then its
+    // strings: both are refused, the latest is one of them.
+    static void expect_latest(const scada_map_status& got, int error) {
+        EXPECT_EQ(got.last_errno, error);
+        EXPECT_TRUE(got.last_kind == SCADA_REGION_TAGS ||
+                    got.last_kind == SCADA_REGION_STRINGS)
+            << int{got.last_kind};
+        EXPECT_EQ(got.last_index, OWNER_IO);
+        EXPECT_GT(got.last_mono_ns, 0);
+    }
+
+    // With the limit given back the region is mapped: refused now no more,
+    // and the count stays. The tag was never written, so it is BAD, but no
+    // longer as down.
+    static void expect_mapped_again(const Seen& seen, int error) {
         EXPECT_EQ(seen.resolve_again, SCADA_OK);
         EXPECT_EQ(seen.read_again, SCADA_OK);
-        // The tag was never written, so it is BAD, but no longer as down.
         EXPECT_EQ(seen.flags_again & SCADA_FLAG_OWNER_DOWN, 0);
         EXPECT_EQ(seen.second.refused_now, 0U);
         EXPECT_EQ(seen.second.refused, seen.first.refused);
@@ -269,9 +284,9 @@ private:
 
 TEST_F(MapStatus, ADescriptorLimitIsShownAsEmfile) {
     ASSERT_NE(start_owner(), nullptr);
-    bool ok = false;
-    const Seen seen = in_child(opts(), Limit::DESCRIPTORS, ok);
-    ASSERT_TRUE(ok);
+    bool reported = false;
+    const Seen seen = in_child(opts(), Limit::DESCRIPTORS, reported);
+    ASSERT_TRUE(reported);
     expect_refused(seen, EMFILE);
 }
 
@@ -279,9 +294,9 @@ TEST_F(MapStatus, ADescriptorLimitIsShownAsEmfile) {
 // no room for another process's region. mmap refuses with EAGAIN.
 TEST_F(MapStatus, ALockedMemoryLimitIsShownAsEagain) {
     ASSERT_NE(start_owner(), nullptr);
-    bool ok = false;
-    const Seen seen = in_child(opts(), Limit::LOCKED_MEMORY, ok);
-    ASSERT_TRUE(ok);
+    bool reported = false;
+    const Seen seen = in_child(opts(), Limit::LOCKED_MEMORY, reported);
+    ASSERT_TRUE(reported);
     expect_refused(seen, EAGAIN);
 }
 

@@ -71,6 +71,13 @@ constexpr std::size_t STATUS_OWNER_COUNT = 28;
 constexpr std::size_t STATUS_PROCESS_COUNT = 30;
 constexpr std::size_t OWNER_INFO = 48;
 constexpr std::size_t MAP_STATUS = 32;  // decision D-248
+constexpr std::size_t MAP_STATUS_LAST_MONO_NS = 8;
+constexpr std::size_t MAP_STATUS_LAST_ERRNO = 16;
+constexpr std::size_t MAP_STATUS_LAST_KIND = 20;
+constexpr std::size_t MAP_STATUS_RESERVED0 = 21;
+constexpr std::size_t MAP_STATUS_LAST_INDEX = 22;
+constexpr std::size_t MAP_STATUS_REFUSED_NOW = 24;
+constexpr std::size_t MAP_STATUS_RESERVED1 = 28;
 constexpr std::size_t PROC_STATUS = 88;
 constexpr std::size_t PROC_STATUS_RESERVED = 82;
 constexpr std::size_t QUEUE_STATS = 80;    // decision D-40
@@ -88,13 +95,20 @@ static_assert(offsetof(scada_status, process_count) ==
 static_assert(sizeof(scada_owner_info_t) == sizes::OWNER_INFO);
 static_assert(sizeof(scada_map_status) == sizes::MAP_STATUS);
 static_assert(offsetof(scada_map_status, refused) == 0);
-static_assert(offsetof(scada_map_status, last_mono_ns) == 8);
-static_assert(offsetof(scada_map_status, last_errno) == 16);
-static_assert(offsetof(scada_map_status, last_kind) == 20);
-static_assert(offsetof(scada_map_status, reserved0) == 21);
-static_assert(offsetof(scada_map_status, last_index) == 22);
-static_assert(offsetof(scada_map_status, refused_now) == 24);
-static_assert(offsetof(scada_map_status, reserved1) == 28);
+static_assert(offsetof(scada_map_status, last_mono_ns) ==
+              sizes::MAP_STATUS_LAST_MONO_NS);
+static_assert(offsetof(scada_map_status, last_errno) ==
+              sizes::MAP_STATUS_LAST_ERRNO);
+static_assert(offsetof(scada_map_status, last_kind) ==
+              sizes::MAP_STATUS_LAST_KIND);
+static_assert(offsetof(scada_map_status, reserved0) ==
+              sizes::MAP_STATUS_RESERVED0);
+static_assert(offsetof(scada_map_status, last_index) ==
+              sizes::MAP_STATUS_LAST_INDEX);
+static_assert(offsetof(scada_map_status, refused_now) ==
+              sizes::MAP_STATUS_REFUSED_NOW);
+static_assert(offsetof(scada_map_status, reserved1) ==
+              sizes::MAP_STATUS_RESERVED1);
 // Every index the latest refusal can name fits `last_index`.
 static_assert(scada::tag::MAX_OWNERS <= UINT16_MAX &&
               scada::tag::MAX_PROCESSES <= UINT16_MAX &&
