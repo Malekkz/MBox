@@ -16,6 +16,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +26,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace scada::driver {
@@ -182,6 +184,53 @@ TEST(ZoneFile, OnlyAnInterruptedLookupIsTriedAgain) {
     EXPECT_EQ(calls, 1);
 }
 
+// A thread that renames `one` to `two` and back, one rename for each unit
+// of a budget the test sets; counts the renames done. Stopped and joined
+// when destroyed.
+class BudgetedRenamer {
+public:
+    explicit BudgetedRenamer(std::filesystem::path one)
+        : one_(std::move(one)),
+          two_(one_.parent_path() / "two"),
+          thread_([this] { run(); }) {}
+    ~BudgetedRenamer() {
+        stop_.store(true);
+        thread_.join();
+    }
+    BudgetedRenamer(const BudgetedRenamer&) = delete;
+    BudgetedRenamer& operator=(const BudgetedRenamer&) = delete;
+    BudgetedRenamer(BudgetedRenamer&&) = delete;
+    BudgetedRenamer& operator=(BudgetedRenamer&&) = delete;
+
+    // Allows `count` renames from now on, replacing what was left.
+    void allow(int count) { budget_.store(count); }
+    [[nodiscard]] long renames() const { return renames_.load(); }
+
+private:
+    void run() {
+        bool at_one = true;
+        while (!stop_.load()) {
+            int left = budget_.load();
+            if (left <= 0 || !budget_.compare_exchange_weak(left, left - 1)) {
+                continue;
+            }
+            const std::filesystem::path& from = at_one ? one_ : two_;
+            const std::filesystem::path& into = at_one ? two_ : one_;
+            if (::rename(from.c_str(), into.c_str()) == 0) {
+                at_one = !at_one;
+                renames_.fetch_add(1);
+            }
+        }
+    }
+
+    std::filesystem::path one_;
+    std::filesystem::path two_;
+    std::atomic<bool> stop_{false};
+    std::atomic<int> budget_{0};
+    std::atomic<long> renames_{0};
+    std::thread thread_;  // last: starts once the members above exist
+};
+
 // #216: the kernel fails an openat2 lookup through `..` with EAGAIN when any
 // rename runs during it. A thread renames a file outside the zone directory
 // while a zone behind a `..` link is read; without the retry about one read
@@ -196,42 +245,41 @@ TEST(ZoneFile, OnlyAnInterruptedLookupIsTriedAgain) {
 // read, however slow the machine; the rest of the bound is margin for
 // renames elsewhere on the system.
 TEST(ZoneFile, AZoneBehindAParentLinkIsReadWhileFilesAreRenamed) {
-    constexpr int READS = 20'000;
+    constexpr long READS = 20'000;
     constexpr int RENAMES_PER_READ = OPENAT2_ATTEMPTS / 2;
     static_assert(RENAMES_PER_READ + 1 < OPENAT2_ATTEMPTS);
+    // The reads go on until there were READS of them and the renamer did
+    // at least MIN_RENAMES renames, so the test cannot pass with a renamer
+    // that was late or starved; on a loaded machine it reads for longer.
+    // The renamer is never waited for read by read, which would cost a
+    // handover of the CPU per read there. The time is bounded.
+    constexpr long MIN_RENAMES = READS / 2;
     const ZoneDirectory directory;
     const std::filesystem::path one = directory.zones().parent_path() / "one";
-    const std::filesystem::path two = directory.zones().parent_path() / "two";
     std::ofstream(one).close();
-    std::atomic<bool> stop{false};
-    std::atomic<int> budget{0};
-    std::atomic<long> renames{0};
-    std::thread renamer([&] {
-        bool at_one = true;
-        while (!stop.load()) {
-            int left = budget.load();
-            if (left <= 0 || !budget.compare_exchange_weak(left, left - 1)) {
-                continue;
-            }
-            const char* from = at_one ? one.c_str() : two.c_str();
-            const char* into = at_one ? two.c_str() : one.c_str();
-            if (::rename(from, into) == 0) {
-                at_one = !at_one;
-                renames.fetch_add(1);
-            }
-        }
-    });
+    long reads = 0;
     int failures = 0;
-    for (int read = 0; read < READS; ++read) {
-        budget.store(RENAMES_PER_READ);
-        if (!directory.read("Area/Up", BeneathMethod::AUTOMATIC).ok()) {
-            ++failures;
+    long renames = 0;
+    bool late = false;
+    {
+        BudgetedRenamer renamer(one);
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while ((reads < READS || renamer.renames() < MIN_RENAMES) && !late) {
+            renamer.allow(RENAMES_PER_READ);
+            if (!directory.read("Area/Up", BeneathMethod::AUTOMATIC).ok()) {
+                ++failures;
+            }
+            ++reads;
+            late = std::chrono::steady_clock::now() > deadline;
         }
+        renames = renamer.renames();
     }
-    stop.store(true);
-    renamer.join();
-    EXPECT_EQ(failures, 0) << "of " << READS << " reads, " << renames.load()
+    EXPECT_FALSE(late) << "the renamer did not keep up: " << renames
+                       << " renames in " << reads << " reads";
+    EXPECT_EQ(failures, 0) << "of " << reads << " reads, " << renames
                            << " renames";
+    EXPECT_GE(renames, MIN_RENAMES);
 }
 
 TEST(ZoneFile, TheDirectoryMustBeAnAbsolutePath) {

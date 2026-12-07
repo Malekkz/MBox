@@ -6302,10 +6302,16 @@ Decision:
 - `OPENAT2_ATTEMPTS` stays 8 and the reader is unchanged. A unit's own renames (atomic writes of `scada-conf` and `scada-tagd`) are far below 8 inside a read that takes microseconds.
 - Past the bound, the read fails with UNAVAILABLE, "time zone lookup kept being interrupted by renames" (D-173), which a driver's load treats as transient and tries again (D-213); it is never a refusal of the configuration.
 - The test gives its renamer a budget of `OPENAT2_ATTEMPTS / 2` = 4 renames for each read, set before the read. With at most one rename still in flight from the read before, at most 5 of the test's renames overlap a read, whatever the speed of the machine; the remaining 3 are margin for renames elsewhere on the system. It no longer waits, without a time limit, for a first rename.
+- The test reads until it has made 20,000 reads and its renamer has made at least 10,000 renames (the committee's review of PR 304), within 60 s, so that it cannot pass with a renamer that was late or starved. It never waits for the renamer read by read: a handover of the CPU on every read, or on every other read, took 36 s and more than 60 s on the build machine with 8 busy loops on 4 cores. Reading on until the count is reached took 55 ms idle and 0.1 s to 5 s under that load.
+
+Residual risk (the committee's review of PR 304):
+- The rename sequence count is global: a rename of any directory entry anywhere on the system counts towards the 8, not only the unit's own atomic writes.
+- A scoped lookup also checks the mount lock's sequence count, so a mount or unmount anywhere on the system counts the same way.
+- The test's margin of 3 is shared with every other process. Run by a parallel ctest beside tests that write files by rename, a read can still see 8 renames, which is unlikely but possible. In the product the result is UNAVAILABLE, which a driver's load treats as transient (D-213).
 
 Reason: the test asserted that a read survives an unbounded rename storm, which D-173 never promised ("the bound keeps the time of a read under a continuous rename storm at 8 lookups"). It now asserts the promise: a read survives fewer than 8 renames during it. Raising the bound would only move the point at which an unbounded storm wins.
 
 Consequences:
-- The test still fails without the retry. Built with one attempt and the same budget, it failed 20 of 20 runs, with 729 to 1,702 of 20,000 reads failing.
+- The test still fails without the retry. Built with one attempt and the same budget, it failed 20 of 20 runs, with 194 to 1,549 of 20,000 reads failing.
 - The tests of `open_retrying` with a fake open are unchanged.
 - No code, contract or interface change.
