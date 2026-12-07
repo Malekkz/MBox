@@ -105,7 +105,11 @@ std::size_t encode_read(const ReadRequest& request,
 }
 
 ExpectedAnswer expected_answer(const ReadRequest& request) noexcept {
+    if (!valid_read(request)) {
+        return ExpectedAnswer{};
+    }
     return ExpectedAnswer{
+        .valid = true,
         .transaction_id = request.transaction_id,
         .unit_id = request.unit_id,
         .function = static_cast<std::uint8_t>(request.function),
@@ -115,6 +119,9 @@ ExpectedAnswer expected_answer(const ReadRequest& request) noexcept {
 
 FrameState tcp_frame_state(const ExpectedAnswer& expected,
                            std::span<const std::byte> received) noexcept {
+    if (!expected.valid) {
+        return broken();
+    }
     if (received.size() < MBAP_LENGTH_END) {
         return need(MBAP_LENGTH_END, received.size());
     }
