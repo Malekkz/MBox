@@ -6267,6 +6267,21 @@ Over the six runs: passes of 1 ms or more, median 43 on `main` and 46.5 here; bo
 
 A first version used the aligned form of operator new for small blocks: load and compile were +8 % slower; the plain form removed it.
 
+## D-241: The Modbus protocol's library and its TCP frame (#105, slice a)
+
+Context: issue #105 builds the Modbus TCP driver on `libscada-driver`. Driver interface annex A lists the frame checks of `frame_state` and `decode`; it does not say where the code lives, how many bits of the channel's transaction counter go on the wire, what a well-formed frame with another transaction id is before it is whole, or whether the padding bits after the last coil of an answer are checked. The reference allows libmodbus (LGPL) only after the licensing decision; it also says the protocol is simple enough to write in-house.
+
+Decision:
+- **Layout.** `libs/scada-drv-modbus` (`libscada-drv-modbus`, `scada::drv-modbus`) holds the protocol; the executable `scada-drv-modbus` (process `drv-modbus`) follows in a later slice. One library and one process serve every channel type of CS A.1: #106 adds the RTU framing to this library. The code is written in-house; no third-party code, so no licence report entry.
+- **The frame code** (`scada/drv_modbus/frame.h`) is pure functions over spans, `SCADA_RT`: `encode_read`, `tcp_frame_state` (the bytes so far, as a `driver::FrameState`) and `parse_read_answer` (a complete frame). The protocol's `frame_state` and `decode` will call them. Slice a has the read functions 1 to 4; the write functions come with the write path.
+- **Transaction id.** The frame carries the low 16 bits of `ChannelState::take_transaction_id()`, as the test protocol does; the protocol records those 16 bits in `Attempt::transaction_id`. After 65,536 requests on one connection an id comes back; an answer that late is past every deadline.
+- **Order of the checks.** Nothing is decided before 6 bytes (the length). A protocol id other than 0, or a length outside 2 to 254, is BROKEN at once, whatever the transaction id, so that no frame of an impossible size is waited for. A frame with another transaction id is STALE only once it is whole, so that its bytes are dropped and not read as the start of the next frame; nothing else of it is checked (an earlier request's answer may be of any function and unit). With the expected transaction id: another unit id, a function that is neither the request's nor its exception form, a length other than the request implies (or 3 for an exception) and a byte count other than the request implies are BROKEN as soon as the byte is there. Bytes after a whole frame are not looked at: the engine keeps them.
+- **`parse_read_answer` checks everything again** and accepts exactly one frame, so that `decode` never depends on `frame_state` having run. A frame `tcp_frame_state` calls COMPLETE parses as DATA or EXCEPTION.
+- **Padding bits** after the last coil or input of an answer are not checked: the protocol says they are zero, and a device that sets them gives no other value wrong.
+- **Exception codes** are passed through as received, 0 included; their meaning (annex A's table) is `decode`'s, in a later slice.
+
+Consequences: unit tests `Frame.*` (`scada-drv-modbus-unit-test`), with the PDU examples of the public Modbus specification in a TCP header. Fuzz target `frame_fuzz` in the `fuzz` job (driver interface conformance test 33, the Modbus TCP half of `frame_state` and `decode`'s parse): it aborts when `tcp_frame_state` and `parse_read_answer` disagree, when a whole frame's length is beyond the bytes or 260, or when a prefix of a whole frame is not NEED_MORE.
+
 ## D-250: A protocol's configure and plan out of memory end the compile with RESOURCE_EXHAUSTED (#299)
 
 Date: 2026-12-07
