@@ -54,6 +54,9 @@ build/dev/services/scada-tagd/scada-tagd [--store <directory> | --tag-set <file>
 build/dev/services/scada-tagd/scada-tagd --help
 ```
 
+The installed unit runs `scada-tagd --store /var/lib/scada/conf`
+(configuration schemas 13.5, D-227).
+
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--store <directory>` | `/var/lib/scada/conf` | The version store of `scada-conf` (configuration schemas contract 13.2). The tag set is the `tag-set.json` of the version `active` names, read through that version's directory opened once; its hash must equal the version's `config_hash`, and it must hold a process named `tagd` whose `uid` is the user `scada-tagd` runs as. |

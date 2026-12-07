@@ -1,10 +1,16 @@
 #include "active_follower.h"
 
+#include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/confstore/layout.h"
 #include "scada/confstore/records.h"
+#include "scada/confstore/store.h"
 
 #include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace scada::tagd {
@@ -46,29 +52,29 @@ ActiveDecision decide_change(const confstore::Meta& meta,
     if (meta.config_hash != generation_hash) {
         return {.change = ActiveChange::GENERATION_CHANGE};
     }
-    const std::optional<std::uint64_t> id = config_id_tag(meta.config_id);
-    if (!id.has_value()) {
+    const std::optional<std::uint64_t> tag = config_id_tag(meta.config_id);
+    if (!tag.has_value()) {
         return {.change = ActiveChange::BAD_CONFIG_ID};
     }
-    return {.change = ActiveChange::RELOAD, .config_id = *id};
+    return {.change = ActiveChange::RELOAD, .config_id = *tag};
 }
 
 Result<ActiveFollower> ActiveFollower::open(const std::string& store_dir,
                                             std::string& watch_detail,
-                                            FollowWatch follow) {
+                                            FollowWatch watch) {
     Result<confstore::Store> store = confstore::Store::open(store_dir);
     if (!store.ok()) {
         return store.status();
     }
-    if (follow == FollowWatch::NO_WATCH) {
+    if (watch == FollowWatch::NO_WATCH) {
         return ActiveFollower(std::move(store).value(), ActiveWatch());
     }
-    Result<ActiveWatch> watch = ActiveWatch::open(store_dir);
-    if (!watch.ok()) {
-        watch_detail = std::string(watch.status().message());
+    Result<ActiveWatch> opened = ActiveWatch::open(store_dir);
+    if (!opened.ok()) {
+        watch_detail = std::string(opened.status().message());
         return ActiveFollower(std::move(store).value(), ActiveWatch());
     }
-    return ActiveFollower(std::move(store).value(), std::move(watch).value());
+    return ActiveFollower(std::move(store).value(), std::move(opened).value());
 }
 
 Result<std::optional<confstore::Version>> ActiveFollower::poll(

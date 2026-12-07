@@ -248,6 +248,16 @@ foreach(user IN ITEMS scada-tagd scada-control scada-cmd scada-alarm
   endif()
 endforeach()
 
+# scada-tagd's unit passes the version store, never a tag-set path
+# (configuration schemas 13.5, D-227).
+if(EXISTS "${STAGE}/${UNITDIR}/scada-tagd.service")
+  file(STRINGS "${STAGE}/${UNITDIR}/scada-tagd.service" tagd_exec
+    REGEX "^ExecStart=")
+  if(NOT tagd_exec STREQUAL "ExecStart=/${BINDIR}/scada-tagd --store /var/lib/scada/conf")
+    message(SEND_ERROR "scada-tagd's unit does not pass the version store: ${tagd_exec}")
+  endif()
+endif()
+
 # scada-tagd may write the retain directory (contract, section 12).
 expect_file("${UNITDIR}/scada-tagd.service.d/retain.conf")
 if(EXISTS "${STAGE}/${UNITDIR}/scada-tagd.service.d/retain.conf")

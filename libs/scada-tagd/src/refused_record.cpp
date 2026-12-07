@@ -5,15 +5,17 @@
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 
+#include <errno.h>  // NOLINT(modernize-deprecated-headers): EDQUOT is POSIX, declared here and not by <cerrno>
 #include <fcntl.h>
+#include <stdio.h>  // NOLINT(modernize-deprecated-headers): renameat is declared here, not in <cstdio>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
-#include <cstdint>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -88,20 +90,20 @@ std::size_t sequence_length(unsigned char lead) noexcept {
 }
 
 // `text` as valid UTF-8 without control characters, each byte that starts
-// no valid sequence, and each control character, replaced by `?`, cut to at most `bound` bytes between two
-// characters.
+// no valid sequence, and each control character, replaced by `?`, cut to at
+// most `bound` bytes between two characters.
 std::string fitted(std::string_view text, std::size_t bound) {
     std::string out;
-    std::size_t at = 0;
-    while (at < text.size()) {
+    std::size_t pos = 0;
+    while (pos < text.size()) {
         const std::size_t length =
-            sequence_length(static_cast<unsigned char>(text[at]));
-        std::string_view character = text.substr(at, length);
+            sequence_length(static_cast<unsigned char>(text[pos]));
+        std::string_view character = text.substr(pos, length);
         std::size_t used = length;
         if (length == 0 || character.size() != length ||
             !json::valid_text(character) ||
-            (length == 1 && (static_cast<unsigned char>(text[at]) < SPACE ||
-                             text[at] == DELETE))) {
+            (length == 1 && (static_cast<unsigned char>(text[pos]) < SPACE ||
+                             text[pos] == DELETE))) {
             character = "?";
             used = 1;
         }
@@ -109,7 +111,7 @@ std::string fitted(std::string_view text, std::size_t bound) {
             break;
         }
         out.append(character);
-        at += used;
+        pos += used;
     }
     return out;
 }
@@ -203,8 +205,8 @@ Status write_refusal(int dir_fd, const Refusal& refusal, std::string& detail) {
         return status;
     };
     if (::fchmod(file.get(), RECORD_MODE) != 0) {
-        return undo(io_failure(errno, "cannot set the mode of " + temporary,
-                               detail));
+        return undo(
+            io_failure(errno, "cannot set the mode of " + temporary, detail));
     }
     if (!write_all(file.get(), text.value(), error)) {
         return undo(io_failure(error, "cannot write " + temporary, detail));
@@ -217,12 +219,11 @@ Status write_refusal(int dir_fd, const Refusal& refusal, std::string& detail) {
 }
 
 Status remove_refusal(int dir_fd, std::string& detail) {
-    for (const std::string_view name :
-         {REFUSED_NAME, REFUSED_TEMPORARY_NAME}) {
+    for (const std::string_view name : {REFUSED_NAME, REFUSED_TEMPORARY_NAME}) {
         int error = 0;
         if (!remove_entry(dir_fd, name, error)) {
-            detail = "cannot remove " + std::string(name) + ": " +
-                     error_text(error);
+            detail =
+                "cannot remove " + std::string(name) + ": " + error_text(error);
             return {StatusCode::IO_ERROR,
                     "the refusal record cannot be removed"};
         }
@@ -238,10 +239,10 @@ Result<std::string> read_boot_id(const std::string& path, std::string& detail) {
         return Status(StatusCode::IO_ERROR, "this boot's id cannot be read");
     }
     std::array<char, MAX_BOOT_ID_BYTES + 2> buffer{};
-    ssize_t got = 0;
-    do {
+    ssize_t got = ::read(file.get(), buffer.data(), buffer.size());
+    while (got < 0 && errno == EINTR) {
         got = ::read(file.get(), buffer.data(), buffer.size());
-    } while (got < 0 && errno == EINTR);
+    }
     if (got < 0) {
         detail = "cannot read " + path + ": " + error_text(errno);
         return Status(StatusCode::IO_ERROR, "this boot's id cannot be read");

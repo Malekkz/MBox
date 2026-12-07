@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -70,8 +71,11 @@ protected:
         std::optional<test::TempDirectory> temp =
             test::TempDirectory::create("scada-tagd-follow-");
         ASSERT_TRUE(temp.has_value());
-        root_ = temp.value().path();
-        temp_.emplace(std::move(temp).value());
+        if (!temp) {
+            return;
+        }
+        root_ = temp->path();
+        temp_.emplace(std::move(*temp));
         fs::create_directory(root_ / "versions");
     }
 
@@ -120,10 +124,14 @@ protected:
         std::string detail;
         Result<std::optional<Version>> seen = follow.poll(now_ns, detail);
         EXPECT_TRUE(seen.ok()) << detail;
-        if (!seen.ok() || !seen.value().has_value()) {
+        if (!seen.ok()) {
             return std::nullopt;
         }
-        return seen.value()->number;
+        const std::optional<Version>& found = seen.value();
+        if (!found.has_value()) {
+            return std::nullopt;
+        }
+        return found->number;
     }
 
 private:
@@ -140,11 +148,11 @@ TEST(ConfigIdTag, IsNothingForATextThatIsNoDigest) {
     EXPECT_EQ(config_id_tag(""), std::nullopt);
     EXPECT_EQ(config_id_tag(SOME_ID.substr(1)), std::nullopt);
     std::string upper(SOME_ID);
-    upper[10] = 'A';
+    upper.at(SOME_ID.find('a')) = 'A';
     EXPECT_EQ(config_id_tag(upper), std::nullopt);
     // A bad digit past the first sixteen still makes it no digest.
     std::string late(SOME_ID);
-    late[63] = 'g';
+    late.back() = 'g';
     EXPECT_EQ(config_id_tag(late), std::nullopt);
 }
 
@@ -220,14 +228,19 @@ TEST_F(Follow, AVersionIsReadThroughTheDirectoryOpenedOnce) {
     ActiveFollower follow = follower();
     std::string detail;
     Result<std::optional<Version>> seen = follow.poll(START_NS, detail);
-    ASSERT_TRUE(seen.ok() && seen.value().has_value()) << detail;
+    ASSERT_TRUE(seen.ok()) << detail;
+    const std::optional<Version>& found = seen.value();
+    ASSERT_TRUE(found.has_value());
+    if (!found) {
+        return;
+    }
     // A switch between reading meta.json and tag-set.json cannot mix them.
     set_active(2);
-    const Result<std::string> tag_set = confstore::read_file_at(
-        seen.value()->dir.get(), "tag-set.json", READ_BOUND);
+    const Result<std::string> tag_set =
+        confstore::read_file_at(found->dir.get(), "tag-set.json", READ_BOUND);
     ASSERT_TRUE(tag_set.ok());
     EXPECT_EQ(tag_set.value(), "tag set 1");
-    EXPECT_EQ(seen.value()->meta.version, 1U);
+    EXPECT_EQ(found->meta.version, 1U);
 }
 
 TEST_F(Follow, ADamagedLinkIsAnErrorAndTheNextLookTriesAgain) {

@@ -1,7 +1,10 @@
 scada_add_executable(scada-tagd SOURCES src/main.cpp DEPENDS scada::tagd)
+# The unit names the version store (configuration schemas 13.5, D-227):
+# scada-tagd follows its `active` version; --tag-set is for hand use and tests.
 scada_install_service(scada-tagd
   DESCRIPTION "MBox tag database daemon"
-  WATCHDOG_SEC 10)
+  WATCHDOG_SEC 10
+  ARGUMENTS --store /var/lib/scada/conf)
 
 # The platform creates the base directory of the tag database at boot (tag
 # database contract, section 3.1); scada-tagd does not.

@@ -36,6 +36,7 @@
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): POSIX signal functions are declared here, not in <csignal>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -1579,7 +1580,11 @@ public:
 
     [[nodiscard]] std::uint32_t uid() const { return uid_; }
     [[nodiscard]] fs::path refused() const { return run_ / "refused.json"; }
-    [[nodiscard]] test::tagd::RunningTagd& running() { return *tagd_; }
+    // Only after `start()` succeeded.
+    [[nodiscard]] test::tagd::RunningTagd& running() {
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access): see above
+        return *tagd_;
+    }
 
     // scada-tagd's report, as the observer reads it.
     [[nodiscard]] confcommit::ProcessReading report() const {
@@ -1669,6 +1674,9 @@ protected:
         BootProcess::TearDown();
     }
 
+    [[nodiscard]] RealTagd& tagd() { return tagd_; }
+
+private:
     RealTagd tagd_;
 };
 
@@ -1678,7 +1686,7 @@ TEST_F(BootWithTagd, ATagSetRefusedAtBootIsSwitchedBackFromTheRealRecord) {
     ASSERT_EQ(stage_and_commit(tree, true, "ana: one"), EXIT_OK) << said();
     // Version 2 names another user for scada-tagd, so scada-tagd refuses
     // its tag set; no report, so it ends incomplete.
-    tagd_.set_tagd_uid(context(), tagd_.uid() + 1);
+    tagd().set_tagd_uid(context(), tagd().uid() + 1);
     std::string renamed(conf::SYSTEM);
     const std::string_view old_name = "Test unit";
     renamed.replace(renamed.find(old_name), old_name.size(), "Other unit");
@@ -1691,23 +1699,23 @@ TEST_F(BootWithTagd, ATagSetRefusedAtBootIsSwitchedBackFromTheRealRecord) {
     // The boot, with the unit's own users again: no generation;
     // scada-tagd refuses version 2, records it and reports readiness, after
     // which --observe runs.
-    tagd_.set_tagd_uid(context(), tagd_.uid());
-    tagd_.observe_with(context());
-    ASSERT_TRUE(tagd_.start());
-    ASSERT_TRUE(test::tagd::receives(tagd_.running().listener, "READY=1"));
-    ASSERT_TRUE(fs::exists(tagd_.refused()));
-    const std::size_t from = tagd_.running().child.err().size();
+    tagd().set_tagd_uid(context(), tagd().uid());
+    tagd().observe_with(context());
+    ASSERT_TRUE(tagd().start());
+    ASSERT_TRUE(test::tagd::receives(tagd().running().listener, "READY=1"));
+    ASSERT_TRUE(fs::exists(tagd().refused()));
+    const std::size_t from = tagd().running().child.err().size();
     ASSERT_EQ(observe(), BOOT_OK);
     EXPECT_EQ(active().number, 1U);
 
     // scada-tagd follows the switch back: it removes the record and builds
     // version 1, and reports it.
     ASSERT_TRUE(
-        test::tagd::logs(tagd_.running(), "configuration reported", from));
-    EXPECT_FALSE(fs::exists(tagd_.refused()));
-    EXPECT_EQ(tagd_.report().config_id,
+        test::tagd::logs(tagd().running(), "configuration reported", from));
+    EXPECT_FALSE(fs::exists(tagd().refused()));
+    EXPECT_EQ(tagd().report().config_id,
               confcommit::config_id_tag(active().meta.config_id));
-    EXPECT_EQ(tagd_.report().config_state, confcommit::STATE_APPLIED);
+    EXPECT_EQ(tagd().report().config_state, confcommit::STATE_APPLIED);
 }
 
 }  // namespace

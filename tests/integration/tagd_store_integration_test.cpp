@@ -24,6 +24,7 @@
 
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): POSIX signal numbers are declared here, not in <csignal>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -74,8 +75,11 @@ protected:
         std::optional<TempDirectory> temp =
             TempDirectory::create("scada-tagd-store-it-");
         ASSERT_TRUE(temp.has_value());
-        root_ = temp.value().path();
-        temp_.emplace(std::move(temp).value());
+        if (!temp) {
+            return;
+        }
+        root_ = temp->path();
+        temp_.emplace(std::move(*temp));
         fs::create_directories(store() / "versions");
         fs::create_directory(run_dir());
         fs::create_directory(base());
@@ -131,9 +135,10 @@ protected:
 
     // `versions/<n>` with `tag_set` and a meta.json that carries
     // `config_hash` (by default the tag set's own) and `config_id`.
-    void add_version(VersionNumber number, const std::string& tag_set,
-                     std::string_view config_id,
-                     std::optional<std::string> config_hash = std::nullopt) {
+    void add_version(
+        VersionNumber number, const std::string& tag_set,
+        std::string_view config_id,
+        const std::optional<std::string>& config_hash = std::nullopt) {
         const fs::path dir =
             store() / "versions" / confstore::version_name(number);
         fs::create_directory(dir);
@@ -280,8 +285,10 @@ TEST_F(TagdStore, ARefusedTagSetIsRecordedAndTheServicesStillWait) {
     const confcommit::RefusalReading reading = confcommit::read_tagd_refusal(
         {.path = refused().string(), .tagd_uid = ::geteuid()}, other_hash);
     ASSERT_TRUE(reading.record.has_value()) << reading.ignored;
+    // NOLINTBEGIN(bugprone-unchecked-optional-access): asserted above
     EXPECT_NE(reading.record->reason.find("config_hash"), std::string::npos)
         << reading.record->reason;
+    // NOLINTEND(bugprone-unchecked-optional-access)
 
     // READY does not make scada-tagd a generation: a service's attach finds
     // none and waits for one (D-227), as a driver's start does.

@@ -6,35 +6,44 @@
 #include "refused_record.h"
 
 #include "scada/common/fd.h"
+#include "scada/common/result.h"
+#include "scada/common/status.h"
 #include "scada/confcommit/refused.h"
 
 #include <gtest/gtest.h>
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <utility>
 
 namespace scada::tagd {
 namespace {
 
 namespace fs = std::filesystem;
 
-const std::string HASH(64, 'a');
-const std::string OTHER_HASH(64, 'b');
+constexpr std::string_view HASH =
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+constexpr std::string_view OTHER_HASH =
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 constexpr std::string_view BOOT = "6f9619ff-8b86-d011-b42d-00c04fc964ff";
 constexpr std::int64_t TIME_MS = 1'764'633'600'000;
 
 class RefusedRecord : public ::testing::Test {
 protected:
     void SetUp() override {
-        dir_ = fs::path(::testing::TempDir()) /
-               ("refused-" + std::to_string(::getpid()) + "-" +
-                ::testing::UnitTest::GetInstance()->current_test_info()->name());
+        dir_ =
+            fs::path(::testing::TempDir()) /
+            ("refused-" + std::to_string(::getpid()) + "-" +
+             ::testing::UnitTest::GetInstance()->current_test_info()->name());
         fs::remove_all(dir_);
         fs::create_directories(dir_);
         std::ofstream(dir_ / "boot_id") << BOOT << "\n";
@@ -44,8 +53,8 @@ protected:
     }
     void TearDown() override { fs::remove_all(dir_); }
 
-    [[nodiscard]] Refusal refusal(std::string reason = "too small") const {
-        return {.config_hash = HASH,
+    [[nodiscard]] static Refusal refusal(std::string reason = "too small") {
+        return {.config_hash = std::string(HASH),
                 .boot_id = std::string(BOOT),
                 .time_ms = TIME_MS,
                 .reason = std::move(reason)};
@@ -53,7 +62,7 @@ protected:
 
     // What `scada-conf`'s reader makes of the record.
     [[nodiscard]] confcommit::RefusalReading read(
-        const std::string& hash = HASH) const {
+        std::string_view hash = HASH) const {
         return confcommit::read_tagd_refusal(
             {.path = (dir_ / "refused.json").string(),
              .tagd_uid = ::geteuid(),
@@ -78,10 +87,12 @@ TEST_F(RefusedRecord, TheReaderTakesWhatIsWritten) {
     ASSERT_TRUE(written.ok()) << detail;
     const confcommit::RefusalReading reading = read();
     ASSERT_TRUE(reading.record.has_value()) << reading.ignored;
+    // NOLINTBEGIN(bugprone-unchecked-optional-access): asserted above
     EXPECT_EQ(reading.record->config_hash, HASH);
     EXPECT_EQ(reading.record->boot_id, BOOT);
     EXPECT_EQ(reading.record->time_ms, std::to_string(TIME_MS));
     EXPECT_EQ(reading.record->reason, "too small");
+    // NOLINTEND(bugprone-unchecked-optional-access)
     struct stat info {};
     ASSERT_EQ(::stat((path() / "refused.json").c_str(), &info), 0);
     EXPECT_EQ(info.st_mode & 07777, 0640U);
@@ -95,12 +106,16 @@ TEST_F(RefusedRecord, TheReaderTakesWhatIsWritten) {
 // character. The longest record still fits 4 KiB.
 TEST_F(RefusedRecord, TheReasonFitsItsBounds) {
     std::string detail;
-    ASSERT_TRUE(
-        write_refusal(dir(), refusal("a\x01" "b\xff" "c\xc3\xa9"), detail)
-            .ok())
+    ASSERT_TRUE(write_refusal(dir(),
+                              refusal("a\x01"
+                                      "b\xff"
+                                      "c\xc3\xa9"),
+                              detail)
+                    .ok())
         << detail;
     confcommit::RefusalReading reading = read();
     ASSERT_TRUE(reading.record.has_value()) << reading.ignored;
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): asserted above
     EXPECT_EQ(reading.record->reason, "a?b?c\xc3\xa9");
 
     // 1,023 bytes and a two-byte character: the character does not fit.
@@ -109,6 +124,7 @@ TEST_F(RefusedRecord, TheReasonFitsItsBounds) {
     ASSERT_TRUE(write_refusal(dir(), refusal(long_reason), detail).ok());
     reading = read();
     ASSERT_TRUE(reading.record.has_value()) << reading.ignored;
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): asserted above
     EXPECT_EQ(reading.record->reason,
               std::string(MAX_REFUSED_REASON_BYTES - 1, 'x'));
 
@@ -117,10 +133,11 @@ TEST_F(RefusedRecord, TheReasonFitsItsBounds) {
         refusal_text(refusal(std::string(4 * MAX_REFUSED_REASON_BYTES, '"')));
     ASSERT_TRUE(quoted.ok());
     EXPECT_LE(quoted.value().size(), MAX_REFUSED_BYTES);
-    ASSERT_TRUE(write_refusal(dir(), refusal(std::string(5000, '\\')), detail)
-                    .ok());
+    ASSERT_TRUE(
+        write_refusal(dir(), refusal(std::string(5000, '\\')), detail).ok());
     reading = read();
     ASSERT_TRUE(reading.record.has_value()) << reading.ignored;
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): asserted above
     EXPECT_EQ(reading.record->reason,
               std::string(MAX_REFUSED_REASON_BYTES, '\\'));
 }
@@ -130,7 +147,8 @@ TEST_F(RefusedRecord, TheReasonFitsItsBounds) {
 TEST_F(RefusedRecord, InvalidFieldsWriteNothing) {
     std::string detail;
     Refusal bad = refusal();
-    bad.config_hash = std::string(64, 'A');
+    bad.config_hash = std::string(HASH);
+    bad.config_hash.front() = 'A';
     EXPECT_EQ(write_refusal(dir(), bad, detail).code(),
               StatusCode::INVALID_ARGUMENT);
     bad = refusal();
@@ -157,7 +175,7 @@ TEST_F(RefusedRecord, ALinkIsNeverFollowed) {
     ASSERT_TRUE(write_refusal(dir(), refusal(), detail).ok()) << detail;
     EXPECT_FALSE(fs::is_symlink(path() / "refused.json"));
     EXPECT_FALSE(fs::exists(path() / "refused.json.tmp"));
-    std::ifstream file(target);
+    const std::ifstream file(target);
     std::stringstream text;
     text << file.rdbuf();
     EXPECT_EQ(text.str(), "kept");

@@ -136,7 +136,8 @@ bool ActiveWatch::read_events(Taken& taken) noexcept {
         const ssize_t got =
             ::read(inotify_.get(), buffer.data(), buffer.size());
         if (got <= 0) {
-            return rearm;  // EAGAIN: drained; another error: the 5 s look serves
+            return rearm;  // EAGAIN: drained; another error: the 5 s look
+                           // serves
         }
         const std::span<const char> bytes(buffer.data(),
                                           static_cast<std::size_t>(got));

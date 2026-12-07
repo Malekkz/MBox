@@ -13,6 +13,7 @@
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/confstore/layout.h"
+#include "scada/confstore/records.h"
 #include "scada/confstore/store.h"
 #include "scada/service/notify.h"
 #include "scada/tag/generation_host.h"
@@ -473,15 +474,15 @@ struct Following {
 void report_config(GenerationHost& host, const confstore::Meta& meta,
                    Logger& logger) {
     const std::string version = std::to_string(meta.version);
-    const std::optional<std::uint64_t> id = config_id_tag(meta.config_id);
-    if (!id.has_value()) {
+    const std::optional<std::uint64_t> tag = config_id_tag(meta.config_id);
+    if (!tag.has_value()) {
         logger.log(LogLevel::ERROR,
                    "the version's config_id is not a digest; nothing is "
                    "reported",
                    {{"VERSION", version}});
         return;
     }
-    const Status written = host.set_config(*id, 1);
+    const Status written = host.set_config(*tag, 1);
     if (!written.ok()) {
         logger.log(LogLevel::ERROR, "cannot report the configuration",
                    {{"VERSION", version},
@@ -515,11 +516,12 @@ void follow_active(GenerationHost& host, Following& following, Logger& logger,
         note_problem(logger, following.last_problem, std::move(detail));
         return;
     }
-    if (!seen.value().has_value()) {
+    const std::optional<confstore::Version>& found = seen.value();
+    if (!found.has_value()) {
         return;
     }
     following.last_problem.clear();
-    const confstore::Version& version = *seen.value();
+    const confstore::Version& version = *found;
     const ActiveDecision decision =
         decide_change(version.meta, following.generation_hash);
     switch (decision.change) {
@@ -791,9 +793,10 @@ int start_failed(Logger& logger, std::ostream& err, const Options& options,
 
 // The start from a tag-set file (--tag-set): no store, no reports, no
 // refusal record.
-int start_from_file(const Options& options, std::ostream& err,
-                    const RunHooks& hooks, Startup& startup) {
-    std::optional<TagSet> tag_set = load_tag_set(*options.tag_set_path, err);
+int start_from_file(const Options& options, const std::string& tag_set_path,
+                    std::ostream& err, const RunHooks& hooks,
+                    Startup& startup) {
+    std::optional<TagSet> tag_set = load_tag_set(tag_set_path, err);
     if (!tag_set.has_value()) {
         return EXIT_ERROR;
     }
@@ -1031,9 +1034,10 @@ int start_from_store(const Options& options, std::ostream& err,
                    "every 5 s",
                    {{"DETAIL", watch_detail}});
     }
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): open has no other form
     const Fd run_dir(
         ::open(options.run_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    // NOLINTEND(cppcoreguidelines-pro-type-vararg)
     if (!run_dir.valid()) {
         fail(&logger, err, "cannot open the run directory",
              Status(StatusCode::IO_ERROR, "the run directory is not usable"),
@@ -1062,6 +1066,7 @@ int start_from_store(const Options& options, std::ostream& err,
             case Waited::ERROR:
                 return EXIT_ERROR;
         }
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access): set with VERSION
         BuildResult result = build_from(*version, host_settings, run_dir.get(),
                                         logger, err, options);
         if (result.built == Built::STOPPED) {
@@ -1104,8 +1109,9 @@ int start(const Options& options, std::ostream& err, const RunHooks& hooks) {
     if (!startup.has_value()) {
         return EXIT_ERROR;
     }
-    if (options.tag_set_path.has_value()) {
-        return start_from_file(options, err, hooks, *startup);
+    if (const std::optional<std::string>& path = options.tag_set_path;
+        path.has_value()) {
+        return start_from_file(options, *path, err, hooks, *startup);
     }
     return start_from_store(options, err, hooks, *startup);
 }
