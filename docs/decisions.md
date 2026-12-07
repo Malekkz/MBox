@@ -6329,7 +6329,7 @@ Consequences: unit tests `SimFrame.*`, `SimCommand.*`, `SimDevice.*`, `SimOption
 
 Date: 2026-12-07
 Phase / issue: 2, #105 (the lead's rulings Q1/Q2, (A) and R1 on #105)
-Status: approved by the lead. The record is added to DI 11.3 in DI 0.13 (#105's text, waiting on the owner).
+Status: approved by the lead; the record is in DI 11.3 from DI 0.13, approved by the product owner on 2026-12-07 (#105; the committee's recommendation on the added lines).
 
 Context: CS 4.6 lets a Modbus channel be `rtu` or `rtu_over_tcp`, which this build cannot run until #106. The lead ruled that such a channel does not start while the others run: its points are written as for a disabled channel, and a clear record is logged at each start. DI has no state for "configured but not runnable in this build". In store mode, the way the unit runs, the Driver loads and compiles each generation itself, so the executable never sees a compiled channel before the start.
 
@@ -6337,7 +6337,8 @@ Decision (`libscada-driver`: `compiled.h`, `compile.cpp`, `driver.cpp`):
 - `CompiledChannel::not_run`: why this build's protocol cannot run the channel; empty means it runs. A protocol sets it in `configure`, the only call that sees every channel at each load, reload and check.
 - The compile treats a channel with a reason as disabled, right after `configure`: `state` 0, its points BAD with NOT_INIT, nothing sent, no transport asked for. Here `state` 0 means "not runnable in this build", not "disabled in configuration"; the record says which.
 - The Driver logs one record per such channel at each start, MESSAGE_ID `driver-channel-not-run` at WARNING, with `CHANNEL` and `REASON`. It is the operator's signal. A load that changes a channel's reason changes its `enabled`, which goes through the detach and reattach (D-222), so it starts again and the record is written again; a load that keeps it writes none.
-- Not a new channel state, and not a transport that always fails: the latter would show a healthy configuration as a broken link (the lead's ruling).
+- Commands to its outputs are refused as for a disabled channel: its worker publishes every device DISABLED (`worker.cpp`), and check 8 answers REJECTED CONFIG_MISMATCH (DI 11.3 as approved in 0.13).
+- Not a new channel state, and not a transport that always fails: the latter would show a healthy configuration as a broken link (the lead's ruling). The committee's SCADA member preferred a distinct state value, so that `state` alone tells a channel not run from one disabled in configuration; two of three approved `state` 0 with the record, as a stopgap that #106 ends, which the record and the commit's view cover (the owner adopted the committee's recommendation on 2026-12-07).
 
 Consequences: unit tests `Compile.AChannelTheProtocolCannotRunIsDisabledWithItsReason` and `Compile.AChannelTheProtocolRunsKeepsItsEnabled`; process test `DriverProcess.AChannelNotRunIsDisabledAndLoggedWithItsReason` (scada-drv-test `--not-run REASON`: the other channel runs, the channel not run is BAD with NOT_INIT and never connects, and the record is written). The Modbus protocol's use of it (rtu and rtu_over_tcp channels until #106) and the refusal of Modbus commands until slice f come with slice e-1, which extends this entry.
 
