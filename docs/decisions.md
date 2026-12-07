@@ -6408,6 +6408,37 @@ Consequences:
 - No test shows the header pre-fault: `read_header` reads the header when it is opened, so its pages are resident either way; the pre-fault makes that explicit and independent of what validation reads.
 - No layout change. A service built before this change can still judge a delayed reader's peer down, as before; that is the defect, not an incompatibility.
 
+## D-248: A region of another process that cannot be mapped is counted, and `scada_tag_map_status` shows why (#117)
+Date: 2026-12-07
+Phase / issue: 2, #117
+Status: proposed. The lead's ruling on #117 (2026-12-07): option A, a new read-only call as TD 2.2 (minor). The committee approved the text with changes (rev 2). Contract 2.2 approved by the product owner on 2026-12-07 (recorded on #117).
+
+Context: `PeerRegions` drops a region of another process when its open, map or pre-fault fails, whatever the reason, and TD 3.3 said "the library reports no cause". An observer under `mlockall` with a locked-memory limit too small for a peer's region read that peer's tags as BAD with OWNER_DOWN, while `scada_proc_status` showed the process up; no return code, counter or log record gave the cause (the issue's experiment). `scada_status` is full at 32 bytes, the free bytes of `scada_owner_info_t` are reserved (their use is itself a minor version), and the library has no logger.
+
+Decision:
+- A new call, `scada_tag_map_status`, fills the 32-byte `scada_map_status`:
+  - `refused`: the count of refusals;
+  - `last_errno`, `last_kind` (`SCADA_REGION_*`), `last_index` and `last_mono_ns`: the latest refusal;
+  - `refused_now`: the regions whose latest look was a refusal.
+- A refusal is one of these errors for a region whose name the look found (the committee's reading of the TD 2.2 text, rev 2): `open` with EMFILE, ENFILE, EACCES or ENOMEM; `mmap` with ENOMEM, EAGAIN or EACCES; the pre-fault with ENOMEM or EFAULT. EINTR from the pre-fault is tried again (at most 16 times) and not counted. ENOENT, the checks of 3.1 (ELOOP among them), any other error (EINVAL from `madvise`) and the queue mapping limit are not refusals.
+- `refused` counts once per refused region per look; a missing region is looked at at most once a second by the periodic look and at each resolve of one of its tags. `refused_now` counts regions by kind and index whose latest look was a refusal: every look first clears the slot's state, so a region leaves the count when it is mapped, missing, or fails a 3.1 check.
+- `open_region` reports such an errno through a new optional parameter. The errno of a failed pre-fault is read just after `MappedRegion::prefault`, which leaves it set as `madvise` did; `MappedRegion::map` documents the same for `mmap`.
+- Every look and the call hold the `PeerRegions` mutex, so plain fields suffice and the four `last_*` fields are one refusal's. The call can wait behind a look that is pre-faulting a large region, so it is not real-time, and a high-priority thread must not call it in its cycle.
+- The structure is `scada_map_status` (no `_t`, as `scada_status`), 32 bytes, with fixed-width fields; its size and every offset are asserted (`c_api.cpp`), as is that every owner index, process index and queue id fits `last_index` (below 4,096, section 14). The reserved fields are written as 0.
+- Safety (3.3): a refusal's OWNER_DOWN looks like a real one in the tag; a service acting on OWNER_DOWN or on a process down (DI 8.2 check 5, 8.13.2 rules 1 and 2) uses the call to tell them apart (#308).
+- The library itself does not log; a service logs when `refused` grows.
+- The service unit template (LimitMEMLOCK, LimitRTPRIO, ordering after `scada-tagd`) is not part of this change: it is #311 (restart behaviour, a person's review).
+
+Consequences:
+- Tests: `MapStatus.*` in `scada-tag-unit-test`.
+  - An observer child maps the owner's `proc` region, then lowers its own limit: of descriptors to the lowest free descriptor (`EMFILE`), or of locked memory to what it has locked now (VmLck) plus 1 byte under `mlockall(MCL_FUTURE)` (`EAGAIN`). Only the child changes limits, never above the original soft limit, and it gives them back afterwards. As root the child first drops CAP_IPC_LOCK from its effective set, which otherwise overrides the limit. The sanitizers' runtimes make `mlockall` and `munlockall` do nothing, so the child makes the system calls itself; the case runs in the asan-ubsan and tsan builds too.
+  - The owner reads as up while its tags read BAD with OWNER_DOWN, and the call shows the count, the errno and the owner's region.
+  - With the limit raised again, a resolve maps the region: `refused_now` falls to 0 and the count stays.
+  - A new context reports nothing; NULL arguments are invalid.
+  - The committee's review of PR 313: `RefusedRegion.EveryKindHasItsValueAndIndex` pins the value and index of every region kind (the queue kinds named one by one; the header gives SCADA_REGION_NONE, as would a value that is no kind), and `PrefaultRefusal.*` covers, through a fake pre-fault, the EINTR retry (at most `PREFAULT_ATTEMPTS`, not counted) and that only ENOMEM and EFAULT count.
+  - Left for its own small PR after #117: the unbounded EINTR retry of `posix_fallocate` in `region_file.cpp` (noted on #117).
+- No layout change; the layout version stays 2.
+
 ## D-250: A protocol's configure and plan out of memory end the compile with RESOURCE_EXHAUSTED (#299)
 
 Date: 2026-12-07

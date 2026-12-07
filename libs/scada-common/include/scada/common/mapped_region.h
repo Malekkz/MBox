@@ -24,9 +24,10 @@ public:
     // borrowed and may be closed afterwards; the mapping stays.
     //
     // Fails with INVALID_ARGUMENT if `descriptor` is negative or `size` is 0,
-    // and with IO_ERROR if the operating system refuses the mapping. The
-    // caller makes sure the file is at least `size` bytes long: touching a
-    // page beyond the end of the file ends the process with a signal.
+    // and with IO_ERROR, errno set, if the operating system refuses the
+    // mapping. The caller makes sure the file is at least `size` bytes
+    // long: touching a page beyond the end of the file ends the process
+    // with a signal.
     [[nodiscard]] static Result<MappedRegion> map(int descriptor,
                                                   std::size_t size,
                                                   MapAccess access) noexcept;
