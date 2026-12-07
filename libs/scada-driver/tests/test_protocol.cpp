@@ -1,5 +1,6 @@
 #include "test_protocol.h"
 
+#include "scada/common/large_allocator.h"
 #include "scada/common/status.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/exchange.h"
@@ -143,7 +144,7 @@ Status TestProtocol::plan(const CompiledDevice& device,
     const auto& unit = protocol_data<TestDevice>(*device.protocol);
     // Clusters: a point and every companion it names share one, the lowest
     // index of the group (union of the companion relation).
-    std::vector<std::uint32_t> cluster(device.points.size());
+    LargeVector<std::uint32_t> cluster(device.points.size());
     std::iota(cluster.begin(), cluster.end(), 0U);
     auto root = [&](std::uint32_t index) {
         while (cluster[index] != index) {
@@ -164,7 +165,9 @@ Status TestProtocol::plan(const CompiledDevice& device,
     }
     // The framework sizes `out.by_group` for the channel's poll groups.
     const auto groups = static_cast<std::uint32_t>(out.by_group.size());
-    std::vector<PlanPoint> points;
+    // A large container, reserved whole (D-240).
+    LargeVector<PlanPoint> points;
+    points.reserve(device.points.size());
     for (std::uint32_t index = 0; index < device.points.size(); ++index) {
         const CompiledPoint& point = device.points[index];
         // A point of an identity check or restart rule is read even in no

@@ -173,6 +173,12 @@ void hold_on_fifo(const std::string& path) noexcept;
     const CompiledChannel& channel, const Endpoint& endpoint,
     const Clock& clock);
 
+// scada-drv-test's whole run, as its `main` (drv_test_main.cpp): parses
+// `argv`, wires the driver and runs it; the exit status. `before_run`, if
+// not null, is called once, right before the driver runs: scada-drv-test-
+// counted starts counting its large allocations there (D-240).
+int drv_test_run(int argc, char** argv, void (*before_run)());
+
 }  // namespace scada::driver::test
 
 #endif  // SCADA_DRIVER_TESTS_DRV_TEST_SUPPORT_H

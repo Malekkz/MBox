@@ -1,6 +1,7 @@
 #include "scada/conf/expanded_config.h"
 
 #include "scada/common/json_strings.h"
+#include "scada/common/large_allocator.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/diagnostic.h"
@@ -285,7 +286,7 @@ constexpr Status OTHER_VERSION(StatusCode::UNSUPPORTED,
     const auto has = [&](std::string_view name) {
         return map_has(document, own, name) || map_has(document, process, name);
     };
-    std::vector<NodeId> stack{device};
+    LargeVector<NodeId> stack{device};  // can grow large (D-240)
     while (!stack.empty()) {
         const NodeId node = stack.back();
         stack.pop_back();
@@ -1664,8 +1665,8 @@ private:
     std::vector<std::string> file_names_;
     std::size_t file_count_ = 0;
     std::array<std::uint64_t, 4> counts_{};
-    std::vector<std::uint8_t> types_;
-    std::vector<std::uint32_t> instance_of_;
+    LargeVector<std::uint8_t> types_;  // large containers (D-240)
+    LargeVector<std::uint32_t> instance_of_;
     Status status_;
     std::string reason_;
     std::size_t offset_ = 0;
@@ -1742,7 +1743,10 @@ Result<ExpandedConfig> read_whole(int descriptor,
         return OVER_LIMIT;
     }
     try {
-        std::string text(static_cast<std::size_t>(info.st_size), '\0');
+        // A large block (D-240): mapped, returned whole when freed. A copy
+        // rather than a mapping of the file, which a truncation under the
+        // reader would turn into SIGBUS.
+        LargeString text(static_cast<std::size_t>(info.st_size), '\0');
         const std::span<char> whole(text);
         std::size_t done = 0;
         while (done < whole.size()) {

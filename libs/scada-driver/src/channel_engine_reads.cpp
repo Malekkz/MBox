@@ -8,6 +8,7 @@
 // publishes half a chain. It counts toward demotion but never touches the
 // run of consecutive time-outs (7.3), and leaves the poll cycles alone.
 
+#include "scada/common/large_allocator.h"
 #include "scada/driver/channel_engine.h"
 
 #include "scada/driver/command_check.h"
@@ -73,7 +74,7 @@ void ChannelEngine::add_read_now(const EngineOrder& order) noexcept {
     }
     // B1, B2: a request that changes nothing and publishes no half chain.
     // Found once at the start (PR 219 S10).
-    const std::vector<std::uint32_t>& requests =
+    const LargeVector<std::uint32_t>& requests =
         devices_[order.device].read_now;
     const std::uint32_t request =
         order.point < requests.size() ? requests[order.point] : NO_REQUEST;

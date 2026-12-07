@@ -6,6 +6,7 @@
 // instance becomes its final list of points, in the merge order of 4.5,
 // with every value keeping the file and line it came from.
 
+#include "scada/common/large_allocator.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/node.h"
 #include "scada/conf/references.h"
@@ -45,7 +46,7 @@ struct ExpandedTree {
     ScalarTypes types;
     // For each node, the index in `instances` of the device it belongs to,
     // or NO_INSTANCE for a node outside a device.
-    std::vector<std::uint32_t> instance_of;
+    LargeVector<std::uint32_t> instance_of;  // a large container (D-240)
     // The place of each device instance: its `name` key.
     std::vector<Location> instances;
     // The scalars computed from a configuration expression (13.3), in the

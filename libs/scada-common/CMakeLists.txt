@@ -9,6 +9,7 @@ scada_add_library(scada-common
     src/log_sinks.cpp
     src/log_text.cpp
     src/logger.cpp
+    src/large_allocator.cpp
     src/mapped_region.cpp
     src/panic.cpp
     src/sha256.cpp
