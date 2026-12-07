@@ -154,7 +154,9 @@ public:
     // `dir_fd` is borrowed and must stay open for the life of the builder.
     // `name` is a region name built from validated names. A temporary file
     // of the same name and process id left by an earlier run is replaced.
-    // RESOURCE_EXHAUSTED if the file system has no room, IO_ERROR otherwise.
+    // RESOURCE_EXHAUSTED if the file system has no room, IO_ERROR otherwise,
+    // also when every one of INTERRUPTED_ATTEMPTS allocations was
+    // interrupted (decision D-249).
     [[nodiscard]] static Result<RegionBuilder> create(
         int dir_fd, std::string_view name, const RegionIdentity& identity,
         std::string& detail);

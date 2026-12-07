@@ -9,6 +9,7 @@ scada_add_test(scada-tag-unit-test KIND unit
     handle_test.cpp
     header_builder_test.cpp
     header_view_test.cpp
+    interrupted_test.cpp
     map_status_test.cpp
     layout_test.cpp
     name_hash_test.cpp
