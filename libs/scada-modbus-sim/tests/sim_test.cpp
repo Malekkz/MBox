@@ -1,0 +1,303 @@
+// Unit tests of the Modbus simulator's parts (driver interface contract 14;
+// D-243): the request parse and answers, the command parser, the device
+// model with its ranges and faults, and the command line.
+
+#include "scada/modbus_sim/command.h"
+#include "scada/modbus_sim/device.h"
+#include "scada/modbus_sim/frame.h"
+#include "scada/modbus_sim/options.h"
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <variant>
+#include <vector>
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers): the frames, addresses and values are the test data, each beside the rule it checks
+namespace scada::modbus_sim {
+namespace {
+
+std::vector<std::byte> bytes(std::initializer_list<unsigned> values) {
+    std::vector<std::byte> out;
+    out.reserve(values.size());
+    for (const unsigned value : values) {
+        out.push_back(static_cast<std::byte>(value));
+    }
+    return out;
+}
+
+Request holding(std::uint16_t address, std::uint16_t quantity) {
+    return Request{.transaction_id = 7,
+                   .unit_id = 1,
+                   .function = 3,
+                   .address = address,
+                   .quantity = quantity};
+}
+
+// --- frame -------------------------------------------------------------------
+
+void expect_prefixes_need_more(std::span<const std::byte> frame) {
+    for (std::size_t have = 0; have < frame.size(); ++have) {
+        EXPECT_EQ(parse_request(frame.first(have)).kind,
+                  Parsed::Kind::NEED_MORE)
+            << have;
+    }
+}
+
+TEST(SimFrame, AReadRequestParsesWhole) {
+    const std::vector<std::byte> frame =
+        bytes({0x12, 0x34, 0, 0, 0, 6, 17, 3, 0x00, 0x6B, 0x00, 0x03});
+    expect_prefixes_need_more(frame);
+    const Parsed parsed = parse_request(frame);
+    ASSERT_EQ(parsed.kind, Parsed::Kind::READ);
+    EXPECT_EQ(parsed.length, frame.size());
+    EXPECT_EQ(parsed.request.transaction_id, 0x1234);
+    EXPECT_EQ(parsed.request.unit_id, 17);
+    EXPECT_EQ(parsed.request.address, 107);
+    EXPECT_EQ(parsed.request.quantity, 3);
+}
+
+TEST(SimFrame, AnotherFunctionIsUnsupportedAndABadHeaderBroken) {
+    const std::vector<std::byte> write =
+        bytes({0, 1, 0, 0, 0, 6, 1, 6, 0, 1, 0, 3});
+    EXPECT_EQ(parse_request(write).kind, Parsed::Kind::UNSUPPORTED);
+    EXPECT_EQ(parse_request(write).length, write.size());
+    EXPECT_EQ(parse_request(bytes({0, 1, 0, 1, 0, 6})).kind,
+              Parsed::Kind::BROKEN);
+    EXPECT_EQ(parse_request(bytes({0, 1, 0, 0, 0, 1})).kind,
+              Parsed::Kind::BROKEN);
+    EXPECT_EQ(parse_request(bytes({0, 1, 0, 0, 0xFF, 0xFF})).kind,
+              Parsed::Kind::BROKEN);
+}
+
+TEST(SimFrame, AnswersOfBitsRegistersAndExceptions) {
+    std::vector<std::byte> out;
+    const std::array<std::uint16_t, 3> registers{0x022B, 0, 0x64};
+    append_read_answer(out, holding(107, 3), registers);
+    EXPECT_EQ(out,
+              bytes({0, 7, 0, 0, 0, 9, 1, 3, 6, 0x02, 0x2B, 0, 0, 0, 0x64}));
+    out.clear();
+    const std::array<std::uint16_t, 10> bits{1, 0, 1, 1, 0, 0, 1, 1, 0, 1};
+    Request coils = holding(0, 10);
+    coils.function = 1;
+    append_read_answer(out, coils, bits);
+    EXPECT_EQ(out, bytes({0, 7, 0, 0, 0, 5, 1, 1, 2, 0xCD, 0x02}));
+    out.clear();
+    append_exception(out, holding(0, 1), ILLEGAL_ADDRESS);
+    EXPECT_EQ(out, bytes({0, 7, 0, 0, 0, 3, 1, 0x83, 0x02}));
+}
+
+// --- commands ----------------------------------------------------------------
+
+TEST(SimCommand, EachCommandParses) {
+    const Command fault = parse_command(
+        "fault gw 3 exception 0x0B function 3 addresses 10 20 times 2");
+    const auto* device = std::get_if<DeviceCommand>(&fault);
+    ASSERT_NE(device, nullptr);
+    EXPECT_EQ(device->listener, "gw");
+    EXPECT_EQ(device->unit, 3);
+    EXPECT_EQ(device->fault.kind, Fault::Kind::EXCEPTION);
+    EXPECT_EQ(device->fault.value, 0x0BU);
+    EXPECT_EQ(device->fault.function, 3);
+    ASSERT_TRUE(device->fault.addresses.has_value());
+    EXPECT_EQ(device->fault.times, 2U);
+    const Command set = parse_command("set gw 3 holding 100 1 2 0xFFFF");
+    ASSERT_NE(std::get_if<DeviceCommand>(&set), nullptr);
+    EXPECT_EQ(std::get<DeviceCommand>(set).values,
+              (std::vector<std::uint16_t>{1, 2, 0xFFFF}));
+    const Command stop = parse_command("listener gw stop_reading 2500");
+    ASSERT_NE(std::get_if<ListenerCommand>(&stop), nullptr);
+    EXPECT_EQ(std::get<ListenerCommand>(stop).kind,
+              ListenerCommand::Kind::STOP_READING);
+    EXPECT_EQ(std::get<ListenerCommand>(stop).number, 2500U);
+}
+
+TEST(SimCommand, WhatIsNotACommandSaysWhy) {
+    for (const std::string_view line :
+         {"", "set gw 256 holding 1 1", "set gw 1 holding 1 65536",
+          "set gw 1 holding 65535 1 2", "fault gw 1 nothing",
+          "fault gw 1 exception 256", "range gw 1 atomic holding 5 4",
+          "listener gw stop_reading", "listener gw dance", "device gw 1 gap",
+          "fault gw 1 silent times 0", "ramp gw 1 holding 1 1 0"}) {
+        const Command command = parse_command(line);
+        EXPECT_NE(std::get_if<CommandError>(&command), nullptr) << line;
+    }
+    const Command long_line = parse_command(std::string(5000, 'x'));
+    EXPECT_NE(std::get_if<CommandError>(&long_line), nullptr);
+}
+
+// --- device ------------------------------------------------------------------
+
+// A fault of `kind` with every member set.
+Fault fault(Fault::Kind kind, std::uint32_t value = 0,
+            std::optional<std::uint32_t> times = std::nullopt) {
+    return Fault{.kind = kind,
+                 .value = value,
+                 .function = 0,
+                 .addresses = std::nullopt,
+                 .times = times};
+}
+
+std::vector<std::byte> answer_of(Device& device, const Request& request,
+                                 std::uint64_t client = 1,
+                                 std::int64_t now_ms = 0) {
+    return device.reply(request, client, now_ms).frame;
+}
+
+TEST(SimDevice, ValuesAndTheGapPolicy) {
+    Device device;
+    const std::array<std::uint16_t, 2> values{10, 11};
+    device.set(Table::HOLDING, 100, values);
+    EXPECT_EQ(answer_of(device, holding(100, 2)),
+              bytes({0, 7, 0, 0, 0, 7, 1, 3, 4, 0, 10, 0, 11}));
+    // Unmapped 102: illegal by default, then zero, then a sentinel.
+    EXPECT_EQ(answer_of(device, holding(100, 3)),
+              bytes({0, 7, 0, 0, 0, 3, 1, 0x83, 0x02}));
+    device.set_gap(Gap::ZERO, 0);
+    EXPECT_EQ(answer_of(device, holding(102, 1)),
+              bytes({0, 7, 0, 0, 0, 5, 1, 3, 2, 0, 0}));
+    device.set_gap(Gap::SENTINEL, 0x8000);
+    EXPECT_EQ(answer_of(device, holding(102, 1)),
+              bytes({0, 7, 0, 0, 0, 5, 1, 3, 2, 0x80, 0}));
+}
+
+TEST(SimDevice, ARangeSplitsWriteOnlyAndSideEffects) {
+    Device device;
+    device.set_gap(Gap::ZERO, 0);
+    device.add_range(Range{.kind = Range::Kind::ATOMIC,
+                           .table = Table::HOLDING,
+                           .first = 10,
+                           .last = 11});
+    device.add_range(Range{.kind = Range::Kind::WRITE_ONLY,
+                           .table = Table::HOLDING,
+                           .first = 20,
+                           .last = 20});
+    device.add_range(Range{.kind = Range::Kind::SIDE_EFFECT,
+                           .table = Table::HOLDING,
+                           .first = 30,
+                           .last = 30});
+    const std::array<std::uint16_t, 1> latch{5};
+    device.set(Table::HOLDING, 30, latch);
+    // A read of 11 alone splits the value 10..11.
+    EXPECT_EQ(answer_of(device, holding(11, 1)).back(), std::byte{0x03});
+    EXPECT_EQ(answer_of(device, holding(9, 4)).size(), 17U);
+    EXPECT_EQ(answer_of(device, holding(20, 1)).back(), std::byte{0x02});
+    // Read once per client, then 0 for that client; another client reads it.
+    EXPECT_EQ(answer_of(device, holding(30, 1), 1).back(), std::byte{5});
+    EXPECT_EQ(answer_of(device, holding(30, 1), 1).back(), std::byte{0});
+    EXPECT_EQ(answer_of(device, holding(30, 1), 2).back(), std::byte{5});
+    device.set(Table::HOLDING, 30, latch);
+    EXPECT_EQ(answer_of(device, holding(30, 1), 1).back(), std::byte{5});
+}
+
+TEST(SimDevice, FaultsApplyInOrderAndCountTheirTimes) {
+    Device device;
+    device.set_gap(Gap::ZERO, 0);
+    Fault refused = fault(Fault::Kind::EXCEPTION, 0x04, 1);
+    refused.addresses = std::pair<std::uint16_t, std::uint16_t>{50, 60};
+    device.add_fault(refused);
+    device.add_fault(fault(Fault::Kind::DELAY, 200));
+    EXPECT_EQ(answer_of(device, holding(0, 1)).size(), 11U);
+    EXPECT_EQ(device.reply(holding(0, 1), 1, 0).delay_ms, 200U);
+    EXPECT_EQ(answer_of(device, holding(55, 1)).back(), std::byte{0x04});
+    // The exception was for one request only.
+    EXPECT_EQ(device.reply(holding(55, 1), 1, 0).delay_ms, 200U);
+    device.clear_faults();
+    device.add_fault(fault(Fault::Kind::SILENT, 0, 1));
+    EXPECT_EQ(device.reply(holding(0, 1), 1, 0).kind, Reply::Kind::SILENT);
+    EXPECT_EQ(device.reply(holding(0, 1), 1, 0).kind, Reply::Kind::ANSWER);
+}
+
+TEST(SimDevice, FramesThatAreWrongOnPurpose) {
+    Device device;
+    device.set_gap(Gap::ZERO, 0);
+    device.add_fault(fault(Fault::Kind::OTHER_TID, 0, 1));
+    EXPECT_EQ(answer_of(device, holding(0, 1))[1], std::byte{8});
+    device.add_fault(fault(Fault::Kind::OTHER_UNIT, 0, 1));
+    EXPECT_EQ(answer_of(device, holding(0, 1))[6], std::byte{2});
+    device.add_fault(fault(Fault::Kind::BROKEN, 0, 1));
+    EXPECT_EQ(answer_of(device, holding(0, 1))[3], std::byte{1});
+    device.add_fault(fault(Fault::Kind::OVERSIZE, 0, 1));
+    EXPECT_EQ(answer_of(device, holding(0, 1)).size(), 300U);
+    device.add_fault(fault(Fault::Kind::CLOSE, 0, 1));
+    EXPECT_EQ(device.reply(holding(0, 1), 1, 0).kind, Reply::Kind::CLOSE);
+}
+
+TEST(SimDevice, PacingAndValuesPerRequest) {
+    Device device;
+    device.set_gap(Gap::ZERO, 0);
+    device.add_fault(fault(Fault::Kind::MAX_QUANTITY, 10));
+    device.add_fault(fault(Fault::Kind::MIN_INTERVAL, 100));
+    EXPECT_EQ(answer_of(device, holding(0, 11), 1, 0).back(), std::byte{0x03});
+    EXPECT_EQ(answer_of(device, holding(0, 10), 1, 50).back(), std::byte{0x06});
+    EXPECT_EQ(answer_of(device, holding(0, 10), 1, 200).size(), 29U);
+}
+
+TEST(SimDevice, ARestartIsSilentThenAnswersTheFirstValues) {
+    Device device;
+    const std::array<std::uint16_t, 1> first{1};
+    const std::array<std::uint16_t, 1> later{2};
+    device.set(Table::HOLDING, 0, first);
+    device.set(Table::HOLDING, 0, later);
+    device.restart(1000, 500);
+    EXPECT_EQ(device.reply(holding(0, 1), 1, 1200).kind, Reply::Kind::SILENT);
+    EXPECT_EQ(answer_of(device, holding(0, 1), 1, 1500).back(), std::byte{1});
+}
+
+TEST(SimDevice, ARampCountsWithTheClock) {
+    Device device;
+    device.ramp(Table::INPUT, 5, 3, 100);
+    Request input = holding(5, 1);
+    input.function = 4;
+    EXPECT_EQ(answer_of(device, input, 1, 0).back(), std::byte{0});
+    EXPECT_EQ(answer_of(device, input, 1, 250).back(), std::byte{6});
+}
+
+TEST(SimDevice, AnUnsupportedFunctionIsIllegal) {
+    const Device device;
+    Request write = holding(0, 1);
+    write.function = 6;
+    EXPECT_EQ(device.unsupported(write, 0).frame,
+              bytes({0, 7, 0, 0, 0, 3, 1, 0x86, 0x01}));
+}
+
+// --- options -----------------------------------------------------------------
+
+TEST(SimOptions, ListenersControlAndMap) {
+    std::string why;
+    const std::vector<std::string_view> arguments{
+        "--listen",  "a",      "--listen", "b:1502",
+        "--control", "/tmp/c", "--map",    "m.txt"};
+    const std::optional<Options> options = parse_options(arguments, why);
+    ASSERT_TRUE(options.has_value()) << why;
+    const Options parsed = options.value_or(Options{});
+    EXPECT_EQ(parsed.server.listeners, (std::vector<std::string>{"a", "b"}));
+    EXPECT_EQ(parsed.server.ports, (std::vector<std::uint16_t>{0, 1502}));
+    EXPECT_EQ(parsed.server.control_path, "/tmp/c");
+    EXPECT_EQ(parsed.map_file, "m.txt");
+}
+
+TEST(SimOptions, WhatIsNotAValidCommandLine) {
+    std::string why;
+    for (const std::vector<std::string_view>& bad :
+         {std::vector<std::string_view>{},
+          std::vector<std::string_view>{"--listen", "a", "--listen", "a"},
+          std::vector<std::string_view>{"--listen", "a:70000"},
+          std::vector<std::string_view>{"--listen", "a b"},
+          std::vector<std::string_view>{"--listen"},
+          std::vector<std::string_view>{"--listen", "a", "--frobnicate"}}) {
+        EXPECT_FALSE(parse_options(bad, why).has_value());
+    }
+}
+
+}  // namespace
+}  // namespace scada::modbus_sim
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
