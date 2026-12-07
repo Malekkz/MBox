@@ -1,0 +1,6 @@
+device gw 1 gap sentinel 0x8000
+set gw 1 holding 100 1 2 3
+fault gw 1 exception 0x0B function 3 addresses 10 20 times 2
+range gw 1 atomic holding 10 11
+listener gw stop_reading 2500
+ramp gw 1 input 5 3 100
