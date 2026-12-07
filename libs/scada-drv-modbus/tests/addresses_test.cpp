@@ -184,17 +184,11 @@ TEST(Types, AKeyOfAnotherTypeIsRefused) {
         << joined(compiled.errors);
 }
 
-TEST(Types, StringsAndAnAddresssOwnTimeAreRefusedByName) {
-    Compiled compiled = compile_modbus(one_device(
+TEST(Types, StringsAreRefusedByName) {
+    const Compiled compiled = compile_modbus(one_device(
         point("s", "table: holding, register: 1, type: string, length: 4")));
+    EXPECT_FALSE(compiled.status.ok());
     EXPECT_TRUE(has_error(compiled, "CF-641", "not bound by this driver yet"))
-        << joined(compiled.errors);
-    compiled = compile_modbus(
-        one_device(point("t",
-                         "table: input, register: 40, type: epoch, width: 32, "
-                         "resolution: 1s, device_time: { zone: utc }")));
-    EXPECT_TRUE(has_error(compiled, "CF-641",
-                          "device_time of an address is not supported yet"))
         << joined(compiled.errors);
 }
 

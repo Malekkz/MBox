@@ -364,6 +364,26 @@ TEST(Configure, NoGapIsBridgedWhenGapsAreIllegal) {
     }
 }
 
+// An address's own `device_time` (CS A.2) is the framework's (D-245): the
+// Modbus protocol binds the address around it, and the rule merged over the
+// device's reaches the point.
+TEST(Configure, AnAddressDeviceTimeReachesThePointMergedOverTheDevices) {
+    const Compiled compiled = compile_ok(one_device(
+        point("t",
+              "table: input, register: 40, type: epoch, width: 32, "
+              "resolution: 1s, device_time: { trust: synced }") +
+            point("u",
+                  "table: input, register: 50, type: epoch, width: 32, "
+                  "resolution: 1s"),
+        "        device_time: { zone: utc, trust: unknown }\n"));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    EXPECT_TRUE(device->points[0].rules.device_time.synced);
+    EXPECT_FALSE(device->points[0].rules.device_time.local);
+    EXPECT_FALSE(device->points[1].rules.device_time.synced);
+    EXPECT_EQ(point_of(*device, 0).address, 40);
+}
+
 TEST(Configure, AShapeThatCannotBeWrittenWholeSaysSo) {
     const Compiled compiled = compile_ok(one_device(
         point("whole", "table: holding, register: 1") +

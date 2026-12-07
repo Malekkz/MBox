@@ -58,6 +58,12 @@ constexpr std::int64_t LATER_NS = 10;
 // A file size that is not the size of the region.
 constexpr off_t OTHER_SIZE = 4096;
 
+// A clock that reads `NOW`: the second reading of a liveness check (#118).
+template <std::int64_t NOW>
+std::int64_t clock_at() noexcept {
+    return NOW;
+}
+
 TEST(Liveness, EveryReasonHasAText) {
     EXPECT_EQ(to_string(DownReason::NONE), "not down");
     EXPECT_EQ(to_string(DownReason::REGION_MISSING), "region missing");
@@ -106,8 +112,11 @@ protected:
         return region.ok() ? std::move(region).value() : OpenedRegion{};
     }
 
-    [[nodiscard]] DownReason observe(ProcProbe& probe, std::int64_t now) {
-        return probe.observe(directory(), parameters(), TIMEOUT_MS, now);
+    // `clock` is read again only for a heartbeat more than the timeout
+    // ahead of `now`; by default it reads START_NS, never the real clock.
+    [[nodiscard]] DownReason observe(ProcProbe& probe, std::int64_t now,
+                                     MonoClock clock = &clock_at<START_NS>) {
+        return probe.observe(directory(), parameters(), TIMEOUT_MS, now, clock);
     }
 
     [[nodiscard]] std::filesystem::path path() const {
@@ -289,7 +298,10 @@ TEST_F(ProcRegion, ProbeAppliesTheLivenessRulesInOrder) {
     // the timeout ahead of the checker's clock.
     EXPECT_EQ(observe(probe, START_NS - 1), DownReason::NONE);
     EXPECT_EQ(observe(probe, START_NS - TIMEOUT_NS), DownReason::NONE);
-    EXPECT_EQ(observe(probe, START_NS - TIMEOUT_NS - 1),
+    // Further ahead, for a reader whose clock reads the same again: not
+    // delayed, so the time comes from a corrupt region or another clock.
+    EXPECT_EQ(observe(probe, START_NS - TIMEOUT_NS - 1,
+                      &clock_at<START_NS - TIMEOUT_NS - 1>),
               DownReason::HEARTBEAT_STALE);
 
     region.value().heartbeat(START_NS + TIMEOUT_NS + 1);
@@ -300,6 +312,105 @@ TEST_F(ProcRegion, ProbeAppliesTheLivenessRulesInOrder) {
     region.value().set_state(ProcessState::STOPPING);
     EXPECT_EQ(observe(probe, START_NS + TIMEOUT_NS + 1),
               DownReason::NOT_RUNNING);
+}
+
+// #118: a reader that read its clock and was then delayed longer than the
+// timeout, while the owner went on beating, sees a heartbeat more than the
+// timeout ahead of its clock. That heartbeat is fresh: the second reading
+// of the clock, taken after the heartbeat was read, shows it.
+TEST_F(ProcRegion, AHeartbeatAheadOfADelayedReadersClockIsFresh) {
+    ProcProbe probe;
+    Result<OwnProcRegion> region = attach();
+    ASSERT_TRUE(region.ok());
+    region.value().set_state(ProcessState::RUNNING);
+    constexpr std::int64_t BEAT = START_NS + TIMEOUT_NS + 1;
+    region.value().heartbeat(BEAT);
+
+    // The clock read again just after the heartbeat was written.
+    EXPECT_EQ(observe(probe, START_NS, &clock_at<BEAT>), DownReason::NONE);
+    // Delayed again after reading the heartbeat: it is still fresh at the
+    // first reading, so its age at the second does not count.
+    EXPECT_EQ(
+        observe(probe, START_NS, &clock_at<BEAT + (LATER_NS * TIMEOUT_NS)>),
+        DownReason::NONE);
+    // The same through proc_liveness, which the read overlay, post and
+    // scada_proc_status use.
+    const OpenedRegion seen = open();
+    ASSERT_TRUE(seen.memory.valid());
+    EXPECT_EQ(proc_liveness(seen.memory.bytes(), TIMEOUT_MS, START_NS,
+                            &clock_at<BEAT>),
+              DownReason::NONE);
+}
+
+// The second reading is for a heartbeat ahead only. Applied to one behind
+// `now` (fresh at `now`), it would judge its age at a later time and make
+// a reader delayed after reading the heartbeat see a live process down: the
+// false down #118 removes, in the other direction.
+TEST_F(ProcRegion, AHeartbeatBehindTheClockIsNotJudgedAgainstASecondReading) {
+    ProcProbe probe;
+    Result<OwnProcRegion> region = attach();
+    ASSERT_TRUE(region.ok());
+    region.value().set_state(ProcessState::RUNNING);
+    region.value().heartbeat(START_NS);
+
+    constexpr std::int64_t NOW = START_NS + (TIMEOUT_NS / 2);
+    constexpr std::int64_t MUCH_LATER = NOW + (LATER_NS * TIMEOUT_NS);
+    EXPECT_EQ(observe(probe, NOW, &clock_at<MUCH_LATER>), DownReason::NONE);
+    const OpenedRegion seen = open();
+    ASSERT_TRUE(seen.memory.valid());
+    EXPECT_EQ(proc_liveness(seen.memory.bytes(), TIMEOUT_MS, NOW,
+                            &clock_at<MUCH_LATER>),
+              DownReason::NONE);
+}
+
+// The second reading does not keep a corrupt or foreign heartbeat time
+// alive: one still more than the timeout ahead of it is stale.
+TEST_F(ProcRegion, AHeartbeatStillAheadOfTheSecondReadingIsStale) {
+    ProcProbe probe;
+    Result<OwnProcRegion> region = attach();
+    ASSERT_TRUE(region.ok());
+    region.value().set_state(ProcessState::RUNNING);
+    constexpr std::int64_t BEAT = START_NS + (3 * TIMEOUT_NS);
+    region.value().heartbeat(BEAT);
+
+    EXPECT_EQ(observe(probe, START_NS, &clock_at<START_NS + TIMEOUT_NS>),
+              DownReason::HEARTBEAT_STALE);
+    // Exactly the timeout ahead of the second reading is not further ahead.
+    EXPECT_EQ(observe(probe, START_NS, &clock_at<BEAT - TIMEOUT_NS>),
+              DownReason::NONE);
+    EXPECT_EQ(observe(probe, START_NS, &clock_at<BEAT - TIMEOUT_NS - 1>),
+              DownReason::HEARTBEAT_STALE);
+    // A clock that went back is no reason to call the process alive.
+    EXPECT_EQ(observe(probe, START_NS, &clock_at<START_NS - 1>),
+              DownReason::HEARTBEAT_STALE);
+}
+
+// A restarting process writes its own process id into the region its
+// previous life left, whatever id that life left there. The store is
+// store_shared (#118: `pid` is A); no test here can show a plain store:
+// the thread sanitizer tracks addresses, and the owner and a reader map
+// the region at different ones.
+TEST_F(ProcRegion, AReusedRegionTakesTheProcessId) {
+    {
+        Result<OwnProcRegion> first = attach();
+        ASSERT_TRUE(first.ok());
+        first.value().set_state(ProcessState::RUNNING);
+    }
+    const OpenedRegion seen = open();
+    ASSERT_TRUE(seen.memory.valid());
+    auto& header =
+        shared_at<ProcHeader>(seen.memory.bytes(), sizeof(RegionHeader));
+    // Another process id than this one's: a previous life's.
+    const auto own_pid = static_cast<std::uint32_t>(::getpid());
+    store_shared(header.pid, own_pid + 1U, std::memory_order_relaxed);
+
+    Result<OwnProcRegion> second = attach();
+    ASSERT_TRUE(second.ok());
+    ASSERT_TRUE(second.value().reused());
+    const std::optional<ProcFields> fields =
+        read_proc_fields(seen.memory.bytes());
+    ASSERT_TRUE(fields.has_value());
+    EXPECT_EQ(fields.value_or(ProcFields{}).pid, own_pid);
 }
 
 TEST_F(ProcRegion, ProbeToleratesNonsenseInTheHeartbeatTime) {

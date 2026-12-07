@@ -63,7 +63,8 @@ public:
         std::span<const std::byte> received) const noexcept override;
 
     // A read's answer: the exception codes of annex A's table as decode
-    // results, or a raw sample of every point of the request (CS A.2: byte
+    // results, each with the code in `raw`, or a raw sample of every point
+    // of the request (CS A.2: byte
     // and word order, bit, field, byte). BROKEN for a frame
     // `parse_read_answer` refuses, and for writes and serial framings.
     SCADA_RT [[nodiscard]] driver::DecodeResult decode(

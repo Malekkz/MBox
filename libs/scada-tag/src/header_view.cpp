@@ -402,6 +402,12 @@ Result<HeaderView> HeaderView::open(int dir_fd, std::uint64_t generation,
         detail = "cannot map header: " + errno_text(errno);
         return memory.status();
     }
+    // Section 11.2 step 4, as for every other region: the real-time paths
+    // read the header and must not take a page fault on it (#118).
+    if (const Status prefaulted = memory.value().prefault(); !prefaulted.ok()) {
+        detail = "cannot prefault header: " + errno_text(errno);
+        return prefaulted;
+    }
     Result<HeaderContents> contents =
         read_header(memory.value().bytes(), generation, detail);
     if (!contents.ok()) {

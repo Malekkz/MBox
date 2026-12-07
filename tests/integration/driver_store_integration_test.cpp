@@ -748,6 +748,31 @@ TEST_F(StoreStart, AnUnreadableLoadIsRetriedAndThenRuns) {
     EXPECT_TRUE(stops_cleanly());
 }
 
+// #299 (D-250): at the start, a protocol `plan` or `configure` out of
+// memory is a load that passes (D-213): retried after the back-off, never
+// a refusal of the tree, and the process goes on.
+TEST_F(StoreStart, APlanOutOfMemoryAtTheStartIsRetried) {
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    ASSERT_TRUE(launch({"--fail-plan-allocation", "1"}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-load-retrying")"));
+    EXPECT_TRUE(has(driver().err(), "out of memory while loading"));
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-waiting-change")"));
+    EXPECT_TRUE(stops_cleanly());
+}
+
+TEST_F(StoreStart, AConfigureOutOfMemoryAtTheStartIsRetried) {
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    ASSERT_TRUE(launch({"--fail-configure-allocation", "1"}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-load-retrying")"));
+    EXPECT_TRUE(has(driver().err(), "out of memory while loading"));
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-waiting-change")"));
+    EXPECT_TRUE(stops_cleanly());
+}
+
 // A setpoint `out1` on d1's point `level`, whose `on_shutdown` is `safe`:
 // R-22 holds it (DI 8.13, interim).
 std::string r22_yaml() {
@@ -1150,6 +1175,40 @@ TEST_F(LiveReload, ARefusedReloadKeepsTheRunningConfiguration) {
     set_active(2);
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-refused")"));
     EXPECT_TRUE(has(driver().err(), R"(RUNNING_CONFIG_ID=")"));
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_state"),
+        [](const scada_value& value) { return value.value == REFUSED; }));
+    EXPECT_EQ(read(handle("sys.proc.drv-test.config_id")).value, ID_B_TAG);
+    const std::size_t before = count_of(sim().out(), "request ");
+    EXPECT_TRUE(sim().wait_for_output(
+        [&](std::string_view out) {
+            return count_of(std::string(out), "request ") > before;
+        },
+        WAIT_LIMIT));
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// #299 (D-250): a reload whose protocol `plan` runs out of memory does not
+// end the process. The new configuration is refused as any failed load at
+// a reload is (12), naming the cause; the running one goes on. Without the
+// protocol's catch the std::bad_alloc meets a noexcept function and the
+// driver terminates.
+TEST_F(LiveReload, APlanOutOfMemoryRefusesTheReloadAndTheRunningOneGoesOn) {
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    ASSERT_TRUE(launch({"--fail-plan-allocation", "7"}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    std::string unit_seven = one_device(ONE_POINT);
+    const std::string unit_one = "unit_id: 1\n";
+    const std::size_t found = unit_seven.find(unit_one);
+    ASSERT_NE(found, std::string::npos);
+    unit_seven.replace(found, unit_one.size(), "unit_id: 7\n");
+    add_version(2, ID_B, generation_hash(), unit_seven);
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-refused")"));
+    EXPECT_TRUE(has(driver().err(), "out of memory while loading"));
     observe();
     EXPECT_TRUE(eventually(
         handle("sys.proc.drv-test.config_state"),

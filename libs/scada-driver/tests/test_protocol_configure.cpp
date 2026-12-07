@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
@@ -421,6 +422,17 @@ void bind_device(Binder& binder, NodeId device_node, CompiledDevice& device) {
 
 Status TestProtocol::configure(const DriverConfig& config, CompiledConfig& out,
                                ConfigErrors& errors) const noexcept {
+    try {
+        return configure_throwing(config, out, errors);
+    } catch (const std::bad_alloc&) {
+        return {StatusCode::RESOURCE_EXHAUSTED,
+                "out of memory while configuring"};
+    }
+}
+
+Status TestProtocol::configure_throwing(const DriverConfig& config,
+                                        CompiledConfig& out,
+                                        ConfigErrors& errors) const {
     const Document& document = *config.document;
     Binder binder(document, config.tree, errors);
     const std::optional<NodeId> channels =
@@ -448,7 +460,11 @@ Status TestProtocol::configure(const DriverConfig& config, CompiledConfig& out,
                 binder.refuse(device_node, "more devices than compiled");
                 break;
             }
-            bind_device(binder, device_node, channel.devices[device_index++]);
+            CompiledDevice& device = channel.devices[device_index++];
+            bind_device(binder, device_node, device);
+            if (faults_.configure_unit == device.unit) {
+                allocate_what_no_system_grants();
+            }
         }
     }
     if (!binder.ok()) {
