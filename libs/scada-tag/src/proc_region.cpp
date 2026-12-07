@@ -5,6 +5,7 @@
 #include "region_file.h"
 #include "shared_memory.h"
 
+#include "scada/common/clock.h"
 #include "scada/common/fd.h"
 #include "scada/common/mapped_region.h"
 #include "scada/common/result.h"
@@ -93,7 +94,8 @@ Result<OwnProcRegion> OwnProcRegion::attach(
         // The previous life of the process left its state and process id
         // behind. Only this process writes them now: it holds the lock.
         region.set_state(ProcessState::STARTING);
-        region.header().pid = pid;
+        // Relaxed: diagnosis only (section 10), read relaxed by watchers.
+        store_shared(region.header().pid, pid, std::memory_order_relaxed);
     }
     return region;
 }
@@ -201,9 +203,9 @@ std::optional<ProcFields> read_proc_fields(
     }
     auto& proc = shared_at<ProcHeader>(region, sizeof(RegionHeader));
     ProcFields fields;
-    // Acquire, as in proc_liveness. `pid` is not marked A in the contract,
-    // but a restarting process writes it while others may read it, so it
-    // is read atomically too; relaxed, as it is for diagnosis only.
+    // Acquire, as in proc_liveness. `pid` (A since #118) is written by a
+    // restarting process while others may read it; relaxed, as it is for
+    // diagnosis only.
     fields.state = load_shared(proc.state, std::memory_order_acquire);
     fields.heartbeat_mono_ns =
         load_shared(proc.heartbeat_mono_ns, std::memory_order_acquire);
@@ -223,7 +225,7 @@ std::uint32_t* cycle_field(std::span<std::byte> region) noexcept {
 DownReason ProcProbe::observe(int dir_fd,
                               const ProcRegionParameters& parameters,
                               std::uint32_t heartbeat_timeout_ms,
-                              std::int64_t now_mono_ns) {
+                              std::int64_t now_mono_ns, MonoClock clock) {
     const std::string name = proc_region_name(parameters.process);
     const RegionIdentity identity = proc_region_identity(parameters);
 
@@ -252,12 +254,12 @@ DownReason ProcProbe::observe(int dir_fd,
     }
 
     return proc_liveness(region_->memory.bytes(), heartbeat_timeout_ms,
-                         now_mono_ns);
+                         now_mono_ns, clock);
 }
 
 DownReason proc_liveness(std::span<std::byte> region,
                          std::uint32_t heartbeat_timeout_ms,
-                         std::int64_t now_mono_ns) noexcept {
+                         std::int64_t now_mono_ns, MonoClock clock) noexcept {
     if (!fits(region.size(), sizeof(RegionHeader), sizeof(ProcHeader))) {
         return DownReason::REGION_MISSING;
     }
@@ -271,18 +273,38 @@ DownReason proc_liveness(std::span<std::byte> region,
         load_shared(proc.heartbeat_mono_ns, std::memory_order_acquire);
     const std::uint64_t timeout =
         std::uint64_t{heartbeat_timeout_ms} * NANOSECONDS_PER_MILLISECOND;
-    // A heartbeat newer than `now` was written after `now` was read, which
-    // is fresh, but only by as much as the reader can be delayed between
-    // reading its clock and the heartbeat. One further ahead than the
-    // timeout comes from a corrupt region or another clock, and must not
-    // keep a dead process alive. Unsigned, so that a nonsense value cannot
-    // overflow: the difference of two 64-bit values fits 64 bits.
-    const std::uint64_t distance =
-        beat >= now_mono_ns ? static_cast<std::uint64_t>(beat) -
-                                  static_cast<std::uint64_t>(now_mono_ns)
-                            : static_cast<std::uint64_t>(now_mono_ns) -
+    // Unsigned differences, so that a nonsense value cannot overflow: the
+    // difference of two 64-bit values fits 64 bits.
+    if (beat < now_mono_ns) {
+        // Reading the heartbeat later can only give a newer one, so a delay
+        // of this reader cannot make it look older than it is.
+        const std::uint64_t age = static_cast<std::uint64_t>(now_mono_ns) -
                                   static_cast<std::uint64_t>(beat);
-    return distance > timeout ? DownReason::HEARTBEAT_STALE : DownReason::NONE;
+        return age > timeout ? DownReason::HEARTBEAT_STALE : DownReason::NONE;
+    }
+    // A heartbeat newer than `now` was written after `now` was read, which
+    // is fresh, but only by as much as this reader was delayed between
+    // reading its clock and the heartbeat. Preemption can make that delay
+    // longer than the timeout (#118), so a heartbeat further ahead is
+    // judged again against a second reading of the clock, taken after the
+    // heartbeat was read. One still further ahead than the timeout comes
+    // from a corrupt region or another clock, and must not keep a dead
+    // process alive.
+    if (static_cast<std::uint64_t>(beat) -
+            static_cast<std::uint64_t>(now_mono_ns) <=
+        timeout) {
+        return DownReason::NONE;
+    }
+    const std::int64_t again = clock();
+    // Not after the second reading: written between the two, so fresh at
+    // `now`. Judging its age against the second reading would make a
+    // reader delayed after the heartbeat see a live process down.
+    if (beat <= again) {
+        return DownReason::NONE;
+    }
+    const std::uint64_t ahead =
+        static_cast<std::uint64_t>(beat) - static_cast<std::uint64_t>(again);
+    return ahead > timeout ? DownReason::HEARTBEAT_STALE : DownReason::NONE;
 }
 
 std::optional<LateBeats> late_beats_of(std::span<std::byte> region) noexcept {
