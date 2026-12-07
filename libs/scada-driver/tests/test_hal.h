@@ -1,0 +1,92 @@
+#ifndef SCADA_DRIVER_TESTS_TEST_HAL_H
+#define SCADA_DRIVER_TESTS_TEST_HAL_H
+
+// The test HAL of #287 (driver interface contract 13.5; D-251): digital
+// lines in memory, which a test sets and reads, behind the Hal interface.
+// A point's `address` is `{ line: N, direction: input | output, at_start:
+// hold | safe }` (CS B.2, a subset). Nothing allocates in the scan-thread
+// calls, so the scan thread's allocation test (conformance test 3) can run
+// on it.
+
+#include "scada/common/realtime.h"
+#include "scada/common/status.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/exchange.h"
+#include "scada/driver/hal.h"
+#include "scada/driver/protocol.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+
+namespace scada::driver::test {
+
+inline constexpr std::uint32_t TEST_HAL_LINES = 64;
+
+// The simulated hardware: the test sets inputs and failures, and reads
+// what the HAL wrote. One object per test, shared with the TestHal.
+struct TestLines {
+    struct Line {
+        bool output = false;
+        bool level = false;
+        bool requested = false;
+        std::uint32_t writes = 0;       // write_outputs that set it
+        std::uint32_t safe_writes = 0;  // set_safe_state that set it
+    };
+    std::array<Line, TEST_HAL_LINES> lines{};
+    bool absent = false;                // open_channel answers ABSENT
+    bool failing_open = false;          // open_channel answers FAILED
+    std::uint32_t failing_reads = 0;    // the next N read_inputs fail
+    std::uint32_t refusing_writes = 0;  // the next N writes are REFUSED
+    std::uint32_t unknown_writes = 0;   // the next N writes are UNKNOWN
+    bool unusable = false;  // every write is NOT_WRITTEN until cleared
+    std::uint32_t opens = 0;
+    std::uint32_t closes = 0;
+};
+
+// A point's binding: its line and direction.
+struct TestHalPoint final : ProtocolData {
+    std::uint32_t line = 0;
+    bool output = false;
+};
+
+class TestHal final : public Hal {
+public:
+    explicit TestHal(TestLines& lines) noexcept : lines_(&lines) {}
+
+    [[nodiscard]] Status describe_channels(
+        const DriverConfig& config, CompiledConfig& out,
+        ConfigErrors& errors) const noexcept override;
+    [[nodiscard]] HalStatus open_channel(
+        const CompiledChannel& channel,
+        std::unique_ptr<HalChannelState>& state) const noexcept override;
+    void close_channel(const CompiledChannel& channel,
+                       HalChannelState& state) const noexcept override;
+    SCADA_RT [[nodiscard]] HalStatus read_inputs(
+        const CompiledChannel& channel, HalChannelState& state,
+        SampleSink& out) const noexcept override;
+    SCADA_RT [[nodiscard]] HalStatus write_outputs(
+        const CompiledChannel& channel, HalChannelState& state,
+        std::span<const HalWrite> writes,
+        std::span<HalWriteResult> results) const noexcept override;
+    SCADA_RT [[nodiscard]] HalStatus set_safe_state(
+        const CompiledChannel& channel, HalChannelState& state,
+        std::span<const HalWrite> writes,
+        std::span<HalWriteResult> results) const noexcept override;
+
+private:
+    // Both writes; `safe` counts in `safe_writes` instead of `writes`.
+    SCADA_RT HalStatus write(const CompiledChannel& channel,
+                             HalChannelState& state,
+                             std::span<const HalWrite> writes,
+                             std::span<HalWriteResult> results,
+                             bool safe) const noexcept;
+
+    TestLines* lines_;
+};
+
+}  // namespace scada::driver::test
+
+#endif  // SCADA_DRIVER_TESTS_TEST_HAL_H

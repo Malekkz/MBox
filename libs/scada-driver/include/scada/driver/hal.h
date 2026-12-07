@@ -1,0 +1,133 @@
+#ifndef SCADA_DRIVER_HAL_H
+#define SCADA_DRIVER_HAL_H
+
+// The HAL interface of `libscada-driver` (driver interface contract 13.5,
+// D-251): the hardware side of local I/O, as a frame protocol (2.2) is the
+// device side of a protocol driver. A backend (simulator, GPIO, IIO; #107)
+// implements it. Every function is noexcept and const: the object holds no
+// mutable state, and a channel's open lines are its HalChannelState. No
+// exception crosses the interface (2.2).
+
+#include "scada/common/realtime.h"
+#include "scada/common/status.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/exchange.h"
+#include "scada/driver/protocol.h"
+#include "scada/driver/raw_value.h"
+
+#include <cstdint>
+#include <memory>
+#include <span>
+
+namespace scada::driver {
+
+// The outcome of a HAL call for one channel.
+enum class HalStatus : std::uint8_t {
+    OK = 1,  // every line was read or written
+    FAILED,  // the channel is not usable now: EBUSY, EIO and every other
+             // error; retried with the channel's back-off
+    ABSENT   // a chip, line or IIO channel named is not on the unit (CS
+             // B.1): ENOENT or ENODEV; from open_channel only; not retried
+};
+
+// One write of an output line: the raw value, after the conversion of 8.4.
+struct HalWrite {
+    std::uint32_t point = 0;  // the output's target point in its channel
+    RawValue value{};
+};
+
+// The result of one HalWrite, in the same order (13.5: how each maps to an
+// order's result and to a fail-safe state).
+enum class HalWriteResult : std::uint8_t {
+    OK = 1,       // the line holds the value
+    REFUSED,      // the backend or the line refused it; the line is as before
+    NOT_WRITTEN,  // nothing was written (the channel was not usable)
+    UNKNOWN       // the call failed part way; the line's level is not known
+};
+
+// A channel's open lines: the backend's state, a class derived from this.
+// Created by open_channel on the main thread and owned by the framework,
+// which destroys it after close_channel. The framework hands it to the
+// scan thread or the channel's helper before that thread uses it, as a
+// reload hands over an engine (12), so no two threads ever touch it.
+class HalChannelState {
+public:
+    HalChannelState() = default;
+    virtual ~HalChannelState() = default;
+    HalChannelState(const HalChannelState&) = delete;
+    HalChannelState& operator=(const HalChannelState&) = delete;
+    HalChannelState(HalChannelState&&) = delete;
+    HalChannelState& operator=(HalChannelState&&) = delete;
+};
+
+class Hal {
+public:
+    Hal() = default;
+    virtual ~Hal() = default;
+    Hal(const Hal&) = delete;
+    Hal& operator=(const Hal&) = delete;
+    Hal(Hal&&) = delete;
+    Hal& operator=(Hal&&) = delete;
+
+    // Main thread, the loader thread, or the check mode (10, 17 B-12).
+    // Allocates; never opens a device (CS B.1). Validates every binding of
+    // CS annex B and compiles it into `out`, built aside, as
+    // FrameProtocol::configure does (2.2): each point's line binding in its
+    // ProtocolData, each output's `at_start` in CompiledOutput::fail_safe,
+    // and each output's lists as one write of its target line (the order's
+    // value, high for `on`, low for `off`; 8.5). Errors go to `errors`
+    // (CW-660, CF-662). An allocation failure is RESOURCE_EXHAUSTED, never
+    // thrown.
+    [[nodiscard]] virtual Status describe_channels(
+        const DriverConfig& config, CompiledConfig& out,
+        ConfigErrors& errors) const noexcept = 0;
+
+    // Main thread, outside the cycle. Requests the lines of `channel`,
+    // inputs as inputs and each output by its `at_start` (13.4), and on OK
+    // sets `state`. An output is requested with its `at_start` level in the
+    // line request itself (the level read for `hold`, the safe value for
+    // `safe`), so the line never takes another level on the way.
+    // Allocates. Strong guarantee: on FAILED or ABSENT every
+    // line it requested is released, `state` stays empty, and no
+    // close_channel follows.
+    [[nodiscard]] virtual HalStatus open_channel(
+        const CompiledChannel& channel,
+        std::unique_ptr<HalChannelState>& state) const noexcept = 0;
+
+    // Main thread, outside the cycle, on a state open_channel set: after
+    // `set_safe_state` at an orderly stop, and at a reload or detach that
+    // ends the channel (13.4). Releases the lines; the framework then
+    // destroys `state`.
+    virtual void close_channel(const CompiledChannel& channel,
+                               HalChannelState& state) const noexcept = 0;
+
+    // Scan thread, or the channel's helper (13.1). Reads every input point
+    // of `channel` once, one sample each, into `out`. Allocates nothing.
+    // Bounded: on the scan thread a memory-mapped controller's call,
+    // microseconds (13.3). FAILED: no sample.
+    SCADA_RT [[nodiscard]] virtual HalStatus read_inputs(
+        const CompiledChannel& channel, HalChannelState& state,
+        SampleSink& out) const noexcept = 0;
+
+    // Scan thread or helper. Writes `writes` (at most one per line, as the
+    // framework gives them) in one call where the backend can, and sets
+    // `results[i]` for `writes[i]`; `results.size() == writes.size()`.
+    // Allocates nothing; bounded as read_inputs.
+    SCADA_RT [[nodiscard]] virtual HalStatus write_outputs(
+        const CompiledChannel& channel, HalChannelState& state,
+        std::span<const HalWrite> writes,
+        std::span<HalWriteResult> results) const noexcept = 0;
+
+    // As write_outputs, for the fail-safe writes of 8.13, on the scan
+    // thread or helper and in the stop step (13.4). The values are the
+    // framework's, from the one fail-safe table: a backend may use a faster
+    // or hardware-assisted path, never other values.
+    SCADA_RT [[nodiscard]] virtual HalStatus set_safe_state(
+        const CompiledChannel& channel, HalChannelState& state,
+        std::span<const HalWrite> writes,
+        std::span<HalWriteResult> results) const noexcept = 0;
+};
+
+}  // namespace scada::driver
+
+#endif  // SCADA_DRIVER_HAL_H
