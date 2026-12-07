@@ -238,6 +238,11 @@ consumes:
 - `/dev/shm` must hold every region of the generation plus, for each queue,
   up to 16 old files while their consumer keeps them.
 
+A region of another process that a limit keeps from being mapped reads as
+missing: its tags read BAD with OWNER_DOWN while the process is up.
+`scada_tag_map_status` tells why: `EMFILE` for `LimitNOFILE`, `EAGAIN` or
+`ENOMEM` for `LimitMEMLOCK` (tag database contract 3.3).
+
 The size of a queue file is 128 bytes plus its capacity times its record
 size (256 bytes for events, 64 for requests, 32 for results). These are
 upper bounds: a queue file is replaced only after damage or removal.

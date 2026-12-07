@@ -4,14 +4,17 @@
 #include "layout.h"
 #include "region_file.h"
 
+#include "scada/common/clock.h"
 #include "scada/common/mapped_region.h"
 #include "scada/common/panic.h"
 #include "scada/common/result.h"
+#include "scada/tag/scada_tag.h"
 
 #include <fcntl.h>
 #include <sys/stat.h>
 
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -166,6 +169,58 @@ void PeerRegions::check_kept(const Slot& slot) noexcept {
     }
 }
 
+void PeerRegions::note_look(Slot& slot, int error) noexcept {
+    if (error == 0) {
+        if (slot.refused) {
+            slot.refused = false;
+            --refusals_.refused_now;
+        }
+        return;
+    }
+    if (!slot.refused) {
+        slot.refused = true;
+        ++refusals_.refused_now;
+    }
+    ++refusals_.refused;  // wraps, as the contract says
+    refusals_.last_mono_ns = monotonic_ns();
+    refusals_.last_errno = error;
+    const RefusedRegion region = refused_region(slot.identity);
+    refusals_.last_kind = region.kind;
+    refusals_.last_index = region.index;
+}
+
+RefusedRegion refused_region(const RegionIdentity& identity) noexcept {
+    switch (identity.kind) {
+        case RegionKind::PROC:
+            // The process index is kept as `owner_index`.
+            return {.kind = SCADA_REGION_PROC, .index = identity.owner_index};
+        case RegionKind::TAGS:
+            return {.kind = SCADA_REGION_TAGS, .index = identity.owner_index};
+        case RegionKind::STRINGS:
+            return {.kind = SCADA_REGION_STRINGS,
+                    .index = identity.owner_index};
+        case RegionKind::CHANGES:
+            return {.kind = SCADA_REGION_CHANGES,
+                    .index = identity.owner_index};
+        case RegionKind::EVENTS:
+        case RegionKind::CMD:
+        case RegionKind::RESULT:
+            return {.kind = SCADA_REGION_QUEUE, .index = identity.queue_id};
+        case RegionKind::HEADER:
+            break;
+    }
+    return {};
+}
+
+int prefault_refusal(int error) noexcept {
+    return error == ENOMEM || error == EFAULT ? error : 0;
+}
+
+MapRefusals PeerRegions::refusals() {
+    const std::lock_guard lock(mutex_);
+    return refusals_;
+}
+
 bool PeerRegions::look_slot(int dir_fd, Slot& slot) {
     // Relaxed: only this function writes it, under the mutex.
     const PeerMapping* const before =
@@ -178,6 +233,10 @@ bool PeerRegions::look_slot(int dir_fd, Slot& slot) {
     if (is_queue(slot)) {
         check_kept(slot);
     }
+
+    // Not refused unless this look is: a region that is not found by name,
+    // is mapped, or reached the mapping limit is not a refusal (3.3).
+    note_look(slot, 0);
 
     struct stat info {};
     if (::fstatat(dir_fd, slot.name.c_str(), &info, AT_SYMLINK_NOFOLLOW) != 0) {
@@ -225,12 +284,24 @@ bool PeerRegions::look_slot(int dir_fd, Slot& slot) {
         return drop();
     }
     std::string ignored;
-    Result<OpenedRegion> opened = open_region(dir_fd, slot.name, slot.identity,
-                                              MapAccess::READ_ONLY, ignored);
+    int error = 0;
+    Result<OpenedRegion> opened =
+        open_region(dir_fd, slot.name, slot.identity, MapAccess::READ_ONLY,
+                    ignored, &error);
+    if (!opened.ok()) {
+        note_look(slot, error);
+        return drop();
+    }
     // Brought into memory here, never inside a real-time function. A file
     // that was shrunk after the checks fails here with an error, not later
     // with a signal.
-    if (!opened.ok() || !opened.value().memory.prefault().ok()) {
+    const MappedRegion& memory = opened.value().memory;
+    // errno as madvise left it (MappedRegion::prefault).
+    if (const int prefault_error = prefault_retrying([&memory]() noexcept {
+            return memory.prefault().ok() ? 0 : errno;
+        });
+        prefault_error != 0) {
+        note_look(slot, prefault_refusal(prefault_error));
         return drop();
     }
     // The mapping stays without the descriptor, except for a queue region,

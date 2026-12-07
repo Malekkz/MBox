@@ -6429,6 +6429,37 @@ Consequences:
 - No test shows the header pre-fault: `read_header` reads the header when it is opened, so its pages are resident either way; the pre-fault makes that explicit and independent of what validation reads.
 - No layout change. A service built before this change can still judge a delayed reader's peer down, as before; that is the defect, not an incompatibility.
 
+## D-248: A region of another process that cannot be mapped is counted, and `scada_tag_map_status` shows why (#117)
+Date: 2026-12-07
+Phase / issue: 2, #117
+Status: proposed. The lead's ruling on #117 (2026-12-07): option A, a new read-only call as TD 2.2 (minor). The committee approved the text with changes (rev 2). Contract 2.2 approved by the product owner on 2026-12-07 (recorded on #117).
+
+Context: `PeerRegions` drops a region of another process when its open, map or pre-fault fails, whatever the reason, and TD 3.3 said "the library reports no cause". An observer under `mlockall` with a locked-memory limit too small for a peer's region read that peer's tags as BAD with OWNER_DOWN, while `scada_proc_status` showed the process up; no return code, counter or log record gave the cause (the issue's experiment). `scada_status` is full at 32 bytes, the free bytes of `scada_owner_info_t` are reserved (their use is itself a minor version), and the library has no logger.
+
+Decision:
+- A new call, `scada_tag_map_status`, fills the 32-byte `scada_map_status`:
+  - `refused`: the count of refusals;
+  - `last_errno`, `last_kind` (`SCADA_REGION_*`), `last_index` and `last_mono_ns`: the latest refusal;
+  - `refused_now`: the regions whose latest look was a refusal.
+- A refusal is one of these errors for a region whose name the look found (the committee's reading of the TD 2.2 text, rev 2): `open` with EMFILE, ENFILE, EACCES or ENOMEM; `mmap` with ENOMEM, EAGAIN or EACCES; the pre-fault with ENOMEM or EFAULT. EINTR from the pre-fault is tried again (at most 16 times) and not counted. ENOENT, the checks of 3.1 (ELOOP among them), any other error (EINVAL from `madvise`) and the queue mapping limit are not refusals.
+- `refused` counts once per refused region per look; a missing region is looked at at most once a second by the periodic look and at each resolve of one of its tags. `refused_now` counts regions by kind and index whose latest look was a refusal: every look first clears the slot's state, so a region leaves the count when it is mapped, missing, or fails a 3.1 check.
+- `open_region` reports such an errno through a new optional parameter. The errno of a failed pre-fault is read just after `MappedRegion::prefault`, which leaves it set as `madvise` did; `MappedRegion::map` documents the same for `mmap`.
+- Every look and the call hold the `PeerRegions` mutex, so plain fields suffice and the four `last_*` fields are one refusal's. The call can wait behind a look that is pre-faulting a large region, so it is not real-time, and a high-priority thread must not call it in its cycle.
+- The structure is `scada_map_status` (no `_t`, as `scada_status`), 32 bytes, with fixed-width fields; its size and every offset are asserted (`c_api.cpp`), as is that every owner index, process index and queue id fits `last_index` (below 4,096, section 14). The reserved fields are written as 0.
+- Safety (3.3): a refusal's OWNER_DOWN looks like a real one in the tag; a service acting on OWNER_DOWN or on a process down (DI 8.2 check 5, 8.13.2 rules 1 and 2) uses the call to tell them apart (#308).
+- The library itself does not log; a service logs when `refused` grows.
+- The service unit template (LimitMEMLOCK, LimitRTPRIO, ordering after `scada-tagd`) is not part of this change: it is #311 (restart behaviour, a person's review).
+
+Consequences:
+- Tests: `MapStatus.*` in `scada-tag-unit-test`.
+  - An observer child maps the owner's `proc` region, then lowers its own limit: of descriptors to the lowest free descriptor (`EMFILE`), or of locked memory to what it has locked now (VmLck) plus 1 byte under `mlockall(MCL_FUTURE)` (`EAGAIN`). Only the child changes limits, never above the original soft limit, and it gives them back afterwards. As root the child first drops CAP_IPC_LOCK from its effective set, which otherwise overrides the limit. The sanitizers' runtimes make `mlockall` and `munlockall` do nothing, so the child makes the system calls itself; the case runs in the asan-ubsan and tsan builds too.
+  - The owner reads as up while its tags read BAD with OWNER_DOWN, and the call shows the count, the errno and the owner's region.
+  - With the limit raised again, a resolve maps the region: `refused_now` falls to 0 and the count stays.
+  - A new context reports nothing; NULL arguments are invalid.
+  - The committee's review of PR 313: `RefusedRegion.EveryKindHasItsValueAndIndex` pins the value and index of every region kind (the queue kinds named one by one; the header gives SCADA_REGION_NONE, as would a value that is no kind), and `PrefaultRefusal.*` covers, through a fake pre-fault, the EINTR retry (at most `PREFAULT_ATTEMPTS`, not counted) and that only ENOMEM and EFAULT count.
+  - Left for its own small PR after #117: the unbounded EINTR retry of `posix_fallocate` in `region_file.cpp` (noted on #117).
+- No layout change; the layout version stays 2.
+
 ## D-250: A protocol's configure and plan out of memory end the compile with RESOURCE_EXHAUSTED (#299)
 
 Date: 2026-12-07
@@ -6462,3 +6493,72 @@ Decision (`libs/scada-driver/src/compile_rules.cpp`):
 - A protocol does not bind the key: it is the framework's. The test protocol ignores it, and the Modbus protocol's CF-641 stopgap ends with the Modbus slice that follows this one.
 
 Consequences: unit tests `CompileRules.AnAddressDeviceTimeIsMergedOverTheDevicesRule` (a `zone: local` address on a device of `{ zone: utc, trust: synced }` is local and keeps trust synced, and the device's other point keeps the device's rule), `CompileRules.AnAddressGivingOnlyTrustKeepsTheDevicesZone` (a `{ trust: synced }` address on a local device keeps its zone; `{ zone: utc }` is UTC), `CompileRules.ACompanionTimeIsReadWithTheCompanionsOwnRule` (a fix: with the device's rule the companion's own key was ignored) and `CompileRules.AnAddressDeviceTimeIsCheckedAsADevicesIs` (CF-642, CF-641, an unknown zone). Each fails on the code before this change. No contract changes: the code now does what CS 4.6 and A.2 say.
+
+## D-251: The HAL interface of `libscada-driver` and the compile with a HAL (#287, slice a)
+
+Date: 2026-12-07
+Phase / issue: 2, #287 (slice 287-a)
+Status: the slices approved by the lead (#287 is the library pieces; wiring them into a running `scada-io` is #107). The interface is driver interface contract 0.14 (13.5), approved by the product owner on 2026-12-07 with the committee's recommendation on the added lines, in the same change: the cycle touches no channel before its open has succeeded, the state is handed over by one release store read with acquire, and `open_channel` finds a device by a stable identity. The hand-over and the retry of a failed open are code of slice 287-d (and #107's wiring), which tests them; this slice has no hand-over.
+
+Context: DI 13 names the four HAL calls of reference 6.5 but gave no C++ and no place for the compiled `io` data. The framework's compile asked a `FrameProtocol` for three things only: `configure`, `point_caps(...).writable_shape` and `plan`.
+
+Decision:
+- **`scada/driver/hal.h`**: `class Hal` with `describe_channels` (the binding keys, as `configure`), `open_channel` and `close_channel` (the lifecycle outside the cycle: `at_start` and release, 13.4), and the SCADA_RT `read_inputs`, `write_outputs`, `set_safe_state`. Every call is `noexcept` and `const`: the object is stateless.
+  - A channel's open lines are a `HalChannelState`, a base class the backend derives from. `open_channel` creates it on the main thread, the framework owns it and destroys it after `close_channel`, and it is handed to the scan thread or a helper before that thread uses it.
+  - `open_channel` has the strong guarantee: on FAILED or ABSENT it requested no line, or has released it, and it sets no state.
+  - `HalStatus` is OK, FAILED or ABSENT (ABSENT from `open_channel` only). FAILED is retried at the channel's back-off. ABSENT is retried by the main thread at the channel's maximum back-off, outside the cycle, and logged once per change between absent and present. The SCADA review of PR 314 (N2) asked for this so that an unplugged and replugged I2C or USB expander is found again without a restart; the draft had said "not retried until a reload".
+  - `HalWriteResult` is OK, REFUSED, NOT_WRITTEN or UNKNOWN. DI 0.14 maps each to an order's result and to a fail-safe state; UNKNOWN is never APPLIED.
+  - The committee's rev 2 of the 0.14 text gives the cycle order (`set_safe_state` before `write_outputs`), a channel that cannot be opened, and stop and the stop step through the same calls. Those are the later slices' to carry out (287-b to 287-d).
+- **The compile depends on neither interface.** It depends on `detail::Binding` (`src/binding.h`) with three calls. `ProtocolBinding` maps them onto a frame protocol, so its behaviour is unchanged. `HalBinding` maps them to `describe_channels`, "every output line takes its value whole", and "no planned requests" (the scan reads every input point each cycle, 13.1). `compile_config` gains the two overloads with a `Hal`. Load, the check mode and the `Driver` are untouched, since their wiring is #107's.
+- **Compiled data.**
+  - A point's line binding is its `ProtocolData`.
+  - A `HalWrite` and a `read_inputs` sample name a point by its index within the channel: the channel's devices in order, then each device's points. CS annex B binds each point to one line of the channel (CF-662), and the binding names it, so no device index is needed. This is option (a) of the C++ review of PR 314 (item 3), preferred over carrying a device index. The scan engine of 287-b maps the index to its device and point. The first draft of `TestHal` resolved every write through the channel's first device, which would write the wrong line with two devices.
+  - `AtStart` (`NOT_COMPILED`, `HOLD`, `SAFE`) is a field of `OutputFailSafe`, set by `describe_channels`. The framework's output compile, which comes after it, keeps it.
+  - After `describe_channels`, the framework refuses every output still `NOT_COMPILED` at the output's place (CF-642, a missing key the framework does not default). A backend that forgot `at_start` therefore cannot leave a local output with no defined start level (the SCADA review of PR 314, N1). `Binding::outputs_need_at_start` is true for a HAL and false for a frame protocol, whose outputs are remote.
+  - `CompiledConfig::control_attach_grace_ns` is copied from the file's process settings (8.13.2 rule 3).
+  - A HAL output's lists are one write of its target line: the order's value, high for `on`, low for `off` (8.5). `describe_channels` compiles them as `configure` does a protocol's.
+- **The test HAL** (`tests/test_hal.h`):
+  - lines in memory (`TestLines`) that a test sets and reads, with scripted ABSENT and FAILED opens, failing reads, and REFUSED, UNKNOWN and NOT_WRITTEN writes, and counts of writes and safe writes;
+  - addresses `{ line, direction, at_start }`;
+  - `value_list_only`: outputs get only a value list, so a single writes through it and the framework's write-shape check (8.4) is reached for a HAL (the C++ review, item 4);
+  - `forgets_at_start`: `describe_channels` compiles no `at_start` and refuses nothing, as a faulty backend would;
+  - no allocation in the scan-thread calls, so the scan thread's allocation test (conformance test 3) can run on it in 287-b.
+
+Tests:
+- `HalCompile.*`: the binding, `at_start` (`safe`, `hold`) and the safe list are compiled; no requests are planned; an output without `at_start` is refused at its place; `control_attach_grace` reaches the compiled configuration; a remote output's `at_start` stays `NOT_COMPILED`.
+- `TestHalChannelTest.*`: `at_start: safe` requests the line at its safe state, and `hold` keeps the level found; reads and writes; scripted failures, including that a failed open requests no line and sets no state.
+- `HalCompile.TheFrameworkRefusesAnOutputTheBackendLeftWithoutAtStart`: with `forgets_at_start`, the compile is INVALID_ARGUMENT with CF-642 naming the output and `at_start`.
+- `HalCompile.AValueListOutputPassesTheWriteShapeCheck`: a value-list output on a HAL line compiles, with a raw width of 1.
+- `TestHalTwoDevices.EachPointReachesItsOwnLine`: two devices on one channel; the samples are numbered 0 and 2 within the channel, and a write to point 3 sets the second device's line only.
+- Mutants checked: with `HalBinding::writable_shape` false, the value-list test fails; without keeping `at_start` through the output compile, three tests fail; with `HalBinding::outputs_need_at_start` false, the framework-refusal test fails.
+
+## D-249: A system call of libscada-tag interrupted by a signal is made again at most 16 times
+Date: 2026-12-07
+Phase / issue: 2, #316; follows #117 (the review of PR 313)
+Status: accepted for review
+
+Context: four calls of libscada-tag, all outside real-time code, retried after EINTR with no bound, so a storm of signals could keep a process looping in them:
+- the allocation of a new region file (`posix_fallocate` in `RegionBuilder::create`, at attach);
+- the read of a retain or alive file (`read_owned_file`);
+- the write of a retain or alive file (`write_file_atomically`, one part at a time);
+- the read of the boot_id (`read_boot_id`).
+The committee's review of PR 313 found the first next to the pre-fault retry, which PR 313 bounded (`PREFAULT_ATTEMPTS`, D-248), and its review of PR 317 the other three.
+
+Decision:
+- One helper, `retry_interrupted` (`interrupted.h`), makes such a call again only after EINTR, at most `INTERRUPTED_ATTEMPTS` = 16 times in all, the same number as the pre-fault. Every site uses it. For the write, the bound counts the interruptions of one part; a part that is written starts the count again.
+- Past the bound each site fails as it does for any other error of that call. Nothing else changes:
+  - The allocation: IO_ERROR "cannot allocate a region file", the temporary file removed, attach giving `SCADA_E_IO`.
+  - The read of a retain or alive file: IO_ERROR "cannot read the file".
+  - The write: IO_ERROR "cannot write a retain file", the temporary file removed and the old file left.
+  - The boot_id: read as unknown (all zero).
+- ENOSPC and EFBIG keep RESOURCE_EXHAUSTED where they had it. Without a storm of signals nothing changes.
+
+Reason: a bound keeps each call from looping without end. 16 is far above the interruptions a call sees in practice, which is one or two. No contract change: the contract says nothing about EINTR at these calls, and each outcome above is one the caller already handles.
+
+Consequences:
+- Tests, in `scada-tag-unit-test`:
+  - `Interrupted.*`, the helper through a fake call. 15 EINTR then success gives success after 16 calls. A storm of 100 EINTR gives EINTR after 16 calls. ENOSPC, EFBIG, EIO and EAGAIN are not retried.
+  - `InterruptedWrite.*`, the write through a fake file system (`RetainFileOps`). A write interrupted 15 times completes and the file is renamed into place. A storm fails the write at the bound with IO_ERROR, the temporary file unlinked and no rename.
+  - The storm tests fail with an unbounded helper: the loop reaches the 100th call and succeeds.
+- The allocation, the read of a retain file and the read of the boot_id call the operating system directly and have no seam. A real storm of signals cannot be produced deterministically, so they are covered by the helper's tests, and each site is a one-line call of it.
+- `PREFAULT_ATTEMPTS` (D-248) keeps its own template in `peer_regions.h`; it has the same number and shape.

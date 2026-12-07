@@ -154,7 +154,9 @@ public:
     // `dir_fd` is borrowed and must stay open for the life of the builder.
     // `name` is a region name built from validated names. A temporary file
     // of the same name and process id left by an earlier run is replaced.
-    // RESOURCE_EXHAUSTED if the file system has no room, IO_ERROR otherwise.
+    // RESOURCE_EXHAUSTED if the file system has no room, IO_ERROR otherwise,
+    // also when every one of INTERRUPTED_ATTEMPTS allocations was
+    // interrupted (decision D-249).
     [[nodiscard]] static Result<RegionBuilder> create(
         int dir_fd, std::string_view name, const RegionIdentity& identity,
         std::string& detail);
@@ -214,11 +216,13 @@ struct OpenedRegion {
 // wrong; UNAVAILABLE if it is not ready; DATA_CORRUPT if it is not a regular
 // file or its size or header differ; IO_ERROR otherwise. Every outcome but
 // success means "region missing" to a reader.
-[[nodiscard]] Result<OpenedRegion> open_region(int dir_fd,
-                                               std::string_view name,
-                                               const RegionIdentity& identity,
-                                               MapAccess access,
-                                               std::string& detail);
+//
+// If `os_error` is not null, it is set to the errno of a refusal (section
+// 3.3, #117): `open` failing with EMFILE, ENFILE, EACCES or ENOMEM, or
+// `mmap` with ENOMEM, EAGAIN or EACCES; to 0 for any other outcome.
+[[nodiscard]] Result<OpenedRegion> open_region(
+    int dir_fd, std::string_view name, const RegionIdentity& identity,
+    MapAccess access, std::string& detail, int* os_error = nullptr);
 
 // Removes the temporary files ".tmp.<name>.<digits>" owned by `uid` from the
 // directory open as `dir_fd` (section 3.2: a process removes its own stale

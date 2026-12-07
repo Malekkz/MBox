@@ -1,5 +1,6 @@
 #include "region_file.h"
 
+#include "interrupted.h"
 #include "layout.h"
 #include "shared_memory.h"
 
@@ -417,11 +418,10 @@ Result<RegionBuilder> RegionBuilder::create(int dir_fd, std::string_view name,
                             "no room for a region file")
                    : Status(StatusCode::IO_ERROR, "cannot size a region file");
     }
-    // Returns the error number; errno is not set.
-    int allocated = ::posix_fallocate(builder.file_.get(), 0, size);
-    while (allocated == EINTR) {
-        allocated = ::posix_fallocate(builder.file_.get(), 0, size);
-    }
+    // posix_fallocate returns the error number; errno is not set.
+    const int allocated = retry_interrupted([&builder, size]() noexcept {
+        return ::posix_fallocate(builder.file_.get(), 0, size);
+    });
     if (allocated != 0) {
         detail = describe("cannot allocate", builder.temporary_, allocated);
         return allocated == ENOSPC || allocated == EFBIG
@@ -478,7 +478,14 @@ Result<RegionBuilder::Published> RegionBuilder::publish(std::string& detail) {
 
 Result<OpenedRegion> open_region(int dir_fd, std::string_view name,
                                  const RegionIdentity& identity,
-                                 MapAccess access, std::string& detail) {
+                                 MapAccess access, std::string& detail,
+                                 int* os_error) {
+    const auto refused = [os_error](int error) {
+        if (os_error != nullptr) {
+            *os_error = error;
+        }
+    };
+    refused(0);
     const std::string path(name);
     // O_NONBLOCK: a FIFO under a region name must not block the open.
     const int flags = (access == MapAccess::READ_WRITE ? O_RDWR : O_RDONLY) |
@@ -488,6 +495,10 @@ Result<OpenedRegion> open_region(int dir_fd, std::string_view name,
     if (!region.file.valid()) {
         const int error = errno;
         detail = describe("cannot open", path, error);
+        if (error == EMFILE || error == ENFILE || error == EACCES ||
+            error == ENOMEM) {
+            refused(error);
+        }
         switch (error) {
             case ENOENT:
                 return Status(StatusCode::NOT_FOUND, "no such region file");
@@ -504,7 +515,8 @@ Result<OpenedRegion> open_region(int dir_fd, std::string_view name,
     }
     struct stat info {};
     if (::fstat(region.file.get(), &info) != 0) {
-        detail = describe("cannot examine", path, errno);
+        const int error = errno;
+        detail = describe("cannot examine", path, error);
         return Status(StatusCode::IO_ERROR, "cannot examine a region file");
     }
     if (!S_ISREG(info.st_mode)) {
@@ -533,7 +545,11 @@ Result<OpenedRegion> open_region(int dir_fd, std::string_view name,
         region.file.get(), static_cast<std::size_t>(identity.size_bytes),
         access);
     if (!memory.ok()) {
-        detail = describe("cannot map", path, errno);
+        const int error = errno;
+        if (error == ENOMEM || error == EAGAIN || error == EACCES) {
+            refused(error);
+        }
+        detail = describe("cannot map", path, error);
         return memory.status();
     }
     region.memory = std::move(memory).value();

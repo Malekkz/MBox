@@ -213,6 +213,11 @@ enum class FailSafeAction : std::uint8_t {
 // compile (CF-643). `refresh_ns`: CS `refresh`, 0 for none. Carried out
 // from phase 5 and 6 (8.12, 8.13); until then R-22 refuses commands on
 // the outputs they would act on.
+// `at_start` of a local output (CS B.2; driver interface contract 13.4):
+// HOLD requests the line as it is and keeps the level read, SAFE requests
+// it at the output's `safe_state`. NOT_COMPILED for a remote output.
+enum class AtStart : std::uint8_t { NOT_COMPILED = 0, HOLD, SAFE };
+
 struct OutputFailSafe {
     FailSafeAction on_shutdown = FailSafeAction::NOT_COMPILED;
     FailSafeAction on_control_loss = FailSafeAction::NOT_COMPILED;
@@ -225,6 +230,9 @@ struct OutputFailSafe {
     std::optional<OrderChoice> release{};
     // NOLINTEND(readability-redundant-member-init)
     std::int64_t refresh_ns = 0;
+    // A local output's `at_start`, compiled by its HAL's
+    // `describe_channels` (13.5; D-251).
+    AtStart at_start = AtStart::NOT_COMPILED;
 };
 
 // The most writes per day a point may allow (PR 193 S2; on #136): the
@@ -424,6 +432,10 @@ struct CompiledConfig {
     // code.
     std::int64_t generation_change_limit_ns =
         DEFAULT_GENERATION_CHANGE_LIMIT_NS;
+    // `data_plane.processes.<process>.control_attach_grace` of the file (CS;
+    // driver interface contract 8.13.2 rule 3; D-251): 0 for a
+    // configuration built in code.
+    std::int64_t control_attach_grace_ns = 0;
     // The file's own enumerations (CS 13.3), applied live (D-214).
     RowDigest live_digest{};
 };
