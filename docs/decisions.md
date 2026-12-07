@@ -6385,7 +6385,7 @@ Consequences:
 ## D-248: A region of another process that cannot be mapped is counted, and `scada_tag_map_status` shows why (#117)
 Date: 2026-12-07
 Phase / issue: 2, #117
-Status: proposed. The lead's ruling on #117 (2026-12-07): option A, a new read-only call as TD 2.2 (minor). The committee approved the text with changes (rev 2). Contract 2.2 is pending the product owner's approval; not to be merged before.
+Status: proposed. The lead's ruling on #117 (2026-12-07): option A, a new read-only call as TD 2.2 (minor). The committee approved the text with changes (rev 2). Contract 2.2 approved by the product owner on 2026-12-07 (recorded on #117).
 
 Context: `PeerRegions` drops a region of another process when its open, map or pre-fault fails, whatever the reason, and TD 3.3 said "the library reports no cause". An observer under `mlockall` with a locked-memory limit too small for a peer's region read that peer's tags as BAD with OWNER_DOWN, while `scada_proc_status` showed the process up; no return code, counter or log record gave the cause (the issue's experiment). `scada_status` is full at 32 bytes, the free bytes of `scada_owner_info_t` are reserved (their use is itself a minor version), and the library has no logger.
 

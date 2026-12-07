@@ -2,9 +2,9 @@
 
 | | |
 | --- | --- |
-| Contract version | 2.2 (proposed) |
+| Contract version | 2.2 |
 | Layout version | 2 |
-| Status | Accepted as 1.0 at the close of phase 1 (issue #21, P1-13, D-66). 1.1 approved by the product owner on 2026-11-26 (issue #151, D-143). 1.2 approved by the product owner on 2026-11-28 (issue #89, D-171): the alive file, the age a bound judges and the wait for the clock at start; with it the retain part of 1.1 is implemented. 2.0 approved by the product owner on 2026-11-30 (issue #228, D-200): layout version 2, a request id is never 0. Layout version 2 is frozen. 2.1 approved by the product owner on 2026-12-02 (issue #104, D-209): `scada_tag_config_hash`. 2.2 proposed (issue #117, D-248): `scada_tag_map_status`; pending the product owner's approval. |
+| Status | Accepted as 1.0 at the close of phase 1 (issue #21, P1-13, D-66). 1.1 approved by the product owner on 2026-11-26 (issue #151, D-143). 1.2 approved by the product owner on 2026-11-28 (issue #89, D-171): the alive file, the age a bound judges and the wait for the clock at start; with it the retain part of 1.1 is implemented. 2.0 approved by the product owner on 2026-11-30 (issue #228, D-200): layout version 2, a request id is never 0. Layout version 2 is frozen. 2.1 approved by the product owner on 2026-12-02 (issue #104, D-209): `scada_tag_config_hash`. 2.2 approved by the product owner on 2026-12-07 (issue #117, D-248): `scada_tag_map_status`. |
 | Implements | Reference architecture 1.1, section 5 |
 | Owners of this contract | `scada-tagd`, `libscada-tag` |
 
@@ -12,7 +12,7 @@ This contract defines the shared-memory data plane exactly enough that two
 independent implementations would interoperate. All access goes through
 `libscada-tag`; no other code may depend on the binary layout.
 
-This is version 2.2 (proposed), and layout version 2 is frozen. Layout version 2
+This is version 2.2, and layout version 2 is frozen. Layout version 2
 differs from 1 only in the request id encoding (section 14.2). A later
 change is one of three levels (product owner, 2026-11-22, D-66):
 
@@ -2859,7 +2859,7 @@ Smaller points where this contract adds to or narrows the reference:
 | 2.0 | 2026-11-30 | Issue #228 (D-200), approved by the product owner on 2026-11-30 on the committee's rulings. Layout version 2: a request id is `((queue_id + 1) << 48) \| position`, never 0, so an OPERATE or CANCEL can name the first request of queue 0 (sections 9.4, 9.5, 14.2). The introduction and the status: version 2.0, layout version 2 frozen. Nothing else changes. |
 | 2.1 | 2026-12-02 | Issue #104 (D-209), approved by the product owner on 2026-12-02. Section 13: `scada_tag_config_hash` and `SCADA_CONFIG_HASH_SIZE`, the generation's `config_hash` from its header, for a process or an observer context; `SCADA_E_INVALID` for NULL. A driver needs it to load the version of its generation (configuration schemas 13.5). Nothing else changes. |
 | 2.1 (erratum) | 2026-12-07 | Issue #118 (D-247), editorial, by the lead; no version change. Section 10.1: the sentence saying a heartbeat can lie ahead of the reader's clock only by far less than the timeout was false under preemption. It now says a reader reads its clock again before judging a heartbeat that lies more than the timeout ahead stale, and judges it stale only if it is still more than the timeout ahead of that reading. The three rules, their order and the layout are unchanged. |
-| 2.2 (proposed) | 2026-12-07 | Issue #117 (D-248), pending the product owner's approval. Section 13: `scada_tag_map_status` and `scada_map_status` (32 bytes), with the `SCADA_REGION_*` values: the count, error, region and time of the regions of other processes a context could not map, and how many are refused now. Section 3.3: such a region still reads as missing; the library counts the refusal and keeps the latest, which the call reports; what counts as a refusal; the safety note (#308). Nothing else changes. |
+| 2.2 | 2026-12-07 | Issue #117 (D-248), approved by the product owner on 2026-12-07. Section 13: `scada_tag_map_status` and `scada_map_status` (32 bytes), with the `SCADA_REGION_*` values: the count, error, region and time of the regions of other processes a context could not map, and how many are refused now. Section 3.3: such a region still reads as missing; the library counts the refusal and keeps the latest, which the call reports; what counts as a refusal; the safety note (#308). Nothing else changes. |
 
 Migration, 2.1 to 2.2: none. One read-only function is added to the
 library interface; no structure, layout, owner, mode, file, return code or
