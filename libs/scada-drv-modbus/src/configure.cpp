@@ -506,12 +506,10 @@ private:
     }
 
     // False, with a refusal, for an address with keys this driver does not
-    // bind yet: a string's, or a time base of its own (D-242).
+    // bind yet: a string's (D-242). An address's own `device_time` is the
+    // framework's to compile (D-245): the protocol leaves it alone.
     bool bound_here(NodeId address) {
-        // `device_time` of an address is refused by name, never read with
-        // the device's rule, until the framework compiles it (D-242).
-        constexpr std::array<std::string_view, 3> LATER{"length", "encoding",
-                                                        "device_time"};
+        constexpr std::array<std::string_view, 2> LATER{"length", "encoding"};
         // The first such key is refused, and the search stops there.
         return std::ranges::all_of(LATER, [this,
                                            address](std::string_view key) {
