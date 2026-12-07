@@ -51,6 +51,11 @@ file holds the same lines (`#` starts a comment line). Numbers are decimal
 or `0x` hex. L is a listener's name, U a unit id (0 to 255), TABLE one of
 `coil`, `discrete`, `input`, `holding`.
 
+The control socket is its owner's only (mode 0600). A line longer than
+4,096 bytes drops its client. At start, a socket file nobody listens on is
+replaced; a socket in use, or any other file at the path, is refused
+(D-243).
+
 | Command | Effect (DI 14 item) |
 | --- | --- |
 | `device L U [gap illegal\|zero\|sentinel V]` | A device on unit U; what it answers for an address it does not map (6) |
@@ -69,11 +74,12 @@ or `0x` hex. L is a listener's name, U a unit id (0 to 255), TABLE one of
 | `listener L idle_close MS` | A connection idle for MS ms is closed; 0 never (5) |
 | `listener L max_connections N` | A connection past N open ones is closed at once (5) |
 
-Fault kinds: `delay MS` (answer late), `silent`, `exception CODE`, `broken`
-(protocol id 1), `other_tid`, `other_unit`, `oversize` (300 bytes that
-claim the longest length), `close`, `max_quantity N` (a read of more than
-N units: 03), `min_interval MS` (a request within MS ms of the device's
-last: busy, 06).
+Fault kinds: `delay MS` (answer late), `silent`, `exception CODE`,
+`broken` (protocol id 1), `short` (a read's answer one data byte short,
+its byte count and length lowered to match), `other_tid`, `other_unit`,
+`oversize` (300 bytes that claim the longest length), `close`,
+`max_quantity N` (a read of more than N units: 03), `min_interval MS` (a
+request within MS ms of the device's last: busy, 06).
 
 A second master (item 9) is any other connection to the same listener, or
 the test's own `set`. Every request is reported in order with its time

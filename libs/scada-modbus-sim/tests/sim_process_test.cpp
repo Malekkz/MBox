@@ -28,6 +28,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <csignal>
@@ -78,6 +79,32 @@ std::vector<std::byte> read_holding(unsigned tid, unsigned unit,
                   address & 0xFFU, quantity >> 8U, quantity & 0xFFU});
 }
 
+// A connection to the control socket at `path`; invalid when refused.
+UniqueFd connect_unix(const std::string& path) {
+    UniqueFd peer(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    std::copy(path.begin(), path.end(), std::begin(address.sun_path));
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast,scada-banned): the sockets interface takes a sockaddr pointer
+    if (::connect(peer.get(), reinterpret_cast<sockaddr*>(&address),
+                  sizeof address) != 0) {
+        return {};
+    }
+    return peer;
+}
+
+// The simulator started with listener `gw` and the control socket `control`.
+std::optional<ChildProcess> start_child(
+    const std::string& control, const std::vector<std::string>& extra = {}) {
+    std::vector<std::string> arguments{"--listen", "gw", "--control", control};
+    arguments.insert(arguments.end(), extra.begin(), extra.end());
+    return ChildProcess::start(sim_command(arguments));
+}
+
+bool says_ready(std::string_view out) {
+    return out.find("ready\n") != std::string_view::npos;
+}
+
 // The simulator running with listener `gw`, its port and its control
 // socket.
 class Sim {
@@ -97,17 +124,8 @@ public:
             return nullptr;
         }
         const std::string control = (dir->path() / "control").string();
-        std::vector<std::string> arguments{"--listen", "gw", "--control",
-                                           control};
-        arguments.insert(arguments.end(), extra.begin(), extra.end());
-        std::optional<ChildProcess> child =
-            ChildProcess::start(sim_command(arguments));
-        if (!child || !child->wait_for_output(
-                          [](std::string_view out) {
-                              return out.find("ready\n") !=
-                                     std::string_view::npos;
-                          },
-                          WAIT)) {
+        std::optional<ChildProcess> child = start_child(control, extra);
+        if (!child || !child->wait_for_output(says_ready, WAIT)) {
             ADD_FAILURE() << "the simulator did not start: "
                           << (child ? child->err() : std::string());
             return nullptr;
@@ -129,15 +147,8 @@ public:
     // Sends `line` on the control socket and returns its reply line.
     std::string command(const std::string& line) {
         if (!control_.valid()) {
-            control_ =
-                UniqueFd(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
-            sockaddr_un address{};
-            address.sun_family = AF_UNIX;
-            std::copy(control_path_.begin(), control_path_.end(),
-                      std::begin(address.sun_path));
-            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast,scada-banned): the sockets interface takes a sockaddr pointer
-            if (::connect(control_.get(), reinterpret_cast<sockaddr*>(&address),
-                          sizeof address) != 0) {
+            control_ = connect_unix(control_path_);
+            if (!control_.valid()) {
                 return "connect failed";
             }
         }
@@ -179,6 +190,9 @@ public:
     }
 
     ChildProcess& child() { return child_; }
+    [[nodiscard]] const std::string& control_path() const {
+        return control_path_;
+    }
 
 private:
     TempDirectory dir_;
@@ -401,6 +415,104 @@ TEST(SimProcess, AStopSignalEndsItWithZero) {
     ASSERT_NE(sim, nullptr);
     ASSERT_TRUE(sim->child().send_signal(SIGTERM));
     EXPECT_EQ(sim->child().wait_for_exit(WAIT), 0);
+}
+
+// The control socket can set faults: it is its owner's only (D-243).
+TEST(SimProcess, TheControlSocketIsItsOwnersOnly) {
+    std::unique_ptr<Sim> sim = Sim::start();
+    ASSERT_NE(sim, nullptr);
+    struct stat found {};
+    ASSERT_EQ(::lstat(sim->control_path().c_str(), &found), 0);
+    EXPECT_TRUE(S_ISSOCK(found.st_mode));
+    EXPECT_EQ(found.st_mode & 0777U, 0600U);
+}
+
+// True when `client`'s peer closes it within WAIT without answering.
+bool dropped(const UniqueFd& client) {
+    pollfd ready{.fd = client.get(), .events = POLLIN, .revents = 0};
+    if (::poll(&ready, 1, static_cast<int>(WAIT.count())) != 1) {
+        return false;
+    }
+    std::array<char, 64> chunk{};
+    return ::recv(client.get(), chunk.data(), chunk.size(), 0) <= 0;
+}
+
+// A control client that never ends its line is dropped at 4,096 bytes, so
+// that it cannot grow the simulator's memory; the simulator goes on.
+TEST(SimProcess, AControlLineOverTheLimitDropsTheClient) {
+    std::unique_ptr<Sim> sim = Sim::start();
+    ASSERT_NE(sim, nullptr);
+    const UniqueFd client = connect_unix(sim->control_path());
+    ASSERT_TRUE(client.valid());
+    const std::string line(4097, 'x');
+    ASSERT_EQ(::send(client.get(), line.data(), line.size(), MSG_NOSIGNAL),
+              static_cast<ssize_t>(line.size()));
+    EXPECT_TRUE(dropped(client));
+    EXPECT_EQ(sim->command("device gw 1"), "ok");
+}
+
+// Starts the simulator on `control` and expects it to end with 1 and say
+// `why`.
+void expect_refused(const std::string& control, std::string_view why) {
+    std::optional<ChildProcess> child = start_child(control);
+    if (!child) {
+        ADD_FAILURE() << "the simulator did not start";
+        return;
+    }
+    EXPECT_EQ(child->wait_for_exit(WAIT), 1);
+    EXPECT_NE(child->err().find(why), std::string::npos) << child->err();
+}
+
+// Leaves a socket file at `path` that nobody listens on, as a run that was
+// killed does.
+bool leave_stale_socket(const std::string& path) {
+    const UniqueFd left(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    std::copy(path.begin(), path.end(), std::begin(address.sun_path));
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast,scada-banned): the sockets interface takes a sockaddr pointer
+    return ::bind(left.get(), reinterpret_cast<sockaddr*>(&address),
+                  sizeof address) == 0;
+}
+
+// A socket file a running simulator listens on is refused, and the running
+// one goes on (D-243).
+TEST(SimProcess, AControlSocketInUseIsRefused) {
+    std::unique_ptr<Sim> sim = Sim::start();
+    ASSERT_NE(sim, nullptr);
+    expect_refused(sim->control_path(), "in use");
+    EXPECT_EQ(sim->command("device gw 1"), "ok");
+}
+
+// A socket file nobody listens on, left by a run that was killed, is
+// replaced (D-243).
+TEST(SimProcess, AStaleControlSocketIsReplaced) {
+    std::optional<TempDirectory> dir = TempDirectory::create("/tmp/mbsim-");
+    if (!dir) {
+        FAIL() << "no temporary directory";
+    }
+    const std::string stale = (dir->path() / "stale").string();
+    ASSERT_TRUE(leave_stale_socket(stale));
+    std::optional<ChildProcess> replaced = start_child(stale);
+    if (!replaced) {
+        FAIL() << "the simulator did not start";
+    }
+    EXPECT_TRUE(replaced->wait_for_output(says_ready, WAIT)) << replaced->err();
+    EXPECT_TRUE(connect_unix(stale).valid());
+}
+
+// Any other file at the control path is refused and left as it is (D-243).
+TEST(SimProcess, AControlPathThatIsNotASocketIsRefusedAndKept) {
+    std::optional<TempDirectory> dir = TempDirectory::create("/tmp/mbsim-");
+    if (!dir) {
+        FAIL() << "no temporary directory";
+    }
+    const std::string plain = (dir->path() / "plain").string();
+    std::ofstream(plain) << "not a socket\n";
+    expect_refused(plain, "not a socket");
+    std::ifstream kept(plain);
+    std::string text;
+    EXPECT_TRUE(std::getline(kept, text) && text == "not a socket");
 }
 
 }  // namespace

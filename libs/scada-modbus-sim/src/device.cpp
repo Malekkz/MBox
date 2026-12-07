@@ -20,6 +20,22 @@ constexpr std::uint16_t VALUE_MASK = 0xFFFFU;
 // The low bytes of the header's protocol id and length.
 constexpr std::size_t PROTOCOL_LOW = 3;
 constexpr std::size_t LENGTH_LOW = 5;
+// A read answer's byte count (MBAP, unit id and function before it).
+constexpr std::size_t BYTE_COUNT_AT = 8;
+
+// Takes the last data byte off a read answer and lowers its byte count and
+// header length to match: a frame whole in itself, of the wrong size for
+// its request. An exception answer is left as it is.
+void shorten(std::vector<std::byte>& frame) {
+    if (frame.size() <= BYTE_COUNT_AT + 1) {
+        return;
+    }
+    frame.pop_back();
+    frame[BYTE_COUNT_AT] = static_cast<std::byte>(
+        std::to_integer<unsigned>(frame[BYTE_COUNT_AT]) - 1U);
+    frame[LENGTH_LOW] = static_cast<std::byte>(
+        std::to_integer<unsigned>(frame[LENGTH_LOW]) - 1U);
+}
 
 bool bit_table(Table table) noexcept {
     return table == Table::COIL || table == Table::DISCRETE;
@@ -189,6 +205,7 @@ Reply Device::answer(const Request& request, const Fault* fault,
             case Fault::Kind::DELAY:
                 reply.delay_ms = fault->value;
                 break;
+            case Fault::Kind::SHORT:
             case Fault::Kind::SILENT:
             case Fault::Kind::CLOSE:
                 break;
@@ -201,6 +218,9 @@ Reply Device::answer(const Request& request, const Fault* fault,
         return reply;
     }
     append_read_answer(reply.frame, echoed, values);
+    if (fault != nullptr && fault->kind == Fault::Kind::SHORT) {
+        shorten(reply.frame);
+    }
     return reply;
 }
 

@@ -57,11 +57,12 @@ struct FaultWord {
     bool valued;
 };
 
-constexpr std::array<FaultWord, 10> FAULTS{{
+constexpr std::array<FaultWord, 11> FAULTS{{
     {"delay", Fault::Kind::DELAY, true},
     {"silent", Fault::Kind::SILENT, false},
     {"exception", Fault::Kind::EXCEPTION, true},
     {"broken", Fault::Kind::BROKEN, false},
+    {"short", Fault::Kind::SHORT, false},
     {"other_tid", Fault::Kind::OTHER_TID, false},
     {"other_unit", Fault::Kind::OTHER_UNIT, false},
     {"oversize", Fault::Kind::OVERSIZE, false},

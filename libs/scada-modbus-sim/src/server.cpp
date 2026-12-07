@@ -27,6 +27,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -42,6 +43,7 @@ constexpr std::size_t READ_CHUNK = 512;
 // is a peer that does not speak Modbus TCP.
 constexpr std::size_t MAX_PENDING_BYTES = 2 * MAX_FRAME_BYTES;
 constexpr std::size_t MAX_CONTROL_LINE = 4096;
+constexpr mode_t OWNER_ONLY = 0600;
 constexpr int MAX_WAIT_MS = 1000;
 constexpr std::uint32_t LOOPBACK = 0x7F00'0001U;  // 127.0.0.1
 // NOLINTBEGIN(misc-include-cleaner): reached through <sys/socket.h>
@@ -125,24 +127,65 @@ Result<Fd> listen_tcp(std::uint16_t& port) {
     return socket_fd;
 }
 
+// A socket file already at `path` (D-243): one a process listens on is
+// refused, one that nobody listens on is left from a run that ended without
+// its clean-up and is removed; anything else at `path` is refused.
+Status clear_stale(const std::string& path, const sockaddr_un& address) {
+    struct stat found {};
+    if (::lstat(path.c_str(), &found) != 0) {
+        return errno == ENOENT ? Status{}
+                               : Status(StatusCode::IO_ERROR,
+                                        "control path cannot be examined");
+    }
+    if (!S_ISSOCK(found.st_mode)) {
+        return {StatusCode::ALREADY_EXISTS,
+                "control path exists and is not a socket"};
+    }
+    const Fd probe(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    if (!probe.valid()) {
+        return {StatusCode::IO_ERROR, "socket failed"};
+    }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast,scada-banned): the sockets interface takes a sockaddr pointer
+    if (::connect(probe.get(), reinterpret_cast<const sockaddr*>(&address),
+                  sizeof address) == 0) {
+        return {StatusCode::ALREADY_EXISTS,
+                "control socket in use by another process"};
+    }
+    if (errno != ECONNREFUSED || ::unlink(path.c_str()) != 0) {
+        return {StatusCode::IO_ERROR, "stale control socket cannot be removed"};
+    }
+    return {};
+}
+
+// The control socket, readable and writable by its owner only (0600): a
+// client can set faults, so another user must not reach it in a shared
+// directory. The mode is set before `listen`, so no connection is taken
+// before it holds; on a failure after `bind` the file is removed.
 Result<Fd> listen_unix(const std::string& path) {
     sockaddr_un address{};
     if (path.size() + 1 > sizeof address.sun_path) {
         return Status(StatusCode::INVALID_ARGUMENT,
                       "control socket path too long");
     }
+    address.sun_family = AF_UNIX;
+    std::copy(path.begin(), path.end(), std::begin(address.sun_path));
+    if (const Status cleared = clear_stale(path, address); !cleared.ok()) {
+        return cleared;
+    }
     Fd socket_fd(
         ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
     if (!socket_fd.valid()) {
         return Status(StatusCode::IO_ERROR, "socket failed");
     }
-    address.sun_family = AF_UNIX;
-    std::copy(path.begin(), path.end(), std::begin(address.sun_path));
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast,scada-banned): the sockets interface takes a sockaddr pointer
     if (::bind(socket_fd.get(), reinterpret_cast<const sockaddr*>(&address),
-               sizeof address) != 0 ||
+               sizeof address) != 0) {
+        return Status(StatusCode::IO_ERROR, "control bind failed");
+    }
+    if (::chmod(path.c_str(), OWNER_ONLY) != 0 ||
         ::listen(socket_fd.get(), BACKLOG) != 0) {
-        return Status(StatusCode::IO_ERROR, "control bind or listen failed");
+        (void)::unlink(path.c_str());
+        return Status(StatusCode::IO_ERROR, "control chmod or listen failed");
     }
     return socket_fd;
 }

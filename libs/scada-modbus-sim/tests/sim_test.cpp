@@ -95,6 +95,17 @@ TEST(SimFrame, AnswersOfBitsRegistersAndExceptions) {
     EXPECT_EQ(out, bytes({0, 7, 0, 0, 0, 3, 1, 0x83, 0x02}));
 }
 
+// The last address is 65,535: a read past it is a quantity the request
+// cannot have (03), however few units it asks for.
+TEST(SimFrame, AReadPastTheLastAddressIsIllegal) {
+    EXPECT_TRUE(quantity_allowed(holding(65535, 1)));
+    EXPECT_FALSE(quantity_allowed(holding(65535, 2)));
+    EXPECT_FALSE(quantity_allowed(holding(65534, 3)));
+    Request coils = holding(65535, 2);
+    coils.function = 1;
+    EXPECT_FALSE(quantity_allowed(coils));
+}
+
 // --- commands ----------------------------------------------------------------
 
 TEST(SimCommand, EachCommandParses) {
@@ -109,6 +120,10 @@ TEST(SimCommand, EachCommandParses) {
     EXPECT_EQ(device->fault.function, 3);
     ASSERT_TRUE(device->fault.addresses.has_value());
     EXPECT_EQ(device->fault.times, 2U);
+    const Command shortened = parse_command("fault gw 3 short");
+    ASSERT_NE(std::get_if<DeviceCommand>(&shortened), nullptr);
+    EXPECT_EQ(std::get<DeviceCommand>(shortened).fault.kind,
+              Fault::Kind::SHORT);
     const Command set = parse_command("set gw 3 holding 100 1 2 0xFFFF");
     ASSERT_NE(std::get_if<DeviceCommand>(&set), nullptr);
     EXPECT_EQ(std::get<DeviceCommand>(set).values,
@@ -225,6 +240,11 @@ TEST(SimDevice, FramesThatAreWrongOnPurpose) {
     EXPECT_EQ(answer_of(device, holding(0, 1))[6], std::byte{2});
     device.add_fault(fault(Fault::Kind::BROKEN, 0, 1));
     EXPECT_EQ(answer_of(device, holding(0, 1))[3], std::byte{1});
+    // One data byte short, its byte count and length lowered to match: whole
+    // as a frame, the wrong size for its request.
+    device.add_fault(fault(Fault::Kind::SHORT, 0, 1));
+    EXPECT_EQ(answer_of(device, holding(0, 2)),
+              bytes({0, 7, 0, 0, 0, 6, 1, 3, 3, 0, 0, 0}));
     device.add_fault(fault(Fault::Kind::OVERSIZE, 0, 1));
     EXPECT_EQ(answer_of(device, holding(0, 1)).size(), 300U);
     device.add_fault(fault(Fault::Kind::CLOSE, 0, 1));
@@ -259,6 +279,15 @@ TEST(SimDevice, ARampCountsWithTheClock) {
     input.function = 4;
     EXPECT_EQ(answer_of(device, input, 1, 0).back(), std::byte{0});
     EXPECT_EQ(answer_of(device, input, 1, 250).back(), std::byte{6});
+}
+
+TEST(SimDevice, AReadPastTheLastAddressIsAnsweredIllegalValue) {
+    Device device;
+    device.set_gap(Gap::ZERO, 0);
+    EXPECT_EQ(answer_of(device, holding(65535, 1)),
+              bytes({0, 7, 0, 0, 0, 5, 1, 3, 2, 0, 0}));
+    EXPECT_EQ(answer_of(device, holding(65535, 2)),
+              bytes({0, 7, 0, 0, 0, 3, 1, 0x83, 0x03}));
 }
 
 TEST(SimDevice, AnUnsupportedFunctionIsIllegal) {

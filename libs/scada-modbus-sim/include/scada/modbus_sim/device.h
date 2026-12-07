@@ -63,6 +63,8 @@ struct Fault {
         SILENT,        // read the request, answer nothing
         EXCEPTION,     // answer exception `value`
         BROKEN,        // answer a frame with a bad protocol id
+        SHORT,         // a read's answer one data byte short, its byte
+                       // count and length agreeing with what is sent
         OTHER_TID,     // answer with the transaction id plus one
         OTHER_UNIT,    // answer as unit id plus one
         OVERSIZE,      // answer 300 bytes that claim a 254-byte length
