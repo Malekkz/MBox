@@ -1,10 +1,7 @@
 // The corpus's pinned Modbus files (`libs/scada-conf/tests/corpus/*/
 // expanded-files/drv-modbus.json`) through the framework's compile step with
 // the Modbus protocol: what validation accepted, the driver accepts (D-185,
-// D-242). The files with outputs (s5-valid-contract-examples,
-// s5-valid-fail-safe-defaults, s5-valid-process-settings) join the list
-// with slice 105b-2, which compiles the write lists of CS A.5: until then
-// the framework's compile refuses an output without them.
+// D-242), outputs and their write lists of CS A.5 included.
 
 #include "scada/common/result.h"
 #include "scada/common/status.h"
@@ -56,7 +53,9 @@ std::string all_errors(conf::Diagnostics& errors) {
 
 TEST(Corpus, EveryPinnedModbusFileCompiles) {
     for (const char* name :
-         {"s3-valid-power-meter", "s5-valid-enums-from-file"}) {
+         {"s3-valid-power-meter", "s5-valid-contract-examples",
+          "s5-valid-enums-from-file", "s5-valid-fail-safe-defaults",
+          "s5-valid-process-settings"}) {
         Result<conf::ExpandedConfig> file =
             conf::load_expanded_config(corpus_file(name), "drv-modbus");
         ASSERT_TRUE(file.ok()) << name << ": " << file.status().message();

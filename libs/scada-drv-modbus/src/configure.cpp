@@ -5,9 +5,9 @@
 // refuses the same trees first wherever it can, so a refusal here means the
 // two disagree, and the check mode reports it at validation.
 
+#include "binder.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
-#include "scada/conf/expand.h"
 #include "scada/conf/node.h"
 #include "scada/conf/read.h"
 #include "scada/driver/compiled.h"
@@ -39,22 +39,26 @@ namespace {
 using conf::Document;
 using conf::NodeId;
 using conf::NodeKind;
+using detail::address_of;
+using detail::ALL_FUNCTIONS;
+using detail::Binder;
+using detail::CF_FUNCTION;
+using detail::CF_PLAN;
+using detail::CF_SIDE_EFFECT_READ;
+using detail::CF_VALUE;
+using detail::MAX_ADDRESS;
+using detail::MAX_UNIT_ID;
+using detail::MAX_WRITE_REGISTERS;
+using detail::Named;
+using detail::range_text;
+using detail::REGISTER_BITS;
+using detail::TABLE_NAMES;
 using driver::CompiledChannel;
 using driver::CompiledDevice;
 using driver::CompiledPoint;
 using driver::RawKind;
 using driver::ReadRange;
 
-// The codes of CS A.6, and the framework's second-line codes of DI 17.1
-// that a protocol's `configure` gives too.
-constexpr std::uint16_t CF_VALUE = 641;
-constexpr std::uint16_t CF_MISSING = 642;
-constexpr std::uint16_t CF_PLAN = 650;
-constexpr std::uint16_t CF_FUNCTION = 651;
-constexpr std::uint16_t CF_SIDE_EFFECT_READ = 653;
-
-constexpr std::int64_t MAX_ADDRESS = 65'535;
-constexpr std::int64_t MAX_UNIT_ID = 255;
 constexpr std::int64_t RTU_MIN_UNIT_ID = 1;
 constexpr std::int64_t RTU_MAX_UNIT_ID = 247;
 constexpr std::int64_t DEFAULT_PORT = 502;
@@ -65,23 +69,6 @@ constexpr std::int64_t MAX_BAUD = 4'000'000;
 constexpr std::int64_t RTU_DATA_BITS = 8;
 constexpr std::int64_t MAX_TURNAROUND_NS = 1'000'000'000;
 constexpr std::int64_t MAX_GAP = 124;
-constexpr std::int64_t MAX_WRITE_REGISTERS = 123;
-constexpr unsigned REGISTER_BITS = 16;
-constexpr std::uint32_t ALL_FUNCTIONS = (1U << 1U) | (1U << 2U) | (1U << 3U) |
-                                        (1U << 4U) | (1U << 5U) | (1U << 6U) |
-                                        (1U << 15U) | (1U << 16U);
-
-struct Named {
-    std::string_view name;
-    std::uint8_t value;
-};
-
-constexpr std::array<Named, 4> TABLE_NAMES{{
-    {"coil", static_cast<std::uint8_t>(Table::COIL)},
-    {"discrete", static_cast<std::uint8_t>(Table::DISCRETE)},
-    {"input", static_cast<std::uint8_t>(Table::INPUT)},
-    {"holding", static_cast<std::uint8_t>(Table::HOLDING)},
-}};
 
 struct TypeInfo {
     std::string_view name;
@@ -105,10 +92,35 @@ constexpr std::array<TypeInfo, 11> TYPES{{
     {"float64", RawType::FLOAT64, RawKind::FLOAT, 64, 4},
 }};
 
-// The raw types and address keys of slice 105b-2 (CS A.2): refused here
-// until that slice binds them.
-constexpr std::array<std::string_view, 5> LATER_TYPES{
-    "string", "bytes", "mod10k", "epoch", "datetime"};
+// The raw types bound in a later slice (D-242): refused here by name.
+constexpr std::array<std::string_view, 2> LATER_TYPES{"string", "bytes"};
+
+// The extra register types of CS A.2, each with keys of its own.
+struct TimeType {
+    std::string_view name;
+    RawType type;
+};
+
+constexpr std::array<Named, 8> DATE_FIELDS{{
+    {"year", static_cast<std::uint8_t>(DateField::YEAR)},
+    {"year2", static_cast<std::uint8_t>(DateField::YEAR2)},
+    {"month", static_cast<std::uint8_t>(DateField::MONTH)},
+    {"day", static_cast<std::uint8_t>(DateField::DAY)},
+    {"hour", static_cast<std::uint8_t>(DateField::HOUR)},
+    {"minute", static_cast<std::uint8_t>(DateField::MINUTE)},
+    {"second", static_cast<std::uint8_t>(DateField::SECOND)},
+    {"ms", static_cast<std::uint8_t>(DateField::MS)},
+}};
+
+constexpr std::int64_t MIN_MOD10K_REGISTERS = 2;
+constexpr std::int64_t MAX_MOD10K_REGISTERS = 4;
+constexpr std::int64_t NS_PER_S = 1'000'000'000;
+constexpr std::int64_t NS_PER_MS = 1'000'000;
+constexpr std::int64_t DECIMAL_BASE = 10;
+constexpr unsigned WORD_BITS = 32;
+constexpr unsigned LONG_BITS = 64;
+constexpr std::uint8_t RAW_TIME_BITS = 64;
+constexpr std::uint8_t DOUBLE_POINT_BITS = 2;
 
 // The read function of a table (CS A.2: 1, 2, 4, 3).
 constexpr std::uint8_t read_function(Table table) noexcept {
@@ -124,135 +136,6 @@ constexpr std::uint8_t read_function(Table table) noexcept {
     }
     return static_cast<std::uint8_t>(Function::READ_HOLDING_REGISTERS);
 }
-
-std::string table_name(Table table) {
-    return std::string(TABLE_NAMES.at(static_cast<std::size_t>(table)).name);
-}
-
-class Binder {
-public:
-    Binder(const Document& document, const conf::ExpandedTree* tree,
-           driver::ConfigErrors& errors)
-        : document_(&document), tree_(tree), errors_(&errors) {}
-
-    [[nodiscard]] bool ok() const noexcept { return ok_; }
-    [[nodiscard]] const Document& document() const noexcept {
-        return *document_;
-    }
-
-    [[nodiscard]] std::optional<NodeId> child(NodeId map,
-                                              std::string_view key) const {
-        if (document_->kind(map) != NodeKind::MAP) {
-            return std::nullopt;
-        }
-        return document_->find(map, key);
-    }
-
-    [[nodiscard]] std::span<const NodeId> items(NodeId map,
-                                                std::string_view key) const {
-        const std::optional<NodeId> node = child(map, key);
-        if (!node || document_->kind(*node) != NodeKind::SEQUENCE) {
-            return {};
-        }
-        return document_->items(*node);
-    }
-
-    // At the device instance, as validation places it, when the tree is
-    // given; else at the node.
-    void refuse(std::uint16_t code, NodeId node, std::string message) {
-        ok_ = false;
-        if (tree_ != nullptr) {
-            errors_->add(conf::expanded_diagnostic(*tree_, code, node,
-                                                   std::move(message)));
-        } else {
-            errors_->error(code, document_->location(node), message);
-        }
-    }
-
-    void not_allowed(NodeId node, std::string_view key) {
-        refuse(CF_VALUE, node,
-               std::string(key) + ": " + scalar_text(node) + " is not allowed");
-    }
-
-    void missing(NodeId node, std::string_view key) {
-        refuse(CF_MISSING, node, std::string(key) + " is missing");
-    }
-
-    // The integer at `key` of `map`, within [lowest, highest]; `fallback` when
-    // the key is absent; nothing (refused) when it is out of range.
-    std::optional<std::int64_t> integer(NodeId map, std::string_view key,
-                                        std::int64_t lowest,
-                                        std::int64_t highest,
-                                        std::optional<std::int64_t> fallback) {
-        const std::optional<NodeId> node = child(map, key);
-        if (!node) {
-            return fallback;
-        }
-        return integer_at(*node, key, lowest, highest);
-    }
-
-    std::optional<std::int64_t> integer_at(NodeId node, std::string_view key,
-                                           std::int64_t lowest,
-                                           std::int64_t highest) {
-        const Result<std::int64_t> read = conf::to_int64(*document_, node);
-        if (!read.ok() || read.value() < lowest || read.value() > highest) {
-            not_allowed(node, key);
-            return std::nullopt;
-        }
-        return read.value();
-    }
-
-    // The word at `key` of `map` among `names`; `fallback` when absent;
-    // nothing (refused) when it is none of them.
-    template <std::size_t N>
-    std::optional<std::uint8_t> word(NodeId map, std::string_view key,
-                                     const std::array<Named, N>& names,
-                                     std::optional<std::uint8_t> fallback) {
-        const std::optional<NodeId> node = child(map, key);
-        if (!node) {
-            return fallback;
-        }
-        const std::string_view text = scalar(*node);
-        for (const Named& each : names) {
-            if (each.name == text) {
-                return each.value;
-            }
-        }
-        not_allowed(*node, key);
-        return std::nullopt;
-    }
-
-    std::optional<bool> boolean(NodeId map, std::string_view key,
-                                bool fallback) {
-        const std::optional<NodeId> node = child(map, key);
-        if (!node) {
-            return fallback;
-        }
-        const Result<bool> read = conf::to_bool(*document_, *node);
-        if (!read.ok()) {
-            not_allowed(*node, key);
-            return std::nullopt;
-        }
-        return read.value();
-    }
-
-    [[nodiscard]] std::string_view scalar(NodeId node) const {
-        return document_->kind(node) == NodeKind::SCALAR ? document_->text(node)
-                                                         : std::string_view();
-    }
-
-    [[nodiscard]] std::string scalar_text(NodeId node) const {
-        return document_->kind(node) == NodeKind::SCALAR
-                   ? std::string(document_->text(node))
-                   : std::string("a collection");
-    }
-
-private:
-    const Document* document_;
-    const conf::ExpandedTree* tree_;
-    driver::ConfigErrors* errors_;
-    bool ok_ = true;
-};
 
 // --- Channels ------------------------------------------------------------
 
@@ -371,26 +254,6 @@ constexpr std::array<Named, 4> RANGE_KINDS{{
     {"exclusive", static_cast<std::uint8_t>(ReadRange::Kind::EXCLUSIVE)},
     {"side_effect", static_cast<std::uint8_t>(ReadRange::Kind::SIDE_EFFECT)},
 }};
-
-// A range's text in a message: `holding 10 to 13 of unit 1`.
-std::string range_text(const ReadRange& range) {
-    return table_name(static_cast<Table>(range.space)) + " " +
-           std::to_string(range.first) + " to " + std::to_string(range.last) +
-           " of unit " + std::to_string(range.unit_id);
-}
-
-// The device's address of a register as written: `register` minus
-// `address_base` (CS A.1), within the table.
-std::optional<std::uint16_t> address_of(Binder& binder, NodeId node,
-                                        std::string_view key,
-                                        std::uint8_t base) {
-    const std::optional<std::int64_t> written =
-        binder.integer_at(node, key, base, MAX_ADDRESS + base);
-    if (!written) {
-        return std::nullopt;
-    }
-    return static_cast<std::uint16_t>(*written - base);
-}
 
 std::uint32_t bind_functions(Binder& binder, NodeId device) {
     const std::optional<NodeId> node = binder.child(device, "functions");
@@ -575,16 +438,22 @@ public:
 private:
     void bind_address(NodeId address, CompiledPoint& point,
                       ModbusPoint& binding) {
-        for (const std::string_view key :
-             {"parts", "on", "off", "fault", "length", "encoding", "count",
-              "width", "resolution", "fields", "device_time"}) {
-            if (const std::optional<NodeId> later =
-                    binder_->child(address, key)) {
-                binder_->refuse(
-                    CF_VALUE, *later,
-                    std::string(key) + " is not bound by this driver yet");
-                return;
+        if (!bound_here(address)) {
+            return;
+        }
+        const std::optional<std::int64_t> unit =
+            binder_->integer(address, "unit_id", 0, MAX_UNIT_ID,
+                             std::int64_t{view_.binding->unit_id});
+        if (!unit) {
+            return;
+        }
+        binding.unit_id = static_cast<std::uint8_t>(*unit);
+        if (!binder_->child(address, "table") &&
+            binder_->child(address, "on")) {
+            if (bind_places(address, point, binding)) {
+                check_read(address, point, binding);
             }
+            return;
         }
         if (!binder_->child(address, "table")) {
             binder_->missing(address, "table");
@@ -596,41 +465,199 @@ private:
             return;
         }
         binding.table = static_cast<Table>(*table);
+        read_orders(address, binding);
+        const std::optional<NodeId> parts = binder_->child(address, "parts");
         const std::optional<NodeId> reg = binder_->child(address, "register");
-        if (!reg) {
+        if (parts && reg) {
+            binder_->not_allowed(*parts, "parts");
+            return;
+        }
+        if (parts && word_order_beside_parts(address)) {
+            return;
+        }
+        if (!parts && !reg) {
             binder_->missing(address, "register");
             return;
         }
-        const std::optional<std::uint16_t> first =
-            address_of(*binder_, *reg, "register", view_.base);
-        const std::optional<std::int64_t> unit =
-            binder_->integer(address, "unit_id", 0, MAX_UNIT_ID,
-                             std::int64_t{view_.binding->unit_id});
-        if (!first || !unit) {
-            return;
+        if (reg) {
+            const std::optional<std::uint16_t> first =
+                address_of(*binder_, *reg, "register", view_.base);
+            if (!first) {
+                return;
+            }
+            binding.address = *first;
         }
-        binding.address = *first;
-        binding.unit_id = static_cast<std::uint8_t>(*unit);
-        binding.byte_order = static_cast<Order>(
-            binder_
-                ->word(address, "byte_order", ORDERS,
-                       static_cast<std::uint8_t>(Order::BIG))
-                .value_or(static_cast<std::uint8_t>(Order::BIG)));
-        binding.word_order = static_cast<Order>(
-            binder_
-                ->word(address, "word_order", ORDERS,
-                       static_cast<std::uint8_t>(Order::BIG))
-                .value_or(static_cast<std::uint8_t>(Order::BIG)));
         if (bit_table(binding.table)) {
+            if (parts) {
+                binder_->not_allowed(*parts, "parts");
+                return;
+            }
             bind_bit_table(address, point, binding);
         } else if (!bind_register(address, point, binding)) {
             return;
         }
-        if (std::uint32_t{binding.address} + binding.count - 1 > MAX_ADDRESS) {
+        if (parts) {
+            if (!bind_parts(*parts, binding)) {
+                return;
+            }
+        } else if (std::uint32_t{binding.address} + binding.count - 1 >
+                   MAX_ADDRESS) {
             binder_->not_allowed(*reg, "register");
             return;
         }
         check_read(address, point, binding);
+    }
+
+    // `parts` gives the order of the registers itself, most significant
+    // first: a `word_order` beside it is refused, never ignored (D-242).
+    // True, with the refusal, when there is one.
+    bool word_order_beside_parts(NodeId address) {
+        const std::optional<NodeId> order =
+            binder_->child(address, "word_order");
+        if (order) {
+            binder_->not_allowed(*order, "word_order");
+        }
+        return order.has_value();
+    }
+
+    // False, with a refusal, for an address with keys this driver does not
+    // bind yet: a string's (D-242). An address's own `device_time` is the
+    // framework's to compile (D-245): the protocol leaves it alone.
+    bool bound_here(NodeId address) {
+        constexpr std::array<std::string_view, 2> LATER{"length", "encoding"};
+        // The first such key is refused, and the search stops there.
+        return std::ranges::all_of(LATER, [this,
+                                           address](std::string_view key) {
+            const std::optional<NodeId> later = binder_->child(address, key);
+            if (later) {
+                binder_->refuse(
+                    CF_VALUE, *later,
+                    std::string(key) + " is not bound by this driver yet");
+            }
+            return !later;
+        });
+    }
+
+    // `byte_order` and `word_order` (CS A.2), big by default.
+    void read_orders(NodeId address, ModbusPoint& binding) {
+        constexpr auto BIG = static_cast<std::uint8_t>(Order::BIG);
+        binding.byte_order = static_cast<Order>(
+            binder_->word(address, "byte_order", ORDERS, BIG).value_or(BIG));
+        binding.word_order = static_cast<Order>(
+            binder_->word(address, "word_order", ORDERS, BIG).value_or(BIG));
+    }
+
+    // `parts`: one register each, most significant first, as many as the
+    // raw type takes (CS A.2).
+    bool bind_parts(NodeId node, ModbusPoint& binding) {
+        const Document& document = binder_->document();
+        const std::span<const NodeId> items =
+            document.kind(node) == NodeKind::SEQUENCE
+                ? document.items(node)
+                : std::span<const NodeId>{};
+        if (items.size() != binding.count || items.size() > MAX_PARTS ||
+            binding.type == RawType::DATETIME || binding.byte != Byte::NONE) {
+            binder_->not_allowed(node, "parts");
+            return false;
+        }
+        for (std::size_t index = 0; index < items.size(); ++index) {
+            const std::optional<NodeId> reg =
+                binder_->child(items[index], "register");
+            if (!reg) {
+                binder_->missing(items[index], "register");
+                return false;
+            }
+            const std::optional<std::uint16_t> address =
+                address_of(*binder_, *reg, "register", view_.base);
+            if (!address) {
+                return false;
+            }
+            binding.part_address.at(index) = *address;
+        }
+        binding.parts = static_cast<std::uint8_t>(items.size());
+        binding.address = binding.part_address.front();
+        return true;
+    }
+
+    // A double point given by its places (CS A.2): `on`, `off` and an
+    // optional `fault`, each a bit of a register or a coil or input, all of
+    // one table. The raw code is on × 2 + off, 3 with the fault set.
+    bool bind_places(NodeId address, CompiledPoint& point,
+                     ModbusPoint& binding) {
+        std::uint8_t count = 0;
+        for (const std::string_view key : {"on", "off", "fault"}) {
+            const std::optional<NodeId> place = binder_->child(address, key);
+            if (!place) {
+                if (key != "fault") {
+                    binder_->missing(address, key);
+                    return false;
+                }
+                continue;
+            }
+            if (!bind_place(*place, key, count, binding)) {
+                return false;
+            }
+            ++count;
+        }
+        binding.places = count;
+        binding.address =
+            *std::min_element(binding.place_address.begin(),
+                              binding.place_address.begin() + count);
+        binding.count = 1;
+        binding.type = RawType::UINT16;
+        point.rules.raw_kind = RawKind::UNSIGNED;
+        point.rules.raw_width = DOUBLE_POINT_BITS;
+        return true;
+    }
+
+    bool bind_place(NodeId place, std::string_view key, std::uint8_t index,
+                    ModbusPoint& binding) {
+        const std::optional<std::uint8_t> table =
+            binder_->word(place, "table", TABLE_NAMES, std::nullopt);
+        const std::optional<NodeId> reg = binder_->child(place, "register");
+        if (!table || !reg) {
+            if (!binder_->child(place, "table")) {
+                binder_->missing(place, "table");
+            }
+            if (!reg) {
+                binder_->missing(place, "register");
+            }
+            return false;
+        }
+        if (index > 0 && static_cast<Table>(*table) != binding.table) {
+            binder_->refuse(CF_PLAN, place,
+                            "device " + view_.device->name + ": the " +
+                                std::string(key) +
+                                " place is in another table: the double point "
+                                "cannot be read in one request");
+            return false;
+        }
+        binding.table = static_cast<Table>(*table);
+        const std::optional<std::uint16_t> first =
+            address_of(*binder_, *reg, "register", view_.base);
+        if (!first) {
+            return false;
+        }
+        binding.place_address.at(index) = *first;
+        const std::optional<NodeId> bit = binder_->child(place, "bit");
+        if (bit_table(binding.table) == bit.has_value()) {
+            if (bit) {
+                binder_->not_allowed(*bit, "bit");
+            } else {
+                binder_->missing(place, "bit");
+            }
+            return false;
+        }
+        if (bit) {
+            const std::optional<std::int64_t> number =
+                binder_->integer_at(*bit, "bit", 0, REGISTER_BITS - 1);
+            if (!number || !has_bit_order(*bit)) {
+                return false;
+            }
+            binding.place_bit.at(index) =
+                numbered(static_cast<std::uint8_t>(*number), REGISTER_BITS);
+        }
+        return true;
     }
 
     void bind_bit_table(NodeId address, CompiledPoint& point,
@@ -665,6 +692,12 @@ private:
                             "type " + std::string(name) +
                                 " is not bound by this driver yet");
             return false;
+        }
+        if (!keys_of_type(address, name)) {
+            return false;
+        }
+        if (name == "mod10k" || name == "epoch" || name == "datetime") {
+            return bind_numbered_type(address, name, point, binding);
         }
         const auto* info = std::find_if(
             TYPES.begin(), TYPES.end(),
@@ -705,6 +738,175 @@ private:
             return bind_field(*field, *info, point, binding);
         }
         bits_in_order(point);
+        return true;
+    }
+
+    // The keys that belong to one raw type only (CS A.2): `count` to
+    // `mod10k`, `width` and `resolution` to `epoch`, `fields` to `datetime`.
+    bool keys_of_type(NodeId address, std::string_view type) {
+        struct Owned {
+            std::string_view key;
+            std::string_view type;
+        };
+        bool fits = true;
+        for (const Owned& owned :
+             {Owned{"count", "mod10k"}, Owned{"width", "epoch"},
+              Owned{"resolution", "epoch"}, Owned{"fields", "datetime"}}) {
+            if (const std::optional<NodeId> node =
+                    binder_->child(address, owned.key);
+                node && type != owned.type) {
+                binder_->not_allowed(*node, owned.key);
+                fits = false;
+            }
+        }
+        return fits;
+    }
+
+    // `mod10k`, `epoch` and `datetime` (CS A.2): no bit, field or byte of
+    // them.
+    bool bind_numbered_type(NodeId address, std::string_view name,
+                            CompiledPoint& point, ModbusPoint& binding) {
+        for (const std::string_view key : {"bit", "field", "byte"}) {
+            if (const std::optional<NodeId> node =
+                    binder_->child(address, key)) {
+                binder_->not_allowed(*node, key);
+                return false;
+            }
+        }
+        if (name == "mod10k") {
+            return bind_mod10k(address, point, binding);
+        }
+        if (name == "epoch") {
+            return bind_epoch(address, point, binding);
+        }
+        return bind_datetime(address, point, binding);
+    }
+
+    // `mod10k` with `count` registers of 0 to 9,999 each.
+    bool bind_mod10k(NodeId address, CompiledPoint& point,
+                     ModbusPoint& binding) {
+        if (!binder_->child(address, "count")) {
+            binder_->missing(address, "count");
+            return false;
+        }
+        const std::optional<std::int64_t> count =
+            binder_->integer(address, "count", MIN_MOD10K_REGISTERS,
+                             MAX_MOD10K_REGISTERS, std::nullopt);
+        if (!count) {
+            return false;
+        }
+        binding.type = RawType::MOD10K;
+        binding.count = static_cast<std::uint16_t>(*count);
+        point.rules.raw_kind = RawKind::UNSIGNED;
+        point.rules.raw_width =
+            static_cast<std::uint8_t>(REGISTER_BITS * binding.count);
+        return true;
+    }
+
+    // `epoch` of `width` 32 or 64 bits in steps of `resolution` (`1s`,
+    // `1ms` or `<n>ns`).
+    bool bind_epoch(NodeId address, CompiledPoint& point,
+                    ModbusPoint& binding) {
+        const std::optional<NodeId> width = binder_->child(address, "width");
+        const std::optional<NodeId> resolution =
+            binder_->child(address, "resolution");
+        if (!width || !resolution) {
+            binder_->missing(address, width ? "resolution" : "width");
+            return false;
+        }
+        const std::optional<std::int64_t> bits =
+            binder_->integer_at(*width, "width", WORD_BITS, LONG_BITS);
+        if (!bits || (*bits != WORD_BITS && *bits != LONG_BITS)) {
+            if (bits) {
+                binder_->not_allowed(*width, "width");
+            }
+            return false;
+        }
+        const std::optional<std::int64_t> step = resolution_ns(*resolution);
+        if (!step) {
+            binder_->not_allowed(*resolution, "resolution");
+            return false;
+        }
+        binding.type = RawType::EPOCH;
+        binding.count = static_cast<std::uint16_t>(*bits / REGISTER_BITS);
+        binding.resolution_ns = *step;
+        point.rules.raw_kind = RawKind::TIME;
+        point.rules.raw_width = static_cast<std::uint8_t>(*bits);
+        return true;
+    }
+
+    // `1s`, `1ms` or a whole number of nanoseconds from 1 to 10^9 (`<n>ns`).
+    [[nodiscard]] std::optional<std::int64_t> resolution_ns(NodeId node) const {
+        const std::string_view text = binder_->scalar(node);
+        if (text == "1s") {
+            return NS_PER_S;
+        }
+        if (text == "1ms") {
+            return NS_PER_MS;
+        }
+        if (text.size() < 3 || !text.ends_with("ns")) {
+            return std::nullopt;
+        }
+        std::int64_t value = 0;
+        for (const char digit : text.substr(0, text.size() - 2)) {
+            if (digit < '0' || digit > '9' || value > NS_PER_S) {
+                return std::nullopt;
+            }
+            value = (value * DECIMAL_BASE) + (digit - '0');
+        }
+        if (value < 1 || value > NS_PER_S) {
+            return std::nullopt;
+        }
+        return value;
+    }
+
+    // `datetime`: one field per register from `register` on, in the order
+    // listed, each at most once, with a year (`year` or `year2`), a month
+    // and a day (D-242).
+    bool bind_datetime(NodeId address, CompiledPoint& point,
+                       ModbusPoint& binding) {
+        const std::optional<NodeId> fields = binder_->child(address, "fields");
+        if (!fields) {
+            binder_->missing(address, "fields");
+            return false;
+        }
+        const Document& document = binder_->document();
+        const std::span<const NodeId> items =
+            document.kind(*fields) == NodeKind::SEQUENCE
+                ? document.items(*fields)
+                : std::span<const NodeId>{};
+        if (items.empty() || items.size() > MAX_DATE_FIELDS) {
+            binder_->not_allowed(*fields, "fields");
+            return false;
+        }
+        std::uint32_t seen = 0;
+        for (std::size_t index = 0; index < items.size(); ++index) {
+            const std::string_view text = binder_->scalar(items[index]);
+            const auto* field = std::find_if(
+                DATE_FIELDS.begin(), DATE_FIELDS.end(),
+                [&](const Named& each) { return each.name == text; });
+            const std::uint32_t bit =
+                field == DATE_FIELDS.end() ? 0U : 1U << field->value;
+            if (bit == 0 || (seen & bit) != 0) {
+                binder_->not_allowed(items[index], "fields");
+                return false;
+            }
+            seen |= bit;
+            binding.fields.at(index) = static_cast<DateField>(field->value);
+        }
+        const auto has = [seen](DateField field) {
+            return (seen & (1U << static_cast<unsigned>(field))) != 0;
+        };
+        const bool one_year = has(DateField::YEAR) != has(DateField::YEAR2);
+        if (!one_year || !has(DateField::MONTH) || !has(DateField::DAY)) {
+            binder_->not_allowed(*fields, "fields");
+            return false;
+        }
+        binding.type = RawType::DATETIME;
+        binding.field_count = static_cast<std::uint8_t>(items.size());
+        binding.count = binding.field_count;
+        point.rules.raw_kind = RawKind::TIME;
+        point.rules.raw_width = RAW_TIME_BITS;
         return true;
     }
 
@@ -792,7 +994,9 @@ private:
     }
 
     // The function the read needs (CF-651), and a value that one request
-    // cannot hold (CF-650).
+    // cannot hold (CF-650): wider than a request of its table, or, for a
+    // value of several places (`parts`, a double point), places that one
+    // request cannot read together (the CS 0.19 erratum of CF-650, D-242).
     void check_read(NodeId address, const CompiledPoint& point,
                     const ModbusPoint& binding) {
         if (point.access == driver::Access::WO) {
@@ -808,10 +1012,17 @@ private:
                             "point " + point.name + " needs function " +
                                 std::to_string(function));
         }
-        const std::uint16_t most = bit_table(binding.table)
-                                       ? view_.binding->max_bits
-                                       : view_.binding->max_registers;
-        if (binding.count > most) {
+        std::array<std::uint16_t, MAX_PARTS> places{};
+        const std::size_t count = places_of(binding, places);
+        const std::span<std::uint16_t> sorted = std::span(places).first(count);
+        std::sort(sorted.begin(), sorted.end());
+        const std::uint64_t first =
+            count == 0 ? binding.address : sorted.front();
+        const std::uint64_t last =
+            count == 0 ? std::uint64_t{binding.address} + binding.count - 1
+                       : sorted.back();
+        if (last - first + 1 > table_limit(binding.table) ||
+            !gaps_readable(sorted, binding)) {
             binder_->refuse(
                 CF_PLAN, address,
                 "device " + view_.device->name + ": range " +
@@ -819,11 +1030,60 @@ private:
                         .kind = ReadRange::Kind::ATOMIC,
                         .space = static_cast<std::uint32_t>(binding.table),
                         .unit_id = binding.unit_id,
-                        .first = binding.address,
-                        .last = std::uint64_t{binding.address} + binding.count -
-                                1}) +
-                    " cannot be read in one request");
+                        .first = first,
+                        .last = last}) +
+                    " cannot be read in one request (point " + point.name +
+                    ")");
         }
+    }
+
+    // The places of a value of several (`parts`, a double point's), or 0
+    // for a value of adjacent units.
+    static std::size_t places_of(const ModbusPoint& binding,
+                                 std::array<std::uint16_t, MAX_PARTS>& out) {
+        if (binding.parts > 0) {
+            std::copy_n(binding.part_address.begin(), binding.parts,
+                        out.begin());
+            return binding.parts;
+        }
+        std::copy_n(binding.place_address.begin(), binding.places, out.begin());
+        return binding.places;
+    }
+
+    [[nodiscard]] std::uint64_t table_limit(Table table) const noexcept {
+        return bit_table(table) ? view_.binding->max_bits
+                                : view_.binding->max_registers;
+    }
+
+    // Each gap between sorted places is one a request may bridge: within
+    // the table's `max_gap` (none on a bit table, none with `illegal`), and
+    // touching no range (the planner never bridges a gap that touches one).
+    [[nodiscard]] bool gaps_readable(std::span<const std::uint16_t> sorted,
+                                     const ModbusPoint& binding) const {
+        const std::uint64_t gap =
+            bit_table(binding.table) ||
+                    view_.binding->gap_policy == GapPolicy::ILLEGAL
+                ? 0
+                : view_.binding->max_gap;
+        for (std::size_t index = 1; index < sorted.size(); ++index) {
+            const std::uint64_t low = sorted[index - 1];
+            const std::uint64_t high = sorted[index];
+            if (high - low <= 1) {
+                continue;
+            }
+            if (high - low - 1 > gap) {
+                return false;
+            }
+            for (const ReadRange& range : view_.device->read_rules.ranges) {
+                if (range.kind != ReadRange::Kind::ATOMIC &&
+                    range.space == static_cast<std::uint32_t>(binding.table) &&
+                    range.unit_id == binding.unit_id && range.first < high &&
+                    range.last > low) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     Binder* binder_;
@@ -875,12 +1135,23 @@ void bind_device_and_points(Binder& binder, NodeId device_node,
             binder.integer(device_node, "address_base", 0, 1, 0).value_or(0))};
     PointBinder points(binder, view);
     std::size_t index = 0;
-    for (const NodeId point_node : binder.items(device_node, "points")) {
+    const std::span<const NodeId> point_nodes =
+        binder.items(device_node, "points");
+    for (const NodeId point_node : point_nodes) {
         if (index >= device.points.size()) {
             binder.refuse(CF_VALUE, point_node, "more points than compiled");
             break;
         }
         points.bind(point_node, device.points[index++]);
+    }
+    // The outputs the framework placed on the file's points (D-185).
+    for (driver::CompiledOutput& output : device.outputs) {
+        if (output.point < point_nodes.size() &&
+            output.point < device.points.size()) {
+            detail::bind_writes(binder, point_nodes[output.point],
+                                device.points[output.point], *binding,
+                                view.base, output);
+        }
     }
     const std::size_t first_identity = index;
     for (const NodeId check : binder.items(device_node, "identify")) {
