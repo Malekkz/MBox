@@ -879,6 +879,23 @@ protected:
         return false;
     }
 
+    // `channel` never connected, as a disabled one is (DI 3.5): its
+    // `state`, `connects` and `refused_connects` GOOD and 0.
+    ::testing::AssertionResult never_connected(const std::string& channel) {
+        for (const char* const signal :
+             {"state", "connects", "refused_connects"}) {
+            const std::string name =
+                "sys.drv." + channel + "." + std::string(signal);
+            if (!eventually(handle(name), [](const scada_value& value) {
+                    return holds_value(value, SCADA_QUALITY_GOOD, 0);
+                })) {
+                return ::testing::AssertionFailure()
+                       << name << " is not GOOD and 0";
+            }
+        }
+        return ::testing::AssertionSuccess();
+    }
+
     // Runs the driver with `args` until `tag` holds `holds`, then stops it
     // with SIGTERM: a clean exit, and no thread check failed (test 1).
     ::testing::AssertionResult run_until(

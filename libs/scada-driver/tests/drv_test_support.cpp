@@ -363,8 +363,7 @@ public:
             !options_.fault_loads.empty() || !options_.fault_starts.empty() ||
             options_.settings.reload_fallback_bytes != RELOAD_FALLBACK_BYTES ||
             !options_.settings.zone_dir.empty() || options_.unwritable_shapes ||
-            options_.not_run_rtu ||
-            options_.fail_configure_unit.has_value() ||
+            options_.not_run_rtu || options_.fail_configure_unit.has_value() ||
             options_.fail_plan_unit.has_value() ||
             options_.settings.offer_with_strings_pending ||
             options_.settings.pin_small_block_at_attach) {
@@ -405,9 +404,33 @@ private:
         return valid;
     }
 
+    // A flag of the store mode, which takes no value: whether `arg` is one
+    // (it is then set).
+    bool store_flag(std::string_view arg) {
+        const auto flags = std::to_array<std::pair<std::string_view, bool*>>({
+            {"--reload-ignore-offers", &options_.settings.reload_ignore_offers},
+            {"--offer-with-strings-pending",
+             &options_.settings.offer_with_strings_pending},
+            {"--pin-small-block-at-attach",
+             &options_.settings.pin_small_block_at_attach},
+            {"--unwritable-shapes", &options_.unwritable_shapes},
+            {"--not-run-rtu", &options_.not_run_rtu},
+        });
+        const auto* const found = std::ranges::find_if(
+            flags, [arg](const auto& entry) { return entry.first == arg; });
+        if (found == flags.end()) {
+            return false;
+        }
+        *found->second = true;
+        return true;
+    }
+
     // An option of the store mode (8a-3b; D-213): whether it was valid, or
     // nothing if `arg` is none of them.
     std::optional<bool> store_option(std::string_view arg) {
+        if (store_flag(arg)) {
+            return true;
+        }
         if (arg == "--store") {
             options_.from_store = true;
             options_.settings.store_dir = next();
@@ -416,18 +439,6 @@ private:
         if (arg == "--process") {
             options_.settings.process = next();
             return !options_.settings.process.empty();
-        }
-        if (arg == "--reload-ignore-offers") {
-            options_.settings.reload_ignore_offers = true;
-            return true;
-        }
-        if (arg == "--offer-with-strings-pending") {
-            options_.settings.offer_with_strings_pending = true;
-            return true;
-        }
-        if (arg == "--pin-small-block-at-attach") {
-            options_.settings.pin_small_block_at_attach = true;
-            return true;
         }
         if (arg == "--hold-load") {
             options_.hold_fifo = next();
@@ -473,14 +484,6 @@ private:
         if (arg == "--gate-takes") {
             options_.gate_takes = next();
             return !options_.gate_takes.empty();
-        }
-        if (arg == "--unwritable-shapes") {
-            options_.unwritable_shapes = true;
-            return true;
-        }
-        if (arg == "--not-run-rtu") {
-            options_.not_run_rtu = true;
-            return true;
         }
         if (arg == "--fail-configure-allocation" ||
             arg == "--fail-plan-allocation") {

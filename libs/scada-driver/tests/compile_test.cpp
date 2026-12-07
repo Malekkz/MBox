@@ -529,9 +529,9 @@ TEST(Compile, AChannelTheProtocolCannotRunIsDisabledWithItsReason) {
 // gives one: the record of DI 11.3 is for a channel the file enables (the
 // C++ review of PR 318).
 TEST(Compile, AChannelTheFileDisablesKeepsNoReason) {
-    std::string yaml =
-        test::one_device("          - { name: p, address: { table: holding, "
-                         "register: 1, type: uint16 } }\n");
+    std::string yaml = test::one_device(
+        "          - { name: p, address: { table: holding, "
+        "register: 1, type: uint16 } }\n");
     const std::string_view keys = "{ name: c1, type: tcp }";
     yaml.replace(yaml.find(keys), keys.size(),
                  "{ name: c1, type: tcp, enabled: false }");

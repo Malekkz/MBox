@@ -377,6 +377,35 @@ TEST_F(DriverProcess, ADisabledChannelOwnsAndWritesItsTags) {
     EXPECT_TRUE(stops_cleanly(*driver));
 }
 
+// Exactly one line of `text` holds `what`, and it also holds `also`.
+::testing::AssertionResult one_line_with(std::string_view text,
+                                         std::string_view what,
+                                         std::string_view also) {
+    std::size_t lines = 0;
+    std::size_t with_also = 0;
+    std::size_t begin = 0;
+    while (begin < text.size()) {
+        std::size_t end = text.find('\n', begin);
+        if (end == std::string_view::npos) {
+            end = text.size();
+        }
+        const std::string_view line = text.substr(begin, end - begin);
+        if (line.find(what) != std::string_view::npos) {
+            ++lines;
+            if (line.find(also) != std::string_view::npos) {
+                ++with_also;
+            }
+        }
+        begin = end + 1;
+    }
+    if (lines == 1 && with_also == 1) {
+        return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure()
+           << lines << " lines with " << what << ", " << with_also
+           << " of them with " << also;
+}
+
 // A channel its protocol cannot run (CompiledChannel::not_run, D-244) is
 // a disabled one: its tags are written BAD with NOT_INIT and it never
 // connects, while the other channel runs; the start logs one record with
@@ -406,51 +435,19 @@ TEST_F(DriverProcess, AChannelNotRunIsDisabledAndLoggedWithItsReason) {
         return holds(value, SCADA_QUALITY_BAD,
                      SCADA_FLAG_NOT_INIT | SCADA_FLAG_LOCAL_TIME, 0);
     })) << driver->err();
-    EXPECT_TRUE(driver->wait_for_error(
-        [](std::string_view err) {
-            return has(std::string(err),
-                       R"(MESSAGE_ID="driver-channel-not-run" CHANNEL="off" )"
-                       R"(REASON="rtu framing is not supported until #106")");
-        },
-        WAIT_LIMIT))
-        << driver->err();
     // The channel says it is not connected, and it never was: nothing
     // listens on its port, so only its counters show a connect tried
     // (the systems review of PR 318).
-    const auto zero_and_good = [](const scada_value& value) {
-        return holds_value(value, SCADA_QUALITY_GOOD, 0);
-    };
-    EXPECT_TRUE(eventually(handle("sys.drv.off.state"), zero_and_good))
-        << driver->err();
-    EXPECT_TRUE(eventually(handle("sys.drv.off.connects"), zero_and_good))
-        << driver->err();
-    EXPECT_TRUE(
-        eventually(handle("sys.drv.off.refused_connects"), zero_and_good))
-        << driver->err();
+    EXPECT_TRUE(never_connected("off")) << driver->err();
     EXPECT_TRUE(stops_cleanly(*driver));
-    // One record at the start, at WARNING (DI 11.3).
-    const std::string err = driver->err();
-    std::size_t records = 0;
-    std::size_t at_warning = 0;
-    std::size_t begin = 0;
-    while (begin < err.size()) {
-        std::size_t end = err.find('\n', begin);
-        if (end == std::string::npos) {
-            end = err.size();
-        }
-        const std::string_view line =
-            std::string_view(err).substr(begin, end - begin);
-        if (line.find(R"(MESSAGE_ID="driver-channel-not-run")") !=
-            std::string_view::npos) {
-            ++records;
-            if (line.find(" WARNING ") != std::string_view::npos) {
-                ++at_warning;
-            }
-        }
-        begin = end + 1;
-    }
-    EXPECT_EQ(records, 1U) << err;
-    EXPECT_EQ(at_warning, 1U) << err;
+    // One record at the start, at WARNING, with the channel and its reason
+    // (DI 11.3).
+    EXPECT_TRUE(
+        one_line_with(driver->err(),
+                      R"(MESSAGE_ID="driver-channel-not-run" CHANNEL="off" )"
+                      R"(REASON="rtu framing is not supported until #106")",
+                      " WARNING "))
+        << driver->err();
 }
 
 TEST_F(DriverProcess, The91WritesComeBeforeTheResolve) {
