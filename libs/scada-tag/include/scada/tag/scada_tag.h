@@ -214,6 +214,12 @@ void scada_tag_detach(scada_ctx* ctx);
  * was written, and the caller detaches and attaches again (section 11.3);
  * SCADA_E_INVALID if `ctx` is NULL or an observer, which has no heartbeat.
  *
+ * SCADA_E_RETIRING here does not mean the queues of this process are
+ * drained. A consumer first drains each queue it consumes with
+ * scada_queue_next until that returns SCADA_E_RETIRING (section 11.3, step
+ * 2), and only then detaches; detaching at once loses the event and result
+ * records not yet taken (#296, D-239).
+ *
  * Real-time safe: no allocation, no lock, no system call.
  */
 int scada_tag_heartbeat(scada_ctx* ctx);

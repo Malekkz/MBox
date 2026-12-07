@@ -6194,3 +6194,18 @@ Measurements (perf build, this container, x86-64; the start child attached to a 
 - The real driver (`GenerationChangeMemory`): VmHWM after the start 553,152 KiB on the worst tree and 550,672 KiB on the strings tree (18.2 % and 18.5 % on 660 MiB); a fixed version after a damaged one adds 1,088 KiB and 128 KiB, within 32 MiB. The check child's VmPeak is unchanged: 408,728 KiB on the worst tree (16.8 % on 480 MiB), 392,524 KiB on the strings tree, 316,600 KiB on the all-STRING tree.
 - The all-STRING tree is bound by the node limit: 3,999,995 nodes, 54,043,154 bytes, one 65,536-point device per channel (`CompileMemory.TheStringChannelsTreeFitsTheStartBudget`).
 
+
+## D-239: A consuming test process drains before it reattaches on a heartbeat's RETIRING (#296)
+
+Context: `RetiringQueues.Conformance21NoEventRecordIsLostAcrossAGenerationChange` lost every event of the first generation twice in CI (#296: 505 and 531 events, the second generation complete, the test at its 60 s limit). The library was not at fault. The helper `scada-tag-test-crosser` reattached as soon as `scada_tag_heartbeat` returned `SCADA_E_RETIRING`, in every mode. Contract 11.3, step 2, has a consumer drain its queues with `scada_queue_next` until that returns `SCADA_E_RETIRING` first. `scada_queue_next` drains correctly: it loads the state at every turn of its loop. The consumer calls the heartbeat after a `scada_queue_next` that timed out. If RETIRING came between that call's last load of the state and the heartbeat, the consumer detached without a drain.
+
+Why the whole generation: the consumer opens the queue before the producer creates its file. Its periodic look for the file is once a second (`PEER_RETRY_INTERVAL_NS`), and the test's first generation lasts about 0.6 s. So the consumer normally takes the first generation from the drain, which looks for the file by name at once (D-54). With the drain skipped, nothing of that generation was delivered.
+
+Decision:
+- A crosser that consumes (`consume`, `consume-late`, `drive`) does not reattach when its heartbeat returns `SCADA_E_RETIRING`. Its next `scada_queue_next` drains, and it reattaches when that returns `SCADA_E_RETIRING`.
+- A producer still reattaches at once: it has nothing to drain.
+- No library, layout, queue protocol or contract change.
+- The trap is in the API: `scada_tag_heartbeat`'s comment in `scada_tag.h` and the libscada-tag README now say that its `SCADA_E_RETIRING` does not mean the queues are drained, and that a consumer drains each with `scada_queue_next` first. The contract is unchanged: 11.3, step 2, already says so.
+- The product's own consumers were checked. The driver's command thread consumes request queues only, which detach answers ABORTED (section 9.5). No service consumes an event queue yet. A service that does must drain as contract 11.3 says; this record is the reminder. The consumers to come that must drain before they reattach, and whose reviews check for it: the journal and audit consumers of event queues, scada-cmd's handling of result and request queues, and the historian.
+
+Test: `RetiringQueues.Conformance21AConsumerThatSeesRetiringAtItsHeartbeatDrainsFirst`, with the new helper mode `consume-late`. That consumer calls only the heartbeat until it returns `SCADA_E_RETIRING`, then consumes: the CI window, made certain. On main's helper it fails every time with the CI signature (548 events accepted and not delivered, 64.6 s). With the fix it passes.
