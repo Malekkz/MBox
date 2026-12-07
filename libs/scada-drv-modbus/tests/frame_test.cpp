@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -338,6 +339,18 @@ TEST(Frame, NoFrameAnswersARequestThatCannotBeSent) {
     EXPECT_EQ(tcp_frame_state(ExpectedAnswer{}, holding_answer()).kind,
               Kind::BROKEN);
     EXPECT_TRUE(expected_answer(HOLDING).valid);
+}
+
+TEST(FrameDeathTest, AnIndexBeyondTheDataEndsTheProcess) {
+    const std::vector<std::byte> data = bytes({0x01, 0x02, 0x03});
+    EXPECT_EQ(register_at(data, 0), 0x0102);
+    EXPECT_TRUE(bit_at(data, 16));
+    // NOLINTNEXTLINE(scada-banned): the goto is inside the framework's death-test macro
+    EXPECT_EXIT(static_cast<void>(register_at(data, 1)),
+                testing::KilledBySignal(SIGABRT), "a register beyond");
+    // NOLINTNEXTLINE(scada-banned): the goto is inside the framework's death-test macro
+    EXPECT_EXIT(static_cast<void>(bit_at(data, 24)),
+                testing::KilledBySignal(SIGABRT), "a bit beyond");
 }
 
 TEST(Frame, TheLowBitsOfTheTransactionIdAreCompared) {

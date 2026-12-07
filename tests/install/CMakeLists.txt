@@ -79,7 +79,8 @@ add_test(NAME install-units-verify
 set_tests_properties(install-units-verify PROPERTIES
   FIXTURES_REQUIRED staged-tree)
 
-# The component `test-tools` installs the simulator writer on its own.
+# The component `test-tools` installs the test tools (the simulator writer
+# and the Modbus simulator) on their own.
 add_test(NAME install-test-tools
   COMMAND "${CMAKE_COMMAND}"
     -DBUILD_DIR=${CMAKE_BINARY_DIR}

@@ -1,5 +1,7 @@
 #include "scada/drv_modbus/frame.h"
 
+#include "scada/common/panic.h"
+
 #include "scada/driver/protocol.h"
 
 #include <cstddef>
@@ -187,10 +189,16 @@ ReadAnswer parse_read_answer(const ExpectedAnswer& expected,
 
 std::uint16_t register_at(std::span<const std::byte> data,
                           std::size_t index) noexcept {
+    if (index >= data.size() / 2) {
+        panic("modbus: a register beyond the answer's data");
+    }
     return get16(data, 2 * index);
 }
 
 bool bit_at(std::span<const std::byte> data, std::size_t index) noexcept {
+    if (index / BYTE_BITS >= data.size()) {
+        panic("modbus: a bit beyond the answer's data");
+    }
     const unsigned byte = get8(data, index / BYTE_BITS);
     return ((byte >> (index % BYTE_BITS)) & 1U) != 0;
 }
