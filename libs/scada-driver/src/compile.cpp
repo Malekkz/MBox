@@ -18,6 +18,7 @@
 #include "scada/conf/node.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
+#include "scada/driver/hal.h"
 #include "scada/driver/point_rules.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"

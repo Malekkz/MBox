@@ -3,6 +3,7 @@
 
 #include "compile_outputs.h"
 
+#include "binding.h"
 #include "compile_reader.h"
 #include "scada/common/large_allocator.h"
 #include "scada/common/result.h"
@@ -15,7 +16,6 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/identity.h"
 #include "scada/driver/point_rules.h"
-#include "scada/driver/protocol.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/types.h"
 

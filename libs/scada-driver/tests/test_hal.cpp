@@ -2,7 +2,6 @@
 
 #include "scada/common/result.h"
 #include "scada/common/status.h"
-#include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
 #include "scada/conf/node.h"
 #include "scada/conf/read.h"
@@ -31,6 +30,13 @@ using conf::NodeId;
 using conf::NodeKind;
 
 constexpr std::uint16_t CF_BINDING = 650;
+
+// The line a point is bound to.
+TestLines::Line& line_of(TestLines& lines,
+                         const TestHalPoint& binding) noexcept {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index): describe_channels refuses a line outside 0..TEST_HAL_LINES-1, the array's size
+    return lines.lines[binding.line];
+}
 
 // A channel open on the test lines: nothing of its own but the mark.
 struct TestHalChannel final : HalChannelState {};
@@ -235,7 +241,7 @@ HalStatus TestHal::open_channel(
     for (const CompiledDevice& device : channel.devices) {
         for (const CompiledPoint& point : device.points) {
             if (const TestHalPoint* binding = binding_of(point)) {
-                TestLines::Line& line = lines_->lines[binding->line];
+                TestLines::Line& line = line_of(*lines_, *binding);
                 line.requested = true;
                 line.output = binding->output;
             }
@@ -250,7 +256,7 @@ HalStatus TestHal::open_channel(
             if (binding != nullptr &&
                 output.fail_safe.at_start == AtStart::SAFE &&
                 output.fail_safe.safe.has_value()) {
-                lines_->lines[binding->line].level =
+                line_of(*lines_, *binding).level =
                     safe_level(*output.fail_safe.safe);
             }
         }
@@ -265,7 +271,7 @@ void TestHal::close_channel(const CompiledChannel& channel,
     for (const CompiledDevice& device : channel.devices) {
         for (const CompiledPoint& point : device.points) {
             if (const TestHalPoint* binding = binding_of(point)) {
-                lines_->lines[binding->line].requested = false;
+                line_of(*lines_, *binding).requested = false;
             }
         }
     }
@@ -284,7 +290,7 @@ SCADA_RT HalStatus TestHal::read_inputs(const CompiledChannel& channel,
             if (binding == nullptr || binding->output) {
                 continue;
             }
-            const bool level = lines_->lines[binding->line].level;
+            const bool level = line_of(*lines_, *binding).level;
             (void)out.add(index, RawSample{.outcome = Outcome::VALUE,
                                            .raw = raw_bool(level)});
         }
@@ -336,7 +342,7 @@ SCADA_RT HalStatus TestHal::write(const CompiledChannel& channel,
             results[index] = HalWriteResult::UNKNOWN;
             continue;
         }
-        TestLines::Line& line = lines_->lines[binding->line];
+        TestLines::Line& line = line_of(*lines_, *binding);
         line.level = (write.value.pattern & 1U) != 0;
         ++(safe ? line.safe_writes : line.writes);
         results[index] = HalWriteResult::OK;

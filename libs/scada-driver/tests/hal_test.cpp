@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -92,7 +93,8 @@ TEST(HalCompile, TheLineBindingAndAtStartAreCompiled) {
     // output's fail-safe keys, which comes after it.
     EXPECT_EQ(device.outputs[0].fail_safe.at_start, AtStart::SAFE);
     ASSERT_TRUE(device.outputs[0].fail_safe.safe.has_value());
-    EXPECT_EQ(device.outputs[0].fail_safe.safe->list, OrderList::OFF);
+    EXPECT_EQ(device.outputs[0].fail_safe.safe.value_or(OrderChoice{}).list,
+              OrderList::OFF);
     // The scan reads every input point each cycle: nothing is planned.
     EXPECT_TRUE(device.plan.requests.empty());
 }
@@ -125,7 +127,9 @@ TEST(HalCompile, TheControlAttachGraceIsCompiled) {
     TestLines lines;
     const TestHal hal(lines);
     std::optional<conf::ExpandedConfig> file = expanded_of(io_tree("hold"));
-    ASSERT_TRUE(file.has_value());
+    if (!file) {
+        FAIL();
+    }
     constexpr std::int64_t GRACE_NS = 7'000'000'000;
     file->process_settings.control_attach_grace_ns = GRACE_NS;
     conf::Diagnostics errors;
@@ -156,43 +160,52 @@ TEST(HalCompile, ARemoteOutputHasNoAtStart) {
 class TestHalChannelTest : public ::testing::Test {
 protected:
     void compile(const std::string& at_start) {
-        HalCompiled compiled = compile_with(hal, io_tree(at_start));
+        HalCompiled compiled = compile_with(hal_, io_tree(at_start));
         ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
-        config = std::move(compiled.config);
+        config_ = std::move(compiled.config);
     }
-    const CompiledChannel& channel() const { return config.channels.at(0); }
+    // The one channel compiled.
+    [[nodiscard]] const CompiledChannel& channel() const {
+        return config_.channels.at(0);
+    }
+    // The lines behind the HAL, which a test sets and reads.
+    [[nodiscard]] TestLines& lines() { return lines_; }
+    [[nodiscard]] const TestHal& hal() const { return hal_; }
+    // The channel's open state, set by open_channel.
+    [[nodiscard]] std::unique_ptr<HalChannelState>& state() { return state_; }
 
-    TestLines lines;
-    TestHal hal{lines};
-    CompiledConfig config;
-    std::unique_ptr<HalChannelState> state;
+private:
+    TestLines lines_;
+    TestHal hal_{lines_};
+    CompiledConfig config_;
+    std::unique_ptr<HalChannelState> state_;
 };
 
 TEST_F(TestHalChannelTest, SafeAtStartRequestsTheLineAtItsSafeState) {
     compile("safe");
-    lines.lines[5].level = true;
-    ASSERT_EQ(hal.open_channel(channel(), state), HalStatus::OK);
-    EXPECT_TRUE(lines.lines[5].requested);
-    EXPECT_TRUE(lines.lines[5].output);
-    EXPECT_FALSE(lines.lines[5].level);  // `safe_state: off`
-    hal.close_channel(channel(), *state);
-    EXPECT_FALSE(lines.lines[5].requested);
+    lines().lines[5].level = true;
+    ASSERT_EQ(hal().open_channel(channel(), state()), HalStatus::OK);
+    EXPECT_TRUE(lines().lines[5].requested);
+    EXPECT_TRUE(lines().lines[5].output);
+    EXPECT_FALSE(lines().lines[5].level);  // `safe_state: off`
+    hal().close_channel(channel(), *state());
+    EXPECT_FALSE(lines().lines[5].requested);
 }
 
 TEST_F(TestHalChannelTest, HoldAtStartKeepsTheLevelFound) {
     compile("hold");
-    lines.lines[5].level = true;
-    ASSERT_EQ(hal.open_channel(channel(), state), HalStatus::OK);
-    EXPECT_TRUE(lines.lines[5].level);
+    lines().lines[5].level = true;
+    ASSERT_EQ(hal().open_channel(channel(), state()), HalStatus::OK);
+    EXPECT_TRUE(lines().lines[5].level);
 }
 
 TEST_F(TestHalChannelTest, ReadsInputsAndWritesOutputs) {
     compile("hold");
-    ASSERT_EQ(hal.open_channel(channel(), state), HalStatus::OK);
-    lines.lines[3].level = true;
+    ASSERT_EQ(hal().open_channel(channel(), state()), HalStatus::OK);
+    lines().lines[3].level = true;
     std::array<DeliveredSample, 4> storage{};
     SampleSink sink(storage);
-    ASSERT_EQ(hal.read_inputs(channel(), *state, sink), HalStatus::OK);
+    ASSERT_EQ(hal().read_inputs(channel(), *state(), sink), HalStatus::OK);
     ASSERT_EQ(sink.samples().size(), 1U);
     EXPECT_EQ(sink.samples()[0].point, 0U);
     EXPECT_EQ(sink.samples()[0].sample.outcome, Outcome::VALUE);
@@ -201,57 +214,57 @@ TEST_F(TestHalChannelTest, ReadsInputsAndWritesOutputs) {
     const std::array<HalWrite, 1> writes{
         HalWrite{.point = 1, .value = raw_bool(true)}};
     std::array<HalWriteResult, 1> results{};
-    ASSERT_EQ(hal.write_outputs(channel(), *state, writes, results),
+    ASSERT_EQ(hal().write_outputs(channel(), *state(), writes, results),
               HalStatus::OK);
     EXPECT_EQ(results[0], HalWriteResult::OK);
-    EXPECT_TRUE(lines.lines[5].level);
-    EXPECT_EQ(lines.lines[5].writes, 1U);
+    EXPECT_TRUE(lines().lines[5].level);
+    EXPECT_EQ(lines().lines[5].writes, 1U);
 
     const std::array<HalWrite, 1> safe{
         HalWrite{.point = 1, .value = raw_bool(false)}};
-    ASSERT_EQ(hal.set_safe_state(channel(), *state, safe, results),
+    ASSERT_EQ(hal().set_safe_state(channel(), *state(), safe, results),
               HalStatus::OK);
     EXPECT_EQ(results[0], HalWriteResult::OK);
-    EXPECT_FALSE(lines.lines[5].level);
-    EXPECT_EQ(lines.lines[5].safe_writes, 1U);
+    EXPECT_FALSE(lines().lines[5].level);
+    EXPECT_EQ(lines().lines[5].safe_writes, 1U);
 }
 
 TEST_F(TestHalChannelTest, FailuresAreScripted) {
     compile("hold");
     // A failure requests no line and leaves no state (13.5).
-    lines.absent = true;
-    EXPECT_EQ(hal.open_channel(channel(), state), HalStatus::ABSENT);
-    EXPECT_EQ(state, nullptr);
-    EXPECT_FALSE(lines.lines[5].requested);
-    lines.absent = false;
-    lines.failing_open = true;
-    EXPECT_EQ(hal.open_channel(channel(), state), HalStatus::FAILED);
-    EXPECT_EQ(state, nullptr);
-    EXPECT_FALSE(lines.lines[5].requested);
-    lines.failing_open = false;
-    ASSERT_EQ(hal.open_channel(channel(), state), HalStatus::OK);
+    lines().absent = true;
+    EXPECT_EQ(hal().open_channel(channel(), state()), HalStatus::ABSENT);
+    EXPECT_EQ(state(), nullptr);
+    EXPECT_FALSE(lines().lines[5].requested);
+    lines().absent = false;
+    lines().failing_open = true;
+    EXPECT_EQ(hal().open_channel(channel(), state()), HalStatus::FAILED);
+    EXPECT_EQ(state(), nullptr);
+    EXPECT_FALSE(lines().lines[5].requested);
+    lines().failing_open = false;
+    ASSERT_EQ(hal().open_channel(channel(), state()), HalStatus::OK);
     std::array<DeliveredSample, 4> storage{};
     SampleSink sink(storage);
-    lines.failing_reads = 1;
-    EXPECT_EQ(hal.read_inputs(channel(), *state, sink), HalStatus::FAILED);
-    EXPECT_EQ(hal.read_inputs(channel(), *state, sink), HalStatus::OK);
+    lines().failing_reads = 1;
+    EXPECT_EQ(hal().read_inputs(channel(), *state(), sink), HalStatus::FAILED);
+    EXPECT_EQ(hal().read_inputs(channel(), *state(), sink), HalStatus::OK);
     const std::array<HalWrite, 1> writes{
         HalWrite{.point = 1, .value = raw_bool(true)}};
     std::array<HalWriteResult, 1> results{};
-    lines.refusing_writes = 1;
-    (void)hal.write_outputs(channel(), *state, writes, results);
+    lines().refusing_writes = 1;
+    (void)hal().write_outputs(channel(), *state(), writes, results);
     EXPECT_EQ(results[0], HalWriteResult::REFUSED);
-    lines.unknown_writes = 1;
-    (void)hal.write_outputs(channel(), *state, writes, results);
+    lines().unknown_writes = 1;
+    (void)hal().write_outputs(channel(), *state(), writes, results);
     EXPECT_EQ(results[0], HalWriteResult::UNKNOWN);
-    lines.unusable = true;
-    (void)hal.write_outputs(channel(), *state, writes, results);
+    lines().unusable = true;
+    (void)hal().write_outputs(channel(), *state(), writes, results);
     EXPECT_EQ(results[0], HalWriteResult::NOT_WRITTEN);
-    lines.unusable = false;
+    lines().unusable = false;
     // A write to an input point is not a write the line can take.
     const std::array<HalWrite, 1> to_input{
         HalWrite{.point = 0, .value = raw_bool(true)}};
-    (void)hal.write_outputs(channel(), *state, to_input, results);
+    (void)hal().write_outputs(channel(), *state(), to_input, results);
     EXPECT_EQ(results[0], HalWriteResult::NOT_WRITTEN);
 }
 
