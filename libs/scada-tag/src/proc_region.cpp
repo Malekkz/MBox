@@ -5,7 +5,6 @@
 #include "region_file.h"
 #include "shared_memory.h"
 
-#include "scada/common/clock.h"
 #include "scada/common/fd.h"
 #include "scada/common/mapped_region.h"
 #include "scada/common/result.h"

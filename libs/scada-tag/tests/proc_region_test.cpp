@@ -389,7 +389,7 @@ TEST_F(ProcRegion, AReusedRegionTakesTheProcessId) {
     const std::optional<ProcFields> fields =
         read_proc_fields(seen.memory.bytes());
     ASSERT_TRUE(fields.has_value());
-    EXPECT_EQ(fields->pid, own_pid);
+    EXPECT_EQ(fields.value_or(ProcFields{}).pid, own_pid);
 }
 
 TEST_F(ProcRegion, ProbeToleratesNonsenseInTheHeartbeatTime) {
