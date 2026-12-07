@@ -1,6 +1,6 @@
 # Installs only the component `test-tools` of BUILD_DIR into a fresh tree at
-# STAGE and checks that it holds the simulator writer and nothing of the
-# product image.
+# STAGE and checks that it holds the test tools, exactly, and nothing of the
+# product image: the simulator writer and the Modbus simulator (D-41, D-243).
 
 file(REMOVE_RECURSE "${STAGE}")
 execute_process(
@@ -10,10 +10,15 @@ execute_process(
 if(NOT result EQUAL 0)
   message(FATAL_ERROR "cmake --install --component test-tools failed: ${result}")
 endif()
-if(NOT EXISTS "${STAGE}/${BINDIR}/scada-sim")
-  message(SEND_ERROR "missing file: ${BINDIR}/scada-sim")
-endif()
+set(expected "${BINDIR}/scada-modbus-sim;${BINDIR}/scada-sim")
+foreach(file IN LISTS expected)
+  if(NOT EXISTS "${STAGE}/${file}")
+    message(SEND_ERROR "missing file: ${file}")
+  endif()
+endforeach()
 file(GLOB_RECURSE installed RELATIVE "${STAGE}" "${STAGE}/*")
-if(NOT installed STREQUAL "${BINDIR}/scada-sim")
-  message(SEND_ERROR "the component holds more than scada-sim: ${installed}")
+list(SORT installed)
+if(NOT installed STREQUAL expected)
+  message(SEND_ERROR
+    "the component holds other files than the test tools: ${installed}")
 endif()
