@@ -306,3 +306,19 @@ add_test(NAME scada-driver-link-test
     "-DSCADA_FORBIDDEN=${SCADA_DRIVER_FORBIDDEN_SYMBOLS}"
     -P "${PROJECT_SOURCE_DIR}/cmake/ForbidSymbols.cmake")
 set_tests_properties(scada-driver-link-test PROPERTIES LABELS unit TIMEOUT 60)
+
+# The probe of conformance test 29 (#287, D-252): the scan loop on its main
+# thread, traced by scada-driver-scan-trace-integration-test. Native builds
+# without a sanitizer only, as the tracer needs.
+if(NOT SCADA_SANITIZER AND NOT CMAKE_CROSSCOMPILING)
+  add_executable(scada-driver-scan-trace-probe
+    scan_trace_probe_main.cpp
+    test_hal.cpp
+    test_protocol.cpp
+    test_protocol_configure.cpp)
+  target_link_libraries(scada-driver-scan-trace-probe PRIVATE
+    scada::driver scada::test-support GTest::gtest)
+  target_include_directories(scada-driver-scan-trace-probe PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/scada-driver/src)
+  scada_target_defaults(scada-driver-scan-trace-probe)
+endif()

@@ -1,0 +1,66 @@
+// Conformance test 29 of the driver interface contract, its first part
+// (2.5, 13.3; #287, D-252): the scan thread of local I/O, over polls and
+// HAL read errors on the test HAL, makes only the system calls of 13.3.
+// The probe runs the scan loop on its main thread, which the tracer
+// follows. The writes join with slice 287-b2; a generation change and
+// scada_tag_notify on the scan thread with #107. Native builds without a
+// sanitizer only.
+
+#include "scada/test/syscall_trace.h"
+
+#include <gtest/gtest.h>
+#include <sys/syscall.h>
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace {
+
+constexpr std::chrono::seconds PROBE_LIMIT{60};
+
+// The calls 13.3 allows the scan thread with a backend that reaches no
+// device (the test HAL, as the simulator backend): the sleep to the next
+// period, and the clock where the vDSO does not serve it (TD 13.1).
+const std::set<long>& allowed_calls() {
+    static const std::set<long> calls{SYS_clock_nanosleep, SYS_clock_gettime};
+    return calls;
+}
+
+TEST(ScanTrace, PollsAndReadErrorsMakeOnlyTheCallsOf13_3) {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
+    const char* const probe = std::getenv("SCADA_SCAN_TRACE_PROBE");
+    ASSERT_NE(probe, nullptr) << "SCADA_SCAN_TRACE_PROBE is not set";
+    const std::vector<std::string> command{probe};
+    const scada::test::TraceResult result =
+        scada::test::trace_marked_syscalls(command, PROBE_LIMIT);
+    ASSERT_TRUE(result.traced);
+    ASSERT_EQ(result.exit_code, 0) << result.out;
+    ASSERT_EQ(result.marked_parts, 1) << result.out;
+    EXPECT_NE(result.out.find("cycles=300 "), std::string::npos) << result.out;
+    EXPECT_EQ(result.out.find("failures=0 "), std::string::npos) << result.out;
+    std::set<long> outside;
+    std::size_t sleeps = 0;
+    for (const long call : result.syscalls) {
+        if (allowed_calls().count(call) == 0) {
+            outside.insert(call);
+        }
+        sleeps += call == SYS_clock_nanosleep ? 1 : 0;
+    }
+    EXPECT_TRUE(outside.empty()) << "calls outside 13.3, by number: " << [&] {
+        std::string text;
+        for (const long call : outside) {
+            text += std::to_string(call) + " ";
+        }
+        return text;
+    }();
+    // One sleep per cycle that did not overrun: at least one.
+    EXPECT_GT(sleeps, 0U);
+    // Reported, indicative only: the tracer slows each call.
+    std::printf("probe: %s", result.out.c_str());
+}
+
+}  // namespace

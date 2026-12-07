@@ -344,6 +344,17 @@ if(SCADA_SANITIZER STREQUAL "")
   set_tests_properties(scada-driver-check-integration-test
     PROPERTIES RESOURCE_LOCK scada-check-user)
 endif()
+# Conformance test 29, its first part: the scan thread's system calls
+# (#287, D-252). The tracer needs a native build without a sanitizer.
+if(NOT SCADA_SANITIZER AND NOT CMAKE_CROSSCOMPILING)
+  scada_add_test(scada-driver-scan-trace-integration-test KIND integration
+    SOURCES scan_trace_integration_test.cpp
+    DEPENDS scada::test-support
+    ENVIRONMENT
+      "SCADA_SCAN_TRACE_PROBE=$<TARGET_FILE:scada-driver-scan-trace-probe>")
+  add_dependencies(scada-driver-scan-trace-integration-test
+    scada-driver-scan-trace-probe)
+endif()
 # The TagWriter of a worker, tested in this process (its header is the
 # library's own, not installed).
 target_include_directories(scada-driver-process-integration-test PRIVATE
