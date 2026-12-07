@@ -1,0 +1,353 @@
+{
+"format":"scada-expanded",
+"format_version":"1",
+"writer":"*",
+"process":"drv-modbus",
+"config_id":"25df5a9b8e13dd03e8e5911dd90372984bc29626d5fe68ad28c87e559bb0814c",
+"config_hash":null,
+"secrets":[],
+"counts":["1163","4999","80","541"],
+"files":["alarms/ps1.yaml","drivers/modbus/glue.yaml","templates/glue_dev.yaml","drivers/modbus/line1.yaml","templates/flow_meter_x.yaml","outputs/ps1.yaml","areas.yaml"],
+"instances":[["1","6","13"],["1","7","13"],["1","8","13"],["1","9","13"],["1","10","13"],["1","11","13"],["3","12","13"],["3","13","13"]],
+"fail_safe":[["ps1.pump2.speed_cmd","hold","safe","2s","hold","5s","3"],["ps1.cb1.cmd","hold","hold","","hold","5s","3"]],
+"authority":[{"output":"ps1.pump2.speed_cmd","area":"ps1","local_blocks_auto":"true","panel_input":"ps1.panel.local","panel_active":"true","at":"6:2.3"},{"output":"ps1.cb1.cmd","area":"ps1","local_blocks_auto":"true","panel_input":"ps1.panel.local","panel_active":"true","at":"6:2.3"}],
+"sources":["cmd","normal"],
+"process_settings":{"generation_change_limit":"5s","control_attach_grace":"60s","cpus":[]},
+"root":[
+"mf0:1.1",
+"nP1.1 channels",
+[
+"s1.1",
+[
+"mf1:1.1",
+"nP1.1 protocol",
+"sP1.1 modbus",
+"nP1.1 file",
+"sP1.1 drivers/modbus/glue.yaml",
+"nP1.1 channel",
+[
+"m2.3",
+"nP2.3 name",
+"sPv2.9 glue",
+"nP3.3 type",
+"sPv3.9 tcp",
+"nP4.3 host",
+"sPv4.9 192.0.2.20"
+],
+"nP1.1 devices",
+[
+"s1.1",
+[
+"m6.5",
+"nPi0:6.7 name",
+"sPvi0:6.13 ps1.vfd2",
+"nPi0:6.43 unit_id",
+"iPvi0:6.52 1",
+"nPi0:6.5 points",
+[
+"s6.5",
+["mf2:i0:4.5","nP4.7 name","sPv4.13 speed_set","nP4.24 access","sPv4.32 rw","nP4.36 storage","sPv4.45 volatile","nP4.55 address",["m4.64","nP4.66 table","sPv4.73 holding","nP4.82 register","iPv4.92 1","nP4.95 type","sPv4.101 float32"]],
+["mf2:i0:5.5","nP5.7 name","sPv5.13 speed","nP5.20 address",["m5.29","nP5.31 table","sPv5.38 holding","nP5.47 register","iPv5.57 3","nP5.60 type","sPv5.66 float32"]],
+["mf2:i0:6.5","nP6.7 name","sPv6.13 cb_ctrl","nP6.22 kind","sPv6.28 double_point","nP6.42 access","sPv6.50 rw","nP6.54 storage","sPv6.63 volatile","nP6.73 states",["m6.81","nP6.83 1","iPv6.86 1","nP6.89 2","iPv6.92 2"],"nP6.97 address",["m6.106","nP6.108 table","sPv6.115 holding","nP6.124 register","iPv6.134 5","nP6.137 type","sPv6.143 uint16","nP6.151 write",["m6.158","nP6.160 values",["m6.168","nP6.170 1","iPv6.173 1","nP6.176 2","iPv6.179 2"]]]],
+["mf2:i0:7.5","nP7.7 name","sPv7.13 cb_pos","nP7.21 kind","sPv7.27 double_point","nP7.41 states",["m7.49","nP7.51 0","iPv7.54 0","nP7.57 1","iPv7.60 1","nP7.63 2","iPv7.66 2","nP7.69 3","iPv7.72 3"],"nP7.77 address",["m7.86","nP7.88 table","sPv7.95 holding","nP7.104 register","iPv7.114 6","nP7.117 type","sPv7.123 uint16"]],
+["mf2:i0:8.5","nP8.7 name","sPv8.13 power","nP8.20 address",["m8.29","nP8.31 table","sPv8.38 holding","nP8.47 register","iPv8.57 7","nP8.60 type","sPv8.66 float32"]],
+["mf2:i0:9.5","nP9.7 name","sPv9.13 level","nP9.20 address",["m9.29","nP9.31 table","sPv9.38 holding","nP9.47 register","iPv9.57 9","nP9.60 type","sPv9.66 float32"]],
+["mf2:i0:10.5","nP10.7 name","sPv10.13 running","nP10.22 address",["m10.31","nP10.33 table","sPv10.40 coil","nP10.46 register","iPv10.56 1"]],
+["mf2:i0:11.5","nP11.7 name","sPv11.13 trip","nP11.19 address",["m11.28","nP11.30 table","sPv11.37 coil","nP11.43 register","iPv11.53 2"]],
+["mf2:i0:12.5","nP12.7 name","sPv12.13 flow","nP12.19 address",["m12.28","nP12.30 table","sPv12.37 holding","nP12.46 register","iPv12.56 11","nP12.60 type","sPv12.66 float32"]],
+["mf2:i0:13.5","nP13.7 name","sPv13.13 local","nP13.20 address",["m13.29","nP13.31 table","sPv13.38 coil","nP13.44 register","iPv13.54 3"]]
+]
+],
+[
+"m7.5",
+"nPi1:7.7 name",
+"sPvi1:7.13 ps1.relay1",
+"nPi1:7.45 unit_id",
+"iPvi1:7.54 2",
+"nPi1:7.5 points",
+[
+"s7.5",
+["mf2:i1:4.5","nP4.7 name","sPv4.13 speed_set","nP4.24 access","sPv4.32 rw","nP4.36 storage","sPv4.45 volatile","nP4.55 address",["m4.64","nP4.66 table","sPv4.73 holding","nP4.82 register","iPv4.92 1","nP4.95 type","sPv4.101 float32"]],
+["mf2:i1:5.5","nP5.7 name","sPv5.13 speed","nP5.20 address",["m5.29","nP5.31 table","sPv5.38 holding","nP5.47 register","iPv5.57 3","nP5.60 type","sPv5.66 float32"]],
+["mf2:i1:6.5","nP6.7 name","sPv6.13 cb_ctrl","nP6.22 kind","sPv6.28 double_point","nP6.42 access","sPv6.50 rw","nP6.54 storage","sPv6.63 volatile","nP6.73 states",["m6.81","nP6.83 1","iPv6.86 1","nP6.89 2","iPv6.92 2"],"nP6.97 address",["m6.106","nP6.108 table","sPv6.115 holding","nP6.124 register","iPv6.134 5","nP6.137 type","sPv6.143 uint16","nP6.151 write",["m6.158","nP6.160 values",["m6.168","nP6.170 1","iPv6.173 1","nP6.176 2","iPv6.179 2"]]]],
+["mf2:i1:7.5","nP7.7 name","sPv7.13 cb_pos","nP7.21 kind","sPv7.27 double_point","nP7.41 states",["m7.49","nP7.51 0","iPv7.54 0","nP7.57 1","iPv7.60 1","nP7.63 2","iPv7.66 2","nP7.69 3","iPv7.72 3"],"nP7.77 address",["m7.86","nP7.88 table","sPv7.95 holding","nP7.104 register","iPv7.114 6","nP7.117 type","sPv7.123 uint16"]],
+["mf2:i1:8.5","nP8.7 name","sPv8.13 power","nP8.20 address",["m8.29","nP8.31 table","sPv8.38 holding","nP8.47 register","iPv8.57 7","nP8.60 type","sPv8.66 float32"]],
+["mf2:i1:9.5","nP9.7 name","sPv9.13 level","nP9.20 address",["m9.29","nP9.31 table","sPv9.38 holding","nP9.47 register","iPv9.57 9","nP9.60 type","sPv9.66 float32"]],
+["mf2:i1:10.5","nP10.7 name","sPv10.13 running","nP10.22 address",["m10.31","nP10.33 table","sPv10.40 coil","nP10.46 register","iPv10.56 1"]],
+["mf2:i1:11.5","nP11.7 name","sPv11.13 trip","nP11.19 address",["m11.28","nP11.30 table","sPv11.37 coil","nP11.43 register","iPv11.53 2"]],
+["mf2:i1:12.5","nP12.7 name","sPv12.13 flow","nP12.19 address",["m12.28","nP12.30 table","sPv12.37 holding","nP12.46 register","iPv12.56 11","nP12.60 type","sPv12.66 float32"]],
+["mf2:i1:13.5","nP13.7 name","sPv13.13 local","nP13.20 address",["m13.29","nP13.31 table","sPv13.38 coil","nP13.44 register","iPv13.54 3"]]
+]
+],
+[
+"m8.5",
+"nPi2:8.7 name",
+"sPvi2:8.13 ps1.inv1",
+"nPi2:8.43 unit_id",
+"iPvi2:8.52 3",
+"nPi2:8.5 points",
+[
+"s8.5",
+["mf2:i2:4.5","nP4.7 name","sPv4.13 speed_set","nP4.24 access","sPv4.32 rw","nP4.36 storage","sPv4.45 volatile","nP4.55 address",["m4.64","nP4.66 table","sPv4.73 holding","nP4.82 register","iPv4.92 1","nP4.95 type","sPv4.101 float32"]],
+["mf2:i2:5.5","nP5.7 name","sPv5.13 speed","nP5.20 address",["m5.29","nP5.31 table","sPv5.38 holding","nP5.47 register","iPv5.57 3","nP5.60 type","sPv5.66 float32"]],
+["mf2:i2:6.5","nP6.7 name","sPv6.13 cb_ctrl","nP6.22 kind","sPv6.28 double_point","nP6.42 access","sPv6.50 rw","nP6.54 storage","sPv6.63 volatile","nP6.73 states",["m6.81","nP6.83 1","iPv6.86 1","nP6.89 2","iPv6.92 2"],"nP6.97 address",["m6.106","nP6.108 table","sPv6.115 holding","nP6.124 register","iPv6.134 5","nP6.137 type","sPv6.143 uint16","nP6.151 write",["m6.158","nP6.160 values",["m6.168","nP6.170 1","iPv6.173 1","nP6.176 2","iPv6.179 2"]]]],
+["mf2:i2:7.5","nP7.7 name","sPv7.13 cb_pos","nP7.21 kind","sPv7.27 double_point","nP7.41 states",["m7.49","nP7.51 0","iPv7.54 0","nP7.57 1","iPv7.60 1","nP7.63 2","iPv7.66 2","nP7.69 3","iPv7.72 3"],"nP7.77 address",["m7.86","nP7.88 table","sPv7.95 holding","nP7.104 register","iPv7.114 6","nP7.117 type","sPv7.123 uint16"]],
+["mf2:i2:8.5","nP8.7 name","sPv8.13 power","nP8.20 address",["m8.29","nP8.31 table","sPv8.38 holding","nP8.47 register","iPv8.57 7","nP8.60 type","sPv8.66 float32"]],
+["mf2:i2:9.5","nP9.7 name","sPv9.13 level","nP9.20 address",["m9.29","nP9.31 table","sPv9.38 holding","nP9.47 register","iPv9.57 9","nP9.60 type","sPv9.66 float32"]],
+["mf2:i2:10.5","nP10.7 name","sPv10.13 running","nP10.22 address",["m10.31","nP10.33 table","sPv10.40 coil","nP10.46 register","iPv10.56 1"]],
+["mf2:i2:11.5","nP11.7 name","sPv11.13 trip","nP11.19 address",["m11.28","nP11.30 table","sPv11.37 coil","nP11.43 register","iPv11.53 2"]],
+["mf2:i2:12.5","nP12.7 name","sPv12.13 flow","nP12.19 address",["m12.28","nP12.30 table","sPv12.37 holding","nP12.46 register","iPv12.56 11","nP12.60 type","sPv12.66 float32"]],
+["mf2:i2:13.5","nP13.7 name","sPv13.13 local","nP13.20 address",["m13.29","nP13.31 table","sPv13.38 coil","nP13.44 register","iPv13.54 3"]]
+]
+],
+[
+"m9.5",
+"nPi3:9.7 name",
+"sPvi3:9.13 ps1.tank",
+"nPi3:9.43 unit_id",
+"iPvi3:9.52 4",
+"nPi3:9.5 points",
+[
+"s9.5",
+["mf2:i3:4.5","nP4.7 name","sPv4.13 speed_set","nP4.24 access","sPv4.32 rw","nP4.36 storage","sPv4.45 volatile","nP4.55 address",["m4.64","nP4.66 table","sPv4.73 holding","nP4.82 register","iPv4.92 1","nP4.95 type","sPv4.101 float32"]],
+["mf2:i3:5.5","nP5.7 name","sPv5.13 speed","nP5.20 address",["m5.29","nP5.31 table","sPv5.38 holding","nP5.47 register","iPv5.57 3","nP5.60 type","sPv5.66 float32"]],
+["mf2:i3:6.5","nP6.7 name","sPv6.13 cb_ctrl","nP6.22 kind","sPv6.28 double_point","nP6.42 access","sPv6.50 rw","nP6.54 storage","sPv6.63 volatile","nP6.73 states",["m6.81","nP6.83 1","iPv6.86 1","nP6.89 2","iPv6.92 2"],"nP6.97 address",["m6.106","nP6.108 table","sPv6.115 holding","nP6.124 register","iPv6.134 5","nP6.137 type","sPv6.143 uint16","nP6.151 write",["m6.158","nP6.160 values",["m6.168","nP6.170 1","iPv6.173 1","nP6.176 2","iPv6.179 2"]]]],
+["mf2:i3:7.5","nP7.7 name","sPv7.13 cb_pos","nP7.21 kind","sPv7.27 double_point","nP7.41 states",["m7.49","nP7.51 0","iPv7.54 0","nP7.57 1","iPv7.60 1","nP7.63 2","iPv7.66 2","nP7.69 3","iPv7.72 3"],"nP7.77 address",["m7.86","nP7.88 table","sPv7.95 holding","nP7.104 register","iPv7.114 6","nP7.117 type","sPv7.123 uint16"]],
+["mf2:i3:8.5","nP8.7 name","sPv8.13 power","nP8.20 address",["m8.29","nP8.31 table","sPv8.38 holding","nP8.47 register","iPv8.57 7","nP8.60 type","sPv8.66 float32"]],
+["mf2:i3:9.5","nP9.7 name","sPv9.13 level","nP9.20 address",["m9.29","nP9.31 table","sPv9.38 holding","nP9.47 register","iPv9.57 9","nP9.60 type","sPv9.66 float32"]],
+["mf2:i3:10.5","nP10.7 name","sPv10.13 running","nP10.22 address",["m10.31","nP10.33 table","sPv10.40 coil","nP10.46 register","iPv10.56 1"]],
+["mf2:i3:11.5","nP11.7 name","sPv11.13 trip","nP11.19 address",["m11.28","nP11.30 table","sPv11.37 coil","nP11.43 register","iPv11.53 2"]],
+["mf2:i3:12.5","nP12.7 name","sPv12.13 flow","nP12.19 address",["m12.28","nP12.30 table","sPv12.37 holding","nP12.46 register","iPv12.56 11","nP12.60 type","sPv12.66 float32"]],
+["mf2:i3:13.5","nP13.7 name","sPv13.13 local","nP13.20 address",["m13.29","nP13.31 table","sPv13.38 coil","nP13.44 register","iPv13.54 3"]]
+]
+],
+[
+"m10.5",
+"nPi4:10.7 name",
+"sPvi4:10.13 ps1.pump2",
+"nPi4:10.44 unit_id",
+"iPvi4:10.53 5",
+"nPi4:10.5 points",
+[
+"s10.5",
+["mf2:i4:4.5","nP4.7 name","sPv4.13 speed_set","nP4.24 access","sPv4.32 rw","nP4.36 storage","sPv4.45 volatile","nP4.55 address",["m4.64","nP4.66 table","sPv4.73 holding","nP4.82 register","iPv4.92 1","nP4.95 type","sPv4.101 float32"]],
+["mf2:i4:5.5","nP5.7 name","sPv5.13 speed","nP5.20 address",["m5.29","nP5.31 table","sPv5.38 holding","nP5.47 register","iPv5.57 3","nP5.60 type","sPv5.66 float32"]],
+["mf2:i4:6.5","nP6.7 name","sPv6.13 cb_ctrl","nP6.22 kind","sPv6.28 double_point","nP6.42 access","sPv6.50 rw","nP6.54 storage","sPv6.63 volatile","nP6.73 states",["m6.81","nP6.83 1","iPv6.86 1","nP6.89 2","iPv6.92 2"],"nP6.97 address",["m6.106","nP6.108 table","sPv6.115 holding","nP6.124 register","iPv6.134 5","nP6.137 type","sPv6.143 uint16","nP6.151 write",["m6.158","nP6.160 values",["m6.168","nP6.170 1","iPv6.173 1","nP6.176 2","iPv6.179 2"]]]],
+["mf2:i4:7.5","nP7.7 name","sPv7.13 cb_pos","nP7.21 kind","sPv7.27 double_point","nP7.41 states",["m7.49","nP7.51 0","iPv7.54 0","nP7.57 1","iPv7.60 1","nP7.63 2","iPv7.66 2","nP7.69 3","iPv7.72 3"],"nP7.77 address",["m7.86","nP7.88 table","sPv7.95 holding","nP7.104 register","iPv7.114 6","nP7.117 type","sPv7.123 uint16"]],
+["mf2:i4:8.5","nP8.7 name","sPv8.13 power","nP8.20 address",["m8.29","nP8.31 table","sPv8.38 holding","nP8.47 register","iPv8.57 7","nP8.60 type","sPv8.66 float32"]],
+["mf2:i4:9.5","nP9.7 name","sPv9.13 level","nP9.20 address",["m9.29","nP9.31 table","sPv9.38 holding","nP9.47 register","iPv9.57 9","nP9.60 type","sPv9.66 float32"]],
+["mf2:i4:10.5","nP10.7 name","sPv10.13 running","nP10.22 address",["m10.31","nP10.33 table","sPv10.40 coil","nP10.46 register","iPv10.56 1"]],
+["mf2:i4:11.5","nP11.7 name","sPv11.13 trip","nP11.19 address",["m11.28","nP11.30 table","sPv11.37 coil","nP11.43 register","iPv11.53 2"]],
+["mf2:i4:12.5","nP12.7 name","sPv12.13 flow","nP12.19 address",["m12.28","nP12.30 table","sPv12.37 holding","nP12.46 register","iPv12.56 11","nP12.60 type","sPv12.66 float32"]],
+["mf2:i4:13.5","nP13.7 name","sPv13.13 local","nP13.20 address",["m13.29","nP13.31 table","sPv13.38 coil","nP13.44 register","iPv13.54 3"]]
+]
+],
+[
+"m11.5",
+"nPi5:11.7 name",
+"sPvi5:11.13 ps1.panel",
+"nPi5:11.44 unit_id",
+"iPvi5:11.53 6",
+"nPi5:11.5 points",
+[
+"s11.5",
+["mf2:i5:4.5","nP4.7 name","sPv4.13 speed_set","nP4.24 access","sPv4.32 rw","nP4.36 storage","sPv4.45 volatile","nP4.55 address",["m4.64","nP4.66 table","sPv4.73 holding","nP4.82 register","iPv4.92 1","nP4.95 type","sPv4.101 float32"]],
+["mf2:i5:5.5","nP5.7 name","sPv5.13 speed","nP5.20 address",["m5.29","nP5.31 table","sPv5.38 holding","nP5.47 register","iPv5.57 3","nP5.60 type","sPv5.66 float32"]],
+["mf2:i5:6.5","nP6.7 name","sPv6.13 cb_ctrl","nP6.22 kind","sPv6.28 double_point","nP6.42 access","sPv6.50 rw","nP6.54 storage","sPv6.63 volatile","nP6.73 states",["m6.81","nP6.83 1","iPv6.86 1","nP6.89 2","iPv6.92 2"],"nP6.97 address",["m6.106","nP6.108 table","sPv6.115 holding","nP6.124 register","iPv6.134 5","nP6.137 type","sPv6.143 uint16","nP6.151 write",["m6.158","nP6.160 values",["m6.168","nP6.170 1","iPv6.173 1","nP6.176 2","iPv6.179 2"]]]],
+["mf2:i5:7.5","nP7.7 name","sPv7.13 cb_pos","nP7.21 kind","sPv7.27 double_point","nP7.41 states",["m7.49","nP7.51 0","iPv7.54 0","nP7.57 1","iPv7.60 1","nP7.63 2","iPv7.66 2","nP7.69 3","iPv7.72 3"],"nP7.77 address",["m7.86","nP7.88 table","sPv7.95 holding","nP7.104 register","iPv7.114 6","nP7.117 type","sPv7.123 uint16"]],
+["mf2:i5:8.5","nP8.7 name","sPv8.13 power","nP8.20 address",["m8.29","nP8.31 table","sPv8.38 holding","nP8.47 register","iPv8.57 7","nP8.60 type","sPv8.66 float32"]],
+["mf2:i5:9.5","nP9.7 name","sPv9.13 level","nP9.20 address",["m9.29","nP9.31 table","sPv9.38 holding","nP9.47 register","iPv9.57 9","nP9.60 type","sPv9.66 float32"]],
+["mf2:i5:10.5","nP10.7 name","sPv10.13 running","nP10.22 address",["m10.31","nP10.33 table","sPv10.40 coil","nP10.46 register","iPv10.56 1"]],
+["mf2:i5:11.5","nP11.7 name","sPv11.13 trip","nP11.19 address",["m11.28","nP11.30 table","sPv11.37 coil","nP11.43 register","iPv11.53 2"]],
+["mf2:i5:12.5","nP12.7 name","sPv12.13 flow","nP12.19 address",["m12.28","nP12.30 table","sPv12.37 holding","nP12.46 register","iPv12.56 11","nP12.60 type","sPv12.66 float32"]],
+["mf2:i5:13.5","nP13.7 name","sPv13.13 local","nP13.20 address",["m13.29","nP13.31 table","sPv13.38 coil","nP13.44 register","iPv13.54 3"]]
+]
+]
+]
+],
+[
+"mf3:1.1",
+"nP1.1 protocol",
+"sP1.1 modbus",
+"nP1.1 file",
+"sP1.1 drivers/modbus/line1.yaml",
+"nP1.1 channel",
+[
+"m2.3",
+"nP2.3 name",
+"sPv2.9 line1",
+"nP3.3 type",
+"sPv3.9 rtu",
+"nP4.3 device",
+"sPv4.11 /dev/serial/by-path/platform-serial1",
+"nP5.3 baud",
+"iPv5.9 19200",
+"nP6.3 parity",
+"sPv6.11 even",
+"nP7.3 poll_groups",
+[
+"m8.5",
+"nP8.5 fast",
+[
+"m8.13",
+"nP8.15 period",
+"tPv8.23 200ms",
+"nP8.30 priority",
+"iPv8.40 1"
+],
+"nP9.5 normal",
+[
+"m9.13",
+"nP9.15 period",
+"tPv9.23 1s",
+"nP9.30 priority",
+"iPv9.40 2"
+],
+"nP10.5 slow",
+[
+"m10.13",
+"nP10.15 period",
+"tPv10.23 10s",
+"nP10.30 priority",
+"iPv10.40 3"
+]
+]
+],
+"nP1.1 devices",
+[
+"s1.1",
+[
+"m12.5",
+"nPi6:12.7 name",
+"sPvi6:12.13 ps1.fm1",
+"nPi6:12.46 unit_id",
+"iPvi6:12.55 11",
+"nPi6:12.59 timeout",
+"tPvi6:12.68 300ms",
+"nPi6:12.75 retries",
+"iPvi6:12.84 2",
+"nPi6:12.5 points",
+[
+"s12.5",
+["mf4:i6:4.5","nP4.5 name","sPv4.11 flow","nP5.5 address",["m5.14","nP5.16 table","sPv5.23 holding","nP5.32 register","iPv5.42 100","nP5.47 type","sPv5.53 float32","nP5.62 word_order","sPv5.74 big"],"nP6.5 unit","sPv6.11 m3/h","nP7.5 scale",["m7.12","nP7.14 gain","dPv7.20 1.0","nP7.25 offset","dPv7.33 0.0"],"nP8.5 poll_group","sPv8.17 normal","nP9.5 max_age","tPv9.14 5s","nP10.5 logging",["m10.14","nP10.16 policy","sPv10.24 process_default","nP10.41 interval","tPv10.51 1s","nP10.55 raw_retention","tPv10.70 180d"],"nP11.5 alarms",["s12.7",["m12.9","nP12.11 type","sPv12.17 high","nP12.23 limit","iPv12.30 450","nP12.35 deadband","iPv12.45 5","nP12.48 on_delay","tPv12.58 10s","nP12.63 priority","sPv12.73 medium"]]],
+["mf4:i6:13.5","nP13.5 name","sPv13.11 total","nP14.5 address",["m14.14","nP14.16 table","sPv14.23 holding","nP14.32 register","iPv14.42 102","nP14.47 type","sPv14.53 uint32"],"nP15.5 unit","sPv15.11 m3","nP16.5 poll_group","sPv16.17 slow","nP17.5 kind","sPv17.11 counter","nP18.5 logging","sPv18.14 counters"]
+]
+],
+[
+"m13.5",
+"nPi7:13.7 name",
+"sPvi7:13.13 ps1.fm2",
+"nPi7:13.46 unit_id",
+"iPvi7:13.55 12",
+"nPi7:13.59 timeout",
+"tPvi7:13.68 300ms",
+"nPi7:13.75 retries",
+"iPvi7:13.84 2",
+"nPi7:13.5 points",
+[
+"s13.5",
+["mf4:i7:4.5","nP4.5 name","sPv4.11 flow","nP5.5 address",["m5.14","nP5.16 table","sPv5.23 holding","nP5.32 register","iPv5.42 100","nP5.47 type","sPv5.53 float32","nP5.62 word_order","sPv5.74 big"],"nP6.5 unit","sPv6.11 m3/h","nP7.5 scale",["m7.12","nP7.14 gain","dPv7.20 1.0","nP7.25 offset","dPv7.33 0.0"],"nP8.5 poll_group","sPv8.17 normal","nP9.5 max_age","tPv9.14 5s","nP10.5 logging",["m10.14","nP10.16 policy","sPv10.24 process_default","nP10.41 interval","tPv10.51 1s","nP10.55 raw_retention","tPv10.70 180d"],"nP11.5 alarms",["s12.7",["m12.9","nP12.11 type","sPv12.17 high","nP12.23 limit","iPv12.30 450","nP12.35 deadband","iPv12.45 5","nP12.48 on_delay","tPv12.58 10s","nP12.63 priority","sPv12.73 medium"]]],
+["mf4:i7:13.5","nP13.5 name","sPv13.11 total","nP14.5 address",["m14.14","nP14.16 table","sPv14.23 holding","nP14.32 register","iPv14.42 102","nP14.47 type","sPv14.53 uint32"],"nP15.5 unit","sPv15.11 m3","nP16.5 poll_group","sPv16.17 slow","nP17.5 kind","sPv17.11 counter","nP18.5 logging","sPv18.14 counters"]
+]
+]
+]
+]
+],
+"nPf5:5.1 outputs",
+[
+"sf5:6.3",
+[
+"m6.5",
+"nP6.5 name",
+"sPv6.11 ps1.pump2.speed_cmd",
+"nP7.5 area",
+"sPv7.11 ps1",
+"nP8.5 kind",
+"sPv8.11 setpoint",
+"nP9.5 target",
+"sPv9.13 ps1.vfd2.speed_set",
+"nP10.5 feedback",
+[
+"m10.15",
+"nP10.17 tag",
+"sPv10.22 ps1.vfd2.speed",
+"nP10.38 within",
+"dPv10.46 2.0",
+"nP10.51 settle",
+"tPv10.59 5s"
+],
+"nP11.5 limits",
+[
+"m11.13",
+"nP11.15 min",
+"iPv11.20 0",
+"nP11.23 max",
+"iPv11.28 100",
+"nP11.33 rate",
+"iPv11.39 10"
+],
+"nP12.5 interlocks",
+[
+"s12.17",
+"sPv12.18 ps1.pump2.permissive"
+],
+"nP13.5 safe_state",
+[
+"m13.17",
+"nP13.19 value",
+"iPv13.26 0"
+],
+"nP14.5 on_shutdown",
+"sPv14.18 hold",
+"nP15.5 on_control_loss",
+[
+"m15.22",
+"nP15.24 action",
+"sPv15.32 safe",
+"nP15.38 after",
+"tPv15.45 2s"
+]
+],
+[
+"m16.5",
+"nP16.5 name",
+"sPv16.11 ps1.cb1.cmd",
+"nP17.5 area",
+"sPv17.11 ps1",
+"nP18.5 kind",
+"sPv18.11 double",
+"nP19.5 target",
+"sPv19.13 ps1.relay1.cb_ctrl",
+"nP20.5 feedback",
+"sPv20.15 ps1.relay1.cb_pos",
+"nP21.5 sbo",
+"bPv21.10 true",
+"nP22.5 reason_required",
+"bPv22.22 true",
+"nP23.5 interlocks",
+[
+"m23.17",
+"nP23.19 on",
+[
+"s23.23",
+"sPv23.24 ps1.cb1.close_permissive"
+],
+"nP23.51 off",
+[
+"s23.56"
+]
+],
+"nP24.5 safe_state",
+"sPv24.17 hold",
+"nP25.5 on_shutdown",
+"sPv25.18 hold",
+"nP26.5 on_control_loss",
+[
+"m26.22",
+"nP26.24 action",
+"sPv26.32 hold"
+]
+]
+]
+]
+}

@@ -1,7 +1,9 @@
 scada_add_library(scada-drv-modbus
   SOURCES
+    src/configure.cpp
     src/frame.cpp
-  DEPENDS scada::driver)
+    src/protocol.cpp
+  DEPENDS scada::driver scada::conf)
 
 if(BUILD_TESTING)
   add_subdirectory(tests)
