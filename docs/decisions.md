@@ -6510,3 +6510,34 @@ Tests:
 - `HalCompile.AValueListOutputPassesTheWriteShapeCheck`: a value-list output on a HAL line compiles, with a raw width of 1.
 - `TestHalTwoDevices.EachPointReachesItsOwnLine`: two devices on one channel; the samples are numbered 0 and 2 within the channel, and a write to point 3 sets the second device's line only.
 - Mutants checked: with `HalBinding::writable_shape` false, the value-list test fails; without keeping `at_start` through the output compile, three tests fail; with `HalBinding::outputs_need_at_start` false, the framework-refusal test fails.
+
+## D-249: A system call of libscada-tag interrupted by a signal is made again at most 16 times
+Date: 2026-12-07
+Phase / issue: 2, #316; follows #117 (the review of PR 313)
+Status: accepted for review
+
+Context: four calls of libscada-tag, all outside real-time code, retried after EINTR with no bound, so a storm of signals could keep a process looping in them:
+- the allocation of a new region file (`posix_fallocate` in `RegionBuilder::create`, at attach);
+- the read of a retain or alive file (`read_owned_file`);
+- the write of a retain or alive file (`write_file_atomically`, one part at a time);
+- the read of the boot_id (`read_boot_id`).
+The committee's review of PR 313 found the first next to the pre-fault retry, which PR 313 bounded (`PREFAULT_ATTEMPTS`, D-248), and its review of PR 317 the other three.
+
+Decision:
+- One helper, `retry_interrupted` (`interrupted.h`), makes such a call again only after EINTR, at most `INTERRUPTED_ATTEMPTS` = 16 times in all, the same number as the pre-fault. Every site uses it. For the write, the bound counts the interruptions of one part; a part that is written starts the count again.
+- Past the bound each site fails as it does for any other error of that call. Nothing else changes:
+  - The allocation: IO_ERROR "cannot allocate a region file", the temporary file removed, attach giving `SCADA_E_IO`.
+  - The read of a retain or alive file: IO_ERROR "cannot read the file".
+  - The write: IO_ERROR "cannot write a retain file", the temporary file removed and the old file left.
+  - The boot_id: read as unknown (all zero).
+- ENOSPC and EFBIG keep RESOURCE_EXHAUSTED where they had it. Without a storm of signals nothing changes.
+
+Reason: a bound keeps each call from looping without end. 16 is far above the interruptions a call sees in practice, which is one or two. No contract change: the contract says nothing about EINTR at these calls, and each outcome above is one the caller already handles.
+
+Consequences:
+- Tests, in `scada-tag-unit-test`:
+  - `Interrupted.*`, the helper through a fake call. 15 EINTR then success gives success after 16 calls. A storm of 100 EINTR gives EINTR after 16 calls. ENOSPC, EFBIG, EIO and EAGAIN are not retried.
+  - `InterruptedWrite.*`, the write through a fake file system (`RetainFileOps`). A write interrupted 15 times completes and the file is renamed into place. A storm fails the write at the bound with IO_ERROR, the temporary file unlinked and no rename.
+  - The storm tests fail with an unbounded helper: the loop reaches the 100th call and succeeds.
+- The allocation, the read of a retain file and the read of the boot_id call the operating system directly and have no seam. A real storm of signals cannot be produced deterministically, so they are covered by the helper's tests, and each site is a one-line call of it.
+- `PREFAULT_ATTEMPTS` (D-248) keeps its own template in `peer_regions.h`; it has the same number and shape.
