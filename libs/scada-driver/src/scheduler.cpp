@@ -1,6 +1,7 @@
 #include "scada/driver/scheduler.h"
 #include "scada/driver/carry_types.h"
 
+#include "scada/common/large_allocator.h"
 #include "scada/common/static_string.h"
 #include "scada/common/status.h"
 #include "scada/driver/compiled.h"

@@ -1,5 +1,6 @@
 #include "scada/driver/channel_engine.h"
 
+#include "scada/common/large_allocator.h"
 #include "scada/common/static_string.h"
 #include "scada/common/status.h"
 #include "scada/driver/compiled.h"

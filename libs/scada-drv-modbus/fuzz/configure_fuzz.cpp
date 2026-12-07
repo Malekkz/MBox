@@ -11,6 +11,7 @@
 // most 3 places; every `bit` 0 to 15; a `field` within the value's bits),
 // or a planned read beyond its table's limits or the table's addresses.
 
+#include "scada/common/large_allocator.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/diagnostic.h"
@@ -30,7 +31,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace {
 
