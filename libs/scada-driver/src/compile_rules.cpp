@@ -61,36 +61,51 @@ public:
         }
     }
 
-    // The device's `device_time` (4.6), before its points.
+    // The device's `device_time` (4.6), before its points: over 4.6's
+    // defaults.
     void device_time() {
-        const std::optional<NodeId> node =
-            reader_->child(device_node_, "device_time");
-        if (!node) {
-            return;
+        if (const std::optional<NodeId> node =
+                reader_->child(device_node_, "device_time")) {
+            device_time_ = time_rule(*node, DeviceTimeRule{});
         }
+    }
+
+    // A `device_time` map (4.6) merged key by key over `base` (CS, "How two
+    // values merge": "Two maps are merged key by key"; D-245): at a device
+    // over 4.6's defaults, at an address over the device's rule (CS 4.6,
+    // A.2). A key the map leaves out keeps `base`'s; `zone: local` takes
+    // the map's `tz`, else `base`'s zone when `base` is local. The merged
+    // rule is checked: `zone: local` with no zone from either is CF-642. A
+    // refusal is the reader's; the rule returned then is never used.
+    DeviceTimeRule time_rule(NodeId node, const DeviceTimeRule& base) {
+        DeviceTimeRule rule = base;
         // Words outside their set are refused, never read as the default.
         const std::optional<std::string_view> trust =
-            word(*node, "trust", {"unknown", "synced"}, "unknown");
+            word(node, "trust", {"unknown", "synced"},
+                 base.synced ? "synced" : "unknown");
         const std::optional<std::string_view> zone_word =
-            word(*node, "zone", {"utc", "local"}, "utc");
+            word(node, "zone", {"utc", "local"}, base.local ? "local" : "utc");
         if (!trust || !zone_word) {
-            return;
+            return rule;
         }
-        device_time_.synced = *trust == "synced";
+        rule.synced = *trust == "synced";
         if (*zone_word != "local") {
-            return;
+            rule.local = false;
+            rule.zone = nullptr;
+            return rule;
         }
-        const std::optional<NodeId> zone_name = reader_->child(*node, "tz");
+        const std::optional<NodeId> zone_name = reader_->child(node, "tz");
         if (!zone_name) {
-            reader_->refuse(FRAMEWORK_REFUSAL_MISSING, *node,
-                            "`zone: local` needs `tz`");
-            return;
+            if (!base.local) {
+                reader_->refuse(FRAMEWORK_REFUSAL_MISSING, node,
+                                "`zone: local` needs `tz`");
+            }
+            return rule;  // the zone of a local `base`
         }
-        const ZoneTable* table = zone(*zone_name);
-        if (table != nullptr) {
-            device_time_.local = true;
-            device_time_.zone = table;
-        }
+        rule.local = false;
+        rule.zone = zone(*zone_name);
+        rule.local = rule.zone != nullptr;
+        return rule;
     }
 
     // The table of the zone named at `node`, asked once per name, read or
@@ -134,6 +149,18 @@ public:
                             "\" cannot be read: " + std::string(why));
     }
 
+    // The time rule of the point at `node`: its address's `device_time`,
+    // else the device's (D-245).
+    DeviceTimeRule address_time(NodeId node) {
+        const std::optional<NodeId> address = reader_->child(node, "address");
+        if (!address) {
+            return device_time_;
+        }
+        const std::optional<NodeId> own =
+            reader_->child(*address, "device_time");
+        return own ? time_rule(*own, device_time_) : device_time_;
+    }
+
     // A point the file does not hold (an identity check's address): its
     // type from its raw kind.
     void synthesized(CompiledPoint& point) {
@@ -149,8 +176,8 @@ public:
         source_time(node, rules);
         raw_range(node, rules);
         tag_type(node, rules);
-        rules.device_time = device_time_;
-        rules.companion_time = device_time_;
+        rules.device_time = address_time(node);
+        rules.companion_time = device_time_;  // the companion's: see below
         markers(node, rules);
         counter(node, rules);
         double_point(node, rules);
@@ -1524,6 +1551,23 @@ private:
     DeviceTimeRule device_time_{};
 };
 
+// The time rule of each point's `source_time_from` companion is the
+// companion's own, its address's `device_time` included (D-245): set once
+// every point has its rules.
+void companion_times(CompiledDevice& device) {
+    for (CompiledPoint& point : device.points) {
+        PointRules& rules = point.rules;
+        if (!rules.time_companion ||
+            *rules.time_companion >= rules.companions.size()) {
+            continue;
+        }
+        const std::uint32_t index = rules.companions[*rules.time_companion];
+        if (index < device.points.size()) {
+            rules.companion_time = device.points[index].rules.device_time;
+        }
+    }
+}
+
 }  // namespace
 
 // A point that is its own companion, or a ring of companions (A takes its
@@ -1605,6 +1649,7 @@ void compile_device_rules(Reader& reader, NodeId node, CompiledDevice& device,
     for (; index < device.points.size(); ++index) {
         rules.synthesized(device.points[index]);
     }
+    companion_times(device);
     rules.identify(file_points);
     rules.restart();
     rules.health(file_points);
