@@ -6386,7 +6386,7 @@ Consequences: unit tests `CompileRules.AnAddressDeviceTimeIsMergedOverTheDevices
 
 Date: 2026-12-07
 Phase / issue: 2, #287 (slice 287-a)
-Status: the slices approved by the lead (#287 is the library pieces; wiring them into a running `scada-io` is #107). The interface is driver interface contract 0.14 (13.5), whose text is in the same change, marked proposed and pending the product owner's approval; this slice does not merge before 0.14 is approved.
+Status: the slices approved by the lead (#287 is the library pieces; wiring them into a running `scada-io` is #107). The interface is driver interface contract 0.14 (13.5), approved by the product owner on 2026-12-07 with the committee's recommendation on the added lines, in the same change: the cycle touches no channel before its open has succeeded, the state is handed over by one release store read with acquire, and `open_channel` finds a device by a stable identity. The hand-over and the retry of a failed open are code of slice 287-d (and #107's wiring), which tests them; this slice has no hand-over.
 
 Context: DI 13 names the four HAL calls of reference 6.5 but gave no C++ and no place for the compiled `io` data. The framework's compile asked a `FrameProtocol` for three things only: `configure`, `point_caps(...).writable_shape` and `plan`.
 
