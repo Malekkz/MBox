@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <new>
 #include <numeric>
 #include <span>
 #include <vector>
@@ -138,10 +140,29 @@ PointCaps TestProtocol::point_caps(const CompiledPoint& point) const noexcept {
                                        binding != nullptr && !binding->bit};
 }
 
+void allocate_what_no_system_grants() {
+    LargeVector<std::byte> block;
+    block.reserve(static_cast<std::size_t>(
+        std::numeric_limits<std::ptrdiff_t>::max() / 2));
+}
+
 Status TestProtocol::plan(const CompiledDevice& device,
                           const ReadRules& read_rules,
                           ReadPlan& out) const noexcept {
+    try {
+        return plan_throwing(device, read_rules, out);
+    } catch (const std::bad_alloc&) {
+        return {StatusCode::RESOURCE_EXHAUSTED, "out of memory while planning"};
+    }
+}
+
+Status TestProtocol::plan_throwing(const CompiledDevice& device,
+                                   const ReadRules& read_rules,
+                                   ReadPlan& out) const {
     const auto& unit = protocol_data<TestDevice>(*device.protocol);
+    if (faults_.plan_unit == unit.unit_id) {
+        allocate_what_no_system_grants();
+    }
     // Clusters: a point and every companion it names share one, the lowest
     // index of the group (union of the companion relation).
     LargeVector<std::uint32_t> cluster(device.points.size());
