@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <new>
 #include <optional>
 #include <span>
 #include <tuple>
@@ -891,8 +892,12 @@ LargeVector<std::uint32_t> read_now_requests(const ReadPlan& plan,
     return first;
 }
 
-Status plan_blocks(std::span<const PlanPoint> points, const ReadRules& rules,
-                   std::uint32_t poll_groups, ReadPlan& out) {
+namespace {
+
+// plan_blocks itself, which may throw std::bad_alloc.
+Status plan_blocks_throwing(std::span<const PlanPoint> points,
+                            const ReadRules& rules, std::uint32_t poll_groups,
+                            ReadPlan& out) {
     const std::vector<ReadRange> merged = merged_ranges(rules);
     if (const Status status = validate_ranges(rules, merged); !status.ok()) {
         return status;
@@ -948,6 +953,19 @@ Status plan_blocks(std::span<const PlanPoint> points, const ReadRules& rules,
     choose_keepalive(points, planned, planned_out, out);
     out.probe = out.keepalive;
     return {};
+}
+
+}  // namespace
+
+Status plan_blocks(std::span<const PlanPoint> points, const ReadRules& rules,
+                   std::uint32_t poll_groups, ReadPlan& out) noexcept {
+    try {
+        return plan_blocks_throwing(points, rules, poll_groups, out);
+    } catch (const std::bad_alloc&) {
+        // An empty plan, made without allocating: the caller refuses it.
+        out = ReadPlan{};
+        return {StatusCode::RESOURCE_EXHAUSTED, "out of memory while planning"};
+    }
 }
 
 bool same_cycles(const ReadPlan& old, const ReadPlan& now) noexcept {

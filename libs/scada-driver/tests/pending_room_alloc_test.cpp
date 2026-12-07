@@ -1,10 +1,11 @@
 // A worker's start builds its room of pending STRING writes on its own
 // thread, in a function that may not throw (Worker::run): without memory,
 // try_pending_room gives RESOURCE_EXHAUSTED, a clean start failure,
-// instead of a std::bad_alloc that would end the process (D-238). The
-// global `operator new` of this program refuses every allocation while
-// `refusing`. Not registered in the sanitizer builds, whose runtime
-// replaces the allocator itself.
+// instead of a std::bad_alloc that would end the process (D-238); and
+// plan_blocks, which a protocol calls from its noexcept `plan`, gives
+// RESOURCE_EXHAUSTED the same way (#299, D-250). The global `operator new`
+// of this program refuses every allocation while `refusing`. Not registered in
+// the sanitizer builds, whose runtime replaces the allocator itself.
 
 #include "pending_texts.h"
 
@@ -103,6 +104,25 @@ TEST(PendingRoomAllocation, WithMemoryTheRoomIsMade) {
     EXPECT_EQ(made.value().bytes.size(),
               MAX_DECODED_TEXT_BYTES + (std::size_t{4} * SCADA_STRING_MAX));
     EXPECT_EQ(made.value().last.size(), 4U);
+}
+
+// #299 (D-250): plan_blocks out of memory returns RESOURCE_EXHAUSTED and
+// an empty plan, without throwing.
+TEST(PlanAllocation, NoMemoryIsAStatusAndAnEmptyPlan) {
+    const std::array<PlanPoint, 1> points{
+        PlanPoint{.point = 0, .poll_group = 0, .cluster = 0, .unit_id = 1}};
+    ReadPlan out;
+    out.by_group.assign(1, {});
+    refusing.store(true, std::memory_order_relaxed);
+    const Status refused = plan_blocks(points, ReadRules{}, 1, out);
+    refusing.store(false, std::memory_order_relaxed);
+    EXPECT_EQ(refused.code(), StatusCode::RESOURCE_EXHAUSTED);
+    EXPECT_TRUE(out.requests.empty());
+    EXPECT_TRUE(out.by_group.empty());
+    // With memory the same call plans the point.
+    out.by_group.assign(1, {});
+    EXPECT_TRUE(plan_blocks(points, ReadRules{}, 1, out).ok());
+    EXPECT_EQ(out.requests.size(), 1U);
 }
 
 }  // namespace
