@@ -50,6 +50,7 @@ std::string error_text(int error) {
 
 Status io_failure(int error, std::string_view what, std::string& detail) {
     detail = std::string(what) + ": " + error_text(error);
+    // NOLINTNEXTLINE(misc-include-cleaner): POSIX declares EDQUOT in <errno.h>, included above
     return {error == ENOSPC || error == EDQUOT || error == ENOMEM
                 ? StatusCode::RESOURCE_EXHAUSTED
                 : StatusCode::IO_ERROR,
