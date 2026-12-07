@@ -1,5 +1,6 @@
 scada_add_test(scada-drv-modbus-unit-test KIND unit
   SOURCES
+    addresses_test.cpp
     configure_test.cpp
     corpus_test.cpp
     frame_test.cpp

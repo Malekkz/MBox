@@ -15,12 +15,14 @@
 #include "scada/driver/sample_processing.h"
 #include "scada/drv_modbus/binding.h"
 #include "scada/drv_modbus/frame.h"
+#include "scada/tag/types.h"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <new>
 #include <numeric>
 #include <span>
@@ -46,6 +48,31 @@ constexpr unsigned BYTE_BITS = 8;
 constexpr unsigned REGISTER_BITS = 16;
 constexpr std::uint64_t BYTE_MASK = 0xFFU;
 constexpr std::uint64_t REGISTER_MASK = 0xFFFFU;
+constexpr std::uint64_t MOD10K_DIGIT_MAX = 9'999;
+constexpr std::uint64_t MOD10K_BASE = 10'000;
+constexpr std::int64_t INT64_MAX_NS = std::numeric_limits<std::int64_t>::max();
+constexpr std::uint64_t DOUBLE_POINT_FAULT = 3;
+constexpr std::size_t MAX_PATTERN_REGISTERS = 4;
+constexpr std::int64_t CENTURY_2000 = 2000;
+constexpr std::int64_t YEAR2_MAX = 99;
+// The years int64 nanoseconds since 1970 hold whole (1678 to 2261).
+constexpr std::int64_t YEAR_MIN = 1678;
+constexpr std::int64_t YEAR_MAX = 2261;
+constexpr std::int64_t MONTHS = 12;
+constexpr std::int64_t HOUR_MAX = 23;
+constexpr std::int64_t MINUTE_MAX = 59;
+constexpr std::int64_t SECOND_MAX = 59;
+constexpr std::int64_t MS_MAX = 999;
+constexpr std::int64_t SECONDS_PER_DAY = 86'400;
+constexpr std::int64_t SECONDS_PER_HOUR = 3'600;
+constexpr std::int64_t SECONDS_PER_MINUTE = 60;
+constexpr std::int64_t NS_PER_S = 1'000'000'000;
+constexpr std::int64_t NS_PER_MS = 1'000'000;
+// The days of a 400-year era of the Gregorian calendar, and from 0000-03-01
+// to 1970-01-01 (days_from_civil).
+constexpr std::int64_t DAYS_PER_ERA = 146'097;
+constexpr std::int64_t DAYS_TO_1970 = 719'468;
+constexpr std::int64_t LEAP_FEBRUARY = 29;
 
 // What `encode` records in the attempt for `frame_state` and `decode`
 // (exchange.h: copied in and out as bytes): the function sent.
@@ -119,22 +146,38 @@ SCADA_RT DecodeResult read_exception(std::uint8_t code) noexcept {
     }
 }
 
-// The value of `count` registers from `index` of `data`, after the byte
-// order within each register and the order of the registers (CS A.2), as
-// one big-endian pattern.
+// The register at protocol address `address` of an answer whose data
+// starts at `first`, its bytes in the point's `byte_order` (CS A.2).
+SCADA_RT std::uint64_t unit_at(std::span<const std::byte> data,
+                               std::uint64_t first, std::uint64_t address,
+                               const ModbusPoint& point) noexcept {
+    std::uint64_t unit = register_at(data, address - first);
+    if (point.byte_order == Order::LITTLE) {
+        unit = ((unit & BYTE_MASK) << BYTE_BITS) | (unit >> BYTE_BITS);
+    }
+    return unit & REGISTER_MASK;
+}
+
+// The point's registers as one big-endian pattern, most significant
+// first: its `parts` in their order, or `count` registers from its address
+// in `word_order` (CS A.2).
 SCADA_RT std::uint64_t register_pattern(std::span<const std::byte> data,
-                                        std::size_t index,
+                                        std::uint64_t first,
                                         const ModbusPoint& point) noexcept {
     std::uint64_t pattern = 0;
-    for (std::size_t part = 0; part < point.count; ++part) {
-        const std::size_t slot = point.word_order == Order::LITTLE
-                                     ? index + point.count - 1 - part
-                                     : index + part;
-        std::uint64_t unit = register_at(data, slot);
-        if (point.byte_order == Order::LITTLE) {
-            unit = ((unit & BYTE_MASK) << BYTE_BITS) | (unit >> BYTE_BITS);
+    if (point.parts > 0) {
+        for (std::size_t part = 0; part < point.parts; ++part) {
+            pattern = (pattern << REGISTER_BITS) |
+                      unit_at(data, first, point.part_address.at(part), point);
         }
-        pattern = (pattern << REGISTER_BITS) | (unit & REGISTER_MASK);
+        return pattern;
+    }
+    for (std::size_t part = 0; part < point.count; ++part) {
+        const std::size_t slot =
+            point.word_order == Order::LITTLE ? point.count - 1 - part : part;
+        pattern =
+            (pattern << REGISTER_BITS) |
+            unit_at(data, first, std::uint64_t{point.address} + slot, point);
     }
     return pattern;
 }
@@ -149,20 +192,37 @@ SCADA_RT std::int64_t sign_extended(std::uint64_t pattern,
     return std::bit_cast<std::int64_t>((pattern ^ sign) - sign);
 }
 
-// The raw value of a register point whose registers are at `index` of the
-// answer's data.
-SCADA_RT RawValue register_value(std::span<const std::byte> data,
-                                 std::size_t index, const ModbusPoint& point,
-                                 const driver::PointRules& rules) noexcept {
-    std::uint64_t pattern = register_pattern(data, index, point);
+SCADA_RT driver::RawSample value(const RawValue& raw) noexcept {
+    return driver::RawSample{.outcome = driver::Outcome::VALUE, .raw = raw};
+}
+
+// A value the device sent that its raw type cannot hold: a register of a
+// modulo-10,000 value above 9,999, a time out of range (CS A.2): BAD with
+// OUT_OF_RANGE (DI 5.2, row 4).
+SCADA_RT driver::RawSample out_of_range() noexcept {
+    return driver::RawSample{
+        .outcome = driver::Outcome::DEVICE_INVALID,
+        .raw = {},
+        .mark = driver::QualityMark{
+            .quality = tag::Quality::BAD,
+            .flags = tag::to_raw(tag::QualityFlag::OUT_OF_RANGE)}};
+}
+
+// A plain register value: a bit, a byte or a field of it, or its type's
+// number.
+SCADA_RT driver::RawSample plain_value(
+    std::span<const std::byte> data, std::uint64_t first,
+    const ModbusPoint& point, const driver::PointRules& rules) noexcept {
+    std::uint64_t pattern = register_pattern(data, first, point);
     if (point.bit != NO_BIT) {
-        return driver::raw_bool(((pattern >> point.bit) & 1U) != 0);
+        return value(driver::raw_bool(((pattern >> point.bit) & 1U) != 0));
     }
-    unsigned width = REGISTER_BITS * point.count;
+    unsigned width =
+        REGISTER_BITS * (point.parts > 0 ? point.parts : point.count);
     if (point.byte != Byte::NONE) {
         // The byte of the register as the protocol carries it, whatever
         // `byte_order` says (D-242).
-        const std::uint64_t unit = register_at(data, index);
+        const std::uint64_t unit = register_at(data, point.address - first);
         pattern =
             point.byte == Byte::HIGH ? unit >> BYTE_BITS : unit & BYTE_MASK;
         width = BYTE_BITS;
@@ -193,7 +253,194 @@ SCADA_RT RawValue register_value(std::span<const std::byte> data,
             raw.number_u = pattern;
             break;
     }
-    return raw;
+    return value(raw);
+}
+
+// `mod10k`: each register 0 to 9,999, the most significant first after
+// `word_order` (CS A.2).
+SCADA_RT driver::RawSample mod10k_value(std::span<const std::byte> data,
+                                        std::uint64_t first,
+                                        const ModbusPoint& point) noexcept {
+    const std::uint64_t pattern = register_pattern(data, first, point);
+    std::uint64_t number = 0;
+    for (std::size_t part = 0; part < point.count; ++part) {
+        const std::uint64_t digit =
+            (pattern >> (REGISTER_BITS * (point.count - 1 - part))) &
+            REGISTER_MASK;
+        if (digit > MOD10K_DIGIT_MAX) {
+            return out_of_range();
+        }
+        number = (number * MOD10K_BASE) + digit;
+    }
+    return value(RawValue{
+        .kind = RawKind::UNSIGNED,
+        .width = static_cast<std::uint8_t>(REGISTER_BITS * point.count),
+        .pattern = pattern,
+        .number_u = number});
+}
+
+// `epoch`: an unsigned count of `resolution` steps since 1970-01-01, as
+// nanoseconds on the device's clock (CS A.2); one that int64 nanoseconds
+// cannot hold is out of range.
+SCADA_RT driver::RawSample epoch_value(std::span<const std::byte> data,
+                                       std::uint64_t first,
+                                       const ModbusPoint& point) noexcept {
+    const std::uint64_t pattern = register_pattern(data, first, point);
+    const auto step = static_cast<std::uint64_t>(point.resolution_ns);
+    if (step == 0 ||
+        pattern > static_cast<std::uint64_t>(INT64_MAX_NS) / step) {
+        return out_of_range();
+    }
+    return value(RawValue{
+        .kind = RawKind::TIME,
+        .width = static_cast<std::uint8_t>(REGISTER_BITS * point.count),
+        .pattern = pattern,
+        .number_i = static_cast<std::int64_t>(pattern * step)});
+}
+
+// Days from 1970-01-01 to a date of the proleptic Gregorian calendar (the
+// public algorithm of H. Hinnant, "days_from_civil").
+SCADA_RT constexpr std::int64_t days_from_civil(std::int64_t year,
+                                                std::int64_t month,
+                                                std::int64_t day) noexcept {
+    year -= month <= 2 ? 1 : 0;
+    const std::int64_t era = (year >= 0 ? year : year - 399) / 400;
+    const std::int64_t of_era = year - (era * 400);
+    const std::int64_t of_year =
+        ((153 * (month + (month > 2 ? -3 : 9))) + 2) / 5 + day - 1;
+    const std::int64_t of_cycle =
+        (of_era * 365) + (of_era / 4) - (of_era / 100) + of_year;
+    return (era * DAYS_PER_ERA) + of_cycle - DAYS_TO_1970;
+}
+
+SCADA_RT constexpr std::int64_t days_in_month(std::int64_t year,
+                                              std::int64_t month) noexcept {
+    constexpr std::array<std::int64_t, 12> DAYS{31, 28, 31, 30, 31, 30,
+                                                31, 31, 30, 31, 30, 31};
+    const bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    return month == 2 && leap ? LEAP_FEBRUARY
+                              : DAYS.at(static_cast<std::size_t>(month - 1));
+}
+
+// `datetime`: one field per register from the point's address (CS A.2),
+// each checked against its range, as nanoseconds on the device's clock.
+SCADA_RT driver::RawSample datetime_value(std::span<const std::byte> data,
+                                          std::uint64_t first,
+                                          const ModbusPoint& point) noexcept {
+    std::array<std::int64_t, MAX_DATE_FIELDS + 1> field{};
+    std::uint64_t pattern = 0;
+    for (std::size_t index = 0; index < point.field_count; ++index) {
+        const std::uint64_t unit =
+            unit_at(data, first, std::uint64_t{point.address} + index, point);
+        if (index < MAX_PATTERN_REGISTERS) {
+            pattern = (pattern << REGISTER_BITS) | unit;
+        }
+        field.at(static_cast<std::size_t>(point.fields.at(index))) =
+            static_cast<std::int64_t>(unit);
+    }
+    const auto field_of = [&field](DateField which) {
+        return field.at(static_cast<std::size_t>(which));
+    };
+    const bool two_digits =
+        std::find(point.fields.begin(),
+                  point.fields.begin() + point.field_count,
+                  DateField::YEAR2) != point.fields.begin() + point.field_count;
+    const std::int64_t year = two_digits
+                                  ? CENTURY_2000 + field_of(DateField::YEAR2)
+                                  : field_of(DateField::YEAR);
+    const std::int64_t month = field_of(DateField::MONTH);
+    const std::int64_t day = field_of(DateField::DAY);
+    if ((two_digits && field_of(DateField::YEAR2) > YEAR2_MAX) ||
+        year < YEAR_MIN || year > YEAR_MAX || month < 1 || month > MONTHS ||
+        day < 1 || day > days_in_month(year, month) ||
+        field_of(DateField::HOUR) > HOUR_MAX ||
+        field_of(DateField::MINUTE) > MINUTE_MAX ||
+        field_of(DateField::SECOND) > SECOND_MAX ||
+        field_of(DateField::MS) > MS_MAX) {
+        return out_of_range();
+    }
+    const std::int64_t seconds =
+        (days_from_civil(year, month, day) * SECONDS_PER_DAY) +
+        (field_of(DateField::HOUR) * SECONDS_PER_HOUR) +
+        (field_of(DateField::MINUTE) * SECONDS_PER_MINUTE) +
+        field_of(DateField::SECOND);
+    return value(RawValue{
+        .kind = RawKind::TIME,
+        .width = static_cast<std::uint8_t>(driver::RAW_MAX_WIDTH),
+        .pattern = pattern,
+        .number_i =
+            (seconds * NS_PER_S) + (field_of(DateField::MS) * NS_PER_MS)});
+}
+
+// A double point of places (CS A.2): on × 2 + off, 3 when the fault is set.
+SCADA_RT driver::RawSample double_point_value(
+    std::span<const std::byte> data, std::uint64_t first,
+    const ModbusPoint& point) noexcept {
+    std::array<std::uint64_t, MAX_PLACES> bits{};
+    for (std::size_t index = 0; index < point.places; ++index) {
+        const std::uint64_t offset = point.place_address.at(index) - first;
+        if (point.place_bit.at(index) == NO_BIT) {
+            bits.at(index) = bit_at(data, offset) ? 1U : 0U;
+        } else {
+            bits.at(index) = (std::uint64_t{register_at(data, offset)} >>
+                              point.place_bit.at(index)) &
+                             1U;
+        }
+    }
+    std::uint64_t code = (bits[0] << 1U) | bits[1];
+    if (point.places > 2 && bits[2] != 0) {
+        code = DOUBLE_POINT_FAULT;
+    }
+    return value(RawValue{.kind = RawKind::UNSIGNED,
+                          .width = 2,
+                          .pattern = code,
+                          .number_u = code});
+}
+
+// The sample of a point whose places all lie in the answer's data.
+SCADA_RT driver::RawSample sample_of(std::span<const std::byte> data,
+                                     std::uint64_t first,
+                                     const ModbusPoint& point,
+                                     const driver::PointRules& rules) noexcept {
+    if (point.places > 0) {
+        return double_point_value(data, first, point);
+    }
+    if (bit_table(point.table)) {
+        return value(driver::raw_bool(bit_at(data, point.address - first)));
+    }
+    switch (point.type) {
+        case RawType::MOD10K:
+            return mod10k_value(data, first, point);
+        case RawType::EPOCH:
+            return epoch_value(data, first, point);
+        case RawType::DATETIME:
+            return datetime_value(data, first, point);
+        default:
+            return plain_value(data, first, point, rules);
+    }
+}
+
+// True when every unit `point` reads lies within the request (and so
+// within the answer's data, whose size the parse checked against the
+// request: the review of PR 300).
+SCADA_RT bool inside(const Request& request,
+                     const ModbusPoint& point) noexcept {
+    const auto within = [&request](std::uint64_t first, std::uint64_t count) {
+        return first >= request.first &&
+               first + count <= request.first + request.count;
+    };
+    for (std::size_t index = 0; index < point.parts; ++index) {
+        if (!within(point.part_address.at(index), 1)) {
+            return false;
+        }
+    }
+    for (std::size_t index = 0; index < point.places; ++index) {
+        if (!within(point.place_address.at(index), 1)) {
+            return false;
+        }
+    }
+    return point.parts > 0 || point.places > 0 ||
+           within(point.address, point.count);
 }
 
 // Delivers a sample of every point of `request` from a normal answer's
@@ -202,6 +449,11 @@ SCADA_RT DecodeResult deliver(const driver::CompiledDevice& device,
                               const Request& request,
                               std::span<const std::byte> data,
                               driver::SampleSink& out) noexcept {
+    const std::size_t units =
+        request.space <= 1 ? BYTE_BITS * data.size() : data.size() / 2;
+    if (units < request.count) {
+        return DecodeResult{.kind = DecodeResult::Kind::BROKEN};
+    }
     for (const std::uint32_t index : request.points) {
         if (index >= device.points.size() || !device.points[index].protocol) {
             return DecodeResult{.kind = DecodeResult::Kind::BROKEN};
@@ -209,28 +461,11 @@ SCADA_RT DecodeResult deliver(const driver::CompiledDevice& device,
         const driver::CompiledPoint& compiled = device.points[index];
         const auto& point =
             driver::protocol_data<ModbusPoint>(*compiled.protocol);
-        if (point.address < request.first ||
-            std::uint64_t{point.address} + point.count >
-                request.first + request.count) {
+        if (!inside(request, point)) {
             return DecodeResult{.kind = DecodeResult::Kind::BROKEN};
         }
-        // Indexed from the data's own size, which the parse checked
-        // against the request (the review of PR 300).
-        const std::size_t offset = point.address - request.first;
-        const bool inside =
-            bit_table(point.table)
-                ? offset < BYTE_BITS * data.size()
-                : (offset + std::size_t{point.count}) * 2 <= data.size();
-        if (!inside) {
-            return DecodeResult{.kind = DecodeResult::Kind::BROKEN};
-        }
-        const RawValue raw =
-            bit_table(point.table)
-                ? driver::raw_bool(bit_at(data, offset))
-                : register_value(data, offset, point, compiled.rules);
-        (void)out.add(
-            index,
-            driver::RawSample{.outcome = driver::Outcome::VALUE, .raw = raw});
+        (void)out.add(index,
+                      sample_of(data, request.first, point, compiled.rules));
     }
     return DecodeResult{.kind = DecodeResult::Kind::SAMPLES};
 }
@@ -249,13 +484,14 @@ void keep_once(std::vector<std::uint32_t>& points) {
     });
 }
 
-Status plan_points(const driver::CompiledDevice& device,
-                   const driver::ReadRules& rules, driver::ReadPlan& out) {
-    // Clusters: a point and every companion it names share one, the lowest
-    // index of the group (union of the companion relation).
-    std::vector<std::uint32_t> cluster(device.points.size());
+// Clusters: a point and every companion it names share one, the lowest
+// index of the group (union of the companion relation). `cluster[i]` leads
+// towards the root of point i's cluster.
+Status clusters_of(const driver::CompiledDevice& device,
+                   std::vector<std::uint32_t>& cluster) {
+    cluster.resize(device.points.size());
     std::iota(cluster.begin(), cluster.end(), 0U);
-    auto root = [&cluster](std::uint32_t index) {
+    const auto root = [&cluster](std::uint32_t index) {
         while (cluster[index] != index) {
             index = cluster[index];
         }
@@ -272,6 +508,21 @@ Status plan_points(const driver::CompiledDevice& device,
             cluster[std::max(one, other)] = std::min(one, other);
         }
     }
+    return {};
+}
+
+Status plan_points(const driver::CompiledDevice& device,
+                   const driver::ReadRules& rules, driver::ReadPlan& out) {
+    std::vector<std::uint32_t> cluster;
+    if (const Status found = clusters_of(device, cluster); !found.ok()) {
+        return found;
+    }
+    const auto root = [&cluster](std::uint32_t index) {
+        while (cluster[index] != index) {
+            index = cluster[index];
+        }
+        return index;
+    };
     const auto groups = static_cast<std::uint32_t>(out.by_group.size());
     std::vector<driver::PlanPoint> points;
     points.reserve(device.points.size());
@@ -286,7 +537,7 @@ Status plan_points(const driver::CompiledDevice& device,
         }
         const auto& binding =
             driver::protocol_data<ModbusPoint>(*point.protocol);
-        points.push_back(driver::PlanPoint{
+        const driver::PlanPoint base{
             .point = index,
             .poll_group = point.poll_group.value_or(driver::NO_POLL_GROUP),
             .cluster = root(index),
@@ -294,7 +545,22 @@ Status plan_points(const driver::CompiledDevice& device,
             .unit_id = binding.unit_id,
             .first = binding.address,
             .count = binding.count,
-            .identity = identity});
+            .identity = identity};
+        // A value of several places is planned as one span per place, in
+        // one cluster: read in one request when they fit (CS A.4: a
+        // multi-register value is atomic).
+        const std::size_t places =
+            std::max<std::size_t>(binding.parts, binding.places);
+        if (places == 0) {
+            points.push_back(base);
+        }
+        for (std::size_t place = 0; place < places; ++place) {
+            driver::PlanPoint part = base;
+            part.first = binding.parts > 0 ? binding.part_address.at(place)
+                                           : binding.place_address.at(place);
+            part.count = 1;
+            points.push_back(part);
+        }
     }
     const Status planned = driver::plan_blocks(points, rules, groups, out);
     if (!planned.ok()) {
@@ -302,6 +568,17 @@ Status plan_points(const driver::CompiledDevice& device,
     }
     for (Request& request : out.requests) {
         keep_once(request.points);
+        // `configure` refuses places that one request cannot read
+        // (CF-650); a plan that splits them anyway is refused here, so
+        // that decode never sees part of a value.
+        for (const std::uint32_t index : request.points) {
+            const auto& binding = driver::protocol_data<ModbusPoint>(
+                *device.points[index].protocol);
+            if (!inside(request, binding)) {
+                return {StatusCode::INVALID_ARGUMENT,
+                        "the places of a value fall in separate requests"};
+            }
+        }
     }
     return {};
 }

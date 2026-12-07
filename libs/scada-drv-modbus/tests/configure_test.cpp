@@ -364,20 +364,6 @@ TEST(Configure, NoGapIsBridgedWhenGapsAreIllegal) {
     }
 }
 
-TEST(Configure, TheTypesOfALaterSliceAreRefusedByName) {
-    for (const std::string address :
-         {"table: holding, register: 1, type: string, length: 4",
-          "table: holding, parts: [ { register: 2 }, { register: 1 } ], "
-          "type: uint32"}) {
-        const Compiled compiled =
-            compile_modbus(one_device(point("p", address)));
-        EXPECT_FALSE(compiled.status.ok()) << address;
-        EXPECT_TRUE(
-            has_error(compiled, "CF-641", "not bound by this driver yet"))
-            << joined(compiled.errors);
-    }
-}
-
 TEST(Configure, AShapeThatCannotBeWrittenWholeSaysSo) {
     const Compiled compiled = compile_ok(one_device(
         point("whole", "table: holding, register: 1") +

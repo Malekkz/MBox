@@ -13,9 +13,10 @@ The library is built in slices. These are the first two:
 | The compiled form of a channel, device and point | `scada/drv_modbus/binding.h` | CS A.1 to A.4 (D-242) |
 | The frame protocol: `configure`, the caps, `plan`, and the read path over TCP (`encode`, `frame_state`, `decode`) | `scada/drv_modbus/protocol.h` | DI 2.2, annex A; CS A.6 (D-242) |
 
-Not yet: the address shapes of strings, times, modulo-10,000 values,
-`parts` and double points of several addresses, and the write lists of
-CS A.5 (slice b-2); the writes on the wire (slice f); RTU framing (#106).
+`configure` binds every address shape of CS A.2 but strings and an
+address's own `device_time` (refused by name, D-242), and compiles the
+write lists of CS A.5 as data. Not yet: strings; the writes on the wire
+(slice f; until then `encode` refuses every write); RTU framing (#106).
 
 The code is written in-house; it uses no third-party Modbus library.
 
