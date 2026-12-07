@@ -1,0 +1,274 @@
+// The scan thread of local I/O makes no allocation (driver interface
+// contract 2.5 and conformance test 3, for `scada-io`; #287, D-252):
+// 10,000 cycles of a ScanWorker's loop, with failed reads, inputs going
+// stale, changing values and the stop, counted on the thread that runs
+// the loop. Every allocation of this program is counted while armed:
+// `operator new`, the C library's `malloc`, `calloc` and `realloc`
+// (wrapped by the linker, D-236), and every `mmap` of the program's own
+// code (D-240). The orders' path (a full order queue among its errors)
+// comes with slice 287-b2. Not registered in the sanitizer builds, whose
+// runtime allocates on its own.
+
+#include "scan_worker.h"
+
+#include "hal_fixture.h"
+#include "scada/common/large_allocator.h"
+#include "scada/common/realtime.h"
+#include "scada/driver/channel_engine.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/hal.h"
+#include "scada/driver/sample_processing.h"
+#include "scada/driver/transport.h"
+#include "scan_engine.h"
+#include "test_hal.h"
+
+#include <gtest/gtest.h>
+#include <sys/types.h>
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <memory>
+#include <new>
+#include <string>
+#include <thread>
+
+// The C library's allocator under the linker's --wrap: every call of this
+// program and of the static libraries linked into it reaches the
+// `__wrap_` functions below, which count and call the `__real_` ones.
+// NOLINTBEGIN(readability-identifier-naming,bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp): the linker's names
+extern "C" {
+void* __real_malloc(std::size_t size);
+void* __real_calloc(std::size_t count, std::size_t size);
+void* __real_realloc(void* memory, std::size_t size);
+void* __wrap_malloc(std::size_t size);
+void* __wrap_calloc(std::size_t count, std::size_t size);
+void* __wrap_realloc(void* memory, std::size_t size);
+void* __real_mmap(void* address, std::size_t length, int protection, int flags,
+                  int descriptor, off_t offset);
+void* __wrap_mmap(void* address, std::size_t length, int protection, int flags,
+                  int descriptor, off_t offset);
+}
+// NOLINTEND(readability-identifier-naming,bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+
+namespace {
+
+// Allocations made while `armed`, by any thread: the counter of this test
+// program, which the replaced allocator below must reach.
+// NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables)
+std::atomic<bool> armed{false};
+std::atomic<std::uint64_t> allocations{0};
+// NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
+
+void count_if_armed() noexcept {
+    if (armed.load(std::memory_order_relaxed)) {
+        allocations.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+// `operator new`: counted once, from the C library's allocator itself.
+void* counted(std::size_t size) {
+    count_if_armed();
+    void* memory = __real_malloc(size == 0 ? 1 : size);
+    if (memory == nullptr) {
+        throw std::bad_alloc();
+    }
+    return memory;
+}
+
+}  // namespace
+
+// NOLINTBEGIN(readability-identifier-naming,bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp): the linker's names
+void* __wrap_malloc(std::size_t size) {
+    count_if_armed();
+    return __real_malloc(size);
+}
+void* __wrap_calloc(std::size_t count, std::size_t size) {
+    count_if_armed();
+    return __real_calloc(count, size);
+}
+void* __wrap_realloc(void* memory, std::size_t size) {
+    count_if_armed();
+    return __real_realloc(memory, size);
+}
+// A mapping counts as an allocation: LargeAllocator's blocks of 128 KiB or
+// more (D-240). Only the calls of this program's code are wrapped; the C
+// library's own mappings (thread stacks, its allocator) are not.
+void* __wrap_mmap(void* address, std::size_t length, int protection, int flags,
+                  int descriptor, off_t offset) {
+    count_if_armed();
+    return __real_mmap(address, length, protection, flags, descriptor, offset);
+}
+// NOLINTEND(readability-identifier-naming,bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+
+// NOLINTBEGIN(cppcoreguidelines-no-malloc,hicpp-no-malloc,misc-new-delete-overloads,readability-inconsistent-declaration-parameter-name,cppcoreguidelines-owning-memory): the replaced global allocator of this test program
+void* operator new(std::size_t size) {
+    return counted(size);
+}
+void* operator new[](std::size_t size) {
+    return counted(size);
+}
+void operator delete(void* memory) noexcept {
+    std::free(memory);  // NOLINT(scada-banned): the replaced allocator
+}
+void operator delete[](void* memory) noexcept {
+    std::free(memory);  // NOLINT(scada-banned): the replaced allocator
+}
+void operator delete(void* memory, std::size_t /*size*/) noexcept {
+    std::free(memory);  // NOLINT(scada-banned): the replaced allocator
+}
+void operator delete[](void* memory, std::size_t /*size*/) noexcept {
+    std::free(memory);  // NOLINT(scada-banned): the replaced allocator
+}
+// NOLINTEND(cppcoreguidelines-no-malloc,hicpp-no-malloc,misc-new-delete-overloads,readability-inconsistent-declaration-parameter-name,cppcoreguidelines-owning-memory)
+
+namespace scada::driver::test {
+namespace {
+
+using detail::ScanChannel;
+using detail::ScanEngine;
+using detail::ScanWorker;
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+constexpr std::uint64_t CYCLES = 10'000;
+constexpr std::int64_t MILLISECOND_NS = 1'000'000;
+
+// Keeps an allocation the optimiser could otherwise drop.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+void* volatile escaped = nullptr;
+
+// Allocations counted while `work` runs on a thread of its own, armed
+// only inside its body: the thread's start and end are not counted.
+template <typename Work>
+std::uint64_t allocations_on_a_thread(Work work) {
+    const std::uint64_t before = allocations.load();
+    std::thread thread([&work] {
+        armed.store(true);
+        work();
+        armed.store(false);
+    });
+    thread.join();
+    return allocations.load() - before;
+}
+
+// A clock each read moves forward by 1 ms, so that a run of failed reads
+// passes `max_age` (10 ms) and the inputs go stale; it makes no system
+// call.
+class ReadClock final : public Clock {
+public:
+    SCADA_RT [[nodiscard]] std::int64_t monotonic_ns() const noexcept override {
+        return now_ns_.load(std::memory_order_relaxed);
+    }
+    SCADA_RT [[nodiscard]] std::int64_t realtime_ns() const noexcept override {
+        return now_ns_.load(std::memory_order_relaxed);
+    }
+    void tick() noexcept {
+        now_ns_.fetch_add(MILLISECOND_NS, std::memory_order_relaxed);
+    }
+
+private:
+    std::atomic<std::int64_t> now_ns_{MILLISECOND_NS};
+};
+
+// Writes nothing: what the scan costs, not a sink's.
+class NullTags final : public TagSink {
+public:
+    SCADA_RT void write_point(
+        std::uint32_t /*device*/, std::uint32_t /*point*/,
+        const ProcessedSample& /*sample*/) noexcept override {}
+    SCADA_RT void device_state(std::uint32_t /*device*/,
+                               DeviceStatus /*state*/) noexcept override {}
+};
+
+// Two devices on one channel, inputs with a `max_age` of 10 ms.
+std::string scanned_tree() {
+    return one_device(
+               "          - { name: button, max_age: 10ms, address: { line: 3, "
+               "direction: input } }\n"
+               "          - { name: lamp, access: rw, storage: volatile, "
+               "address: { line: 5, direction: output, at_start: hold } }\n") +
+           "      - name: d2\n"
+           "        unit_id: 2\n"
+           "        points:\n"
+           "          - { name: sensor, max_age: 10ms, address: { line: 7, "
+           "direction: input } }\n"
+           "outputs:\n"
+           "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
+           "target: d1.lamp, no_feedback: true }\n";
+}
+
+TEST(ScanAllocation, TheCounterSeesAnAllocation) {
+    const std::uint64_t counted = allocations_on_a_thread([] {
+        auto held = std::make_unique<std::array<std::byte, 64>>();
+        escaped = held.get();
+    });
+    escaped = nullptr;
+    EXPECT_EQ(counted, 1U);
+}
+
+TEST(ScanAllocation, TheCountSeesTheCLibrarysAllocatorAndAMapping) {
+    const std::uint64_t counted = allocations_on_a_thread([] {
+        // NOLINTBEGIN(cppcoreguidelines-no-malloc,hicpp-no-malloc,cppcoreguidelines-owning-memory): what the count must see
+        void* memory = std::malloc(8);  // NOLINT(scada-banned)
+        escaped = memory;
+        std::free(memory);  // NOLINT(scada-banned)
+        // NOLINTEND(cppcoreguidelines-no-malloc,hicpp-no-malloc,cppcoreguidelines-owning-memory)
+        LargeVector<std::byte> block(LARGE_BLOCK_BYTES);
+        escaped = block.data();
+    });
+    escaped = nullptr;
+    EXPECT_EQ(counted, 2U);
+}
+
+TEST(ScanAllocation, TenThousandCyclesWithTheirErrorsAllocateNothing) {
+    TestLines lines;
+    const TestHal hal(lines);
+    HalCompiled compiled = compile_with(hal, scanned_tree());
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    std::unique_ptr<HalChannelState> state;
+    ASSERT_EQ(hal.open_channel(compiled.config.channels.at(0), state),
+              HalStatus::OK);
+    ReadClock clock;
+    NullTags tags;
+    const std::array<ScanChannel, 1> channels{
+        ScanChannel{.compiled = &compiled.config.channels.at(0),
+                    .state = state.get(),
+                    .tags = &tags}};
+    auto made = ScanEngine::create(hal, channels, clock);
+    ASSERT_TRUE(made.ok());
+    const std::unique_ptr<ScanEngine> engine = std::move(made).value();
+    // A period of 1 ns: the loop never sleeps, so 10,000 cycles take
+    // milliseconds; every cycle is an overrun.
+    ScanWorker worker(*engine, 1, 0);
+    // Each read moves the clock; every 7th read fails, and reads 3,000 to
+    // 3,099 all fail, past `max_age`; the inputs change level. The stop
+    // comes from the loop's own HAL call at the 10,000th read, so the stop
+    // path is inside the count. Set before the count: assigning a
+    // std::function may allocate, calling it does not.
+    std::uint64_t reads = 0;
+    lines.before_read = [&] {
+        clock.tick();
+        ++reads;
+        lines.lines[3].level = (reads % 2) == 0;
+        lines.lines[7].level = (reads % 3) == 0;
+        if (reads % 7 == 0 || (reads >= 3'000 && reads < 3'100)) {
+            lines.failing_reads = 1;
+        }
+        if (reads >= CYCLES) {
+            worker.request_stop();
+        }
+    };
+    const std::uint64_t counted =
+        allocations_on_a_thread([&worker] { worker.run(); });
+    EXPECT_EQ(counted, 0U);
+    EXPECT_EQ(worker.progress(), CYCLES);
+    EXPECT_GT(engine->counts(0).read_failures, 1'000U);
+}
+
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+}  // namespace
+}  // namespace scada::driver::test

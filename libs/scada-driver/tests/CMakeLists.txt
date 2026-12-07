@@ -230,6 +230,17 @@ if(NOT SCADA_SANITIZER)
   # and every mapping, where LargeAllocator's large blocks come from (D-240).
   target_link_options(scada-driver-alloc-test PRIVATE
     "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=mmap")
+  # The scan thread of local I/O allocates nothing (conformance test 3 for
+  # scada-io; #287, D-252), counted the same way.
+  scada_add_test(scada-driver-scan-alloc-test KIND unit
+    SOURCES
+      scan_alloc_test.cpp
+      test_hal.cpp
+    DEPENDS scada::driver)
+  target_include_directories(scada-driver-scan-alloc-test PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/scada-driver/src)
+  target_link_options(scada-driver-scan-alloc-test PRIVATE
+    "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=mmap")
   # A worker's start without memory for its pending STRING writes fails
   # cleanly (D-238): a program whose allocator refuses on demand.
   scada_add_test(scada-driver-room-alloc-test KIND unit
