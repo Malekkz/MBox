@@ -1239,11 +1239,11 @@ TEST(CompileRules, ALocalZoneWithoutTzIsRefused) {
     EXPECT_EQ(zones.asked(), 0);
 }
 
-// `device_time` in an address (CS 4.6, A.2) is that value's own, and
-// replaces the device's whole: a `zone: local` address on a device of
-// `{ zone: utc, trust: synced }` is local and of unknown trust, while the
-// device's other points keep the device's rule (D-245).
-TEST(CompileRules, AnAddressDeviceTimeIsThatValuesOwn) {
+// `device_time` in an address (CS 4.6, A.2) is merged key by key over the
+// device's rule (CS, "How two values merge"; D-245): a `zone: local`
+// address on a device of `{ zone: utc, trust: synced }` is local and keeps
+// trust synced, while the device's other points keep the device's rule.
+TEST(CompileRules, AnAddressDeviceTimeIsMergedOverTheDevicesRule) {
     const OneZone zones;
     const Compiled compiled = compile_yaml(
         one_device(point("p", "",
@@ -1263,9 +1263,38 @@ TEST(CompileRules, AnAddressDeviceTimeIsThatValuesOwn) {
     ASSERT_NE(other, nullptr);
     EXPECT_TRUE(own->device_time.local);
     EXPECT_EQ(own->device_time.zone, compiled.config.zones[0].get());
-    EXPECT_FALSE(own->device_time.synced);
+    EXPECT_TRUE(own->device_time.synced);
     EXPECT_FALSE(other->device_time.local);
     EXPECT_TRUE(other->device_time.synced);
+}
+
+// An address that gives only `trust` keeps the device's local zone: a
+// replacement would read it as UTC and shift every time it gives, with no
+// error (the lead's ruling on PR 312). One that gives `zone: utc` is UTC.
+TEST(CompileRules, AnAddressGivingOnlyTrustKeepsTheDevicesZone) {
+    const OneZone zones;
+    const Compiled compiled = compile_yaml(
+        one_device(point("p", "",
+                         "address: { table: holding, register: 1, type: "
+                         "uint16, device_time: { trust: synced } }") +
+                       point("q", "",
+                             "address: { table: holding, register: 2, type: "
+                             "uint16, device_time: { zone: utc } }"),
+                   "        device_time: { zone: local, tz: Europe/Berlin "
+                   "}\n"),
+        &zones);
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    ASSERT_EQ(compiled.config.zones.size(), 1U);
+    const PointRules* trusted = rules_of(compiled, 0);
+    const PointRules* utc = rules_of(compiled, 1);
+    ASSERT_NE(trusted, nullptr);
+    ASSERT_NE(utc, nullptr);
+    EXPECT_TRUE(trusted->device_time.local);
+    EXPECT_EQ(trusted->device_time.zone, compiled.config.zones[0].get());
+    EXPECT_TRUE(trusted->device_time.synced);
+    EXPECT_FALSE(utc->device_time.local);
+    EXPECT_EQ(utc->device_time.zone, nullptr);
+    EXPECT_FALSE(utc->device_time.synced);
 }
 
 // A `source_time_from` companion's time is read with the companion's own
@@ -1289,8 +1318,9 @@ TEST(CompileRules, ACompanionTimeIsReadWithTheCompanionsOwnRule) {
     EXPECT_EQ(rules->companion_time.zone, compiled.config.zones.at(0).get());
 }
 
-// An address's `device_time` is checked as a device's: `zone: local` needs
-// `tz` (CF-642), and a word outside its set is refused (CF-641).
+// An address's `device_time` is checked as a device's, after the merge:
+// `zone: local` with no zone from the address or the device is CF-642, and
+// a word outside its set is refused (CF-641).
 TEST(CompileRules, AnAddressDeviceTimeIsCheckedAsADevicesIs) {
     const OneZone zones;
     for (const auto& [keys, code] :
