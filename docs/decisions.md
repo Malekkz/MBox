@@ -6513,7 +6513,7 @@ Tests:
 
 ## D-249: The allocation of a new region file is retried at most 16 times after EINTR
 Date: 2026-12-07
-Phase / issue: 2; follows #117 (the review of PR 313)
+Phase / issue: 2, #316; follows #117 (the review of PR 313)
 Status: accepted for review
 
 Context: `RegionBuilder::create` gives a new region file every block with `posix_fallocate`, so that a full file system fails at attach and not later with a signal. It retried the call after EINTR with no bound. A storm of signals could keep a process looping there while it attaches. The committee's review of PR 313 found it next to the pre-fault retry, which PR 313 bounded (`PREFAULT_ATTEMPTS`, D-248).
