@@ -57,7 +57,7 @@ foreach(unit IN LISTS UNITS)
 endforeach()
 
 # Test tools are not part of the product image (decision D-41).
-foreach(tool IN ITEMS scada-sim)
+foreach(tool IN ITEMS scada-sim scada-modbus-sim)
   if(EXISTS "${STAGE}/${BINDIR}/${tool}")
     message(SEND_ERROR "test tool in the staged tree: ${BINDIR}/${tool}")
   endif()
