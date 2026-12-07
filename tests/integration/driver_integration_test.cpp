@@ -377,6 +377,46 @@ TEST_F(DriverProcess, ADisabledChannelOwnsAndWritesItsTags) {
     EXPECT_TRUE(stops_cleanly(*driver));
 }
 
+// A channel its protocol cannot run (CompiledChannel::not_run, D-244) is
+// a disabled one: its tags are written BAD with NOT_INIT and it never
+// connects, while the other channel runs; the start logs one record with
+// the reason (DI 11.3).
+TEST_F(DriverProcess, AChannelNotRunIsDisabledAndLoggedWithItsReason) {
+    start_tagd(
+        {{.name = "on", .tags = {"d1.v"}}, {.name = "off", .tags = {"d2.v"}}});
+    auto sim = start_sim({"--set", "1", "0", "0", "5"});
+    if (!sim.has_value()) {
+        FAIL() << "no simulator";
+    }
+    const LocalPort unused(false);  // nothing listens: it must not connect
+    std::vector<std::string> not_run = tcp_channel("off", unused.port());
+    not_run.emplace_back("--not-run");
+    not_run.emplace_back("rtu framing is not supported until #106");
+    auto driver = start_driver(
+        joined(joined(tcp_channel("on", port_of(*sim)), device("d1", 1, "0")),
+               not_run, device("d2", 2, "0")));
+    if (!driver.has_value()) {
+        FAIL() << "no driver";
+    }
+    observe();
+    EXPECT_TRUE(eventually(handle("d1.v"), [](const scada_value& value) {
+        return good_with(value, 5);
+    })) << driver->err();
+    EXPECT_TRUE(eventually(handle("d2.v"), [](const scada_value& value) {
+        return holds(value, SCADA_QUALITY_BAD,
+                     SCADA_FLAG_NOT_INIT | SCADA_FLAG_LOCAL_TIME, 0);
+    })) << driver->err();
+    EXPECT_TRUE(driver->wait_for_error(
+        [](std::string_view err) {
+            return has(std::string(err),
+                       R"(MESSAGE_ID="driver-channel-not-run" CHANNEL="off" )"
+                       R"(REASON="rtu framing is not supported until #106")");
+        },
+        WAIT_LIMIT))
+        << driver->err();
+    EXPECT_TRUE(stops_cleanly(*driver));
+}
+
 TEST_F(DriverProcess, The91WritesComeBeforeTheResolve) {
     // Review M6: 9.1 is written by the owner's thread before the main
     // thread resolves the names. A start that then fails on a point

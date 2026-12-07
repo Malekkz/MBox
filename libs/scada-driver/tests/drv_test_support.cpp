@@ -642,6 +642,13 @@ private:
             channel.enabled = false;  // its worker writes 9.1 only (M2)
             return true;
         }
+        if (arg == "--not-run" && channel.devices.empty()) {
+            // As the compile leaves a channel its protocol cannot run
+            // (D-244): disabled, with the reason.
+            channel.not_run = next();
+            channel.enabled = false;
+            return true;
+        }
         if (arg == "--device") {
             CompiledDevice device;
             device.name = next();

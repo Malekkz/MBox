@@ -6325,6 +6325,22 @@ Decision:
 
 Consequences: unit tests `SimFrame.*`, `SimCommand.*`, `SimDevice.*`, `SimOptions.*`; process tests `SimProcess.*` (`scada-modbus-sim-process-test`, integration) over real sockets: a read answered and reported, each exception code, a late answer no earlier than its delay, a refused connection then accepted on its port, a fault that closes, a silent listener, a stop of reading, an idle close and a connection past the limit, a map file, and the exit on SIGTERM. Fuzz target `request_fuzz` for the request parse (each accepted request's answer is a whole frame) and the command parser. The driver's own process tests use the simulator from slice e on.
 
+## D-244: A channel this build's protocol cannot run is disabled and logged (#105)
+
+Date: 2026-12-07
+Phase / issue: 2, #105 (the lead's rulings Q1/Q2, (A) and R1 on #105)
+Status: approved by the lead. The record is added to DI 11.3 in DI 0.13 (#105's text, waiting on the owner).
+
+Context: CS 4.6 lets a Modbus channel be `rtu` or `rtu_over_tcp`, which this build cannot run until #106. The lead ruled that such a channel does not start while the others run: its points are written as for a disabled channel, and a clear record is logged at each start. DI has no state for "configured but not runnable in this build". In store mode, the way the unit runs, the Driver loads and compiles each generation itself, so the executable never sees a compiled channel before the start.
+
+Decision (`libscada-driver`: `compiled.h`, `compile.cpp`, `driver.cpp`):
+- `CompiledChannel::not_run`: why this build's protocol cannot run the channel; empty means it runs. A protocol sets it in `configure`, the only call that sees every channel at each load, reload and check.
+- The compile treats a channel with a reason as disabled, right after `configure`: `state` 0, its points BAD with NOT_INIT, nothing sent, no transport asked for. Here `state` 0 means "not runnable in this build", not "disabled in configuration"; the record says which.
+- The Driver logs one record per such channel at each start, MESSAGE_ID `driver-channel-not-run` at WARNING, with `CHANNEL` and `REASON`. It is the operator's signal. A load that changes a channel's reason changes its `enabled`, which goes through the detach and reattach (D-222), so it starts again and the record is written again; a load that keeps it writes none.
+- Not a new channel state, and not a transport that always fails: the latter would show a healthy configuration as a broken link (the lead's ruling).
+
+Consequences: unit tests `Compile.AChannelTheProtocolCannotRunIsDisabledWithItsReason` and `Compile.AChannelTheProtocolRunsKeepsItsEnabled`; process test `DriverProcess.AChannelNotRunIsDisabledAndLoggedWithItsReason` (scada-drv-test `--not-run REASON`: the other channel runs, the channel not run is BAD with NOT_INIT and never connects, and the record is written). The Modbus protocol's use of it (rtu and rtu_over_tcp channels until #106) and the refusal of Modbus commands until slice f come with slice e-1, which extends this entry.
+
 ## D-246: A zone file read survives up to 7 renames during it; the rename test bounds its renames per read (#276)
 Date: 2026-12-07
 Phase / issue: 2, #276; follows D-173

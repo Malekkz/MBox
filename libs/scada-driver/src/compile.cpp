@@ -573,6 +573,13 @@ Status compile_all(const conf::ExpandedConfig& file,
                                         "the protocol refused the file"}
                                : configured;
     }
+    // A channel the protocol cannot run is compiled as a disabled one
+    // (D-244).
+    for (CompiledChannel& channel : built.channels) {
+        if (!channel.not_run.empty()) {
+            channel.enabled = false;
+        }
+    }
     std::vector<ToPlan> plans =
         compile_after_configure(reader, root, settings, built);
     detail::compile_outputs(reader, outputs, file.authority, file.fail_safe,
