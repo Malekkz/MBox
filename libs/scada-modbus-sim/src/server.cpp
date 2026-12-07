@@ -49,9 +49,10 @@ constexpr int SOCKET_LEVEL = SOL_SOCKET;
 constexpr int REUSE_ADDRESS = SO_REUSEADDR;
 // NOLINTEND(misc-include-cleaner)
 
-// One answer waiting for its time.
+// One answer waiting for its time, in monotonic nanoseconds: a delay is
+// never cut short by rounding to milliseconds.
 struct Pending {
-    std::int64_t due_ms = 0;
+    std::int64_t due_ns = 0;
     std::vector<std::byte> bytes;
 };
 
@@ -221,7 +222,7 @@ private:
     void accept_on(std::size_t index);
     bool serve(std::size_t index);
     bool read_from(std::size_t index);
-    bool write_due(std::size_t index, std::int64_t now);
+    bool write_due(std::size_t index, std::int64_t now_ns);
     void housekeeping(std::int64_t now);
     [[nodiscard]] int wait_ms(std::int64_t now) const noexcept;
     void control_line(const ControlClient& client, std::string_view line);
@@ -298,6 +299,7 @@ bool Server::State::serve(std::size_t index) {
             continue;  // read, never answered
         }
         const std::int64_t now = now_ms();
+        const std::int64_t received_ns = monotonic_ns();
         Reply reply =
             parsed.kind == Parsed::Kind::READ
                 ? device->second.reply(request, connection.client, now)
@@ -307,9 +309,10 @@ bool Server::State::serve(std::size_t index) {
             return false;
         }
         if (reply.kind == Reply::Kind::ANSWER) {
-            connection.answers.push_back(
-                Pending{.due_ms = now + reply.delay_ms,
-                        .bytes = std::move(reply.frame)});
+            connection.answers.push_back(Pending{
+                .due_ns =
+                    received_ns + (std::int64_t{reply.delay_ms} * NS_PER_MS),
+                .bytes = std::move(reply.frame)});
         }
     }
 }
@@ -336,10 +339,10 @@ bool Server::State::read_from(std::size_t index) {
     return serve(index);
 }
 
-bool Server::State::write_due(std::size_t index, std::int64_t now) {
+bool Server::State::write_due(std::size_t index, std::int64_t now_ns) {
     Connection& connection = connections_[index];
     while (!connection.answers.empty() &&
-           connection.answers.front().due_ms <= now) {
+           connection.answers.front().due_ns <= now_ns) {
         Pending& answer = connection.answers.front();
         bool gone = false;
         const std::size_t left =
@@ -360,7 +363,7 @@ bool Server::State::write_due(std::size_t index, std::int64_t now) {
              std::to_string(connection.client) + " " +
              std::to_string(answer.bytes.size()));
         connection.answers.pop_front();
-        connection.last_activity_ms = now;
+        connection.last_activity_ms = now_ms();
     }
     return true;
 }
@@ -387,7 +390,10 @@ int Server::State::wait_ms(std::int64_t now) const noexcept {
     std::int64_t wait = MAX_WAIT_MS;
     for (const Connection& connection : connections_) {
         if (!connection.answers.empty()) {
-            wait = std::min(wait, connection.answers.front().due_ms - now);
+            // Rounded up: waking early only loops once more.
+            const std::int64_t left_ns =
+                connection.answers.front().due_ns - monotonic_ns();
+            wait = std::min(wait, (left_ns + NS_PER_MS - 1) / NS_PER_MS);
         }
         const Listener& listener = listeners_[connection.listener];
         if (listener.idle_close_ms != 0) {
@@ -584,7 +590,7 @@ void Server::State::build_poll_set(std::int64_t now, int stop_fd) {
             events = static_cast<short>(events | POLLIN);
         }
         if (!connection.answers.empty() &&
-            connection.answers.front().due_ms <= now) {
+            connection.answers.front().due_ns <= monotonic_ns()) {
             events = static_cast<short>(events | POLLOUT);
         }
         // Connections are found again by client id: a close moves them.
@@ -632,8 +638,9 @@ Status Server::State::run(int stop_fd) {
     while (true) {
         const std::int64_t now = now_ms();
         housekeeping(now);
+        const std::int64_t now_ns = monotonic_ns();
         for (std::size_t index = connections_.size(); index-- > 0;) {
-            (void)write_due(index, now);
+            (void)write_due(index, now_ns);
         }
         build_poll_set(now, stop_fd);
         if (::poll(poll_set_.data(), poll_set_.size(), wait_ms(now)) < 0) {
