@@ -5,6 +5,7 @@
 // contract 1.2; decision D-111). The Document stays immutable: the types are
 // kept beside it, one byte per node, indexed by NodeId.
 
+#include "scada/common/large_allocator.h"
 #include "scada/conf/node.h"
 
 #include <cstddef>
@@ -55,7 +56,7 @@ public:
     [[nodiscard]] std::size_t size() const noexcept { return types_.size(); }
 
 private:
-    std::vector<ScalarType> types_;
+    LargeVector<ScalarType> types_;  // a large container (D-240)
 };
 
 }  // namespace scada::conf

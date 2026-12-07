@@ -7,6 +7,7 @@
 // system tags of the channel and its devices (11.1, D-146).
 
 #include "pending_texts.h"
+#include "scada/common/large_allocator.h"
 #include "scada/common/realtime.h"
 #include "scada/common/status.h"
 #include "scada/driver/channel_engine.h"
@@ -35,16 +36,17 @@ namespace scada::driver::detail {
 // on, one per bit rule in its order, where `i = first[device] + point`;
 // `bit_first` is empty or has one entry per handle.
 struct PointHandles {
-    std::vector<std::uint32_t> handles;
+    // Large containers (D-240).
+    LargeVector<std::uint32_t> handles;
     std::vector<std::size_t> first;  // one per device of the channel
     // NOLINTBEGIN(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs them where a designated initializer leaves the member out
-    std::vector<std::uint32_t> bits{};
-    std::vector<std::size_t> bit_first{};
+    LargeVector<std::uint32_t> bits{};
+    LargeVector<std::size_t> bit_first{};
     // The panel input of each output whose area blocks AUTO, by device and
     // output (SCADA_INVALID_HANDLE otherwise, or when the tag set has no
     // such tag): the worker's check 6 at an AUTO order's first byte
     // (8.2 check 11, R-21).
-    std::vector<std::uint32_t> panels{};
+    LargeVector<std::uint32_t> panels{};
     std::vector<std::size_t> panel_first{};  // one per device of the channel
     // NOLINTEND(readability-redundant-member-init)
 };

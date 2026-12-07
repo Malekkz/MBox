@@ -596,10 +596,11 @@ std::uint32_t non_root_owner(std::uint32_t self, std::uint32_t other) {
 constexpr std::array<std::string_view, 3> IO_REGION_NAMES{
     "tags.io", "strings.io", "changes.io"};
 
-// A process's attach and scada-tagd's `attach_owner_regions` are two
-// copies of the same steps until #294 (decision D-232): for the same owner
-// they make the same files, with the same names, sizes, modes and contents.
-TEST_F(Attach, BothWaysToOwnAnOwnerMakeTheSameRegions) {
+// The two callers of the one attach path (`attach_owner_regions`; D-232,
+// D-240): a process's attach, which adds its restore of retained values and
+// its counts, and scada-tagd's own call make the same files for the same
+// owner, with the same names, sizes, modes and contents.
+TEST_F(Attach, BothCallersOfTheOwnerAttachMakeTheSameRegions) {
     start_host();
     std::vector<RegionFile> by_attach;
     {
@@ -618,10 +619,10 @@ TEST_F(Attach, BothWaysToOwnAnOwnerMakeTheSameRegions) {
     EXPECT_EQ(by_regions.files, by_attach);
 }
 
-// After a restart in the middle of two writes, both ways reuse the regions,
+// After a restart in the middle of two writes, both callers reuse the regions,
 // repair the same two records (section 6.3; for scada-tagd, a `set_config`
 // cut short) and increment the ring's epoch once.
-TEST_F(Attach, BothWaysToOwnAnOwnerRepairAReusedRegionAlike) {
+TEST_F(Attach, BothCallersOfTheOwnerAttachRepairAReusedRegionAlike) {
     start_host();
     {
         const Attached feeder = attached("io");
@@ -652,9 +653,9 @@ TEST_F(Attach, BothWaysToOwnAnOwnerRepairAReusedRegionAlike) {
     EXPECT_EQ(by_regions.files, by_attach);
 }
 
-// A tags region whose record types no longer match is not reused: both ways
-// replace it with the same new one.
-TEST_F(Attach, BothWaysToOwnAnOwnerReplaceAnUnusableRegionAlike) {
+// A tags region whose record types no longer match is not reused: both
+// callers replace it with the same new one.
+TEST_F(Attach, BothCallersOfTheOwnerAttachReplaceAnUnusableRegionAlike) {
     start_host();
     {
         const Attached feeder = attached("io");

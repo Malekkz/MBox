@@ -148,8 +148,7 @@ TEST(Plan, TheReadNowTableIsTheRequestOfEachPoint) {
     constexpr std::uint32_t REQUESTS = 10;
     for (int round = 0; round < 2000; ++round) {
         const ReadPlan plan = random_plan(engine, POINTS, REQUESTS);
-        const std::vector<std::uint32_t> table =
-            read_now_requests(plan, POINTS);
+        const auto table = read_now_requests(plan, POINTS);
         ASSERT_EQ(table.size(), POINTS);
         for (std::uint32_t point = 0; point < POINTS; ++point) {
             ASSERT_EQ(table[point],
@@ -703,7 +702,8 @@ TEST(Plan, AnIdentityPointInASideEffectRangeIsRefusedAsSuch) {
     ReadRules rules{.max_units = 8};
     rules.ranges = {range(Kind::SIDE_EFFECT, 5, 6)};
     ReadPlan plan;
-    const Status status = plan_blocks({identity_at(0, 5)}, rules, 1, plan);
+    const Status status =
+        plan_blocks(std::vector<PlanPoint>{identity_at(0, 5)}, rules, 1, plan);
     EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
     EXPECT_EQ(std::string_view(status.message()),
               "an identity point in a side-effect range");

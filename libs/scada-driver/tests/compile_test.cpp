@@ -251,8 +251,7 @@ TEST(Compile, TheCorpusEnumerationsResolve) {
     }
     CompiledConfig compiled;
     ASSERT_TRUE(compiled_into(*file, compiled));
-    const std::vector<CompiledPoint>& points =
-        compiled.channels.at(0).devices.at(0).points;
+    const auto& points = compiled.channels.at(0).devices.at(0).points;
     ASSERT_GE(points.size(), 7U);
     EXPECT_EQ(points[5].name, "state");
     EXPECT_EQ(points[5].rules.enum_codes, (std::vector<std::int64_t>{0, 1, 3}));

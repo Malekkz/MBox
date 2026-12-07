@@ -264,8 +264,7 @@ const CompiledPoint* only_point(const Compiled& compiled) {
         ADD_FAILURE() << joined(compiled.errors);
         return nullptr;
     }
-    const std::vector<CompiledPoint>& points =
-        compiled.config.channels.at(0).devices.at(0).points;
+    const auto& points = compiled.config.channels.at(0).devices.at(0).points;
     return points.empty() ? nullptr : &points.front();
 }
 

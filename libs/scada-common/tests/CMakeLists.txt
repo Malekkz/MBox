@@ -3,6 +3,7 @@ scada_add_test(scada-common-unit-test KIND unit
     clock_test.cpp
     fd_test.cpp
     json_strings_test.cpp
+    large_allocator_test.cpp
     log_sink_test.cpp
     log_queue_test.cpp
     log_ring_test.cpp

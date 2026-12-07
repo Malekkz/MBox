@@ -356,8 +356,13 @@ void compile_common(Reader& reader, detail::Digester& digester, NodeId root,
             compile_device_keys(reader, device_node, device);
             device.digests = digester.device(device_node);
             device.enums_digest = digester.enums(device_node);
-            for (const NodeId point_node :
-                 reader.items(device_node, "points")) {
+            // Reserved whole (D-240): the points and the identify checks
+            // that read an address, at most one point each.
+            const std::span<const NodeId> point_nodes =
+                reader.items(device_node, "points");
+            device.points.reserve(point_nodes.size() +
+                                  reader.items(device_node, "identify").size());
+            for (const NodeId point_node : point_nodes) {
                 CompiledPoint& point = device.points.emplace_back();
                 compile_point_keys(reader, point_node, channel, point);
                 compile_bits(reader, point_node, point.rules);

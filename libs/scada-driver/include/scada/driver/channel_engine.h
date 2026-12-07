@@ -18,6 +18,7 @@
 // are kept here and published by the worker (D-146). Review by a person:
 // the order path is command handling.
 
+#include "scada/common/large_allocator.h"
 #include "scada/common/realtime.h"
 #include "scada/common/status.h"
 #include "scada/driver/carry_types.h"
@@ -600,10 +601,12 @@ private:
         // points are written COMM_FAIL at `verdict_ns` if they are still
         // pending then (review J2).
         std::int64_t verdict_ns = 0;
-        std::vector<PointRun> points;
-        std::vector<RequestRest> rests;  // per planned request
+        // Large containers (D-240), sized when the engine is built; step()
+        // never grows them.
+        LargeVector<PointRun> points;
+        LargeVector<RequestRest> rests;  // per planned request
         // Samples of a chain of companions until its last request (5.5).
-        std::vector<DeliveredSample> chain;
+        LargeVector<DeliveredSample> chain;
         std::uint32_t attempts = 0;  // failed attempts of the request
         std::uint32_t verdict_request = 0;
         bool any_resting = false;
@@ -641,7 +644,7 @@ private:
         std::optional<std::int64_t> read_probe_ns;
         // Per point, the request a READ_NOW of it sends, found once at the
         // start (`read_now_request`; PR 219 S10); NO_REQUEST: none.
-        std::vector<std::uint32_t> read_now;
+        LargeVector<std::uint32_t> read_now;
     };
 
     // The exchange and the connection: not real-time, since they reach the
@@ -804,7 +807,7 @@ private:
     std::vector<DeviceRun> devices_;
     std::vector<std::byte> tx_;
     std::vector<std::byte> rx_;
-    std::vector<DeliveredSample> sink_storage_;
+    LargeVector<DeliveredSample> sink_storage_;      // D-240
     std::vector<std::vector<OutputWrites>> writes_;  // per device, output
     std::vector<PendingOrder> orders_;  // reserved to max_pending_writes
     // A read-back of a write's feedback (8.10; B3): read `point` of `device`
@@ -827,7 +830,7 @@ private:
     std::vector<std::uint64_t> ended_;  // reserved to the device count
     OrderHost* host_ = nullptr;
     std::size_t sink_count_ = 0;          // samples of the last decoded answer
-    std::vector<DeliveredSample> batch_;  // samples processed together
+    LargeVector<DeliveredSample> batch_;  // samples processed together
     std::vector<CompanionInput> companions_;
     ProcessedSample processed_;
     EngineCounts counts_;

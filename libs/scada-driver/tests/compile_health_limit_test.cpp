@@ -69,7 +69,7 @@ std::vector<std::string> repeated(const std::string& applies_to,
 const CompiledPoint& point_named(const Compiled& compiled,
                                  std::string_view name,
                                  std::size_t device = 0) {
-    const std::vector<CompiledPoint>& points =
+    const auto& points =
         compiled.config.channels.at(0).devices.at(device).points;
     const auto found = std::ranges::find(points, name, &CompiledPoint::name);
     if (found == points.end()) {

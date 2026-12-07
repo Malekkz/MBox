@@ -19,6 +19,7 @@
 // LOCAL_TIME: written, not confirmed. It is never GOOD, and never confirms
 // the driver's own write (the committee on 6b-3, Q5).
 
+#include "scada/common/large_allocator.h"
 #include "scada/driver/channel_engine.h"
 
 #include "scada/driver/command_check.h"
@@ -120,7 +121,7 @@ void ChannelEngine::written_end(const EngineOrder& order, const Answer& answer,
                            static_cast<std::ptrdiff_t>(index));
             // The request a READ_NOW of the point sends, found at the start
             // (PR 219 S10).
-            const std::vector<std::uint32_t>& requests =
+            const LargeVector<std::uint32_t>& requests =
                 devices_[source].read_now;
             const std::uint32_t request =
                 point < requests.size() ? requests[point] : NO_REQUEST;
