@@ -81,18 +81,22 @@ SCADA_RT Function function_for(Table table,
     return Function::READ_HOLDING_REGISTERS;
 }
 
-// The answer `request` expects, with the function `attempt` recorded.
+// The answer `request` expects, with the function `attempt` recorded; not
+// `valid` for a request that cannot have been sent (`expected_answer`).
 SCADA_RT ExpectedAnswer expected_for(const Request& request,
                                      const driver::Attempt& attempt) noexcept {
-    const auto function = static_cast<Function>(
-        std::to_integer<std::uint8_t>(attempt.protocol[FUNCTION_AT]));
-    const auto quantity = static_cast<std::uint16_t>(request.count);
-    return ExpectedAnswer{.transaction_id = static_cast<std::uint16_t>(
-                              attempt.transaction_id & TID_MASK),
-                          .unit_id = static_cast<std::uint8_t>(request.unit_id),
-                          .function = static_cast<std::uint8_t>(function),
-                          .answer_bytes = read_answer_bytes(function, quantity),
-                          .data_bytes = read_data_bytes(function, quantity)};
+    if (request.first > MAX_ADDRESS_VALUE || request.count > MAX_READ_BITS ||
+        request.unit_id > UNIT_ID_MAX) {
+        return ExpectedAnswer{};
+    }
+    return expected_answer(ReadRequest{
+        .transaction_id =
+            static_cast<std::uint16_t>(attempt.transaction_id & TID_MASK),
+        .unit_id = static_cast<std::uint8_t>(request.unit_id),
+        .function = static_cast<Function>(
+            std::to_integer<std::uint8_t>(attempt.protocol[FUNCTION_AT])),
+        .address = static_cast<std::uint16_t>(request.first),
+        .quantity = static_cast<std::uint16_t>(request.count)});
 }
 
 // The decode result of an exception answer to a read (annex A).
@@ -210,7 +214,16 @@ SCADA_RT DecodeResult deliver(const driver::CompiledDevice& device,
                 request.first + request.count) {
             return DecodeResult{.kind = DecodeResult::Kind::BROKEN};
         }
+        // Indexed from the data's own size, which the parse checked
+        // against the request (the review of PR 300).
         const std::size_t offset = point.address - request.first;
+        const bool inside =
+            bit_table(point.table)
+                ? offset < BYTE_BITS * data.size()
+                : (offset + std::size_t{point.count}) * 2 <= data.size();
+        if (!inside) {
+            return DecodeResult{.kind = DecodeResult::Kind::BROKEN};
+        }
         const RawValue raw =
             bit_table(point.table)
                 ? driver::raw_bool(bit_at(data, offset))
