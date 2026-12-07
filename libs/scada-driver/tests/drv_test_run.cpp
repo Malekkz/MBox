@@ -161,7 +161,10 @@ int scada::driver::test::drv_test_run(int argc, char** argv,
     if (options->from_store) {
         // The compile runs on the loader thread (DI 10): the protocol is
         // not thread-checked in this mode.
-        plain.emplace(options->unwritable_shapes);
+        plain.emplace(options->unwritable_shapes,
+                      driver::test::AllocationFaults{
+                          .configure_unit = options->fail_configure_unit,
+                          .plan_unit = options->fail_plan_unit});
         set_holds(*options);
         const auto& named = options->named_endpoints;
         auto transports = [&named](const driver::CompiledChannel& channel,
