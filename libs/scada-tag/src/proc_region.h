@@ -8,6 +8,7 @@
 #include "layout.h"
 #include "region_file.h"
 
+#include "scada/common/clock.h"
 #include "scada/common/fd.h"
 #include "scada/common/mapped_region.h"
 #include "scada/common/realtime.h"
@@ -137,16 +138,23 @@ private:
     std::uint64_t late_after_ns_ = 0;
 };
 
+// A reading of CLOCK_MONOTONIC in ns, taken again by a liveness check
+// (section 10.1, #118). `monotonic_ns` in the library; tests give a fake.
+using MonoClock = std::int64_t (*)() noexcept;
+
 // Evaluates the second and third rule of section 10.1 on `region`, the
 // mapped `proc` region of a process that passed the checks of section 3.1,
 // at the time `now_mono_ns` (CLOCK_MONOTONIC): NOT_RUNNING, HEARTBEAT_STALE
 // or NONE. A heartbeat exactly as old as the timeout is not yet stale. One
-// newer than `now_mono_ns` is fresh up to the timeout ahead of it and stale
-// beyond (section 10.1). REGION_MISSING if `region` is too
-// small to be a `proc` region, which includes an empty span.
+// newer than `now_mono_ns` is fresh up to the timeout ahead of it; one
+// further ahead is judged against a second reading of `clock`, since the
+// caller may have been delayed after reading `now_mono_ns`, and is stale
+// only if it is still more than the timeout ahead of that reading (section
+// 10.1, D-247). REGION_MISSING if `region` is too small to be a `proc`
+// region, which includes an empty span.
 SCADA_RT [[nodiscard]] DownReason proc_liveness(
     std::span<std::byte> region, std::uint32_t heartbeat_timeout_ms,
-    std::int64_t now_mono_ns) noexcept;
+    std::int64_t now_mono_ns, MonoClock clock = &monotonic_ns) noexcept;
 
 // The fields of a `proc` region as a watcher reads them, each on its own.
 struct ProcFields {
@@ -179,14 +187,16 @@ public:
     // Evaluates the first three rules of section 10.1 for the process whose
     // region is described by `parameters`, in the generation directory open
     // as `dir_fd`, at the time `now_mono_ns` (CLOCK_MONOTONIC). A heartbeat
-    // newer than `now_mono_ns` is fresh.
+    // newer than `now_mono_ns` is judged as `proc_liveness` judges it, with
+    // `clock` read again when it lies more than the timeout ahead.
     //
     // A region that is absent or fails a check of section 3.1 is reported
     // as REGION_MISSING; it is looked for again at the next call.
     [[nodiscard]] DownReason observe(int dir_fd,
                                      const ProcRegionParameters& parameters,
                                      std::uint32_t heartbeat_timeout_ms,
-                                     std::int64_t now_mono_ns);
+                                     std::int64_t now_mono_ns,
+                                     MonoClock clock = &monotonic_ns);
 
     // The late-heartbeat fields of the region `observe` mapped last, or
     // nothing while it maps none.
