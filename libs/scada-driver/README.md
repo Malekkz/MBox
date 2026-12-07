@@ -637,7 +637,14 @@ line, 3 when a protocol call ran on the wrong thread. SIGHUP is ignored
   points (444,437) the 4,000,000 nodes of CF-113 allow, their names padded
   to a 64 MiB file, in a child under RLIMIT_DATA 512 MiB, and fails above a
   peak of 480 MiB (D-185). The compile frees the file before
-  it plans (`compile_config` with a `std::unique_ptr`).
+  it plans (`compile_config` with a `std::unique_ptr`). Its
+  `GenerationChangeMemory.*` runs `scada-drv-test-counted`, scada-drv-test
+  with a counting operator new, and expects no allocation of 128 KiB or
+  more over the start, the change, a damaged version and its fix: the
+  large containers of load, compile and engine build are `LargeVector`s,
+  mappings of their own, so a generation change's resident peak does not
+  depend on where small heap blocks fall (D-240). One run pins a small
+  block at each attach (`--pin-small-block-at-attach`, test-only).
 - The golden vectors are in `tests/golden/driver-vectors.txt`, a data file
   that the protocols and their simulators share (its header gives the
   format); `tests/golden_vectors_test.cpp` runs them. They compare value

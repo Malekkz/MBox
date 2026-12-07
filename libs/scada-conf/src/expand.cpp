@@ -2584,7 +2584,7 @@ private:
         DocumentBuilder builder_;
         bool ok_ = true;
         std::uint32_t instance_ = ExpandedTree::NO_INSTANCE;
-        std::vector<std::uint32_t> instance_of_;
+        LargeVector<std::uint32_t> instance_of_;
         std::vector<NodeId> computed_;
         std::vector<NodeId> from_defaults_;  // in the order written
         NodeId last_key_ = 0;

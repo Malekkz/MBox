@@ -4,6 +4,7 @@
 // Helpers shared by the logger and its sinks. Not part of the public
 // interface; the unit tests include this header directly.
 
+#include "scada/common/large_allocator.h"
 #include "scada/common/log.h"
 #include "scada/common/realtime.h"
 
@@ -163,7 +164,9 @@ public:
     }
 
 private:
-    std::vector<Slot> slots_;  // fixed size; never grows
+    // Fixed size; never grows. A large container (D-240): push writes into
+    // it and never allocates.
+    LargeVector<Slot> slots_;
     std::atomic<std::size_t> head_{0};
     std::atomic<std::size_t> tail_{0};
 };

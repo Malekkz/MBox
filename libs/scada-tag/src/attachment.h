@@ -17,6 +17,7 @@
 #include "tag_record.h"
 
 #include "scada/common/fd.h"
+#include "scada/common/large_allocator.h"
 #include "scada/common/realtime.h"
 #include "scada/common/result.h"
 #include "scada/tag/handle.h"
@@ -867,8 +868,8 @@ private:
     // of every owner, and the STRING slots of every owner in ascending
     // order. None of them changes after `attach`.
     std::vector<OwnerAccess> access_;
-    std::vector<TagType> types_;
-    std::vector<std::uint32_t> string_tags_;
+    LargeVector<TagType> types_;              // a large container (D-240)
+    LargeVector<std::uint32_t> string_tags_;  // a large container (D-240)
 
     // For every owner, what tells the thread that wrote its tags first, or
     // null (`check_writer_thread`). Sized at `attach`, never resized.
@@ -949,12 +950,11 @@ struct OwnerRegionsSpec {
 // `strings.<owner>` if it has string slots, and `changes.<owner>`, each
 // reused if usable, else created (section 3.2). A reused `tags` region is
 // repaired (section 6.3; `repaired` counts the records) and the `epoch` of
-// a reused ring incremented; every region is brought into memory. Used by
-// scada-tagd for its own owner (`GenerationHost`, decision D-232). A
-// process's attach (`Attachment::attach_owner`) keeps its own copy of the
-// same steps until #294: through this function it moved the driver's heap
-// layout enough to fail the generation change's memory bound. A test keeps
-// the two the same. The errors of `attach_own_region`, and IO_ERROR if a
+// a reused ring incremented; every region is brought into memory. The one
+// attach path of an owner: scada-tagd's for its own owner (`GenerationHost`,
+// decision D-232) and a process's (`Attachment::attach_owner`, which adds
+// its restore of retained values and its counts; D-240). The errors of
+// `attach_own_region`, and IO_ERROR if a
 // region cannot be brought into memory, with `detail`.
 [[nodiscard]] Result<OwnedOwner> attach_owner_regions(
     int dir_fd, const OwnerRegionsSpec& spec, std::uint32_t& repaired,

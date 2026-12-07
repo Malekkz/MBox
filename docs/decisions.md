@@ -6011,7 +6011,7 @@ Reason: the lead's ruling. Factoring the attach keeps one implementation of sect
 Consequences:
 - Tests (`TagdOwner.*`, read through the C API as another process reads them): both values GOOD with LOCAL_TIME, the source time within the call and equal to the update time, one monotonic instant; a subscription gets one entry per changed value (state, then id), none for a repeated report and one for a change of the state alone; a reused generation keeps the values and the next report goes on from them; a tag set without the owner writes nothing; a `config_state` under another owner is never written (a mutant without that check ends the test at the library's bound check); a `config_state` of another type is never written (caught without the type check). A mutant without the ring append fails the ring test. `AnIdThatMovesGoesThroughZero` reads through the C API from a test hook (`HostOptions::after_config_write`, after each write): the first report is the state then the id, another id is 0, the state, the id, the same id the state alone, and an id 0 is refused. In libscada-confcommit-tag, `ReaderAgainstWriter.EveryTransitionReadsWholeOrNotYet` runs the real writer through every transition (the start, a state alone, a new id applied and refused, a recovery to an older id, a switch back, a restart that reuses the generation, then a new id), records both tags before the report and after each write, and places the reader's three reads at every point in order: every pass taken is the old report or the new one, and the last point gives the new one. The same placements with a single read of the id and then the state do take mixed pairs, so the test reaches the torn cases. `ConsistentReading.*` scripts the reads: a torn pass read again, one still torn after 3 passes is "not yet", an id that came back with another change count is torn, an id read only once is torn, no id keeps the state alone. Mutants: a writer without the 0 fails the exhaustive test; a reader without the second id read fails it and four scripted tests; a reader that ignores the change count fails `AnIdThatCameBackIsTorn`. The existing tag library tests pass unchanged with the refactored attach.
 - Slice 102g-1 (D-227) uses `set_config` for R1 and the reports at the start; 102g-2 (D-228) for a refused G2.
-- **Two copies of the owner attach, until #294** (the lead's ruling on PR 288's perf jobs). `Attachment::attach_owner`, a process's attach, keeps the code it had in `main`; only `GenerationHost` uses `attach_owner_regions`. With the client attach through the shared function, `GenerationChangeMemory.TheWorstTreeToTheWorstTreeAddsNoMemory` failed on both architectures: the driver's VmHWM after a damaged version and its fix rose 36.9 MiB above the first change's (margin 32 MiB). Nothing leaks; only where the attach's transient heap blocks fell changed. Measured with the `perf` preset on x86-64 (VmHWM after the change, then after the fix):
+- **Two copies of the owner attach, until #294** (the lead's ruling on PR 288's perf jobs; ended by D-240: one attach path again, `Attachment::attach_owner` calls `attach_owner_regions` and adds its restore of retained values and its counts, and the three tests are `Attach.BothCallersOfTheOwnerAttach*`, tests of the one path's two callers). `Attachment::attach_owner`, a process's attach, keeps the code it had in `main`; only `GenerationHost` uses `attach_owner_regions`. With the client attach through the shared function, `GenerationChangeMemory.TheWorstTreeToTheWorstTreeAddsNoMemory` failed on both architectures: the driver's VmHWM after a damaged version and its fix rose 36.9 MiB above the first change's (margin 32 MiB). Nothing leaks; only where the attach's transient heap blocks fell changed. Measured with the `perf` preset on x86-64 (VmHWM after the change, then after the fix):
 
   | The attach of each driver owner | KiB | Rise |
   | --- | --- | --- |
@@ -6210,6 +6210,78 @@ Decision:
 - The product's own consumers were checked. The driver's command thread consumes request queues only, which detach answers ABORTED (section 9.5). No service consumes an event queue yet. A service that does must drain as contract 11.3 says; this record is the reminder. The consumers to come that must drain before they reattach, and whose reviews check for it: the journal and audit consumers of event queues, scada-cmd's handling of result and request queues, and the historian.
 
 Test: `RetiringQueues.Conformance21AConsumerThatSeesRetiringAtItsHeartbeatDrainsFirst`, with the new helper mode `consume-late`. That consumer calls only the heartbeat until it returns `SCADA_E_RETIRING`, then consumes: the CI window, made certain. On main's helper it fails every time with the CI signature (548 events accepted and not delivered, 64.6 s). With the fix it passes.
+
+## D-240: The large containers of load, compile and engine build are mappings of their own (#294)
+
+Date: 2026-12-07
+Phase / issue: 2, #294 (for #104)
+Status: approved by the lead, with the C++ and systems reviewers' conditions.
+
+Context: `GenerationChangeMemory.TheWorstTreeToTheWorstTreeAddsNoMemory` failed twice by about +36 MiB against its 32 MiB margin on changes that only moved a few small allocations (D-233, D-232). The cause, measured (x86-64, perf preset): glibc's dynamic mmap threshold. Freeing the first configuration's large blocks, which glibc had mapped, raises the threshold up to 32 MiB; the next configuration's large blocks then come from the brk heap, where one small long-lived block in the freed room splits it, and the heap grows. Holding the threshold fixed (a diagnostic only, never set anywhere) made the rise about 0 on either attach path.
+
+| Variant (worst tree; VmHWM after the change, after a damaged version and its fix) | KiB | Rise |
+| --- | --- | --- |
+| `main` (D-232's copy of the attach) | 552,964, 554,052 | +1,088 |
+| one attach path, as `main` otherwise | 552,924, 589,820 | +36,896 (fails) |
+| one attach path, glibc threshold fixed at 128 KiB (diagnostic) | 545,132, 545,064 | -68 |
+| one attach path, the driver's large blocks mapped, conf's not (diagnostic shim) | 574,604, 597,328 | +22,724; the change's VmPeak above the start's (fails) |
+| one attach path, every large block mapped (diagnostic shim) | 545,380, 545,380 | 0 |
+| this decision (one attach path) | 544,788, 544,792 | +4 |
+
+The large blocks came from both libraries: the compiled points, the plan's segments and requests, the engine's point state, request rest and sample buffers, the handles, and in libscada-conf the document's records, entries, indexes, the expanded file's text (64 MiB) and the per-node types and instances. No smaller cut was independent of placement; the reviewers ruled out the driver-only one.
+
+Decision:
+- **`LargeAllocator<T>`** (`scada/common/large_allocator.h`, libscada-common), a standard allocator: a block of `LARGE_BLOCK_BYTES` (128 KiB, a fixed constant, never read from the environment) or more is a private anonymous mapping of its own (POSIX `mmap`, `munmap`), returned whole when freed; a smaller one comes from operator new (the plain form unless the type needs more alignment). Stateless, all instances equal; `deallocate` chooses from the size alone; `alignof(T)` at most 4 KiB, the smallest base page of the targets (a mapping on a 4 KiB-page kernel is aligned to no more; the review of PR 298); a refusal throws `std::bad_alloc` inside the library and never returns null, and the existing catches of load and compile turn it into RESOURCE_EXHAUSTED. Aliases `LargeVector<T>` and `LargeString`. Not real-time: never in `step()` or SCADA_RT code. No shared-memory layout changes; no contract changes; `malloc_trim` and other libc extensions are not used.
+- **Where**: libscada-conf's `Document` (records, text, entries, sorted, items, verbatim), `DocumentBuilder::pending_`, `ScalarTypes`, `ExpandedTree::instance_of`, the decoder's per-node vectors and walk stack, the expanded file's text (a `LargeString`, not a mapping of the stored file: a file truncated under the reader would raise SIGBUS); libscada-driver's `CompiledDevice::points`, `ReadPlan::requests`, `read_now_requests`, the planner's segments and blocks, the test protocol's plan points, the engine's point state, request rest, chain, sink and batch (sized when the engine is built; `step()` never grows them, it checks their capacity), the read-now tables, the handles of `resolve`, the pending STRING writes (D-238); libscada-common's log rings; libscada-tag's slot types and string tags of an attach. Across a library boundary they pass as spans: `plan_blocks` takes `std::span<const PlanPoint>`.
+- **Growth**: `reserve()` from the known counts: the compiled points (points plus identify checks), the plan's joined segments, each group's segments, the split forms, the handles, bits and their offsets, the compile's point nodes, the attach's string tags. A group's requests (`plan_group`) are not known before the group is planned; they grow by doubling, 48 mappings on the worst tree, within the time measured below.
+- **One attach path again**: `Attachment::attach_owner` calls `attach_owner_regions` (D-232's copy removed).
+
+Tests:
+- `LargeAllocator.*` (libscada-common): a large block is a page-aligned, zero-filled mapping and a small one is not; a vector keeps its values across the threshold both ways; a large string is a mapping; an overflowing count and an impossible mapping throw `std::bad_alloc`; instances are stateless and equal.
+- **The guard**: `scada-drv-test-counted`, scada-drv-test with a counting operator new (not in the sanitizer builds), counts every allocation of 128 KiB or more from right before the driver runs until it returns. `GenerationChangeMemory.*` runs it and expects 0 over the start, the change, the damaged version and its fix, on the worst and the strings tree. The code cannot call `malloc`, `calloc` or `realloc` (the banned-function check), so operator new sees every block it asks for; a linker wrap of `malloc`, as `scada-driver-alloc-test` has (D-236), would see nothing more, and interposing `malloc` for the shared C library would need `RTLD_NEXT`, a GNU extension. Mutant checked: with the allocator never mapping, the guard counts 409 and 403 and the three tests fail.
+- **Real time**: `scada-driver-alloc-test` wraps `mmap` with the linker too (`--wrap=mmap`, beside D-236's `malloc`, `calloc` and `realloc`), so a mapping counts as an allocation; its write and read-now paths expect 0 during `step()`. A step buffer grown past the threshold inside `step()` would be a mapping, which the replaced operator new alone would not see. `EngineAllocation.TheCountSeesALargeBlockMapping` checks that a `LargeVector` of 128 KiB counts as one. No hook in the library: the wrap is the test program's. Mutant checked (the review of PR 298): with the sample batch reserved past the threshold at each delivery inside `step()`, the write path counts 97,793 and the read-now path 51,966, against 0.
+- **Placement**: `GenerationChangeMemory.AWorstTreeChangeWithASmallBlockPinnedAtAttachAddsNoMemory`, the change with `--pin-small-block-at-attach` (a test-only setting: each attach keeps a 24-byte heap block alive until the next): +4 KiB. With the allocator never mapping it rises +6.8 MiB, inside the margin: on today's code this block alone does not recreate PR 288's layout, so the guard is what holds placement independence.
+
+Measurements (x86-64, perf preset, this container; ARM64 in CI's perf jobs). `main` at 7ef1efd and this change, run alternately:
+
+| Figure | `main` | this change | |
+| --- | --- | --- | --- |
+| Load and compile of the worst tree (`load_ms`, median of 7) | 2,451 ms | 2,459 ms | +0.3 % |
+| Start, launch to `driver-running` (median of 10) | 3,528 ms | 3,635 ms | +3.0 % |
+| Generation change, RETIRING to config_state 1 (median of 7, the plain driver) | 3,138 ms | 3,059 ms | -2.5 % |
+| Live reload at the bound (median of 3) | 1,782 ms | 1,735 ms | -2.6 % |
+| Reload through the detach, worst tree (median of 3) | 3,178 ms | 3,146 ms | -1.0 % |
+| Reference load live reload, rename to applied (median of 3) | 562 ms | 575 ms | +2.3 % |
+| Start VmPeak | 779,596 KiB | 721,032 KiB | -57 MiB |
+| VmHWM after the change | 553,016 KiB | 544,824 KiB | -8 MiB |
+
+The workers' step latency during the reference load's live reload (10 channels against simulators, about 277 passes each; a diagnostic timing of each pass's step, publish and answer, not committed), six runs of each build, alternately; runs 1 to 3 recorded only the longest pass over the three:
+
+| Run | Passes of 1 ms or more, `main` | this change | Longest pass, `main` | this change | Passes of 10 ms or more, `main` | this change |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 to 3 | 22, 35, 46 | 65, 25, 67 | 9.8 ms | 9.1 ms | 0 | 0 |
+| 4 | 40 | 32 | 11.6 ms | 11.8 ms | 1 | 2 |
+| 5 | 80 | 57 | 9.1 ms | 9.7 ms | 0 | 0 |
+| 6 | 52 | 36 | 9.3 ms | 7.8 ms | 0 | 0 |
+
+Over the six runs: passes of 1 ms or more, median 43 on `main` and 46.5 here; both builds have passes of 10 ms or more in run 4 only. Not separated here from noise; the systems reviewer judges whether the `munmap`s of the change show in it.
+
+A first version used the aligned form of operator new for small blocks: load and compile were +8 % slower; the plain form removed it.
+
+## D-241: The Modbus protocol's library and its TCP frame (#105, slice a)
+
+Context: issue #105 builds the Modbus TCP driver on `libscada-driver`. Driver interface annex A lists the frame checks of `frame_state` and `decode`; it does not say where the code lives, how many bits of the channel's transaction counter go on the wire, what a well-formed frame with another transaction id is before it is whole, or whether the padding bits after the last coil of an answer are checked. The reference allows libmodbus (LGPL) only after the licensing decision; it also says the protocol is simple enough to write in-house.
+
+Decision:
+- **Layout.** `libs/scada-drv-modbus` (`libscada-drv-modbus`, `scada::drv-modbus`) holds the protocol; the executable `scada-drv-modbus` (process `drv-modbus`) follows in a later slice. One library and one process serve every channel type of CS A.1: #106 adds the RTU framing to this library. The code is written in-house; no third-party code, so no licence report entry.
+- **The frame code** (`scada/drv_modbus/frame.h`) is pure functions over spans, `SCADA_RT`: `encode_read`, `tcp_frame_state` (the bytes so far, as a `driver::FrameState`) and `parse_read_answer` (a complete frame). The protocol's `frame_state` and `decode` will call them. Slice a has the read functions 1 to 4; the write functions come with the write path.
+- **Transaction id.** The frame carries the low 16 bits of `ChannelState::take_transaction_id()`, as the test protocol does; the protocol records those 16 bits in `Attempt::transaction_id`. After 65,536 requests on one connection an id comes back; an answer that late is past every deadline.
+- **Order of the checks.** Nothing is decided before 6 bytes (the length). A protocol id other than 0, or a length outside 2 to 254, is BROKEN at once, whatever the transaction id, so that no frame of an impossible size is waited for. A frame with another transaction id is STALE only once it is whole, so that its bytes are dropped and not read as the start of the next frame; nothing else of it is checked (an earlier request's answer may be of any function and unit). With the expected transaction id: another unit id, a function that is neither the request's nor its exception form, a length other than the request implies (or 3 for an exception) and a byte count other than the request implies are BROKEN as soon as the byte is there. Bytes after a whole frame are not looked at: the engine keeps them.
+- **`parse_read_answer` checks everything again** and accepts exactly one frame, so that `decode` never depends on `frame_state` having run. A frame `tcp_frame_state` calls COMPLETE parses as DATA or EXCEPTION.
+- **Padding bits** after the last coil or input of an answer are not checked: the protocol says they are zero, and a device that sets them gives no other value wrong.
+- **Exception codes** are passed through as received, 0 included; their meaning (annex A's table) is `decode`'s, in a later slice.
+
+Consequences: unit tests `Frame.*` (`scada-drv-modbus-unit-test`), with the PDU examples of the public Modbus specification in a TCP header. Fuzz target `frame_fuzz` in the `fuzz` job (driver interface conformance test 33, the Modbus TCP half of `frame_state` and `decode`'s parse): it aborts when `tcp_frame_state` and `parse_read_answer` disagree, when a whole frame's length is beyond the bytes or 260, or when a prefix of a whole frame is not NEED_MORE.
 
 ## D-246: A zone file read survives up to 7 renames during it; the rename test bounds its renames per read (#276)
 Date: 2026-12-07

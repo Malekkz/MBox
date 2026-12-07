@@ -25,6 +25,15 @@ mapping and the real-time annotation.
   depth, string and key limits are checked before the work they bound, and
   it holds one string and the keys of the objects it is in. It has a fuzz
   target, `json_strings_fuzz`.
+- `LargeAllocator<T>`, `LargeVector<T>`, `LargeString`
+  (`large_allocator.h`): a standard allocator for the large containers of
+  configuration load, compile and engine build (decision D-240). A block of
+  128 KiB or more is an anonymous mapping of its own, returned whole when
+  freed; a smaller one comes from operator new. It keeps a generation
+  change's resident peak independent of where small heap blocks fall. Not
+  for real-time code: it makes system calls. Like every standard allocator
+  it throws `std::bad_alloc` when memory runs out; the code that uses it
+  catches it at its own boundary.
 - `panic()`: ends the process after a broken invariant.
 - `SCADA_RT`: the annotation that marks a function as real-time (`CLAUDE.md`,
   "Real-time code"). The library does not enforce the real-time rules itself;
@@ -80,7 +89,7 @@ No exception leaves the library. Functions that can fail return `Status` or
 - Public headers in `include/scada/common/`, namespace `scada`: `status.h`,
   `result.h`, `log.h`, `clock.h`, `fd.h`, `mapped_region.h`, `panic.h`,
   `static_string.h`, `realtime.h`, `cpu_relax.h`, `sha256.h`,
-  `config_id_stream.h`, `json_strings.h`.
+  `config_id_stream.h`, `json_strings.h`, `large_allocator.h`.
 - `sha256.h` holds SHA-256 (FIPS 180-4), checked against the vectors of
   the standard. It identifies a tag set and makes configuration's short
   names; it protects no secret (decision D-160).
@@ -94,7 +103,7 @@ No exception leaves the library. Functions that can fail return `Status` or
   It is the one place outside the I/O HAL that names a processor
   instruction (decision D-29).
 - Uses the journal socket `/run/systemd/journal/socket`.
-- No contract; decisions D-9, D-14, D-15, D-29, D-31, D-160, D-191 and D-210 in
+- No contract; decisions D-9, D-14, D-15, D-29, D-31, D-160, D-191, D-210 and D-240 in
   `docs/decisions.md`.
 
 ## How to use it

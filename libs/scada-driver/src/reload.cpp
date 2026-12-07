@@ -23,8 +23,8 @@ using Names = std::unordered_map<std::string_view, std::uint32_t>;
 
 // The index of each name of `items`; nothing when two share a name, which
 // the compile step refuses already (a second line).
-template <class T>
-std::optional<Names> names_of(const std::vector<T>& items) {
+template <class Items>
+std::optional<Names> names_of(const Items& items) {
     Names out;
     out.reserve(items.size());
     for (std::size_t index = 0; index < items.size(); ++index) {
@@ -38,9 +38,9 @@ std::optional<Names> names_of(const std::vector<T>& items) {
 
 // The index in `old` of each item of `now` by name; nothing, with `why`
 // naming the first name that is in one and not in the other.
-template <class T>
-std::optional<std::vector<std::uint32_t>> match(const std::vector<T>& old,
-                                                const std::vector<T>& now,
+template <class Items>
+std::optional<std::vector<std::uint32_t>> match(const Items& old,
+                                                const Items& now,
                                                 std::string_view what,
                                                 std::string& why) {
     const std::optional<Names> old_names = names_of(old);
@@ -51,7 +51,7 @@ std::optional<std::vector<std::uint32_t>> match(const std::vector<T>& old,
     }
     std::vector<std::uint32_t> from;
     from.reserve(now.size());
-    for (const T& item : now) {
+    for (const auto& item : now) {
         const auto found = old_names->find(item.name);
         if (found == old_names->end()) {
             why = std::string(what) + " " + item.name + " is added";
@@ -61,7 +61,7 @@ std::optional<std::vector<std::uint32_t>> match(const std::vector<T>& old,
     }
     // Every new name is old and names are unique, so a longer old list has
     // one that is gone.
-    for (const T& item : old) {
+    for (const auto& item : old) {
         if (!now_names->contains(item.name)) {
             why = std::string(what) + " " + item.name + " is removed";
             return std::nullopt;

@@ -1,5 +1,6 @@
 #include "scada/driver/plan.h"
 
+#include "scada/common/large_allocator.h"
 #include "scada/common/static_string.h"
 #include "scada/common/status.h"
 
@@ -8,6 +9,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <span>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -155,7 +157,7 @@ Status check_point_in(const PlanPoint& point, const ReadRange& range,
     return {};
 }
 
-Status validate_points(const std::vector<PlanPoint>& points,
+Status validate_points(std::span<const PlanPoint> points,
                        const ReadRules& rules,
                        const std::vector<ReadRange>& merged,
                        std::uint32_t poll_groups) {
@@ -222,7 +224,7 @@ struct Segment {
     bool identity = false;  // holds an identity point (D-147)
 };
 
-Segment segment_of(std::uint32_t index, const std::vector<PlanPoint>& points,
+Segment segment_of(std::uint32_t index, std::span<const PlanPoint> points,
                    const std::vector<ReadRange>& merged) {
     const PlanPoint& point = points[index];
     Segment segment{.place = {.group = point.poll_group,
@@ -273,7 +275,7 @@ void absorb(Segment& into, const Segment& from) {
     into.identity = into.identity || from.identity;
 }
 
-void normalise(std::vector<Segment>& segments) {
+void normalise(LargeVector<Segment>& segments) {
     for (Segment& segment : segments) {
         std::sort(segment.clusters.begin(), segment.clusters.end());
         segment.clusters.erase(
@@ -282,7 +284,7 @@ void normalise(std::vector<Segment>& segments) {
     }
 }
 
-void sort_segments(std::vector<Segment>& segments) {
+void sort_segments(LargeVector<Segment>& segments) {
     std::sort(segments.begin(), segments.end(),
               [](const Segment& left, const Segment& right) {
                   return std::tie(left.place, left.first) <
@@ -293,9 +295,9 @@ void sort_segments(std::vector<Segment>& segments) {
 // Builds the segments of the points. Between two segments of one
 // side-effect range there is only that range, so after sorting they are
 // neighbours or joined through the segments between.
-std::vector<Segment> segments_of(const std::vector<PlanPoint>& points,
+LargeVector<Segment> segments_of(std::span<const PlanPoint> points,
                                  const std::vector<ReadRange>& merged) {
-    std::vector<Segment> segments;
+    LargeVector<Segment> segments;
     segments.reserve(points.size());
     for (std::uint32_t index = 0; index < points.size(); ++index) {
         segments.push_back(segment_of(index, points, merged));
@@ -304,7 +306,8 @@ std::vector<Segment> segments_of(const std::vector<PlanPoint>& points,
     while (joined) {
         joined = false;
         sort_segments(segments);
-        std::vector<Segment> out;
+        LargeVector<Segment> out;
+        out.reserve(segments.size());  // grown once (D-240)
         for (Segment& segment : segments) {
             const bool joins = !out.empty() &&
                                out.back().place == segment.place &&
@@ -351,7 +354,7 @@ bool fits(const Place& place, std::uint64_t first, std::uint64_t last,
 // `covered`, and the segments after it up to `last_index` can be one
 // request. The walk stops at the first segment that does not fit, so a
 // failed try costs at most one request's worth of segments.
-bool one_request(const std::vector<Segment>& segments, std::size_t from,
+bool one_request(const LargeVector<Segment>& segments, std::size_t from,
                  std::size_t covered, std::size_t last_index,
                  const ReadRules& rules) {
     const Segment& start = segments[from];
@@ -376,7 +379,7 @@ bool one_request(const std::vector<Segment>& segments, std::size_t from,
 // segments between them, into one segment (5.5: one request when they fit
 // in one). One pass in address order: a join only adds clusters to the
 // segment it joins into, whose new clusters are tried in turn.
-void fuse_clusters(std::vector<Segment>& segments, const ReadRules& rules) {
+void fuse_clusters(LargeVector<Segment>& segments, const ReadRules& rules) {
     sort_segments(segments);
     // The last segment, in address order, that holds each cluster.
     std::map<std::uint32_t, std::size_t> last_of_cluster;
@@ -410,7 +413,7 @@ void fuse_clusters(std::vector<Segment>& segments, const ReadRules& rules) {
             covered = last_index;
         }
     }
-    std::vector<Segment> out;
+    LargeVector<Segment> out;
     out.reserve(segments.size());
     for (std::size_t index = 0; index < segments.size(); ++index) {
         if (live[index]) {
@@ -424,7 +427,7 @@ void fuse_clusters(std::vector<Segment>& segments, const ReadRules& rules) {
 // A run of segments read in one request; `parts` are its segments.
 struct Block {
     Segment whole;
-    std::vector<Segment> parts;
+    LargeVector<Segment> parts;
 };
 
 // Joins the segments of one poll group in address order, each request as
@@ -452,7 +455,7 @@ bool chain_conflict(const Segment& whole, const Segment& segment,
 // The clusters whose points are in more than one segment: those read by a
 // chain. Sorted.
 std::vector<std::uint32_t> chained_clusters(
-    const std::vector<Segment>& segments) {
+    const LargeVector<Segment>& segments) {
     std::map<std::uint32_t, std::size_t> seen;
     for (const Segment& segment : segments) {
         for (const std::uint32_t cluster : segment.clusters) {
@@ -468,10 +471,10 @@ std::vector<std::uint32_t> chained_clusters(
     return out;
 }
 
-std::vector<Block> blocks_of(const std::vector<Segment>& segments,
+LargeVector<Block> blocks_of(const LargeVector<Segment>& segments,
                              const ReadRules& rules,
                              const std::vector<std::uint32_t>& chained) {
-    std::vector<Block> blocks;
+    LargeVector<Block> blocks;
     for (const Segment& segment : segments) {
         if (!blocks.empty()) {
             Block& open = blocks.back();
@@ -497,8 +500,7 @@ std::vector<Block> blocks_of(const std::vector<Segment>& segments,
     return blocks;
 }
 
-Request request_of(const Segment& segment,
-                   const std::vector<PlanPoint>& points) {
+Request request_of(const Segment& segment, std::span<const PlanPoint> points) {
     Request request{.poll_group = segment.place.group,
                     .space = segment.place.space,
                     .unit_id = segment.place.unit_id,
@@ -525,7 +527,7 @@ Request request_of(const Segment& segment,
 // The parts of a block's split form: its segments, with the parts from the
 // first to the last that share a cluster joined, so that a value and its
 // companion stay in one request.
-std::vector<Segment> split_parts(const Block& block) {
+LargeVector<Segment> split_parts(const Block& block) {
     // The last part that holds each cluster; then one sweep joins each
     // part with every part up to the furthest last part of the clusters
     // it has met.
@@ -535,7 +537,7 @@ std::vector<Segment> split_parts(const Block& block) {
             last_part[cluster] = index;
         }
     }
-    std::vector<Segment> parts;
+    LargeVector<Segment> parts;
     std::size_t index = 0;
     while (index < block.parts.size()) {
         Segment part = block.parts[index];
@@ -559,7 +561,7 @@ std::vector<Segment> split_parts(const Block& block) {
 // order (5.5); every other block stands alone. Returns the chains in the
 // order of their first block.
 std::vector<std::vector<std::size_t>> chains_of(
-    const std::vector<Block>& blocks) {
+    const LargeVector<Block>& blocks) {
     std::vector<std::size_t> root(blocks.size());
     for (std::size_t index = 0; index < blocks.size(); ++index) {
         root[index] = index;
@@ -598,18 +600,18 @@ std::vector<std::vector<std::size_t>> chains_of(
 // split parts of each planned request.
 // The output of planning one poll group, beyond the requests themselves.
 struct GroupOut {
-    std::vector<std::vector<Segment>> parts;  // split parts per request
+    std::vector<LargeVector<Segment>> parts;  // split parts per request
     std::vector<bool> in_chain;               // per request
     // Segments of chained requests whose clusters are whole and that read
     // no side effect: keep-alive candidates when no planned request is one
     // (E1).
-    std::vector<Segment> keepalive_parts;
+    LargeVector<Segment> keepalive_parts;
 };
 
 // Puts a chain's side-effect request last; false for a chain with two
 // (D3: a chain is complete once its side effect is read).
 bool order_chain(std::vector<std::size_t>& chain,
-                 const std::vector<Block>& blocks) {
+                 const LargeVector<Block>& blocks) {
     const auto side_effects = std::count_if(
         chain.begin(), chain.end(),
         [&](std::size_t block) { return blocks[block].whole.side_effect; });
@@ -623,14 +625,14 @@ bool order_chain(std::vector<std::size_t>& chain,
 }
 
 // Plans one poll group and appends its requests to `out`.
-Status plan_group(std::vector<Segment> segments,
-                  const std::vector<PlanPoint>& points, const ReadRules& rules,
+Status plan_group(LargeVector<Segment> segments,
+                  std::span<const PlanPoint> points, const ReadRules& rules,
                   ReadPlan& out, std::vector<std::uint32_t>& order,
                   GroupOut& group) {
     fuse_clusters(segments, rules);
     sort_segments(segments);
     const std::vector<std::uint32_t> chained = chained_clusters(segments);
-    const std::vector<Block> blocks = blocks_of(segments, rules, chained);
+    const LargeVector<Block> blocks = blocks_of(segments, rules, chained);
     for (std::vector<std::size_t> chain : chains_of(blocks)) {
         if (!order_chain(chain, blocks)) {
             return refused(
@@ -647,7 +649,7 @@ Status plan_group(std::vector<Segment> segments,
             // A request of a chain has no split form: its parts are bound to
             // the other requests of the chain.
             const bool in_chain = chain.size() > 1;
-            group.parts.push_back(in_chain ? std::vector<Segment>{}
+            group.parts.push_back(in_chain ? LargeVector<Segment>{}
                                            : split_parts(block));
             group.in_chain.push_back(in_chain);
             if (!in_chain) {
@@ -666,9 +668,8 @@ Status plan_group(std::vector<Segment> segments,
 }
 
 // Keep-alive and probe (6.5, 7.4; D-135).
-void choose_keepalive(const std::vector<PlanPoint>& points,
-                      std::uint32_t planned, const GroupOut& group,
-                      ReadPlan& out) {
+void choose_keepalive(std::span<const PlanPoint> points, std::uint32_t planned,
+                      const GroupOut& group, ReadPlan& out) {
     const std::vector<bool>& in_chain = group.in_chain;
     // Keep-alive and probe: the shortest planned request outside every
     // side-effect and exclusive range and outside every chain, so that it
@@ -736,7 +737,7 @@ bool add_identity(const std::vector<std::uint32_t>& order,
 
 // ReadPlan::identity: the groups' runs, then those of the points in no
 // group (`groupless`). False when one reads a side effect.
-bool identity_cycle(const std::vector<PlanPoint>& points,
+bool identity_cycle(std::span<const PlanPoint> points,
                     const std::vector<std::uint32_t>& groupless,
                     ReadPlan& out) {
     std::vector<bool> identity_point;
@@ -755,6 +756,31 @@ bool identity_cycle(const std::vector<PlanPoint>& points,
                            return add_identity(order, identity_point, out);
                        }) &&
            add_identity(groupless, identity_point, out);
+}
+
+// Split forms: one request per part, for a request of several parts that
+// touches no side-effect range (CS A.4: such a range is never split). They
+// follow the planned requests, whose count `out.requests` holds on entry.
+void add_split_forms(const std::vector<LargeVector<Segment>>& parts,
+                     std::span<const PlanPoint> points, ReadPlan& out) {
+    const auto planned = static_cast<std::uint32_t>(out.requests.size());
+    std::size_t split_forms = 0;
+    for (std::uint32_t index = 0; index < planned; ++index) {
+        if (parts[index].size() >= 2 && !out.requests[index].side_effect) {
+            split_forms += parts[index].size();
+        }
+    }
+    out.requests.reserve(planned + split_forms);  // grown once (D-240)
+    for (std::uint32_t index = 0; index < planned; ++index) {
+        if (parts[index].size() < 2 || out.requests[index].side_effect) {
+            continue;
+        }
+        for (const Segment& part : parts[index]) {
+            out.requests[index].split.push_back(
+                static_cast<std::uint32_t>(out.requests.size()));
+            out.requests.push_back(request_of(part, points));
+        }
+    }
 }
 
 }  // namespace
@@ -831,7 +857,7 @@ void mark_chains_last(const ReadPlan& plan, std::vector<bool>& excluded) {
 
 }  // namespace
 
-std::vector<std::uint32_t> read_now_requests(const ReadPlan& plan,
+LargeVector<std::uint32_t> read_now_requests(const ReadPlan& plan,
                                              std::size_t points) {
     const std::size_t count = plan.requests.size();
     // Requests that are a split form of another, or part of a chain (as
@@ -850,7 +876,7 @@ std::vector<std::uint32_t> read_now_requests(const ReadPlan& plan,
         }
     }
     mark_chains_last(plan, excluded);
-    std::vector<std::uint32_t> first(points, NO_READ_NOW);
+    LargeVector<std::uint32_t> first(points, NO_READ_NOW);
     for (std::size_t index = 0; index < count; ++index) {
         const Request& request = plan.requests[index];
         if (request.side_effect || request.exclusive || excluded[index]) {
@@ -865,7 +891,7 @@ std::vector<std::uint32_t> read_now_requests(const ReadPlan& plan,
     return first;
 }
 
-Status plan_blocks(const std::vector<PlanPoint>& points, const ReadRules& rules,
+Status plan_blocks(std::span<const PlanPoint> points, const ReadRules& rules,
                    std::uint32_t poll_groups, ReadPlan& out) {
     const std::vector<ReadRange> merged = merged_ranges(rules);
     if (const Status status = validate_ranges(rules, merged); !status.ok()) {
@@ -876,7 +902,7 @@ Status plan_blocks(const std::vector<PlanPoint>& points, const ReadRules& rules,
         !status.ok()) {
         return status;
     }
-    const std::vector<Segment> segments = segments_of(points, merged);
+    const LargeVector<Segment> segments = segments_of(points, merged);
     for (const Segment& segment : segments) {
         if (!fits(segment.place, segment.first, segment.last,
                   segment.members.size(), rules)) {
@@ -892,7 +918,11 @@ Status plan_blocks(const std::vector<PlanPoint>& points, const ReadRules& rules,
     std::vector<std::uint32_t> groupless;
     for (std::uint32_t group = 0; group <= poll_groups; ++group) {
         const std::uint32_t place = group < poll_groups ? group : NO_POLL_GROUP;
-        std::vector<Segment> of_group;
+        LargeVector<Segment> of_group;
+        of_group.reserve(static_cast<std::size_t>(
+            std::ranges::count_if(segments, [place](const Segment& segment) {
+                return segment.place.group == place;
+            })));
         for (const Segment& segment : segments) {
             if (segment.place.group == place) {
                 of_group.push_back(segment);
@@ -913,21 +943,8 @@ Status plan_blocks(const std::vector<PlanPoint>& points, const ReadRules& rules,
         out.by_group.resize(poll_groups);
         return refused("an identity point is read with a side effect");
     }
-    const std::vector<std::vector<Segment>>& parts = planned_out.parts;
-    // Split forms: one request per part, for a request of several parts
-    // that touches no side-effect range (CS A.4: such a range is never
-    // split).
     const auto planned = static_cast<std::uint32_t>(out.requests.size());
-    for (std::uint32_t index = 0; index < planned; ++index) {
-        if (parts[index].size() < 2 || out.requests[index].side_effect) {
-            continue;
-        }
-        for (const Segment& part : parts[index]) {
-            out.requests[index].split.push_back(
-                static_cast<std::uint32_t>(out.requests.size()));
-            out.requests.push_back(request_of(part, points));
-        }
-    }
+    add_split_forms(planned_out.parts, points, out);
     choose_keepalive(points, planned, planned_out, out);
     out.probe = out.keepalive;
     return {};

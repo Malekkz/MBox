@@ -10,6 +10,7 @@
 // Reading a const Document from several threads at once is safe; no accessor
 // changes anything, and there are no lazy caches.
 
+#include "scada/common/large_allocator.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/diagnostic.h"
@@ -153,16 +154,18 @@ private:
     [[nodiscard]] const Record& record(NodeId node) const noexcept;
 
     std::vector<std::string> files_;
-    std::vector<Record> nodes_;
-    std::string text_;
-    std::vector<Entry> entries_;
+    // The large members take their blocks from LargeAllocator (D-240): a
+    // freed Document returns them whole to the system.
+    LargeVector<Record> nodes_;
+    LargeString text_;
+    LargeVector<Entry> entries_;
     // For each map's entries, the indexes of its entries (from 0 within the
     // map) in byte order of their keys; for a map of 8 entries or fewer,
     // which find scans instead, in entry order (D-128). Only find reads it.
-    std::vector<std::uint32_t> sorted_;
-    std::vector<NodeId> items_;
+    LargeVector<std::uint32_t> sorted_;
+    LargeVector<NodeId> items_;
     // One bit per node: `verbatim`.
-    std::vector<bool> verbatim_;
+    LargeVector<bool> verbatim_;
     NodeId root_ = 0;
 };
 
@@ -274,7 +277,7 @@ private:
     std::vector<Frame> open_;
     // False only for a copy of a validated Document (ValidatedSource).
     bool check_keys_ = true;
-    std::vector<NodeId> pending_;
+    LargeVector<NodeId> pending_;  // a large container (D-240)
     bool has_root_ = false;
     Status failure_;
 };

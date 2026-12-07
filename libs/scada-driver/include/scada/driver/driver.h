@@ -195,6 +195,11 @@ struct DriverSettings {
     // only at a boundary where a STRING write is pending, so that a test
     // reloads with one pending at the swap every time (D-238).
     bool offer_with_strings_pending = false;
+    // For tests only: each attach keeps one small heap block (24 bytes)
+    // alive until the next attach, so that a test runs the generation
+    // change with a small long-lived block where the attach falls in the
+    // heap (#294, D-240; the layout that failed PR 288's change).
+    bool pin_small_block_at_attach = false;
     // The memory bound of a live reload (RELOAD_FALLBACK_BYTES); a test
     // sets a small one to force the detach and reattach on a small tree.
     // At least 1.
