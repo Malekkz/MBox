@@ -5,6 +5,7 @@
 
 #include "scada/driver/compile.h"
 
+#include "binding.h"
 #include "compile_outputs.h"
 #include "compile_reader.h"
 #include "compile_rules.h"
@@ -17,6 +18,7 @@
 #include "scada/conf/node.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
+#include "scada/driver/hal.h"
 #include "scada/driver/point_rules.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
@@ -43,6 +45,9 @@ namespace defaults = conf::defaults;
 using conf::Document;
 using conf::NodeId;
 using conf::NodeKind;
+using detail::Binding;
+using detail::HalBinding;
+using detail::ProtocolBinding;
 using detail::Range;
 using detail::Reader;
 
@@ -471,14 +476,14 @@ std::vector<ToPlan> compile_after_configure(Reader& reader, NodeId root,
 // device's compiled memory. A protocol out of memory (RESOURCE_EXHAUSTED,
 // DI 2.2) ends the compile with that status: the file is not refused, the
 // load is retried (D-250).
-Status plan_devices(const FrameProtocol& protocol, std::vector<ToPlan>& plans,
+Status plan_devices(const Binding& binding, std::vector<ToPlan>& plans,
                     conf::Diagnostics& errors) {
     bool planned_all = true;
     for (ToPlan& each : plans) {
         CompiledDevice& device = *each.device;
         device.plan.by_group.assign(each.groups, {});
         const Status planned =
-            protocol.plan(device, device.read_rules, device.plan);
+            binding.plan(device, device.read_rules, device.plan);
         if (planned.code() == StatusCode::RESOURCE_EXHAUSTED) {
             return planned;
         }
@@ -496,6 +501,25 @@ Status plan_devices(const FrameProtocol& protocol, std::vector<ToPlan>& plans,
         return {StatusCode::INVALID_ARGUMENT, "the file is refused"};
     }
     return {};
+}
+
+// A local output's start level is the backend's to compile (13.5): one
+// that `describe_channels` left without `at_start` would leave the line at
+// no defined level, so the framework refuses it at its place (CF-642).
+void refuse_outputs_without_at_start(
+    Reader& reader, std::span<const detail::OutputPlace> places,
+    const CompiledConfig& built) {
+    for (const detail::OutputPlace& place : places) {
+        const CompiledOutput& output = built.channels.at(place.channel)
+                                           .devices.at(place.device)
+                                           .outputs.at(place.output);
+        if (output.fail_safe.at_start == AtStart::NOT_COMPILED) {
+            reader.refuse(FRAMEWORK_REFUSAL_MISSING, place.node,
+                          "output " + output.name +
+                              " is local and its backend compiled no "
+                              "at_start (hold or safe)");
+        }
+    }
 }
 
 // The row digests of each output placed (D-214): its target point is the
@@ -545,7 +569,7 @@ void digest_outputs(const Reader& reader, detail::Digester& digester,
 Status compile_all(const conf::ExpandedConfig& file,
                    const CompileSource& settings,
                    std::unique_ptr<conf::ExpandedConfig>* owner,
-                   const FrameProtocol& protocol, CompiledConfig& out,
+                   const Binding& binding, CompiledConfig& out,
                    conf::Diagnostics& errors) {
     const conf::ExpandedTree& tree = file.tree;
     Reader reader(tree, errors);
@@ -555,6 +579,8 @@ Status compile_all(const conf::ExpandedConfig& file,
     detail::Digester digester(tree.document);
     compile_common(reader, digester, root, built);
     built.live_digest = digester.enums(root);
+    built.control_attach_grace_ns =
+        file.process_settings.control_attach_grace_ns;
     // Each output on its target before `configure`, which compiles its
     // lists of writes (D-180); a refused output never reaches it.
     const std::vector<detail::OutputPlace> outputs =
@@ -564,7 +590,7 @@ Status compile_all(const conf::ExpandedConfig& file,
         return {StatusCode::INVALID_ARGUMENT, "the file is refused"};
     }
     const std::size_t before = errors.error_count();
-    const Status configured = protocol.configure(
+    const Status configured = binding.configure(
         DriverConfig{.document = &tree.document, .root = root, .tree = &tree},
         built, errors);
     // A protocol refusal stops the compile, also when `configure` says OK.
@@ -580,10 +606,16 @@ Status compile_all(const conf::ExpandedConfig& file,
             channel.enabled = false;
         }
     }
+    if (binding.outputs_need_at_start()) {
+        refuse_outputs_without_at_start(reader, outputs, built);
+        if (!reader.ok()) {
+            return {StatusCode::INVALID_ARGUMENT, "the file is refused"};
+        }
+    }
     std::vector<ToPlan> plans =
         compile_after_configure(reader, root, settings, built);
     detail::compile_outputs(reader, outputs, file.authority, file.fail_safe,
-                            protocol, built);
+                            binding, built);
     digest_outputs(reader, digester, root, outputs, file, built);
     if (!reader.ok()) {
         return {StatusCode::INVALID_ARGUMENT, "the file is refused"};
@@ -593,7 +625,7 @@ Status compile_all(const conf::ExpandedConfig& file,
     if (owner != nullptr) {
         owner->reset();
     }
-    if (const Status planned = plan_devices(protocol, plans, errors);
+    if (const Status planned = plan_devices(binding, plans, errors);
         !planned.ok()) {
         return planned;
     }
@@ -601,26 +633,23 @@ Status compile_all(const conf::ExpandedConfig& file,
     return {};
 }
 
-}  // namespace
-
-Status compile_config(const CompileSource& source,
-                      const FrameProtocol& protocol, CompiledConfig& out,
-                      conf::Diagnostics& errors) noexcept {
+// compile_config with the source's own file.
+Status compile_source(const CompileSource& source, const Binding& binding,
+                      CompiledConfig& out, conf::Diagnostics& errors) noexcept {
     if (source.file == nullptr) {
         return {StatusCode::INVALID_ARGUMENT, "no expanded file"};
     }
     try {
-        return compile_all(*source.file, source, nullptr, protocol, out,
-                           errors);
+        return compile_all(*source.file, source, nullptr, binding, out, errors);
     } catch (const std::bad_alloc&) {
         return {StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
     }
 }
 
-Status compile_config(std::unique_ptr<conf::ExpandedConfig> file,
-                      const CompileSource& settings,
-                      const FrameProtocol& protocol, CompiledConfig& out,
-                      conf::Diagnostics& errors) noexcept {
+// compile_config with an owned file, freed before the devices are planned.
+Status compile_owned(std::unique_ptr<conf::ExpandedConfig> file,
+                     const CompileSource& settings, const Binding& binding,
+                     CompiledConfig& out, conf::Diagnostics& errors) noexcept {
     if (file == nullptr) {
         return {StatusCode::INVALID_ARGUMENT, "no expanded file"};
     }
@@ -630,10 +659,40 @@ Status compile_config(std::unique_ptr<conf::ExpandedConfig> file,
     }
     try {
         const conf::ExpandedConfig& held = *file;
-        return compile_all(held, settings, &file, protocol, out, errors);
+        return compile_all(held, settings, &file, binding, out, errors);
     } catch (const std::bad_alloc&) {
         return {StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
     }
+}
+
+}  // namespace
+
+Status compile_config(const CompileSource& source,
+                      const FrameProtocol& protocol, CompiledConfig& out,
+                      conf::Diagnostics& errors) noexcept {
+    const ProtocolBinding binding(protocol);
+    return compile_source(source, binding, out, errors);
+}
+
+Status compile_config(std::unique_ptr<conf::ExpandedConfig> file,
+                      const CompileSource& settings,
+                      const FrameProtocol& protocol, CompiledConfig& out,
+                      conf::Diagnostics& errors) noexcept {
+    const ProtocolBinding binding(protocol);
+    return compile_owned(std::move(file), settings, binding, out, errors);
+}
+
+Status compile_config(const CompileSource& source, const Hal& hal,
+                      CompiledConfig& out, conf::Diagnostics& errors) noexcept {
+    const HalBinding binding(hal);
+    return compile_source(source, binding, out, errors);
+}
+
+Status compile_config(std::unique_ptr<conf::ExpandedConfig> file,
+                      const CompileSource& settings, const Hal& hal,
+                      CompiledConfig& out, conf::Diagnostics& errors) noexcept {
+    const HalBinding binding(hal);
+    return compile_owned(std::move(file), settings, binding, out, errors);
 }
 
 }  // namespace scada::driver

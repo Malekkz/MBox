@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.13 |
+| Contract version | 0.14 |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests. Ruled by the product owner on 2026-11-23 (section 18; issue #99, P2-02) |
 | Implements | Reference architecture 1.2, sections 6, 8.1 and 14.4; tag database contract 2.0, sections 6, 6.3, 9 and 9.5 |
 | Owners of this contract | `libscada-driver`; every `scada-drv-<protocol>` and `scada-io` |
@@ -2114,10 +2114,12 @@ CS annex B.
   by chip label and line name or offset, never by `gpiochipN`; IIO channels
   by device name and channel name, never by `iio:deviceN`; no paths in
   configuration. The backend resolves names at start.
-- The HAL has four calls (reference 6.5): `describe_channels` (main
-  thread, at configure), `read_inputs` and `write_outputs` (the scan thread
-  or a helper, below), `set_safe_state` (the same, and the stop step of
-  13.4).
+- The HAL has the four exchange calls of reference 6.5:
+  `describe_channels` (main thread, at configure), `read_inputs` and
+  `write_outputs` (the scan thread or a helper, below), and
+  `set_safe_state` (the same, and the stop step of 13.4). Around them are
+  two lifecycle calls outside the cycle, `open_channel` and `close_channel`
+  (13.5; 19, difference 17).
 - Threads: main (owner `io`, CS 12.3), command (consumes `cmd.io.*`), the
   logger (11.3), one scan thread (owner `io.scan`), real-time under
   `SCHED_FIFO` with locked memory when the tier is available (reference
@@ -2216,10 +2218,241 @@ Opening lines, reload and detach run outside the cycle.
   released line. That is a **deployment requirement** of local outputs
   (the install documentation of #107 names it), or the board must hold its
   outputs by hardware (O-20).
+- **Crash safety.** The kernel leaves a released GPIO line's level
+  undefined, and a crash releases every line at once; the stop step can act
+  only after that release. Crash safety of a local output therefore rests
+  on the hardware: a pull resistor to its safe level, or an external
+  watchdog. That is the deployment requirement of "After the step".
 - **A hung system** is the hardware watchdog's, and outputs go to the
   hardware default (reference 14.4).
 
 Phase 2 (#107).
+
+### 13.5 The HAL interface (new in 0.14)
+
+C++ of `libscada-driver` (`scada/driver/hal.h`), as 2.2 is for a frame
+protocol. Every function is `noexcept` and `const`, so the HAL object holds
+no mutable state. No exception crosses the interface in either direction
+(2.2). Every override of a `SCADA_RT` call repeats `SCADA_RT` (2.2).
+`describe_channels` never opens a device.
+
+- **System calls.** `read_inputs`, `write_outputs` and `set_safe_state` are
+  the only calls of the scan cycle that reach the hardware (13.3). Each
+  makes only non-blocking system calls on descriptors `open_channel`
+  opened; none opens or closes a descriptor or allocates.
+- **Time.** "Microseconds" holds for GPIO lines on a memory-mapped
+  controller only. An I2C or SPI device, behind GPIO or IIO, can block in
+  the kernel for milliseconds, so such a backend runs on a helper (13.1)
+  with a deadline per call, and past it the stall rule of 13.1 applies.
+  `set_safe_state` cannot overtake a transfer hung in the kernel: a
+  fail-safe write to a channel whose helper is stuck stays PENDING until
+  the transfer returns or the helper is ended.
+
+```cpp
+namespace scada::driver {
+
+// The outcome of a HAL call for one channel.
+enum class HalStatus : std::uint8_t {
+    OK = 1,  // every line was read or written
+    FAILED,  // the channel is not usable now: EBUSY, EIO and every other
+             // error; retried at the channel's back-off
+    ABSENT   // a chip, line or IIO channel named is not on the unit (CS
+             // B.1): ENOENT or ENODEV; from open_channel only; retried by
+             // the main thread at the channel's maximum back-off, outside
+             // the cycle, so a device plugged back in is found again; logged
+             // once per change between ABSENT and present, not per retry
+};
+
+// One write of an output line: the raw value, after the conversion of 8.4.
+struct HalWrite {
+    // The output's target point by its index within the channel: the
+    // channel's devices in order, then each device's points. Its binding
+    // (ProtocolData) names the line, which no other point has (CF-662).
+    std::uint32_t point = 0;
+    RawValue value{};
+};
+
+// The result of one HalWrite, in the same order (13.5: how each maps to an
+// order's result and to a fail-safe state).
+enum class HalWriteResult : std::uint8_t {
+    OK = 1,       // the line holds the value
+    REFUSED,      // the backend or the line refused it; the line is as before
+    NOT_WRITTEN,  // nothing was written (the channel was not usable)
+    UNKNOWN       // the call failed part way; the line's level is not known
+};
+
+// A channel's open lines: the backend's state, a class derived from this.
+// Created by open_channel on the main thread and owned by the framework,
+// which destroys it after close_channel. The cycle calls no read_inputs,
+// write_outputs or set_safe_state for a channel until its open has
+// succeeded: the main thread hands the state to the scan thread or the
+// channel's helper with one release store that the cycle reads with
+// acquire, and takes no lock the cycle takes (13.5), so no two threads
+// ever touch it.
+class HalChannelState {
+public:
+    HalChannelState() = default;
+    virtual ~HalChannelState() = default;
+    HalChannelState(const HalChannelState&) = delete;
+    HalChannelState& operator=(const HalChannelState&) = delete;
+    HalChannelState(HalChannelState&&) = delete;
+    HalChannelState& operator=(HalChannelState&&) = delete;
+};
+
+class Hal {
+public:
+    Hal() = default;
+    virtual ~Hal() = default;
+    Hal(const Hal&) = delete;
+    Hal& operator=(const Hal&) = delete;
+    Hal(Hal&&) = delete;
+    Hal& operator=(Hal&&) = delete;
+
+    // Main thread, the loader thread, or the check mode (10, 17 B-12).
+    // Allocates; never opens a device (CS B.1). Validates every binding of
+    // CS annex B and compiles it into `out`, built aside, as
+    // FrameProtocol::configure does (2.2): each point's line binding in its
+    // ProtocolData, each output's `at_start` in CompiledOutput::fail_safe,
+    // and each output's lists as one write of its target line (the order's
+    // value, high for `on`, low for `off`; 8.5). Errors go to `errors`
+    // (CW-660, CF-662). An allocation failure is RESOURCE_EXHAUSTED, never
+    // thrown. The framework then refuses an output left without `at_start`
+    // at its place (CF-642).
+    [[nodiscard]] virtual Status describe_channels(
+        const DriverConfig& config, CompiledConfig& out,
+        ConfigErrors& errors) const noexcept = 0;
+
+    // Main thread, outside the cycle. Finds each device by its stable
+    // identity (a GPIO chip's label, an IIO device's name), never by its
+    // number, so a device plugged back in under another number is found
+    // again (13.5). Requests the lines of `channel`,
+    // inputs as inputs and each output by its `at_start` (13.4), and on OK
+    // sets `state`. An output is requested with its `at_start` level in the
+    // line request itself (the level read for `hold`, the safe value for
+    // `safe`), so the line never takes another level on the way.
+    // Allocates. Strong guarantee: on FAILED or ABSENT every
+    // line it requested is released, `state` stays empty, and no
+    // close_channel follows.
+    [[nodiscard]] virtual HalStatus open_channel(
+        const CompiledChannel& channel,
+        std::unique_ptr<HalChannelState>& state) const noexcept = 0;
+
+    // Main thread, outside the cycle, on a state open_channel set: after
+    // `set_safe_state` at an orderly stop, and at a reload or detach that
+    // ends the channel (13.4). Releases the lines; the framework then
+    // destroys `state`.
+    virtual void close_channel(const CompiledChannel& channel,
+                               HalChannelState& state) const noexcept = 0;
+
+    // Scan thread, or the channel's helper (13.1). Reads every input point
+    // of `channel` once, one sample each, into `out`; a sample's `point`
+    // is the point's index within the channel, as HalWrite's. Allocates
+    // nothing.
+    // Bounded: on the scan thread a memory-mapped controller's call,
+    // microseconds (13.3). FAILED: no sample.
+    SCADA_RT [[nodiscard]] virtual HalStatus read_inputs(
+        const CompiledChannel& channel, HalChannelState& state,
+        SampleSink& out) const noexcept = 0;
+
+    // Scan thread or helper. Writes `writes` (at most one per line, as the
+    // framework gives them) in one call where the backend can, and sets
+    // `results[i]` for `writes[i]`; `results.size() == writes.size()`.
+    // Allocates nothing; bounded as read_inputs.
+    SCADA_RT [[nodiscard]] virtual HalStatus write_outputs(
+        const CompiledChannel& channel, HalChannelState& state,
+        std::span<const HalWrite> writes,
+        std::span<HalWriteResult> results) const noexcept = 0;
+
+    // As write_outputs, for the fail-safe writes of 8.13, on the scan
+    // thread or helper and in the stop step (13.4). The values are the
+    // framework's, from the one fail-safe table: a backend may use a faster
+    // or hardware-assisted path, never other values.
+    SCADA_RT [[nodiscard]] virtual HalStatus set_safe_state(
+        const CompiledChannel& channel, HalChannelState& state,
+        std::span<const HalWrite> writes,
+        std::span<HalWriteResult> results) const noexcept = 0;
+};
+
+}  // namespace scada::driver
+```
+
+- **Where the compiled `io` data lives.**
+  - A point's line binding (chip, line, direction, `active_low`, `bias`,
+    `debounce`, IIO channel, `filter`, `clamp`) is the backend's
+    `ProtocolData` on `CompiledPoint`.
+  - A `HalWrite` and a sample of `read_inputs` name a point by its index
+    within the channel: the channel's devices in order, then each device's
+    points. The point's binding names the line, and no two points of a
+    channel share a line (CF-662), so no device index is needed. The
+    framework maps the index to the device and the point.
+  - `at_start` (`hold`, `safe`) is a framework field of
+    `CompiledOutput::fail_safe`, compiled by `describe_channels`. The
+    framework refuses an output that `describe_channels` left without one,
+    at the output's place (CF-642), so no local output has an undefined
+    start level.
+  - Each output's lists are one write of its target line.
+  - `control_attach_grace` (CS, per process) is a `CompiledConfig` field
+    from the framework's common compile.
+- **The cycle (13.1, 13.3).** Per channel, on one thread, each call bounded
+  by 13.3:
+  1. `set_safe_state` with the fail-safe writes due;
+  2. `write_outputs` with the orders taken. A line with a fail-safe write
+     due is left out of that cycle's `write_outputs`. An order accepted in
+     the same cycle ends the fail-safe condition first (8.13.2), so that
+     only the order is written;
+  3. `read_inputs`, each sample through the processing of 5;
+  4. STALE (7.5);
+  5. after every channel, `clock_nanosleep` to the next period.
+
+  No call allocates, and none makes a system call outside 13.3. A helper
+  holds nothing that `set_safe_state` needs. A helper stuck past its bus
+  timeout leaves both its orders and its fail-safe writes PENDING.
+- **Results.**
+  - An order's write (8.8): OK answers OK; REFUSED answers DEVICE_ERROR
+    `DEVICE_FAULT`; NOT_WRITTEN answers REJECTED `COMM_FAIL`; UNKNOWN
+    answers TIMEOUT `NO_RESPONSE`, and the output's state is marked unknown
+    until a read or a later write settles it.
+  - A fail-safe write (8.13.3, 8.13.4): OK moves the output to APPLIED;
+    REFUSED and UNKNOWN count toward `failsafe_max_refusals`; UNKNOWN is
+    never APPLIED, it stays PENDING and is repeated; NOT_WRITTEN stays
+    PENDING and is repeated.
+- **A channel `open_channel` could not open.**
+  - Each output of it is not driven, and its level is not known: it is the
+    kernel's or the hardware's default; CS annex B is to name it per
+    binding (#107).
+  - Its tags are BAD: COMM_FAIL for FAILED; for ABSENT, 5.2's ABSENT,
+    without COMM_FAIL.
+  - Commands to it are refused at check 8.
+  - Its fail-safe writes stay PENDING and are journalled as not applied,
+    and an alarm stands, so an operator can see that `at_start` never
+    happened.
+  - The main thread retries it outside the cycle: FAILED at the channel's
+    back-off; ABSENT at the channel's maximum back-off, so that a device
+    unplugged and plugged back in (an I2C or USB expander) is found again
+    without a restart. ABSENT is logged once per change between absent and
+    present, not at every retry. On success `at_start` applies, then any
+    fail-safe write still due.
+  - The cycle calls no `read_inputs`, `write_outputs` or `set_safe_state`
+    for a channel until its open has succeeded; the main thread hands the
+    state over with one release store that the cycle reads with acquire,
+    and takes no lock the cycle takes.
+  - `open_channel` finds a device by a stable identity (a GPIO chip's
+    label, an IIO device's name), not by its number, so a device plugged
+    back in under another number is found again.
+- **Stop, reload and crash (13.4).**
+  - An orderly stop, and a reload or detach that ends a channel, run
+    `set_safe_state` with the outputs' `on_shutdown` values, then
+    `close_channel`; `hold` writes nothing.
+  - The stop step `scada-io-safe` uses the same backend calls within its
+    5 s bound: `open_channel` with every output as `hold`; `set_safe_state`
+    with the values of the same fail-safe table, from the expanded file of
+    13.4; `close_channel`.
+  - `close_channel` comes only after `set_safe_state`. The kernel leaves a
+    released GPIO line's level undefined, and a crash releases every line
+    at once, before any stop step runs. Crash safety therefore rests on the
+    hardware (13.4). After a crash with no stop step, a line is as the
+    kernel's release and that hardware leave it, and 13.5 promises nothing
+    more.
 
 ## 14. Simulator requirements
 
@@ -2672,6 +2905,10 @@ match, so these are no longer differences from the reference in force.
 15. A commit reaches a driver by its watch on the active version, not by a
     reload signal (reference 5.5; CS 13).
 16. Master-timed pulses and write groups are not in phase 2 (O-15, O-16).
+17. Ruled by the product owner on 2026-12-07 with 0.14 (#287): the HAL has two
+    lifecycle calls, `open_channel` and `close_channel`, outside the cycle,
+    besides reference 6.5's four exchange calls (13.1, 13.5). They are the
+    place of 13.4's `at_start` and release, and of a channel's open state.
 
 ## 20. Change log
 
@@ -2689,6 +2926,7 @@ match, so these are no longer differences from the reference in force.
 | 0.11 | 2026-12-06 | The committee's ruling on the string-sample bound (#293, PR 295; the owner delegated the decision, contract change included; D-238): 5.1 bounds the decoded text of one answer's STRING VALUE samples by the device's decoded-text bound, `max_decoded_text_bytes` of 2.8, which defaults to `max_frame_bytes` and is at most 1 MiB (a larger one is refused when the channel starts, or at a live reload); the sample past the bound and every later STRING VALUE sample of the answer are written BAD (OUT_OF_RANGE) and counted in `sys.dev.<device>.invalid`, the other samples as usual, and the answer is not BROKEN; 11.3 lists the record. Migration: a protocol that produces more decoded text per answer than its frame holds must declare a decoded-text bound. Existing protocols (Modbus, the test protocol) declare nothing and are unaffected. |
 | 0.12 | 2026-12-07 | Issue #299 (D-250), approved by the product owner on 2026-12-07 (#299): an allocation failure in a protocol's `configure` or `plan` is returned as RESOURCE_EXHAUSTED, never thrown, and the framework treats it as out of memory, not as a refusal of the file: retried after the back-off at the start (10), and at a reload the reload is refused while the running configuration stays (12) (2.2). The framework's `plan_blocks` is `noexcept` and returns RESOURCE_EXHAUSTED with an empty plan. **Migration:** a protocol's `configure` and `plan` return RESOURCE_EXHAUSTED on allocation failure and never throw; a `plan` built on `plan_blocks` passes its status through; no signature change. A protocol that already catches at its call site, as 2.2 required, changes nothing; one that let `std::bad_alloc` reach its `noexcept` function terminated the process and now must catch. `plan_blocks` is `noexcept` and returns RESOURCE_EXHAUSTED. The test protocol and `libscada-driver` follow in the same change; the Modbus drivers (#105, #106) are written to it. |
 | 0.13 | 2026-12-07 | Approved by the product owner on 2026-12-07 (#105; the committee's recommendation on the added lines). 11.3: the record `channel not run` (D-244), for a channel a protocol declares not runnable in `configure` (`CompiledChannel::not_run`); its points are written as a disabled channel's, `state` 0, and commands to its outputs are refused CONFIG_MISMATCH. 12: a channel enabled or disabled goes through the detach and reattach, not live, as the framework has done since D-222 (the owner's (b)); the table said live. A device stays live. **Migration:** none; no deployed configuration has a channel a protocol cannot run, and the reload behaviour of 12 is the framework's since D-222. The decode text buffer of 0.13 follows with #302's slice. |
+| 0.14 | 2026-12-07 | Issue #287 (D-251), approved by the product owner on 2026-12-07 (#287; the committee's recommendation on the added lines). 13.5 gives the HAL interface of `libscada-driver` as C++, as 2.2 does for a frame protocol: `describe_channels`, `read_inputs`, `write_outputs` and `set_safe_state`, plus the lifecycle calls `open_channel` and `close_channel` (19, difference 17; 13.1 amended); `HalChannelState` as a base class that `open_channel` creates and the framework owns and hands over; write results OK, REFUSED, NOT_WRITTEN and UNKNOWN, and their mapping to order results and fail-safe states; a point named by its index within the channel; where the compiled `io` data lives, with the framework's refusal of an output left without `at_start` (CF-642); the cycle order (`set_safe_state` before `write_outputs`; a line with a fail-safe write due is left out of `write_outputs`); a channel that cannot be opened; stop, reload and the stop step through the same calls; the HAL calls as the scan cycle's only system calls (non-blocking, on descriptors `open_channel` opened); the time bound per backend, with slow buses on a helper with a deadline; `at_start` in the line request itself; ABSENT (ENOENT, ENODEV; retried at the channel's maximum back-off outside the cycle, logged once per change) and FAILED (every other error; retried at the channel's back-off); the cycle not touching a channel until its open has succeeded, the state handed over by one release store read with acquire; devices found by a stable identity; crash safety resting on the hardware (13.4). **Migration:** none for frame protocols. `scada-io`'s backends (#107) implement 13.5. CS annex B is to name, per binding, the level of a line no process drives. |
 | 0.4 | 2026-11-23 | Third pass of the committee on 0.3. The fail-safe state machine (8.13.1 to 8.13.5): the definition of control lost with its grace (`control_attach_grace`), what ends a condition (a mode change, an accepted request, control back), states and `<output>.failsafe`, a writer restart, which checks of 8.2 a fail-safe write passes, repeats with back-off, refusals and budgets (`failsafe_max_refusals`), the journal; removed outputs and slow writers at a generation change (O-18); tests 37 and 38 row by row. The run of consecutive timeouts as one determinate rule (7.3); a reconnect within `connect_timeout`; `TCP_USER_TIMEOUT` from the loss rule; a broken frame on `tcp` closes; a wrong unit id on `rtu_over_tcp` is dropped. `DecodeResult` with read-side kinds; the transaction id in a per-attempt record; run-time objects in the object table. Check 8 refuses a device before its identity check. Inverse scaling cites CS 7.2. Rulings R-18, O-18 to O-20; consequences of R-11, R-16, R-17. Tests 40 to 43. Migration: none |
 | 0.3 | 2026-11-23 | Delta check of 0.2 by the committee. Consecutive timeouts close a connection only when they span every live unit; a close the driver makes itself keeps tags and states; `rtu_over_tcp` read timeouts do not close; a side-effect read timeout closes (7.3, R-15). Two-stage timeout with a margin of 3.5 characters or 20 ms (7.1). Transaction ids per connection; `EncodeResult`, `FrameState`, `DecodeResult` defined; IEC 104 and DNP3 stated as room (2.2). Outcome-queue admission rule (2.4). Stall rule: waits capped, connect counted (2.6). Run-time state kept across a reload (3.2, 12). Non-finite values BAD with OUT_OF_RANGE; `keep_last` UNCERTAIN and STALE then BAD; health point as CS (5). Command kinds with target types and safe actions; master-timed pulses refused (8.3, O-16). Exact integer conversion (8.4). Local-panel input for `local_blocks_auto` (8.2, R-16). Fail-safe actions repeated until confirmed, `<output>.failsafe`; warning for remote switching outputs left at `hold` (8.13, R-11, O-12). `READ_NOW` as a probe on a demoted device (8.14, R-12). Apply as CS 13; a driver without a channel idles (10). A logger thread writes the journal (11.3). Local I/O: helper channels by bus, AO reserved, `hold` keeps direction, the stop step's scope and what it promises (13). Tests 35 to 39; the #108 composition is CS's. One ruling id across both contracts (18). Migration: none; no code depends on 0.2 |
 | 0.2 | 2026-11-22 | Committee review of 0.1 (C++, SCADA and Linux reviewers). The protocol interface is one request per call, the framework owns the exchange (2.2, D-93). Keys, defaults and codes are CS's; this contract cites them. Real-time tier in phase 2 is `scada-io` only; the `SCADA_RT` check stated as it is; allocation and system-call tests (2.5). Request queues per process and source, as reference 5.1. Watchdog ends the process (2.6). Reload builds aside and swaps (3.2). Raw pattern after byte and word order; non-finite values; exponent and integer arithmetic; counters (5). Side effects on register ranges (6.6). Timeout defined, frame time, serial lines, TCP rules: abortive close on a write timeout, consecutive timeouts, idle close, back-off, literal addresses (7). Command kinds, value conversion, selection on mode change, DIRECT on a selected output, `local_blocks_auto`, demoted devices refused, results retried, rate count at the first byte, refresh setpoint only and visible, one fail-safe table, fail-safe without waiting for audit (8). Process start and stop (10). Logging (11.3). Local I/O (13). Simulators and conformance tests extended; a composition for #108 (14, 15). Replayed events deferred (5.9). Decisions D-82 to D-99. Migration: none; no code depends on 0.1 |
