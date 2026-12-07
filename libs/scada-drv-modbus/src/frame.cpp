@@ -170,9 +170,11 @@ ReadAnswer parse_read_answer(const ExpectedAnswer& expected,
     }
     if (get8(frame, FUNCTION_AT) != expected.function) {
         return ReadAnswer{.kind = ReadAnswer::Kind::EXCEPTION,
-                          .exception = get8(frame, EXCEPTION_CODE_AT)};
+                          .exception = get8(frame, EXCEPTION_CODE_AT),
+                          .data = {}};
     }
     return ReadAnswer{.kind = ReadAnswer::Kind::DATA,
+                      .exception = 0,
                       .data = frame.subspan(DATA_AT)};
 }
 
