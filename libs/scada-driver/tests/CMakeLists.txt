@@ -18,6 +18,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     compile_rules_test.cpp
     compile_test.cpp
     failure_test.cpp
+    hal_test.cpp
     golden_samples_test.cpp
     golden_vectors_test.cpp
     golden_write_test.cpp
@@ -64,6 +65,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     system_tags_test.cpp
     text_pattern_test.cpp
     test_protocol.cpp
+    test_hal.cpp
     test_protocol_configure.cpp
     timing_test.cpp
     tzif_test.cpp

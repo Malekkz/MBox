@@ -3,6 +3,7 @@
 
 #include "compile_outputs.h"
 
+#include "binding.h"
 #include "compile_reader.h"
 #include "scada/common/large_allocator.h"
 #include "scada/common/result.h"
@@ -15,7 +16,6 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/identity.h"
 #include "scada/driver/point_rules.h"
-#include "scada/driver/protocol.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/types.h"
 
@@ -318,7 +318,7 @@ public:
     void compile(std::span<const OutputPlace> places,
                  std::span<const conf::OutputAuthority> authority,
                  std::span<const conf::FailSafeActions> fail_safe,
-                 const FrameProtocol& protocol) {
+                 const Binding& binding) {
         for (const OutputPlace& place : places) {
             CompiledOutput* output = placed(place);
             if (output == nullptr) {
@@ -333,7 +333,7 @@ public:
             const CompiledPoint& point = device.points[output->point];
             if (!target_writable(place.node, *output, point) ||
                 !lists_fit(place.node, *output) ||
-                !shape_writable(place.node, *output, point, protocol)) {
+                !shape_writable(place.node, *output, point, binding)) {
                 continue;
             }
             output->raw_width = point.rules.raw_width;
@@ -436,10 +436,8 @@ private:
     // encoding. The same refusal at the start and in the check mode (the
     // review of 8a-4, Q3).
     bool shape_writable(conf::NodeId node, const CompiledOutput& output,
-                        const CompiledPoint& point,
-                        const FrameProtocol& protocol) {
-        if (!sends_value_list(output) ||
-            protocol.point_caps(point).writable_shape) {
+                        const CompiledPoint& point, const Binding& binding) {
+        if (!sends_value_list(output) || binding.writable_shape(point)) {
             return true;
         }
         reader_->refuse(FRAMEWORK_REFUSAL_VALUE,
@@ -714,6 +712,8 @@ private:
                                 " cannot send its release value (CF-643)");
             return;
         }
+        // `at_start` is the HAL's, compiled before (13.5; D-251).
+        made->at_start = output.fail_safe.at_start;
         output.fail_safe = *made;
     }
 
@@ -835,8 +835,8 @@ std::vector<OutputPlace> place_outputs(Reader& reader, conf::NodeId root,
 void compile_outputs(Reader& reader, std::span<const OutputPlace> places,
                      std::span<const conf::OutputAuthority> authority,
                      std::span<const conf::FailSafeActions> fail_safe,
-                     const FrameProtocol& protocol, CompiledConfig& out) {
-    OutputCompiler(reader, out).compile(places, authority, fail_safe, protocol);
+                     const Binding& binding, CompiledConfig& out) {
+    OutputCompiler(reader, out).compile(places, authority, fail_safe, binding);
 }
 
 }  // namespace scada::driver::detail
