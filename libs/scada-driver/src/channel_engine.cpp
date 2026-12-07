@@ -61,7 +61,7 @@ std::vector<FailureTracker::Device> tracked_devices(
     for (const CompiledDevice& device : channel.devices) {
         const bool polls = std::any_of(
             device.plan.by_group.begin(), device.plan.by_group.end(),
-            [](const std::vector<std::uint32_t>& group) {
+            [](const LargeVector<std::uint32_t>& group) {
                 return !group.empty();
             });
         out.push_back({.unit_id = device.unit,

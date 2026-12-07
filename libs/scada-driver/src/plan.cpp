@@ -630,7 +630,7 @@ bool order_chain(std::vector<std::size_t>& chain,
 // Plans one poll group and appends its requests to `out`.
 Status plan_group(LargeVector<Segment> segments,
                   std::span<const PlanPoint> points, const ReadRules& rules,
-                  ReadPlan& out, std::vector<std::uint32_t>& order,
+                  ReadPlan& out, LargeVector<std::uint32_t>& order,
                   GroupOut& group) {
     fuse_clusters(segments, rules);
     sort_segments(segments);
@@ -705,7 +705,7 @@ void choose_keepalive(std::span<const PlanPoint> points, std::uint32_t planned,
 
 // The identity cycle (D-147): each run of `order` linked by `chained` that
 // holds an identity point, whole. False when one reads a side effect.
-bool add_identity(const std::vector<std::uint32_t>& order,
+bool add_identity(std::span<const std::uint32_t> order,
                   const std::vector<bool>& identity_point, ReadPlan& out) {
     for (std::size_t start = 0; start < order.size();) {
         std::size_t end = start;
@@ -741,8 +741,7 @@ bool add_identity(const std::vector<std::uint32_t>& order,
 // ReadPlan::identity: the groups' runs, then those of the points in no
 // group (`groupless`). False when one reads a side effect.
 bool identity_cycle(std::span<const PlanPoint> points,
-                    const std::vector<std::uint32_t>& groupless,
-                    ReadPlan& out) {
+                    std::span<const std::uint32_t> groupless, ReadPlan& out) {
     std::vector<bool> identity_point;
     for (const PlanPoint& point : points) {
         if (!point.identity) {
@@ -753,9 +752,10 @@ bool identity_cycle(std::span<const PlanPoint> points,
         }
         identity_point[point.point] = true;
     }
-    const std::vector<std::vector<std::uint32_t>> by_group = out.by_group;
-    return std::all_of(by_group.begin(), by_group.end(),
-                       [&](const std::vector<std::uint32_t>& order) {
+    // `add_identity` appends to `out.identity` only, so the groups are read
+    // where they are, not copied (D-240; the systems review of PR 315).
+    return std::all_of(out.by_group.begin(), out.by_group.end(),
+                       [&](const LargeVector<std::uint32_t>& order) {
                            return add_identity(order, identity_point, out);
                        }) &&
            add_identity(groupless, identity_point, out);
@@ -790,7 +790,7 @@ void add_split_forms(const LargeVector<LargeVector<Segment>>& parts,
 
 std::uint32_t requests_per_scan(const ReadPlan& plan) noexcept {
     std::size_t total = 0;
-    for (const std::vector<std::uint32_t>& group : plan.by_group) {
+    for (const LargeVector<std::uint32_t>& group : plan.by_group) {
         total += group.size();
     }
     return static_cast<std::uint32_t>(total);
@@ -810,7 +810,7 @@ bool in_chain(const ReadPlan& plan, std::uint32_t request) noexcept {
     if (planned.poll_group >= plan.by_group.size()) {
         return false;
     }
-    const std::vector<std::uint32_t>& list = plan.by_group[planned.poll_group];
+    const LargeVector<std::uint32_t>& list = plan.by_group[planned.poll_group];
     const auto found = std::find(list.begin(), list.end(), request);
     return found != list.end() && found != list.begin() &&
            *(found - 1) < plan.requests.size() &&
@@ -846,7 +846,7 @@ namespace {
 // group's list: a chain's last, as `in_chain` finds it.
 void mark_chains_last(const ReadPlan& plan, std::vector<bool>& excluded) {
     const std::size_t count = plan.requests.size();
-    for (const std::vector<std::uint32_t>& list : plan.by_group) {
+    for (const LargeVector<std::uint32_t>& list : plan.by_group) {
         for (std::size_t at = 1; at < list.size(); ++at) {
             if (list[at] < count && list[at - 1] < count &&
                 plan.requests[list[at - 1]].chained &&
@@ -922,7 +922,7 @@ Status plan_blocks_throwing(std::span<const PlanPoint> points,
     GroupOut planned_out;
     // The poll groups, then the points in no poll group (D-147), planned as
     // a group of their own whose requests are in no group of `by_group`.
-    std::vector<std::uint32_t> groupless;
+    LargeVector<std::uint32_t> groupless;  // one per request (D-240)
     for (std::uint32_t group = 0; group <= poll_groups; ++group) {
         const std::uint32_t place = group < poll_groups ? group : NO_POLL_GROUP;
         LargeVector<Segment> of_group;
@@ -935,7 +935,7 @@ Status plan_blocks_throwing(std::span<const PlanPoint> points,
                 of_group.push_back(segment);
             }
         }
-        std::vector<std::uint32_t>& order =
+        LargeVector<std::uint32_t>& order =
             group < poll_groups ? out.by_group[group] : groupless;
         if (const Status status = plan_group(std::move(of_group), points, rules,
                                              out, order, planned_out);

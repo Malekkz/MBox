@@ -101,7 +101,8 @@ void check_device(const driver::CompiledDevice& device) {
                     point.rules.raw_width <= driver::RAW_MAX_WIDTH);
         }
     }
-    for (const std::vector<std::uint32_t>& group : device.plan.by_group) {
+    for (const scada::LargeVector<std::uint32_t>& group :
+         device.plan.by_group) {
         for (const std::uint32_t index : group) {
             require(index < device.plan.requests.size());
             const driver::Request& request = device.plan.requests[index];

@@ -55,7 +55,7 @@ bool valid_pacing(const Pacing& pacing) noexcept {
 // True when `request` follows a chained request in some poll group: the
 // last request of a chain.
 bool ends_a_chain(const ReadPlan& plan, std::uint32_t request) noexcept {
-    for (const std::vector<std::uint32_t>& group : plan.by_group) {
+    for (const LargeVector<std::uint32_t>& group : plan.by_group) {
         for (std::size_t index = 1; index < group.size(); ++index) {
             if (group[index] == request &&
                 plan.requests[group[index - 1]].chained) {
@@ -151,7 +151,7 @@ struct Position {
 
 // The next request of a cycle from `group`'s current position, skipping
 // requests refused for good or resting (G8) and expanding split forms.
-bool find_next(const std::vector<std::uint32_t>& list, const ReadPlan& plan,
+bool find_next(std::span<const std::uint32_t> list, const ReadPlan& plan,
                const std::vector<bool>& split, const std::vector<bool>& absent,
                const std::vector<bool>& resting, std::size_t next,
                std::size_t next_split, Position& out) noexcept {
@@ -1518,7 +1518,7 @@ bool Scheduler::refused(std::uint32_t device, std::uint32_t request) noexcept {
     }
     // Send the split form next, in this cycle: rewind to the request.
     GroupState& state = run.groups[refused_request.poll_group];
-    const std::vector<std::uint32_t>& list =
+    const LargeVector<std::uint32_t>& list =
         plan.by_group[refused_request.poll_group];
     const auto found = std::find(list.begin(), list.end(), request);
     if (found != list.end()) {

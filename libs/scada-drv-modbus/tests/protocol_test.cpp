@@ -125,7 +125,7 @@ private:
 // The planned request of the device that reads `point`.
 const Request& request_of(const driver::CompiledDevice& device,
                           std::uint32_t point) {
-    for (const std::vector<std::uint32_t>& group : device.plan.by_group) {
+    for (const LargeVector<std::uint32_t>& group : device.plan.by_group) {
         for (const std::uint32_t index : group) {
             const Request& request = device.plan.requests.at(index);
             if (std::find(request.points.begin(), request.points.end(),
