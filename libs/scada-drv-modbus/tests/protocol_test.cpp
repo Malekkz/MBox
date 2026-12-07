@@ -2,9 +2,9 @@
 // contract 2.2, annex A; D-242): encode, frame_state and decode of the
 // read path over TCP, on devices compiled by the framework's compile step.
 
-#include "scada/common/large_allocator.h"
 #include "scada/driver/protocol.h"
 #include "modbus_fixture.h"
+#include "scada/common/large_allocator.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/exchange.h"
 #include "scada/driver/plan.h"

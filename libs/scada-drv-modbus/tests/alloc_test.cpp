@@ -244,6 +244,12 @@ TEST(ModbusAlloc, ConfigureAndPlanOfTheLargestDeviceTakeNoLargeHeapBlock) {
 // default `gap_policy: illegal`), so each point is a block of its own and
 // the planner's tables of one entry per block are as large as they get.
 constexpr std::uint32_t GROUP_REGISTERS = 19;
+// The first register of each shape in its group.
+constexpr std::uint32_t PARTS_AT = 0;
+constexpr std::uint32_t MOD10K_AT = 3;
+constexpr std::uint32_t EPOCH_AT = 7;
+constexpr std::uint32_t DATETIME_AT = 10;
+constexpr std::uint32_t PLACES_AT = 17;
 constexpr std::uint32_t GROUPS = 65'536 / GROUP_REGISTERS;
 constexpr std::size_t BYTES_PER_GROUP = 640;  // the lines of one group
 
@@ -255,35 +261,36 @@ std::string mixed_device() {
     points.reserve(std::size_t{GROUPS} * BYTES_PER_GROUP);
     for (std::uint32_t group = 0; group < GROUPS; ++group) {
         const std::uint32_t base = group * GROUP_REGISTERS;
-        const std::string id = std::to_string(group);
+        const std::string number = std::to_string(group);
         const auto reg = [base](std::uint32_t offset) {
             return std::to_string(base + offset);
         };
-        points += "          - { name: p" + id;
+        points += "          - { name: p" + number;
         points += ", address: { table: holding, parts: [ { register: ";
-        points += reg(1);
+        points += reg(PARTS_AT + 1);
         points += " }, { register: ";
-        points += reg(0);
-        points += " } ], type: uint32 } }\n          - { name: m" + id;
+        points += reg(PARTS_AT);
+        points += " } ], type: uint32 } }\n          - { name: m" + number;
         points += ", address: { table: holding, register: ";
-        points += reg(3);
-        points += ", type: mod10k, count: 3 } }\n          - { name: e" + id;
+        points += reg(MOD10K_AT);
+        points +=
+            ", type: mod10k, count: 3 } }\n          - { name: e" + number;
         points += ", address: { table: holding, register: ";
-        points += reg(7);
+        points += reg(EPOCH_AT);
         points += ", type: epoch, width: 32, resolution: 1ms } }\n";
-        points += "          - { name: t" + id;
+        points += "          - { name: t" + number;
         points += ", address: { table: holding, register: ";
-        points += reg(10);
+        points += reg(DATETIME_AT);
         points +=
             ", type: datetime, fields: [year, month, day, hour, minute, "
             "second] } }\n          - { name: d" +
-            id;
+            number;
         points +=
             ", kind: double_point, address: { on: { table: holding, "
             "register: ";
-        points += reg(17);
+        points += reg(PLACES_AT);
         points += ", bit: 0 }, off: { table: holding, register: ";
-        points += reg(17);
+        points += reg(PLACES_AT);
         points += ", bit: 1 } } }\n";
     }
     return one_device(points, "        bit_order: lsb0\n");
