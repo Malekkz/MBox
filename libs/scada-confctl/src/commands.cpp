@@ -460,10 +460,9 @@ std::string config_help() {
            "within 30 s (also when its apply could not be observed: the next\n"
            "config command observes it).\n"
            "A commit that keeps the tag set is a reload, which the running\n"
-           "services apply at once. In this build a commit that changes the\n"
-           "tag set ends with 3: it takes effect when scada-tagd next starts,\n"
-           "since scada-tagd does not yet change the generation while it\n"
-           "runs.\n";
+           "services apply at once. A commit that changes the tag set is a\n"
+           "generation change: scada-tagd builds the new generation while it\n"
+           "runs, and the services move to it.\n";
 }
 
 }  // namespace scada::confctl

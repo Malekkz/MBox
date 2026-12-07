@@ -47,8 +47,8 @@ void append_json_string(std::string& out, std::string_view text);
                        int code = EXIT_FAILED);
 
 // What the operator is told of an apply recorded `incomplete` (the review
-// of slice 102d, Q1): the commit stands, the running services do not apply
-// it.
+// of slice 102d, Q1): the commit stands, and not every running service
+// reported it applied within 30 s.
 [[nodiscard]] std::string incomplete_text(confstore::VersionNumber version);
 
 // What the operator is told of an observed apply's result.

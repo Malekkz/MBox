@@ -38,6 +38,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 namespace scada::test::tagd {
@@ -190,6 +191,24 @@ protected:
         return *tagd_;
     }
 
+    // Where `current` points in the tag database.
+    [[nodiscard]] std::string current_target() const {
+        std::error_code error;
+        return fs::read_symlink(base() / "current", error).string();
+    }
+
+    // The process `io` attached to `current`, as a service attaches; null
+    // if it cannot attach.
+    [[nodiscard]] scada_ctx* attach_io() const {
+        scada_ctx* ctx = nullptr;
+        const std::string base_dir = base().string();
+        const scada_attach_opts options{.base_dir = base_dir.c_str(),
+                                        .retain_dir = nullptr,
+                                        .tagd_uid = ::geteuid()};
+        static_cast<void>(scada_tag_attach_opts("io", &options, &ctx));
+        return ctx;
+    }
+
     // scada-tagd's report, read as scada-conf reads it.
     [[nodiscard]] confcommit::ProcessReading report() const {
         confcommit::TagReportSource source(
@@ -251,21 +270,90 @@ TEST_F(TagdStore, AReloadAndASwitchBackAreReportedAtOnce) {
     stop(tagd);
 }
 
-TEST_F(TagdStore, AnotherTagSetIsLoggedAndNotReported) {
+// G2 while a generation runs (13.5, D-228): another tag set builds the next
+// generation, `current` names it, and scada-tagd reports the version there.
+// A process attached to the old generation sees RETIRING and attaches to
+// the new one.
+TEST_F(TagdStore, AnotherTagSetIsBuiltAndReported) {
     add_version(1, tag_set_text(false), FIRST_ID);
     add_version(2, tag_set_text(true), SECOND_ID);
     set_active(1);
     RunningTagd& tagd = start();
     ASSERT_TRUE(receives(tagd.listener, "READY=1")) << tagd.child.err();
     ASSERT_TRUE(logs(tagd, "configuration reported"));
+    scada_ctx* ctx = attach_io();
+    ASSERT_NE(ctx, nullptr);
     const std::size_t from = tagd.child.err().size();
     set_active(2);
-    // The generation change at run time is slice 102g-2 (D-228).
-    ASSERT_TRUE(
-        logs_after(tagd, "takes effect when scada-tagd next starts", from));
+    ASSERT_TRUE(logs_after(tagd, "generation changed", from));
+    ASSERT_TRUE(logs_after(tagd, "configuration reported", from));
+    EXPECT_EQ(current_target(), "gen-2");
     const confcommit::ProcessReading reading = report();
+    EXPECT_EQ(reading.config_id, confcommit::config_id_tag(SECOND_ID));
+    EXPECT_EQ(reading.config_state, 1);
+    EXPECT_EQ(scada_tag_heartbeat(ctx), SCADA_E_RETIRING);
+    scada_tag_detach(ctx);
+    ctx = attach_io();
+    EXPECT_NE(ctx, nullptr);
+    scada_tag_detach(ctx);
+    stop(tagd);
+}
+
+// G2 refused while a generation runs (13.5): the old generation stays
+// current, the new version's config_id is reported with state 2, and no
+// refusal record is written (a generation exists). The switch back is then
+// a version of the running tag set: its config_id with state 1.
+TEST_F(TagdStore, ARefusedTagSetKeepsTheGenerationAndTheSwitchBackIsReported) {
+    add_version(1, tag_set_text(false), FIRST_ID);
+    const std::string other_hash(confstore::DIGEST_TEXT_BYTES, 'e');
+    add_version(2, tag_set_text(true), SECOND_ID, other_hash);
+    set_active(1);
+    RunningTagd& tagd = start();
+    ASSERT_TRUE(receives(tagd.listener, "READY=1")) << tagd.child.err();
+    ASSERT_TRUE(logs(tagd, "configuration reported"));
+    std::size_t from = tagd.child.err().size();
+    set_active(2);
+    ASSERT_TRUE(logs_after(tagd, "is refused; the generation is kept", from));
+    EXPECT_EQ(current_target(), "gen-1");
+    confcommit::ProcessReading reading = report();
+    EXPECT_EQ(reading.config_id, confcommit::config_id_tag(SECOND_ID));
+    EXPECT_EQ(reading.config_state, 2);
+    EXPECT_FALSE(fs::exists(refused()));
+
+    from = tagd.child.err().size();
+    set_active(1);
+    ASSERT_TRUE(logs_after(tagd, "configuration reported", from));
+    reading = report();
     EXPECT_EQ(reading.config_id, confcommit::config_id_tag(FIRST_ID));
     EXPECT_EQ(reading.config_state, 1);
+    stop(tagd);
+}
+
+// A fault of the unit at the change (here the link `current` cannot be
+// made) keeps the running generation, as a refusal does (the lead's ruling
+// on D-228): logged, state 2 for the new version, and scada-tagd runs on.
+TEST_F(TagdStore, AChangeThatFailsMidwayKeepsTheGenerationAndRunsOn) {
+    add_version(1, tag_set_text(false), FIRST_ID);
+    add_version(2, tag_set_text(true), SECOND_ID);
+    set_active(1);
+    RunningTagd& tagd = start();
+    ASSERT_TRUE(receives(tagd.listener, "READY=1")) << tagd.child.err();
+    ASSERT_TRUE(logs(tagd, "configuration reported"));
+    fs::create_directory(base() /
+                         (".tmp.current." + std::to_string(tagd.child.pid())));
+    const std::size_t from = tagd.child.err().size();
+    set_active(2);
+    ASSERT_TRUE(logs_after(
+        tagd, "the generation change failed; the generation is kept", from));
+    EXPECT_EQ(current_target(), "gen-1");
+    EXPECT_FALSE(fs::exists(base() / "gen-2"));
+    const confcommit::ProcessReading reading = report();
+    EXPECT_EQ(reading.config_id, confcommit::config_id_tag(SECOND_ID));
+    EXPECT_EQ(reading.config_state, 2);
+    // Still running and serving gen-1: a process attaches there.
+    scada_ctx* ctx = attach_io();
+    EXPECT_NE(ctx, nullptr);
+    scada_tag_detach(ctx);
     stop(tagd);
 }
 
