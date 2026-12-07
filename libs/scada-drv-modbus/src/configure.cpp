@@ -577,7 +577,7 @@ private:
                       ModbusPoint& binding) {
         for (const std::string_view key :
              {"parts", "on", "off", "fault", "length", "encoding", "count",
-              "width", "resolution", "fields"}) {
+              "width", "resolution", "fields", "device_time"}) {
             if (const std::optional<NodeId> later =
                     binder_->child(address, key)) {
                 binder_->refuse(
