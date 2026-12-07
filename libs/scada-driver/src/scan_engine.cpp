@@ -1,0 +1,171 @@
+#include "scan_engine.h"
+
+#include "scada/common/realtime.h"
+#include "scada/common/result.h"
+#include "scada/common/status.h"
+#include "scada/driver/channel_engine.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/exchange.h"
+#include "scada/driver/hal.h"
+#include "scada/driver/raw_value.h"
+#include "scada/driver/sample_processing.h"
+#include "scada/driver/transport.h"
+#include "scada/tag/types.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <new>
+#include <span>
+#include <vector>
+
+namespace scada::driver::detail {
+
+namespace {
+
+// No companion inputs: a local point has none (CS annex B).
+constexpr std::span<const CompanionInput> NO_COMPANIONS{};
+
+// Whether an output of `device` targets point `point`.
+bool targeted(const CompiledDevice& device, std::uint32_t point) {
+    return std::any_of(device.outputs.begin(), device.outputs.end(),
+                       [point](const CompiledOutput& output) {
+                           return output.point == point;
+                       });
+}
+
+}  // namespace
+
+Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
+    const Hal& hal, std::span<const ScanChannel> channels,
+    const Clock& clock) noexcept {
+    try {
+        std::unique_ptr<ScanEngine> engine(new ScanEngine(hal, clock));
+        const std::int64_t now = clock.monotonic_ns();
+        std::size_t largest = 0;
+        engine->channels_.reserve(channels.size());
+        for (const ScanChannel& served : channels) {
+            if (served.compiled == nullptr || served.state == nullptr ||
+                served.tags == nullptr) {
+                return Status{StatusCode::INVALID_ARGUMENT,
+                              "a scanned channel has no open state or sink"};
+            }
+            Channel& channel = engine->channels_.emplace_back();
+            channel.served = served;
+            const CompiledChannel& compiled = *served.compiled;
+            for (std::uint32_t device = 0; device < compiled.devices.size();
+                 ++device) {
+                const CompiledDevice& each = compiled.devices[device];
+                for (std::uint32_t point = 0; point < each.points.size();
+                     ++point) {
+                    channel.points.push_back(
+                        PointRef{.device = device,
+                                 .point = point,
+                                 .input = !targeted(each, point)});
+                    PointState& state = channel.states.emplace_back();
+                    const tag::TagType type = each.points[point].rules.tag_type;
+                    init_point_state(state, type);
+                    reset_point_state(state, type, now);
+                }
+            }
+            largest = std::max(largest, channel.points.size());
+        }
+        engine->samples_.resize(largest);
+        return engine;
+    } catch (const std::bad_alloc&) {
+        return Status{StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
+    }
+}
+
+SCADA_RT void ScanEngine::scan() noexcept {
+    for (Channel& channel : channels_) {
+        scan_channel(channel);
+    }
+}
+
+ScanCounts ScanEngine::counts(std::size_t index) const noexcept {
+    return index < channels_.size() ? channels_[index].counts : ScanCounts{};
+}
+
+SCADA_RT void ScanEngine::scan_channel(Channel& channel) noexcept {
+    SampleSink sink(
+        std::span<DeliveredSample>(samples_).first(channel.points.size()));
+    const std::int64_t before = clock_->monotonic_ns();
+    const HalStatus status = hal_->read_inputs(*channel.served.compiled,
+                                               *channel.served.state, sink);
+    const SampleTimes times{.receive_time_ns = clock_->realtime_ns(),
+                            .receive_mono_ns = clock_->monotonic_ns()};
+    ++channel.counts.reads;
+    if (times.receive_mono_ns - before > SLOW_HAL_CALL_NS) {
+        ++channel.counts.slow_calls;
+    }
+    TagSink& tags = *channel.served.tags;
+    tags.delivery_begins();
+    if (status == HalStatus::OK) {
+        deliver(channel, sink.samples(), times);
+    } else {
+        ++channel.counts.read_failures;
+        fail_inputs(channel, times);
+    }
+    tags.delivery_ends();
+    check_staleness(channel, times.receive_mono_ns);
+}
+
+SCADA_RT void ScanEngine::deliver(Channel& channel,
+                                  std::span<const DeliveredSample> samples,
+                                  const SampleTimes& times) noexcept {
+    for (const DeliveredSample& sample : samples) {
+        if (sample.point >= channel.points.size() ||
+            !channel.points[sample.point].input) {
+            ++channel.counts.stray_samples;
+            continue;
+        }
+        const PointRef ref = channel.points[sample.point];
+        const CompiledPoint& point =
+            channel.served.compiled->devices[ref.device].points[ref.point];
+        process_sample(point.rules, channel.states[sample.point], sample.sample,
+                       NO_COMPANIONS, times, processed_);
+        write(channel, sample.point);
+    }
+}
+
+SCADA_RT void ScanEngine::fail_inputs(Channel& channel,
+                                      const SampleTimes& times) noexcept {
+    const RawSample failed{.outcome = Outcome::COMM_FAIL};
+    for (std::uint32_t index = 0; index < channel.points.size(); ++index) {
+        const PointRef ref = channel.points[index];
+        if (!ref.input) {
+            continue;
+        }
+        const CompiledPoint& point =
+            channel.served.compiled->devices[ref.device].points[ref.point];
+        process_sample(point.rules, channel.states[index], failed,
+                       NO_COMPANIONS, times, processed_);
+        write(channel, index);
+    }
+}
+
+SCADA_RT void ScanEngine::check_staleness(Channel& channel,
+                                          std::int64_t now_mono_ns) noexcept {
+    for (std::uint32_t index = 0; index < channel.points.size(); ++index) {
+        const PointRef ref = channel.points[index];
+        if (!ref.input) {
+            continue;
+        }
+        const CompiledPoint& point =
+            channel.served.compiled->devices[ref.device].points[ref.point];
+        if (check_stale(point.rules, channel.states[index], now_mono_ns,
+                        processed_)) {
+            write(channel, index);
+        }
+    }
+}
+
+SCADA_RT void ScanEngine::write(Channel& channel,
+                                std::uint32_t index) noexcept {
+    const PointRef ref = channel.points[index];
+    channel.served.tags->write_point(ref.device, ref.point, processed_);
+}
+
+}  // namespace scada::driver::detail

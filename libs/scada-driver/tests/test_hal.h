@@ -18,6 +18,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 
@@ -48,6 +49,9 @@ struct TestLines {
     // describe_channels compiles each output's value list only (no `on`
     // or `off`), so a single writes through its value list.
     bool value_list_only = false;
+    // Called at the start of each read_inputs when set: a test moves its
+    // clock here to make the call slow.
+    std::function<void()> before_read;
     std::uint32_t opens = 0;
     std::uint32_t closes = 0;
 };

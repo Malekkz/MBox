@@ -304,6 +304,9 @@ void TestHal::close_channel(const CompiledChannel& channel,
 SCADA_RT HalStatus TestHal::read_inputs(const CompiledChannel& channel,
                                         HalChannelState& /*state*/,
                                         SampleSink& out) const noexcept {
+    if (lines_->before_read) {
+        lines_->before_read();
+    }
     if (lines_->failing_reads > 0) {
         --lines_->failing_reads;
         return HalStatus::FAILED;
