@@ -342,6 +342,27 @@ TEST_F(ProcRegion, AHeartbeatAheadOfADelayedReadersClockIsFresh) {
               DownReason::NONE);
 }
 
+// The second reading is for a heartbeat ahead only. Applied to one behind
+// `now` (fresh at `now`), it would judge its age at a later time and make
+// a reader delayed after reading the heartbeat see a live process down: the
+// false down #118 removes, in the other direction.
+TEST_F(ProcRegion, AHeartbeatBehindTheClockIsNotJudgedAgainstASecondReading) {
+    ProcProbe probe;
+    Result<OwnProcRegion> region = attach();
+    ASSERT_TRUE(region.ok());
+    region.value().set_state(ProcessState::RUNNING);
+    region.value().heartbeat(START_NS);
+
+    constexpr std::int64_t NOW = START_NS + (TIMEOUT_NS / 2);
+    constexpr std::int64_t MUCH_LATER = NOW + (LATER_NS * TIMEOUT_NS);
+    EXPECT_EQ(observe(probe, NOW, &clock_at<MUCH_LATER>), DownReason::NONE);
+    const OpenedRegion seen = open();
+    ASSERT_TRUE(seen.memory.valid());
+    EXPECT_EQ(proc_liveness(seen.memory.bytes(), TIMEOUT_MS, NOW,
+                            &clock_at<MUCH_LATER>),
+              DownReason::NONE);
+}
+
 // The second reading does not keep a corrupt or foreign heartbeat time
 // alive: one still more than the timeout ahead of it is stale.
 TEST_F(ProcRegion, AHeartbeatStillAheadOfTheSecondReadingIsStale) {
