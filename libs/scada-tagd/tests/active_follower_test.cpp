@@ -272,6 +272,51 @@ TEST_F(Follow, AVersionGoneByTheTimeItIsOpenedGivesNothing) {
     EXPECT_EQ(polled(follow, START_NS), std::nullopt);
 }
 
+// A watch that ends and cannot be set up again (the store moved away when
+// the event is read) is set up again at the next 5 s look, which also
+// finds what changed meanwhile; from then on an event is seen at once
+// (D-227, the committee on PR 310).
+TEST_F(Follow, ALostWatchIsSetUpAgainAtTheNextLook) {
+    add_version(1);
+    add_version(2);
+    set_active(1);
+    ActiveFollower follow = follower();
+    EXPECT_EQ(polled(follow, START_NS), 1U);
+    follow.handled(1);
+    EXPECT_EQ(follow.take_watch_news(), WatchNews::NONE);
+
+    const fs::path moved = root().string() + ".moved";
+    fs::rename(root(), moved);
+    EXPECT_EQ(polled(follow, SOON_NS), std::nullopt);
+    EXPECT_FALSE(follow.watching());
+    EXPECT_EQ(follow.take_watch_news(), WatchNews::LOST);
+    fs::rename(moved, root());
+
+    // No watch: a change waits for the look.
+    set_active(2);
+    EXPECT_EQ(polled(follow, SOON_NS + 1), std::nullopt);
+    EXPECT_EQ(polled(follow, AFTER_LOOK_NS), 2U);
+    EXPECT_TRUE(follow.watching());
+    EXPECT_EQ(follow.take_watch_news(), WatchNews::RESTORED);
+    EXPECT_EQ(follow.take_watch_news(), WatchNews::NONE);
+    follow.handled(2);
+
+    // Watched again: the next change is seen before the next look.
+    set_active(1);
+    EXPECT_EQ(polled(follow, AFTER_LOOK_NS + 1), 1U);
+}
+
+// A follower without a watch (NO_WATCH) never sets one up.
+TEST_F(Follow, NoWatchStaysWithoutAWatch) {
+    add_version(1);
+    set_active(1);
+    ActiveFollower follow = follower(FollowWatch::NO_WATCH);
+    EXPECT_EQ(polled(follow, START_NS), 1U);
+    EXPECT_EQ(polled(follow, AFTER_LOOK_NS), 1U);
+    EXPECT_FALSE(follow.watching());
+    EXPECT_EQ(follow.take_watch_news(), WatchNews::NONE);
+}
+
 TEST_F(Follow, AMissingStoreIsAnError) {
     std::string watch_detail;
     const Result<ActiveFollower> opened =

@@ -47,7 +47,8 @@ public:
     // (which may have swallowed one of those), the watch is set up
     // again on `store_dir`, and that counts as a look too: what changed
     // meanwhile was not seen. If setting it up again fails, `fd()` is -1
-    // from then on and the caller relies on its 5 s look.
+    // from then on: the caller's 5 s look finds the changes and opens a new
+    // watch (ActiveFollower, D-227).
     [[nodiscard]] Taken take() noexcept;
 
 private:

@@ -506,12 +506,29 @@ void note_problem(Logger& logger, std::string& last, std::string detail) {
     last = std::move(detail);
 }
 
+// Logs a watch of the store lost or set up again, once per change.
+void note_watch(ActiveFollower& follower, Logger& logger) {
+    switch (follower.take_watch_news()) {
+        case WatchNews::NONE:
+            return;
+        case WatchNews::LOST:
+            logger.log(LogLevel::WARNING,
+                       "the version store is no longer watched; active is "
+                       "looked at every 5 s");
+            return;
+        case WatchNews::RESTORED:
+            logger.log(LogLevel::NOTICE, "the version store is watched again");
+            return;
+    }
+}
+
 // One look at `active` from the main loop (13.5, D-227).
 void follow_active(GenerationHost& host, Following& following, Logger& logger,
                    std::int64_t now) {
     std::string detail;
     Result<std::optional<confstore::Version>> seen =
         following.follower.poll(now, detail);
+    note_watch(following.follower, logger);
     if (!seen.ok()) {
         note_problem(logger, following.last_problem, std::move(detail));
         return;
@@ -844,15 +861,21 @@ std::string hex_of(const scada::tag::ConfigHash& hash) {
 
 // The tag set of `version`, with G2's checks (13.5): its tag-set.json read
 // through the version's directory, parsed, valid, and with the version's
-// config_hash. Nothing, with `reason`, if any of that fails.
+// config_hash. Nothing, with `reason`, if any of that fails; `unreadable`
+// is then true when the file could not be read at all (an I/O or
+// permission error, or not a regular file), which is no refusal: the tag
+// set was never judged (D-227, the committee on PR 310; as #301). A file
+// over the bound of a tag set is read far enough to be refused.
 std::optional<TagSet> tag_set_of(const confstore::Version& version,
-                                 std::string& reason) {
+                                 std::string& reason, bool& unreadable) {
+    unreadable = false;
     const Result<std::string> text = confstore::read_file_at(
         version.dir.get(), std::string(confstore::TAG_SET_FILE),
         scada::tag::MAX_TAG_SET_JSON_BYTES);
     if (!text.ok()) {
         reason = "tag-set.json cannot be read: " +
                  std::string(text.status().message());
+        unreadable = text.status().code() != StatusCode::OUT_OF_RANGE;
         return std::nullopt;
     }
     std::string detail;
@@ -911,6 +934,7 @@ void record_refusal(int run_dir, const confstore::Version& version,
 enum class Built : std::uint8_t {
     GENERATION,  // `host` holds it
     REFUSED,     // the tag set does not build; the refusal is recorded
+    UNREADABLE,  // tag-set.json cannot be read; nothing recorded
     STOPPED,     // a stop came during the wait for the clock
     FAILED,      // the unit is at fault; logged
 };
@@ -922,13 +946,28 @@ struct BuildResult {
 
 // Builds the generation of `version`'s tag set (13.5). The refusal record
 // is removed before the build, so that it never outlives the refusal it
-// reports; a tag set that does not build is recorded as refused.
+// reports; a tag set that does not build is recorded as refused. A
+// tag-set.json that cannot be read is logged, once while the reason stays
+// `last_unreadable`, and nothing is recorded.
 BuildResult build_from(const confstore::Version& version,
                        const scada::tag::HostOptions& options, int run_dir,
                        Logger& logger, std::ostream& err,
-                       const Options& command) {
+                       const Options& command, std::string& last_unreadable) {
     std::string reason;
-    std::optional<TagSet> tag_set = tag_set_of(version, reason);
+    bool unreadable = false;
+    std::optional<TagSet> tag_set = tag_set_of(version, reason, unreadable);
+    if (!tag_set.has_value() && unreadable) {
+        if (reason != last_unreadable) {
+            logger.log(LogLevel::ERROR,
+                       "the tag set of the active version cannot be read; "
+                       "looking again in 5 s",
+                       {{"VERSION", std::to_string(version.number)},
+                        {"DETAIL", reason}});
+            last_unreadable = reason;
+        }
+        return {.built = Built::UNREADABLE, .host = std::nullopt};
+    }
+    last_unreadable.clear();
     if (!tag_set.has_value()) {
         record_refusal(run_dir, version, reason, logger);
         return {.built = Built::REFUSED, .host = std::nullopt};
@@ -970,8 +1009,8 @@ enum class Waited : std::uint8_t { VERSION, STOP, ERROR };
 constexpr std::int64_t WAIT_ROUND_NS = 250 * NANOSECONDS_PER_MILLISECOND;
 
 // Waits for a version of `active` not handled yet (13.5: the first start,
-// or the next version after a refusal), feeding the watchdog. `what` is
-// logged once when the wait starts, with the store's path.
+// or the next version after a refusal), feeding the watchdog. `what`, if
+// not empty, is logged once when the wait starts, with the store's path.
 Waited wait_for_version(ActiveFollower& follower,
                         std::optional<confstore::Version>& version,
                         Notifier& notifier, Startup& startup,
@@ -986,13 +1025,14 @@ Waited wait_for_version(ActiveFollower& follower,
         std::string detail;
         Result<std::optional<confstore::Version>> seen =
             follower.poll(now, detail);
+        note_watch(follower, logger);
         if (seen.ok() && seen.value().has_value()) {
             version = std::move(seen).value();
             return Waited::VERSION;
         }
         if (!seen.ok()) {
             note_problem(logger, last_problem, std::move(detail));
-        } else if (!waiting_logged) {
+        } else if (!waiting_logged && !what.empty()) {
             logger.log(LogLevel::NOTICE, what, {{"STORE", store}});
             waiting_logged = true;
         }
@@ -1034,9 +1074,11 @@ int start_from_store(const Options& options, std::ostream& err,
                    "every 5 s",
                    {{"DETAIL", watch_detail}});
     }
+    // Not through a link: the record is written only where the unit made
+    // the directory (the committee on PR 310).
     // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): open has no other form
-    const Fd run_dir(
-        ::open(options.run_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    const Fd run_dir(::open(options.run_dir.c_str(),
+                            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     // NOLINTEND(cppcoreguidelines-pro-type-vararg)
     if (!run_dir.valid()) {
         fail(&logger, err, "cannot open the run directory",
@@ -1052,10 +1094,16 @@ int start_from_store(const Options& options, std::ostream& err,
     // start timeout restarts scada-tagd; this record says why at every
     // start.
     std::string_view what = "no active configuration; waiting";
+    std::string_view logged_what;
+    std::string last_unreadable;
     for (;;) {
         std::optional<confstore::Version> version;
+        // A wait record is logged once, not again at each look that finds
+        // the same unreadable version.
+        const std::string_view to_log = what == logged_what ? "" : what;
+        logged_what = what;
         switch (wait_for_version(follower.value(), version, notifier, startup,
-                                 what, options.store_dir)) {
+                                 to_log, options.store_dir)) {
             case Waited::VERSION:
                 break;
             case Waited::STOP:
@@ -1068,12 +1116,17 @@ int start_from_store(const Options& options, std::ostream& err,
         }
         // NOLINTNEXTLINE(bugprone-unchecked-optional-access): set with VERSION
         BuildResult result = build_from(*version, host_settings, run_dir.get(),
-                                        logger, err, options);
+                                        logger, err, options, last_unreadable);
         if (result.built == Built::STOPPED) {
             return EXIT_OK;
         }
         if (result.built == Built::FAILED) {
             return EXIT_ERROR;
+        }
+        if (result.built == Built::UNREADABLE) {
+            // Not handled: the next 5 s look gives the version again. No
+            // record and no readiness on its account (D-227).
+            continue;
         }
         follower.value().handled(version->number);
         if (result.built == Built::REFUSED) {

@@ -42,6 +42,20 @@ run `scada-conf --recover` (it commits the installed first-start tree when
 the store has none, 13.5), or stage and commit a tree with `scadactl config
 stage` and `scadactl config commit`.
 
+A `tag-set.json` that cannot be read (an I/O or permission error) is not a
+refusal: it is logged once, no `refused.json` is written, and the version is
+read again every 5 s (D-227).
+
+### Until 102g-2: a new tag set takes effect at the next start
+
+`scada-tagd` reports a reload or a switch back at once, but a version with
+another tag set (another `config_hash`) is only logged: it keeps the
+generation it runs. A reinstall that changes a process's uid is such a
+version: `scada-conf --observe` commits it, and a service whose uid changed
+cannot attach until `scada-tagd` restarts and builds the active version.
+Restart it with `systemctl restart scada-tagd`. This ends with 102g-2
+(D-228), which builds the new generation at run time (D-227).
+
 `main()` only converts the arguments and calls `scada::tagd::run`. The
 details are in `libs/scada-tagd/README.md`.
 

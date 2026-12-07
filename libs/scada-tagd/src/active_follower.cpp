@@ -67,14 +67,26 @@ Result<ActiveFollower> ActiveFollower::open(const std::string& store_dir,
         return store.status();
     }
     if (watch == FollowWatch::NO_WATCH) {
-        return ActiveFollower(std::move(store).value(), ActiveWatch());
+        return ActiveFollower(std::move(store).value(), ActiveWatch(),
+                              store_dir, watch);
     }
     Result<ActiveWatch> opened = ActiveWatch::open(store_dir);
     if (!opened.ok()) {
         watch_detail = std::string(opened.status().message());
-        return ActiveFollower(std::move(store).value(), ActiveWatch());
+        return ActiveFollower(std::move(store).value(), ActiveWatch(),
+                              store_dir, watch);
     }
-    return ActiveFollower(std::move(store).value(), std::move(opened).value());
+    return ActiveFollower(std::move(store).value(), std::move(opened).value(),
+                          store_dir, watch);
+}
+
+WatchNews ActiveFollower::take_watch_news() noexcept {
+    const bool now = watching();
+    if (now == reported_watching_) {
+        return WatchNews::NONE;
+    }
+    reported_watching_ = now;
+    return now ? WatchNews::RESTORED : WatchNews::LOST;
 }
 
 Result<std::optional<confstore::Version>> ActiveFollower::poll(
@@ -86,6 +98,15 @@ Result<std::optional<confstore::Version>> ActiveFollower::poll(
     }
     if (due) {
         next_look_ns_ = now_ns + ACTIVE_LOOK_PERIOD_NS;
+        if (mode_ == FollowWatch::WATCH && !watching()) {
+            // A watch lost (the store moved, removed or unmounted when it
+            // could not be set up again) or never set up: tried again at
+            // each look, which looks at `active` anyway.
+            Result<ActiveWatch> again = ActiveWatch::open(store_dir_);
+            if (again.ok()) {
+                watch_ = std::move(again).value();
+            }
+        }
     }
     const Result<confstore::VersionNumber> number = store_.active_number();
     if (!number.ok() && number.status().code() == StatusCode::NOT_FOUND) {

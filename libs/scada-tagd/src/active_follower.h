@@ -66,24 +66,39 @@ enum class FollowWatch : std::uint8_t {
     NO_WATCH,
 };
 
+// A change of the watch since the last `take_watch_news`.
+enum class WatchNews : std::uint8_t {
+    NONE,
+    // The watch ended and could not be set up again: only the 5 s look
+    // finds the changes until it is.
+    LOST,
+    // A new watch was set up at a 5 s look.
+    RESTORED,
+};
+
 // Follows `active` in a store.
 class ActiveFollower {
 public:
     // Opens the store at `store_dir` and, with WATCH, watches its
     // directory. NOT_FOUND and the other errors of `confstore::Store::open`
     // if the store cannot be opened. A watch that cannot be set up is not
-    // an error: `watching()` is false and the 5 s look finds the changes;
-    // `watch_detail` then says why.
+    // an error: `watching()` is false, the 5 s look finds the changes and
+    // tries the watch again (D-227); `watch_detail` then says why.
     [[nodiscard]] static Result<ActiveFollower> open(
         const std::string& store_dir, std::string& watch_detail,
         FollowWatch watch = FollowWatch::WATCH);
 
-    // The descriptor the watch reads events from, -1 when nothing is
-    // watched.
+    // Whether the store directory is watched now.
     [[nodiscard]] bool watching() const noexcept { return watch_.fd() >= 0; }
+
+    // Whether the watch was lost or set up again since the last call; for
+    // the log, once per change.
+    [[nodiscard]] WatchNews take_watch_news() noexcept;
 
     // Looks at `active` if an event came, the watch was set up again, or
     // `now_ns` reached the next 5 s look (the first call always looks).
+    // With WATCH, a 5 s look first sets up a watch that was lost or never
+    // set up, as libscada-driver does (D-222, D-227).
     // Gives the version `active` names when it is another one than the one
     // last `handled`; nothing when there was nothing to look at, `active`
     // names the version handled, there is no `active` yet (13.5, the first
@@ -106,11 +121,20 @@ public:
     }
 
 private:
-    ActiveFollower(confstore::Store store, ActiveWatch watch) noexcept
-        : store_(std::move(store)), watch_(std::move(watch)) {}
+    ActiveFollower(confstore::Store store, ActiveWatch watch,
+                   std::string store_dir, FollowWatch mode) noexcept
+        : store_(std::move(store)),
+          watch_(std::move(watch)),
+          store_dir_(std::move(store_dir)),
+          mode_(mode),
+          reported_watching_(watching()) {}
 
     confstore::Store store_;
     ActiveWatch watch_;
+    std::string store_dir_;
+    FollowWatch mode_;
+    // `watching()` when its change was last taken.
+    bool reported_watching_;
     std::optional<confstore::VersionNumber> handled_;
     // Set by the first `poll`.
     std::optional<std::int64_t> next_look_ns_;

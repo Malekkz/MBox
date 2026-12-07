@@ -18,6 +18,7 @@
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/tag_set.h"
 #include "scada/tag/tag_set_json.h"
+#include "scada/tagd/tagd.h"
 #include "scada/test/temp_directory.h"
 
 #include <gtest/gtest.h>
@@ -49,6 +50,19 @@ constexpr mode_t BASE_DIR_MODE = 02750;
 // Short enough that the wait for `active` feeds it within the test.
 constexpr std::chrono::milliseconds FAST_WATCHDOG{200};
 constexpr std::int64_t SOME_TIME_MS = 1000;
+// Watchdog feeds that span more than the 5 s look: the wait for a version
+// feeds once per round of 250 ms (FAST_WATCHDOG's feed period is shorter).
+constexpr int PAST_A_LOOK_FEEDS = 25;
+
+// How often `text` holds `part`.
+std::size_t occurrences(std::string_view text, std::string_view part) {
+    std::size_t count = 0;
+    for (std::size_t at = text.find(part); at != std::string_view::npos;
+         at = text.find(part, at + part.size())) {
+        ++count;
+    }
+    return count;
+}
 // Two `config_id`s that differ in their first 64 bits, as two versions'
 // do.
 constexpr std::string_view FIRST_ID =
@@ -94,6 +108,7 @@ protected:
         }
     }
 
+    [[nodiscard]] const fs::path& root() const { return root_; }
     [[nodiscard]] fs::path store() const { return root_ / "conf"; }
     [[nodiscard]] fs::path run_dir() const { return root_ / "run"; }
     [[nodiscard]] fs::path base() const { return root_ / "base"; }
@@ -312,6 +327,72 @@ TEST_F(TagdStore, ARefusedTagSetIsRecordedAndTheServicesStillWait) {
     EXPECT_FALSE(fs::exists(refused()));
     EXPECT_EQ(report().config_id, confcommit::config_id_tag(SECOND_ID));
     stop(tagd);
+}
+
+// A refused version is built once: neither the same link renamed in again
+// nor the 5 s look builds it again or rewrites the record, until `active`
+// names another version (the committee on PR 310).
+TEST_F(TagdStore, ARefusedVersionIsBuiltOnceUntilActiveMoves) {
+    const std::string other_hash(confstore::DIGEST_TEXT_BYTES, 'e');
+    add_version(1, tag_set_text(false), FIRST_ID, other_hash);
+    add_version(2, tag_set_text(false), SECOND_ID);
+    set_active(1);
+    RunningTagd& tagd = start(FAST_WATCHDOG);
+    ASSERT_TRUE(receives(tagd.listener, "READY=1")) << tagd.child.err();
+    ASSERT_TRUE(logs(tagd, "refusal recorded"));
+    set_active(1);  // an event, for the same version
+    // Past the event and past the next 5 s look.
+    EXPECT_TRUE(feeds_watchdog(tagd, PAST_A_LOOK_FEEDS));
+    EXPECT_EQ(occurrences(tagd.child.err(), "refusal recorded"), 1U)
+        << tagd.child.err();
+    set_active(2);
+    ASSERT_TRUE(logs(tagd, "configuration reported"));
+    stop(tagd);
+}
+
+// A tag-set.json that cannot be read is no refusal (13.5): logged once,
+// no record and no readiness, and read again at the next look (the
+// committee on PR 310; as #301). A directory in its place cannot be read,
+// even by root.
+TEST_F(TagdStore, AnUnreadableTagSetIsNoRefusalAndIsReadAgain) {
+    add_version(1, tag_set_text(false), FIRST_ID);
+    const fs::path tag_set = store() / "versions" / "1" / "tag-set.json";
+    const fs::path kept = root() / "tag-set.json.kept";
+    fs::rename(tag_set, kept);
+    fs::create_directory(tag_set);
+    set_active(1);
+    RunningTagd& tagd = start(FAST_WATCHDOG);
+    ASSERT_TRUE(logs(tagd, "cannot be read; looking again in 5 s"));
+    // Past the next look: no readiness (`receives` fails on READY=1), the
+    // version read again without a second record of the same problem.
+    EXPECT_TRUE(feeds_watchdog(tagd, PAST_A_LOOK_FEEDS));
+    EXPECT_FALSE(fs::exists(refused()));
+    EXPECT_EQ(occurrences(tagd.child.err(), "looking again in 5 s"), 1U)
+        << tagd.child.err();
+    EXPECT_EQ(occurrences(tagd.child.err(), "no active configuration"), 0U)
+        << tagd.child.err();
+    fs::remove(tag_set);
+    fs::rename(kept, tag_set);
+    ASSERT_TRUE(receives(tagd.listener, "READY=1")) << tagd.child.err();
+    ASSERT_TRUE(logs(tagd, "configuration reported"));
+    EXPECT_EQ(report().config_id, confcommit::config_id_tag(FIRST_ID));
+    stop(tagd);
+}
+
+// The run directory is never reached through a link (the committee on
+// PR 310): scada-tagd stops with an error instead of writing elsewhere.
+TEST_F(TagdStore, ARunDirectoryThatIsALinkIsRefused) {
+    add_version(1, tag_set_text(false), FIRST_ID);
+    set_active(1);
+    const fs::path real = root() / "elsewhere";
+    fs::rename(run_dir(), real);
+    fs::create_directory_symlink(real, run_dir());
+    RunningTagd& tagd = start();
+    EXPECT_EQ(tagd.child.wait_for_exit(WAIT_LIMIT), scada::tagd::EXIT_ERROR)
+        << tagd.child.err();
+    EXPECT_NE(tagd.child.err().find("cannot open the run directory"),
+              std::string::npos)
+        << tagd.child.err();
 }
 
 }  // namespace
