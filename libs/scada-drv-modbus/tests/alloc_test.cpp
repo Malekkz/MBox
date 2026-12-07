@@ -1,6 +1,8 @@
 // The Modbus protocol's `configure` and `plan` take no block of
 // LARGE_BLOCK_BYTES or more from operator new (D-240, D-242): its per-point
-// tables are LargeVector, which maps them. A program of its own that
+// tables, and the framework planner's that `plan` calls, are LargeVector,
+// which maps them. One device of the simplest shape and one of every
+// shape. A program of its own that
 // replaces the global allocator to count. A wrapper protocol turns the
 // count on for exactly the Modbus protocol's `configure` and `plan`, so the
 // framework's own steps around them are not counted here (they have their
@@ -232,6 +234,79 @@ TEST(ModbusAlloc, ConfigureAndPlanOfTheLargestDeviceTakeNoLargeHeapBlock) {
         << driver::test::joined(driver::test::lines_of(errors));
     ASSERT_EQ(config.channels.at(0).devices.at(0).points.size(), POINTS);
     EXPECT_FALSE(config.channels.at(0).devices.at(0).plan.requests.empty());
+    EXPECT_EQ(large_count.load(), 0U)
+        << "the largest block was " << largest.load() << " bytes";
+}
+
+// The registers of one group of `mixed_device`: parts (2), mod10k (3),
+// epoch (2), datetime (6) and a double point of two bits (1), each
+// followed by one register no point reads. A gap is not bridged (the
+// default `gap_policy: illegal`), so each point is a block of its own and
+// the planner's tables of one entry per block are as large as they get.
+constexpr std::uint32_t GROUP_REGISTERS = 19;
+constexpr std::uint32_t GROUPS = 65'536 / GROUP_REGISTERS;
+constexpr std::size_t BYTES_PER_GROUP = 640;  // the lines of one group
+
+// A device of every shape of slice b-2, group after group over the whole
+// holding table: points of several places reach the planner's chains
+// (the systems review of PR 315).
+std::string mixed_device() {
+    std::string points;
+    points.reserve(std::size_t{GROUPS} * BYTES_PER_GROUP);
+    for (std::uint32_t group = 0; group < GROUPS; ++group) {
+        const std::uint32_t base = group * GROUP_REGISTERS;
+        const std::string id = std::to_string(group);
+        const auto reg = [base](std::uint32_t offset) {
+            return std::to_string(base + offset);
+        };
+        points += "          - { name: p" + id;
+        points += ", address: { table: holding, parts: [ { register: ";
+        points += reg(1);
+        points += " }, { register: ";
+        points += reg(0);
+        points += " } ], type: uint32 } }\n          - { name: m" + id;
+        points += ", address: { table: holding, register: ";
+        points += reg(3);
+        points += ", type: mod10k, count: 3 } }\n          - { name: e" + id;
+        points += ", address: { table: holding, register: ";
+        points += reg(7);
+        points += ", type: epoch, width: 32, resolution: 1ms } }\n";
+        points += "          - { name: t" + id;
+        points += ", address: { table: holding, register: ";
+        points += reg(10);
+        points +=
+            ", type: datetime, fields: [year, month, day, hour, minute, "
+            "second] } }\n          - { name: d" +
+            id;
+        points +=
+            ", kind: double_point, address: { on: { table: holding, "
+            "register: ";
+        points += reg(17);
+        points += ", bit: 0 }, off: { table: holding, register: ";
+        points += reg(17);
+        points += ", bit: 1 } } }\n";
+    }
+    return one_device(points, "        bit_order: lsb0\n");
+}
+
+TEST(ModbusAlloc, ConfigureAndPlanOfEveryShapeTakeNoLargeHeapBlock) {
+    const std::optional<conf::ExpandedConfig> file =
+        driver::test::expanded_of(mixed_device());
+    if (!file) {
+        FAIL() << "the device's YAML does not load";
+    }
+    const CountedModbus protocol;
+    driver::CompiledConfig config;
+    conf::Diagnostics errors;
+    large_count.store(0);
+    largest.store(0);
+    const Status compiled = driver::compile_config(
+        driver::CompileSource{.file = &*file}, protocol, config, errors);
+    ASSERT_TRUE(compiled.ok())
+        << compiled.message() << "\n"
+        << driver::test::joined(driver::test::lines_of(errors));
+    ASSERT_EQ(config.channels.at(0).devices.at(0).points.size(),
+              std::size_t{GROUPS} * 5);
     EXPECT_EQ(large_count.load(), 0U)
         << "the largest block was " << largest.load() << " bytes";
 }

@@ -192,6 +192,18 @@ TEST(Types, StringsAreRefusedByName) {
         << joined(compiled.errors);
 }
 
+// `parts` gives the order of its registers itself: a `word_order` beside
+// it is refused, never ignored (the C++ review of PR 315).
+TEST(Parts, AWordOrderBesideThemIsRefused) {
+    const Compiled compiled = compile_modbus(one_device(
+        point("p",
+              "table: holding, parts: [ { register: 2 }, { register: 1 } ], "
+              "type: uint32, word_order: little")));
+    EXPECT_FALSE(compiled.status.ok());
+    EXPECT_TRUE(has_error(compiled, "CF-641", "word_order"))
+        << joined(compiled.errors);
+}
+
 // --- double points ---------------------------------------------------------
 
 TEST(DoublePoint, TwoBitsOfARegister) {
@@ -398,6 +410,43 @@ TEST(Writes, AnEncodingThatDoesNotFitItsTableIsCF652) {
         output("o", "setpoint", "sp")));
     EXPECT_TRUE(has_error(compiled, "CF-652", "function 5 does not write"))
         << joined(compiled.errors);
+}
+
+// A value this driver cannot write in one request, or of a raw type it
+// cannot encode, is refused by the protocol with CF-652, not left to the
+// framework (the C++ review of PR 315).
+TEST(Writes, AValueOfSeveralPlacesOrOfATimeTypeIsCF652) {
+    struct Case {
+        std::string address;
+        std::string kind;
+        std::string keys;
+        std::string reason;
+    };
+    const std::vector<Case> cases{
+        {"table: holding, parts: [ { register: 2 }, { register: 1 } ], type: "
+         "uint32",
+         "setpoint", "", "a value of several places"},
+        {"table: holding, register: 10, type: mod10k, count: 2", "setpoint", "",
+         "a value of this raw type"},
+        {"table: holding, register: 10, type: epoch, width: 32, resolution: "
+         "1s",
+         "setpoint", "", "a value of this raw type"},
+        {"table: holding, register: 10, type: datetime, fields: [year, month, "
+         "day]",
+         "setpoint", "", "a value of this raw type"},
+        {"on: { table: holding, register: 60, bit: 4 }, off: { table: "
+         "holding, register: 60, bit: 5 }",
+         "double", "kind: double_point, ", "a double point of several places"},
+    };
+    for (const Case& one : cases) {
+        const Compiled compiled = compile_modbus(with_outputs(
+            point("x", one.address, one.keys + std::string(RW_KEYS)),
+            output("o", one.kind, "x"), "        bit_order: lsb0\n"));
+        EXPECT_FALSE(compiled.status.ok()) << one.address;
+        EXPECT_TRUE(has_error(compiled, "CF-652", one.reason))
+            << one.address << "\n"
+            << joined(compiled.errors);
+    }
 }
 
 TEST(Writes, AWriteFunctionTheDeviceLacksIsCF651) {

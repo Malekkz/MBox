@@ -490,6 +490,67 @@ TEST(Decode, AnEpochInItsResolution) {
     EXPECT_EQ(sample.outcome, driver::Outcome::DEVICE_INVALID);
 }
 
+// The step of `resolution` scales the count: 1 ms and a count of
+// nanoseconds, besides the 1 s above (the C++ review of PR 315).
+TEST(Decode, AnEpochOfMillisecondsAndOfNanosecondSteps) {
+    Compiled compiled = compile_ok(
+        one_device(point("t",
+                         "table: input, register: 40, type: epoch, width: 32, "
+                         "resolution: 1ms")));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    // 1,500 ms.
+    driver::RawSample sample = first_sample(*device, {0x00, 0x00, 0x05, 0xDC});
+    EXPECT_EQ(sample.outcome, driver::Outcome::VALUE);
+    EXPECT_EQ(sample.raw.number_i, 1'500'000'000);
+    compiled = compile_ok(
+        one_device(point("t",
+                         "table: input, register: 40, type: epoch, width: 32, "
+                         "resolution: 100ns")));
+    device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    // 7 steps of 100 ns.
+    sample = first_sample(*device, {0x00, 0x00, 0x00, 0x07});
+    EXPECT_EQ(sample.outcome, driver::Outcome::VALUE);
+    EXPECT_EQ(sample.raw.number_i, 700);
+}
+
+// Each field outside its range is DEVICE_INVALID: a two-digit year above
+// 99, a year outside 1678 to 2261 (the INT64 nanoseconds), an hour above
+// 23 (the C++ review of PR 315).
+TEST(Decode, ADatetimeFieldOutOfItsRangeIsInvalid) {
+    Compiled compiled = compile_ok(one_device(
+        point("t",
+              "table: holding, register: 100, type: datetime, fields: [year2, "
+              "month, day, hour]")));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    EXPECT_EQ(
+        first_sample(*device, {0x00, 99, 0x00, 1, 0x00, 1, 0x00, 23}).outcome,
+        driver::Outcome::VALUE);
+    EXPECT_EQ(
+        first_sample(*device, {0x00, 100, 0x00, 1, 0x00, 1, 0x00, 0}).outcome,
+        driver::Outcome::DEVICE_INVALID);
+    EXPECT_EQ(
+        first_sample(*device, {0x00, 24, 0x00, 1, 0x00, 1, 0x00, 24}).outcome,
+        driver::Outcome::DEVICE_INVALID);
+    compiled = compile_ok(one_device(
+        point("t",
+              "table: holding, register: 100, type: datetime, fields: [year, "
+              "month, day]")));
+    device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    // 1678 and 2261 are the first and last years; 1677 and 2262 are out.
+    EXPECT_EQ(first_sample(*device, {0x06, 0x8E, 0x00, 1, 0x00, 1}).outcome,
+              driver::Outcome::VALUE);
+    EXPECT_EQ(first_sample(*device, {0x06, 0x8D, 0x00, 1, 0x00, 1}).outcome,
+              driver::Outcome::DEVICE_INVALID);
+    EXPECT_EQ(first_sample(*device, {0x08, 0xD5, 0x00, 1, 0x00, 1}).outcome,
+              driver::Outcome::VALUE);
+    EXPECT_EQ(first_sample(*device, {0x08, 0xD6, 0x00, 1, 0x00, 1}).outcome,
+              driver::Outcome::DEVICE_INVALID);
+}
+
 TEST(Decode, ADatetimeAndADayThatDoesNotExist) {
     const Compiled compiled = compile_ok(one_device(
         point("t",

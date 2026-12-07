@@ -472,6 +472,15 @@ private:
             binder_->not_allowed(*parts, "parts");
             return;
         }
+        // `parts` gives the order of the registers itself, most significant
+        // first: a `word_order` beside it is refused, never ignored (D-242).
+        if (parts) {
+            if (const std::optional<NodeId> order =
+                    binder_->child(address, "word_order")) {
+                binder_->not_allowed(*order, "word_order");
+                return;
+            }
+        }
         if (!parts && !reg) {
             binder_->missing(address, "register");
             return;

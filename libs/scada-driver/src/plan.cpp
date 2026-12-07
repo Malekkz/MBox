@@ -560,10 +560,12 @@ LargeVector<Segment> split_parts(const Block& block) {
 
 // Blocks that share a cluster form a chain, sent back to back in address
 // order (5.5); every other block stands alone. Returns the chains in the
-// order of their first block.
-std::vector<std::vector<std::size_t>> chains_of(
+// order of their first block. The tables of one entry per block or chain
+// are mapped (D-240): points of several places, such as `parts`, make one
+// block each, so that 65,536 of them would take and free 1.5 MiB of heap.
+LargeVector<std::vector<std::size_t>> chains_of(
     const LargeVector<Block>& blocks) {
-    std::vector<std::size_t> root(blocks.size());
+    LargeVector<std::size_t> root(blocks.size());
     for (std::size_t index = 0; index < blocks.size(); ++index) {
         root[index] = index;
     }
@@ -584,8 +586,8 @@ std::vector<std::vector<std::size_t>> chains_of(
             }
         }
     }
-    std::vector<std::vector<std::size_t>> chains;
-    std::vector<std::size_t> chain_of(blocks.size(), blocks.size());
+    LargeVector<std::vector<std::size_t>> chains;
+    LargeVector<std::size_t> chain_of(blocks.size(), blocks.size());
     for (std::size_t index = 0; index < blocks.size(); ++index) {
         const std::size_t top = find(index);
         if (chain_of[top] == blocks.size()) {
@@ -601,7 +603,7 @@ std::vector<std::vector<std::size_t>> chains_of(
 // split parts of each planned request.
 // The output of planning one poll group, beyond the requests themselves.
 struct GroupOut {
-    std::vector<LargeVector<Segment>> parts;  // split parts per request
+    LargeVector<LargeVector<Segment>> parts;  // split parts per request (D-240)
     std::vector<bool> in_chain;               // per request
     // Segments of chained requests whose clusters are whole and that read
     // no side effect: keep-alive candidates when no planned request is one
@@ -762,7 +764,7 @@ bool identity_cycle(std::span<const PlanPoint> points,
 // Split forms: one request per part, for a request of several parts that
 // touches no side-effect range (CS A.4: such a range is never split). They
 // follow the planned requests, whose count `out.requests` holds on entry.
-void add_split_forms(const std::vector<LargeVector<Segment>>& parts,
+void add_split_forms(const LargeVector<LargeVector<Segment>>& parts,
                      std::span<const PlanPoint> points, ReadPlan& out) {
     const auto planned = static_cast<std::uint32_t>(out.requests.size());
     std::size_t split_forms = 0;

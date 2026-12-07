@@ -460,8 +460,9 @@ SCADA_RT DecodeResult deliver(const driver::CompiledDevice& device,
                               const Request& request,
                               std::span<const std::byte> data,
                               driver::SampleSink& out) noexcept {
-    const std::size_t units =
-        request.space <= 1 ? BYTE_BITS * data.size() : data.size() / 2;
+    const std::size_t units = bit_table(static_cast<Table>(request.space))
+                                  ? BYTE_BITS * data.size()
+                                  : data.size() / 2;
     if (units < request.count) {
         return DecodeResult{.kind = DecodeResult::Kind::BROKEN};
     }
