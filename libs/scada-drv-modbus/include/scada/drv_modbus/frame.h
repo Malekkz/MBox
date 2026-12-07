@@ -92,8 +92,10 @@ SCADA_RT [[nodiscard]] std::size_t encode_read(
 
 // What a frame answering `request` must hold, beyond the header's own
 // rules: the transaction id, the unit id and function echoed, and the
-// normal answer's length and byte count.
+// normal answer's length and byte count. `valid` is false for a request
+// that cannot be sent: no frame answers it.
 struct ExpectedAnswer {
+    bool valid = false;
     std::uint16_t transaction_id = 0;
     std::uint8_t unit_id = 0;
     std::uint8_t function = 0;
@@ -101,7 +103,9 @@ struct ExpectedAnswer {
     std::size_t data_bytes = 0;    // its byte count field
 };
 
-// The answer a valid read expects.
+// The answer `request` expects; not `valid` when the request is not
+// (`valid_read`), so that nothing is taken for the answer to a request
+// that was never sent.
 SCADA_RT [[nodiscard]] ExpectedAnswer expected_answer(
     const ReadRequest& request) noexcept;
 
@@ -109,7 +113,8 @@ SCADA_RT [[nodiscard]] ExpectedAnswer expected_answer(
 //
 // - NEED_MORE until the header's length is known, then until the whole frame
 //   is there (`need` is the bytes still missing);
-// - BROKEN for a protocol id other than 0, a length outside 2 to 254, or, in
+// - BROKEN at once when `expected` is not `valid`; for a protocol id other
+//   than 0, a length outside 2 to 254, or, in
 //   a frame with the expected transaction id, another unit id, another
 //   function than the request's or its exception form, a length or byte
 //   count other than the request implies, or an exception answer of another

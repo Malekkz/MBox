@@ -319,6 +319,27 @@ TEST(Frame, AParseOfAFrameWithBytesAfterItIsBroken) {
               ReadAnswer::Kind::BROKEN);
 }
 
+TEST(Frame, NoFrameAnswersARequestThatCannotBeSent) {
+    ReadRequest request = HOLDING;
+    request.quantity = 0;
+    const ExpectedAnswer expected = expected_answer(request);
+    EXPECT_FALSE(expected.valid);
+    // A well-formed answer with byte count 0, as quantity 0 would imply.
+    const std::vector<std::byte> frame =
+        bytes({0x12, 0x34, 0x00, 0x00, 0x00, 0x03, 17, 0x03, 0x00});
+    EXPECT_EQ(tcp_frame_state(expected, frame).kind, Kind::BROKEN);
+    EXPECT_EQ(tcp_frame_state(expected, {}).kind, Kind::BROKEN);
+    EXPECT_EQ(parse_read_answer(expected, frame).kind,
+              ReadAnswer::Kind::BROKEN);
+    const std::vector<std::byte> refused =
+        bytes({0x12, 0x34, 0x00, 0x00, 0x00, 0x03, 17, 0x83, 0x02});
+    EXPECT_EQ(tcp_frame_state(expected, refused).kind, Kind::BROKEN);
+    // An answer built by hand without `valid` answers nothing either.
+    EXPECT_EQ(tcp_frame_state(ExpectedAnswer{}, holding_answer()).kind,
+              Kind::BROKEN);
+    EXPECT_TRUE(expected_answer(HOLDING).valid);
+}
+
 TEST(Frame, TheLowBitsOfTheTransactionIdAreCompared) {
     ReadRequest request = HOLDING;
     request.transaction_id = 0xFFFF;
