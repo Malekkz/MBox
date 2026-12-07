@@ -5,14 +5,17 @@
 // while unconnected included, with the polls between them. Every allocation of
 // this program is counted while the engine steps, `operator new` and the C
 // library's `malloc`, `calloc` and `realloc` (wrapped by the linker,
-// `--wrap`, D-236); the transport, clock, tags and host here allocate nothing
-// themselves. The engine steps on a thread of its own, as a protocol
-// worker's does (DI conformance test 3). Not registered in the sanitizer
-// builds, whose runtime allocates on its own.
+// `--wrap`, D-236), and every `mmap` of the program's own code, which is
+// where LargeAllocator takes a block of 128 KiB or more (D-240): a step
+// buffer grown past the threshold inside `step()` is counted; the transport,
+// clock, tags and host here allocate nothing themselves. The engine steps on a
+// thread of its own, as a protocol worker's does (DI conformance test 3). Not
+// registered in the sanitizer builds, whose runtime allocates on its own.
 
 #include "scada/driver/channel_engine.h"
 
 #include "channel_builder.h"
+#include "scada/common/large_allocator.h"
 #include "scada/common/realtime.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
@@ -23,6 +26,7 @@
 #include "test_protocol.h"
 
 #include <gtest/gtest.h>
+#include <sys/types.h>
 
 #include <algorithm>
 #include <array>
@@ -47,6 +51,10 @@ void* __real_realloc(void* memory, std::size_t size);
 void* __wrap_malloc(std::size_t size);
 void* __wrap_calloc(std::size_t count, std::size_t size);
 void* __wrap_realloc(void* memory, std::size_t size);
+void* __real_mmap(void* address, std::size_t length, int protection, int flags,
+                  int descriptor, off_t offset);
+void* __wrap_mmap(void* address, std::size_t length, int protection, int flags,
+                  int descriptor, off_t offset);
 }
 // NOLINTEND(readability-identifier-naming,bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
 
@@ -89,6 +97,14 @@ void* __wrap_calloc(std::size_t count, std::size_t size) {
 void* __wrap_realloc(void* memory, std::size_t size) {
     count_if_armed();
     return __real_realloc(memory, size);
+}
+// A mapping counts as an allocation: LargeAllocator's blocks of 128 KiB or
+// more (D-240). Only the calls of this program's code are wrapped; the C
+// library's own mappings (thread stacks, its allocator) are not.
+void* __wrap_mmap(void* address, std::size_t length, int protection, int flags,
+                  int descriptor, off_t offset) {
+    count_if_armed();
+    return __real_mmap(address, length, protection, flags, descriptor, offset);
 }
 // NOLINTEND(readability-identifier-naming,bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
 
@@ -541,6 +557,18 @@ TEST(EngineAllocation, TheCountSeesTheCLibrarysAllocator) {
     });
     escaped = nullptr;
     EXPECT_EQ(counted, 4U);
+}
+
+TEST(EngineAllocation, TheCountSeesALargeBlockMapping) {
+    // A block of LARGE_BLOCK_BYTES from LargeAllocator is one mapping and
+    // nothing else (D-240): what a step buffer grown past the threshold
+    // inside step() would cost.
+    const std::uint64_t counted = allocations_on_a_worker([] {
+        LargeVector<std::byte> block(LARGE_BLOCK_BYTES);
+        escaped = block.data();
+    });
+    escaped = nullptr;
+    EXPECT_EQ(counted, 1U);
 }
 
 TEST(EngineAllocation, TheReadNowPathAllocatesNothing) {

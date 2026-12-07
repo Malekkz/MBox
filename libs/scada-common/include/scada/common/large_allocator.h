@@ -31,6 +31,12 @@ inline constexpr std::size_t LARGE_PAGE_BYTES = std::size_t{16} << 10U;
 inline constexpr std::size_t LARGE_BLOCK_BYTES = std::size_t{128} << 10U;
 static_assert(LARGE_BLOCK_BYTES % LARGE_PAGE_BYTES == 0);
 
+// The alignment every mapping is sure to have: the smallest base page of the
+// targets (4 KiB). A kernel with larger pages aligns more, but a type that
+// needed 16 KiB could not be served on a 4 KiB-page kernel, so the bound is
+// the smallest page, not LARGE_PAGE_BYTES.
+inline constexpr std::size_t LARGE_MIN_PAGE_BYTES = std::size_t{4} << 10U;
+
 namespace large_detail {
 
 // A mapping of at least `bytes` bytes, readable and writable, zero-filled.
@@ -58,8 +64,8 @@ public:
     using is_always_equal =  // NOLINT(readability-identifier-naming)
         std::true_type;
 
-    static_assert(alignof(T) <= LARGE_PAGE_BYTES,
-                  "a mapping is aligned to a page, not more");
+    static_assert(alignof(T) <= LARGE_MIN_PAGE_BYTES,
+                  "a mapping is aligned to the smallest page, not more");
 
     constexpr LargeAllocator() noexcept = default;
     template <class U>

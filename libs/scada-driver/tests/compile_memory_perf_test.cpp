@@ -2010,7 +2010,8 @@ TEST(GenerationChangeMemory,
     EXPECT_LE(figures.hwm_kib, START_PEAK_LIMIT_KIB);
     EXPECT_GT(figures.fixed_hwm_kib, 0);
     EXPECT_LE(figures.fixed_hwm_kib, figures.hwm_kib + FIXED_HWM_MARGIN_KIB);
-    EXPECT_EQ(figures.large_allocations, 0);
+    // The guard's count is the two other tests' to check; this one is the
+    // placement.
 }
 
 // The same change on the worst tree with STRING points (#293, D-237): the

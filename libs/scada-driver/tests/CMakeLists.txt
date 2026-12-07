@@ -222,9 +222,10 @@ if(NOT SCADA_SANITIZER)
       test_protocol.cpp
       test_protocol_configure.cpp
     DEPENDS scada::driver)
-  # The C library's allocator counted too (DI conformance test 3, D-236).
+  # The C library's allocator counted too (DI conformance test 3, D-236),
+  # and every mapping, where LargeAllocator's large blocks come from (D-240).
   target_link_options(scada-driver-alloc-test PRIVATE
-    "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc")
+    "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=mmap")
   # A worker's start without memory for its pending STRING writes fails
   # cleanly (D-238): a program whose allocator refuses on demand.
   scada_add_test(scada-driver-room-alloc-test KIND unit
