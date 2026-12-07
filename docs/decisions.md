@@ -6329,7 +6329,7 @@ Consequences: unit tests `SimFrame.*`, `SimCommand.*`, `SimDevice.*`, `SimOption
 
 Date: 2026-12-07
 Phase / issue: 2, #105 (the lead's rulings Q1/Q2, (A) and R1 on #105)
-Status: approved by the lead; the record is in DI 11.3 from DI 0.13, approved by the product owner on 2026-12-07 (#105; the committee's recommendation on the added lines).
+Status: approved by the lead; the record is in DI 11.3, and the reload row for a channel enabled or disabled in DI 12, from DI 0.13 (this change), approved by the product owner on 2026-12-07 (#105; the committee's recommendation on the added lines).
 
 Context: CS 4.6 lets a Modbus channel be `rtu` or `rtu_over_tcp`, which this build cannot run until #106. The lead ruled that such a channel does not start while the others run: its points are written as for a disabled channel, and a clear record is logged at each start. DI has no state for "configured but not runnable in this build". In store mode, the way the unit runs, the Driver loads and compiles each generation itself, so the executable never sees a compiled channel before the start.
 
