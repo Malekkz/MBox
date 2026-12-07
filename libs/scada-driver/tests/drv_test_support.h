@@ -86,6 +86,11 @@ struct DrvTestOptions {
     // `--unwritable-shapes`: the protocol reports no point's raw shape
     // writable (TestProtocol(bool)).
     bool unwritable_shapes = false;
+    // `--fail-configure-allocation UNIT`, `--fail-plan-allocation UNIT`:
+    // the protocol's configure or plan of the device of that unit makes an
+    // allocation no system grants (AllocationFaults; #299, D-250).
+    std::optional<std::uint8_t> fail_configure_unit;
+    std::optional<std::uint8_t> fail_plan_unit;
     bool help = false;        // `--help`: print the usage, exit 0
     bool refuse_log = false;  // `--refuse-log MS`: see refusing_sink
     std::int64_t refuse_log_ms = 0;

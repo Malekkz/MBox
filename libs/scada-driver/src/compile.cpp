@@ -468,15 +468,20 @@ std::vector<ToPlan> compile_after_configure(Reader& reader, NodeId root,
 // Plans each device (6.3), with one empty list per poll group of its
 // channel; a refusal stands at the device. The plan keeps only what it
 // uses: its requests, one per part of each split form, are most of a
-// device's compiled memory.
-bool plan_devices(const FrameProtocol& protocol, std::vector<ToPlan>& plans,
-                  conf::Diagnostics& errors) {
+// device's compiled memory. A protocol out of memory (RESOURCE_EXHAUSTED,
+// DI 2.2) ends the compile with that status: the file is not refused, the
+// load is retried (D-250).
+Status plan_devices(const FrameProtocol& protocol, std::vector<ToPlan>& plans,
+                    conf::Diagnostics& errors) {
     bool planned_all = true;
     for (ToPlan& each : plans) {
         CompiledDevice& device = *each.device;
         device.plan.by_group.assign(each.groups, {});
         const Status planned =
             protocol.plan(device, device.read_rules, device.plan);
+        if (planned.code() == StatusCode::RESOURCE_EXHAUSTED) {
+            return planned;
+        }
         if (!planned.ok()) {
             each.place.message =
                 "device " + device.name +
@@ -487,7 +492,10 @@ bool plan_devices(const FrameProtocol& protocol, std::vector<ToPlan>& plans,
         }
         device.plan.requests.shrink_to_fit();
     }
-    return planned_all;
+    if (!planned_all) {
+        return {StatusCode::INVALID_ARGUMENT, "the file is refused"};
+    }
+    return {};
 }
 
 // The row digests of each output placed (D-214): its target point is the
@@ -578,8 +586,9 @@ Status compile_all(const conf::ExpandedConfig& file,
     if (owner != nullptr) {
         owner->reset();
     }
-    if (!plan_devices(protocol, plans, errors)) {
-        return {StatusCode::INVALID_ARGUMENT, "the file is refused"};
+    if (const Status planned = plan_devices(protocol, plans, errors);
+        !planned.ok()) {
+        return planned;
     }
     out = std::move(built);
     return {};
