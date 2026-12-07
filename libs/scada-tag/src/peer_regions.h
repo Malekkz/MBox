@@ -13,6 +13,7 @@
 #include "scada/common/realtime.h"
 
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -55,6 +56,41 @@ struct MapRefusals {
     std::uint16_t last_index = 0;   // owner, queue or process index
     std::uint32_t refused_now = 0;  // regions whose latest look was refused
 };
+
+// The region a refusal names in scada_map_status (contract 13, 2.2).
+struct RefusedRegion {
+    std::uint8_t kind = 0;    // SCADA_REGION_*
+    std::uint16_t index = 0;  // owner index, queue id or process index
+};
+
+// The SCADA_REGION_* value and index of the region `identity` describes:
+// the owner index for TAGS, STRINGS and CHANGES, the queue id for EVENTS,
+// CMD and RESULT, the process index (kept in `owner_index`) for PROC.
+// SCADA_REGION_NONE with index 0 for the header, which is no region of
+// another process, and for a value that is no kind.
+[[nodiscard]] RefusedRegion refused_region(
+    const RegionIdentity& identity) noexcept;
+
+// How often a pre-fault interrupted by a signal is tried again.
+inline constexpr int PREFAULT_ATTEMPTS = 16;
+
+// Calls `prefault_once` (returning 0, or the errno of a failed pre-fault)
+// again after EINTR, at most PREFAULT_ATTEMPTS times, and returns its last
+// result. EINTR is not a refusal (contract 3.3).
+template <typename PrefaultOnce>
+[[nodiscard]] int prefault_retrying(PrefaultOnce prefault_once) noexcept {
+    int error = prefault_once();
+    for (int attempt = 1; attempt < PREFAULT_ATTEMPTS && error == EINTR;
+         ++attempt) {
+        error = prefault_once();
+    }
+    return error;
+}
+
+// The errno a failed pre-fault counts as a refusal with: ENOMEM and EFAULT
+// are refusals; 0 (not a refusal) for anything else, EINVAL and EINTR
+// included (contract 3.3).
+[[nodiscard]] int prefault_refusal(int error) noexcept;
 
 // One slot for every region the header of a generation lists. Safe to use
 // from several threads: `bytes` from any thread at any time, `want` and

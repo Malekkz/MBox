@@ -6353,6 +6353,8 @@ Consequences:
   - The owner reads as up while its tags read BAD with OWNER_DOWN, and the call shows the count, the errno and the owner's region.
   - With the limit raised again, a resolve maps the region: `refused_now` falls to 0 and the count stays.
   - A new context reports nothing; NULL arguments are invalid.
+  - The committee's review of PR 313: `RefusedRegion.EveryKindHasItsValueAndIndex` pins the value and index of every region kind (the queue kinds named one by one; the header gives SCADA_REGION_NONE, as would a value that is no kind), and `PrefaultRefusal.*` covers, through a fake pre-fault, the EINTR retry (at most `PREFAULT_ATTEMPTS`, not counted) and that only ENOMEM and EFAULT count.
+  - Left for its own small PR after #117: the unbounded EINTR retry of `posix_fallocate` in `region_file.cpp` (noted on #117).
 - No layout change; the layout version stays 2.
 
 ## D-250: A protocol's configure and plan out of memory end the compile with RESOURCE_EXHAUSTED (#299)

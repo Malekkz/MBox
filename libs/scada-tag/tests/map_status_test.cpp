@@ -8,6 +8,9 @@
 #include "scada/tag/scada_tag.h"
 
 #include "attach_fixture.h"
+#include "layout.h"
+#include "peer_regions.h"
+#include "region_file.h"
 
 #include <fcntl.h>
 #include <gtest/gtest.h>
@@ -256,7 +259,8 @@ protected:
     }
 
     // The latest refusal. A resolve asks for the owner's tags, then its
-    // strings: both are refused, the latest is one of them.
+    // strings: both are refused, the latest is one of them. Which value
+    // each kind gets is pinned by RefusedRegion.EveryKindHasItsValueAndIndex.
     static void expect_latest(const scada_map_status& got, int error) {
         EXPECT_EQ(got.last_errno, error);
         EXPECT_TRUE(got.last_kind == SCADA_REGION_TAGS ||
@@ -319,6 +323,87 @@ TEST_F(MapStatus, NullArgumentsAreInvalid) {
     EXPECT_EQ(scada_tag_map_status(nullptr, &status), SCADA_E_INVALID);
     EXPECT_EQ(scada_tag_map_status(owner_ctx(), nullptr), SCADA_E_INVALID);
     EXPECT_EQ(sizeof(scada_map_status), 32U);
+}
+
+// The region a refusal names, for every kind (review of PR 313): each
+// kind of another process's region by its own value and index; the
+// header, which is no region of another process, as none.
+TEST(RefusedRegion, EveryKindHasItsValueAndIndex) {
+    using scada::tag::RegionKind;
+    constexpr std::uint16_t OWNER = 7;
+    constexpr std::uint16_t QUEUE = 4095;
+    struct Expected {
+        RegionKind kind;
+        std::uint8_t value;
+        std::uint16_t index;
+    };
+    constexpr std::array<Expected, 8> TABLE{{
+        {RegionKind::PROC, SCADA_REGION_PROC, OWNER},
+        {RegionKind::TAGS, SCADA_REGION_TAGS, OWNER},
+        {RegionKind::STRINGS, SCADA_REGION_STRINGS, OWNER},
+        {RegionKind::CHANGES, SCADA_REGION_CHANGES, OWNER},
+        {RegionKind::EVENTS, SCADA_REGION_QUEUE, QUEUE},
+        {RegionKind::CMD, SCADA_REGION_QUEUE, QUEUE},
+        {RegionKind::RESULT, SCADA_REGION_QUEUE, QUEUE},
+        {RegionKind::HEADER, SCADA_REGION_NONE, 0},
+    }};
+    for (const Expected& expected : TABLE) {
+        scada::tag::RegionIdentity identity;
+        identity.kind = expected.kind;
+        identity.owner_index = OWNER;
+        identity.queue_id = QUEUE;
+        const scada::tag::RefusedRegion got =
+            scada::tag::refused_region(identity);
+        EXPECT_EQ(got.kind, expected.value) << static_cast<int>(expected.kind);
+        EXPECT_EQ(got.index, expected.index) << static_cast<int>(expected.kind);
+    }
+}
+
+// A pre-fault that fails with `error` for its first `failures` calls, then
+// succeeds; counts its calls in `calls`.
+class FlakyPrefault {
+public:
+    FlakyPrefault(int failures, int error, int& calls) noexcept
+        : failures_(failures), error_(error), calls_(&calls) {}
+    int operator()() const noexcept {
+        ++*calls_;
+        return *calls_ <= failures_ ? error_ : 0;
+    }
+
+private:
+    int failures_;
+    int error_;
+    int* calls_;
+};
+
+// Contract 3.3: a pre-fault interrupted by a signal is tried again and not
+// counted; ENOMEM and EFAULT are refusals, EINVAL and the rest are not.
+TEST(PrefaultRefusal, AnInterruptedPrefaultIsTriedAgain) {
+    using scada::tag::PREFAULT_ATTEMPTS;
+    using scada::tag::prefault_retrying;
+    int calls = 0;
+    EXPECT_EQ(
+        prefault_retrying(FlakyPrefault(PREFAULT_ATTEMPTS - 1, EINTR, calls)),
+        0);
+    EXPECT_EQ(calls, PREFAULT_ATTEMPTS);
+    calls = 0;
+    const int error =
+        prefault_retrying(FlakyPrefault(PREFAULT_ATTEMPTS, EINTR, calls));
+    EXPECT_EQ(error, EINTR);
+    EXPECT_EQ(calls, PREFAULT_ATTEMPTS);
+    EXPECT_EQ(scada::tag::prefault_refusal(error), 0);
+    calls = 0;
+    EXPECT_EQ(prefault_retrying(FlakyPrefault(1, ENOMEM, calls)), ENOMEM);
+    EXPECT_EQ(calls, 1);
+}
+
+TEST(PrefaultRefusal, OnlyEnomemAndEfaultAreRefusals) {
+    using scada::tag::prefault_refusal;
+    EXPECT_EQ(prefault_refusal(ENOMEM), ENOMEM);
+    EXPECT_EQ(prefault_refusal(EFAULT), EFAULT);
+    for (const int other : {0, EINVAL, EINTR, EAGAIN, EIO, EPERM}) {
+        EXPECT_EQ(prefault_refusal(other), 0) << other;
+    }
 }
 
 }  // namespace

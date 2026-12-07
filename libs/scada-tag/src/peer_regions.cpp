@@ -169,27 +169,6 @@ void PeerRegions::check_kept(const Slot& slot) noexcept {
     }
 }
 
-namespace {
-
-// How often a pre-fault interrupted by a signal is tried again.
-constexpr int PREFAULT_ATTEMPTS = 16;
-
-// Pre-faults `memory`, again after EINTR, which is not a refusal. True on
-// success; on failure errno is as the last madvise left it.
-bool prefault_retrying(const MappedRegion& memory) noexcept {
-    for (int attempt = 0; attempt < PREFAULT_ATTEMPTS; ++attempt) {
-        if (memory.prefault().ok()) {
-            return true;
-        }
-        if (errno != EINTR) {
-            return false;
-        }
-    }
-    return false;
-}
-
-}  // namespace
-
 void PeerRegions::note_look(Slot& slot, int error) noexcept {
     if (error == 0) {
         if (slot.refused) {
@@ -205,28 +184,36 @@ void PeerRegions::note_look(Slot& slot, int error) noexcept {
     ++refusals_.refused;  // wraps, as the contract says
     refusals_.last_mono_ns = monotonic_ns();
     refusals_.last_errno = error;
-    switch (slot.identity.kind) {
+    const RefusedRegion region = refused_region(slot.identity);
+    refusals_.last_kind = region.kind;
+    refusals_.last_index = region.index;
+}
+
+RefusedRegion refused_region(const RegionIdentity& identity) noexcept {
+    switch (identity.kind) {
         case RegionKind::PROC:
-            refusals_.last_kind = SCADA_REGION_PROC;
-            refusals_.last_index = slot.identity.owner_index;
-            break;
+            // The process index is kept as `owner_index`.
+            return {.kind = SCADA_REGION_PROC, .index = identity.owner_index};
         case RegionKind::TAGS:
-            refusals_.last_kind = SCADA_REGION_TAGS;
-            refusals_.last_index = slot.identity.owner_index;
-            break;
+            return {.kind = SCADA_REGION_TAGS, .index = identity.owner_index};
         case RegionKind::STRINGS:
-            refusals_.last_kind = SCADA_REGION_STRINGS;
-            refusals_.last_index = slot.identity.owner_index;
-            break;
+            return {.kind = SCADA_REGION_STRINGS,
+                    .index = identity.owner_index};
         case RegionKind::CHANGES:
-            refusals_.last_kind = SCADA_REGION_CHANGES;
-            refusals_.last_index = slot.identity.owner_index;
-            break;
-        default:
-            refusals_.last_kind = SCADA_REGION_QUEUE;
-            refusals_.last_index = slot.identity.queue_id;
+            return {.kind = SCADA_REGION_CHANGES,
+                    .index = identity.owner_index};
+        case RegionKind::EVENTS:
+        case RegionKind::CMD:
+        case RegionKind::RESULT:
+            return {.kind = SCADA_REGION_QUEUE, .index = identity.queue_id};
+        case RegionKind::HEADER:
             break;
     }
+    return {};
+}
+
+int prefault_refusal(int error) noexcept {
+    return error == ENOMEM || error == EFAULT ? error : 0;
 }
 
 MapRefusals PeerRegions::refusals() {
@@ -308,13 +295,13 @@ bool PeerRegions::look_slot(int dir_fd, Slot& slot) {
     // Brought into memory here, never inside a real-time function. A file
     // that was shrunk after the checks fails here with an error, not later
     // with a signal.
-    if (!prefault_retrying(opened.value().memory)) {
-        // errno as madvise left it (MappedRegion::prefault). ENOMEM and
-        // EFAULT are refusals; EINVAL and the rest are not (section 3.3).
-        const int prefault_error = errno;
-        note_look(slot, prefault_error == ENOMEM || prefault_error == EFAULT
-                            ? prefault_error
-                            : 0);
+    const MappedRegion& memory = opened.value().memory;
+    // errno as madvise left it (MappedRegion::prefault).
+    if (const int prefault_error = prefault_retrying([&memory]() noexcept {
+            return memory.prefault().ok() ? 0 : errno;
+        });
+        prefault_error != 0) {
+        note_look(slot, prefault_refusal(prefault_error));
         return drop();
     }
     // The mapping stays without the descriptor, except for a queue region,
