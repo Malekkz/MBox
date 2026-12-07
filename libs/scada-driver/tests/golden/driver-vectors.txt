@@ -195,3 +195,23 @@ sample temp_keep raw=signed:16:215 raw=signed:16:32767 -> value=float64:0x403580
 sample temp_keep raw=signed:16:32767 -> value=float64:0x0 quality=BAD flags=NOT_INIT,LOCAL_TIME
 # Held for 10 s (max_age), BAD with STALE on the answer 11 s after the read.
 sample temp_keep raw=signed:16:215 raw=signed:16:32767 raw=signed:16:32767 raw=signed:16:32767 raw=signed:16:32767 raw=signed:16:32767 raw=signed:16:32767 raw=signed:16:32767 raw=signed:16:32767 raw=signed:16:32767 raw=signed:16:32767 raw=signed:16:32767 -> value=float64:0x4035800000000000 quality=BAD flags=STALE,LOCAL_TIME
+
+# --- The bytes half of the Modbus protocol (#105) ---------------------------
+#
+# Copies of lines above with the bytes on the wire and the point's address:
+# `bytes=<hex>` is the data of a Modbus answer to a read of exactly the
+# point (after the byte count), `binding=<address>` the point's CS A.2
+# address as a YAML flow map without spaces. libscada-drv-modbus decodes the
+# bytes with the binding and compares the raw value with `raw=`; this
+# file's own test checks the rest of the line as for any other.
+
+sample temp_tenths raw=signed:16:215 bytes=00D7 binding={table:holding,register:0,type:int16} -> value=float64:0x4035800000000000 quality=GOOD flags=LOCAL_TIME
+sample temp_tenths raw=signed:16:215 bytes=D700 binding={table:holding,register:0,type:int16,byte_order:little} -> value=float64:0x4035800000000000 quality=GOOD flags=LOCAL_TIME
+sample temp_tenths raw=signed:16:-57 bytes=FFC7 binding={table:input,register:3,type:int16} -> value=float64:0xC016CCCCCCCCCCCD quality=GOOD flags=LOCAL_TIME
+sample power raw=float32:0x44BB9000 bytes=44BB9000 binding={table:holding,register:10,type:float32} -> value=float64:0x4097720000000000 quality=GOOD flags=LOCAL_TIME
+sample power raw=float32:0x44BB9000 bytes=900044BB binding={table:holding,register:10,type:float32,word_order:little} -> value=float64:0x4097720000000000 quality=GOOD flags=LOCAL_TIME
+sample no_marker raw=float64:0xFFF0000000000000 bytes=FFF0000000000000 binding={table:input,register:0,type:float64} -> value=float64:0x0000000000000000 quality=BAD flags=OUT_OF_RANGE,NOT_INIT,LOCAL_TIME
+sample uint_exact raw=unsigned:64:9007199254740993 bytes=0020000000000001 binding={table:holding,register:0,type:uint64} -> value=uint64:9007199254740994 quality=GOOD flags=LOCAL_TIME
+sample ranged raw=unsigned:16:4001 bytes=0FA1 binding={table:holding,register:7} -> value=int64:4001 quality=UNCERTAIN flags=OUT_OF_RANGE,LOCAL_TIME
+sample flag_inverted raw=bool:1 bytes=01 binding={table:coil,register:4} -> value=bool:0 quality=GOOD flags=LOCAL_TIME
+sample event_time raw=time:1700000000123456789 bytes=17979CFE3D85CD15 binding={table:input,register:0,type:epoch,width:64,resolution:1ns} -> value=int64:1700000000123456789 quality=GOOD flags=LOCAL_TIME
