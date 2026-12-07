@@ -71,10 +71,11 @@ if(EXISTS "${STAGE}/${TMPFILESDIR}/scada-tagd.conf")
     REGEX "^[^#]")
   set(expected_tmpfiles
     "d /dev/shm/scada 2750 scada-tagd scada -"
-    "d /var/lib/scada/retain 2750 scada-tagd scada -")
+    "d /var/lib/scada/retain 2750 scada-tagd scada -"
+    "d /run/scada/tagd 0750 scada-tagd scada -")
   if(NOT tmpfiles_lines STREQUAL expected_tmpfiles)
     message(SEND_ERROR
-      "scada-tagd.conf does not create /dev/shm/scada and /var/lib/scada/retain as the contract requires: ${tmpfiles_lines}")
+      "scada-tagd.conf does not create /dev/shm/scada, /var/lib/scada/retain and /run/scada/tagd as the contracts require: ${tmpfiles_lines}")
   endif()
 endif()
 
@@ -247,6 +248,16 @@ foreach(user IN ITEMS scada-tagd scada-control scada-cmd scada-alarm
   endif()
 endforeach()
 
+# scada-tagd's unit passes the version store, never a tag-set path
+# (configuration schemas 13.5, D-227).
+if(EXISTS "${STAGE}/${UNITDIR}/scada-tagd.service")
+  file(STRINGS "${STAGE}/${UNITDIR}/scada-tagd.service" tagd_exec
+    REGEX "^ExecStart=")
+  if(NOT tagd_exec STREQUAL "ExecStart=/${BINDIR}/scada-tagd --store /var/lib/scada/conf")
+    message(SEND_ERROR "scada-tagd's unit does not pass the version store: ${tagd_exec}")
+  endif()
+endif()
+
 # scada-tagd may write the retain directory (contract, section 12).
 expect_file("${UNITDIR}/scada-tagd.service.d/retain.conf")
 if(EXISTS "${STAGE}/${UNITDIR}/scada-tagd.service.d/retain.conf")
@@ -254,6 +265,16 @@ if(EXISTS "${STAGE}/${UNITDIR}/scada-tagd.service.d/retain.conf")
     retain_lines REGEX "^ReadWritePaths=")
   if(NOT retain_lines STREQUAL "ReadWritePaths=/var/lib/scada/retain")
     message(SEND_ERROR "the drop-in of scada-tagd does not allow writing /var/lib/scada/retain")
+  endif()
+endif()
+
+# scada-tagd may write its refusal record (configuration schemas 13.5).
+expect_file("${UNITDIR}/scada-tagd.service.d/refused.conf")
+if(EXISTS "${STAGE}/${UNITDIR}/scada-tagd.service.d/refused.conf")
+  file(STRINGS "${STAGE}/${UNITDIR}/scada-tagd.service.d/refused.conf"
+    refused_lines REGEX "^[^#]")
+  if(NOT refused_lines STREQUAL "[Service];ReadWritePaths=/run/scada/tagd")
+    message(SEND_ERROR "the drop-in of scada-tagd does not allow writing /run/scada/tagd: ${refused_lines}")
   endif()
 endif()
 

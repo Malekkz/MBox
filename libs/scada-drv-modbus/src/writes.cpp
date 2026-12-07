@@ -246,8 +246,17 @@ private:
     // no such list: the framework refuses an output that needs one (D-181).
     void plain(NodeId place_node, std::optional<NodeId> write,
                std::optional<std::uint16_t> quantity, CompiledOutput& output) {
+        // A double point of several places has no one place to write the
+        // order's value to: refused here (CF-652, D-242), not left to the
+        // framework's CF-641 for an output with no list.
+        if (point_->places > 0) {
+            encoding_refused(place_node,
+                             "a double point of several places cannot be "
+                             "written without an encoding");
+            return;
+        }
         if (point_->bit != NO_BIT || point_->field_lo != NO_BIT ||
-            point_->byte != Byte::NONE || point_->places > 0) {
+            point_->byte != Byte::NONE) {
             return;
         }
         std::uint16_t registers = point_->count;

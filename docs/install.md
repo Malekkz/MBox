@@ -238,15 +238,21 @@ consumes:
 - `/dev/shm` must hold every region of the generation plus, for each queue,
   up to 16 old files while their consumer keeps them.
 
+A region of another process that a limit keeps from being mapped reads as
+missing: its tags read BAD with OWNER_DOWN while the process is up.
+`scada_tag_map_status` tells why: `EMFILE` for `LimitNOFILE`, `EAGAIN` or
+`ENOMEM` for `LimitMEMLOCK` (tag database contract 3.3).
+
 The size of a queue file is 128 bytes plus its capacity times its record
 size (256 bytes for events, 64 for requests, 32 for results). These are
 upper bounds: a queue file is replaced only after damage or removal.
 
 ### Start it
 
-`scada-tagd` creates the shared-memory tag database from the tag-set file
-of the active configuration version, `/var/lib/scada/conf/active/tag-set.json`
-(configuration schemas contract 13.2), which only `scada-conf` writes.
+`scada-tagd` creates the shared-memory tag database from the tag set of
+the active configuration version, the `tag-set.json` of the version that
+`/var/lib/scada/conf/active` names (configuration schemas contract 13.2,
+13.5), which only `scada-conf` writes.
 `scada-conf-recover.service` committed the installed tree as version 1 in
 section 4: a `system.yaml` with a placeholder unit id (`unconfigured`) and
 no channel. Its tag set holds every process that 12.2 puts in each tag set
@@ -281,9 +287,10 @@ journalctl -u scada-conf-recover.service -u scada-conf-observe.service
 The store's root is `drwxr-s---` (2750), owner root, group `scada`, and
 `active` is a symbolic link to `versions/1`. The journal of
 `scada-conf-recover.service` shows the first commit of version 1.
-`scada-tagd` does not report applies yet (#102), so
-`scada-conf-observe.service` records the result `incomplete` after 30 s and
-exits 0; both units stay `active (exited)` for the rest of the boot. A unit
+`scada-tagd` reports the version it built, and it is the one process the
+first-start tree's apply waits for, so `scada-conf-observe.service` records
+the result `applied` and exits 0; both units stay `active (exited)` for the
+rest of the boot. A unit
 that fails shows its reason in its journal; `services/scada-conf/README.md`
 lists the exit statuses and the `MESSAGE_ID` of each record a query must
 find.

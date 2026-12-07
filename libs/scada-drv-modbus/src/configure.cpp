@@ -472,6 +472,9 @@ private:
             binder_->not_allowed(*parts, "parts");
             return;
         }
+        if (parts && word_order_beside_parts(address)) {
+            return;
+        }
         if (!parts && !reg) {
             binder_->missing(address, "register");
             return;
@@ -503,6 +506,18 @@ private:
             return;
         }
         check_read(address, point, binding);
+    }
+
+    // `parts` gives the order of the registers itself, most significant
+    // first: a `word_order` beside it is refused, never ignored (D-242).
+    // True, with the refusal, when there is one.
+    bool word_order_beside_parts(NodeId address) {
+        const std::optional<NodeId> order =
+            binder_->child(address, "word_order");
+        if (order) {
+            binder_->not_allowed(*order, "word_order");
+        }
+        return order.has_value();
     }
 
     // False, with a refusal, for an address with keys this driver does not
