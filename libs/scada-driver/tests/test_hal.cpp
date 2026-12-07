@@ -162,8 +162,31 @@ private:
     bool ok_ = true;
 };
 
+// One device's points, and its outputs' `at_start` and lists.
+void describe_device(Describer& describer, NodeId device_node,
+                     CompiledDevice& device, bool forgets_at_start) {
+    const std::span<const NodeId> points =
+        describer.items(device_node, "points");
+    for (std::size_t index = 0;
+         index < points.size() && index < device.points.size(); ++index) {
+        describer.point(points[index], device.points[index]);
+    }
+    for (CompiledOutput& output : device.outputs) {
+        if (output.point >= points.size()) {
+            continue;
+        }
+        if (!forgets_at_start) {
+            describer.at_start(points[output.point], output);
+        }
+        if (const auto* line = dynamic_cast<const TestHalPoint*>(
+                device.points[output.point].protocol.get())) {
+            Describer::lists(*line, output);
+        }
+    }
+}
+
 Status describe(const DriverConfig& config, CompiledConfig& out,
-                ConfigErrors& errors) {
+                ConfigErrors& errors, bool forgets_at_start) {
     Describer describer(*config.document, config.tree, errors);
     std::size_t channel_index = 0;
     for (const NodeId item : describer.items(config.root, "channels")) {
@@ -178,24 +201,8 @@ Status describe(const DriverConfig& config, CompiledConfig& out,
                 describer.refuse(device_node, "more devices than compiled");
                 break;
             }
-            CompiledDevice& device = channel.devices[device_index++];
-            const std::span<const NodeId> points =
-                describer.items(device_node, "points");
-            for (std::size_t index = 0;
-                 index < points.size() && index < device.points.size();
-                 ++index) {
-                describer.point(points[index], device.points[index]);
-            }
-            for (CompiledOutput& output : device.outputs) {
-                if (output.point >= points.size()) {
-                    continue;
-                }
-                describer.at_start(points[output.point], output);
-                if (const auto* line = dynamic_cast<const TestHalPoint*>(
-                        device.points[output.point].protocol.get())) {
-                    Describer::lists(*line, output);
-                }
-            }
+            describe_device(describer, device_node,
+                            channel.devices[device_index++], forgets_at_start);
         }
     }
     if (!describer.ok()) {
@@ -215,7 +222,7 @@ Status TestHal::describe_channels(const DriverConfig& config,
                                   CompiledConfig& out,
                                   ConfigErrors& errors) const noexcept {
     try {
-        return describe(config, out, errors);
+        return describe(config, out, errors, lines_->forgets_at_start);
     } catch (const std::bad_alloc&) {
         return {StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
     }

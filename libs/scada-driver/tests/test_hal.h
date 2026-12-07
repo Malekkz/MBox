@@ -42,6 +42,9 @@ struct TestLines {
     std::uint32_t refusing_writes = 0;  // the next N writes are REFUSED
     std::uint32_t unknown_writes = 0;   // the next N writes are UNKNOWN
     bool unusable = false;  // every write is NOT_WRITTEN until cleared
+    // describe_channels compiles no output's at_start and refuses nothing,
+    // as a backend that forgot it would.
+    bool forgets_at_start = false;
     std::uint32_t opens = 0;
     std::uint32_t closes = 0;
 };

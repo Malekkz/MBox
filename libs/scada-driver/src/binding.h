@@ -35,6 +35,9 @@ public:
     [[nodiscard]] virtual Status plan(const CompiledDevice& device,
                                       const ReadRules& rules,
                                       ReadPlan& out) const noexcept = 0;
+    // Every output must come out of `configure` with an `at_start` (a
+    // local output, 13.4): true for a HAL, false for a frame protocol.
+    [[nodiscard]] virtual bool outputs_need_at_start() const noexcept = 0;
 };
 
 // A frame protocol's binding: its configure, point_caps and plan.
@@ -55,6 +58,9 @@ public:
                               const ReadRules& rules,
                               ReadPlan& out) const noexcept override {
         return protocol_->plan(device, rules, out);
+    }
+    [[nodiscard]] bool outputs_need_at_start() const noexcept override {
+        return false;
     }
 
 private:
@@ -80,6 +86,9 @@ public:
                               const ReadRules& /*rules*/,
                               ReadPlan& /*out*/) const noexcept override {
         return {};
+    }
+    [[nodiscard]] bool outputs_need_at_start() const noexcept override {
+        return true;
     }
 
 private:

@@ -6386,7 +6386,7 @@ Consequences: unit tests `CompileRules.AnAddressDeviceTimeIsMergedOverTheDevices
 
 Date: 2026-12-07
 Phase / issue: 2, #287 (slice 287-a)
-Status: the slices approved by the lead (#287 is the library pieces; wiring them into a running `scada-io` is #107). The interface is driver interface contract 0.14 (13.5), drafted for the committee and the product owner; this slice does not merge before 0.14 is approved.
+Status: the slices approved by the lead (#287 is the library pieces; wiring them into a running `scada-io` is #107). The interface is driver interface contract 0.14 (13.5), whose text is in the same change, marked proposed and pending the product owner's approval; this slice does not merge before 0.14 is approved.
 
 Context: DI 13 names the four HAL calls of reference 6.5 but gave no C++ and no place for the compiled `io` data. The framework's compile asked a `FrameProtocol` for three things only: `configure`, `point_caps(...).writable_shape` and `plan`.
 
@@ -6394,21 +6394,24 @@ Decision:
 - **`scada/driver/hal.h`**: `class Hal` with `describe_channels` (the binding keys, as `configure`), `open_channel` and `close_channel` (the lifecycle outside the cycle: `at_start` and release, 13.4), and the SCADA_RT `read_inputs`, `write_outputs`, `set_safe_state`. Every call is `noexcept` and `const`: the object is stateless.
   - A channel's open lines are a `HalChannelState`, a base class the backend derives from. `open_channel` creates it on the main thread, the framework owns it and destroys it after `close_channel`, and it is handed to the scan thread or a helper before that thread uses it.
   - `open_channel` has the strong guarantee: on FAILED or ABSENT it requested no line, or has released it, and it sets no state.
-  - `HalStatus` is OK, FAILED or ABSENT (ABSENT from `open_channel` only).
+  - `HalStatus` is OK, FAILED or ABSENT (ABSENT from `open_channel` only). FAILED is retried at the channel's back-off. ABSENT is retried by the main thread at the channel's maximum back-off, outside the cycle, and logged once per change between absent and present. The SCADA review of PR 314 (N2) asked for this so that an unplugged and replugged I2C or USB expander is found again without a restart; the draft had said "not retried until a reload".
   - `HalWriteResult` is OK, REFUSED, NOT_WRITTEN or UNKNOWN. DI 0.14 maps each to an order's result and to a fail-safe state; UNKNOWN is never APPLIED.
   - The committee's rev 2 of the 0.14 text gives the cycle order (`set_safe_state` before `write_outputs`), a channel that cannot be opened, and stop and the stop step through the same calls. Those are the later slices' to carry out (287-b to 287-d).
 - **The compile depends on neither interface.** It depends on `detail::Binding` (`src/binding.h`) with three calls. `ProtocolBinding` maps them onto a frame protocol, so its behaviour is unchanged. `HalBinding` maps them to `describe_channels`, "every output line takes its value whole", and "no planned requests" (the scan reads every input point each cycle, 13.1). `compile_config` gains the two overloads with a `Hal`. Load, the check mode and the `Driver` are untouched, since their wiring is #107's.
 - **Compiled data.**
   - A point's line binding is its `ProtocolData`.
   - `AtStart` (`NOT_COMPILED`, `HOLD`, `SAFE`) is a field of `OutputFailSafe`, set by `describe_channels`. The framework's output compile, which comes after it, keeps it.
+  - After `describe_channels`, the framework refuses every output still `NOT_COMPILED` at the output's place (CF-642, a missing key the framework does not default). A backend that forgot `at_start` therefore cannot leave a local output with no defined start level (the SCADA review of PR 314, N1). `Binding::outputs_need_at_start` is true for a HAL and false for a frame protocol, whose outputs are remote.
   - `CompiledConfig::control_attach_grace_ns` is copied from the file's process settings (8.13.2 rule 3).
   - A HAL output's lists are one write of its target line: the order's value, high for `on`, low for `off` (8.5). `describe_channels` compiles them as `configure` does a protocol's.
 - **The test HAL** (`tests/test_hal.h`):
   - lines in memory (`TestLines`) that a test sets and reads, with scripted ABSENT and FAILED opens, failing reads, and REFUSED, UNKNOWN and NOT_WRITTEN writes, and counts of writes and safe writes;
   - addresses `{ line, direction, at_start }`;
+  - `forgets_at_start`: `describe_channels` compiles no `at_start` and refuses nothing, as a faulty backend would;
   - no allocation in the scan-thread calls, so the scan thread's allocation test (conformance test 3) can run on it in 287-b.
 
 Tests:
 - `HalCompile.*`: the binding, `at_start` (`safe`, `hold`) and the safe list are compiled; no requests are planned; an output without `at_start` is refused at its place; `control_attach_grace` reaches the compiled configuration; a remote output's `at_start` stays `NOT_COMPILED`.
 - `TestHalChannelTest.*`: `at_start: safe` requests the line at its safe state, and `hold` keeps the level found; reads and writes; scripted failures, including that a failed open requests no line and sets no state.
-- Mutant checked: without keeping `at_start` through the output compile, three tests fail.
+- `HalCompile.TheFrameworkRefusesAnOutputTheBackendLeftWithoutAtStart`: with `forgets_at_start`, the compile is INVALID_ARGUMENT with CF-642 naming the output and `at_start`.
+- Mutants checked: without keeping `at_start` through the output compile, three tests fail; with `HalBinding::outputs_need_at_start` false, the framework-refusal test fails.

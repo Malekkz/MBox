@@ -25,9 +25,12 @@ namespace scada::driver {
 enum class HalStatus : std::uint8_t {
     OK = 1,  // every line was read or written
     FAILED,  // the channel is not usable now: EBUSY, EIO and every other
-             // error; retried with the channel's back-off
+             // error; retried at the channel's back-off
     ABSENT   // a chip, line or IIO channel named is not on the unit (CS
-             // B.1): ENOENT or ENODEV; from open_channel only; not retried
+             // B.1): ENOENT or ENODEV; from open_channel only; retried by
+             // the main thread at the channel's maximum back-off, outside
+             // the cycle, so a device plugged back in is found again; logged
+             // once per change between ABSENT and present, not per retry
 };
 
 // One write of an output line: the raw value, after the conversion of 8.4.
@@ -77,7 +80,8 @@ public:
     // and each output's lists as one write of its target line (the order's
     // value, high for `on`, low for `off`; 8.5). Errors go to `errors`
     // (CW-660, CF-662). An allocation failure is RESOURCE_EXHAUSTED, never
-    // thrown.
+    // thrown. The framework then refuses an output left without `at_start`
+    // at its place (CF-642).
     [[nodiscard]] virtual Status describe_channels(
         const DriverConfig& config, CompiledConfig& out,
         ConfigErrors& errors) const noexcept = 0;

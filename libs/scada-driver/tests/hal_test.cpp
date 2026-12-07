@@ -121,6 +121,23 @@ TEST(HalCompile, AnOutputWithoutAtStartIsRefused) {
         << compiled.errors;
 }
 
+// A backend that compiles no `at_start` for a local output, and refuses
+// nothing, does not leave the line at no defined start level: the
+// framework refuses the output at its place (13.5, CF-642).
+TEST(HalCompile, TheFrameworkRefusesAnOutputTheBackendLeftWithoutAtStart) {
+    TestLines lines;
+    lines.forgets_at_start = true;
+    const TestHal hal(lines);
+    const HalCompiled compiled = compile_with(hal, io_tree("safe"));
+    EXPECT_EQ(compiled.status.code(), StatusCode::INVALID_ARGUMENT);
+    EXPECT_NE(compiled.errors.find("CF-642"), std::string::npos)
+        << compiled.errors;
+    EXPECT_NE(compiled.errors.find("lamp_cmd"), std::string::npos)
+        << compiled.errors;
+    EXPECT_NE(compiled.errors.find("at_start"), std::string::npos)
+        << compiled.errors;
+}
+
 // `control_attach_grace` of the file reaches the compiled configuration
 // (8.13.2 rule 3), for a HAL's compile as for a protocol's.
 TEST(HalCompile, TheControlAttachGraceIsCompiled) {

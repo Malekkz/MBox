@@ -503,6 +503,25 @@ Status plan_devices(const Binding& binding, std::vector<ToPlan>& plans,
     return {};
 }
 
+// A local output's start level is the backend's to compile (13.5): one
+// that `describe_channels` left without `at_start` would leave the line at
+// no defined level, so the framework refuses it at its place (CF-642).
+void refuse_outputs_without_at_start(
+    Reader& reader, std::span<const detail::OutputPlace> places,
+    const CompiledConfig& built) {
+    for (const detail::OutputPlace& place : places) {
+        const CompiledOutput& output = built.channels.at(place.channel)
+                                           .devices.at(place.device)
+                                           .outputs.at(place.output);
+        if (output.fail_safe.at_start == AtStart::NOT_COMPILED) {
+            reader.refuse(FRAMEWORK_REFUSAL_MISSING, place.node,
+                          "output " + output.name +
+                              " is local and its backend compiled no "
+                              "at_start (hold or safe)");
+        }
+    }
+}
+
 // The row digests of each output placed (D-214): its target point is the
 // file's point at the target's index, when it is one of the file's points
 // (an identity point is not).
@@ -579,6 +598,12 @@ Status compile_all(const conf::ExpandedConfig& file,
         return configured.ok() ? Status{StatusCode::INVALID_ARGUMENT,
                                         "the protocol refused the file"}
                                : configured;
+    }
+    if (binding.outputs_need_at_start()) {
+        refuse_outputs_without_at_start(reader, outputs, built);
+        if (!reader.ok()) {
+            return {StatusCode::INVALID_ARGUMENT, "the file is refused"};
+        }
     }
     std::vector<ToPlan> plans =
         compile_after_configure(reader, root, settings, built);
