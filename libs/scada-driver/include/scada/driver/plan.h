@@ -201,10 +201,13 @@ inline constexpr std::uint32_t NO_READ_NOW =
 // a side-effect range read by more than one poll group, a poll group out of
 // range, limits given twice for a space, an identity point in a side-effect
 // or exclusive range or read with one, a point in no poll group that is not
-// an identity point. Allocates.
+// an identity point. Allocates; an allocation failure is
+// RESOURCE_EXHAUSTED with `out` emptied, never an exception: a protocol
+// calls it from `plan` (DI 2.2; D-250).
 [[nodiscard]] Status plan_blocks(std::span<const PlanPoint> points,
                                  const ReadRules& rules,
-                                 std::uint32_t poll_groups, ReadPlan& out);
+                                 std::uint32_t poll_groups,
+                                 ReadPlan& out) noexcept;
 
 // True when two plans have the same requests by count and the same cycles
 // (`by_group`, `identity`): a position in a cycle and a mark per request

@@ -6305,3 +6305,25 @@ Consequences:
 - `ProcRegion.AReusedRegionTakesTheProcessId` checks that a reused region gets the new process id. No test shows a plain store there: the thread sanitizer tracks addresses, and the owner and a reader map the region at different ones.
 - No test shows the header pre-fault: `read_header` reads the header when it is opened, so its pages are resident either way; the pre-fault makes that explicit and independent of what validation reads.
 - No layout change. A service built before this change can still judge a delayed reader's peer down, as before; that is the defect, not an incompatibility.
+
+## D-250: A protocol's configure and plan out of memory end the compile with RESOURCE_EXHAUSTED (#299)
+
+Date: 2026-12-07
+Phase / issue: 2, #299 (found in the C++ review of PR 298)
+Status: approved. The fix by the lead; the contract text, DI 0.12, by the product owner on 2026-12-07 (#299).
+
+Context: DI 2.2 makes every interface function `noexcept` and lets no exception cross the interface in either direction; a protocol catches at its own call site. Three places broke it. The test protocol's `configure` and `plan` allocated without a catch, so a `std::bad_alloc` met a `noexcept` function and the process called `std::terminate`. The framework's `plan_blocks`, which a protocol calls from `plan`, was not `noexcept` and threw `std::bad_alloc` into the protocol. And `plan_devices` turned every failure of `plan` into a refusal of the device ("cannot be planned"), so a protocol that did return RESOURCE_EXHAUSTED would have had its out-of-memory read as a bad file.
+
+Decision:
+- **`plan_blocks` is `noexcept`.** Out of memory, it empties `out` (a default `ReadPlan`, which allocates nothing) and returns RESOURCE_EXHAUSTED.
+- **`plan_devices` passes RESOURCE_EXHAUSTED through.** A `plan` out of memory ends the compile with that status, as `compile_config`'s own catch does; no diagnostic stands at the device. Any other failure of `plan` stays a refusal of the device. `configure`'s status already passed through unchanged.
+- **What follows is the load's existing classification.** At the start a compile out of memory is a load that passes (`LoadOutcome::UNREADABLE`, "out of memory while loading"; D-213): `config_state` 2, retried after the back-off, never a refusal of the tree. At a reload, any load that does not end LOADED refuses the reload (DI 12): state 2 for the new `config_id`, logged as `driver-reload-refused` with the reason, and the running configuration goes on. That is unchanged here; whether a transient failure at a reload should be retried, or reported as something other than a refusal, is #301.
+- **The test protocol** catches `std::bad_alloc` in `configure` and `plan` and returns RESOURCE_EXHAUSTED, as DI 2.2 asks of every protocol.
+- The protocol interface's signatures do not change. DI 0.12 states the rule in 2.2, with a migration note.
+
+Tests:
+- **Hooks**: `TestProtocol(bool, AllocationFaults)` and `scada-drv-test --fail-configure-allocation UNIT` and `--fail-plan-allocation UNIT` (store mode): the protocol's `configure` or `plan` of the device of that unit asks for a block of half the address space, which no system maps. That is a real allocation failure, deterministic, without a replaced allocator, and it runs in the sanitizer builds too.
+- `CompileOutOfMemory.*`: a `plan` or `configure` out of memory ends the compile with RESOURCE_EXHAUSTED and no diagnostic; the hook of another unit changes nothing.
+- `PlanAllocation.NoMemoryIsAStatusAndAnEmptyPlan` (`scada-driver-room-alloc-test`, whose `operator new` refuses on demand): `plan_blocks` returns RESOURCE_EXHAUSTED and an empty plan, then plans the same point with memory. A `static_assert` in the plan tests checks it is `noexcept`. That program replaces the global allocator, so it is not built in the sanitizer jobs (whose runtime replaces it), and `plan_blocks`' catch is covered by the dev and release builds only; the sanitizer jobs cover the `TestProtocol` hooks' path, which allocates through the mapping no system grants.
+- Process tests: `StoreStart.APlanOutOfMemoryAtTheStartIsRetried` and `StoreStart.AConfigureOutOfMemoryAtTheStartIsRetried` (`driver-load-retrying`, "out of memory while loading", no wait for a change, a clean stop); `LiveReload.APlanOutOfMemoryRefusesTheReloadAndTheRunningOneGoesOn` (`driver-reload-refused` with the reason, `config_state` 2 for the new `config_id`, requests go on, a clean stop).
+- Mutants checked: without the catch in the test protocol's `plan`, the unit test and both process tests that use it terminate or fail; without the catch in `configure`, its unit test terminates; without the catch in `plan_blocks`, its test terminates; with `plan_devices` treating RESOURCE_EXHAUSTED as a refusal, the compile ends INVALID_ARGUMENT and the plan test fails.
