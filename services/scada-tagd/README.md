@@ -5,8 +5,18 @@ The tag database daemon (reference section 5): a thin executable over
 
 ## What it does
 
-- Creates the shared-memory tag database from the tag-set file: the
-  generation directory, the `header` region and the link `current`.
+- Creates the shared-memory tag database from the tag set of the version
+  store's `active` version (configuration schemas 13.5; decision D-227): the
+  generation directory, the `header` region and the link `current`. It then
+  writes that version's `config_id` with `config_state` 1 to
+  `sys.proc.tagd.config_id` and `sys.proc.tagd.config_state`.
+- Follows `active` (an inotify watch of the store and a look every 5 s): a
+  version with the same tag set (a reload, or a switch back) is reported at
+  once; a new tag set is logged and takes effect at the next start
+  (slice 102g-2 changes the generation at run time).
+- If the tag set of `active` cannot be built and there is no generation, it
+  writes `refused.json` to `/run/scada/tagd` for `scada-conf`, reports
+  readiness and waits for the next version (13.5).
 - Reuses the current generation when the tag set is unchanged, so that a
   restart of `scada-tagd` does not disturb the other services.
 - Checks every `heartbeat_check_ms` (250 ms by default) which processes are
@@ -15,7 +25,36 @@ The tag database daemon (reference section 5): a thin executable over
 - Removes from the generation directory what the header does not list or
   what belongs to the wrong user.
 - Exit codes: 0 stopped on request (`SIGTERM`, `SIGINT`), 1 error, 2 wrong
-  arguments.
+  arguments, 3 stopped with retained values possibly unsaved.
+
+### With no `active` version
+
+With no `active` yet, `scada-tagd` logs `no active configuration; waiting`
+with the store's path, feeds its watchdog and waits; it reports readiness
+only once it has built a generation or recorded a refusal (13.5, D-227).
+`scada-conf-recover.service` makes the first commit before `scada-tagd`
+starts, so this happens only with a broken store. Then the unit's start
+timeout (90 s, `scada-tagd.service.d/start.conf`) ends it and systemd starts
+it again, about every 91 s, with the record above in the journal each time.
+systemd's default start limit (5 starts in 10 s) is never reached at that
+pace, so it does not stop the restarts. To recover, make a version active:
+run `scada-conf --recover` (it commits the installed first-start tree when
+the store has none, 13.5), or stage and commit a tree with `scadactl config
+stage` and `scadactl config commit`.
+
+A `tag-set.json` that cannot be read (an I/O or permission error) is not a
+refusal: it is logged once, no `refused.json` is written, and the version is
+read again every 5 s (D-227).
+
+### Until 102g-2: a new tag set takes effect at the next start
+
+`scada-tagd` reports a reload or a switch back at once, but a version with
+another tag set (another `config_hash`) is only logged: it keeps the
+generation it runs. A reinstall that changes a process's uid is such a
+version: `scada-conf --observe` commits it, and a service whose uid changed
+cannot attach until `scada-tagd` restarts and builds the active version.
+Restart it with `systemctl restart scada-tagd`. This ends with 102g-2
+(D-228), which builds the new generation at run time (D-227).
 
 `main()` only converts the arguments and calls `scada::tagd::run`. The
 details are in `libs/scada-tagd/README.md`.
@@ -23,14 +62,20 @@ details are in `libs/scada-tagd/README.md`.
 ## How to run it
 
 ```
-build/dev/services/scada-tagd/scada-tagd [--tag-set <file>] [--base-dir <directory>]
-    [--retain-dir <directory>] [--retain-interval-ms <ms>]
+build/dev/services/scada-tagd/scada-tagd [--store <directory> | --tag-set <file>]
+    [--base-dir <directory>] [--run-dir <directory>]
+    [--retain-dir <directory>] [--retain-interval-ms <ms>] [--clock-wait-ms <ms>]
 build/dev/services/scada-tagd/scada-tagd --help
 ```
 
+The installed unit runs `scada-tagd --store /var/lib/scada/conf`
+(configuration schemas 13.5, D-227).
+
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--tag-set <file>` | `/var/lib/scada/conf/active/tag-set.json` | The tag-set file, as `scada-conf` writes it for the active version (configuration schemas contract 13.2). It must hold a process named `tagd` whose `uid` is the user `scada-tagd` runs as. |
+| `--store <directory>` | `/var/lib/scada/conf` | The version store of `scada-conf` (configuration schemas contract 13.2). The tag set is the `tag-set.json` of the version `active` names, read through that version's directory opened once; its hash must equal the version's `config_hash`, and it must hold a process named `tagd` whose `uid` is the user `scada-tagd` runs as. |
+| `--tag-set <file>` | none | A tag-set file to build from instead of the store, for hand use and tests: no store is followed, no `config_id` reported and no refusal recorded. Not with `--store`. |
+| `--run-dir <directory>` | `/run/scada/tagd` | Where `refused.json` is written. It must exist; tmpfiles makes it at boot (`d /run/scada/tagd 0750 scada-tagd scada -`). |
 | `--base-dir <directory>` | `/dev/shm/scada` | The directory of the tag database. It must exist, be owned by the user `scada-tagd` runs as, and have mode `2750`. |
 | `--retain-dir <directory>` | `/var/lib/scada/retain` | The directory of the retained values. It must exist, be owned by the user `scada-tagd` runs as, and have mode `2750`; `scada-tagd` does not create it. |
 | `--retain-interval-ms <ms>` | `5000` | The shortest time between two writes of the retain file of one owner, 100 to 3,600,000 ms. A change of a `retain_now` tag is written at the next liveness check. |
