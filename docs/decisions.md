@@ -3603,6 +3603,7 @@ Context: `read_zone_file_beneath` opens a zone file with `openat2` and `RESOLVE_
 Decision: `open_with_openat2` calls `openat2` up to `OPENAT2_ATTEMPTS` = 8 times for one file, again only after EAGAIN, with no pause between attempts (the loader thread reads zone files when a configuration is compiled; it is not real-time code, and a lookup takes microseconds). If the 8th still gives EAGAIN, the read fails with UNAVAILABLE, "time zone lookup kept being interrupted by renames" (trying again later may work), not IO_ERROR. The user-space fallback (ENOSYS) is unchanged; it does not see EAGAIN.
 Reason: 8 is more than twice the longest run measured, and at the worst measured rate all 8 fail about twice in 10^10 reads (0.061^8), while the bound keeps the time of a read under a continuous rename storm at 8 lookups. A separate code tells a caller that the file exists and may be read later, which IO_ERROR does not.
 Consequences: `ZoneTable::build` can fail with UNAVAILABLE (documented in `zone_table.h`). Tests: `open_retrying` with a fake open (success at the 8th attempt, UNAVAILABLE after 8, no retry for another error), and a read of a `..` link 20,000 times while a thread renames a file in a loop, which fails about 550 reads without the retry and none with it.
+Amended by D-246 (#276): the lookups are not independent, so the figure 0.061^8 above does not hold; the bound stands on a different argument, and the test bounds its renames per read.
 
 ## D-180: The worker executes writes (slice 6b-1: the engine's order path)
 Date: 2026-11-29
@@ -6209,3 +6210,30 @@ Decision:
 - The product's own consumers were checked. The driver's command thread consumes request queues only, which detach answers ABORTED (section 9.5). No service consumes an event queue yet. A service that does must drain as contract 11.3 says; this record is the reminder. The consumers to come that must drain before they reattach, and whose reviews check for it: the journal and audit consumers of event queues, scada-cmd's handling of result and request queues, and the historian.
 
 Test: `RetiringQueues.Conformance21AConsumerThatSeesRetiringAtItsHeartbeatDrainsFirst`, with the new helper mode `consume-late`. That consumer calls only the heartbeat until it returns `SCADA_E_RETIRING`, then consumes: the CI window, made certain. On main's helper it fails every time with the CI signature (548 events accepted and not delivered, 64.6 s). With the fix it passes.
+
+## D-246: A zone file read survives up to 7 renames during it; the rename test bounds its renames per read (#276)
+Date: 2026-12-07
+Phase / issue: 2, #276; follows D-173
+Status: accepted for review
+
+Context: `ZoneFile.AZoneBehindAParentLinkIsReadWhileFilesAreRenamed` failed once in CI (release build and test, x86-64, job 144750244680, the first attempt of run 47246264911): 2 of 20,000 reads failed during 6,274 rename pairs, in 157 ms. ctest runs the tests one after another, so no other test ran at the time; the load was the shared runner. The test passed 60 of 60 times on the 4-core build machine, idle and with 8 busy loops.
+
+Measured on the 4-core build machine with a harness that retries `openat2` without a limit and counts the runs of consecutive EAGAIN through a `..` link:
+- 10,000,000 reads, one thread renaming in a loop (about 210,000 rename pairs/s): 8.3 % of first lookups gave EAGAIN; runs of 1: 900,713, of 2: 158, of 3: 3, of 5: 1.
+- 3 or 6 threads renaming in separate directories (up to about 410,000 rename pairs/s): runs up to 5. With busy loops on every core, or reader and renamer on one core: runs up to 2, or no EAGAIN.
+
+D-173's figure, 0.061^8 or about 2 in 10^10 reads, takes the lookups as independent. They are not. A lookup right after a failed one rarely fails (P(at least 2 | at least 1) = 0.0002, far below the rate of 0.083), but the tail is heavy: runs of 3 and 5 appear where independence predicts none. When the reader is slowed, as on a shared runner, a lookup can last longer than the gap between renames (about 12 µs in the failed job), and 8 lookups in a row fail.
+
+What the bound does guarantee: a lookup reads the rename and mount sequence counts at its start, waiting while a write is in progress, and fails with EAGAIN if either count changed when it reaches `..`. So one rename fails at most one lookup, and a read fails only when at least `OPENAT2_ATTEMPTS` = 8 renames (or mount changes) anywhere on the system fall inside that one read. Checked with a renamer allowed exactly B renames per read, the next read starting only after they finished: over 3,000,000 reads for each of B = 1, 2 and 3, the longest run of EAGAIN was exactly B.
+
+Decision:
+- `OPENAT2_ATTEMPTS` stays 8 and the reader is unchanged. A unit's own renames (atomic writes of `scada-conf` and `scada-tagd`) are far below 8 inside a read that takes microseconds.
+- Past the bound, the read fails with UNAVAILABLE, "time zone lookup kept being interrupted by renames" (D-173), which a driver's load treats as transient and tries again (D-213); it is never a refusal of the configuration.
+- The test gives its renamer a budget of `OPENAT2_ATTEMPTS / 2` = 4 renames for each read, set before the read. With at most one rename still in flight from the read before, at most 5 of the test's renames overlap a read, whatever the speed of the machine; the remaining 3 are margin for renames elsewhere on the system. It no longer waits, without a time limit, for a first rename.
+
+Reason: the test asserted that a read survives an unbounded rename storm, which D-173 never promised ("the bound keeps the time of a read under a continuous rename storm at 8 lookups"). It now asserts the promise: a read survives fewer than 8 renames during it. Raising the bound would only move the point at which an unbounded storm wins.
+
+Consequences:
+- The test still fails without the retry. Built with one attempt and the same budget, it failed 20 of 20 runs, with 729 to 1,702 of 20,000 reads failing.
+- The tests of `open_retrying` with a fake open are unchanged.
+- No code, contract or interface change.

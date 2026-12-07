@@ -184,38 +184,53 @@ TEST(ZoneFile, OnlyAnInterruptedLookupIsTriedAgain) {
 
 // #216: the kernel fails an openat2 lookup through `..` with EAGAIN when any
 // rename runs during it. A thread renames a file outside the zone directory
-// in a loop while a zone behind a `..` link is read; without the retry about
-// one read in twenty fails.
+// while a zone behind a `..` link is read; without the retry about one read
+// in twenty fails.
+//
+// #276, D-246: one rename fails at most one lookup (the next lookup waits
+// for a rename in progress), so a read fails only when OPENAT2_ATTEMPTS
+// renames fall inside it. The read promises to survive fewer, not an
+// unbounded storm, so the renamer gets a budget of RENAMES_PER_READ renames
+// for each read. With at most one more still in flight from the read
+// before, no more than RENAMES_PER_READ + 1 of the test's renames overlap a
+// read, however slow the machine; the rest of the bound is margin for
+// renames elsewhere on the system.
 TEST(ZoneFile, AZoneBehindAParentLinkIsReadWhileFilesAreRenamed) {
     constexpr int READS = 20'000;
+    constexpr int RENAMES_PER_READ = OPENAT2_ATTEMPTS / 2;
+    static_assert(RENAMES_PER_READ + 1 < OPENAT2_ATTEMPTS);
     const ZoneDirectory directory;
     const std::filesystem::path one = directory.zones().parent_path() / "one";
     const std::filesystem::path two = directory.zones().parent_path() / "two";
     std::ofstream(one).close();
     std::atomic<bool> stop{false};
+    std::atomic<int> budget{0};
     std::atomic<long> renames{0};
     std::thread renamer([&] {
+        bool at_one = true;
         while (!stop.load()) {
-            if (::rename(one.c_str(), two.c_str()) == 0 &&
-                ::rename(two.c_str(), one.c_str()) == 0) {
+            int left = budget.load();
+            if (left <= 0 || !budget.compare_exchange_weak(left, left - 1)) {
+                continue;
+            }
+            const char* from = at_one ? one.c_str() : two.c_str();
+            const char* to = at_one ? two.c_str() : one.c_str();
+            if (::rename(from, to) == 0) {
+                at_one = !at_one;
                 renames.fetch_add(1);
             }
         }
     });
-    // The reads overlap the renames from the first one on.
-    while (renames.load() == 0) {
-        std::this_thread::yield();
-    }
     int failures = 0;
     for (int read = 0; read < READS; ++read) {
+        budget.store(RENAMES_PER_READ);
         if (!directory.read("Area/Up", BeneathMethod::AUTOMATIC).ok()) {
             ++failures;
         }
     }
-    const long during = renames.load();
     stop.store(true);
     renamer.join();
-    EXPECT_EQ(failures, 0) << "of " << READS << " reads, " << during
+    EXPECT_EQ(failures, 0) << "of " << READS << " reads, " << renames.load()
                            << " renames";
 }
 
