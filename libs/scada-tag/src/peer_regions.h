@@ -46,7 +46,7 @@ struct PeerMapping {
 };
 
 // The regions of other processes a context could not map (contract 3.3,
-// 2.2; #117): the values of scada_map_status_t.
+// 2.2; #117): the values of scada_map_status.
 struct MapRefusals {
     std::uint64_t refused = 0;      // refusals since construction; wraps
     std::int64_t last_mono_ns = 0;  // of the latest; 0 if none
@@ -133,10 +133,12 @@ public:
     // slot that was not asked for. Not real-time.
     bool look_now(int dir_fd, std::size_t slot);
 
-    // The refusals so far: a region whose name a look found but that could
-    // not be opened, examined, mapped or pre-faulted, for an error of the
-    // operating system other than ENOENT and ELOOP (contract 3.3). Takes
-    // the mutex, so it can wait for a look in progress. Not real-time.
+    // The refusals so far (contract 3.3): a region whose name a look found
+    // but whose `open` failed with EMFILE, ENFILE, EACCES or ENOMEM, `mmap`
+    // with ENOMEM, EAGAIN or EACCES, or pre-fault with ENOMEM or EFAULT.
+    // Every look and this call hold `mutex_`, so the latest refusal's four
+    // fields are one refusal's. It can wait behind a look that is
+    // pre-faulting a large region. Not real-time.
     [[nodiscard]] MapRefusals refusals();
 
 private:

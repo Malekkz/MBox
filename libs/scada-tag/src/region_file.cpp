@@ -495,7 +495,8 @@ Result<OpenedRegion> open_region(int dir_fd, std::string_view name,
     if (!region.file.valid()) {
         const int error = errno;
         detail = describe("cannot open", path, error);
-        if (error != ENOENT && error != ELOOP) {
+        if (error == EMFILE || error == ENFILE || error == EACCES ||
+            error == ENOMEM) {
             refused(error);
         }
         switch (error) {
@@ -515,7 +516,6 @@ Result<OpenedRegion> open_region(int dir_fd, std::string_view name,
     struct stat info {};
     if (::fstat(region.file.get(), &info) != 0) {
         const int error = errno;
-        refused(error);
         detail = describe("cannot examine", path, error);
         return Status(StatusCode::IO_ERROR, "cannot examine a region file");
     }
@@ -546,7 +546,9 @@ Result<OpenedRegion> open_region(int dir_fd, std::string_view name,
         access);
     if (!memory.ok()) {
         const int error = errno;
-        refused(error);
+        if (error == ENOMEM || error == EAGAIN || error == EACCES) {
+            refused(error);
+        }
         detail = describe("cannot map", path, error);
         return memory.status();
     }

@@ -24,6 +24,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
+#include <string>
 
 namespace {
 
@@ -43,12 +45,12 @@ struct Seen {
     std::uint8_t quality = 0;
     std::uint16_t flags = 0;
     int first_status = -1;
-    scada_map_status_t first{};
+    scada_map_status first{};
     int raised = -1;  // 0 once the limit was raised again
     int resolve_again = -1;
     int read_again = -1;
     std::uint16_t flags_again = 0;
-    scada_map_status_t second{};
+    scada_map_status second{};
 };
 
 // The limit an observer child lowers.
@@ -71,29 +73,51 @@ int drop_ipc_lock() {
     return result == 0 ? 0 : -1;
 }
 
-// Lowers `limit` so that the next region cannot be mapped. 0 on success.
-int lower(Limit limit) {
-    rlimit now{};
+// The memory this process has locked now, in bytes, from VmLck in
+// /proc/self/status; -1 if it cannot be read.
+long locked_bytes() {
+    std::ifstream status("/proc/self/status");
+    std::string line;
+    while (std::getline(status, line)) {
+        if (line.starts_with("VmLck:")) {
+            constexpr long BYTES_PER_KIB = 1024;
+            return std::stol(line.substr(line.find_first_of("0123456789"))) *
+                   BYTES_PER_KIB;
+        }
+    }
+    return -1;
+}
+
+// Lowers `limit` so that the next region cannot be mapped, keeping the
+// limits as they were in `saved`. Only an observer child calls it. 0 on
+// success.
+int lower(Limit limit, rlimit& saved) {
     if (limit == Limit::DESCRIPTORS) {
         // The lowest free descriptor becomes the limit: no new one fits.
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
         const int probe = ::open("/", O_RDONLY | O_CLOEXEC);
         if (probe < 0 || ::close(probe) != 0 ||
-            ::getrlimit(RLIMIT_NOFILE, &now) != 0) {
+            ::getrlimit(RLIMIT_NOFILE, &saved) != 0) {
             return -1;
         }
-        now.rlim_cur = static_cast<rlim_t>(probe);
-        return ::setrlimit(RLIMIT_NOFILE, &now);
+        rlimit lowered = saved;
+        lowered.rlim_cur = static_cast<rlim_t>(probe);
+        return ::setrlimit(RLIMIT_NOFILE, &lowered);
     }
-    // Every later mapping is locked, and none more may be: the mapping of
-    // the owner's tags is refused (EAGAIN). What is mapped now stays
-    // unlocked, so the limit does not count it.
-    if (drop_ipc_lock() != 0 || ::getrlimit(RLIMIT_MEMLOCK, &now) != 0) {
+    // Every later mapping is locked, and none more may be: the limit is
+    // what this child has locked now (VmLck, usually 0) plus 1 byte, since
+    // mlockall needs a limit above 0, and no further page fits. What is
+    // mapped now stays as it is. As root, CAP_IPC_LOCK would override the
+    // limit, so it is dropped from the effective set first.
+    const long locked = locked_bytes();
+    if (locked < 0 || drop_ipc_lock() != 0 ||
+        ::getrlimit(RLIMIT_MEMLOCK, &saved) != 0) {
         return -1;
     }
-    // 1 byte: mlockall needs a limit above 0, and no page fits in it.
-    now.rlim_cur = 1;
-    if (::setrlimit(RLIMIT_MEMLOCK, &now) != 0) {
+    rlimit lowered = saved;
+    lowered.rlim_cur = static_cast<rlim_t>(locked) + 1;
+    if (lowered.rlim_cur > saved.rlim_cur ||
+        ::setrlimit(RLIMIT_MEMLOCK, &lowered) != 0) {
         return -1;
     }
     // The system call itself: the sanitizers' runtimes replace mlockall
@@ -102,20 +126,15 @@ int lower(Limit limit) {
     return static_cast<int>(::syscall(SYS_mlockall, MCL_FUTURE));
 }
 
-// Gives `limit` back its hard value (and ends mlockall). 0 on success.
-int raise(Limit limit) {
-    rlimit now{};
-    const int resource =
-        limit == Limit::DESCRIPTORS ? RLIMIT_NOFILE : RLIMIT_MEMLOCK;
+// Gives `limit` back the value in `saved`, never more (and ends
+// mlockall). 0 on success.
+int restore(Limit limit, const rlimit& saved) {
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): as in `lower`
     if (limit == Limit::LOCKED_MEMORY && ::syscall(SYS_munlockall) != 0) {
         return -1;
     }
-    if (::getrlimit(resource, &now) != 0) {
-        return -1;
-    }
-    now.rlim_cur = now.rlim_max;
-    return ::setrlimit(resource, &now);
+    return ::setrlimit(
+        limit == Limit::DESCRIPTORS ? RLIMIT_NOFILE : RLIMIT_MEMLOCK, &saved);
 }
 
 // The steps of the observer child. Nothing here may allocate after the
@@ -134,7 +153,8 @@ void observe_with_limit(const scada_attach_opts& options, Limit limit,
         seen.proc_status = scada_proc_status(ctx, io, &status);
     }
     seen.proc_down = status.down;
-    seen.lowered = lower(limit);
+    rlimit saved{};
+    seen.lowered = lower(limit, saved);
     std::uint32_t level = SCADA_INVALID_HANDLE;
     seen.resolve = scada_tag_resolve(ctx, "plant.level", &level);
     scada_value value{};
@@ -142,7 +162,7 @@ void observe_with_limit(const scada_attach_opts& options, Limit limit,
     seen.quality = value.quality;
     seen.flags = value.quality_flags;
     seen.first_status = scada_tag_map_status(ctx, &seen.first);
-    seen.raised = raise(limit);
+    seen.raised = restore(limit, saved);
     // A resolve looks again at a region still missing (section 11.2).
     seen.resolve_again = scada_tag_resolve(ctx, "plant.level", &level);
     value = scada_value{};
@@ -267,7 +287,7 @@ TEST_F(MapStatus, ALockedMemoryLimitIsShownAsEagain) {
 
 TEST_F(MapStatus, ANewContextHasNoRefusal) {
     ASSERT_NE(start_owner(), nullptr);
-    scada_map_status_t status{};
+    scada_map_status status{};
     status.refused = 1;
     EXPECT_EQ(scada_tag_map_status(owner_ctx(), &status), SCADA_OK);
     EXPECT_EQ(status.refused, 0U);
@@ -280,10 +300,10 @@ TEST_F(MapStatus, ANewContextHasNoRefusal) {
 
 TEST_F(MapStatus, NullArgumentsAreInvalid) {
     ASSERT_NE(start_owner(), nullptr);
-    scada_map_status_t status{};
+    scada_map_status status{};
     EXPECT_EQ(scada_tag_map_status(nullptr, &status), SCADA_E_INVALID);
     EXPECT_EQ(scada_tag_map_status(owner_ctx(), nullptr), SCADA_E_INVALID);
-    EXPECT_EQ(sizeof(scada_map_status_t), 32U);
+    EXPECT_EQ(sizeof(scada_map_status), 32U);
 }
 
 }  // namespace

@@ -215,10 +215,9 @@ struct OpenedRegion {
 // file or its size or header differ; IO_ERROR otherwise. Every outcome but
 // success means "region missing" to a reader.
 //
-// If `os_error` is not null, it is set to the errno of a failed `open`,
-// `fstat` or `mmap` other than ENOENT (no such entry) and ELOOP (a symbolic
-// link, a check of section 3.1), and to 0 for any other outcome: what
-// section 3.3 counts as a refusal (#117).
+// If `os_error` is not null, it is set to the errno of a refusal (section
+// 3.3, #117): `open` failing with EMFILE, ENFILE, EACCES or ENOMEM, or
+// `mmap` with ENOMEM, EAGAIN or EACCES; to 0 for any other outcome.
 [[nodiscard]] Result<OpenedRegion> open_region(
     int dir_fd, std::string_view name, const RegionIdentity& identity,
     MapAccess access, std::string& detail, int* os_error = nullptr);

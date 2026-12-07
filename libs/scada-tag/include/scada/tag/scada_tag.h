@@ -498,7 +498,7 @@ typedef struct {
 int scada_owner_info(scada_ctx* ctx, uint16_t owner_index,
                      scada_owner_info_t* out);
 
-/* Values of scada_map_status_t.last_kind: the region of another process
+/* Values of scada_map_status.last_kind: the region of another process
  * that was refused (section 3.3, contract 2.2). */
 /* NOLINTNEXTLINE(performance-enum-size): a C enumeration; C gives it the type int */
 enum {
@@ -526,22 +526,25 @@ typedef struct {
     uint32_t refused_now; /* regions refused at their latest look and not
                              mapped since */
     uint32_t reserved1;   /* 0 */
-} scada_map_status_t; /* NOLINT(readability-identifier-naming): the name is fixed by the contract, section 13 */
+} scada_map_status; /* NOLINT(readability-identifier-naming): the name is fixed by the contract, section 13 */
 
 /*
  * Fills `*out` with the regions of other processes this context could not
- * map (section 3.3): a region whose name a look found but that could not
- * be opened, examined, mapped or pre-faulted, for an error of the
- * operating system other than ENOENT and ELOOP. Such a region reads as missing (its
- * tags BAD with OWNER_DOWN); this call shows why. For a process and an
- * observer context alike; the library itself does not log.
+ * map (section 3.3): a region whose name a look found but whose `open`
+ * failed with EMFILE, ENFILE, EACCES or ENOMEM, `mmap` with ENOMEM, EAGAIN
+ * or EACCES, or pre-fault with ENOMEM or EFAULT. Such a region reads as
+ * missing (its tags BAD with OWNER_DOWN, which looks like a process that is
+ * down); this call tells the two apart. `refused` counts once per refused
+ * region per look (about once a second while the refusal lasts). For a
+ * process and an observer context alike; the library itself does not log.
  *
  * SCADA_OK; SCADA_E_INVALID if an argument is NULL.
  *
- * Not real-time: it can wait for a look in progress. Contract 2.2,
- * section 13.
+ * Not real-time: it can wait behind a look that is pre-faulting a large
+ * region, so a high-priority thread must not call it in its cycle.
+ * Contract 2.2, section 13.
  */
-int scada_tag_map_status(scada_ctx* ctx, scada_map_status_t* out);
+int scada_tag_map_status(scada_ctx* ctx, scada_map_status* out);
 
 /*
  * The handle of the tag in slot `slot` of owner `owner_index` (section

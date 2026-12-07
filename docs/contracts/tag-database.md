@@ -241,18 +241,26 @@ accepted for layout version 1:
   or pre-faulted reads as a missing region: its tags read BAD with
   OWNER_DOWN. That is most often a lack of a resource: `LimitNOFILE`
   (`EMFILE`, `ENFILE`), `LimitMEMLOCK` under `mlockall` (`EAGAIN` from
-  `mmap`, `ENOMEM`), or memory (`ENOMEM`). The library counts each such
-  refusal and keeps the error and the region of the latest one, which
+  `mmap`), or memory (`ENOMEM`). The library counts each such refusal and
+  keeps the error and the region of the latest one, which
   `scada_tag_map_status` reports (section 13, 2.2). `docs/install.md`
   sizes the limits.
-  - A refusal is an error of `open`, `fstat`, `mmap` or `madvise` for a
-    region whose name the look found, other than `ENOENT` (removed
-    meanwhile) and `ELOOP` (a symbolic link in its place, a check of
-    section 3.1).
-  - The checks of section 3.1 failing (owner, size, generation, `ready`)
-    are not refusals: such a region is not ready.
-  - The mapping limit of a queue (16 files, section 9.2) is not one
-    either: it kills the queue as section 9.2 says.
+  - A refusal is one of these errors for a region whose name the look
+    found: `open` with `EMFILE`, `ENFILE`, `EACCES` or `ENOMEM`; `mmap`
+    with `ENOMEM`, `EAGAIN` or `EACCES`; the pre-fault (`madvise`) with
+    `ENOMEM` or `EFAULT`. A pre-fault interrupted by a signal (`EINTR`) is
+    tried again and is not counted.
+  - Not refusals: no entry under the name (`ENOENT`), the checks of section
+    3.1 failing (a symbolic link, the owner, size, generation or `ready`:
+    the region is not ready), any other error (such as `EINVAL` from
+    `madvise`), and the mapping limit of a queue (16 files, section 9.2),
+    which kills the queue as section 9.2 says.
+  - Safety: in the tag, a refusal's OWNER_DOWN looks like a real one. A
+    service that acts on OWNER_DOWN or on a process down, as the driver's
+    check 5 does (driver interface 8.2) and the rules of control lost do
+    (driver interface 8.13.2, rules 1 and 2), must use
+    `scada_tag_map_status` to tell a refusal from a process that is down
+    (#308).
 
 ### 3.4 Deployment requirements
 
@@ -2042,7 +2050,7 @@ int  scada_tag_retain_info(scada_ctx *ctx, uint32_t handle, scada_tag_retain_inf
 int  scada_proc_resolve(scada_ctx *ctx, const char *process_name, uint16_t *index);
 int  scada_proc_status(scada_ctx *ctx, uint16_t index, scada_proc_status_t *out);        /* RT-safe */
 int  scada_owner_info(scada_ctx *ctx, uint16_t owner_index, scada_owner_info_t *out);
-int  scada_tag_map_status(scada_ctx *ctx, scada_map_status_t *out);                   /* 2.2 */
+int  scada_tag_map_status(scada_ctx *ctx, scada_map_status *out);                     /* 2.2; not RT-safe */
 uint32_t scada_tag_handle(uint16_t owner_index, uint32_t slot);                          /* RT-safe; no context */
 
 /* Tags */
@@ -2283,7 +2291,8 @@ typedef struct {
   uint32_t refused_now;          /* regions refused at their latest look and
                                     not mapped since */
   uint32_t reserved1;            /* 0 */
-} scada_map_status_t;            /* 32 bytes */
+} scada_map_status;              /* 32 bytes; offsets 0, 8, 16, 20, 21, 22,
+                                    24, 28 */
 
 typedef struct {
   char     name[32];             /* NUL-terminated */
@@ -2325,25 +2334,36 @@ returns `SCADA_E_INVALID` when `ctx` or `out` is NULL, and `SCADA_OK`
 otherwise. It is not real-time: a driver calls it while it starts, before
 it loads its configuration.
 
-`scada_tag_map_status` (2.2) fills `scada_map_status_t` with the regions of
+`scada_tag_map_status` (2.2) fills `scada_map_status` with the regions of
 other processes that this context could not map (section 3.3). It works
 for a process context and an observer context alike (section 11.4).
 
-- `refused` counts every refusal since the context was made. A region that
-  is refused at each look counts once per look, so a growing count means
-  the cause persists.
+- `refused` counts once per refused region per look. A missing region is
+  looked at again at most once a second by the periodic look (made by
+  `scada_tag_notify` and `scada_tag_status`, section 11.2), and at each
+  `scada_tag_resolve` of one of its tags. So a refusal that persists adds
+  about one a second for each refused region while the process calls those
+  functions; a burst adds a few and stops.
 - `last_errno`, `last_kind`, `last_index` and `last_mono_ns` describe the
-  latest refusal, all four from the same one.
-- `refused_now` counts the regions whose latest look was a refusal. It
-  falls when such a region is mapped, and when it disappears.
+  latest refusal, all four from the same one. Every look, and this call,
+  hold the mutex under which the context looks for regions, so the four
+  are read together.
+- `refused_now` counts regions, each by its kind and index, whose latest
+  look was a refusal. A region leaves the count when its latest look is
+  anything else: it is mapped, it is missing (`ENOENT`), or it fails a
+  check of section 3.1.
+- `last_index` is an owner index, a queue id or a process index; each is
+  below 4,096 (section 14) and fits its 16 bits. `reserved0` and
+  `reserved1` are written as 0.
 
 A process can log the record when `refused` grows; the library itself does
-not log. The call takes the mutex under which the context looks for
-regions, so it can wait for a look in progress; it is not real-time. It
-returns `SCADA_E_INVALID` when `ctx` or `out` is NULL, and `SCADA_OK`
-otherwise; it is not affected by RETIRING. The counts belong to the context
-and start at 0 in a new one (a new generation is a new attach, section
-11.3).
+not log. The call is not real-time: it takes the mutex under which the
+context looks for regions, so it can wait behind a look that is
+pre-faulting a large region, and a high-priority thread must not call it
+in its cycle. It returns `SCADA_E_INVALID` when `ctx` or `out` is NULL, and
+`SCADA_OK` otherwise; it is not affected by RETIRING. The counts belong to
+the context and start at 0 in a new one (a new generation is a new attach,
+section 11.3).
 
 Return codes of `scada_tag_attach`:
 
@@ -2833,7 +2853,7 @@ Smaller points where this contract adds to or narrows the reference:
 | 1.2 | 2026-11-28 | Issue #89 (P2-14b, D-170, D-171), approved by the product owner on 2026-11-28; the committee's corrections to option C. Section 12: the age a bound judges is the downtime of the owner's process, from the alive file `.alive` that `scada-tagd` writes (its format 1, its checks, when it is written, what it carries, TRIPPED, which freezes the stamp, no stamp at a generation switch, the stamp at a stop, a failed write and one unsaved at exit); the age of the retain file decides for a moved or adopted value and when there is no usable entry; the limits of the stamp; the retain part of 1.1 is implemented. Section 3.4: at its first start in a boot `scada-tagd` waits for the clock, at most `--clock-wait-ms` (30 s, at most 60 s), and a stop ends the wait; when the wait runs out the bounded values of another boot restore BAD and stay on file; what counts as synchronised, with the `rtcsync` requirement on the time client; the deployment note on a missing time source. Section 13: `alive_unusable` and a reserved word in `scada_retain_status_t`, the judged age in `scada_tag_retain_info_t`, both 32 bytes. Section 14.1: the alive file in the table, P and the wait among the constants not frozen. Section 15: test 30. |
 | 2.0 | 2026-11-30 | Issue #228 (D-200), approved by the product owner on 2026-11-30 on the committee's rulings. Layout version 2: a request id is `((queue_id + 1) << 48) \| position`, never 0, so an OPERATE or CANCEL can name the first request of queue 0 (sections 9.4, 9.5, 14.2). The introduction and the status: version 2.0, layout version 2 frozen. Nothing else changes. |
 | 2.1 | 2026-12-02 | Issue #104 (D-209), approved by the product owner on 2026-12-02. Section 13: `scada_tag_config_hash` and `SCADA_CONFIG_HASH_SIZE`, the generation's `config_hash` from its header, for a process or an observer context; `SCADA_E_INVALID` for NULL. A driver needs it to load the version of its generation (configuration schemas 13.5). Nothing else changes. |
-| 2.2 (proposed) | 2026-12-07 | Issue #117 (D-248), pending the product owner's approval. Section 13: `scada_tag_map_status` and `scada_map_status_t` (32 bytes), with the `SCADA_REGION_*` values: the count, error, region and time of the regions of other processes a context could not map, and how many are refused now. Section 3.3: such a region still reads as missing; the library counts the refusal and keeps the latest, which the call reports; what counts as a refusal. Nothing else changes. |
+| 2.2 (proposed) | 2026-12-07 | Issue #117 (D-248), pending the product owner's approval. Section 13: `scada_tag_map_status` and `scada_map_status` (32 bytes), with the `SCADA_REGION_*` values: the count, error, region and time of the regions of other processes a context could not map, and how many are refused now. Section 3.3: such a region still reads as missing; the library counts the refusal and keeps the latest, which the call reports; what counts as a refusal; the safety note (#308). Nothing else changes. |
 
 Migration, 2.1 to 2.2: none. One read-only function is added to the
 library interface; no structure, layout, owner, mode, file, return code or

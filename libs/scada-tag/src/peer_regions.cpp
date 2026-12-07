@@ -169,6 +169,27 @@ void PeerRegions::check_kept(const Slot& slot) noexcept {
     }
 }
 
+namespace {
+
+// How often a pre-fault interrupted by a signal is tried again.
+constexpr int PREFAULT_ATTEMPTS = 16;
+
+// Pre-faults `memory`, again after EINTR, which is not a refusal. True on
+// success; on failure errno is as the last madvise left it.
+bool prefault_retrying(const MappedRegion& memory) noexcept {
+    for (int attempt = 0; attempt < PREFAULT_ATTEMPTS; ++attempt) {
+        if (memory.prefault().ok()) {
+            return true;
+        }
+        if (errno != EINTR) {
+            return false;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
 void PeerRegions::note_look(Slot& slot, int error) noexcept {
     if (error == 0) {
         if (slot.refused) {
@@ -287,10 +308,13 @@ bool PeerRegions::look_slot(int dir_fd, Slot& slot) {
     // Brought into memory here, never inside a real-time function. A file
     // that was shrunk after the checks fails here with an error, not later
     // with a signal.
-    if (!opened.value().memory.prefault().ok()) {
-        // errno as madvise left it (MappedRegion::prefault).
+    if (!prefault_retrying(opened.value().memory)) {
+        // errno as madvise left it (MappedRegion::prefault). ENOMEM and
+        // EFAULT are refusals; EINVAL and the rest are not (section 3.3).
         const int prefault_error = errno;
-        note_look(slot, prefault_error != 0 ? prefault_error : EIO);
+        note_look(slot, prefault_error == ENOMEM || prefault_error == EFAULT
+                            ? prefault_error
+                            : 0);
         return drop();
     }
     // The mapping stays without the descriptor, except for a queue region,
