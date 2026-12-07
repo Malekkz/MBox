@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -84,6 +85,51 @@ TEST(RegionSizes, FollowTheLayoutOfTheContract) {
     EXPECT_EQ(strings_region_size(2), 64U + 512U);
     EXPECT_EQ(changes_region_size(1024), 128U + (1024U * 32U));
     EXPECT_EQ(queue_region_size(1024, 256), 128U + (1024U * 256U));
+}
+
+// An allocation that fails with `error` for its first `failures` calls,
+// then succeeds; counts its calls in `calls`.
+class FlakyAllocate {
+public:
+    FlakyAllocate(int failures, int error, int& calls) noexcept
+        : failures_(failures), error_(error), calls_(&calls) {}
+    int operator()() const noexcept {
+        ++*calls_;
+        return *calls_ <= failures_ ? error_ : 0;
+    }
+
+private:
+    int failures_;
+    int error_;
+    int* calls_;
+};
+
+// D-249: an allocation interrupted by a signal is tried again, up to
+// ALLOCATE_ATTEMPTS times in all.
+TEST(RegionAllocation, AnInterruptedAllocationIsTriedAgain) {
+    int calls = 0;
+    EXPECT_EQ(
+        allocate_retrying(FlakyAllocate(ALLOCATE_ATTEMPTS - 1, EINTR, calls)),
+        0);
+    EXPECT_EQ(calls, ALLOCATE_ATTEMPTS);
+}
+
+// The bound (review of PR 313): a storm of signals far longer than the
+// bound ends the retries after ALLOCATE_ATTEMPTS calls with EINTR. The
+// unbounded loop it replaces would go on to the 100th call and succeed.
+TEST(RegionAllocation, AStormOfSignalsEndsTheRetriesAtTheBound) {
+    constexpr int STORM = 100;
+    int calls = 0;
+    EXPECT_EQ(allocate_retrying(FlakyAllocate(STORM, EINTR, calls)), EINTR);
+    EXPECT_EQ(calls, ALLOCATE_ATTEMPTS);
+}
+
+TEST(RegionAllocation, OnlyAnInterruptedAllocationIsTriedAgain) {
+    for (const int error : {ENOSPC, EFBIG, EIO}) {
+        int calls = 0;
+        EXPECT_EQ(allocate_retrying(FlakyAllocate(1, error, calls)), error);
+        EXPECT_EQ(calls, 1) << error;
+    }
 }
 
 class RegionFile : public scada::tag::testing::TempDatabase {

@@ -6510,3 +6510,22 @@ Tests:
 - `HalCompile.AValueListOutputPassesTheWriteShapeCheck`: a value-list output on a HAL line compiles, with a raw width of 1.
 - `TestHalTwoDevices.EachPointReachesItsOwnLine`: two devices on one channel; the samples are numbered 0 and 2 within the channel, and a write to point 3 sets the second device's line only.
 - Mutants checked: with `HalBinding::writable_shape` false, the value-list test fails; without keeping `at_start` through the output compile, three tests fail; with `HalBinding::outputs_need_at_start` false, the framework-refusal test fails.
+
+## D-249: The allocation of a new region file is retried at most 16 times after EINTR
+Date: 2026-12-07
+Phase / issue: 2; follows #117 (the review of PR 313)
+Status: accepted for review
+
+Context: `RegionBuilder::create` gives a new region file every block with `posix_fallocate`, so that a full file system fails at attach and not later with a signal. It retried the call after EINTR with no bound. A storm of signals could keep a process looping there while it attaches. The committee's review of PR 313 found it next to the pre-fault retry, which PR 313 bounded (`PREFAULT_ATTEMPTS`, D-248).
+
+Decision:
+- `allocate_retrying` calls `posix_fallocate` again only after EINTR, at most `ALLOCATE_ATTEMPTS` = 16 times, the same number as the pre-fault.
+- If the 16th attempt still gives EINTR, the creation fails as any other allocation error does: IO_ERROR "cannot allocate a region file", with the detail naming the error. The temporary file is removed, and attach fails with `SCADA_E_IO`; the process may attach again.
+- ENOSPC and EFBIG keep RESOURCE_EXHAUSTED. Without a storm of signals nothing changes.
+
+Reason: a bound keeps the attach from looping without end. 16 is far above the interruptions a creation sees in practice, which is one or two. No contract change: TD says nothing about EINTR here, and `SCADA_E_IO` already covers a failed creation.
+
+Consequences: tests `RegionAllocation.*` in `scada-tag-unit-test`, through a fake allocation:
+- 15 EINTR, then success: success after 16 calls.
+- A storm of 100 EINTR: EINTR after 16 calls. This test fails with the unbounded loop, which reaches the 100th call and succeeds.
+- ENOSPC, EFBIG and EIO: one call, no retry.

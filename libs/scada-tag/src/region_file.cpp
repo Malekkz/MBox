@@ -417,11 +417,10 @@ Result<RegionBuilder> RegionBuilder::create(int dir_fd, std::string_view name,
                             "no room for a region file")
                    : Status(StatusCode::IO_ERROR, "cannot size a region file");
     }
-    // Returns the error number; errno is not set.
-    int allocated = ::posix_fallocate(builder.file_.get(), 0, size);
-    while (allocated == EINTR) {
-        allocated = ::posix_fallocate(builder.file_.get(), 0, size);
-    }
+    // posix_fallocate returns the error number; errno is not set.
+    const int allocated = allocate_retrying([&builder, size]() noexcept {
+        return ::posix_fallocate(builder.file_.get(), 0, size);
+    });
     if (allocated != 0) {
         detail = describe("cannot allocate", builder.temporary_, allocated);
         return allocated == ENOSPC || allocated == EFBIG

@@ -15,6 +15,7 @@
 
 #include <sys/types.h>
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -140,6 +141,25 @@ struct RegionIdentity {
 [[nodiscard]] Result<std::vector<std::string>> list_directory(
     int dir_fd, std::string& detail, bool& complete);
 
+// How often the allocation of a region file is tried when a signal
+// interrupts it (decision D-249).
+inline constexpr int ALLOCATE_ATTEMPTS = 16;
+
+// Calls `allocate_once` (returning 0, or an error number as
+// `posix_fallocate` does) again after EINTR, at most ALLOCATE_ATTEMPTS
+// times, and returns its last result: a storm of signals cannot keep the
+// creation of a region looping (review of PR 313). Any other error is not
+// retried.
+template <typename AllocateOnce>
+[[nodiscard]] int allocate_retrying(AllocateOnce allocate_once) noexcept {
+    int error = allocate_once();
+    for (int attempt = 1; attempt < ALLOCATE_ATTEMPTS && error == EINTR;
+         ++attempt) {
+        error = allocate_once();
+    }
+    return error;
+}
+
 // A region file under construction (section 3.2). It exists under its
 // temporary name until `publish`; if the builder is destroyed before that,
 // the temporary file is removed.
@@ -154,7 +174,8 @@ public:
     // `dir_fd` is borrowed and must stay open for the life of the builder.
     // `name` is a region name built from validated names. A temporary file
     // of the same name and process id left by an earlier run is replaced.
-    // RESOURCE_EXHAUSTED if the file system has no room, IO_ERROR otherwise.
+    // RESOURCE_EXHAUSTED if the file system has no room, IO_ERROR otherwise,
+    // also when every one of ALLOCATE_ATTEMPTS allocations was interrupted.
     [[nodiscard]] static Result<RegionBuilder> create(
         int dir_fd, std::string_view name, const RegionIdentity& identity,
         std::string& detail);
