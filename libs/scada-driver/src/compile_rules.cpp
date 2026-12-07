@@ -6,6 +6,7 @@
 #include "compile_rules.h"
 
 #include "compile_reader.h"
+#include "scada/common/large_allocator.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/name_pattern.h"
@@ -1593,7 +1594,9 @@ void compile_device_rules(Reader& reader, NodeId node, CompiledDevice& device,
     }
     RulesCompiler rules(reader, node, device, context);
     rules.device_time();
-    std::vector<NodeId> nodes;
+    // A large container, reserved whole (D-240).
+    LargeVector<NodeId> nodes;
+    nodes.reserve(reader.items(node, "points").size());
     std::size_t index = 0;
     for (const NodeId point : reader.items(node, "points")) {
         nodes.push_back(point);

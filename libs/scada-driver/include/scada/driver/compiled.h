@@ -10,6 +10,7 @@
 // This slice holds what scheduling needs (sections 6.1 to 6.6); the keys of
 // failure handling, writes and diagnostics join it with their slices.
 
+#include "scada/common/large_allocator.h"
 #include "scada/conf/defaults.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/identity.h"
@@ -332,7 +333,8 @@ struct CompiledDevice {
     // view of it survives a move of the device.
     std::unique_ptr<HealthTable> health{};
     // NOLINTEND(readability-redundant-member-init)
-    std::vector<CompiledPoint> points;
+    // A large container (D-240): its block is mapped, not from the heap.
+    LargeVector<CompiledPoint> points;
     // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
     std::vector<CompiledOutput> outputs{};
     // The read rules `plan` takes (6.3): `max_values_per_request` from the

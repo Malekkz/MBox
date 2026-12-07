@@ -21,6 +21,7 @@
 // be read from any.
 
 #include "command_link.h"
+#include "scada/common/large_allocator.h"
 #include "scada/driver/carry_types.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
@@ -512,7 +513,7 @@ private:
     // `read_now_requests` of each device a target names, built at the
     // start by `add_target`.
     std::map<std::pair<std::uint32_t, std::uint32_t>,
-             std::vector<std::uint32_t>>
+             LargeVector<std::uint32_t>>
         read_now_tables_;
     // Per channel, per device: where its points and outputs start.
     std::vector<std::vector<std::size_t>> first_point_;

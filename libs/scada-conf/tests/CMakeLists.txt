@@ -183,6 +183,7 @@ else()
     "${conf_src}/utf8.cpp"
     "${common_src}/fd.cpp"
     "${common_src}/json_strings.cpp"
+    "${common_src}/large_allocator.cpp"
     "${common_src}/panic.cpp"
     "${common_src}/status.cpp")
   target_include_directories(scada-conf-test-checker PRIVATE

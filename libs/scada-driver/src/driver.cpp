@@ -912,6 +912,21 @@ private:
     // attached, `config_state` 2 with that record (item 4 of the review of
     // PR 254).
     std::optional<std::string> damaged_;
+    // The test-only block of `pin_small_block_at_attach` (D-240).
+    static constexpr std::size_t PINNED_BYTES = 24;
+    std::unique_ptr<std::array<std::byte, PINNED_BYTES>> pinned_;
+    void pin_small_block() noexcept {
+        if (!settings_.pin_small_block_at_attach) {
+            return;
+        }
+        try {
+            // The new block before the old one goes: a block stays alive.
+            pinned_ = std::make_unique<std::array<std::byte, PINNED_BYTES>>();
+        } catch (const std::bad_alloc&) {
+            // A test hook: without memory there is nothing to pin.
+            pinned_.reset();
+        }
+    }
     // The workers' log queues, by the name of the channel, kept across an
     // attach again: a Logger keeps every queue it made (log.h).
     std::map<std::string, std::shared_ptr<LogQueue>, std::less<>>
@@ -1385,11 +1400,23 @@ Status Driver::Impl::resolve(const CompiledChannel& channel,
     // reused none of the room freed below them (+36 MiB at the worst tree's
     // fixed version, GenerationChangeMemory; D-233).
     std::size_t outputs = 0;
+    std::size_t points = 0;
+    std::size_t bit_rules = 0;
     for (const CompiledDevice& device : channel.devices) {
         outputs += device.outputs.size();
+        points += device.points.size();
+        for (const CompiledPoint& point : device.points) {
+            bit_rules += point.rules.bits.size();
+        }
     }
     out.panel_first.reserve(channel.devices.size());
     out.panels.reserve(outputs);
+    // The point and bit handles reserved whole too (D-240): large
+    // containers, mapped once rather than grown.
+    out.first.reserve(channel.devices.size());
+    out.handles.reserve(points);
+    out.bit_first.reserve(points);
+    out.bits.reserve(bit_rules);
     // Every device, disabled ones too: their tags are the channel's.
     std::size_t count = 0;
     for (const CompiledDevice& device : channel.devices) {
@@ -2461,6 +2488,7 @@ detail::AttachVerdict Driver::Impl::connect(Status& failure) noexcept {
     }
     switch (verdict) {
         case detail::AttachVerdict::ATTACHED:
+            pin_small_block();
             break;
         case detail::AttachVerdict::WAIT:
             waiting_for("waiting for the tag database", LogLevel::NOTICE,

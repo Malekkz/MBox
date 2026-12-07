@@ -4,6 +4,7 @@
 #include "compile_outputs.h"
 
 #include "compile_reader.h"
+#include "scada/common/large_allocator.h"
 #include "scada/common/result.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/conf/node.h"
@@ -119,7 +120,7 @@ private:
         const auto [entry, made] =
             indexed_.try_emplace(std::pair{channel, device});
         if (made) {
-            const std::vector<CompiledPoint>& points =
+            const LargeVector<CompiledPoint>& points =
                 out_->channels[channel].devices[device].points;
             entry->second.reserve(points.size());
             for (std::size_t point = 0; point < points.size(); ++point) {

@@ -5,6 +5,7 @@
 // from the tag library, so that a test's sink keeps them as the writer
 // does and checks each write against the text it was given.
 
+#include "scada/common/large_allocator.h"
 #include "scada/common/realtime.h"
 #include "scada/common/result.h"
 #include "scada/driver/channel_engine.h"
@@ -68,9 +69,9 @@ struct PendingText {
 // long; and `last`, for each point handle, its last pending write in
 // `texts` or NO_PENDING, so that a write finds it at once (D-237, D-238).
 struct PendingRoom {
-    std::vector<PendingText> texts;
-    std::vector<char> bytes;
-    std::vector<std::uint32_t> last;
+    LargeVector<PendingText> texts;  // large containers (D-240)
+    LargeVector<char> bytes;
+    LargeVector<std::uint32_t> last;
 };
 
 // The room for `channel`, whose devices have `caps` and whose writer has
@@ -154,9 +155,9 @@ private:
                                                  std::size_t length) noexcept;
     [[nodiscard]] bool in_arena(const char* text) const noexcept;
 
-    std::vector<PendingText> texts_;   // capacity: pending_capacity
-    std::vector<char> arena_;          // pending_text_bytes long
-    std::vector<std::uint32_t> last_;  // PendingRoom::last
+    LargeVector<PendingText> texts_;   // capacity: pending_capacity
+    LargeVector<char> arena_;          // pending_text_bytes long
+    LargeVector<std::uint32_t> last_;  // PendingRoom::last
     std::size_t arena_used_ = 0;
     // The `text_bytes` of the sample being processed (sample_begins).
     std::size_t next_text_bytes_ = TagSink::NO_TEXT;

@@ -67,6 +67,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -1696,16 +1697,39 @@ struct ChangeFigures {
     // After the change into a damaged version and the fixed version's
     // load (the committee on PR 265): VmHWM must not have grown.
     std::int64_t fixed_hwm_kib = -1;
+    // Allocations of LARGE_BLOCK_BYTES or more through operator new over the
+    // driver's whole run (scada-drv-test-counted; D-240): the large
+    // containers are mapped, so 0. -1 if the count was not printed.
+    std::int64_t large_allocations = -1;
+    // From the driver's launch to its first `driver-running` record: the
+    // attach, load, compile and start of generation 1 (D-240's timings).
+    std::int64_t start_ms = -1;
 };
+
+// The count scada-drv-test-counted prints at its end, or -1.
+std::int64_t large_allocations_of(std::string_view err) {
+    constexpr std::string_view KEY =
+        "scada-drv-test-counted: large allocations ";
+    const std::size_t found = err.rfind(KEY);
+    if (found == std::string_view::npos) {
+        return -1;
+    }
+    std::int64_t count = 0;
+    const std::string_view digits = err.substr(found + KEY.size());
+    const auto [end, error] =
+        std::from_chars(digits.data(), digits.data() + digits.size(), count);
+    return error == std::errc{} ? count : -1;
+}
 
 // scada-drv-test --store on the change's store and base directory, its
 // channel at a port where nothing listens.
 std::optional<scada::test::ChildProcess> start_change_driver(
-    const std::vector<std::string>& extra = {}) {
+    const std::vector<std::string>& extra = {},
+    const char* command_variable = "SCADA_DRV_TEST_COMMAND") {
     std::vector<std::string> command{"env", "-u", "NOTIFY_SOCKET", "-u",
                                      "WATCHDOG_USEC"};
     const std::vector<std::string> drv = scada::test::tagd::command_from(
-        "SCADA_DRV_TEST_COMMAND",
+        command_variable,
         {"--base-dir", change_base_dir(), "--retain-dir",
          scada::test::tagd::retain_dir_for(change_base_dir()), "--tagd-uid",
          std::to_string(::geteuid()), "--store", change_store()});
@@ -1843,7 +1867,8 @@ std::string damaged_then_fixed(
 // and its records. Every generation is the tree `make` gives.
 ChangeFigures measure_change(
     std::optional<scada::test::tagd::RunningTagd>& tagd,
-    scada::test::ChildProcess& driver, std::string (*make)()) {
+    scada::test::ChildProcess& driver, std::string (*make)(),
+    std::chrono::steady_clock::time_point launched) {
     ChangeFigures figures;
     // A step that failed leaves neither process running.
     const auto stop_all = [&](std::string failure) {
@@ -1858,6 +1883,9 @@ ChangeFigures measure_change(
     if (!driver_logs(driver, R"(MESSAGE_ID="driver-running")")) {
         return stop_all("no start: " + driver.err());
     }
+    figures.start_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - launched)
+                           .count();
     figures.start_peak_kib = status_kib_of(driver.pid(), "VmPeak");
     std::string failure;
     if (prepare_generation(2, Run::DRIVER_TAGS_MORE, ID_TWO, failure, make)
@@ -1882,7 +1910,8 @@ ChangeFigures measure_change(
 
 // Generation 1 prepared, scada-tagd and the driver started, the change
 // measured, the base directory removed.
-ChangeFigures run_change(std::string (*make)() = worst_file) {
+ChangeFigures run_change(std::string (*make)() = worst_file,
+                         const std::vector<std::string>& extra = {}) {
     namespace fs = std::filesystem;
     ChangeFigures figures;
     if (prepare_generation(1, Run::DRIVER_TAGS, ID_ONE, figures.failure, make)
@@ -1902,13 +1931,18 @@ ChangeFigures run_change(std::string (*make)() = worst_file) {
         figures.failure = "scada-tagd did not start";
         return figures;
     }
-    std::optional<scada::test::ChildProcess> driver = start_change_driver();
+    // The counting build (D-240): its large allocations are counted over
+    // the start, the change, the damaged version and its fix.
+    const auto launched = std::chrono::steady_clock::now();
+    std::optional<scada::test::ChildProcess> driver =
+        start_change_driver(extra, "SCADA_DRV_TEST_COUNTED_COMMAND");
     if (!driver.has_value()) {
         scada::test::tagd::stop(*tagd);
         figures.failure = "the driver did not start";
         return figures;
     }
-    figures = measure_change(tagd, *driver, make);
+    figures = measure_change(tagd, *driver, make, launched);
+    figures.large_allocations = large_allocations_of(driver->err());
     fs::remove_all(change_base_dir(), error);
     return figures;
 }
@@ -1925,6 +1959,10 @@ void report_change(const ChangeFigures& figures,
                                     std::to_string(figures.hwm_kib));
     ::testing::Test::RecordProperty("fixed_vm_hwm_kib",
                                     std::to_string(figures.fixed_hwm_kib));
+    ::testing::Test::RecordProperty("large_allocations",
+                                    std::to_string(figures.large_allocations));
+    ::testing::Test::RecordProperty("start_ms",
+                                    std::to_string(figures.start_ms));
     std::cout << "generation change of " << tree
               << ": RETIRING to "
                  "config_state 1 "
@@ -1953,6 +1991,26 @@ TEST(GenerationChangeMemory, TheWorstTreeToTheWorstTreeAddsNoMemory) {
     // removed.
     EXPECT_GT(figures.fixed_hwm_kib, 0);
     EXPECT_LE(figures.fixed_hwm_kib, figures.hwm_kib + FIXED_HWM_MARGIN_KIB);
+    // No large container went back to the heap (D-240).
+    EXPECT_EQ(figures.large_allocations, 0);
+}
+
+// The same change with one small heap block kept alive from each attach
+// (#294, D-240): a long-lived small block where the attach falls, as the
+// layouts that failed PR 286 and PR 288 had. The large containers are
+// mapped, so no small block can stop the fixed version from reusing the
+// damaged one's room: the margin holds whatever the attach leaves.
+TEST(GenerationChangeMemory,
+     AWorstTreeChangeWithASmallBlockPinnedAtAttachAddsNoMemory) {
+    const ChangeFigures figures =
+        run_change(worst_file, {"--pin-small-block-at-attach"});
+    ASSERT_EQ(figures.failure, "");
+    report_change(figures, "the worst tree, a block pinned at attach");
+    EXPECT_LE(figures.peak_kib, figures.start_peak_kib);
+    EXPECT_LE(figures.hwm_kib, START_PEAK_LIMIT_KIB);
+    EXPECT_GT(figures.fixed_hwm_kib, 0);
+    EXPECT_LE(figures.fixed_hwm_kib, figures.hwm_kib + FIXED_HWM_MARGIN_KIB);
+    EXPECT_EQ(figures.large_allocations, 0);
 }
 
 // The same change on the worst tree with STRING points (#293, D-237): the
@@ -1970,6 +2028,8 @@ TEST(GenerationChangeMemory, TheStringsTreeToTheStringsTreeAddsNoMemory) {
     EXPECT_LE(figures.hwm_kib, START_PEAK_LIMIT_KIB);
     EXPECT_GT(figures.fixed_hwm_kib, 0);
     EXPECT_LE(figures.fixed_hwm_kib, figures.hwm_kib + FIXED_HWM_MARGIN_KIB);
+    // No large container went back to the heap (D-240).
+    EXPECT_EQ(figures.large_allocations, 0);
 }
 
 // --- The reload's memory (the owner's (a); D-223) ---------------------------

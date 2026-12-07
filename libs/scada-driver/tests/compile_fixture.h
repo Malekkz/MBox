@@ -73,7 +73,7 @@ inline std::optional<conf::ExpandedConfig> expanded_of(
         return std::nullopt;
     }
     conf::ScalarTypes types(*document);
-    std::vector<std::uint32_t> instance_of(document->size(),
+    LargeVector<std::uint32_t> instance_of(document->size(),
                                            conf::ExpandedTree::NO_INSTANCE);
     // One authority entry per output, as the writer gives them (CS 13.3):
     // area `a`, which blocks nothing and has no panel.

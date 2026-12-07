@@ -302,7 +302,7 @@ private:
     std::vector<std::uint32_t> instance_map_;
     std::vector<Location> instances_;
     std::vector<ScalarType> types_;
-    std::vector<std::uint32_t> instance_of_;
+    LargeVector<std::uint32_t> instance_of_;
 };
 
 // The outputs of `files` by the process that writes their target, in the

@@ -11,6 +11,7 @@
 // Units are the protocol's: a register, a bit. An address space is the
 // protocol's too (a Modbus table); the framework only compares them.
 
+#include "scada/common/large_allocator.h"
 #include "scada/common/status.h"
 
 #include <cstddef>
@@ -122,7 +123,7 @@ struct Request {
 // The plan of one device.
 struct ReadPlan {
     // Every request: the planned ones first, then the split forms.
-    std::vector<Request> requests;
+    LargeVector<Request> requests;  // a large container (D-240)
     // For each poll group of the channel, the planned requests of one period
     // in the order they are sent.
     std::vector<std::vector<std::uint32_t>> by_group;
@@ -175,7 +176,7 @@ inline constexpr std::uint32_t NO_READ_NOW =
 // for the start, where one call per point would be quadratic in it (the
 // output-dense memory tree of 8a-2c-1: about 100 s for 65,536 points a
 // device). Allocates: not for real-time code.
-[[nodiscard]] std::vector<std::uint32_t> read_now_requests(const ReadPlan& plan,
+[[nodiscard]] LargeVector<std::uint32_t> read_now_requests(const ReadPlan& plan,
                                                            std::size_t points);
 
 // Plans the points of one device for `poll_groups` poll groups within
@@ -201,7 +202,7 @@ inline constexpr std::uint32_t NO_READ_NOW =
 // range, limits given twice for a space, an identity point in a side-effect
 // or exclusive range or read with one, a point in no poll group that is not
 // an identity point. Allocates.
-[[nodiscard]] Status plan_blocks(const std::vector<PlanPoint>& points,
+[[nodiscard]] Status plan_blocks(std::span<const PlanPoint> points,
                                  const ReadRules& rules,
                                  std::uint32_t poll_groups, ReadPlan& out);
 

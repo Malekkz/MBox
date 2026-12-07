@@ -194,7 +194,7 @@ add_dependencies(scada-driver-transport-test scada-driver-test-sim)
 # A driver process of the test protocol, for the integration tests of the
 # driver process in tests/integration (decision D-142). Not installed.
 # Its logic is a library of its own, so that the unit tests reach it.
-add_library(scada-drv-test-support STATIC drv_test_support.cpp test_protocol.cpp
+add_library(scada-drv-test-support STATIC drv_test_run.cpp drv_test_support.cpp test_protocol.cpp
   test_protocol_configure.cpp)
 target_link_libraries(scada-drv-test-support PUBLIC scada::driver)
 target_include_directories(scada-drv-test-support PUBLIC
@@ -203,6 +203,14 @@ scada_target_defaults(scada-drv-test-support)
 add_executable(scada-drv-test drv_test_main.cpp)
 target_link_libraries(scada-drv-test PRIVATE scada-drv-test-support)
 scada_target_defaults(scada-drv-test)
+# The same driver with a counting operator new (D-240): the guard that the
+# large containers stay off the heap. Not in the sanitizer builds, whose
+# runtime replaces operator new itself.
+if(NOT SCADA_SANITIZER)
+  add_executable(scada-drv-test-counted drv_test_counted_main.cpp)
+  target_link_libraries(scada-drv-test-counted PRIVATE scada-drv-test-support)
+  scada_target_defaults(scada-drv-test-counted)
+endif()
 
 # The order path allocates nothing (DI 2.5, conformance test 3; D-180): a
 # program of its own, which replaces the global allocator to count. Not in
@@ -256,9 +264,10 @@ if(SCADA_SANITIZER STREQUAL "")
     # The start is measured attached to a real generation (8a-3b); the
     # check mode as the real child of stage 7 (8a-4).
     ENVIRONMENT "SCADA_TAGD_COMMAND=${memory_tagd_command}"
-      "SCADA_DRV_TEST_COMMAND=$<TARGET_FILE:scada-drv-test>")
+      "SCADA_DRV_TEST_COMMAND=$<TARGET_FILE:scada-drv-test>"
+      "SCADA_DRV_TEST_COUNTED_COMMAND=$<TARGET_FILE:scada-drv-test-counted>")
   add_dependencies(scada-driver-compile-memory-perf-test scada-tagd
-    scada-drv-test)
+    scada-drv-test scada-drv-test-counted)
   target_include_directories(scada-driver-compile-memory-perf-test PRIVATE
     ${PROJECT_SOURCE_DIR}/tests/integration
     ${PROJECT_SOURCE_DIR}/libs/scada-driver/src)

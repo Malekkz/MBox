@@ -1,5 +1,6 @@
 #include "scada/driver/command_check.h"
 
+#include "scada/common/large_allocator.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/identity.h"
@@ -340,7 +341,7 @@ CheckOutcome check_read_now(const CheckTarget& target) noexcept {
     if (target.device == nullptr || target.point == nullptr) {
         return answer(rejected(Reason::UNKNOWN_TARGET));
     }
-    const std::vector<CompiledPoint>& points = target.device->points;
+    const LargeVector<CompiledPoint>& points = target.device->points;
     const auto found = std::find_if(points.begin(), points.end(),
                                     [&target](const CompiledPoint& point) {
                                         return &point == target.point;
