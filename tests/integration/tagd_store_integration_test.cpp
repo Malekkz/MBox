@@ -1,0 +1,311 @@
+// Integration test of scada-tagd on the version store (configuration
+// schemas 13.5; decision D-227): it builds from the version `active`
+// names, reports that version's config_id with config_state 1, reports a
+// reload at once, logs a new tag set, waits for a first `active` without
+// reporting readiness, and records a refused tag set for scada-conf while
+// the services keep waiting for a generation.
+
+#include "tagd_fixture.h"
+
+#include "start_wait.h"
+
+#include "scada/common/result.h"
+#include "scada/confcommit/observe.h"
+#include "scada/confcommit/refused.h"
+#include "scada/confcommit/tag_reports.h"
+#include "scada/confstore/layout.h"
+#include "scada/confstore/records.h"
+#include "scada/tag/scada_tag.h"
+#include "scada/tag/tag_set.h"
+#include "scada/tag/tag_set_json.h"
+#include "scada/test/temp_directory.h"
+
+#include <gtest/gtest.h>
+
+#include <signal.h>  // NOLINT(modernize-deprecated-headers): POSIX signal numbers are declared here, not in <csignal>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <ios>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+
+namespace scada::test::tagd {
+namespace {
+
+namespace fs = std::filesystem;
+using confstore::VersionNumber;
+
+constexpr mode_t BASE_DIR_MODE = 02750;
+// Short enough that the wait for `active` feeds it within the test.
+constexpr std::chrono::milliseconds FAST_WATCHDOG{200};
+constexpr std::int64_t SOME_TIME_MS = 1000;
+// Two `config_id`s that differ in their first 64 bits, as two versions'
+// do.
+constexpr std::string_view FIRST_ID =
+    "1111111111111111000000000000000000000000000000000000000000000000";
+constexpr std::string_view SECOND_ID =
+    "2222222222222222000000000000000000000000000000000000000000000000";
+
+// The text of a config hash, as meta.json carries it.
+std::string hex_of(const scada::tag::ConfigHash& hash) {
+    constexpr std::string_view DIGITS = "0123456789abcdef";
+    constexpr unsigned NIBBLE = 4;
+    constexpr unsigned LOW = 0x0FU;
+    std::string text;
+    for (const std::uint8_t byte : hash) {
+        text.push_back(DIGITS[byte >> NIBBLE]);
+        text.push_back(DIGITS[byte & LOW]);
+    }
+    return text;
+}
+
+class TagdStore : public ::testing::Test {
+protected:
+    void SetUp() override {
+        std::optional<TempDirectory> temp =
+            TempDirectory::create("scada-tagd-store-it-");
+        ASSERT_TRUE(temp.has_value());
+        root_ = temp.value().path();
+        temp_.emplace(std::move(temp).value());
+        fs::create_directories(store() / "versions");
+        fs::create_directory(run_dir());
+        fs::create_directory(base());
+        ASSERT_EQ(::chmod(base().c_str(), BASE_DIR_MODE), 0);
+    }
+
+    // A test that failed before stopping scada-tagd leaves no process.
+    void TearDown() override {
+        // False, harmlessly, when it was stopped already.
+        if (tagd_.has_value()) {
+            static_cast<void>(tagd_->child.send_signal(SIGKILL));
+        }
+    }
+
+    [[nodiscard]] fs::path store() const { return root_ / "conf"; }
+    [[nodiscard]] fs::path run_dir() const { return root_ / "run"; }
+    [[nodiscard]] fs::path base() const { return root_ / "base"; }
+    [[nodiscard]] fs::path refused() const {
+        return run_dir() / "refused.json";
+    }
+
+    // A tag set with scada-tagd, its owner and its two tags (12.5), and
+    // the process `io`; with `spare`, one more process, so another
+    // config_hash.
+    static std::string tag_set_text(bool spare) {
+        const std::string uid = std::to_string(::geteuid());
+        std::string text = R"({"format": 1, "processes": [{"name": "tagd", )"
+                           R"("uid": )" +
+                           uid + R"(}, {"name": "io", "uid": )" + uid + "}";
+        if (spare) {
+            text += R"(, {"name": "spare", "uid": )" + uid + "}";
+        }
+        text += R"(], "owners": [{"name": "tagd", "process": "tagd"}], )"
+                R"("queues": [], "tags": [)"
+                R"({"name": "sys.proc.tagd.config_id", "owner": "tagd", )"
+                R"("type": "uint64"}, )"
+                R"({"name": "sys.proc.tagd.config_state", "owner": "tagd", )"
+                R"("type": "int64"}]})"
+                "\n";
+        return text;
+    }
+
+    static std::string config_hash_of(const std::string& text) {
+        std::string detail;
+        const Result<scada::tag::TagSet> parsed =
+            scada::tag::parse_tag_set_json(text, detail);
+        EXPECT_TRUE(parsed.ok()) << detail;
+        const Result<scada::tag::ConfigHash> hash =
+            scada::tag::config_hash(parsed.value(), detail);
+        EXPECT_TRUE(hash.ok()) << detail;
+        return hex_of(hash.value());
+    }
+
+    // `versions/<n>` with `tag_set` and a meta.json that carries
+    // `config_hash` (by default the tag set's own) and `config_id`.
+    void add_version(VersionNumber number, const std::string& tag_set,
+                     std::string_view config_id,
+                     std::optional<std::string> config_hash = std::nullopt) {
+        const fs::path dir =
+            store() / "versions" / confstore::version_name(number);
+        fs::create_directory(dir);
+        confstore::Meta meta;
+        meta.version = number;
+        meta.author = {0, "root"};
+        meta.time_ms = SOME_TIME_MS;
+        meta.config_id = std::string(config_id);
+        meta.config_hash = config_hash.value_or(config_hash_of(tag_set));
+        meta.expanded_format = "1";
+        const Result<std::string> meta_text = confstore::write_meta(meta);
+        ASSERT_TRUE(meta_text.ok());
+        std::ofstream(dir / "meta.json", std::ios::binary) << meta_text.value();
+        std::ofstream(dir / "tag-set.json", std::ios::binary) << tag_set;
+    }
+
+    // Switches `active` as scada-conf does: a new link renamed over it.
+    void set_active(VersionNumber number) {
+        const fs::path temporary = store() / "active.tmp";
+        fs::create_symlink(confstore::link_target(number), temporary);
+        fs::rename(temporary, store() / "active");
+    }
+
+    RunningTagd& start(std::chrono::milliseconds watchdog = QUIET_WATCHDOG) {
+        std::optional<RunningTagd> started = start_tagd_on_store(
+            store().string(), run_dir().string(), base().string(), watchdog);
+        if (!started.has_value()) {
+            ADD_FAILURE() << "scada-tagd did not start";
+            std::abort();
+        }
+        // RunningTagd moves but does not move-assign.
+        tagd_.reset();
+        tagd_.emplace(std::move(*started));
+        return *tagd_;
+    }
+
+    // scada-tagd's report, read as scada-conf reads it.
+    [[nodiscard]] confcommit::ProcessReading report() const {
+        confcommit::TagReportSource source(
+            {.base_dir = base().string(), .tagd_uid = ::geteuid()});
+        return source.read("tagd");
+    }
+
+    // Waits until scada-tagd has logged `line` past what it logged so far
+    // when `from` was taken.
+    static ::testing::AssertionResult logs_after(RunningTagd& tagd,
+                                                 std::string_view line,
+                                                 std::size_t from) {
+        return logs(tagd, line, from);
+    }
+
+private:
+    std::optional<TempDirectory> temp_;
+    fs::path root_;
+    std::optional<RunningTagd> tagd_;
+};
+
+TEST_F(TagdStore, BuildsFromActiveAndReportsItsConfigId) {
+    add_version(1, tag_set_text(false), FIRST_ID);
+    set_active(1);
+    RunningTagd& tagd = start();
+    ASSERT_TRUE(receives(tagd.listener, "READY=1")) << tagd.child.err();
+    ASSERT_TRUE(logs(tagd, "configuration reported"));
+    const confcommit::ProcessReading reading = report();
+    EXPECT_EQ(reading.config_id, confcommit::config_id_tag(FIRST_ID));
+    EXPECT_EQ(reading.config_state, 1);
+    EXPECT_FALSE(fs::exists(refused()));
+    stop(tagd);
+}
+
+TEST_F(TagdStore, AReloadAndASwitchBackAreReportedAtOnce) {
+    const std::string tag_set = tag_set_text(false);
+    add_version(1, tag_set, FIRST_ID);
+    add_version(2, tag_set, SECOND_ID);
+    set_active(1);
+    RunningTagd& tagd = start();
+    ASSERT_TRUE(receives(tagd.listener, "READY=1")) << tagd.child.err();
+    ASSERT_TRUE(logs(tagd, "configuration reported"));
+
+    // R1 and R2 in one report: scada-tagd has nothing to apply (D-227).
+    std::size_t from = tagd.child.err().size();
+    set_active(2);
+    ASSERT_TRUE(logs_after(tagd, "configuration reported", from));
+    confcommit::ProcessReading reading = report();
+    EXPECT_EQ(reading.config_id, confcommit::config_id_tag(SECOND_ID));
+    EXPECT_EQ(reading.config_state, 1);
+
+    // A switch back to the version it ran is the same path (13.5).
+    from = tagd.child.err().size();
+    set_active(1);
+    ASSERT_TRUE(logs_after(tagd, "configuration reported", from));
+    reading = report();
+    EXPECT_EQ(reading.config_id, confcommit::config_id_tag(FIRST_ID));
+    EXPECT_EQ(reading.config_state, 1);
+    stop(tagd);
+}
+
+TEST_F(TagdStore, AnotherTagSetIsLoggedAndNotReported) {
+    add_version(1, tag_set_text(false), FIRST_ID);
+    add_version(2, tag_set_text(true), SECOND_ID);
+    set_active(1);
+    RunningTagd& tagd = start();
+    ASSERT_TRUE(receives(tagd.listener, "READY=1")) << tagd.child.err();
+    ASSERT_TRUE(logs(tagd, "configuration reported"));
+    const std::size_t from = tagd.child.err().size();
+    set_active(2);
+    // The generation change at run time is slice 102g-2 (D-228).
+    ASSERT_TRUE(
+        logs_after(tagd, "takes effect when scada-tagd next starts", from));
+    const confcommit::ProcessReading reading = report();
+    EXPECT_EQ(reading.config_id, confcommit::config_id_tag(FIRST_ID));
+    EXPECT_EQ(reading.config_state, 1);
+    stop(tagd);
+}
+
+TEST_F(TagdStore, WithoutActiveItWaitsWithoutReadinessThenBuilds) {
+    add_version(1, tag_set_text(false), FIRST_ID);
+    RunningTagd& tagd = start(FAST_WATCHDOG);
+    ASSERT_TRUE(logs(tagd, "no active configuration; waiting"));
+    EXPECT_NE(tagd.child.err().find(store().string()), std::string::npos)
+        << tagd.child.err();
+    // It feeds the watchdog while it waits, and reports no readiness:
+    // `receives` fails on any message but a feed or a status (D-227).
+    EXPECT_TRUE(feeds_watchdog(tagd, 2));
+    set_active(1);
+    ASSERT_TRUE(receives(tagd.listener, "READY=1")) << tagd.child.err();
+    ASSERT_TRUE(logs(tagd, "configuration reported"));
+    EXPECT_EQ(report().config_id, confcommit::config_id_tag(FIRST_ID));
+    stop(tagd);
+}
+
+TEST_F(TagdStore, ARefusedTagSetIsRecordedAndTheServicesStillWait) {
+    // A tag set whose hash is not the version's config_hash (G2's check).
+    const std::string other_hash(confstore::DIGEST_TEXT_BYTES, 'e');
+    add_version(1, tag_set_text(false), FIRST_ID, other_hash);
+    add_version(2, tag_set_text(false), SECOND_ID);
+    set_active(1);
+    RunningTagd& tagd = start();
+    // 13.5: readiness once the refusal is recorded.
+    ASSERT_TRUE(receives(tagd.listener, "READY=1")) << tagd.child.err();
+    ASSERT_TRUE(logs(tagd, "refusal recorded"));
+
+    // The record, read as scada-conf's --observe reads it.
+    const confcommit::RefusalReading reading = confcommit::read_tagd_refusal(
+        {.path = refused().string(), .tagd_uid = ::geteuid()}, other_hash);
+    ASSERT_TRUE(reading.record.has_value()) << reading.ignored;
+    EXPECT_NE(reading.record->reason.find("config_hash"), std::string::npos)
+        << reading.record->reason;
+
+    // READY does not make scada-tagd a generation: a service's attach finds
+    // none and waits for one (D-227), as a driver's start does.
+    scada_ctx* ctx = nullptr;
+    const std::string base_dir = base().string();
+    const scada_attach_opts options{.base_dir = base_dir.c_str(),
+                                    .retain_dir = nullptr,
+                                    .tagd_uid = ::geteuid()};
+    errno = 0;
+    const int code = scada_tag_attach_opts("io", &options, &ctx);
+    const int error_number = errno;
+    EXPECT_EQ(ctx, nullptr);
+    EXPECT_EQ(scada::driver::detail::attach_verdict(code, error_number),
+              scada::driver::detail::AttachVerdict::WAIT)
+        << "code " << code << ", errno " << error_number;
+
+    // The next version builds; the record goes before the build.
+    const std::size_t from = tagd.child.err().size();
+    set_active(2);
+    ASSERT_TRUE(logs_after(tagd, "configuration reported", from));
+    EXPECT_FALSE(fs::exists(refused()));
+    EXPECT_EQ(report().config_id, confcommit::config_id_tag(SECOND_ID));
+    stop(tagd);
+}
+
+}  // namespace
+}  // namespace scada::test::tagd

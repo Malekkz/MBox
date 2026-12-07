@@ -215,20 +215,21 @@ inline bool attached(std::string_view out) {
     return retain.string();
 }
 
-// Starts scada-tagd on the tag set file `tag_set_path` and the base
-// directory `base_dir`, with the retain directory of `retain_dir_for`, the
-// watchdog interval `watchdog` and the arguments `extra` added, as the
-// command `program` (the executable and any arguments before scada-tagd's
-// own). Nothing, with a failed expectation, if it could not be started.
-[[nodiscard]] inline std::optional<RunningTagd> start_tagd_with(
-    const std::vector<std::string>& program, const std::string& tag_set_path,
-    const std::string& base_dir,
-    std::chrono::milliseconds watchdog = QUIET_WATCHDOG,
-    const std::vector<std::string>& extra = {}) {
+// Starts scada-tagd with the arguments `source` that name its tag set
+// (`--tag-set <file>`, or `--store <directory>` and its run directory) on
+// the base directory `base_dir`, with the retain directory of
+// `retain_dir_for`, the watchdog interval `watchdog` and the arguments
+// `extra` added, as the command `program` (the executable and any
+// arguments before scada-tagd's own). Nothing, with a failed expectation,
+// if it could not be started.
+[[nodiscard]] inline std::optional<RunningTagd> start_tagd_from(
+    const std::vector<std::string>& program,
+    const std::vector<std::string>& source, const std::string& base_dir,
+    std::chrono::milliseconds watchdog, const std::vector<std::string>& extra) {
     scada::Result<NotifyListener> listener = NotifyListener::create();
-    std::vector<std::string> arguments{
-        "--tag-set", tag_set_path,   "--base-dir",
-        base_dir,    "--retain-dir", retain_dir_for(base_dir)};
+    std::vector<std::string> arguments = source;
+    arguments.insert(arguments.end(), {"--base-dir", base_dir, "--retain-dir",
+                                       retain_dir_for(base_dir)});
     // Decision D-171: no wait for the clock at start, whatever the clock of
     // the machine the tests run on, unless the test asks for one.
     if (std::ranges::find(extra, std::string("--clock-wait-ms")) ==
@@ -264,6 +265,31 @@ inline bool attached(std::string_view out) {
         return std::nullopt;
     }
     return RunningTagd{std::move(listener).value(), std::move(*child)};
+}
+
+// Starts scada-tagd on the tag set file `tag_set_path`, as
+// `start_tagd_from` does.
+[[nodiscard]] inline std::optional<RunningTagd> start_tagd_with(
+    const std::vector<std::string>& program, const std::string& tag_set_path,
+    const std::string& base_dir,
+    std::chrono::milliseconds watchdog = QUIET_WATCHDOG,
+    const std::vector<std::string>& extra = {}) {
+    return start_tagd_from(program, {"--tag-set", tag_set_path}, base_dir,
+                           watchdog, extra);
+}
+
+// Starts scada-tagd on the version store `store_dir`, writing its refusal
+// record to `run_dir` (decision D-227), as `start_tagd_from` does, with
+// the command in SCADA_TAGD_COMMAND. It does not wait for readiness: with
+// no `active`, scada-tagd reports none.
+[[nodiscard]] inline std::optional<RunningTagd> start_tagd_on_store(
+    const std::string& store_dir, const std::string& run_dir,
+    const std::string& base_dir,
+    std::chrono::milliseconds watchdog = QUIET_WATCHDOG,
+    const std::vector<std::string>& extra = {}) {
+    return start_tagd_from(command_from("SCADA_TAGD_COMMAND", {}),
+                           {"--store", store_dir, "--run-dir", run_dir},
+                           base_dir, watchdog, extra);
 }
 
 // As `start_tagd_with`, with the command in the environment variable

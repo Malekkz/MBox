@@ -11,6 +11,8 @@
 #include "tag_set_cases.h"
 #include "validation_child_cases.h"
 
+#include "tagd_fixture.h"
+
 #include "scada/common/fd.h"
 #include "scada/common/log.h"
 #include "scada/common/result.h"
@@ -21,6 +23,7 @@
 #include "scada/confchild/child.h"
 #include "scada/confcommit/file_ops.h"
 #include "scada/confcommit/observe.h"
+#include "scada/confcommit/tag_reports.h"
 #include "scada/confcommit/writer.h"
 #include "scada/confctl/boot.h"
 #include "scada/confctl/commands.h"
@@ -1483,6 +1486,228 @@ TEST_F(BootProcess, ARefusedFirstTreeCommitsNothing) {
     fs::remove_all(context().initial_tree);
     EXPECT_EQ(recover(), BOOT_FAILED);
     EXPECT_TRUE(versions().empty());
+}
+
+// The real scada-tagd on the store the commits write (decision D-227):
+// what it reports is what the observer reads, through the tag library, as
+// scadactl reads it. Validation gives no service uid 0 (CF-1005), so as
+// root scada-tagd runs as a user of its own (not nobody, whose process
+// count the validation child limits), with its directories and the
+// store's group given to that user; otherwise as the test's user.
+class RealTagd {
+public:
+    // The uid and gid of SCADA_TAGD_AS_USER_COMMAND.
+    static constexpr std::uint32_t TAGD_USER = 65533;
+
+    // Prepares the directories beside `store` and points `context`'s
+    // users, reports, observer clock and refusal record at this scada-tagd.
+    ::testing::AssertionResult prepare(Context& context,
+                                       const fs::path& store) {
+        const bool as_root = ::geteuid() == 0;
+        uid_ = as_root ? TAGD_USER : ::geteuid();
+        store_ = store;
+        const fs::path root = store.parent_path();
+        base_ = root / "shm";
+        run_ = root / "run";
+        const fs::path retain = root / "retain";
+        for (const fs::path& dir : {base_, run_, retain}) {
+            fs::create_directory(dir);
+        }
+        constexpr mode_t PRIVATE_DIR_MODE = 02750;
+        if (::chmod(base_.c_str(), PRIVATE_DIR_MODE) != 0 ||
+            ::chmod(retain.c_str(), PRIVATE_DIR_MODE) != 0) {
+            return ::testing::AssertionFailure() << "chmod";
+        }
+        program_ = test::tagd::command_from("SCADA_TAGD_COMMAND", {});
+        if (as_root) {
+            constexpr mode_t OPEN_DIR_MODE = 0755;
+            if (::chmod(root.c_str(), OPEN_DIR_MODE) != 0) {
+                return ::testing::AssertionFailure() << "chmod " << root;
+            }
+            for (const fs::path& dir : {base_, run_, retain}) {
+                if (::chown(dir.c_str(), TAGD_USER, TAGD_USER) != 0) {
+                    return ::testing::AssertionFailure() << "chown " << dir;
+                }
+            }
+            // The store's group, so that scada-tagd reads the versions.
+            context.owner.gid = TAGD_USER;
+            program_ =
+                test::tagd::command_from("SCADA_TAGD_AS_USER_COMMAND", {});
+        }
+        set_tagd_uid(context, uid_);
+        return ::testing::AssertionSuccess();
+    }
+
+    // From now on the commits give the process `tagd` the uid `uid`.
+    void set_tagd_uid(Context& context, std::uint32_t uid) {
+        std::map<std::string, std::uint32_t, std::less<>> users =
+            conf::unit_users();
+        users.insert_or_assign("scada-tagd", uid);
+        lookup_.emplace(users);
+        context.users = &*lookup_;
+    }
+
+    // The observer reads this scada-tagd, on the system's clock.
+    void observe_with(Context& context) {
+        source_.emplace(confcommit::TagDatabasePlace{.base_dir = base_.string(),
+                                                     .tagd_uid = uid_});
+        context.reports = &*source_;
+        context.observer_clock = &confcommit::system_observer_clock();
+        context.refused.path = (run_ / "refused.json").string();
+        context.refused.tagd_uid = uid_;
+    }
+
+    ::testing::AssertionResult start() {
+        std::optional<test::tagd::RunningTagd> started =
+            test::tagd::start_tagd_from(
+                program_,
+                {"--store", store_.string(), "--run-dir", run_.string()},
+                base_.string(), test::tagd::QUIET_WATCHDOG, {});
+        if (!started.has_value()) {
+            return ::testing::AssertionFailure() << "scada-tagd did not start";
+        }
+        tagd_.emplace(std::move(*started));
+        return ::testing::AssertionSuccess();
+    }
+
+    void stop() {
+        if (tagd_.has_value()) {
+            test::tagd::stop(*tagd_);
+            tagd_.reset();
+        }
+    }
+
+    [[nodiscard]] std::uint32_t uid() const { return uid_; }
+    [[nodiscard]] fs::path refused() const { return run_ / "refused.json"; }
+    [[nodiscard]] test::tagd::RunningTagd& running() { return *tagd_; }
+
+    // scada-tagd's report, as the observer reads it.
+    [[nodiscard]] confcommit::ProcessReading report() const {
+        confcommit::TagReportSource source(
+            {.base_dir = base_.string(), .tagd_uid = uid_});
+        return source.read("tagd");
+    }
+
+private:
+    std::uint32_t uid_ = 0;
+    std::vector<std::string> program_;
+    std::optional<conf::FixedUidLookup> lookup_;
+    std::optional<confcommit::TagReportSource> source_;
+    std::optional<test::tagd::RunningTagd> tagd_;
+    fs::path store_;
+    fs::path base_;
+    fs::path run_;
+};
+
+// Commits with the real scada-tagd running from before the first one. The
+// tree has no channel, so scada-tagd is the one process the apply waits
+// for.
+class CommitWithTagd : public CommitProcess {
+protected:
+    void SetUp() override {
+        CommitProcess::SetUp();
+        ASSERT_TRUE(tagd_.prepare(context(), store()));
+        tagd_.observe_with(context());
+        // Started before the first commit: it waits for `active`.
+        ASSERT_TRUE(tagd_.start());
+        ASSERT_TRUE(
+            test::tagd::logs(tagd_.running(), "no active configuration"));
+    }
+
+    void TearDown() override {
+        tagd_.stop();
+        CommitProcess::TearDown();
+    }
+
+    [[nodiscard]] test::tagd::RunningTagd& tagd() { return tagd_.running(); }
+
+private:
+    RealTagd tagd_;
+};
+
+// The first commit builds scada-tagd's generation; a second one that keeps
+// the tag set is a reload, which scada-tagd reports at once (13.5): both
+// end applied, exit 0, not incomplete.
+TEST_F(CommitWithTagd, AReloadWithARealScadaTagdIsApplied) {
+    const conf::Files first{{"system.yaml", std::string(conf::SYSTEM)}};
+    ASSERT_EQ(stage_and_commit(first, true, "ana: first", /*json=*/true),
+              EXIT_OK)
+        << said();
+    EXPECT_NE(said().find(R"("outcome":"applied")"), std::string::npos)
+        << said();
+    // Ready once it built the generation of the first `active`.
+    EXPECT_TRUE(test::tagd::receives(tagd().listener, "READY=1"));
+    const std::string first_hash = active().meta.config_hash;
+
+    // Another unit name: another config_id, the same tag set.
+    std::string renamed(conf::SYSTEM);
+    const std::string_view old_name = "Test unit";
+    renamed.replace(renamed.find(old_name), old_name.size(), "Other unit");
+    ASSERT_EQ(stage_and_commit({{"system.yaml", renamed}}, true, "ana: rename",
+                               /*json=*/true),
+              EXIT_OK)
+        << said();
+    EXPECT_EQ(active().meta.config_hash, first_hash);
+    EXPECT_NE(said().find(R"("outcome":"applied")"), std::string::npos)
+        << said();
+    EXPECT_NE(said().find(R"("kind":"reload")"), std::string::npos) << said();
+}
+
+// `--observe` at boot with the real scada-tagd (13.5, "G2 refused with no
+// generation"; D-227): scada-tagd refuses the tag set of `active` with no
+// generation to keep and records it; `--observe` takes the record,
+// switches back to the version before, and scada-tagd builds that one.
+class BootWithTagd : public BootProcess {
+protected:
+    void SetUp() override {
+        BootProcess::SetUp();
+        ASSERT_TRUE(tagd_.prepare(context(), store()));
+    }
+
+    void TearDown() override {
+        tagd_.stop();
+        BootProcess::TearDown();
+    }
+
+    RealTagd tagd_;
+};
+
+TEST_F(BootWithTagd, ATagSetRefusedAtBootIsSwitchedBackFromTheRealRecord) {
+    const conf::Files tree{{"system.yaml", std::string(conf::SYSTEM)}};
+    report_applied_at_first_wait();
+    ASSERT_EQ(stage_and_commit(tree, true, "ana: one"), EXIT_OK) << said();
+    // Version 2 names another user for scada-tagd, so scada-tagd refuses
+    // its tag set; no report, so it ends incomplete.
+    tagd_.set_tagd_uid(context(), tagd_.uid() + 1);
+    std::string renamed(conf::SYSTEM);
+    const std::string_view old_name = "Test unit";
+    renamed.replace(renamed.find(old_name), old_name.size(), "Other unit");
+    observer_clock().on_wait(std::function<void()>{});
+    ASSERT_EQ(stage_and_commit({{"system.yaml", renamed}}, true, "ana: two"),
+              EXIT_INCOMPLETE)
+        << said();
+    ASSERT_EQ(active().number, 2U);
+
+    // The boot, with the unit's own users again: no generation;
+    // scada-tagd refuses version 2, records it and reports readiness, after
+    // which --observe runs.
+    tagd_.set_tagd_uid(context(), tagd_.uid());
+    tagd_.observe_with(context());
+    ASSERT_TRUE(tagd_.start());
+    ASSERT_TRUE(test::tagd::receives(tagd_.running().listener, "READY=1"));
+    ASSERT_TRUE(fs::exists(tagd_.refused()));
+    const std::size_t from = tagd_.running().child.err().size();
+    ASSERT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(active().number, 1U);
+
+    // scada-tagd follows the switch back: it removes the record and builds
+    // version 1, and reports it.
+    ASSERT_TRUE(
+        test::tagd::logs(tagd_.running(), "configuration reported", from));
+    EXPECT_FALSE(fs::exists(tagd_.refused()));
+    EXPECT_EQ(tagd_.report().config_id,
+              confcommit::config_id_tag(active().meta.config_id));
+    EXPECT_EQ(tagd_.report().config_state, confcommit::STATE_APPLIED);
 }
 
 }  // namespace

@@ -263,6 +263,20 @@ add_dependencies(scada-tag-retain-integration-test
 # event a post accepted is lost and no request of the old generation is
 # executed (issue #65; decision D-54).
 scada_test_command(crosser_command scada-tag-test-crosser)
+# scada-tagd on the version store (configuration schemas 13.5, D-227):
+# the build from `active`, the reports, the wait for a first `active`, and
+# the refusal record read with scada-conf's reader while a service's
+# attach still waits (the driver's own verdict, from its private header).
+scada_add_test(scada-tagd-store-integration-test KIND integration
+  SOURCES tagd_store_integration_test.cpp
+  DEPENDS scada::confcommit scada::confcommit-tag scada::confstore
+    scada::driver scada::tag scada::tagd scada::service scada::test-support
+  ENVIRONMENT
+    "SCADA_TAGD_COMMAND=${tagd_command}")
+target_include_directories(scada-tagd-store-integration-test
+  PRIVATE "${PROJECT_SOURCE_DIR}/libs/scada-driver/src")
+add_dependencies(scada-tagd-store-integration-test scada-tagd)
+
 scada_add_test(scada-tag-retiring-queue-integration-test KIND integration
   SOURCES retiring_queue_integration_test.cpp
   DEPENDS scada::tag scada::tagd scada::service scada::test-support

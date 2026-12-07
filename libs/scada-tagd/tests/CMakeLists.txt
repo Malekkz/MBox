@@ -1,5 +1,6 @@
 scada_add_test(scada-tagd-unit-test KIND unit
-  SOURCES active_watch_test.cpp late_log_test.cpp report_log_test.cpp
+  SOURCES active_follower_test.cpp active_watch_test.cpp late_log_test.cpp
+    report_log_test.cpp
     suspend_test.cpp tagd_test.cpp wait_test.cpp
   DEPENDS scada::tagd scada::test-support)
 # The headers in src/ are private to the library.
