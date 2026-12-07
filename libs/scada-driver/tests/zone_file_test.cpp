@@ -214,8 +214,8 @@ TEST(ZoneFile, AZoneBehindAParentLinkIsReadWhileFilesAreRenamed) {
                 continue;
             }
             const char* from = at_one ? one.c_str() : two.c_str();
-            const char* to = at_one ? two.c_str() : one.c_str();
-            if (::rename(from, to) == 0) {
+            const char* into = at_one ? two.c_str() : one.c_str();
+            if (::rename(from, into) == 0) {
                 at_one = !at_one;
                 renames.fetch_add(1);
             }
