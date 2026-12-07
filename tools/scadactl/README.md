@@ -172,10 +172,13 @@ for the config commands, a caller that is not root).
 | 0 | `applied`, or `late`, with the time taken |
 | 1 | `failed` (a process refused it, or `scada-tagd` refused the tag set and `active` went back), or refused or failed before `active` moved: nothing committed |
 | 2 | refused before any work: not root, not confirmed (no, no answer within 5 min, end of input, Ctrl-C), no comment (or only spaces and tabs), `--json` without `--confirm` and `--comment`; for a rollback also a version that cannot be restored (above) |
-| 3 | `incomplete`: committed and active, not applied by the running services; it takes effect when `scada-tagd` next starts. Also a commit whose apply could not be observed (`--json` outcome `unobserved`, with the version and the reason): the next config command observes it |
+| 3 | `incomplete`: committed and active, not applied by every running service within 30 s. Also a commit whose apply could not be observed (`--json` outcome `unobserved`, with the version and the reason): the next config command observes it |
 
-In this build every successful commit ends with 3: no service applies a new
-version while it runs yet (102e and the reload slices).
+A commit that keeps the tag set is a reload: the running services, and
+`scada-tagd`, report it at once, and it ends with 0. In this build a commit
+that changes the tag set ends with 3: it takes effect when `scada-tagd` next
+starts, since `scada-tagd` does not yet change the generation while it runs
+(slice 102g-2; D-227).
 
 ## Structure
 

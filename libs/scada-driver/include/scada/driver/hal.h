@@ -53,9 +53,12 @@ enum class HalWriteResult : std::uint8_t {
 
 // A channel's open lines: the backend's state, a class derived from this.
 // Created by open_channel on the main thread and owned by the framework,
-// which destroys it after close_channel. The framework hands it to the
-// scan thread or the channel's helper before that thread uses it, as a
-// reload hands over an engine (12), so no two threads ever touch it.
+// which destroys it after close_channel. The cycle calls no read_inputs,
+// write_outputs or set_safe_state for a channel until its open has
+// succeeded: the main thread hands the state to the scan thread or the
+// channel's helper with one release store that the cycle reads with
+// acquire, and takes no lock the cycle takes (13.5), so no two threads
+// ever touch it.
 class HalChannelState {
 public:
     HalChannelState() = default;
@@ -89,7 +92,10 @@ public:
         const DriverConfig& config, CompiledConfig& out,
         ConfigErrors& errors) const noexcept = 0;
 
-    // Main thread, outside the cycle. Requests the lines of `channel`,
+    // Main thread, outside the cycle. Finds each device by its stable
+    // identity (a GPIO chip's label, an IIO device's name), never by its
+    // number, so a device plugged back in under another number is found
+    // again (13.5). Requests the lines of `channel`,
     // inputs as inputs and each output by its `at_start` (13.4), and on OK
     // sets `state`. An output is requested with its `at_start` level in the
     // line request itself (the level read for `hold`, the safe value for

@@ -3235,9 +3235,12 @@ look does not repeat an apply.
 helper takes part (ruling O-13; reference 5.5 speaks of a reload signal). A service
 opens the version directory the link names once and reads `meta.json` and
 its expanded file from it, so that a second switch between two reads cannot
-mix versions. `scada-tagd` is started with the tag set path
-`/var/lib/scada/conf/active/tag-set.json` (its unit passes it, #105), not
-the `/etc/scada/tag-set.json` of D-26.
+mix versions. `scada-tagd` reads its tag set, `<store>/active/tag-set.json`
+(`/var/lib/scada/conf/active/tag-set.json`), the same way: through the
+directory of the version `active` names, opened once, not by the path. Its
+unit passes it the store directory (`--store`), not `--tag-set`; a tag set
+path given by hand is for hand use and tests and follows no store (D-227).
+It is not the `/etc/scada/tag-set.json` of D-26.
 
 **The pair `config_id` and `config_state`** (#289). A process reports
 through two tags, written and read one after the other, so a reader
@@ -3961,6 +3964,7 @@ the reference finds it.
 | 0.17 | 2026-12-04 | A switch back at boot skips every version refused at boot before: the target is the newest `applied` or `late` version that no `switch_back` entry names as refused, so a cascade cannot alternate between two versions (13.5). No later result can make a refused version a target again, since a version has one result entry and a rollback is a new version. Retention keeps the target a switch back of the active version would go to, which may be older than the newest `applied` or `late` version (13.2). History rotation never makes a refused version a target again, since its result is older than the `switch_back` naming it and rotation drops the oldest entries first (13.2). Approved by the product owner on 2026-12-03 (#102). **Migration:** no tree, record or file format changes. Retention may keep a different version from 0.16's: the target of the active version instead of the newest `applied` or `late` one. After a software rollback from a 0.17 build to a 0.16 build, a switch back at boot can exit 3 where 0.16 would have switched back, because 0.17's retention may have removed the refused version 0.16 would aim for. An operator who has fixed the fault behind a refusal restores that tree by a rollback (`scadactl config rollback`), which makes a new version and so a new target. |
 | 0.18 | 2026-12-04 | `scadactl config rollback` validates the tree it restores through stage 7 from a copy in `rechecked.tmp/`, as an automatic commit does: `rechecked.tmp/` is now a copy of a stored tree that an automatic commit or a rollback validates, read from `versions/<n>/tree` by descriptor under the store lock, with the same rules, modes and lifecycle, and the same power-cut row (13.2, 13.1, 13.4). The review of PR 279 (ruled by the lead): `rechecked.tmp/` is removed once its copy is in `<n>.tmp`, before `active` moves, for an automatic commit too, so the power-cut row's "`active` on the version it was" holds; a version that cannot be opened for another reason than its absence is a failure of the store, not a refusal. From #102's slice 102f (D-225). Approved by the product owner on 2026-12-04 (#102). No change to any record or file. **Migration:** none. |
 | 0.19 | 2026-12-06 | The pair `config_id` and `config_state` (13.5, #289): the writer rule (a `config_id` that changes goes through 0: 0, the state, then the new id; a state alone for the id already written is written alone; a failed write ends the change) and the reader rule of `scada-conf` (`config_id`, `config_state`, `config_id` again; the pair counts only with equal non-zero ids of equal `change_count`; a state with no id is never paired with any id; at most 3 passes, then "not yet"). R1 no longer gives an order of its own; R2 and R3 cite the rules. Driver interface contract 0.10 states the driver's side. Approved by the product owner on 2026-12-06 (#289). **Migration:** none (the code already implements it: the drivers in PR 290, `scada-tagd` and `scada-conf` in PR 288). |
+| 0.19 (erratum) | 2026-12-07 | 13.5 said `scada-tagd` "is started with the tag set path `/var/lib/scada/conf/active/tag-set.json` (its unit passes it, #105)". It now says that `scada-tagd` reads that file through the directory of the version `active` names, opened once, as the same paragraph asks of every service, and that its unit passes the store directory (`--store`), not `--tag-set`, which is for hand use and tests (D-227). Ruled by the lead on #102 (slice 102g-1): editorial, no behaviour change and no version bump. **Migration:** none. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
