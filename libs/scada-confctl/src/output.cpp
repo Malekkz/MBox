@@ -164,8 +164,16 @@ int fail(const ConfigRequest& request, std::ostream& out, std::ostream& err,
 }
 
 // What the operator is told of an apply recorded `incomplete` (the review of
-// slice 102d, Q1): the commit stands, the running services do not apply it.
-std::string incomplete_text(confstore::VersionNumber version) {
+// slice 102d, Q1): the commit stands, and not every running service applied
+// it. A new tag set waits for scada-tagd's next start, since scada-tagd does
+// not yet change the generation while it runs (102g-2); a reload is applied
+// by each service as it sees `active` (D-227).
+std::string incomplete_text(confstore::VersionNumber version,
+                            confstore::ApplyKind kind) {
+    if (kind == confstore::ApplyKind::RELOAD) {
+        return "active as version " + std::to_string(version) +
+               "; not every running service reported it applied within 30 s";
+    }
     return "active as version " + std::to_string(version) +
            "; the running services do not apply it now; it takes effect when "
            "scada-tagd next starts";
@@ -174,7 +182,8 @@ std::string incomplete_text(confstore::VersionNumber version) {
 // What the operator is told of an observed apply's result.
 void tell_result(const confcommit::ObservedApply& observed, std::ostream& err) {
     if (observed.result == confstore::ApplyState::INCOMPLETE) {
-        err << "scadactl: " << incomplete_text(observed.version) << "\n";
+        err << "scadactl: " << incomplete_text(observed.version, observed.kind)
+            << "\n";
     }
     if (observed.switched_back_to.has_value()) {
         err << "scadactl: active went back to version "

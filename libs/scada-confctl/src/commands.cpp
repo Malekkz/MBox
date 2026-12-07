@@ -456,12 +456,14 @@ std::string config_help() {
            "commit and rollback also not confirmed, no comment, --json\n"
            "without --confirm or --comment; for rollback also a version that\n"
            "cannot be restored),\n"
-           "3 committed and active but not applied by the\n"
-           "running services: it takes effect when scada-tagd next starts\n"
-           "(also when its apply could not be observed: the next config\n"
-           "command observes it).\n"
-           "In this build every successful commit ends with 3: the services\n"
-           "do not yet apply a new version while they run.\n";
+           "3 committed and active but not applied by every running service\n"
+           "within 30 s (also when its apply could not be observed: the next\n"
+           "config command observes it).\n"
+           "A commit that keeps the tag set is a reload, which the running\n"
+           "services apply at once. In this build a commit that changes the\n"
+           "tag set ends with 3: it takes effect when scada-tagd next starts,\n"
+           "since scada-tagd does not yet change the generation while it\n"
+           "runs.\n";
 }
 
 }  // namespace scada::confctl

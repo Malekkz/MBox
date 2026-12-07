@@ -1,7 +1,9 @@
 #include "scada/tagd/tagd.h"
 #include "scada/tagd/suspend.h"
 
+#include "active_follower.h"
 #include "late_log.h"
+#include "refused_record.h"
 #include "report_log.h"
 #include "wait.h"
 
@@ -10,6 +12,9 @@
 #include "scada/common/log.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/confstore/layout.h"
+#include "scada/confstore/records.h"
+#include "scada/confstore/store.h"
 #include "scada/service/notify.h"
 #include "scada/tag/generation_host.h"
 #include "scada/tag/tag_set.h"
@@ -29,6 +34,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -49,13 +55,29 @@ using scada::tag::GenerationHost;
 using scada::tag::TagSet;
 
 constexpr std::string_view USAGE =
-    "Usage: scada-tagd [--tag-set <file>] [--base-dir <directory>]\n"
+    "Usage: scada-tagd [--store <directory> | --tag-set <file>]\n"
+    "                  [--base-dir <directory>] [--run-dir <directory>]\n"
     "                  [--retain-dir <directory>] [--retain-interval-ms <ms>]\n"
     "                  [--clock-wait-ms <ms>]\n"
     "       scada-tagd --help\n"
     "\n"
-    "Creates the shared-memory tag database from the tag-set file and watches\n"
+    "Creates the shared-memory tag database from the tag set and watches\n"
     "the liveness of every process in it. Runs until stopped.\n"
+    "\n"
+    "Tag set: the tag-set.json of the version that the link active of the\n"
+    "version store names. If there is no active yet, it waits for one and\n"
+    "builds from the first it sees. It then follows active (an inotify\n"
+    "watch of the store, and a look every 5 s). A new version with the same\n"
+    "tag set (a reload, or a switch back to the version it runs) is reported\n"
+    "at once: its config_id in sys.proc.tagd.config_id, with\n"
+    "sys.proc.tagd.config_state 1. A new tag set takes effect when\n"
+    "scada-tagd next starts. If the tag set of active cannot be built (it is\n"
+    "not valid, does not match the version's config_hash, or does not fit\n"
+    "in shared memory) and there is no generation, it writes refused.json\n"
+    "in the run directory for scada-conf, reports readiness and waits for\n"
+    "the next version; the record is removed before every build. With\n"
+    "--tag-set it builds from that file instead, follows no store, reports\n"
+    "no config_id and writes no refusal record.\n"
     "\n"
     "At start it reuses the current generation if the tag set is unchanged,\n"
     "so that a restart does not disturb the other services. Otherwise it\n"
@@ -89,14 +111,18 @@ constexpr std::string_view USAGE =
     "the old generation is removed.\n"
     "\n"
     "Options:\n"
-    "  --tag-set <file>        Tag-set file (JSON), as scada-conf writes it\n"
-    "                          for the active version. It must hold a process\n"
-    "                          named tagd whose uid is the user this program\n"
-    "                          runs as. Default:\n"
-    "                          /var/lib/scada/conf/active/tag-set.json\n"
+    "  --store <directory>     Version store of scada-conf. The tag set of\n"
+    "                          each version must hold a process named tagd\n"
+    "                          whose uid is the user this program runs as.\n"
+    "                          Default: /var/lib/scada/conf\n"
+    "  --tag-set <file>        Tag-set file (JSON) to build from instead of\n"
+    "                          the store, with the same rule for tagd. Not\n"
+    "                          with --store.\n"
     "  --base-dir <directory>  Directory of the tag database. It must exist,\n"
     "                          be owned by the user this program runs as and\n"
     "                          have mode 2750. Default: /dev/shm/scada\n"
+    "  --run-dir <directory>   Directory of the refusal record refused.json.\n"
+    "                          It must exist. Default: /run/scada/tagd\n"
     "  --retain-dir <directory>\n"
     "                          Directory of the retained values. It must\n"
     "                          exist, be owned by the user this program runs\n"
@@ -151,7 +177,10 @@ constexpr std::uint32_t MIN_RETAIN_INTERVAL_MS = 100;
 constexpr std::uint32_t MAX_RETAIN_INTERVAL_MS = 3'600'000;
 
 struct Options {
-    std::string tag_set_path{DEFAULT_TAG_SET_PATH};
+    // Set with --tag-set: build from this file, follow no store (D-227).
+    std::optional<std::string> tag_set_path;
+    std::string store_dir{DEFAULT_STORE_DIR};
+    std::string run_dir{RUN_DIR};
     std::string base_dir{scada::tag::DEFAULT_BASE_DIR};
     std::string retain_dir{scada::tag::DEFAULT_RETAIN_DIR_PATH};
     std::uint32_t retain_interval_ms = scada::tag::DEFAULT_RETAIN_INTERVAL_MS;
@@ -184,14 +213,69 @@ std::optional<std::uint32_t> parse_clock_wait(std::string_view text) noexcept {
     return value;
 }
 
+// The options already given, each of which may appear once.
+struct Given {
+    bool store = false;
+    bool tag_set = false;
+    bool run_dir = false;
+    bool base_dir = false;
+    bool retain_dir = false;
+    bool interval = false;
+    bool clock_wait = false;
+};
+
+// Sets `target` to `value` the first time; false the second time.
+bool take_once(bool& given, std::string& target, std::string_view value) {
+    if (given) {
+        return false;
+    }
+    target = value;
+    given = true;
+    return true;
+}
+
+// Takes the option `arg` with its `value` into `options`. False if `arg` is
+// unknown, repeated or has a value out of its limits.
+bool take_option(Options& options, Given& given, std::string_view arg,
+                 std::string_view value) {
+    if (arg == "--store") {
+        return take_once(given.store, options.store_dir, value);
+    }
+    if (arg == "--tag-set") {
+        if (given.tag_set) {
+            return false;
+        }
+        options.tag_set_path = std::string(value);
+        given.tag_set = true;
+        return true;
+    }
+    if (arg == "--run-dir") {
+        return take_once(given.run_dir, options.run_dir, value);
+    }
+    if (arg == "--base-dir") {
+        return take_once(given.base_dir, options.base_dir, value);
+    }
+    if (arg == "--retain-dir") {
+        return take_once(given.retain_dir, options.retain_dir, value);
+    }
+    if (arg == "--retain-interval-ms" && !given.interval) {
+        const std::optional<std::uint32_t> interval = parse_interval(value);
+        options.retain_interval_ms = interval.value_or(0);
+        given.interval = true;
+        return interval.has_value();
+    }
+    if (arg == "--clock-wait-ms" && !given.clock_wait) {
+        const std::optional<std::uint32_t> wait = parse_clock_wait(value);
+        options.clock_wait_ms = wait.value_or(0);
+        given.clock_wait = true;
+        return wait.has_value();
+    }
+    return false;
+}
+
 // Parses the command line. Nothing if it is not valid.
 std::optional<Options> parse_options(std::span<const std::string_view> args) {
     Options options;
-    bool tag_set_given = false;
-    bool base_dir_given = false;
-    bool retain_dir_given = false;
-    bool interval_given = false;
-    bool clock_wait_given = false;
     if (args.size() == 1 && args.front() == "--help") {
         options.help = true;
         return options;
@@ -201,38 +285,16 @@ std::optional<Options> parse_options(std::span<const std::string_view> args) {
     if (args.size() % PAIR != 0) {
         return std::nullopt;
     }
+    Given given;
     for (std::size_t i = 0; i < args.size(); i += PAIR) {
-        const std::string_view arg = args[i];
         const std::string_view value = args[i + 1];
-        if (value.empty()) {
+        if (value.empty() || !take_option(options, given, args[i], value)) {
             return std::nullopt;
         }
-        if (arg == "--tag-set" && !tag_set_given) {
-            options.tag_set_path = value;
-            tag_set_given = true;
-        } else if (arg == "--base-dir" && !base_dir_given) {
-            options.base_dir = value;
-            base_dir_given = true;
-        } else if (arg == "--retain-dir" && !retain_dir_given) {
-            options.retain_dir = value;
-            retain_dir_given = true;
-        } else if (arg == "--retain-interval-ms" && !interval_given) {
-            const std::optional<std::uint32_t> interval = parse_interval(value);
-            if (!interval.has_value()) {
-                return std::nullopt;
-            }
-            options.retain_interval_ms = *interval;
-            interval_given = true;
-        } else if (arg == "--clock-wait-ms" && !clock_wait_given) {
-            const std::optional<std::uint32_t> wait = parse_clock_wait(value);
-            if (!wait.has_value()) {
-                return std::nullopt;
-            }
-            options.clock_wait_ms = *wait;
-            clock_wait_given = true;
-        } else {
-            return std::nullopt;
-        }
+    }
+    // One source of the tag set.
+    if (given.store && given.tag_set) {
+        return std::nullopt;
     }
     return options;
 }
@@ -395,10 +457,118 @@ int stop_unsaved(Logger& logger, const RunHooks& hooks) {
     return EXIT_UNSAVED;
 }
 
+// What the main loop needs to follow `active` (13.5, D-227).
+struct Following {
+    ActiveFollower follower;
+    // The running generation's `config_hash`, 64 lower-case hexadecimal
+    // digits.
+    std::string generation_hash;
+    // The last problem logged, so that a damaged `active` is logged once,
+    // not at every 5 s look.
+    std::string last_problem;
+};
+
+// Writes the version's `config_id` with `config_state` 1 to scada-tagd's
+// own tags (12.5, D-232): the report of a generation built from it, of a
+// reload, and of a switch back to the version it runs.
+void report_config(GenerationHost& host, const confstore::Meta& meta,
+                   Logger& logger) {
+    const std::string version = std::to_string(meta.version);
+    const std::optional<std::uint64_t> tag = config_id_tag(meta.config_id);
+    if (!tag.has_value()) {
+        logger.log(LogLevel::ERROR,
+                   "the version's config_id is not a digest; nothing is "
+                   "reported",
+                   {{"VERSION", version}});
+        return;
+    }
+    const Status written = host.set_config(*tag, 1);
+    if (!written.ok()) {
+        logger.log(LogLevel::ERROR, "cannot report the configuration",
+                   {{"VERSION", version},
+                    {"STATUS", to_string(written.code())},
+                    {"DETAIL", written.message()}});
+        return;
+    }
+    logger.log(LogLevel::NOTICE, "configuration reported",
+               {{"VERSION", version}, {"CONFIG_ID", meta.config_id}});
+}
+
+// Logs a problem with `active` once, until another one comes or it is
+// gone.
+void note_problem(Logger& logger, std::string& last, std::string detail) {
+    if (detail == last) {
+        return;
+    }
+    logger.log(LogLevel::WARNING,
+               "cannot read the version that active names; looking again",
+               {{"DETAIL", detail}});
+    last = std::move(detail);
+}
+
+// Logs a watch of the store lost or set up again, once per change.
+void note_watch(ActiveFollower& follower, Logger& logger) {
+    switch (follower.take_watch_news()) {
+        case WatchNews::NONE:
+            return;
+        case WatchNews::LOST:
+            logger.log(LogLevel::WARNING,
+                       "the version store is no longer watched; active is "
+                       "looked at every 5 s");
+            return;
+        case WatchNews::RESTORED:
+            logger.log(LogLevel::NOTICE, "the version store is watched again");
+            return;
+    }
+}
+
+// One look at `active` from the main loop (13.5, D-227).
+void follow_active(GenerationHost& host, Following& following, Logger& logger,
+                   std::int64_t now) {
+    std::string detail;
+    Result<std::optional<confstore::Version>> seen =
+        following.follower.poll(now, detail);
+    note_watch(following.follower, logger);
+    if (!seen.ok()) {
+        note_problem(logger, following.last_problem, std::move(detail));
+        return;
+    }
+    const std::optional<confstore::Version>& found = seen.value();
+    if (!found.has_value()) {
+        return;
+    }
+    following.last_problem.clear();
+    const confstore::Version& version = *found;
+    const ActiveDecision decision =
+        decide_change(version.meta, following.generation_hash);
+    switch (decision.change) {
+        case ActiveChange::RELOAD:
+            report_config(host, version.meta, logger);
+            break;
+        case ActiveChange::GENERATION_CHANGE:
+            // The run-time generation change is slice 102g-2 (D-228).
+            logger.log(LogLevel::NOTICE,
+                       "the active version has another tag set; it takes "
+                       "effect when scada-tagd next starts",
+                       {{"VERSION", std::to_string(version.number)},
+                        {"CONFIG_HASH", version.meta.config_hash}});
+            break;
+        case ActiveChange::BAD_CONFIG_ID:
+            logger.log(LogLevel::ERROR,
+                       "the version's config_id is not a digest; nothing is "
+                       "reported",
+                       {{"VERSION", std::to_string(version.number)}});
+            break;
+    }
+    following.follower.handled(version.number);
+}
+
 // Runs until a stop signal arrives. Returns the process exit code.
+// `following` is null when the tag set came from a file.
 int serve(GenerationHost& host, Notifier& notifier,
           const NotifySettings& settings, const sigset_t& signals,
-          Logger& logger, SuspendWatch& suspend, const RunHooks& hooks) {
+          Logger& logger, SuspendWatch& suspend, const RunHooks& hooks,
+          Following* following) {
     const std::int64_t period = loop_period_ns(host, settings);
     // Decision D-62: how many checks pass between two writes of one owner's
     // retain file follows from the real period of the checks.
@@ -417,6 +587,9 @@ int serve(GenerationHost& host, Notifier& notifier,
         log_report(logger, report, late_log, now);
         log_retained(logger, report);
         note_suspend(logger, suspend);
+        if (following != nullptr) {
+            follow_active(host, *following, logger, now);
+        }
         if (feed_period.has_value() && now >= next_feed) {
             const bool fed = notifier.watchdog().ok();
             if (!fed && feeding) {
@@ -496,19 +669,23 @@ std::optional<TagSet> load_tag_set(const std::string& path, std::ostream& err) {
     return std::move(tag_set).value();
 }
 
-int start(const Options& options, std::ostream& err, const RunHooks& hooks) {
-    std::optional<TagSet> tag_set = load_tag_set(options.tag_set_path, err);
-    if (!tag_set.has_value()) {
-        return EXIT_ERROR;
-    }
-    std::string detail;
+// What both starts need before the tag set: the service manager's
+// settings, the blocked stop signals and the log.
+struct Startup {
+    NotifySettings settings;
+    sigset_t signals{};
+    Logger logger;
+};
 
+// Prepares a start. Nothing, after writing the reason to `err`, if the
+// environment, the signal mask or the log is not usable.
+std::optional<Startup> prepare(std::ostream& err) {
     const Result<NotifySettings> settings =
         scada::service::parse_notify_environment(
             scada::service::read_notify_environment(), ::getpid());
     if (!settings.ok()) {
         fail(nullptr, err, "invalid environment", settings.status(), "");
-        return EXIT_ERROR;
+        return std::nullopt;
     }
 
     // The signals are blocked and then collected synchronously, so no signal
@@ -522,60 +699,57 @@ int start(const Options& options, std::ostream& err, const RunHooks& hooks) {
         ::pthread_sigmask(SIG_BLOCK, &signals, nullptr) != 0) {
         fail(nullptr, err, "cannot block signals",
              Status(StatusCode::INTERNAL, "the signal mask was refused"), "");
-        return EXIT_ERROR;
+        return std::nullopt;
     }
 
     Result<std::unique_ptr<LogSink>> sink = make_default_sink();
     if (!sink.ok()) {
         fail(nullptr, err, "cannot open the log", sink.status(), "");
-        return EXIT_ERROR;
+        return std::nullopt;
     }
     Result<Logger> logger =
         Logger::create(std::move(sink).value(), {.component = "scada-tagd"});
     if (!logger.ok()) {
         fail(nullptr, err, "cannot start the log", logger.status(), "");
-        return EXIT_ERROR;
+        return std::nullopt;
     }
+    return Startup{.settings = settings.value(),
+                   .signals = signals,
+                   .logger = std::move(logger).value()};
+}
 
-    // Review of PR 209, item 6: a stop during the wait for the clock ends
-    // the wait at once, not when the service manager gives up.
-    const auto pause = [&signals, &hooks](std::int64_t timeout_ns) {
+// The host's options from the command line.
+scada::tag::HostOptions host_options(const Options& options,
+                                     const RunHooks& hooks,
+                                     std::function<bool(std::int64_t)> pause) {
+    return {.base_dir = options.base_dir,
+            .tagd_uid = ::geteuid(),
+            .retain_dir = options.retain_dir,
+            .retain_interval_ms = options.retain_interval_ms,
+            .retain_file_ops = hooks.retain_file_ops,
+            .clock_wait_ms = options.clock_wait_ms,
+            .clock_wait_pause = std::move(pause)};
+}
+
+// The pause between two looks at the clock while the host waits for it.
+// Review of PR 209, item 6: a stop during the wait ends the wait at once,
+// not when the service manager gives up.
+std::function<bool(std::int64_t)> clock_pause(const sigset_t& signals,
+                                              const RunHooks& hooks) {
+    return [&signals, &hooks](std::int64_t timeout_ns) {
         if (hooks.clock_wait_pause != nullptr) {
             return hooks.clock_wait_pause(timeout_ns);
         }
         return wait_until(signals, scada::monotonic_ns() + timeout_ns) ==
                Wake::STOP;
     };
-    scada::tag::HostStartFailure failure = scada::tag::HostStartFailure::NONE;
-    Result<GenerationHost> host =
-        GenerationHost::start(*tag_set,
-                              {.base_dir = options.base_dir,
-                               .tagd_uid = ::geteuid(),
-                               .retain_dir = options.retain_dir,
-                               .retain_interval_ms = options.retain_interval_ms,
-                               .retain_file_ops = hooks.retain_file_ops,
-                               .clock_wait_ms = options.clock_wait_ms,
-                               .clock_wait_pause = pause},
-                              detail, failure);
-    // The host keeps its own copy of what it needs from the tag set, and
-    // the loop below reads only the host (#213). The set is released here
-    // rather than at the end of the run.
-    tag_set.reset();
-    if (!host.ok() && failure == scada::tag::HostStartFailure::STOPPED) {
-        logger.value().log(LogLevel::NOTICE,
-                           "stopped on request while waiting for the clock");
-        return EXIT_OK;
-    }
-    if (!host.ok()) {
-        if (failure == scada::tag::HostStartFailure::RETAIN_DIRECTORY) {
-            log_retain_directory_unusable(logger.value(), options.retain_dir,
-                                          to_string(host.status().code()),
-                                          detail);
-        }
-        fail(&logger.value(), err, "cannot start the tag database",
-             host.status(), detail);
-        return EXIT_ERROR;
-    }
+}
+
+// Logs what the start of `host` found: what the kernel offers for sleep,
+// a suspend since boot, the host's notes, the wait for the clock and the
+// generation.
+void announce(Logger& logger, const GenerationHost& host,
+              SuspendWatch& suspend) {
     // Contract 3.4: the unit must not suspend. Whether the sleep targets
     // are masked cannot be seen from here. Most kernels offer sleep states
     // even when they are, so what the kernel offers is INFO, logged once;
@@ -583,34 +757,416 @@ int start(const Options& options, std::ostream& err, const RunHooks& hooks) {
     if (const std::string states =
             read_sleep_states(std::string(SLEEP_STATES_PATH));
         !states.empty()) {
-        logger.value().log(LogLevel::INFO,
-                           "the kernel offers sleep states; the unit must "
-                           "not suspend",
-                           {{"STATES", states}});
+        logger.log(LogLevel::INFO,
+                   "the kernel offers sleep states; the unit must not "
+                   "suspend",
+                   {{"STATES", states}});
     }
-    SuspendWatch suspend;
-    note_suspend(logger.value(), suspend);
-    for (const std::string& note : host.value().notes()) {
-        logger.value().log(LogLevel::NOTICE, note);
+    note_suspend(logger, suspend);
+    for (const std::string& note : host.notes()) {
+        logger.log(LogLevel::NOTICE, note);
     }
-    log_clock_wait(logger.value(), host.value().clock_wait());
-    const std::string generation = std::to_string(host.value().generation());
-    logger.value().log(
-        LogLevel::NOTICE,
-        host.value().reused() ? "generation reused" : "generation created",
-        {{"GENERATION", generation}});
+    log_clock_wait(logger, host.clock_wait());
+    logger.log(LogLevel::NOTICE,
+               host.reused() ? "generation reused" : "generation created",
+               {{"GENERATION", std::to_string(host.generation())}});
+}
 
-    Notifier notifier(settings.value());
-    if (!notifier.ready().ok()) {
-        fail(&logger.value(), err,
-             "cannot report readiness to the service manager",
-             Status(StatusCode::IO_ERROR, "the notification was not sent"), "");
-        return EXIT_ERROR;
+// Reports readiness once. False, after logging it, if the message cannot
+// be sent.
+bool report_ready(Notifier& notifier, Logger& logger, std::ostream& err,
+                  bool& ready, const std::string& status_text) {
+    if (!ready) {
+        if (!notifier.ready().ok()) {
+            fail(&logger, err, "cannot report readiness to the service manager",
+                 Status(StatusCode::IO_ERROR, "the notification was not sent"),
+                 "");
+            return false;
+        }
+        ready = true;
     }
     // Best effort: the status line only helps the person looking.
-    static_cast<void>(notifier.set_status_text("Generation " + generation));
-    return serve(host.value(), notifier, settings.value(), signals,
-                 logger.value(), suspend, hooks);
+    static_cast<void>(notifier.set_status_text(status_text));
+    return true;
+}
+
+// The start with a host that failed: a stop during the wait for the clock,
+// or an error. Returns the exit code.
+int start_failed(Logger& logger, std::ostream& err, const Options& options,
+                 const Status& status, scada::tag::HostStartFailure failure,
+                 const std::string& detail) {
+    if (failure == scada::tag::HostStartFailure::STOPPED) {
+        logger.log(LogLevel::NOTICE,
+                   "stopped on request while waiting for the clock");
+        return EXIT_OK;
+    }
+    if (failure == scada::tag::HostStartFailure::RETAIN_DIRECTORY) {
+        log_retain_directory_unusable(logger, options.retain_dir,
+                                      to_string(status.code()), detail);
+    }
+    fail(&logger, err, "cannot start the tag database", status, detail);
+    return EXIT_ERROR;
+}
+
+// The start from a tag-set file (--tag-set): no store, no reports, no
+// refusal record.
+int start_from_file(const Options& options, const std::string& tag_set_path,
+                    std::ostream& err, const RunHooks& hooks,
+                    Startup& startup) {
+    std::optional<TagSet> tag_set = load_tag_set(tag_set_path, err);
+    if (!tag_set.has_value()) {
+        return EXIT_ERROR;
+    }
+    Logger& logger = startup.logger;
+    std::string detail;
+    scada::tag::HostStartFailure failure = scada::tag::HostStartFailure::NONE;
+    Result<GenerationHost> host = GenerationHost::start(
+        *tag_set,
+        host_options(options, hooks, clock_pause(startup.signals, hooks)),
+        detail, failure);
+    // The host keeps its own copy of what it needs from the tag set, and
+    // the loop below reads only the host (#213). The set is released here
+    // rather than at the end of the run.
+    tag_set.reset();
+    if (!host.ok()) {
+        return start_failed(logger, err, options, host.status(), failure,
+                            detail);
+    }
+    SuspendWatch suspend;
+    announce(logger, host.value(), suspend);
+    Notifier notifier(startup.settings);
+    bool ready = false;
+    if (!report_ready(
+            notifier, logger, err, ready,
+            "Generation " + std::to_string(host.value().generation()))) {
+        return EXIT_ERROR;
+    }
+    return serve(host.value(), notifier, startup.settings, startup.signals,
+                 logger, suspend, hooks, nullptr);
+}
+
+// The text of a config hash, as meta.json carries it.
+std::string hex_of(const scada::tag::ConfigHash& hash) {
+    constexpr std::string_view DIGITS = "0123456789abcdef";
+    constexpr unsigned NIBBLE = 4;
+    constexpr unsigned LOW = 0x0FU;
+    std::string text;
+    text.reserve(hash.size() * 2);
+    for (const std::uint8_t byte : hash) {
+        text.push_back(DIGITS[byte >> NIBBLE]);
+        text.push_back(DIGITS[byte & LOW]);
+    }
+    return text;
+}
+
+// The tag set of `version`, with G2's checks (13.5): its tag-set.json read
+// through the version's directory, parsed, valid, and with the version's
+// config_hash. Nothing, with `reason`, if any of that fails; `unreadable`
+// is then true when the file could not be read at all (an I/O or
+// permission error, or not a regular file), which is no refusal: the tag
+// set was never judged (D-227, the committee on PR 310; as #301). A file
+// over the bound of a tag set is read far enough to be refused.
+std::optional<TagSet> tag_set_of(const confstore::Version& version,
+                                 std::string& reason, bool& unreadable) {
+    unreadable = false;
+    const Result<std::string> text = confstore::read_file_at(
+        version.dir.get(), std::string(confstore::TAG_SET_FILE),
+        scada::tag::MAX_TAG_SET_JSON_BYTES);
+    if (!text.ok()) {
+        reason = "tag-set.json cannot be read: " +
+                 std::string(text.status().message());
+        unreadable = text.status().code() != StatusCode::OUT_OF_RANGE;
+        return std::nullopt;
+    }
+    std::string detail;
+    Result<TagSet> parsed =
+        scada::tag::parse_tag_set_json(text.value(), detail);
+    if (!parsed.ok()) {
+        reason = "tag-set.json is not valid: " + detail;
+        return std::nullopt;
+    }
+    const Result<scada::tag::ConfigHash> hash =
+        scada::tag::config_hash(parsed.value(), detail);
+    if (!hash.ok()) {
+        reason = "the tag set is not valid: " + detail;
+        return std::nullopt;
+    }
+    if (hex_of(hash.value()) != version.meta.config_hash) {
+        reason = "the hash of tag-set.json is not the version's config_hash";
+        return std::nullopt;
+    }
+    return std::move(parsed).value();
+}
+
+// Records that the tag set of `version` is refused with no generation to
+// keep (13.5), in `refused.json` of the run directory open as `run_dir`.
+void record_refusal(int run_dir, const confstore::Version& version,
+                    const std::string& reason, Logger& logger) {
+    logger.log(
+        LogLevel::ERROR,
+        "the tag set of the active version is refused; there is no "
+        "generation",
+        {{"VERSION", std::to_string(version.number)}, {"REASON", reason}});
+    std::string detail;
+    const Result<std::string> boot_id =
+        read_boot_id(std::string(BOOT_ID_PATH), detail);
+    if (!boot_id.ok()) {
+        logger.log(LogLevel::ERROR, "cannot record the refusal",
+                   {{"DETAIL", detail}});
+        return;
+    }
+    const Refusal refusal{
+        .config_hash = version.meta.config_hash,
+        .boot_id = boot_id.value(),
+        .time_ms = scada::realtime_ns() / NANOSECONDS_PER_MILLISECOND,
+        .reason = reason};
+    const Status written = write_refusal(run_dir, refusal, detail);
+    if (!written.ok()) {
+        logger.log(LogLevel::ERROR, "cannot record the refusal",
+                   {{"DETAIL", detail}});
+        return;
+    }
+    logger.log(LogLevel::NOTICE, "refusal recorded",
+               {{"FILE", std::string(REFUSED_NAME)}});
+}
+
+// How a build from a version ended.
+enum class Built : std::uint8_t {
+    GENERATION,  // `host` holds it
+    REFUSED,     // the tag set does not build; the refusal is recorded
+    UNREADABLE,  // tag-set.json cannot be read; nothing recorded
+    STOPPED,     // a stop came during the wait for the clock
+    FAILED,      // the unit is at fault; logged
+};
+
+struct BuildResult {
+    Built built = Built::FAILED;
+    std::optional<GenerationHost> host;
+};
+
+// Builds the generation of `version`'s tag set (13.5). The refusal record
+// is removed before the build, so that it never outlives the refusal it
+// reports; a tag set that does not build is recorded as refused. A
+// tag-set.json that cannot be read is logged, once while the reason stays
+// `last_unreadable`, and nothing is recorded.
+BuildResult build_from(const confstore::Version& version,
+                       const scada::tag::HostOptions& options, int run_dir,
+                       Logger& logger, std::ostream& err,
+                       const Options& command, std::string& last_unreadable) {
+    std::string reason;
+    bool unreadable = false;
+    std::optional<TagSet> tag_set = tag_set_of(version, reason, unreadable);
+    if (!tag_set.has_value() && unreadable) {
+        if (reason != last_unreadable) {
+            logger.log(LogLevel::ERROR,
+                       "the tag set of the active version cannot be read; "
+                       "looking again in 5 s",
+                       {{"VERSION", std::to_string(version.number)},
+                        {"DETAIL", reason}});
+            last_unreadable = reason;
+        }
+        return {.built = Built::UNREADABLE, .host = std::nullopt};
+    }
+    last_unreadable.clear();
+    if (!tag_set.has_value()) {
+        record_refusal(run_dir, version, reason, logger);
+        return {.built = Built::REFUSED, .host = std::nullopt};
+    }
+    std::string detail;
+    if (const Status removed = remove_refusal(run_dir, detail); !removed.ok()) {
+        logger.log(LogLevel::ERROR, "cannot remove the refusal record",
+                   {{"DETAIL", detail}});
+    }
+    scada::tag::HostStartFailure failure = scada::tag::HostStartFailure::NONE;
+    Result<GenerationHost> host =
+        GenerationHost::start(*tag_set, options, detail, failure);
+    tag_set.reset();  // #213: the host keeps what it needs
+    if (host.ok()) {
+        return {.built = Built::GENERATION, .host = std::move(host).value()};
+    }
+    const StatusCode code = host.status().code();
+    // The tag set itself is at fault: refused by the host (the process
+    // tagd), or too large for the shared memory (contract 14, 3.4).
+    if (failure == scada::tag::HostStartFailure::OTHER &&
+        (code == StatusCode::INVALID_ARGUMENT ||
+         code == StatusCode::RESOURCE_EXHAUSTED)) {
+        record_refusal(run_dir, version,
+                       std::string(host.status().message()) + ": " + detail,
+                       logger);
+        return {.built = Built::REFUSED, .host = std::nullopt};
+    }
+    const int exit_code =
+        start_failed(logger, err, command, host.status(), failure, detail);
+    return {.built = exit_code == EXIT_OK ? Built::STOPPED : Built::FAILED,
+            .host = std::nullopt};
+}
+
+// How the wait for a version ended.
+enum class Waited : std::uint8_t { VERSION, STOP, ERROR };
+
+// The rounds of the wait for a version: as often as the liveness checks
+// by default, so that a version is taken soon after its event.
+constexpr std::int64_t WAIT_ROUND_NS = 250 * NANOSECONDS_PER_MILLISECOND;
+
+// Waits for a version of `active` not handled yet (13.5: the first start,
+// or the next version after a refusal), feeding the watchdog. `what`, if
+// not empty, is logged once when the wait starts, with the store's path.
+Waited wait_for_version(ActiveFollower& follower,
+                        std::optional<confstore::Version>& version,
+                        Notifier& notifier, Startup& startup,
+                        std::string_view what, const std::string& store) {
+    Logger& logger = startup.logger;
+    const std::optional<std::int64_t> feed = feed_period_ns(startup.settings);
+    std::int64_t next_feed = monotonic_ns();
+    std::string last_problem;
+    bool waiting_logged = false;
+    for (;;) {
+        const std::int64_t now = monotonic_ns();
+        std::string detail;
+        Result<std::optional<confstore::Version>> seen =
+            follower.poll(now, detail);
+        note_watch(follower, logger);
+        if (seen.ok() && seen.value().has_value()) {
+            version = std::move(seen).value();
+            return Waited::VERSION;
+        }
+        if (!seen.ok()) {
+            note_problem(logger, last_problem, std::move(detail));
+        } else if (!waiting_logged && !what.empty()) {
+            logger.log(LogLevel::NOTICE, what, {{"STORE", store}});
+            waiting_logged = true;
+        }
+        if (feed.has_value() && now >= next_feed) {
+            // Best effort, as in the main loop: a watchdog that stays
+            // unfed restarts the service.
+            static_cast<void>(notifier.watchdog());
+            next_feed = now + *feed;
+        }
+        switch (wait_until(startup.signals, now + WAIT_ROUND_NS)) {
+            case Wake::CHECK_DUE:
+                break;
+            case Wake::STOP:
+                return Waited::STOP;
+            case Wake::ERROR:
+                logger.log(LogLevel::CRITICAL, "waiting for signals failed");
+                return Waited::ERROR;
+        }
+    }
+}
+
+// The start from the version store (13.5, D-227): waits for `active`,
+// builds from it or records its refusal and waits for the next version,
+// then serves and follows `active`.
+int start_from_store(const Options& options, std::ostream& err,
+                     const RunHooks& hooks, Startup& startup) {
+    Logger& logger = startup.logger;
+    std::string watch_detail;
+    Result<ActiveFollower> follower =
+        ActiveFollower::open(options.store_dir, watch_detail);
+    if (!follower.ok()) {
+        fail(&logger, err, "cannot open the version store", follower.status(),
+             options.store_dir);
+        return EXIT_ERROR;
+    }
+    if (!follower.value().watching()) {
+        logger.log(LogLevel::WARNING,
+                   "cannot watch the version store; active is looked at "
+                   "every 5 s",
+                   {{"DETAIL", watch_detail}});
+    }
+    // Not through a link: the record is written only where the unit made
+    // the directory (the committee on PR 310).
+    // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd run_dir(::open(options.run_dir.c_str(),
+                            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    // NOLINTEND(cppcoreguidelines-pro-type-vararg)
+    if (!run_dir.valid()) {
+        fail(&logger, err, "cannot open the run directory",
+             Status(StatusCode::IO_ERROR, "the run directory is not usable"),
+             options.run_dir + ": " + std::generic_category().message(errno));
+        return EXIT_ERROR;
+    }
+    const scada::tag::HostOptions host_settings =
+        host_options(options, hooks, clock_pause(startup.signals, hooks));
+    Notifier notifier(startup.settings);
+    bool ready = false;
+    // D-227: with no `active`, no readiness is reported, so the unit's
+    // start timeout restarts scada-tagd; this record says why at every
+    // start.
+    std::string_view what = "no active configuration; waiting";
+    std::string_view logged_what;
+    std::string last_unreadable;
+    for (;;) {
+        std::optional<confstore::Version> version;
+        // A wait record is logged once, not again at each look that finds
+        // the same unreadable version.
+        const std::string_view to_log = what == logged_what ? "" : what;
+        logged_what = what;
+        switch (wait_for_version(follower.value(), version, notifier, startup,
+                                 to_log, options.store_dir)) {
+            case Waited::VERSION:
+                break;
+            case Waited::STOP:
+                logger.log(LogLevel::NOTICE,
+                           "stopped on request while waiting for a version");
+                static_cast<void>(notifier.stopping());
+                return EXIT_OK;
+            case Waited::ERROR:
+                return EXIT_ERROR;
+        }
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access): set with VERSION
+        BuildResult result = build_from(*version, host_settings, run_dir.get(),
+                                        logger, err, options, last_unreadable);
+        if (result.built == Built::STOPPED) {
+            return EXIT_OK;
+        }
+        if (result.built == Built::FAILED) {
+            return EXIT_ERROR;
+        }
+        if (result.built == Built::UNREADABLE) {
+            // Not handled: the next 5 s look gives the version again. No
+            // record and no readiness on its account (D-227).
+            continue;
+        }
+        follower.value().handled(version->number);
+        if (result.built == Built::REFUSED) {
+            // 13.5: --observe's 30 s start once the refusal is recorded.
+            // The services do not wait for this: they wait for a
+            // generation (D-227).
+            if (!report_ready(
+                    notifier, logger, err, ready,
+                    "Refused version " + std::to_string(version->number))) {
+                return EXIT_ERROR;
+            }
+            what = "the active version is refused; waiting for the next one";
+            continue;
+        }
+        GenerationHost& host = *result.host;
+        SuspendWatch suspend;
+        announce(logger, host, suspend);
+        report_config(host, version->meta, logger);
+        if (!report_ready(notifier, logger, err, ready,
+                          "Generation " + std::to_string(host.generation()))) {
+            return EXIT_ERROR;
+        }
+        Following following{.follower = std::move(follower).value(),
+                            .generation_hash = version->meta.config_hash,
+                            .last_problem = {}};
+        return serve(host, notifier, startup.settings, startup.signals, logger,
+                     suspend, hooks, &following);
+    }
+}
+
+int start(const Options& options, std::ostream& err, const RunHooks& hooks) {
+    std::optional<Startup> startup = prepare(err);
+    if (!startup.has_value()) {
+        return EXIT_ERROR;
+    }
+    if (const std::optional<std::string>& path = options.tag_set_path;
+        path.has_value()) {
+        return start_from_file(options, *path, err, hooks, *startup);
+    }
+    return start_from_store(options, err, hooks, *startup);
 }
 
 }  // namespace

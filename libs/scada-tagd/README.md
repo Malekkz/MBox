@@ -6,14 +6,28 @@ process. The executable in `services/scada-tagd` only calls it.
 
 ## What it does
 
-- Reads the tag-set file (the temporary JSON format of phase 1, see
-  `libs/scada-tag/README.md`).
+- Takes the tag set from the version store (configuration schemas 13.5,
+  decision D-227): `ActiveFollower` (`src/active_follower.h`) opens the
+  version `active` names once, through libscada-confstore's read-only
+  reader, and the `tag-set.json` in it is read through that directory and
+  checked against the version's `config_hash`. With no `active` it waits,
+  feeding the watchdog, without readiness. With `--tag-set` it reads that
+  file instead (the temporary JSON format of phase 1, see
+  `libs/scada-tag/README.md`) and follows no store.
   The file's text is freed once it is parsed, and the parsed set once the
   generation is started; the loop keeps neither (decision D-172).
 - Starts the generation through `scada::tag::GenerationHost`: reuses the
   current one if the tag set is unchanged, otherwise creates the next one
   and switches `current` to it.
-- Reports readiness to the service manager once the generation exists.
+- Reports readiness to the service manager once the generation exists, or
+  once a refused tag set is recorded in `refused.json` (`src/refused_record.h`)
+  with no generation to keep; the record is removed before every build.
+- Built from the store, writes the version's `config_id` with
+  `config_state` 1 through `GenerationHost::set_config` (D-232), and from
+  the main loop follows `active` (`src/active_watch.h`, a copy of
+  libscada-driver's D-222 watch, and a look every 5 s): a version with the
+  generation's `config_hash` is reported at once; another tag set is logged
+  and takes effect at the next start.
 - In one loop, every `heartbeat_check_ms` (250 ms by default): writes the
   heartbeat of `proc.tagd`, sets and clears the `down` flag of every
   process, removes entries that do not belong in the generation directory
@@ -223,9 +237,13 @@ before the first check. A reused generation keeps what the previous
 - Public header: `include/scada/tagd/tagd.h`, namespace `scada::tagd`:
   `run(args, out, err)` is the whole command.
 - Uses `libscada-tag` (`generation_host.h`, `tag_set_json.h`),
-  `libscada-service` (readiness, watchdog) and `libscada-common` (log).
-- Files: the tag-set file, `/var/lib/scada/conf/active/tag-set.json` by
-  default (D-164); the tag database under `/dev/shm/scada`.
+  `libscada-confstore` (the read-only side: `store.h`, `records.h`),
+  `libscada-service` (readiness, watchdog) and `libscada-common` (log). It
+  never links libscada-conf, libscada-confctl, libscada-confcommit or
+  libscada-confcommit-tag (the link checks of D-190, D-208, D-210).
+- Files: the version store `/var/lib/scada/conf` (read only), the refusal
+  record `/run/scada/tagd/refused.json`, and the tag database under
+  `/dev/shm/scada`.
 
 ## How to use it
 
