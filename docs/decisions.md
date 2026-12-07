@@ -6400,6 +6400,7 @@ Decision:
 - **The compile depends on neither interface.** It depends on `detail::Binding` (`src/binding.h`) with three calls. `ProtocolBinding` maps them onto a frame protocol, so its behaviour is unchanged. `HalBinding` maps them to `describe_channels`, "every output line takes its value whole", and "no planned requests" (the scan reads every input point each cycle, 13.1). `compile_config` gains the two overloads with a `Hal`. Load, the check mode and the `Driver` are untouched, since their wiring is #107's.
 - **Compiled data.**
   - A point's line binding is its `ProtocolData`.
+  - A `HalWrite` and a `read_inputs` sample name a point by its index within the channel: the channel's devices in order, then each device's points. CS annex B binds each point to one line of the channel (CF-662), and the binding names it, so no device index is needed. This is option (a) of the C++ review of PR 314 (item 3), preferred over carrying a device index. The scan engine of 287-b maps the index to its device and point. The first draft of `TestHal` resolved every write through the channel's first device, which would write the wrong line with two devices.
   - `AtStart` (`NOT_COMPILED`, `HOLD`, `SAFE`) is a field of `OutputFailSafe`, set by `describe_channels`. The framework's output compile, which comes after it, keeps it.
   - After `describe_channels`, the framework refuses every output still `NOT_COMPILED` at the output's place (CF-642, a missing key the framework does not default). A backend that forgot `at_start` therefore cannot leave a local output with no defined start level (the SCADA review of PR 314, N1). `Binding::outputs_need_at_start` is true for a HAL and false for a frame protocol, whose outputs are remote.
   - `CompiledConfig::control_attach_grace_ns` is copied from the file's process settings (8.13.2 rule 3).
@@ -6407,6 +6408,7 @@ Decision:
 - **The test HAL** (`tests/test_hal.h`):
   - lines in memory (`TestLines`) that a test sets and reads, with scripted ABSENT and FAILED opens, failing reads, and REFUSED, UNKNOWN and NOT_WRITTEN writes, and counts of writes and safe writes;
   - addresses `{ line, direction, at_start }`;
+  - `value_list_only`: outputs get only a value list, so a single writes through it and the framework's write-shape check (8.4) is reached for a HAL (the C++ review, item 4);
   - `forgets_at_start`: `describe_channels` compiles no `at_start` and refuses nothing, as a faulty backend would;
   - no allocation in the scan-thread calls, so the scan thread's allocation test (conformance test 3) can run on it in 287-b.
 
@@ -6414,4 +6416,6 @@ Tests:
 - `HalCompile.*`: the binding, `at_start` (`safe`, `hold`) and the safe list are compiled; no requests are planned; an output without `at_start` is refused at its place; `control_attach_grace` reaches the compiled configuration; a remote output's `at_start` stays `NOT_COMPILED`.
 - `TestHalChannelTest.*`: `at_start: safe` requests the line at its safe state, and `hold` keeps the level found; reads and writes; scripted failures, including that a failed open requests no line and sets no state.
 - `HalCompile.TheFrameworkRefusesAnOutputTheBackendLeftWithoutAtStart`: with `forgets_at_start`, the compile is INVALID_ARGUMENT with CF-642 naming the output and `at_start`.
-- Mutants checked: without keeping `at_start` through the output compile, three tests fail; with `HalBinding::outputs_need_at_start` false, the framework-refusal test fails.
+- `HalCompile.AValueListOutputPassesTheWriteShapeCheck`: a value-list output on a HAL line compiles, with a raw width of 1.
+- `TestHalTwoDevices.EachPointReachesItsOwnLine`: two devices on one channel; the samples are numbered 0 and 2 within the channel, and a write to point 3 sets the second device's line only.
+- Mutants checked: with `HalBinding::writable_shape` false, the value-list test fails; without keeping `at_start` through the output compile, three tests fail; with `HalBinding::outputs_need_at_start` false, the framework-refusal test fails.

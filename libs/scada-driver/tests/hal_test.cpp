@@ -138,6 +138,22 @@ TEST(HalCompile, TheFrameworkRefusesAnOutputTheBackendLeftWithoutAtStart) {
         << compiled.errors;
 }
 
+// A HAL output that writes through its value list reaches the
+// framework's write-shape check (8.4) like a protocol's, and a whole
+// digital line takes it.
+TEST(HalCompile, AValueListOutputPassesTheWriteShapeCheck) {
+    TestLines lines;
+    lines.value_list_only = true;
+    const TestHal hal(lines);
+    const HalCompiled compiled = compile_with(hal, io_tree("hold"));
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    const CompiledOutput& output =
+        compiled.config.channels.at(0).devices.at(0).outputs.at(0);
+    EXPECT_TRUE(sends_value_list(output));
+    EXPECT_EQ(output.value.size, 1U);
+    EXPECT_EQ(output.raw_width, 1U);
+}
+
 // `control_attach_grace` of the file reaches the compiled configuration
 // (8.13.2 rule 3), for a HAL's compile as for a protocol's.
 TEST(HalCompile, TheControlAttachGraceIsCompiled) {
@@ -244,6 +260,59 @@ TEST_F(TestHalChannelTest, ReadsInputsAndWritesOutputs) {
     EXPECT_EQ(results[0], HalWriteResult::OK);
     EXPECT_FALSE(lines().lines[5].level);
     EXPECT_EQ(lines().lines[5].safe_writes, 1U);
+}
+
+// Two devices on one channel: a sample and a write name a point by its
+// index within the channel (13.5), so each reaches its own line.
+TEST(TestHalTwoDevices, EachPointReachesItsOwnLine) {
+    TestLines lines;
+    const TestHal hal(lines);
+    const std::string yaml =
+        one_device(
+            "          - { name: button, address: { line: 3, "
+            "direction: input } }\n"
+            "          - { name: lamp, access: rw, storage: volatile, "
+            "address: { line: 5, direction: output, at_start: hold } "
+            "}\n") +
+        "      - name: d2\n"
+        "        unit_id: 2\n"
+        "        points:\n"
+        "          - { name: sensor, address: { line: 7, direction: input } "
+        "}\n"
+        "          - { name: valve, access: rw, storage: volatile, address: "
+        "{ line: 9, direction: output, at_start: hold } }\n"
+        "outputs:\n"
+        "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
+        "target: d1.lamp, no_feedback: true }\n"
+        "  - { name: valve_cmd, area: a, safe_state: off, kind: single, "
+        "target: d2.valve, no_feedback: true }\n";
+    const HalCompiled compiled = compile_with(hal, yaml);
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    const CompiledChannel& channel = compiled.config.channels.at(0);
+    ASSERT_EQ(channel.devices.size(), 2U);
+    std::unique_ptr<HalChannelState> state;
+    ASSERT_EQ(hal.open_channel(channel, state), HalStatus::OK);
+
+    lines.lines[7].level = true;
+    std::array<DeliveredSample, 4> storage{};
+    SampleSink sink(storage);
+    ASSERT_EQ(hal.read_inputs(channel, *state, sink), HalStatus::OK);
+    ASSERT_EQ(sink.samples().size(), 2U);
+    EXPECT_EQ(sink.samples()[0].point, 0U);  // d1.button, line 3
+    EXPECT_EQ(sink.samples()[0].sample.raw.pattern, 0U);
+    EXPECT_EQ(sink.samples()[1].point, 2U);  // d2.sensor, line 7
+    EXPECT_EQ(sink.samples()[1].sample.raw.pattern, 1U);
+
+    const std::array<HalWrite, 1> writes{
+        HalWrite{.point = 3, .value = raw_bool(true)}};  // d2.valve
+    std::array<HalWriteResult, 1> results{};
+    ASSERT_EQ(hal.write_outputs(channel, *state, writes, results),
+              HalStatus::OK);
+    EXPECT_EQ(results[0], HalWriteResult::OK);
+    EXPECT_TRUE(lines.lines[9].level);
+    EXPECT_EQ(lines.lines[9].writes, 1U);
+    EXPECT_EQ(lines.lines[5].writes, 0U);
+    EXPECT_FALSE(lines.lines[5].level);
 }
 
 TEST_F(TestHalChannelTest, FailuresAreScripted) {

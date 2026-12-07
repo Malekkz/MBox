@@ -125,7 +125,8 @@ public:
 
     // An output's lists: one write of its target line, the order's value,
     // or high for `on` and low for `off` (8.5).
-    static void lists(const TestHalPoint& line, CompiledOutput& output) {
+    static void lists(const TestHalPoint& line, CompiledOutput& output,
+                      bool value_list_only) {
         const auto one = [&line](WriteStep::Carries carries,
                                  std::uint64_t pattern) {
             WriteList list;
@@ -137,8 +138,10 @@ public:
             return list;
         };
         output.value = one(WriteStep::Carries::VALUE, 0);
-        output.on = one(WriteStep::Carries::FIXED, 1);
-        output.off = one(WriteStep::Carries::FIXED, 0);
+        if (!value_list_only) {
+            output.on = one(WriteStep::Carries::FIXED, 1);
+            output.off = one(WriteStep::Carries::FIXED, 0);
+        }
     }
 
     // An output's `at_start`, from its target's address (CS B.2).
@@ -164,7 +167,7 @@ private:
 
 // One device's points, and its outputs' `at_start` and lists.
 void describe_device(Describer& describer, NodeId device_node,
-                     CompiledDevice& device, bool forgets_at_start) {
+                     CompiledDevice& device, const TestLines& script) {
     const std::span<const NodeId> points =
         describer.items(device_node, "points");
     for (std::size_t index = 0;
@@ -175,18 +178,18 @@ void describe_device(Describer& describer, NodeId device_node,
         if (output.point >= points.size()) {
             continue;
         }
-        if (!forgets_at_start) {
+        if (!script.forgets_at_start) {
             describer.at_start(points[output.point], output);
         }
         if (const auto* line = dynamic_cast<const TestHalPoint*>(
                 device.points[output.point].protocol.get())) {
-            Describer::lists(*line, output);
+            Describer::lists(*line, output, script.value_list_only);
         }
     }
 }
 
 Status describe(const DriverConfig& config, CompiledConfig& out,
-                ConfigErrors& errors, bool forgets_at_start) {
+                ConfigErrors& errors, const TestLines& script) {
     Describer describer(*config.document, config.tree, errors);
     std::size_t channel_index = 0;
     for (const NodeId item : describer.items(config.root, "channels")) {
@@ -202,7 +205,7 @@ Status describe(const DriverConfig& config, CompiledConfig& out,
                 break;
             }
             describe_device(describer, device_node,
-                            channel.devices[device_index++], forgets_at_start);
+                            channel.devices[device_index++], script);
         }
     }
     if (!describer.ok()) {
@@ -216,13 +219,27 @@ const TestHalPoint* binding_of(const CompiledPoint& point) noexcept {
     return dynamic_cast<const TestHalPoint*>(point.protocol.get());
 }
 
+// The binding of the point at `index` within `channel` (13.5: the
+// channel's devices in order, then each device's points), or none.
+const TestHalPoint* binding_at(const CompiledChannel& channel,
+                               std::uint32_t index) noexcept {
+    std::size_t rest = index;
+    for (const CompiledDevice& device : channel.devices) {
+        if (rest < device.points.size()) {
+            return binding_of(device.points[rest]);
+        }
+        rest -= device.points.size();
+    }
+    return nullptr;
+}
+
 }  // namespace
 
 Status TestHal::describe_channels(const DriverConfig& config,
                                   CompiledConfig& out,
                                   ConfigErrors& errors) const noexcept {
     try {
-        return describe(config, out, errors, lines_->forgets_at_start);
+        return describe(config, out, errors, *lines_);
     } catch (const std::bad_alloc&) {
         return {StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
     }
@@ -291,15 +308,18 @@ SCADA_RT HalStatus TestHal::read_inputs(const CompiledChannel& channel,
         --lines_->failing_reads;
         return HalStatus::FAILED;
     }
+    // Each sample names its point by its index within the channel (13.5).
+    std::uint32_t index = 0;
     for (const CompiledDevice& device : channel.devices) {
-        for (std::uint32_t index = 0; index < device.points.size(); ++index) {
-            const TestHalPoint* binding = binding_of(device.points[index]);
+        for (const CompiledPoint& point : device.points) {
+            const std::uint32_t this_point = index++;
+            const TestHalPoint* binding = binding_of(point);
             if (binding == nullptr || binding->output) {
                 continue;
             }
             const bool level = line_of(*lines_, *binding).level;
-            (void)out.add(index, RawSample{.outcome = Outcome::VALUE,
-                                           .raw = raw_bool(level)});
+            (void)out.add(this_point, RawSample{.outcome = Outcome::VALUE,
+                                                .raw = raw_bool(level)});
         }
     }
     return HalStatus::OK;
@@ -324,17 +344,10 @@ SCADA_RT HalStatus TestHal::write(const CompiledChannel& channel,
                                   std::span<const HalWrite> writes,
                                   std::span<HalWriteResult> results,
                                   bool safe) const noexcept {
-    if (channel.devices.empty()) {
-        return HalStatus::FAILED;
-    }
-    const CompiledDevice& device = channel.devices.front();
     for (std::size_t index = 0; index < writes.size() && index < results.size();
          ++index) {
         const HalWrite& write = writes[index];
-        const TestHalPoint* binding =
-            write.point < device.points.size()
-                ? binding_of(device.points[write.point])
-                : nullptr;
+        const TestHalPoint* binding = binding_at(channel, write.point);
         if (binding == nullptr || !binding->output || lines_->unusable) {
             results[index] = HalWriteResult::NOT_WRITTEN;
             continue;

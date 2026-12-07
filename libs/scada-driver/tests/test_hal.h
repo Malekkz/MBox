@@ -45,6 +45,9 @@ struct TestLines {
     // describe_channels compiles no output's at_start and refuses nothing,
     // as a backend that forgot it would.
     bool forgets_at_start = false;
+    // describe_channels compiles each output's value list only (no `on`
+    // or `off`), so a single writes through its value list.
+    bool value_list_only = false;
     std::uint32_t opens = 0;
     std::uint32_t closes = 0;
 };

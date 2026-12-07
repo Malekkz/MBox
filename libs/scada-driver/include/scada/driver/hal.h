@@ -35,7 +35,10 @@ enum class HalStatus : std::uint8_t {
 
 // One write of an output line: the raw value, after the conversion of 8.4.
 struct HalWrite {
-    std::uint32_t point = 0;  // the output's target point in its channel
+    // The output's target point by its index within the channel: the
+    // channel's devices in order, then each device's points. Its binding
+    // (ProtocolData) names the line, which no other point has (CF-662).
+    std::uint32_t point = 0;
     RawValue value{};
 };
 
@@ -106,7 +109,9 @@ public:
                                HalChannelState& state) const noexcept = 0;
 
     // Scan thread, or the channel's helper (13.1). Reads every input point
-    // of `channel` once, one sample each, into `out`. Allocates nothing.
+    // of `channel` once, one sample each, into `out`; a sample's `point`
+    // is the point's index within the channel, as HalWrite's. Allocates
+    // nothing.
     // Bounded: on the scan thread a memory-mapped controller's call,
     // microseconds (13.3). FAILED: no sample.
     SCADA_RT [[nodiscard]] virtual HalStatus read_inputs(
