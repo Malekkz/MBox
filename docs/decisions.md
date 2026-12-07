@@ -6302,6 +6302,30 @@ Decision:
 
 Consequences: unit tests `SimFrame.*`, `SimCommand.*`, `SimDevice.*`, `SimOptions.*`; process tests `SimProcess.*` (`scada-modbus-sim-process-test`, integration) over real sockets: a read answered and reported, each exception code, a late answer no earlier than its delay, a refused connection then accepted on its port, a fault that closes, a silent listener, a stop of reading, an idle close and a connection past the limit, a map file, and the exit on SIGTERM. Fuzz target `request_fuzz` for the request parse (each accepted request's answer is a whole frame) and the command parser. The driver's own process tests use the simulator from slice e on.
 
+## D-247: A heartbeat more than the timeout ahead is judged again against a second clock reading; `pid` is stored shared; the header is pre-faulted (#118)
+Date: 2026-12-07
+Phase / issue: 2, #118; follows D-34 (a heartbeat further ahead than the timeout is down) and D-36
+Status: accepted for review. Contract: TD 2.1 erratum, section 10.1, by the lead (editorial; the rules, their order and the layout are unchanged).
+
+Context: `proc_liveness` judges a heartbeat against a `now` its caller read earlier; `scada_proc_status` reads it once for a loop over every process. A reader that is preempted between its clock reading and its reading of the heartbeat, for longer than the timeout, while the owner goes on beating, sees the heartbeat more than the timeout ahead of `now` and judged the live process down (HEARTBEAT_STALE). 500 ms, the timeout of real-time processes, is reachable for a reader that is not real-time, under real-time load or a CPU quota. Contract 10.1 said a heartbeat can lie ahead "only by the time the reader spent between the two, which is far below the timeout", which preemption makes false. Only the "ahead" side is affected: reading the heartbeat later can only give a newer one, so a delay cannot make a heartbeat look older than it is.
+
+Decision:
+- A heartbeat not newer than `now` is judged as before (stale if older than the timeout).
+- One newer than `now` by at most the timeout is fresh, as before, and the clock is not read again.
+- One further ahead: the reader reads CLOCK_MONOTONIC again (`MonoClock`, `monotonic_ns` in the library, a parameter of `proc_liveness` and `ProcProbe::observe` so that tests give a fake). A heartbeat not after this second reading was written between the two readings and is fresh. One still more than the timeout ahead of it is stale. One ahead of it by at most the timeout is fresh.
+- The second reading is not used to judge age. A reader delayed again after reading the heartbeat would see the heartbeat older than the timeout at the second reading, though it was fresh at the first: that would be a new false down.
+- Real time: the second reading is one clock read through the vDSO, which section 13.1 already allows in `SCADA_RT` functions and checks; it is taken only for a heartbeat more than the timeout ahead, which is rare.
+- `ProcHeader.pid` (A since #115): the process writes it into a reused region with `store_shared`, relaxed, as watchers read it (`read_proc_fields`); diagnosis only. The initialise step stays a plain store: it runs before the region is published.
+- `HeaderView::open` pre-faults the header mapping (`MADV_POPULATE_READ`), as section 11.2 step 4 does for every other region; a failure fails the open with IO_ERROR, as for the other regions.
+
+Reason: the contract's rule is "further than the timeout ahead of the reader's clock"; a second reading after the heartbeat is the reader's clock without the reader's delay in it. A corrupt or foreign time is still down, so it cannot keep a dead process alive.
+
+Consequences:
+- Tests: `ProcRegion.AHeartbeatAheadOfADelayedReadersClockIsFresh` (fails without the change: HEARTBEAT_STALE) and `ProcRegion.AHeartbeatStillAheadOfTheSecondReadingIsStale`, both with a fake second reading; `ProcRegion.AHeartbeatBehindTheClockIsNotJudgedAgainstASecondReading` (the committee's review of PR 307): a heartbeat behind `now` within the timeout, with a second reading far later, is fresh; the second reading applied to the behind side fails it; the existing tests of a heartbeat further ahead give a second reading equal to the first (a reader not delayed) and keep their expectations.
+- `ProcRegion.AReusedRegionTakesTheProcessId` checks that a reused region gets the new process id. No test shows a plain store there: the thread sanitizer tracks addresses, and the owner and a reader map the region at different ones.
+- No test shows the header pre-fault: `read_header` reads the header when it is opened, so its pages are resident either way; the pre-fault makes that explicit and independent of what validation reads.
+- No layout change. A service built before this change can still judge a delayed reader's peer down, as before; that is the defect, not an incompatibility.
+
 ## D-248: A region of another process that cannot be mapped is counted, and `scada_tag_map_status` shows why (#117)
 Date: 2026-12-07
 Phase / issue: 2, #117

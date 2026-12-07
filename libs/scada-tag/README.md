@@ -245,8 +245,10 @@ tag set has no such owner. Only the thread that runs the checks calls it
   contract 3.1 or is not ready (`region missing`); else if its state is not
   RUNNING (`not running`); else if its heartbeat is older than its timeout
   (`heartbeat stale`), or further than the timeout ahead of the checker's
-  clock (also `heartbeat stale`). A heartbeat exactly as old as the timeout
-  is not down.
+  clock read again after the heartbeat (also `heartbeat stale`; contract
+  10.1, D-247: a checker delayed after its first reading must not see a
+  live process down). A heartbeat exactly as old as the timeout is not
+  down.
 - The `down` flag in the process table is set or cleared to match, and each
   change is returned to the caller. `scada-tagd` itself is never marked.
   A new generation starts with the flag set for every other process, so a

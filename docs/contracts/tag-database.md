@@ -1301,10 +1301,15 @@ A process is **down** when any of these holds:
   further than `heartbeat_timeout_ms` ahead of the reader's clock.
 
 A heartbeat time ahead of the reader's clock is normal: the heartbeat was
-written after the reader read its clock. It can lie ahead only by the time
-the reader spent between the two, which is far below the timeout. A time
-further ahead comes from a corrupt region or a process on another clock, and
-counts as down so that it cannot keep a dead process alive for readers.
+written after the reader read its clock. It can lie ahead by the time the
+reader spent between reading its clock and reading the heartbeat, which
+preemption can make longer than the timeout (#118). So before a reader
+judges a heartbeat that lies more than the timeout ahead stale, it reads its
+clock again, and judges it stale only if it is still more than the timeout
+ahead of that reading. A heartbeat not after the second reading was written
+between the two readings and is fresh. A time still further ahead comes from
+a corrupt region or a process on another clock, and counts as down so that
+it cannot keep a dead process alive for readers.
 
 The rules are tested in the order listed, and the first that holds is the
 reason (`down_reason` of `scada_proc_status_t`, section 13).
@@ -2853,6 +2858,7 @@ Smaller points where this contract adds to or narrows the reference:
 | 1.2 | 2026-11-28 | Issue #89 (P2-14b, D-170, D-171), approved by the product owner on 2026-11-28; the committee's corrections to option C. Section 12: the age a bound judges is the downtime of the owner's process, from the alive file `.alive` that `scada-tagd` writes (its format 1, its checks, when it is written, what it carries, TRIPPED, which freezes the stamp, no stamp at a generation switch, the stamp at a stop, a failed write and one unsaved at exit); the age of the retain file decides for a moved or adopted value and when there is no usable entry; the limits of the stamp; the retain part of 1.1 is implemented. Section 3.4: at its first start in a boot `scada-tagd` waits for the clock, at most `--clock-wait-ms` (30 s, at most 60 s), and a stop ends the wait; when the wait runs out the bounded values of another boot restore BAD and stay on file; what counts as synchronised, with the `rtcsync` requirement on the time client; the deployment note on a missing time source. Section 13: `alive_unusable` and a reserved word in `scada_retain_status_t`, the judged age in `scada_tag_retain_info_t`, both 32 bytes. Section 14.1: the alive file in the table, P and the wait among the constants not frozen. Section 15: test 30. |
 | 2.0 | 2026-11-30 | Issue #228 (D-200), approved by the product owner on 2026-11-30 on the committee's rulings. Layout version 2: a request id is `((queue_id + 1) << 48) \| position`, never 0, so an OPERATE or CANCEL can name the first request of queue 0 (sections 9.4, 9.5, 14.2). The introduction and the status: version 2.0, layout version 2 frozen. Nothing else changes. |
 | 2.1 | 2026-12-02 | Issue #104 (D-209), approved by the product owner on 2026-12-02. Section 13: `scada_tag_config_hash` and `SCADA_CONFIG_HASH_SIZE`, the generation's `config_hash` from its header, for a process or an observer context; `SCADA_E_INVALID` for NULL. A driver needs it to load the version of its generation (configuration schemas 13.5). Nothing else changes. |
+| 2.1 (erratum) | 2026-12-07 | Issue #118 (D-247), editorial, by the lead; no version change. Section 10.1: the sentence saying a heartbeat can lie ahead of the reader's clock only by far less than the timeout was false under preemption. It now says a reader reads its clock again before judging a heartbeat that lies more than the timeout ahead stale, and judges it stale only if it is still more than the timeout ahead of that reading. The three rules, their order and the layout are unchanged. |
 | 2.2 (proposed) | 2026-12-07 | Issue #117 (D-248), pending the product owner's approval. Section 13: `scada_tag_map_status` and `scada_map_status` (32 bytes), with the `SCADA_REGION_*` values: the count, error, region and time of the regions of other processes a context could not map, and how many are refused now. Section 3.3: such a region still reads as missing; the library counts the refusal and keeps the latest, which the call reports; what counts as a refusal; the safety note (#308). Nothing else changes. |
 
 Migration, 2.1 to 2.2: none. One read-only function is added to the
