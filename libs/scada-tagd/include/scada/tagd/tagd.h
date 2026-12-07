@@ -43,12 +43,6 @@ struct RunHooks {
     bool (*clock_wait_pause)(std::int64_t timeout_ns) = nullptr;
 };
 
-// Where the tag-set file is read from unless `--tag-set` names another: the
-// `tag-set.json` of the active version that `scada-conf` writes
-// (configuration schemas contract 13.2, 13.5; decision D-164).
-inline constexpr std::string_view DEFAULT_TAG_SET_PATH =
-    "/var/lib/scada/conf/active/tag-set.json";
-
 // Runs the `scada-tagd` command. `args` are the command-line arguments
 // without the program name and are treated as untrusted. Normal output goes
 // to `out`, diagnostics to `err`. Returns the process exit code.
@@ -56,13 +50,30 @@ inline constexpr std::string_view DEFAULT_TAG_SET_PATH =
 // With `--help` it prints the usage text and returns EXIT_OK. With unknown,
 // repeated or incomplete arguments it returns EXIT_USAGE. Otherwise it runs
 // as a service and blocks until it is told to stop:
-// - it reads the tag-set file (`--tag-set <file>`), which must hold a
-//   process named `tagd` with the user id this process runs as;
+// - it takes the tag set from the version store (`--store <directory>`,
+//   default /var/lib/scada/conf): the `tag-set.json` of the version that
+//   `active` names, read through that version's directory opened once
+//   (configuration schemas contract 13.5; decision D-227). With no `active`
+//   yet it waits for one, feeding the watchdog. The tag set must hold a
+//   process named `tagd` with the user id this process runs as, and its
+//   hash must equal the version's `config_hash`;
+// - with `--tag-set <file>` it builds from that file instead and follows
+//   no store, reports no `config_id` and writes no refusal record;
 // - it reuses the current generation in the base directory
 //   (`--base-dir <directory>`) if the tag set is unchanged, and creates the
-//   next generation otherwise;
+//   next generation otherwise; built from the store, it then writes the
+//   version's `config_id` with `config_state` 1 to its own tags;
+// - if the store's tag set cannot be built (not valid, not the version's
+//   `config_hash`, or no room in shared memory), it writes `refused.json`
+//   to the run directory (`--run-dir <directory>`, default
+//   /run/scada/tagd) and waits for the next version; the record is
+//   removed before every build;
 // - it reports readiness to the service manager named in the environment
-//   (NOTIFY_SOCKET);
+//   (NOTIFY_SOCKET) once a generation is built or a refusal recorded;
+// - from the main loop it follows `active` (an inotify watch and a look
+//   every 5 s): a version with the generation's `config_hash` is reported
+//   at once with its `config_id` and `config_state` 1; another tag set is
+//   logged and takes effect at the next start;
 // - at every liveness check it writes its own heartbeat, sets and clears
 //   the `down` flag of every process, removes entries that do not belong in
 //   the generation directory and logs every change; the first check of a
@@ -81,9 +92,9 @@ inline constexpr std::string_view DEFAULT_TAG_SET_PATH =
 //   if the retain writer does not finish within 5 s it logs `values unsaved
 //   at exit` at ERROR, flushes the log and ends through `hooks.exit_now`
 //   with EXIT_UNSAVED;
-// - it returns EXIT_ERROR if the tag-set file, the base directory, the
-//   retain directory or the environment is not usable, or if another
-//   instance is running.
+// - it returns EXIT_ERROR if the tag-set file (with `--tag-set`), the
+//   store, the run directory, the base directory, the retain directory or
+//   the environment is not usable, or if another instance is running.
 // Without a service manager it runs the same way and sends nothing. Log
 // records go to the journal under a service manager and to the standard
 // error stream otherwise.
