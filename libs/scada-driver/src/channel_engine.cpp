@@ -1,5 +1,6 @@
 #include "scada/driver/channel_engine.h"
 
+#include "scada/common/large_allocator.h"
 #include "scada/common/static_string.h"
 #include "scada/common/status.h"
 #include "scada/driver/compiled.h"
@@ -61,7 +62,7 @@ std::vector<FailureTracker::Device> tracked_devices(
     for (const CompiledDevice& device : channel.devices) {
         const bool polls = std::any_of(
             device.plan.by_group.begin(), device.plan.by_group.end(),
-            [](const std::vector<std::uint32_t>& group) {
+            [](const LargeVector<std::uint32_t>& group) {
                 return !group.empty();
             });
         out.push_back({.unit_id = device.unit,
