@@ -96,9 +96,14 @@ public:
     // so that a configuration the compile takes is refused by
     // `check_writable_outputs` alone (`scada-drv-test --unwritable-shapes`;
     // the committee's delta on PR 254, item 1).
-    explicit TestProtocol(bool unwritable_shapes,
-                          AllocationFaults faults = {}) noexcept
-        : unwritable_shapes_(unwritable_shapes), faults_(faults) {}
+    // `not_run_rtu`: `configure` declares every `rtu` and `rtu_over_tcp`
+    // channel not runnable, as a build without RTU framing does
+    // (`scada-drv-test --not-run-rtu`; D-244).
+    explicit TestProtocol(bool unwritable_shapes, AllocationFaults faults = {},
+                          bool not_run_rtu = false) noexcept
+        : unwritable_shapes_(unwritable_shapes),
+          faults_(faults),
+          not_run_rtu_(not_run_rtu) {}
     // Binds the Modbus addresses of a subset of Annex A
     // (`test_protocol_configure.cpp`), for the compile step's tests; most
     // tests build their configuration in code instead. An allocation
@@ -143,6 +148,7 @@ private:
 
     bool unwritable_shapes_ = false;
     AllocationFaults faults_;
+    bool not_run_rtu_ = false;
 };
 
 }  // namespace scada::driver::test

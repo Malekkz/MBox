@@ -414,7 +414,43 @@ TEST_F(DriverProcess, AChannelNotRunIsDisabledAndLoggedWithItsReason) {
         },
         WAIT_LIMIT))
         << driver->err();
+    // The channel says it is not connected, and it never was: nothing
+    // listens on its port, so only its counters show a connect tried
+    // (the systems review of PR 318).
+    const auto zero_and_good = [](const scada_value& value) {
+        return holds_value(value, SCADA_QUALITY_GOOD, 0);
+    };
+    EXPECT_TRUE(eventually(handle("sys.drv.off.state"), zero_and_good))
+        << driver->err();
+    EXPECT_TRUE(eventually(handle("sys.drv.off.connects"), zero_and_good))
+        << driver->err();
+    EXPECT_TRUE(
+        eventually(handle("sys.drv.off.refused_connects"), zero_and_good))
+        << driver->err();
     EXPECT_TRUE(stops_cleanly(*driver));
+    // One record at the start, at WARNING (DI 11.3).
+    const std::string err = driver->err();
+    std::size_t records = 0;
+    std::size_t at_warning = 0;
+    std::size_t begin = 0;
+    while (begin < err.size()) {
+        std::size_t end = err.find('\n', begin);
+        if (end == std::string::npos) {
+            end = err.size();
+        }
+        const std::string_view line =
+            std::string_view(err).substr(begin, end - begin);
+        if (line.find(R"(MESSAGE_ID="driver-channel-not-run")") !=
+            std::string_view::npos) {
+            ++records;
+            if (line.find(" WARNING ") != std::string_view::npos) {
+                ++at_warning;
+            }
+        }
+        begin = end + 1;
+    }
+    EXPECT_EQ(records, 1U) << err;
+    EXPECT_EQ(at_warning, 1U) << err;
 }
 
 TEST_F(DriverProcess, The91WritesComeBeforeTheResolve) {

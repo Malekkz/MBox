@@ -33,6 +33,7 @@
 #include <span>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -522,6 +523,31 @@ TEST(Compile, AChannelTheProtocolCannotRunIsDisabledWithItsReason) {
     EXPECT_EQ(channel.not_run, "not supported by this build");
     ASSERT_EQ(channel.devices.size(), 1U);
     EXPECT_EQ(channel.devices.front().points.size(), 1U);
+}
+
+// A channel the file disables keeps no reason, even when the protocol
+// gives one: the record of DI 11.3 is for a channel the file enables (the
+// C++ review of PR 318).
+TEST(Compile, AChannelTheFileDisablesKeepsNoReason) {
+    std::string yaml =
+        test::one_device("          - { name: p, address: { table: holding, "
+                         "register: 1, type: uint16 } }\n");
+    const std::string_view keys = "{ name: c1, type: tcp }";
+    yaml.replace(yaml.find(keys), keys.size(),
+                 "{ name: c1, type: tcp, enabled: false }");
+    const std::optional<conf::ExpandedConfig> file = test::expanded_of(yaml);
+    if (!file) {
+        FAIL() << "the fixture does not load";
+    }
+    const NotRunning protocol;
+    CompiledConfig config;
+    conf::Diagnostics errors;
+    ASSERT_TRUE(
+        compile_config(CompileSource{.file = &*file}, protocol, config, errors)
+            .ok());
+    ASSERT_EQ(config.channels.size(), 1U);
+    EXPECT_FALSE(config.channels.front().enabled);
+    EXPECT_TRUE(config.channels.front().not_run.empty());
 }
 
 // The test protocol declares none: an enabled channel stays enabled.

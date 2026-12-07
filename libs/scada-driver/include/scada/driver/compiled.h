@@ -395,7 +395,7 @@ struct CompiledChannel {
     // points BAD with NOT_INIT, nothing sent), and the driver logs
     // `driver-channel-not-run` with this reason at each start (DI 11.3,
     // D-244). For a channel the configuration enables but the protocol does
-    // not support yet.
+    // not support yet; the compile clears it on a channel the file disables.
     std::string not_run;
     TransportKind transport = TransportKind::TCP;
     // The character format of a serial line (bit rate 0 on a stream).

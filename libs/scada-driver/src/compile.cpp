@@ -600,9 +600,13 @@ Status compile_all(const conf::ExpandedConfig& file,
                                : configured;
     }
     // A channel the protocol cannot run is compiled as a disabled one
-    // (D-244).
+    // (D-244). A channel the file disables keeps no reason: it is not
+    // run because of the file, and DI 11.3's record is for a channel
+    // the file enables.
     for (CompiledChannel& channel : built.channels) {
-        if (!channel.not_run.empty()) {
+        if (!channel.enabled) {
+            channel.not_run.clear();
+        } else if (!channel.not_run.empty()) {
             channel.enabled = false;
         }
     }

@@ -126,7 +126,8 @@ constexpr std::string_view USAGE =
     "         ( --store DIR [--hold-load FIFO] [--hold-start FIFO]\n"
     "           [--hold-written FIFO] [--gate-takes PATH]\n"
     "           [--unreadable-loads N] [--zone-dir DIR]\n"
-    "           [--unwritable-shapes] [--reload-ignore-offers]\n"
+    "           [--unwritable-shapes] [--not-run-rtu]\n"
+    "           [--reload-ignore-offers]\n"
     "           [--fail-configure-allocation UNIT]\n"
     "           [--fail-plan-allocation UNIT]\n"
     "           [--offer-with-strings-pending] [--pin-small-block-at-attach]\n"
@@ -180,6 +181,8 @@ constexpr std::string_view USAGE =
     "--zone-dir loads the zone files from DIR instead of the build's.\n"
     "--unwritable-shapes\n"
     "makes the protocol report no point's raw shape writable.\n"
+    "--not-run-rtu makes the protocol declare every rtu and rtu_over_tcp\n"
+    "channel not runnable: it runs as a disabled one, with a record.\n"
     "--fail-configure-allocation and --fail-plan-allocation make the\n"
     "protocol's configure or plan of the device of unit UNIT ask for a\n"
     "block no system grants: the load ends out of memory and is retried.\n"
@@ -360,6 +363,7 @@ public:
             !options_.fault_loads.empty() || !options_.fault_starts.empty() ||
             options_.settings.reload_fallback_bytes != RELOAD_FALLBACK_BYTES ||
             !options_.settings.zone_dir.empty() || options_.unwritable_shapes ||
+            options_.not_run_rtu ||
             options_.fail_configure_unit.has_value() ||
             options_.fail_plan_unit.has_value() ||
             options_.settings.offer_with_strings_pending ||
@@ -370,7 +374,7 @@ public:
                      "--gate-release, "
                      "--unreadable-loads, --fault-loads, --fault-starts, "
                      "--reload-fallback-bytes, "
-                     "--zone-dir, --unwritable-shapes, "
+                     "--zone-dir, --unwritable-shapes, --not-run-rtu, "
                      "--fail-configure-allocation, --fail-plan-allocation, "
                      "--offer-with-strings-pending and "
                      "--pin-small-block-at-attach only with --store\n"
@@ -472,6 +476,10 @@ private:
         }
         if (arg == "--unwritable-shapes") {
             options_.unwritable_shapes = true;
+            return true;
+        }
+        if (arg == "--not-run-rtu") {
+            options_.not_run_rtu = true;
             return true;
         }
         if (arg == "--fail-configure-allocation" ||
