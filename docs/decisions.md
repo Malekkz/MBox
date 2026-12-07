@@ -6321,7 +6321,7 @@ Decision:
 - The structure is `scada_map_status` (no `_t`, as `scada_status`), 32 bytes, with fixed-width fields; its size and every offset are asserted (`c_api.cpp`), as is that every owner index, process index and queue id fits `last_index` (below 4,096, section 14). The reserved fields are written as 0.
 - Safety (3.3): a refusal's OWNER_DOWN looks like a real one in the tag; a service acting on OWNER_DOWN or on a process down (DI 8.2 check 5, 8.13.2 rules 1 and 2) uses the call to tell them apart (#308).
 - The library itself does not log; a service logs when `refused` grows.
-- The service unit template (LimitMEMLOCK, LimitRTPRIO, ordering after `scada-tagd`) is not part of this change: the lead put it to the #102 session as an open point on #117 (restart behaviour, a person's review).
+- The service unit template (LimitMEMLOCK, LimitRTPRIO, ordering after `scada-tagd`) is not part of this change: it is #311 (restart behaviour, a person's review).
 
 Consequences:
 - Tests: `MapStatus.*` in `scada-tag-unit-test`.
