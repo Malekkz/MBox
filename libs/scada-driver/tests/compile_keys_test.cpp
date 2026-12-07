@@ -7,6 +7,7 @@
 #include "scada/common/status.h"
 #include "scada/conf/defaults.h"
 #include "scada/conf/diagnostic.h"
+#include "scada/conf/expand.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
@@ -36,9 +37,11 @@ namespace scada::driver {
 namespace {
 
 namespace defaults = conf::defaults;
+using test::AllocationFaults;
 using test::compile_yaml;
 using test::Compiled;
 using test::joined;
+using test::TestProtocol;
 
 // NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers): the contract's numbers
 
@@ -991,6 +994,45 @@ TEST(CompileKeys, NoOwnedFileIsRefused) {
               std::string::npos)
         << twice.message();
     EXPECT_TRUE(out.channels.empty());
+}
+
+// #299 (D-250): a protocol out of memory in `plan` or `configure`
+// returns RESOURCE_EXHAUSTED (DI 2.2), and the compile ends with it: the
+// file is not refused, no diagnostic stands at the device, and the
+// process goes on. Without the catches the allocation's std::bad_alloc
+// meets a noexcept function and the test process terminates.
+TEST(CompileOutOfMemory, APlanOutOfMemoryEndsTheCompileAndRefusesNothing) {
+    const TestProtocol protocol(
+        false,
+        AllocationFaults{.configure_unit = std::nullopt, .plan_unit = 1});
+    const Compiled compiled =
+        compile_yaml(tree("", "", point_with("value_type: float64")), nullptr,
+                     conf::MAX_HEALTH_PATTERN_WORK, {}, protocol);
+    EXPECT_EQ(compiled.status.code(), StatusCode::RESOURCE_EXHAUSTED)
+        << compiled.status.message();
+    EXPECT_TRUE(compiled.errors.empty()) << joined(compiled.errors);
+}
+
+TEST(CompileOutOfMemory, AConfigureOutOfMemoryEndsTheCompileTheSameWay) {
+    const TestProtocol protocol(
+        false,
+        AllocationFaults{.configure_unit = 1, .plan_unit = std::nullopt});
+    const Compiled compiled =
+        compile_yaml(tree("", "", point_with("value_type: float64")), nullptr,
+                     conf::MAX_HEALTH_PATTERN_WORK, {}, protocol);
+    EXPECT_EQ(compiled.status.code(), StatusCode::RESOURCE_EXHAUSTED)
+        << compiled.status.message();
+    EXPECT_TRUE(compiled.errors.empty()) << joined(compiled.errors);
+}
+
+// The hook names one unit: the device of another unit compiles.
+TEST(CompileOutOfMemory, TheHookOfAnotherUnitChangesNothing) {
+    const TestProtocol protocol(
+        false, AllocationFaults{.configure_unit = 2, .plan_unit = 2});
+    const Compiled compiled =
+        compile_yaml(tree("", "", point_with("value_type: float64")), nullptr,
+                     conf::MAX_HEALTH_PATTERN_WORK, {}, protocol);
+    EXPECT_TRUE(compiled.status.ok()) << joined(compiled.errors);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

@@ -25,6 +25,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 
 namespace scada::driver::test {
@@ -76,6 +77,18 @@ struct TestPoint final : ProtocolData {
     bool bit = false;
 };
 
+// Test hooks of #299 (D-250): `configure` or `plan` of the device whose
+// unit is given makes an allocation no system grants, so that a real
+// std::bad_alloc meets the protocol's own catch.
+struct AllocationFaults {
+    std::optional<std::uint8_t> configure_unit;  // in `configure`
+    std::optional<std::uint8_t> plan_unit;       // in `plan`
+};
+
+// Asks for a block of half the address space, which no system maps:
+// throws std::bad_alloc. The test hooks' failing allocation.
+void allocate_what_no_system_grants();
+
 class TestProtocol final : public FrameProtocol {
 public:
     TestProtocol() noexcept = default;
@@ -83,11 +96,13 @@ public:
     // so that a configuration the compile takes is refused by
     // `check_writable_outputs` alone (`scada-drv-test --unwritable-shapes`;
     // the committee's delta on PR 254, item 1).
-    explicit TestProtocol(bool unwritable_shapes) noexcept
-        : unwritable_shapes_(unwritable_shapes) {}
+    explicit TestProtocol(bool unwritable_shapes,
+                          AllocationFaults faults = {}) noexcept
+        : unwritable_shapes_(unwritable_shapes), faults_(faults) {}
     // Binds the Modbus addresses of a subset of Annex A
     // (`test_protocol_configure.cpp`), for the compile step's tests; most
-    // tests build their configuration in code instead.
+    // tests build their configuration in code instead. An allocation
+    // failure is RESOURCE_EXHAUSTED, caught here (DI 2.2; D-250).
     [[nodiscard]] Status configure(
         const DriverConfig& config, CompiledConfig& out,
         ConfigErrors& errors) const noexcept override;
@@ -98,6 +113,8 @@ public:
         const CompiledPoint& point) const noexcept override;
 
     // Plans with `plan_blocks`: a point and its companions form one cluster.
+    // An allocation failure is RESOURCE_EXHAUSTED, caught here (DI 2.2;
+    // D-250).
     [[nodiscard]] Status plan(const CompiledDevice& device,
                               const ReadRules& read_rules,
                               ReadPlan& out) const noexcept override;
@@ -118,7 +135,14 @@ public:
         SampleSink& out) const noexcept override;
 
 private:
+    // The bodies of `configure` and `plan`, which may throw std::bad_alloc.
+    Status configure_throwing(const DriverConfig& config, CompiledConfig& out,
+                              ConfigErrors& errors) const;
+    Status plan_throwing(const CompiledDevice& device,
+                         const ReadRules& read_rules, ReadPlan& out) const;
+
     bool unwritable_shapes_ = false;
+    AllocationFaults faults_;
 };
 
 }  // namespace scada::driver::test
