@@ -184,7 +184,8 @@ std::uint16_t register_at(std::span<const std::byte> data,
 }
 
 bool bit_at(std::span<const std::byte> data, std::size_t index) noexcept {
-    return ((get8(data, index / BYTE_BITS) >> (index % BYTE_BITS)) & 1U) != 0;
+    const unsigned byte = get8(data, index / BYTE_BITS);
+    return ((byte >> (index % BYTE_BITS)) & 1U) != 0;
 }
 
 }  // namespace scada::drv_modbus
