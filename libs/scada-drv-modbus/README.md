@@ -5,20 +5,32 @@ built on `libscada-driver`. The behaviour is that of the driver interface
 contract (`docs/contracts/driver-interface.md`, annex A) and the keys are
 those of the configuration schemas contract (annex A).
 
-The library is built in slices. This is the first:
+The library is built in slices. These are the first two:
 
 | Part | Header | Contract |
 | --- | --- | --- |
 | The Modbus TCP frame of functions 1 to 4: encode, the test of the bytes received, the parse of an answer | `scada/drv_modbus/frame.h` | DI annex A, "Frame checks" (decision D-241) |
+| The compiled form of a channel, device and point | `scada/drv_modbus/binding.h` | CS A.1 to A.4 (D-242) |
+| The frame protocol: `configure`, the caps, `plan`, and the read path over TCP (`encode`, `frame_state`, `decode`) | `scada/drv_modbus/protocol.h` | DI 2.2, annex A; CS A.6 (D-242) |
+
+Not yet: the address shapes of strings, times, modulo-10,000 values,
+`parts` and double points of several addresses, and the write lists of
+CS A.5 (slice b-2); the writes on the wire (slice f); RTU framing (#106).
 
 The code is written in-house; it uses no third-party Modbus library.
 
 ## How to test it
 
 ```
-cmake --build --preset dev --target scada-drv-modbus-unit-test frame_fuzz
-ctest --preset dev -R 'scada-drv-modbus|frame_fuzz'
+cmake --build --preset dev --target scada-drv-modbus-unit-test \
+  scada-drv-modbus-alloc-test frame_fuzz configure_fuzz
+ctest --preset dev -R 'scada-drv-modbus|frame_fuzz|configure_fuzz'
 ```
 
-`frame_fuzz` replays its seed corpus (`fuzz/corpus/frame_fuzz`) in every
+The unit tests compile expanded files with the framework's compile step,
+as the driver does, and the corpus's pinned Modbus files with it.
+`scada-drv-modbus-alloc-test` checks that `configure` and `plan` of a
+device of 65,536 points take no block of 128 KiB or more from the heap
+(not in the sanitizer builds). Each
+fuzz target replays its seed corpus (`fuzz/corpus/<target>`) in every
 build, and fuzzes in the `fuzz` build (`ctest --preset fuzz`).

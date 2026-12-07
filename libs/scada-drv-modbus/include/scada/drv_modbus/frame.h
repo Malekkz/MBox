@@ -152,14 +152,16 @@ struct ReadAnswer {
 SCADA_RT [[nodiscard]] ReadAnswer parse_read_answer(
     const ExpectedAnswer& expected, std::span<const std::byte> frame) noexcept;
 
-// The register at `index` of a register answer's data (big-endian). The
-// caller keeps `index` below `data.size() / 2`.
+// The register at `index` of a register answer's data (big-endian). An
+// `index` from `data.size() / 2` on is a broken invariant of the caller,
+// which indexes from the data's checked size: the process ends (`panic`).
 SCADA_RT [[nodiscard]] std::uint16_t register_at(
     std::span<const std::byte> data, std::size_t index) noexcept;
 
 // The bit at `index` of a coil or input answer's data: bit 0 is the least
-// significant bit of the first byte (the Modbus protocol). The caller keeps
-// `index` below `8 * data.size()`.
+// significant bit of the first byte (the Modbus protocol). An `index` from
+// `8 * data.size()` on is a broken invariant of the caller: the process
+// ends (`panic`).
 SCADA_RT [[nodiscard]] bool bit_at(std::span<const std::byte> data,
                                    std::size_t index) noexcept;
 
