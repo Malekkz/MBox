@@ -194,7 +194,7 @@ TEST(Types, StringsAndAnAddresssOwnTimeAreRefusedByName) {
                          "table: input, register: 40, type: epoch, width: 32, "
                          "resolution: 1s, device_time: { zone: utc }")));
     EXPECT_TRUE(has_error(compiled, "CF-641",
-                          "device_time of an address is not supported yet"))
+                          "device_time is not bound by this driver yet"))
         << joined(compiled.errors);
 }
 

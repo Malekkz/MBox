@@ -364,6 +364,19 @@ TEST(Configure, NoGapIsBridgedWhenGapsAreIllegal) {
     }
 }
 
+// An address's own `device_time` (CS A.2) is refused by name, never read
+// with the device's rule, until the framework compiles it (D-242).
+TEST(Configure, AnAddressDeviceTimeIsRefusedByName) {
+    const Compiled compiled = compile_modbus(one_device(
+        point("p",
+              "table: holding, register: 1, device_time: { zone: utc, trust: "
+              "synced }")));
+    EXPECT_FALSE(compiled.status.ok());
+    EXPECT_TRUE(has_error(compiled, "CF-641",
+                          "device_time is not bound by this driver yet"))
+        << joined(compiled.errors);
+}
+
 TEST(Configure, AShapeThatCannotBeWrittenWholeSaysSo) {
     const Compiled compiled = compile_ok(one_device(
         point("whole", "table: holding, register: 1") +

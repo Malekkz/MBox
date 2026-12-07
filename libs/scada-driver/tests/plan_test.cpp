@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <optional>
 #include <random>
+#include <span>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -73,6 +74,12 @@ void expect_refused(const std::vector<PlanPoint>& points,
     EXPECT_EQ(plan_blocks(points, rules, groups, plan).code(),
               StatusCode::INVALID_ARGUMENT);
 }
+
+// plan_blocks is called from a protocol's noexcept `plan`: it never
+// throws, and out of memory is RESOURCE_EXHAUSTED (DI 2.2; #299, D-250).
+static_assert(noexcept(plan_blocks(std::span<const PlanPoint>{},
+                                   std::declval<const ReadRules&>(), 0U,
+                                   std::declval<ReadPlan&>())));
 
 TEST(Plan, AReadNowSendsAPlannedRequestThatChangesNothing) {
     // 8.14 (the committee on 6b-3, B1 and B2; D-183): the first planned

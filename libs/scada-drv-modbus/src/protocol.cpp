@@ -4,6 +4,7 @@
 
 #include "scada/drv_modbus/protocol.h"
 
+#include "scada/common/large_allocator.h"
 #include "scada/common/status.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/exchange.h"
@@ -126,24 +127,34 @@ SCADA_RT ExpectedAnswer expected_for(const Request& request,
         .quantity = static_cast<std::uint16_t>(request.count)});
 }
 
-// The decode result of an exception answer to a read (annex A).
+// The decode result of an exception answer to a read (annex A), with the
+// exception code in `raw` on every result, so that 04 and the codes the
+// table does not name stay apart after decode (D-242).
 SCADA_RT DecodeResult read_exception(std::uint8_t code) noexcept {
+    DecodeResult result{
+        .kind = DecodeResult::Kind::DEVICE_INVALID, .reason = 0, .raw = code};
     switch (code) {
         case ILLEGAL_FUNCTION:
         case ILLEGAL_VALUE:
-            return DecodeResult{.kind = DecodeResult::Kind::ABSENT};
+            result.kind = DecodeResult::Kind::ABSENT;
+            break;
         case ILLEGAL_ADDRESS:
-            return DecodeResult{.kind = DecodeResult::Kind::SPLIT};
+            result.kind = DecodeResult::Kind::SPLIT;
+            break;
         case SERVER_BUSY:
-            return DecodeResult{.kind = DecodeResult::Kind::BUSY};
+            result.kind = DecodeResult::Kind::BUSY;
+            break;
         case GATEWAY_PATH:
-            return DecodeResult{.kind = DecodeResult::Kind::UNREACHABLE};
+            result.kind = DecodeResult::Kind::UNREACHABLE;
+            break;
         case GATEWAY_TARGET:
-            return DecodeResult{.kind = DecodeResult::Kind::TARGET_SILENT};
+            result.kind = DecodeResult::Kind::TARGET_SILENT;
+            break;
         case SERVER_FAILURE:
         default:
-            return DecodeResult{.kind = DecodeResult::Kind::DEVICE_INVALID};
+            break;
     }
+    return result;
 }
 
 // The register at protocol address `address` of an answer whose data
@@ -488,7 +499,7 @@ void keep_once(std::vector<std::uint32_t>& points) {
 // index of the group (union of the companion relation). `cluster[i]` leads
 // towards the root of point i's cluster.
 Status clusters_of(const driver::CompiledDevice& device,
-                   std::vector<std::uint32_t>& cluster) {
+                   LargeVector<std::uint32_t>& cluster) {
     cluster.resize(device.points.size());
     std::iota(cluster.begin(), cluster.end(), 0U);
     const auto root = [&cluster](std::uint32_t index) {
@@ -513,7 +524,9 @@ Status clusters_of(const driver::CompiledDevice& device,
 
 Status plan_points(const driver::CompiledDevice& device,
                    const driver::ReadRules& rules, driver::ReadPlan& out) {
-    std::vector<std::uint32_t> cluster;
+    // Large containers, one entry per point, mapped (D-240): a device of
+    // 65,536 points would otherwise take and free megabytes of heap.
+    LargeVector<std::uint32_t> cluster;
     if (const Status found = clusters_of(device, cluster); !found.ok()) {
         return found;
     }
@@ -524,7 +537,7 @@ Status plan_points(const driver::CompiledDevice& device,
         return index;
     };
     const auto groups = static_cast<std::uint32_t>(out.by_group.size());
-    std::vector<driver::PlanPoint> points;
+    LargeVector<driver::PlanPoint> points;
     points.reserve(device.points.size());
     for (std::uint32_t index = 0; index < device.points.size(); ++index) {
         const driver::CompiledPoint& point = device.points[index];

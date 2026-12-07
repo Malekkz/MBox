@@ -508,7 +508,10 @@ private:
     // False, with a refusal, for an address with keys this driver does not
     // bind yet: a string's, or a time base of its own (D-242).
     bool bound_here(NodeId address) {
-        for (const std::string_view key : {"length", "encoding"}) {
+        // `device_time` of an address is refused by name, never read with
+        // the device's rule, until the framework compiles it (D-242).
+        for (const std::string_view key :
+             {"length", "encoding", "device_time"}) {
             if (const std::optional<NodeId> later =
                     binder_->child(address, key)) {
                 binder_->refuse(
@@ -516,14 +519,6 @@ private:
                     std::string(key) + " is not bound by this driver yet");
                 return false;
             }
-        }
-        // An address's own time base needs the framework's zone tables,
-        // which `configure` does not see.
-        if (const std::optional<NodeId> time =
-                binder_->child(address, "device_time")) {
-            binder_->refuse(CF_VALUE, *time,
-                            "device_time of an address is not supported yet");
-            return false;
         }
         return true;
     }

@@ -378,7 +378,11 @@ constexpr std::array<ExceptionCase, 11> EXCEPTION_CASES{{
 void expect_exception(Exchange& exchange, const ExceptionCase& one) {
     const std::vector<std::byte> frame = exchange.exception(one.code);
     EXPECT_EQ(exchange.test(frame).kind, FrameState::Kind::COMPLETE);
-    EXPECT_EQ(exchange.decode(frame).kind, one.kind) << one.code;
+    const DecodeResult result = exchange.decode(frame);
+    EXPECT_EQ(result.kind, one.kind) << one.code;
+    // The code itself, on every result: 04 and an unnamed code both give
+    // DEVICE_INVALID and stay apart only by it.
+    EXPECT_EQ(result.raw, one.code) << one.code;
     EXPECT_TRUE(exchange.samples().empty());
 }
 
