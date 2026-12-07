@@ -1,15 +1,19 @@
 #include "scan_worker.h"
 
+#include "scada/common/log.h"
 #include "scada/common/realtime.h"
 #include "scada/common/status.h"
 #include "scada/driver/realtime_thread.h"
 
 #include <pthread.h>
+#include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
+#include <string_view>
 
 namespace scada::driver::detail {
 
@@ -73,6 +77,7 @@ void ScanWorker::run() noexcept {
         const RealtimeOutcome outcome = try_realtime(priority_);
         realtime_applied_.store(outcome.applied, std::memory_order_relaxed);
         realtime_error_.store(outcome.error, std::memory_order_relaxed);
+        log_realtime(outcome);
     }
     running_.store(true, std::memory_order_release);
     cycle_loop();
@@ -97,6 +102,42 @@ SCADA_RT void ScanWorker::cycle_loop() noexcept {
                                  nullptr) == EINTR) {
         }
     }
+}
+
+void ScanWorker::log_realtime(const RealtimeOutcome& outcome) noexcept {
+    if (log_ == nullptr) {
+        return;
+    }
+    timespec wall{};
+    (void)::clock_gettime(CLOCK_REALTIME, &wall);
+    const std::int64_t wall_ns =
+        (static_cast<std::int64_t>(wall.tv_sec) * NS_PER_S) + wall.tv_nsec;
+    // The priority fits 1 to 99, two digits.
+    std::array<char, 4> priority{};
+    const auto made = std::to_chars(
+        priority.data(), priority.data() + priority.size(), priority_);
+    const std::string_view asked(
+        priority.data(), static_cast<std::size_t>(made.ptr - priority.data()));
+    if (outcome.applied) {
+        (void)log_->push(LogLevel::INFO, wall_ns,
+                         "scan thread runs under SCHED_FIFO",
+                         {{"MESSAGE_ID", "io-scan-realtime"},
+                          {"RT_PRIORITY", asked},
+                          {"APPLIED", "true"}});
+        return;
+    }
+    // strerrorname_np is not in every C library: the name is spelled here
+    // for the two refusals pthread_setschedparam documents.
+    const std::string_view error = outcome.error == EPERM    ? "EPERM"
+                                   : outcome.error == EINVAL ? "EINVAL"
+                                                             : "other";
+    (void)log_->push(LogLevel::WARNING, wall_ns,
+                     "scan thread runs without SCHED_FIFO: slow calls are "
+                     "counted, never acted on",
+                     {{"MESSAGE_ID", "io-scan-realtime"},
+                      {"RT_PRIORITY", asked},
+                      {"APPLIED", "false"},
+                      {"ERRNO", error}});
 }
 
 void ScanWorker::request_stop() noexcept {

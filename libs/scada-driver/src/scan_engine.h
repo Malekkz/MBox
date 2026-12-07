@@ -16,6 +16,7 @@
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/transport.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -69,7 +70,9 @@ public:
     // clock's.
     SCADA_RT void scan() noexcept;
 
-    // The counts of channel `index`; zeros for an index out of range.
+    // The counts of channel `index`; zeros for an index out of range. Any
+    // thread: the main thread publishes them as the channel's diagnostics
+    // (13.1's slow calls; #107) while the scan thread counts.
     [[nodiscard]] ScanCounts counts(std::size_t index) const noexcept;
 
 private:
@@ -80,11 +83,19 @@ private:
         bool input = false;  // read by read_inputs: no output targets it
     };
 
+    // A channel's counts, written by the scan thread and read by any.
+    struct Counters {
+        std::atomic<std::uint64_t> reads{0};
+        std::atomic<std::uint64_t> read_failures{0};
+        std::atomic<std::uint64_t> slow_calls{0};
+        std::atomic<std::uint64_t> stray_samples{0};
+    };
+
     struct Channel {
         ScanChannel served{};
         std::vector<PointRef> points;  // by index within the channel
         std::vector<PointState> states;
-        ScanCounts counts{};
+        Counters* counters = nullptr;
     };
 
     ScanEngine(const Hal& hal, const Clock& clock) noexcept
@@ -103,6 +114,7 @@ private:
     const Hal* hal_;
     const Clock* clock_;
     std::vector<Channel> channels_;
+    std::unique_ptr<Counters[]> counters_;
     std::vector<DeliveredSample> samples_;
     ProcessedSample processed_{};
 };

@@ -5,7 +5,10 @@
 #include "scan_worker.h"
 
 #include "hal_fixture.h"
+#include "scada/common/log.h"
 #include "scada/common/realtime.h"
+#include "scada/common/result.h"
+#include "scada/common/status.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/connections.h"
@@ -24,6 +27,8 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <vector>
 
 namespace scada::driver::test {
 namespace {
@@ -65,6 +70,27 @@ private:
     std::mutex mutex_;
     std::condition_variable changed_;
     std::uint64_t writes_ = 0;
+};
+
+// Keeps each record as one line: the message, then |KEY=value per field.
+class CapturedLines final : public LogSink {
+public:
+    explicit CapturedLines(std::vector<std::string>& lines, std::mutex& mutex)
+        : lines_(&lines), mutex_(&mutex) {}
+    [[nodiscard]] Status write(const LogRecord& record) noexcept override {
+        std::string line(record.message);
+        for (const LogField& field : record.fields) {
+            line +=
+                "|" + std::string(field.key) + "=" + std::string(field.value);
+        }
+        const std::lock_guard lock(*mutex_);
+        lines_->push_back(std::move(line));
+        return {};
+    }
+
+private:
+    std::vector<std::string>* lines_;
+    std::mutex* mutex_;
 };
 
 // One channel of the test HAL, open, behind an engine.
@@ -155,6 +181,37 @@ TEST_F(ScanWorkerTest, ARealtimeRequestNeverStopsTheScan) {
         EXPECT_EQ(outcome.error, 0);
     } else {
         EXPECT_EQ(outcome.error, EPERM);
+    }
+}
+
+// The outcome of asking for SCHED_FIFO is logged once at the thread's
+// start, so that an operator sees a refusal (D-252).
+TEST_F(ScanWorkerTest, TheRealtimeOutcomeIsLoggedAtStart) {
+    std::vector<std::string> lines;
+    std::mutex mutex;
+    Result<Logger> made = Logger::create(
+        std::make_unique<CapturedLines>(lines, mutex), {.component = "test"});
+    ASSERT_TRUE(made.ok());
+    Logger logger = std::move(made).value();
+    Result<std::shared_ptr<LogQueue>> queue = logger.make_queue(8);
+    ASSERT_TRUE(queue.ok());
+    ScanWorker worker(engine(), MILLISECOND_NS, 95);
+    worker.set_log(queue.value());
+    ASSERT_TRUE(worker.start().ok());
+    ASSERT_TRUE(tags().wait_for_writes(3));
+    worker.request_stop();
+    worker.join();
+    ASSERT_TRUE(logger.flush(std::chrono::milliseconds(10'000)).ok());
+    const std::lock_guard lock(mutex);
+    ASSERT_EQ(lines.size(), 1U);
+    const std::string& line = lines.front();
+    EXPECT_NE(line.find("|MESSAGE_ID=io-scan-realtime"), std::string::npos);
+    EXPECT_NE(line.find("|RT_PRIORITY=95"), std::string::npos);
+    if (worker.realtime().applied) {
+        EXPECT_NE(line.find("|APPLIED=true"), std::string::npos) << line;
+    } else {
+        EXPECT_NE(line.find("|APPLIED=false|ERRNO=EPERM"), std::string::npos)
+            << line;
     }
 }
 

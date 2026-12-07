@@ -13,6 +13,7 @@
 #include "scada/tag/types.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -45,6 +46,8 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
         const std::int64_t now = clock.monotonic_ns();
         std::size_t largest = 0;
         engine->channels_.reserve(channels.size());
+        // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays): atomics cannot move, so one array fixed at its size
+        engine->counters_ = std::make_unique<Counters[]>(channels.size());
         for (const ScanChannel& served : channels) {
             if (served.compiled == nullptr || served.state == nullptr ||
                 served.tags == nullptr) {
@@ -53,6 +56,7 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
             }
             Channel& channel = engine->channels_.emplace_back();
             channel.served = served;
+            channel.counters = &engine->counters_[engine->channels_.size() - 1];
             const CompiledChannel& compiled = *served.compiled;
             for (std::uint32_t device = 0; device < compiled.devices.size();
                  ++device) {
@@ -85,7 +89,16 @@ SCADA_RT void ScanEngine::scan() noexcept {
 }
 
 ScanCounts ScanEngine::counts(std::size_t index) const noexcept {
-    return index < channels_.size() ? channels_[index].counts : ScanCounts{};
+    if (index >= channels_.size()) {
+        return {};
+    }
+    const Counters& counters = *channels_[index].counters;
+    return ScanCounts{
+        .reads = counters.reads.load(std::memory_order_relaxed),
+        .read_failures = counters.read_failures.load(std::memory_order_relaxed),
+        .slow_calls = counters.slow_calls.load(std::memory_order_relaxed),
+        .stray_samples =
+            counters.stray_samples.load(std::memory_order_relaxed)};
 }
 
 SCADA_RT void ScanEngine::scan_channel(Channel& channel) noexcept {
@@ -96,16 +109,16 @@ SCADA_RT void ScanEngine::scan_channel(Channel& channel) noexcept {
                                                *channel.served.state, sink);
     const SampleTimes times{.receive_time_ns = clock_->realtime_ns(),
                             .receive_mono_ns = clock_->monotonic_ns()};
-    ++channel.counts.reads;
+    channel.counters->reads.fetch_add(1, std::memory_order_relaxed);
     if (times.receive_mono_ns - before > SLOW_HAL_CALL_NS) {
-        ++channel.counts.slow_calls;
+        channel.counters->slow_calls.fetch_add(1, std::memory_order_relaxed);
     }
     TagSink& tags = *channel.served.tags;
     tags.delivery_begins();
     if (status == HalStatus::OK) {
         deliver(channel, sink.samples(), times);
     } else {
-        ++channel.counts.read_failures;
+        channel.counters->read_failures.fetch_add(1, std::memory_order_relaxed);
         fail_inputs(channel, times);
     }
     tags.delivery_ends();
@@ -118,7 +131,8 @@ SCADA_RT void ScanEngine::deliver(Channel& channel,
     for (const DeliveredSample& sample : samples) {
         if (sample.point >= channel.points.size() ||
             !channel.points[sample.point].input) {
-            ++channel.counts.stray_samples;
+            channel.counters->stray_samples.fetch_add(
+                1, std::memory_order_relaxed);
             continue;
         }
         const PointRef ref = channel.points[sample.point];

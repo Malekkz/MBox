@@ -7,6 +7,7 @@
 // cycle (13.3): a stop is a flag it reads once per cycle, so it ends within
 // one period.
 
+#include "scada/common/log.h"
 #include "scada/common/realtime.h"
 #include "scada/common/status.h"
 #include "scada/driver/realtime_thread.h"
@@ -15,6 +16,7 @@
 #include <pthread.h>
 #include <atomic>
 #include <cstdint>
+#include <memory>
 
 namespace scada::driver::detail {
 
@@ -33,6 +35,14 @@ public:
     ScanWorker& operator=(ScanWorker&&) = delete;
     // Stops and joins a started thread: bounded by one period and one scan.
     ~ScanWorker();
+
+    // Before start() or run(): the queue of the scan thread's log records
+    // (DI 11.3, D-148). The thread pushes one record at its start, outside
+    // the cycle: SCHED_FIFO applied, or refused with its errno (D-252).
+    // Without a queue, nothing is logged.
+    void set_log(std::shared_ptr<LogQueue> queue) noexcept {
+        log_ = std::move(queue);
+    }
 
     // Starts the scan thread with a 256 KiB stack (13.1). The calling
     // thread must have blocked the stop signals: the new thread inherits
@@ -74,10 +84,12 @@ public:
 
 private:
     SCADA_RT void cycle_loop() noexcept;
+    void log_realtime(const RealtimeOutcome& outcome) noexcept;
 
     ScanEngine* engine_;
     std::int64_t period_ns_;
     int priority_;
+    std::shared_ptr<LogQueue> log_;
     pthread_t thread_{};
     bool started_ = false;
     std::atomic<bool> stop_{false};
