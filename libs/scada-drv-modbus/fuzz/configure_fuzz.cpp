@@ -6,9 +6,10 @@
 // its check mode compile it. The seeds are the corpus's pinned Modbus files.
 // Aborts when a compile that succeeds leaves a point without its binding,
 // a raw width outside 1 to 64, a binding outside the bounds decode's shifts
-// rely on (1 unit of a bit table or 1 to 4 registers; `bit` 0 to 15; a
-// `field` within the value's bits), or a planned read beyond its table's
-// limits or the table's addresses.
+// and indexes rely on (1 unit of a bit table; 1 to 4 registers, or one per
+// field of a `datetime`, at most 8; `parts` one per register, at most 4; at
+// most 3 places; every `bit` 0 to 15; a `field` within the value's bits),
+// or a planned read beyond its table's limits or the table's addresses.
 
 #include "scada/common/result.h"
 #include "scada/common/status.h"
@@ -58,12 +59,27 @@ void require(bool condition) {
     }
 }
 
-// The bounds of a point's binding that decode's shifts rely on.
+// The bounds of a point's binding that decode's shifts and indexes rely
+// on.
 void check_binding(const modbus::ModbusPoint& point) {
     const bool bits = point.table == modbus::Table::COIL ||
                       point.table == modbus::Table::DISCRETE;
-    require(bits ? point.count == 1
-                 : point.count >= 1 && point.count <= MAX_VALUE_REGISTERS);
+    if (bits) {
+        require(point.count == 1);
+    } else if (point.type == modbus::RawType::DATETIME) {
+        require(point.field_count >= 1 &&
+                point.field_count <= modbus::MAX_DATE_FIELDS &&
+                point.count == point.field_count);
+    } else {
+        require(point.count >= 1 && point.count <= MAX_VALUE_REGISTERS);
+    }
+    require(point.parts == 0 ||
+            (point.parts <= modbus::MAX_PARTS && point.parts == point.count));
+    require(point.places <= modbus::MAX_PLACES);
+    for (std::size_t place = 0; place < point.places; ++place) {
+        const std::uint8_t bit = point.place_bit.at(place);
+        require(bit == modbus::NO_BIT || bit < REGISTER_BITS);
+    }
     require(point.bit == modbus::NO_BIT || point.bit < REGISTER_BITS);
     const bool no_field =
         point.field_lo == modbus::NO_BIT && point.field_hi == modbus::NO_BIT;

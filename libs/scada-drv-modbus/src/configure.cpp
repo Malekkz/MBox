@@ -510,17 +510,19 @@ private:
     bool bound_here(NodeId address) {
         // `device_time` of an address is refused by name, never read with
         // the device's rule, until the framework compiles it (D-242).
-        for (const std::string_view key :
-             {"length", "encoding", "device_time"}) {
-            if (const std::optional<NodeId> later =
-                    binder_->child(address, key)) {
+        constexpr std::array<std::string_view, 3> LATER{"length", "encoding",
+                                                        "device_time"};
+        // The first such key is refused, and the search stops there.
+        return std::ranges::all_of(LATER, [this,
+                                           address](std::string_view key) {
+            const std::optional<NodeId> later = binder_->child(address, key);
+            if (later) {
                 binder_->refuse(
                     CF_VALUE, *later,
                     std::string(key) + " is not bound by this driver yet");
-                return false;
             }
-        }
-        return true;
+            return !later;
+        });
     }
 
     // `byte_order` and `word_order` (CS A.2), big by default.
