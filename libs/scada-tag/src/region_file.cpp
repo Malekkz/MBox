@@ -1,5 +1,6 @@
 #include "region_file.h"
 
+#include "interrupted.h"
 #include "layout.h"
 #include "shared_memory.h"
 
@@ -418,7 +419,7 @@ Result<RegionBuilder> RegionBuilder::create(int dir_fd, std::string_view name,
                    : Status(StatusCode::IO_ERROR, "cannot size a region file");
     }
     // posix_fallocate returns the error number; errno is not set.
-    const int allocated = allocate_retrying([&builder, size]() noexcept {
+    const int allocated = retry_interrupted([&builder, size]() noexcept {
         return ::posix_fallocate(builder.file_.get(), 0, size);
     });
     if (allocated != 0) {

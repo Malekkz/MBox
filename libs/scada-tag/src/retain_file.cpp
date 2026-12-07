@@ -2,6 +2,7 @@
 
 #include "byte_codec.h"
 #include "crc32.h"
+#include "interrupted.h"
 #include "region_file.h"
 
 #include "scada/common/clock.h"
@@ -471,12 +472,14 @@ Result<std::vector<std::byte>> read_owned_file(int dir_fd,
     bytes.reserve(static_cast<std::size_t>(info.st_size));
     std::vector<std::byte> chunk(READ_CHUNK);
     for (;;) {
-        const ssize_t got = ::read(file.get(), chunk.data(), chunk.size());
-        if (got < 0 && errno == EINTR) {
-            continue;
-        }
-        if (got < 0) {
-            detail = "cannot read " + file_name + ": " + errno_text(errno);
+        ssize_t got = -1;
+        // Again after EINTR, at most INTERRUPTED_ATTEMPTS times (D-249).
+        if (const int error = retry_interrupted([&]() noexcept {
+                got = ::read(file.get(), chunk.data(), chunk.size());
+                return got < 0 ? errno : 0;
+            });
+            error != 0) {
+            detail = "cannot read " + file_name + ": " + errno_text(error);
             return Status(StatusCode::IO_ERROR, "cannot read the file");
         }
         if (got == 0) {
@@ -622,10 +625,12 @@ Status write_file_atomically(int dir_fd, const std::string& name,
     std::span<const std::byte> left(bytes);
     while (!left.empty()) {
         std::size_t written = 0;
-        const int error = out->write(left, written);
-        if (error == EINTR) {
-            continue;
-        }
+        // Again after EINTR, at most INTERRUPTED_ATTEMPTS times for each
+        // part (D-249); a final EINTR fails the write like any error.
+        const int error = retry_interrupted([&]() noexcept {
+            written = 0;
+            return out->write(left, written);
+        });
         if (error != 0 || written == 0 || written > left.size()) {
             return fail("cannot write", error != 0 ? error : EIO);
         }
@@ -693,13 +698,13 @@ BootId read_boot_id() noexcept {
     }
     std::array<char, BOOT_ID_TEXT + 1> text{};
     ssize_t got = -1;
-    for (;;) {
-        got = ::read(file.get(), text.data(), text.size());
-        if (got >= 0 || errno != EINTR) {
-            break;
-        }
-    }
-    if (got < static_cast<ssize_t>(BOOT_ID_TEXT)) {
+    // Again after EINTR, at most INTERRUPTED_ATTEMPTS times (D-249); past
+    // that the boot_id reads as unknown, as for any failed read.
+    if (retry_interrupted([&]() noexcept {
+            got = ::read(file.get(), text.data(), text.size());
+            return got < 0 ? errno : 0;
+        }) != 0 ||
+        got < static_cast<ssize_t>(BOOT_ID_TEXT)) {
         return {};
     }
     std::size_t nibble = 0;
