@@ -1,0 +1,115 @@
+// Fuzz target of the Modbus protocol's `configure` and `plan` (driver
+// interface conformance test 33: "each protocol's `configure` over
+// generated bindings"; D-242). The input is an expanded file of
+// `drv-modbus` (CS 13.3), loaded with scada-conf's reader and compiled by
+// the framework's compile step with the Modbus protocol, as the driver and
+// its check mode compile it. The seeds are the corpus's pinned Modbus files.
+// Aborts when a compile that succeeds leaves a point without its binding,
+// a raw width outside 1 to 64, or a planned read beyond its table's limits
+// or the table's addresses.
+
+#include "scada/common/result.h"
+#include "scada/common/status.h"
+#include "scada/conf/diagnostic.h"
+#include "scada/conf/expanded_config.h"
+#include "scada/driver/compile.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/plan.h"
+#include "scada/driver/raw_value.h"
+#include "scada/driver/zone_table.h"
+#include "scada/drv_modbus/binding.h"
+#include "scada/drv_modbus/frame.h"
+#include "scada/drv_modbus/protocol.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+namespace conf = scada::conf;
+namespace driver = scada::driver;
+namespace modbus = scada::drv_modbus;
+
+// The largest unit id (CS A.1).
+constexpr std::uint32_t MAX_UNIT_ID = 255;
+
+// No zone: a device with a local time is refused; nothing is read from disk.
+class NoZones final : public driver::ZoneSource {
+public:
+    [[nodiscard]] scada::Result<driver::ZoneTable> zone(
+        std::string_view /*name*/) const noexcept override {
+        return scada::Status(scada::StatusCode::NOT_FOUND, "no zone");
+    }
+};
+
+void require(bool condition) {
+    if (!condition) {
+        std::abort();
+    }
+}
+
+void check_device(const driver::CompiledDevice& device) {
+    require(device.protocol != nullptr);
+    const auto& binding =
+        driver::protocol_data<modbus::ModbusDevice>(*device.protocol);
+    for (const driver::CompiledPoint& point : device.points) {
+        require(point.protocol != nullptr);
+        if (point.access != driver::Access::WO) {
+            require(point.rules.raw_width >= 1 &&
+                    point.rules.raw_width <= driver::RAW_MAX_WIDTH);
+        }
+    }
+    for (const std::vector<std::uint32_t>& group : device.plan.by_group) {
+        for (const std::uint32_t index : group) {
+            require(index < device.plan.requests.size());
+            const driver::Request& request = device.plan.requests[index];
+            require(request.space < modbus::TABLES);
+            const bool bits =
+                modbus::bit_table(static_cast<modbus::Table>(request.space));
+            require(request.count >= 1 &&
+                    request.count <=
+                        (bits ? binding.max_bits : binding.max_registers));
+            require(request.first + request.count <= modbus::TABLE_ADDRESSES);
+            require(request.unit_id <= MAX_UNIT_ID);
+        }
+    }
+}
+
+}  // namespace
+
+// NOLINTNEXTLINE(readability-identifier-naming): the name is set by libFuzzer
+extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
+                                      std::size_t size) {
+    std::string text;
+    text.reserve(size);
+    for (const std::uint8_t byte : std::span(data, size)) {
+        text.push_back(static_cast<char>(byte));
+    }
+    scada::Result<conf::ExpandedConfig> file =
+        conf::load_expanded_config(text, "drv-modbus");
+    if (!file.ok()) {
+        return 0;
+    }
+    const NoZones zones;
+    const modbus::ModbusProtocol protocol;
+    driver::CompiledConfig compiled;
+    conf::Diagnostics errors;
+    const scada::Status status = driver::compile_config(
+        driver::CompileSource{.file = &file.value(), .zones = &zones}, protocol,
+        compiled, errors);
+    if (!status.ok()) {
+        return 0;
+    }
+    for (const driver::CompiledChannel& channel : compiled.channels) {
+        require(channel.protocol != nullptr);
+        for (const driver::CompiledDevice& device : channel.devices) {
+            check_device(device);
+        }
+    }
+    return 0;
+}

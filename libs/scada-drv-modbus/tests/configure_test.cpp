@@ -1,0 +1,464 @@
+// Unit tests of the Modbus protocol's `configure` and `plan` (configuration
+// schemas contract annex A.1 to A.4 and A.6; driver interface contract 2.2,
+// 6.3; D-242), through the framework's compile step.
+
+#include "compile_fixture.h"
+#include "modbus_fixture.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/plan.h"
+#include "scada/driver/raw_value.h"
+#include "scada/drv_modbus/binding.h"
+#include "scada/drv_modbus/protocol.h"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers): the addresses, widths and counts are the test data, each beside the rule it checks
+namespace scada::drv_modbus::test {
+namespace {
+
+using driver::RawKind;
+using driver::TransportKind;
+using driver::test::joined;
+
+std::string point(std::string_view name, std::string_view address) {
+    return "        - { name: " + std::string(name) + ", address: { " +
+           std::string(address) + " } }\n";
+}
+
+TEST(Configure, ATcpChannelHasItsHostAndThePortByDefault) {
+    const Compiled compiled =
+        compile_ok(one_device(point("p", "table: holding, register: 1")));
+    ASSERT_FALSE(compiled.config.channels.empty());
+    const driver::CompiledChannel& channel = compiled.config.channels.front();
+    EXPECT_EQ(channel.transport, TransportKind::TCP);
+    const auto& keys = driver::protocol_data<ModbusChannel>(*channel.protocol);
+    EXPECT_EQ(keys.type, ChannelType::TCP);
+    EXPECT_EQ(keys.host, "192.0.2.1");
+    EXPECT_EQ(keys.port, 502);
+}
+
+TEST(Configure, ARtuOverTcpChannelHasItsPort) {
+    const Compiled compiled = compile_ok(
+        one_device(point("p", "table: holding, register: 1"), {},
+                   "type: rtu_over_tcp, host: '2001:db8::1', port: 4001"));
+    ASSERT_FALSE(compiled.config.channels.empty());
+    const driver::CompiledChannel& channel = compiled.config.channels.front();
+    EXPECT_EQ(channel.transport, TransportKind::RTU_OVER_TCP);
+    const auto& keys = driver::protocol_data<ModbusChannel>(*channel.protocol);
+    EXPECT_EQ(keys.host, "2001:db8::1");
+    EXPECT_EQ(keys.port, 4001);
+}
+
+TEST(Configure, ARtuChannelHasItsPortAndCharacterFormat) {
+    const Compiled compiled = compile_ok(one_device(
+        point("p", "table: holding, register: 1"), {},
+        "type: rtu, device: /dev/serial/by-id/x, baud: 9600, parity: none, "
+        "stop_bits: 2, turnaround: 5ms"));
+    ASSERT_FALSE(compiled.config.channels.empty());
+    const driver::CompiledChannel& channel = compiled.config.channels.front();
+    EXPECT_EQ(channel.transport, TransportKind::SERIAL);
+    EXPECT_EQ(channel.line.bit_rate, 9600U);
+    EXPECT_EQ(channel.line.bits_per_char, 11U);  // 1 + 8 + 0 + 2
+    EXPECT_EQ(channel.line.turnaround_ns, 5'000'000);
+    const auto& keys = driver::protocol_data<ModbusChannel>(*channel.protocol);
+    EXPECT_EQ(keys.device, "/dev/serial/by-id/x");
+    EXPECT_EQ(keys.parity, LineParity::NONE);
+}
+
+TEST(Configure, ARtuChannelDefaultsTo19200EvenParity) {
+    const Compiled compiled =
+        compile_ok(one_device(point("p", "table: holding, register: 1"), {},
+                              "type: rtu, device: /dev/ttyS0"));
+    ASSERT_FALSE(compiled.config.channels.empty());
+    const driver::CompiledChannel& channel = compiled.config.channels.front();
+    EXPECT_EQ(channel.line.bit_rate, 19'200U);
+    EXPECT_EQ(channel.line.bits_per_char, 11U);  // 1 + 8 + 1 + 1
+}
+
+TEST(Configure, ARtuUnitIdOutsideOneTo247IsRefused) {
+    std::string yaml = one_device(point("p", "table: holding, register: 1"), {},
+                                  "type: rtu, device: /dev/ttyS0");
+    yaml.replace(yaml.find("unit_id: 1"), 10, "unit_id: 0");
+    const Compiled compiled = compile_modbus(yaml);
+    EXPECT_FALSE(compiled.status.ok());
+    EXPECT_TRUE(has_error(compiled, "CF-641", "unit_id: 0 is not allowed"))
+        << joined(compiled.errors);
+}
+
+TEST(Configure, UnitZeroIsAnOrdinaryUnitOnTcp) {
+    std::string yaml = one_device(point("p", "table: holding, register: 1"));
+    yaml.replace(yaml.find("unit_id: 1"), 10, "unit_id: 0");
+    const Compiled compiled = compile_ok(yaml);
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    EXPECT_EQ(point_of(*device, 0).unit_id, 0);
+    EXPECT_EQ(device->unit, 0U);
+}
+
+TEST(Configure, AddressBaseOneMakesRegisterOneAddressZero) {
+    const Compiled compiled = compile_ok(one_device(
+        point("p", "table: input, register: 1"), "        address_base: 1\n"));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    EXPECT_EQ(point_of(*device, 0).address, 0);
+    EXPECT_EQ(point_of(*device, 0).table, Table::INPUT);
+}
+
+TEST(Configure, RegisterZeroWithBaseOneIsRefused) {
+    const Compiled compiled = compile_modbus(one_device(
+        point("p", "table: input, register: 0"), "        address_base: 1\n"));
+    EXPECT_FALSE(compiled.status.ok());
+    EXPECT_TRUE(has_error(compiled, "CF-641", "register: 0 is not allowed"))
+        << joined(compiled.errors);
+}
+
+TEST(Configure, EachRawTypeHasItsKindWidthAndRegisters) {
+    struct Case {
+        std::string type;
+        RawKind kind;
+        unsigned width;
+        unsigned registers;
+    };
+    const std::vector<Case> cases{
+        {"bool", RawKind::BOOL, 16, 1},
+        {"int16", RawKind::SIGNED, 16, 1},
+        {"uint16", RawKind::UNSIGNED, 16, 1},
+        {"int32", RawKind::SIGNED, 32, 2},
+        {"uint32", RawKind::UNSIGNED, 32, 2},
+        {"int64", RawKind::SIGNED, 64, 4},
+        {"uint64", RawKind::UNSIGNED, 64, 4},
+        {"float32", RawKind::FLOAT, 32, 2},
+        {"float64", RawKind::FLOAT, 64, 4},
+    };
+    std::string points;
+    for (std::size_t index = 0; index < cases.size(); ++index) {
+        points +=
+            point("p" + std::to_string(index),
+                  "table: holding, register: " + std::to_string(10 * index) +
+                      ", type: " + cases[index].type);
+    }
+    const Compiled compiled = compile_ok(one_device(points));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    for (std::size_t index = 0; index < cases.size(); ++index) {
+        EXPECT_EQ(device->points[index].rules.raw_kind, cases[index].kind)
+            << cases[index].type;
+        EXPECT_EQ(device->points[index].rules.raw_width, cases[index].width)
+            << cases[index].type;
+        EXPECT_EQ(point_of(*device, index).count, cases[index].registers)
+            << cases[index].type;
+    }
+}
+
+void expect_single_bit(const driver::CompiledDevice& device,
+                       std::size_t index) {
+    EXPECT_EQ(device.points.at(index).rules.raw_kind, RawKind::BOOL);
+    EXPECT_EQ(device.points.at(index).rules.raw_width, 1U);
+    EXPECT_EQ(point_of(device, index).count, 1U);
+}
+
+TEST(Configure, ARegisterWithoutTypeIsUint16AndACoilIsBool) {
+    const Compiled compiled =
+        compile_ok(one_device(point("r", "table: holding, register: 1") +
+                              point("c", "table: coil, register: 1") +
+                              point("d", "table: discrete, register: 1")));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    EXPECT_EQ(device->points[0].rules.raw_kind, RawKind::UNSIGNED);
+    EXPECT_EQ(device->points[0].rules.raw_width, 16U);
+    expect_single_bit(*device, 1);
+    expect_single_bit(*device, 2);
+}
+
+TEST(Configure, OrdersAndUnitIdOfAnAddress) {
+    const Compiled compiled = compile_ok(one_device(
+        point("p",
+              "table: holding, register: 1, type: float32, word_order: little, "
+              "byte_order: little, unit_id: 7")));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    const ModbusPoint& binding = point_of(*device, 0);
+    EXPECT_EQ(binding.word_order, Order::LITTLE);
+    EXPECT_EQ(binding.byte_order, Order::LITTLE);
+    EXPECT_EQ(binding.unit_id, 7);
+}
+
+TEST(Configure, AnEightBitValueNeedsItsByte) {
+    Compiled compiled = compile_ok(one_device(
+        point("p", "table: holding, register: 1, type: int8, byte: low")));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    EXPECT_EQ(point_of(*device, 0).byte, Byte::LOW);
+    EXPECT_EQ(device->points[0].rules.raw_width, 8U);
+    compiled = compile_modbus(
+        one_device(point("p", "table: holding, register: 1, type: uint8")));
+    EXPECT_TRUE(has_error(compiled, "CF-642", "byte is missing"))
+        << joined(compiled.errors);
+    compiled = compile_modbus(one_device(
+        point("p", "table: holding, register: 1, type: uint16, byte: high")));
+    EXPECT_TRUE(has_error(compiled, "CF-641", "byte: high is not allowed"))
+        << joined(compiled.errors);
+}
+
+TEST(Configure, ABitIsNumberedByTheDevicesBitOrder) {
+    Compiled compiled =
+        compile_ok(one_device(point("p", "table: holding, register: 1, bit: 3"),
+                              "        bit_order: lsb0\n"));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    EXPECT_EQ(point_of(*device, 0).bit, 3);
+    EXPECT_EQ(device->points[0].rules.raw_kind, RawKind::BOOL);
+    EXPECT_EQ(device->points[0].rules.raw_width, 1U);
+    compiled =
+        compile_ok(one_device(point("p", "table: holding, register: 1, bit: 3"),
+                              "        bit_order: msb0\n"));
+    device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    EXPECT_EQ(point_of(*device, 0).bit, 12);
+}
+
+TEST(Configure, ABitWithoutABitOrderIsRefused) {
+    const Compiled compiled = compile_modbus(
+        one_device(point("p", "table: holding, register: 1, bit: 3")));
+    EXPECT_FALSE(compiled.status.ok());
+    EXPECT_TRUE(has_error(compiled, "CF-642", "bit_order is missing"))
+        << joined(compiled.errors);
+}
+
+TEST(Configure, AFieldIsItsBitsWithTheirWidth) {
+    Compiled compiled = compile_ok(one_device(
+        point("p", "table: holding, register: 1, type: int32, field: [0, 23]"),
+        "        bit_order: lsb0\n"));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    EXPECT_EQ(point_of(*device, 0).field_lo, 0);
+    EXPECT_EQ(point_of(*device, 0).field_hi, 23);
+    EXPECT_EQ(point_of(*device, 0).count, 2);
+    EXPECT_EQ(device->points[0].rules.raw_kind, RawKind::SIGNED);
+    EXPECT_EQ(device->points[0].rules.raw_width, 24U);
+    compiled = compile_ok(
+        one_device(point("p", "table: holding, register: 1, field: [4, 7]"),
+                   "        bit_order: msb0\n"));
+    device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    EXPECT_EQ(point_of(*device, 0).field_lo, 8);
+    EXPECT_EQ(point_of(*device, 0).field_hi, 11);
+}
+
+TEST(Configure, BitsOfAPointFollowTheBitOrder) {
+    const Compiled compiled = compile_ok(one_device(
+        "        - { name: w, address: { table: holding, register: 1 }, "
+        "tag: false, bits: { 0: { name: b0 }, 15: { name: b15 } } }\n",
+        "        bit_order: msb0\n"));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    ASSERT_EQ(device->points[0].rules.bits.size(), 2U);
+    EXPECT_EQ(device->points[0].rules.bits[0].bit, 15);
+    EXPECT_EQ(device->points[0].rules.bits[1].bit, 0);
+}
+
+TEST(Configure, AReadFunctionTheDeviceLacksIsCF651) {
+    const Compiled compiled = compile_modbus(one_device(
+        point("p", "table: holding, register: 1"), "        functions: [4]\n"));
+    EXPECT_FALSE(compiled.status.ok());
+    EXPECT_TRUE(has_error(compiled, "CF-651", "point p needs function 3"))
+        << joined(compiled.errors);
+}
+
+TEST(Configure, InputAsHoldingLetsFunction3ReadTheInputTable) {
+    const Compiled compiled =
+        compile_ok(one_device(point("p", "table: input, register: 1"),
+                              "        functions: [3]\n"
+                              "        read: { input_as_holding: true }\n"));
+}
+
+TEST(Configure, AValueThatOneRequestCannotHoldIsCF650) {
+    const Compiled compiled = compile_modbus(
+        one_device(point("p", "table: holding, register: 1, type: uint64"),
+                   "        read: { max_registers: 2 }\n"));
+    EXPECT_FALSE(compiled.status.ok());
+    EXPECT_TRUE(has_error(compiled, "CF-650",
+                          "range holding 1 to 4 of unit 1 cannot be read in "
+                          "one request"))
+        << joined(compiled.errors);
+}
+
+TEST(Configure, AnAtomicRangeLargerThanARequestIsCF650) {
+    const Compiled compiled = compile_modbus(one_device(
+        point("p", "table: holding, register: 1"),
+        "        read: { max_registers: 10, ranges: [ { kind: atomic, table: "
+        "holding, first: 0, last: 10 } ] }\n"));
+    EXPECT_FALSE(compiled.status.ok());
+    EXPECT_TRUE(has_error(compiled, "CF-650", "range holding 0 to 10"))
+        << joined(compiled.errors);
+}
+
+TEST(Configure, AnIdentityCheckInASideEffectRangeIsCF653) {
+    const Compiled compiled = compile_modbus(one_device(
+        point("p", "table: holding, register: 1"),
+        "        read: { ranges: [ { kind: side_effect, table: holding, "
+        "first: 100, last: 101 } ] }\n"
+        "        identify: [ { address: { table: holding, register: 101 }, "
+        "equals: 7 } ]\n"));
+    EXPECT_FALSE(compiled.status.ok());
+    EXPECT_TRUE(has_error(compiled, "CF-653",
+                          "range holding 100 to 101 of unit 1 cannot be read "
+                          "by an identity check"))
+        << joined(compiled.errors);
+}
+
+// Each table's limits: `bits` for coils and discrete inputs (never a gap),
+// `registers` and `gap` for the others.
+void expect_spaces(const driver::ReadRules& rules, std::uint64_t bits,
+                   std::uint64_t registers, std::uint64_t gap) {
+    ASSERT_EQ(rules.spaces.size(), 4U);
+    for (const driver::SpaceLimits& space : rules.spaces) {
+        const bool bit = bit_table(static_cast<Table>(space.space));
+        EXPECT_EQ(space.max_units, bit ? bits : registers) << space.space;
+        EXPECT_EQ(space.max_gap, bit ? 0U : gap) << space.space;
+    }
+}
+
+void expect_range(const driver::ReadRange& got, const driver::ReadRange& want) {
+    EXPECT_EQ(got.kind, want.kind);
+    EXPECT_EQ(got.space, want.space);
+    EXPECT_EQ(got.unit_id, want.unit_id);
+    EXPECT_EQ(got.first, want.first);
+    EXPECT_EQ(got.last, want.last);
+}
+
+TEST(Configure, TheReadRulesGiveEachTableItsLimits) {
+    const Compiled compiled = compile_ok(one_device(
+        point("p", "table: holding, register: 1"),
+        "        read: { max_registers: 60, max_bits: 800, max_gap: 4, "
+        "gap_policy: reads_zero, ranges: [ { kind: no_read, table: input, "
+        "first: 5, last: 9, unit_id: 3 } ] }\n"));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    expect_spaces(device->read_rules, 800, 60, 4);
+    ASSERT_EQ(device->read_rules.ranges.size(), 1U);
+    expect_range(
+        device->read_rules.ranges[0],
+        driver::ReadRange{.kind = driver::ReadRange::Kind::NO_READ,
+                          .space = static_cast<std::uint32_t>(Table::INPUT),
+                          .unit_id = 3,
+                          .first = 5,
+                          .last = 9});
+}
+
+TEST(Configure, NoGapIsBridgedWhenGapsAreIllegal) {
+    const Compiled compiled =
+        compile_ok(one_device(point("p", "table: holding, register: 1"),
+                              "        read: { max_gap: 0 }\n"));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    for (const driver::SpaceLimits& space : device->read_rules.spaces) {
+        EXPECT_EQ(space.max_gap, 0U);
+    }
+}
+
+TEST(Configure, TheTypesOfALaterSliceAreRefusedByName) {
+    for (const std::string address :
+         {"table: holding, register: 1, type: string, length: 4",
+          "table: holding, parts: [ { register: 2 }, { register: 1 } ], "
+          "type: uint32"}) {
+        const Compiled compiled =
+            compile_modbus(one_device(point("p", address)));
+        EXPECT_FALSE(compiled.status.ok()) << address;
+        EXPECT_TRUE(
+            has_error(compiled, "CF-641", "not bound by this driver yet"))
+            << joined(compiled.errors);
+    }
+}
+
+TEST(Configure, AShapeThatCannotBeWrittenWholeSaysSo) {
+    const Compiled compiled = compile_ok(one_device(
+        point("whole", "table: holding, register: 1") +
+            point("bit", "table: holding, register: 2, bit: 1") +
+            point("field", "table: holding, register: 3, field: [0, 3]") +
+            point("coil", "table: coil, register: 1") +
+            point("input", "table: input, register: 1"),
+        "        bit_order: lsb0\n"));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    const ModbusProtocol protocol;
+    const std::vector<bool> writable{true, false, false, true, false};
+    for (std::size_t index = 0; index < writable.size(); ++index) {
+        EXPECT_EQ(protocol.point_caps(device->points[index]).writable_shape,
+                  writable[index])
+            << device->points[index].name;
+    }
+}
+
+// --- Plan ----------------------------------------------------------------
+
+// The planned requests of the default poll group (`normal`) by table.
+std::vector<driver::Request> planned_in(const driver::CompiledDevice& device,
+                                        Table table) {
+    std::vector<driver::Request> found;
+    for (const std::uint32_t index : device.plan.by_group.at(1)) {
+        const driver::Request& request = device.plan.requests.at(index);
+        if (request.space == static_cast<std::uint32_t>(table)) {
+            found.push_back(request);
+        }
+    }
+    return found;
+}
+
+TEST(Plan, AdjacentRegistersAreOneRequestAndTablesAreNeverMerged) {
+    const Compiled compiled = compile_ok(
+        one_device(point("a", "table: holding, register: 10") +
+                   point("b", "table: holding, register: 11, type: uint32") +
+                   point("c", "table: input, register: 13") +
+                   point("d", "table: coil, register: 10") +
+                   point("e", "table: coil, register: 11")));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    EXPECT_EQ(device->plan.by_group.at(1).size(), 3U);
+    const std::vector<driver::Request> holding =
+        planned_in(*device, Table::HOLDING);
+    ASSERT_EQ(holding.size(), 1U);
+    EXPECT_EQ(holding[0].first, 10U);
+    EXPECT_EQ(holding[0].count, 3U);
+    EXPECT_EQ(holding[0].points, (std::vector<std::uint32_t>{0, 1}));
+    EXPECT_EQ(planned_in(*device, Table::INPUT).size(), 1U);
+    const std::vector<driver::Request> coils = planned_in(*device, Table::COIL);
+    ASSERT_EQ(coils.size(), 1U);
+    EXPECT_EQ(coils[0].count, 2U);
+}
+
+TEST(Plan, AnotherUnitIdOfAPointIsARequestOfItsOwn) {
+    const Compiled compiled = compile_ok(
+        one_device(point("a", "table: holding, register: 10") +
+                   point("b", "table: holding, register: 11, unit_id: 2")));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    ASSERT_EQ(device->plan.by_group.at(1).size(), 2U);  // normal, the default
+    std::vector<std::uint32_t> units;
+    for (const std::uint32_t index : device->plan.by_group.at(1)) {
+        units.push_back(device->plan.requests.at(index).unit_id);
+    }
+    std::sort(units.begin(), units.end());
+    EXPECT_EQ(units, (std::vector<std::uint32_t>{1, 2}));
+}
+
+TEST(Plan, AGapIsNotBridgedUnlessTheDeviceAnswersIt) {
+    const std::string points = point("a", "table: holding, register: 10") +
+                               point("b", "table: holding, register: 13");
+    Compiled compiled = compile_ok(one_device(points));
+    EXPECT_EQ(first_device(compiled)->plan.by_group.at(1).size(), 2U);
+    compiled = compile_ok(one_device(
+        points, "        read: { max_gap: 2, gap_policy: reads_zero }\n"));
+    EXPECT_EQ(first_device(compiled)->plan.by_group.at(1).size(), 1U);
+}
+
+}  // namespace
+}  // namespace scada::drv_modbus::test
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

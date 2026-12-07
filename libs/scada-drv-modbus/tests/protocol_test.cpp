@@ -1,0 +1,416 @@
+// Unit tests of the Modbus protocol's worker calls (driver interface
+// contract 2.2, annex A; D-242): encode, frame_state and decode of the
+// read path over TCP, on devices compiled by the framework's compile step.
+
+#include "scada/driver/protocol.h"
+#include "modbus_fixture.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/exchange.h"
+#include "scada/driver/plan.h"
+#include "scada/driver/raw_value.h"
+#include "scada/drv_modbus/frame.h"
+#include "scada/drv_modbus/protocol.h"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers): the frames, registers and values are the test data, each beside the rule it checks
+namespace scada::drv_modbus::test {
+namespace {
+
+using driver::DecodeResult;
+using driver::FrameState;
+using driver::RawKind;
+using driver::Request;
+
+std::string point(std::string_view name, std::string_view address) {
+    return "        - { name: " + std::string(name) + ", address: { " +
+           std::string(address) + " } }\n";
+}
+
+// One exchange with a compiled device: a request, its attempt, the frame
+// sent and the samples delivered.
+class Exchange {
+public:
+    explicit Exchange(const driver::CompiledDevice& device)
+        : device_(&device) {}
+
+    driver::EncodeResult send(const Request& request) {
+        request_ = request;
+        attempt_ = driver::Attempt{};
+        return protocol_.encode(*device_, channel_, request_, attempt_, tx_);
+    }
+
+    [[nodiscard]] std::span<const std::byte> sent(std::size_t length) const {
+        return std::span(tx_bytes_).first(length);
+    }
+
+    [[nodiscard]] std::uint16_t transaction_id() const {
+        return static_cast<std::uint16_t>(attempt_.transaction_id);
+    }
+
+    [[nodiscard]] FrameState test(std::span<const std::byte> received) const {
+        return protocol_.frame_state(request_, attempt_, received);
+    }
+
+    DecodeResult decode(std::span<const std::byte> frame) {
+        sink_.clear();
+        driver::DeviceState state;
+        return protocol_.decode(*device_, state, request_, attempt_, frame,
+                                sink_);
+    }
+
+    [[nodiscard]] std::span<const driver::DeliveredSample> samples() const {
+        return sink_.samples();
+    }
+
+    // The answer to the request sent: header, function, byte count, data.
+    [[nodiscard]] std::vector<std::byte> answer(
+        std::initializer_list<unsigned> data) const {
+        const auto function = std::to_integer<std::uint8_t>(tx_bytes_.at(7));
+        std::vector<std::byte> frame{
+            static_cast<std::byte>(transaction_id() >> 8U),
+            static_cast<std::byte>(transaction_id() & 0xFFU),
+            std::byte{0},
+            std::byte{0},
+            std::byte{0},
+            static_cast<std::byte>(3 + data.size()),
+            static_cast<std::byte>(request_.unit_id),
+            std::byte{function},
+            static_cast<std::byte>(data.size())};
+        for (const unsigned value : data) {
+            frame.push_back(static_cast<std::byte>(value));
+        }
+        return frame;
+    }
+
+    [[nodiscard]] std::vector<std::byte> exception(unsigned code) const {
+        const auto function = std::to_integer<std::uint8_t>(tx_bytes_.at(7));
+        return {static_cast<std::byte>(transaction_id() >> 8U),
+                static_cast<std::byte>(transaction_id() & 0xFFU),
+                std::byte{0},
+                std::byte{0},
+                std::byte{0},
+                std::byte{3},
+                static_cast<std::byte>(request_.unit_id),
+                static_cast<std::byte>(function | EXCEPTION_BIT),
+                static_cast<std::byte>(code)};
+    }
+
+    driver::ChannelState& channel() { return channel_; }
+    driver::Attempt& attempt() { return attempt_; }
+
+private:
+    const driver::CompiledDevice* device_;
+    ModbusProtocol protocol_;
+    driver::ChannelState channel_;
+    Request request_;
+    driver::Attempt attempt_;
+    std::array<std::byte, MAX_TCP_FRAME_BYTES> tx_bytes_{};
+    driver::TxBuffer tx_{.bytes = tx_bytes_};
+    std::array<driver::DeliveredSample, 32> storage_{};
+    driver::SampleSink sink_{storage_};
+};
+
+// The planned request of the device that reads `point`.
+const Request& request_of(const driver::CompiledDevice& device,
+                          std::uint32_t point) {
+    for (const std::vector<std::uint32_t>& group : device.plan.by_group) {
+        for (const std::uint32_t index : group) {
+            const Request& request = device.plan.requests.at(index);
+            if (std::find(request.points.begin(), request.points.end(),
+                          point) != request.points.end()) {
+                return request;
+            }
+        }
+    }
+    ADD_FAILURE() << "no request reads point " << point;
+    return device.plan.requests.front();
+}
+
+// The sample of `point` in the last delivery; a failure of the test, and a
+// default value, when there is none.
+driver::RawValue sample_of(const Exchange& exchange, std::uint32_t point) {
+    for (const driver::DeliveredSample& sample : exchange.samples()) {
+        if (sample.point == point) {
+            return sample.sample.raw;
+        }
+    }
+    ADD_FAILURE() << "no sample of point " << point;
+    return driver::RawValue{};
+}
+
+TEST(Encode, AReadIsTheFrameOfItsTableFunctionWithTheChannelsNextId) {
+    const Compiled compiled =
+        compile_ok(one_device(point("a", "table: input, register: 300") +
+                              point("b", "table: input, register: 301")));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    Exchange exchange(*device);
+    for (std::uint32_t skip = 0; skip < 0x10002; ++skip) {
+        (void)exchange.channel().take_transaction_id();
+    }
+    const driver::EncodeResult result = exchange.send(request_of(*device, 0));
+    ASSERT_EQ(result.kind, driver::EncodeResult::Kind::OK);
+    ASSERT_EQ(result.length, READ_REQUEST_BYTES);
+    EXPECT_EQ(result.expected_max, 9U + 4U);
+    // The counter's low 16 bits: 0x10002 wraps to 2.
+    const std::vector<std::byte> sent(exchange.sent(result.length).begin(),
+                                      exchange.sent(result.length).end());
+    const std::vector<std::byte> want{
+        std::byte{0x00}, std::byte{0x02}, std::byte{0x00}, std::byte{0x00},
+        std::byte{0x00}, std::byte{0x06}, std::byte{0x01}, std::byte{0x04},
+        std::byte{0x01}, std::byte{0x2C}, std::byte{0x00}, std::byte{0x02}};
+    EXPECT_EQ(sent, want);
+    EXPECT_EQ(exchange.attempt().transaction_id, 2U);
+}
+
+TEST(Encode, Function3ReadsTheInputTableOfADeviceWithout4) {
+    const Compiled compiled =
+        compile_ok(one_device(point("a", "table: input, register: 1"),
+                              "        functions: [3]\n"
+                              "        read: { input_as_holding: true }\n"));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    Exchange exchange(*device);
+    const driver::EncodeResult result = exchange.send(request_of(*device, 0));
+    ASSERT_EQ(result.kind, driver::EncodeResult::Kind::OK);
+    EXPECT_EQ(std::to_integer<unsigned>(exchange.sent(result.length)[7]), 3U);
+    // The answer must echo function 3.
+    const std::vector<std::byte> answer = exchange.answer({0x00, 0x05});
+    EXPECT_EQ(exchange.test(answer).kind, FrameState::Kind::COMPLETE);
+}
+
+TEST(Encode, AWriteAndASerialFramingAreRefusedUntilTheirSlices) {
+    const Compiled compiled =
+        compile_ok(one_device(point("a", "table: holding, register: 1")));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    Exchange exchange(*device);
+    Request write = request_of(*device, 0);
+    write.kind = Request::Kind::WRITE;
+    EXPECT_EQ(exchange.send(write).kind, driver::EncodeResult::Kind::REFUSED);
+    const ModbusProtocol protocol;
+    driver::ChannelState channel;
+    driver::Attempt attempt{.framing = driver::Framing::SERIAL};
+    std::array<std::byte, MAX_TCP_FRAME_BYTES> bytes{};
+    driver::TxBuffer buffer{.bytes = bytes};
+    EXPECT_EQ(
+        protocol
+            .encode(*device, channel, request_of(*device, 0), attempt, buffer)
+            .kind,
+        driver::EncodeResult::Kind::REFUSED);
+}
+
+TEST(FrameState, TheAnswerMustCarryTheAttemptsTransactionId) {
+    const Compiled compiled =
+        compile_ok(one_device(point("a", "table: holding, register: 1")));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    Exchange exchange(*device);
+    (void)exchange.send(request_of(*device, 0));
+    const std::vector<std::byte> first = exchange.answer({0x12, 0x34});
+    (void)exchange.send(request_of(*device, 0));  // a retry: a new id
+    const FrameState stale = exchange.test(first);
+    EXPECT_EQ(stale.kind, FrameState::Kind::STALE);
+    EXPECT_EQ(stale.length, first.size());
+    EXPECT_EQ(exchange.test(exchange.answer({0x12, 0x34})).kind,
+              FrameState::Kind::COMPLETE);
+}
+
+TEST(Decode, RegisterValuesInEachOrder) {
+    const Compiled compiled = compile_ok(one_device(
+        point("u16", "table: holding, register: 0") +
+        point("i16", "table: holding, register: 1, type: int16") +
+        point("u32", "table: holding, register: 2, type: uint32") +
+        point("u32le",
+              "table: holding, register: 4, type: uint32, word_order: "
+              "little") +
+        point("u16bs", "table: holding, register: 6, byte_order: little") +
+        point("f32",
+              "table: holding, register: 7, type: float32, word_order: "
+              "little") +
+        point("i64", "table: holding, register: 9, type: int64") +
+        point("f64", "table: holding, register: 13, type: float64")));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    const Request& request = request_of(*device, 0);
+    ASSERT_EQ(request.count, 17U);
+    Exchange exchange(*device);
+    ASSERT_EQ(exchange.send(request).kind, driver::EncodeResult::Kind::OK);
+    // 1.5f is 0x3FC00000; -2.25 is 0xC002000000000000.
+    const std::vector<std::byte> frame = exchange.answer({
+        0x12, 0x34,              // u16
+        0xFF, 0xFE,              // i16 -2
+        0x00, 0x01, 0x00, 0x02,  // u32 0x00010002
+        0x00, 0x02, 0x00, 0x01,  // u32le 0x00010002
+        0x34, 0x12,              // u16bs 0x1234
+        0x00, 0x00, 0x3F, 0xC0,  // f32 1.5, words swapped
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFD,  // i64 -3
+        0xC0, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // f64 -2.25
+    });
+    ASSERT_EQ(exchange.test(frame).kind, FrameState::Kind::COMPLETE);
+    ASSERT_EQ(exchange.decode(frame).kind, DecodeResult::Kind::SAMPLES);
+    EXPECT_EQ(exchange.samples().size(), 8U);
+    EXPECT_EQ(sample_of(exchange, 0).number_u, 0x1234U);
+    EXPECT_EQ(sample_of(exchange, 0).width, 16U);
+    EXPECT_EQ(sample_of(exchange, 1).number_i, -2);
+    EXPECT_EQ(sample_of(exchange, 1).pattern, 0xFFFEU);
+    EXPECT_EQ(sample_of(exchange, 2).number_u, 0x00010002U);
+    EXPECT_EQ(sample_of(exchange, 3).number_u, 0x00010002U);
+    EXPECT_EQ(sample_of(exchange, 3).pattern, 0x00010002U);
+    EXPECT_EQ(sample_of(exchange, 4).number_u, 0x1234U);
+    EXPECT_EQ(sample_of(exchange, 5).kind, RawKind::FLOAT);
+    EXPECT_EQ(sample_of(exchange, 5).number_f, 1.5);
+    EXPECT_EQ(sample_of(exchange, 5).pattern, 0x3FC00000U);
+    EXPECT_EQ(sample_of(exchange, 6).number_i, -3);
+    EXPECT_EQ(sample_of(exchange, 7).number_f, -2.25);
+    EXPECT_EQ(sample_of(exchange, 7).width, 64U);
+}
+
+TEST(Decode, BitsFieldsAndBytesOfARegister) {
+    const Compiled compiled = compile_ok(one_device(
+        point("b0", "table: holding, register: 0, bit: 0") +
+            point("b15", "table: holding, register: 0, bit: 15") +
+            point("f",
+                  "table: holding, register: 1, type: int16, field: [4, "
+                  "7]") +
+            point("hi",
+                  "table: holding, register: 2, type: uint8, byte: "
+                  "high") +
+            point("lo", "table: holding, register: 3, type: int8, byte: low") +
+            point("on", "table: holding, register: 4, type: bool"),
+        "        bit_order: lsb0\n"));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    Exchange exchange(*device);
+    ASSERT_EQ(exchange.send(request_of(*device, 0)).kind,
+              driver::EncodeResult::Kind::OK);
+    const std::vector<std::byte> frame = exchange.answer({
+        0x80, 0x01,  // b0 and b15 set
+        0x00, 0xA0,  // field [4, 7] = 0b1010: -6 signed
+        0xAB, 0xCD,  // high byte 0xAB
+        0xAB, 0xFE,  // low byte -2
+        0x00, 0x02,  // a whole-register bool: any bit is true
+    });
+    ASSERT_EQ(exchange.decode(frame).kind, DecodeResult::Kind::SAMPLES);
+    EXPECT_EQ(sample_of(exchange, 0).number_u, 1U);
+    EXPECT_EQ(sample_of(exchange, 1).number_u, 1U);
+    EXPECT_EQ(sample_of(exchange, 2).number_i, -6);
+    EXPECT_EQ(sample_of(exchange, 2).width, 4U);
+    EXPECT_EQ(sample_of(exchange, 2).pattern, 0xAU);
+    EXPECT_EQ(sample_of(exchange, 3).number_u, 0xABU);
+    EXPECT_EQ(sample_of(exchange, 4).number_i, -2);
+    EXPECT_EQ(sample_of(exchange, 4).width, 8U);
+    EXPECT_EQ(sample_of(exchange, 5).kind, RawKind::BOOL);
+    EXPECT_EQ(sample_of(exchange, 5).number_u, 1U);
+    EXPECT_EQ(sample_of(exchange, 5).pattern, 2U);
+}
+
+TEST(Decode, MsbZeroCountsBitsFromTheTop) {
+    const Compiled compiled = compile_ok(
+        one_device(point("b0", "table: holding, register: 0, bit: 0"),
+                   "        bit_order: msb0\n"));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    Exchange exchange(*device);
+    ASSERT_EQ(exchange.send(request_of(*device, 0)).kind,
+              driver::EncodeResult::Kind::OK);
+    ASSERT_EQ(exchange.decode(exchange.answer({0x80, 0x00})).kind,
+              DecodeResult::Kind::SAMPLES);
+    EXPECT_EQ(sample_of(exchange, 0).number_u, 1U);
+    ASSERT_EQ(exchange.decode(exchange.answer({0x00, 0x01})).kind,
+              DecodeResult::Kind::SAMPLES);
+    EXPECT_EQ(sample_of(exchange, 0).number_u, 0U);
+}
+
+TEST(Decode, CoilsAreBitsLeastSignificantFirst) {
+    std::string points;
+    for (unsigned index = 0; index < 10; ++index) {
+        points += point("c" + std::to_string(index),
+                        "table: coil, register: " + std::to_string(20 + index));
+    }
+    const Compiled compiled = compile_ok(one_device(points));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    Exchange exchange(*device);
+    const driver::EncodeResult sent = exchange.send(request_of(*device, 0));
+    ASSERT_EQ(sent.kind, driver::EncodeResult::Kind::OK);
+    EXPECT_EQ(std::to_integer<unsigned>(exchange.sent(sent.length)[7]), 1U);
+    ASSERT_EQ(exchange.decode(exchange.answer({0xCD, 0x02})).kind,
+              DecodeResult::Kind::SAMPLES);
+    const std::array<unsigned, 10> want{1, 0, 1, 1, 0, 0, 1, 1, 0, 1};
+    for (std::uint32_t index = 0; index < want.size(); ++index) {
+        EXPECT_EQ(sample_of(exchange, index).number_u, want.at(index)) << index;
+    }
+}
+
+struct ExceptionCase {
+    unsigned code;
+    DecodeResult::Kind kind;
+};
+
+// Annex A's table, and codes it does not name.
+constexpr std::array<ExceptionCase, 11> EXCEPTION_CASES{{
+    {0x01, DecodeResult::Kind::ABSENT},
+    {0x02, DecodeResult::Kind::SPLIT},
+    {0x03, DecodeResult::Kind::ABSENT},
+    {0x04, DecodeResult::Kind::DEVICE_INVALID},
+    {0x06, DecodeResult::Kind::BUSY},
+    {0x0A, DecodeResult::Kind::UNREACHABLE},
+    {0x0B, DecodeResult::Kind::TARGET_SILENT},
+    {0x05, DecodeResult::Kind::DEVICE_INVALID},
+    {0x08, DecodeResult::Kind::DEVICE_INVALID},
+    {0x00, DecodeResult::Kind::DEVICE_INVALID},
+    {0xFF, DecodeResult::Kind::DEVICE_INVALID},
+}};
+
+void expect_exception(Exchange& exchange, const ExceptionCase& one) {
+    const std::vector<std::byte> frame = exchange.exception(one.code);
+    EXPECT_EQ(exchange.test(frame).kind, FrameState::Kind::COMPLETE);
+    EXPECT_EQ(exchange.decode(frame).kind, one.kind) << one.code;
+    EXPECT_TRUE(exchange.samples().empty());
+}
+
+TEST(Decode, EachExceptionCodeIsTheDecodeResultOfAnnexA) {
+    const Compiled compiled =
+        compile_ok(one_device(point("a", "table: holding, register: 1")));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    Exchange exchange(*device);
+    ASSERT_EQ(exchange.send(request_of(*device, 0)).kind,
+              driver::EncodeResult::Kind::OK);
+    for (const ExceptionCase& one : EXCEPTION_CASES) {
+        expect_exception(exchange, one);
+    }
+}
+
+TEST(Decode, AFrameThatIsNotTheAnswerIsBroken) {
+    const Compiled compiled =
+        compile_ok(one_device(point("a", "table: holding, register: 1")));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    Exchange exchange(*device);
+    ASSERT_EQ(exchange.send(request_of(*device, 0)).kind,
+              driver::EncodeResult::Kind::OK);
+    std::vector<std::byte> frame = exchange.answer({0x00, 0x01});
+    frame[6] = std::byte{9};  // another unit
+    EXPECT_EQ(exchange.test(frame).kind, FrameState::Kind::BROKEN);
+    EXPECT_EQ(exchange.decode(frame).kind, DecodeResult::Kind::BROKEN);
+    EXPECT_TRUE(exchange.samples().empty());
+    frame = exchange.answer({0x00, 0x01, 0x00});  // a byte too many
+    EXPECT_EQ(exchange.decode(frame).kind, DecodeResult::Kind::BROKEN);
+}
+
+}  // namespace
+}  // namespace scada::drv_modbus::test
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
