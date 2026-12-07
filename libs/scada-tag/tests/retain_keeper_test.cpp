@@ -839,6 +839,29 @@ TEST_F(Keeper, TwoGenerationChangesInARowKeepTheLastValue) {
     EXPECT_EQ(read(*again, "plant.mode"), 3U);
 }
 
+// Decision D-228: a change while scada-tagd runs hands the retain keeper to
+// the new generation. What the owner writes in the old generation until it
+// leaves is written FINAL there, and its attach to the new generation takes
+// it without waiting out the FINAL wait.
+TEST_F(Keeper, AChangeWhileRunningKeepsWhatTheOwnerWroteUntilItLeft) {
+    start_host(retained_set());
+    Attached feeder = attached("io");
+    ASSERT_NE(feeder, nullptr);
+    write(*feeder, "plant.mode", SCADA_TYPE_INT64, 1);
+    std::string change_detail;
+    ASSERT_TRUE(host().change(changed_set(), change_detail).ok())
+        << change_detail;
+    ASSERT_EQ(host().generation(), 2U);
+    write(*feeder, "plant.mode", SCADA_TYPE_INT64, 2);  // still in gen 1
+    feeder.reset();
+    const CheckReport report = two_rounds(scada::monotonic_ns());
+    EXPECT_EQ(report.retired.size(), 1U);
+    const Attached again = attached("io");
+    ASSERT_NE(again, nullptr);
+    EXPECT_EQ(again->status().final_waits_expired, 0U);
+    EXPECT_EQ(read(*again, "plant.mode"), 2U);
+}
+
 // Issue #65 (decision D-54): records left in a queue of a retired
 // generation are counted when scada-tagd removes it.
 TEST_F(Keeper, RecordsLeftInARemovedGenerationAreCountedPerQueue) {

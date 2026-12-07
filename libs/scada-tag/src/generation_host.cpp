@@ -492,8 +492,10 @@ Result<Fd> create_generation_directory(int base_fd, const std::string& name,
     return directory;
 }
 
-// Builds the generation `generation` and switches `current` to it (section
-// 11.1, step 3). On an error nothing of it stays.
+// Builds the generation `generation` and, with `switch_now`, switches
+// `current` to it (section 11.1, step 3). On an error nothing of it stays.
+// Without `switch_now` the caller switches once its own region is attached
+// (a change while running, section 11.3, step 1; decision D-228).
 //
 // Every process but scada-tagd starts down: none has attached to a new
 // generation (section 10.1, region missing). A process that attaches before
@@ -503,7 +505,7 @@ Result<OpenGeneration> create_generation(int base_fd, std::uint64_t generation,
                                          const TagSet& tag_set,
                                          const ResolvedTagSet& resolved,
                                          std::uint32_t tagd_uid,
-                                         std::string& detail) {
+                                         std::string& detail, bool switch_now) {
     Result<HeaderImage> image = build_header(
         tag_set, {.generation = generation, .created_time_ns = realtime_ns()},
         detail);
@@ -549,7 +551,7 @@ Result<OpenGeneration> create_generation(int base_fd, std::uint64_t generation,
             shared_at<GlobalHeader>(open.header.bytes(), GLOBAL_HEADER_OFFSET)
                 .state,
             to_raw(GenerationState::RUNNING), std::memory_order_release);
-        return switch_current(base_fd, name, detail);
+        return switch_now ? switch_current(base_fd, name, detail) : Status{};
     };
     if (const Status built = build(); !built.ok()) {
         open.header.reset();
@@ -575,6 +577,56 @@ std::string_view region_of_temporary(std::string_view entry) noexcept {
     // The exact form, digits included, is checked by the caller with
     // is_temporary_name_of.
     return name;
+}
+
+// `tag_set` resolved, with its process `tagd` checked against `tagd_uid`
+// (section 11.1). `self` is then that process. INVALID_ARGUMENT and the
+// codes of `resolve` otherwise.
+Result<ResolvedTagSet> checked_tag_set(const TagSet& tag_set,
+                                       std::uint32_t tagd_uid,
+                                       const ProcessDefinition*& self,
+                                       std::string& detail) {
+    Result<ResolvedTagSet> resolved = resolve(tag_set, detail);
+    if (!resolved.ok()) {
+        return resolved.status();
+    }
+    const auto found = std::ranges::find_if(
+        tag_set.processes, [](const ProcessDefinition& process) {
+            return process.name == TAGD_PROCESS_NAME;
+        });
+    if (found == tag_set.processes.end()) {
+        detail = "the tag set has no process named tagd";
+        return Status(StatusCode::INVALID_ARGUMENT,
+                      "the tag set has no process for scada-tagd");
+    }
+    if (found->uid != tagd_uid) {
+        detail = "the process tagd has uid " + std::to_string(found->uid) +
+                 " in the tag set, but scada-tagd runs as user " +
+                 std::to_string(tagd_uid);
+        return Status(StatusCode::INVALID_ARGUMENT,
+                      "the tag set names another user for scada-tagd");
+    }
+    self = &*found;
+    return resolved;
+}
+
+// The highest generation number among the directories of the base
+// directory, at least `current`.
+Result<std::uint64_t> highest_generation(int base_fd, std::uint64_t current,
+                                         std::string& detail) {
+    const Result<std::vector<std::string>> entries =
+        list_directory(base_fd, detail);
+    if (!entries.ok()) {
+        return entries.status();
+    }
+    std::uint64_t highest = current;
+    for (const std::string& entry : entries.value()) {
+        if (const std::optional<std::uint64_t> generation =
+                parse_generation_dir_name(entry)) {
+            highest = std::max(highest, *generation);
+        }
+    }
+    return highest;
 }
 
 }  // namespace
@@ -604,6 +656,17 @@ public:
     [[nodiscard]] static Result<std::unique_ptr<Impl>> start(
         const TagSet& tag_set, const HostOptions& options, std::string& detail,
         HostStartFailure& failure);
+
+    // `GenerationHost::change` up to its commit: the host of the new
+    // generation, which then holds the retain keeper and watches this
+    // generation as retired. On an error this host is unchanged and nothing
+    // of the new generation stays.
+    [[nodiscard]] Result<std::unique_ptr<Impl>> change(const TagSet& tag_set,
+                                                       std::string& detail);
+
+    // Leaves this generation after a change: `proc.tagd` stops being
+    // RUNNING, so that its owner counts as gone (section 11.3, step 3).
+    void leave() noexcept { proc_.set_state(ProcessState::STOPPING); }
 
     [[nodiscard]] std::uint64_t generation() const noexcept {
         return open_.generation;
@@ -912,8 +975,9 @@ Status GenerationHost::Impl::open_generation(
     if (!room.ok()) {
         return room;
     }
-    Result<OpenGeneration> created = create_generation(
-        base_.get(), highest.value() + 1, tag_set, resolved, tagd_uid_, detail);
+    Result<OpenGeneration> created =
+        create_generation(base_.get(), highest.value() + 1, tag_set, resolved,
+                          tagd_uid_, detail, /*switch_now=*/true);
     if (!created.ok()) {
         return created.status();
     }
@@ -1148,25 +1212,11 @@ Status GenerationHost::Impl::set_config(std::uint64_t config_id,
 Result<std::unique_ptr<GenerationHost::Impl>> GenerationHost::Impl::start(
     const TagSet& tag_set, const HostOptions& options, std::string& detail,
     HostStartFailure& failure) {
-    const Result<ResolvedTagSet> resolved = resolve(tag_set, detail);
+    const ProcessDefinition* self = nullptr;
+    const Result<ResolvedTagSet> resolved =
+        checked_tag_set(tag_set, options.tagd_uid, self, detail);
     if (!resolved.ok()) {
         return resolved.status();
-    }
-    const auto self = std::ranges::find_if(
-        tag_set.processes, [](const ProcessDefinition& process) {
-            return process.name == TAGD_PROCESS_NAME;
-        });
-    if (self == tag_set.processes.end()) {
-        detail = "the tag set has no process named tagd";
-        return Status(StatusCode::INVALID_ARGUMENT,
-                      "the tag set has no process for scada-tagd");
-    }
-    if (self->uid != options.tagd_uid) {
-        detail = "the process tagd has uid " + std::to_string(self->uid) +
-                 " in the tag set, but scada-tagd runs as user " +
-                 std::to_string(options.tagd_uid);
-        return Status(StatusCode::INVALID_ARGUMENT,
-                      "the tag set names another user for scada-tagd");
     }
 
     auto impl = std::make_unique<Impl>();
@@ -1229,6 +1279,105 @@ Result<std::unique_ptr<GenerationHost::Impl>> GenerationHost::Impl::start(
         return watched;
     }
     return impl;
+}
+
+Result<std::unique_ptr<GenerationHost::Impl>> GenerationHost::Impl::change(
+    const TagSet& tag_set, std::string& detail) {
+    const ProcessDefinition* self = nullptr;
+    const Result<ResolvedTagSet> resolved =
+        checked_tag_set(tag_set, tagd_uid_, self, detail);
+    if (!resolved.ok()) {
+        return resolved.status();
+    }
+    const Result<ConfigHash> hash = config_hash(tag_set, detail);
+    if (!hash.ok()) {
+        return hash.status();
+    }
+    const Result<HeaderImage> image =
+        build_header(tag_set, {.generation = 0, .created_time_ns = 0}, detail);
+    if (!image.ok()) {
+        return image.status();
+    }
+    // Past every directory there, a retired one still being finished
+    // included: a number is never used twice in a boot (section 11.3).
+    const Result<std::uint64_t> highest =
+        highest_generation(base_.get(), open_.generation, detail);
+    if (!highest.ok()) {
+        return highest.status();
+    }
+    if (highest.value() == std::numeric_limits<std::uint64_t>::max()) {
+        detail = "the generation numbers are used up";
+        return Status(StatusCode::OUT_OF_RANGE, "no generation number is left");
+    }
+    // Room for the new generation beside the ones there: their regions stay
+    // until their processes leave (contract 3.4).
+    if (const Status room =
+            check_room(base_.get(),
+                       total_region_bytes(tag_set, resolved.value(),
+                                          image.value().bytes.size()),
+                       detail);
+        !room.ok()) {
+        return room;
+    }
+
+    auto next = std::make_unique<Impl>();
+    // The same lock: a duplicate shares the open file description the lock
+    // is held on, so it is held without a gap (decision D-228).
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): fcntl has no other form
+    next->base_ = Fd(::fcntl(base_.get(), F_DUPFD_CLOEXEC, 0));
+    if (!next->base_.valid()) {
+        detail = "cannot duplicate the base directory: " + errno_text(errno);
+        return Status(StatusCode::IO_ERROR,
+                      "cannot keep the lock of the base directory");
+    }
+    next->tagd_uid_ = tagd_uid_;
+    next->heartbeat_check_ms_ = tag_set.heartbeat_check_ms;
+    next->heartbeat_timeout_ms_ = self->heartbeat_timeout_ms;
+    next->ops_ = ops_;
+    next->after_config_write_ = after_config_write_;
+    next->clock_wait_ = clock_wait_;
+
+    const std::uint64_t generation = highest.value() + 1;
+    const std::string name = generation_dir_name(generation);
+    // Not current yet: no process can attach before `proc.tagd` is there.
+    Result<OpenGeneration> created =
+        create_generation(base_.get(), generation, tag_set, resolved.value(),
+                          tagd_uid_, detail, /*switch_now=*/false);
+    if (!created.ok()) {
+        return created.status();
+    }
+    next->open_ = std::move(created).value();
+    next->describe(tag_set, resolved.value(), next->open_.header.bytes());
+    // Every step that can fail comes before the switch of `current`, the
+    // point of no return; until it, this generation is untouched.
+    Status prepared = next->attach_own_region(detail);
+    if (prepared.ok()) {
+        prepared = next->attach_own_owner(detail);
+    }
+    if (prepared.ok()) {
+        prepared = switch_current(base_.get(), name, detail);
+    }
+    if (!prepared.ok()) {
+        next.reset();  // unmaps and releases what it attached
+        static_cast<void>(remove_generation(base_.get(), name));
+        return prepared;
+    }
+
+    const std::uint64_t old = open_.generation;
+    retire(base_.get(), old, tagd_uid_, next->notes_);
+    next->keeper_ = std::move(keeper_);
+    next->keeper_->set_config_hash(hash.value());
+    if (const Status watched = next->keeper_->watch_current(
+            next->open_.directory.get(), generation, detail);
+        !watched.ok()) {
+        // The new header was just built; this is a fault of the file
+        // system, reported, and the change stands.
+        next->notes_.push_back("the retained values of " + name +
+                               " are not watched: " + detail);
+    }
+    next->keeper_->watch_retired(base_.get(), old, monotonic_ns());
+    next->keeper_->load();
+    return next;
 }
 
 Status GenerationHost::Impl::watch_generations(std::string& detail) {
@@ -1527,6 +1676,18 @@ GenerationHost::GenerationHost(std::unique_ptr<Impl> impl) noexcept
 GenerationHost::~GenerationHost() = default;
 GenerationHost::GenerationHost(GenerationHost&&) noexcept = default;
 GenerationHost& GenerationHost::operator=(GenerationHost&&) noexcept = default;
+
+Status GenerationHost::change(const TagSet& tag_set, std::string& detail) {
+    Result<std::unique_ptr<Impl>> next = impl_->change(tag_set, detail);
+    if (!next.ok()) {
+        return next.status();
+    }
+    impl_->leave();
+    // The old host unmaps its regions and releases the lock of its
+    // `proc.tagd`; the base directory stays locked through the duplicate.
+    impl_ = std::move(next).value();
+    return {};
+}
 
 Result<GenerationHost> GenerationHost::start(const TagSet& tag_set,
                                              const HostOptions& options,

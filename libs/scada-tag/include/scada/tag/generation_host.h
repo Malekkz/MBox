@@ -384,6 +384,28 @@ public:
     GenerationHost(const GenerationHost&) = delete;
     GenerationHost& operator=(const GenerationHost&) = delete;
 
+    // The generation change of section 11.3, step 1, while this host runs
+    // (configuration schemas 13.5 G2; decision D-228): checks `tag_set` as
+    // `start` does, checks that the file system has room for the new
+    // generation beside the ones there, creates the next generation (every
+    // process but `tagd` down), attaches `proc.tagd` and the owner `tagd`
+    // there, and only then switches `current` to it, the point of no return.
+    // Then sets the old header RETIRING, sets the old `proc.tagd` STOPPING
+    // and releases it, and watches the old generation as retired: `check`
+    // finishes and removes it (section 11.3, step 3). From then on this
+    // object is the host of the new generation: `generation()`, `check`,
+    // `set_config` and the rest act on it, and `notes()` lists what the
+    // change did.
+    //
+    // On an error this host and its generation are unchanged, `current`
+    // still names it, and nothing of the new generation stays.
+    // INVALID_ARGUMENT and the other codes of `validate` for a tag set that
+    // is not valid or has no process `tagd` with this host's uid;
+    // RESOURCE_EXHAUSTED if the file system has no room; OUT_OF_RANGE if no
+    // generation number is left; IO_ERROR otherwise. `detail` says what
+    // failed.
+    [[nodiscard]] Status change(const TagSet& tag_set, std::string& detail);
+
     // The number of the generation.
     [[nodiscard]] std::uint64_t generation() const noexcept;
 
