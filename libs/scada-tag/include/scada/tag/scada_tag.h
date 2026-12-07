@@ -498,6 +498,54 @@ typedef struct {
 int scada_owner_info(scada_ctx* ctx, uint16_t owner_index,
                      scada_owner_info_t* out);
 
+/* Values of scada_map_status.last_kind: the region of another process
+ * that was refused (section 3.3, contract 2.2). */
+/* NOLINTNEXTLINE(performance-enum-size): a C enumeration; C gives it the type int */
+enum {
+    SCADA_REGION_NONE = 0,
+    SCADA_REGION_TAGS = 1,
+    SCADA_REGION_STRINGS = 2,
+    SCADA_REGION_CHANGES = 3,
+    SCADA_REGION_QUEUE = 4,
+    SCADA_REGION_PROC = 5
+};
+
+/* The regions of other processes a context could not map (section 3.3,
+ * contract 2.2). 32 bytes. */
+/* NOLINTNEXTLINE(modernize-use-using): C interface */
+typedef struct {
+    uint64_t refused;     /* refusals since the context was made; wraps
+                             at 2^64 */
+    int64_t last_mono_ns; /* CLOCK_MONOTONIC of the latest; 0 if none */
+    int32_t last_errno;   /* errno of the latest; 0 if none */
+    uint8_t last_kind;    /* SCADA_REGION_* of the latest */
+    uint8_t reserved0;    /* 0 */
+    uint16_t last_index;  /* owner index (TAGS, STRINGS, CHANGES), queue id
+                             (QUEUE) or process index (PROC) of the latest;
+                             0 if none */
+    uint32_t refused_now; /* regions refused at their latest look and not
+                             mapped since */
+    uint32_t reserved1;   /* 0 */
+} scada_map_status; /* NOLINT(readability-identifier-naming): the name is fixed by the contract, section 13 */
+
+/*
+ * Fills `*out` with the regions of other processes this context could not
+ * map (section 3.3): a region whose name a look found but whose `open`
+ * failed with EMFILE, ENFILE, EACCES or ENOMEM, `mmap` with ENOMEM, EAGAIN
+ * or EACCES, or pre-fault with ENOMEM or EFAULT. Such a region reads as
+ * missing (its tags BAD with OWNER_DOWN, which looks like a process that is
+ * down); this call tells the two apart. `refused` counts once per refused
+ * region per look (about once a second while the refusal lasts). For a
+ * process and an observer context alike; the library itself does not log.
+ *
+ * SCADA_OK; SCADA_E_INVALID if an argument is NULL.
+ *
+ * Not real-time: it can wait behind a look that is pre-faulting a large
+ * region, so a high-priority thread must not call it in its cycle.
+ * Contract 2.2, section 13.
+ */
+int scada_tag_map_status(scada_ctx* ctx, scada_map_status* out);
+
 /*
  * The handle of the tag in slot `slot` of owner `owner_index` (section
  * 5.1), or SCADA_INVALID_HANDLE if the two do not fit a handle. Whether the

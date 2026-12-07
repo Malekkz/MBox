@@ -1,0 +1,373 @@
+#include "test_hal.h"
+
+#include "scada/common/result.h"
+#include "scada/common/status.h"
+#include "scada/conf/expand.h"
+#include "scada/conf/node.h"
+#include "scada/conf/read.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/exchange.h"
+#include "scada/driver/hal.h"
+#include "scada/driver/protocol.h"
+#include "scada/driver/raw_value.h"
+#include "scada/driver/sample_processing.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <new>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+
+namespace scada::driver::test {
+namespace {
+
+using conf::Document;
+using conf::NodeId;
+using conf::NodeKind;
+
+constexpr std::uint16_t CF_BINDING = 650;
+
+// The line a point is bound to.
+TestLines::Line& line_of(TestLines& lines,
+                         const TestHalPoint& binding) noexcept {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index): describe_channels refuses a line outside 0..TEST_HAL_LINES-1, the array's size
+    return lines.lines[binding.line];
+}
+
+// A channel open on the test lines: nothing of its own but the mark.
+struct TestHalChannel final : HalChannelState {};
+
+// The value an output's `safe_state` writes on a line: ON is high, OFF
+// low, a VALUE its low bit.
+bool safe_level(const OrderChoice& choice) noexcept {
+    if (choice.list == OrderList::ON) {
+        return true;
+    }
+    if (choice.list == OrderList::OFF) {
+        return false;
+    }
+    return (choice.pattern & 1U) != 0;
+}
+
+class Describer {
+public:
+    Describer(const Document& document, const conf::ExpandedTree* tree,
+              ConfigErrors& errors)
+        : document_(&document), tree_(tree), errors_(&errors) {}
+
+    [[nodiscard]] bool ok() const noexcept { return ok_; }
+
+    [[nodiscard]] std::optional<NodeId> child(NodeId map,
+                                              std::string_view key) const {
+        if (document_->kind(map) != NodeKind::MAP) {
+            return std::nullopt;
+        }
+        return document_->find(map, key);
+    }
+
+    [[nodiscard]] std::span<const NodeId> items(NodeId map,
+                                                std::string_view key) const {
+        const std::optional<NodeId> node = child(map, key);
+        if (!node || document_->kind(*node) != NodeKind::SEQUENCE) {
+            return {};
+        }
+        return document_->items(*node);
+    }
+
+    [[nodiscard]] std::string_view text(NodeId map,
+                                        std::string_view key) const {
+        const std::optional<NodeId> node = child(map, key);
+        if (!node || document_->kind(*node) != NodeKind::SCALAR) {
+            return {};
+        }
+        return document_->text(*node);
+    }
+
+    void refuse(NodeId node, const std::string& message) {
+        ok_ = false;
+        if (tree_ != nullptr) {
+            errors_->add(
+                conf::expanded_diagnostic(*tree_, CF_BINDING, node, message));
+        } else {
+            errors_->error(CF_BINDING, document_->location(node), message);
+        }
+    }
+
+    // `address: { line, direction, at_start }` of one point.
+    void point(NodeId node, CompiledPoint& out) {
+        auto binding = std::make_unique<TestHalPoint>();
+        const std::optional<NodeId> address = child(node, "address");
+        if (!address) {
+            refuse(node, "a point needs an address");
+            return;
+        }
+        const std::optional<NodeId> line = child(*address, "line");
+        const Result<std::int64_t> read =
+            line ? conf::to_int64(*document_, *line)
+                 : Result<std::int64_t>(
+                       Status{StatusCode::INVALID_ARGUMENT, "no line"});
+        if (!read.ok() || read.value() < 0 ||
+            read.value() >= static_cast<std::int64_t>(TEST_HAL_LINES)) {
+            refuse(line.value_or(*address), "line is not 0 to 63");
+            return;
+        }
+        binding->line = static_cast<std::uint32_t>(read.value());
+        binding->output = text(*address, "direction") == "output";
+        // A digital line: one bit (CS B.2).
+        out.rules.raw_kind = RawKind::BOOL;
+        out.rules.raw_width = 1;
+        out.protocol = std::move(binding);
+    }
+
+    // An output's lists: one write of its target line, the order's value,
+    // or high for `on` and low for `off` (8.5).
+    static void lists(const TestHalPoint& line, CompiledOutput& output,
+                      bool value_list_only) {
+        const auto one = [&line](WriteStep::Carries carries,
+                                 std::uint64_t pattern) {
+            WriteList list;
+            list.steps[0] = WriteStep{.first = line.line,
+                                      .carries = carries,
+                                      .pattern = pattern,
+                                      .width = 1};
+            list.size = 1;
+            return list;
+        };
+        output.value = one(WriteStep::Carries::VALUE, 0);
+        if (!value_list_only) {
+            output.on = one(WriteStep::Carries::FIXED, 1);
+            output.off = one(WriteStep::Carries::FIXED, 0);
+        }
+    }
+
+    // An output's `at_start`, from its target's address (CS B.2).
+    void at_start(NodeId point_node, CompiledOutput& output) {
+        const std::optional<NodeId> address = child(point_node, "address");
+        const std::string_view given =
+            address ? text(*address, "at_start") : std::string_view();
+        if (given == "hold") {
+            output.fail_safe.at_start = AtStart::HOLD;
+        } else if (given == "safe") {
+            output.fail_safe.at_start = AtStart::SAFE;
+        } else {
+            refuse(point_node, "an output needs at_start: hold or safe");
+        }
+    }
+
+private:
+    const Document* document_;
+    const conf::ExpandedTree* tree_;
+    ConfigErrors* errors_;
+    bool ok_ = true;
+};
+
+// One device's points, and its outputs' `at_start` and lists.
+void describe_device(Describer& describer, NodeId device_node,
+                     CompiledDevice& device, const TestLines& script) {
+    const std::span<const NodeId> points =
+        describer.items(device_node, "points");
+    for (std::size_t index = 0;
+         index < points.size() && index < device.points.size(); ++index) {
+        describer.point(points[index], device.points[index]);
+    }
+    for (CompiledOutput& output : device.outputs) {
+        if (output.point >= points.size()) {
+            continue;
+        }
+        if (!script.forgets_at_start) {
+            describer.at_start(points[output.point], output);
+        }
+        if (const auto* line = dynamic_cast<const TestHalPoint*>(
+                device.points[output.point].protocol.get())) {
+            Describer::lists(*line, output, script.value_list_only);
+        }
+    }
+}
+
+Status describe(const DriverConfig& config, CompiledConfig& out,
+                ConfigErrors& errors, const TestLines& script) {
+    Describer describer(*config.document, config.tree, errors);
+    std::size_t channel_index = 0;
+    for (const NodeId item : describer.items(config.root, "channels")) {
+        if (channel_index >= out.channels.size()) {
+            describer.refuse(item, "the file has more channels than compiled");
+            break;
+        }
+        CompiledChannel& channel = out.channels[channel_index++];
+        std::size_t device_index = 0;
+        for (const NodeId device_node : describer.items(item, "devices")) {
+            if (device_index >= channel.devices.size()) {
+                describer.refuse(device_node, "more devices than compiled");
+                break;
+            }
+            describe_device(describer, device_node,
+                            channel.devices[device_index++], script);
+        }
+    }
+    if (!describer.ok()) {
+        return {StatusCode::INVALID_ARGUMENT, "a binding is refused"};
+    }
+    return {};
+}
+
+// The binding of `point`, or none.
+const TestHalPoint* binding_of(const CompiledPoint& point) noexcept {
+    return dynamic_cast<const TestHalPoint*>(point.protocol.get());
+}
+
+// The binding of the point at `index` within `channel` (13.5: the
+// channel's devices in order, then each device's points), or none.
+const TestHalPoint* binding_at(const CompiledChannel& channel,
+                               std::uint32_t index) noexcept {
+    std::size_t rest = index;
+    for (const CompiledDevice& device : channel.devices) {
+        if (rest < device.points.size()) {
+            return binding_of(device.points[rest]);
+        }
+        rest -= device.points.size();
+    }
+    return nullptr;
+}
+
+}  // namespace
+
+Status TestHal::describe_channels(const DriverConfig& config,
+                                  CompiledConfig& out,
+                                  ConfigErrors& errors) const noexcept {
+    try {
+        return describe(config, out, errors, *lines_);
+    } catch (const std::bad_alloc&) {
+        return {StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
+    }
+}
+
+HalStatus TestHal::open_channel(
+    const CompiledChannel& channel,
+    std::unique_ptr<HalChannelState>& state) const noexcept {
+    ++lines_->opens;
+    // The strong guarantee (13.5): a failure has requested no line.
+    if (lines_->absent) {
+        return HalStatus::ABSENT;
+    }
+    if (lines_->failing_open) {
+        return HalStatus::FAILED;
+    }
+    std::unique_ptr<HalChannelState> made;
+    try {
+        made = std::make_unique<TestHalChannel>();
+    } catch (const std::bad_alloc&) {
+        return HalStatus::FAILED;
+    }
+    for (const CompiledDevice& device : channel.devices) {
+        for (const CompiledPoint& point : device.points) {
+            if (const TestHalPoint* binding = binding_of(point)) {
+                TestLines::Line& line = line_of(*lines_, *binding);
+                line.requested = true;
+                line.output = binding->output;
+            }
+        }
+        // `at_start: safe` requests the line at its safe state; `hold`
+        // keeps the level found (13.4).
+        for (const CompiledOutput& output : device.outputs) {
+            const TestHalPoint* binding =
+                output.point < device.points.size()
+                    ? binding_of(device.points[output.point])
+                    : nullptr;
+            if (binding != nullptr &&
+                output.fail_safe.at_start == AtStart::SAFE &&
+                output.fail_safe.safe.has_value()) {
+                line_of(*lines_, *binding).level =
+                    safe_level(*output.fail_safe.safe);
+            }
+        }
+    }
+    state = std::move(made);
+    return HalStatus::OK;
+}
+
+void TestHal::close_channel(const CompiledChannel& channel,
+                            HalChannelState& /*state*/) const noexcept {
+    ++lines_->closes;
+    for (const CompiledDevice& device : channel.devices) {
+        for (const CompiledPoint& point : device.points) {
+            if (const TestHalPoint* binding = binding_of(point)) {
+                line_of(*lines_, *binding).requested = false;
+            }
+        }
+    }
+}
+
+SCADA_RT HalStatus TestHal::read_inputs(const CompiledChannel& channel,
+                                        HalChannelState& /*state*/,
+                                        SampleSink& out) const noexcept {
+    if (lines_->failing_reads > 0) {
+        --lines_->failing_reads;
+        return HalStatus::FAILED;
+    }
+    // Each sample names its point by its index within the channel (13.5).
+    std::uint32_t index = 0;
+    for (const CompiledDevice& device : channel.devices) {
+        for (const CompiledPoint& point : device.points) {
+            const std::uint32_t this_point = index++;
+            const TestHalPoint* binding = binding_of(point);
+            if (binding == nullptr || binding->output) {
+                continue;
+            }
+            const bool level = line_of(*lines_, *binding).level;
+            (void)out.add(this_point, RawSample{.outcome = Outcome::VALUE,
+                                                .raw = raw_bool(level)});
+        }
+    }
+    return HalStatus::OK;
+}
+
+SCADA_RT HalStatus
+TestHal::write_outputs(const CompiledChannel& channel, HalChannelState& state,
+                       std::span<const HalWrite> writes,
+                       std::span<HalWriteResult> results) const noexcept {
+    return write(channel, state, writes, results, false);
+}
+
+SCADA_RT HalStatus
+TestHal::set_safe_state(const CompiledChannel& channel, HalChannelState& state,
+                        std::span<const HalWrite> writes,
+                        std::span<HalWriteResult> results) const noexcept {
+    return write(channel, state, writes, results, true);
+}
+
+SCADA_RT HalStatus TestHal::write(const CompiledChannel& channel,
+                                  HalChannelState& /*state*/,
+                                  std::span<const HalWrite> writes,
+                                  std::span<HalWriteResult> results,
+                                  bool safe) const noexcept {
+    for (std::size_t index = 0; index < writes.size() && index < results.size();
+         ++index) {
+        const HalWrite& write = writes[index];
+        const TestHalPoint* binding = binding_at(channel, write.point);
+        if (binding == nullptr || !binding->output || lines_->unusable) {
+            results[index] = HalWriteResult::NOT_WRITTEN;
+            continue;
+        }
+        if (lines_->refusing_writes > 0) {
+            --lines_->refusing_writes;
+            results[index] = HalWriteResult::REFUSED;
+            continue;
+        }
+        if (lines_->unknown_writes > 0) {
+            --lines_->unknown_writes;
+            results[index] = HalWriteResult::UNKNOWN;
+            continue;
+        }
+        TestLines::Line& line = line_of(*lines_, *binding);
+        line.level = (write.value.pattern & 1U) != 0;
+        ++(safe ? line.safe_writes : line.writes);
+        results[index] = HalWriteResult::OK;
+    }
+    return HalStatus::OK;
+}
+
+}  // namespace scada::driver::test

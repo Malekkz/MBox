@@ -533,6 +533,7 @@ detaches, observes again and resolves its handles again.
 | Function | Real-time safe | What it does |
 | --- | --- | --- |
 | `scada_owner_info` | no | Name, tag count, ring capacity and process of an owner index |
+| `scada_tag_map_status` | no | The regions of other processes this context could not map (contract 3.3, 2.2): count, errno, region and time of the latest, and how many are refused now. Such a region reads as missing; this shows why (#117, D-248) |
 | `scada_tag_handle` | yes | The handle of `(owner index, slot)`; no context |
 | `scada_proc_resolve` | no | Process name to index; maps its `proc` region |
 | `scada_proc_status` | yes | State, liveness and its reason, the `down` flag of `scada-tagd`, heartbeat counter and age, `cycle_seq`, pid, uid. `SCADA_E_INVALID` with reason `SCADA_DOWN_NOT_RESOLVED` for a process not resolved in the context, with the fields of the process table filled |

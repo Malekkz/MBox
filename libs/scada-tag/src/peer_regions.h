@@ -13,6 +13,7 @@
 #include "scada/common/realtime.h"
 
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -44,6 +45,52 @@ struct PeerMapping {
     const void* slot = nullptr;  // the slot it belongs to
     mutable std::atomic<bool> whole{true};
 };
+
+// The regions of other processes a context could not map (contract 3.3,
+// 2.2; #117): the values of scada_map_status.
+struct MapRefusals {
+    std::uint64_t refused = 0;      // refusals since construction; wraps
+    std::int64_t last_mono_ns = 0;  // of the latest; 0 if none
+    int last_errno = 0;             // of the latest; 0 if none
+    std::uint8_t last_kind = 0;     // SCADA_REGION_* of the latest; 0 if none
+    std::uint16_t last_index = 0;   // owner, queue or process index
+    std::uint32_t refused_now = 0;  // regions whose latest look was refused
+};
+
+// The region a refusal names in scada_map_status (contract 13, 2.2).
+struct RefusedRegion {
+    std::uint8_t kind = 0;    // SCADA_REGION_*
+    std::uint16_t index = 0;  // owner index, queue id or process index
+};
+
+// The SCADA_REGION_* value and index of the region `identity` describes:
+// the owner index for TAGS, STRINGS and CHANGES, the queue id for EVENTS,
+// CMD and RESULT, the process index (kept in `owner_index`) for PROC.
+// SCADA_REGION_NONE with index 0 for the header, which is no region of
+// another process, and for a value that is no kind.
+[[nodiscard]] RefusedRegion refused_region(
+    const RegionIdentity& identity) noexcept;
+
+// How often a pre-fault interrupted by a signal is tried again.
+inline constexpr int PREFAULT_ATTEMPTS = 16;
+
+// Calls `prefault_once` (returning 0, or the errno of a failed pre-fault)
+// again after EINTR, at most PREFAULT_ATTEMPTS times, and returns its last
+// result. EINTR is not a refusal (contract 3.3).
+template <typename PrefaultOnce>
+[[nodiscard]] int prefault_retrying(PrefaultOnce prefault_once) noexcept {
+    int error = prefault_once();
+    for (int attempt = 1; attempt < PREFAULT_ATTEMPTS && error == EINTR;
+         ++attempt) {
+        error = prefault_once();
+    }
+    return error;
+}
+
+// The errno a failed pre-fault counts as a refusal with: ENOMEM and EFAULT
+// are refusals; 0 (not a refusal) for anything else, EINVAL and EINTR
+// included (contract 3.3).
+[[nodiscard]] int prefault_refusal(int error) noexcept;
 
 // One slot for every region the header of a generation lists. Safe to use
 // from several threads: `bytes` from any thread at any time, `want` and
@@ -122,6 +169,14 @@ public:
     // slot that was not asked for. Not real-time.
     bool look_now(int dir_fd, std::size_t slot);
 
+    // The refusals so far (contract 3.3): a region whose name a look found
+    // but whose `open` failed with EMFILE, ENFILE, EACCES or ENOMEM, `mmap`
+    // with ENOMEM, EAGAIN or EACCES, or pre-fault with ENOMEM or EFAULT.
+    // Every look and this call hold `mutex_`, so the latest refusal's four
+    // fields are one refusal's. It can wait behind a look that is
+    // pre-faulting a large region. Not real-time.
+    [[nodiscard]] MapRefusals refusals();
+
 private:
     struct Slot {
         std::string name;
@@ -138,6 +193,8 @@ private:
         std::atomic<bool> asked{false};
         // Written by `look` under `mutex_`, read without it.
         std::atomic<bool> at_limit{false};
+        // The latest look was a refusal. Guarded by `mutex_`.
+        bool refused = false;
     };
 
     [[nodiscard]] std::size_t checked(std::size_t slot) const;
@@ -159,6 +216,9 @@ private:
     // Marks every kept mapping of the queue slot `slot` whose file changed
     // size (`PeerMapping::whole`). Under `mutex_`.
     void check_kept(const Slot& slot) noexcept;
+    // Records a refusal of `slot` with `error`, or, for `error` 0, that its
+    // latest look was none. Under `mutex_`.
+    void note_look(Slot& slot, int error) noexcept;
 
     std::size_t process_count_ = 0;
     std::size_t owner_count_ = 0;
@@ -169,6 +229,7 @@ private:
     std::vector<std::size_t> wanted_;    // guarded by mutex_
     // Every mapping ever made, kept until destruction. Guarded by mutex_.
     std::vector<std::unique_ptr<PeerMapping>> mappings_;
+    MapRefusals refusals_;  // guarded by mutex_
 };
 
 }  // namespace scada::tag

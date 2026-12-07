@@ -6,6 +6,7 @@
 #include "attachment.h"
 #include "header_view.h"
 #include "layout.h"
+#include "peer_regions.h"
 #include "queue.h"
 #include "queue_region.h"
 #include "region_file.h"
@@ -69,6 +70,14 @@ constexpr std::size_t STATUS_RECORDS_REPAIRED = 24;
 constexpr std::size_t STATUS_OWNER_COUNT = 28;
 constexpr std::size_t STATUS_PROCESS_COUNT = 30;
 constexpr std::size_t OWNER_INFO = 48;
+constexpr std::size_t MAP_STATUS = 32;  // decision D-248
+constexpr std::size_t MAP_STATUS_LAST_MONO_NS = 8;
+constexpr std::size_t MAP_STATUS_LAST_ERRNO = 16;
+constexpr std::size_t MAP_STATUS_LAST_KIND = 20;
+constexpr std::size_t MAP_STATUS_RESERVED0 = 21;
+constexpr std::size_t MAP_STATUS_LAST_INDEX = 22;
+constexpr std::size_t MAP_STATUS_REFUSED_NOW = 24;
+constexpr std::size_t MAP_STATUS_RESERVED1 = 28;
 constexpr std::size_t PROC_STATUS = 88;
 constexpr std::size_t PROC_STATUS_RESERVED = 82;
 constexpr std::size_t QUEUE_STATS = 80;    // decision D-40
@@ -84,6 +93,26 @@ static_assert(offsetof(scada_status, owner_count) == sizes::STATUS_OWNER_COUNT);
 static_assert(offsetof(scada_status, process_count) ==
               sizes::STATUS_PROCESS_COUNT);
 static_assert(sizeof(scada_owner_info_t) == sizes::OWNER_INFO);
+static_assert(sizeof(scada_map_status) == sizes::MAP_STATUS);
+static_assert(offsetof(scada_map_status, refused) == 0);
+static_assert(offsetof(scada_map_status, last_mono_ns) ==
+              sizes::MAP_STATUS_LAST_MONO_NS);
+static_assert(offsetof(scada_map_status, last_errno) ==
+              sizes::MAP_STATUS_LAST_ERRNO);
+static_assert(offsetof(scada_map_status, last_kind) ==
+              sizes::MAP_STATUS_LAST_KIND);
+static_assert(offsetof(scada_map_status, reserved0) ==
+              sizes::MAP_STATUS_RESERVED0);
+static_assert(offsetof(scada_map_status, last_index) ==
+              sizes::MAP_STATUS_LAST_INDEX);
+static_assert(offsetof(scada_map_status, refused_now) ==
+              sizes::MAP_STATUS_REFUSED_NOW);
+static_assert(offsetof(scada_map_status, reserved1) ==
+              sizes::MAP_STATUS_RESERVED1);
+// Every index the latest refusal can name fits `last_index`.
+static_assert(scada::tag::MAX_OWNERS <= UINT16_MAX &&
+              scada::tag::MAX_PROCESSES <= UINT16_MAX &&
+              scada::tag::MAX_QUEUES <= UINT16_MAX);
 static_assert(sizeof(scada_proc_status_t) == sizes::PROC_STATUS);
 static_assert(offsetof(scada_proc_status_t, reserved) ==
               sizes::PROC_STATUS_RESERVED);
@@ -451,6 +480,24 @@ int scada_owner_info(scada_ctx* ctx, uint16_t owner_index,
     }
     return guarded(
         [&] { return ctx->attachment->owner_info(owner_index, *out); });
+}
+
+int scada_tag_map_status(scada_ctx* ctx, scada_map_status* out) {
+    if (ctx == nullptr || out == nullptr) {
+        return SCADA_E_INVALID;
+    }
+    return guarded([&] {
+        const scada::tag::MapRefusals refusals =
+            ctx->attachment->peers().refusals();
+        *out = scada_map_status{};
+        out->refused = refusals.refused;
+        out->last_mono_ns = refusals.last_mono_ns;
+        out->last_errno = refusals.last_errno;
+        out->last_kind = refusals.last_kind;
+        out->last_index = refusals.last_index;
+        out->refused_now = refusals.refused_now;
+        return SCADA_OK;
+    });
 }
 
 SCADA_RT uint32_t scada_tag_handle(uint16_t owner_index, uint32_t slot) {

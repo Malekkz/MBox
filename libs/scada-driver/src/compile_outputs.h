@@ -7,6 +7,7 @@
 // compiles its lists of writes (D-180), and its command data is compiled
 // after it.
 
+#include "binding.h"
 #include "compile_reader.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/conf/node.h"
@@ -46,12 +47,12 @@ std::vector<OutputPlace> place_outputs(Reader& reader, conf::NodeId root,
 // `limits.release`. A target or a value the contract refuses is refused
 // again at its place (a second line behind validation); an action whose
 // order cannot be sent is CF-643. A target whose value list `protocol`
-// cannot write (`PointCaps::writable_shape`, `check_writable_outputs`) is
+// cannot write (`Binding::writable_shape`, `check_writable_outputs`) is
 // CF-641 at `target` (the review of 8a-4, Q3).
 void compile_outputs(Reader& reader, std::span<const OutputPlace> places,
                      std::span<const conf::OutputAuthority> authority,
                      std::span<const conf::FailSafeActions> fail_safe,
-                     const FrameProtocol& protocol, CompiledConfig& out);
+                     const Binding& binding, CompiledConfig& out);
 
 }  // namespace scada::driver::detail
 

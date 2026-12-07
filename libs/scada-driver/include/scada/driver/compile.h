@@ -23,6 +23,7 @@
 #include "scada/conf/expand.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/hal.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/zone_table.h"
 
@@ -106,6 +107,18 @@ inline constexpr std::uint16_t FRAMEWORK_REFUSAL_TARGET = 644;
                                     const CompileSource& settings,
                                     const FrameProtocol& protocol,
                                     CompiledConfig& out,
+                                    conf::Diagnostics& errors) noexcept;
+
+// As the two above, with a HAL's binding keys (driver interface contract
+// 13.5, D-251): `describe_channels` takes the place of `configure`, every
+// output line takes its value whole, and no device has planned requests
+// (the scan reads every input point each cycle, 13.1).
+[[nodiscard]] Status compile_config(const CompileSource& source, const Hal& hal,
+                                    CompiledConfig& out,
+                                    conf::Diagnostics& errors) noexcept;
+[[nodiscard]] Status compile_config(std::unique_ptr<conf::ExpandedConfig> file,
+                                    const CompileSource& settings,
+                                    const Hal& hal, CompiledConfig& out,
                                     conf::Diagnostics& errors) noexcept;
 
 }  // namespace scada::driver

@@ -2,9 +2,9 @@
 
 | | |
 | --- | --- |
-| Contract version | 2.1 |
+| Contract version | 2.2 |
 | Layout version | 2 |
-| Status | Accepted as 1.0 at the close of phase 1 (issue #21, P1-13, D-66). 1.1 approved by the product owner on 2026-11-26 (issue #151, D-143). 1.2 approved by the product owner on 2026-11-28 (issue #89, D-171): the alive file, the age a bound judges and the wait for the clock at start; with it the retain part of 1.1 is implemented. 2.0 approved by the product owner on 2026-11-30 (issue #228, D-200): layout version 2, a request id is never 0. Layout version 2 is frozen. 2.1 approved by the product owner on 2026-12-02 (issue #104, D-209): `scada_tag_config_hash`. |
+| Status | Accepted as 1.0 at the close of phase 1 (issue #21, P1-13, D-66). 1.1 approved by the product owner on 2026-11-26 (issue #151, D-143). 1.2 approved by the product owner on 2026-11-28 (issue #89, D-171): the alive file, the age a bound judges and the wait for the clock at start; with it the retain part of 1.1 is implemented. 2.0 approved by the product owner on 2026-11-30 (issue #228, D-200): layout version 2, a request id is never 0. Layout version 2 is frozen. 2.1 approved by the product owner on 2026-12-02 (issue #104, D-209): `scada_tag_config_hash`. 2.2 approved by the product owner on 2026-12-07 (issue #117, D-248): `scada_tag_map_status`. |
 | Implements | Reference architecture 1.1, section 5 |
 | Owners of this contract | `scada-tagd`, `libscada-tag` |
 
@@ -12,7 +12,7 @@ This contract defines the shared-memory data plane exactly enough that two
 independent implementations would interoperate. All access goes through
 `libscada-tag`; no other code may depend on the binary layout.
 
-This is version 2.1, and layout version 2 is frozen. Layout version 2
+This is version 2.2, and layout version 2 is frozen. Layout version 2
 differs from 1 only in the request id encoding (section 14.2). A later
 change is one of three levels (product owner, 2026-11-22, D-66):
 
@@ -237,11 +237,30 @@ accepted for layout version 1:
 - A group member can open the base directory (mode `2750` lets the group
   read it) and hold an `flock` on it. `scada-tagd` then refuses to start,
   as for a second instance (section 3.1).
-- A region of another process that cannot be opened, mapped or
-  pre-faulted for lack of a resource (`LimitNOFILE`: `EMFILE`;
-  `LimitMEMLOCK` under `mlockall`, or memory: `ENOMEM`) reads as a missing
-  region: its tags read BAD with OWNER_DOWN, and the library reports no
-  cause (#117). `docs/install.md` sizes the limits.
+- A region of another process that is there but cannot be opened, mapped
+  or pre-faulted reads as a missing region: its tags read BAD with
+  OWNER_DOWN. That is most often a lack of a resource: `LimitNOFILE`
+  (`EMFILE`, `ENFILE`), `LimitMEMLOCK` under `mlockall` (`EAGAIN` from
+  `mmap`), or memory (`ENOMEM`). The library counts each such refusal and
+  keeps the error and the region of the latest one, which
+  `scada_tag_map_status` reports (section 13, 2.2). `docs/install.md`
+  sizes the limits.
+  - A refusal is one of these errors for a region whose name the look
+    found: `open` with `EMFILE`, `ENFILE`, `EACCES` or `ENOMEM`; `mmap`
+    with `ENOMEM`, `EAGAIN` or `EACCES`; the pre-fault (`madvise`) with
+    `ENOMEM` or `EFAULT`. A pre-fault interrupted by a signal (`EINTR`) is
+    tried again and is not counted.
+  - Not refusals: no entry under the name (`ENOENT`), the checks of section
+    3.1 failing (a symbolic link, the owner, size, generation or `ready`:
+    the region is not ready), any other error (such as `EINVAL` from
+    `madvise`), and the mapping limit of a queue (16 files, section 9.2),
+    which kills the queue as section 9.2 says.
+  - Safety: in the tag, a refusal's OWNER_DOWN looks like a real one. A
+    service that acts on OWNER_DOWN or on a process down, as the driver's
+    check 5 does (driver interface 8.2) and the rules of control lost do
+    (driver interface 8.13.2, rules 1 and 2), must use
+    `scada_tag_map_status` to tell a refusal from a process that is down
+    (#308).
 
 ### 3.4 Deployment requirements
 
@@ -2036,6 +2055,7 @@ int  scada_tag_retain_info(scada_ctx *ctx, uint32_t handle, scada_tag_retain_inf
 int  scada_proc_resolve(scada_ctx *ctx, const char *process_name, uint16_t *index);
 int  scada_proc_status(scada_ctx *ctx, uint16_t index, scada_proc_status_t *out);        /* RT-safe */
 int  scada_owner_info(scada_ctx *ctx, uint16_t owner_index, scada_owner_info_t *out);
+int  scada_tag_map_status(scada_ctx *ctx, scada_map_status *out);                     /* 2.2; not RT-safe */
 uint32_t scada_tag_handle(uint16_t owner_index, uint32_t slot);                          /* RT-safe; no context */
 
 /* Tags */
@@ -2258,6 +2278,27 @@ typedef struct {
   uint32_t reserved1;
 } scada_owner_info_t;            /* 48 bytes */
 
+/* The regions of other processes this context could not map (3.3; 2.2). */
+enum {
+  SCADA_REGION_NONE = 0, SCADA_REGION_TAGS = 1, SCADA_REGION_STRINGS = 2,
+  SCADA_REGION_CHANGES = 3, SCADA_REGION_QUEUE = 4, SCADA_REGION_PROC = 5
+};
+typedef struct {
+  uint64_t refused;              /* refusals since the context was made;
+                                    wraps at 2^64 */
+  int64_t  last_mono_ns;         /* CLOCK_MONOTONIC of the latest; 0 if none */
+  int32_t  last_errno;           /* errno of the latest; 0 if none */
+  uint8_t  last_kind;            /* SCADA_REGION_* of the latest */
+  uint8_t  reserved0;            /* 0 */
+  uint16_t last_index;           /* owner index (TAGS, STRINGS, CHANGES),
+                                    queue id (QUEUE) or process index (PROC)
+                                    of the latest; 0 if none */
+  uint32_t refused_now;          /* regions refused at their latest look and
+                                    not mapped since */
+  uint32_t reserved1;            /* 0 */
+} scada_map_status;              /* 32 bytes; offsets 0, 8, 16, 20, 21, 22,
+                                    24, 28 */
+
 typedef struct {
   char     name[32];             /* NUL-terminated */
   uint64_t heartbeat;            /* 0 if the region is missing */
@@ -2297,6 +2338,37 @@ for a process context and an observer context alike (section 11.4). It
 returns `SCADA_E_INVALID` when `ctx` or `out` is NULL, and `SCADA_OK`
 otherwise. It is not real-time: a driver calls it while it starts, before
 it loads its configuration.
+
+`scada_tag_map_status` (2.2) fills `scada_map_status` with the regions of
+other processes that this context could not map (section 3.3). It works
+for a process context and an observer context alike (section 11.4).
+
+- `refused` counts once per refused region per look. A missing region is
+  looked at again at most once a second by the periodic look (made by
+  `scada_tag_notify` and `scada_tag_status`, section 11.2), and at each
+  `scada_tag_resolve` of one of its tags. So a refusal that persists adds
+  about one a second for each refused region while the process calls those
+  functions; a burst adds a few and stops.
+- `last_errno`, `last_kind`, `last_index` and `last_mono_ns` describe the
+  latest refusal, all four from the same one. Every look, and this call,
+  hold the mutex under which the context looks for regions, so the four
+  are read together.
+- `refused_now` counts regions, each by its kind and index, whose latest
+  look was a refusal. A region leaves the count when its latest look is
+  anything else: it is mapped, it is missing (`ENOENT`), or it fails a
+  check of section 3.1.
+- `last_index` is an owner index, a queue id or a process index; each is
+  below 4,096 (section 14) and fits its 16 bits. `reserved0` and
+  `reserved1` are written as 0.
+
+A process can log the record when `refused` grows; the library itself does
+not log. The call is not real-time: it takes the mutex under which the
+context looks for regions, so it can wait behind a look that is
+pre-faulting a large region, and a high-priority thread must not call it
+in its cycle. It returns `SCADA_E_INVALID` when `ctx` or `out` is NULL, and
+`SCADA_OK` otherwise; it is not affected by RETIRING. The counts belong to
+the context and start at 0 in a new one (a new generation is a new attach,
+section 11.3).
 
 Return codes of `scada_tag_attach`:
 
@@ -2787,6 +2859,15 @@ Smaller points where this contract adds to or narrows the reference:
 | 2.0 | 2026-11-30 | Issue #228 (D-200), approved by the product owner on 2026-11-30 on the committee's rulings. Layout version 2: a request id is `((queue_id + 1) << 48) \| position`, never 0, so an OPERATE or CANCEL can name the first request of queue 0 (sections 9.4, 9.5, 14.2). The introduction and the status: version 2.0, layout version 2 frozen. Nothing else changes. |
 | 2.1 | 2026-12-02 | Issue #104 (D-209), approved by the product owner on 2026-12-02. Section 13: `scada_tag_config_hash` and `SCADA_CONFIG_HASH_SIZE`, the generation's `config_hash` from its header, for a process or an observer context; `SCADA_E_INVALID` for NULL. A driver needs it to load the version of its generation (configuration schemas 13.5). Nothing else changes. |
 | 2.1 (erratum) | 2026-12-07 | Issue #118 (D-247), editorial, by the lead; no version change. Section 10.1: the sentence saying a heartbeat can lie ahead of the reader's clock only by far less than the timeout was false under preemption. It now says a reader reads its clock again before judging a heartbeat that lies more than the timeout ahead stale, and judges it stale only if it is still more than the timeout ahead of that reading. The three rules, their order and the layout are unchanged. |
+| 2.2 | 2026-12-07 | Issue #117 (D-248), approved by the product owner on 2026-12-07. Section 13: `scada_tag_map_status` and `scada_map_status` (32 bytes), with the `SCADA_REGION_*` values: the count, error, region and time of the regions of other processes a context could not map, and how many are refused now. Section 3.3: such a region still reads as missing; the library counts the refusal and keeps the latest, which the call reports; what counts as a refusal; the safety note (#308). Nothing else changes. |
+
+Migration, 2.1 to 2.2: none. One read-only function is added to the
+library interface; no structure, layout, owner, mode, file, return code or
+behaviour of an existing function changes, and the layout version stays 2.
+The library is static, so a service built to 2.1 and one built to 2.2 share
+a generation as before. A service that wants the cause shown calls the new
+function, for example after a read gives OWNER_DOWN for a process that
+`scada_proc_status` shows up.
 
 Migration, 2.0 to 2.1: none. One read-only function is added to the
 library interface; no structure, layout, owner, mode, file, return code or
