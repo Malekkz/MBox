@@ -27,23 +27,29 @@ if(SCADA_SANITIZER STREQUAL "")
     KIND integration
     SOURCES validate_process_test.cpp
     SUITES RollbackPowerCut
-    DEPENDS scada::confctl scada::test-support
+    DEPENDS scada::confctl scada::confcommit-tag scada::tagd scada::service
+      scada::test-support
     ENVIRONMENT
       "SCADA_CONF_EXECUTABLE=$<TARGET_FILE:scada-conf>"
-      "SCADA_CONF_TEST_CHECKER=$<TARGET_FILE:scada-conf-test-checker>")
+      "SCADA_CONF_TEST_CHECKER=$<TARGET_FILE:scada-conf-test-checker>"
+      # The real scada-tagd on the commits' store (CommitWithTagd, D-227);
+      # as root it runs as a user of its own, 65533.
+      "SCADA_TAGD_COMMAND=$<TARGET_FILE:scada-tagd>"
+      "SCADA_TAGD_AS_USER_COMMAND=$<TARGET_FILE:scada-test-as-user>|65533|65533|$<TARGET_FILE:scada-tagd>")
   # The shared trees of libscada-conf's tests, and tag_set_builder.h they
   # reach; commit_fixture.h, the file operations that stop as a power cut
   # would.
   target_include_directories(scada-confctl-validate-test PRIVATE
     "${PROJECT_SOURCE_DIR}/libs/scada-conf/tests"
     "${PROJECT_SOURCE_DIR}/libs/scada-conf/src"
-    "${PROJECT_SOURCE_DIR}/libs/scada-confcommit/tests")
+    "${PROJECT_SOURCE_DIR}/libs/scada-confcommit/tests"
+    "${PROJECT_SOURCE_DIR}/tests/integration")
   # The first-start tree the package installs (13.5, D-219).
   target_compile_definitions(scada-confctl-validate-test PRIVATE
     "SCADA_CONFCTL_INITIAL_TREE_SOURCE=\"${PROJECT_SOURCE_DIR}/deploy/initial-tree\""
     "SCADA_CONFCTL_SYSUSERS_FILE=\"${PROJECT_SOURCE_DIR}/deploy/sysusers.d/scada-processes.conf\"")
   add_dependencies(scada-confctl-validate-test scada-conf
-    scada-conf-test-checker)
+    scada-conf-test-checker scada-tagd scada-test-as-user)
   set_tests_properties(scada-confctl-validate-test.RollbackPowerCut
     scada-confctl-validate-test.others
     PROPERTIES RESOURCE_LOCK scada-check-user)

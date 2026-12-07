@@ -251,9 +251,11 @@ std::uint64_t left_tag() {
 }
 
 // A commit an earlier command made before it was killed: its apply stays
-// `started`, the lock free.
-void commit_left_started(const fs::path& store,
-                         const confcommit::StoreOwner& owner) {
+// `started`, the lock free. A first version runs in no generation yet, so
+// its apply is a restart, as `kind_of` decides it in a real commit.
+void commit_left_started(
+    const fs::path& store, const confcommit::StoreOwner& owner,
+    confstore::ApplyKind kind = confstore::ApplyKind::RESTART) {
     const Result<confstore::Store> opened = confstore::Store::open(store);
     ASSERT_TRUE(opened.ok());
     const Result<confstore::StoreLock> held = confstore::StoreLock::acquire(
@@ -269,6 +271,7 @@ void commit_left_started(const fs::path& store,
     request.config_id = confcommit::config_id_of(request.tree);
     request.config_hash = std::string(confstore::DIGEST_TEXT_BYTES, 'f');
     request.expanded_format = "1";
+    request.kind = kind;
     ASSERT_TRUE(
         confcommit::commit(opened.value(), held.value(), request, owner).ok());
 }
@@ -312,7 +315,9 @@ void expect_released(const fs::path& store, const struct sigaction& before,
 // observed again at the next command's start and recorded, before the
 // command's own work (13.4); the operator is told.
 TEST_F(Commands, AnEarlierApplyIsFinishedFirst) {
-    commit_left_started(store(), context().owner);
+    // A reload: a report counts without a new generation (G5 is for a
+    // restart).
+    commit_left_started(store(), context().owner, confstore::ApplyKind::RELOAD);
     reports().report("tagd", left_tag(), confcommit::STATE_APPLIED);
     std::ostringstream out;
     std::ostringstream err;
@@ -354,6 +359,28 @@ TEST_F(Commands, AnIncompleteEarlierApplyIsToldPlainly) {
               std::string::npos)
         << err.str();
     EXPECT_EQ(apply_state(store()), confstore::ApplyState::INCOMPLETE);
+}
+
+// A reload left unreported is not waiting for scada-tagd's next start: the
+// running services apply a reload as they see `active` (D-227).
+TEST_F(Commands, AnIncompleteReloadDoesNotWaitForTheNextStart) {
+    commit_left_started(store(), context().owner, confstore::ApplyKind::RELOAD);
+    std::ostringstream out;
+    std::ostringstream err;
+    static_cast<void>(
+        run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
+                                 .source = {},
+                                 .json = false,
+                                 .confirm = false,
+                                 .comment = {},
+                                 .version = {},
+                                 .limit = {}},
+                   context(), out, err));
+    EXPECT_NE(err.str().find("active as version 1; not every running service "
+                             "reported it applied within 30 s"),
+              std::string::npos)
+        << err.str();
+    EXPECT_EQ(err.str().find("next starts"), std::string::npos) << err.str();
 }
 
 // A Ctrl-C during that observation records `incomplete` at once and stops
@@ -486,8 +513,9 @@ TEST(LockTimes, TheHelpTextSaysThem) {
           "300 s\nfor each of their two questions and 30 s",
           "name yourself",
           "--json needs --confirm and --comment",
-          "3 committed and active but not applied",
-          "every successful commit ends with 3",
+          "3 committed and active but not applied by every running service",
+          "A commit that keeps the tag set is a reload",
+          "a commit that changes the\ntag set ends with 3",
           "each output it removes, with its",
           "(SIGHUP) before the commit commits",
           "Ctrl-Z at a question stops the command",
