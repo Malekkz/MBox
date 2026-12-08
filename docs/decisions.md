@@ -6879,6 +6879,10 @@ Reason: balancing removes the measured 8.5 % imbalance of the split, and six sha
 
 Consequences:
 - A full lint costs 6 jobs instead of 4: about the same CPU time, plus about 15 s of set-up per extra job.
+- PR 341's own full lint (551 units, x86-64 runners):
+  - the six shares took 26.2, 22.3, 16.4, 16.0, 18.2 and 24.8 minutes, every one under the 30-minute limit, against 22.3–35.5 minutes for four shares before;
+  - their clang-tidy seconds were 1.29–2.25 times the predicted, 1.71 for the whole lint;
+  - the cost file came from a faster machine, so the ratios measure the runners; no share was more than half away from 1.71, so no stale line.
 - The self-tests (`shares_test.py`) cover:
   - equal costs dealing the units in turn, as before;
   - skewed costs balanced to within the costliest unit;

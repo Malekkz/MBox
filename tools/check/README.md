@@ -115,8 +115,15 @@ linted once:
 
 ```
 check: tidy: 551 translation units in 6 shares: 91 + 92 + 92 + 92 + 92 + 92 = 551, each linted exactly once, no findings
-check: tidy: share 1: 91 units, 1460 s of clang-tidy, predicted 2702 s, 0.54 of predicted
+check: tidy: share 1: 91 units, 6077 s of clang-tidy, predicted 2702 s, 2.25 of predicted
+...
+check: tidy: share 6: 92 units, 5764 s of clang-tidy, predicted 2703 s, 2.13 of predicted
 ```
+
+These are the figures of PR 341's own full lint. The cost file was measured
+on a faster machine, so every share took more than predicted: 1.29 to
+2.25 times, 1.71 for the whole lint. No share was more than half away from
+1.71, so no stale line. The shares took 16.0 to 26.2 minutes.
 
 It then gives each share's seconds of clang-tidy against the seconds the
 cost file predicted. A share whose ratio differs from the whole lint's by
