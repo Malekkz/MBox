@@ -283,7 +283,8 @@ private:
             }
         }
         if (point_->type == RawType::MOD10K || point_->type == RawType::EPOCH ||
-            point_->type == RawType::DATETIME) {
+            point_->type == RawType::DATETIME ||
+            point_->type == RawType::STRING || point_->type == RawType::BYTES) {
             encoding_refused(place_node,
                              "a value of this raw type cannot be written");
             return;
