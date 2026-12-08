@@ -64,24 +64,40 @@ constexpr std::int64_t GRACE_NS = 60 * SECOND_NS;
 constexpr std::int64_t RETRY_NS = 5 * SECOND_NS;  // failsafe_retry's default
 constexpr std::uint32_t LAMP = 1;                 // d1's point
 constexpr std::uint32_t LAMP_LINE = 5;
+constexpr std::uint32_t HORN = 2;  // d1's point, with `horn`
+constexpr std::uint32_t HORN_LINE = 6;
 constexpr std::size_t CAPACITY = 8;
 
 // The test HAL's channel of io_tree, with the local defaults of 8.13.1
 // written out (the fixture's file gives an output the remote ones):
 // `on_shutdown: safe`, `on_control_loss: { safe, after: 0s }`, and
 // `on_generation_change: hold`.
-std::string tree(const std::string& limits = "") {
+// With `horn`, a second output whose control-loss action is `hold`, so
+// that an order and a fail-safe write can meet in one cycle.
+std::string tree(const std::string& limits = "", bool horn = false) {
+    const std::string horn_point =
+        horn ? "          - { name: horn, access: rw, storage: volatile, "
+               "address: { line: 6, direction: output, at_start: hold } }\n"
+             : "";
+    const std::string horn_output =
+        horn ? "  - { name: horn_cmd, area: a, safe_state: off, kind: single, "
+               "target: d1.horn, no_feedback: true, on_shutdown: safe, "
+               "on_control_loss: { action: hold }, "
+               "on_generation_change: hold }\n"
+             : "";
     return test::one_device(
                "          - { name: button, address: { line: 3, direction: "
                "input } }\n"
                "          - { name: lamp, access: rw, storage: volatile, " +
                limits +
-               "address: { line: 5, direction: output, at_start: hold } }\n") +
+               "address: { line: 5, direction: output, at_start: hold } }\n" +
+               horn_point) +
            "outputs:\n"
            "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
            "target: d1.lamp, no_feedback: true, on_shutdown: safe, "
            "on_control_loss: { action: safe, after: 0s }, "
-           "on_generation_change: hold }\n";
+           "on_generation_change: hold }\n" +
+           horn_output;
 }
 
 class StepClock final : public Clock {
@@ -136,8 +152,8 @@ protected:
     }
 
     // The fixture over `tree(limits)`, the engine not yet built.
-    void set_up(const std::string& limits) {
-        HalCompiled compiled = compile_with(hal_, tree(limits));
+    void set_up(const std::string& limits, bool horn = false) {
+        HalCompiled compiled = compile_with(hal_, tree(limits, horn));
         ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
         config_ = std::move(compiled.config);
         ASSERT_EQ(hal_.open_channel(config_.channels.at(0), state_),
@@ -170,11 +186,17 @@ protected:
 
     // An order of the lamp from `source`, as check 8 left it.
     [[nodiscard]] Order order(OrderList list, std::uint8_t source) {
+        return order_of(LAMP, 0, list, source);
+    }
+
+    // An order of output `output`, whose target is point `point`.
+    [[nodiscard]] Order order_of(std::uint32_t point, std::uint32_t output,
+                                 OrderList list, std::uint8_t source) {
         Order made{};
         made.ticket = ++tickets_;
         made.device = 0;
-        made.point = LAMP;
-        made.output = 0;
+        made.point = point;
+        made.output = output;
         made.list = list;
         made.epoch = detail::SCAN_DEVICE_EPOCH;
         made.request.source = source;
@@ -293,6 +315,20 @@ TEST_F(ScanFailSafeTest, TheNoControlHostNeverLosesControl) {
     EXPECT_EQ(safe_writes(), 0U);
 }
 
+// The host is required (D-272): a channel without one is refused.
+TEST_F(ScanFailSafeTest, AChannelWithoutAHostIsRefused) {
+    const std::array<ScanChannel, 1> channels{
+        ScanChannel{.compiled = &config_.channels.at(0),
+                    .state = state_.get(),
+                    .tags = &tags_,
+                    .link = &link_,
+                    .host = nullptr}};
+    auto made = ScanEngine::create(hal_, channels, clock_,
+                                   detail::FailSafeSettings{.grace_ns = 0});
+    ASSERT_FALSE(made.ok());
+    EXPECT_EQ(made.status().code(), StatusCode::INVALID_ARGUMENT);
+}
+
 // --- Superseding -------------------------------------------------------------
 
 TEST_F(ScanFailSafeTest, AnOrderInTheSameCycleSupersedesTheSafeWrite) {
@@ -342,6 +378,23 @@ TEST_F(ScanFailSafeTest, AnOrderNotWrittenTakesTheSupersedingBack) {
     engine().scan();  // the order failed: control lost starts again
     EXPECT_EQ(safe_writes(), 1U);
     EXPECT_EQ(failsafe(), 1);
+}
+
+// The stop's claim took the order first: it was not written, so its
+// superseding is taken back as for any order not written.
+TEST_F(ScanFailSafeTest, AnOrderTheStopClaimedTakesTheSupersedingBack) {
+    seen_up();
+    host_.set(true, ControlRead::DOWN);
+    Order lamp_on = order(OrderList::ON, SCADA_SOURCE_OPERATOR);
+    ASSERT_TRUE(link_.admit(lamp_on));
+    ASSERT_TRUE(link_.stop_claim(lamp_on.cell, lamp_on.sequence));
+    clock_.advance(1);
+    engine().scan();
+    EXPECT_EQ(lines_.lines[LAMP_LINE].writes, 0U);
+    EXPECT_EQ(safe_writes(), 0U);  // superseded in this cycle
+    clock_.advance(1);
+    engine().scan();  // never written: control lost starts again
+    EXPECT_EQ(safe_writes(), 1U);
 }
 
 // --- Repeats ---------------------------------------------------------------
@@ -610,6 +663,53 @@ TEST_F(ScanFailSafeTest, TheJournalHasTheChangesAndTheFirstWrite) {
     EXPECT_EQ(records[2].to, FailSafeState::APPLIED);
     EXPECT_EQ(engine().safe_unjournalled(), 0U);
     EXPECT_EQ(engine().fail_safe_place(0).output, 0U);
+}
+
+// Two outputs, so that an order of one and a fail-safe write of the other
+// meet in one cycle.
+class ScanTwoOutputsTest : public ScanFailSafeTest {
+protected:
+    void SetUp() override {
+        set_up("", true);
+        build(state_.get());
+    }
+};
+
+// 13.5's order: `set_safe_state` before `write_outputs` in a cycle.
+TEST_F(ScanTwoOutputsTest, TheSafeWritesGoBeforeTheOrders) {
+    seen_up();
+    host_.set(true, ControlRead::DOWN);
+    Order horn_on = order_of(HORN, 1, OrderList::ON, SCADA_SOURCE_OPERATOR);
+    ASSERT_TRUE(link_.admit(horn_on));
+    clock_.advance(1);
+    engine().scan();
+    EXPECT_EQ(safe_writes(), 1U);
+    EXPECT_EQ(lines_.lines[HORN_LINE].writes, 1U);
+    EXPECT_GT(lines_.last_safe_call, 0U);
+    EXPECT_LT(lines_.last_safe_call, lines_.last_write_call);
+}
+
+// A failed `write_outputs` makes the device unusable until a read
+// succeeds; that read is its return, and a PENDING row is sent at once,
+// not at its retry.
+TEST_F(ScanTwoOutputsTest, AFailedWriteOutputsThenAGoodReadSendsAtOnce) {
+    seen_up();
+    host_.set(true, ControlRead::DOWN);
+    lines_.refusing_writes = 1;
+    clock_.advance(1);
+    engine().scan();
+    ASSERT_EQ(engine().counts(0).safe_writes, 1U);  // refused
+    ASSERT_EQ(failsafe(), 2);  // PENDING, repeated after the retry
+    lines_.failing_writes = 1;
+    Order horn_on = order_of(HORN, 1, OrderList::ON, SCADA_SOURCE_OPERATOR);
+    ASSERT_TRUE(link_.admit(horn_on));
+    clock_.advance(1);
+    engine().scan();  // write_outputs fails; the read after it succeeds
+    EXPECT_EQ(engine().counts(0).safe_writes, 1U);
+    clock_.advance(1);
+    engine().scan();  // well before the retry
+    EXPECT_EQ(engine().counts(0).safe_writes, 2U);
+    EXPECT_EQ(safe_writes(), 1U);  // and OK this time
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

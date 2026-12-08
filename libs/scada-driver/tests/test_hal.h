@@ -66,6 +66,11 @@ struct TestLines {
     std::uint32_t opens = 0;
     std::uint32_t closes = 0;
     std::uint32_t write_calls = 0;  // write_outputs calls
+    // The order of the write calls: each takes the next number, and the
+    // last write_outputs and set_safe_state keep theirs (13.5's order).
+    std::uint32_t calls = 0;
+    std::uint32_t last_write_call = 0;
+    std::uint32_t last_safe_call = 0;
 };
 
 // A point's binding: its line and direction.

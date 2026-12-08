@@ -340,7 +340,13 @@ struct Rig {
                                    .last_sent_ns = NOW});
     }
 
+    // The last answer posted; none is a test failure, not an abort.
     [[nodiscard]] const scada_write_result& last() const {
+        static const scada_write_result NONE{};
+        if (results.posted.empty()) {
+            ADD_FAILURE() << "no answer was posted";
+            return NONE;
+        }
         return results.posted.back();
     }
 
