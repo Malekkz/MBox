@@ -9,6 +9,7 @@
 #include "scada/driver/compiled.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -76,9 +77,8 @@ struct ModbusDevice final : driver::ProtocolData {
     BitOrder bit_order = BitOrder::NONE;
 };
 
-// A point's raw type (CS A.2). The types of slice 105b-2 (strings, bytes,
-// modulo-10,000 values, times, `parts`, the double-point shapes of several
-// addresses) are bound there.
+// A point's raw type (CS A.2). `string` and `bytes` are bound in a later
+// slice (D-242).
 enum class RawType : std::uint8_t {
     BOOL = 1,
     INT8,
@@ -91,7 +91,28 @@ enum class RawType : std::uint8_t {
     UINT64,
     FLOAT32,
     FLOAT64,
+    MOD10K,
+    EPOCH,
+    DATETIME,
 };
+
+// The fields of a `datetime` value (CS A.2), one register each.
+enum class DateField : std::uint8_t {
+    YEAR = 1,
+    YEAR2,
+    MONTH,
+    DAY,
+    HOUR,
+    MINUTE,
+    SECOND,
+    MS,
+};
+
+inline constexpr std::size_t MAX_DATE_FIELDS = 8;
+// The most registers of one value read as `parts` (a 64-bit value), and
+// the places of a double point (`on`, `off`, `fault`).
+inline constexpr std::size_t MAX_PARTS = 4;
+inline constexpr std::size_t MAX_PLACES = 3;
 
 // Byte and register order (CS A.2): big is the protocol's own.
 enum class Order : std::uint8_t { BIG = 1, LITTLE };
@@ -122,6 +143,24 @@ struct ModbusPoint final : driver::ProtocolData {
     // significant bit (`bit_order` applied), or NO_BIT for none.
     std::uint8_t field_lo = NO_BIT;
     std::uint8_t field_hi = NO_BIT;
+    // `parts` (CS A.2): the registers of the value, most significant first;
+    // `address` is the first of them. 0: the value is `count` adjacent
+    // registers from `address`.
+    std::array<std::uint16_t, MAX_PARTS> part_address{};
+    std::uint8_t parts = 0;
+    // A double point of two or three places (CS A.2: `on`, `off`, `fault`),
+    // each a bit of a register (`place_bit`) or a whole coil or input
+    // (NO_BIT), all of `table`. 0: not such a point.
+    std::array<std::uint16_t, MAX_PLACES> place_address{};
+    std::array<std::uint8_t, MAX_PLACES> place_bit{NO_BIT, NO_BIT, NO_BIT};
+    std::uint8_t places = 0;
+    // `epoch`: nanoseconds per step of the value (`resolution`).
+    std::int64_t resolution_ns = 0;
+    // `datetime`: the field of each register, from `address` on.
+    std::array<DateField, MAX_DATE_FIELDS> fields{};
+    std::uint8_t field_count = 0;
+    // `write.function` (CS A.5): 5, 6, 15 or 16; 0 for `auto`.
+    std::uint8_t write_function = 0;
 };
 
 }  // namespace scada::drv_modbus

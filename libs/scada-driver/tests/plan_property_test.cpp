@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <optional>
 #include <random>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -223,7 +224,7 @@ Broken check_side_effect(const Case& tried,
 
 // The positions in `order` of the requests that read `cluster`.
 std::vector<std::size_t> positions_of(
-    const Case& tried, const std::vector<std::uint32_t>& order,
+    const Case& tried, std::span<const std::uint32_t> order,
     const std::vector<std::uint32_t>& of_point, std::uint32_t cluster) {
     std::vector<std::size_t> out;
     for (const PlanPoint& point : tried.points) {
@@ -485,9 +486,9 @@ std::optional<ReadRange> side_effect_of(const Case& tried,
 // True when a cluster of a point of `request` inside `range` is read by
 // another request of the chain [from, to] too: the range is the chain's own.
 bool range_of_the_chain(const Case& tried, const ReadPlan& plan,
-                        const std::vector<std::uint32_t>& order,
-                        std::size_t from, std::size_t last,
-                        std::size_t position, const ReadRange& range) {
+                        std::span<const std::uint32_t> order, std::size_t from,
+                        std::size_t last, std::size_t position,
+                        const ReadRange& range) {
     for (const std::uint32_t point : plan.requests[order[position]].points) {
         const PlanPoint& mine = tried.points[point];
         if (mine.first > range.last ||
@@ -512,7 +513,7 @@ bool range_of_the_chain(const Case& tried, const ReadPlan& plan,
 // side effect is the chain's own: a cluster of the chain has a point in
 // the range (all points of a range are read together, R4).
 Broken check_chain(const Case& tried, const ReadPlan& plan,
-                   const std::vector<std::uint32_t>& order, std::size_t from,
+                   std::span<const std::uint32_t> order, std::size_t from,
                    std::size_t last) {
     for (std::size_t position = from; position <= last; ++position) {
         const Request& request = plan.requests[order[position]];

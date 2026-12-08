@@ -1,0 +1,65 @@
+{
+"format":"scada-expanded",
+"format_version":"1",
+"writer":"*",
+"process":"drv-modbus",
+"config_id":"67e55995cc10ee95f981de1607cdb6c7fa44ac19485fac0fc56c2fbc9602c2a0",
+"config_hash":null,
+"secrets":[],
+"counts":["164","671","19","72"],
+"files":["drivers/modbus/c1.yaml"],
+"instances":[],
+"fail_safe":[],
+"authority":[],
+"sources":["cmd"],
+"process_settings":{"generation_change_limit":"5s","control_attach_grace":"60s","cpus":[]},
+"root":[
+"mf0:1.1",
+"nP1.1 channels",
+[
+"s2.3",
+[
+"m2.5",
+"nP2.5 protocol",
+"nPv2.15 modbus",
+"nP3.5 file",
+"nPv3.11 drivers/modbus/c1.yaml",
+"nP4.5 channel",
+[
+"m4.14",
+"nP4.16 name",
+"nPv4.22 c1",
+"nP4.26 type",
+"nPv4.32 tcp",
+"nP4.37 host",
+"nPv4.43 192.0.2.1"
+],
+"nP5.5 devices",
+[
+"s6.7",
+[
+"m6.9",
+"nP6.9 name",
+"nPv6.15 d1",
+"nP7.9 unit_id",
+"nPv7.18 1",
+"nP8.9 bit_order",
+"nPv8.20 lsb0",
+"nP9.9 points",
+[
+"s10.9",
+["m10.11","nP10.13 name","nPv10.19 pp","nP10.23 address",["m10.32","nP10.34 table","nPv10.41 holding","nP10.50 parts",["s10.57",["m10.59","nP10.61 register","nPv10.71 2"],["m10.76","nP10.78 register","nPv10.88 1"]],"nP10.95 type","nPv10.101 uint32"]],
+["m11.11","nP11.13 name","nPv11.19 mk","nP11.23 address",["m11.32","nP11.34 table","nPv11.41 input","nP11.48 register","nPv11.58 10","nP11.62 type","nPv11.68 mod10k","nP11.76 count","nPv11.83 3"]],
+["m12.11","nP12.13 name","nPv12.19 ep","nP12.23 address",["m12.32","nP12.34 table","nPv12.41 input","nP12.48 register","nPv12.58 40","nP12.62 type","nPv12.68 epoch","nP12.75 width","nPv12.82 32","nP12.86 resolution","nPv12.98 1s"]],
+["m13.11","nP13.13 name","nPv13.19 dt","nP13.23 address",["m13.32","nP13.34 table","nPv13.41 holding","nP13.50 register","nPv13.60 100","nP13.65 type","nPv13.71 datetime","nP13.81 fields",["s13.89","nPv13.90 year","nPv13.96 month","nPv13.103 day","nPv13.108 hour","nPv13.114 minute","nPv13.122 second","nPv13.130 ms"]]],
+["m14.11","nP14.13 name","nPv14.19 cb","nP14.23 kind","nPv14.29 double_point","nP14.43 address",["m14.52","nP14.54 on",["m14.58","nP14.60 table","nPv14.67 holding","nP14.76 register","nPv14.86 60","nP14.90 bit","nPv14.95 4"],"nP14.100 off",["m14.105","nP14.107 table","nPv14.114 holding","nP14.123 register","nPv14.133 60","nP14.137 bit","nPv14.142 5"]]],
+["m15.11","nP15.13 name","nPv15.19 cd","nP15.23 kind","nPv15.29 double_point","nP15.43 address",["m15.52","nP15.54 on",["m15.58","nP15.60 table","nPv15.67 discrete","nP15.77 register","nPv15.87 20"],"nP15.93 off",["m15.98","nP15.100 table","nPv15.107 discrete","nP15.117 register","nPv15.127 21"],"nP15.133 fault",["m15.140","nP15.142 table","nPv15.149 discrete","nP15.159 register","nPv15.169 22"]]],
+["m16.11","nP16.13 name","nPv16.19 fl","nP16.23 address",["m16.32","nP16.34 table","nPv16.41 holding","nP16.50 register","nPv16.60 200","nP16.65 type","nPv16.71 float64","nP16.80 word_order","nPv16.92 little"]],
+["m17.11","nP17.13 name","nPv17.19 bt","nP17.23 address",["m17.32","nP17.34 table","nPv17.41 holding","nP17.50 register","nPv17.60 210","nP17.65 bit","nPv17.70 15"]]
+]
+]
+]
+]
+]
+]
+}

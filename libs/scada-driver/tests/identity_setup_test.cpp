@@ -43,7 +43,7 @@ ReadPlan plan_of(const std::vector<std::uint32_t>& in_groups,
         }
         plan.requests.push_back(request);
     }
-    plan.identity = identity;
+    plan.identity.assign(identity.begin(), identity.end());
     return plan;
 }
 
