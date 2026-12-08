@@ -12,11 +12,15 @@ The library is built in slices. These are the first two:
 | The Modbus TCP frame of functions 1 to 4: encode, the test of the bytes received, the parse of an answer | `scada/drv_modbus/frame.h` | DI annex A, "Frame checks" (decision D-241) |
 | The compiled form of a channel, device and point | `scada/drv_modbus/binding.h` | CS A.1 to A.4 (D-242) |
 | The frame protocol: `configure`, the caps, `plan`, and the read path over TCP (`encode`, `frame_state`, `decode`) | `scada/drv_modbus/protocol.h` | DI 2.2, annex A; CS A.6 (D-242) |
+| The process: its name, command line and transports, for the executable `services/scada-drv-modbus` | `scada/drv_modbus/process.h` | DI 10, CS 12.2 (D-257) |
 
 `configure` binds every address shape of CS A.2 but strings (refused by
 name, D-242), and compiles the write lists of CS A.5 as data. An
 address's own `device_time` is the framework's to compile (D-245). Not yet: strings; the writes on the wire
-(slice f; until then `encode` refuses every write); RTU framing (#106).
+(slice f; until then `encode` refuses every write); RTU framing (#106):
+an `rtu` or `rtu_over_tcp` channel is bound, then not run: the compile
+disables it and the driver logs `driver-channel-not-run` with the reason
+at each start (D-244, D-257).
 
 The code is written in-house; it uses no third-party Modbus library.
 
@@ -27,6 +31,9 @@ cmake --build --preset dev --target scada-drv-modbus-unit-test \
   scada-drv-modbus-alloc-test frame_fuzz configure_fuzz decode_fuzz
 ctest --preset dev -R 'scada-drv-modbus|frame_fuzz|configure_fuzz|decode_fuzz'
 ```
+
+The process test `scada-drv-modbus-process-integration-test` runs the
+executable against scada-tagd and scada-modbus-sim (D-257).
 
 The unit tests compile expanded files with the framework's compile step,
 as the driver does, and the corpus's pinned Modbus files with it. The

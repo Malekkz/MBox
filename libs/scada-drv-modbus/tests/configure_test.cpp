@@ -72,6 +72,29 @@ TEST(Configure, ARtuChannelHasItsPortAndCharacterFormat) {
     EXPECT_EQ(keys.parity, LineParity::NONE);
 }
 
+// Until #106, an `rtu` or `rtu_over_tcp` channel is bound but not run: the
+// compile disables it with the protocol's reason, which the driver logs at
+// each start; a `tcp` channel runs (D-244).
+TEST(Configure, AChannelOfRtuFramingIsNotRunUntilIssue106) {
+    for (const std::string_view keys :
+         {"type: rtu, device: /dev/serial/by-id/x",
+          "type: rtu_over_tcp, host: 192.0.2.7, port: 4001"}) {
+        const Compiled compiled = compile_ok(
+            one_device(point("p", "table: holding, register: 1"), {}, keys));
+        ASSERT_FALSE(compiled.config.channels.empty()) << keys;
+        const driver::CompiledChannel& channel = compiled.config.channels.front();
+        EXPECT_FALSE(channel.enabled) << keys;
+        EXPECT_NE(channel.not_run.find("#106"), std::string::npos) << keys;
+        ASSERT_EQ(channel.devices.size(), 1U) << keys;
+        EXPECT_EQ(channel.devices.front().points.size(), 1U) << keys;
+    }
+    const Compiled tcp =
+        compile_ok(one_device(point("p", "table: holding, register: 1")));
+    ASSERT_FALSE(tcp.config.channels.empty());
+    EXPECT_TRUE(tcp.config.channels.front().enabled);
+    EXPECT_TRUE(tcp.config.channels.front().not_run.empty());
+}
+
 TEST(Configure, ARtuChannelDefaultsTo19200EvenParity) {
     const Compiled compiled =
         compile_ok(one_device(point("p", "table: holding, register: 1"), {},

@@ -365,3 +365,20 @@ target_include_directories(scada-driver-process-integration-test PRIVATE
   # The expanded files of the store tests are written from YAML as the
   # driver's unit tests write them (compile_fixture.h).
   ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
+
+# The Modbus driver process (issue #105, D-257): scada-drv-modbus --store
+# against scada-tagd and scada-modbus-sim.
+scada_test_command(drv_modbus_command scada-drv-modbus)
+scada_test_command(modbus_sim_command scada-modbus-sim)
+scada_add_test(scada-drv-modbus-process-integration-test KIND integration
+  SOURCES drv_modbus_integration_test.cpp
+  DEPENDS scada::tagd scada::tag scada::service scada::test-support
+    scada::driver scada::conf scada::confstore
+  ENVIRONMENT
+    "SCADA_TAGD_COMMAND=${tagd_command}"
+    "SCADA_DRV_MODBUS_COMMAND=${drv_modbus_command}"
+    "SCADA_MODBUS_SIM_COMMAND=${modbus_sim_command}")
+add_dependencies(scada-drv-modbus-process-integration-test
+  scada-tagd scada-drv-modbus scada-modbus-sim)
+target_include_directories(scada-drv-modbus-process-integration-test PRIVATE
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)

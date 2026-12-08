@@ -192,6 +192,10 @@ void bind_serial(Binder& binder, NodeId keys, ModbusChannel& binding,
         .turnaround_ns = turnaround_ns};
 }
 
+// Why an `rtu` or `rtu_over_tcp` channel is not run by this build (D-244).
+constexpr std::string_view NOT_RUN_RTU =
+    "RTU framing is not supported by this build until #106";
+
 void bind_channel(Binder& binder, NodeId item, CompiledChannel& out) {
     auto binding = std::make_unique<ModbusChannel>();
     const std::optional<NodeId> keys = binder.child(item, "channel");
@@ -216,6 +220,12 @@ void bind_channel(Binder& binder, NodeId item, CompiledChannel& out) {
         case ChannelType::RTU:
             out.transport = driver::TransportKind::SERIAL;
             break;
+    }
+    // RTU framing comes with #106: until then such a channel is bound, so
+    // that the check mode accepts it, but not run; the framework compiles
+    // it as a disabled channel and logs the reason at each start (D-244).
+    if (binding->type != ChannelType::TCP) {
+        out.not_run = NOT_RUN_RTU;
     }
     if (binding->type == ChannelType::RTU) {
         bind_serial(binder, *keys, *binding, out);
