@@ -746,16 +746,14 @@ bool RetainKeeper::current_has_region(const std::string& name) {
 
 void RetainKeeper::submit(const std::string& name, std::int64_t now_mono_ns) {
     OwnerState& state = states_[name];
-    state.dirty = false;
-    state.urgent = false;
-    state.last_write_mono_ns = now_mono_ns;
-    state.checks_since_write = 0;
-    const std::optional<std::int64_t> since = state.urgent_since_mono_ns;
-    state.urgent_since_mono_ns.reset();
     if (!persists()) {
+        mark_submitted(state, now_mono_ns);
         state.done_token = ++state.token;
         return;
     }
+    // Everything that allocates comes first, the owner's state is changed
+    // only once the writer has the file: out of memory, the owner stays
+    // dirty and a later check writes it (#331, D-262).
     RetainFile file;
     file.final = state.final_source.has_value();
     if (file.final) {
@@ -773,9 +771,22 @@ void RetainKeeper::submit(const std::string& name, std::int64_t now_mono_ns) {
     for (const auto& [tag, value] : state.values) {
         file.values.push_back(value);
     }
-    const std::uint64_t token = ++state.token;
-    state.pending_writes.push_back({token, now_mono_ns, since});
+    state.pending_writes.reserve(state.pending_writes.size() + 1);
+    const std::uint64_t token = state.token + 1;
     writer_->submit(name, std::move(file), token);
+    const std::optional<std::int64_t> since = state.urgent_since_mono_ns;
+    mark_submitted(state, now_mono_ns);
+    state.token = token;
+    state.pending_writes.push_back({token, now_mono_ns, since});
+}
+
+void RetainKeeper::mark_submitted(OwnerState& state,
+                                  std::int64_t now_mono_ns) noexcept {
+    state.dirty = false;
+    state.urgent = false;
+    state.last_write_mono_ns = now_mono_ns;
+    state.checks_since_write = 0;
+    state.urgent_since_mono_ns.reset();
 }
 
 RetainStamp RetainKeeper::file_stamp(const OwnerState& state) {

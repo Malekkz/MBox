@@ -47,6 +47,10 @@ inline constexpr std::size_t MAX_DIRECTORY_ENTRIES = 65'536;
 // open functions.
 [[nodiscard]] Fd open_at(int dir_fd, const std::string& name, int flags,
                          mode_t mode = 0) noexcept;
+// The same for a NUL-terminated `name`, without making a string: for the
+// paths that may not allocate (D-262).
+[[nodiscard]] Fd open_at(int dir_fd, const char* name, int flags,
+                         mode_t mode = 0) noexcept;
 
 // Text for the error number `error`, for a detail string. The number is
 // also remembered for `last_os_error`: every place of this library that
@@ -247,8 +251,10 @@ void remove_stale_temporaries(int dir_fd, std::string_view name,
 
 // Removes the generation directory `name` of the base directory open as
 // `base_fd` with what is in it. Best effort (section 3.3): false if
-// something stays.
-[[nodiscard]] bool remove_generation(int base_fd, const std::string& name);
+// something stays. It allocates nothing through operator new, so that it
+// can clean up after a generation whose build ran out of memory (D-262).
+[[nodiscard]] bool remove_generation(int base_fd,
+                                     const std::string& name) noexcept;
 
 }  // namespace scada::tag
 

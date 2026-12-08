@@ -223,6 +223,11 @@ public:
                                                  std::uint64_t generation,
                                                  std::int64_t now_mono_ns);
 
+    // Stops watching the current generation: called when a new current
+    // generation could not be watched, so that the one before it, now
+    // retired, is not also watched as current (#331, D-262).
+    void forget_current() noexcept { current_.reset(); }
+
     // Loads the values on file for every owner watched (section 12), so
     // that a file is written only when a value differs from it, and marks
     // for writing an owner that has a value but no file, or whose file
@@ -453,8 +458,12 @@ private:
     // older generation).
     [[nodiscard]] bool current_has_region(const std::string& name);
 
-    // Hands the file of `name` to the writer.
+    // Hands the file of `name` to the writer. Out of memory it throws with
+    // the owner's state unchanged, still due for writing (D-262).
     void submit(const std::string& name, std::int64_t now_mono_ns);
+    // The owner's state once its file is handed over.
+    static void mark_submitted(OwnerState& state,
+                               std::int64_t now_mono_ns) noexcept;
     // Applies what the writer did.
     void collect(std::int64_t now_mono_ns, CheckReport& report);
     // A file the writer wrote: the state of its owner, and the report.

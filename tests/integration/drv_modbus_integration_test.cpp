@@ -42,6 +42,10 @@ namespace fs = std::filesystem;
 constexpr std::string_view CONFIG_ID =
     "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 constexpr std::uint64_t CONFIG_ID_TAG = 0xCCCC'CCCC'CCCC'CCCCU;
+// The `config_id` of a second version, and its first 64 bits.
+constexpr std::string_view CONFIG_ID_2 =
+    "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+constexpr std::uint64_t CONFIG_ID_2_TAG = 0xDDDD'DDDD'DDDD'DDDDU;
 constexpr std::int64_t SOME_TIME_MS = 1'700'000'000'000;
 // `config_state` APPLIED (DI 11.1).
 constexpr std::uint64_t APPLIED = 1;
@@ -123,18 +127,21 @@ protected:
         return hash.ok() ? hex(hash.value()) : std::string();
     }
 
-    // Version 1, active, with the expanded file of process drv-modbus
-    // made from `yaml` and its command `sources`, as scada-conf writes them.
+    // Version `number` of `config_id`, made active, with the expanded file
+    // of process drv-modbus made from `yaml` and its command `sources`, as
+    // scada-conf writes them, for the tag set written last.
     void activate(std::string_view yaml,
-                  const std::vector<std::string>& sources = {}) {
+                  const std::vector<std::string>& sources = {},
+                  scada::confstore::VersionNumber number = 1,
+                  std::string_view config_id = CONFIG_ID) {
         const fs::path dir =
-            store_ / "versions" / scada::confstore::version_name(1);
+            store_ / "versions" / scada::confstore::version_name(number);
         fs::create_directories(dir / "expanded");
         scada::confstore::Meta meta;
-        meta.version = 1;
+        meta.version = number;
         meta.author = {0, "root"};
         meta.time_ms = SOME_TIME_MS;
-        meta.config_id = std::string(CONFIG_ID);
+        meta.config_id = std::string(config_id);
         meta.config_hash = generation_hash();
         meta.expanded_format = "1";
         const scada::Result<std::string> text =
@@ -147,7 +154,7 @@ protected:
             FAIL() << "no file";
         }
         file->process = process_name;
-        file->config_id = std::string(CONFIG_ID);
+        file->config_id = std::string(config_id);
         file->config_hash = meta.config_hash;
         file->sources = sources;
         // Each output's authority entry is placed, as the writer places it.
@@ -165,37 +172,84 @@ protected:
         ASSERT_TRUE(expanded.ok()) << expanded.status().message();
         std::ofstream(dir / "expanded" / (process_name + ".json"))
             << expanded.value();
-        fs::create_symlink(scada::confstore::link_target(1), store_ / "active");
+        // `active` is replaced by a rename, as an apply does (CS 13.5).
+        const fs::path temporary = store_ / "active.tmp";
+        fs::remove(temporary);
+        fs::create_symlink(scada::confstore::link_target(number), temporary);
+        fs::rename(temporary, store_ / "active");
     }
 
     // scada-modbus-sim with one listener and unit 1's holding register 1
     // at SIM_VALUE; its port, or 0 when it did not start.
     std::uint16_t start_modbus_sim() {
+        const std::vector<std::uint16_t> ports = start_listeners({"gw"});
+        return ports.empty() ? 0 : ports.front();
+    }
+
+    // scada-modbus-sim with a listener of each name, each with unit 1's
+    // holding registers 1 (SIM_VALUE) and 2 (0); their ports in that order,
+    // or nothing when it did not start.
+    std::vector<std::uint16_t> start_listeners(
+        const std::vector<std::string>& names) {
         const fs::path map = temp_dir() / "devices.txt";
-        // Holding registers 1 (SIM_VALUE) and 2 (0) of unit 1.
-        std::ofstream(map) << "device gw 1\nset gw 1 holding 1 " << SIM_VALUE
-                           << " 0\n";
-        std::optional<ChildProcess> sim = ChildProcess::start(
-            command_from("SCADA_MODBUS_SIM_COMMAND",
-                         {"--listen", "gw", "--map", map.string()}));
-        if (!sim.has_value() || !sim->wait_for_output(
-                                    [](std::string_view out) {
-                                        return out.find("ready\n") !=
-                                               std::string_view::npos;
-                                    },
-                                    WAIT_LIMIT)) {
-            return 0;
+        std::vector<std::string> args;
+        {
+            std::ofstream lines(map);
+            for (const std::string& name : names) {
+                lines << "device " << name << " 1\nset " << name
+                      << " 1 holding 1 " << SIM_VALUE << " 0\n";
+                args.insert(args.end(), {"--listen", name});
+            }
         }
-        std::istringstream out(sim->out());
+        args.insert(args.end(), {"--map", map.string()});
+        std::optional<ChildProcess> sim =
+            ChildProcess::start(command_from("SCADA_MODBUS_SIM_COMMAND", args));
+        if (!sim.has_value()) {
+            return {};
+        }
+        ChildProcess& child = *sim;
+        if (!child.wait_for_output(
+                [](std::string_view out) {
+                    return out.find("ready\n") != std::string_view::npos;
+                },
+                WAIT_LIMIT)) {
+            return {};
+        }
+        std::vector<std::uint16_t> ports;
+        std::istringstream out(child.out());
         std::string word;
         std::string name;
         std::uint16_t port = 0;
-        out >> word >> name >> port;
-        sim_.emplace(std::move(*sim));
-        return word == "listening" ? port : 0;
+        while (ports.size() < names.size() && out >> word >> name >> port &&
+               word == "listening") {
+            ports.push_back(port);
+        }
+        sim_.emplace(std::move(child));
+        return ports.size() == names.size() ? ports
+                                            : std::vector<std::uint16_t>{};
     }
 
     [[nodiscard]] const fs::path& store() const { return store_; }
+
+    // d1.p and d2.p read the simulator GOOD, and the configuration of
+    // `config_id_tag` is applied.
+    ::testing::AssertionResult both_read_under(std::uint64_t config_id_tag) {
+        for (const char* const name : {"d1.p", "d2.p"}) {
+            if (!eventually(handle(name), [](const scada_value& value) {
+                    return good_with(value, SIM_VALUE);
+                })) {
+                return ::testing::AssertionFailure() << name << " is not GOOD";
+            }
+        }
+        if (!eventually(handle("sys.proc.drv-modbus.config_id"),
+                        [config_id_tag](const scada_value& value) {
+                            return value.value == config_id_tag;
+                        }) ||
+            read(handle("sys.proc.drv-modbus.config_state")).value != APPLIED) {
+            return ::testing::AssertionFailure() << "not applied";
+        }
+        return ::testing::AssertionSuccess();
+    }
 
     // The tag set with the requester `cmd`, scada-tagd, the simulator and
     // held_tree() active; then the requester of drv-modbus with out1 set to
@@ -447,6 +501,55 @@ TEST_F(ModbusProcess, ACommandToAModbusOutputIsRefusedUntilTheWriteSlice) {
     EXPECT_TRUE(refuses_select_and_direct(*requester));
     EXPECT_TRUE(stops_cleanly(*driver));
     EXPECT_EQ(write_requests(sim_out()), 0U) << sim_out();
+}
+
+// Channels c1 and c2, tcp at `ports` (two), each with device d<n> of unit 1
+// and its point p on holding register 1.
+std::string two_channel_tree(const std::vector<std::uint16_t>& ports) {
+    return "channels:\n" +
+           channel("c1",
+                   "type: tcp, host: 127.0.0.1, port: " +
+                       std::to_string(ports.at(0)),
+                   "d1") +
+           channel("c2",
+                   "type: tcp, host: 127.0.0.1, port: " +
+                       std::to_string(ports.at(1)),
+                   "d2");
+}
+
+// The generation change of a tree of several channels (DI 9.2; #324, fixed
+// by PR 327, D-260): scada-tagd starts again on a changed tag set, a new
+// generation, with a new version made active first, as an apply does. The
+// driver changes over, both channels read again under the new version, and
+// a stop ends it with exit 0; before #324's fix the driver aborted on a
+// second producer of a log queue.
+TEST_F(ModbusProcess, AGenerationChangeOfTwoChannelsRunsTheNewGeneration) {
+    const std::vector<ChannelTags> channels{{.name = "c1", .tags = {"d1.p"}},
+                                            {.name = "c2", .tags = {"d2.p"}}};
+    start_tagd(channels);
+    const std::vector<std::uint16_t> ports = start_listeners({"gw1", "gw2"});
+    ASSERT_EQ(ports.size(), 2U);
+    activate(two_channel_tree(ports));
+    std::optional<ChildProcess> driver =
+        start_driver({"--store", store().string()});
+    if (!driver.has_value()) {
+        FAIL() << "no driver";
+    }
+    // The start ends with `driver-running`: the workers publish before it,
+    // and a generation that retires before it is the start's own retire
+    // path (`driver-start-retired`), not a generation change.
+    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-running")"));
+    observe();
+    EXPECT_TRUE(both_read_under(CONFIG_ID_TAG)) << driver->err();
+    // Generation 2: one tag more, so another `config_hash`.
+    add_process_tag("drv-modbus.more");
+    prepare_tag_set(channels);
+    activate(two_channel_tree(ports), {}, 2, CONFIG_ID_2);
+    restart_tagd();
+    EXPECT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-generation-changed")"));
+    observe();
+    EXPECT_TRUE(both_read_under(CONFIG_ID_2_TAG)) << driver->err();
+    EXPECT_TRUE(stops_cleanly(*driver));
 }
 
 }  // namespace
