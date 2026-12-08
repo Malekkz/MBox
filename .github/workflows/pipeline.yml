@@ -242,7 +242,7 @@ jobs:
     # Always, so that a failed, cancelled or skipped share fails this job:
     # a job left out because a needed job failed would be skipped, and a
     # skipped job counts as passed for a required check.
-    if: always() && needs.events.outputs.run == 'true'
+    if: always() && needs.events.outputs.run != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
