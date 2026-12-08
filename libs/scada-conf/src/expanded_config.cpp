@@ -706,11 +706,14 @@ private:
         constexpr std::uint32_t BASE = 10;
         std::array<char, DECIMAL_DIGITS> digits{};
         std::size_t first = digits.size();
-        do {
+        for (;;) {
             --first;  // ten digits always fit a uint32_t
             digits.at(first) = static_cast<char>('0' + (value % BASE));
             value /= BASE;
-        } while (value != 0);
+            if (value == 0) {
+                break;
+            }
+        }
         out.append(
             std::string_view(digits.data(), digits.size()).substr(first));
     }

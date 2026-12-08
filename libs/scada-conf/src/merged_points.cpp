@@ -435,8 +435,7 @@ private:
                 computed_failed_ = false;
                 bool computed = false;
                 for (const NodeId item : document_->items(node)) {
-                    computed =
-                        computed || is_computed(item);
+                    computed = computed || is_computed(item);
                     const std::size_t length = label.size();
                     label += '[';
                     label += std::to_string(index);
