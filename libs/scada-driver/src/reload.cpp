@@ -272,7 +272,11 @@ private:
                 plan.outputs.push_back(
                     OutputPlan{.old_place = old.place,
                                .new_place = place,
+                               // `held` besides the digest: a protocol that
+                               // broke D-214 still cannot carry a stale
+                               // hold (the C++ review of PR 333).
                                .ends = old.output->digest != output.digest ||
+                                       old.output->held != output.held ||
                                        ends_all(plan, old.place, false) ||
                                        ends_all(plan, place, true),
                                .authority = old.output->authority_digest !=

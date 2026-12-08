@@ -94,6 +94,9 @@ struct DrvTestOptions {
     // `--not-run-rtu`: the protocol declares every `rtu` and `rtu_over_tcp`
     // channel not runnable (TestProtocol; D-244).
     bool not_run_rtu = false;
+    // `--held-from REGISTER`: the protocol holds every output whose
+    // target's first register is at least REGISTER (TestProtocol; D-258).
+    std::optional<std::uint32_t> held_from;
     // `--fail-configure-allocation UNIT`, `--fail-plan-allocation UNIT`:
     // the protocol's configure or plan of the device of that unit makes an
     // allocation no system grants (AllocationFaults; #299, D-250).

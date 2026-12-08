@@ -288,9 +288,11 @@ std::string target_of(const CompiledDevice& device,
     return device.name + "." + point;
 }
 
-// The rules of R-22 that hold `output`, and what each would do.
-std::pair<std::string, std::string> held_by(const OutputFailSafe& fail_safe) {
-    std::string rules;
+// The rules that hold `output`: the protocol's, then those of R-22 with
+// what each would do.
+std::pair<std::string, std::string> held_by(const CompiledOutput& output) {
+    const OutputFailSafe& fail_safe = output.fail_safe;
+    std::string rules(output.held.empty() ? "" : RULE_PROTOCOL);
     std::string actions;
     const auto add = [&](std::string_view rule, std::string_view action) {
         rules += (rules.empty() ? "" : ",") + std::string(rule);
@@ -344,34 +346,52 @@ private:
     std::size_t more_ = 0;
 };
 
-// `driver-output-held` for an output whose commands R-22 refuses: the
-// driver refuses them, not the device (the review of 8a-3, Q3).
+// `driver-output-held` for an output whose commands check 3 refuses: the
+// driver refuses them, not the device (the review of 8a-3, Q3). An output
+// its protocol holds names the protocol's reason, and a fail-safe action or
+// refresh of it cannot be carried out at all (DI 0.15; D-258).
 StartRecord held_record(const CompiledDevice& device,
                         const CompiledOutput& output) {
-    auto [rules, actions] = held_by(output.fail_safe);
+    auto [rules, actions] = held_by(output);
     const std::string target = target_of(device, output);
-    return StartRecord{
-        .level = LogLevel::WARNING,
-        .message = "the driver refuses commands to output " + output.name +
-                   " (target " + target +
-                   ") under the interim rule R-22 until fail-safe actions "
-                   "exist; the device is not asked",
-        .fields = {{"MESSAGE_ID", "driver-output-held"},
-                   {"OUTPUT", output.name},
-                   {"TARGET", target},
-                   {"RULE", std::move(rules)},
-                   {"ACTION", std::move(actions)}}};
+    std::string message = "the driver refuses commands to output " +
+                          output.name + " (target " + target + ")";
+    if (output.held.empty()) {
+        message += " under the interim rule R-22 until fail-safe actions exist";
+    } else {
+        message += ": " + std::string(output.held.text());
+        if (!actions.empty()) {
+            message += "; its " + actions + " cannot be carried out";
+        }
+    }
+    message += "; the device is not asked";
+    StartRecord record{.level = LogLevel::WARNING,
+                       .message = std::move(message),
+                       .fields = {{"MESSAGE_ID", "driver-output-held"},
+                                  {"OUTPUT", output.name},
+                                  {"TARGET", target},
+                                  {"RULE", std::move(rules)},
+                                  {"ACTION", std::move(actions)}}};
+    if (!output.held.empty()) {
+        record.fields.emplace_back("REASON", std::string(output.held.text()));
+    }
+    return record;
 }
 
-// `driver-control-loss-not-acted` (DI 8.13 interim).
+// `driver-control-loss-not-acted` (DI 8.13 interim); for an output its
+// protocol holds, the action cannot be carried out at all (D-258).
 StartRecord loss_record(const CompiledOutput& output) {
     const std::string action(action_word(output.fail_safe.on_control_loss));
     const std::string after =
         duration_text(output.fail_safe.control_loss_after_ns);
     return StartRecord{
         .level = LogLevel::WARNING,
-        .message = "output " + output.name + ": on_control_loss " + action +
-                   " after " + after + " is not acted on until phase 6",
+        .message =
+            "output " + output.name + ": on_control_loss " + action +
+            " after " + after +
+            (output.held.empty() ? std::string(" is not acted on until phase 6")
+                                 : " cannot be carried out: " +
+                                       std::string(output.held.text())),
         .fields = {{"MESSAGE_ID", "driver-control-loss-not-acted"},
                    {"OUTPUT", output.name},
                    {"ACTION", action},
@@ -381,12 +401,18 @@ StartRecord loss_record(const CompiledOutput& output) {
 // `driver-late-change-not-acted` for a `hold` output with a safe write:
 // G6 would send it safe at a generation change slower than its limit
 // (CS 13.5, DI 9.2 step 9), which phase 2 does not do (the lead's ruling on
-// slice 9, Q2; D-213).
+// slice 9, Q2; D-213), and which an output its protocol holds cannot have
+// (D-258).
 StartRecord late_record(const CompiledOutput& output) {
     return StartRecord{
         .level = LogLevel::WARNING,
         .message = "output " + output.name +
-                   ": not acted on at a late generation change until phase 5",
+                   (output.held.empty()
+                        ? std::string(": not acted on at a late generation "
+                                      "change until phase 5")
+                        : ": its safe write at a late generation change "
+                          "cannot be carried out: " +
+                              std::string(output.held.text())),
         .fields = {{"MESSAGE_ID", "driver-late-change-not-acted"},
                    {"OUTPUT", output.name}}};
 }
@@ -429,7 +455,8 @@ std::vector<OutputShutdown> output_shutdowns(const CompiledConfig& config) {
                 out.push_back(
                     OutputShutdown{.name = output.name,
                                    .on_shutdown = output.fail_safe.on_shutdown,
-                                   .late_safe = safe_at_late_change(output)});
+                                   .late_safe = safe_at_late_change(output),
+                                   .held = output.held});
             }
         }
     }
@@ -454,11 +481,20 @@ std::vector<StartRecord> removed_output_records(
         removed.add([&] {
             const std::string action(action_word(output.on_shutdown));
             const bool holds = output.on_shutdown == FailSafeAction::HOLD;
+            std::string why;
+            if (!holds) {
+                why = output.held.empty()
+                          ? std::string(" is not acted on until phase 5")
+                          : " cannot be carried out: " +
+                                std::string(output.held.text());
+            }
+            std::string message = "output " + output.name;
+            message += " was removed: on_shutdown ";
+            message += action;
+            message += why;
             return StartRecord{
                 .level = holds ? LogLevel::NOTICE : LogLevel::WARNING,
-                .message = "output " + output.name +
-                           " was removed: on_shutdown " + action +
-                           (holds ? "" : " is not acted on until phase 5"),
+                .message = std::move(message),
                 .fields = {{"MESSAGE_ID", "driver-output-removed"},
                            {"OUTPUT", output.name},
                            {"ON_SHUTDOWN", action}}};
@@ -483,7 +519,11 @@ std::vector<StartRecord> late_change_records(
             return StartRecord{
                 .level = LogLevel::WARNING,
                 .message = "output " + output.name +
-                           " stays held past the generation change limit",
+                           " stays held past the generation change limit" +
+                           (output.held.empty()
+                                ? std::string()
+                                : "; its safe write cannot be carried out: " +
+                                      std::string(output.held.text())),
                 .fields = {
                     {"MESSAGE_ID", "driver-generation-change-late-output"},
                     {"OUTPUT", output.name}}};
@@ -702,7 +742,7 @@ std::vector<StartRecord> start_log(const CompiledConfig& config,
         for (const CompiledDevice& device : channel.devices) {
             for (const CompiledOutput& output : device.outputs) {
                 ++outputs;
-                if (commands_held_by_r22(output)) {
+                if (commands_held(output)) {
                     held.add([&] { return held_record(device, output); });
                 }
                 if (output.fail_safe.on_control_loss != FailSafeAction::HOLD) {
@@ -727,7 +767,7 @@ std::vector<StartRecord> start_log(const CompiledConfig& config,
                    {"ZONE_DIR", context.zone_directory},
                    {"ZONE_SHA256", context.zone_digest}}});
     held.append_to(records, "driver-output-held-more",
-                   " more outputs whose commands R-22 refuses");
+                   " more outputs whose commands the driver refuses");
     loss.append_to(records, "driver-control-loss-more",
                    " more outputs whose on_control_loss is not acted on");
     late.append_to(records, "driver-late-change-more",

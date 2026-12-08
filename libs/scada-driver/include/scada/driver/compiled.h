@@ -28,6 +28,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace scada::driver {
@@ -245,6 +246,33 @@ inline constexpr std::uint32_t MAX_WRITES_PER_DAY = 100'000;
 inline constexpr std::int64_t DEFAULT_SELECT_TIMEOUT_NS =
     conf::defaults::SELECT_TIMEOUT_NS;
 
+// Why a protocol cannot write an output yet (DI 8.2 check 3, 0.15; D-258):
+// text that outlives every compiled configuration. It can be built only
+// from a string literal or another array of static storage, in a constant
+// expression, so no reason can view text a compile or a reload frees (the
+// C++ review of PR 333). Empty: the output can be written.
+class HeldReason {
+public:
+    constexpr HeldReason() noexcept = default;
+    // Takes the array's text without its final NUL.
+    template <std::size_t N>
+    // NOLINTNEXTLINE(google-explicit-constructor,hicpp-explicit-conversions,cppcoreguidelines-avoid-c-arrays,hicpp-avoid-c-arrays,modernize-avoid-c-arrays): a reason is written as a literal, `output.held = "...";`
+    consteval HeldReason(const char (&text)[N]) noexcept
+        : text_(static_cast<const char*>(text), N - 1) {}
+
+    [[nodiscard]] constexpr std::string_view text() const noexcept {
+        return text_;
+    }
+    [[nodiscard]] constexpr bool empty() const noexcept {
+        return text_.empty();
+    }
+    friend constexpr bool operator==(const HeldReason&,
+                                     const HeldReason&) noexcept = default;
+
+private:
+    std::string_view text_;
+};
+
 struct CompiledOutput {
     std::string name;  // the output's name: its mode tag is `<name>.mode`
     std::uint32_t point = 0;  // the target, an index into the device's points
@@ -288,6 +316,12 @@ struct CompiledOutput {
     std::string panel_input{};
     bool panel_active = true;
     OutputFailSafe fail_safe{};
+    // Why this build's protocol cannot write the output yet, set by its
+    // `configure` (DI 8.2 check 3, 0.15; D-258); empty: it can. It follows
+    // from the protocol and the output's digested keys alone (D-214), and a
+    // reload compares it besides, so a reload that keeps the output keeps it
+    // exactly while it still applies.
+    HeldReason held{};
     // The output's own keys, its fail-safe actions, its target's keys and
     // the enumerations it may read (D-214), and its area authority.
     RowDigest digest{};
