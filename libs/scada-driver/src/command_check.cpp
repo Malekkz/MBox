@@ -445,6 +445,13 @@ bool WriteLimiter::allows(std::int64_t now_ns) const noexcept {
     return in_day(now_ns) + reserved < times_.size();
 }
 
+bool WriteLimiter::spent_for_day(std::int64_t now_ns) const noexcept {
+    if (refuse_all_) {
+        return true;
+    }
+    return limits_.max_per_day > 0 && in_day(now_ns) >= times_.size();
+}
+
 bool WriteLimiter::reserve(std::int64_t now_ns,
                            std::int64_t expiry_ns) noexcept {
     // Expired reservations end here (F1): their writes may not be sent.

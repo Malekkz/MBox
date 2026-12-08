@@ -195,6 +195,11 @@ public:
     SCADA_RT [[nodiscard]] bool due(std::uint32_t row, std::int64_t now,
                                     FailSafeWrite& out) noexcept;
 
+    // Whether `due` would give a write of `row` at `now`, with nothing
+    // changed: the scan thread asks for a write budget first (D-272).
+    SCADA_RT [[nodiscard]] bool would_send(std::uint32_t row,
+                                           std::int64_t now) const noexcept;
+
     // The answer to the write `due` gave (13.5 "Results"): OK moves to
     // APPLIED; REFUSED and UNKNOWN each count a refusal, FAILED at
     // `max_refusals`, else a repeat after the interval, which UNKNOWN (a

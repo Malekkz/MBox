@@ -20,6 +20,7 @@
 
 #include "command_link.h"
 #include "fail_safe.h"
+#include "fail_safe_budget.h"
 
 #include <atomic>
 #include <cstddef>
@@ -95,9 +96,14 @@ inline constexpr std::uint64_t SCAN_DEVICE_EPOCH = 1;
 
 // The fail-safe table's settings (8.13; D-272): `control_attach_grace`
 // (8.13.2 rule 3) and the records its journal ring holds.
+// `budgets` holds the write budget of every row whose target has
+// `write_limits`, shared with the command thread (D-272); built for the
+// scanned channels in their order, it must outlive the engine. A row with
+// such a target and no budget is refused at create().
 struct FailSafeSettings {
     std::int64_t grace_ns = 0;
     std::size_t journal_capacity = 64;
+    FailSafeBudgets* budgets = nullptr;
 };
 
 // No fail-safe row: an output with no safe or release order.
@@ -283,6 +289,7 @@ private:
         std::vector<HalWriteResult> safe_results;
         std::vector<std::uint32_t> safe_rows;
         std::vector<const TagValue*> safe_shown;
+        std::vector<std::int64_t> safe_expiry;  // the grant's, or 0
         // The last HAL call on the channel was not FAILED: with an open
         // state, the device is usable (check 8; D-253 "for c2").
         bool hal_ok = true;
@@ -349,6 +356,11 @@ private:
     // first cycle writes every row) and the state published to any thread.
     std::unique_ptr<FailSafeTable> table_;
     std::vector<FailSafePlace> places_;
+    // Each row's budget slot or NO_BUDGET, and whether a cycle asked for
+    // a grant, so that the command thread is woken (D-272).
+    FailSafeBudgets* budgets_ = nullptr;
+    std::vector<std::uint32_t> slot_of_row_;
+    bool budget_asked_ = false;
     std::vector<std::uint8_t> shown_;
     // Sized once in create() and never resized: atomics cannot move.
     std::vector<std::atomic<std::uint8_t>> published_;

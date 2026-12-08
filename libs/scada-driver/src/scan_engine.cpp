@@ -87,6 +87,24 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
                         FailSafePlace{.channel = channel_index,
                                       .device = device,
                                       .output = output});
+                    // A row whose target is limited needs its budget,
+                    // built for these channels (D-272).
+                    const WriteLimits& limits =
+                        each.points[out.point].write_limits;
+                    std::uint32_t slot = NO_BUDGET;
+                    if (limits.min_interval_ns > 0 || limits.max_per_day > 0) {
+                        FailSafeBudgets* budgets = fail_safe.budgets;
+                        if (budgets == nullptr ||
+                            channel_index >= budgets->channels().size() ||
+                            &budgets->channels()[channel_index] !=
+                                served.compiled) {
+                            return Status{StatusCode::INVALID_ARGUMENT,
+                                          "a fail-safe output with write "
+                                          "limits has no budget"};
+                        }
+                        slot = budgets->slot_of(channel_index, device, output);
+                    }
+                    engine->slot_of_row_.push_back(slot);
                 }
                 for (std::uint32_t point = 0; point < each.points.size();
                      ++point) {
@@ -106,6 +124,7 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
             channel.safe_results.reserve(channel.rows.size());
             channel.safe_rows.reserve(channel.rows.size());
             channel.safe_shown.reserve(channel.rows.size());
+            channel.safe_expiry.reserve(channel.rows.size());
             if (served.link != nullptr) {
                 const std::size_t capacity = served.link->capacity();
                 channel.pending.reserve(capacity);
@@ -130,6 +149,7 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
             }
         }
         engine->samples_.resize(largest);
+        engine->budgets_ = fail_safe.budgets;
         engine->table_ = std::make_unique<FailSafeTable>(
             row_outputs, fail_safe.grace_ns, now, fail_safe.journal_capacity);
         // 8 is no state: the first cycle writes every `<output>.failsafe`.
@@ -153,9 +173,21 @@ SCADA_RT void ScanEngine::scan() noexcept {
         }
         scan_channel(channel);
     }
+    // A grant asked for wakes the command thread too (D-272), through any
+    // link: every link holds the command thread's one eventfd.
+    if (posted == nullptr && budget_asked_) {
+        for (const Channel& channel : channels_) {
+            if (channel.served.link != nullptr) {
+                posted = channel.served.link;
+                break;
+            }
+        }
+    }
+    budget_asked_ = false;
     // One wake after the last outcome of the cycle is stored, and none
-    // without an outcome (13.3, 0.16). Every link holds its own copy of the
-    // command thread's one eventfd, so any link that posted wakes it.
+    // without an outcome or a grant asked for (13.3, 0.16). Every link
+    // holds its own copy of the command thread's one eventfd, so any link
+    // that posted wakes it.
     if (posted != nullptr) {
         if (posted->wake_command() != 0) {
             wake_errors_.fetch_add(1, std::memory_order_relaxed);

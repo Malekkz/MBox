@@ -215,17 +215,21 @@ void FailSafeTable::enter(std::uint32_t index, Row& row,
     set_state(index, row, FailSafeState::PENDING, now);
 }
 
+bool FailSafeTable::would_send(std::uint32_t row_index,
+                               std::int64_t now) const noexcept {
+    const Row& row = rows_[row_index];
+    return row.state == FailSafeState::PENDING && row.device_usable &&
+           row.output->held.empty() && now >= row.next_send_ns &&
+           action_of(*row.output, row.condition) != nullptr;
+}
+
 bool FailSafeTable::due(std::uint32_t row_index, std::int64_t now,
                         FailSafeWrite& out) noexcept {
     Row& row = rows_[row_index];
-    if (row.state != FailSafeState::PENDING || !row.device_usable ||
-        !row.output->held.empty() || now < row.next_send_ns) {
+    if (!would_send(row_index, now)) {
         return false;
     }
     const OrderChoice* choice = action_of(*row.output, row.condition);
-    if (choice == nullptr) {
-        return false;
-    }
     out = FailSafeWrite{.row = row_index, .choice = *choice};
     // A caller that reports no result does not get the write again before
     // the interval.

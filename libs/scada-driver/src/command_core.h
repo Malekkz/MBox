@@ -21,6 +21,7 @@
 // be read from any.
 
 #include "command_link.h"
+#include "fail_safe_budget.h"
 #include "scada/common/large_allocator.h"
 #include "scada/driver/carry_types.h"
 #include "scada/driver/command_check.h"
@@ -279,6 +280,23 @@ public:
     void take_over(CommandCore& old, const CommandCarry& carry,
                    std::int64_t now_ns, std::int64_t wall_ns) noexcept;
 
+    // The budgets of fail-safe writes (D-272), built for this core's
+    // configuration and shared with the scan thread; borrowed, they must
+    // outlive the core. Before the first `take`; null: none.
+    void attach_fail_safe_budgets(FailSafeBudgets* budgets) noexcept {
+        budgets_ = budgets;
+    }
+
+    // The command thread, once per loop (D-272; review by a person): every
+    // use the scan thread posted is counted with its point's limiter (a
+    // sent write, whatever its source, CS `write_limits`) or gives its
+    // reservation back; then each WANTED slot is GRANTED with a
+    // reservation, SPENT when the day's budget is spent, or left WANTED
+    // until the limits allow one (`min_interval`, or a reservation of a
+    // request). True while a slot is still WANTED, so that the thread looks
+    // again soon: the scan thread asks only once. Allocates nothing.
+    bool serve_fail_safe(std::int64_t now_ns) noexcept;
+
     // A request taken from the `cmd` queue of `source` at `now_ns`
     // (monotonic; `wall_ns` the realtime clock, for the result's time):
     // answered at once, or an order to its channel's worker.
@@ -432,6 +450,13 @@ private:
     // outputs, in the order of the channels and devices.
     [[nodiscard]] std::size_t point_index(
         const TargetRef& target) const noexcept;
+    // The limiter of a budget slot's target point, or null.
+    [[nodiscard]] WriteLimiter* limiter_of(std::uint32_t slot) noexcept;
+    // Every fail-safe use posted, counted or given back (serve, reload).
+    void take_fail_safe_uses() noexcept;
+    // At a reload: the grants `old` holds follow their outputs (D-272).
+    void take_fail_safe_grants(const CommandCore& old,
+                               const CommandCarry& carry) noexcept;
     [[nodiscard]] std::size_t output_index(
         const TargetRef& target) const noexcept;
     // The resolved target of a request at `now_ns`, with its reference
@@ -518,7 +543,12 @@ private:
     // Per channel, per device: where its points and outputs start.
     std::vector<std::vector<std::size_t>> first_point_;
     std::vector<std::vector<std::size_t>> first_output_;
-    std::vector<std::optional<WriteLimiter>> limiters_;     // per point
+    std::vector<std::optional<WriteLimiter>> limiters_;  // per point
+    // The fail-safe budgets and the expiry of the next grant: each grant
+    // has its own, counting down from the largest, so that its reservation
+    // never lapses and is found again by it (D-272).
+    FailSafeBudgets* budgets_ = nullptr;
+    std::int64_t next_grant_ = std::numeric_limits<std::int64_t>::max();
     std::vector<std::optional<RateReference>> references_;  // per output
     std::vector<std::uint32_t> pending_;  // per output: its orders in flight
     // Per output: its selection, and where it is (8.6). Sized at the start.

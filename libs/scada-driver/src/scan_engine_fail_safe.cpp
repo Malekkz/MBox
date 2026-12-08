@@ -135,14 +135,35 @@ SCADA_RT void ScanEngine::send_safe_writes(Channel& channel,
     channel.safe_writes.clear();
     channel.safe_rows.clear();
     channel.safe_shown.clear();
+    channel.safe_expiry.clear();
     if (channel.served.state == nullptr) {
         return;  // never usable: `due` gives nothing (13.5)
     }
     const CompiledChannel& compiled = *channel.served.compiled;
     for (const std::uint32_t row : channel.rows) {
+        if (!table_->would_send(row, now)) {
+            continue;
+        }
+        // A limited target's write needs a grant of its budget first
+        // (CS `write_limits`, 8.13.4; D-272): asked for, it goes at a later
+        // cycle; with the day's budget spent, the row is FAILED.
+        std::int64_t expiry = 0;
+        const std::uint32_t slot = slot_of_row_[row];
+        if (slot != NO_BUDGET) {
+            bool asked = false;
+            const BudgetTake take = budgets_->take(slot, expiry, asked);
+            if (take == BudgetTake::WAIT) {
+                budget_asked_ = budget_asked_ || asked;
+                continue;
+            }
+            if (take == BudgetTake::SPENT) {
+                table_->limit_spent(row, now);
+                continue;
+            }
+        }
         FailSafeWrite write{};
         if (!table_->due(row, now, write)) {
-            continue;
+            continue;  // never: would_send held
         }
         const FailSafePlace& place = places_[row];
         const CompiledOutput& output = table_->output(row);
@@ -153,6 +174,7 @@ SCADA_RT void ScanEngine::send_safe_writes(Channel& channel,
                      .value = safe_raw(point, output, write.choice)});
         channel.safe_rows.push_back(row);
         channel.safe_shown.push_back(&shown_of(output.fail_safe, write.choice));
+        channel.safe_expiry.push_back(expiry);
     }
     if (channel.safe_writes.empty()) {
         return;
@@ -184,6 +206,12 @@ SCADA_RT void ScanEngine::send_safe_writes(Channel& channel,
         const CompiledOutput& output = table_->output(row);
         note_result(channel, status, result);
         table_->result(row, last_sent, result);
+        if (const std::uint32_t slot = slot_of_row_[row]; slot != NO_BUDGET) {
+            // A write counts when its first byte is sent: everything but
+            // NOT_WRITTEN (8.9).
+            budgets_->used(slot, result != HalWriteResult::NOT_WRITTEN,
+                           first_sent, channel.safe_expiry[index]);
+        }
         // The 0.16 tag rules hold for a fail-safe write as for an order's.
         settle_point(channel, place.device, output.point, result,
                      *channel.safe_shown[index]);
@@ -196,6 +224,13 @@ SCADA_RT void ScanEngine::publish_fail_safe_states(Channel& channel) noexcept {
     TagSink& tags = *channel.served.tags;
     for (const std::uint32_t row : channel.rows) {
         const auto now_state = static_cast<std::uint8_t>(table_->state(row));
+        // A row no longer trying gives back a grant it did not use, and
+        // drops a wish or a spent budget, so a new condition asks afresh.
+        if (const std::uint32_t slot = slot_of_row_[row];
+            slot != NO_BUDGET &&
+            now_state != static_cast<std::uint8_t>(FailSafeState::PENDING)) {
+            budgets_->give_back(slot);
+        }
         if (now_state == shown_[row]) {
             continue;
         }

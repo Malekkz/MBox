@@ -10,6 +10,7 @@
 #include "../src/command_core.h"
 #include "../src/command_link.h"
 #include "../src/command_thread.h"
+#include "../src/fail_safe_budget.h"
 #include "hold_fail_safe.h"
 #include "sim_transport.h"
 
@@ -668,6 +669,184 @@ TEST(CommandCarry, ACarriedReservationIsReleasedOnce) {
     ASSERT_TRUE(rig.link.refuse(order, Reason::COMM_FAIL));  // nothing sent
     core.collect(NOW, WALL);
     core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 14.0, 7), NOW, WALL);
+    EXPECT_EQ(core.in_flight(), 1U);
+}
+
+// --- Fail-safe write budgets (D-272) -------------------------------------
+
+// Every device's output gets a safe order, so its limited target has a
+// fail-safe budget slot.
+CompiledConfig& with_safe(CompiledConfig& config) {
+    for (CompiledDevice& device : config.channels[0].devices) {
+        device.outputs[0].fail_safe.safe =
+            OrderChoice{.list = OrderList::VALUE, .pattern = 125, .width = 16};
+    }
+    return config;
+}
+
+// The scan thread's side of a slot: asks, and once granted sends.
+struct ScanSide {
+    detail::FailSafeBudgets& budgets;
+    std::uint32_t slot;
+    std::int64_t expiry = 0;
+    detail::BudgetTake take() {
+        bool asked = false;
+        return budgets.take(slot, expiry, asked);
+    }
+};
+
+std::uint32_t pump_slot(const detail::FailSafeBudgets& budgets,
+                        const CompiledConfig& config) {
+    return budgets.slot_of(0, device_named(config.channels[0], "pump"), 0);
+}
+
+TEST(FailSafeBudgetServe, AFailSafeWriteIsCountedLikeAnyWrite) {
+    Rig rig(WriteLimits{.max_per_day = 1}, true);
+    detail::FailSafeBudgets budgets(with_safe(rig.old_config).channels);
+    rig.old_core.attach_fail_safe_budgets(&budgets);
+    ScanSide scan{budgets, pump_slot(budgets, rig.old_config)};
+    ASSERT_EQ(scan.take(), detail::BudgetTake::WAIT);
+    EXPECT_FALSE(rig.old_core.serve_fail_safe(NOW));
+    ASSERT_EQ(scan.take(), detail::BudgetTake::SEND);
+    budgets.used(scan.slot, true, NOW, scan.expiry);
+    EXPECT_FALSE(rig.old_core.serve_fail_safe(NOW));
+    // The day's one write was the fail-safe write: an operator's is refused
+    // by the same limit, whatever its source (CS `write_limits`).
+    rig.old_core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 12.5, 5),
+                      NOW, WALL);
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::RATE_LIMITED));
+}
+
+TEST(FailSafeBudgetServe, AGrantHoldsItsWriteUntilItIsGivenBack) {
+    Rig rig(WriteLimits{.max_per_day = 1}, true);
+    detail::FailSafeBudgets budgets(with_safe(rig.old_config).channels);
+    rig.old_core.attach_fail_safe_budgets(&budgets);
+    ScanSide scan{budgets, pump_slot(budgets, rig.old_config)};
+    (void)scan.take();
+    (void)rig.old_core.serve_fail_safe(NOW);
+    ASSERT_EQ(budgets.state(scan.slot), detail::BudgetSlot::GRANTED);
+    rig.old_core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 12.5, 5),
+                      NOW, WALL);
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::RATE_LIMITED));
+    // The condition ends unused: the reservation is given back.
+    budgets.give_back(scan.slot);
+    (void)rig.old_core.serve_fail_safe(NOW);
+    rig.old_core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 13.0, 6),
+                      NOW, WALL);
+    EXPECT_EQ(rig.old_core.in_flight(), 1U);
+}
+
+TEST(FailSafeBudgetServe, NotWrittenGivesTheReservationBack) {
+    Rig rig(WriteLimits{.max_per_day = 1}, true);
+    detail::FailSafeBudgets budgets(with_safe(rig.old_config).channels);
+    rig.old_core.attach_fail_safe_budgets(&budgets);
+    ScanSide scan{budgets, pump_slot(budgets, rig.old_config)};
+    (void)scan.take();
+    (void)rig.old_core.serve_fail_safe(NOW);
+    ASSERT_EQ(scan.take(), detail::BudgetTake::SEND);
+    budgets.used(scan.slot, false, NOW, scan.expiry);  // NOT_WRITTEN
+    (void)rig.old_core.serve_fail_safe(NOW);
+    rig.old_core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 12.5, 5),
+                      NOW, WALL);
+    EXPECT_EQ(rig.old_core.in_flight(), 1U);
+}
+
+TEST(FailSafeBudgetServe, ASpentDayIsSpent) {
+    Rig rig(WriteLimits{.max_per_day = 1}, true);
+    detail::FailSafeBudgets budgets(with_safe(rig.old_config).channels);
+    rig.old_core.attach_fail_safe_budgets(&budgets);
+    rig.old_core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 12.5, 5),
+                      NOW, WALL);
+    Order order{};
+    ASSERT_TRUE(rig.take(order, true));
+    ASSERT_TRUE(rig.answer(order, true, SCADA_RESULT_OK));
+    rig.old_core.collect(NOW, WALL);
+    ScanSide scan{budgets, pump_slot(budgets, rig.old_config)};
+    (void)scan.take();
+    EXPECT_FALSE(rig.old_core.serve_fail_safe(NOW));
+    EXPECT_EQ(budgets.state(scan.slot), detail::BudgetSlot::SPENT);
+    EXPECT_EQ(scan.take(), detail::BudgetTake::SPENT);
+}
+
+TEST(FailSafeBudgetServe, AMinimumIntervalKeepsTheSlotWanted) {
+    Rig rig(WriteLimits{.min_interval_ns = 10 * SECOND}, true);
+    detail::FailSafeBudgets budgets(with_safe(rig.old_config).channels);
+    rig.old_core.attach_fail_safe_budgets(&budgets);
+    rig.old_core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 12.5, 5),
+                      NOW, WALL);
+    Order order{};
+    ASSERT_TRUE(rig.take(order, true));
+    ASSERT_TRUE(rig.answer(order, true, SCADA_RESULT_OK));
+    rig.old_core.collect(NOW, WALL);
+    ScanSide scan{budgets, pump_slot(budgets, rig.old_config)};
+    (void)scan.take();
+    // Not spent, only early: still asked for, and looked at again.
+    EXPECT_TRUE(rig.old_core.serve_fail_safe(NOW + SECOND));
+    EXPECT_EQ(budgets.state(scan.slot), detail::BudgetSlot::WANTED);
+    EXPECT_FALSE(rig.old_core.serve_fail_safe(NOW + (11 * SECOND)));
+    EXPECT_EQ(budgets.state(scan.slot), detail::BudgetSlot::GRANTED);
+}
+
+TEST(FailSafeBudgetCarry, AHeldGrantFollowsItsOutputAcrossAReload) {
+    Rig rig(WriteLimits{.max_per_day = 1}, true);
+    detail::FailSafeBudgets budgets(with_safe(rig.old_config).channels);
+    rig.old_core.attach_fail_safe_budgets(&budgets);
+    ScanSide scan{budgets, pump_slot(budgets, rig.old_config)};
+    (void)scan.take();
+    (void)rig.old_core.serve_fail_safe(NOW);
+    const std::int64_t expiry = budgets.expiry(scan.slot);
+    std::optional<detail::FailSafeBudgets> fresh;
+    rig.edit_carry = [&rig, &fresh](CommandCarry& /*carry*/) {
+        fresh.emplace(rig.new_config.channels);
+        rig.now_core->attach_fail_safe_budgets(&*fresh);
+    };
+    // The devices swap places: the grant follows the pump's output.
+    CompiledConfig next = Rig::direct(make_config(true, {.max_per_day = 1}));
+    CommandCore& core = rig.reload(std::move(with_safe(next)));
+    ASSERT_TRUE(fresh.has_value());
+    const std::uint32_t moved = pump_slot(*fresh, rig.new_config);
+    EXPECT_EQ(fresh->state(moved), detail::BudgetSlot::GRANTED);
+    EXPECT_EQ(fresh->expiry(moved), expiry);
+    // Its reservation came with it: the day's write is still held.
+    core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 13.0, 6), NOW, WALL);
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::RATE_LIMITED));
+    // Sent on the new side, it is counted once.
+    ScanSide next_scan{*fresh, moved};
+    ASSERT_EQ(next_scan.take(), detail::BudgetTake::SEND);
+    fresh->used(moved, true, NOW, next_scan.expiry);
+    (void)core.serve_fail_safe(NOW);
+    core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 14.0, 7), NOW, WALL);
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::RATE_LIMITED));
+}
+
+TEST(FailSafeBudgetCarry, AUseNotYetTakenIsCountedAcrossAReload) {
+    Rig rig(WriteLimits{.max_per_day = 1}, true);
+    detail::FailSafeBudgets budgets(with_safe(rig.old_config).channels);
+    rig.old_core.attach_fail_safe_budgets(&budgets);
+    ScanSide scan{budgets, pump_slot(budgets, rig.old_config)};
+    (void)scan.take();
+    (void)rig.old_core.serve_fail_safe(NOW);
+    ASSERT_EQ(scan.take(), detail::BudgetTake::SEND);
+    budgets.used(scan.slot, true, NOW, scan.expiry);  // not yet served
+    CompiledConfig next = Rig::direct(make_config(false, {.max_per_day = 1}));
+    CommandCore& core = rig.reload(std::move(next));
+    core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 13.0, 6), NOW, WALL);
+    EXPECT_EQ(rig.last().protocol_error, code_of(Reason::RATE_LIMITED));
+}
+
+TEST(FailSafeBudgetCarry, AGrantWithNoSlotAfterAReloadIsReleased) {
+    Rig rig(WriteLimits{.max_per_day = 1}, true);
+    detail::FailSafeBudgets budgets(with_safe(rig.old_config).channels);
+    rig.old_core.attach_fail_safe_budgets(&budgets);
+    ScanSide scan{budgets, pump_slot(budgets, rig.old_config)};
+    (void)scan.take();
+    (void)rig.old_core.serve_fail_safe(NOW);
+    ASSERT_EQ(budgets.state(scan.slot), detail::BudgetSlot::GRANTED);
+    // The new configuration has no safe order: no slot holds the grant,
+    // and its reservation is given back.
+    CompiledConfig next = Rig::direct(make_config(false, {.max_per_day = 1}));
+    CommandCore& core = rig.reload(std::move(next));
+    core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 13.0, 6), NOW, WALL);
     EXPECT_EQ(core.in_flight(), 1U);
 }
 

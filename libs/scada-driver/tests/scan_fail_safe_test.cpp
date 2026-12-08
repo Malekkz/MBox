@@ -8,9 +8,11 @@
 #include "command_link.h"
 #include "compile_fixture.h"
 #include "fail_safe.h"
+#include "fail_safe_budget.h"
 #include "hal_fixture.h"
 #include "scada/common/fd.h"
 #include "scada/common/realtime.h"
+#include "scada/common/status.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/hal.h"
@@ -24,11 +26,14 @@
 
 #include <gtest/gtest.h>
 #include <sys/eventfd.h>
+#include <sys/types.h>
+#include <unistd.h>
 
 #include <array>
 #include <bit>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -64,11 +69,12 @@ constexpr std::size_t CAPACITY = 8;
 // written out (the fixture's file gives an output the remote ones):
 // `on_shutdown: safe`, `on_control_loss: { safe, after: 0s }`, and
 // `on_generation_change: hold`.
-std::string tree() {
+std::string tree(const std::string& limits = "") {
     return test::one_device(
                "          - { name: button, address: { line: 3, direction: "
                "input } }\n"
-               "          - { name: lamp, access: rw, storage: volatile, "
+               "          - { name: lamp, access: rw, storage: volatile, " +
+               limits +
                "address: { line: 5, direction: output, at_start: hold } }\n") +
            "outputs:\n"
            "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
@@ -124,14 +130,19 @@ private:
 class ScanFailSafeTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        HalCompiled compiled = compile_with(hal_, tree());
+        set_up("");
+        build(state_.get());
+    }
+
+    // The fixture over `tree(limits)`, the engine not yet built.
+    void set_up(const std::string& limits) {
+        HalCompiled compiled = compile_with(hal_, tree(limits));
         ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
         config_ = std::move(compiled.config);
         ASSERT_EQ(hal_.open_channel(config_.channels.at(0), state_),
                   HalStatus::OK);
         ASSERT_TRUE(wake_.valid());
         ASSERT_TRUE(link_.open(wake_.get()).ok());
-        build(state_.get());
     }
 
     void build(HalChannelState* state) {
@@ -141,10 +152,11 @@ protected:
                         .tags = &tags_,
                         .link = &link_,
                         .host = &host_}};
-        auto made = ScanEngine::create(
-            hal_, channels, clock_,
-            detail::FailSafeSettings{.grace_ns = GRACE_NS,
-                                     .journal_capacity = 64});
+        auto made =
+            ScanEngine::create(hal_, channels, clock_,
+                               detail::FailSafeSettings{.grace_ns = GRACE_NS,
+                                                        .journal_capacity = 64,
+                                                        .budgets = budgets_});
         ASSERT_TRUE(made.ok());
         engine_ = std::move(made).value();
     }
@@ -196,9 +208,19 @@ protected:
     Fd wake_{::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)};
     OrderLink link_{CAPACITY, 1};
     std::unique_ptr<ScanEngine> engine_;
+    detail::FailSafeBudgets* budgets_ = nullptr;
     std::uint64_t tickets_ = 0;
 
     [[nodiscard]] ScanEngine& engine() { return *engine_; }
+    [[nodiscard]] CompiledConfig& config() { return config_; }
+    // How often the command thread's eventfd was raised; read empty.
+    [[nodiscard]] std::uint64_t wakes() const {
+        std::uint64_t count = 0;
+        return ::read(wake_.get(), &count, sizeof(count)) ==
+                       static_cast<ssize_t>(sizeof(count))
+                   ? count
+                   : 0;
+    }
 };
 
 // --- Control lost ----------------------------------------------------------
@@ -450,6 +472,111 @@ TEST_F(ScanFailSafeTest, TheGenerationLimitSendsAHoldOutputSafe) {
     engine().scan();
     EXPECT_EQ(safe_writes(), 1U);
     EXPECT_FALSE(lines_.lines[LAMP_LINE].level);
+}
+
+// --- The write budget (D-272) ------------------------------------------------
+
+// The lamp's target with `write_limits`: its fail-safe write needs a grant
+// of its budget, which the test gives as the command thread would.
+class ScanBudgetTest : public ScanFailSafeTest {
+protected:
+    void SetUp() override {
+        set_up("write_limits: { max_per_day: 10 }, ");
+        budgets_store_.emplace(config().channels);
+        budgets_ = &*budgets_store_;
+        build(state_.get());
+        slot_ = budgets_store_->slot_of(0, 0, 0);
+        ASSERT_NE(slot_, detail::NO_BUDGET);
+    }
+    std::optional<detail::FailSafeBudgets> budgets_store_;
+    std::uint32_t slot_ = detail::NO_BUDGET;
+};
+
+TEST_F(ScanBudgetTest, ALimitedOutputWithoutABudgetIsRefused) {
+    const std::array<ScanChannel, 1> channels{
+        ScanChannel{.compiled = &config().channels.at(0),
+                    .state = state_.get(),
+                    .tags = &tags_,
+                    .link = &link_,
+                    .host = &host_}};
+    EXPECT_EQ(ScanEngine::create(hal_, channels, clock_,
+                                 detail::FailSafeSettings{.grace_ns = 0})
+                  .status()
+                  .code(),
+              StatusCode::INVALID_ARGUMENT);
+}
+
+TEST_F(ScanBudgetTest, TheWriteWaitsForItsGrantThenIsCounted) {
+    seen_up();
+    (void)wakes();
+    host_.set(true, ControlRead::DOWN);
+    clock_.advance(1);
+    engine().scan();
+    // Asked for, not sent; the command thread is woken to grant it.
+    EXPECT_EQ(safe_writes(), 0U);
+    EXPECT_EQ(budgets_->state(slot_), detail::BudgetSlot::WANTED);
+    EXPECT_EQ(failsafe(), 2);
+    EXPECT_EQ(wakes(), 1U);
+    clock_.advance(1);
+    engine().scan();  // still waiting: asked once, no second wake
+    EXPECT_EQ(wakes(), 0U);
+    ASSERT_TRUE(budgets_->grant(slot_, 4321));
+    clock_.advance(1);
+    engine().scan();
+    EXPECT_EQ(safe_writes(), 1U);
+    EXPECT_EQ(failsafe(), 1);
+    detail::BudgetUse use{};
+    ASSERT_TRUE(budgets_->take_use(use));
+    EXPECT_TRUE(use.sent);
+    EXPECT_EQ(use.expiry_ns, 4321);
+}
+
+TEST_F(ScanBudgetTest, ASpentBudgetFailsTheRow) {
+    seen_up();
+    host_.set(true, ControlRead::DOWN);
+    clock_.advance(1);
+    engine().scan();
+    ASSERT_TRUE(budgets_->spend(slot_));
+    clock_.advance(1);
+    engine().scan();
+    EXPECT_EQ(failsafe(), 3);
+    EXPECT_EQ(safe_writes(), 0U);
+    EXPECT_EQ(engine().fail_safe_failures(), 1U);
+    // FAILED is no longer trying: the spent slot is dropped for the next
+    // condition.
+    EXPECT_EQ(budgets_->state(slot_), detail::BudgetSlot::EMPTY);
+}
+
+TEST_F(ScanBudgetTest, AGrantUnusedAtTheEndOfTheConditionIsReturned) {
+    seen_up();
+    host_.set(true, ControlRead::DOWN);
+    clock_.advance(1);
+    engine().scan();
+    ASSERT_TRUE(budgets_->grant(slot_, 55));
+    host_.set(true, ControlRead::UP);  // control is back before the write
+    clock_.advance(1);
+    engine().scan();
+    EXPECT_EQ(safe_writes(), 0U);
+    EXPECT_EQ(budgets_->state(slot_), detail::BudgetSlot::EMPTY);
+    detail::BudgetUse use{};
+    ASSERT_TRUE(budgets_->take_use(use));
+    EXPECT_FALSE(use.sent);
+    EXPECT_EQ(use.expiry_ns, 55);
+}
+
+TEST_F(ScanBudgetTest, NotWrittenIsPostedAsNotSent) {
+    seen_up();
+    host_.set(true, ControlRead::DOWN);
+    lines_.unusable = true;
+    clock_.advance(1);
+    engine().scan();
+    ASSERT_TRUE(budgets_->grant(slot_, 66));
+    clock_.advance(1);
+    engine().scan();
+    detail::BudgetUse use{};
+    ASSERT_TRUE(budgets_->take_use(use));
+    EXPECT_FALSE(use.sent);
+    EXPECT_EQ(use.expiry_ns, 66);
 }
 
 // --- The journal -----------------------------------------------------------
