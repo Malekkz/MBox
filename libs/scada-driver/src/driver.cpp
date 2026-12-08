@@ -554,6 +554,9 @@ private:
     [[nodiscard]] Status report_waiting() noexcept;
     // Says what the store mode waits for, to the service manager and, when
     // it changed, to the log at `level`.
+    // What the attach just made did with retained values (TD 12), once
+    // per attach: the record `driver-retained` (D-266). Not real-time.
+    void log_retained() noexcept;
     void waiting_for(std::string_view text, LogLevel level,
                      std::string_view message_id) noexcept;
     // B1, then the attach, then the main thread's owner and the writers'
@@ -1100,6 +1103,7 @@ Status Driver::Impl::attach() noexcept {
                           "attach as " + settings_.process +
                               " failed with code " + std::to_string(code));
     }
+    log_retained();
     return {};
 }
 
@@ -2433,6 +2437,26 @@ Status Driver::Impl::report_waiting() noexcept {
     return {};
 }
 
+void Driver::Impl::log_retained() noexcept {
+    scada_retain_status_t status{};
+    if (scada_tag_retain_status(ctx_, &status) != SCADA_OK) {
+        return;
+    }
+    try {
+        log(LogLevel::INFO, "retained values restored",
+            {{"MESSAGE_ID", "driver-retained"},
+             {"VALUES_RESTORED", std::to_string(status.values_restored)},
+             {"FINAL_WAITS_EXPIRED",
+              std::to_string(status.final_waits_expired)},
+             {"FILES_REJECTED", std::to_string(status.files_rejected)},
+             {"DIRECTORY_UNUSABLE", std::to_string(status.directory_unusable)},
+             {"AGES_UNKNOWN", std::to_string(status.ages_unknown)}});
+    } catch (const std::bad_alloc&) {
+        // The record is diagnosis only: without memory it is left out.
+        return;
+    }
+}
+
 void Driver::Impl::waiting_for(std::string_view text, LogLevel level,
                                std::string_view message_id) noexcept {
     if (text == waiting_for_) {
@@ -2517,6 +2541,7 @@ detail::AttachVerdict Driver::Impl::connect(Status& failure) noexcept {
     switch (verdict) {
         case detail::AttachVerdict::ATTACHED:
             pin_small_block();
+            log_retained();
             break;
         case detail::AttachVerdict::WAIT:
             waiting_for("waiting for the tag database", LogLevel::NOTICE,
