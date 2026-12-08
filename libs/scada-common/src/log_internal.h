@@ -172,7 +172,8 @@ private:
 };
 
 // The one producer of a queue (PR 182 S4): the first thread to ask owns
-// it for the queue's life. A second producer would corrupt the ring; the
+// it until `release`, after which the next thread to ask owns it (a
+// hand-over, D-260). Two producers at once would corrupt the ring; the
 // queue ends the process when `accepts` says no.
 class ProducerCheck {
 public:
@@ -186,6 +187,14 @@ public:
         return owner_.compare_exchange_strong(none, self,
                                               std::memory_order_relaxed) ||
                none == self;
+    }
+
+    // No thread owns the queue any more; the next one to push becomes its
+    // owner. The caller orders the old owner's last push before the new
+    // owner's first (the join of the old thread, then the new thread's
+    // start or start signal), so relaxed suffices.
+    void release() noexcept {
+        owner_.store(std::thread::id{}, std::memory_order_relaxed);
     }
 
 private:

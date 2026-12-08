@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -410,6 +411,145 @@ TEST_F(Queued, OneProducerAndTheDrainUnderLoad) {
     }
     EXPECT_EQ(delivered, accepted);
     EXPECT_TRUE(ordered);
+}
+
+// --- Hand-over of a queue to a later thread (#324, D-260) -----------------
+
+// Pushes `message` into `queue` from a thread of its own, which is joined
+// before the return: what a driver's worker of one attach does before the
+// next attach's worker takes its queue.
+void push_from_a_thread(LogQueue& queue, std::string_view message) {
+    const std::jthread producer([&queue, message] {
+        static_cast<void>(queue.push(LogLevel::INFO, TIME_NS, message));
+    });
+}
+
+TEST_F(Queued, AHandOverOfAQueueWithoutAProducerChangesNothing) {
+    if (!start()) {
+        FAIL() << "logger or queue not made";
+    }
+    queue().hand_over();
+    push_from_a_thread(queue(), "first");
+    EXPECT_TRUE(logger().flush(WAIT).ok());
+    EXPECT_EQ(capture().snapshot(),
+              std::vector<std::string>{"6|unit-test|first"});
+}
+
+// A thread that pushes `message` into `queue` and then waits, alive, until
+// it is destroyed. A thread that has been joined can give its id to the
+// next thread made (the C library reuses its stack, #324), so the death
+// tests keep the earlier producer alive: two live threads never share an
+// id, and the push of the next one is certainly another thread's.
+class ParkedProducer {
+public:
+    ParkedProducer(LogQueue& queue, std::string_view message)
+        : thread_([this, &queue, message] {
+              static_cast<void>(queue.push(LogLevel::INFO, TIME_NS, message));
+              std::unique_lock lock(mutex_);
+              pushed_ = true;
+              changed_.notify_all();
+              changed_.wait(lock, [this] { return released_; });
+          }) {
+        std::unique_lock lock(mutex_);
+        changed_.wait(lock, [this] { return pushed_; });
+    }
+    ~ParkedProducer() {
+        {
+            const std::scoped_lock lock(mutex_);
+            released_ = true;
+        }
+        changed_.notify_all();
+    }
+    ParkedProducer(const ParkedProducer&) = delete;
+    ParkedProducer& operator=(const ParkedProducer&) = delete;
+    ParkedProducer(ParkedProducer&&) = delete;
+    ParkedProducer& operator=(ParkedProducer&&) = delete;
+
+private:
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    bool pushed_ = false;
+    bool released_ = false;
+    std::jthread thread_;  // last: joined first, after the release
+};
+
+// A Logger with one queue, inside the death test's own process; calls
+// `steps` with the queue.
+template <typename Steps>
+void with_a_queue(Steps steps) {
+    Capture capture;
+    Result<Logger> made = make_logger(capture, scada::log_test::CAPACITY);
+    if (!made.ok()) {
+        return;
+    }
+    Logger logger = std::move(made).value();
+    Result<std::shared_ptr<LogQueue>> queue = logger.make_queue(SIZE);
+    if (!queue.ok()) {
+        return;
+    }
+    steps(*queue.value());
+}
+
+// Each hand-over passes the queue to the next thread. The earlier producers
+// stay alive and never push again, as the contract allows, so that each
+// next producer is certainly another thread: a joined thread can give its
+// id to the next one made (#324).
+TEST_F(Queued, AQueueHandedOverPassesToTheNextThread) {
+    if (!start()) {
+        FAIL() << "logger or queue not made";
+    }
+    {
+        const ParkedProducer first(queue(), "first life");
+        queue().hand_over();
+        const ParkedProducer second(queue(), "second life");
+        queue().hand_over();
+        push_from_a_thread(queue(), "third life");
+    }
+    EXPECT_TRUE(logger().flush(WAIT).ok());
+    const std::vector<std::string> expected{
+        "6|unit-test|first life",
+        "6|unit-test|second life",
+        "6|unit-test|third life",
+    };
+    EXPECT_EQ(capture().snapshot(), expected);
+}
+
+// A second thread pushes into a queue that has a producer, with no
+// hand-over between.
+void push_without_a_hand_over(LogQueue& queue) {
+    const ParkedProducer first(queue, "first");
+    push_from_a_thread(queue, "second");
+}
+
+// A hand-over to a second thread, then a push from a third.
+void push_after_a_hand_over(LogQueue& queue) {
+    const ParkedProducer first(queue, "first");
+    queue.hand_over();
+    const ParkedProducer second(queue, "second");
+    // Reached only if the second thread's push was accepted: with a
+    // hand-over that did nothing, the process would end before this.
+    static_cast<void>(
+        std::fputs("the second thread is the producer\n", stderr));
+    push_from_a_thread(queue, "third");
+}
+
+// Without a hand-over a second thread's push ends the process: the check
+// binds a queue to its producer.
+TEST(QueuedDeathTest, WithoutAHandOverASecondThreadEndsTheProcess) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    // NOLINTNEXTLINE(scada-banned): the goto is inside the framework's death-test macro
+    EXPECT_DEATH(with_a_queue(push_without_a_hand_over),
+                 "a second thread pushed into a log queue");
+}
+
+// After a hand-over the next thread is the producer, and the check is armed
+// again: a third thread's push ends the process.
+TEST(QueuedDeathTest, AfterAHandOverAThirdThreadEndsTheProcess) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    // NOLINTNEXTLINE(scada-banned): the goto is inside the framework's death-test macro
+    EXPECT_DEATH(with_a_queue(push_after_a_hand_over),
+                 "the second thread is the producer.*"
+                 "a second thread pushed into a log queue");
 }
 
 }  // namespace
