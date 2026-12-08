@@ -406,6 +406,16 @@ public:
     // the channel's devices; every count 0 for an index out of range.
     [[nodiscard]] const DeviceCounts& device_counts(
         std::uint32_t device) const noexcept;
+    // The bytes of the decode text buffer (2.2) and of device `device`'s
+    // chain text room (5.5; 0 for an index out of range), as built.
+    [[nodiscard]] std::size_t text_buffer_bytes() const noexcept {
+        return text_.size();
+    }
+    [[nodiscard]] std::size_t chain_text_bytes(
+        std::uint32_t device) const noexcept {
+        return device < devices_.size() ? devices_[device].chain_text.size()
+                                        : 0;
+    }
     // `sys.dev.<device>.response_ms`; 0 for an index out of range.
     [[nodiscard]] double response_ms(std::uint32_t device) const noexcept;
     // `sys.dev.<device>.points_absent`: its points ABSENT now; 0 for an
@@ -607,6 +617,13 @@ private:
         LargeVector<RequestRest> rests;  // per planned request
         // Samples of a chain of companions until its last request (5.5).
         LargeVector<DeliveredSample> chain;
+        // The chain text room (5.5): the text of the held STRING samples,
+        // copied at the end of each answer of the chain, as the frame and
+        // the text buffer hold one answer only. The device's decoded-text
+        // bound once per request of its longest chain; empty for a device
+        // with no STRING point in a chain.
+        LargeVector<std::byte> chain_text;
+        std::size_t chain_text_used = 0;
         std::uint32_t attempts = 0;  // failed attempts of the request
         std::uint32_t verdict_request = 0;
         bool any_resting = false;
@@ -720,6 +737,15 @@ private:
     // Holds `batch_`'s STRING VALUE samples within the device's decoded-
     // text bound (DI 5.1, D-238).
     SCADA_RT void bound_text(std::uint32_t device) noexcept;
+    // DI 5.1: each STRING VALUE sample of the answer just decoded lies in
+    // `frame` or in the used part of the text buffer; one outside both is
+    // DEVICE_INVALID, BAD with OUT_OF_RANGE. Counts the sink's text faults.
+    SCADA_RT void check_text(DeviceRun& run, std::span<const std::byte> frame,
+                             const SampleSink& sink) noexcept;
+    // DI 5.5: copies a held STRING sample's text into the device's chain
+    // text room and points it there; false when it does not fit.
+    SCADA_RT [[nodiscard]] static bool hold_text(
+        DeviceRun& run, DeliveredSample& sample) noexcept;
     // TagSink::sample_begins' `text_bytes` of `sample`.
     SCADA_RT [[nodiscard]] static std::size_t text_bytes(
         const DeliveredSample& sample) noexcept;
@@ -807,7 +833,11 @@ private:
     std::vector<DeviceRun> devices_;
     std::vector<std::byte> tx_;
     std::vector<std::byte> rx_;
-    LargeVector<DeliveredSample> sink_storage_;      // D-240
+    LargeVector<DeliveredSample> sink_storage_;  // D-240
+    // The decode text buffer (2.2): the largest decoded-text bound of the
+    // channel's devices that is above that device's `max_frame_bytes`;
+    // empty when none is.
+    LargeVector<std::byte> text_;
     std::vector<std::vector<OutputWrites>> writes_;  // per device, output
     std::vector<PendingOrder> orders_;  // reserved to max_pending_writes
     // A read-back of a write's feedback (8.10; B3): read `point` of `device`

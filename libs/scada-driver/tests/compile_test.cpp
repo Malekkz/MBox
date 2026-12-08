@@ -550,6 +550,50 @@ TEST(Compile, AChannelTheFileDisablesKeepsNoReason) {
     EXPECT_TRUE(config.channels.front().not_run.empty());
 }
 
+// The shape of the memory gate's converting tree (D-255): `latin1` strings
+// whose quality comes from a register no request of theirs reaches are
+// planned as chains holding STRING points (read first, in address order), and
+// the device declares a decoded-text bound above its frame, so its channel has
+// a decode text buffer and the device a chain text room.
+TEST(Compile, ConvertingStringsWithAFarCompanionAreChainedWithABound) {
+    const std::string quality =
+        "quality_from: [ { point: h, bit: 0, map: { 1: bad } } ], ";
+    const std::optional<conf::ExpandedConfig> file =
+        test::expanded_of(test::one_device(
+            "          - { name: s0, " + quality +
+            "address: { table: holding, register: 0, type: string, length: 2, "
+            "encoding: latin1 } }\n"
+            "          - { name: s1, " +
+            quality +
+            "address: { table: holding, register: 1, type: string, length: 2, "
+            "encoding: latin1 } }\n"
+            "          - { name: h, address: { table: holding, register: 1000, "
+            "type: uint16 } }\n"));
+    if (!file) {
+        FAIL() << "the fixture does not load";
+    }
+    const test::TestProtocol protocol;
+    CompiledConfig config;
+    conf::Diagnostics errors;
+    const Status compiled =
+        compile_config(CompileSource{.file = &*file}, protocol, config, errors);
+    ASSERT_TRUE(compiled.ok()) << compiled.message();
+    ASSERT_EQ(config.channels.size(), 1U);
+    const CompiledDevice& device = config.channels.front().devices.at(0);
+    const DeviceCaps caps = protocol.device_caps(device);
+    EXPECT_GT(decoded_text_bound(caps), caps.max_frame_bytes);
+    const bool chained_string =
+        std::ranges::any_of(device.plan.requests, [&](const Request& request) {
+            return request.chained &&
+                   std::ranges::any_of(
+                       request.points, [&](std::uint32_t point) {
+                           return device.points.at(point).rules.raw_kind ==
+                                  RawKind::STRING;
+                       });
+        });
+    EXPECT_TRUE(chained_string);
+}
+
 // The test protocol declares none: an enabled channel stays enabled.
 TEST(Compile, AChannelTheProtocolRunsKeepsItsEnabled) {
     const std::optional<conf::ExpandedConfig> file = test::expanded_of(

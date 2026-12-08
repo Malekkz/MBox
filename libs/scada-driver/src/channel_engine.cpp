@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <span>
 #include <vector>
@@ -189,6 +190,53 @@ Status check_keys(const CompiledChannel& channel) noexcept {
 
 namespace {
 
+// The requests of `device`'s longest chain (5.5) that holds a STRING
+// point: a chain is a run of `chained` requests of a group's list and the
+// request that ends it. 0 when no chain holds one.
+std::size_t string_chain_requests(const CompiledDevice& device) noexcept {
+    const ReadPlan& plan = device.plan;
+    const auto has_string = [&](std::uint32_t request) {
+        return std::ranges::any_of(
+            plan.requests[request].points, [&](std::uint32_t point) {
+                return point < device.points.size() &&
+                       device.points[point].rules.raw_kind == RawKind::STRING;
+            });
+    };
+    std::size_t longest = 0;
+    for (const auto& list : plan.by_group) {
+        std::size_t length = 0;
+        bool strings = false;
+        for (const std::uint32_t request : list) {
+            if (request >= plan.requests.size()) {
+                continue;
+            }
+            ++length;
+            strings = strings || has_string(request);
+            if (!plan.requests[request].chained) {
+                if (length > 1 && strings) {
+                    longest = std::max(longest, length);
+                }
+                length = 0;
+                strings = false;
+            }
+        }
+    }
+    return longest;
+}
+
+// True when `part` lies inside `whole`, compared with std::less so that
+// pointers into unrelated objects compare without undefined behaviour
+// (5.1).
+bool inside(std::span<const std::byte> part,
+            std::span<const std::byte> whole) noexcept {
+    const std::less<> before;
+    const std::byte* const first = part.data();
+    const std::byte* const begin = whole.data();
+    const std::byte* const end = whole.data() + whole.size();
+    return !whole.empty() && !before(first, begin) && !before(end, first) &&
+           part.size() <= static_cast<std::size_t>(end - first);
+}
+
 std::vector<DeviceCaps> caps_of(const CompiledChannel& channel,
                                 const FrameProtocol& protocol) {
     std::vector<DeviceCaps> caps;
@@ -230,6 +278,7 @@ ChannelEngine::ChannelEngine(const CompiledChannel& channel,
     }
     const std::int64_t now = clock.monotonic_ns();
     std::size_t frame = 0;
+    std::size_t text_buffer = 0;
     std::size_t device_points = 0;
     std::size_t companions = 0;
     for (std::size_t index = 0; index < channel.devices.size(); ++index) {
@@ -245,6 +294,10 @@ ChannelEngine::ChannelEngine(const CompiledChannel& channel,
             status_ = invalid("a device's decoded-text bound is over 1 MiB");
         }
         frame = std::max(frame, run.max_frame);
+        // The decode text buffer is for bounds above the frame (2.2).
+        if (run.text_bound > run.max_frame) {
+            text_buffer = std::max(text_buffer, run.text_bound);
+        }
         run.points.resize(device.points.size());
         for (std::size_t point = 0; point < device.points.size(); ++point) {
             const CompiledPoint& compiled = device.points[point];
@@ -256,6 +309,11 @@ ChannelEngine::ChannelEngine(const CompiledChannel& channel,
         }
         device_points = std::max(device_points, device.points.size());
         run.chain.reserve(device.points.size());
+        if (status_.ok()) {
+            run.chain_text.resize(
+                std::min(run.text_bound, MAX_DECODED_TEXT_BYTES) *
+                string_chain_requests(device));
+        }
         run.rests.resize(device.plan.requests.size());
         // One pass over the plan, not one per point (8a-2c-1).
         run.read_now = read_now_requests(device.plan, device.points.size());
@@ -268,6 +326,7 @@ ChannelEngine::ChannelEngine(const CompiledChannel& channel,
     }
     tx_.resize(frame);
     rx_.resize(frame);
+    text_.resize(std::min(text_buffer, MAX_DECODED_TEXT_BYTES));
     // One figure for the sink and the tag writer's pending STRING writes
     // (D-237).
     sink_storage_.resize(delivery_capacity(channel));
@@ -656,6 +715,7 @@ void ChannelEngine::drop_order_chains(const Choice& choice) noexcept {
 
 void ChannelEngine::drop_chain(DeviceRun& run) noexcept {
     run.chain.clear();
+    run.chain_text_used = 0;
     run.chain_overflow = false;
     run.chain_cut = false;
 }
@@ -838,10 +898,11 @@ ChannelEngine::End ChannelEngine::attempt(const Choice& choice,
         quiet_until_ns_ =
             later(clock_->monotonic_ns(), inter_frame_gap_ns(channel_->line));
     }
-    SampleSink sink(sink_storage_);
+    SampleSink sink(sink_storage_, text_);
     decoded = protocol_->decode(device, run.protocol, request, sent,
                                 std::span(rx_).first(frame_bytes), sink);
     sink_count_ = sink.samples().size();
+    check_text(run, std::span(rx_).first(frame_bytes), sink);
     count_answer(run, decoded);
     // Bytes after the frame: on a stream the start of the next one, kept;
     // on a serial line noise, discarded by the quiet-time rule (Q12).
@@ -1279,12 +1340,19 @@ void ChannelEngine::deliver(const Choice& choice,
         // (5.5): held until then. A chain that does not fit its buffer, or
         // one with a failed part, is published not at all, never in part
         // (P9); an overflow is counted.
+        // A held answer's text is copied into the chain text room: the
+        // frame and the text buffer hold one answer only (5.5, #302).
         for (const DeliveredSample& sample : samples) {
             if (run.chain.size() == run.chain.capacity()) {
                 run.chain_overflow = true;
                 break;
             }
-            run.chain.push_back(sample);
+            DeliveredSample held = sample;
+            if (request.chained && !run.chain_cut && !hold_text(run, held)) {
+                run.chain_overflow = true;
+                break;
+            }
+            run.chain.push_back(held);
         }
         if (request.chained) {
             return;
@@ -1397,6 +1465,51 @@ std::size_t ChannelEngine::text_bytes(const DeliveredSample& sample) noexcept {
     return sample.sample.raw.kind == RawKind::STRING
                ? sample.sample.raw.bytes.size()
                : 0;
+}
+
+void ChannelEngine::check_text(DeviceRun& run, std::span<const std::byte> frame,
+                               const SampleSink& sink) noexcept {
+    run.diag.text_faults += sink.text_faults();
+    const std::span<const std::byte> used = sink.used_text();
+    // The text from the first `text_used` past the free part on (2.2).
+    const std::span<const std::byte> trusted =
+        sink.text_faults() == 0 ? used : used.first(sink.text_fault_at());
+    for (DeliveredSample& sample :
+         std::span(sink_storage_).first(sink_count_)) {
+        const RawValue& raw = sample.sample.raw;
+        if (sample.sample.outcome != Outcome::VALUE ||
+            raw.kind != RawKind::STRING || raw.bytes.empty() ||
+            inside(raw.bytes, frame) || inside(raw.bytes, trusted)) {
+            continue;
+        }
+        // A protocol pointing into its own or freed memory, or text
+        // written past the buffer's free part: never read (5.1, 2.2).
+        sample.sample =
+            RawSample{.outcome = Outcome::DEVICE_INVALID,
+                      .mark = {.quality = tag::Quality::BAD,
+                               .flags = static_cast<std::uint16_t>(
+                                   tag::QualityFlag::OUT_OF_RANGE)}};
+    }
+}
+
+bool ChannelEngine::hold_text(DeviceRun& run,
+                              DeliveredSample& sample) noexcept {
+    RawValue& raw = sample.sample.raw;
+    if (sample.sample.outcome != Outcome::VALUE ||
+        raw.kind != RawKind::STRING || raw.bytes.empty()) {
+        return true;
+    }
+    const std::size_t free = run.chain_text.size() - run.chain_text_used;
+    if (raw.bytes.size() > free) {
+        return false;
+    }
+    const std::span<std::byte> room =
+        std::span(run.chain_text)
+            .subspan(run.chain_text_used, raw.bytes.size());
+    std::copy(raw.bytes.begin(), raw.bytes.end(), room.begin());
+    run.chain_text_used += room.size();
+    raw.bytes = room;
+    return true;
 }
 
 void ChannelEngine::bound_text(std::uint32_t device) noexcept {

@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -3309,6 +3310,259 @@ TEST(EngineTextBound, StringsWithinTheBoundAreWritten) {
 TEST(EngineTextBound, ABoundOverOneMebibyteIsRefused) {
     EXPECT_FALSE(TextBoundRig(MAX_DECODED_TEXT_BYTES + 1).engine.status().ok());
     EXPECT_TRUE(TextBoundRig(MAX_DECODED_TEXT_BYTES).engine.status().ok());
+}
+
+// --- The decode text buffer (DI 2.2, 5.1) ---------------------------------
+
+TEST(SampleSinkText, TheBufferGivesItsFreeRestAndMarksItUsed) {
+    std::array<DeliveredSample, 2> storage{};
+    std::array<std::byte, 8> text{};
+    SampleSink sink(storage, text);
+    EXPECT_EQ(sink.text_buffer().size(), 8U);
+    sink.text_buffer()[0] = std::byte{'a'};
+    sink.text_used(3);
+    // The next text starts after the used part: nothing is moved.
+    EXPECT_EQ(sink.text_buffer().data(), text.data() + 3);
+    EXPECT_EQ(sink.text_buffer().size(), 5U);
+    EXPECT_EQ(sink.used_text().size(), 3U);
+    EXPECT_EQ(sink.text_faults(), 0U);
+}
+
+TEST(SampleSinkText, AUseOfMoreThanTheFreePartIsClampedAndCounted) {
+    std::array<DeliveredSample, 2> storage{};
+    std::array<std::byte, 8> text{};
+    SampleSink sink(storage, text);
+    sink.text_used(2);
+    sink.text_used(7);  // 6 are free
+    EXPECT_EQ(sink.used_text().size(), 8U);
+    EXPECT_TRUE(sink.text_buffer().empty());
+    EXPECT_EQ(sink.text_faults(), 1U);
+    EXPECT_EQ(sink.text_fault_at(), 2U);
+}
+
+TEST(SampleSinkText, ClearResetsTheUsedCountAndKeepsTheBytes) {
+    std::array<DeliveredSample, 2> storage{};
+    std::array<std::byte, 4> text{};
+    SampleSink sink(storage, text);
+    sink.text_buffer()[0] = std::byte{'z'};
+    sink.text_used(5);
+    sink.clear();
+    EXPECT_EQ(sink.text_buffer().size(), 4U);
+    EXPECT_EQ(sink.text_faults(), 0U);
+    EXPECT_EQ(text[0], std::byte{'z'});
+}
+
+TEST(SampleSinkText, ASinkWithoutABufferHasNoRoom) {
+    std::array<DeliveredSample, 2> storage{};
+    SampleSink sink(storage);
+    EXPECT_TRUE(sink.text_buffer().empty());
+    sink.text_used(1);
+    EXPECT_EQ(sink.text_faults(), 1U);
+}
+
+// The test protocol's binding of point `point` of device `device`.
+TestPoint& test_point(CompiledChannel& channel, std::size_t device,
+                      std::size_t point) {
+    return dynamic_cast<TestPoint&>(
+        *channel.devices.at(device).points.at(point).protocol);
+}
+
+// Device `device` declares decoded-text bound `bound` (2.8).
+void declare_text_bound(CompiledChannel& channel, std::size_t device,
+                        std::size_t bound) {
+    dynamic_cast<TestDevice&>(*channel.devices.at(device).protocol).text_bound =
+        bound;
+}
+
+// The test protocol's largest answer (2.8).
+constexpr std::size_t TEST_FRAME = ANSWER_HEADER_BYTES + (2 * MAX_UNITS);
+
+// One device per entry of `forms`, unit 1 on: a STRING point of two units
+// ("A", 0xE9, "b", 0xFC: "Aébü" in Latin-1) in that text form.
+CompiledChannel latin1_channel(std::initializer_list<TextForm> forms) {
+    std::vector<DeviceSpec> devices;
+    std::uint8_t unit = 1;
+    for (std::size_t index = 0; index < forms.size(); ++index, ++unit) {
+        devices.push_back(
+            {.name = "d" + std::to_string(unit),
+             .unit_id = unit,
+             .points = {{.first = 0, .count = 2, .group = FAST}}});
+    }
+    CompiledChannel channel =
+        make_channel(devices, ReadRules{.max_units = LARGE});
+    channel.transport = TransportKind::TCP;
+    std::size_t device = 0;
+    for (const TextForm form : forms) {
+        CompiledPoint& point = channel.devices[device].points[0];
+        point.rules.tag_type = tag::TagType::STRING;
+        point.rules.raw_kind = RawKind::STRING;
+        test_point(channel, device, 0).text = form;
+        declare_text_bound(channel, device, 2 * TEST_FRAME);
+        ++device;
+    }
+    return channel;
+}
+
+void set_latin1(SimBus& bus, std::uint8_t units) {
+    for (std::uint8_t unit = 1; unit <= units; ++unit) {
+        bus.set(unit, 0, 0, 0x41E9);  // "A", e acute
+        bus.set(unit, 0, 1, 0x62FC);  // "b", u diaeresis
+    }
+}
+
+// The text, converted to UTF-8 in the channel's buffer, is written; the
+// buffer is the declared bound, and no chain holds a string.
+TEST(EngineTextBuffer, ConvertedTextIsWrittenFromTheBuffer) {
+    Rig rig(latin1_channel({TextForm::LATIN1}), 1);
+    ASSERT_TRUE(rig.engine.status().ok());
+    EXPECT_EQ(rig.engine.text_buffer_bytes(), 2 * TEST_FRAME);
+    EXPECT_EQ(rig.engine.chain_text_bytes(0), 0U);
+    set_latin1(rig.bus, 1);
+    rig.run_until(3 * LATENCY);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
+    EXPECT_EQ(rig.tags.text(0, 0),
+              "A\xC3\xA9"
+              "b\xC3\xBC");
+}
+
+// A channel whose devices keep the default bound has an empty buffer.
+TEST(EngineTextBuffer, TheDefaultBoundsGiveAnEmptyBuffer) {
+    CompiledChannel channel = latin1_channel({TextForm::FRAME});
+    declare_text_bound(channel, 0, 0);
+    const Rig rig(std::move(channel), 1);
+    EXPECT_EQ(rig.engine.text_buffer_bytes(), 0U);
+}
+
+// `text_used` past the free part: clamped and counted, the sample BAD with
+// OUT_OF_RANGE and counted as invalid; nothing past the buffer is read.
+TEST(EngineTextBuffer, AUsePastTheFreePartMakesTheSampleBad) {
+    Rig rig(latin1_channel({TextForm::PAST_FREE}), 1);
+    set_latin1(rig.bus, 1);
+    rig.run_until(3 * LATENCY);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::BAD);
+    EXPECT_TRUE(rig.tags.has_flag(0, 0, Flag::OUT_OF_RANGE));
+    EXPECT_GE(rig.engine.device_counts(0).text_faults, 1U);
+    EXPECT_EQ(rig.engine.device_counts(0).invalid,
+              rig.engine.device_counts(0).text_faults);
+}
+
+// A sample pointing outside its frame and the buffer's used part (the
+// protocol's own memory) is BAD with OUT_OF_RANGE and counted as invalid.
+TEST(EngineTextBuffer, ASampleOutsideTheFrameAndTheBufferIsBad) {
+    Rig rig(latin1_channel({TextForm::OUTSIDE}), 1);
+    set_latin1(rig.bus, 1);
+    rig.run_until(3 * LATENCY);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::BAD);
+    EXPECT_TRUE(rig.tags.has_flag(0, 0, Flag::OUT_OF_RANGE));
+    EXPECT_GE(rig.engine.device_counts(0).invalid, 1U);
+    EXPECT_EQ(rig.engine.device_counts(0).text_faults, 0U);
+}
+
+// The buffer is the largest bound above its device's frame, and each
+// device is held to its own bound: d1's bound of 4 bytes (below its frame)
+// does not size the buffer and refuses its 6 bytes of text; d2, of twice
+// the frame, writes the same text.
+TEST(EngineTextBuffer, EachDeviceIsHeldToItsOwnBound) {
+    CompiledChannel channel =
+        latin1_channel({TextForm::LATIN1, TextForm::LATIN1});
+    declare_text_bound(channel, 0, 4);
+    Rig rig(std::move(channel), 2);
+    EXPECT_EQ(rig.engine.text_buffer_bytes(), 2 * TEST_FRAME);
+    set_latin1(rig.bus, 2);
+    rig.run_until(3 * LATENCY);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::BAD);
+    EXPECT_TRUE(rig.tags.has_flag(0, 0, Flag::OUT_OF_RANGE));
+    EXPECT_GE(rig.engine.device_counts(0).text_over_bound, 1U);
+    EXPECT_EQ(rig.tags.point(1, 0).quality, tag::Quality::GOOD);
+    EXPECT_EQ(rig.tags.text(1, 0),
+              "A\xC3\xA9"
+              "b\xC3\xBC");
+}
+
+// --- Text in a chain (DI 5.5, #302) --------------------------------------
+
+// A chain of two STRING points: p0 ("abcd", units 0 and 1) names p1
+// ("wxyz", units 10 and 11) as its companion, and 4 units a request put
+// them in two requests, the first of them chained.
+CompiledChannel chained_strings() {
+    CompiledChannel channel = make_channel(
+        {{.name = "d1",
+          .unit_id = 1,
+          .points = {{.first = 0, .count = 2, .group = FAST, .companions = {1}},
+                     {.first = 10, .count = 2, .group = FAST}}}},
+        ReadRules{.max_units = 4});
+    channel.transport = TransportKind::TCP;
+    for (CompiledPoint& point : channel.devices[0].points) {
+        point.rules.tag_type = tag::TagType::STRING;
+        point.rules.raw_kind = RawKind::STRING;
+    }
+    return channel;
+}
+
+void set_chained_strings(SimBus& bus) {
+    bus.set(1, 0, 0, 0x6162);   // "ab"
+    bus.set(1, 0, 1, 0x6364);   // "cd"
+    bus.set(1, 0, 10, 0x7778);  // "wx"
+    bus.set(1, 0, 11, 0x797A);  // "yz"
+}
+
+// The chain is published when its last answer is in; the held STRING point
+// keeps its own text, not the bytes of the later answer that took the
+// receive buffer (#302).
+TEST(EngineChainText, AStringPointInAChainKeepsItsOwnText) {
+    CompiledChannel channel = chained_strings();
+    const ReadPlan& plan = channel.devices[0].plan;
+    ASSERT_EQ(plan.requests.size(), 2U);
+    ASSERT_TRUE(plan.requests[0].chained);
+    ASSERT_FALSE(plan.requests[1].chained);
+    Rig rig(std::move(channel), 1);
+    set_chained_strings(rig.bus);
+    rig.run_until(3 * LATENCY);
+    ASSERT_EQ(rig.tags.point(0, 0).writes, 1);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
+    EXPECT_EQ(rig.tags.text(0, 0), "abcd");
+    EXPECT_EQ(rig.tags.text(0, 1), "wxyz");
+    EXPECT_EQ(rig.engine.counts().chain_overflows, 0U);
+}
+
+// The room is the device's bound once per request of its longest chain
+// holding a string: two requests of the test protocol's frame.
+TEST(EngineChainText, TheRoomIsTheBoundPerRequestOfTheChain) {
+    const Rig rig(chained_strings(), 1);
+    EXPECT_EQ(rig.engine.chain_text_bytes(0), 2 * TEST_FRAME);
+    EXPECT_EQ(rig.engine.text_buffer_bytes(), 0U);
+}
+
+// Text converted into the buffer is copied too: the buffer is reused by
+// the chain's next answer.
+TEST(EngineChainText, ConvertedTextInAChainKeepsItsOwnText) {
+    CompiledChannel channel = chained_strings();
+    test_point(channel, 0, 0).text = TextForm::LATIN1;
+    test_point(channel, 0, 1).text = TextForm::LATIN1;
+    declare_text_bound(channel, 0, 2 * TEST_FRAME);
+    Rig rig(std::move(channel), 1);
+    set_chained_strings(rig.bus);
+    rig.bus.set(1, 0, 0, 0x41E9);  // "A", e acute
+    rig.run_until(3 * LATENCY);
+    EXPECT_EQ(rig.tags.text(0, 0),
+              "A\xC3\xA9"
+              "cd");
+    EXPECT_EQ(rig.tags.text(0, 1), "wxyz");
+}
+
+// A held string that does not fit the room makes the chain overflow: none
+// of it is published, and the overflow is counted (P9). A bound of 1 byte
+// gives a room of 2; "abcd" takes 4.
+TEST(EngineChainText, AStringThatDoesNotFitTheRoomOverflowsTheChain) {
+    CompiledChannel channel = chained_strings();
+    declare_text_bound(channel, 0, 1);
+    Rig rig(std::move(channel), 1);
+    ASSERT_EQ(rig.engine.chain_text_bytes(0), 2U);
+    set_chained_strings(rig.bus);
+    rig.run_until(3 * LATENCY);
+    EXPECT_GE(rig.engine.counts().chain_overflows, 1U);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::BAD);
+    EXPECT_FALSE(rig.tags.has_flag(0, 0, Flag::OUT_OF_RANGE));
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

@@ -62,9 +62,22 @@ enum class AnswerStatus : std::uint8_t {
     VALUES_INVALID = 9,
 };
 
-// The binding of a device: its unit id.
+// The binding of a device: its unit id, and its decoded-text bound (2.8;
+// 0: `max_frame_bytes`), which `configure` sets to twice the frame for a
+// device with a `latin1` string (the text buffer of DI 2.2).
 struct TestDevice final : ProtocolData {
     std::uint8_t unit_id = 1;
+    std::size_t text_bound = 0;
+};
+
+// How `decode` gives a STRING point's text (DI 2.2, 5.1).
+enum class TextForm : std::uint8_t {
+    FRAME,   // the units' bytes, a view of the frame
+    LATIN1,  // `encoding: latin1`: converted to UTF-8 in the text buffer
+    // Faults, set in code only: LATIN1 with a `text_used` past the free
+    // part, and a sample pointing into the protocol's own memory.
+    PAST_FREE,
+    OUTSIDE,
 };
 
 // The binding of a point: the units it reads.
@@ -75,6 +88,7 @@ struct TestPoint final : ProtocolData {
     // A bit of its register: its raw shape cannot be written alone, only
     // through an encoding (`PointCaps::writable_shape`, 8.4; D-181).
     bool bit = false;
+    TextForm text = TextForm::FRAME;  // for a STRING point
 };
 
 // Test hooks of #299 (D-250): `configure` or `plan` of the device whose

@@ -239,12 +239,34 @@ void point(Root& root, std::size_t index, std::size_t pad) {
 // string, length: 2 } }`: 13 nodes, the densest STRING point, on one
 // register so that a device of 65,536 fits its registers.
 constexpr std::size_t STRING_POINT_NODES = 13;
-void string_point(Root& root, std::size_t index, std::size_t pad) {
-    root.begin_map(2);
+// With `latin1`, `encoding: latin1` too, text converted into the decode
+// text buffer (DI 2.2), and `quality_from` the register `h`, a companion
+// after it that no request of the string reaches: a chain (5.5).
+constexpr std::size_t STRING_ADDRESS_KEYS = 4;
+void string_point(Root& root, std::size_t index, std::size_t pad,
+                  bool latin1 = false) {
+    root.begin_map(latin1 ? 3 : 2);
     root.key("name");
     root.scalar('s', point_name(index, pad));
+    if (latin1) {
+        root.key("quality_from");
+        root.begin_sequence();
+        root.begin_map(3);
+        root.key("point");
+        root.scalar('s', "h");
+        root.key("bit");
+        root.scalar('i', "0");
+        root.key("map");
+        root.begin_map(1);
+        root.key("1");
+        root.scalar('s', "bad");
+        root.end();
+        root.end();
+        root.add_items(1);
+        root.end();
+    }
     root.key("address");
-    root.begin_map(4);
+    root.begin_map(STRING_ADDRESS_KEYS + (latin1 ? 1 : 0));
     root.key("table");
     root.scalar('s', "holding");
     root.key("register");
@@ -253,6 +275,10 @@ void string_point(Root& root, std::size_t index, std::size_t pad) {
     root.scalar('s', "string");
     root.key("length");
     root.scalar('i', "2");
+    if (latin1) {
+        root.key("encoding");
+        root.scalar('s', "latin1");
+    }
     root.end();
     root.end();
 }
@@ -413,15 +439,22 @@ std::string strings_file() {
 // PR 295, item 4). A channel's tag writer reserves room for its STRING
 // points and its largest delivery, its one device (D-237): this shape
 // reserves the most the limits allow.
-Root string_channels_root(std::size_t points) {
+//
+// `converting` (DI 2.2, 5.5): the strings are `latin1`, so each channel
+// has a decode text buffer, and each takes its quality from the device's
+// last register `h`, so that its device's requests are chains holding
+// strings and the device has a chain text room.
+Root string_channels_root(std::size_t points, bool converting = false) {
     Root root;
     root.text().reserve(conf::EXPANDED_MAX_BYTES);
     root.begin_map(1);
     root.key("channels");
     root.begin_sequence();
     std::size_t channels = 0;
-    for (std::size_t first = 0; first < points; first += POINTS_PER_DEVICE) {
-        const std::size_t count = std::min(POINTS_PER_DEVICE, points - first);
+    // A converting device keeps its last register for `h`.
+    const std::size_t strings = POINTS_PER_DEVICE - (converting ? 1 : 0);
+    for (std::size_t first = 0; first < points; first += strings) {
+        const std::size_t count = std::min(strings, points - first);
         root.begin_map(4);
         root.key("protocol");
         root.scalar('s', "modbus");
@@ -444,9 +477,26 @@ Root string_channels_root(std::size_t points) {
         root.key("points");
         root.begin_sequence();
         for (std::size_t index = 0; index < count; ++index) {
-            string_point(root, index, 0);
+            string_point(root, index, 0, converting);
         }
-        root.add_items(count);
+        if (converting) {
+            // After every string, out of reach of their requests: each
+            // string's request is held for it (5.5).
+            root.begin_map(2);
+            root.key("name");
+            root.scalar('s', "h");
+            root.key("address");
+            root.begin_map(3);
+            root.key("table");
+            root.scalar('s', "holding");
+            root.key("register");
+            root.scalar('i', std::to_string(POINTS_PER_DEVICE - 1));
+            root.key("type");
+            root.scalar('s', "uint16");
+            root.end();
+            root.end();
+        }
+        root.add_items(count + (converting ? 1 : 0));
         root.end();
         root.end();
         root.add_items(1);
@@ -462,20 +512,20 @@ Root string_channels_root(std::size_t points) {
 
 // Whether a file of string_channels_root(points) is within the node limit
 // (CF-113) and the file's bytes (CF-1016).
-bool string_channels_fit(std::size_t points) {
-    Root root = string_channels_root(points);
+bool string_channels_fit(std::size_t points, bool converting = false) {
+    Root root = string_channels_root(points, converting);
     return root.nodes() <= conf::MAX_EXPANDED_NODES &&
            root.text().size() <= conf::EXPANDED_MAX_BYTES - ROOM;
 }
 
 // The most STRING points string_channels_root fits in a valid file; the
 // file's nodes and bytes both grow with them.
-std::size_t string_channels_points() {
+std::size_t string_channels_points(bool converting = false) {
     std::size_t low = 1;  // fits
     std::size_t high = conf::MAX_EXPANDED_NODES / STRING_POINT_NODES + 1;
     while (high - low > 1) {
         const std::size_t middle = low + ((high - low) / 2);
-        (string_channels_fit(middle) ? low : high) = middle;
+        (string_channels_fit(middle, converting) ? low : high) = middle;
     }
     return low;
 }
@@ -489,6 +539,28 @@ std::size_t string_channels_count() {
 
 std::string string_channels_file() {
     Root root = string_channels_root(string_channels_count());
+    return file_of(root, "", "");
+}
+
+// The converting tree (DI 2.2, 5.5; the committee's item 7 on DI 0.13): the
+// all-STRING tree of `latin1` strings in chains, as many as the limits
+// allow, its count worked out once, before the children fork.
+std::size_t converting_channels_count() {
+    static const std::size_t COUNT = string_channels_points(true);
+    return COUNT;
+}
+
+std::string converting_channels_file() {
+    Root root = string_channels_root(converting_channels_count(), true);
+    return file_of(root, "", "");
+}
+
+// A quarter of it, which reloads live: the running and the new
+// configuration each hold their buffers and rooms at once.
+std::string converting_channels_quarter() {
+    constexpr std::size_t QUARTER = 4;
+    Root root =
+        string_channels_root(converting_channels_count() / QUARTER, true);
     return file_of(root, "", "");
 }
 
@@ -1464,6 +1536,24 @@ TEST(CompileMemory, TheStringChannelsTreeFitsTheStartBudget) {
     expect_start_within_budget(string_channels_file);
 }
 
+// The converting tree: each channel's decode text buffer and each device's
+// chain text room, a chain of every point, are built at the start, within
+// the start's budget (DI 2.2, 5.5).
+TEST(CompileMemory, TheConvertingStringChannelsTreeFitsTheStartBudget) {
+    const std::size_t points = converting_channels_count();  // before forks
+    const Measured measured =
+        measure_in_child(DATA_LIMIT, converting_channels_file, Run::CHECK);
+    report(measured);
+    ASSERT_EQ(measured.done, 1) << "the load and compile did not finish "
+                                   "under RLIMIT_DATA of 512 MiB";
+    EXPECT_LE(measured.nodes,
+              static_cast<std::int64_t>(conf::MAX_EXPANDED_NODES));
+    // Each device's strings and its health point.
+    EXPECT_GT(measured.points, static_cast<std::int64_t>(points));
+    EXPECT_LE(measured.peak_kib, PEAK_LIMIT_KIB);
+    expect_start_within_budget(converting_channels_file);
+}
+
 // The health tree: every point but the health points under 16 rules.
 TEST(CompileMemory, TheHealthTreeFitsTheCheckModesLimit) {
     const Measured measured =
@@ -2334,6 +2424,18 @@ TEST(ReloadMemory, TheWorstShapeJustUnderTheBoundReloadsLiveWithinTheBudget) {
     EXPECT_FALSE(figures.fallback);
     EXPECT_LT(static_cast<std::uint64_t>(2 * figures.file_bytes),
               RELOAD_FALLBACK_BYTES);
+    EXPECT_GT(figures.hwm_kib, 0);
+    EXPECT_LE(figures.hwm_kib, START_PEAK_LIMIT_KIB);
+}
+
+// A live reload of the converting tree holds the buffers and rooms of both
+// configurations at once, within the start's budget (DI 2.2, 5.5).
+TEST(ReloadMemory, TheConvertingTreeReloadsLiveWithinTheBudget) {
+    const ReloadFigures figures =
+        run_reload(converting_channels_quarter, NO_BOUND);
+    ASSERT_EQ(figures.failure, "");
+    report_reload("converting_quarter", figures);
+    EXPECT_FALSE(figures.fallback);
     EXPECT_GT(figures.hwm_kib, 0);
     EXPECT_LE(figures.hwm_kib, START_PEAK_LIMIT_KIB);
 }

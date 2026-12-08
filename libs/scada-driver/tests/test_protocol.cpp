@@ -9,13 +9,16 @@
 #include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/sample_processing.h"
+#include "scada/tag/types.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <new>
 #include <numeric>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -118,6 +121,69 @@ DecodeResult decode_write(std::span<const std::byte> frame) noexcept {
     }
 }
 
+// The protocol's own memory, where an OUTSIDE sample points (5.1).
+constexpr std::array<std::byte, 4> OWN_TEXT{std::byte{'o'}, std::byte{'w'},
+                                            std::byte{'n'}, std::byte{'!'}};
+
+constexpr std::byte LATIN1_HIGH{0x80};
+constexpr unsigned UTF8_LEAD = 0xC0U;
+constexpr unsigned UTF8_CONTINUATION = 0x80U;
+constexpr unsigned UTF8_SIX_BITS = 0x3FU;
+constexpr unsigned UTF8_SHIFT = 6U;
+
+// `bytes` as Latin-1 converted to UTF-8 into `room`: its length, or
+// nothing when it does not fit.
+SCADA_RT std::optional<std::size_t> latin1_to_utf8(
+    std::span<const std::byte> bytes, std::span<std::byte> room) noexcept {
+    std::size_t length = 0;
+    for (const std::byte each : bytes) {
+        const bool high = (each & LATIN1_HIGH) != std::byte{0};
+        if (length + (high ? 2 : 1) > room.size()) {
+            return std::nullopt;
+        }
+        const auto code = std::to_integer<unsigned>(each);
+        if (high) {
+            room[length++] =
+                static_cast<std::byte>(UTF8_LEAD | (code >> UTF8_SHIFT));
+            room[length++] = static_cast<std::byte>(UTF8_CONTINUATION |
+                                                    (code & UTF8_SIX_BITS));
+        } else {
+            room[length++] = each;
+        }
+    }
+    return length;
+}
+
+// The sample of a STRING point whose units hold `bytes`, in its text form
+// (DI 2.2, 5.1).
+SCADA_RT RawSample string_sample(const TestPoint& binding, Outcome outcome,
+                                 std::span<const std::byte> bytes,
+                                 SampleSink& out) noexcept {
+    switch (binding.text) {
+        case TextForm::FRAME:
+            // A view of the frame, which outlives its processing.
+            return RawSample{.outcome = outcome, .raw = raw_string(bytes)};
+        case TextForm::OUTSIDE:
+            return RawSample{.outcome = outcome, .raw = raw_string(OWN_TEXT)};
+        case TextForm::LATIN1:
+        case TextForm::PAST_FREE:
+            break;
+    }
+    const std::span<std::byte> room = out.text_buffer();
+    const std::optional<std::size_t> length = latin1_to_utf8(bytes, room);
+    if (!length) {
+        return RawSample{.outcome = Outcome::DEVICE_INVALID,
+                         .mark = {.quality = tag::Quality::BAD,
+                                  .flags = static_cast<std::uint16_t>(
+                                      tag::QualityFlag::OUT_OF_RANGE)}};
+    }
+    out.text_used(binding.text == TextForm::PAST_FREE ? room.size() + 1
+                                                      : *length);
+    return RawSample{
+        .outcome = outcome,
+        .raw = raw_string(std::span<const std::byte>(room).first(*length))};
+}
+
 }  // namespace
 
 std::size_t request_length(std::span<const std::byte> header) noexcept {
@@ -128,10 +194,14 @@ std::size_t request_length(std::span<const std::byte> header) noexcept {
 }
 
 DeviceCaps TestProtocol::device_caps(
-    const CompiledDevice& /*device*/) const noexcept {
-    return DeviceCaps{.max_read_units = MAX_UNITS,
-                      .max_write_units = 1,
-                      .max_frame_bytes = ANSWER_HEADER_BYTES + (2 * MAX_UNITS)};
+    const CompiledDevice& device) const noexcept {
+    const auto* binding =
+        dynamic_cast<const TestDevice*>(device.protocol.get());
+    return DeviceCaps{
+        .max_read_units = MAX_UNITS,
+        .max_write_units = 1,
+        .max_frame_bytes = ANSWER_HEADER_BYTES + (2 * MAX_UNITS),
+        .max_decoded_text_bytes = binding != nullptr ? binding->text_bound : 0};
 }
 
 PointCaps TestProtocol::point_caps(const CompiledPoint& point) const noexcept {
@@ -332,12 +402,11 @@ DecodeResult TestProtocol::decode(const CompiledDevice& device,
         const std::size_t first =
             ANSWER_HEADER_BYTES + (2 * (binding.first - request.first));
         if (device.points[index].rules.raw_kind == RawKind::STRING) {
-            // The units' bytes in order, as the frame holds them: the
-            // sample views the frame, which outlives its processing.
             (void)out.add(
-                index, RawSample{.outcome = outcome,
-                                 .raw = raw_string(frame.subspan(
-                                     first, std::size_t{2} * binding.count))});
+                index,
+                string_sample(
+                    binding, outcome,
+                    frame.subspan(first, std::size_t{2} * binding.count), out));
             continue;
         }
         std::uint64_t value = 0;
