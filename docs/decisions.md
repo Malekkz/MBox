@@ -6951,3 +6951,49 @@ Consequences:
   - `LoaderThread.EveryLoadRunsOnTheSameThread` compares kernel thread ids over three loads. With the old loader it fails, each load on a new thread id: a joined thread's `std::thread::id` can be reused, so that id cannot tell (#324).
   - `install-layout` checks the drop-in, and two `install-layout-rejects-*` cases fail a tree whose drop-in lacks the line or adds a second setting.
 - The job costs about 2 × 30 minutes of runner time per dispatch. Its output is kept for 90 days as `arenas-<arch>`.
+
+## D-264: The clang-tidy lint in six shares, split by measured cost (#339)
+Date: 2026-12-08
+Phase / issue: 2, #339; follows D-67, D-68 and D-197
+Status: accepted for review (the lead's approval of the #339 plan and of six shares)
+
+Context:
+- On pull requests that lint every unit (any change to a build file, `.clang-tidy` or `tools/check`, D-67), `check (tidy K of 4)` hit its `timeout-minutes: 40`: share 1 on PR 332 twice and on PR 338, while the other shares took 22–25 min.
+- The shares were a round-robin over the units sorted by path (D-68).
+
+Measured:
+- One full local lint of all 551 units, 4 jobs on 4 cores, timed per unit: 16,213 s of clang-tidy in all, 4,069 s of wall time. The median unit took 17.6 s; the costliest were `libs/scada-driver/tests/channel_engine_test.cpp` (327 s), `tests/integration/driver_store_integration_test.cpp` (279 s) and `libs/scada-tag/tests/queue_test.cpp` (258 s).
+- By those costs the round-robin's four shares came to 3,927, 4,067, 4,399 and 3,820 s: at most 8.5 % above the mean.
+- The full-tree run of PR 340 (run 48069509187) linted the same 137–138 units per share in 22.3, 27.1, 35.2 and 35.5 min. That is 0.34, 0.40, 0.48 and 0.56 s of runner wall time per second of local cost.
+- So the runners differ in speed by up to 1.65 times, and the share that the costs make lightest (4) was among the slowest. This is the main cause, and why share 1 was slow on some runs and shares 3 and 4 on others.
+- Four shares balanced by cost would still need about 4,053 × 0.56 ≈ 38 min on the slowest runner seen.
+
+Decision:
+- **Split by measured cost** (`tools/check/lint_shares.py`).
+  - Each unit costs the seconds clang-tidy took on it, read from the committed `tools/check/tidy_costs.json`; a unit not in the file costs the file's median.
+  - The units go longest first, each to the share with the least cost so far, ties to the lower share, units of one cost in path order.
+  - Every share and `verify` work out the same split from the same file, so `verify` still requires that each share linted exactly its part and every selected unit exactly once.
+  - A selection under 40 units still goes to share 1 alone.
+- **Six shares** (`share: [1, 2, 3, 4, 5, 6]` in `pipeline.yml`). Each predicts about 2,702 s of cost: about 25 min on the slowest runner seen and about 15 min on the fastest. `timeout-minutes` stays 40, no unit is dropped and no check is loosened.
+- **The records give the time.** `scada_check.py` times clang-tidy on each unit. A share's record (format 2) holds those seconds and the share's predicted seconds.
+- **Staleness.** `lint_shares.py verify` prints, for each share, its seconds of clang-tidy against the predicted ones and their ratio. When a share's ratio differs from the whole lint's by more than half (`STALE_FRACTION` = 0.5), it adds a line saying that the cost file may be stale. It never fails the check for it.
+- **When to refresh** the cost file:
+  - when that line repeats over two or three full lints (one line alone can be a slow runner);
+  - or after units are added, split or grown by a large amount.
+  It is refreshed with `lint_shares.py costs tools/check/tidy_costs.json <records>`, from the records (`tidy-share-*` artifacts, 7 days) of a full lint in the pipeline, or from a local full lint run as share 1 of 1 with `--tidy-record`.
+
+Reason: balancing removes the measured 8.5 % imbalance of the split, and six shares give room for the runners' spread. Raising the time limit would have hidden the imbalance and still grown with the tree.
+
+Consequences:
+- A full lint costs 6 jobs instead of 4: about the same CPU time, plus about 15 s of set-up per extra job.
+- PR 341's own full lint (551 units, x86-64 runners):
+  - the six shares took 26.2, 22.3, 16.4, 16.0, 18.2 and 24.8 minutes, every one under the 30-minute limit, against 22.3–35.5 minutes for four shares before;
+  - their clang-tidy seconds were 1.29–2.25 times the predicted, 1.71 for the whole lint;
+  - the cost file came from a faster machine, so the ratios measure the runners; no share was more than half away from 1.71, so no stale line.
+- The self-tests (`shares_test.py`) cover:
+  - equal costs dealing the units in turn, as before;
+  - skewed costs balanced to within the costliest unit;
+  - the median for unknown units, and the cost file's format;
+  - `verify` with its timing and staleness lines;
+  - `costs`;
+  - and, on the tree's own units and cost file, shares within the costliest unit of each other.
