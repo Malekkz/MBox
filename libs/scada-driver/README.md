@@ -433,8 +433,11 @@ longest group's period without a restart. When each rule is wrong:
   It ends LOADED, NO_MATCH, DAMAGED or REFUSED. `start_log` and
   `refused_records` give the start log's records (D-185, 8a-3a):
   `driver-config-loaded` (NOTICE), one `driver-output-held` per output
-  whose commands R-22 refuses (WARNING; the driver refuses them, not the
-  device), `driver-control-loss-not-acted` (WARNING), and
+  whose commands check 3 refuses (WARNING; the driver refuses them, not the
+  device): R-22's, and an output its protocol cannot write yet
+  (`CompiledOutput::held`, RULE `protocol` and its REASON; DI 0.15,
+  D-258), whose fail-safe actions are named as ones that cannot be carried
+  out, `driver-control-loss-not-acted` (WARNING), and
   `driver-config-refused` with one `driver-config-refused-error` per
   compile error, up to 20 (ERROR). Every record fits the Logger's limits
   (`fits_logger`). A link or a directory where `active`'s expanded file

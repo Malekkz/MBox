@@ -996,6 +996,97 @@ TEST(ChangeRecords, ALateChangeNamesTheHoldOutputsLeftHeld) {
         }));
 }
 
+// An output its protocol holds (DI 0.15; D-258) is listed with the
+// protocol's reason; with a fail-safe action that is not `hold` or a
+// refresh, the record says it cannot be carried out, and so do the control
+// loss and late-change records of a held output.
+constexpr HeldReason HELD_REASON = "writes are not in this build";
+
+CompiledOutput held_output(const std::string& name, OutputFailSafe fail_safe) {
+    CompiledOutput output = output_with(name, fail_safe);
+    output.held = HELD_REASON;
+    return output;
+}
+
+TEST(StartLog, AnOutputItsProtocolHoldsIsListedWithItsReason) {
+    OutputFailSafe shutdown_safe = HOLDS;
+    shutdown_safe.on_shutdown = FailSafeAction::SAFE;
+    shutdown_safe.refresh_ns = TEN_SECONDS_NS;
+    const std::vector<StartRecord> records = start_log(
+        config_of({held_output("o1", HOLDS), held_output("o2", shutdown_safe),
+                   output_with("o3", HOLDS)}),
+        {});
+    ASSERT_EQ(records.size(), 3U);
+    EXPECT_EQ(field(records[1], "MESSAGE_ID"), "driver-output-held");
+    EXPECT_EQ(field(records[1], "OUTPUT"), "o1");
+    EXPECT_EQ(field(records[1], "TARGET"), "d1.p");
+    EXPECT_EQ(field(records[1], "RULE"), "protocol");
+    EXPECT_EQ(field(records[1], "ACTION"), "");
+    EXPECT_EQ(field(records[1], "REASON"), HELD_REASON.text());
+    EXPECT_NE(records[1].message.find(HELD_REASON.text()), std::string::npos);
+    EXPECT_NE(records[1].message.find("the device is not asked"),
+              std::string::npos);
+    EXPECT_EQ(records[1].message.find("cannot be carried out"),
+              std::string::npos);
+    EXPECT_EQ(field(records[2], "OUTPUT"), "o2");
+    EXPECT_EQ(field(records[2], "RULE"), "protocol,on_shutdown,refresh");
+    EXPECT_EQ(field(records[2], "ACTION"), "on_shutdown: safe, refresh: 10s");
+    EXPECT_EQ(field(records[2], "REASON"), HELD_REASON.text());
+    EXPECT_NE(records[2].message.find(
+                  "its on_shutdown: safe, refresh: 10s cannot be carried out"),
+              std::string::npos);
+    EXPECT_TRUE(std::all_of(
+        records.begin(), records.end(),
+        [](const StartRecord& record) { return fits_logger(record); }));
+}
+
+TEST(StartLog, AHeldOutputsControlLossAndLateChangeCannotBeCarriedOut) {
+    OutputFailSafe both = HOLDS;
+    both.on_control_loss = FailSafeAction::SAFE;
+    both.control_loss_after_ns = THIRTY_SECONDS_NS;
+    both.safe = OrderChoice{};
+    const std::vector<StartRecord> records =
+        start_log(config_of({held_output("o1", both)}), {});
+    ASSERT_EQ(records.size(), 4U);
+    EXPECT_EQ(field(records[1], "MESSAGE_ID"), "driver-output-held");
+    EXPECT_EQ(field(records[2], "MESSAGE_ID"), "driver-control-loss-not-acted");
+    EXPECT_NE(records[2].message.find("cannot be carried out: " +
+                                      std::string(HELD_REASON.text())),
+              std::string::npos);
+    EXPECT_EQ(field(records[3], "MESSAGE_ID"), "driver-late-change-not-acted");
+    EXPECT_NE(records[3].message.find("cannot be carried out: " +
+                                      std::string(HELD_REASON.text())),
+              std::string::npos);
+}
+
+TEST(ChangeRecords, AHeldOutputsFailSafeWriteCannotBeCarriedOut) {
+    OutputFailSafe safe = HOLDS;
+    safe.on_shutdown = FailSafeAction::SAFE;
+    OutputFailSafe late = HOLDS;
+    late.safe = OrderChoice{};
+    const std::vector<OutputShutdown> old = output_shutdowns(
+        config_of({held_output("gone", safe), held_output("late", late),
+                   output_with("plain", safe)}));
+    ASSERT_EQ(old.size(), 3U);
+    EXPECT_EQ(old[0].held, HELD_REASON);
+    EXPECT_TRUE(old[2].held.empty());
+    const std::vector<StartRecord> removed =
+        removed_output_records(old, config_of({output_with("late", HOLDS)}));
+    ASSERT_EQ(removed.size(), 2U);
+    EXPECT_NE(removed[0].message.find("cannot be carried out: " +
+                                      std::string(HELD_REASON.text())),
+              std::string::npos);
+    EXPECT_NE(removed[1].message.find("not acted on until phase 5"),
+              std::string::npos);
+    const std::vector<StartRecord> left =
+        late_change_records(old, 5'000'000'000);
+    ASSERT_EQ(left.size(), 2U);
+    EXPECT_EQ(field(left[1], "OUTPUT"), "late");
+    EXPECT_NE(left[1].message.find("cannot be carried out: " +
+                                   std::string(HELD_REASON.text())),
+              std::string::npos);
+}
+
 TEST(StartLog, EveryRecordFitsTheLogger) {
     std::vector<StartRecord> records = longest_start_log();
     EXPECT_EQ(records.size(), 1 + ((MAX_OUTPUT_RECORDS + 1) * 2));

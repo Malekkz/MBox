@@ -600,6 +600,37 @@ TEST(ReloadPlan, AFailSafeEntryChangeAloneEndsThatOutput) {
     EXPECT_FALSE(output(plan, after, "flow_sp").ends);
 }
 
+// `config` with the output `name` held by its protocol (D-258).
+CompiledConfig held_output_named(CompiledConfig config, std::string_view name) {
+    for (CompiledChannel& channel : config.channels) {
+        for (CompiledDevice& device : channel.devices) {
+            for (CompiledOutput& output : device.outputs) {
+                if (output.name == name) {
+                    output.held = "writes are not in this build";
+                }
+            }
+        }
+    }
+    return config;
+}
+
+// `held` is compared besides the output's digest (D-258; the C++ review of
+// PR 333): a protocol whose hold did not follow its digested keys (D-214)
+// still cannot carry a stale hold across a reload. The digest is the same
+// on both sides here; only the hold differs, and that output alone ends.
+TEST(ReloadPlan, AHoldThatChangesWithTheSameDigestEndsThatOutput) {
+    const CompiledConfig plain = compiled(BASE);
+    const CompiledConfig holding = held_output_named(compiled(BASE), "run_cmd");
+    const ReloadPlan plan = plan_between(plain, holding);
+    ASSERT_FALSE(plan.refusal.has_value()) << plan.refusal.value_or("");
+    EXPECT_TRUE(output(plan, holding, "run_cmd").ends);
+    EXPECT_FALSE(output(plan, holding, "speed_sp").ends);
+    EXPECT_FALSE(output(plan, holding, "flow_sp").ends);
+    // And back: a hold that ends ends the output too.
+    const ReloadPlan back = plan_between(holding, plain);
+    EXPECT_TRUE(output(back, plain, "run_cmd").ends);
+}
+
 // Other command sources are refused; another `generation_change_limit` is
 // the plan's live flag.
 TEST(ReloadPlan, SourcesAreStructuralAndTheChangeLimitIsLive) {

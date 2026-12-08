@@ -368,6 +368,15 @@ inline constexpr std::int64_t DOUBLE_CLOSED = 2;
            output.fail_safe.refresh_ns > 0;
 }
 
+// Check 3's refusal of DIRECT, SELECT and OPERATE (DI 8.2, 0.15): R-22, or
+// an output its protocol cannot write yet (`CompiledOutput::held`; D-258),
+// told only by whether the reason is empty. Such an output is never
+// written, by a command or by a fail-safe action.
+[[nodiscard]] constexpr bool commands_held(
+    const CompiledOutput& output) noexcept {
+    return !output.held.empty() || commands_held_by_r22(output);
+}
+
 }  // namespace scada::driver
 
 #endif  // SCADA_DRIVER_COMMAND_CHECK_H

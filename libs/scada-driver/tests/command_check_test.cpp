@@ -739,10 +739,14 @@ struct R22Outcomes {
     CheckOutcome operate;
 };
 
-R22Outcomes r22_outcomes(const OutputFailSafe& fail_safe) {
+// `held`: the protocol's reason (CompiledOutput::held; DI 0.15, D-258).
+R22Outcomes r22_outcomes(const OutputFailSafe& fail_safe,
+                         HeldReason held = {}) {
     Rig rig;
     rig.breaker_cmd.fail_safe = fail_safe;
     rig.setpoint.fail_safe = fail_safe;
+    rig.breaker_cmd.held = held;
+    rig.setpoint.held = held;
     R22Outcomes outcomes{
         .direct = check_request(direct_float(1.0), rig.target(rig.setpoint),
                                 rig.reads, NOW),
@@ -812,6 +816,42 @@ TEST(CommandCheck, Check3R22LeavesCancelAndReadNow) {
     Rig rig;
     rig.breaker_cmd.fail_safe.on_shutdown = FailSafeAction::SAFE;
     rig.setpoint.fail_safe.on_shutdown = FailSafeAction::SAFE;
+    EXPECT_EQ(check_request(with(SCADA_OP_CANCEL, 0, 0),
+                            rig.target(rig.breaker_cmd), rig.reads, NOW)
+                  .answer,
+              (Answer{.status = SCADA_RESULT_OK,
+                      .reason = Reason::NOTHING_TO_CANCEL}));
+    CheckTarget level = rig.target(rig.setpoint);
+    level.point = &rig.device.points[3];
+    level.read_now = read_now_request(rig.device.plan, 3);
+    EXPECT_TRUE(
+        check_request(with(SCADA_OP_READ_NOW, 0, 0), level, rig.reads, NOW)
+            .order);
+}
+
+// An output its protocol cannot write yet (CompiledOutput::held; DI 8.2
+// check 3, 0.15; D-258) refuses DIRECT, SELECT and OPERATE with REJECTED
+// NOT_SUPPORTED, with no order and no selection, though it holds in every
+// case: check 3 tests only whether the reason is empty.
+TEST(CommandCheck, Check3RefusesWritesAndSelectionsOnAnOutputItsProtocolHolds) {
+    const R22Outcomes outcomes =
+        r22_outcomes(test::HOLD_FAIL_SAFE, "writes are not in this build");
+    EXPECT_TRUE(refused_by_r22(outcomes.direct));
+    EXPECT_TRUE(refused_by_r22(outcomes.select));
+    EXPECT_TRUE(refused_by_r22(outcomes.operate));
+    // A reason of one character holds as well as a sentence.
+    const R22Outcomes short_reason = r22_outcomes(test::HOLD_FAIL_SAFE, "x");
+    EXPECT_TRUE(refused_by_r22(short_reason.direct));
+    EXPECT_TRUE(refused_by_r22(short_reason.select));
+    EXPECT_TRUE(refused_by_r22(short_reason.operate));
+}
+
+// The protocol's hold leaves CANCEL to its own rules (with no selection
+// possible, OK NOTHING_TO_CANCEL) and READ_NOW allowed.
+TEST(CommandCheck, Check3AnOutputItsProtocolHoldsLeavesCancelAndReadNow) {
+    Rig rig;
+    rig.breaker_cmd.held = "writes are not in this build";
+    rig.setpoint.held = "writes are not in this build";
     EXPECT_EQ(check_request(with(SCADA_OP_CANCEL, 0, 0),
                             rig.target(rig.breaker_cmd), rig.reads, NOW)
                   .answer,
