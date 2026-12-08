@@ -36,11 +36,13 @@ if(NOT SCADA_SANITIZER)
   target_link_libraries(scada-drv-modbus-counted PRIVATE scada::drv-modbus
     scada-counting-allocator)
   scada_target_defaults(scada-drv-modbus-counted)
-  # It runs the driver's process and prints its count at the end; `--help`
-  # takes no large block.
-  add_test(NAME scada-drv-modbus-counted-test
+  # A link test only: the program links the counting allocator and prints
+  # its line. `--help` returns before the Driver runs, so nothing is
+  # counted; the memory gate's runs count a real start and generation
+  # changes (the C++ review of PR 348).
+  add_test(NAME scada-drv-modbus-counted-link-test
     COMMAND scada-drv-modbus-counted --help)
-  set_tests_properties(scada-drv-modbus-counted-test PROPERTIES
+  set_tests_properties(scada-drv-modbus-counted-link-test PROPERTIES
     LABELS unit
     TIMEOUT 60
     PASS_REGULAR_EXPRESSION "scada-drv-modbus-counted: large allocations 0, largest 0")
