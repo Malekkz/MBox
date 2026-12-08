@@ -4,11 +4,11 @@
 
 #include "scan_engine.h"
 
+#include "compile_fixture.h"
 #include "hal_fixture.h"
 #include "scada/common/realtime.h"
 #include "scada/common/status.h"
 #include "scada/driver/compiled.h"
-#include "scada/driver/exchange.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/transport.h"
 #include "scada/tag/types.h"
@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 
 namespace scada::driver::test {
 namespace {
@@ -160,7 +161,7 @@ TEST(ScanEngineCreate, AChannelWithoutItsStateIsRefused) {
     const TestHal hal(lines);
     HalCompiled compiled = compile_with(hal, two_devices());
     ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
-    StepClock clock;
+    const StepClock clock;
     RecordingTags tags;
     const std::array<ScanChannel, 1> channels{
         ScanChannel{.compiled = &compiled.config.channels.at(0),
@@ -173,7 +174,7 @@ TEST(ScanEngineCreate, AChannelWithoutItsStateIsRefused) {
 TEST(ScanEngineCreate, CountsOfAnUnknownChannelAreZero) {
     TestLines lines;
     const TestHal hal(lines);
-    StepClock clock;
+    const StepClock clock;
     auto made = ScanEngine::create(hal, {}, clock);
     ASSERT_TRUE(made.ok());
     const ScanCounts counts = made.value()->counts(3);

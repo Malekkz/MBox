@@ -46,7 +46,14 @@ struct ScanCounts {
 };
 
 class ScanEngine {
+    // Only create() names it, so only create() constructs an engine.
+    struct Key {
+        explicit Key() = default;
+    };
+
 public:
+    ScanEngine(Key /*key*/, const Hal& hal, const Clock& clock) noexcept
+        : hal_(&hal), clock_(&clock) {}
     ScanEngine(const ScanEngine&) = delete;
     ScanEngine& operator=(const ScanEngine&) = delete;
     ScanEngine(ScanEngine&&) = delete;
@@ -98,9 +105,6 @@ private:
         Counters* counters = nullptr;
     };
 
-    ScanEngine(const Hal& hal, const Clock& clock) noexcept
-        : hal_(&hal), clock_(&clock) {}
-
     SCADA_RT void scan_channel(Channel& channel) noexcept;
     SCADA_RT void deliver(Channel& channel,
                           std::span<const DeliveredSample> samples,
@@ -114,7 +118,8 @@ private:
     const Hal* hal_;
     const Clock* clock_;
     std::vector<Channel> channels_;
-    std::unique_ptr<Counters[]> counters_;
+    // Sized once in create() and never resized: atomics cannot move.
+    std::vector<Counters> counters_;
     std::vector<DeliveredSample> samples_;
     ProcessedSample processed_{};
 };

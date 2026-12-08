@@ -11,21 +11,22 @@
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/connections.h"
+#include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/sample_processing.h"
 #include "scada/test/syscall_trace.h"
 #include "scan_engine.h"
 #include "test_hal.h"
 
-#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <string>
+#include <utility>
 
 namespace {
 
-using scada::driver::CompiledConfig;
 using scada::driver::DeviceStatus;
 using scada::driver::HalChannelState;
 using scada::driver::HalStatus;
@@ -48,10 +49,11 @@ constexpr std::int64_t PERIOD_NS = 1'000'000;
 // Writes nothing: the scan's own calls, not a sink's.
 class NullTags final : public TagSink {
 public:
-    void write_point(std::uint32_t /*device*/, std::uint32_t /*point*/,
-                     const ProcessedSample& /*sample*/) noexcept override {}
-    void device_state(std::uint32_t /*device*/,
-                      DeviceStatus /*state*/) noexcept override {}
+    SCADA_RT void write_point(
+        std::uint32_t /*device*/, std::uint32_t /*point*/,
+        const ProcessedSample& /*sample*/) noexcept override {}
+    SCADA_RT void device_state(std::uint32_t /*device*/,
+                               DeviceStatus /*state*/) noexcept override {}
 };
 
 }  // namespace
@@ -61,7 +63,8 @@ int main() {
     const TestHal hal(lines);
     HalCompiled compiled = compile_with(hal, io_tree("hold"));
     if (!compiled.status.ok()) {
-        (void)std::fprintf(stderr, "compile: %s\n", compiled.errors.c_str());
+        (void)std::fputs(("compile: " + compiled.errors + "\n").c_str(),
+                         stderr);
         return 1;
     }
     std::unique_ptr<HalChannelState> state;
@@ -96,10 +99,11 @@ int main() {
     worker.run();
     scada::test::mark_trace_end();
     const auto counts = engine->counts(0);
-    (void)std::printf("cycles=%llu failures=%llu slow=%llu overruns=%llu\n",
-                      static_cast<unsigned long long>(worker.progress()),
-                      static_cast<unsigned long long>(counts.read_failures),
-                      static_cast<unsigned long long>(counts.slow_calls),
-                      static_cast<unsigned long long>(worker.overruns()));
+    const std::string line =
+        "cycles=" + std::to_string(worker.progress()) +
+        " failures=" + std::to_string(counts.read_failures) +
+        " slow=" + std::to_string(counts.slow_calls) +
+        " overruns=" + std::to_string(worker.overruns()) + "\n";
+    (void)std::fputs(line.c_str(), stdout);
     return worker.progress() == CYCLES ? 0 : 1;
 }

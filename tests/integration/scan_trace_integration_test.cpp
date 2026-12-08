@@ -12,6 +12,7 @@
 #include <sys/syscall.h>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <set>
@@ -26,8 +27,29 @@ constexpr std::chrono::seconds PROBE_LIMIT{60};
 // device (the test HAL, as the simulator backend): the sleep to the next
 // period, and the clock where the vDSO does not serve it (TD 13.1).
 const std::set<long>& allowed_calls() {
-    static const std::set<long> calls{SYS_clock_nanosleep, SYS_clock_gettime};
-    return calls;
+    static const std::set<long> ALLOWED{SYS_clock_nanosleep, SYS_clock_gettime};
+    return ALLOWED;
+}
+
+// What the traced calls held: those outside 13.3, by number, and the sleeps.
+struct Sorted {
+    std::string outside;
+    std::size_t sleeps = 0;
+};
+
+Sorted sort_calls(const std::vector<long>& calls) {
+    std::set<long> outside;
+    Sorted sorted;
+    for (const long call : calls) {
+        if (!allowed_calls().contains(call)) {
+            outside.insert(call);
+        }
+        sorted.sleeps += call == SYS_clock_nanosleep ? 1 : 0;
+    }
+    for (const long call : outside) {
+        sorted.outside += std::to_string(call) + " ";
+    }
+    return sorted;
 }
 
 TEST(ScanTrace, PollsAndReadErrorsMakeOnlyTheCallsOf13_3) {
@@ -42,25 +64,13 @@ TEST(ScanTrace, PollsAndReadErrorsMakeOnlyTheCallsOf13_3) {
     ASSERT_EQ(result.marked_parts, 1) << result.out;
     EXPECT_NE(result.out.find("cycles=300 "), std::string::npos) << result.out;
     EXPECT_EQ(result.out.find("failures=0 "), std::string::npos) << result.out;
-    std::set<long> outside;
-    std::size_t sleeps = 0;
-    for (const long call : result.syscalls) {
-        if (allowed_calls().count(call) == 0) {
-            outside.insert(call);
-        }
-        sleeps += call == SYS_clock_nanosleep ? 1 : 0;
-    }
-    EXPECT_TRUE(outside.empty()) << "calls outside 13.3, by number: " << [&] {
-        std::string text;
-        for (const long call : outside) {
-            text += std::to_string(call) + " ";
-        }
-        return text;
-    }();
+    const Sorted sorted = sort_calls(result.syscalls);
+    EXPECT_TRUE(sorted.outside.empty())
+        << "calls outside 13.3, by number: " << sorted.outside;
     // One sleep per cycle that did not overrun: at least one.
-    EXPECT_GT(sleeps, 0U);
+    EXPECT_GT(sorted.sleeps, 0U);
     // Reported, indicative only: the tracer slows each call.
-    std::printf("probe: %s", result.out.c_str());
+    (void)std::fputs(("probe: " + result.out).c_str(), stdout);
 }
 
 }  // namespace

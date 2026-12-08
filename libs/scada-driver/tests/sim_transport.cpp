@@ -4,6 +4,7 @@
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/transport.h"
+#include "scada/tag/types.h"
 
 #include <algorithm>
 #include <cstddef>

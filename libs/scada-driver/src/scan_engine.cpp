@@ -42,12 +42,11 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
     const Hal& hal, std::span<const ScanChannel> channels,
     const Clock& clock) noexcept {
     try {
-        std::unique_ptr<ScanEngine> engine(new ScanEngine(hal, clock));
+        auto engine = std::make_unique<ScanEngine>(Key{}, hal, clock);
         const std::int64_t now = clock.monotonic_ns();
         std::size_t largest = 0;
         engine->channels_.reserve(channels.size());
-        // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays): atomics cannot move, so one array fixed at its size
-        engine->counters_ = std::make_unique<Counters[]>(channels.size());
+        engine->counters_ = std::vector<Counters>(channels.size());
         for (const ScanChannel& served : channels) {
             if (served.compiled == nullptr || served.state == nullptr ||
                 served.tags == nullptr) {

@@ -19,6 +19,19 @@ namespace scada::driver::detail {
 
 namespace {
 
+// strerrorname_np is not in every C library: the name is spelled here for
+// the two refusals pthread_setschedparam documents.
+std::string_view errno_name(int error) noexcept {
+    switch (error) {
+        case EPERM:
+            return "EPERM";
+        case EINVAL:
+            return "EINVAL";
+        default:
+            return "other";
+    }
+}
+
 constexpr std::int64_t NS_PER_S = 1'000'000'000;
 
 // The scan thread's stack (13.1): 256 KiB, a build setting shared with the
@@ -126,11 +139,7 @@ void ScanWorker::log_realtime(const RealtimeOutcome& outcome) noexcept {
                           {"APPLIED", "true"}});
         return;
     }
-    // strerrorname_np is not in every C library: the name is spelled here
-    // for the two refusals pthread_setschedparam documents.
-    const std::string_view error = outcome.error == EPERM    ? "EPERM"
-                                   : outcome.error == EINVAL ? "EINVAL"
-                                                             : "other";
+    const std::string_view error = errno_name(outcome.error);
     (void)log_->push(LogLevel::WARNING, wall_ns,
                      "scan thread runs without SCHED_FIFO: slow calls are "
                      "counted, never acted on",

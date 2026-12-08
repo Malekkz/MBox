@@ -11,11 +11,13 @@
 
 #include "scan_worker.h"
 
+#include "compile_fixture.h"
 #include "hal_fixture.h"
 #include "scada/common/large_allocator.h"
 #include "scada/common/realtime.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/transport.h"
@@ -34,6 +36,7 @@
 #include <new>
 #include <string>
 #include <thread>
+#include <utility>
 
 // The C library's allocator under the linker's --wrap: every call of this
 // program and of the static libraries linked into it reaches the
@@ -200,6 +203,35 @@ std::string scanned_tree() {
            "target: d1.lamp, no_feedback: true }\n";
 }
 
+// What each read of the 10,000 cycles does: it moves the clock; every 7th
+// read fails, and reads 3,000 to 3,099 all fail, past `max_age`; the inputs
+// change level. The stop comes from the loop's own HAL call at the 10,000th
+// read, so the stop path is inside the count.
+class ReadPattern {
+public:
+    ReadPattern(TestLines& lines, ReadClock& clock, ScanWorker& worker)
+        : lines_(&lines), clock_(&clock), worker_(&worker) {}
+
+    void operator()() noexcept {
+        clock_->tick();
+        ++reads_;
+        lines_->lines[3].level = (reads_ % 2) == 0;
+        lines_->lines[7].level = (reads_ % 3) == 0;
+        if (reads_ % 7 == 0 || (reads_ >= 3'000 && reads_ < 3'100)) {
+            lines_->failing_reads = 1;
+        }
+        if (reads_ >= CYCLES) {
+            worker_->request_stop();
+        }
+    }
+
+private:
+    TestLines* lines_;
+    ReadClock* clock_;
+    ScanWorker* worker_;
+    std::uint64_t reads_ = 0;
+};
+
 TEST(ScanAllocation, TheCounterSeesAnAllocation) {
     const std::uint64_t counted = allocations_on_a_thread([] {
         auto held = std::make_unique<std::array<std::byte, 64>>();
@@ -243,24 +275,9 @@ TEST(ScanAllocation, TenThousandCyclesWithTheirErrorsAllocateNothing) {
     // A period of 1 ns: the loop never sleeps, so 10,000 cycles take
     // milliseconds; every cycle is an overrun.
     ScanWorker worker(*engine, 1, 0);
-    // Each read moves the clock; every 7th read fails, and reads 3,000 to
-    // 3,099 all fail, past `max_age`; the inputs change level. The stop
-    // comes from the loop's own HAL call at the 10,000th read, so the stop
-    // path is inside the count. Set before the count: assigning a
-    // std::function may allocate, calling it does not.
-    std::uint64_t reads = 0;
-    lines.before_read = [&] {
-        clock.tick();
-        ++reads;
-        lines.lines[3].level = (reads % 2) == 0;
-        lines.lines[7].level = (reads % 3) == 0;
-        if (reads % 7 == 0 || (reads >= 3'000 && reads < 3'100)) {
-            lines.failing_reads = 1;
-        }
-        if (reads >= CYCLES) {
-            worker.request_stop();
-        }
-    };
+    // Set before the count: assigning a std::function may allocate,
+    // calling it does not.
+    lines.before_read = ReadPattern(lines, clock, worker);
     const std::uint64_t counted =
         allocations_on_a_thread([&worker] { worker.run(); });
     EXPECT_EQ(counted, 0U);

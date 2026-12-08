@@ -12,6 +12,7 @@
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/connections.h"
+#include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/realtime_thread.h"
 #include "scada/driver/sample_processing.h"
@@ -28,6 +29,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace scada::driver::test {
@@ -46,14 +48,16 @@ constexpr std::int64_t MILLISECOND_NS = 1'000'000;
 // condition with a timeout.
 class CountingTags final : public TagSink {
 public:
-    void write_point(std::uint32_t /*device*/, std::uint32_t /*point*/,
-                     const ProcessedSample& /*sample*/) noexcept override {
+    SCADA_RT void write_point(
+        std::uint32_t /*device*/, std::uint32_t /*point*/,
+        const ProcessedSample& /*sample*/) noexcept override {
+        // NOLINTNEXTLINE(scada-rt): a test sink, so that a test waits on a condition; conformance tests 3 and 29 run the scan with sinks that take no lock
         const std::lock_guard lock(mutex_);
         ++writes_;
         changed_.notify_all();
     }
-    void device_state(std::uint32_t /*device*/,
-                      DeviceStatus /*state*/) noexcept override {}
+    SCADA_RT void device_state(std::uint32_t /*device*/,
+                               DeviceStatus /*state*/) noexcept override {}
 
     // Waits until at least `count` writes were made; false on the timeout.
     [[nodiscard]] bool wait_for_writes(std::uint64_t count) {
@@ -113,6 +117,34 @@ protected:
 
     [[nodiscard]] ScanEngine& engine() { return *engine_; }
     [[nodiscard]] CountingTags& tags() { return tags_; }
+
+    // Runs `worker` with a log queue for three scans; the lines it logged,
+    // empty after a failure.
+    [[nodiscard]] std::vector<std::string> logged_by(ScanWorker& worker) {
+        std::vector<std::string> lines;
+        std::mutex mutex;
+        Result<Logger> made =
+            Logger::create(std::make_unique<CapturedLines>(lines, mutex),
+                           {.component = "test"});
+        if (!made.ok()) {
+            ADD_FAILURE() << "no logger";
+            return {};
+        }
+        Logger logger = std::move(made).value();
+        Result<std::shared_ptr<LogQueue>> queue = logger.make_queue(8);
+        if (!queue.ok()) {
+            ADD_FAILURE() << "no log queue";
+            return {};
+        }
+        worker.set_log(queue.value());
+        EXPECT_TRUE(worker.start().ok());
+        EXPECT_TRUE(tags_.wait_for_writes(3));
+        worker.request_stop();
+        worker.join();
+        EXPECT_TRUE(logger.flush(std::chrono::milliseconds(10'000)).ok());
+        const std::lock_guard lock(mutex);
+        return lines;
+    }
 
 private:
     TestLines lines_;
@@ -187,32 +219,16 @@ TEST_F(ScanWorkerTest, ARealtimeRequestNeverStopsTheScan) {
 // The outcome of asking for SCHED_FIFO is logged once at the thread's
 // start, so that an operator sees a refusal (D-252).
 TEST_F(ScanWorkerTest, TheRealtimeOutcomeIsLoggedAtStart) {
-    std::vector<std::string> lines;
-    std::mutex mutex;
-    Result<Logger> made = Logger::create(
-        std::make_unique<CapturedLines>(lines, mutex), {.component = "test"});
-    ASSERT_TRUE(made.ok());
-    Logger logger = std::move(made).value();
-    Result<std::shared_ptr<LogQueue>> queue = logger.make_queue(8);
-    ASSERT_TRUE(queue.ok());
     ScanWorker worker(engine(), MILLISECOND_NS, 95);
-    worker.set_log(queue.value());
-    ASSERT_TRUE(worker.start().ok());
-    ASSERT_TRUE(tags().wait_for_writes(3));
-    worker.request_stop();
-    worker.join();
-    ASSERT_TRUE(logger.flush(std::chrono::milliseconds(10'000)).ok());
-    const std::lock_guard lock(mutex);
+    const std::vector<std::string> lines = logged_by(worker);
     ASSERT_EQ(lines.size(), 1U);
     const std::string& line = lines.front();
     EXPECT_NE(line.find("|MESSAGE_ID=io-scan-realtime"), std::string::npos);
     EXPECT_NE(line.find("|RT_PRIORITY=95"), std::string::npos);
-    if (worker.realtime().applied) {
-        EXPECT_NE(line.find("|APPLIED=true"), std::string::npos) << line;
-    } else {
-        EXPECT_NE(line.find("|APPLIED=false|ERRNO=EPERM"), std::string::npos)
-            << line;
-    }
+    const std::string outcome = worker.realtime().applied
+                                    ? "|APPLIED=true"
+                                    : "|APPLIED=false|ERRNO=EPERM";
+    EXPECT_NE(line.find(outcome), std::string::npos) << line;
 }
 
 TEST(TryRealtime, APriorityOutOfRangeIsRefusedWithoutAsking) {
