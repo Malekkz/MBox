@@ -296,10 +296,11 @@ endif()
 
 # The link test of D-185 (the review of 8a-3, Q5): a driver executable
 # links the expanded file's reader of libscada-conf, never its parser, its
-# validator or its expansion. scada-drv-test is the one `scada-drv-*` so
-# far; each protocol's executable joins it.
+# validator or its expansion. scada-drv-test here, and each protocol's
+# executable beside its own unit (scada-drv-modbus, D-257).
 set(SCADA_DRIVER_FORBIDDEN_SYMBOLS
-  "scada::conf::validate_tree|scada::conf::validate_and_expand|scada::conf::parse_yaml|scada::conf::expand_tree|scada::conf::parse_expression|scada::conf::builtin_schema_sources")
+  "scada::conf::validate_tree|scada::conf::validate_and_expand|scada::conf::parse_yaml|scada::conf::expand_tree|scada::conf::parse_expression|scada::conf::builtin_schema_sources"
+  CACHE INTERNAL "The symbols no driver executable may link (D-185)")
 add_test(NAME scada-driver-link-test
   COMMAND "${CMAKE_COMMAND}" "-DSCADA_NM=${CMAKE_NM}"
     "-DSCADA_FILE=$<TARGET_FILE:scada-drv-test>"
