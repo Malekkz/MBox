@@ -39,6 +39,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 namespace scada::test::tagd {
@@ -136,6 +137,28 @@ protected:
                 R"("type": "int64"}]})"
                 "\n";
         return text;
+    }
+
+    // The tag set of `tag_set_text(false)` with scada-tagd's loop timed by
+    // `check_ms` (heartbeat_check_ms) and `tagd_timeout_ms` (its
+    // heartbeat_timeout_ms): the loop period is the smaller of `check_ms`
+    // and a third of `tagd_timeout_ms`.
+    static std::string timed_tag_set_text(std::uint32_t check_ms,
+                                          std::uint32_t tagd_timeout_ms) {
+        const std::string uid = std::to_string(::geteuid());
+        return R"({"format": 1, "heartbeat_check_ms": )" +
+               std::to_string(check_ms) +
+               R"(, "processes": [{"name": "tagd", "uid": )" + uid +
+               R"(, "heartbeat_timeout_ms": )" +
+               std::to_string(tagd_timeout_ms) +
+               R"(}, {"name": "io", "uid": )" + uid +
+               R"(}], "owners": [{"name": "tagd", "process": "tagd"}], )"
+               R"("queues": [], "tags": [)"
+               R"({"name": "sys.proc.tagd.config_id", "owner": "tagd", )"
+               R"("type": "uint64"}, )"
+               R"({"name": "sys.proc.tagd.config_state", "owner": "tagd", )"
+               R"("type": "int64"}]})"
+               "\n";
     }
 
     static std::string config_hash_of(const std::string& text) {
@@ -295,6 +318,52 @@ TEST_F(TagdStore, AnotherTagSetIsBuiltAndReported) {
     scada_tag_detach(ctx);
     ctx = attach_io();
     EXPECT_NE(ctx, nullptr);
+    scada_tag_detach(ctx);
+    stop(tagd);
+}
+
+// The heartbeat count of scada-tagd as `ctx` sees it; 0 if it cannot be
+// read.
+std::uint64_t tagd_heartbeat(scada_ctx* ctx) {
+    std::uint16_t index = 0;
+    scada_proc_status_t status{};
+    if (scada_proc_resolve(ctx, "tagd", &index) != SCADA_OK ||
+        scada_proc_status(ctx, index, &status) != SCADA_OK) {
+        return 0;
+    }
+    return status.heartbeat;
+}
+
+// After a change, scada-tagd's loop takes the period of the new tag set
+// (D-62, D-228): from one heartbeat every 6 s to one every 20 ms. Ten
+// heartbeats within 2 s are seen only with the new period.
+TEST_F(TagdStore, AChangeTakesTheLoopPeriodOfTheNewTagSet) {
+    constexpr std::uint32_t SLOW_CHECK_MS = 6000;
+    constexpr std::uint32_t SLOW_TIMEOUT_MS = 30000;
+    constexpr std::uint32_t FAST_CHECK_MS = 20;
+    constexpr std::uint32_t FAST_TIMEOUT_MS = 3000;
+    constexpr std::uint64_t BEATS = 10;
+    constexpr std::chrono::seconds WITHIN{2};
+    add_version(1, timed_tag_set_text(SLOW_CHECK_MS, SLOW_TIMEOUT_MS),
+                FIRST_ID);
+    add_version(2, timed_tag_set_text(FAST_CHECK_MS, FAST_TIMEOUT_MS),
+                SECOND_ID);
+    set_active(1);
+    RunningTagd& tagd = start();
+    ASSERT_TRUE(receives(tagd.listener, "READY=1")) << tagd.child.err();
+    ASSERT_TRUE(logs(tagd, "configuration reported"));
+    const std::size_t from = tagd.child.err().size();
+    set_active(2);
+    ASSERT_TRUE(logs_after(tagd, "configuration reported", from));
+    scada_ctx* ctx = attach_io();
+    ASSERT_NE(ctx, nullptr);
+    const std::uint64_t first = tagd_heartbeat(ctx);
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point deadline = Clock::now() + WITHIN;
+    while (tagd_heartbeat(ctx) < first + BEATS && Clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    EXPECT_GE(tagd_heartbeat(ctx), first + BEATS);
     scada_tag_detach(ctx);
     stop(tagd);
 }

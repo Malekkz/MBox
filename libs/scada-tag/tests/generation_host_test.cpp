@@ -1174,6 +1174,37 @@ TEST_F(Host, AChangeWhileRunningSwitchesCurrentAndRetiresTheOld) {
     EXPECT_EQ(host->is_down("io"), std::optional<bool>(true));
 }
 
+// After a change, scada-tagd's own process in the old generation is
+// STOPPING, so that its owner counts as gone there (section 11.3, step 3),
+// its process in the new one is RUNNING, and the host gives the new tag
+// set's check interval.
+TEST_F(Host, AChangeLeavesTheOldProcessStoppingAndTakesTheNewInterval) {
+    constexpr std::uint32_t NEW_CHECK_MS = 100;
+    const std::unique_ptr<GenerationHost> host = started();
+    ASSERT_NE(host, nullptr);
+    const Fd old_file = open_file(generation_dir(1) / "proc.tagd");
+    const Result<MappedRegion> old_memory = MappedRegion::map(
+        old_file.get(), proc_region_size(1), MapAccess::READ_ONLY);
+    ASSERT_TRUE(old_memory.ok());
+    const ProcHeader& old_proc =
+        shared_at<ProcHeader>(old_memory.value().bytes(), sizeof(RegionHeader));
+    ASSERT_EQ(old_proc.state, to_raw(ProcessState::RUNNING));
+    TagSet changed = changed_tag_set();
+    changed.heartbeat_check_ms = NEW_CHECK_MS;
+    std::string change_detail;
+    ASSERT_TRUE(host->change(changed, change_detail).ok()) << change_detail;
+    EXPECT_EQ(old_proc.state, to_raw(ProcessState::STOPPING));
+    const Fd new_file = open_file(generation_dir(2) / "proc.tagd");
+    const Result<MappedRegion> new_memory = MappedRegion::map(
+        new_file.get(), proc_region_size(1), MapAccess::READ_ONLY);
+    ASSERT_TRUE(new_memory.ok());
+    EXPECT_EQ(
+        shared_at<ProcHeader>(new_memory.value().bytes(), sizeof(RegionHeader))
+            .state,
+        to_raw(ProcessState::RUNNING));
+    EXPECT_EQ(host->heartbeat_check_ms(), NEW_CHECK_MS);
+}
+
 // A tag set the change refuses leaves the running generation as it was:
 // another user for `tagd`, or no room for the new generation.
 TEST_F(Host, AChangeToATagSetOfAnotherUserLeavesTheGenerationAsItWas) {

@@ -401,7 +401,8 @@ public:
     // still names it, and nothing of the new generation stays.
     // INVALID_ARGUMENT and the other codes of `validate` for a tag set that
     // is not valid or has no process `tagd` with this host's uid;
-    // RESOURCE_EXHAUSTED if the file system has no room; OUT_OF_RANGE if no
+    // RESOURCE_EXHAUSTED if the file system has no room, or memory runs out
+    // while the new generation is described; OUT_OF_RANGE if no
     // generation number is left; IO_ERROR otherwise. `detail` says what
     // failed.
     [[nodiscard]] Status change(const TagSet& tag_set, std::string& detail);

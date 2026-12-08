@@ -607,11 +607,13 @@ Changed change_generation(GenerationHost& host, Following& following,
             message_id = MESSAGE_ID_GENERATION_CHANGE_FAILED;
         }
     }
+    // The state first, then the line: whoever reads the line finds the
+    // refusal already reported, as with "configuration reported".
+    report_refused(host, version.meta, logger);
     logger.log(LogLevel::ERROR, what,
                {{"VERSION", number},
                 {"REASON", reason},
                 {"MESSAGE_ID", std::string(message_id)}});
-    report_refused(host, version.meta, logger);
     return Changed::KEPT;
 }
 
@@ -1003,27 +1005,27 @@ std::optional<TagSet> tag_set_of(const confstore::Version& version,
 
 // Records that the tag set of `version` is refused with no generation to
 // keep (13.5), in `refused.json` of the run directory open as `run_dir`.
+// The record is written before anything is logged, so that whoever reads
+// a line about the refusal finds the record already there.
 void record_refusal(int run_dir, const confstore::Version& version,
                     const std::string& reason, Logger& logger) {
+    std::string detail;
+    const Result<std::string> boot_id =
+        read_boot_id(std::string(BOOT_ID_PATH), detail);
+    Status written = boot_id.status();
+    if (boot_id.ok()) {
+        const Refusal refusal{
+            .config_hash = version.meta.config_hash,
+            .boot_id = boot_id.value(),
+            .time_ms = scada::realtime_ns() / NANOSECONDS_PER_MILLISECOND,
+            .reason = reason};
+        written = write_refusal(run_dir, refusal, detail);
+    }
     logger.log(
         LogLevel::ERROR,
         "the tag set of the active version is refused; there is no "
         "generation",
         {{"VERSION", std::to_string(version.number)}, {"REASON", reason}});
-    std::string detail;
-    const Result<std::string> boot_id =
-        read_boot_id(std::string(BOOT_ID_PATH), detail);
-    if (!boot_id.ok()) {
-        logger.log(LogLevel::ERROR, "cannot record the refusal",
-                   {{"DETAIL", detail}});
-        return;
-    }
-    const Refusal refusal{
-        .config_hash = version.meta.config_hash,
-        .boot_id = boot_id.value(),
-        .time_ms = scada::realtime_ns() / NANOSECONDS_PER_MILLISECOND,
-        .reason = reason};
-    const Status written = write_refusal(run_dir, refusal, detail);
     if (!written.ok()) {
         logger.log(LogLevel::ERROR, "cannot record the refusal",
                    {{"DETAIL", detail}});

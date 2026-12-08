@@ -45,6 +45,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <new>
 #include <optional>
 #include <set>
 #include <span>
@@ -1339,6 +1340,18 @@ Result<std::unique_ptr<GenerationHost::Impl>> GenerationHost::Impl::change(
 
     const std::uint64_t generation = highest.value() + 1;
     const std::string name = generation_dir_name(generation);
+    // Described before anything is created, from the image: the offsets of
+    // the process entries do not depend on the generation number. Running
+    // out of memory here leaves nothing on disk, and no exception leaves
+    // the library.
+    next->open_.generation = generation;
+    try {
+        next->describe(tag_set, resolved.value(), image.value().bytes);
+    } catch (const std::bad_alloc&) {
+        detail = "out of memory while describing the new generation";
+        return Status(StatusCode::RESOURCE_EXHAUSTED,
+                      "cannot describe the new generation");
+    }
     // Not current yet: no process can attach before `proc.tagd` is there.
     Result<OpenGeneration> created =
         create_generation(base_.get(), generation, tag_set, resolved.value(),
@@ -1347,7 +1360,6 @@ Result<std::unique_ptr<GenerationHost::Impl>> GenerationHost::Impl::change(
         return created.status();
     }
     next->open_ = std::move(created).value();
-    next->describe(tag_set, resolved.value(), next->open_.header.bytes());
     // Every step that can fail comes before the switch of `current`, the
     // point of no return; until it, this generation is untouched.
     Status prepared = next->attach_own_region(detail);
@@ -1363,8 +1375,11 @@ Result<std::unique_ptr<GenerationHost::Impl>> GenerationHost::Impl::change(
         return prepared;
     }
 
+    // RETIRING through this host's own mapping of the old header: nothing
+    // after the switch may fail (decision D-228).
     const std::uint64_t old = open_.generation;
-    retire(base_.get(), old, tagd_uid_, next->notes_);
+    HeaderView::set_retiring(open_.header.bytes());
+    next->notes_.push_back(generation_dir_name(old) + " is set to RETIRING");
     next->keeper_ = std::move(keeper_);
     next->keeper_->set_config_hash(hash.value());
     if (const Status watched = next->keeper_->watch_current(

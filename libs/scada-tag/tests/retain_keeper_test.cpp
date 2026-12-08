@@ -862,6 +862,27 @@ TEST_F(Keeper, AChangeWhileRunningKeepsWhatTheOwnerWroteUntilItLeft) {
     EXPECT_EQ(read(*again, "plant.mode"), 2U);
 }
 
+// Decision D-228: after a change, a retain file written for the new
+// generation carries the new tag set's config hash, not the one the keeper
+// was started with.
+TEST_F(Keeper, AFileWrittenAfterAChangeCarriesTheNewConfigHash) {
+    start_host(retained_set());
+    std::string change_detail;
+    ASSERT_TRUE(host().change(changed_set(), change_detail).ok())
+        << change_detail;
+    static_cast<void>(two_rounds(scada::monotonic_ns()));
+    Attached feeder = attached("io");
+    ASSERT_NE(feeder, nullptr);
+    write(*feeder, "plant.mode", SCADA_TYPE_INT64, 3);
+    static_cast<void>(two_rounds(scada::monotonic_ns()));
+    std::string why;
+    const Result<ConfigHash> expected = config_hash(changed_set(), why);
+    ASSERT_TRUE(expected.ok()) << why;
+    const RetainFile file = file_of("io");
+    EXPECT_EQ(file.config_hash, expected.value());
+    EXPECT_EQ(value_in(file, "plant.mode"), std::optional<std::uint64_t>(3));
+}
+
 // Issue #65 (decision D-54): records left in a queue of a retired
 // generation are counted when scada-tagd removes it.
 TEST_F(Keeper, RecordsLeftInARemovedGenerationAreCountedPerQueue) {
