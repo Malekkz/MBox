@@ -1,7 +1,7 @@
 # The Modbus driver process `drv-modbus` (decision D-257): a thin main over
 # libscada-drv-modbus and libscada-driver.
 scada_add_executable(scada-drv-modbus SOURCES src/main.cpp
-  DEPENDS scada::drv-modbus scada::driver scada::common)
+  DEPENDS scada::drv-modbus)
 # The unit names the version store (configuration schemas 13.5): the driver
 # runs its `active` version and follows it.
 scada_install_service(scada-drv-modbus

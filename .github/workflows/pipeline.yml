@@ -187,8 +187,15 @@ jobs:
   # latency, the scan of 5,000 tags, memory, database size) on both
   # architectures, and on a median more than 2.0 times its baseline in
   # tests/perf/baseline/. Verbose, so that the log holds the figures.
-  perf:
-    name: ${{ needs.events.outputs.prefix }}perf (${{ matrix.arch }})
+  # The perf gate in shares (decision D-270): each job builds only what its
+  # share's tests run (`scada-perf-share-<n>`) and runs the tests labelled
+  # `perf-share-<n>`. Before the tests, it checks that every perf test
+  # carries exactly one share label and that no share is empty, so that no
+  # test can drop out of the gate. Share 1 is the validation child's memory
+  # tests (its worst case of every budget alone takes about 5 minutes);
+  # share 2 is every other perf test. The job `perf` sums them up.
+  perf-share:
+    name: ${{ needs.events.outputs.prefix }}perf (${{ matrix.arch }}, share ${{ matrix.share }} of 2)
     needs: events
     if: needs.events.outputs.run == 'true'
     runs-on: ${{ matrix.runner }}
@@ -200,6 +207,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        arch: [x86-64, ARM64]
+        share: [1, 2]
         include:
           - arch: x86-64
             runner: ubuntu-24.04
@@ -218,12 +227,34 @@ jobs:
       - name: Check the architecture
         run: test "$(uname -m)" = "${{ matrix.machine }}"
 
-      - name: Build (perf)
+      - name: Build (perf, share ${{ matrix.share }})
         run: |
           cmake --preset perf
-          cmake --build --preset perf
-      - name: Perf gate (perf)
-        run: ctest --preset perf --verbose --no-tests=error
+          cmake --build --preset perf --target scada-perf-share-${{ matrix.share }}
+      - name: Every perf test in exactly one share
+        run: python3 tools/check/perf_shares.py verify --build-dir build/perf --shares 2
+      - name: Perf gate (perf, share ${{ matrix.share }})
+        run: ctest --preset perf -L '^perf-share-${{ matrix.share }}$' --verbose --no-tests=error
+
+  perf:
+    name: ${{ needs.events.outputs.prefix }}perf
+    needs: [events, perf-share]
+    # Always, so that a failed, cancelled or skipped share fails this job:
+    # a job left out because a needed job failed would be skipped, and a
+    # skipped job counts as passed for a required check.
+    if: always() && needs.events.outputs.run != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Every perf share passed on both architectures
+        env:
+          EVENTS_RESULT: ${{ needs.events.result }}
+          SHARES_RESULT: ${{ needs.perf-share.result }}
+        run: |
+          echo "events: ${EVENTS_RESULT}"
+          echo "perf shares: ${SHARES_RESULT}"
+          test "${EVENTS_RESULT}" = success
+          test "${SHARES_RESULT}" = success
 
   # Conformance test 4 (issue #39, decision D-37): herd7 checks the
   # sequence lock and the change ring against the Armv8 memory model, as

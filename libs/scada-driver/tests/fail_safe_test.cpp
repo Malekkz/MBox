@@ -1,0 +1,665 @@
+// The fail-safe state machine of local outputs (driver interface contract
+// 8.13.2 to 8.13.4; #287 slice 287-c; D-253), stepped with an injected
+// clock: control lost and its grace, `after` and ends; the states and
+// their repeats; precedence; the journal; the reading of rule 2.
+
+#include "fail_safe.h"
+
+#include "scada/driver/command_check.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/hal.h"
+#include "scada/tag/scada_tag.h"
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <utility>
+#include <vector>
+
+namespace scada::driver::test {
+namespace {
+
+using detail::ControlRead;
+using detail::FailSafeCondition;
+using detail::FailSafeEvent;
+using detail::FailSafeInput;
+using detail::FailSafeRecord;
+using detail::FailSafeState;
+using detail::FailSafeTable;
+using detail::FailSafeWrite;
+using detail::RefusalHandover;
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+constexpr std::int64_t SECOND_NS = 1'000'000'000;
+constexpr std::int64_t GRACE_NS = 60 * SECOND_NS;
+constexpr std::int64_t RETRY_NS = 5 * SECOND_NS;
+constexpr std::uint64_t SAFE_PATTERN = 0;
+constexpr std::uint64_t RELEASE_PATTERN = 7;
+
+TagReading mode_reading(std::int64_t mode, std::uint8_t quality,
+                        std::uint16_t flags) {
+    TagReading reading{};
+    reading.code = SCADA_OK;
+    reading.value.type = SCADA_TYPE_INT64;
+    reading.value.quality = quality;
+    reading.value.quality_flags = flags;
+    reading.value.value = std::bit_cast<std::uint64_t>(mode);
+    return reading;
+}
+
+TagReading auto_mode() {
+    return mode_reading(static_cast<std::int64_t>(OutputMode::AUTO),
+                        SCADA_QUALITY_GOOD, 0);
+}
+
+FailSafeInput input(ControlRead control, TagReading mode = auto_mode(),
+                    bool usable = true) {
+    return FailSafeInput{
+        .mode = mode, .control = control, .device_usable = usable};
+}
+
+CompiledOutput make_output() {
+    CompiledOutput output;
+    output.name = "pump";
+    output.kind = OutputKind::SINGLE;
+    output.fail_safe.on_shutdown = FailSafeAction::SAFE;
+    output.fail_safe.on_control_loss = FailSafeAction::SAFE;
+    output.fail_safe.on_generation_change = FailSafeAction::HOLD;
+    output.fail_safe.control_loss_after_ns = 0;
+    output.fail_safe.retry_ns = RETRY_NS;
+    output.fail_safe.max_refusals = 3;
+    output.fail_safe.safe = OrderChoice{
+        .list = OrderList::VALUE, .pattern = SAFE_PATTERN, .width = 1};
+    output.fail_safe.release = OrderChoice{
+        .list = OrderList::VALUE, .pattern = RELEASE_PATTERN, .width = 1};
+    return output;
+}
+
+// One output, attached at 0, with the grace of 60 s.
+// NOLINTBEGIN(misc-non-private-member-variables-in-classes): a test rig whose parts are its interface
+struct Rig {
+    explicit Rig(CompiledOutput made = make_output(), std::size_t journal = 64)
+        : output(std::move(made)),
+          pointers{&output},
+          table(pointers, GRACE_NS, 0, journal) {}
+
+    // One cycle at `now`: evaluate, then the write if one is due.
+    bool step(std::int64_t now, const FailSafeInput& read) {
+        table.evaluate(0, now, read);
+        return table.due(0, now, write);
+    }
+
+    [[nodiscard]] FailSafeState state() const { return table.state(0); }
+
+    std::vector<FailSafeRecord> records() {
+        std::vector<FailSafeRecord> out;
+        FailSafeRecord record{};
+        while (table.take_record(record)) {
+            out.push_back(record);
+        }
+        return out;
+    }
+
+    CompiledOutput output;
+    std::array<const CompiledOutput*, 1> pointers;
+    FailSafeTable table;
+    FailSafeWrite write{};
+};
+// NOLINTEND(misc-non-private-member-variables-in-classes)
+
+// A rig whose grace ended with an UP read at 1 s.
+Rig& seen_up(Rig& rig) {
+    rig.step(SECOND_NS, input(ControlRead::UP));
+    return rig;
+}
+
+// --- Rule 1 -----------------------------------------------------------------
+
+TEST(FailSafeMode, AutoIsGoodAutoOrOwnerDownWithAStoredAuto) {
+    const auto automatic = static_cast<std::int64_t>(OutputMode::AUTO);
+    EXPECT_TRUE(mode_reads_auto(auto_mode()));
+    EXPECT_TRUE(mode_reads_auto(
+        mode_reading(automatic, SCADA_QUALITY_GOOD, SCADA_FLAG_LOCAL_TIME)));
+    EXPECT_TRUE(mode_reads_auto(
+        mode_reading(automatic, SCADA_QUALITY_BAD, SCADA_FLAG_OWNER_DOWN)));
+    EXPECT_FALSE(mode_reads_auto(
+        mode_reading(automatic, SCADA_QUALITY_BAD,
+                     SCADA_FLAG_OWNER_DOWN | SCADA_FLAG_COMM_FAIL)));
+    EXPECT_FALSE(mode_reads_auto(mode_reading(
+        static_cast<std::int64_t>(OutputMode::MANUAL), SCADA_QUALITY_GOOD, 0)));
+    EXPECT_FALSE(
+        mode_reads_auto(mode_reading(automatic, SCADA_QUALITY_UNCERTAIN, 0)));
+    // A mode tag that cannot be read (`scada-cmd`'s region refused, rule
+    // 1's gap on #308) is not AUTO.
+    EXPECT_FALSE(mode_reads_auto(TagReading{}));
+}
+
+// --- Rule 2 -----------------------------------------------------------------
+
+TEST(FailSafeControl, UpOnlyFromALiveStatusThatIsNotDown) {
+    scada_proc_status_t status{};
+    status.down = 0;
+    EXPECT_EQ(detail::judge_control(SCADA_OK, status, false), ControlRead::UP);
+    EXPECT_EQ(detail::judge_control(SCADA_OK, status, true), ControlRead::UP);
+    status.down = 1;
+    EXPECT_EQ(detail::judge_control(SCADA_OK, status, false),
+              ControlRead::DOWN);
+    EXPECT_EQ(detail::judge_control(SCADA_OK, status, true),
+              ControlRead::NOT_KNOWN);
+    // A call that failed is never UP, whatever `down` says.
+    status.down = 0;
+    EXPECT_EQ(detail::judge_control(SCADA_E_INVALID, status, false),
+              ControlRead::DOWN);
+}
+
+TEST(FailSafeControl, AStaleOrAbsentHandOverIsNotARefusal) {
+    RefusalHandover handover;
+    EXPECT_FALSE(handover.refused_fresh(SECOND_NS, detail::REFUSAL_MAX_AGE_NS));
+    handover.publish(10 * SECOND_NS, true);
+    EXPECT_TRUE(
+        handover.refused_fresh(10 * SECOND_NS, detail::REFUSAL_MAX_AGE_NS));
+    EXPECT_TRUE(
+        handover.refused_fresh(10 * SECOND_NS + detail::REFUSAL_MAX_AGE_NS,
+                               detail::REFUSAL_MAX_AGE_NS));
+    EXPECT_FALSE(
+        handover.refused_fresh(10 * SECOND_NS + detail::REFUSAL_MAX_AGE_NS + 1,
+                               detail::REFUSAL_MAX_AGE_NS));
+    handover.publish(20 * SECOND_NS, false);
+    EXPECT_FALSE(
+        handover.refused_fresh(20 * SECOND_NS, detail::REFUSAL_MAX_AGE_NS));
+}
+
+TEST(FailSafeControl, NotKnownCountsAsDown) {
+    Rig rig;
+    seen_up(rig);
+    EXPECT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::NOT_KNOWN)));
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+    // The journal shows that the process read down with a refusal.
+    const auto records = rig.records();
+    ASSERT_FALSE(records.empty());
+    EXPECT_EQ(records.front().control, ControlRead::NOT_KNOWN);
+    EXPECT_EQ(records.front().condition, FailSafeCondition::CONTROL_LOST);
+}
+
+// --- Rules 3 and 4 ----------------------------------------------------------
+
+TEST(FailSafeGrace, NothingBeforeTheGraceThenTheSafeWrite) {
+    Rig rig;
+    EXPECT_FALSE(rig.step(0, input(ControlRead::DOWN)));
+    EXPECT_FALSE(rig.step(GRACE_NS - 1, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.state(), FailSafeState::NONE);
+    EXPECT_TRUE(rig.step(GRACE_NS, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+    EXPECT_EQ(rig.write.row, 0U);
+    EXPECT_EQ(rig.write.choice.pattern, SAFE_PATTERN);
+}
+
+TEST(FailSafeGrace, TheFirstUpEndsTheGrace) {
+    Rig rig;
+    seen_up(rig);
+    EXPECT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::CONTROL_LOST);
+}
+
+TEST(FailSafeGrace, AfterCountsFromWhenRulesOneAndTwoFirstHeld) {
+    CompiledOutput output = make_output();
+    output.fail_safe.control_loss_after_ns = 30 * SECOND_NS;
+    Rig rig(output);
+    seen_up(rig);
+    const std::int64_t down_at = 10 * SECOND_NS;
+    EXPECT_FALSE(rig.step(down_at, input(ControlRead::DOWN)));
+    EXPECT_FALSE(
+        rig.step(down_at + 30 * SECOND_NS - 1, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.state(), FailSafeState::NONE);
+    EXPECT_TRUE(rig.step(down_at + 30 * SECOND_NS, input(ControlRead::DOWN)));
+    // An UP in between starts `after` again.
+    Rig again(output);
+    seen_up(again);
+    again.step(down_at, input(ControlRead::DOWN));
+    again.step(down_at + SECOND_NS, input(ControlRead::UP));
+    EXPECT_FALSE(
+        again.step(down_at + 30 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_TRUE(again.step(down_at + 60 * SECOND_NS, input(ControlRead::DOWN)));
+}
+
+TEST(FailSafeGrace, AfterCountsFromTheGracesEnd) {
+    CompiledOutput output = make_output();
+    output.fail_safe.control_loss_after_ns = 30 * SECOND_NS;
+    Rig rig(output);
+    // Down from the attach on: the grace ends at 60 s, `after` 30 s later.
+    EXPECT_FALSE(rig.step(0, input(ControlRead::DOWN)));
+    EXPECT_FALSE(rig.step(GRACE_NS, input(ControlRead::DOWN)));
+    EXPECT_FALSE(
+        rig.step(GRACE_NS + 30 * SECOND_NS - 1, input(ControlRead::DOWN)));
+    EXPECT_TRUE(rig.step(GRACE_NS + 30 * SECOND_NS, input(ControlRead::DOWN)));
+}
+
+// --- The ends of control lost -----------------------------------------------
+
+TEST(FailSafeEnds, ControlUpAgainEndsItWithNoWrite) {
+    Rig rig;
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.result(0, 2 * SECOND_NS, HalWriteResult::OK);
+    EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
+    EXPECT_FALSE(rig.step(3 * SECOND_NS, input(ControlRead::UP)));
+    EXPECT_EQ(rig.state(), FailSafeState::NONE);
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::NONE);
+}
+
+TEST(FailSafeEnds, AModeOtherThanAutoEndsIt) {
+    Rig rig;
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    const TagReading manual = mode_reading(
+        static_cast<std::int64_t>(OutputMode::MANUAL), SCADA_QUALITY_GOOD, 0);
+    // A PENDING write is dropped at once.
+    EXPECT_FALSE(rig.step(3 * SECOND_NS, input(ControlRead::DOWN, manual)));
+    EXPECT_EQ(rig.state(), FailSafeState::NONE);
+    EXPECT_FALSE(rig.step(100 * SECOND_NS, input(ControlRead::DOWN, manual)));
+}
+
+TEST(FailSafeEnds, AnAcceptedRequestSupersedesUntilARuleStopsHolding) {
+    Rig rig;
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.order_accepted(0, 3 * SECOND_NS);
+    EXPECT_EQ(rig.state(), FailSafeState::NONE);
+    // Still AUTO and down: the request is not undone.
+    EXPECT_FALSE(rig.step(3 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_FALSE(rig.step(200 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.state(), FailSafeState::NONE);
+    // Up once, then down again: a new loss of control.
+    rig.step(201 * SECOND_NS, input(ControlRead::UP));
+    EXPECT_TRUE(rig.step(202 * SECOND_NS, input(ControlRead::DOWN)));
+}
+
+TEST(FailSafeEnds, ARequestInTheSameCycleComesFirst) {
+    Rig rig;
+    seen_up(rig);
+    // The request is accepted before the cycle's evaluate, in the cycle in
+    // which control is first lost: only the request is written.
+    rig.table.order_accepted(0, 2 * SECOND_NS);
+    EXPECT_FALSE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.state(), FailSafeState::NONE);
+    // A request while control is up supersedes nothing later on.
+    Rig normal;
+    seen_up(normal);
+    normal.table.order_accepted(0, 2 * SECOND_NS);
+    normal.step(2 * SECOND_NS, input(ControlRead::UP));
+    EXPECT_TRUE(normal.step(3 * SECOND_NS, input(ControlRead::DOWN)));
+}
+
+// --- States and repeats -----------------------------------------------------
+
+TEST(FailSafeRepeats, OkAppliesAndIsNotRepeated) {
+    Rig rig;
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.result(0, 2 * SECOND_NS, HalWriteResult::OK);
+    EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
+    EXPECT_FALSE(rig.step(100 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
+}
+
+TEST(FailSafeRepeats, ARefusalRepeatsAfterTheRetryAndFailsAtTheMost) {
+    Rig rig;
+    seen_up(rig);
+    std::int64_t now = 2 * SECOND_NS;
+    ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN)));
+    rig.table.result(0, now, HalWriteResult::REFUSED);
+    EXPECT_FALSE(rig.step(now + RETRY_NS - 1, input(ControlRead::DOWN)));
+    now += RETRY_NS;
+    ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN)));
+    rig.table.result(0, now, HalWriteResult::REFUSED);
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+    now += RETRY_NS;
+    ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN)));
+    rig.table.result(0, now, HalWriteResult::REFUSED);
+    EXPECT_EQ(rig.state(), FailSafeState::FAILED);
+    EXPECT_FALSE(rig.step(now + 100 * SECOND_NS, input(ControlRead::DOWN)));
+}
+
+TEST(FailSafeRepeats, ATimeoutDoublesTheIntervalUpToAMinute) {
+    CompiledOutput output = make_output();
+    output.fail_safe.max_refusals = 10;
+    Rig rig(output);
+    seen_up(rig);
+    std::int64_t now = 2 * SECOND_NS;
+    ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN)));
+    const std::array<std::int64_t, 5> waits{10, 20, 40, 60, 60};
+    for (const std::int64_t wait : waits) {
+        rig.table.result(0, now, HalWriteResult::UNKNOWN);
+        ASSERT_EQ(rig.state(), FailSafeState::PENDING);
+        EXPECT_FALSE(
+            rig.step(now + wait * SECOND_NS - 1, input(ControlRead::DOWN)))
+            << wait;
+        now += wait * SECOND_NS;
+        ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN))) << wait;
+    }
+}
+
+TEST(FailSafeRepeats, AnUnknownCountsAsARefusal) {
+    Rig rig;
+    seen_up(rig);
+    std::int64_t now = 2 * SECOND_NS;
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN))) << i;
+        rig.table.result(0, now, HalWriteResult::UNKNOWN);
+        now += detail::FAILSAFE_MAX_INTERVAL_NS;
+    }
+    EXPECT_EQ(rig.state(), FailSafeState::FAILED);
+}
+
+TEST(FailSafeRepeats, NotWrittenOnAUsableChannelRepeatsAfterTheRetry) {
+    Rig rig;
+    seen_up(rig);
+    std::int64_t now = 2 * SECOND_NS;
+    ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN)));
+    // Neither every cycle nor never (the SCADA ruling on PR 349), and not
+    // doubled: each repeat comes `failsafe_retry` after the last.
+    for (int i = 0; i < 3; ++i) {
+        rig.table.result(0, now, HalWriteResult::NOT_WRITTEN);
+        EXPECT_FALSE(rig.step(now + 1, input(ControlRead::DOWN))) << i;
+        EXPECT_FALSE(rig.step(now + RETRY_NS - 1, input(ControlRead::DOWN)))
+            << i;
+        now += RETRY_NS;
+        ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN))) << i;
+    }
+}
+
+TEST(FailSafeRepeats, NotWrittenAfterATimeoutRepeatsAfterTheRetryNotDoubled) {
+    Rig rig;
+    seen_up(rig);
+    std::int64_t now = 2 * SECOND_NS;
+    ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN)));
+    rig.table.result(0, now, HalWriteResult::UNKNOWN);  // next in 10 s
+    now += 2 * RETRY_NS;
+    ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN)));
+    rig.table.result(0, now, HalWriteResult::NOT_WRITTEN);
+    EXPECT_FALSE(rig.step(now + RETRY_NS - 1, input(ControlRead::DOWN)));
+    EXPECT_TRUE(rig.step(now + RETRY_NS, input(ControlRead::DOWN)));
+}
+
+TEST(FailSafeRepeats, ARealReturnAfterNotWrittenSendsAtOnce) {
+    Rig rig;
+    seen_up(rig);
+    const auto unusable = input(ControlRead::DOWN, auto_mode(), false);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.result(0, 2 * SECOND_NS, HalWriteResult::NOT_WRITTEN);
+    // Away and back within the retry: sent at the return.
+    EXPECT_FALSE(rig.step(3 * SECOND_NS, unusable));
+    EXPECT_TRUE(rig.step(3 * SECOND_NS + 1, input(ControlRead::DOWN)));
+    // And device_returned() within the retry does the same.
+    rig.table.result(0, 3 * SECOND_NS + 1, HalWriteResult::NOT_WRITTEN);
+    EXPECT_FALSE(rig.step(4 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.device_returned(0);
+    EXPECT_TRUE(rig.step(4 * SECOND_NS + 1, input(ControlRead::DOWN)));
+}
+
+TEST(FailSafeRepeats, NotWrittenNeverFails) {
+    Rig rig;  // max_refusals 3
+    seen_up(rig);
+    std::int64_t now = 2 * SECOND_NS;
+    for (int i = 0; i < 10; ++i) {
+        ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN))) << i;
+        rig.table.result(0, now, HalWriteResult::NOT_WRITTEN);
+        ASSERT_EQ(rig.state(), FailSafeState::PENDING) << i;
+        now += RETRY_NS;
+    }
+    // Nor does it count toward a later refusal's FAILED.
+    ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN)));
+    rig.table.result(0, now, HalWriteResult::REFUSED);
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+}
+
+TEST(FailSafeRepeats, NoWriteToADeviceNotUsableAndOneAtOnceWhenItReturns) {
+    Rig rig;
+    seen_up(rig);
+    const auto unusable = input(ControlRead::DOWN, auto_mode(), false);
+    ASSERT_FALSE(rig.step(2 * SECOND_NS, unusable));
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+    ASSERT_TRUE(rig.step(3 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.result(0, 3 * SECOND_NS, HalWriteResult::REFUSED);
+    // Gone and back within the retry: sent again at once.
+    rig.step(4 * SECOND_NS, unusable);
+    EXPECT_TRUE(rig.step(4 * SECOND_NS + 1, input(ControlRead::DOWN)));
+}
+
+TEST(FailSafeRepeats, AChannelNeverOpenedStaysPendingAndNeverFails) {
+    Rig rig;
+    seen_up(rig);
+    const auto unusable = input(ControlRead::DOWN, auto_mode(), false);
+    for (std::int64_t second = 2; second < 10'000; second += 7) {
+        ASSERT_FALSE(rig.step(second * SECOND_NS, unusable));
+    }
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+}
+
+TEST(FailSafeRepeats, ASpentWriteLimitFails) {
+    Rig rig;
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.limit_spent(0, 2 * SECOND_NS);
+    EXPECT_EQ(rig.state(), FailSafeState::FAILED);
+    EXPECT_FALSE(rig.step(100 * SECOND_NS, input(ControlRead::DOWN)));
+}
+
+TEST(FailSafeRepeats, AHeldOutputNeverGetsAWrite) {
+    CompiledOutput output = make_output();
+    output.held = "the protocol cannot write it";
+    Rig rig(output);
+    seen_up(rig);
+    for (std::int64_t second = 2; second < 1'000; second += 3) {
+        ASSERT_FALSE(rig.step(second * SECOND_NS, input(ControlRead::DOWN)));
+    }
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+    rig.table.shutdown(2'000 * SECOND_NS);
+    EXPECT_FALSE(rig.step(2'000 * SECOND_NS, input(ControlRead::DOWN)));
+}
+
+// --- Actions and precedence -------------------------------------------------
+
+TEST(FailSafeActions, HoldWritesNothing) {
+    CompiledOutput output = make_output();
+    output.fail_safe.on_control_loss = FailSafeAction::HOLD;
+    Rig rig(output);
+    seen_up(rig);
+    EXPECT_FALSE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.state(), FailSafeState::NONE);
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::CONTROL_LOST);
+}
+
+TEST(FailSafeActions, ReleaseWritesTheReleaseValue) {
+    CompiledOutput output = make_output();
+    output.fail_safe.on_control_loss = FailSafeAction::RELEASE;
+    Rig rig(output);
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.write.choice.pattern, RELEASE_PATTERN);
+}
+
+TEST(FailSafeActions, ShutdownComesBeforeControlLost) {
+    CompiledOutput output = make_output();
+    output.fail_safe.on_control_loss = FailSafeAction::RELEASE;
+    output.fail_safe.on_shutdown = FailSafeAction::SAFE;
+    Rig rig(output);
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.shutdown(3 * SECOND_NS);
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::SHUTDOWN);
+    ASSERT_TRUE(rig.step(3 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.write.choice.pattern, SAFE_PATTERN);
+    // Control coming back does not end the stop's condition.
+    rig.table.result(0, 3 * SECOND_NS, HalWriteResult::OK);
+    rig.step(4 * SECOND_NS, input(ControlRead::UP));
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::SHUTDOWN);
+    EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
+}
+
+TEST(FailSafeActions, AHoldAtShutdownWinsOverControlLost) {
+    CompiledOutput output = make_output();
+    output.fail_safe.on_shutdown = FailSafeAction::HOLD;
+    Rig rig(output);
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.shutdown(3 * SECOND_NS);
+    EXPECT_EQ(rig.state(), FailSafeState::NONE);
+    EXPECT_FALSE(rig.step(3 * SECOND_NS, input(ControlRead::DOWN)));
+}
+
+TEST(FailSafeActions, TheGenerationLimitSendsAHoldOutputSafe) {
+    CompiledOutput output = make_output();
+    output.fail_safe.on_control_loss = FailSafeAction::RELEASE;
+    ASSERT_EQ(output.fail_safe.on_generation_change, FailSafeAction::HOLD);
+    Rig rig(output);
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.generation_limit(3 * SECOND_NS);
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::GENERATION);
+    ASSERT_TRUE(rig.step(3 * SECOND_NS, input(ControlRead::UP)));
+    EXPECT_EQ(rig.write.choice.pattern, SAFE_PATTERN);
+    // The stop comes before the generation change.
+    rig.table.shutdown(4 * SECOND_NS);
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::SHUTDOWN);
+    rig.table.generation_limit(5 * SECOND_NS);
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::SHUTDOWN);
+}
+
+TEST(FailSafeActions, TheStopComesBeforeTheGenerationLimit) {
+    CompiledOutput output = make_output();
+    output.fail_safe.on_shutdown = FailSafeAction::RELEASE;
+    Rig rig(output);
+    seen_up(rig);
+    rig.table.generation_limit(2 * SECOND_NS);
+    rig.table.shutdown(3 * SECOND_NS);
+    ASSERT_TRUE(rig.step(3 * SECOND_NS, input(ControlRead::UP)));
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::SHUTDOWN);
+    EXPECT_EQ(rig.write.choice.pattern, RELEASE_PATTERN);
+    rig.table.result(0, 3 * SECOND_NS, HalWriteResult::OK);
+    ASSERT_FALSE(rig.step(4 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::SHUTDOWN);
+    EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
+}
+
+TEST(FailSafeActions, AHoldAtShutdownWinsOverTheGenerationLimit) {
+    CompiledOutput output = make_output();
+    output.fail_safe.on_shutdown = FailSafeAction::HOLD;
+    Rig rig(output);
+    seen_up(rig);
+    rig.table.shutdown(2 * SECOND_NS);
+    rig.table.generation_limit(3 * SECOND_NS);
+    EXPECT_FALSE(rig.step(3 * SECOND_NS, input(ControlRead::UP)));
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::SHUTDOWN);
+    EXPECT_EQ(rig.state(), FailSafeState::NONE);
+    EXPECT_FALSE(rig.step(100 * SECOND_NS, input(ControlRead::DOWN)));
+}
+
+// A write that `rig` sends at `now`, refused; the time of its repeat.
+std::int64_t send_refused(Rig& rig, std::int64_t now) {
+    EXPECT_TRUE(rig.step(now, input(ControlRead::DOWN))) << now;
+    rig.table.result(0, now, HalWriteResult::REFUSED);
+    return now + RETRY_NS;
+}
+
+TEST(FailSafeActions, ANewConditionStartsWithNoRefusalCounted) {
+    Rig rig;  // max_refusals 3
+    seen_up(rig);
+    std::int64_t now = send_refused(rig, 2 * SECOND_NS);
+    now = send_refused(rig, now);
+    ASSERT_EQ(rig.state(), FailSafeState::PENDING);
+    rig.table.shutdown(now);
+    now = send_refused(rig, now);
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+    now = send_refused(rig, now);
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+    send_refused(rig, now);
+    EXPECT_EQ(rig.state(), FailSafeState::FAILED);
+}
+
+TEST(FailSafeActions, ANewConditionStartsWithTheRetryInterval) {
+    CompiledOutput output = make_output();
+    output.fail_safe.max_refusals = 10;
+    Rig rig(output);
+    seen_up(rig);
+    std::int64_t now = 2 * SECOND_NS;
+    ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN)));
+    rig.table.result(0, now, HalWriteResult::UNKNOWN);
+    now += 10 * SECOND_NS;
+    ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN)));
+    rig.table.result(0, now, HalWriteResult::UNKNOWN);  // next in 20 s
+    rig.table.shutdown(now);
+    ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN)));
+    rig.table.result(0, now, HalWriteResult::REFUSED);
+    EXPECT_FALSE(rig.step(now + RETRY_NS - 1, input(ControlRead::DOWN)));
+    EXPECT_TRUE(rig.step(now + RETRY_NS, input(ControlRead::DOWN)));
+}
+
+// --- Attach -----------------------------------------------------------------
+
+TEST(FailSafeAttach, AReattachClearsEveryStateAndStartsTheGraceAgain) {
+    Rig rig;
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.result(0, 2 * SECOND_NS, HalWriteResult::OK);
+    rig.table.generation_limit(3 * SECOND_NS);
+    const std::int64_t attach = 10 * SECOND_NS;
+    rig.table.attach(attach);
+    EXPECT_EQ(rig.state(), FailSafeState::NONE);
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::NONE);
+    // Down all along: nothing until the new grace has passed.
+    EXPECT_FALSE(rig.step(attach, input(ControlRead::DOWN)));
+    EXPECT_FALSE(rig.step(attach + GRACE_NS - 1, input(ControlRead::DOWN)));
+    EXPECT_TRUE(rig.step(attach + GRACE_NS, input(ControlRead::DOWN)));
+}
+
+// --- Journal ----------------------------------------------------------------
+
+TEST(FailSafeJournal, TheFirstWriteAndEveryChangeButNoRepeat) {
+    Rig rig;
+    seen_up(rig);
+    std::int64_t now = 2 * SECOND_NS;
+    ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN)));
+    rig.table.result(0, now, HalWriteResult::REFUSED);
+    now += RETRY_NS;
+    ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN)));
+    rig.table.result(0, now, HalWriteResult::OK);
+    rig.step(now + SECOND_NS, input(ControlRead::UP));
+    const auto records = rig.records();
+    ASSERT_EQ(records.size(), 4U);
+    EXPECT_EQ(records[0].event, FailSafeEvent::STATE);
+    EXPECT_EQ(records[0].from, FailSafeState::NONE);
+    EXPECT_EQ(records[0].to, FailSafeState::PENDING);
+    EXPECT_EQ(records[0].control, ControlRead::DOWN);
+    EXPECT_EQ(records[1].event, FailSafeEvent::FIRST_WRITE);
+    EXPECT_EQ(records[1].mono_ns, 2 * SECOND_NS);
+    EXPECT_EQ(records[2].to, FailSafeState::APPLIED);
+    EXPECT_EQ(records[3].to, FailSafeState::NONE);
+    EXPECT_EQ(rig.table.unjournalled(), 0U);
+}
+
+TEST(FailSafeJournal, AFullRingNeverHoldsBackTheWrite) {
+    Rig rig(make_output(), 1);
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.result(0, 2 * SECOND_NS, HalWriteResult::OK);
+    EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
+    // PENDING went in; FIRST_WRITE and APPLIED found the ring full.
+    EXPECT_EQ(rig.table.unjournalled(), 2U);
+    // A new loss of control with the ring still full: written all the same.
+    rig.step(3 * SECOND_NS, input(ControlRead::UP));
+    ASSERT_TRUE(rig.step(4 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.result(0, 4 * SECOND_NS, HalWriteResult::OK);
+    EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
+    EXPECT_EQ(rig.table.unjournalled(), 6U);
+    EXPECT_EQ(rig.records().size(), 1U);
+}
+
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+}  // namespace
+}  // namespace scada::driver::test

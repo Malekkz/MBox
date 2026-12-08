@@ -6,6 +6,7 @@
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/exchange.h"
+#include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/sample_processing.h"
@@ -48,10 +49,9 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
         engine->channels_.reserve(channels.size());
         engine->counters_ = std::vector<Counters>(channels.size());
         for (const ScanChannel& served : channels) {
-            if (served.compiled == nullptr || served.state == nullptr ||
-                served.tags == nullptr) {
+            if (served.compiled == nullptr || served.tags == nullptr) {
                 return Status{StatusCode::INVALID_ARGUMENT,
-                              "a scanned channel has no open state or sink"};
+                              "a scanned channel has no compiled form or sink"};
             }
             Channel& channel = engine->channels_.emplace_back();
             channel.served = served;
@@ -60,6 +60,8 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
             for (std::uint32_t device = 0; device < compiled.devices.size();
                  ++device) {
                 const CompiledDevice& each = compiled.devices[device];
+                channel.first_point.push_back(
+                    static_cast<std::uint32_t>(channel.points.size()));
                 for (std::uint32_t point = 0; point < each.points.size();
                      ++point) {
                     channel.points.push_back(
@@ -74,6 +76,27 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
                 }
             }
             largest = std::max(largest, channel.points.size());
+            if (served.link != nullptr) {
+                const std::size_t capacity = served.link->capacity();
+                channel.pending.reserve(capacity);
+                channel.held.reserve(capacity);
+                channel.writes.reserve(capacity);
+                channel.results.reserve(capacity);
+                channel.batch.reserve(capacity);
+                // The scan thread raises the command thread's eventfd
+                // itself, once per cycle (13.3, 0.16).
+                served.link->set_deferred_wake(true);
+                // Only a channel whose open succeeded runs (D-265).
+                const DeviceStatus state = served.state != nullptr
+                                               ? DeviceStatus::RUNNING
+                                               : DeviceStatus::CONNECTING;
+                const std::size_t devices =
+                    std::min(compiled.devices.size(), served.link->devices());
+                for (std::size_t device = 0; device < devices; ++device) {
+                    served.link->device(device).publish(state,
+                                                        SCAN_DEVICE_EPOCH);
+                }
+            }
         }
         engine->samples_.resize(largest);
         return engine;
@@ -83,8 +106,22 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
 }
 
 SCADA_RT void ScanEngine::scan() noexcept {
+    OrderLink* posted = nullptr;
     for (Channel& channel : channels_) {
+        const bool took = take_orders(channel);
+        const bool wrote = write_orders(channel);
+        if (took || wrote) {
+            posted = channel.served.link;
+        }
         scan_channel(channel);
+    }
+    // One wake after the last outcome of the cycle is stored, and none
+    // without an outcome (13.3, 0.16). Every link holds its own copy of the
+    // command thread's one eventfd, so any link that posted wakes it.
+    if (posted != nullptr) {
+        if (posted->wake_command() != 0) {
+            wake_errors_.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 }
 
@@ -99,10 +136,18 @@ ScanCounts ScanEngine::counts(std::size_t index) const noexcept {
         .slow_calls = counters.slow_calls.load(std::memory_order_relaxed),
         .stray_samples = counters.stray_samples.load(std::memory_order_relaxed),
         .missing_samples =
-            counters.missing_samples.load(std::memory_order_relaxed)};
+            counters.missing_samples.load(std::memory_order_relaxed),
+        .orders_written =
+            counters.orders_written.load(std::memory_order_relaxed),
+        .write_failures =
+            counters.write_failures.load(std::memory_order_relaxed)};
 }
 
 SCADA_RT void ScanEngine::scan_channel(Channel& channel) noexcept {
+    if (channel.served.state == nullptr) {
+        // Not open: no HAL call; its tags are 287-d's to write (13.5).
+        return;
+    }
     SampleSink sink(
         std::span<DeliveredSample>(samples_).first(channel.points.size()));
     const std::int64_t before = clock_->monotonic_ns();
@@ -161,7 +206,7 @@ SCADA_RT void ScanEngine::deliver(Channel& channel,
 SCADA_RT std::uint64_t ScanEngine::fail_inputs(Channel& channel,
                                                const SampleTimes& times,
                                                bool only_missing) noexcept {
-    const RawSample failed{.outcome = Outcome::COMM_FAIL};
+    const RawSample failed{.outcome = driver::Outcome::COMM_FAIL};
     std::uint64_t written = 0;
     for (std::uint32_t index = 0; index < channel.points.size(); ++index) {
         const PointRef ref = channel.points[index];

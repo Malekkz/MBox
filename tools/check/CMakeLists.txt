@@ -134,4 +134,11 @@ if(BUILD_TESTING)
       ${scada_check_excludes})
   set_tests_properties(scada-check-shares-test PROPERTIES
     LABELS unit TIMEOUT 60)
+  # The rule of the perf tests' shares (D-270), on made-up lists: each way
+  # of breaking it fails. Under a second.
+  add_test(NAME scada-check-perf-shares-test
+    COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/perf_shares_test.py")
+  set_tests_properties(scada-check-perf-shares-test PROPERTIES
+    LABELS unit TIMEOUT 60)
 endif()

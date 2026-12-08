@@ -51,9 +51,50 @@ function(scada_add_executable name)
   install(TARGETS ${name} RUNTIME DESTINATION "${arg_DESTINATION}")
 endfunction()
 
+# The perf tests run in this many shares, one CI job each per architecture
+# (decision D-270). Every perf test carries exactly one label
+# `perf-share-<n>`, 1 to SCADA_PERF_SHARES, and the target
+# `scada-perf-share-<n>` builds what the tests of share n run.
+set(SCADA_PERF_SHARES 2)
+set(SCADA_PERF_DEFAULT_SHARE 2)
+
+# scada_perf_share(SHARE <n> TARGETS <targets...> TESTS <tests...>)
+#
+# Puts the tests, which carry the label `perf` and were registered by hand,
+# in perf share <n>: adds its label to them and the targets they run to
+# what `scada-perf-share-<n>` builds.
+function(scada_perf_share)
+  cmake_parse_arguments(PARSE_ARGV 0 arg "" "SHARE" "TARGETS;TESTS")
+  if(arg_UNPARSED_ARGUMENTS OR NOT arg_SHARE OR NOT arg_TESTS
+     OR arg_SHARE LESS 1 OR arg_SHARE GREATER SCADA_PERF_SHARES)
+    message(FATAL_ERROR "scada_perf_share: bad arguments")
+  endif()
+  set_property(TEST ${arg_TESTS} APPEND PROPERTY LABELS
+    perf-share-${arg_SHARE})
+  set_property(GLOBAL APPEND PROPERTY SCADA_PERF_SHARE_${arg_SHARE}_TARGETS
+    ${arg_TARGETS})
+endfunction()
+
+# scada_perf_share_targets()
+#
+# Called once, after every directory: the targets `scada-perf-share-<n>`.
+# A share can be empty in a build that leaves its tests out (the sanitizer
+# builds); in the `perf` build, `tools/check/perf_shares.py verify` fails a
+# share that selects no test.
+function(scada_perf_share_targets)
+  foreach(share RANGE 1 ${SCADA_PERF_SHARES})
+    add_custom_target(scada-perf-share-${share})
+    get_property(targets GLOBAL PROPERTY SCADA_PERF_SHARE_${share}_TARGETS)
+    if(targets)
+      list(REMOVE_DUPLICATES targets)
+      add_dependencies(scada-perf-share-${share} ${targets})
+    endif()
+  endforeach()
+endfunction()
+
 # scada_add_test(<name> KIND <unit|integration|perf> SOURCES <files...>
 #                [DEPENDS <targets...>] [ENVIRONMENT <NAME=value...>]
-#                [SUITES <suite...>])
+#                [SUITES <suite...>] [PERF_SHARE <n>])
 #
 # Creates a GoogleTest executable and registers it with CTest as one test,
 # labelled with its kind. It is not installed. The framework supplies main().
@@ -67,11 +108,19 @@ endfunction()
 # suite not named, so that a suite added later is never left out. Each has
 # the kind's own limit: for an executable whose suites together take most
 # of it (decision D-185, the committee on #233).
+#
+# PERF_SHARE, for KIND perf only, puts the test in that perf share
+# (SCADA_PERF_DEFAULT_SHARE if not given; decision D-270). Targets the test
+# runs besides its own executable (add_dependencies of the caller) are built
+# with it, as `scada-perf-share-<n>` depends on the executable.
 function(scada_add_test name)
-  cmake_parse_arguments(PARSE_ARGV 1 arg "" "KIND"
+  cmake_parse_arguments(PARSE_ARGV 1 arg "" "KIND;PERF_SHARE"
     "SOURCES;DEPENDS;ENVIRONMENT;SUITES")
   if(arg_UNPARSED_ARGUMENTS OR NOT arg_SOURCES)
     message(FATAL_ERROR "scada_add_test(${name}): bad arguments")
+  endif()
+  if(arg_PERF_SHARE AND NOT arg_KIND STREQUAL "perf")
+    message(FATAL_ERROR "scada_add_test(${name}): PERF_SHARE needs KIND perf")
   endif()
 
   # Seconds. A test that exceeds its limit is a failure, not a slow test.
@@ -86,13 +135,26 @@ function(scada_add_test name)
       "scada_add_test(${name}): KIND must be unit, integration or perf")
   endif()
 
+  set(labels ${arg_KIND})
+  if(arg_KIND STREQUAL "perf")
+    if(NOT arg_PERF_SHARE)
+      set(arg_PERF_SHARE ${SCADA_PERF_DEFAULT_SHARE})
+    endif()
+    if(arg_PERF_SHARE LESS 1 OR arg_PERF_SHARE GREATER SCADA_PERF_SHARES)
+      message(FATAL_ERROR "scada_add_test(${name}): no perf share ${arg_PERF_SHARE}")
+    endif()
+    list(APPEND labels perf-share-${arg_PERF_SHARE})
+    set_property(GLOBAL APPEND PROPERTY
+      SCADA_PERF_SHARE_${arg_PERF_SHARE}_TARGETS ${name})
+  endif()
+
   add_executable(${name} ${arg_SOURCES})
   target_link_libraries(${name} PRIVATE ${arg_DEPENDS} GTest::gtest_main)
   scada_target_defaults(${name})
   if(NOT arg_SUITES)
     add_test(NAME ${name} COMMAND ${name})
     set_tests_properties(${name} PROPERTIES
-      LABELS ${arg_KIND}
+      LABELS "${labels}"
       TIMEOUT ${timeout}
       ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};${arg_ENVIRONMENT}")
     return()
@@ -102,7 +164,7 @@ function(scada_add_test name)
     add_test(NAME ${name}.${suite}
       COMMAND ${name} --gtest_filter=${suite}.*)
     set_tests_properties(${name}.${suite} PROPERTIES
-      LABELS ${arg_KIND}
+      LABELS "${labels}"
       TIMEOUT ${timeout}
       ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};${arg_ENVIRONMENT}")
     list(APPEND named "${suite}.*")
@@ -110,7 +172,7 @@ function(scada_add_test name)
   list(JOIN named ":" excluded)
   add_test(NAME ${name}.others COMMAND ${name} --gtest_filter=-${excluded})
   set_tests_properties(${name}.others PROPERTIES
-    LABELS ${arg_KIND}
+    LABELS "${labels}"
     TIMEOUT ${timeout}
     ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};${arg_ENVIRONMENT}")
 endfunction()

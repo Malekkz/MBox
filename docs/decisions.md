@@ -6666,6 +6666,94 @@ Consequences:
 - **What test 29 does not cover yet:** the writes come with 287-b2; a generation change and `scada_tag_notify` on the scan thread with #107 (the lead notes it there); the hardware backends with #107.
 - The shared `RecordingTags` of the driver tests records a BOOL value as 0 or 1.
 
+## D-253: The fail-safe state machine of local outputs (#287, slice c)
+Date: 2026-12-08
+Phase / issue: 2, #287 (slice 287-c1); follows D-91, D-251 and D-252; #308
+Status: accepted by the SCADA review of the 287-c plan; the owner's ruling on #308 (2026-12-08, comment 7522489381) approved "down". Review by a person: fail-safe output behaviour.
+
+Context: DI 8.13.2 to 8.13.4 define control lost, the states of `<output>.failsafe` and the fail-safe writes with their repeats. The lead split 287-c in two:
+- c1 is this record: the state machine, with an injected clock and unit tests;
+- c2 wires it into the scan cycle after #332 (orders on the scan thread).
+
+Decision:
+- **The table** (`src/fail_safe.{h,cpp}`, `FailSafeTable`).
+  - It has one row per local output whose kind has a safe action. The default `on_shutdown` is `safe`, and G6 sends `hold` outputs safe, so control-loss actions other than `hold` are not the only ones that need a row.
+  - It is built outside the cycle and stepped on the scan thread. Every step is `SCADA_RT`: no allocation, no lock, no system call. Time comes in as `now`.
+- **One condition per row, by precedence.** SHUTDOWN, then GENERATION, then CONTROL_LOST. The action is the condition's: `on_shutdown`; safe for the generation limit (`on_generation_change` `safe`, and G6 for `hold`); `on_control_loss`.
+  - A `hold` action leaves the row NONE. A higher condition with `hold` (a stop with `on_shutdown: hold`) therefore ends a lower condition's write.
+  - A new condition starts afresh: its write goes at the next boundary, at `failsafe_retry`, with no refusal counted.
+  - **The generation change follows DI 8.13.2:** GENERATION starts only when the writer's own measure passes the limit (`generation_limit`). The configuration contract says `on_generation_change: safe` acts during the restart, before the limit. The lead recorded that disagreement on #136 for an owner ruling; c1 does not act before the limit.
+- **Rule 1** is check 5's AUTO judgement, `mode_reads_auto` (ruling O-2), shared by both.
+  - A mode tag that cannot be read is not AUTO. If `scada-cmd`'s region is refused, control lost therefore does not start for those outputs. This is a known consequence of the owner's ruling on #308, which records it.
+- **Rule 2** (`judge_control`).
+  - UP comes only from a `scada_proc_status` call (real-time safe, on the scan thread) that returned `SCADA_OK` with `down` 0. A stale "up" cannot arise.
+  - Otherwise the read is NOT_KNOWN when a refusal hand-over is fresh, else DOWN.
+- **NOT_KNOWN counts as DOWN** (`NOT_KNOWN_IS_DOWN`), as the owner ruled on #308 (2026-12-08): a region the reader cannot map counts as down for check 5 and rules 1 and 2. No rule changed.
+  - A refused region reads as missing (TD 3.3), a missing region is down (TD 10.1), and rule 2 judges by 10.1. A missed loss of control is worse than a spurious safe action (reference 6.5).
+  - The refusal stays visible through `scada_tag_map_status` and through the journal record, whose `control` is NOT_KNOWN.
+  - Publishing the refusal state as a system tag, and logging it, is #308's own work, not this slice's.
+- **The refusal hand-over** (`RefusalHandover`).
+  - `scada_tag_map_status` is not real-time. The thread that calls it (#107) publishes `refused_now > 0` with the time of the look, in one word, release then acquire.
+  - The scan thread trusts it for `REFUSAL_MAX_AGE_NS` = 2 s: two looks at a missing region, which the library makes at most once a second.
+  - A hand-over that is older, or was never made, is no refusal, so the process reads DOWN.
+- **Rule 3, the grace.**
+  - "Seen up once" is kept per row, so outputs whose auto request tags have different owners each wait for their own.
+  - Control lost cannot start before that first UP, or before `control_attach_grace` has passed since the attach.
+- **Rule 4.** `after` counts from when rules 1 and 2 first held together after the grace. An UP or a mode other than AUTO in between starts it again.
+- **Superseding.**
+  - A request that passed checks 2 to 10 (`order_accepted`, before `evaluate` in the cycle) ends control lost with no write.
+  - It stops control lost from starting again until rule 1 or 2 has stopped holding. Otherwise the next cycle would undo the request.
+  - This holds in the cycle in which control is first lost too: the request is written, the fail-safe write is not (13.5's cycle).
+  - It ends only control lost. A stop and a generation change go on.
+- **Results** (13.5).
+  - OK moves to APPLIED, with no repeat.
+  - REFUSED and UNKNOWN each count a refusal, and FAILED follows at `failsafe_max_refusals`. Below it, UNKNOWN stays PENDING and is repeated, with the interval doubled up to 60 s; REFUSED is repeated after the interval.
+  - NOT_WRITTEN stays PENDING and counts no refusal, so it never reaches FAILED (13.5, 8.13.3). It is repeated after `failsafe_retry`, not doubled (only a timeout doubles), or at once on a real return of the device: an unusable-to-usable change at `evaluate`, or `device_returned` (8.13.4; the SCADA ruling on PR 349, which replaced its own earlier "on the device's return only").
+  - A spent write limit makes the row FAILED.
+- **The device.**
+  - Nothing is sent while the device is not usable.
+  - Its return, an input edge or `device_returned`, sends at once.
+  - A channel never opened stays PENDING and never reaches FAILED: no write was tried, so nothing was refused.
+  - For c2: the next good `read_inputs` after a failed call counts as a return.
+- **A held output** (W1, `held`, D-258) gets a row and a state, but never a write. It shows PENDING while a condition holds, as a channel that is not open does.
+  - **To fix later (the SCADA review of PR 349):** PENDING (2) says the writer is still trying, which is not true of a held output. This is harmless for local outputs, which `scada-io` does not hold. It must be fixed before the table serves outputs that a protocol holds (Modbus, #105).
+- **One thread.** Every call but `take_record` and `unjournalled` comes from the scan thread alone, `attach`, `shutdown` and `generation_limit` included: each may journal, and the journal ring has a single producer. c2 must keep this.
+- **Reattach** (`attach`): every row goes to NONE with no write, and the grace starts again (8.13.3).
+- **The journal** (8.13.3, 8.13.5).
+  - A bounded ring of fixed records: each change of state, and the first write of each condition, with its condition and rule 2's read.
+  - A full ring counts `unjournalled` (`safe_unjournalled`) and never holds back or drops a write.
+  - Posting the records is 287-d's or #107's.
+
+Not in c1, for c2:
+- calling the table from the scan thread only (see "One thread");
+- a NOT_WRITTEN while the channel reads usable means the HAL and the channel's state disagree: log it once when that starts and once when it stops (the SCADA ruling on PR 349);
+- the cycle order: orders and their checks, `order_accepted`, `evaluate`, `due`, `set_safe_state`, then `write_outputs` without the lines that have a fail-safe write due;
+- the 0.16 tag rules for OK and UNKNOWN apply to fail-safe writes too;
+- `<output>.failsafe`;
+- conformance 37's framework rows.
+
+Consequences:
+- **Tests.** `FailSafe*` cover each transition and rule, the hand-over's age, NOT_KNOWN, precedence, the held output, the full ring and a channel never opened. `ScanAllocation.TenThousandFailSafeStepsAllocateNothing` covers allocation.
+- **Mutants.** Each of these makes at least one test fail:
+  - a stale up;
+  - NOT_KNOWN as up;
+  - each break of precedence, the stop and the generation limit swapped included;
+  - no grace, or a grace that ignores the first UP;
+  - no `after`;
+  - no doubling, or no cap on it;
+  - UNKNOWN not counted as a refusal;
+  - NOT_WRITTEN sent every cycle, never sent again, doubled, or counted as a refusal;
+  - a superseding request lost or never cleared;
+  - a held output written;
+  - a full ring that holds back the write;
+  - a new condition that keeps the old interval, or its refusals;
+  - no device-return edge, or a write to a device that is not usable;
+  - a spent limit not FAILED;
+  - a reattach that keeps a state;
+  - a generation limit that keeps `hold`;
+  - a first write journalled at every repeat;
+  - the mode ignored.
+
 ## D-255: The decode text buffer and the chain text room (#302, DI 0.13)
 
 Date: 2026-12-07
@@ -6743,6 +6831,11 @@ Decision:
 
 Consequences: unit tests `Writes.EveryOutputIsHeldUntilTheWriteSlice` (both outputs held with the reason, their write lists still bound), `Process.*` (the name, the options, the usage errors, `--help` without a store, a transport only for `tcp`); process test `ModbusProcess.ATcpChannelRunsAndAnRtuChannelIsNotRun`: scada-tagd, scada-modbus-sim and scada-drv-modbus on a store with a `tcp` and an `rtu_over_tcp` channel. The `tcp` point reads the simulator's value GOOD. The RTU channel's point is BAD with NOT_INIT, its `state`, `connects` and `refused_connects` 0, and its record names `#106`. `config_id` and `config_state` 1 are written, READY is sent, and SIGTERM ends it with exit 0. Process test `ModbusProcess.ACommandToAModbusOutputIsRefusedUntilTheWriteSlice`: the start log's `driver-output-held` names out1 with RULE `protocol` and the reason; an operator's SELECT and an AUTO DIRECT are refused REJECTED NOT_SUPPORTED; the simulator reads no request of function 5, 6, 15 or 16. The fixture's requester queues and `Requester::attach` take the driver's short name (CS 12.3: `test`, `modbus`). The `install-layout` test checks the unit's `ExecStart` and each drop-in's lines.
 
+Extended by slice e-2b (#105):
+- **`run_process`.** The body of scada-drv-modbus's `main` moves into libscada-drv-modbus as `run_process(argv, before_run)`; `main` only hands it the command line. `before_run` is a test build's hook, called right before the Driver runs.
+- **A counted build.** `scada-drv-modbus-counted` (libs/scada-drv-modbus/tests) is scada-drv-modbus with the counting operator new of D-240. That allocator moves out of `drv_test_counted_main.cpp` into `counting_allocator.cpp`, an object library that both counted builds link, so the replacement is in each program. It prints `scada-drv-modbus-counted: large allocations <n>, largest <bytes>`; `scada-drv-modbus-counted-link-test` runs it with `--help` and checks the line. It is a link test only: `--help` returns before the Driver runs, so nothing is counted; the memory gate's runs count a real start and generation changes. It is for the memory gate's runs against scada-drv-modbus, which wait for a ruling on the one-arena five-changes gate (#105): there scada-drv-modbus showed one step of about 128 KiB of heap and VmPeak at a random later change in some runs, then none, while scada-drv-test stayed flat.
+- **The drop-in reaches the unit** (D-263's last step). `install-layout` applies systemd's rule for unit names with dashes (systemd.unit(5)): each installed `scada-drv-<protocol>.service` must take `scada-drv-.service.d/environment.conf` among its prefix drop-ins, and at least one such unit must be installed. It fails on a tree without a driver unit and on one without the drop-in: `install-layout-rejects-no-driver-unit` and `install-layout-rejects-drivers-dropin-removed`, from two modes the reject harness gains, `REMOVE` (a file removed) and `DROP_UNIT` (a unit left out of the list). `systemctl cat` and `show` refuse `--root`, and `systemd-analyze cat-config` does not apply the prefix rule, so no tool shows the merged unit of a staged tree.
+- **A generation change of two channels.** `ModbusProcess.AGenerationChangeOfTwoChannelsRunsTheNewGeneration`: scada-tagd starts again on a tag set with one tag more, version 2 made active first; the driver changes over, both channels read the simulator again under version 2, and a stop ends it with exit 0. The test waits for the driver's `driver-running` before the change: the workers publish values before the start ends, and a generation that retires before it is the start's own retire path (`driver-start-retired`), not a generation change. Without that wait it failed 2 of 20 runs during a rebuild, when scada-tagd restarted inside the start. With it, it passed 20 of 20 runs on an idle machine, 20 of 20 with every CPU busy, and 30 of 30 during a full rebuild. Before #324's fix (PR 327, D-260) such a change aborted the driver. The fixture's `activate` writes any version and replaces `active` by a rename, and the simulator starts with any listeners.
 ## D-258: An output its protocol cannot write yet is held: refused at check 3, never written (#105, W1, DI 0.15)
 
 Date: 2026-12-08
@@ -6846,6 +6939,65 @@ Change to change catches these leaks. Against the start it cannot, because the s
 Consequences:
 - `run_changes` starts and ends with an empty change store. An earlier test's damaged version 3 (a directory where the expanded file goes) would refuse its version 3. Its versions 5 and 6 would outlive it into a later test's store.
 - With a mutant that keeps 2 MiB mapped at each detach, the test fails at changes 2 to 5: VmPeak 278,072, 280,120, 282,168, 284,216 and 286,264 KiB.
+
+## D-262: GenerationHost start and change without memory (#331)
+Date: 2026-12-08
+Phase / issue: 2, #331; follows D-228
+Status: decided
+
+Context: `GenerationHost::start` and `change` allocate as they build a generation: names, notes, the description of the tag set, the lists of a directory. A `std::bad_alloc` from any of them left the library. That is against section 7 of the coding standard. It could also leave a half-built generation directory, or end the process from a `noexcept` function that allocates (`remove_stale_temporaries`).
+
+Decision:
+- **Before the switch of `current`**, out of memory is an error like any other. `start` and `change` return RESOURCE_EXHAUSTED, and the generation being built is removed. A failed `change` leaves the host and its generation unchanged (D-228).
+- **The work that can run out of memory comes before the switch.** The description of the tag set, and the mapping of the header that is set RETIRING, are made before the new generation is created.
+- **After the switch nothing fails.** Setting the old generation RETIRING takes no memory. A note that cannot be had is dropped.
+- **The retain watches after the switch** (the review of PR 343) are three steps, each handled on its own, so that one that runs out of memory does not skip the others:
+  - watching the new generation;
+  - watching the retired one;
+  - loading the values on file.
+
+  A step that fails for want of memory is kept in fixed fields of the host, which allocate nothing: a flag for the first and the third, and four slots for retired generations. It is counted, and tried again at the start of each `check` until it succeeds. The counts are not logged yet: a log record for them would be a new record of the tag database contract, which waits on the product owner (the review of PR 343, item 2). Until then the note of the change says so, when it can be had. A new generation that cannot be watched is first dropped from the keeper, so that the retired one is not also watched as current.
+- **The loss window that remains.** It runs from the change until the first `check` whose retry succeeds, normally one check period, or longer while memory stays short.
+  - Values a process writes in the new generation in that window are on disk only once the watch is made. A power loss inside the window loses them, as a power loss before the first retain write of a generation always does.
+  - A retired generation whose watch is still pending is not finished or removed until the watch is made, so its processes' last values reach the FINAL file late, not never.
+  - If all four slots are taken, a further retired generation is counted and left for the next start, which finishes and removes it (`finish_now`). Its values written after the last retain write are lost on a power loss before that start.
+- **A `start` that fails after its switch** leaves a whole generation that `current` names. The next start reuses it.
+- **The public `start` and `change` catch `std::bad_alloc`** as the last line, so no exception leaves the library.
+- **`check` too** (the review of PR 343). Out of memory it returns a report with only `out_of_memory` and the retain watch counts set. What it left undone, the next check does:
+  - A process's `down` flag moves only after its change is in the report. A check that stops there leaves the flag, and the next check finds the change again.
+  - The retain keeper hands an owner's file to the writer before it marks the owner written. A check that stops there leaves the owner due, and a later check writes it. Before, the owner was marked written first, and its values were not written again until one changed.
+  - Reading the boot id for a retain stamp allocates nothing; before, a `noexcept` function made a string there.
+- **The counts** of retain watches that failed, and of those that could not be kept for a retry, are in `CheckReport` (`retain_watch_failures`, `retain_watch_failures_lost`).
+- **`flush_retained`, the clean stop's write, makes the pending watches first.** A stop before the first check after such a change then writes the new generation's values too.
+- **Two retries have no test that fails without them:**
+  - Dropping the new generation from the keeper when its watch fails (`forget_current`). Every write path makes the pending watches before it writes (`check`, `flush_retained`), so a retired generation is never written as current, and no file of the new generation can exist before that. The drop only keeps a failed watch from leaving the old generation as current.
+  - Loading after a retried watch. With one owner the keeper already holds every value, and the whole scada-tag suite passes with no load at a change at all. The case where it matters, a tag that moves to another owner at a live change, loses the value whatever the memory (#344). Its test waits on that fix.
+- **`remove_generation` allocates nothing through operator new.** It reads the names straight from the directory stream, so the cleanup works when memory is gone. The C library's directory stream still takes memory from `malloc`. If that fails, the directory stays, and the next start sweeps it, as it does any half-built generation (section 3.3).
+- **`remove_stale_temporaries`**, which is `noexcept`, leaves the files when it has no memory for the directory list.
+
+Test: `scada-tag-host-alloc-test` is a program whose `operator new` throws at the Nth allocation of the test's thread. It sweeps N from 0 until a call no longer reaches the fault. It does this in two modes:
+- that allocation only, a passing shortage;
+- that one and every later one, memory gone.
+
+At every N it checks:
+- no exception leaves the call;
+- the result is ok or RESOURCE_EXHAUSTED;
+- a failed `start` leaves nothing, or `current` and a whole `gen-1`;
+- a failed `change` leaves `current` at `gen-1` and nothing of `gen-2`;
+- after the fault, the next `start` or `change`, with memory, succeeds.
+
+Each sweep must also meet failures on both sides of the switch. `HostAllocRetain.*` sweeps a change while a process writes a RETAIN tag, then writes again in the retired generation and leaves it. After the checks that follow:
+- the retired generation must be removed;
+- the FINAL file must hold the last value;
+- a value the process then writes in the new generation must reach its file.
+
+The same is swept with a second change before any check, so that pending retries pass to the next host. Further sweeps:
+- a clean stop before any check after the change must write the value the process wrote in the new generation;
+- a fault inside `check`: nothing may leave it, and the value must still reach the disk. Without the separate handling it fails: a fault inside the watch of the new generation skipped the retired one, which was never finished. The test runs in every build but the fuzz one. Under AddressSanitizer, `alloc_dealloc_mismatch` is off for it alone, because its operator new takes from malloc. Without this change all four tests fail. The first allocation already escapes as `std::bad_alloc`, and with the fix only in `generation_host.cpp` the process ends in `remove_stale_temporaries`.
+
+Reason: the lead's ruling on #331 was to catch at the boundary or not allocate, and to remove whatever is partly created. Catching only at the boundary was not enough. A failure after the switch would have left `change` reporting an error for a generation that `current` already names, so the steps after the switch were made not to fail.
+
+Consequences: threads the host starts are outside the test. They allocate on their own, and the calls under test do not wait for an allocation of theirs.
 
 ## D-263: A driver's malloc arenas at a generation change (#329)
 Date: 2026-12-08
@@ -6992,6 +7144,87 @@ Consequences:
   - `costs`;
   - and, on the tree's own units and cost file, shares within the costliest unit of each other.
 
+## D-265: The orders of local outputs on the scan thread (#287, slice b2; DI 0.16)
+
+Date: 2026-12-08
+Phase / issue: 2, #287 (slice 287-b2, on 287-b)
+Status: plan and committee conditions approved by the lead; option (a) and its contract text approved by the product owner on 2026-12-08 (#287). Review by a person: command handling.
+
+Context: 287-b gave the scan engine and the scan thread, with no orders. DI 13.2 says requests reach the scan thread as orders (2.4), and 13.5 gives the cycle and the mapping of each HAL write result to an order's result. Posting an outcome wakes the command thread with a `write` to its eventfd, a call that 13.3 did not list for the scan thread.
+
+Decision:
+- **The wake (DI 13.3, 0.16).**
+  - `OrderLink::set_deferred_wake`, set once by `ScanEngine::create` before the scan thread runs: while it is set, `answer` (and so `refuse` and `HeldOrders::end`) posts the outcome without raising the eventfd.
+  - After every channel of a cycle, if any outcome was posted, the scan thread makes one `write` of 8 bytes to the command thread's eventfd (`OrderLink::wake_command`), after the last outcome is stored; none in a cycle that posted nothing.
+  - EAGAIN (the counter is full, so the eventfd is readable already) counts as a wake and is not retried. Any other error is counted in `ScanEngine::wake_errors`, a relaxed counter, and never logged.
+  - The order eventfd is read once per channel per cycle (`clear_order_wake`), then the ring is emptied (`next_order`). The protocol worker's `take_order` is unchanged.
+  - Two phrases of DI 0.16's 13.3 rows are committee conditions, adopted under the product owner's ruling to go with the committee's recommendation: "after the last outcome is stored" (the `write` row) and "one per channel per cycle" (the `read` row).
+  - **For 287-d:** once a link defers its wake (`set_deferred_wake`), code that posts an outcome outside the scan cycle (the stop, the hand-over) must call `wake_command` itself. Nothing else raises the command thread's eventfd for that link.
+- **Taking an order.**
+  - A READ_NOW is refused REJECTED `NOT_SUPPORTED`: a local input is read every cycle.
+  - An order of another `generation`, or of another `config_epoch` (0 is the running one), is ended ABORTED `NOT_STARTED` (as D-218).
+  - An order that finds the claim table or the pending list full is refused BUSY. It cannot happen while the command thread keeps check 10, because both are sized to the link's capacity (`max_pending_writes`).
+- **Right before `write_outputs`**, in the order taken, each order is checked again:
+  1. its output exists and its list is one write, else `NOT_SUPPORTED`;
+  2. its device is enabled, else `CONFIG_MISMATCH`;
+  3. its channel is open, else REJECTED `COMM_FAIL`, with no HAL call;
+  4. its expiry (check 11), the answer of `judge_step` for EXPIRED;
+  5. its device's epoch, through `refuse_at_execution`;
+  6. for an AUTO order, check 6 through `ScanOrderHost::auto_allowed` (R-21, as PR 286); no host fails it closed, NOT_AUTHORISED `LOCAL_AUTHORITY`.
+
+  It is then claimed (`HeldOrders::claim`). An order the stop claimed first is dropped: nothing is written, and the stop has answered it.
+- **One line, two orders.** At most one write per line in a call (13.5). A later order of a line already in the call waits for the next cycle and is checked again then, so each line is written strictly in the order its orders were taken. The orders waiting stay within `max_pending_writes`.
+- **The write.** One `write_outputs` per channel per cycle, from buffers reserved at create. A VALUE step carries the order's raw value; a FIXED step carries the step's pattern.
+- **The results (13.5).**
+
+  | HAL result | Order result | `sent` |
+  |---|---|---|
+  | OK | OK | yes |
+  | REFUSED | DEVICE_ERROR `DEVICE_FAULT` | yes |
+  | UNKNOWN | TIMEOUT `NO_RESPONSE` | yes |
+  | NOT_WRITTEN | REJECTED `COMM_FAIL` | no |
+
+  - A `write_outputs` call that returns FAILED answers every order in it NOT_WRITTEN.
+  - The rate reservation follows `sent`: OK, REFUSED and UNKNOWN use it up, NOT_WRITTEN releases it (the command thread's `commit` and `release`).
+  - The times of the call are the first and last send.
+  - Each outcome is posted after the call, never before.
+- **The target's tag.**
+  - On OK, every local target, `rw` or `wo`, is UNCERTAIN with LOCAL_TIME and the written value (8.10), not GOOD: no local output is read back (13.2), so an OK is the only news of its level, and it settles an earlier UNKNOWN (the SCADA review of PR 332).
+  - On UNKNOWN, the target is BAD with COMM_FAIL, keeping its last value (`PointState::value`) until a later write settles it (13.2, 0.16).
+- **Device state.**
+  - Each device of a channel whose open succeeded is published RUNNING with the epoch `SCAN_DEVICE_EPOCH` (1), which never moves while the engine lives: a local device has no restart.
+  - A channel whose open failed (a null state in `ScanChannel`) is published CONNECTING, is not read, and refuses its orders as above.
+  - The hand-over of an opened state to the scan thread, its retry and the tags of a channel not open are 287-d's.
+- **Every order claimed is answered**, by a refusal or by its HAL result; none is dropped once claimed. 287-d (stop, reload, hand-over) must keep this rule. R-22 stays in force: the command thread refuses an output whose fail-safe is not compiled, before any order reaches the scan thread.
+- **Audit.** "No audit, no action" stays with the command thread, which journals each request before it queues the order (2.4). The scan thread has no way around it.
+- **Not in b2:** `set_safe_state` and the rule that an accepted order ends the fail-safe condition first (8.13.2), which are 287-c's; `at_start`, stop and the hand-over, which are 287-d's.
+
+Tests:
+- `ScanOrdersTest.*` (15, through a real `OrderLink` and the test HAL):
+  - each HAL result's answer and `sent`;
+  - a FAILED `write_outputs`;
+  - the `wo` target on OK, and the UNKNOWN tag keeping its value;
+  - a channel not open, with no HAL call;
+  - expiry, epoch, generation, `config_epoch` and READ_NOW refused, nothing sent;
+  - AUTO under local control;
+  - the stop's claim first;
+  - two orders of one line in two cycles, in order;
+  - one wake per cycle that posted, none otherwise;
+  - EAGAIN with a counter filled in advance, the outcome still seen;
+  - an OK after an UNKNOWN settling the target, and an OK on a `rw` target UNCERTAIN with LOCAL_TIME;
+  - two links that both posted in a cycle making one wake (`TwoLinksThatPostedMakeOneWake`): the bound across links is shown by this unit test, not by the trace, which runs one channel.
+- **Conformance test 3** (`FullOrderQueue.TenThousandCyclesAllocateNothing`): 10,000 cycles with the link kept full allocate nothing, the command side's admits and outcome reads included.
+- **Conformance test 29** (`ScanTrace.OrdersMakeOneReadAndAtMostOneWakePerCycle`, `ScanTrace.AWakeThatMeetsAFullCounterIsNotRetried`, `ScanTrace.ACycleThatPostsNoOutcomeMakesNoWrite`). The tracer now records each call's first argument as a descriptor. With orders on every cycle: one `read` per cycle, of the order eventfd only; at most one `write` per cycle, of the command thread's eventfd only; 300 orders written in 300 cycles. With the command thread's eventfd counter full and never read, every wake meets EAGAIN and is not retried: still at most one `write` per cycle. With a link and no order: no `write` at all. The probe's command thread reads the last cycle's outcomes after the stop, so that every order written is counted answered under load (the systems review of PR 332).
+- **Mutants**, each killed by the tests:
+  - a wake at every answer;
+  - NOT_WRITTEN counted as sent;
+  - no deferral of a second order of a line;
+  - an allocation in `write_orders`;
+  - no check 6;
+  - UNKNOWN not marking the tag;
+  - a wake without an outcome;
+  - a retry of the wake after EAGAIN, killed by `AWakeThatMeetsAFullCounterIsNotRetried` (the C++ review of PR 332).
+
 Consequences: a dispatch costs about 2 × 30 minutes of runner time. The output is kept for 90 days as `arenas-<arch>`.
 
 ## D-266: Tag database conformance test 21 end to end, and the driver's record of what attach restored (#102, slice 102h)
@@ -7056,3 +7289,47 @@ Every diagnostic is unchanged:
 Reason: the lead's ruling on #342, which was to take the speed-ups that help production first and measure each. They do not reach the 30 s target: tsan time falls more slowly than the instruction count, and what is left is spread over every stage. The split that reaches it is the second part.
 
 Consequences: `count_points` (tests, `expanded_text.h`) counts the points of an expanded tree; `point_limit_count` uses it.
+
+## D-270: The perf gate in two shares per architecture (#347)
+Date: 2026-12-08
+Phase / issue: 2, #347; follows D-57 and D-264
+Status: accepted for review (the lead's approval of the #347 plan)
+
+Context: the perf jobs took 21–25 min against their `timeout-minutes: 30`, and PR 332's x86-64 perf job was cancelled at 30 min after all its tests had passed. Step times from CI:
+
+| Head | x86-64 build | x86-64 tests | ARM64 build | ARM64 tests |
+|---|---|---|---|---|
+| 597f558 | 535 s | 599 s | 339 s | 637 s |
+| 9938d67 | 784 s | 822 s | 545 s | 785 s |
+| d59c24b | 837 s | 914 s | 555 s | 773 s |
+
+Two things made the time:
+- **The build was the whole tree:** 596 compile units, though the perf tests need 249.
+- **The 33 perf tests ran one after another.** On d59c24b x86-64 they took 913 s, of which:
+  - `ValidationChildEveryBudget.IsAccepted`: 303 s;
+  - `scada-driver-compile-memory-perf-test`: 337 s, over about 25 cases of 10–40 s;
+  - `ValidationChildMostAcceptedText`: 76 s;
+  - every other test 44 s or less.
+
+`ValidationChildEveryBudget` is by design the worst case of every budget in one accepted tree (D-205), so making it cheaper would loosen what it asserts.
+
+Decision:
+- **Two shares per architecture.** Each is a job `perf (<arch>, share K of 2)`:
+  - share 1: the validation child's memory tests (11 CTest tests, about 430 s on that runner);
+  - share 2: every other perf test (22 tests, about 480 s).
+- **Each share builds only what its tests run,** the target `scada-perf-share-K`: 123 compile units for share 1 and 228 for share 2, against 596. `scada_add_test(KIND perf)` records each perf test's target in its share (`PERF_SHARE`, 2 if not given), with the targets its `add_dependencies` name. `scada_perf_share` does the same for the three perf tests registered by hand: the two seqlock bench runs and `ReferenceReload`.
+- **Every perf test carries exactly one label `perf-share-K`,** and each job runs `ctest --preset perf -L '^perf-share-K$'`. Before its tests, each job runs `tools/check/perf_shares.py verify`, which fails closed:
+  - a perf test with no share label or two fails it;
+  - so does a share label outside 1 to 2 or on a test that is not `perf`;
+  - so does a share that selects no test.
+- **The job `perf`** passes only if every share job passed on both architectures. A failed, cancelled or skipped share fails it, as the job `check` does for tidy.
+
+Coverage: the set of perf tests is unchanged. `ctest -N -L perf` lists the same 33 tests before and after, and `perf_shares.py list` puts each in exactly one share. No test, limit, timeout or assertion changed.
+
+Reason: the lead's approval of the plan on #347. Shares give room for the runners' spread (up to 1.65 times, D-264), and the perf-only build removes the half of the build the gate does not use. Raising the time limit would have hidden the growth, and the gates keep growing.
+
+Consequences:
+- A pull request runs four perf jobs instead of two. The CPU time is about the same, since each job builds less; the set-up is repeated.
+- A new perf test goes to share 2 unless its `scada_add_test` names another. A perf test registered without `scada_add_test` must call `scada_perf_share`, or `verify` fails the job.
+- If a share comes near its limit, the next step is a third share. `scada-driver-compile-memory-perf-test` would be the first candidate.
+- Each share's times from this pull request's own run are in the pull request.

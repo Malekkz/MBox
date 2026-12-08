@@ -19,8 +19,10 @@ scada_add_test(scada-driver-unit-test KIND unit
     compile_test.cpp
     failure_test.cpp
     hal_test.cpp
+    fail_safe_test.cpp
     scan_engine_test.cpp
     scan_worker_test.cpp
+    scan_orders_test.cpp
     golden_samples_test.cpp
     golden_vectors_test.cpp
     golden_write_test.cpp
@@ -211,8 +213,16 @@ scada_target_defaults(scada-drv-test)
 # large containers stay off the heap. Not in the sanitizer builds, whose
 # runtime replaces operator new itself.
 if(NOT SCADA_SANITIZER)
+  # The counting operator new, an object library so that its replacement
+  # is linked into each counted driver whatever it names (D-240).
+  add_library(scada-counting-allocator OBJECT counting_allocator.cpp)
+  target_link_libraries(scada-counting-allocator PUBLIC scada::common)
+  target_include_directories(scada-counting-allocator PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR})
+  scada_target_defaults(scada-counting-allocator)
   add_executable(scada-drv-test-counted drv_test_counted_main.cpp)
-  target_link_libraries(scada-drv-test-counted PRIVATE scada-drv-test-support)
+  target_link_libraries(scada-drv-test-counted PRIVATE scada-drv-test-support
+    scada-counting-allocator)
   scada_target_defaults(scada-drv-test-counted)
 endif()
 

@@ -35,6 +35,11 @@ struct TraceResult {
     // The number of every system call entered inside a marked part, in
     // order. Numbers are those of the architecture (<sys/syscall.h>).
     std::vector<long> syscalls;
+    // The first argument of each of them, in the same order, its low 32
+    // bits as an int: the descriptor a `read` or `write` used (conformance
+    // test 29; D-265). Meaningless for a call whose first argument is not
+    // a descriptor.
+    std::vector<int> first_descriptors;
 };
 
 // Runs `command`, the program followed by its arguments, with its standard

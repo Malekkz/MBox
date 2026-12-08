@@ -41,7 +41,11 @@ set(rejected_cases
   "user-missing|${SCADA_INSTALL_SYSUSERSDIR}/scada-processes.conf|DELETE|scada-audit"
   "preset-without-observe|${SCADA_INSTALL_SYSTEMD_PRESETDIR}/50-scada.preset|DELETE|scada-conf-observe"
   "drivers-default-arenas|${unitdir}/scada-drv-.service.d/environment.conf|DELETE|^Environment=MALLOC_ARENA_MAX=1$"
-  "drivers-second-arena-setting|${unitdir}/scada-drv-.service.d/environment.conf|APPEND|Environment=MALLOC_ARENA_MAX=8")
+  "drivers-second-arena-setting|${unitdir}/scada-drv-.service.d/environment.conf|APPEND|Environment=MALLOC_ARENA_MAX=8"
+  # The drop-in must reach each driver unit, and one must be installed
+  # (D-257, D-263): without the drop-in, and with no driver unit in UNITS.
+  "drivers-dropin-removed|${unitdir}/scada-drv-.service.d/environment.conf|REMOVE|1"
+  "no-driver-unit|-|DROP_UNIT|scada-drv-modbus.service")
 foreach(case IN LISTS rejected_cases)
   string(REPLACE "|" ";" fields "${case}")
   list(GET fields 0 name)
