@@ -20,12 +20,14 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -41,6 +43,10 @@ constexpr mode_t TRAVERSABLE = 0711;
 constexpr mode_t RUNNABLE = 0755;
 constexpr mode_t OWNER_ONLY = 0600;
 constexpr mode_t REGION_MODE = 0640;
+// Three log periods of the driver (1 s) in its heartbeats (50 ms).
+constexpr std::uint64_t SEVERAL_LOG_PERIODS_OF_BEATS = 60;
+// How often `heartbeats_pass` looks at the heartbeat.
+constexpr std::chrono::milliseconds POLL{10};
 
 class RegionsRefusedAsUser : public DriverProcess {
 protected:
@@ -94,6 +100,38 @@ protected:
                        .queue = queue,
                        .sim = std::move(*sim),
                        .driver = std::move(*driver)};
+    }
+
+    // Waits until the driver has written `beats` more heartbeats, as a
+    // context of this process sees in its `proc` region; false after
+    // WAIT_LIMIT.
+    [[nodiscard]] bool heartbeats_pass(std::uint64_t beats) const {
+        const std::string base_dir = base().string();
+        const scada_attach_opts options{.base_dir = base_dir.c_str(),
+                                        .retain_dir = nullptr,
+                                        .tagd_uid = std::int64_t{0}};
+        scada_ctx* ctx = nullptr;
+        std::uint16_t index = 0;
+        scada_proc_status_t status{};
+        if (scada_tag_observe_opts(&options, &ctx) != SCADA_OK) {
+            return false;
+        }
+        bool passed = false;
+        if (scada_proc_resolve(ctx, "drv-test", &index) == SCADA_OK &&
+            scada_proc_status(ctx, index, &status) == SCADA_OK) {
+            const std::uint64_t until = status.heartbeat + beats;
+            const auto deadline = std::chrono::steady_clock::now() + WAIT_LIMIT;
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (scada_proc_status(ctx, index, &status) == SCADA_OK &&
+                    status.heartbeat >= until) {
+                    passed = true;
+                    break;
+                }
+                std::this_thread::sleep_for(POLL);
+            }
+        }
+        scada_tag_detach(ctx);
+        return passed;
     }
 
     static bool at_least_one(const scada_value& value) {
@@ -173,12 +211,18 @@ TEST_F(RegionsRefusedAsUser, ARefusedQueueIsCountedLoggedAndClearsAgain) {
     EXPECT_TRUE(logs(driver, R"(MESSAGE_ID="driver-regions-refused")"));
     // Named: the driver opened that queue by its name.
     EXPECT_TRUE(logs(driver, R"(REGION="cmd.test.cmd")")) << driver.err();
+    // The refusal stays over several looks of the driver's log, once a
+    // second: 60 heartbeats of 50 ms. It is logged once, on the rise only.
+    ASSERT_TRUE(heartbeats_pass(SEVERAL_LOG_PERIODS_OF_BEATS));
 
     // Readable by the group again: mapped at the next look, about a second
     // later (TD 8.4), and nothing is refused.
     ASSERT_EQ(::chmod(running->queue.c_str(), REGION_MODE), 0);
     EXPECT_TRUE(eventually(refused, none)) << driver.err();
     EXPECT_TRUE(stops_cleanly(driver));
+    EXPECT_EQ(count_of(driver.err(), R"(MESSAGE_ID="driver-regions-refused")"),
+              1U)
+        << driver.err();
 }
 
 }  // namespace

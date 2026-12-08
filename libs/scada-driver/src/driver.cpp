@@ -1049,10 +1049,13 @@ private:
     std::shared_ptr<LogQueue> main_queue_;
     std::uint64_t logged_process_refused_ = 0;  // the main thread's tags
     std::int64_t next_refused_log_ns_ = 0;
-    // scada_tag_map_status at the last publish_counts, and its
-    // `refused_now` when last looked at by log_map_refusals (D-271).
+    // scada_tag_map_status at the last publish_counts; the status at the
+    // latest rise of `refused_now` not yet logged, and how many rises
+    // since the last log; `refused_now` at the last sample (D-271).
     scada_map_status map_status_{};
-    std::uint64_t logged_refused_now_ = 0;  // 64 bits: no padding
+    scada_map_status rose_status_{};
+    std::uint64_t unlogged_rises_ = 0;
+    std::uint64_t sampled_refused_now_ = 0;  // 64 bits: no padding
     std::string detail_;  // what failed, with names, for the log
 };
 
@@ -1700,6 +1703,14 @@ void Driver::Impl::publish_counts() noexcept {
     bool regions = false;
     if (scada_tag_map_status(ctx_, &map_status_) == SCADA_OK) {
         regions = process_tags_->regions_refused(map_status_.refused_now);
+        // A rise is kept until log_map_refusals logs it, so that one
+        // between two of its looks, even 0 to 1 to 0, is logged (the C++
+        // review of PR 355).
+        if (map_status_.refused_now > sampled_refused_now_) {
+            rose_status_ = map_status_;
+            ++unlogged_rises_;
+        }
+        sampled_refused_now_ = map_status_.refused_now;
     }
     const bool answers = process_tags_->answers_dropped(
         answers_base_ + (command_ ? command_->answers_dropped() : 0));
@@ -2283,30 +2294,41 @@ void Driver::Impl::log_refused(std::int64_t now) noexcept {
 }
 
 void Driver::Impl::log_map_refusals() noexcept {
-    // Logged when more regions are refused than at the previous look, not
-    // at every refused look: a region that stays refused is looked at again
-    // once a second and counts in `refused` each time (TD 3.3).
-    const bool rose = map_status_.refused_now > logged_refused_now_;
-    logged_refused_now_ = map_status_.refused_now;
-    if (!rose) {
+    // Logged once for the rises since the last log, not at every refused
+    // look: a region that stays refused is looked at again once a second
+    // and counts in `refused` each time (TD 3.3). The record describes the
+    // latest rise; NOW is `refused_now` at that rise.
+    if (unlogged_rises_ == 0) {
         return;
     }
+    const scada_map_status& rose = rose_status_;
+    const std::uint64_t rises = unlogged_rises_;
+    unlogged_rises_ = 0;
     // The region by name where this process can tell it (the lead's
-    // ruling on PR 355): an owner's regions through scada_owner_info, a
-    // queue this driver opened by its name. A `proc` region, or a queue it
-    // did not open, keeps its number alone; REGION and PROCESS are then
-    // empty.
+    // ruling on PR 355): a `proc` region by its process
+    // (scada_proc_status), an owner's regions through scada_owner_info, a
+    // queue this driver opened by its name. A queue it did not open keeps
+    // its number alone; REGION and PROCESS are then empty (#357).
     std::string region;
     std::string process;
-    switch (map_status_.last_kind) {
+    const auto text_of = [](std::span<const char> field) {
+        return std::string(field.begin(), std::ranges::find(field, '\0'));
+    };
+    switch (rose.last_kind) {
+        case SCADA_REGION_PROC: {
+            scada_proc_status_t status{};
+            if (scada_proc_status(ctx_, rose.last_index, &status) == SCADA_OK) {
+                process = text_of(status.name);
+                region = "proc." + process;
+            }
+            break;
+        }
         case SCADA_REGION_TAGS:
         case SCADA_REGION_STRINGS:
         case SCADA_REGION_CHANGES: {
             scada_owner_info_t owner{};
-            if (scada_owner_info(ctx_, map_status_.last_index, &owner) ==
-                SCADA_OK) {
-                const std::span<const char> name(owner.name);
-                region.assign(name.begin(), std::ranges::find(name, '\0'));
+            if (scada_owner_info(ctx_, rose.last_index, &owner) == SCADA_OK) {
+                region = text_of(owner.name);
                 // An owner is named `<process>` or `<process>.<writer>`.
                 process = region.substr(0, region.find('.'));
             }
@@ -2315,7 +2337,7 @@ void Driver::Impl::log_map_refusals() noexcept {
         case SCADA_REGION_QUEUE:
             if (command_ != nullptr) {
                 if (const std::string* name =
-                        command_->queue_name(map_status_.last_index)) {
+                        command_->queue_name(rose.last_index)) {
                     region = *name;
                 }
             }
@@ -2325,13 +2347,14 @@ void Driver::Impl::log_map_refusals() noexcept {
     }
     log(LogLevel::WARNING, "regions refused",
         {{"MESSAGE_ID", "driver-regions-refused"},
-         {"NOW", std::to_string(map_status_.refused_now)},
-         {"COUNT", std::to_string(map_status_.refused)},
+         {"NOW", std::to_string(rose.refused_now)},
+         {"RISES", std::to_string(rises)},
+         {"COUNT", std::to_string(rose.refused)},
          {"REGION", region},
          {"PROCESS", process},
-         {"KIND", std::to_string(map_status_.last_kind)},
-         {"INDEX", std::to_string(map_status_.last_index)},
-         {"ERRNO", std::to_string(map_status_.last_errno)}});
+         {"KIND", std::to_string(rose.last_kind)},
+         {"INDEX", std::to_string(rose.last_index)},
+         {"ERRNO", std::to_string(rose.last_errno)}});
 }
 
 Status Driver::Impl::make_log_queues() noexcept {
@@ -4446,8 +4469,10 @@ std::optional<RunEnd> Driver::Impl::run_loop(Status& failure) noexcept {
             open_watch();  // a lost watch, set up again when it can be
             poll_running(Trigger::POLL);
         }
-        log_refused(now);
+        // The counts first, so that a rise of `refused_now` they sample is
+        // logged in the same period (the C++ review of PR 355).
         publish_counts();
+        log_refused(now);
         const Beat said = beat();
         if (said == Beat::RETIRING && from_store_) {
             drop_reload();

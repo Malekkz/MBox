@@ -17,10 +17,15 @@
 
 #include <gtest/gtest.h>
 
+#include <sys/stat.h>
+#include <sys/types.h>
+
 #include <cerrno>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace {
@@ -33,13 +38,28 @@ using scada::tag::TagType;
 using scada::tag::testing::DescriptorsUsedUp;
 
 constexpr std::string_view REGIONS_REFUSED = "sys.proc.tagd.regions_refused";
+// The retain directory's modes: made private, then as scada-tagd requires.
+constexpr mode_t PRIVATE_MODE = 0700;
+constexpr mode_t RETAIN_MODE = 02750;
 class RegionsRefused : public scada::tag::testing::AttachFixture {
 protected:
-    // The fixture's set without queues, so that only `proc` regions are
-    // looked at, with the owner `tagd` and its tag as stage 6 makes them.
-    [[nodiscard]] static TagSet with_regions_refused() {
+    // The fixture's set with the owner `tagd` and its tag as stage 6 makes
+    // them; without queues unless `queues`, so that only `proc` regions are
+    // looked at; with plant.level RETAIN if `retain`, so that the retain
+    // keeper reads `io`'s `tags` region.
+    [[nodiscard]] static TagSet with_regions_refused(bool queues = false,
+                                                     bool retain = false) {
         TagSet set = tag_set();
-        set.queues.clear();
+        if (!queues) {
+            set.queues.clear();
+        }
+        if (retain) {
+            for (TagDefinition& tag : set.tags) {
+                if (tag.name == "plant.level") {
+                    tag.retain = true;
+                }
+            }
+        }
         set.owners.push_back(OwnerDefinition{
             .name = "tagd",
             .process = "tagd",
@@ -86,6 +106,19 @@ protected:
         scada_value value{};
         EXPECT_EQ(scada_tag_read(web_, handle_, &value), SCADA_OK);
         return value;
+    }
+
+    // `name` in generation 1 replaced by a copy of itself, a file of
+    // another inode: a reader that had it mapped opens it again (TD 3.3).
+    [[nodiscard]] bool replace_with_copy(std::string_view name) const {
+        const std::filesystem::path path = base() / "gen-1" / name;
+        const std::filesystem::path copy = path.string() + ".copy";
+        std::error_code error;
+        std::filesystem::copy_file(path, copy, error);
+        if (!error) {
+            std::filesystem::rename(copy, path, error);
+        }
+        return !error;
     }
 
     // Both processes beat now.
@@ -149,6 +182,66 @@ TEST_F(RegionsRefused, ARefusedProcRegionIsDownAndCounted) {
     EXPECT_EQ(mapped.regions_refused.now, 0U);
     EXPECT_FALSE(mapped.regions_refused.rose);
     EXPECT_EQ(read_tag().value, 0U);
+}
+
+// A watched queue whose file is replaced and then refused counts as the
+// one refused region, named; once removed it counts no more (the C++
+// review of PR 355: a refusal of `follow_region` that is dropped, or not
+// reset when the file goes, would show).
+TEST_F(RegionsRefused, ARefusedQueueCountsUntilItIsRemoved) {
+    start_host(with_regions_refused(/*queues=*/true));
+    attach_processes();
+    ASSERT_TRUE(beat());
+    static_cast<void>(host().check(scada::monotonic_ns()));
+    ASSERT_TRUE(std::filesystem::exists(base() / "gen-1" / "events.io"));
+    ASSERT_TRUE(replace_with_copy("events.io"));
+
+    CheckReport refused;
+    {
+        const DescriptorsUsedUp used_up;
+        ASSERT_TRUE(used_up.used_up());
+        refused = host().check(scada::monotonic_ns());
+    }
+    EXPECT_EQ(refused.regions_refused.now, 1U);
+    EXPECT_EQ(refused.regions_refused.example.kind, SCADA_REGION_QUEUE);
+    EXPECT_EQ(refused.regions_refused.example.name, "events.io");
+    EXPECT_EQ(refused.regions_refused.example.process, "io");
+    EXPECT_EQ(refused.regions_refused.example.error, EMFILE);
+    EXPECT_EQ(read_tag().value, 1U);
+
+    std::filesystem::remove(base() / "gen-1" / "events.io");
+    const CheckReport removed = host().check(scada::monotonic_ns());
+    EXPECT_EQ(removed.regions_refused.now, 0U);
+    EXPECT_EQ(read_tag().value, 0U);
+}
+
+// The retain keeper's refused `tags` region counts and is named (the C++
+// review of PR 355). With a retain directory the keeper looks at `tags.io`
+// at every check (`read_current`); the `proc` regions are mapped by a first
+// check, then `tags.io` is replaced by a copy, which the next look opens
+// and is refused.
+TEST_F(RegionsRefused, TheKeepersRefusedTagsRegionCounts) {
+    const std::filesystem::path retain = root() / "retain";
+    ASSERT_EQ(::mkdir(retain.c_str(), PRIVATE_MODE), 0);
+    ASSERT_EQ(::chmod(retain.c_str(), RETAIN_MODE), 0);
+    use_retain_dir(retain.string());
+    start_host(with_regions_refused(/*queues=*/false, /*retain=*/true));
+    attach_processes();
+    ASSERT_TRUE(beat());
+    static_cast<void>(host().check(scada::monotonic_ns()));
+    ASSERT_TRUE(replace_with_copy("tags.io"));
+
+    CheckReport refused;
+    {
+        const DescriptorsUsedUp used_up;
+        ASSERT_TRUE(used_up.used_up());
+        refused = host().check(scada::monotonic_ns());
+    }
+    EXPECT_EQ(refused.regions_refused.now, 1U);
+    EXPECT_EQ(refused.regions_refused.example.kind, SCADA_REGION_TAGS);
+    EXPECT_EQ(refused.regions_refused.example.name, "tags.io");
+    EXPECT_EQ(refused.regions_refused.example.process, "io");
+    EXPECT_EQ(refused.regions_refused.example.error, EMFILE);
 }
 
 }  // namespace

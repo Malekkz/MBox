@@ -337,6 +337,19 @@ TEST_F(ProcRegion, ARefusedRegionIsMissingAndTheProbeSaysWhy) {
     }
     EXPECT_EQ(observe(probe, START_NS), DownReason::NONE);
     EXPECT_EQ(probe.refused_errno(), 0);
+
+    // Refused, then gone: missing, and no refusal is left (the C++ review
+    // of PR 355). A second probe has the region still to map.
+    ProcProbe later;
+    {
+        const scada::tag::testing::DescriptorsUsedUp used_up;
+        ASSERT_TRUE(used_up.used_up());
+        EXPECT_EQ(observe(later, START_NS), DownReason::REGION_MISSING);
+        ASSERT_EQ(later.refused_errno(), EMFILE);
+        std::filesystem::remove(path());
+        EXPECT_EQ(observe(later, START_NS), DownReason::REGION_MISSING);
+        EXPECT_EQ(later.refused_errno(), 0);
+    }
 }
 
 // #118: a reader that read its clock and was then delayed longer than the

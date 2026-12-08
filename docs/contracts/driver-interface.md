@@ -2125,10 +2125,11 @@ log at configure), counts per exception code (the log).
   disabled one is, 3.5; commands to its outputs are refused as for a
   disabled channel (CONFIG_MISMATCH)), fail-safe action taken,
   fail-safe action pending, fail-safe action unjournalled, slow I/O channel
-  moved to the helper (13.1), regions refused (the main thread, when
-  `regions_refused` rose since its previous look, at most once a second:
-  NOW, COUNT, the KIND, INDEX and ERRNO of the latest refusal, and its
-  REGION and PROCESS where the driver can name them; TD 2.2, D-271).
+  moved to the helper (13.1), regions refused (the main thread, once a
+  second at most, for the rises of `regions_refused` its samples found since
+  the last record: NOW, RISES, COUNT, the KIND, INDEX and ERRNO of the
+  latest rise's refusal, and its REGION and PROCESS where the driver can
+  name them; TD 2.2, D-271).
 - Rate limit, the pattern of TD 10.1: the first record at once, then at
   most one summary per 10 s with a count, per `MESSAGE_ID` and device. A
   device that flaps every back-off period writes two records per period at

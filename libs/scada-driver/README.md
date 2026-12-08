@@ -223,14 +223,18 @@ records; a worker's, two per device of its channel and at least 64, unless
 The main thread writes `sys.proc.<process>.regions_refused`, the
 `refused_now` of `scada_tag_map_status` (TD 2.2): the regions of other
 processes it could not map at their latest look, read at every heartbeat
-and written when it changes (D-271). When it rose since the previous look,
-at most once a second, the main thread logs WARNING `regions refused` with
-MESSAGE_ID `driver-regions-refused`, NOW, COUNT (refused looks since the
-attach), the KIND, INDEX and ERRNO of the latest refusal, and its REGION and
-PROCESS where the driver can name them: an owner's region by the owner's
-name and process (`scada_owner_info`), a queue the driver opened by the
-queue's name. A `proc` region, or a queue the driver did not open, keeps
-its number alone, with REGION and PROCESS empty (#357). A region that
+and written when it changes (D-271). Each sample that finds it higher than
+the one before is a rise. The 1 s log pass that follows, in the same loop
+turn, logs WARNING `regions refused` once for the rises since the last
+record: MESSAGE_ID `driver-regions-refused`; NOW, the count at the latest
+rise; RISES; COUNT, refused looks since the attach; the KIND, INDEX and
+ERRNO of that rise's latest refusal; and its REGION and PROCESS where the
+driver can name them. A `proc` region is named by its process
+(`scada_proc_status`), an owner's region by the owner's name and process
+(`scada_owner_info`), and a queue the driver opened by the queue's name. A
+queue the driver did not open keeps its number alone, with REGION and
+PROCESS empty (#357). So a rise and fall within one second, 0 to 1 to 0,
+is still logged. A region that
 stays refused is looked at again once a second and adds to COUNT, not to
 the records.
 
