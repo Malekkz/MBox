@@ -6813,7 +6813,7 @@ Consequences:
 ## D-263: A driver's malloc arenas at a generation change (#329)
 Date: 2026-12-08
 Phase / issue: 2, #329; follows D-213, D-240 and D-261
-Status: measuring. The ARM64 figures come from the `arena-diagnostic` job; a later pull request records the decision on them.
+Status: accepted for review (the lead's and the systems review's rulings on #329). Person review: generation-change path and service units.
 
 Context: on a driver of 5 channels, `GenerationChangeMemory.TheStringChannelsTreeToItselfAddsNoMemory` showed:
 - VmPeak of about 920 MB;
@@ -6832,8 +6832,68 @@ Measured on x86-64 at `421be74`, perf build, 5 runs per setting:
 
 The size and the spread come from the C library's per-thread arenas. Each load runs on a thread of its own (`LoaderThread::begin`), which can be given another arena, and the pages an earlier compile freed in its arena stay resident.
 
-Decision, for now:
-- The workflow `measurements` gets a job by hand, `arena-diagnostic` (input `arena_diagnostic`). On x86-64 and ARM64 it runs `scripts/measure-arenas.sh` with 10 runs of that test per setting: the default arenas and `MALLOC_ARENA_MAX=1`.
+The `arena-diagnostic` job, run 48044516773 on `6191fe2`, 10 runs per setting. Both runners have 4 processors, 4,096-byte pages and glibc 2.39. The figures are from the job logs.
+
+| | ARM64, default | ARM64, `MALLOC_ARENA_MAX=1` | x86-64, default | x86-64, `MALLOC_ARENA_MAX=1` |
+|---|---|---|---|---|
+| VmPeak (start = change) | 950,280 KiB | 637,516–637,536 KiB | 926,792–950,756 KiB | 637,976–638,020 KiB |
+| VmHWM after the change | 576,356–581,692 KiB | 542,740–542,760 KiB | 553,088–582,604 KiB | 543,520–543,632 KiB |
+| Fixed version's VmHWM rise | −520 to 29,408 KiB | 0–4 KiB | −636 to 29,428 KiB | 0–48 KiB |
+| 64 MiB arenas | 6 | 0 | 6 | 0 |
+| Threads | 8 | 8 | 8 | 8 |
+| Test passed | 10 of 10 | 10 of 10 | 10 of 10 | 9 of 10 |
+
+- ARM64 behaves as x86-64: with one arena VmPeak is about 313 MB lower and the fixed version's rise is at most 48 KiB, against 29,408 KiB (90 % of the margin) with the default arenas.
+- The one failure, x86-64 with one arena, run 8: VmPeak after the change was 638,016 KiB against 637,992 KiB after the start, 24 KiB higher, so `peak_kib <= start_peak_kib` failed. Its rise was 8 KiB.
+
+After the change below (one loader thread across loads), on x86-64, 10 runs per setting:
+
+| | Default arenas | `MALLOC_ARENA_MAX=1` |
+|---|---|---|
+| VmPeak (start = change) | 975,948–982,216 KiB | 621,596–621,624 KiB |
+| VmHWM after the change | 570,500–570,572 KiB | 543,476–543,572 KiB |
+| Fixed version's VmHWM rise | 12–72 KiB | 4–64 KiB |
+| 64 MiB arenas | 7 | 0 |
+| Test passed | 10 of 10 | 10 of 10 |
+
+With the default arenas, the rise falls from up to 29,428 KiB to at most 72 KiB. VmPeak is about 25 MB more address space: one more arena, that of the loader thread, which now stays.
+
+The one-arena VmPeak step, sampled with `/proc/<pid>/maps` saved at each phase's VmSize maximum:
+- With `MALLOC_ARENA_MAX=1`, 4 of 60 runs had VmPeak after the change above the start's, by 12–48 KiB before the loader change and 12–92 KiB after it. Each such run fails `peak_kib <= start_peak_kib`.
+- In every sampled case the whole difference is `[heap]`, the brk area. Every other mapping was rearranged but summed the same.
+- With one arena every thread allocates from the main heap, so where a compile leaves its top depends on thread timing; the start's own VmPeak varies the same way (621,600–621,632 KiB). With the default arenas a compile's transient goes into another arena, and the main heap's top does not move.
+- It does not accumulate. Five consecutive changes of the 5-channel tree with one arena (3 runs) gave the same VmPeak as the start after each change, the same heap (105,020–105,052 KiB) and VmHWM within 12 KiB.
+
+Decision:
+- **One loader thread for every load** (`LoaderThread`, `loader_thread.h`). It is made at the first `begin` and kept, idle between loads, and `take` no longer joins it. A thread of its own per load could be given another arena each time, and the pages an earlier compile freed in its arena stayed resident: this is the main cause, and the change removes it with any arena setting.
+  - The thread inherits the stop signals blocked, as before.
+  - `joined` means that no load runs, so the destructor's stop and join of the idle thread are bounded.
+- **One arena for every driver:** the drop-in `scada-drv-.service.d/environment.conf` with `Environment=MALLOC_ARENA_MAX=1`. systemd applies it to every unit `scada-drv-<protocol>.service`.
+  - Target requirement: prefix drop-ins need systemd 246 or newer, and older versions ignore them without a message. The README says so.
+  - TODO: no test shows the drop-in reaching a real `scada-drv-*` unit until PR 338 merges. Once it has, a layout check that the drop-in applies to that unit.
+  - The real-time threads do not allocate, so one arena serialises only the other threads' allocations.
+  - A driver started without its unit, as in the tests, gets the default arenas.
+  - `scada-io` (#107) should get the same `Environment=` line in its own unit, which this drop-in does not reach: its `mlockall` would lock the touched pages of every extra arena, which counts against LimitMEMLOCK (#311). Noted on #107.
+- **The existing perf tests keep the default arenas.** With one arena, their check of VmPeak after a change against the start's fails:
+  - on the 5-channel tree, in about 1 run in 15;
+  - on the worst and the strings trees, in 4 of 4 runs, on `main` and with this change, by 60–112 KiB of heap growth (the systems review of PR 340).
+
+  The growth is heap placement and the first change's one-time growth, not a leak: the checks hold a change against the start, which one arena does not keep. With one loader thread, the default arenas pass with a rise of at most 72 KiB.
+- **One gate for the deployed setting:** `GenerationChangeMemory.FiveChangesOfTheStringChannelsTreeWithOneArenaAddNothingAfterTheFirst` runs the driver with `MALLOC_ARENA_MAX=1` (the systems review of PR 340). It holds every change after the first against the first, as D-261 does:
+  - VmPeak and the heap no higher than at change 1;
+  - VmHWM no more than 1 MiB above it;
+  - no large allocation.
+
+  Measured on x86-64, perf build, 10 runs: 10 passed.
+  - VmPeak was the start's after every change: 621,600–621,632 KiB.
+  - The heap was the same after every change in each run: 104,996–105,052 KiB.
+  - VmHWM after changes 2–5 was at most 432 KiB above change 1.
+
+  Mutants of the driver, one run each, made at the log of each change:
+  - 64 KiB of heap kept and touched at each change: fails at changes 4 and 5, with heap and VmPeak +128 KiB. The brk grows in steps, so it shows from the third leak.
+  - 2 MiB mapped and touched at each change: fails at changes 2 to 5, with VmPeak +2,048 KiB per change.
+- **The kept loader thread's cost with the default arenas** (the systems review of PR 340): the loader's arena now stays. VmPeak rises by about 64 MiB: 721,060 to 786,596 KiB on the worst tree, and 276,024 to 341,560 KiB on the converting tree after the change. The strings tree's VmHWM rises by 17.5 MiB. With `MALLOC_ARENA_MAX=1`, the deployed setting, the HWM rise is gone.
+- **The diagnostic job:** the workflow `measurements` keeps a job by hand, `arena-diagnostic` (input `arena_diagnostic`). On x86-64 and ARM64 it runs `scripts/measure-arenas.sh` with 10 runs of that test per setting: the default arenas and `MALLOC_ARENA_MAX=1`.
 - Per run the script prints VmPeak after the start and after the change, VmHWM after the change, the fixed version's VmHWM and its rise, the test's verdict, and the most arenas and threads the driver had.
 - An arena is counted as a 64 MiB window at a 64 MiB boundary that is all anonymous mappings: the C library's read-write and no-access parts, together 65,536 KiB.
 - The job only measures:
@@ -6841,6 +6901,10 @@ Decision, for now:
   - a dispatch with the input runs only this job;
   - the schedule is unchanged, and no gate changes.
 
-Reason: the remedy the lead and the systems review ruled for, `MALLOC_ARENA_MAX=1` for the drivers and one loader thread across loads, is taken only if ARM64 behaves as x86-64 does.
+Reason: the lead and the systems review ruled for one loader thread across loads and `MALLOC_ARENA_MAX=1` for the drivers, provided ARM64 behaves as x86-64 does, which the job showed. Setting the variable in the existing perf tests was dropped on the evidence above. A change-to-change gate was added instead, because it holds under one arena.
 
-Consequences: a dispatch costs about 2 × 30 minutes of runner time. The output is kept for 90 days as `arenas-<arch>`.
+Consequences:
+- Tests:
+  - `LoaderThread.EveryLoadRunsOnTheSameThread` compares kernel thread ids over three loads. With the old loader it fails, each load on a new thread id: a joined thread's `std::thread::id` can be reused, so that id cannot tell (#324).
+  - `install-layout` checks the drop-in, and two `install-layout-rejects-*` cases fail a tree whose drop-in lacks the line or adds a second setting.
+- The job costs about 2 × 30 minutes of runner time per dispatch. Its output is kept for 90 days as `arenas-<arch>`.
