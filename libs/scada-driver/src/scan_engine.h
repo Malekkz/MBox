@@ -19,6 +19,7 @@
 #include "scada/driver/transport.h"
 
 #include "command_link.h"
+#include "fail_safe.h"
 
 #include <atomic>
 #include <cstddef>
@@ -33,8 +34,18 @@ namespace scada::driver::detail {
 // A HAL call longer than this is counted as slow (13.1).
 inline constexpr std::int64_t SLOW_HAL_CALL_NS = 1'000'000;
 
-// What the scan thread asks of its host for an order (D-265). Called on the
-// scan thread only, never waiting.
+// What the fail-safe table reads of one output in one cycle (8.13.2 rules
+// 1 and 2; D-272): its mode tag, and the read of the process that owns its
+// auto request tag.
+struct FailSafeRead {
+    TagReading mode{};
+    ControlRead control = ControlRead::DOWN;
+};
+
+// What the scan thread asks of its host for an order (D-265) and for the
+// fail-safe table (D-272). Called on the scan thread only, never waiting.
+// Every channel has one: a test that wants no control uses an explicit
+// host that reads no AUTO and no controller, never a null one.
 class ScanOrderHost {
 public:
     ScanOrderHost() = default;
@@ -49,6 +60,13 @@ public:
     // now (8.2 check 11, R-21). False fails the order closed.
     SCADA_RT [[nodiscard]] virtual bool auto_allowed(
         std::uint32_t device, std::uint32_t output) noexcept = 0;
+
+    // Rules 1 and 2 for `output` of `device` at `now` (CLOCK_MONOTONIC):
+    // the mode tag as read now, and `read_control` of the process that
+    // owns the output's `req_auto` tag. The tag-backed host is #107's.
+    SCADA_RT virtual void fail_safe_read(std::uint32_t device,
+                                         std::uint32_t output, std::int64_t now,
+                                         FailSafeRead& out) noexcept = 0;
 };
 
 // One channel the scan thread serves: its compiled form, the state
@@ -58,9 +76,9 @@ public:
 // its devices are published CONNECTING, it is not read, and each order to
 // it is refused REJECTED COMM_FAIL without a HAL call (D-265). `link`
 // carries the channel's orders and their outcomes (null: no orders),
-// `host` answers check 6 again (null: every AUTO order fails closed), and
-// an order of another `generation` or `config_epoch` is ended ABORTED
-// NOT_STARTED.
+// `host`, which every channel must have, answers check 6 again and reads
+// rules 1 and 2 for the fail-safe table (D-272), and an order of another
+// `generation` or `config_epoch` is ended ABORTED NOT_STARTED.
 struct ScanChannel {
     const CompiledChannel* compiled = nullptr;
     HalChannelState* state = nullptr;
@@ -112,7 +130,7 @@ public:
     // with the most points, and room for the link's capacity of orders.
     // Sets each link to the deferred wake and publishes each device's
     // state (D-265). Out of memory: RESOURCE_EXHAUSTED; a channel without
-    // its compiled form or sink: INVALID_ARGUMENT.
+    // its compiled form, sink or host: INVALID_ARGUMENT.
     [[nodiscard]] static Result<std::unique_ptr<ScanEngine>> create(
         const Hal& hal, std::span<const ScanChannel> channels,
         const Clock& clock) noexcept;

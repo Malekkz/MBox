@@ -90,6 +90,12 @@ public:
         ++asked_;
         return allowed_;
     }
+    // No AUTO and no controller: these tests have no fail-safe condition.
+    SCADA_RT void fail_safe_read(std::uint32_t /*device*/,
+                                 std::uint32_t /*output*/, std::int64_t /*now*/,
+                                 detail::FailSafeRead& out) noexcept override {
+        out = detail::FailSafeRead{};
+    }
     void allow(bool allowed) noexcept { allowed_ = allowed; }
     [[nodiscard]] int asked() const noexcept { return asked_; }
 

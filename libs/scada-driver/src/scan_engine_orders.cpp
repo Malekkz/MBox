@@ -187,8 +187,7 @@ SCADA_RT std::optional<Answer> ScanEngine::check_order(
     // Check 6 again, right before the write (8.2 check 11, R-21): local
     // control taken while it was queued wins, and nothing is written.
     if (order.request.source == SCADA_SOURCE_AUTO &&
-        (channel.served.host == nullptr ||
-         !channel.served.host->auto_allowed(order.device, order.output))) {
+        !channel.served.host->auto_allowed(order.device, order.output)) {
         return Answer{.status = SCADA_RESULT_NOT_AUTHORISED,
                       .reason = Reason::LOCAL_AUTHORITY};
     }

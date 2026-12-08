@@ -27,6 +27,7 @@
 #include "scada/tag/scada_tag.h"
 #include "scada/test/syscall_trace.h"
 #include "scan_engine.h"
+#include "scan_hosts.h"
 #include "test_hal.h"
 
 #include <array>
@@ -164,7 +165,8 @@ int main(int argc, char** argv) {
         ScanChannel{.compiled = &compiled.config.channels.at(0),
                     .state = state.get(),
                     .tags = &tags,
-                    .link = with_link ? &link : nullptr}};
+                    .link = with_link ? &link : nullptr,
+                    .host = &scada::driver::test::no_control()}};
     auto made = ScanEngine::create(hal, channels, clock);
     if (!made.ok()) {
         return 1;

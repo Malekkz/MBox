@@ -49,9 +49,11 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
         engine->channels_.reserve(channels.size());
         engine->counters_ = std::vector<Counters>(channels.size());
         for (const ScanChannel& served : channels) {
-            if (served.compiled == nullptr || served.tags == nullptr) {
-                return Status{StatusCode::INVALID_ARGUMENT,
-                              "a scanned channel has no compiled form or sink"};
+            if (served.compiled == nullptr || served.tags == nullptr ||
+                served.host == nullptr) {
+                return Status{
+                    StatusCode::INVALID_ARGUMENT,
+                    "a scanned channel has no compiled form, sink or host"};
             }
             Channel& channel = engine->channels_.emplace_back();
             channel.served = served;

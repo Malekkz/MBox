@@ -99,6 +99,23 @@ private:
 SCADA_RT [[nodiscard]] ControlRead judge_control(
     int code, const scada_proc_status_t& status, bool refused_fresh) noexcept;
 
+// The refusal feed (D-272): the thread that may call
+// `scada_tag_map_status` (the main thread; not real-time) hands each look
+// to the scan thread. A call that failed (`code` not SCADA_OK) publishes no
+// refusal, so that a down process reads DOWN, as rule 2 requires when the
+// cause is not known (#308). `mono_ns` is the look's CLOCK_MONOTONIC time.
+void feed_refusal(RefusalHandover& handover, int code,
+                  const scada_map_status& status,
+                  std::int64_t mono_ns) noexcept;
+
+// Rule 2 for one process on the scan thread (D-272): what
+// `scada_proc_status` returned now (`code`, `status`), judged with the
+// hand-over's verdict at `now` and REFUSAL_MAX_AGE_NS. The tag-backed host
+// of #107 calls it once per cycle per process.
+SCADA_RT [[nodiscard]] ControlRead read_control(
+    int code, const scada_proc_status_t& status,
+    const RefusalHandover& handover, std::int64_t now) noexcept;
+
 // What the table reads for one output in one cycle.
 struct FailSafeInput {
     // The output's mode tag (`<output>.mode`), judged by rule 1 as check 5

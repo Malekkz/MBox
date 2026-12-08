@@ -80,6 +80,19 @@ ControlRead judge_control(int code, const scada_proc_status_t& status,
     return refused_fresh ? ControlRead::NOT_KNOWN : ControlRead::DOWN;
 }
 
+void feed_refusal(RefusalHandover& handover, int code,
+                  const scada_map_status& status,
+                  std::int64_t mono_ns) noexcept {
+    handover.publish(mono_ns, code == SCADA_OK && status.refused_now > 0);
+}
+
+ControlRead read_control(int code, const scada_proc_status_t& status,
+                         const RefusalHandover& handover,
+                         std::int64_t now) noexcept {
+    return judge_control(code, status,
+                         handover.refused_fresh(now, REFUSAL_MAX_AGE_NS));
+}
+
 FailSafeTable::FailSafeTable(std::span<const CompiledOutput* const> outputs,
                              std::int64_t grace_ns, std::int64_t attach_ns,
                              std::size_t journal_capacity)

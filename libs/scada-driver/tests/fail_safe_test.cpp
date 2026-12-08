@@ -173,6 +173,38 @@ TEST(FailSafeControl, AStaleOrAbsentHandOverIsNotARefusal) {
         handover.refused_fresh(20 * SECOND_NS, detail::REFUSAL_MAX_AGE_NS));
 }
 
+TEST(FailSafeControl, TheRefusalFeedAndTheControlRead) {
+    RefusalHandover handover;
+    scada_proc_status_t up{};
+    scada_proc_status_t down{};
+    down.down = 1;
+    scada_map_status refused{};
+    refused.refused_now = 1;
+    // Up is up whatever the feed says.
+    feed_refusal(handover, SCADA_OK, refused, 10 * SECOND_NS);
+    EXPECT_EQ(detail::read_control(SCADA_OK, up, handover, 10 * SECOND_NS),
+              ControlRead::UP);
+    // Down with a fresh refusal: NOT_KNOWN, until the look is too old.
+    EXPECT_EQ(detail::read_control(SCADA_OK, down, handover, 11 * SECOND_NS),
+              ControlRead::NOT_KNOWN);
+    EXPECT_EQ(
+        detail::read_control(SCADA_OK, down, handover,
+                             10 * SECOND_NS + detail::REFUSAL_MAX_AGE_NS + 1),
+        ControlRead::DOWN);
+    // A call that failed, or a status that answered an error, is DOWN.
+    EXPECT_EQ(
+        detail::read_control(SCADA_E_INVALID, up, handover, 11 * SECOND_NS),
+        ControlRead::NOT_KNOWN);
+    // A look that found no refusal, and a map-status call that failed,
+    // publish none.
+    feed_refusal(handover, SCADA_OK, scada_map_status{}, 12 * SECOND_NS);
+    EXPECT_EQ(detail::read_control(SCADA_OK, down, handover, 12 * SECOND_NS),
+              ControlRead::DOWN);
+    feed_refusal(handover, SCADA_E_INVALID, refused, 13 * SECOND_NS);
+    EXPECT_EQ(detail::read_control(SCADA_OK, down, handover, 13 * SECOND_NS),
+              ControlRead::DOWN);
+}
+
 TEST(FailSafeControl, NotKnownCountsAsDown) {
     Rig rig;
     seen_up(rig);

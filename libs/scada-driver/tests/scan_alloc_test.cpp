@@ -27,6 +27,7 @@
 #include "scada/driver/transport.h"
 #include "scada/tag/scada_tag.h"
 #include "scan_engine.h"
+#include "scan_hosts.h"
 #include "test_hal.h"
 
 #include <gtest/gtest.h>
@@ -277,7 +278,8 @@ TEST(ScanAllocation, TenThousandCyclesWithTheirErrorsAllocateNothing) {
     const std::array<ScanChannel, 1> channels{
         ScanChannel{.compiled = &compiled.config.channels.at(0),
                     .state = state.get(),
-                    .tags = &tags}};
+                    .tags = &tags,
+                    .host = &test::no_control()}};
     auto made = ScanEngine::create(hal, channels, clock);
     ASSERT_TRUE(made.ok());
     const std::unique_ptr<ScanEngine> engine = std::move(made).value();
@@ -360,7 +362,8 @@ protected:
         return ScanChannel{.compiled = &config_.channels.at(0),
                            .state = state_.get(),
                            .tags = &tags,
-                           .link = link_.get()};
+                           .link = link_.get(),
+                           .host = &test::no_control()};
     }
 
 private:
