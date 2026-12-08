@@ -377,6 +377,79 @@ TEST_F(DriverProcess, ADisabledChannelOwnsAndWritesItsTags) {
     EXPECT_TRUE(stops_cleanly(*driver));
 }
 
+// Exactly one line of `text` holds `what`, and it also holds `also`.
+::testing::AssertionResult one_line_with(std::string_view text,
+                                         std::string_view what,
+                                         std::string_view also) {
+    std::size_t lines = 0;
+    std::size_t with_also = 0;
+    std::size_t begin = 0;
+    while (begin < text.size()) {
+        std::size_t end = text.find('\n', begin);
+        if (end == std::string_view::npos) {
+            end = text.size();
+        }
+        const std::string_view line = text.substr(begin, end - begin);
+        if (line.find(what) != std::string_view::npos) {
+            ++lines;
+            if (line.find(also) != std::string_view::npos) {
+                ++with_also;
+            }
+        }
+        begin = end + 1;
+    }
+    if (lines == 1 && with_also == 1) {
+        return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure()
+           << lines << " lines with " << what << ", " << with_also
+           << " of them with " << also;
+}
+
+// A channel its protocol cannot run (CompiledChannel::not_run, D-244) is
+// a disabled one: its tags are written BAD with NOT_INIT and it never
+// connects, while the other channel runs; the start logs one record with
+// the reason (DI 11.3).
+TEST_F(DriverProcess, AChannelNotRunIsDisabledAndLoggedWithItsReason) {
+    start_tagd(
+        {{.name = "on", .tags = {"d1.v"}}, {.name = "off", .tags = {"d2.v"}}});
+    auto sim = start_sim({"--set", "1", "0", "0", "5"});
+    if (!sim.has_value()) {
+        FAIL() << "no simulator";
+    }
+    const LocalPort unused(false);  // nothing listens: it must not connect
+    std::vector<std::string> not_run = tcp_channel("off", unused.port());
+    not_run.emplace_back("--not-run");
+    not_run.emplace_back("rtu framing is not supported until #106");
+    auto driver = start_driver(
+        joined(joined(tcp_channel("on", port_of(*sim)), device("d1", 1, "0")),
+               not_run, device("d2", 2, "0")));
+    if (!driver.has_value()) {
+        FAIL() << "no driver";
+    }
+    observe();
+    EXPECT_TRUE(eventually(handle("d1.v"), [](const scada_value& value) {
+        return good_with(value, 5);
+    })) << driver->err();
+    EXPECT_TRUE(eventually(handle("d2.v"), [](const scada_value& value) {
+        return holds(value, SCADA_QUALITY_BAD,
+                     SCADA_FLAG_NOT_INIT | SCADA_FLAG_LOCAL_TIME, 0);
+    })) << driver->err();
+    // The channel says it is not connected, and it never was: nothing
+    // listens on its port, so only its counters show a connect tried
+    // (the systems review of PR 318).
+    EXPECT_TRUE(never_connected("off")) << driver->err();
+    EXPECT_TRUE(stops_cleanly(*driver));
+    // One record at the start, at WARNING, with the channel and its reason
+    // (DI 11.3).
+    EXPECT_TRUE(
+        one_line_with(driver->err(),
+                      R"(MESSAGE_ID="driver-channel-not-run" CHANNEL="off" )"
+                      R"(REASON="rtu framing is not supported until #106")",
+                      " WARNING "))
+        << driver->err();
+}
+
 TEST_F(DriverProcess, The91WritesComeBeforeTheResolve) {
     // Review M6: 9.1 is written by the owner's thread before the main
     // thread resolves the names. A start that then fails on a point

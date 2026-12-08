@@ -1314,6 +1314,15 @@ Status Driver::Impl::assign_channels() noexcept {
     std::map<std::uint16_t, const CompiledChannel*> claimed;
     close_unkept();
     for (const CompiledChannel& channel : config_->channels) {
+        // The operator's signal for a channel this build cannot run: one
+        // record at each start; a load that changes it takes the detach
+        // and reattach, so it starts again (DI 11.3, D-244).
+        if (!channel.not_run.empty()) {
+            log(LogLevel::WARNING, "channel not run",
+                {{"MESSAGE_ID", "driver-channel-not-run"},
+                 {"CHANNEL", channel.name},
+                 {"REASON", channel.not_run}});
+        }
         std::optional<std::uint16_t> owner;
         Status found = owner_of(channel, owner);
         if (!found.ok()) {

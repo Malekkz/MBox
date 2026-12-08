@@ -25,6 +25,7 @@
 #include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -379,6 +380,17 @@ private:
             return false;
         }
         binding.count = static_cast<std::uint8_t>((read.value() + 1) / 2);
+        if (child(address, "encoding")) {
+            const std::string_view encoding = text(address, "encoding");
+            if (encoding == "latin1") {
+                // Converted to UTF-8 in the text buffer (DI 2.2).
+                binding.text = TextForm::LATIN1;
+            } else if (encoding != "ascii" && encoding != "utf8") {
+                refuse(address, "the test protocol has no encoding \"" +
+                                    std::string(encoding) + "\"");
+                return false;
+            }
+        }
         rules.raw_kind = RawKind::STRING;
         rules.raw_width = static_cast<std::uint8_t>(binding.count * UNIT_BITS);
         return true;
@@ -402,6 +414,18 @@ void bind_device(Binder& binder, NodeId device_node, CompiledDevice& device) {
             return;
         }
         binder.point(point_node, device.points[point_index++]);
+    }
+    // A `latin1` string's UTF-8 takes up to two bytes a byte: the device
+    // declares a decoded-text bound of twice its frame (DI 2.2, 2.8).
+    const bool converts =
+        std::ranges::any_of(device.points, [](const CompiledPoint& point) {
+            const auto* bound =
+                dynamic_cast<const TestPoint*>(point.protocol.get());
+            return bound != nullptr && bound->text == TextForm::LATIN1;
+        });
+    if (auto* unit = dynamic_cast<TestDevice*>(device.protocol.get());
+        converts && unit != nullptr) {
+        unit->text_bound = 2 * (ANSWER_HEADER_BYTES + (2 * MAX_UNITS));
     }
     // The outputs the framework placed on the file's points (D-185).
     for (CompiledOutput& output : device.outputs) {
@@ -449,6 +473,9 @@ Status TestProtocol::configure_throwing(const DriverConfig& config,
         CompiledChannel& channel = out.channels[channel_index++];
         if (const std::optional<NodeId> keys = binder.child(item, "channel")) {
             Binder::channel(binder.text(*keys, "type"), channel);
+        }
+        if (not_run_rtu_ && channel.transport != TransportKind::TCP) {
+            channel.not_run = "rtu framing is not in this build";
         }
         const std::optional<NodeId> devices = binder.child(item, "devices");
         if (!devices) {

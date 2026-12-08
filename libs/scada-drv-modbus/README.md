@@ -24,14 +24,16 @@ The code is written in-house; it uses no third-party Modbus library.
 
 ```
 cmake --build --preset dev --target scada-drv-modbus-unit-test \
-  scada-drv-modbus-alloc-test frame_fuzz configure_fuzz
-ctest --preset dev -R 'scada-drv-modbus|frame_fuzz|configure_fuzz'
+  scada-drv-modbus-alloc-test frame_fuzz configure_fuzz decode_fuzz
+ctest --preset dev -R 'scada-drv-modbus|frame_fuzz|configure_fuzz|decode_fuzz'
 ```
 
 The unit tests compile expanded files with the framework's compile step,
-as the driver does, and the corpus's pinned Modbus files with it.
-`scada-drv-modbus-alloc-test` checks that `configure` and `plan` of a
-device of 65,536 points take no block of 128 KiB or more from the heap
-(not in the sanitizer builds). Each
+as the driver does, and the corpus's pinned Modbus files with it. The
+golden vectors' bytes half (DI conformance test 5) lives in the shared file
+`libs/scada-driver/tests/golden/driver-vectors.txt`, in the lines with
+`bytes=` and `binding=`. `scada-drv-modbus-alloc-test` checks that
+`configure` and `plan` of a device of 65,536 points take no block of
+128 KiB or more from the heap (not in the sanitizer builds). Each
 fuzz target replays its seed corpus (`fuzz/corpus/<target>`) in every
 build, and fuzzes in the `fuzz` build (`ctest --preset fuzz`).

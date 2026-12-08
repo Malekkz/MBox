@@ -53,6 +53,17 @@ set_tests_properties(scada-tag-unit-test PROPERTIES TIMEOUT 120
 target_include_directories(scada-tag-unit-test
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
 
+# The observer of the MapStatus unit tests (#117): a program of its own,
+# run by fork and exec, so that its heap does not depend on the tests run
+# before it (#321). Not installed.
+add_executable(scada-tag-test-map-status-child
+  map_status_child/map_status_child_main.cpp)
+target_link_libraries(scada-tag-test-map-status-child PRIVATE scada::tag)
+scada_target_defaults(scada-tag-test-map-status-child)
+add_dependencies(scada-tag-unit-test scada-tag-test-map-status-child)
+target_compile_definitions(scada-tag-unit-test PRIVATE
+  SCADA_TAG_MAP_STATUS_CHILD="$<TARGET_FILE:scada-tag-test-map-status-child>")
+
 # Stands in for a service in the integration tests: it attaches through the
 # C interface. It uses the private headers, as the unit tests do, to leave a
 # tag record as a killed writer does, and is not installed.
