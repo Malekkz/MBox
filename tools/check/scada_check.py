@@ -30,6 +30,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 
 import lint_selection
@@ -300,17 +301,21 @@ class Checker:
 
         return [report for report in self.in_parallel(one, files) if report]
 
-    def check_tidy(self, units):
-        """Returns one report per translation unit with findings."""
+    def check_tidy(self, units, seconds=None):
+        """Returns one report per translation unit with findings. With
+        `seconds`, a dict, sets the seconds clang-tidy took on each unit."""
         tool = require_tool("clang-tidy", self.options.clang_tidy)
         config = f"--config-file={self.source_dir / '.clang-tidy'}"
 
         def one(path):
             # .clang-tidy makes only some groups errors, for editors. Here
             # every finding fails (coding standard, section 13).
+            started = time.monotonic()
             result = run_tool(
                 [tool, config, "--quiet", "--warnings-as-errors=*", str(path)]
                 + self.compiler_arguments)
+            if seconds is not None:
+                seconds[path] = time.monotonic() - started
             if result.returncode == 0:
                 return None
             return (result.stdout.rstrip()
@@ -491,22 +496,32 @@ def run_tidy(options, checker, units):
     share, shares = options.tidy_share
     by_name = {unit.relative_to(checker.source_dir).as_posix(): unit
                for unit in tidy_units}
-    linted = lint_shares.split(by_name, shares, options.tidy_split_from)[
-        share - 1]
+    try:
+        costs = lint_shares.read_costs()
+        linted = lint_shares.split(by_name, shares, options.tidy_split_from,
+                                   costs)[share - 1]
+    except lint_shares.ShareError as error:
+        raise CheckError(str(error)) from error
+    forecast = lint_shares.predicted(linted, costs)
     split_note = ("not split: fewer than "
                   f"{options.tidy_split_from} units, all in share 1"
                   if len(by_name) < options.tidy_split_from
-                  else "round-robin over the sorted list")
+                  else "by measured cost, longest first")
     print(f"check: tidy: share {share} of {shares} ({split_note}): "
-          f"{len(linted)} of {len(by_name)} selected translation units")
+          f"{len(linted)} of {len(by_name)} selected translation units, "
+          f"predicted {forecast:.0f} s of clang-tidy")
     for name in linted:
         print(f"check: tidy: share {share}: {name}")
     sys.stdout.flush()
-    reports = checker.check_tidy([by_name[name] for name in linted])
+    seconds = {}
+    reports = checker.check_tidy([by_name[name] for name in linted], seconds)
     if options.tidy_record:
         record = lint_shares.make_record(
             share, shares, options.tidy_split_from, mode, selection.reason,
-            by_name, linted, clean=not reports)
+            by_name, linted, clean=not reports,
+            seconds={name: seconds.get(by_name[name], 0.0)
+                     for name in linted},
+            predicted_seconds=forecast)
         try:
             options.tidy_record.parent.mkdir(parents=True, exist_ok=True)
             with open(options.tidy_record, "w", encoding="utf-8") as stream:
