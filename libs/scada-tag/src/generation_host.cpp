@@ -1987,15 +1987,19 @@ GenerationHost::GenerationHost(GenerationHost&&) noexcept = default;
 GenerationHost& GenerationHost::operator=(GenerationHost&&) noexcept = default;
 
 Status GenerationHost::change(const TagSet& tag_set, std::string& detail) {
+    // Initialised from the lambda, not assigned in a try: GCC 13 with
+    // optimisation then sees no path on which the unique_ptr is moved from
+    // uninitialised storage (-Wmaybe-uninitialized, PR 355).
     Result<std::unique_ptr<Impl>> next =
-        Status(StatusCode::RESOURCE_EXHAUSTED, "out of memory");
-    try {
-        next = impl_->change(tag_set, detail);
-    } catch (const std::bad_alloc&) {
-        // Before anything of the new generation was created, or while it
-        // was being made and removed again: this host is unchanged.
-        next = out_of_memory(detail);
-    }
+        [&]() -> Result<std::unique_ptr<Impl>> {
+        try {
+            return impl_->change(tag_set, detail);
+        } catch (const std::bad_alloc&) {
+            // Before anything of the new generation was created, or while it
+            // was being made and removed again: this host is unchanged.
+            return out_of_memory(detail);
+        }
+    }();
     if (!next.ok()) {
         return next.status();
     }
@@ -2018,16 +2022,18 @@ Result<GenerationHost> GenerationHost::start(const TagSet& tag_set,
                                              std::string& detail,
                                              HostStartFailure& failure) {
     failure = HostStartFailure::NONE;
+    // Initialised from the lambda, as in `change`.
     Result<std::unique_ptr<Impl>> impl =
-        Status(StatusCode::RESOURCE_EXHAUSTED, "out of memory");
-    try {
-        impl = Impl::start(tag_set, options, detail, failure);
-    } catch (const std::bad_alloc&) {
-        // No exception leaves the library (coding standard, section 7). A
-        // generation already switched to is whole: the next start reuses
-        // it (D-262).
-        impl = out_of_memory(detail);
-    }
+        [&]() -> Result<std::unique_ptr<Impl>> {
+        try {
+            return Impl::start(tag_set, options, detail, failure);
+        } catch (const std::bad_alloc&) {
+            // No exception leaves the library (coding standard, section 7). A
+            // generation already switched to is whole: the next start reuses
+            // it (D-262).
+            return out_of_memory(detail);
+        }
+    }();
     if (!impl.ok()) {
         if (failure == HostStartFailure::NONE) {
             failure = HostStartFailure::OTHER;
