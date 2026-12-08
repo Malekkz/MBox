@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.19 |
+| Contract version | 0.20 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -3966,6 +3966,7 @@ the reference finds it.
 | 0.19 | 2026-12-06 | The pair `config_id` and `config_state` (13.5, #289): the writer rule (a `config_id` that changes goes through 0: 0, the state, then the new id; a state alone for the id already written is written alone; a failed write ends the change) and the reader rule of `scada-conf` (`config_id`, `config_state`, `config_id` again; the pair counts only with equal non-zero ids of equal `change_count`; a state with no id is never paired with any id; at most 3 passes, then "not yet"). R1 no longer gives an order of its own; R2 and R3 cite the rules. Driver interface contract 0.10 states the driver's side. Approved by the product owner on 2026-12-06 (#289). **Migration:** none (the code already implements it: the drivers in PR 290, `scada-tagd` and `scada-conf` in PR 288). |
 | 0.19 (erratum) | 2026-12-07 | 13.5 said `scada-tagd` "is started with the tag set path `/var/lib/scada/conf/active/tag-set.json` (its unit passes it, #105)". It now says that `scada-tagd` reads that file through the directory of the version `active` names, opened once, as the same paragraph asks of every service, and that its unit passes the store directory (`--store`), not `--tag-set`, which is for hand use and tests (D-227). Ruled by the lead on #102 (slice 102g-1): editorial, no behaviour change and no version bump. **Migration:** none. |
 | 0.19 (erratum) | 2026-12-07 | CF-650 (A.6) named `max_registers`, `max_bits` and the ranges; it now names `max_gap` too, and a `parts` value whose registers one request cannot read, which A.4 already implies: a multi-register value is always atomic, so its parts are read in one request, and a gap between them is bridged only within `max_gap` (with `gap_policy: illegal`, none). The message may name the point. Ruled by the lead on #105 as an erratum (wording only, no version bump; D-242). No implemented behaviour changes: no protocol bound `parts` before the Modbus `configure` (#105). |
+| 0.20 | 2026-12-08 | The default `padding` of a Modbus `string` address (A.2): without `padding`, the NUL bytes at the end of the text are stripped, as with `padding: nul`; `padding: space` strips the spaces at the end only. Before, A.2 said only that `padding` (`nul`, `space`) is stripped, so a string without the key kept its trailing NULs, which an HMI shows and which break string comparisons (the SCADA review of PR 328). A `bytes` value is never stripped. Approved by the product owner on 2026-12-08 (#105; D-256). **Migration:** none: the Modbus driver refused every `string` address before this version (CF-641, D-242), so no configuration in use changes. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
@@ -4016,7 +4017,8 @@ address: { table: input, register: 40, type: epoch, width: 32, resolution: 1s }
 | `byte` | `high`, `low` | none | For `int8`, `uint8`: which byte of the register |
 | `parts` | list of `{ register }`, most significant first | none | A value from registers that are not adjacent, in this order |
 | `length` | 1 to 256 bytes | required for `string`, `bytes` | |
-| `encoding` | `ascii`, `utf8`, `latin1` | `ascii` | For `string`; `padding` (`nul`, `space`) is stripped |
+| `encoding` | `ascii`, `utf8`, `latin1` | `ascii` | For `string` |
+| `padding` | `nul`, `space` | `nul` | For `string`: the byte stripped from the end of the text; without the key, NUL bytes are stripped. A `bytes` value is never stripped |
 | `count` | 2 to 4 | required for `mod10k` | Registers of a modulo-10,000 value: each register holds 0 to 9,999 (unsigned); `word_order: little` (the usual form) puts the least significant first; a register above 9,999 makes the value BAD with OUT_OF_RANGE |
 | `width`, `resolution` | 32 or 64; `1s`, `1ms`, or `<n>ns` | required for `epoch` | Integer time since 1970-01-01 (other bases are reserved) in steps of `resolution`; converted to INT64 ns UTC, with `device_time` |
 | `fields` | list of `year`, `year2`, `month`, `day`, `hour`, `minute`, `second`, `ms` | required for `datetime` | One field per register, from `register` on, in this order; `year2` is a two-digit year of 2000 to 2099. Converted with `device_time`. Packed and BCD forms are reserved |

@@ -45,7 +45,7 @@ using modbus::RawType;
 using modbus::Table;
 
 constexpr std::uint8_t UNIT = 1;
-constexpr std::uint16_t REGISTERS = 32;
+constexpr std::uint16_t REGISTERS = 40;
 constexpr std::uint16_t COILS = 20;
 constexpr std::size_t SINKS = 64;
 
@@ -125,6 +125,23 @@ driver::CompiledDevice registers() {
     places.places = 3;
     places.place_address = {31, 31, 31};
     places.place_bit = {0, 1, 2};
+    // Registers 32 to 39: a string of each form (D-256), its text a view
+    // of the frame or in the text buffer.
+    ModbusPoint& ascii =
+        add(device, HOLDING, 32, 2, RawType::STRING, RawKind::STRING, 0);
+    ascii.length = 4;
+    ascii.padding = modbus::Padding::NUL;
+    ModbusPoint& latin1 =
+        add(device, HOLDING, 34, 2, RawType::STRING, RawKind::STRING, 0);
+    latin1.length = 3;
+    latin1.encoding = modbus::Encoding::LATIN1;
+    add(device, HOLDING, 36, 1, RawType::BYTES, RawKind::STRING, 0).length = 2;
+    ModbusPoint& reversed =
+        add(device, HOLDING, 37, 3, RawType::STRING, RawKind::STRING, 0);
+    reversed.length = 6;
+    reversed.encoding = modbus::Encoding::UTF8;
+    reversed.byte_order = Order::LITTLE;
+    reversed.word_order = Order::LITTLE;
     return device;
 }
 
@@ -208,7 +225,9 @@ void check(const driver::CompiledDevice& device, const driver::Request& request,
     const std::span<const std::byte> frame =
         complete ? received.first(state.length) : received;
     std::array<driver::DeliveredSample, SINKS> storage{};
-    driver::SampleSink sink(storage);
+    // The decode text buffer of a device that converts text (DI 2.2).
+    std::array<std::byte, 2 * modbus::MAX_TCP_FRAME_BYTES> text{};
+    driver::SampleSink sink(storage, text);
     driver::DeviceState device_state;
     const driver::DecodeResult result =
         protocol.decode(device, device_state, request, attempt, frame, sink);
