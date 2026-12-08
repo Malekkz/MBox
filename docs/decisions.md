@@ -6869,10 +6869,30 @@ Decision:
   - The thread inherits the stop signals blocked, as before.
   - `joined` means that no load runs, so the destructor's stop and join of the idle thread are bounded.
 - **One arena for every driver:** the drop-in `scada-drv-.service.d/environment.conf` with `Environment=MALLOC_ARENA_MAX=1`. systemd applies it to every unit `scada-drv-<protocol>.service`.
+  - Target requirement: prefix drop-ins need systemd 246 or newer, and older versions ignore them without a message. The README says so.
+  - TODO: no test shows the drop-in reaching a real `scada-drv-*` unit until PR 338 merges. Once it has, a layout check that the drop-in applies to that unit.
   - The real-time threads do not allocate, so one arena serialises only the other threads' allocations.
   - A driver started without its unit, as in the tests, gets the default arenas.
   - `scada-io` (#107) should get the same `Environment=` line in its own unit, which this drop-in does not reach: its `mlockall` would lock the touched pages of every extra arena, which counts against LimitMEMLOCK (#311). Noted on #107.
-- **The perf tests keep the default arenas;** no gate changes. With one arena, the unchanged VmPeak check fails about 1 run in 15, for heap placement and not for a defect. With one loader thread, the default arenas pass with a rise of at most 72 KiB. The deployed setting is measured by the job below, not by the gating tests.
+- **The existing perf tests keep the default arenas.** With one arena, their check of VmPeak after a change against the start's fails:
+  - on the 5-channel tree, in about 1 run in 15;
+  - on the worst and the strings trees, in 4 of 4 runs, on `main` and with this change, by 60–112 KiB of heap growth (the systems review of PR 340).
+
+  The growth is heap placement and the first change's one-time growth, not a leak: the checks hold a change against the start, which one arena does not keep. With one loader thread, the default arenas pass with a rise of at most 72 KiB.
+- **One gate for the deployed setting:** `GenerationChangeMemory.FiveChangesOfTheStringChannelsTreeWithOneArenaAddNothingAfterTheFirst` runs the driver with `MALLOC_ARENA_MAX=1` (the systems review of PR 340). It holds every change after the first against the first, as D-261 does:
+  - VmPeak and the heap no higher than at change 1;
+  - VmHWM no more than 1 MiB above it;
+  - no large allocation.
+
+  Measured on x86-64, perf build, 10 runs: 10 passed.
+  - VmPeak was the start's after every change: 621,600–621,632 KiB.
+  - The heap was the same after every change in each run: 104,996–105,052 KiB.
+  - VmHWM after changes 2–5 was at most 432 KiB above change 1.
+
+  Mutants of the driver, one run each, made at the log of each change:
+  - 64 KiB of heap kept and touched at each change: fails at changes 4 and 5, with heap and VmPeak +128 KiB. The brk grows in steps, so it shows from the third leak.
+  - 2 MiB mapped and touched at each change: fails at changes 2 to 5, with VmPeak +2,048 KiB per change.
+- **The kept loader thread's cost with the default arenas** (the systems review of PR 340): the loader's arena now stays. VmPeak rises by about 64 MiB: 721,060 to 786,596 KiB on the worst tree, and 276,024 to 341,560 KiB on the converting tree after the change. The strings tree's VmHWM rises by 17.5 MiB. With `MALLOC_ARENA_MAX=1`, the deployed setting, the HWM rise is gone.
 - **The diagnostic job:** the workflow `measurements` keeps a job by hand, `arena-diagnostic` (input `arena_diagnostic`). On x86-64 and ARM64 it runs `scripts/measure-arenas.sh` with 10 runs of that test per setting: the default arenas and `MALLOC_ARENA_MAX=1`.
 - Per run the script prints VmPeak after the start and after the change, VmHWM after the change, the fixed version's VmHWM and its rise, the test's verdict, and the most arenas and threads the driver had.
 - An arena is counted as a 64 MiB window at a 64 MiB boundary that is all anonymous mappings: the C library's read-write and no-access parts, together 65,536 KiB.
@@ -6881,7 +6901,7 @@ Decision:
   - a dispatch with the input runs only this job;
   - the schedule is unchanged, and no gate changes.
 
-Reason: the lead and the systems review ruled for one loader thread across loads and `MALLOC_ARENA_MAX=1` for the drivers, provided ARM64 behaves as x86-64 does, which the job showed. Setting the variable in the perf tests was dropped on the evidence above.
+Reason: the lead and the systems review ruled for one loader thread across loads and `MALLOC_ARENA_MAX=1` for the drivers, provided ARM64 behaves as x86-64 does, which the job showed. Setting the variable in the existing perf tests was dropped on the evidence above. A change-to-change gate was added instead, because it holds under one arena.
 
 Consequences:
 - Tests:
