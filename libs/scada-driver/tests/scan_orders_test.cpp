@@ -1,0 +1,496 @@
+// The orders of local outputs on the scan thread (driver interface contract
+// 8.8, 13.2, 13.3, 13.5, 0.16; #287, D-265), through a real OrderLink and
+// the test HAL: each HAL result's answer, the target's tag, the checks right
+// before write_outputs, the claim, two orders of one line, and the one wake
+// of the command thread per cycle. Review by a person: command handling.
+
+#include "scan_engine.h"
+
+#include "command_link.h"
+#include "compile_fixture.h"
+#include "hal_fixture.h"
+#include "scada/common/fd.h"
+#include "scada/common/realtime.h"
+#include "scada/driver/command_check.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/connections.h"
+#include "scada/driver/failure.h"
+#include "scada/driver/hal.h"
+#include "scada/driver/tag_value.h"
+#include "scada/tag/scada_tag.h"
+#include "scada/tag/types.h"
+#include "sim_transport.h"
+#include "test_hal.h"
+
+#include <gtest/gtest.h>
+#include <sys/eventfd.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace scada::driver::test {
+namespace {
+
+using detail::NO_OUTPUT;
+using detail::Order;
+using detail::OrderLink;
+using detail::ScanChannel;
+using detail::ScanEngine;
+using detail::ScanOrderHost;
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+constexpr std::size_t CAPACITY = 4;
+// The points of d1 by index: `button` 0, `lamp` 1 (rw, line 5), `valve` 2
+// (wo, line 6).
+constexpr std::uint32_t LAMP = 1;
+constexpr std::uint32_t VALVE = 2;
+
+// d1: input `button` (line 3), rw output `lamp` (line 5), wo output `valve`
+// (line 6); d2: input `sensor` (line 7).
+std::string tree() {
+    return one_device(
+               "          - { name: button, address: { line: 3, direction: "
+               "input } }\n"
+               "          - { name: lamp, access: rw, storage: volatile, "
+               "address: { line: 5, direction: output, at_start: hold } }\n"
+               "          - { name: valve, type: BOOL, access: wo, storage: "
+               "volatile, address: { line: 6, direction: output, at_start: "
+               "hold } }\n") +
+           "      - name: d2\n"
+           "        unit_id: 2\n"
+           "        points:\n"
+           "          - { name: sensor, address: { line: 7, direction: input "
+           "} }\n"
+           "outputs:\n"
+           "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
+           "target: d1.lamp, no_feedback: true }\n"
+           "  - { name: valve_cmd, area: a, safe_state: off, kind: single, "
+           "target: d1.valve, no_feedback: true }\n";
+}
+
+// REJECTED COMM_FAIL, nothing sent: NOT_WRITTEN's answer (13.5).
+void expect_not_written(const detail::Outcome& outcome) {
+    EXPECT_EQ(outcome.status, SCADA_RESULT_REJECTED);
+    EXPECT_EQ(outcome.reason, static_cast<std::uint16_t>(Reason::COMM_FAIL));
+    EXPECT_FALSE(outcome.sent);
+}
+
+class Host final : public ScanOrderHost {
+public:
+    SCADA_RT [[nodiscard]] bool auto_allowed(
+        std::uint32_t /*device*/, std::uint32_t /*output*/) noexcept override {
+        ++asked_;
+        return allowed_;
+    }
+    void allow(bool allowed) noexcept { allowed_ = allowed; }
+    [[nodiscard]] int asked() const noexcept { return asked_; }
+
+private:
+    bool allowed_ = true;
+    int asked_ = 0;
+};
+
+class ScanOrdersTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        HalCompiled compiled = compile_with(hal_, tree());
+        ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+        config_ = std::move(compiled.config);
+        ASSERT_EQ(hal_.open_channel(config_.channels.at(0), state_),
+                  HalStatus::OK);
+        ASSERT_TRUE(wake_.valid());
+        ASSERT_TRUE(link_.open(wake_.get()).ok());
+        build(state_.get());
+    }
+
+    // The engine over the channel, open (`state`) or not (null).
+    void build(HalChannelState* state) {
+        const std::array<ScanChannel, 1> channels{
+            ScanChannel{.compiled = &config_.channels.at(0),
+                        .state = state,
+                        .tags = &tags_,
+                        .link = &link_,
+                        .host = &host_}};
+        auto made = ScanEngine::create(hal_, channels, clock_);
+        ASSERT_TRUE(made.ok());
+        engine_ = std::move(made).value();
+    }
+
+    // The engine over two channels of the same configuration, each with its
+    // own link to the one command eventfd: the first link, and `second`.
+    void build_two(OrderLink& second) {
+        ASSERT_TRUE(second.open(wake_.get()).ok());
+        const std::array<ScanChannel, 2> channels{
+            ScanChannel{.compiled = &config_.channels.at(0),
+                        .state = state_.get(),
+                        .tags = &tags_,
+                        .link = &link_,
+                        .host = &host_},
+            ScanChannel{.compiled = &config_.channels.at(0),
+                        .state = state_.get(),
+                        .tags = &tags_,
+                        .link = &second,
+                        .host = &host_}};
+        auto made = ScanEngine::create(hal_, channels, clock_);
+        ASSERT_TRUE(made.ok());
+        engine_ = std::move(made).value();
+    }
+
+    // The index into d1's outputs of the output that targets `point`.
+    [[nodiscard]] std::uint32_t output_of(std::uint32_t point) const {
+        const auto& outputs = config_.channels.at(0).devices.at(0).outputs;
+        for (std::uint32_t index = 0; index < outputs.size(); ++index) {
+            if (outputs[index].point == point) {
+                return index;
+            }
+        }
+        ADD_FAILURE() << "no output targets point " << point;
+        return 0;
+    }
+
+    // An operator order of d1's output that targets `point`, as check 8
+    // left it: the device's epoch, an expiry 10 s ahead.
+    [[nodiscard]] Order order(std::uint32_t point, OrderList list) {
+        Order made{};
+        made.ticket = ++tickets_;
+        made.device = 0;
+        made.point = point;
+        made.output = output_of(point);
+        made.list = list;
+        made.epoch = detail::SCAN_DEVICE_EPOCH;
+        made.request.source = SCADA_SOURCE_OPERATOR;
+        made.request.expiry_mono_ns = clock_.monotonic_ns() + 10'000'000'000;
+        made.value.written = bool_value(list == OrderList::ON);
+        return made;
+    }
+
+    void admit(Order& order) { ASSERT_TRUE(link_.admit(order)); }
+
+    // Every outcome posted since the last call.
+    [[nodiscard]] std::vector<detail::Outcome> outcomes() {
+        std::vector<detail::Outcome> taken;
+        detail::Outcome outcome{};
+        while (link_.take_outcome(outcome)) {
+            taken.push_back(outcome);
+        }
+        return taken;
+    }
+
+    // How many times the command thread's eventfd was raised since the
+    // last call: its counter, read empty.
+    [[nodiscard]] std::uint64_t wakes() const {
+        std::uint64_t count = 0;
+        return ::read(wake_.get(), &count, sizeof(count)) ==
+                       static_cast<ssize_t>(sizeof(count))
+                   ? count
+                   : 0;
+    }
+
+    // One scan, then the one outcome it posted.
+    [[nodiscard]] detail::Outcome one_outcome() {
+        engine().scan();
+        const std::vector<detail::Outcome> taken = outcomes();
+        EXPECT_EQ(taken.size(), 1U);
+        return taken.empty() ? detail::Outcome{} : taken.front();
+    }
+
+    [[nodiscard]] TestLines& lines() { return lines_; }
+    [[nodiscard]] RecordingTags& tags() { return tags_; }
+    [[nodiscard]] ScanEngine& engine() { return *engine_; }
+    [[nodiscard]] OrderLink& link() { return link_; }
+    [[nodiscard]] Host& host() { return host_; }
+    [[nodiscard]] int wake_fd() const { return wake_.get(); }
+
+private:
+    TestLines lines_;
+    TestHal hal_{lines_};
+    CompiledConfig config_;
+    std::unique_ptr<HalChannelState> state_;
+    SystemClock clock_;
+    RecordingTags tags_;
+    Host host_;
+    Fd wake_{::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)};
+    OrderLink link_{CAPACITY, 2};
+    std::unique_ptr<ScanEngine> engine_;
+    std::uint64_t tickets_ = 0;
+};
+
+TEST_F(ScanOrdersTest, AnOkWriteSetsTheLineAndAnswersOk) {
+    Order lamp_on = order(LAMP, OrderList::ON);
+    admit(lamp_on);
+    const detail::Outcome outcome = one_outcome();
+    EXPECT_EQ(outcome.ticket, lamp_on.ticket);
+    EXPECT_EQ(outcome.status, SCADA_RESULT_OK);
+    EXPECT_TRUE(outcome.sent);
+    EXPECT_GT(outcome.sent_ns, 0);
+    EXPECT_GE(outcome.last_sent_ns, outcome.sent_ns);
+    EXPECT_TRUE(lines().lines[5].level);
+    EXPECT_EQ(lines().lines[5].writes, 1U);
+    EXPECT_EQ(engine().counts(0).orders_written, 1U);
+    // A rw target too is written, not confirmed (8.10): no local output is
+    // read back (the SCADA review of PR 332).
+    EXPECT_EQ(tags().point(0, LAMP).writes, 1);
+    EXPECT_EQ(tags().point(0, LAMP).quality, tag::Quality::UNCERTAIN);
+    EXPECT_TRUE(tags().has_flag(0, LAMP, tag::QualityFlag::LOCAL_TIME));
+    // Each device of the open channel runs, with the scan's epoch.
+    EXPECT_EQ(link().device(0).state(), DeviceStatus::RUNNING);
+    EXPECT_EQ(link().device(0).epoch(), detail::SCAN_DEVICE_EPOCH);
+}
+
+// 13.5: REFUSED, UNKNOWN and NOT_WRITTEN; all but NOT_WRITTEN use up the
+// rate reservation (`sent`).
+TEST_F(ScanOrdersTest, EachHalResultAnswersAsTheContractSays) {
+    struct Case {
+        void (*arrange)(TestLines&);
+        std::uint8_t status;
+        Reason reason;
+        bool sent;
+    };
+    const std::array<Case, 3> cases{{
+        {[](TestLines& set) { set.refusing_writes = 1; },
+         SCADA_RESULT_DEVICE_ERROR, Reason::DEVICE_FAULT, true},
+        {[](TestLines& set) { set.unknown_writes = 1; }, SCADA_RESULT_TIMEOUT,
+         Reason::NO_RESPONSE, true},
+        {[](TestLines& set) { set.unusable = true; }, SCADA_RESULT_REJECTED,
+         Reason::COMM_FAIL, false},
+    }};
+    for (const Case& each : cases) {
+        lines().unusable = false;
+        each.arrange(lines());
+        Order lamp_on = order(LAMP, OrderList::ON);
+        admit(lamp_on);
+        const detail::Outcome outcome = one_outcome();
+        EXPECT_EQ(outcome.status, each.status);
+        EXPECT_EQ(outcome.reason, static_cast<std::uint16_t>(each.reason));
+        EXPECT_EQ(outcome.sent, each.sent);
+        EXPECT_EQ(outcome.sent_ns > 0, each.sent);
+    }
+}
+
+TEST_F(ScanOrdersTest, AFailedWriteOutputsAnswersEveryOrderNotWritten) {
+    lines().failing_writes = 1;
+    Order lamp = order(LAMP, OrderList::ON);
+    Order valve = order(VALVE, OrderList::ON);
+    admit(lamp);
+    admit(valve);
+    engine().scan();
+    const std::vector<detail::Outcome> taken = outcomes();
+    ASSERT_EQ(taken.size(), 2U);
+    for (const detail::Outcome& outcome : taken) {
+        expect_not_written(outcome);
+    }
+    EXPECT_EQ(lines().write_calls, 1U);
+    EXPECT_EQ(engine().counts(0).write_failures, 1U);
+    EXPECT_FALSE(lines().lines[5].level);
+}
+
+// 8.10: written, not confirmed.
+TEST_F(ScanOrdersTest, AWriteOnlyTargetOnOkIsUncertainWithLocalTime) {
+    Order valve_on = order(VALVE, OrderList::ON);
+    admit(valve_on);
+    ASSERT_EQ(one_outcome().status, SCADA_RESULT_OK);
+    const RecordingTags::Written valve = tags().point(0, VALVE);
+    EXPECT_EQ(valve.writes, 1);
+    EXPECT_EQ(valve.quality, tag::Quality::UNCERTAIN);
+    EXPECT_TRUE(tags().has_flag(0, VALVE, tag::QualityFlag::LOCAL_TIME));
+    EXPECT_EQ(valve.value, 1);
+}
+
+// 13.2 (0.16): the level is not known; the tag keeps its last value.
+TEST_F(ScanOrdersTest, AnUnknownWriteIsBadCommFailKeepingTheLastValue) {
+    Order valve_on = order(VALVE, OrderList::ON);
+    admit(valve_on);
+    ASSERT_EQ(one_outcome().status, SCADA_RESULT_OK);
+    lines().unknown_writes = 1;
+    Order off = order(VALVE, OrderList::OFF);
+    admit(off);
+    const detail::Outcome outcome = one_outcome();
+    EXPECT_EQ(outcome.status, SCADA_RESULT_TIMEOUT);
+    const RecordingTags::Written valve = tags().point(0, VALVE);
+    EXPECT_EQ(valve.quality, tag::Quality::BAD);
+    EXPECT_TRUE(tags().has_flag(0, VALVE, tag::QualityFlag::COMM_FAIL));
+    EXPECT_EQ(valve.value, 1);  // the last value, not the order's
+}
+
+// 13.2 (0.16): the later write that settles an UNKNOWN is an OK, after
+// which the target is written, not confirmed, again (8.10).
+TEST_F(ScanOrdersTest, AnOkAfterAnUnknownSettlesTheTarget) {
+    lines().unknown_writes = 1;
+    Order unknown = order(LAMP, OrderList::ON);
+    admit(unknown);
+    ASSERT_EQ(one_outcome().status, SCADA_RESULT_TIMEOUT);
+    ASSERT_EQ(tags().point(0, LAMP).quality, tag::Quality::BAD);
+    Order settled = order(LAMP, OrderList::ON);
+    admit(settled);
+    ASSERT_EQ(one_outcome().status, SCADA_RESULT_OK);
+    const RecordingTags::Written lamp = tags().point(0, LAMP);
+    EXPECT_EQ(lamp.quality, tag::Quality::UNCERTAIN);
+    EXPECT_TRUE(tags().has_flag(0, LAMP, tag::QualityFlag::LOCAL_TIME));
+    EXPECT_FALSE(tags().has_flag(0, LAMP, tag::QualityFlag::COMM_FAIL));
+    EXPECT_EQ(lamp.value, 1);
+}
+
+TEST_F(ScanOrdersTest, AChannelNotOpenRefusesWithoutAHalCall) {
+    build(nullptr);
+    EXPECT_EQ(link().device(0).state(), DeviceStatus::CONNECTING);
+    Order lamp_on = order(LAMP, OrderList::ON);
+    admit(lamp_on);
+    const detail::Outcome outcome = one_outcome();
+    EXPECT_EQ(outcome.status, SCADA_RESULT_REJECTED);
+    EXPECT_EQ(outcome.reason, static_cast<std::uint16_t>(Reason::COMM_FAIL));
+    EXPECT_FALSE(outcome.sent);
+    EXPECT_EQ(lines().write_calls, 0U);
+    EXPECT_EQ(engine().counts(0).reads, 0U);
+}
+
+// Check 11 and the execution checks: nothing is written, nothing sent.
+TEST_F(ScanOrdersTest, TheChecksBeforeTheWriteRefuseWithNothingSent) {
+    Order expired = order(LAMP, OrderList::ON);
+    expired.request.expiry_mono_ns = 1;
+    admit(expired);
+    const detail::Outcome late = one_outcome();
+    EXPECT_NE(late.status, SCADA_RESULT_OK);
+    EXPECT_FALSE(late.sent);
+
+    Order moved = order(LAMP, OrderList::ON);
+    moved.epoch = detail::SCAN_DEVICE_EPOCH + 1;
+    admit(moved);
+    const detail::Outcome restarted = one_outcome();
+    EXPECT_EQ(restarted.reason,
+              static_cast<std::uint16_t>(Reason::DEVICE_UNAVAILABLE));
+    EXPECT_FALSE(restarted.sent);
+
+    Order old = order(LAMP, OrderList::ON);
+    old.generation = 1;
+    admit(old);
+    const detail::Outcome other = one_outcome();
+    EXPECT_EQ(other.status, SCADA_RESULT_ABORTED);
+    EXPECT_EQ(other.reason, static_cast<std::uint16_t>(Reason::NOT_STARTED));
+
+    Order reloaded = order(LAMP, OrderList::ON);
+    reloaded.config_epoch = 7;
+    admit(reloaded);
+    EXPECT_EQ(one_outcome().status, SCADA_RESULT_ABORTED);
+
+    Order read_now = order(LAMP, OrderList::ON);
+    read_now.output = NO_OUTPUT;
+    admit(read_now);
+    EXPECT_EQ(one_outcome().reason,
+              static_cast<std::uint16_t>(Reason::NOT_SUPPORTED));
+
+    EXPECT_EQ(lines().write_calls, 0U);
+}
+
+// R-21: check 6 again right before the write.
+TEST_F(ScanOrdersTest, AnAutoOrderUnderLocalControlIsNotAuthorised) {
+    host().allow(false);
+    Order automatic = order(LAMP, OrderList::ON);
+    automatic.request.source = SCADA_SOURCE_AUTO;
+    admit(automatic);
+    const detail::Outcome refused = one_outcome();
+    EXPECT_EQ(refused.status, SCADA_RESULT_NOT_AUTHORISED);
+    EXPECT_EQ(refused.reason,
+              static_cast<std::uint16_t>(Reason::LOCAL_AUTHORITY));
+    EXPECT_EQ(lines().write_calls, 0U);
+    host().allow(true);
+    Order allowed = order(LAMP, OrderList::ON);
+    allowed.request.source = SCADA_SOURCE_AUTO;
+    admit(allowed);
+    EXPECT_EQ(one_outcome().status, SCADA_RESULT_OK);
+    EXPECT_EQ(host().asked(), 2);
+}
+
+// The stop's claim wins: nothing written, nothing posted by the scan.
+TEST_F(ScanOrdersTest, AnOrderTheStopClaimedFirstIsNeitherWrittenNorAnswered) {
+    Order lamp_on = order(LAMP, OrderList::ON);
+    admit(lamp_on);
+    ASSERT_TRUE(link().stop_claim(lamp_on.cell, lamp_on.sequence));
+    engine().scan();
+    EXPECT_TRUE(outcomes().empty());
+    EXPECT_EQ(lines().write_calls, 0U);
+    EXPECT_EQ(wakes(), 0U);
+}
+
+// At most one write per line in a call: the later order is written the
+// next cycle, in the order taken.
+TEST_F(ScanOrdersTest, TwoOrdersOfOneLineAreWrittenInTwoCyclesInOrder) {
+    Order lamp_on = order(LAMP, OrderList::ON);
+    Order off = order(LAMP, OrderList::OFF);
+    admit(lamp_on);
+    admit(off);
+    const detail::Outcome first = one_outcome();
+    EXPECT_EQ(first.ticket, lamp_on.ticket);
+    EXPECT_TRUE(lines().lines[5].level);
+    const detail::Outcome second = one_outcome();
+    EXPECT_EQ(second.ticket, off.ticket);
+    EXPECT_FALSE(lines().lines[5].level);
+    EXPECT_EQ(lines().lines[5].writes, 2U);
+}
+
+// 13.3 (0.16): one write of the eventfd per cycle that posted, after the
+// last outcome; none in a cycle that posted nothing.
+TEST_F(ScanOrdersTest, OneWakePerCycleThatPostedAndNoneOtherwise) {
+    // The expired order first: refused before the lamp's write takes its
+    // line, so all three end in one cycle.
+    Order expired = order(LAMP, OrderList::OFF);
+    expired.request.expiry_mono_ns = 1;
+    Order lamp = order(LAMP, OrderList::ON);
+    Order valve = order(VALVE, OrderList::ON);
+    admit(expired);
+    admit(lamp);
+    admit(valve);
+    (void)wakes();  // the admits raised only the order eventfd
+    engine().scan();
+    EXPECT_EQ(outcomes().size(), 3U);
+    EXPECT_EQ(wakes(), 1U);
+    engine().scan();
+    EXPECT_EQ(wakes(), 0U);
+}
+
+// Two links that both posted in a cycle: still one wake of the command
+// thread, after the last channel (13.3, 0.16): the bound holds across
+// links, each a copy of the one eventfd.
+TEST_F(ScanOrdersTest, TwoLinksThatPostedMakeOneWake) {
+    OrderLink second{CAPACITY, 2};
+    build_two(second);
+    Order lamp_on = order(LAMP, OrderList::ON);
+    Order valve_on = order(VALVE, OrderList::ON);
+    admit(lamp_on);
+    ASSERT_TRUE(second.admit(valve_on));
+    (void)wakes();
+    engine().scan();
+    EXPECT_EQ(outcomes().size(), 1U);
+    detail::Outcome outcome{};
+    EXPECT_TRUE(second.take_outcome(outcome));
+    EXPECT_EQ(outcome.ticket, valve_on.ticket);
+    EXPECT_EQ(wakes(), 1U);
+}
+
+// EAGAIN: the counter is full, so the eventfd is readable already; the
+// command thread still finds the outcome, and nothing is counted.
+TEST_F(ScanOrdersTest, AFullWakeCounterIsAWakeAndTheOutcomeIsSeen) {
+    const std::uint64_t nearly_full = 0xFFFF'FFFF'FFFF'FFFEU;
+    ASSERT_EQ(::write(wake_fd(), &nearly_full, sizeof(nearly_full)),
+              static_cast<ssize_t>(sizeof(nearly_full)));
+    Order lamp_on = order(LAMP, OrderList::ON);
+    admit(lamp_on);
+    engine().scan();
+    EXPECT_EQ(engine().wake_errors(), 0U);
+    EXPECT_EQ(wakes(), nearly_full);  // readable, and the write was refused
+    const std::vector<detail::Outcome> taken = outcomes();
+    ASSERT_EQ(taken.size(), 1U);
+    EXPECT_EQ(taken.front().status, SCADA_RESULT_OK);
+}
+
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+}  // namespace
+}  // namespace scada::driver::test

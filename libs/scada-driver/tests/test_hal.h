@@ -49,6 +49,7 @@ struct TestLines {
     // its own, as a backend with a bug would (an output's point, an index
     // out of range, more samples than the channel has points).
     std::vector<std::uint32_t> extra_samples;
+    std::uint32_t failing_writes = 0;   // the next N write_outputs fail
     std::uint32_t refusing_writes = 0;  // the next N writes are REFUSED
     std::uint32_t unknown_writes = 0;   // the next N writes are UNKNOWN
     bool unusable = false;  // every write is NOT_WRITTEN until cleared
@@ -63,6 +64,7 @@ struct TestLines {
     std::function<void()> before_read;
     std::uint32_t opens = 0;
     std::uint32_t closes = 0;
+    std::uint32_t write_calls = 0;  // write_outputs calls
 };
 
 // A point's binding: its line and direction.
