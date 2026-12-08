@@ -352,15 +352,17 @@ private:
         if (computed_.empty()) {
             return;
         }
-        std::vector<std::string> steps;
+        std::vector<std::string_view> steps;
+        std::string label;
         for (const Entry& entry : document_->entries(device)) {
             const std::string_view key = document_->text(entry.key);
             if (key == "points" || key == "name") {
                 continue;
             }
-            steps.assign(1, std::string(key));
+            steps.assign(1, key);
             device_key_ = std::string(key);
-            walk_computed(entry.value, steps, std::string(key));
+            label.assign(key);
+            walk_computed(entry.value, steps, label);
         }
         device_key_.clear();
     }
@@ -373,21 +375,27 @@ private:
             return true;
         }
         computed_failed_ = false;
-        std::vector<std::string> steps;
+        std::vector<std::string_view> steps;
+        std::string label;
         for (const Entry& member : document_->entries(point)) {
             const std::string_view name = document_->text(member.key);
             if (name == "name") {
                 continue;
             }
-            steps.assign({"points", "[]", std::string(name)});
-            walk_computed(member.value, steps, std::string(name));
+            steps.assign({"points", "[]", name});
+            label.assign(name);
+            walk_computed(member.value, steps, label);
         }
         return !computed_failed_;
     }
 
     // NOLINTNEXTLINE(misc-no-recursion): bounded by the nesting limit of 32
-    void walk_computed(NodeId node, std::vector<std::string>& steps,
-                       const std::string& label) {
+    // `steps` are the schema path of `node`, views of the document's keys;
+    // `label` is its name in a diagnostic, one buffer that each level
+    // extends and restores, so that walking allocates only as the buffer
+    // grows (#342, D-267).
+    void walk_computed(NodeId node, std::vector<std::string_view>& steps,
+                       std::string& label) {
         if (!status_.ok()) {
             return;
         }
@@ -400,10 +408,13 @@ private:
             case NodeKind::MAP:
                 for (const Entry& entry : document_->entries(node)) {
                     const std::string_view key = document_->text(entry.key);
-                    steps.emplace_back(key);
-                    walk_computed(entry.value, steps,
-                                  label + "." + std::string(key));
+                    const std::size_t length = label.size();
+                    label += '.';
+                    label += key;
+                    steps.push_back(key);
+                    walk_computed(entry.value, steps, label);
                     steps.pop_back();
+                    label.resize(length);
                 }
                 return;
             case NodeKind::SEQUENCE: {
@@ -415,8 +426,12 @@ private:
                 for (const NodeId item : document_->items(node)) {
                     computed =
                         computed || std::ranges::binary_search(computed_, item);
-                    walk_computed(item, steps,
-                                  label + "[" + std::to_string(index) + "]");
+                    const std::size_t length = label.size();
+                    label += '[';
+                    label += std::to_string(index);
+                    label += ']';
+                    walk_computed(item, steps, label);
+                    label.resize(length);
                     ++index;
                 }
                 steps.pop_back();
@@ -446,21 +461,23 @@ private:
     // The rules of a key, found once per protocol and path: a device's own
     // key in its protocol's `device`, a template key of it (`health`, M7 of
     // the review of #149) in its protocol's `template`.
-    const KeyRules* rules_for(const std::vector<std::string>& steps) {
+    const KeyRules* rules_for(std::span<const std::string_view> steps) {
         std::string key = protocol_;
-        for (const std::string& step : steps) {
-            key += '/' + step;
+        for (const std::string_view step : steps) {
+            key += '/';
+            key += step;
         }
         if (const auto found = key_rules_.find(key);
             found != key_rules_.end()) {
             return &found->second;
         }
         const SchemaSet& schemas = *schemas_;
+        const std::vector<std::string> path(steps.begin(), steps.end());
         Result<KeyRules> rules =
-            schemas.key_rules(protocol_ + ".schema.json#/$defs/device", steps);
+            schemas.key_rules(protocol_ + ".schema.json#/$defs/device", path);
         if (!rules.ok()) {
             rules = schemas.key_rules(
-                protocol_ + ".schema.json#/$defs/template", steps);
+                protocol_ + ".schema.json#/$defs/template", path);
         }
         if (!rules.ok()) {
             status_ = rules.status();
@@ -470,7 +487,7 @@ private:
                     .first->second;
     }
 
-    void check_value(NodeId node, const std::vector<std::string>& steps,
+    void check_value(NodeId node, std::span<const std::string_view> steps,
                      const std::string& label) {
         const KeyRules* rules = rules_for(steps);
         if (rules == nullptr) {
@@ -483,7 +500,7 @@ private:
         // in another protocol's schema (item 2 of the delta review of #149).
         std::string seen = protocol_;
         seen += '\0';
-        for (const std::string& step : steps) {
+        for (const std::string_view step : steps) {
             seen += step;
             seen += '/';
         }
