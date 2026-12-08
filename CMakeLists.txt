@@ -40,6 +40,8 @@ add_subdirectory(deploy)
 add_subdirectory(tests)
 if(BUILD_TESTING)
   add_subdirectory(cmake/tests)
+  # Decision D-270: what each perf share builds, once every test is known.
+  scada_perf_share_targets()
 endif()
 
 # Decision D-190: the data plane's daemon never links the validator.

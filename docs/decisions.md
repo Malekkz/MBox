@@ -7033,3 +7033,47 @@ Every diagnostic is unchanged:
 Reason: the lead's ruling on #342, which was to take the speed-ups that help production first and measure each. They do not reach the 30 s target: tsan time falls more slowly than the instruction count, and what is left is spread over every stage. The split that reaches it is the second part.
 
 Consequences: `count_points` (tests, `expanded_text.h`) counts the points of an expanded tree; `point_limit_count` uses it.
+
+## D-270: The perf gate in two shares per architecture (#347)
+Date: 2026-12-08
+Phase / issue: 2, #347; follows D-57 and D-264
+Status: accepted for review (the lead's approval of the #347 plan)
+
+Context: the perf jobs took 21–25 min against their `timeout-minutes: 30`, and PR 332's x86-64 perf job was cancelled at 30 min after all its tests had passed. Step times from CI:
+
+| Head | x86-64 build | x86-64 tests | ARM64 build | ARM64 tests |
+|---|---|---|---|---|
+| 597f558 | 535 s | 599 s | 339 s | 637 s |
+| 9938d67 | 784 s | 822 s | 545 s | 785 s |
+| d59c24b | 837 s | 914 s | 555 s | 773 s |
+
+Two things made the time:
+- **The build was the whole tree:** 596 compile units, though the perf tests need 249.
+- **The 33 perf tests ran one after another.** On d59c24b x86-64 they took 913 s, of which:
+  - `ValidationChildEveryBudget.IsAccepted`: 303 s;
+  - `scada-driver-compile-memory-perf-test`: 337 s, over about 25 cases of 10–40 s;
+  - `ValidationChildMostAcceptedText`: 76 s;
+  - every other test 44 s or less.
+
+`ValidationChildEveryBudget` is by design the worst case of every budget in one accepted tree (D-205), so making it cheaper would loosen what it asserts.
+
+Decision:
+- **Two shares per architecture.** Each is a job `perf (<arch>, share K of 2)`:
+  - share 1: the validation child's memory tests (11 CTest tests, about 430 s on that runner);
+  - share 2: every other perf test (22 tests, about 480 s).
+- **Each share builds only what its tests run,** the target `scada-perf-share-K`: 123 compile units for share 1 and 228 for share 2, against 596. `scada_add_test(KIND perf)` records each perf test's target in its share (`PERF_SHARE`, 2 if not given), with the targets its `add_dependencies` name. `scada_perf_share` does the same for the three perf tests registered by hand: the two seqlock bench runs and `ReferenceReload`.
+- **Every perf test carries exactly one label `perf-share-K`,** and each job runs `ctest --preset perf -L '^perf-share-K$'`. Before its tests, each job runs `tools/check/perf_shares.py verify`, which fails closed:
+  - a perf test with no share label or two fails it;
+  - so does a share label outside 1 to 2 or on a test that is not `perf`;
+  - so does a share that selects no test.
+- **The job `perf`** passes only if every share job passed on both architectures. A failed, cancelled or skipped share fails it, as the job `check` does for tidy.
+
+Coverage: the set of perf tests is unchanged. `ctest -N -L perf` lists the same 33 tests before and after, and `perf_shares.py list` puts each in exactly one share. No test, limit, timeout or assertion changed.
+
+Reason: the lead's approval of the plan on #347. Shares give room for the runners' spread (up to 1.65 times, D-264), and the perf-only build removes the half of the build the gate does not use. Raising the time limit would have hidden the growth, and the gates keep growing.
+
+Consequences:
+- A pull request runs four perf jobs instead of two. The CPU time is about the same, since each job builds less; the set-up is repeated.
+- A new perf test goes to share 2 unless its `scada_add_test` names another. A perf test registered without `scada_add_test` must call `scada_perf_share`, or `verify` fails the job.
+- If a share comes near its limit, the next step is a third share. `scada-driver-compile-memory-perf-test` would be the first candidate.
+- Each share's times from this pull request's own run are in the pull request.

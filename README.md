@@ -79,8 +79,10 @@ emulator is given at configure time with
 
 ## Testing
 
-Every test has one label: `unit`, `integration`, `perf`, `model`, `sanitizer`
-or `fuzz`. `ctest` prints the time per label at the end of a run.
+Every test has one kind label: `unit`, `integration`, `perf`, `model`,
+`sanitizer` or `fuzz`; a perf test also has its share's, `perf-share-1` or
+`perf-share-2` (decision D-270). `ctest` prints the time per label at the
+end of a run.
 
 | Command | Runs |
 | --- | --- |
@@ -154,8 +156,9 @@ else:
 | `build and test (ARM64)` | The same, built and run natively | ARM64 |
 | `release build and test (x86-64)` | `release`: build, tests, staged install tree, licence report; conformance test 26 with sudo | x86-64 |
 | `release build and test (ARM64)` | The same, built and run natively | ARM64 |
-| `perf (x86-64)` | `perf`: build and the performance gate | x86-64 |
-| `perf (ARM64)` | The same, built and run natively | ARM64 |
+| `perf (x86-64, share K of 2)` | `perf`: builds what share K's tests run (`scada-perf-share-K`), checks that every perf test is in exactly one share, and runs the tests labelled `perf-share-K` | x86-64 |
+| `perf (ARM64, share K of 2)` | The same, built and run natively | ARM64 |
+| `perf` | Passes only if all four perf shares passed | x86-64 |
 | `check` | Passes only if `check (format, banned, rt)` and every `check (tidy K of 6)` passed and the six shares together linted every selected translation unit exactly once; prints the totals and each share's seconds against its predicted ones | x86-64 |
 | `sanitizers (asan-ubsan)` | Build and tests of the `asan-ubsan` preset | x86-64 |
 | `sanitizers (tsan)` | Build and tests of the `tsan` preset | x86-64 |
@@ -184,9 +187,13 @@ wall time instead of 38 min 17 s (run 45023188297).
 
 A failing command fails its check: a compiler warning, a failing test, a
 finding of the `check` target, a sanitizer report or a fuzzing crash. Nothing
-is skipped or allowed to fail. The step "Perf gate (perf)" of both `build
-and test` jobs runs `ctest --preset perf` (decision D-57, which replaces the
-line of D-13 that kept performance tests out of the pipeline). It fails on a
+is skipped or allowed to fail. The perf jobs run `ctest --preset perf` in
+two shares per architecture (decisions D-57 and D-270; D-57 replaces the
+line of D-13 that kept performance tests out of the pipeline). Share 1 is
+the validation child's memory tests and share 2 every other perf test; each
+perf test carries exactly one label `perf-share-<n>`, and
+`tools/check/perf_shares.py verify` fails a job if one does not. The gate
+fails on a
 target of reference 15.2 or contract 16 on either architecture: the
 simulator rate of 50,000 updates per second (D-41), a wake-up 99th
 percentile below 1 ms (D-32), the scan of 5,000 tags below 0.5 ms, the
