@@ -725,8 +725,9 @@ ctest --preset dev -R 'scada-conf|_fuzz-corpus'
   `tests/point_limit_parts.h`; #342, D-267). Each runs stages 1 to 4 and
   one of: stage 5's merged-point checks, stage 5's other rules, or stages
   6 and 7. The rest is left out through the test-only `TestSkips` of
-  `src/validate_internal.h`, a header that is not installed. The three
-  parts run in every build; `scada-conf-limits-test` runs in every build
+  `src/validate_internal.h`, a header that is not installed, and each
+  part checks through `TestStageWork` that its own stage walked all
+  65,536 points. The three parts run in every build; `scada-conf-limits-test` runs in every build
   but that one.
 - `tests/validation_child_test.cpp`: the validation child's code
   in-process, the way the sanitizer builds test it, and each of root's

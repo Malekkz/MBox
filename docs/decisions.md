@@ -7041,6 +7041,7 @@ Decision, part 2: the limit in parts under ThreadSanitizer.
   - `stages_6_and_7` leaves out stages 6 and 7.
 
   The tag collection, the run-time expressions and the tag references always run, as stage 6 needs what they find.
+- **Each part proves its own stage ran** (review of PR 353). `TestStageWork`, through a pointer in `StageSevenHooks`, gets the points `check_merged_points` walked and the points `check_point_rules` checked. The merged part asserts 65,536 and 0, the rules part 0 and 65,536, and the stages 6 and 7 part 0 and 0 with a tag set and expanded files. A skip set wrongly in a part's own stage fails it: with the merged-point skip turned on in the merged part, that part fails (0, not 65,536). The production caller passes no pointer.
 - **Production cannot reach it:**
   - the header is not installed: the install tree holds the executables, units and data, and no library header (`cmake/ScadaTargets.cmake` installs targets' RUNTIME only). `src/` is private to the library and its tests;
   - only scada-conf's own tests include it;

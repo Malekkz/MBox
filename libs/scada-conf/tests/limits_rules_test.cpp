@@ -19,6 +19,8 @@ TEST(PointLimitInParts, StagesOneToFourAndTheStage5RulesAt65536Points) {
     ASSERT_TRUE(run.validated);
     EXPECT_EQ(run.errors, 0U);
     EXPECT_EQ(run.points, 65536U);
+    EXPECT_EQ(run.work.rule_points, 65536U);  // this part's stage ran
+    EXPECT_EQ(run.work.merged_points, 0U);
     EXPECT_FALSE(run.tag_set);  // stages 6 and 7 left out
 }
 

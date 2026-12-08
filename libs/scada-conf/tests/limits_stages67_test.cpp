@@ -20,6 +20,8 @@ TEST(PointLimitInParts, StagesSixAndSevenAt65536Points) {
     EXPECT_EQ(run.points, 65536U);
     EXPECT_TRUE(run.tag_set);
     EXPECT_GT(run.expanded_files, 0U);
+    EXPECT_EQ(run.work.merged_points, 0U);
+    EXPECT_EQ(run.work.rule_points, 0U);
 }
 
 }  // namespace

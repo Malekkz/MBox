@@ -230,6 +230,11 @@ public:
         return status_;
     }
 
+    // The points walked so far, for the tests (TestStageWork).
+    [[nodiscard]] std::size_t points_checked() const noexcept {
+        return points_checked_;
+    }
+
 private:
     // --- Reading the tree ---------------------------------------------------
 
@@ -334,6 +339,7 @@ private:
             if (document_->kind(point) != NodeKind::MAP) {
                 continue;
             }
+            ++points_checked_;
             point_name_ = text_of(point, "name");
             tag_ = device_name_ + "." + point_name_;
             // A point whose computed value is wrong gets no further check,
@@ -956,14 +962,21 @@ private:
     bool computed_failed_ = false;
     GroupedErrors grouped_;
     Status status_;
+    std::size_t points_checked_ = 0;
 };
 
 }  // namespace
 
 Status check_merged_points(const ExpandedTree& tree,
                            std::span<const CheckedFile> files,
-                           Diagnostics& diagnostics, const SchemaSet& schemas) {
-    return Checker(tree, files, diagnostics, schemas).run();
+                           Diagnostics& diagnostics, const SchemaSet& schemas,
+                           std::size_t* points_checked) {
+    Checker checker(tree, files, diagnostics, schemas);
+    const Status status = checker.run();
+    if (points_checked != nullptr) {
+        *points_checked = checker.points_checked();
+    }
+    return status;
 }
 
 }  // namespace scada::conf

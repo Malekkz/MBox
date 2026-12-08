@@ -369,9 +369,12 @@ Status check_expanded(const ExpandedTree& expanded,
                       const StageSixHooks& hooks, const StageSevenHooks& stage7,
                       Diagnostics& stage5, Validation& validation) {
     const TestSkips& skips = stage7.test_skips;
+    TestStageWork unused_work;
+    TestStageWork& work =
+        stage7.test_work != nullptr ? *stage7.test_work : unused_work;
     if (!skips.merged_points) {
-        const Status merged =
-            check_merged_points(expanded, checked, stage5, stage5_schemas);
+        const Status merged = check_merged_points(
+            expanded, checked, stage5, stage5_schemas, &work.merged_points);
         if (!merged.ok()) {
             return merged;
         }
@@ -395,7 +398,7 @@ Status check_expanded(const ExpandedTree& expanded,
     if (!skips.stage5_rules) {
         check_tag_rules(tags, expanded, checked, stage5);
         check_point_rules(expanded, checked, stage5,
-                          expand_limits.health_pattern_work);
+                          expand_limits.health_pattern_work, &work.rule_points);
         check_modbus_rules(expanded, stage5);
         // The channels against the limits and each other (D-123,
         // slice 7d-3 of #100).

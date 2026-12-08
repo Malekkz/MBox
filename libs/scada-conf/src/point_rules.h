@@ -45,11 +45,14 @@ namespace scada::conf {
 // note, and one cause at many instances is one error (D-114). `files` are
 // the files of the tree, for the templates of the instances.
 // `pattern_work` bounds the matching of the health rules' patterns
-// (`ExpandLimits::health_pattern_work`).
+// (`ExpandLimits::health_pattern_work`). `points_checked`, when given, gets
+// the number of points checked, for the tests that prove the check ran
+// (#342, D-267).
 void check_point_rules(const ExpandedTree& tree,
                        std::span<const CheckedFile> files,
                        Diagnostics& diagnostics,
-                       std::uint64_t pattern_work = MAX_HEALTH_PATTERN_WORK);
+                       std::uint64_t pattern_work = MAX_HEALTH_PATTERN_WORK,
+                       std::size_t* points_checked = nullptr);
 
 }  // namespace scada::conf
 

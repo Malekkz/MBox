@@ -4,7 +4,7 @@
 // The point limit's tree validated with parts of the chain left out
 // (TestSkips, #342, decision D-267): under ThreadSanitizer the whole chain
 // at 65,536 points takes about 40 s of a 60 s limit, so it runs there in
-// two parts, each a binary of its own, that together cover every stage at
+// three parts, each a binary of its own, that together cover every stage at
 // the limit. The whole chain stays in limits_test.cpp, in every other
 // build.
 
@@ -33,6 +33,7 @@ struct PointLimitRun {
     std::size_t points = 0;  // of the expanded tree
     bool tag_set = false;
     std::size_t expanded_files = 0;
+    TestStageWork work;  // what the checkers TestSkips names did
 };
 
 inline PointLimitRun run_point_limit(std::string_view range,
@@ -54,6 +55,7 @@ inline PointLimitRun run_point_limit(std::string_view range,
     }
     StageSevenHooks stage7;
     stage7.test_skips = skips;
+    stage7.test_work = &run.work;
     const Result<Validation> validation =
         validate_and_expand_with(temp->path(), Users::offline(), {}, {},
                                  SchemaSet::builtin(), {}, stage7);

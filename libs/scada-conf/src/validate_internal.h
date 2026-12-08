@@ -14,6 +14,7 @@
 #include "scada/conf/validate.h"
 #include "tag_set_builder.h"
 
+#include <cstddef>
 #include <filesystem>
 #include <functional>
 #include <optional>
@@ -41,9 +42,18 @@ struct TestSkips {
     bool stages_6_and_7 = false;
 };
 
+// What the checkers that TestSkips can leave out did, so that a test of one
+// part proves its own stage ran and a wrongly set skip fails it (#342,
+// D-267). Zero for a checker that did not run.
+struct TestStageWork {
+    std::size_t merged_points = 0;  // points check_merged_points walked
+    std::size_t rule_points = 0;    // points check_point_rules checked
+};
+
 struct StageSevenHooks {
-    // Tests only, see TestSkips.
+    // Tests only, see TestSkips and TestStageWork.
     TestSkips test_skips;
+    TestStageWork* test_work = nullptr;
     ExpandedFileLimits limits;
     std::string writer = std::string(EXPANDED_WRITER);
     std::vector<ExpandedConfig>* keep = nullptr;
