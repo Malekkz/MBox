@@ -14,10 +14,12 @@
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/transport.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -201,12 +203,18 @@ private:
 // in order, and which writes were the samples of one delivery.
 class RecordingTags final : public TagSink {
 public:
+    // The bytes of a STRING's text kept per write, in place, so that
+    // recording allocates nothing.
+    static constexpr std::size_t TEXT_KEPT = 64;
     struct Written {
         tag::Quality quality = tag::Quality::BAD;
         std::uint16_t flags = 0;
         std::int64_t value = 0;
         std::int64_t time_ns = 0;  // the sample's source time
         int writes = 0;
+        // A STRING's text, its first TEXT_KEPT bytes (text()).
+        std::array<char, TEXT_KEPT> text_bytes{};
+        std::size_t text_size = 0;
     };
 
     SCADA_RT void write_point(std::uint32_t device, std::uint32_t point,
@@ -237,6 +245,13 @@ public:
                                 std::uint32_t point) const {
         const auto found = points_.find({device, point});
         return found == points_.end() ? Written{} : found->second;
+    }
+    // The text point `point` of `device` was last written with, up to
+    // TEXT_KEPT bytes.
+    [[nodiscard]] std::string text(std::uint32_t device,
+                                   std::uint32_t point) const {
+        const Written written = this->point(device, point);
+        return {written.text_bytes.data(), written.text_size};
     }
     [[nodiscard]] bool has_flag(std::uint32_t device, std::uint32_t index,
                                 tag::QualityFlag flag) const {
