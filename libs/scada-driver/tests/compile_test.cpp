@@ -5,14 +5,18 @@
 
 #include "scada/driver/compile.h"
 
+#include "compile_fixture.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/defaults.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/exchange.h"
 #include "scada/driver/failure.h"
+#include "scada/driver/plan.h"
 #include "scada/driver/point_rules.h"
+#include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
 #include "scada/tag/types.h"
 #include "test_protocol.h"
@@ -26,8 +30,10 @@
 #include <fstream>
 #include <ios>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -437,6 +443,131 @@ TEST(Compile, NoFileIsRefusedAndOutIsUntouched) {
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+}  // namespace
+}  // namespace scada::driver
+
+namespace scada::driver {
+namespace {
+
+// The test protocol, which declares channel `c1` not runnable in its
+// `configure` (D-244).
+class NotRunning final : public FrameProtocol {
+public:
+    [[nodiscard]] Status configure(
+        const DriverConfig& config, CompiledConfig& out,
+        ConfigErrors& errors) const noexcept override {
+        const Status configured = inner_.configure(config, out, errors);
+        for (CompiledChannel& channel : out.channels) {
+            if (channel.name == "c1") {
+                channel.not_run = "not supported by this build";
+            }
+        }
+        return configured;
+    }
+    [[nodiscard]] DeviceCaps device_caps(
+        const CompiledDevice& device) const noexcept override {
+        return inner_.device_caps(device);
+    }
+    [[nodiscard]] PointCaps point_caps(
+        const CompiledPoint& point) const noexcept override {
+        return inner_.point_caps(point);
+    }
+    [[nodiscard]] Status plan(const CompiledDevice& device,
+                              const ReadRules& rules,
+                              ReadPlan& out) const noexcept override {
+        return inner_.plan(device, rules, out);
+    }
+    SCADA_RT [[nodiscard]] EncodeResult encode(
+        const CompiledDevice& device, ChannelState& channel,
+        const Request& request, Attempt& attempt,
+        TxBuffer& out) const noexcept override {
+        return inner_.encode(device, channel, request, attempt, out);
+    }
+    SCADA_RT [[nodiscard]] FrameState frame_state(
+        const Request& request, const Attempt& attempt,
+        std::span<const std::byte> received) const noexcept override {
+        return inner_.frame_state(request, attempt, received);
+    }
+    SCADA_RT [[nodiscard]] DecodeResult decode(
+        const CompiledDevice& device, DeviceState& state,
+        const Request& request, const Attempt& attempt,
+        std::span<const std::byte> frame,
+        SampleSink& out) const noexcept override {
+        return inner_.decode(device, state, request, attempt, frame, out);
+    }
+
+private:
+    test::TestProtocol inner_;
+};
+
+// A channel the protocol declares not runnable in `configure` is compiled
+// as a disabled one, with its reason kept for the driver's record (DI
+// 11.3, D-244); its devices and points are compiled as any others.
+TEST(Compile, AChannelTheProtocolCannotRunIsDisabledWithItsReason) {
+    const std::optional<conf::ExpandedConfig> file = test::expanded_of(
+        test::one_device("          - { name: p, address: { table: holding, "
+                         "register: 1, type: uint16 } }\n"));
+    if (!file) {
+        FAIL() << "the fixture does not load";
+    }
+    const NotRunning protocol;
+    CompiledConfig config;
+    conf::Diagnostics errors;
+    const Status compiled =
+        compile_config(CompileSource{.file = &*file}, protocol, config, errors);
+    ASSERT_TRUE(compiled.ok()) << compiled.message();
+    ASSERT_EQ(config.channels.size(), 1U);
+    const CompiledChannel& channel = config.channels.front();
+    EXPECT_FALSE(channel.enabled);
+    EXPECT_EQ(channel.not_run, "not supported by this build");
+    ASSERT_EQ(channel.devices.size(), 1U);
+    EXPECT_EQ(channel.devices.front().points.size(), 1U);
+}
+
+// A channel the file disables keeps no reason, even when the protocol
+// gives one: the record of DI 11.3 is for a channel the file enables (the
+// C++ review of PR 318).
+TEST(Compile, AChannelTheFileDisablesKeepsNoReason) {
+    std::string yaml = test::one_device(
+        "          - { name: p, address: { table: holding, "
+        "register: 1, type: uint16 } }\n");
+    const std::string_view keys = "{ name: c1, type: tcp }";
+    yaml.replace(yaml.find(keys), keys.size(),
+                 "{ name: c1, type: tcp, enabled: false }");
+    const std::optional<conf::ExpandedConfig> file = test::expanded_of(yaml);
+    if (!file) {
+        FAIL() << "the fixture does not load";
+    }
+    const NotRunning protocol;
+    CompiledConfig config;
+    conf::Diagnostics errors;
+    ASSERT_TRUE(
+        compile_config(CompileSource{.file = &*file}, protocol, config, errors)
+            .ok());
+    ASSERT_EQ(config.channels.size(), 1U);
+    EXPECT_FALSE(config.channels.front().enabled);
+    EXPECT_TRUE(config.channels.front().not_run.empty());
+}
+
+// The test protocol declares none: an enabled channel stays enabled.
+TEST(Compile, AChannelTheProtocolRunsKeepsItsEnabled) {
+    const std::optional<conf::ExpandedConfig> file = test::expanded_of(
+        test::one_device("          - { name: p, address: { table: holding, "
+                         "register: 1, type: uint16 } }\n"));
+    if (!file) {
+        FAIL() << "the fixture does not load";
+    }
+    const test::TestProtocol protocol;
+    CompiledConfig config;
+    conf::Diagnostics errors;
+    ASSERT_TRUE(
+        compile_config(CompileSource{.file = &*file}, protocol, config, errors)
+            .ok());
+    ASSERT_EQ(config.channels.size(), 1U);
+    EXPECT_TRUE(config.channels.front().enabled);
+    EXPECT_TRUE(config.channels.front().not_run.empty());
+}
 
 }  // namespace
 }  // namespace scada::driver

@@ -1743,7 +1743,7 @@ TEST(Scheduling, ARetryOutsideTheCycleIsNeverPendingInIdentity) {
     // PR 171 S2: in IDENTITY only the cycle is sent.
     PendingRetry rig;
     (void)rig.scheduler().take(2 * MILLISECOND);
-    const std::vector<std::uint32_t>& cycle = rig.plan().identity;
+    const LargeVector<std::uint32_t>& cycle = rig.plan().identity;
     std::uint32_t outside = 0;
     while (std::find(cycle.begin(), cycle.end(), outside) != cycle.end()) {
         ++outside;

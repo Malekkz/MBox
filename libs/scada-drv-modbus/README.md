@@ -13,9 +13,10 @@ The library is built in slices. These are the first two:
 | The compiled form of a channel, device and point | `scada/drv_modbus/binding.h` | CS A.1 to A.4 (D-242) |
 | The frame protocol: `configure`, the caps, `plan`, and the read path over TCP (`encode`, `frame_state`, `decode`) | `scada/drv_modbus/protocol.h` | DI 2.2, annex A; CS A.6 (D-242) |
 
-Not yet: the address shapes of strings, times, modulo-10,000 values,
-`parts` and double points of several addresses, and the write lists of
-CS A.5 (slice b-2); the writes on the wire (slice f); RTU framing (#106).
+`configure` binds every address shape of CS A.2 but strings (refused by
+name, D-242), and compiles the write lists of CS A.5 as data. An
+address's own `device_time` is the framework's to compile (D-245). Not yet: strings; the writes on the wire
+(slice f; until then `encode` refuses every write); RTU framing (#106).
 
 The code is written in-house; it uses no third-party Modbus library.
 
@@ -23,14 +24,16 @@ The code is written in-house; it uses no third-party Modbus library.
 
 ```
 cmake --build --preset dev --target scada-drv-modbus-unit-test \
-  scada-drv-modbus-alloc-test frame_fuzz configure_fuzz
-ctest --preset dev -R 'scada-drv-modbus|frame_fuzz|configure_fuzz'
+  scada-drv-modbus-alloc-test frame_fuzz configure_fuzz decode_fuzz
+ctest --preset dev -R 'scada-drv-modbus|frame_fuzz|configure_fuzz|decode_fuzz'
 ```
 
 The unit tests compile expanded files with the framework's compile step,
-as the driver does, and the corpus's pinned Modbus files with it.
-`scada-drv-modbus-alloc-test` checks that `configure` and `plan` of a
-device of 65,536 points take no block of 128 KiB or more from the heap
-(not in the sanitizer builds). Each
+as the driver does, and the corpus's pinned Modbus files with it. The
+golden vectors' bytes half (DI conformance test 5) lives in the shared file
+`libs/scada-driver/tests/golden/driver-vectors.txt`, in the lines with
+`bytes=` and `binding=`. `scada-drv-modbus-alloc-test` checks that
+`configure` and `plan` of a device of 65,536 points take no block of
+128 KiB or more from the heap (not in the sanitizer builds). Each
 fuzz target replays its seed corpus (`fuzz/corpus/<target>`) in every
 build, and fuzzes in the `fuzz` build (`ctest --preset fuzz`).

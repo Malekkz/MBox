@@ -1567,6 +1567,65 @@ TEST_F(LiveReload, AReloadAfterAnEnableFallbackCountsItsSize) {
     EXPECT_TRUE(stops_cleanly());
 }
 
+// D-244, the systems review of PR 318: a channel the protocol can no
+// longer run, and then can again, goes through the detach and reattach as
+// an enable change (DI 12). Version 2 makes the channel rtu_over_tcp,
+// which the protocol declares not runnable (`--not-run-rtu`): its point
+// BAD with NOT_INIT, `state` 0, one record. Version 3 makes it tcp again:
+// it reads, and no record is added.
+TEST_F(LiveReload, AChannelNotRunAndRunAgainGoesThroughTheDetach) {
+    start_tagd(channels());
+    const std::string tcp = one_device(ONE_POINT);
+    std::string rtu = tcp;
+    const std::string_view type = "type: tcp }";
+    rtu.replace(rtu.find(type), type.size(), "type: rtu_over_tcp }");
+    add_version(1, ID_A, generation_hash(), tcp);
+    add_version(2, ID_B, generation_hash(), rtu);
+    add_version(3, std::string(ID_LENGTH, '3'), generation_hash(), tcp);
+    set_active(1);
+    ASSERT_TRUE(launch({"--not-run-rtu"}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    observe();
+    ASSERT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
+        return good_with(value, SIM_VALUE);
+    })) << driver().err();
+    EXPECT_FALSE(has(driver().err(), "driver-channel-not-run"));
+
+    set_active(2);
+    ASSERT_TRUE(applied_through_the_detach(ID_B_TAG, 1));
+    EXPECT_TRUE(
+        has(driver().err(), R"(REASON="a channel enabled or disabled")"))
+        << driver().err();
+    EXPECT_TRUE(driver().wait_for_error(
+        [](std::string_view err) {
+            return count_of(err,
+                            R"(MESSAGE_ID="driver-channel-not-run" )"
+                            R"(CHANNEL="c1" )"
+                            R"(REASON="rtu framing is not in this build")") ==
+                   1;
+        },
+        WAIT_LIMIT))
+        << driver().err();
+    EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
+        return not_init(value);
+    })) << driver().err();
+    EXPECT_TRUE(eventually(handle("sys.drv.c1.state"),
+                           [](const scada_value& value) {
+                               return value.quality == SCADA_QUALITY_GOOD &&
+                                      value.value == 0;
+                           }))
+        << driver().err();
+
+    set_active(3);
+    ASSERT_TRUE(applied_through_the_detach(ID_3_TAG, 2));
+    EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
+        return good_with(value, SIM_VALUE);
+    })) << driver().err();
+    EXPECT_TRUE(stops_cleanly());
+    EXPECT_EQ(count_of(driver().err(), "driver-channel-not-run"), 1U)
+        << driver().err();
+}
+
 // C++ S2 on PR 277: a bound that neither file reaches alone, only both
 // together, is reached: the reload goes through the detach. Caught when the
 // new file's size is left out.

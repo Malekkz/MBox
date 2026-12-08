@@ -125,8 +125,9 @@ struct ReadPlan {
     // Every request: the planned ones first, then the split forms.
     LargeVector<Request> requests;  // a large container (D-240)
     // For each poll group of the channel, the planned requests of one period
-    // in the order they are sent.
-    std::vector<std::vector<std::uint32_t>> by_group;
+    // in the order they are sent: one entry per request, a large container
+    // (D-240; the systems review of PR 315).
+    std::vector<LargeVector<std::uint32_t>> by_group;
     // The keep-alive and probe request (6.5, 7.4): the shortest planned
     // request outside every side-effect, exclusive and no-read range and
     // outside every chain; else a request of its own (not in `by_group`)
@@ -143,7 +144,7 @@ struct ReadPlan {
     // of `by_group` and are never the keep-alive). None reads a side effect
     // or an exclusive range.
     // NOLINTNEXTLINE(readability-redundant-member-init): designated initializers may omit it (-Wmissing-field-initializers)
-    std::vector<std::uint32_t> identity{};
+    LargeVector<std::uint32_t> identity{};  // a large container (D-240)
 };
 
 // `sys.dev.<device>.requests_per_scan`: the requests of one period of every

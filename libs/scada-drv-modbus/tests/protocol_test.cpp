@@ -4,12 +4,14 @@
 
 #include "scada/driver/protocol.h"
 #include "modbus_fixture.h"
+#include "scada/common/large_allocator.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/exchange.h"
 #include "scada/driver/plan.h"
 #include "scada/driver/raw_value.h"
 #include "scada/drv_modbus/frame.h"
 #include "scada/drv_modbus/protocol.h"
+#include "scada/tag/types.h"
 
 #include <gtest/gtest.h>
 
@@ -124,7 +126,7 @@ private:
 // The planned request of the device that reads `point`.
 const Request& request_of(const driver::CompiledDevice& device,
                           std::uint32_t point) {
-    for (const std::vector<std::uint32_t>& group : device.plan.by_group) {
+    for (const LargeVector<std::uint32_t>& group : device.plan.by_group) {
         for (const std::uint32_t index : group) {
             const Request& request = device.plan.requests.at(index);
             if (std::find(request.points.begin(), request.points.end(),
@@ -413,6 +415,181 @@ TEST(Decode, AFrameThatIsNotTheAnswerIsBroken) {
     EXPECT_TRUE(exchange.samples().empty());
     frame = exchange.answer({0x00, 0x01, 0x00});  // a byte too many
     EXPECT_EQ(exchange.decode(frame).kind, DecodeResult::Kind::BROKEN);
+}
+
+// --- The shapes of slice b-2 -----------------------------------------------
+
+// The sample of point 0 after an answer of `data` to the request reading it.
+driver::RawSample first_sample(const driver::CompiledDevice& device,
+                               std::initializer_list<unsigned> data) {
+    Exchange exchange(device);
+    if (exchange.send(request_of(device, 0)).kind !=
+        driver::EncodeResult::Kind::OK) {
+        ADD_FAILURE() << "not encoded";
+        return {};
+    }
+    const std::vector<std::byte> frame = exchange.answer(data);
+    if (exchange.decode(frame).kind != DecodeResult::Kind::SAMPLES ||
+        exchange.samples().empty()) {
+        ADD_FAILURE() << "no samples";
+        return {};
+    }
+    return exchange.samples().front().sample;
+}
+
+TEST(Decode, PartsAreJoinedMostSignificantFirst) {
+    const Compiled compiled = compile_ok(one_device(
+        point("p",
+              "table: holding, parts: [ { register: 31 }, { register: 30 } ], "
+              "type: uint32")));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    // Register 30 holds 0x5678, 31 holds 0x1234: the value is 0x12345678.
+    const driver::RawSample sample =
+        first_sample(*device, {0x56, 0x78, 0x12, 0x34});
+    EXPECT_EQ(sample.outcome, driver::Outcome::VALUE);
+    EXPECT_EQ(sample.raw.number_u, 0x12345678U);
+}
+
+TEST(Decode, AModuloTenThousandValueAndADigitOutOfRange) {
+    const Compiled compiled = compile_ok(one_device(
+        point("e",
+              "table: input, register: 0, type: mod10k, count: 3, word_order: "
+              "little")));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    // Least significant first: 1234, 5678, 12 is 12 5678 1234.
+    driver::RawSample sample =
+        first_sample(*device, {0x04, 0xD2, 0x16, 0x2E, 0x00, 0x0C});
+    EXPECT_EQ(sample.outcome, driver::Outcome::VALUE);
+    EXPECT_EQ(sample.raw.number_u, 1256781234U);
+    sample = first_sample(*device, {0x27, 0x10, 0x00, 0x00, 0x00, 0x00});
+    EXPECT_EQ(sample.outcome, driver::Outcome::DEVICE_INVALID);
+    EXPECT_EQ(sample.mark.quality, tag::Quality::BAD);
+    EXPECT_EQ(sample.mark.flags, tag::to_raw(tag::QualityFlag::OUT_OF_RANGE));
+}
+
+TEST(Decode, AnEpochInItsResolution) {
+    Compiled compiled = compile_ok(
+        one_device(point("t",
+                         "table: input, register: 40, type: epoch, width: 32, "
+                         "resolution: 1s")));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    // 0x65000000 s since 1970.
+    driver::RawSample sample = first_sample(*device, {0x65, 0x00, 0x00, 0x00});
+    EXPECT_EQ(sample.raw.kind, RawKind::TIME);
+    EXPECT_EQ(sample.raw.number_i, std::int64_t{0x65000000} * 1'000'000'000);
+    compiled = compile_ok(
+        one_device(point("t",
+                         "table: input, register: 40, type: epoch, width: 64, "
+                         "resolution: 1ms")));
+    device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    sample =
+        first_sample(*device, {0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF});
+    EXPECT_EQ(sample.outcome, driver::Outcome::DEVICE_INVALID);
+}
+
+// The step of `resolution` scales the count: 1 ms and a count of
+// nanoseconds, besides the 1 s above (the C++ review of PR 315).
+TEST(Decode, AnEpochOfMillisecondsAndOfNanosecondSteps) {
+    Compiled compiled = compile_ok(
+        one_device(point("t",
+                         "table: input, register: 40, type: epoch, width: 32, "
+                         "resolution: 1ms")));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    // 1,500 ms.
+    driver::RawSample sample = first_sample(*device, {0x00, 0x00, 0x05, 0xDC});
+    EXPECT_EQ(sample.outcome, driver::Outcome::VALUE);
+    EXPECT_EQ(sample.raw.number_i, 1'500'000'000);
+    compiled = compile_ok(
+        one_device(point("t",
+                         "table: input, register: 40, type: epoch, width: 32, "
+                         "resolution: 100ns")));
+    device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    // 7 steps of 100 ns.
+    sample = first_sample(*device, {0x00, 0x00, 0x00, 0x07});
+    EXPECT_EQ(sample.outcome, driver::Outcome::VALUE);
+    EXPECT_EQ(sample.raw.number_i, 700);
+}
+
+// Each field outside its range is DEVICE_INVALID: a two-digit year above
+// 99, a year outside 1678 to 2261 (the INT64 nanoseconds), an hour above
+// 23 (the C++ review of PR 315).
+TEST(Decode, ADatetimeFieldOutOfItsRangeIsInvalid) {
+    Compiled compiled = compile_ok(one_device(
+        point("t",
+              "table: holding, register: 100, type: datetime, fields: [year2, "
+              "month, day, hour]")));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    EXPECT_EQ(
+        first_sample(*device, {0x00, 99, 0x00, 1, 0x00, 1, 0x00, 23}).outcome,
+        driver::Outcome::VALUE);
+    EXPECT_EQ(
+        first_sample(*device, {0x00, 100, 0x00, 1, 0x00, 1, 0x00, 0}).outcome,
+        driver::Outcome::DEVICE_INVALID);
+    EXPECT_EQ(
+        first_sample(*device, {0x00, 24, 0x00, 1, 0x00, 1, 0x00, 24}).outcome,
+        driver::Outcome::DEVICE_INVALID);
+    compiled = compile_ok(one_device(
+        point("t",
+              "table: holding, register: 100, type: datetime, fields: [year, "
+              "month, day]")));
+    device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    // 1678 and 2261 are the first and last years; 1677 and 2262 are out.
+    EXPECT_EQ(first_sample(*device, {0x06, 0x8E, 0x00, 1, 0x00, 1}).outcome,
+              driver::Outcome::VALUE);
+    EXPECT_EQ(first_sample(*device, {0x06, 0x8D, 0x00, 1, 0x00, 1}).outcome,
+              driver::Outcome::DEVICE_INVALID);
+    EXPECT_EQ(first_sample(*device, {0x08, 0xD5, 0x00, 1, 0x00, 1}).outcome,
+              driver::Outcome::VALUE);
+    EXPECT_EQ(first_sample(*device, {0x08, 0xD6, 0x00, 1, 0x00, 1}).outcome,
+              driver::Outcome::DEVICE_INVALID);
+}
+
+TEST(Decode, ADatetimeAndADayThatDoesNotExist) {
+    const Compiled compiled = compile_ok(one_device(
+        point("t",
+              "table: holding, register: 100, type: datetime, fields: [year2, "
+              "month, day, hour, minute, second, ms]")));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    // 2024-02-29 13:45:30.250 is 1709214330 s and 250 ms since 1970.
+    driver::RawSample sample =
+        first_sample(*device, {0x00, 24, 0x00, 2, 0x00, 29, 0x00, 13, 0x00, 45,
+                               0x00, 30, 0x00, 0xFA});
+    EXPECT_EQ(sample.outcome, driver::Outcome::VALUE);
+    EXPECT_EQ(sample.raw.number_i, 1'709'214'330'250'000'000);
+    // 2023-02-29 is not a day.
+    sample = first_sample(*device, {0x00, 23, 0x00, 2, 0x00, 29, 0x00, 13, 0x00,
+                                    45, 0x00, 30, 0x00, 0x00});
+    EXPECT_EQ(sample.outcome, driver::Outcome::DEVICE_INVALID);
+}
+
+TEST(Decode, ADoublePointOfTwoBitsAndOneOfThreeInputs) {
+    Compiled compiled = compile_ok(
+        one_device(point("cb",
+                         "on: { table: holding, register: 60, bit: 4 }, off: { "
+                         "table: holding, register: 60, bit: 5 }"),
+                   "        bit_order: lsb0\n"));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    EXPECT_EQ(first_sample(*device, {0x00, 0x10}).raw.number_u, 2U);  // on
+    EXPECT_EQ(first_sample(*device, {0x00, 0x20}).raw.number_u, 1U);  // off
+    EXPECT_EQ(first_sample(*device, {0x00, 0x30}).raw.number_u, 3U);
+    compiled = compile_ok(one_device(
+        point("cb",
+              "on: { table: discrete, register: 20 }, off: { table: discrete, "
+              "register: 21 }, fault: { table: discrete, register: 22 }")));
+    device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    EXPECT_EQ(first_sample(*device, {0x01}).raw.number_u, 2U);
+    EXPECT_EQ(first_sample(*device, {0x06}).raw.number_u, 3U);  // fault set
 }
 
 }  // namespace

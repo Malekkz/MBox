@@ -450,6 +450,9 @@ Status TestProtocol::configure_throwing(const DriverConfig& config,
         if (const std::optional<NodeId> keys = binder.child(item, "channel")) {
             Binder::channel(binder.text(*keys, "type"), channel);
         }
+        if (not_run_rtu_ && channel.transport != TransportKind::TCP) {
+            channel.not_run = "rtu framing is not in this build";
+        }
         const std::optional<NodeId> devices = binder.child(item, "devices");
         if (!devices) {
             continue;

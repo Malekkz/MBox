@@ -3,6 +3,7 @@ scada_add_library(scada-drv-modbus
     src/configure.cpp
     src/frame.cpp
     src/protocol.cpp
+    src/writes.cpp
   DEPENDS scada::driver scada::conf)
 
 if(BUILD_TESTING)
