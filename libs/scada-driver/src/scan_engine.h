@@ -93,6 +93,26 @@ struct ScanChannel {
 // restart, so its epoch never moves while the engine lives (D-265).
 inline constexpr std::uint64_t SCAN_DEVICE_EPOCH = 1;
 
+// The fail-safe table's settings (8.13; D-272): `control_attach_grace`
+// (8.13.2 rule 3) and the records its journal ring holds.
+struct FailSafeSettings {
+    std::int64_t grace_ns = 0;
+    std::size_t journal_capacity = 64;
+};
+
+// No fail-safe row: an output with no safe or release order.
+inline constexpr std::uint32_t NO_FAIL_SAFE_ROW = 0xFFFF'FFFFU;
+
+// No state written to a row's `<output>.failsafe` yet.
+inline constexpr std::uint8_t NOT_SHOWN = 8;
+
+// Where a fail-safe row is: its channel, device and output.
+struct FailSafePlace {
+    std::uint32_t channel = 0;
+    std::uint32_t device = 0;
+    std::uint32_t output = 0;
+};
+
 // What one channel's scans counted, for its diagnostics.
 struct ScanCounts {
     std::uint64_t reads = 0;          // read_inputs calls
@@ -106,6 +126,8 @@ struct ScanCounts {
     std::uint64_t missing_samples = 0;
     std::uint64_t orders_written = 0;  // orders in a write_outputs call
     std::uint64_t write_failures = 0;  // write_outputs calls FAILED
+    std::uint64_t safe_writes = 0;     // writes in a set_safe_state call
+    std::uint64_t safe_failures = 0;   // set_safe_state calls FAILED
 };
 
 class ScanEngine {
@@ -130,14 +152,21 @@ public:
     // with the most points, and room for the link's capacity of orders.
     // Sets each link to the deferred wake and publishes each device's
     // state (D-265). Out of memory: RESOURCE_EXHAUSTED; a channel without
-    // its compiled form, sink or host: INVALID_ARGUMENT.
+    // its compiled form, sink or host: INVALID_ARGUMENT. Builds the
+    // fail-safe table (D-272): one row per output with a safe or release
+    // order, attached at `clock`'s monotonic time.
     [[nodiscard]] static Result<std::unique_ptr<ScanEngine>> create(
         const Hal& hal, std::span<const ScanChannel> channels,
-        const Clock& clock) noexcept;
+        const Clock& clock, const FailSafeSettings& fail_safe = {}) noexcept;
 
-    // One scan of every channel, on the scan thread: the orders taken and
-    // written (write_outputs, D-265), then read_inputs, each sample
-    // processed and written, a read other than OK (FAILED, or an ABSENT
+    // One scan of every channel, on the scan thread. A stop or generation
+    // limit requested since the last cycle is applied first. Then per
+    // channel (13.5, D-272): the orders taken and checked; each order to
+    // be written ends control lost of its output (`order_accepted`); every
+    // fail-safe row is evaluated and its write sent if due
+    // (set_safe_state); the orders written (write_outputs, D-265), a line
+    // with a fail-safe write in this cycle left out; then read_inputs, each
+    // sample processed and written, a read other than OK (FAILED, or an ABSENT
     // that 13.5 allows from open_channel only) written COMM_FAIL to every
     // input point of the channel, an input an OK read left out written
     // COMM_FAIL, then the staleness check. After every channel, if any
@@ -150,6 +179,48 @@ public:
     // thread: the main thread publishes them as the channel's diagnostics
     // (13.1's slow calls; #107) while the scan thread counts.
     [[nodiscard]] ScanCounts counts(std::size_t index) const noexcept;
+
+    // Any thread: the writer's stop signal (8.13.2 "Shutdown") and its own
+    // measure of the generation limit passed (CS 13.5, G6). Each is applied
+    // at the start of the next cycle, on the scan thread, so the table
+    // keeps one thread (D-253).
+    void request_fail_safe_shutdown() noexcept {
+        shutdown_requested_.store(true, std::memory_order_release);
+    }
+    void request_generation_limit() noexcept {
+        generation_requested_.store(true, std::memory_order_release);
+    }
+
+    // The fail-safe rows and where each is; any thread.
+    [[nodiscard]] std::size_t fail_safe_rows() const noexcept {
+        return places_.size();
+    }
+    [[nodiscard]] FailSafePlace fail_safe_place(
+        std::uint32_t row) const noexcept {
+        return row < places_.size() ? places_[row] : FailSafePlace{};
+    }
+    // A row's state as the scan thread last published it, for the main
+    // thread (`<output>.failsafe`, 8.13.3); NONE for an unknown row.
+    [[nodiscard]] FailSafeState fail_safe_state(
+        std::uint32_t row) const noexcept;
+    // Rows that reached FAILED since the engine was built: the main thread
+    // logs each (8.13.3; D-272). Any thread.
+    [[nodiscard]] std::uint64_t fail_safe_failures() const noexcept {
+        return failures_.load(std::memory_order_relaxed);
+    }
+    // The journal (8.13.5): the thread that posts it takes the records;
+    // `safe_unjournalled` is what the ring had no room for.
+    [[nodiscard]] bool take_fail_safe_record(FailSafeRecord& out) noexcept {
+        return table_->take_record(out);
+    }
+    [[nodiscard]] std::uint64_t safe_unjournalled() const noexcept {
+        return table_->unjournalled();
+    }
+    // True while a write on channel `index` was answered NOT_WRITTEN although
+    // the channel read usable: the HAL and the channel's state disagree.
+    // The main thread logs it once when it starts and once when it stops
+    // (the SCADA ruling on PR 349; D-272). Any thread.
+    [[nodiscard]] bool hal_disagrees(std::size_t index) const noexcept;
 
     // Wakes of the command thread that failed other than with EAGAIN:
     // counted, never logged (13.3, 0.16). Any thread.
@@ -174,6 +245,9 @@ private:
         std::atomic<std::uint64_t> missing_samples{0};
         std::atomic<std::uint64_t> orders_written{0};
         std::atomic<std::uint64_t> write_failures{0};
+        std::atomic<std::uint64_t> safe_writes{0};
+        std::atomic<std::uint64_t> safe_failures{0};
+        std::atomic<bool> disagrees{false};
     };
 
     struct Channel {
@@ -196,11 +270,42 @@ private:
         std::vector<HalWrite> writes;
         std::vector<HalWriteResult> results;
         std::vector<std::size_t> batch;
+        // The indexes into `pending` that leave it after write_orders.
+        std::vector<std::size_t> dropped;
+        // The fail-safe rows (D-272): the first output of each device by
+        // its index within the channel, each output's row or
+        // NO_FAIL_SAFE_ROW, the channel's rows, and one set_safe_state
+        // call's writes, results and rows; each reserved in create().
+        std::vector<std::uint32_t> first_output;
+        std::vector<std::uint32_t> row_of;
+        std::vector<std::uint32_t> rows;
+        std::vector<HalWrite> safe_writes;
+        std::vector<HalWriteResult> safe_results;
+        std::vector<std::uint32_t> safe_rows;
+        std::vector<const TagValue*> safe_shown;
+        // The last HAL call on the channel was not FAILED: with an open
+        // state, the device is usable (check 8; D-253 "for c2").
+        bool hal_ok = true;
     };
 
     SCADA_RT void scan_channel(Channel& channel) noexcept;
+    // scan_engine_fail_safe.cpp. The requests of the stop and the
+    // generation limit; the cycle's fail-safe part; the target's tag and
+    // `<output>.failsafe` after it.
+    SCADA_RT void take_fail_safe_requests(std::int64_t now) noexcept;
+    SCADA_RT bool fail_safe_cycle(Channel& channel, std::int64_t now) noexcept;
+    SCADA_RT void send_safe_writes(Channel& channel, std::int64_t now) noexcept;
+    SCADA_RT void publish_fail_safe_states(Channel& channel) noexcept;
+    SCADA_RT [[nodiscard]] std::uint32_t row_of(
+        const Channel& channel, std::uint32_t device,
+        std::uint32_t output) const noexcept;
+    SCADA_RT [[nodiscard]] bool line_has_safe_write(
+        const Channel& channel, std::uint32_t line) const noexcept;
     // scan_engine_orders.cpp. Each returns whether it posted an outcome.
+    // pick_orders checks the orders and keeps those to be written this
+    // cycle in `batch`, unclaimed; write_orders claims and writes them.
     SCADA_RT static bool take_orders(Channel& channel) noexcept;
+    SCADA_RT bool pick_orders(Channel& channel, std::int64_t now) noexcept;
     SCADA_RT bool write_orders(Channel& channel) noexcept;
     // The refusal of order `order`, nothing sent: claimed, then ended with
     // `answer`; nothing when the stop claimed it first. True when posted.
@@ -209,9 +314,16 @@ private:
     // The answer of an order whose first byte may not leave now, or none.
     SCADA_RT [[nodiscard]] static std::optional<Answer> check_order(
         Channel& channel, const Order& order, std::int64_t now_ns) noexcept;
-    // The tag of an order's target after its write (8.10; 13.2, 0.16).
+    // The tag of an order's target after its write (8.10; 13.2, 0.16), and
+    // of any target, given the value an OK shows (fail-safe writes too).
     SCADA_RT void settle_target(Channel& channel, const Order& order,
                                 HalWriteResult result) noexcept;
+    SCADA_RT void settle_point(Channel& channel, std::uint32_t device,
+                               std::uint32_t point_index, HalWriteResult result,
+                               const TagValue& written) noexcept;
+    // Whether a write's result shows the HAL and the channel disagree.
+    SCADA_RT static void note_result(Channel& channel, HalStatus status,
+                                     HalWriteResult result) noexcept;
     SCADA_RT void deliver(Channel& channel,
                           std::span<const DeliveredSample> samples,
                           const SampleTimes& times) noexcept;
@@ -232,6 +344,17 @@ private:
     std::vector<DeliveredSample> samples_;
     ProcessedSample processed_{};
     std::atomic<std::uint64_t> wake_errors_{0};
+    // The fail-safe table and its rows (D-272): where each row is, the
+    // state last written to its `<output>.failsafe` (8 for none yet, so the
+    // first cycle writes every row) and the state published to any thread.
+    std::unique_ptr<FailSafeTable> table_;
+    std::vector<FailSafePlace> places_;
+    std::vector<std::uint8_t> shown_;
+    // Sized once in create() and never resized: atomics cannot move.
+    std::vector<std::atomic<std::uint8_t>> published_;
+    std::atomic<std::uint64_t> failures_{0};
+    std::atomic<bool> shutdown_requested_{false};
+    std::atomic<bool> generation_requested_{false};
 };
 
 }  // namespace scada::driver::detail

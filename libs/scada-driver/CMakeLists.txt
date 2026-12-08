@@ -36,6 +36,7 @@ scada_add_library(scada-driver
     src/realtime_thread.cpp
     src/fail_safe.cpp
     src/scan_engine.cpp
+  src/scan_engine_fail_safe.cpp
   src/scan_engine_orders.cpp
     src/scan_worker.cpp
     src/scheduler.cpp
