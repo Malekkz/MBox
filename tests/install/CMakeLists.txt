@@ -39,7 +39,9 @@ set(rejected_cases
   "recover-restarted|${unitdir}/scada-conf-recover.service|APPEND|Restart=on-failure"
   "recover-syscall-filter|${unitdir}/scada-conf-recover.service|APPEND|SystemCallFilter=@system-service"
   "user-missing|${SCADA_INSTALL_SYSUSERSDIR}/scada-processes.conf|DELETE|scada-audit"
-  "preset-without-observe|${SCADA_INSTALL_SYSTEMD_PRESETDIR}/50-scada.preset|DELETE|scada-conf-observe")
+  "preset-without-observe|${SCADA_INSTALL_SYSTEMD_PRESETDIR}/50-scada.preset|DELETE|scada-conf-observe"
+  "drivers-default-arenas|${unitdir}/scada-drv-.service.d/environment.conf|DELETE|^Environment=MALLOC_ARENA_MAX=1$"
+  "drivers-second-arena-setting|${unitdir}/scada-drv-.service.d/environment.conf|APPEND|Environment=MALLOC_ARENA_MAX=8")
 foreach(case IN LISTS rejected_cases)
   string(REPLACE "|" ";" fields "${case}")
   list(GET fields 0 name)

@@ -61,7 +61,13 @@ the version store (D-207, amending D-142):
   Other attach errors end the process with exit 1.
 - Once attached, one writer thread per owner writes 9.1 (BAD, NOT_INIT)
   at once; the loader thread loads the generation's file while the main
-  thread keeps the heartbeat. A generation that retires during the load or
+  thread keeps the heartbeat. One loader thread serves every load of the
+  process, kept idle between loads, so that a compile is not given another
+  malloc arena each time (D-263). A driver's unit runs it with one arena,
+  `MALLOC_ARENA_MAX=1`, from the drop-in `scada-drv-.service.d/environment.conf`
+  (a prefix drop-in: systemd 246 or newer, which older versions ignore
+  without a message); started without its unit, as in most tests, it has
+  the C library's default arenas. A generation that retires during the load or
   the start is left at once and the next one attached, never an exit; a
   load that ends after that, or no longer matches the header, is dropped
   and done again after the new attach.
