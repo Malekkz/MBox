@@ -6604,6 +6604,65 @@ Consequences:
 - The allocation, the read of a retain file and the read of the boot_id call the operating system directly and have no seam. A real storm of signals cannot be produced deterministically, so they are covered by the helper's tests, and each site is a one-line call of it.
 - `PREFAULT_ATTEMPTS` (D-248) keeps its own template in `peer_regions.h`; it has the same number and shape.
 
+## D-252: The scan of local I/O: engine, scan thread, SCHED_FIFO request, conformance tests 3 and 29 (#287, slice b)
+
+Date: 2026-12-07
+Phase / issue: 2, #287 (slice 287-b, on 287-a)
+Status: plan approved by the lead. Order execution is slice 287-b2, its own pull request with review by a person, because it is command handling. Wiring into a running `scada-io` is #107.
+
+Context: DI 13.1, 13.3 and 13.5 (0.14, proposed) give the scan cycle, its system calls and the HAL. 287-a gave the interface, the compile with a HAL and the test HAL. Nothing ran a scan.
+
+Decision:
+- **`detail::ScanEngine` (`src/scan_engine.h`).**
+  - `create` is outside the cycle and allocates. Per channel it holds:
+    - a point state per point, reset at the clock's time (9.1);
+    - each point's (device, point) by its index within the channel (13.5);
+    - whether the point is an input: no output targets it.
+
+    There is one sample buffer, sized for the channel with the most points.
+  - Each channel has its compiled form, the state `open_channel` gave it, and its own `TagSink`, as a protocol channel has.
+  - `scan()` is `SCADA_RT`. Per channel:
+    - `read_inputs`;
+    - each sample through `process_sample` to `write_point`, inside one delivery;
+    - a FAILED read writes COMM_FAIL to every input of the channel. So does an ABSENT from `read_inputs`: 13.5 allows ABSENT from `open_channel` only, and the safe reading of a backend that answers it anyway is that nothing was read (the SCADA review of PR 320, N2);
+    - an input an OK read left out is written COMM_FAIL for that scan, and counted. Otherwise a backend bug would leave the point untouched, and without `max_age` it would stay GOOD (the SCADA review of PR 320, N1);
+    - `check_stale` on every input.
+
+    A sample naming no input point is stray: one naming an output's point or an index past the channel's points, and one the sample buffer had no room for. Stray samples are counted, never written. A local output's point is never read (13.2).
+  - A local point has no companions (CS annex B), so `process_sample` gets none.
+  - **Counts per channel:** reads, read failures, slow calls (above 1 ms, 13.1), stray samples and missing samples (inputs an OK read left out). They are atomics written by the scan thread and readable by any thread, so #107's main thread can publish them as diagnostics.
+  - Moving a channel to a helper (13.1) waits for #107's helper threads.
+- **`detail::ScanWorker` (`src/scan_worker.h`).**
+  - One thread with the protocol workers' stack size (256 KiB, more under the sanitizers).
+  - The cycle:
+    1. one `scan()`;
+    2. the progress counter (2.6);
+    3. `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME)` to the next period.
+
+    A scan longer than its period is an overrun: the next cycle starts at once, and missed periods are not caught up.
+  - **Stop:** a flag read once per cycle, so the loop makes no call outside 13.3 (no `ppoll`) and ends within one period. The destructor stops and joins.
+  - `run()` runs the loop on the calling thread, for the probe of test 29.
+  - The period is a constructor argument (the fastest control task period, #107). A period of 0 or less would make the loop spin: `start()` refuses it with INVALID_ARGUMENT, and `run()` returns before any scan.
+  - No order eventfd: orders are 287-b2's.
+- **`try_realtime(priority)` (`scada/driver/realtime_thread.h`).**
+  - It puts the calling thread under SCHED_FIFO and never fails hard.
+  - A priority outside 1 to 99 is EINVAL without a call. A refusal leaves the scheduler as it was and returns the errno.
+  - The scan thread asks for it once at its start, outside the cycle, with `realtime.io_priority` (0: not asked).
+  - It pushes one log record to its queue: MESSAGE_ID `io-scan-realtime` with `RT_PRIORITY` and `APPLIED`, plus `ERRNO` (`EPERM`, `EINVAL` or `other`) when refused, at WARNING. That way an operator sees the fallback mode of 13.1, where slow calls are counted and never acted on. The 13.1 rule reads the same outcome (`ScanWorker::realtime()`).
+  - `mlockall` is the process's, in #107's main.
+  - The record joins DI 11.3's list of records with #107, which logs it.
+
+Consequences:
+- Unit tests:
+  - `ScanEngineTest.*`: each input to its own device and point across two devices; the output not read; one delivery per scan; a failed read giving COMM_FAIL on every input and the next good read clearing it; inputs going stale past `max_age`; a call over 1 ms counted slow.
+  - `ScanEngineCreate.*`: a channel without its state refused; the counts of an unknown channel zero.
+  - `ScanWorkerTest.*`: scans each period until stopped; an overrun; no second start; the loop on the calling thread; a SCHED_FIFO request applied or refused with EPERM, the scan going on either way; the outcome logged once at start.
+  - `TryRealtime.*`: a priority out of range refused without asking.
+- **Conformance test 3, scan half** (`scada-driver-scan-alloc-test`, not in sanitizer builds). 10,000 cycles of the loop on a thread of its own count 0 allocations of `operator new`, `malloc`, `calloc`, `realloc` and `mmap`. The cycles include a failed read every 7th cycle, 100 failed in a row past a 10 ms `max_age`, inputs changing, and the stop from inside the loop. Mutant: a vector reserved in `scan()` counts 10,000.
+- **Conformance test 29, first part** (`scada-driver-scan-trace-integration-test`, native builds without a sanitizer). A probe runs 300 cycles of 1 ms on its main thread, with read errors. The only system calls between the markers are `clock_nanosleep` and `clock_gettime`, and `restart_syscall`: the kernel resuming the same `clock_nanosleep` after the tracer interrupted it, not a new call, so that a loaded runner does not fail the test (the systems review of PR 320). Mutant: a `getppid` in `scan()` is reported.
+- **What test 29 does not cover yet:** the writes come with 287-b2; a generation change and `scada_tag_notify` on the scan thread with #107 (the lead notes it there); the hardware backends with #107.
+- The shared `RecordingTags` of the driver tests records a BOOL value as 0 or 1.
+
 ## D-255: The decode text buffer and the chain text room (#302, DI 0.13)
 
 Date: 2026-12-07

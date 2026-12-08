@@ -33,6 +33,9 @@ scada_add_library(scada-driver
     src/point_rules.cpp
     src/raw_value.cpp
     src/sample_processing.cpp
+    src/realtime_thread.cpp
+    src/scan_engine.cpp
+    src/scan_worker.cpp
     src/scheduler.cpp
     src/serial_transport.cpp
     src/active_watch.cpp
