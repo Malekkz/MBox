@@ -89,8 +89,11 @@ std::uint64_t command(OrderLink& link, int wake, std::uint32_t point,
     std::uint64_t answered = 0;
     std::uint64_t tickets = 0;
     while (!done.load(std::memory_order_acquire)) {
+        // Empties the wake; nothing to read (EAGAIN) is as good.
         std::uint64_t count = 0;
-        (void)::read(wake, &count, sizeof(count));
+        if (::read(wake, &count, sizeof(count)) < 0) {
+            count = 0;
+        }
         Outcome outcome{};
         while (link.take_outcome(outcome)) {
             ++answered;
