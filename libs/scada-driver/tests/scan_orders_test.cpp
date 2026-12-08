@@ -124,6 +124,26 @@ protected:
         engine_ = std::move(made).value();
     }
 
+    // The engine over two channels of the same configuration, each with its
+    // own link to the one command eventfd: the first link, and `second`.
+    void build_two(OrderLink& second) {
+        ASSERT_TRUE(second.open(wake_.get()).ok());
+        const std::array<ScanChannel, 2> channels{
+            ScanChannel{.compiled = &config_.channels.at(0),
+                        .state = state_.get(),
+                        .tags = &tags_,
+                        .link = &link_,
+                        .host = &host_},
+            ScanChannel{.compiled = &config_.channels.at(0),
+                        .state = state_.get(),
+                        .tags = &tags_,
+                        .link = &second,
+                        .host = &host_}};
+        auto made = ScanEngine::create(hal_, channels, clock_);
+        ASSERT_TRUE(made.ok());
+        engine_ = std::move(made).value();
+    }
+
     // The index into d1's outputs of the output that targets `point`.
     [[nodiscard]] std::uint32_t output_of(std::uint32_t point) const {
         const auto& outputs = config_.channels.at(0).devices.at(0).outputs;
@@ -215,8 +235,11 @@ TEST_F(ScanOrdersTest, AnOkWriteSetsTheLineAndAnswersOk) {
     EXPECT_TRUE(lines().lines[5].level);
     EXPECT_EQ(lines().lines[5].writes, 1U);
     EXPECT_EQ(engine().counts(0).orders_written, 1U);
-    // A rw target is not written on OK: only a wo target's is (8.10).
-    EXPECT_EQ(tags().point(0, LAMP).writes, 0);
+    // A rw target too is written, not confirmed (8.10): no local output is
+    // read back (the SCADA review of PR 332).
+    EXPECT_EQ(tags().point(0, LAMP).writes, 1);
+    EXPECT_EQ(tags().point(0, LAMP).quality, tag::Quality::UNCERTAIN);
+    EXPECT_TRUE(tags().has_flag(0, LAMP, tag::QualityFlag::LOCAL_TIME));
     // Each device of the open channel runs, with the scan's epoch.
     EXPECT_EQ(link().device(0).state(), DeviceStatus::RUNNING);
     EXPECT_EQ(link().device(0).epoch(), detail::SCAN_DEVICE_EPOCH);
@@ -295,6 +318,24 @@ TEST_F(ScanOrdersTest, AnUnknownWriteIsBadCommFailKeepingTheLastValue) {
     EXPECT_EQ(valve.quality, tag::Quality::BAD);
     EXPECT_TRUE(tags().has_flag(0, VALVE, tag::QualityFlag::COMM_FAIL));
     EXPECT_EQ(valve.value, 1);  // the last value, not the order's
+}
+
+// 13.2 (0.16): the later write that settles an UNKNOWN is an OK, after
+// which the target is written, not confirmed, again (8.10).
+TEST_F(ScanOrdersTest, AnOkAfterAnUnknownSettlesTheTarget) {
+    lines().unknown_writes = 1;
+    Order unknown = order(LAMP, OrderList::ON);
+    admit(unknown);
+    ASSERT_EQ(one_outcome().status, SCADA_RESULT_TIMEOUT);
+    ASSERT_EQ(tags().point(0, LAMP).quality, tag::Quality::BAD);
+    Order settled = order(LAMP, OrderList::ON);
+    admit(settled);
+    ASSERT_EQ(one_outcome().status, SCADA_RESULT_OK);
+    const RecordingTags::Written lamp = tags().point(0, LAMP);
+    EXPECT_EQ(lamp.quality, tag::Quality::UNCERTAIN);
+    EXPECT_TRUE(tags().has_flag(0, LAMP, tag::QualityFlag::LOCAL_TIME));
+    EXPECT_FALSE(tags().has_flag(0, LAMP, tag::QualityFlag::COMM_FAIL));
+    EXPECT_EQ(lamp.value, 1);
 }
 
 TEST_F(ScanOrdersTest, AChannelNotOpenRefusesWithoutAHalCall) {
@@ -412,6 +453,25 @@ TEST_F(ScanOrdersTest, OneWakePerCycleThatPostedAndNoneOtherwise) {
     EXPECT_EQ(wakes(), 1U);
     engine().scan();
     EXPECT_EQ(wakes(), 0U);
+}
+
+// Two links that both posted in a cycle: still one wake of the command
+// thread, after the last channel (13.3, 0.16): the bound holds across
+// links, each a copy of the one eventfd.
+TEST_F(ScanOrdersTest, TwoLinksThatPostedMakeOneWake) {
+    OrderLink second{CAPACITY, 2};
+    build_two(second);
+    Order lamp_on = order(LAMP, OrderList::ON);
+    Order valve_on = order(VALVE, OrderList::ON);
+    admit(lamp_on);
+    ASSERT_TRUE(second.admit(valve_on));
+    (void)wakes();
+    engine().scan();
+    EXPECT_EQ(outcomes().size(), 1U);
+    detail::Outcome outcome{};
+    EXPECT_TRUE(second.take_outcome(outcome));
+    EXPECT_EQ(outcome.ticket, valve_on.ticket);
+    EXPECT_EQ(wakes(), 1U);
 }
 
 // EAGAIN: the counter is full, so the eventfd is readable already; the

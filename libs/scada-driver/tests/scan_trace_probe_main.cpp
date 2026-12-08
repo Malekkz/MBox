@@ -5,8 +5,10 @@
 // channel takes no orders. With `--orders` a second thread, which the
 // tracer does not follow, plays the command thread: it keeps the link full
 // of orders of the one output and reads their outcomes, so that the scan
-// thread's order calls are traced. With `--orders-idle` the link is there
-// and no order comes. It prints one line: "cycles=N failures=F slow=S
+// thread's order calls are traced. With `--orders-full-wake` the same, with
+// the command thread's eventfd counter full and never read, so that every
+// wake meets EAGAIN. With `--orders-idle` the link is there and no order
+// comes. It prints one line: "cycles=N failures=F slow=S
 // overruns=O answered=A written=W order_fd=R command_fd=C". The slow-call
 // count is indicative only: the tracer slows every call.
 
@@ -40,6 +42,7 @@
 
 #include <poll.h>
 #include <sys/eventfd.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 namespace {
@@ -67,6 +70,7 @@ using scada::driver::detail::Outcome;
 constexpr std::uint64_t CYCLES = 300;
 constexpr std::size_t LINK_CAPACITY = 4;
 constexpr int COMMAND_POLL_MS = 1;
+constexpr std::uint64_t FULL_EVENTFD_COUNT = 0xFFFF'FFFF'FFFF'FFFEU;
 constexpr std::int64_t ORDER_LIFE_NS = 60'000'000'000;
 constexpr std::uint64_t FAILING_EVERY = 7;
 constexpr std::int64_t PERIOD_NS = 1'000'000;
@@ -82,19 +86,23 @@ public:
 };
 
 // The command thread's part: keeps `link` full of orders of output 0 of
-// device 0, alternately ON and OFF, and reads their outcomes, until `done`.
-// Returns how many outcomes it read.
-std::uint64_t command(OrderLink& link, int wake, std::uint32_t point,
-                      const SystemClock& clock, const std::atomic<bool>& done) {
+// device 0, alternately ON and OFF, and reads their outcomes, until `done`,
+// then once more for the outcomes of the scan thread's last cycle (the
+// systems review of PR 332). With `read_wake` false it never reads the
+// eventfd, so a counter filled before the run stays full and every wake
+// of the scan thread meets EAGAIN. Returns how many outcomes it read.
+std::uint64_t command(OrderLink& link, int wake, bool read_wake,
+                      std::uint32_t point, const SystemClock& clock,
+                      const std::atomic<bool>& done) {
     std::uint64_t answered = 0;
     std::uint64_t tickets = 0;
+    Outcome outcome{};
     while (!done.load(std::memory_order_acquire)) {
         // Empties the wake; nothing to read (EAGAIN) is as good.
         std::uint64_t count = 0;
-        if (::read(wake, &count, sizeof(count)) < 0) {
+        if (read_wake && ::read(wake, &count, sizeof(count)) < 0) {
             count = 0;
         }
-        Outcome outcome{};
         while (link.take_outcome(outcome)) {
             ++answered;
         }
@@ -113,7 +121,12 @@ std::uint64_t command(OrderLink& link, int wake, std::uint32_t point,
             }
         }
         pollfd entry{.fd = wake, .events = POLLIN, .revents = 0};
-        (void)::poll(&entry, 1, COMMAND_POLL_MS);
+        // A full counter is always readable: then only the timeout paces.
+        (void)::poll(&entry, read_wake ? 1 : 0, COMMAND_POLL_MS);
+    }
+    // The scan thread has stopped: what its last cycle posted is all there.
+    while (link.take_outcome(outcome)) {
+        ++answered;
     }
     return answered;
 }
@@ -123,8 +136,9 @@ std::uint64_t command(OrderLink& link, int wake, std::uint32_t point,
 int main(int argc, char** argv) {
     const std::string_view mode =
         argc > 1 ? std::string_view(*std::next(argv)) : std::string_view();
-    const bool with_link = mode == "--orders" || mode == "--orders-idle";
-    const bool commanded = mode == "--orders";
+    const bool full_wake = mode == "--orders-full-wake";
+    const bool commanded = mode == "--orders" || full_wake;
+    const bool with_link = commanded || mode == "--orders-idle";
     TestLines lines;
     const TestHal hal(lines);
     HalCompiled compiled = compile_with(hal, io_tree("hold"));
@@ -170,12 +184,23 @@ int main(int argc, char** argv) {
     };
     std::atomic<bool> done{false};
     std::uint64_t answered = 0;
+    if (full_wake) {
+        // The largest count an eventfd holds: each wake of the scan thread
+        // then meets EAGAIN, which it must not retry (13.3, 0.16).
+        const std::uint64_t full = FULL_EVENTFD_COUNT;
+        if (::write(wake.get(), &full, sizeof(full)) !=
+            static_cast<ssize_t>(sizeof(full))) {
+            return 1;
+        }
+    }
     std::thread commander;
     if (commanded) {
         const std::uint32_t point =
             compiled.config.channels.at(0).devices.at(0).outputs.at(0).point;
-        commander = std::thread(
-            [&] { answered = command(link, wake.get(), point, clock, done); });
+        commander = std::thread([&] {
+            answered =
+                command(link, wake.get(), !full_wake, point, clock, done);
+        });
     }
     scada::test::mark_trace_begin();
     worker.run();

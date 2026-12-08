@@ -6706,6 +6706,8 @@ Decision:
   - After every channel of a cycle, if any outcome was posted, the scan thread makes one `write` of 8 bytes to the command thread's eventfd (`OrderLink::wake_command`), after the last outcome is stored; none in a cycle that posted nothing.
   - EAGAIN (the counter is full, so the eventfd is readable already) counts as a wake and is not retried. Any other error is counted in `ScanEngine::wake_errors`, a relaxed counter, and never logged.
   - The order eventfd is read once per channel per cycle (`clear_order_wake`), then the ring is emptied (`next_order`). The protocol worker's `take_order` is unchanged.
+  - Two phrases of DI 0.16's 13.3 rows are committee conditions, adopted under the product owner's ruling to go with the committee's recommendation: "after the last outcome is stored" (the `write` row) and "one per channel per cycle" (the `read` row).
+  - **For 287-d:** once a link defers its wake (`set_deferred_wake`), code that posts an outcome outside the scan cycle (the stop, the hand-over) must call `wake_command` itself. Nothing else raises the command thread's eventfd for that link.
 - **Taking an order.**
   - A READ_NOW is refused REJECTED `NOT_SUPPORTED`: a local input is read every cycle.
   - An order of another `generation`, or of another `config_epoch` (0 is the running one), is ended ABORTED `NOT_STARTED` (as D-218).
@@ -6735,9 +6737,8 @@ Decision:
   - The times of the call are the first and last send.
   - Each outcome is posted after the call, never before.
 - **The target's tag.**
-  - On OK, a `wo` target is UNCERTAIN with LOCAL_TIME and the written value (8.10), not GOOD.
+  - On OK, every local target, `rw` or `wo`, is UNCERTAIN with LOCAL_TIME and the written value (8.10), not GOOD: no local output is read back (13.2), so an OK is the only news of its level, and it settles an earlier UNKNOWN (the SCADA review of PR 332).
   - On UNKNOWN, the target is BAD with COMM_FAIL, keeping its last value (`PointState::value`) until a later write settles it (13.2, 0.16).
-  - A `rw` local target is not written on OK.
 - **Device state.**
   - Each device of a channel whose open succeeded is published RUNNING with the epoch `SCAN_DEVICE_EPOCH` (1), which never moves while the engine lives: a local device has no restart.
   - A channel whose open failed (a null state in `ScanChannel`) is published CONNECTING, is not read, and refuses its orders as above.
@@ -6747,7 +6748,7 @@ Decision:
 - **Not in b2:** `set_safe_state` and the rule that an accepted order ends the fail-safe condition first (8.13.2), which are 287-c's; `at_start`, stop and the hand-over, which are 287-d's.
 
 Tests:
-- `ScanOrdersTest.*` (12, through a real `OrderLink` and the test HAL):
+- `ScanOrdersTest.*` (15, through a real `OrderLink` and the test HAL):
   - each HAL result's answer and `sent`;
   - a FAILED `write_outputs`;
   - the `wo` target on OK, and the UNKNOWN tag keeping its value;
@@ -6757,9 +6758,11 @@ Tests:
   - the stop's claim first;
   - two orders of one line in two cycles, in order;
   - one wake per cycle that posted, none otherwise;
-  - EAGAIN with a counter filled in advance, the outcome still seen.
+  - EAGAIN with a counter filled in advance, the outcome still seen;
+  - an OK after an UNKNOWN settling the target, and an OK on a `rw` target UNCERTAIN with LOCAL_TIME;
+  - two links that both posted in a cycle making one wake (`TwoLinksThatPostedMakeOneWake`): the bound across links is shown by this unit test, not by the trace, which runs one channel.
 - **Conformance test 3** (`FullOrderQueue.TenThousandCyclesAllocateNothing`): 10,000 cycles with the link kept full allocate nothing, the command side's admits and outcome reads included.
-- **Conformance test 29** (`ScanTrace.OrdersMakeOneReadAndAtMostOneWakePerCycle`, `ScanTrace.ACycleThatPostsNoOutcomeMakesNoWrite`). The tracer now records each call's first argument as a descriptor. With orders on every cycle: one `read` per cycle, of the order eventfd only; at most one `write` per cycle, of the command thread's eventfd only; 300 orders written in 300 cycles. With a link and no order: no `write` at all.
+- **Conformance test 29** (`ScanTrace.OrdersMakeOneReadAndAtMostOneWakePerCycle`, `ScanTrace.AWakeThatMeetsAFullCounterIsNotRetried`, `ScanTrace.ACycleThatPostsNoOutcomeMakesNoWrite`). The tracer now records each call's first argument as a descriptor. With orders on every cycle: one `read` per cycle, of the order eventfd only; at most one `write` per cycle, of the command thread's eventfd only; 300 orders written in 300 cycles. With the command thread's eventfd counter full and never read, every wake meets EAGAIN and is not retried: still at most one `write` per cycle. With a link and no order: no `write` at all. The probe's command thread reads the last cycle's outcomes after the stop, so that every order written is counted answered under load (the systems review of PR 332).
 - **Mutants**, each killed by the tests:
   - a wake at every answer;
   - NOT_WRITTEN counted as sent;
@@ -6767,4 +6770,5 @@ Tests:
   - an allocation in `write_orders`;
   - no check 6;
   - UNKNOWN not marking the tag;
-  - a wake without an outcome.
+  - a wake without an outcome;
+  - a retry of the wake after EAGAIN, killed by `AWakeThatMeetsAFullCounterIsNotRetried` (the C++ review of PR 332).

@@ -138,31 +138,57 @@ TEST(ScanTrace, PollsAndReadErrorsMakeOnlyTheCallsOf13_3) {
     (void)std::fputs(("probe: " + result.out).c_str(), stdout);
 }
 
-// Orders on every cycle: one read of the order eventfd per cycle, and at
-// most one write per cycle, of the command thread's eventfd only.
-TEST(ScanTrace, OrdersMakeOneReadAndAtMostOneWakePerCycle) {
-    const scada::test::TraceResult result = trace_probe("--orders");
-    ASSERT_TRUE(result.traced);
-    ASSERT_EQ(result.exit_code, 0) << result.out;
-    ASSERT_EQ(result.marked_parts, 1) << result.out;
-    const long answered = field(result.out, "answered");
-    const long written = field(result.out, "written");
-    const long order_fd = field(result.out, "order_fd");
-    const long command_fd = field(result.out, "command_fd");
-    ASSERT_GE(order_fd, 0) << result.out;
-    ASSERT_GE(command_fd, 0) << result.out;
-    // Orders reached write_outputs: one line, so at most one per cycle.
-    EXPECT_GT(written, 0) << result.out;
-    EXPECT_LE(written, 300) << result.out;
-    EXPECT_GE(answered, written) << result.out;
-    const OrderCalls calls = order_calls(result, static_cast<int>(order_fd),
-                                         static_cast<int>(command_fd));
+// Orders reached write_outputs, at most one per cycle on one line, and
+// every one written was answered: the command thread reads the last
+// cycle's outcomes after the stop.
+void expect_orders_answered(const std::string& out) {
+    const long answered = field(out, "answered");
+    const long written = field(out, "written");
+    EXPECT_GT(written, 0) << out;
+    EXPECT_LE(written, 300) << out;
+    EXPECT_GE(answered, written) << out;
+}
+
+// One read of the order eventfd per cycle, at most one write per cycle,
+// and no call outside 13.3.
+void expect_order_calls(const scada::test::TraceResult& result, int order_fd,
+                        int command_fd) {
+    const OrderCalls calls = order_calls(result, order_fd, command_fd);
     EXPECT_TRUE(calls.strays.empty())
         << "calls outside 13.3, by number(descriptor): " << calls.strays;
     EXPECT_EQ(calls.reads, 300U);  // one per cycle
     EXPECT_GT(calls.writes, 0U);
     EXPECT_LE(calls.most_in_a_cycle, 1U);
+}
+
+// The probe run with orders every cycle (`--orders`, or `--orders-full-wake`
+// with the command thread's eventfd counter full): one read of the order
+// eventfd per cycle, at most one write per cycle, of the command thread's
+// eventfd only, and every order written answered.
+void expect_one_read_and_at_most_one_wake(const std::string& mode) {
+    const scada::test::TraceResult result = trace_probe(mode);
+    ASSERT_TRUE(result.traced);
+    ASSERT_EQ(result.exit_code, 0) << result.out;
+    ASSERT_EQ(result.marked_parts, 1) << result.out;
+    const long order_fd = field(result.out, "order_fd");
+    const long command_fd = field(result.out, "command_fd");
+    ASSERT_GE(order_fd, 0) << result.out;
+    ASSERT_GE(command_fd, 0) << result.out;
+    expect_orders_answered(result.out);
+    expect_order_calls(result, static_cast<int>(order_fd),
+                       static_cast<int>(command_fd));
     (void)std::fputs(("probe: " + result.out).c_str(), stdout);
+}
+
+TEST(ScanTrace, OrdersMakeOneReadAndAtMostOneWakePerCycle) {
+    expect_one_read_and_at_most_one_wake("--orders");
+}
+
+// Every wake meets EAGAIN (the counter is full and never read): it is not
+// retried, so still at most one write per cycle (13.3, 0.16; the C++
+// review of PR 332).
+TEST(ScanTrace, AWakeThatMeetsAFullCounterIsNotRetried) {
+    expect_one_read_and_at_most_one_wake("--orders-full-wake");
 }
 
 // A link but no order: the read of each cycle, and no write at all.

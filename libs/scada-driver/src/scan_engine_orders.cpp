@@ -301,9 +301,12 @@ SCADA_RT void ScanEngine::settle_target(Channel& channel, const Order& order,
     const std::uint32_t index =
         channel.first_point[order.device] + output.point;
     PointState& state = channel.states[index];
-    if (result == HalWriteResult::OK && point.access == Access::WO) {
-        // Written, not confirmed (8.10): UNCERTAIN with LOCAL_TIME, never
-        // GOOD; the source time is the time of the OK.
+    if (result == HalWriteResult::OK) {
+        // Written, not confirmed (8.10), for every local target, rw or wo:
+        // a local output is never read back (13.2), so an OK is the only
+        // news of its level, and it settles an earlier UNKNOWN. UNCERTAIN
+        // with LOCAL_TIME, never GOOD; the source time is the time of the
+        // OK (the SCADA review of PR 332).
         state.value = order.value.written;
         state.quality = tag::Quality::UNCERTAIN;
         state.flags = SCADA_FLAG_LOCAL_TIME;
