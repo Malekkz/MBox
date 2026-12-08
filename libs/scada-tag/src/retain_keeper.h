@@ -267,6 +267,14 @@ public:
         checks_between_writes_ = checks_between_writes(period_ns);
     }
 
+    // The `config_hash` written into every file from now on: that of the
+    // tag set of a new generation, after a change while running (decision
+    // D-228). A file written for a retired generation's owner carries it
+    // too, as at a start that finds such a generation.
+    void set_config_hash(const ConfigHash& config_hash) noexcept {
+        config_hash_ = config_hash;
+    }
+
     // Waits until the writer has finished every file handed to it, and
     // reports what it did; hands it nothing new.
     void wait_written(CheckReport& report);

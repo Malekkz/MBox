@@ -70,14 +70,17 @@ constexpr std::string_view USAGE =
     "watch of the store, and a look every 5 s). A new version with the same\n"
     "tag set (a reload, or a switch back to the version it runs) is reported\n"
     "at once: its config_id in sys.proc.tagd.config_id, with\n"
-    "sys.proc.tagd.config_state 1. A new tag set takes effect when\n"
-    "scada-tagd next starts. If the tag set of active cannot be built (it is\n"
+    "sys.proc.tagd.config_state 1. A new tag set builds the next\n"
+    "generation while the old one runs; the old one is retired and its\n"
+    "processes move to the new one. If that tag set cannot be built (it is\n"
     "not valid, does not match the version's config_hash, or does not fit\n"
-    "in shared memory) and there is no generation, it writes refused.json\n"
-    "in the run directory for scada-conf, reports readiness and waits for\n"
-    "the next version; the record is removed before every build. With\n"
-    "--tag-set it builds from that file instead, follows no store, reports\n"
-    "no config_id and writes no refusal record.\n"
+    "in shared memory), or the change fails, the old generation is kept and\n"
+    "the new config_id is reported with config_state 2. If the tag set of\n"
+    "active cannot be built and there is no generation, it writes\n"
+    "refused.json in the run directory for scada-conf, reports readiness and\n"
+    "waits for the next version; the record is removed before every build.\n"
+    "With --tag-set it builds from that file instead, follows no store,\n"
+    "reports no config_id and writes no refusal record.\n"
     "\n"
     "At start it reuses the current generation if the tag set is unchanged,\n"
     "so that a restart does not disturb the other services. Otherwise it\n"
@@ -466,7 +469,12 @@ struct Following {
     // The last problem logged, so that a damaged `active` is logged once,
     // not at every 5 s look.
     std::string last_problem;
+    // The last reason a tag-set.json could not be read, logged once.
+    std::string last_unreadable;
 };
+
+std::optional<TagSet> tag_set_of(const confstore::Version& version,
+                                 std::string& reason, bool& unreadable);
 
 // Writes the version's `config_id` with `config_state` 1 to scada-tagd's
 // own tags (12.5, D-232): the report of a generation built from it, of a
@@ -522,8 +530,96 @@ void note_watch(ActiveFollower& follower, Logger& logger) {
     }
 }
 
-// One look at `active` from the main loop (13.5, D-227).
-void follow_active(GenerationHost& host, Following& following, Logger& logger,
+// How a generation change while a generation runs ended (13.5 G2, D-228).
+enum class Changed : std::uint8_t {
+    CHANGED,     // the new generation runs and its config_id is reported
+    KEPT,        // refused or failed: the old generation runs; state 2
+    UNREADABLE,  // tag-set.json cannot be read: looked at again later
+};
+
+// Writes the `config_id` of `meta` with `config_state` 2 to scada-tagd's
+// own tags in the generation it keeps (13.5: G2 refused), by the writer
+// rule of #289: `scada-conf` then switches `active` back.
+void report_refused(GenerationHost& host, const confstore::Meta& meta,
+                    Logger& logger) {
+    const std::optional<std::uint64_t> tag = config_id_tag(meta.config_id);
+    if (!tag.has_value()) {
+        logger.log(LogLevel::ERROR,
+                   "the version's config_id is not a digest; nothing is "
+                   "reported",
+                   {{"VERSION", std::to_string(meta.version)}});
+        return;
+    }
+    if (const Status written = host.set_config(*tag, 2); !written.ok()) {
+        logger.log(LogLevel::ERROR, "cannot report the refusal",
+                   {{"VERSION", std::to_string(meta.version)},
+                    {"STATUS", to_string(written.code())},
+                    {"DETAIL", written.message()}});
+    }
+}
+
+// G2 while a generation runs (13.5, D-228): the tag set of `version` is
+// read and checked, and the host changes to its generation. A tag set that
+// does not build is refused; any other failure of the change is a fault of
+// the unit, and the generation is kept all the same (the lead's ruling):
+// either way the old generation runs on and the version's config_id is
+// reported with state 2.
+Changed change_generation(GenerationHost& host, Following& following,
+                          const confstore::Version& version, Logger& logger) {
+    const std::string number = std::to_string(version.number);
+    std::string reason;
+    bool unreadable = false;
+    std::optional<TagSet> tag_set = tag_set_of(version, reason, unreadable);
+    if (!tag_set.has_value() && unreadable) {
+        if (reason != following.last_unreadable) {
+            logger.log(LogLevel::ERROR,
+                       "the tag set of the active version cannot be read; "
+                       "looking again in 5 s",
+                       {{"VERSION", number}, {"DETAIL", reason}});
+            following.last_unreadable = reason;
+        }
+        return Changed::UNREADABLE;
+    }
+    following.last_unreadable.clear();
+    std::string_view what =
+        "the tag set of the active version is refused; the generation is "
+        "kept";
+    std::string_view message_id = MESSAGE_ID_GENERATION_CHANGE_REFUSED;
+    if (tag_set.has_value()) {
+        std::string detail;
+        const Status changed = host.change(*tag_set, detail);
+        tag_set.reset();  // #213: the host keeps what it needs
+        if (changed.ok()) {
+            for (const std::string& note : host.notes()) {
+                logger.log(LogLevel::NOTICE, note);
+            }
+            logger.log(LogLevel::NOTICE, "generation changed",
+                       {{"GENERATION", std::to_string(host.generation())},
+                        {"VERSION", number}});
+            following.generation_hash = version.meta.config_hash;
+            report_config(host, version.meta, logger);
+            return Changed::CHANGED;
+        }
+        reason = std::string(changed.message()) + ": " + detail;
+        if (changed.code() != StatusCode::INVALID_ARGUMENT &&
+            changed.code() != StatusCode::RESOURCE_EXHAUSTED) {
+            what = "the generation change failed; the generation is kept";
+            message_id = MESSAGE_ID_GENERATION_CHANGE_FAILED;
+        }
+    }
+    // The state first, then the line: whoever reads the line finds the
+    // refusal already reported, as with "configuration reported".
+    report_refused(host, version.meta, logger);
+    logger.log(LogLevel::ERROR, what,
+               {{"VERSION", number},
+                {"REASON", reason},
+                {"MESSAGE_ID", std::string(message_id)}});
+    return Changed::KEPT;
+}
+
+// One look at `active` from the main loop (13.5, D-227, D-228). True when
+// the generation changed.
+bool follow_active(GenerationHost& host, Following& following, Logger& logger,
                    std::int64_t now) {
     std::string detail;
     Result<std::optional<confstore::Version>> seen =
@@ -531,27 +627,32 @@ void follow_active(GenerationHost& host, Following& following, Logger& logger,
     note_watch(following.follower, logger);
     if (!seen.ok()) {
         note_problem(logger, following.last_problem, std::move(detail));
-        return;
+        return false;
     }
     const std::optional<confstore::Version>& found = seen.value();
     if (!found.has_value()) {
-        return;
+        return false;
     }
     following.last_problem.clear();
     const confstore::Version& version = *found;
     const ActiveDecision decision =
         decide_change(version.meta, following.generation_hash);
+    bool changed = false;
     switch (decision.change) {
         case ActiveChange::RELOAD:
             report_config(host, version.meta, logger);
             break;
         case ActiveChange::GENERATION_CHANGE:
-            // The run-time generation change is slice 102g-2 (D-228).
-            logger.log(LogLevel::NOTICE,
-                       "the active version has another tag set; it takes "
-                       "effect when scada-tagd next starts",
-                       {{"VERSION", std::to_string(version.number)},
-                        {"CONFIG_HASH", version.meta.config_hash}});
+            switch (change_generation(host, following, version, logger)) {
+                case Changed::CHANGED:
+                    changed = true;
+                    break;
+                case Changed::KEPT:
+                    break;
+                case Changed::UNREADABLE:
+                    // Not handled: the next 5 s look gives it again.
+                    return false;
+            }
             break;
         case ActiveChange::BAD_CONFIG_ID:
             logger.log(LogLevel::ERROR,
@@ -561,6 +662,7 @@ void follow_active(GenerationHost& host, Following& following, Logger& logger,
             break;
     }
     following.follower.handled(version.number);
+    return changed;
 }
 
 // Runs until a stop signal arrives. Returns the process exit code.
@@ -569,7 +671,7 @@ int serve(GenerationHost& host, Notifier& notifier,
           const NotifySettings& settings, const sigset_t& signals,
           Logger& logger, SuspendWatch& suspend, const RunHooks& hooks,
           Following* following) {
-    const std::int64_t period = loop_period_ns(host, settings);
+    std::int64_t period = loop_period_ns(host, settings);
     // Decision D-62: how many checks pass between two writes of one owner's
     // retain file follows from the real period of the checks.
     host.set_check_period(period);
@@ -587,8 +689,11 @@ int serve(GenerationHost& host, Notifier& notifier,
         log_report(logger, report, late_log, now);
         log_retained(logger, report);
         note_suspend(logger, suspend);
-        if (following != nullptr) {
-            follow_active(host, *following, logger, now);
+        if (following != nullptr &&
+            follow_active(host, *following, logger, now)) {
+            // The new tag set may have another check interval (D-62).
+            period = loop_period_ns(host, settings);
+            host.set_check_period(period);
         }
         if (feed_period.has_value() && now >= next_feed) {
             const bool fed = notifier.watchdog().ok();
@@ -900,27 +1005,27 @@ std::optional<TagSet> tag_set_of(const confstore::Version& version,
 
 // Records that the tag set of `version` is refused with no generation to
 // keep (13.5), in `refused.json` of the run directory open as `run_dir`.
+// The record is written before anything is logged, so that whoever reads
+// a line about the refusal finds the record already there.
 void record_refusal(int run_dir, const confstore::Version& version,
                     const std::string& reason, Logger& logger) {
+    std::string detail;
+    const Result<std::string> boot_id =
+        read_boot_id(std::string(BOOT_ID_PATH), detail);
+    Status written = boot_id.status();
+    if (boot_id.ok()) {
+        const Refusal refusal{
+            .config_hash = version.meta.config_hash,
+            .boot_id = boot_id.value(),
+            .time_ms = scada::realtime_ns() / NANOSECONDS_PER_MILLISECOND,
+            .reason = reason};
+        written = write_refusal(run_dir, refusal, detail);
+    }
     logger.log(
         LogLevel::ERROR,
         "the tag set of the active version is refused; there is no "
         "generation",
         {{"VERSION", std::to_string(version.number)}, {"REASON", reason}});
-    std::string detail;
-    const Result<std::string> boot_id =
-        read_boot_id(std::string(BOOT_ID_PATH), detail);
-    if (!boot_id.ok()) {
-        logger.log(LogLevel::ERROR, "cannot record the refusal",
-                   {{"DETAIL", detail}});
-        return;
-    }
-    const Refusal refusal{
-        .config_hash = version.meta.config_hash,
-        .boot_id = boot_id.value(),
-        .time_ms = scada::realtime_ns() / NANOSECONDS_PER_MILLISECOND,
-        .reason = reason};
-    const Status written = write_refusal(run_dir, refusal, detail);
     if (!written.ok()) {
         logger.log(LogLevel::ERROR, "cannot record the refusal",
                    {{"DETAIL", detail}});
@@ -1151,7 +1256,8 @@ int start_from_store(const Options& options, std::ostream& err,
         }
         Following following{.follower = std::move(follower).value(),
                             .generation_hash = version->meta.config_hash,
-                            .last_problem = {}};
+                            .last_problem = {},
+                            .last_unreadable = {}};
         return serve(host, notifier, startup.settings, startup.signals, logger,
                      suspend, hooks, &following);
     }

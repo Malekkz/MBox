@@ -5928,11 +5928,11 @@ Context: 13.5 has every service, `scada-tagd` included, follow the rename of `ac
 Decision:
 - **Where the tag set comes from.** By default from the version store, `--store <directory>` (default `/var/lib/scada/conf`): the version `active` names is opened once, and its `meta.json` and `tag-set.json` are read through that directory, so a second switch between the reads cannot mix versions (13.5). libscada-confstore's read-only side does the opening and reads `meta.json`, so the store has one strict parser of it (the lead's Q1). The link checks that keep libscada-conf, libscada-confctl, libscada-confcommit and libscada-confcommit-tag out of `scada-tagd` stay. G2's check comes before any build: the hash of `tag-set.json` must equal the version's `config_hash`. `--tag-set <file>` stays for hand use and the existing tests: that file, no store followed, no report, no refusal record. The two options exclude each other.
 - **The watch.** An inotify watch of the store directory, through a descriptor of the directory, set up again when the directory is removed or moved, or the queue overflows; an overflow counts as one look. A watch that ends and cannot be set up again at once (the store moved or removed when the event is read), or that could not be set up at start, is set up again by `ActiveFollower` at each 5 s look, as libscada-driver's loop does (D-222); meanwhile that look finds the changes. The loss and the restore are logged once each (the committee on PR 310; test `Follow.ALostWatchIsSetUpAgainAtTheNextLook`). `ActiveWatch` is a copy of libscada-driver's (D-222), for the same reasons: the code cannot be shared across the two libraries yet. `ActiveFollower` remembers the version it last handled, so neither an event nor the 5 s look acts twice on one version. Both run in `scada-tagd`'s main loop, with no thread and no blocking call; a change is acted on in the next round (at most `heartbeat_check_ms`).
-- **The reports.** After a build from the store, and at a version with the generation's `config_hash` (a reload, or a switch back to the version it runs), `scada-tagd` writes the version's `config_id` with `config_state` 1, by `set_config` and the writer rule of #289. R1 and R2 are one report here: R1 reads a service's expanded file, and `scada-tagd` has none (12.2), so there is nothing to apply between them. `config_id_tag` (the first 64 bits) is a third copy of libscada-confcommit's and libscada-driver's, which `scada-tagd` does not link. A version with another `config_hash` (a G2) is only logged in this slice and takes effect at the next start; slice 102g-2 (D-228) builds it at run time. A `meta.json` whose `config_id` is no digest is logged, and nothing is written.
+- **The reports.** After a build from the store, and at a version with the generation's `config_hash` (a reload, or a switch back to the version it runs), `scada-tagd` writes the version's `config_id` with `config_state` 1, by `set_config` and the writer rule of #289. R1 and R2 are one report here: R1 reads a service's expanded file, and `scada-tagd` has none (12.2), so there is nothing to apply between them. `config_id_tag` (the first 64 bits) is a third copy of libscada-confcommit's and libscada-driver's, which `scada-tagd` does not link. A version with another `config_hash` (a G2) was only logged in this slice; D-228 builds it at run time. A `meta.json` whose `config_id` is no digest is logged, and nothing is written.
 - **No `active` yet (the lead's ruling, option (a)).** `scada-tagd` logs `no active configuration; waiting` once, with the store's path, feeds its watchdog and waits. It reports readiness only once a generation is built or a refusal recorded: readiness means one of the two. The unit's 90 s start timeout (`start.conf`) then ends it, and systemd starts it again about every 91 s, with that record in the journal each time. systemd's default start limit (5 starts in 10 s) is never reached at that pace, so the restarts go on until a version is active. `--recover` commits before `scada-tagd` starts, so this is a broken store, and a visible, bounded restart loop is the honest behaviour. The recovery step (`scada-conf --recover`, or a commit with `scadactl config`) is in `services/scada-tagd/README.md`.
 - **A refusal with no generation.** A refused tag set is one that does not build: it cannot be parsed (or is over the size bound of a tag set), is not valid, has another hash than the version's `config_hash`, or is refused by the build: the host's INVALID_ARGUMENT (the process `tagd` missing or with another uid) or RESOURCE_EXHAUSTED (no room in shared memory, tag database contract 14 and 3.4). It is logged and recorded in `refused.json` (13.5's format, by `write_refusal`), then `scada-tagd` reports readiness, so that `--observe`'s 30 s start (13.5), and waits for the next version. Any other start failure (the base or retain directory, an I/O error) still ends `scada-tagd` with code 1. The record is removed before every build. A refused version is built once: it is marked handled, so neither an event nor the 5 s look builds it again or rewrites the record until `active` names another version (test `TagdStore.ARefusedVersionIsBuiltOnceUntilActiveMoves`). The run directory is opened without following a link. `/run/scada/tagd` is not setgid, so the record, mode 0640, has `scada-tagd`'s own group: members of `scada` can list the directory but not read the record, and only root's `--observe` reads it (the tmpfiles comment says so; the committee on PR 310).
 - **A tag set that cannot be read is no refusal (the committee on PR 310).** A `tag-set.json` that cannot be read at all (an I/O or permission error, or not a regular file) was never judged, so it is not 13.5's refusal: `scada-tagd` logs it once per reason, writes no `refused.json`, reports no readiness on its account, and reads the version again at the next 5 s look. Recording it would make `--observe` switch back from a version whose tag set may be good. The same class of fault as #301 (a transient failure at a driver's reload reported as a refusal). Test `TagdStore.AnUnreadableTagSetIsNoRefusalAndIsReadAgain`.
-- **Until 102g-2: a uid changed by a reinstall (the committee on PR 310).** A reinstall that changes a process's uid makes `--observe` commit a version whose tag set differs (another `config_hash`). `scada-tagd` only logs a G2 in this slice, so it keeps the old generation, and a service whose uid changed cannot attach until `scada-tagd` restarts, which builds the active version. `services/scada-tagd/README.md` gives the recovery step. This ends with 102g-2 (D-228), which builds the new generation at run time.
+- **Until 102g-2: a uid changed by a reinstall (the committee on PR 310).** A reinstall that changes a process's uid makes `--observe` commit a version whose tag set differs (another `config_hash`). `scada-tagd` only logs a G2 in this slice, so it keeps the old generation, and a service whose uid changed cannot attach until `scada-tagd` restarts, which builds the active version. `services/scada-tagd/README.md` gives the recovery step. This ended with 102g-2: D-228 builds the new generation at run time.
 - **Readiness does not release the services (the lead's condition).** The service units are ordered after `scada-conf-recover.service` only, not after `scada-tagd`, and a service's attach that finds no generation waits and tries again (the driver's `AttachVerdict::WAIT`). `scada-tagd`'s readiness only releases `scada-conf-observe.service` (`After=scada-tagd.service`). A test shows a service's attach still waiting while `scada-tagd` is ready with a refusal.
 - **What the operator is told.** `scadactl config commit`'s help and the `incomplete` message now tell the reload from the restart. A reload left unreported says that not every running service reported it within 30 s. A new tag set still "takes effect when scada-tagd next starts", until 102g-2.
 - **A note on 13.5's wording.** 13.5 said `scada-tagd` "is started with the tag set path `/var/lib/scada/conf/active/tag-set.json` (its unit passes it, #105)". `scada-tagd` reads that same file, through the version directory, as the same section asks. Its unit now passes `--store /var/lib/scada/conf` and no `--tag-set`, which would turn the following off; the install layout test checks the unit's command line. The lead ruled it an editorial erratum to configuration schemas 0.19, made in this slice: 13.5 now says that `scada-tagd` reads `<store>/active/tag-set.json` through the active version's directory and that its unit passes `--store`, not `--tag-set` (change log, 0.19 (erratum), 2026-12-07). No version bump.
@@ -5942,6 +5942,28 @@ Tests:
 - `tests/integration/tagd_store_integration_test.cpp`, the real `scada-tagd`: the build from `active` and its report, read as scada-conf reads it (`TagReportSource`); a reload and a switch back reported at once; another tag set logged and not reported; the wait with no `active`, its record and store path, watchdog feeds and no readiness, then the build; a refused tag set recorded (read back with `read_tagd_refusal`), readiness, a service's attach still waiting (`AttachVerdict::WAIT`), then the next version built with the record removed; a refused version built once until `active` moves; a `tag-set.json` that cannot be read logged once, with no record and no readiness, and read again at the next look; a run directory that is a link refused (the committee on PR 310).
 - `libs/scada-confctl/tests/validate_process_test.cpp`, with the real `scada-tagd`: `CommitWithTagd.AReloadWithARealScadaTagdIsApplied` (both commits applied, exit 0, the second a reload), and `BootWithTagd.ATagSetRefusedAtBootIsSwitchedBackFromTheRealRecord` (`--observe` takes `scada-tagd`'s own record, switches back, and `scada-tagd` builds and reports the version before). As root, `scada-tagd` runs as uid 65533 through `scada-test-as-user`: validation gives no service uid 0 (CF-1005), and the validation child limits nobody's processes.
 - The help and option tests of `scada-tagd`, and the `incomplete` message of a reload (`Commands.AnIncompleteReloadDoesNotWaitForTheNextStart`).
+
+## D-228: scada-tagd changes the generation while it runs (G2)
+
+Date: 2026-12-07
+Phase / issue: 2, #102 (slice 102g-2); configuration schemas 13.5 (G2, "G2 refused"); tag database contract 11.3, 3.4; D-45, D-227, D-232
+Status: proposed (the design approved by the lead on 2026-12-07, with rulings (a) and (b) below). **Review by a person** (the shared-memory writer, and the generation change).
+
+Context: D-227 had `scada-tagd` follow `active`, report a reload at once and only log a version with another tag set; a new tag set took effect at the next start, so every commit that changed the tag set ended `incomplete`. 13.5 G2 has `scada-tagd` run the generation change of tag database contract 11.3 while it runs. `GenerationHost` built a generation only in `start`; step 3 of 11.3 (retired generations watched, their retained values written FINAL, then removed) was already in `check`, and attach already waits for an owner's FINAL file (section 12).
+
+Decision:
+- **`GenerationHost::change(tag_set, detail)`** (libscada-tag), 11.3 step 1 on a running host. It checks the tag set as `start` does (valid, a process `tagd` with this host's uid), checks that the file system has room for the new generation beside the ones there (3.4), creates the next generation, numbered past every generation directory there, with its header (every process but `tagd` down), and attaches `proc.tagd` and the owner `tagd` in it. Only then does it switch `current`, the point of no return: every step that can fail comes before it, so a failure leaves the running generation untouched and removes the partial new one. It describes the new generation (the regions it expects, its peers and queues) from the header image before it creates anything, so that running out of memory there leaves nothing on disk and returns RESOURCE_EXHAUSTED rather than throwing out of the library. After the switch nothing can fail: it sets the old header RETIRING through the mapping this host already holds (no file is opened or mapped again), sets the old `proc.tagd` STOPPING and releases it (so that `tagd` counts as gone from the old generation, 11.3 step 3), and hands the retain keeper to the new generation with the new tag set's `config_hash`; the keeper watches the old generation as retired, so `check` writes its owners' FINAL files and removes it. The base directory's lock is held throughout through a duplicate of its descriptor (the lock belongs to the open file description). The shared-memory layout, header, states, region names, sizes, modes and permissions are unchanged: the change writes only what 11.1 and 11.3 already define. Codes as for `start`: INVALID_ARGUMENT for a tag set that is not valid or names another user for `tagd`, RESOURCE_EXHAUSTED for no room, OUT_OF_RANGE when no generation number is left, IO_ERROR otherwise. The lead's ruling (b): one pull request, with the library change and its tests in a commit of their own, first.
+- **`scada-tagd` on a G2.** At a version with another `config_hash` it reads the tag set through the version's directory with the checks of D-227. A `tag-set.json` that cannot be read is logged once and read again at the next look, as in D-227. No state is written for it: the version is not handled, so the apply ends `incomplete` once its 30 s pass, and a later 5 s look that can read the file may still build the generation then, with nothing recorded of the earlier failure but the logged line. A tag set that does not parse, is not valid, has another hash than `meta.json`, or that `change` refuses (INVALID_ARGUMENT or RESOURCE_EXHAUSTED) is refused: the old generation runs on, `scada-tagd` logs why (`the tag set of the active version is refused; the generation is kept`, `MESSAGE_ID` `0f17a441e3574a45914be43960941ea8`) and writes the version's `config_id` with `config_state` 2 by the writer rule of #289, which is what `scada-conf`'s observer counts as a refused G2 before it switches `active` back (13.5). No `refused.json` is written: a generation exists. The switch back is a version with the running generation's hash, reported with state 1 (D-227). A tag set that builds: the generation changes, `scada-tagd` logs the change's notes and `generation changed`, writes the version's `config_id` with state 1 in the new generation, and takes the new heartbeat check period for its loop.
+- **The state before the line.** On a refusal and on a failed change, `scada-tagd` writes the version's `config_id` with state 2 first and logs the ERROR line after it, so that the line means the result is already visible, as `configuration reported` does on success; with the line first, a reader that waited for it could read the old state (the systems review measured 2 in 20 runs quiet, 6 in 20 under load). Likewise at start, `refused.json` is written before the ERROR line about the refusal.
+- **A fault of the unit while running keeps the generation (the lead's ruling (a)).** Any other failure of `change` (an I/O error, say a full disk or a link that cannot be made) is logged as an ERROR of its own (`the generation change failed; the generation is kept`, `MESSAGE_ID` `42bd877293a343c29d82226082247f73`) with its cause, and is otherwise handled as a refusal: the new version's `config_id` with state 2, the version marked handled, `scada-tagd` running on. Exiting would take a working generation through a restart of `scada-tagd` for a fault that may persist: a restart loop, the start limit, and every service seeing OWNER_DOWN meanwhile, while a running plant should keep running. At start, a fault of the unit still ends `scada-tagd` with code 1 as before: there is no generation to keep.
+- **What the operator is told.** `scadactl config commit`'s help, the `incomplete` message (one text for a reload and a generation change again), `scada-tagd`'s help and the READMEs no longer say that a new tag set waits for the next start. A commit that changes the tag set ends `applied` (or `late`), or `failed` with `active` back when `scada-tagd` refuses it.
+
+Tests:
+- `libs/scada-tag/tests/generation_host_test.cpp`: a change switches `current`, retires the old generation, attaches `proc.tagd` in the new one, and `check` removes the old one once its last process is gone; a tag set naming another user for `tagd` and one that does not fit leave the running generation as it was; a change that fails at its last step before the switch (the link `current` cannot be made) leaves nothing of the new generation, keeps the host on the old one, and a later change succeeds. Without the removal of the partial generation the last test fails. After a change the old `proc.tagd` is STOPPING, the new one RUNNING, and the host gives the new check interval; without the release of the old `proc.tagd` that test fails.
+- `libs/scada-tag/tests/retain_keeper_test.cpp`: what an owner writes in the old generation until it leaves is written FINAL there and taken by its attach to the new generation without waiting out the FINAL wait; a retain file written after a change carries the new tag set's `config_hash` (it fails without the hand-over of the hash to the keeper).
+- `tests/integration/tagd_store_integration_test.cpp`, the real `scada-tagd`: another tag set built and reported, with a process attached to the old generation seeing RETIRING and attaching again; a refused tag set keeping the generation with state 2 and no record, then the switch back reported with state 1; a change that fails midway keeping the generation, state 2, and `scada-tagd` serving on; after a change the loop takes the new tag set's period (ten heartbeats of `scada-tagd` within 2 s, from one every 6 s to one every 20 ms; it fails without the new period). The two refusal tests passed 20 runs each, quiet and under load; with the line logged before the state they failed 1 in 40 runs under load.
+- `libs/scada-confctl/tests/validate_process_test.cpp`, with the real `scada-tagd`: a commit that changes the tag set is `applied` (exit 0, kind `restart`); a tag set `scada-tagd` refuses is switched back and the commit `failed` (exit 1).
+- Tag database conformance test 21 within 5 s, end to end, is slice 102h.
 
 ## D-229: The follow-ups of slice 10c, and #281
 
@@ -6713,7 +6735,7 @@ Decision:
     | Enable fallback under the bound | 504,272 KiB |
 
     These are within 2 % of scada-drv-test's figures (D-185, D-222). The STRING trees were not measured: Modbus strings came with PR 328 (D-256), after these figures; slice e-2's committed gate run covers them. scada-drv-test's strings tree is at most 582,416 KiB (D-237). The gates hold every tree to 660 MiB resident. 768 MiB is that and 108 MiB for the allocator and for the page cache of the files the driver reads, which the kernel reclaims before the limit is reached. A tree the gates pass never meets the limit, and a leak is stopped before it takes the device's memory.
-    - **VmPeak is not what the limit counts (#329).** #329 measures a VmPeak of about 920 MB for a driver of 5 channels with glibc's default malloc arenas, and 621.6 MB with `MALLOC_ARENA_MAX=1`. VmPeak is address space: each thread that allocates reserves an arena, most of it never touched. The memory controller charges the pages a process touches: its resident anonymous pages, the shared memory it faults first, and page cache, which is reclaimed before the limit acts. VmHWM measures the first two, so the figures above are VmHWM. The largest VmHWM #329 reports, 606,580 KiB (592 MiB) after a damaged version and its fix, is 176 MiB under 768 MiB. If #329 bounds the arenas, the limit does not change.
+    - **VmPeak is not what the limit counts (#329).** #329 measures a VmPeak of about 920 MB for a driver of 5 channels with glibc's default malloc arenas, and 621.6 MB with `MALLOC_ARENA_MAX=1`. VmPeak is address space: each thread that allocates reserves an arena, most of it never touched. The memory controller charges the pages a process touches: its resident anonymous pages, the shared memory it faults first, and page cache, which is reclaimed before the limit acts. VmHWM measures the first two, so the figures above are VmHWM. The largest VmHWM #329 reports, 606,580 KiB (592 MiB) after a damaged version and its fix, is 176 MiB under 768 MiB. #329 has since bounded the arenas: every `scada-drv-*` unit, this one included, takes `MALLOC_ARENA_MAX=1` from the prefix drop-in `scada-drv-.service.d/environment.conf`, with a VmPeak of about 638 MB (D-263). The limit does not change.
 - **Link test.** `scada-drv-modbus-link-test` holds the executable to D-185's forbidden symbols, as `scada-driver-link-test` holds scada-drv-test.
 - **Test fixture.** `DriverProcess` (`tests/integration/driver_fixture.h`) takes the process name, the variable that names the driver's command, and whether the driver takes `--heartbeat-ms`. The defaults are scada-drv-test's. `ModbusProcess` sets `drv-modbus`, `SCADA_DRV_MODBUS_COMMAND` and no heartbeat option.
 - **Outputs held until the write slice** (the lead's plan ruling for 105e; DI 0.15, D-258): `configure` sets `held` on every output to `HELD_UNTIL_WRITES`, "Modbus writes are not supported by this build until #105's write slice", after binding and checking its write lists, so that the check mode still refuses a write a later build could not send. DIRECT, SELECT and OPERATE are refused REJECTED NOT_SUPPORTED at check 3, before any SELECT, and nothing is sent; the start log lists each output with that reason; no tree is refused. `encode` still refuses every write (D-242) behind it. The write slice clears `held` for the outputs it writes.
@@ -6828,7 +6850,7 @@ Consequences:
 ## D-263: A driver's malloc arenas at a generation change (#329)
 Date: 2026-12-08
 Phase / issue: 2, #329; follows D-213, D-240 and D-261
-Status: measuring. The ARM64 figures come from the `arena-diagnostic` job; a later pull request records the decision on them.
+Status: accepted for review (the lead's and the systems review's rulings on #329). Person review: generation-change path and service units.
 
 Context: on a driver of 5 channels, `GenerationChangeMemory.TheStringChannelsTreeToItselfAddsNoMemory` showed:
 - VmPeak of about 920 MB;
@@ -6847,8 +6869,68 @@ Measured on x86-64 at `421be74`, perf build, 5 runs per setting:
 
 The size and the spread come from the C library's per-thread arenas. Each load runs on a thread of its own (`LoaderThread::begin`), which can be given another arena, and the pages an earlier compile freed in its arena stay resident.
 
-Decision, for now:
-- The workflow `measurements` gets a job by hand, `arena-diagnostic` (input `arena_diagnostic`). On x86-64 and ARM64 it runs `scripts/measure-arenas.sh` with 10 runs of that test per setting: the default arenas and `MALLOC_ARENA_MAX=1`.
+The `arena-diagnostic` job, run 48044516773 on `6191fe2`, 10 runs per setting. Both runners have 4 processors, 4,096-byte pages and glibc 2.39. The figures are from the job logs.
+
+| | ARM64, default | ARM64, `MALLOC_ARENA_MAX=1` | x86-64, default | x86-64, `MALLOC_ARENA_MAX=1` |
+|---|---|---|---|---|
+| VmPeak (start = change) | 950,280 KiB | 637,516–637,536 KiB | 926,792–950,756 KiB | 637,976–638,020 KiB |
+| VmHWM after the change | 576,356–581,692 KiB | 542,740–542,760 KiB | 553,088–582,604 KiB | 543,520–543,632 KiB |
+| Fixed version's VmHWM rise | −520 to 29,408 KiB | 0–4 KiB | −636 to 29,428 KiB | 0–48 KiB |
+| 64 MiB arenas | 6 | 0 | 6 | 0 |
+| Threads | 8 | 8 | 8 | 8 |
+| Test passed | 10 of 10 | 10 of 10 | 10 of 10 | 9 of 10 |
+
+- ARM64 behaves as x86-64: with one arena VmPeak is about 313 MB lower and the fixed version's rise is at most 48 KiB, against 29,408 KiB (90 % of the margin) with the default arenas.
+- The one failure, x86-64 with one arena, run 8: VmPeak after the change was 638,016 KiB against 637,992 KiB after the start, 24 KiB higher, so `peak_kib <= start_peak_kib` failed. Its rise was 8 KiB.
+
+After the change below (one loader thread across loads), on x86-64, 10 runs per setting:
+
+| | Default arenas | `MALLOC_ARENA_MAX=1` |
+|---|---|---|
+| VmPeak (start = change) | 975,948–982,216 KiB | 621,596–621,624 KiB |
+| VmHWM after the change | 570,500–570,572 KiB | 543,476–543,572 KiB |
+| Fixed version's VmHWM rise | 12–72 KiB | 4–64 KiB |
+| 64 MiB arenas | 7 | 0 |
+| Test passed | 10 of 10 | 10 of 10 |
+
+With the default arenas, the rise falls from up to 29,428 KiB to at most 72 KiB. VmPeak is about 25 MB more address space: one more arena, that of the loader thread, which now stays.
+
+The one-arena VmPeak step, sampled with `/proc/<pid>/maps` saved at each phase's VmSize maximum:
+- With `MALLOC_ARENA_MAX=1`, 4 of 60 runs had VmPeak after the change above the start's, by 12–48 KiB before the loader change and 12–92 KiB after it. Each such run fails `peak_kib <= start_peak_kib`.
+- In every sampled case the whole difference is `[heap]`, the brk area. Every other mapping was rearranged but summed the same.
+- With one arena every thread allocates from the main heap, so where a compile leaves its top depends on thread timing; the start's own VmPeak varies the same way (621,600–621,632 KiB). With the default arenas a compile's transient goes into another arena, and the main heap's top does not move.
+- It does not accumulate. Five consecutive changes of the 5-channel tree with one arena (3 runs) gave the same VmPeak as the start after each change, the same heap (105,020–105,052 KiB) and VmHWM within 12 KiB.
+
+Decision:
+- **One loader thread for every load** (`LoaderThread`, `loader_thread.h`). It is made at the first `begin` and kept, idle between loads, and `take` no longer joins it. A thread of its own per load could be given another arena each time, and the pages an earlier compile freed in its arena stayed resident: this is the main cause, and the change removes it with any arena setting.
+  - The thread inherits the stop signals blocked, as before.
+  - `joined` means that no load runs, so the destructor's stop and join of the idle thread are bounded.
+- **One arena for every driver:** the drop-in `scada-drv-.service.d/environment.conf` with `Environment=MALLOC_ARENA_MAX=1`. systemd applies it to every unit `scada-drv-<protocol>.service`.
+  - Target requirement: prefix drop-ins need systemd 246 or newer, and older versions ignore them without a message. The README says so.
+  - TODO: no test shows the drop-in reaching a real `scada-drv-*` unit until PR 338 merges. Once it has, a layout check that the drop-in applies to that unit.
+  - The real-time threads do not allocate, so one arena serialises only the other threads' allocations.
+  - A driver started without its unit, as in the tests, gets the default arenas.
+  - `scada-io` (#107) should get the same `Environment=` line in its own unit, which this drop-in does not reach: its `mlockall` would lock the touched pages of every extra arena, which counts against LimitMEMLOCK (#311). Noted on #107.
+- **The existing perf tests keep the default arenas.** With one arena, their check of VmPeak after a change against the start's fails:
+  - on the 5-channel tree, in about 1 run in 15;
+  - on the worst and the strings trees, in 4 of 4 runs, on `main` and with this change, by 60–112 KiB of heap growth (the systems review of PR 340).
+
+  The growth is heap placement and the first change's one-time growth, not a leak: the checks hold a change against the start, which one arena does not keep. With one loader thread, the default arenas pass with a rise of at most 72 KiB.
+- **One gate for the deployed setting:** `GenerationChangeMemory.FiveChangesOfTheStringChannelsTreeWithOneArenaAddNothingAfterTheFirst` runs the driver with `MALLOC_ARENA_MAX=1` (the systems review of PR 340). It holds every change after the first against the first, as D-261 does:
+  - VmPeak and the heap no higher than at change 1;
+  - VmHWM no more than 1 MiB above it;
+  - no large allocation.
+
+  Measured on x86-64, perf build, 10 runs: 10 passed.
+  - VmPeak was the start's after every change: 621,600–621,632 KiB.
+  - The heap was the same after every change in each run: 104,996–105,052 KiB.
+  - VmHWM after changes 2–5 was at most 432 KiB above change 1.
+
+  Mutants of the driver, one run each, made at the log of each change:
+  - 64 KiB of heap kept and touched at each change: fails at changes 4 and 5, with heap and VmPeak +128 KiB. The brk grows in steps, so it shows from the third leak.
+  - 2 MiB mapped and touched at each change: fails at changes 2 to 5, with VmPeak +2,048 KiB per change.
+- **The kept loader thread's cost with the default arenas** (the systems review of PR 340): the loader's arena now stays. VmPeak rises by about 64 MiB: 721,060 to 786,596 KiB on the worst tree, and 276,024 to 341,560 KiB on the converting tree after the change. The strings tree's VmHWM rises by 17.5 MiB. With `MALLOC_ARENA_MAX=1`, the deployed setting, the HWM rise is gone.
+- **The diagnostic job:** the workflow `measurements` keeps a job by hand, `arena-diagnostic` (input `arena_diagnostic`). On x86-64 and ARM64 it runs `scripts/measure-arenas.sh` with 10 runs of that test per setting: the default arenas and `MALLOC_ARENA_MAX=1`.
 - Per run the script prints VmPeak after the start and after the change, VmHWM after the change, the fixed version's VmHWM and its rise, the test's verdict, and the most arenas and threads the driver had.
 - An arena is counted as a 64 MiB window at a 64 MiB boundary that is all anonymous mappings: the C library's read-write and no-access parts, together 65,536 KiB.
 - The job only measures:
@@ -6856,6 +6938,56 @@ Decision, for now:
   - a dispatch with the input runs only this job;
   - the schedule is unchanged, and no gate changes.
 
-Reason: the remedy the lead and the systems review ruled for, `MALLOC_ARENA_MAX=1` for the drivers and one loader thread across loads, is taken only if ARM64 behaves as x86-64 does.
+Reason: the lead and the systems review ruled for one loader thread across loads and `MALLOC_ARENA_MAX=1` for the drivers, provided ARM64 behaves as x86-64 does, which the job showed. Setting the variable in the existing perf tests was dropped on the evidence above. A change-to-change gate was added instead, because it holds under one arena.
 
-Consequences: a dispatch costs about 2 × 30 minutes of runner time. The output is kept for 90 days as `arenas-<arch>`.
+Consequences:
+- Tests:
+  - `LoaderThread.EveryLoadRunsOnTheSameThread` compares kernel thread ids over three loads. With the old loader it fails, each load on a new thread id: a joined thread's `std::thread::id` can be reused, so that id cannot tell (#324).
+  - `install-layout` checks the drop-in, and two `install-layout-rejects-*` cases fail a tree whose drop-in lacks the line or adds a second setting.
+- The job costs about 2 × 30 minutes of runner time per dispatch. Its output is kept for 90 days as `arenas-<arch>`.
+
+## D-264: The clang-tidy lint in six shares, split by measured cost (#339)
+Date: 2026-12-08
+Phase / issue: 2, #339; follows D-67, D-68 and D-197
+Status: accepted for review (the lead's approval of the #339 plan and of six shares)
+
+Context:
+- On pull requests that lint every unit (any change to a build file, `.clang-tidy` or `tools/check`, D-67), `check (tidy K of 4)` hit its `timeout-minutes: 40`: share 1 on PR 332 twice and on PR 338, while the other shares took 22–25 min.
+- The shares were a round-robin over the units sorted by path (D-68).
+
+Measured:
+- One full local lint of all 551 units, 4 jobs on 4 cores, timed per unit: 16,213 s of clang-tidy in all, 4,069 s of wall time. The median unit took 17.6 s; the costliest were `libs/scada-driver/tests/channel_engine_test.cpp` (327 s), `tests/integration/driver_store_integration_test.cpp` (279 s) and `libs/scada-tag/tests/queue_test.cpp` (258 s).
+- By those costs the round-robin's four shares came to 3,927, 4,067, 4,399 and 3,820 s: at most 8.5 % above the mean.
+- The full-tree run of PR 340 (run 48069509187) linted the same 137–138 units per share in 22.3, 27.1, 35.2 and 35.5 min. That is 0.34, 0.40, 0.48 and 0.56 s of runner wall time per second of local cost.
+- So the runners differ in speed by up to 1.65 times, and the share that the costs make lightest (4) was among the slowest. This is the main cause, and why share 1 was slow on some runs and shares 3 and 4 on others.
+- Four shares balanced by cost would still need about 4,053 × 0.56 ≈ 38 min on the slowest runner seen.
+
+Decision:
+- **Split by measured cost** (`tools/check/lint_shares.py`).
+  - Each unit costs the seconds clang-tidy took on it, read from the committed `tools/check/tidy_costs.json`; a unit not in the file costs the file's median.
+  - The units go longest first, each to the share with the least cost so far, ties to the lower share, units of one cost in path order.
+  - Every share and `verify` work out the same split from the same file, so `verify` still requires that each share linted exactly its part and every selected unit exactly once.
+  - A selection under 40 units still goes to share 1 alone.
+- **Six shares** (`share: [1, 2, 3, 4, 5, 6]` in `pipeline.yml`). Each predicts about 2,702 s of cost: about 25 min on the slowest runner seen and about 15 min on the fastest. `timeout-minutes` stays 40, no unit is dropped and no check is loosened.
+- **The records give the time.** `scada_check.py` times clang-tidy on each unit. A share's record (format 2) holds those seconds and the share's predicted seconds.
+- **Staleness.** `lint_shares.py verify` prints, for each share, its seconds of clang-tidy against the predicted ones and their ratio. When a share's ratio differs from the whole lint's by more than half (`STALE_FRACTION` = 0.5), it adds a line saying that the cost file may be stale. It never fails the check for it.
+- **When to refresh** the cost file:
+  - when that line repeats over two or three full lints (one line alone can be a slow runner);
+  - or after units are added, split or grown by a large amount.
+  It is refreshed with `lint_shares.py costs tools/check/tidy_costs.json <records>`, from the records (`tidy-share-*` artifacts, 7 days) of a full lint in the pipeline, or from a local full lint run as share 1 of 1 with `--tidy-record`.
+
+Reason: balancing removes the measured 8.5 % imbalance of the split, and six shares give room for the runners' spread. Raising the time limit would have hidden the imbalance and still grown with the tree.
+
+Consequences:
+- A full lint costs 6 jobs instead of 4: about the same CPU time, plus about 15 s of set-up per extra job.
+- PR 341's own full lint (551 units, x86-64 runners):
+  - the six shares took 26.2, 22.3, 16.4, 16.0, 18.2 and 24.8 minutes, every one under the 30-minute limit, against 22.3–35.5 minutes for four shares before;
+  - their clang-tidy seconds were 1.29–2.25 times the predicted, 1.71 for the whole lint;
+  - the cost file came from a faster machine, so the ratios measure the runners; no share was more than half away from 1.71, so no stale line.
+- The self-tests (`shares_test.py`) cover:
+  - equal costs dealing the units in turn, as before;
+  - skewed costs balanced to within the costliest unit;
+  - the median for unknown units, and the cost file's format;
+  - `verify` with its timing and staleness lines;
+  - `costs`;
+  - and, on the tree's own units and cost file, shares within the costliest unit of each other.

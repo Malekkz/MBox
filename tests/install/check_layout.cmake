@@ -299,6 +299,17 @@ if(EXISTS "${STAGE}/${UNITDIR}/scada-tagd.service.d/start.conf")
   endif()
 endif()
 
+# Every driver runs with one malloc arena (decision D-263, #329): the drop-in
+# that systemd applies to each unit scada-drv-<protocol>.service.
+expect_file("${UNITDIR}/scada-drv-.service.d/environment.conf")
+if(EXISTS "${STAGE}/${UNITDIR}/scada-drv-.service.d/environment.conf")
+  file(STRINGS "${STAGE}/${UNITDIR}/scada-drv-.service.d/environment.conf"
+    driver_environment REGEX "^[^#]")
+  if(NOT driver_environment STREQUAL "[Service];Environment=MALLOC_ARENA_MAX=1")
+    message(SEND_ERROR "the drivers' drop-in is not Environment=MALLOC_ARENA_MAX=1: ${driver_environment}")
+  endif()
+endif()
+
 # scada-tagd needs no capability beyond its own user and the scada group
 # (issue P1-04).
 if(EXISTS "${STAGE}/${UNITDIR}/scada-tagd.service")
