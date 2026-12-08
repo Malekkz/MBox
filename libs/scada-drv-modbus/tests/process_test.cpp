@@ -2,11 +2,11 @@
 // (decision D-257): its process name, its command line and the transport of
 // each channel.
 
+#include "scada/drv_modbus/process.h"
 #include "modbus_fixture.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/connections.h"
 #include "scada/driver/transport.h"
-#include "scada/drv_modbus/process.h"
 
 #include <gtest/gtest.h>
 
@@ -61,9 +61,8 @@ TEST(Process, TheStoreIsRequiredAndEnough) {
 
 // The tag database's paths and scada-tagd's user, for tests.
 TEST(Process, TheTagDatabaseOptionsAreTaken) {
-    const Parsed all =
-        parsed({"--store", "s", "--base-dir", "b", "--retain-dir", "r",
-                "--tagd-uid", "1000"});
+    const Parsed all = parsed({"--store", "s", "--base-dir", "b",
+                               "--retain-dir", "r", "--tagd-uid", "1000"});
     if (!all.options) {
         FAIL() << all.err;
     }
@@ -88,7 +87,9 @@ TEST(Process, AMalformedCommandLineIsRefused) {
 
 TEST(Process, HelpNeedsNoStore) {
     const Parsed help = parsed({"--help"});
-    ASSERT_TRUE(help.options.has_value());
+    if (!help.options.has_value()) {
+        FAIL() << "--help refused";
+    }
     EXPECT_TRUE(help.options->help);
     EXPECT_NE(usage().find("--store DIR"), std::string_view::npos);
 }

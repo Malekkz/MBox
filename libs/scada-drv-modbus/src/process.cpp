@@ -6,6 +6,7 @@
 #include "scada/drv_modbus/binding.h"
 
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -28,7 +29,8 @@ constexpr std::string_view USAGE =
     "\n"
     "The Modbus driver (process drv-modbus). --store runs the configuration\n"
     "of the version store DIR's active version and follows it (configuration\n"
-    "schemas 13.2, 13.5). --base-dir, --retain-dir and --tagd-uid give the tag\n"
+    "schemas 13.2, 13.5). --base-dir, --retain-dir and --tagd-uid give the "
+    "tag\n"
     "database's directories and scada-tagd's user id, for tests; by default\n"
     "those of the tag library. --check is the check mode of configuration\n"
     "schemas 13.1, run by scada-conf. Exit status: 0 stopped on request, 1\n"
@@ -55,7 +57,9 @@ bool modbus_process(std::string_view process) noexcept {
     return process == PROCESS;
 }
 
-std::string_view usage() noexcept { return USAGE; }
+std::string_view usage() noexcept {
+    return USAGE;
+}
 
 std::optional<ProcessOptions> parse_options(std::span<const char* const> argv,
                                             std::ostream& err) {
@@ -107,10 +111,10 @@ std::unique_ptr<driver::Transport> make_transport(
         return nullptr;
     }
     return std::make_unique<driver::TcpTransport>(
-        driver::TcpEndpoint{.host = keys->host,
-                            .port = keys->port,
-                            .user_timeout_ns =
-                                driver::tcp_user_timeout_ns(channel)},
+        driver::TcpEndpoint{
+            .host = keys->host,
+            .port = keys->port,
+            .user_timeout_ns = driver::tcp_user_timeout_ns(channel)},
         clock);
 }
 

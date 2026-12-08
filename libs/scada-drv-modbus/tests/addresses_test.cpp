@@ -8,10 +8,12 @@
 #include "scada/driver/plan.h"
 #include "scada/driver/raw_value.h"
 #include "scada/drv_modbus/binding.h"
+#include "scada/drv_modbus/protocol.h"
 #include "scada/tag/types.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -369,11 +371,11 @@ TEST(Writes, EveryOutputIsHeldUntilTheWriteSlice) {
     const driver::CompiledDevice* device = first_device(compiled);
     ASSERT_NE(device, nullptr);
     ASSERT_EQ(device->outputs.size(), 2U);
-    for (const driver::CompiledOutput& each : device->outputs) {
-        EXPECT_EQ(each.held, HELD_UNTIL_WRITES) << each.name;
-        EXPECT_NE(each.held.text().find("#105"), std::string_view::npos);
-        EXPECT_EQ(each.value.size, 1U) << each.name;
-    }
+    EXPECT_TRUE(std::ranges::all_of(
+        device->outputs, [](const driver::CompiledOutput& each) {
+            return each.held == HELD_UNTIL_WRITES && each.value.size == 1;
+        }));
+    EXPECT_NE(HELD_UNTIL_WRITES.text().find("#105"), std::string_view::npos);
 }
 
 TEST(Writes, ACoilSingleWritesOneBit) {

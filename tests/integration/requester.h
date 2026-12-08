@@ -49,8 +49,11 @@ public:
         for (const std::string& source : sources) {
             scada_queue* requests = nullptr;
             scada_queue* results = nullptr;
-            const std::string request_name = "cmd." + driver + "." + source;
-            const std::string result_name = "result." + driver + "." + source;
+            std::string suffix = driver;
+            suffix += '.';
+            suffix += source;
+            const std::string request_name = "cmd." + suffix;
+            const std::string result_name = "result." + suffix;
             if (scada_queue_open(made->ctx_, request_name.c_str(), &requests) !=
                 SCADA_OK) {
                 return nullptr;
