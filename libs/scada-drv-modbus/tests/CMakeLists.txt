@@ -27,3 +27,21 @@ if(NOT SCADA_SANITIZER)
   target_include_directories(scada-drv-modbus-alloc-test PRIVATE
     ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
 endif()
+
+# scada-drv-modbus with a counting operator new (D-240): the memory gate's
+# guard that the large containers stay off the heap, for the real Modbus
+# driver (D-257). A test program; not in the sanitizer builds.
+if(NOT SCADA_SANITIZER)
+  add_executable(scada-drv-modbus-counted drv_modbus_counted_main.cpp)
+  target_link_libraries(scada-drv-modbus-counted PRIVATE scada::drv-modbus
+    scada-counting-allocator)
+  scada_target_defaults(scada-drv-modbus-counted)
+  # It runs the driver's process and prints its count at the end; `--help`
+  # takes no large block.
+  add_test(NAME scada-drv-modbus-counted-test
+    COMMAND scada-drv-modbus-counted --help)
+  set_tests_properties(scada-drv-modbus-counted-test PROPERTIES
+    LABELS unit
+    TIMEOUT 60
+    PASS_REGULAR_EXPRESSION "scada-drv-modbus-counted: large allocations 0, largest 0")
+endif()
