@@ -6718,6 +6718,40 @@ Decision:
 
 Consequences: unit tests `Process.*` (the name, the options, the usage errors, `--help` without a store, a transport only for `tcp`); process test `ModbusProcess.ATcpChannelRunsAndAnRtuChannelIsNotRun`: scada-tagd, scada-modbus-sim and scada-drv-modbus on a store with a `tcp` and an `rtu_over_tcp` channel. The `tcp` point reads the simulator's value GOOD. The RTU channel's point is BAD with NOT_INIT, its `state`, `connects` and `refused_connects` 0, and its record names `#106`. `config_id` and `config_state` 1 are written, READY is sent, and SIGTERM ends it with exit 0. The `install-layout` test checks the unit's `ExecStart` and each drop-in's lines.
 
+## D-258: An output its protocol cannot write yet is held: refused at check 3, never written (#105, W1, DI 0.15)
+
+Date: 2026-12-08
+Phase / issue: 2, #105 (W1; the lead's plan ruling for 105e: until 105f, commands to Modbus outputs are refused NOT_SUPPORTED, the outputs are logged at start, and no tree is refused)
+Status: approved by the product owner on 2026-12-08 (#105, DI 0.15), on the SCADA and Linux systems reviewers' recommendation. Review by a person: command handling.
+
+Context: until #105's write slice, the Modbus protocol's `encode` refuses every write (D-242), so a SELECT on a Modbus output would succeed while its OPERATE could only fail. R-22 refuses commands at check 3 for outputs whose fail-safe the driver cannot carry out, but DI named only those conditions. The alternatives were to make every target's shape unwritable (`writable_shape` false, which refuses trees) or to leave the refusal to `encode`, under which SELECT succeeds. The owner chose a protocol-declared hold beside R-22.
+
+Decision (`libscada-driver`: `compiled.h`, `command_check.h`, `command_check.cpp`, `load.h`, `load.cpp`):
+- **`CompiledOutput::held`:** a `HeldReason` that a frame protocol sets in `configure`; empty means the output can be written. Of the two forms the owner allowed (a string_view to fixed text, or a small enum), it is the first, made enforceable (the C++ review of PR 333): `HeldReason` holds a `std::string_view`, and its only constructor besides the empty one is `consteval` and takes `const char (&)[N]`. A reason is therefore a string literal or another array of static storage, and a reason built from a `std::string` or a local array does not compile, so no reason can dangle after a reload. An enum would put every protocol's reasons in the framework's table. Nothing allocates a reason, and a compiled output stays cheap to copy. Whether an output is held follows from the protocol and the output's digested keys alone (D-214): a reload that keeps the output computes it again from the same keys, and one that changes them computes it from the new ones.
+- **Reload:** the reload plan compares `held` besides the output's digest (`reload.cpp`). An output whose digest is the same but whose hold differs takes the ended-and-new path, so a protocol that broke D-214 still cannot carry a stale hold (the C++ review of PR 333).
+- **Check 3:** `commands_held(output)` is `!held.empty()` or R-22. It tests only whether the reason is empty. DIRECT, SELECT and OPERATE are refused REJECTED NOT_SUPPORTED with nothing sent. CANCEL follows its own rules: with no selection possible, OK NOTHING_TO_CANCEL. READ_NOW is allowed.
+- **No writes:** in phase 2 the driver writes an output only for a command; fail-safe actions are logged, not carried out (R-22, D-213). For a held output the records say that the action cannot be carried out, with the protocol's reason, instead of "not acted on until phase 5 or 6":
+  - the start log's `driver-output-held` for a held output whose `on_shutdown` or `on_generation_change` is not `hold`, or that has a `refresh`;
+  - `driver-control-loss-not-acted` and `driver-late-change-not-acted`;
+  - `driver-output-removed` when a generation change removes it, and `driver-generation-change-late-output` past the change's limit (`OutputShutdown::held` carries the reason).
+  When phase 5 and 6 carry out fail-safe actions, a held output's must stay unattempted; the records mark where.
+- **Start log:** one `driver-output-held` per output check 3 refuses. A held output's has RULE `protocol` first, then R-22's rules, ACTION as before, and the field REASON with the protocol's text. Its message names the reason.
+- **Scope:** only a frame protocol's `configure` sets `held`, and a frame protocol's outputs have no `at_start` write. A HAL's outputs (scada-io) are not held; their `at_start` stays the HAL's (DI 13.4). DI 8.2 check 3 still says that no `at_start` write of a held output is attempted, as the owner's decision does, so that the rule stands if a HAL ever holds an output (the SCADA review of PR 333, S1).
+- **Test hook:** `scada-drv-test --held-from REGISTER` (TestProtocol `held_from`) holds every output whose target's first register is at least REGISTER, with the reason "writes from this register on are not in this build". The register is a digested key, and a test moves a target across it in a live reload without changing the tag set.
+
+Consequences:
+- Unit tests:
+  - `CommandCheck.Check3RefusesWritesAndSelectionsOnAnOutputItsProtocolHolds`: DIRECT, SELECT and OPERATE refused NOT_SUPPORTED with no order and no selection, on an output that holds in every case;
+  - `CommandCheck.Check3AnOutputItsProtocolHoldsLeavesCancelAndReadNow`;
+  - `StartLog.AnOutputItsProtocolHoldsIsListedWithItsReason`, `StartLog.AHeldOutputsControlLossAndLateChangeCannotBeCarriedOut` and `ChangeRecords.AHeldOutputsFailSafeWriteCannotBeCarriedOut`.
+  - `ReloadPlan.AHoldThatChangesWithTheSameDigestEndsThatOutput`: the same digest and another hold end that output only, in both directions. It fails with the comparison removed.
+  With `held` left out of `commands_held`, three of them fail.
+- Process tests (`LiveReloadCommands`):
+  - `AnOutputItsProtocolHoldsRefusesEveryWriteButNotReadNow`: the record with its reason; SELECT, OPERATE and an AUTO DIRECT refused NOT_SUPPORTED; CANCEL OK NOTHING_TO_CANCEL; READ_NOW OK; nothing written.
+  - `AReloadKeepsTheProtocolsHoldOnlyWhileItApplies`: held on register 2; moved to register 0 by a live reload, its SELECT and OPERATE pass and it is written once; moved back, it is refused again and nothing more is written.
+  The fixture's `reload_to` now waits for one more `driver-reload-applied` than before, so that a second reload in a test waits for its own record; it had matched the first one.
+- The Modbus protocol sets `held` on every output in slice e-1, and #105's write slice clears it for the outputs it writes. #104's 287-b2 takes DI 0.16.
+
 ## D-260: A driver's log queues pass to the new threads at a generation change (#324)
 Date: 2026-12-08
 Phase / issue: 2, #324; follows D-213 (item 2 of the review of PR 254)

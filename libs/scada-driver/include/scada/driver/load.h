@@ -229,12 +229,13 @@ struct LoadContext {
 inline constexpr std::size_t MAX_OUTPUT_RECORDS = 64;
 
 // The start log of a loaded configuration (DI 8.13 interim, 10, 11.3;
-// D-185; the review of 8a-3, Q3, Q4):
+// D-185, D-258; the review of 8a-3, Q3, Q4):
 //   driver-config-loaded           NOTICE: CONFIG_ID, CONFIG_HASH, VERSION,
 //                                  CHANNELS, OUTPUTS, ZONE_DIR, ZONE_SHA256;
 //   driver-output-held             WARNING, one per output whose commands
-//                                  R-22 refuses: OUTPUT, TARGET, RULE,
-//                                  ACTION;
+//                                  check 3 refuses, R-22 or its protocol's
+//                                  hold (0.15): OUTPUT, TARGET, RULE,
+//                                  ACTION, and REASON for the protocol's;
 //   driver-control-loss-not-acted  WARNING, one per output whose
 //                                  `on_control_loss` is not `hold`: OUTPUT,
 //                                  ACTION, AFTER;
@@ -270,6 +271,9 @@ struct OutputShutdown {
     // `hold` at a generation change with a safe write: G6 would send it
     // safe past the limit (CS 13.5).
     bool late_safe = false;
+    // CompiledOutput::held: the protocol cannot write the output, so no
+    // fail-safe write of it can be carried out (D-258).
+    HeldReason held;
 };
 
 // Every output of `config`, in the order of its channels and devices.
@@ -314,8 +318,10 @@ inline constexpr std::size_t MAX_ERROR_PARTS = 8;
 // each value at most LOG_MAX_VALUE_BYTES or found whole in the message.
 [[nodiscard]] bool fits_logger(const StartRecord& record) noexcept;
 
-// The words of RULE in `driver-output-held`, in this order: the rules of
-// R-22 (DI 8.13 interim).
+// The words of RULE in `driver-output-held`, in this order: the
+// protocol's hold (DI 8.2 check 3, 0.15; its reason in REASON), then the
+// rules of R-22 (DI 8.13 interim).
+inline constexpr std::string_view RULE_PROTOCOL = "protocol";
 inline constexpr std::string_view RULE_ON_SHUTDOWN = "on_shutdown";
 inline constexpr std::string_view RULE_ON_GENERATION_CHANGE =
     "on_generation_change";

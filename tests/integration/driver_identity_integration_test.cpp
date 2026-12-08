@@ -23,6 +23,10 @@
 namespace scada::test::driver_it {
 namespace {
 
+// A device's restart record (DI 11.3).
+constexpr std::string_view RESTART_RECORD =
+    R"(MESSAGE_ID="driver-device-restart")";
+
 // d1 on unit 1: `v` at register 0 and `model` at register 1, both fast;
 // the check is that `model` is 7. The simulator holds 5 and `model`.
 class Identity : public DriverProcess {
@@ -65,6 +69,37 @@ protected:
             return value.quality == SCADA_QUALITY_GOOD &&
                    std::bit_cast<std::int64_t>(value.value) == expected;
         });
+    }
+    // Waits until `sys.dev.d1.restarts` is GOOD with `expected`. On a
+    // failure, what the tag held when the wait ended, the driver's restart
+    // records and its whole log: the one CI failure of #326 found the
+    // records but not the count, and left nothing else to go on.
+    ::testing::AssertionResult restarts_reach(ChildProcess& driver,
+                                              std::int64_t expected) {
+        if (reaches("sys.dev.d1.restarts", expected)) {
+            return ::testing::AssertionSuccess();
+        }
+        const scada_value seen = read(handle("sys.dev.d1.restarts"));
+        ::testing::AssertionResult failure = ::testing::AssertionFailure();
+        failure << "sys.dev.d1.restarts never GOOD with " << expected
+                << "; at the end: value " << seen.value << ", quality "
+                << int{seen.quality} << ", flags " << seen.quality_flags
+                << ", change_count " << seen.change_count << ", update_time_ns "
+                << seen.update_time_ns << ", age_ns " << seen.age_ns
+                << "\nrestart records:\n";
+        const std::string err = driver.err();
+        std::string_view rest = err;
+        while (!rest.empty()) {
+            const std::size_t end = rest.find('\n');
+            const std::string_view line = rest.substr(0, end);
+            if (line.find(RESTART_RECORD) != std::string_view::npos) {
+                failure << line << "\n";
+            }
+            rest = end == std::string_view::npos ? std::string_view()
+                                                 : rest.substr(end + 1);
+        }
+        failure << "driver log:\n" << err;
+        return failure;
     }
     // Waits until the BOOL tag `name` is GOOD with `expected`.
     bool reaches(const std::string& name, bool expected) {
@@ -169,8 +204,8 @@ TEST_F(Identity, ARestartIsCountedLoggedAndCheckedAgain) {
     if (!running.has_value()) {
         FAIL() << "no simulator or no driver";
     }
-    EXPECT_TRUE(reaches("sys.dev.d1.restarts", std::int64_t{1}));
-    EXPECT_TRUE(logs(running->driver, R"(MESSAGE_ID="driver-device-restart")"));
+    EXPECT_TRUE(restarts_reach(running->driver, 1));
+    EXPECT_TRUE(logs(running->driver, RESTART_RECORD));
     // Checked again, then running with the new value.
     EXPECT_TRUE(reaches("d1.v", std::int64_t{3}));
     EXPECT_TRUE(reaches("sys.dev.d1.state", RUNNING));
@@ -191,7 +226,7 @@ TEST_F(Identity, TheRestartRecordsCountEveryRestart) {
     if (!running.has_value()) {
         FAIL() << "no simulator or no driver";
     }
-    EXPECT_TRUE(reaches("sys.dev.d1.restarts", std::int64_t{2}));
+    EXPECT_TRUE(restarts_reach(running->driver, 2));
     EXPECT_TRUE(stops_cleanly(running->driver));
     EXPECT_EQ(restart_counts(running->driver.err()), 2U);
     // The main thread's own last records went through its queue too.
@@ -203,7 +238,6 @@ TEST_F(Identity, ASecondRestartIsLoggedAfterItsPeriod) {
     // second, a summary, only when the 10 s period has passed (PR 177 delta,
     // item 3): a driver that logged each at once would write them seconds
     // apart.
-    constexpr std::string_view RECORD = R"(MESSAGE_ID="driver-device-restart")";
     constexpr std::int64_t PERIOD_MS = 10'000;
     constexpr std::int64_t DAY_MS = 86'400'000;
     std::optional<Running> running =
@@ -214,13 +248,15 @@ TEST_F(Identity, ASecondRestartIsLoggedAfterItsPeriod) {
     if (!running.has_value()) {
         FAIL() << "no simulator or no driver";
     }
-    EXPECT_TRUE(reaches("sys.dev.d1.restarts", std::int64_t{2}));
+    EXPECT_TRUE(restarts_reach(running->driver, 2));
     ASSERT_TRUE(running->driver.wait_for_error(
-        [&](std::string_view err) { return count_of(err, RECORD) >= 2; },
+        [&](std::string_view err) {
+            return count_of(err, RESTART_RECORD) >= 2;
+        },
         WAIT_LIMIT))
         << running->driver.err();
     const std::vector<std::int64_t> times =
-        record_times_ms(running->driver.err(), RECORD);
+        record_times_ms(running->driver.err(), RESTART_RECORD);
     ASSERT_EQ(times.size(), 2U);
     // Across midnight too; the clock of the log is the wall clock, so a
     // little less than the monotonic period is allowed.
