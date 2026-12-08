@@ -265,18 +265,36 @@ void meet(
     // The uses by unit, table and first register, and by their own order
     // among equals: the order of a stable sort, from keys copied out so
     // that a comparison does not reach back into `uses` (#342, D-267).
-    using SortKey =
-        std::tuple<std::uint32_t, Table, std::uint64_t, std::size_t>;
+    struct SortKey {
+        std::uint32_t unit;
+        Table table;
+        std::uint64_t first;
+        std::size_t index;
+    };
     std::vector<SortKey> keys;
     keys.reserve(uses.size());
     for (std::size_t i = 0; i < uses.size(); ++i) {
-        keys.emplace_back(uses[i].unit, uses[i].table, uses[i].first, i);
+        keys.push_back({.unit = uses[i].unit,
+                        .table = uses[i].table,
+                        .first = uses[i].first,
+                        .index = i});
     }
-    std::ranges::sort(keys);
+    std::ranges::sort(keys, [](const SortKey& lhs, const SortKey& rhs) {
+        if (lhs.unit != rhs.unit) {
+            return lhs.unit < rhs.unit;
+        }
+        if (lhs.table != rhs.table) {
+            return lhs.table < rhs.table;
+        }
+        if (lhs.first != rhs.first) {
+            return lhs.first < rhs.first;
+        }
+        return lhs.index < rhs.index;
+    });
     std::vector<std::size_t> order;
     order.reserve(keys.size());
     for (const SortKey& key : keys) {
-        order.push_back(std::get<3>(key));
+        order.push_back(key.index);
     }
     Owners owners;
     std::set<std::pair<std::uint32_t, std::uint32_t>> told;

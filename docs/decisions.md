@@ -6984,9 +6984,9 @@ Decision, part 1 (this pull request): speed-ups that change no check and no diag
 | Merged points: a computed value's label is built in one reused buffer, and its schema path holds views of the document's keys. Before, a string was made at every level for every scalar. The test counts its points instead of formatting a line for each (still 65,536) | 69.6 G | −3.4 G |
 | Merged points: whether a node's value was computed is a flag per node, where it was a binary search for every scalar walked | 67.3 G | −2.3 G |
 | The expanded file's positions are written digit by digit, with the same text as `std::to_chars`, which is costly in the unoptimised builds | 66.4 G | −0.9 G |
-| Modbus rules: the uses are sorted as copied keys (unit, table, first register, then their index), which is the order of the former stable sort, without a comparison reaching back into the uses | 65.4 G | −1.1 G |
+| Modbus rules: the uses are sorted as copied keys (unit, table, first register, then their index), which is the order of the former stable sort, without a comparison reaching back into the uses | 65.1 G | −1.3 G |
 
-In all: 73.0 → 65.4 G (−10.5%). tsan 43.8–45.1 → 40.8–41.2 s; dev 6.6–7.0 → 5.8–6.1 s. Stage 7 runs on every commit, so these help production too.
+In all: 73.0 → 65.1 G (−10.8%). tsan 43.8–45.1 → 38.8–39.8 s; dev 6.6–7.0 → 5.8–6.1 s, both 3 runs on an idle x86-64 machine. Stage 7 runs on every commit, so these help production too.
 
 Every diagnostic is unchanged:
 - every scada-conf test passes unchanged, the corpus test included, with its expected texts;
