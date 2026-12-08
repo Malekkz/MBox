@@ -176,9 +176,16 @@ public:
           tree_(&tree),
           document_(&tree.document),
           diagnostics_(&diagnostics),
-          computed_(tree.computed),
+          any_computed_(!tree.computed.empty()),
           grouped_(MAX_KEPT_ERRORS) {
-        std::ranges::sort(computed_);
+        // One flag per node: a lookup for every scalar walked, at the cost
+        // of a byte per node (#342, D-267).
+        computed_.assign(tree.document.size(), 0);
+        for (const NodeId node : tree.computed) {
+            if (node < computed_.size()) {
+                computed_[node] = 1;
+            }
+        }
         for (const CheckedFile& file : files) {
             if (file.source->path_class.type != FileType::ENUMS) {
                 continue;
@@ -349,7 +356,7 @@ private:
     // that `register: 70000` is. The key is named from its point, or from
     // the device for its own keys.
     void check_device_computed(NodeId device) {
-        if (computed_.empty()) {
+        if (!any_computed_) {
             return;
         }
         std::vector<std::string_view> steps;
@@ -371,7 +378,7 @@ private:
     // name was checked as stage 4 made it (CF-212, S3 of the review of
     // #149).
     bool check_point_computed(NodeId point) {
-        if (computed_.empty()) {
+        if (!any_computed_) {
             return true;
         }
         computed_failed_ = false;
@@ -389,11 +396,15 @@ private:
         return !computed_failed_;
     }
 
-    // NOLINTNEXTLINE(misc-no-recursion): bounded by the nesting limit of 32
+    [[nodiscard]] bool is_computed(NodeId node) const {
+        return node < computed_.size() && computed_[node] != 0;
+    }
+
     // `steps` are the schema path of `node`, views of the document's keys;
     // `label` is its name in a diagnostic, one buffer that each level
     // extends and restores, so that walking allocates only as the buffer
     // grows (#342, D-267).
+    // NOLINTNEXTLINE(misc-no-recursion): bounded by the nesting limit of 32
     void walk_computed(NodeId node, std::vector<std::string_view>& steps,
                        std::string& label) {
         if (!status_.ok()) {
@@ -401,7 +412,7 @@ private:
         }
         switch (document_->kind(node)) {
             case NodeKind::SCALAR:
-                if (std::ranges::binary_search(computed_, node)) {
+                if (is_computed(node)) {
                     check_value(node, steps, label);
                 }
                 return;
@@ -425,7 +436,7 @@ private:
                 bool computed = false;
                 for (const NodeId item : document_->items(node)) {
                     computed =
-                        computed || std::ranges::binary_search(computed_, item);
+                        computed || is_computed(item);
                     const std::size_t length = label.size();
                     label += '[';
                     label += std::to_string(index);
@@ -934,7 +945,9 @@ private:
     std::string point_name_;
     std::set<std::string, std::less<>> global_enums_;
     std::set<std::string, std::less<>> device_enums_;
-    std::vector<NodeId> computed_;
+    // Per node of the document: 1 if its value was computed at expansion.
+    std::vector<std::uint8_t> computed_;
+    bool any_computed_ = false;
     std::map<std::string, KeyRules, std::less<>> key_rules_;
     std::map<std::string, std::vector<ValueError>, std::less<>> checked_;
     std::string device_name_;
