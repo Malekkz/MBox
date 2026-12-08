@@ -62,6 +62,7 @@ if(SCADA_SANITIZER STREQUAL "")
   set_tests_properties(scada-confctl-validate-test.EndToEndChange
     PROPERTIES LABELS root)
   set_tests_properties(scada-confctl-validate-test.RollbackPowerCut
+    scada-confctl-validate-test.EndToEndChange
     scada-confctl-validate-test.others
     PROPERTIES RESOURCE_LOCK scada-check-user)
 endif()

@@ -1699,6 +1699,45 @@ TEST_F(CommitWithTagd, ATagSetChangeWithARealScadaTagdIsApplied) {
     EXPECT_TRUE(test::tagd::logs(tagd(), "generation changed"));
 }
 
+// #102's acceptance, "a rollback restores the previous tree and its
+// generation", with a real scada-tagd: after a restart commit (another tag
+// set), a rollback to the version before is another change while running
+// (D-228). scada-tagd builds the next generation from the earlier tag set
+// and reports the new version's config_id, which is the earlier one's,
+// with state 1.
+TEST_F(CommitWithTagd, ARollbackToTheEarlierTagSetRestoresItsGeneration) {
+    const conf::Files first{{"system.yaml", std::string(conf::SYSTEM)}};
+    ASSERT_EQ(stage_and_commit(first, true, "ana: first"), EXIT_OK) << said();
+    ASSERT_TRUE(test::tagd::receives(tagd().listener, "READY=1"));
+    const confstore::Version one = active();
+    const std::string faster =
+        std::string(conf::SYSTEM) + "data_plane: { heartbeat_check_ms: 200 }\n";
+    ASSERT_EQ(stage_and_commit({{"system.yaml", faster}}, true, "ana: faster"),
+              EXIT_OK)
+        << said();
+    ASSERT_NE(active().meta.config_hash, one.meta.config_hash);
+
+    ASSERT_EQ(rollback(std::nullopt, "ana: roll back", /*json=*/true), EXIT_OK)
+        << said();
+    EXPECT_NE(said().find(R"("outcome":"applied")"), std::string::npos)
+        << said();
+    EXPECT_NE(said().find(R"("kind":"restart")"), std::string::npos) << said();
+    const confstore::Version three = active();
+    EXPECT_EQ(three.number, 3U);
+    EXPECT_EQ(three.meta.config_hash, one.meta.config_hash);
+    EXPECT_EQ(three.meta.config_id, one.meta.config_id);
+    EXPECT_EQ(tree_at(store() / "versions" / "3" / "tree"),
+              tree_at(store() / "versions" / "1" / "tree"));
+    const std::uint64_t three_id =
+        confcommit::config_id_tag(three.meta.config_id).value_or(0);
+    ASSERT_NE(three_id, 0U);
+    EXPECT_EQ(real_tagd().report().config_id, three_id);
+    EXPECT_EQ(real_tagd().report().config_state, confcommit::STATE_APPLIED);
+    std::error_code error;
+    EXPECT_EQ(fs::read_symlink(real_tagd().base() / "current", error).string(),
+              "gen-3");
+}
+
 // A tag set the running scada-tagd refuses (it names another user for
 // scada-tagd): scada-tagd keeps its generation and reports state 2, the
 // command switches `active` back and reports the apply failed (13.5, G2

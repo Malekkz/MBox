@@ -2443,7 +2443,7 @@ void Driver::Impl::log_retained() noexcept {
         return;
     }
     try {
-        log(LogLevel::INFO, "retained values restored",
+        log(detail::retained_log_level(status), "retained values restored",
             {{"MESSAGE_ID", "driver-retained"},
              {"VALUES_RESTORED", std::to_string(status.values_restored)},
              {"FINAL_WAITS_EXPIRED",
