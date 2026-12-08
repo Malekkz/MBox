@@ -12,8 +12,9 @@ The tag database daemon (reference section 5): a thin executable over
   `sys.proc.tagd.config_id` and `sys.proc.tagd.config_state`.
 - Follows `active` (an inotify watch of the store and a look every 5 s): a
   version with the same tag set (a reload, or a switch back) is reported at
-  once; a new tag set is logged and takes effect at the next start
-  (slice 102g-2 changes the generation at run time).
+  once. A new tag set builds the next generation while the old one runs
+  (decision D-228): `current` moves to it, the old one is retired, and its
+  processes move over (tag database contract 11.3).
 - If the tag set of `active` cannot be built and there is no generation, it
   writes `refused.json` to `/run/scada/tagd` for `scada-conf`, reports
   readiness and waits for the next version (13.5).
@@ -46,15 +47,17 @@ A `tag-set.json` that cannot be read (an I/O or permission error) is not a
 refusal: it is logged once, no `refused.json` is written, and the version is
 read again every 5 s (D-227).
 
-### Until 102g-2: a new tag set takes effect at the next start
+### A new tag set while it runs
 
-`scada-tagd` reports a reload or a switch back at once, but a version with
-another tag set (another `config_hash`) is only logged: it keeps the
-generation it runs. A reinstall that changes a process's uid is such a
-version: `scada-conf --observe` commits it, and a service whose uid changed
-cannot attach until `scada-tagd` restarts and builds the active version.
-Restart it with `systemctl restart scada-tagd`. This ends with 102g-2
-(D-228), which builds the new generation at run time (D-227).
+A version with another tag set (another `config_hash`) is a generation
+change (13.5 G2, D-228). `scada-tagd` checks the tag set, builds the next
+generation beside the running one and only then switches `current`, logging
+`generation changed`. If the tag set does not build, or the change fails for
+a fault of the unit (a full file system, say), the running generation is
+kept and runs on: `scada-tagd` logs why (journald `MESSAGE_ID`s in
+`libs/scada-tagd/README.md`) and reports the new `config_id` with
+`config_state` 2, and `scada-conf` switches `active` back. A fault of the
+unit at start still ends `scada-tagd` with code 1.
 
 `main()` only converts the arguments and calls `scada::tagd::run`. The
 details are in `libs/scada-tagd/README.md`.
