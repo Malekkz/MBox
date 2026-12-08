@@ -6991,3 +6991,45 @@ Consequences:
   - `verify` with its timing and staleness lines;
   - `costs`;
   - and, on the tree's own units and cost file, shares within the costliest unit of each other.
+
+## D-267: The point-limit test under ThreadSanitizer (#342)
+Date: 2026-12-08
+Phase / issue: 2, #342; follows D-128 (#192)
+Status: in progress. This record holds the measurements and the first part, the speed-ups. The split of the test that closes #342 follows in a later pull request.
+
+Context: `scada-conf-limits-test` is one test, `Expand.ThePointLimit`: one `validate_and_expand` of 65,536 points. Under tsan its time in CI's last 15 pipeline runs was:
+- typically 42.3–44.6 s;
+- 53.7–54.4 s on three runs (slower runners);
+- 29.0 s once;
+- 60.1 s, its limit, on PR 341's run.
+
+Locally, x86-64 and idle: tsan 43.8–45.1 s, dev 6.6–7.0 s, release 0.84–0.89 s.
+
+A callgrind profile on the dev build counted 73.0 G instructions, 33% more than the 54.7 G after D-128:
+- expansion: 17.6 G;
+- merged points: 15.4 G;
+- stage 7, the expanded files: 13.5 G. It is new since D-128 and accounts for about the whole growth;
+- Modbus rules: 6.6 G; tag set: 4.6 G; tag collection: 3.6 G; point rules: 3.6 G; tag rules: 2.3 G.
+
+No single stage dominates.
+
+Decision, part 1 (this pull request): speed-ups that change no check and no diagnostic. Each was measured on its own:
+
+| Step | Instructions (dev) | Change |
+|---|---|---|
+| Before | 73.0 G | |
+| Merged points: a computed value's label is built in one reused buffer, and its schema path holds views of the document's keys. Before, a string was made at every level for every scalar. The test counts its points instead of formatting a line for each (still 65,536) | 69.6 G | −3.4 G |
+| Merged points: whether a node's value was computed is a flag per node, where it was a binary search for every scalar walked | 67.3 G | −2.3 G |
+| The expanded file's positions are written digit by digit, with the same text as `std::to_chars`, which is costly in the unoptimised builds | 66.4 G | −0.9 G |
+| Modbus rules: the uses are sorted as copied keys (unit, table, first register, then their index), which is the order of the former stable sort, without a comparison reaching back into the uses | 65.1 G | −1.3 G |
+
+In all: 73.0 → 65.1 G (−10.8%). tsan 43.8–45.1 → 38.8–39.8 s; dev 6.6–7.0 → 5.8–6.1 s, both 3 runs on an idle x86-64 machine. Stage 7 runs on every commit, so these help production too.
+
+Every diagnostic is unchanged:
+- every scada-conf test passes unchanged, the corpus test included, with its expected texts;
+- the CF-2xx texts of computed values cover each shape of label the walk builds: map keys (`address.bit`), sequence indexes (`address.field[1]`), and a device key through a sequence and a map (`health[0].good_when.field[0]`);
+- the expanded file's bytes are checked by its own tests.
+
+Reason: the lead's ruling on #342, which was to take the speed-ups that help production first and measure each. They do not reach the 30 s target: tsan time falls more slowly than the instruction count, and what is left is spread over every stage. The split that reaches it is the second part.
+
+Consequences: `count_points` (tests, `expanded_text.h`) counts the points of an expanded tree; `point_limit_count` uses it.

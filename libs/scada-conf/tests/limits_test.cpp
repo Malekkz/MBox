@@ -13,7 +13,7 @@ namespace {
 // 65,536 points are valid. The nodes made before them are bounded by the
 // node limit of the tree (TheLimitsOfTheExpandedTree).
 TEST(Expand, ThePointLimit) {
-    EXPECT_EQ(point_limit_tree("1..32768").size(), 65536U);
+    EXPECT_EQ(point_limit_count("1..32768"), 65536U);
 }
 
 }  // namespace
