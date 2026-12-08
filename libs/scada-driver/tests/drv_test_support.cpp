@@ -126,7 +126,8 @@ constexpr std::string_view USAGE =
     "         ( --store DIR [--hold-load FIFO] [--hold-start FIFO]\n"
     "           [--hold-written FIFO] [--gate-takes PATH]\n"
     "           [--unreadable-loads N] [--zone-dir DIR]\n"
-    "           [--unwritable-shapes] [--reload-ignore-offers]\n"
+    "           [--unwritable-shapes] [--not-run-rtu]\n"
+    "           [--reload-ignore-offers]\n"
     "           [--fail-configure-allocation UNIT]\n"
     "           [--fail-plan-allocation UNIT]\n"
     "           [--offer-with-strings-pending] [--pin-small-block-at-attach]\n"
@@ -180,6 +181,8 @@ constexpr std::string_view USAGE =
     "--zone-dir loads the zone files from DIR instead of the build's.\n"
     "--unwritable-shapes\n"
     "makes the protocol report no point's raw shape writable.\n"
+    "--not-run-rtu makes the protocol declare every rtu and rtu_over_tcp\n"
+    "channel not runnable: it runs as a disabled one, with a record.\n"
     "--fail-configure-allocation and --fail-plan-allocation make the\n"
     "protocol's configure or plan of the device of unit UNIT ask for a\n"
     "block no system grants: the load ends out of memory and is retried.\n"
@@ -360,7 +363,7 @@ public:
             !options_.fault_loads.empty() || !options_.fault_starts.empty() ||
             options_.settings.reload_fallback_bytes != RELOAD_FALLBACK_BYTES ||
             !options_.settings.zone_dir.empty() || options_.unwritable_shapes ||
-            options_.fail_configure_unit.has_value() ||
+            options_.not_run_rtu || options_.fail_configure_unit.has_value() ||
             options_.fail_plan_unit.has_value() ||
             options_.settings.offer_with_strings_pending ||
             options_.settings.pin_small_block_at_attach) {
@@ -370,7 +373,7 @@ public:
                      "--gate-release, "
                      "--unreadable-loads, --fault-loads, --fault-starts, "
                      "--reload-fallback-bytes, "
-                     "--zone-dir, --unwritable-shapes, "
+                     "--zone-dir, --unwritable-shapes, --not-run-rtu, "
                      "--fail-configure-allocation, --fail-plan-allocation, "
                      "--offer-with-strings-pending and "
                      "--pin-small-block-at-attach only with --store\n"
@@ -401,9 +404,33 @@ private:
         return valid;
     }
 
+    // A flag of the store mode, which takes no value: whether `arg` is one
+    // (it is then set).
+    bool store_flag(std::string_view arg) {
+        const auto flags = std::to_array<std::pair<std::string_view, bool*>>({
+            {"--reload-ignore-offers", &options_.settings.reload_ignore_offers},
+            {"--offer-with-strings-pending",
+             &options_.settings.offer_with_strings_pending},
+            {"--pin-small-block-at-attach",
+             &options_.settings.pin_small_block_at_attach},
+            {"--unwritable-shapes", &options_.unwritable_shapes},
+            {"--not-run-rtu", &options_.not_run_rtu},
+        });
+        const auto* const found = std::ranges::find_if(
+            flags, [arg](const auto& entry) { return entry.first == arg; });
+        if (found == flags.end()) {
+            return false;
+        }
+        *found->second = true;
+        return true;
+    }
+
     // An option of the store mode (8a-3b; D-213): whether it was valid, or
     // nothing if `arg` is none of them.
     std::optional<bool> store_option(std::string_view arg) {
+        if (store_flag(arg)) {
+            return true;
+        }
         if (arg == "--store") {
             options_.from_store = true;
             options_.settings.store_dir = next();
@@ -412,18 +439,6 @@ private:
         if (arg == "--process") {
             options_.settings.process = next();
             return !options_.settings.process.empty();
-        }
-        if (arg == "--reload-ignore-offers") {
-            options_.settings.reload_ignore_offers = true;
-            return true;
-        }
-        if (arg == "--offer-with-strings-pending") {
-            options_.settings.offer_with_strings_pending = true;
-            return true;
-        }
-        if (arg == "--pin-small-block-at-attach") {
-            options_.settings.pin_small_block_at_attach = true;
-            return true;
         }
         if (arg == "--hold-load") {
             options_.hold_fifo = next();
@@ -469,10 +484,6 @@ private:
         if (arg == "--gate-takes") {
             options_.gate_takes = next();
             return !options_.gate_takes.empty();
-        }
-        if (arg == "--unwritable-shapes") {
-            options_.unwritable_shapes = true;
-            return true;
         }
         if (arg == "--fail-configure-allocation" ||
             arg == "--fail-plan-allocation") {
@@ -640,6 +651,13 @@ private:
         }
         if (arg == "--disabled" && channel.devices.empty()) {
             channel.enabled = false;  // its worker writes 9.1 only (M2)
+            return true;
+        }
+        if (arg == "--not-run" && channel.devices.empty()) {
+            // As the compile leaves a channel its protocol cannot run
+            // (D-244): disabled, with the reason.
+            channel.not_run = next();
+            channel.enabled = false;
             return true;
         }
         if (arg == "--device") {

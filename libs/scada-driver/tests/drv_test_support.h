@@ -86,6 +86,9 @@ struct DrvTestOptions {
     // `--unwritable-shapes`: the protocol reports no point's raw shape
     // writable (TestProtocol(bool)).
     bool unwritable_shapes = false;
+    // `--not-run-rtu`: the protocol declares every `rtu` and `rtu_over_tcp`
+    // channel not runnable (TestProtocol; D-244).
+    bool not_run_rtu = false;
     // `--fail-configure-allocation UNIT`, `--fail-plan-allocation UNIT`:
     // the protocol's configure or plan of the device of that unit makes an
     // allocation no system grants (AllocationFaults; #299, D-250).
