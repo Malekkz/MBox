@@ -304,6 +304,9 @@ void TestHal::close_channel(const CompiledChannel& channel,
 SCADA_RT HalStatus TestHal::read_inputs(const CompiledChannel& channel,
                                         HalChannelState& /*state*/,
                                         SampleSink& out) const noexcept {
+    if (lines_->before_read) {
+        lines_->before_read();
+    }
     if (lines_->failing_reads > 0) {
         --lines_->failing_reads;
         return HalStatus::FAILED;
@@ -314,13 +317,18 @@ SCADA_RT HalStatus TestHal::read_inputs(const CompiledChannel& channel,
         for (const CompiledPoint& point : device.points) {
             const std::uint32_t this_point = index++;
             const TestHalPoint* binding = binding_of(point);
-            if (binding == nullptr || binding->output) {
+            if (binding == nullptr || binding->output ||
+                lines_->omitted_point == this_point) {
                 continue;
             }
             const bool level = line_of(*lines_, *binding).level;
             (void)out.add(this_point, RawSample{.outcome = Outcome::VALUE,
                                                 .raw = raw_bool(level)});
         }
+    }
+    for (const std::uint32_t extra : lines_->extra_samples) {
+        (void)out.add(
+            extra, RawSample{.outcome = Outcome::VALUE, .raw = raw_bool(true)});
     }
     return HalStatus::OK;
 }
