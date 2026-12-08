@@ -178,6 +178,25 @@ public:
     }
 
     // --- The worker --------------------------------------------------------
+    // The scan thread's mode (DI 13.3, 0.16; D-265), set once before the
+    // worker side is first used and never changed after: `answer` (and so
+    // `refuse` and HeldOrders::end) posts without raising the command
+    // thread's eventfd, and the scan thread raises it itself, at most once
+    // per cycle, with `wake_command`. A protocol worker leaves it unset.
+    void set_deferred_wake(bool deferred) noexcept {
+        deferred_wake_ = deferred;
+    }
+    // Clears the order eventfd: one non-blocking `read`. The scan thread
+    // calls it once per channel and cycle, then takes the orders with
+    // `next_order`, so that an order queued after the read wakes it again.
+    SCADA_RT void clear_order_wake() noexcept;
+    // The next order, without touching the eventfd; false when none waits.
+    SCADA_RT [[nodiscard]] bool next_order(Order& out) noexcept;
+    // Raises the command thread's eventfd: one non-blocking `write` of 8
+    // bytes. 0 when it is readable after the call: written, or EAGAIN (the
+    // counter is full, so it was readable already; not retried), or no
+    // eventfd (a unit test). Otherwise the errno of the write.
+    SCADA_RT [[nodiscard]] int wake_command() noexcept;
 
     // The eventfd readable while an order may wait; the worker waits on it
     // (worker.h) and reads it with `take_order`.
@@ -222,6 +241,12 @@ public:
     [[nodiscard]] std::size_t capacity() const noexcept {
         return orders_.capacity();
     }
+    // The link's copy of the command thread's eventfd, the one
+    // `wake_command` writes (tests: conformance test 29 checks that the
+    // scan thread writes no other descriptor).
+    [[nodiscard]] int command_wake() const noexcept {
+        return outcome_fd_.get();
+    }
     // Who holds the cell now, and its sequence (tests).
     [[nodiscard]] Claim holder(std::uint32_t cell) const noexcept;
 
@@ -251,6 +276,8 @@ private:
     // The command thread's counts (check 10).
     std::uint64_t admitted_ = 0;
     std::uint64_t read_ = 0;
+    // The worker side's: see set_deferred_wake.
+    bool deferred_wake_ = false;
 };
 
 // The orders a worker's engine holds (D-181): each order's claim cell and

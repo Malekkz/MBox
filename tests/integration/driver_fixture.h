@@ -506,6 +506,16 @@ struct RequesterSetup {
 
 class DriverProcess : public ::testing::Test {
 protected:
+    // The driver process under test: its name in the tag set (CS 12.2), the
+    // environment variable that names its command, and whether it takes
+    // `--heartbeat-ms`. scada-drv-test by default; a fixture of another
+    // driver sets them in its constructor (D-257).
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes): a fixture's settings for the fixtures built on it
+    std::string process_name = "drv-test";
+    std::string driver_command = "SCADA_DRV_TEST_COMMAND";
+    bool driver_heartbeat_ms = true;
+    // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes)
+
     void SetUp() override {
         std::optional<scada::test::TempDirectory> temp =
             scada::test::TempDirectory::create("scada-driver-it-");
@@ -558,7 +568,8 @@ protected:
                                         .retain_dir = nullptr,
                                         .tagd_uid = std::int64_t{::geteuid()}};
         scada_ctx* ctx = nullptr;
-        if (scada_tag_attach_opts("drv-test", &options, &ctx) != SCADA_OK) {
+        if (scada_tag_attach_opts(process_name.c_str(), &options, &ctx) !=
+            SCADA_OK) {
             return false;
         }
         std::uint32_t tag = SCADA_INVALID_HANDLE;
@@ -651,13 +662,15 @@ protected:
                               std::to_string(env.watchdog->count()));
         }
         std::vector<std::string> all{
-            "--base-dir",     base_.string(),
-            "--retain-dir",   scada::test::tagd::retain_dir_for(base_.string()),
-            "--tagd-uid",     std::to_string(::geteuid()),
-            "--heartbeat-ms", "50"};
+            "--base-dir",   base_.string(),
+            "--retain-dir", scada::test::tagd::retain_dir_for(base_.string()),
+            "--tagd-uid",   std::to_string(::geteuid())};
+        if (driver_heartbeat_ms) {
+            all.insert(all.end(), {"--heartbeat-ms", "50"});
+        }
         all.insert(all.end(), args.begin(), args.end());
         const std::vector<std::string> drv =
-            command_from("SCADA_DRV_TEST_COMMAND", all);
+            command_from(driver_command.c_str(), all);
         command.insert(command.end(), drv.begin(), drv.end());
         auto driver = ChildProcess::start(command);
         if (!driver.has_value()) {
@@ -827,7 +840,8 @@ protected:
                         milliseconds limit = WAIT_LIMIT) {
         std::uint16_t index = 0;
         scada_waitset* set = nullptr;
-        if (scada_proc_resolve(ctx_, "drv-test", &index) != SCADA_OK ||
+        if (scada_proc_resolve(ctx_, process_name.c_str(), &index) !=
+                SCADA_OK ||
             scada_waitset_create(ctx_, &set) != SCADA_OK) {
             return false;
         }
@@ -854,7 +868,8 @@ protected:
     // What the library says of the process drv-test now.
     scada_proc_status_t driver_status() {
         std::uint16_t index = 0;
-        EXPECT_EQ(scada_proc_resolve(ctx_, "drv-test", &index), SCADA_OK);
+        EXPECT_EQ(scada_proc_resolve(ctx_, process_name.c_str(), &index),
+                  SCADA_OK);
         scada_proc_status_t status{};
         EXPECT_EQ(scada_proc_status(ctx_, index, &status), SCADA_OK);
         return status;
@@ -943,7 +958,7 @@ private:
         owners_.clear();
         for (const ChannelTags& channel : channels) {
             const std::string owner = channel.owner.empty()
-                                          ? "drv-test." + channel.name
+                                          ? process_name + "." + channel.name
                                           : channel.owner;
             // The owner's change ring at least twice its tags (CF-1003).
             const std::size_t owned =
@@ -970,13 +985,15 @@ private:
         // The main thread's owner, unless a channel already took the name,
         // and its tags (11.1).
         if (process_tags_) {
-            add_owner(owners, "drv-test", false);
+            add_owner(owners, process_name, false);
             for (const std::string& extra : process_extra_tags_) {
-                add_tag(tags, extra, "drv-test", "int64", false);
+                add_tag(tags, extra, process_name, "int64", false);
             }
             for (const SystemTag& tag : PROCESS_SYSTEM_TAGS) {
-                add_tag(tags, "sys.proc.drv-test." + std::string(tag.signal),
-                        "drv-test", tag.type, false);
+                add_tag(
+                    tags,
+                    "sys.proc." + process_name + "." + std::string(tag.signal),
+                    process_name, tag.type, false);
             }
         }
         const std::string uid = std::to_string(::geteuid());
@@ -985,8 +1002,8 @@ private:
         add_requester(uid, requester, owners, tags, queues);
         std::ofstream file(tag_set_path());
         file << R"({"format": 1, "heartbeat_check_ms": 50, "processes": [)"
-             << R"({"name": "tagd", "uid": )" << uid << "}, "
-             << R"({"name": "drv-test", "uid": )" << uid
+             << R"({"name": "tagd", "uid": )" << uid << "}, " << R"({"name": ")"
+             << process_name << R"(", "uid": )" << uid
              << R"(, "heartbeat_timeout_ms": )" << HEARTBEAT_TIMEOUT.count()
              << "}" << requester << R"(], "owners": [)" << owners
              << R"(], "queues": [)" << queues << R"(], "tags": [)" << tags
@@ -1053,11 +1070,20 @@ private:
             add_tag(tags, name, "cmd", type, false);
         }
         for (const std::string& source : requester_->sources) {
-            add_queue(queues, "cmd.test." + source, "cmd", "drv-test",
-                      requester_->request_capacity);
-            add_queue(queues, "result.test." + source, "drv-test", "cmd",
-                      requester_->result_capacity);
+            add_queue(queues, "cmd." + short_name() + "." + source, "cmd",
+                      process_name, requester_->request_capacity);
+            add_queue(queues, "result." + short_name() + "." + source,
+                      process_name, "cmd", requester_->result_capacity);
         }
+    }
+
+    // The process's short name in its queues' names (CS 12.3): `drv-test`
+    // gives `test`, `drv-modbus` gives `modbus`.
+    [[nodiscard]] std::string short_name() const {
+        constexpr std::string_view DRIVER = "drv-";
+        return process_name.starts_with(DRIVER)
+                   ? process_name.substr(DRIVER.size())
+                   : process_name;
     }
 
     static void add_queue(std::string& queues, const std::string& name,
@@ -1071,7 +1097,7 @@ private:
 
     void add_owner(std::string& owners, const std::string& owner,
                    bool observed = true, std::size_t ring = LEAST_RING,
-                   const std::string& process = "drv-test") {
+                   const std::string& process = {}) {
         if (std::find(owners_.begin(), owners_.end(), owner) != owners_.end() ||
             owners.find(R"("name": ")" + owner + "\"") != std::string::npos) {
             return;
@@ -1081,8 +1107,9 @@ private:
         }
         owners += owners.empty() ? R"({"name": ")" : R"(, {"name": ")";
         owners += owner;
-        owners +=
-            R"(", "process": ")" + process + R"(", "change_ring_capacity": )";
+        owners += R"(", "process": ")" +
+                  (process.empty() ? process_name : process) +
+                  R"(", "change_ring_capacity": )";
         owners += std::to_string(ring);
         owners += "}";
     }
@@ -1093,7 +1120,7 @@ private:
     std::vector<std::string> omitted_;
     std::vector<std::string> process_extra_tags_;
     std::vector<std::pair<std::string, std::string>> retyped_;
-    bool process_tags_ = true;  // the owner `drv-test` and its tags
+    bool process_tags_ = true;  // the process's owner and its tags
     std::optional<RequesterSetup> requester_;
     std::optional<RunningTagd> tagd_;
     std::unique_ptr<NotifyListener> listener_;

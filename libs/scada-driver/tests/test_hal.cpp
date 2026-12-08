@@ -337,6 +337,11 @@ SCADA_RT HalStatus
 TestHal::write_outputs(const CompiledChannel& channel, HalChannelState& state,
                        std::span<const HalWrite> writes,
                        std::span<HalWriteResult> results) const noexcept {
+    ++lines_->write_calls;
+    if (lines_->failing_writes > 0) {
+        --lines_->failing_writes;
+        return HalStatus::FAILED;  // the results are left as they were
+    }
     return write(channel, state, writes, results, false);
 }
 

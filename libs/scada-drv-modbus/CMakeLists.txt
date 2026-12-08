@@ -2,6 +2,7 @@ scada_add_library(scada-drv-modbus
   SOURCES
     src/configure.cpp
     src/frame.cpp
+    src/process.cpp
     src/protocol.cpp
     src/writes.cpp
   DEPENDS scada::driver scada::conf)

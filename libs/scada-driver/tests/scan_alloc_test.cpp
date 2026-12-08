@@ -11,9 +11,11 @@
 
 #include "scan_worker.h"
 
+#include "command_link.h"
 #include "compile_fixture.h"
 #include "fail_safe.h"
 #include "hal_fixture.h"
+#include "scada/common/fd.h"
 #include "scada/common/large_allocator.h"
 #include "scada/common/realtime.h"
 #include "scada/driver/channel_engine.h"
@@ -28,6 +30,7 @@
 #include "test_hal.h"
 
 #include <gtest/gtest.h>
+#include <sys/eventfd.h>
 #include <sys/types.h>
 
 #include <array>
@@ -35,6 +38,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <new>
 #include <string>
@@ -133,6 +137,8 @@ void operator delete[](void* memory, std::size_t /*size*/) noexcept {
 namespace scada::driver::test {
 namespace {
 
+using detail::Order;
+using detail::OrderLink;
 using detail::ScanChannel;
 using detail::ScanEngine;
 using detail::ScanWorker;
@@ -286,6 +292,103 @@ TEST(ScanAllocation, TenThousandCyclesWithTheirErrorsAllocateNothing) {
     EXPECT_EQ(counted, 0U);
     EXPECT_EQ(worker.progress(), CYCLES);
     EXPECT_GT(engine->counts(0).read_failures, 1'000U);
+}
+
+// The command thread's part, inside the counted thread: before each read
+// it reads the outcomes posted and fills the link again to its capacity
+// with orders of the lamp, so that every cycle runs with a full queue
+// (conformance test 3; D-265). Admitting and reading allocate nothing.
+class OrderFeeder {
+public:
+    OrderFeeder(OrderLink& link, const Order& order, ReadPattern pattern)
+        : link_(&link), order_(order), pattern_(pattern) {}
+
+    void operator()() noexcept {
+        pattern_();
+        detail::Outcome outcome{};
+        while (link_->take_outcome(outcome)) {
+            ++answered_;
+        }
+        while (link_->in_flight() < link_->capacity()) {
+            Order next = order_;
+            next.ticket = ++tickets_;
+            next.list = (tickets_ % 2) == 0 ? OrderList::OFF : OrderList::ON;
+            if (!link_->admit(next)) {
+                break;
+            }
+        }
+    }
+
+private:
+    OrderLink* link_;
+    Order order_;
+    ReadPattern pattern_;
+    std::uint64_t tickets_ = 0;
+    std::uint64_t answered_ = 0;
+};
+
+// An operator order of the lamp, output 0 of d1, that never expires.
+Order lamp_order() {
+    Order order{};
+    order.device = 0;
+    order.output = 0;
+    order.epoch = detail::SCAN_DEVICE_EPOCH;
+    order.request.source = SCADA_SOURCE_OPERATOR;
+    order.request.expiry_mono_ns = std::numeric_limits<std::int64_t>::max();
+    return order;
+}
+
+// The channel open on the test HAL, with an order link of 4 to the
+// command thread's eventfd.
+class FullOrderQueue : public ::testing::Test {
+protected:
+    void SetUp() override {
+        HalCompiled compiled = compile_with(hal_, scanned_tree());
+        ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+        config_ = std::move(compiled.config);
+        ASSERT_EQ(hal_.open_channel(config_.channels.at(0), state_),
+                  HalStatus::OK);
+        link_ = std::make_unique<OrderLink>(
+            4, config_.channels.at(0).devices.size());
+        ASSERT_TRUE(link_->open(wake_.get()).ok());
+    }
+
+    [[nodiscard]] TestLines& lines() { return lines_; }
+    [[nodiscard]] const TestHal& hal() const { return hal_; }
+    [[nodiscard]] OrderLink& link() { return *link_; }
+    [[nodiscard]] ScanChannel channel(TagSink& tags) {
+        return ScanChannel{.compiled = &config_.channels.at(0),
+                           .state = state_.get(),
+                           .tags = &tags,
+                           .link = link_.get()};
+    }
+
+private:
+    TestLines lines_;
+    TestHal hal_{lines_};
+    CompiledConfig config_;
+    std::unique_ptr<HalChannelState> state_;
+    Fd wake_{::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)};
+    std::unique_ptr<OrderLink> link_;
+};
+
+TEST_F(FullOrderQueue, TenThousandCyclesAllocateNothing) {
+    ReadClock clock;
+    NullTags tags;
+    const std::array<ScanChannel, 1> channels{channel(tags)};
+    auto made = ScanEngine::create(hal(), channels, clock);
+    ASSERT_TRUE(made.ok());
+    const std::unique_ptr<ScanEngine> engine = std::move(made).value();
+    ScanWorker worker(*engine, 1, 0);
+    // Set before the count: assigning a std::function may allocate.
+    lines().before_read =
+        OrderFeeder(link(), lamp_order(), ReadPattern(lines(), clock, worker));
+    const std::uint64_t counted =
+        allocations_on_a_thread([&worker] { worker.run(); });
+    EXPECT_EQ(counted, 0U);
+    EXPECT_EQ(worker.progress(), CYCLES);
+    // One line: one order written per cycle, every cycle but the first.
+    EXPECT_GE(engine->counts(0).orders_written, CYCLES - 1);
 }
 
 // One cycle of the fail-safe allocation test below: every row is

@@ -299,6 +299,17 @@ if(EXISTS "${STAGE}/${UNITDIR}/scada-tagd.service.d/start.conf")
   endif()
 endif()
 
+# Every driver runs with one malloc arena (decision D-263, #329): the drop-in
+# that systemd applies to each unit scada-drv-<protocol>.service.
+expect_file("${UNITDIR}/scada-drv-.service.d/environment.conf")
+if(EXISTS "${STAGE}/${UNITDIR}/scada-drv-.service.d/environment.conf")
+  file(STRINGS "${STAGE}/${UNITDIR}/scada-drv-.service.d/environment.conf"
+    driver_environment REGEX "^[^#]")
+  if(NOT driver_environment STREQUAL "[Service];Environment=MALLOC_ARENA_MAX=1")
+    message(SEND_ERROR "the drivers' drop-in is not Environment=MALLOC_ARENA_MAX=1: ${driver_environment}")
+  endif()
+endif()
+
 # scada-tagd needs no capability beyond its own user and the scada group
 # (issue P1-04).
 if(EXISTS "${STAGE}/${UNITDIR}/scada-tagd.service")
@@ -318,6 +329,44 @@ if(EXISTS "${STAGE}/${UNITDIR}/scada-tagd.service")
     endif()
   endforeach()
 endif()
+
+# scada-drv-modbus (decision D-257): its unit passes the version store; it
+# has no ordering on or dependency on scada-tagd (D-227; #311 decides the
+# ordering for every service); its restarts back off and stop after a limit
+# (reference 14.4); its stop is bounded; its memory is capped.
+if(EXISTS "${STAGE}/${UNITDIR}/scada-drv-modbus.service")
+  read_unit("scada-drv-modbus.service" m)
+  expect_setting("scada-drv-modbus.service" m ExecStart
+    "/${BINDIR}/scada-drv-modbus --store /var/lib/scada/conf")
+  foreach(key IN ITEMS PrivateIPC PrivateUsers DynamicUser)
+    if(key IN_LIST m_keys)
+      # Tag database contract, section 3.4.
+      message(SEND_ERROR "scada-drv-modbus.service must not set ${key}=")
+    endif()
+  endforeach()
+  foreach(key IN ITEMS After Wants Requires Requisite BindsTo PartOf)
+    if("${m_${key}}" MATCHES "scada-tagd")
+      message(SEND_ERROR "scada-drv-modbus.service must not set ${key}= on scada-tagd (D-227)")
+    endif()
+  endforeach()
+endif()
+foreach(dropin IN ITEMS restart stop memory)
+  expect_file("${UNITDIR}/scada-drv-modbus.service.d/${dropin}.conf")
+endforeach()
+function(expect_modbus_dropin dropin expected)
+  set(path "${STAGE}/${UNITDIR}/scada-drv-modbus.service.d/${dropin}.conf")
+  if(EXISTS "${path}")
+    file(STRINGS "${path}" lines REGEX "^[^#]")
+    if(NOT lines STREQUAL expected)
+      message(SEND_ERROR
+        "the drop-in ${dropin}.conf of scada-drv-modbus is not ${expected}: ${lines}")
+    endif()
+  endif()
+endfunction()
+expect_modbus_dropin(restart
+  "[Unit];StartLimitIntervalSec=600;StartLimitBurst=5;[Service];RestartSec=5s")
+expect_modbus_dropin(stop "[Service];TimeoutStopSec=15s;KillMode=mixed")
+expect_modbus_dropin(memory "[Service];MemoryMax=768M")
 
 # Nothing may be installed outside the layout.
 file(GLOB top_level RELATIVE "${STAGE}" "${STAGE}/*")
