@@ -6409,7 +6409,9 @@ Decision (`libscada-driver`: `compiled.h`, `compile.cpp`, `driver.cpp`):
 - Commands to its outputs are refused as for a disabled channel: its worker publishes every device DISABLED (`worker.cpp`), and check 8 answers REJECTED CONFIG_MISMATCH (DI 11.3 as approved in 0.13).
 - Not a new channel state, and not a transport that always fails: the latter would show a healthy configuration as a broken link (the lead's ruling). The committee's SCADA member preferred a distinct state value, so that `state` alone tells a channel not run from one disabled in configuration; two of three approved `state` 0 with the record, as a stopgap that #106 ends, which the record and the commit's view cover (the owner adopted the committee's recommendation on 2026-12-07).
 
-Consequences: unit tests `Compile.AChannelTheProtocolCannotRunIsDisabledWithItsReason`, `Compile.AChannelTheProtocolRunsKeepsItsEnabled` and `Compile.AChannelTheFileDisablesKeepsNoReason`; process tests `DriverProcess.AChannelNotRunIsDisabledAndLoggedWithItsReason` (scada-drv-test `--not-run REASON`: the other channel runs; the channel not run is BAD with NOT_INIT, its `state`, `connects` and `refused_connects` 0; the record written once, at WARNING) and `LiveReload.AChannelNotRunAndRunAgainGoesThroughTheDetach` (scada-drv-test `--not-run-rtu`, whose protocol declares `rtu` and `rtu_over_tcp` channels not runnable: a reload to `rtu_over_tcp` and back to `tcp` goes through the detach twice, with one record). The Modbus protocol's use of it (rtu and rtu_over_tcp channels until #106) and the refusal of Modbus commands until slice f come with slice e-1, which extends this entry.
+Consequences: unit tests `Compile.AChannelTheProtocolCannotRunIsDisabledWithItsReason`, `Compile.AChannelTheProtocolRunsKeepsItsEnabled` and `Compile.AChannelTheFileDisablesKeepsNoReason`; process tests `DriverProcess.AChannelNotRunIsDisabledAndLoggedWithItsReason` (scada-drv-test `--not-run REASON`: the other channel runs; the channel not run is BAD with NOT_INIT, its `state`, `connects` and `refused_connects` 0; the record written once, at WARNING) and `LiveReload.AChannelNotRunAndRunAgainGoesThroughTheDetach` (scada-drv-test `--not-run-rtu`, whose protocol declares `rtu` and `rtu_over_tcp` channels not runnable: a reload to `rtu_over_tcp` and back to `tcp` goes through the detach twice, with one record). The Modbus protocol's use of it (rtu and rtu_over_tcp channels until #106) comes with slice e-1, which extends this entry.
+
+Extended by slice e-1 (D-257): the Modbus protocol's `configure` gives every `rtu` and `rtu_over_tcp` channel the reason "RTU framing is not supported by this build until #106". Its keys are still bound and checked, so that a malformed RTU channel is still refused. Unit test `Configure.AChannelOfRtuFramingIsNotRunUntilIssue106`; process test `ModbusProcess.ATcpChannelRunsAndAnRtuChannelIsNotRun`.
 
 ## D-245: The framework compiles a `device_time` given in an address (#105)
 
@@ -6705,6 +6707,41 @@ Decision (`libscada-drv-modbus`: `binding.h`, `configure.cpp`, `protocol.cpp`, `
 - **Writes:** a `string` or `bytes` target is refused with CF-652, as the other values of a raw type that has no plain write (D-242). No write of text is planned for phase 2.
 
 Consequences: unit tests `Strings.*` (binding, the keys refused, CF-650), `DecodeString.*` (`ascii` as a view without its NUL padding, only the configured padding stripped, NULs stripped without `padding`, `latin1` and hex text past a small text buffer DEVICE_INVALID and text that just fits a value (`Latin1PastTheTextBufferIsInvalid`, `HexPastTheTextBufferIsInvalid`: each fails with its buffer-full check removed, ignoring a character's width or the hex doubling, or off by one; the C++ review of PR 328), an odd length, `ascii` above 127, `utf8` as a view, `latin1` in the buffer, each order, `bytes` as hex, the declared bound), and a string case of `Writes.AValueOfSeveralPlacesOrOfATimeTypeIsCF652`. `configure_fuzz`'s bounds take the strings, with a seed `strings-shapes` that reaches them (without the new bound it aborts). `decode_fuzz`'s register device gains a string of each form, with a text buffer in its sink and a seed `registers-strings`.
+
+## D-257: The Modbus driver's executable and unit (#105, slice e-1)
+
+Date: 2026-12-08
+Phase / issue: 2, #105 (the lead's plan for slice e, ruling 4 on the unit)
+Status: proposed. Review by a person: the unit's restart and stop behaviour (#311) and command handling (every output held).
+
+Context: slice e-1 adds the process `drv-modbus` (CS 12.2) and its unit. The framework's Driver runs it in store mode, as scada-drv-test runs. The lead's ruling 4: the unit follows the service template and scada-tagd's drop-ins, with restarts and start limits, a stop timeout over the stop budget, and MemoryMax from the measured resident peak.
+
+Decision:
+- **Library and executable.** `scada/drv_modbus/process.h` holds the process name, the command line and the transport factory. `make_transport` gives a `TcpTransport` for a `tcp` channel and nothing for another: an RTU channel is never run (D-244), so it never asks. `services/scada-drv-modbus/src/main.cpp` only wires them into the Driver: the check mode first (CS 13.1), the stop signals blocked before any thread, then the options, the logger, the Driver and its run.
+- **Command line.** `--store DIR` (required), `--base-dir`, `--retain-dir`, `--tagd-uid` (0 to 4,294,967,295; for tests), `--check ...`, `--help`. No test hooks: scada-drv-test keeps those. An unknown argument is a usage error, exit 2, and so is a missing value: a value that starts with `--` is taken for the next option, so `--store --help` lacks its directory (the C++ review of PR 338).
+- **Unit.** `scada_install_service` with `--store /var/lib/scada/conf` and `WatchdogSec=10`, as scada-tagd. Drop-ins:
+  - No ordering on scada-tagd and no dependency on it, as for every service (D-227): the driver's attach waits for a generation by itself (`AttachVerdict::WAIT`), and a restart of scada-tagd must not restart it. #311 (person review) proposes `After=scada-tagd.service` alone for every service, for the order at shutdown; this unit takes it with the others then. The layout test checks that the unit sets none of `After=`, `Wants=`, `Requires=`, `Requisite=`, `BindsTo=` or `PartOf=` on scada-tagd.
+  - `restart.conf`: `RestartSec=5s`, `StartLimitIntervalSec=600`, `StartLimitBurst=5`. Reference 14.4: a back-off, then the process stays failed while the rest runs. The figures are scada-conf-observe's.
+    - **The back-off is a fixed 5 s.** Reference 14.4's "with backoff" is read as a fixed delay between restarts, bounded by the start limit. systemd's `RestartSteps=` and `RestartMaxDelaySec=` would make the delay grow; they are the later option, for #311's table of service limits (the reviews of PR 338).
+    - **No alarm yet when the start limit stops the unit.** When `StartLimitBurst` ends the restarts the unit stays failed, and nothing raises the system alarm of that yet: no process watches the units' states in phase 2. The lead recorded it on #311.
+  - `stop.conf`: `TimeoutStopSec=15s`, `KillMode=mixed`. The stop budget is 2 s while no Modbus write runs (DI 10; logged as STOP_BUDGET_MS). **Slice f adds the write deadline to the stop budget, and `TimeoutStopSec` must be checked against the new budget then.**
+  - `memory.conf`: `MemoryMax=768M`. Measured with scada-drv-modbus on the memory gate's trees (perf build, x86-64; the gate's harness run once against this executable, its channel given a `host`):
+
+    | Tree | VmHWM |
+    | --- | --- |
+    | Worst tree: start, generation change, damaged and fixed versions | 550,084 KiB (537 MiB) |
+    | Worst shape just under the reload bound, live reload | 547,024 KiB |
+    | Worst tree, reload through the detach | 549,956 KiB |
+    | Enable fallback under the bound | 504,272 KiB |
+
+    These are within 2 % of scada-drv-test's figures (D-185, D-222). The STRING trees were not measured: Modbus strings came with PR 328 (D-256), after these figures; slice e-2's committed gate run covers them. scada-drv-test's strings tree is at most 582,416 KiB (D-237). The gates hold every tree to 660 MiB resident. 768 MiB is that and 108 MiB for the allocator and for the page cache of the files the driver reads, which the kernel reclaims before the limit is reached. A tree the gates pass never meets the limit, and a leak is stopped before it takes the device's memory.
+    - **VmPeak is not what the limit counts (#329).** #329 measures a VmPeak of about 920 MB for a driver of 5 channels with glibc's default malloc arenas, and 621.6 MB with `MALLOC_ARENA_MAX=1`. VmPeak is address space: each thread that allocates reserves an arena, most of it never touched. The memory controller charges the pages a process touches: its resident anonymous pages, the shared memory it faults first, and page cache, which is reclaimed before the limit acts. VmHWM measures the first two, so the figures above are VmHWM. The largest VmHWM #329 reports, 606,580 KiB (592 MiB) after a damaged version and its fix, is 176 MiB under 768 MiB. #329 has since bounded the arenas: every `scada-drv-*` unit, this one included, takes `MALLOC_ARENA_MAX=1` from the prefix drop-in `scada-drv-.service.d/environment.conf`, with a VmPeak of about 638 MB (D-263). The limit does not change.
+- **Link test.** `scada-drv-modbus-link-test` holds the executable to D-185's forbidden symbols, as `scada-driver-link-test` holds scada-drv-test.
+- **Test fixture.** `DriverProcess` (`tests/integration/driver_fixture.h`) takes the process name, the variable that names the driver's command, and whether the driver takes `--heartbeat-ms`. The defaults are scada-drv-test's. `ModbusProcess` sets `drv-modbus`, `SCADA_DRV_MODBUS_COMMAND` and no heartbeat option.
+- **Outputs held until the write slice** (the lead's plan ruling for 105e; DI 0.15, D-258): `configure` sets `held` on every output to `HELD_UNTIL_WRITES`, "Modbus writes are not supported by this build until #105's write slice", after binding and checking its write lists, so that the check mode still refuses a write a later build could not send. DIRECT, SELECT and OPERATE are refused REJECTED NOT_SUPPORTED at check 3, before any SELECT, and nothing is sent; the start log lists each output with that reason; no tree is refused. `encode` still refuses every write (D-242) behind it. The write slice clears `held` for the outputs it writes.
+- **Not in this slice.** The memory gate's committed run against scada-drv-modbus comes with slice e-2, once the strings slice is merged, so that it covers the STRING trees too. A process test that changes the generation of a tree of several channels comes with slice e-2, now that #324 is fixed (PR 327, D-260).
+
+Consequences: unit tests `Writes.EveryOutputIsHeldUntilTheWriteSlice` (both outputs held with the reason, their write lists still bound), `Process.*` (the name, the options, the usage errors, `--help` without a store, a transport only for `tcp`); process test `ModbusProcess.ATcpChannelRunsAndAnRtuChannelIsNotRun`: scada-tagd, scada-modbus-sim and scada-drv-modbus on a store with a `tcp` and an `rtu_over_tcp` channel. The `tcp` point reads the simulator's value GOOD. The RTU channel's point is BAD with NOT_INIT, its `state`, `connects` and `refused_connects` 0, and its record names `#106`. `config_id` and `config_state` 1 are written, READY is sent, and SIGTERM ends it with exit 0. Process test `ModbusProcess.ACommandToAModbusOutputIsRefusedUntilTheWriteSlice`: the start log's `driver-output-held` names out1 with RULE `protocol` and the reason; an operator's SELECT and an AUTO DIRECT are refused REJECTED NOT_SUPPORTED; the simulator reads no request of function 5, 6, 15 or 16. The fixture's requester queues and `Requester::attach` take the driver's short name (CS 12.3: `test`, `modbus`). The `install-layout` test checks the unit's `ExecStart` and each drop-in's lines.
 
 ## D-258: An output its protocol cannot write yet is held: refused at check 3, never written (#105, W1, DI 0.15)
 
@@ -7035,3 +7072,45 @@ Tests:
   - UNKNOWN not marking the tag;
   - a wake without an outcome;
   - a retry of the wake after EAGAIN, killed by `AWakeThatMeetsAFullCounterIsNotRetried` (the C++ review of PR 332).
+
+## D-267: The point-limit test under ThreadSanitizer (#342)
+Date: 2026-12-08
+Phase / issue: 2, #342; follows D-128 (#192)
+Status: in progress. This record holds the measurements and the first part, the speed-ups. The split of the test that closes #342 follows in a later pull request.
+
+Context: `scada-conf-limits-test` is one test, `Expand.ThePointLimit`: one `validate_and_expand` of 65,536 points. Under tsan its time in CI's last 15 pipeline runs was:
+- typically 42.3–44.6 s;
+- 53.7–54.4 s on three runs (slower runners);
+- 29.0 s once;
+- 60.1 s, its limit, on PR 341's run.
+
+Locally, x86-64 and idle: tsan 43.8–45.1 s, dev 6.6–7.0 s, release 0.84–0.89 s.
+
+A callgrind profile on the dev build counted 73.0 G instructions, 33% more than the 54.7 G after D-128:
+- expansion: 17.6 G;
+- merged points: 15.4 G;
+- stage 7, the expanded files: 13.5 G. It is new since D-128 and accounts for about the whole growth;
+- Modbus rules: 6.6 G; tag set: 4.6 G; tag collection: 3.6 G; point rules: 3.6 G; tag rules: 2.3 G.
+
+No single stage dominates.
+
+Decision, part 1 (this pull request): speed-ups that change no check and no diagnostic. Each was measured on its own:
+
+| Step | Instructions (dev) | Change |
+|---|---|---|
+| Before | 73.0 G | |
+| Merged points: a computed value's label is built in one reused buffer, and its schema path holds views of the document's keys. Before, a string was made at every level for every scalar. The test counts its points instead of formatting a line for each (still 65,536) | 69.6 G | −3.4 G |
+| Merged points: whether a node's value was computed is a flag per node, where it was a binary search for every scalar walked | 67.3 G | −2.3 G |
+| The expanded file's positions are written digit by digit, with the same text as `std::to_chars`, which is costly in the unoptimised builds | 66.4 G | −0.9 G |
+| Modbus rules: the uses are sorted as copied keys (unit, table, first register, then their index), which is the order of the former stable sort, without a comparison reaching back into the uses | 65.1 G | −1.3 G |
+
+In all: 73.0 → 65.1 G (−10.8%). tsan 43.8–45.1 → 38.8–39.8 s; dev 6.6–7.0 → 5.8–6.1 s, both 3 runs on an idle x86-64 machine. Stage 7 runs on every commit, so these help production too.
+
+Every diagnostic is unchanged:
+- every scada-conf test passes unchanged, the corpus test included, with its expected texts;
+- the CF-2xx texts of computed values cover each shape of label the walk builds: map keys (`address.bit`), sequence indexes (`address.field[1]`), and a device key through a sequence and a map (`health[0].good_when.field[0]`);
+- the expanded file's bytes are checked by its own tests.
+
+Reason: the lead's ruling on #342, which was to take the speed-ups that help production first and measure each. They do not reach the 30 s target: tsan time falls more slowly than the instruction count, and what is left is spread over every stage. The split that reaches it is the second part.
+
+Consequences: `count_points` (tests, `expanded_text.h`) counts the points of an expanded tree; `point_limit_count` uses it.

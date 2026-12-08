@@ -202,6 +202,10 @@ void bind_serial(Binder& binder, NodeId keys, ModbusChannel& binding,
         .turnaround_ns = turnaround_ns};
 }
 
+// Why an `rtu` or `rtu_over_tcp` channel is not run by this build (D-244).
+constexpr std::string_view NOT_RUN_RTU =
+    "RTU framing is not supported by this build until #106";
+
 void bind_channel(Binder& binder, NodeId item, CompiledChannel& out) {
     auto binding = std::make_unique<ModbusChannel>();
     const std::optional<NodeId> keys = binder.child(item, "channel");
@@ -226,6 +230,12 @@ void bind_channel(Binder& binder, NodeId item, CompiledChannel& out) {
         case ChannelType::RTU:
             out.transport = driver::TransportKind::SERIAL;
             break;
+    }
+    // RTU framing comes with #106: until then such a channel is bound, so
+    // that the check mode accepts it, but not run; the framework compiles
+    // it as a disabled channel and logs the reason at each start (D-244).
+    if (binding->type != ChannelType::TCP) {
+        out.not_run = NOT_RUN_RTU;
     }
     if (binding->type == ChannelType::RTU) {
         bind_serial(binder, *keys, *binding, out);
@@ -1183,7 +1193,10 @@ void bind_device_and_points(Binder& binder, NodeId device_node,
         }
         points.bind(point_node, device.points[index++]);
     }
-    // The outputs the framework placed on the file's points (D-185).
+    // The outputs the framework placed on the file's points (D-185). Their
+    // write lists are bound and checked, so that the check mode refuses a
+    // write a later build could not send, and each output is held until
+    // the write slice (D-257, D-258).
     for (driver::CompiledOutput& output : device.outputs) {
         if (output.point < point_nodes.size() &&
             output.point < device.points.size()) {
@@ -1191,6 +1204,7 @@ void bind_device_and_points(Binder& binder, NodeId device_node,
                                 device.points[output.point], *binding,
                                 view.base, output);
         }
+        output.held = HELD_UNTIL_WRITES;
     }
     const std::size_t first_identity = index;
     for (const NodeId check : binder.items(device_node, "identify")) {

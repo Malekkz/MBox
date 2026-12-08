@@ -34,9 +34,11 @@ public:
     Requester() = default;
 
     // Attaches as `cmd` to the database at `base`, and opens each source's
-    // request and result queues. Nothing when anything is refused.
+    // request and result queues of the driver whose short name (CS 12.3)
+    // is `driver`. Nothing when anything is refused.
     static std::unique_ptr<Requester> attach(
-        const std::string& base, const std::vector<std::string>& sources) {
+        const std::string& base, const std::vector<std::string>& sources,
+        const std::string& driver = "test") {
         auto made = std::make_unique<Requester>();
         const scada_attach_opts options{.base_dir = base.c_str(),
                                         .retain_dir = nullptr,
@@ -47,8 +49,11 @@ public:
         for (const std::string& source : sources) {
             scada_queue* requests = nullptr;
             scada_queue* results = nullptr;
-            const std::string request_name = "cmd.test." + source;
-            const std::string result_name = "result.test." + source;
+            std::string suffix = driver;
+            suffix += '.';
+            suffix += source;
+            const std::string request_name = "cmd." + suffix;
+            const std::string result_name = "result." + suffix;
             if (scada_queue_open(made->ctx_, request_name.c_str(), &requests) !=
                 SCADA_OK) {
                 return nullptr;

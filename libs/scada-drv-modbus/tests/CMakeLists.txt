@@ -5,6 +5,7 @@ scada_add_test(scada-drv-modbus-unit-test KIND unit
     corpus_test.cpp
     frame_test.cpp
     golden_test.cpp
+    process_test.cpp
     protocol_test.cpp
   DEPENDS scada::drv-modbus scada::driver scada::conf)
 # The framework's compile fixture (`compile_fixture.h`) reads YAML into an
