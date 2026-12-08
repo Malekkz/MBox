@@ -6409,7 +6409,9 @@ Decision (`libscada-driver`: `compiled.h`, `compile.cpp`, `driver.cpp`):
 - Commands to its outputs are refused as for a disabled channel: its worker publishes every device DISABLED (`worker.cpp`), and check 8 answers REJECTED CONFIG_MISMATCH (DI 11.3 as approved in 0.13).
 - Not a new channel state, and not a transport that always fails: the latter would show a healthy configuration as a broken link (the lead's ruling). The committee's SCADA member preferred a distinct state value, so that `state` alone tells a channel not run from one disabled in configuration; two of three approved `state` 0 with the record, as a stopgap that #106 ends, which the record and the commit's view cover (the owner adopted the committee's recommendation on 2026-12-07).
 
-Consequences: unit tests `Compile.AChannelTheProtocolCannotRunIsDisabledWithItsReason`, `Compile.AChannelTheProtocolRunsKeepsItsEnabled` and `Compile.AChannelTheFileDisablesKeepsNoReason`; process tests `DriverProcess.AChannelNotRunIsDisabledAndLoggedWithItsReason` (scada-drv-test `--not-run REASON`: the other channel runs; the channel not run is BAD with NOT_INIT, its `state`, `connects` and `refused_connects` 0; the record written once, at WARNING) and `LiveReload.AChannelNotRunAndRunAgainGoesThroughTheDetach` (scada-drv-test `--not-run-rtu`, whose protocol declares `rtu` and `rtu_over_tcp` channels not runnable: a reload to `rtu_over_tcp` and back to `tcp` goes through the detach twice, with one record). The Modbus protocol's use of it (rtu and rtu_over_tcp channels until #106) and the refusal of Modbus commands until slice f come with slice e-1, which extends this entry.
+Consequences: unit tests `Compile.AChannelTheProtocolCannotRunIsDisabledWithItsReason`, `Compile.AChannelTheProtocolRunsKeepsItsEnabled` and `Compile.AChannelTheFileDisablesKeepsNoReason`; process tests `DriverProcess.AChannelNotRunIsDisabledAndLoggedWithItsReason` (scada-drv-test `--not-run REASON`: the other channel runs; the channel not run is BAD with NOT_INIT, its `state`, `connects` and `refused_connects` 0; the record written once, at WARNING) and `LiveReload.AChannelNotRunAndRunAgainGoesThroughTheDetach` (scada-drv-test `--not-run-rtu`, whose protocol declares `rtu` and `rtu_over_tcp` channels not runnable: a reload to `rtu_over_tcp` and back to `tcp` goes through the detach twice, with one record). The Modbus protocol's use of it (rtu and rtu_over_tcp channels until #106) comes with slice e-1, which extends this entry.
+
+Extended by slice e-1 (D-257): the Modbus protocol's `configure` gives every `rtu` and `rtu_over_tcp` channel the reason "RTU framing is not supported by this build until #106". Its keys are still bound and checked, so that a malformed RTU channel is still refused. Unit test `Configure.AChannelOfRtuFramingIsNotRunUntilIssue106`; process test `ModbusProcess.ATcpChannelRunsAndAnRtuChannelIsNotRun`.
 
 ## D-245: The framework compiles a `device_time` given in an address (#105)
 
@@ -6706,6 +6708,41 @@ Decision (`libscada-drv-modbus`: `binding.h`, `configure.cpp`, `protocol.cpp`, `
 
 Consequences: unit tests `Strings.*` (binding, the keys refused, CF-650), `DecodeString.*` (`ascii` as a view without its NUL padding, only the configured padding stripped, NULs stripped without `padding`, `latin1` and hex text past a small text buffer DEVICE_INVALID and text that just fits a value (`Latin1PastTheTextBufferIsInvalid`, `HexPastTheTextBufferIsInvalid`: each fails with its buffer-full check removed, ignoring a character's width or the hex doubling, or off by one; the C++ review of PR 328), an odd length, `ascii` above 127, `utf8` as a view, `latin1` in the buffer, each order, `bytes` as hex, the declared bound), and a string case of `Writes.AValueOfSeveralPlacesOrOfATimeTypeIsCF652`. `configure_fuzz`'s bounds take the strings, with a seed `strings-shapes` that reaches them (without the new bound it aborts). `decode_fuzz`'s register device gains a string of each form, with a text buffer in its sink and a seed `registers-strings`.
 
+## D-257: The Modbus driver's executable and unit (#105, slice e-1)
+
+Date: 2026-12-08
+Phase / issue: 2, #105 (the lead's plan for slice e, ruling 4 on the unit)
+Status: proposed. Review by a person: the unit's restart and stop behaviour (#311) and command handling (every output held).
+
+Context: slice e-1 adds the process `drv-modbus` (CS 12.2) and its unit. The framework's Driver runs it in store mode, as scada-drv-test runs. The lead's ruling 4: the unit follows the service template and scada-tagd's drop-ins, with restarts and start limits, a stop timeout over the stop budget, and MemoryMax from the measured resident peak.
+
+Decision:
+- **Library and executable.** `scada/drv_modbus/process.h` holds the process name, the command line and the transport factory. `make_transport` gives a `TcpTransport` for a `tcp` channel and nothing for another: an RTU channel is never run (D-244), so it never asks. `services/scada-drv-modbus/src/main.cpp` only wires them into the Driver: the check mode first (CS 13.1), the stop signals blocked before any thread, then the options, the logger, the Driver and its run.
+- **Command line.** `--store DIR` (required), `--base-dir`, `--retain-dir`, `--tagd-uid` (0 to 4,294,967,295; for tests), `--check ...`, `--help`. No test hooks: scada-drv-test keeps those. An unknown argument is a usage error, exit 2, and so is a missing value: a value that starts with `--` is taken for the next option, so `--store --help` lacks its directory (the C++ review of PR 338).
+- **Unit.** `scada_install_service` with `--store /var/lib/scada/conf` and `WatchdogSec=10`, as scada-tagd. Drop-ins:
+  - No ordering on scada-tagd and no dependency on it, as for every service (D-227): the driver's attach waits for a generation by itself (`AttachVerdict::WAIT`), and a restart of scada-tagd must not restart it. #311 (person review) proposes `After=scada-tagd.service` alone for every service, for the order at shutdown; this unit takes it with the others then. The layout test checks that the unit sets none of `After=`, `Wants=`, `Requires=`, `Requisite=`, `BindsTo=` or `PartOf=` on scada-tagd.
+  - `restart.conf`: `RestartSec=5s`, `StartLimitIntervalSec=600`, `StartLimitBurst=5`. Reference 14.4: a back-off, then the process stays failed while the rest runs. The figures are scada-conf-observe's.
+    - **The back-off is a fixed 5 s.** Reference 14.4's "with backoff" is read as a fixed delay between restarts, bounded by the start limit. systemd's `RestartSteps=` and `RestartMaxDelaySec=` would make the delay grow; they are the later option, for #311's table of service limits (the reviews of PR 338).
+    - **No alarm yet when the start limit stops the unit.** When `StartLimitBurst` ends the restarts the unit stays failed, and nothing raises the system alarm of that yet: no process watches the units' states in phase 2. The lead recorded it on #311.
+  - `stop.conf`: `TimeoutStopSec=15s`, `KillMode=mixed`. The stop budget is 2 s while no Modbus write runs (DI 10; logged as STOP_BUDGET_MS). **Slice f adds the write deadline to the stop budget, and `TimeoutStopSec` must be checked against the new budget then.**
+  - `memory.conf`: `MemoryMax=768M`. Measured with scada-drv-modbus on the memory gate's trees (perf build, x86-64; the gate's harness run once against this executable, its channel given a `host`):
+
+    | Tree | VmHWM |
+    | --- | --- |
+    | Worst tree: start, generation change, damaged and fixed versions | 550,084 KiB (537 MiB) |
+    | Worst shape just under the reload bound, live reload | 547,024 KiB |
+    | Worst tree, reload through the detach | 549,956 KiB |
+    | Enable fallback under the bound | 504,272 KiB |
+
+    These are within 2 % of scada-drv-test's figures (D-185, D-222). The STRING trees were not measured: Modbus strings came with PR 328 (D-256), after these figures; slice e-2's committed gate run covers them. scada-drv-test's strings tree is at most 582,416 KiB (D-237). The gates hold every tree to 660 MiB resident. 768 MiB is that and 108 MiB for the allocator and for the page cache of the files the driver reads, which the kernel reclaims before the limit is reached. A tree the gates pass never meets the limit, and a leak is stopped before it takes the device's memory.
+    - **VmPeak is not what the limit counts (#329).** #329 measures a VmPeak of about 920 MB for a driver of 5 channels with glibc's default malloc arenas, and 621.6 MB with `MALLOC_ARENA_MAX=1`. VmPeak is address space: each thread that allocates reserves an arena, most of it never touched. The memory controller charges the pages a process touches: its resident anonymous pages, the shared memory it faults first, and page cache, which is reclaimed before the limit acts. VmHWM measures the first two, so the figures above are VmHWM. The largest VmHWM #329 reports, 606,580 KiB (592 MiB) after a damaged version and its fix, is 176 MiB under 768 MiB. #329 has since bounded the arenas: every `scada-drv-*` unit, this one included, takes `MALLOC_ARENA_MAX=1` from the prefix drop-in `scada-drv-.service.d/environment.conf`, with a VmPeak of about 638 MB (D-263). The limit does not change.
+- **Link test.** `scada-drv-modbus-link-test` holds the executable to D-185's forbidden symbols, as `scada-driver-link-test` holds scada-drv-test.
+- **Test fixture.** `DriverProcess` (`tests/integration/driver_fixture.h`) takes the process name, the variable that names the driver's command, and whether the driver takes `--heartbeat-ms`. The defaults are scada-drv-test's. `ModbusProcess` sets `drv-modbus`, `SCADA_DRV_MODBUS_COMMAND` and no heartbeat option.
+- **Outputs held until the write slice** (the lead's plan ruling for 105e; DI 0.15, D-258): `configure` sets `held` on every output to `HELD_UNTIL_WRITES`, "Modbus writes are not supported by this build until #105's write slice", after binding and checking its write lists, so that the check mode still refuses a write a later build could not send. DIRECT, SELECT and OPERATE are refused REJECTED NOT_SUPPORTED at check 3, before any SELECT, and nothing is sent; the start log lists each output with that reason; no tree is refused. `encode` still refuses every write (D-242) behind it. The write slice clears `held` for the outputs it writes.
+- **Not in this slice.** The memory gate's committed run against scada-drv-modbus comes with slice e-2, once the strings slice is merged, so that it covers the STRING trees too. A process test that changes the generation of a tree of several channels comes with slice e-2, now that #324 is fixed (PR 327, D-260).
+
+Consequences: unit tests `Writes.EveryOutputIsHeldUntilTheWriteSlice` (both outputs held with the reason, their write lists still bound), `Process.*` (the name, the options, the usage errors, `--help` without a store, a transport only for `tcp`); process test `ModbusProcess.ATcpChannelRunsAndAnRtuChannelIsNotRun`: scada-tagd, scada-modbus-sim and scada-drv-modbus on a store with a `tcp` and an `rtu_over_tcp` channel. The `tcp` point reads the simulator's value GOOD. The RTU channel's point is BAD with NOT_INIT, its `state`, `connects` and `refused_connects` 0, and its record names `#106`. `config_id` and `config_state` 1 are written, READY is sent, and SIGTERM ends it with exit 0. Process test `ModbusProcess.ACommandToAModbusOutputIsRefusedUntilTheWriteSlice`: the start log's `driver-output-held` names out1 with RULE `protocol` and the reason; an operator's SELECT and an AUTO DIRECT are refused REJECTED NOT_SUPPORTED; the simulator reads no request of function 5, 6, 15 or 16. The fixture's requester queues and `Requester::attach` take the driver's short name (CS 12.3: `test`, `modbus`). The `install-layout` test checks the unit's `ExecStart` and each drop-in's lines.
+
 ## D-258: An output its protocol cannot write yet is held: refused at check 3, never written (#105, W1, DI 0.15)
 
 Date: 2026-12-08
@@ -6813,7 +6850,7 @@ Consequences:
 ## D-263: A driver's malloc arenas at a generation change (#329)
 Date: 2026-12-08
 Phase / issue: 2, #329; follows D-213, D-240 and D-261
-Status: measuring. The ARM64 figures come from the `arena-diagnostic` job; a later pull request records the decision on them.
+Status: accepted for review (the lead's and the systems review's rulings on #329). Person review: generation-change path and service units.
 
 Context: on a driver of 5 channels, `GenerationChangeMemory.TheStringChannelsTreeToItselfAddsNoMemory` showed:
 - VmPeak of about 920 MB;
@@ -6832,8 +6869,68 @@ Measured on x86-64 at `421be74`, perf build, 5 runs per setting:
 
 The size and the spread come from the C library's per-thread arenas. Each load runs on a thread of its own (`LoaderThread::begin`), which can be given another arena, and the pages an earlier compile freed in its arena stay resident.
 
-Decision, for now:
-- The workflow `measurements` gets a job by hand, `arena-diagnostic` (input `arena_diagnostic`). On x86-64 and ARM64 it runs `scripts/measure-arenas.sh` with 10 runs of that test per setting: the default arenas and `MALLOC_ARENA_MAX=1`.
+The `arena-diagnostic` job, run 48044516773 on `6191fe2`, 10 runs per setting. Both runners have 4 processors, 4,096-byte pages and glibc 2.39. The figures are from the job logs.
+
+| | ARM64, default | ARM64, `MALLOC_ARENA_MAX=1` | x86-64, default | x86-64, `MALLOC_ARENA_MAX=1` |
+|---|---|---|---|---|
+| VmPeak (start = change) | 950,280 KiB | 637,516–637,536 KiB | 926,792–950,756 KiB | 637,976–638,020 KiB |
+| VmHWM after the change | 576,356–581,692 KiB | 542,740–542,760 KiB | 553,088–582,604 KiB | 543,520–543,632 KiB |
+| Fixed version's VmHWM rise | −520 to 29,408 KiB | 0–4 KiB | −636 to 29,428 KiB | 0–48 KiB |
+| 64 MiB arenas | 6 | 0 | 6 | 0 |
+| Threads | 8 | 8 | 8 | 8 |
+| Test passed | 10 of 10 | 10 of 10 | 10 of 10 | 9 of 10 |
+
+- ARM64 behaves as x86-64: with one arena VmPeak is about 313 MB lower and the fixed version's rise is at most 48 KiB, against 29,408 KiB (90 % of the margin) with the default arenas.
+- The one failure, x86-64 with one arena, run 8: VmPeak after the change was 638,016 KiB against 637,992 KiB after the start, 24 KiB higher, so `peak_kib <= start_peak_kib` failed. Its rise was 8 KiB.
+
+After the change below (one loader thread across loads), on x86-64, 10 runs per setting:
+
+| | Default arenas | `MALLOC_ARENA_MAX=1` |
+|---|---|---|
+| VmPeak (start = change) | 975,948–982,216 KiB | 621,596–621,624 KiB |
+| VmHWM after the change | 570,500–570,572 KiB | 543,476–543,572 KiB |
+| Fixed version's VmHWM rise | 12–72 KiB | 4–64 KiB |
+| 64 MiB arenas | 7 | 0 |
+| Test passed | 10 of 10 | 10 of 10 |
+
+With the default arenas, the rise falls from up to 29,428 KiB to at most 72 KiB. VmPeak is about 25 MB more address space: one more arena, that of the loader thread, which now stays.
+
+The one-arena VmPeak step, sampled with `/proc/<pid>/maps` saved at each phase's VmSize maximum:
+- With `MALLOC_ARENA_MAX=1`, 4 of 60 runs had VmPeak after the change above the start's, by 12–48 KiB before the loader change and 12–92 KiB after it. Each such run fails `peak_kib <= start_peak_kib`.
+- In every sampled case the whole difference is `[heap]`, the brk area. Every other mapping was rearranged but summed the same.
+- With one arena every thread allocates from the main heap, so where a compile leaves its top depends on thread timing; the start's own VmPeak varies the same way (621,600–621,632 KiB). With the default arenas a compile's transient goes into another arena, and the main heap's top does not move.
+- It does not accumulate. Five consecutive changes of the 5-channel tree with one arena (3 runs) gave the same VmPeak as the start after each change, the same heap (105,020–105,052 KiB) and VmHWM within 12 KiB.
+
+Decision:
+- **One loader thread for every load** (`LoaderThread`, `loader_thread.h`). It is made at the first `begin` and kept, idle between loads, and `take` no longer joins it. A thread of its own per load could be given another arena each time, and the pages an earlier compile freed in its arena stayed resident: this is the main cause, and the change removes it with any arena setting.
+  - The thread inherits the stop signals blocked, as before.
+  - `joined` means that no load runs, so the destructor's stop and join of the idle thread are bounded.
+- **One arena for every driver:** the drop-in `scada-drv-.service.d/environment.conf` with `Environment=MALLOC_ARENA_MAX=1`. systemd applies it to every unit `scada-drv-<protocol>.service`.
+  - Target requirement: prefix drop-ins need systemd 246 or newer, and older versions ignore them without a message. The README says so.
+  - TODO: no test shows the drop-in reaching a real `scada-drv-*` unit until PR 338 merges. Once it has, a layout check that the drop-in applies to that unit.
+  - The real-time threads do not allocate, so one arena serialises only the other threads' allocations.
+  - A driver started without its unit, as in the tests, gets the default arenas.
+  - `scada-io` (#107) should get the same `Environment=` line in its own unit, which this drop-in does not reach: its `mlockall` would lock the touched pages of every extra arena, which counts against LimitMEMLOCK (#311). Noted on #107.
+- **The existing perf tests keep the default arenas.** With one arena, their check of VmPeak after a change against the start's fails:
+  - on the 5-channel tree, in about 1 run in 15;
+  - on the worst and the strings trees, in 4 of 4 runs, on `main` and with this change, by 60–112 KiB of heap growth (the systems review of PR 340).
+
+  The growth is heap placement and the first change's one-time growth, not a leak: the checks hold a change against the start, which one arena does not keep. With one loader thread, the default arenas pass with a rise of at most 72 KiB.
+- **One gate for the deployed setting:** `GenerationChangeMemory.FiveChangesOfTheStringChannelsTreeWithOneArenaAddNothingAfterTheFirst` runs the driver with `MALLOC_ARENA_MAX=1` (the systems review of PR 340). It holds every change after the first against the first, as D-261 does:
+  - VmPeak and the heap no higher than at change 1;
+  - VmHWM no more than 1 MiB above it;
+  - no large allocation.
+
+  Measured on x86-64, perf build, 10 runs: 10 passed.
+  - VmPeak was the start's after every change: 621,600–621,632 KiB.
+  - The heap was the same after every change in each run: 104,996–105,052 KiB.
+  - VmHWM after changes 2–5 was at most 432 KiB above change 1.
+
+  Mutants of the driver, one run each, made at the log of each change:
+  - 64 KiB of heap kept and touched at each change: fails at changes 4 and 5, with heap and VmPeak +128 KiB. The brk grows in steps, so it shows from the third leak.
+  - 2 MiB mapped and touched at each change: fails at changes 2 to 5, with VmPeak +2,048 KiB per change.
+- **The kept loader thread's cost with the default arenas** (the systems review of PR 340): the loader's arena now stays. VmPeak rises by about 64 MiB: 721,060 to 786,596 KiB on the worst tree, and 276,024 to 341,560 KiB on the converting tree after the change. The strings tree's VmHWM rises by 17.5 MiB. With `MALLOC_ARENA_MAX=1`, the deployed setting, the HWM rise is gone.
+- **The diagnostic job:** the workflow `measurements` keeps a job by hand, `arena-diagnostic` (input `arena_diagnostic`). On x86-64 and ARM64 it runs `scripts/measure-arenas.sh` with 10 runs of that test per setting: the default arenas and `MALLOC_ARENA_MAX=1`.
 - Per run the script prints VmPeak after the start and after the change, VmHWM after the change, the fixed version's VmHWM and its rise, the test's verdict, and the most arenas and threads the driver had.
 - An arena is counted as a 64 MiB window at a 64 MiB boundary that is all anonymous mappings: the C library's read-write and no-access parts, together 65,536 KiB.
 - The job only measures:
@@ -6841,7 +6938,59 @@ Decision, for now:
   - a dispatch with the input runs only this job;
   - the schedule is unchanged, and no gate changes.
 
-Reason: the remedy the lead and the systems review ruled for, `MALLOC_ARENA_MAX=1` for the drivers and one loader thread across loads, is taken only if ARM64 behaves as x86-64 does.
+Reason: the lead and the systems review ruled for one loader thread across loads and `MALLOC_ARENA_MAX=1` for the drivers, provided ARM64 behaves as x86-64 does, which the job showed. Setting the variable in the existing perf tests was dropped on the evidence above. A change-to-change gate was added instead, because it holds under one arena.
+
+Consequences:
+- Tests:
+  - `LoaderThread.EveryLoadRunsOnTheSameThread` compares kernel thread ids over three loads. With the old loader it fails, each load on a new thread id: a joined thread's `std::thread::id` can be reused, so that id cannot tell (#324).
+  - `install-layout` checks the drop-in, and two `install-layout-rejects-*` cases fail a tree whose drop-in lacks the line or adds a second setting.
+- The job costs about 2 × 30 minutes of runner time per dispatch. Its output is kept for 90 days as `arenas-<arch>`.
+
+## D-264: The clang-tidy lint in six shares, split by measured cost (#339)
+Date: 2026-12-08
+Phase / issue: 2, #339; follows D-67, D-68 and D-197
+Status: accepted for review (the lead's approval of the #339 plan and of six shares)
+
+Context:
+- On pull requests that lint every unit (any change to a build file, `.clang-tidy` or `tools/check`, D-67), `check (tidy K of 4)` hit its `timeout-minutes: 40`: share 1 on PR 332 twice and on PR 338, while the other shares took 22–25 min.
+- The shares were a round-robin over the units sorted by path (D-68).
+
+Measured:
+- One full local lint of all 551 units, 4 jobs on 4 cores, timed per unit: 16,213 s of clang-tidy in all, 4,069 s of wall time. The median unit took 17.6 s; the costliest were `libs/scada-driver/tests/channel_engine_test.cpp` (327 s), `tests/integration/driver_store_integration_test.cpp` (279 s) and `libs/scada-tag/tests/queue_test.cpp` (258 s).
+- By those costs the round-robin's four shares came to 3,927, 4,067, 4,399 and 3,820 s: at most 8.5 % above the mean.
+- The full-tree run of PR 340 (run 48069509187) linted the same 137–138 units per share in 22.3, 27.1, 35.2 and 35.5 min. That is 0.34, 0.40, 0.48 and 0.56 s of runner wall time per second of local cost.
+- So the runners differ in speed by up to 1.65 times, and the share that the costs make lightest (4) was among the slowest. This is the main cause, and why share 1 was slow on some runs and shares 3 and 4 on others.
+- Four shares balanced by cost would still need about 4,053 × 0.56 ≈ 38 min on the slowest runner seen.
+
+Decision:
+- **Split by measured cost** (`tools/check/lint_shares.py`).
+  - Each unit costs the seconds clang-tidy took on it, read from the committed `tools/check/tidy_costs.json`; a unit not in the file costs the file's median.
+  - The units go longest first, each to the share with the least cost so far, ties to the lower share, units of one cost in path order.
+  - Every share and `verify` work out the same split from the same file, so `verify` still requires that each share linted exactly its part and every selected unit exactly once.
+  - A selection under 40 units still goes to share 1 alone.
+- **Six shares** (`share: [1, 2, 3, 4, 5, 6]` in `pipeline.yml`). Each predicts about 2,702 s of cost: about 25 min on the slowest runner seen and about 15 min on the fastest. `timeout-minutes` stays 40, no unit is dropped and no check is loosened.
+- **The records give the time.** `scada_check.py` times clang-tidy on each unit. A share's record (format 2) holds those seconds and the share's predicted seconds.
+- **Staleness.** `lint_shares.py verify` prints, for each share, its seconds of clang-tidy against the predicted ones and their ratio. When a share's ratio differs from the whole lint's by more than half (`STALE_FRACTION` = 0.5), it adds a line saying that the cost file may be stale. It never fails the check for it.
+- **When to refresh** the cost file:
+  - when that line repeats over two or three full lints (one line alone can be a slow runner);
+  - or after units are added, split or grown by a large amount.
+  It is refreshed with `lint_shares.py costs tools/check/tidy_costs.json <records>`, from the records (`tidy-share-*` artifacts, 7 days) of a full lint in the pipeline, or from a local full lint run as share 1 of 1 with `--tidy-record`.
+
+Reason: balancing removes the measured 8.5 % imbalance of the split, and six shares give room for the runners' spread. Raising the time limit would have hidden the imbalance and still grown with the tree.
+
+Consequences:
+- A full lint costs 6 jobs instead of 4: about the same CPU time, plus about 15 s of set-up per extra job.
+- PR 341's own full lint (551 units, x86-64 runners):
+  - the six shares took 26.2, 22.3, 16.4, 16.0, 18.2 and 24.8 minutes, every one under the 30-minute limit, against 22.3–35.5 minutes for four shares before;
+  - their clang-tidy seconds were 1.29–2.25 times the predicted, 1.71 for the whole lint;
+  - the cost file came from a faster machine, so the ratios measure the runners; no share was more than half away from 1.71, so no stale line.
+- The self-tests (`shares_test.py`) cover:
+  - equal costs dealing the units in turn, as before;
+  - skewed costs balanced to within the costliest unit;
+  - the median for unknown units, and the cost file's format;
+  - `verify` with its timing and staleness lines;
+  - `costs`;
+  - and, on the tree's own units and cost file, shares within the costliest unit of each other.
 
 Consequences: a dispatch costs about 2 × 30 minutes of runner time. The output is kept for 90 days as `arenas-<arch>`.
 

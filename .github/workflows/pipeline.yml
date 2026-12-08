@@ -279,10 +279,12 @@ jobs:
       - name: Formatter, banned-function and SCADA_RT checks
         run: cmake --build --preset dev --target check
 
-  # Each share works out the same selection and lints its part of it: a
-  # round-robin over the sorted list, or all of a selection of fewer than 40
-  # units in share 1 (tools/check/lint_shares.py). N is the length of the
-  # list `share`. The job `check` needs the record of every share.
+  # Each share works out the same selection and lints its part of it: split
+  # by the measured cost of each unit, longest first, from
+  # tools/check/tidy_costs.json (D-264), or all of a selection of fewer than
+  # 40 units in share 1 (tools/check/lint_shares.py). N is the length of the
+  # list `share`. The job `check` needs the record of every share, and its
+  # log gives each share's seconds against the predicted ones.
   check-tidy:
     name: ${{ needs.events.outputs.prefix }}check (tidy ${{ matrix.share }} of ${{ strategy.job-total }})
     needs: events
@@ -290,11 +292,13 @@ jobs:
     runs-on: ubuntu-24.04
     # A share of a full lint took about 10 minutes (D-68); it now takes 13
     # to 23 minutes, and 25 cut four shares that were still linting (D-197).
+    # Six shares split by cost (D-264): the runners differ in speed by up to
+    # 1.65 times, and four shares came within 5 minutes of the limit.
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        share: [1, 2, 3, 4]
+        share: [1, 2, 3, 4, 5, 6]
     steps:
       # The whole history, so that the merge base with the target branch
       # can be found; a shallow clone lints everything.

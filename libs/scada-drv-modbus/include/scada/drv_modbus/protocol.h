@@ -18,6 +18,13 @@
 
 namespace scada::drv_modbus {
 
+// Why `configure` holds every output (CompiledOutput::held; DI 8.2 check
+// 3, 0.15; D-258, D-257): this build sends no Modbus write until #105's
+// write slice, so commands to an output are refused NOT_SUPPORTED at
+// check 3, before any SELECT, and the start log lists the outputs.
+inline constexpr driver::HeldReason HELD_UNTIL_WRITES =
+    "Modbus writes are not supported by this build until #105's write slice";
+
 class ModbusProtocol final : public driver::FrameProtocol {
 public:
     ModbusProtocol() noexcept = default;
