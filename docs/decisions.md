@@ -6810,6 +6810,39 @@ Consequences:
 - `run_changes` starts and ends with an empty change store. An earlier test's damaged version 3 (a directory where the expanded file goes) would refuse its version 3. Its versions 5 and 6 would outlive it into a later test's store.
 - With a mutant that keeps 2 MiB mapped at each detach, the test fails at changes 2 to 5: VmPeak 278,072, 280,120, 282,168, 284,216 and 286,264 KiB.
 
+## D-262: GenerationHost start and change without memory (#331)
+Date: 2026-12-08
+Phase / issue: 2, #331; follows D-228
+Status: decided
+
+Context: `GenerationHost::start` and `change` allocate as they build a generation: names, notes, the description of the tag set, the lists of a directory. A `std::bad_alloc` from any of them left the library. That is against section 7 of the coding standard. It could also leave a half-built generation directory, or end the process from a `noexcept` function that allocates (`remove_stale_temporaries`).
+
+Decision:
+- **Before the switch of `current`**, out of memory is an error like any other. `start` and `change` return RESOURCE_EXHAUSTED, and the generation being built is removed. A failed `change` leaves the host and its generation unchanged (D-228).
+- **The work that can run out of memory comes before the switch.** The description of the tag set, and the mapping of the header that is set RETIRING, are made before the new generation is created.
+- **After the switch nothing fails.** Setting the old generation RETIRING takes no memory. A note that cannot be had is dropped. If the retain keeper cannot watch the new generation for want of memory, that is noted, as a file-system fault already is, and the change stands.
+- **A `start` that fails after its switch** leaves a whole generation that `current` names. The next start reuses it.
+- **The public `start` and `change` catch `std::bad_alloc`** as the last line, so no exception leaves the library.
+- **`remove_generation` allocates nothing through operator new.** It reads the names straight from the directory stream, so the cleanup works when memory is gone. The C library's directory stream still takes memory from `malloc`. If that fails, the directory stays, and the next start sweeps it, as it does any half-built generation (section 3.3).
+- **`remove_stale_temporaries`**, which is `noexcept`, leaves the files when it has no memory for the directory list.
+
+Test: `scada-tag-host-alloc-test` is a program whose `operator new` throws at the Nth allocation of the test's thread. It sweeps N from 0 until a call no longer reaches the fault. It does this in two modes:
+- that allocation only, a passing shortage;
+- that one and every later one, memory gone.
+
+At every N it checks:
+- no exception leaves the call;
+- the result is ok or RESOURCE_EXHAUSTED;
+- a failed `start` leaves nothing, or `current` and a whole `gen-1`;
+- a failed `change` leaves `current` at `gen-1` and nothing of `gen-2`;
+- after the fault, the next `start` or `change`, with memory, succeeds.
+
+Each sweep must also meet failures on both sides of the switch. The test is not in the sanitizer builds, whose runtime replaces the allocator. Without this change all four tests fail. The first allocation already escapes as `std::bad_alloc`, and with the fix only in `generation_host.cpp` the process ends in `remove_stale_temporaries`.
+
+Reason: the lead's ruling on #331 was to catch at the boundary or not allocate, and to remove whatever is partly created. Catching only at the boundary was not enough. A failure after the switch would have left `change` reporting an error for a generation that `current` already names, so the steps after the switch were made not to fail.
+
+Consequences: threads the host starts are outside the test. They allocate on their own, and the calls under test do not wait for an allocation of theirs.
+
 ## D-263: A driver's malloc arenas at a generation change (#329)
 Date: 2026-12-08
 Phase / issue: 2, #329; follows D-213, D-240 and D-261

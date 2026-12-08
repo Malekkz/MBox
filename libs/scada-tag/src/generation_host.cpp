@@ -360,13 +360,35 @@ std::optional<OpenGeneration> try_reuse(int base_fd, std::uint64_t generation,
     return open;
 }
 
-// Sets the state of the generation `generation`, which `current` no longer
-// points to, to RETIRING (section 11.3, step 1). Best effort: a header that
-// cannot be used is left alone and `notes` says so.
-void retire(int base_fd, std::uint64_t generation, std::uint32_t tagd_uid,
-            std::vector<std::string>& notes) {
-    const std::string name = generation_dir_name(generation);
-    const Fd directory = open_directory_at(base_fd, name);
+// Adds the note `make()` gives to `notes`; false if it was dropped. After
+// the switch of `current` nothing may fail (#331, D-262): a note that
+// cannot be had for want of memory is dropped, as the note only reports.
+template <typename Make>
+bool add_note(std::vector<std::string>& notes, const Make& make) noexcept {
+    try {
+        notes.push_back(make());
+        return true;
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+}
+
+// The generation `current` points to, made ready to be set RETIRING once
+// `current` no longer points to it (section 11.3, step 1): its header
+// mapped, or why not. Everything that can fail for want of memory happens
+// here, before the switch (D-262).
+struct RetireTarget {
+    std::string name;
+    std::optional<MappedRegion> header;
+    std::string why_not;  // when `header` is empty
+};
+
+RetireTarget prepare_retire(int base_fd, std::uint64_t generation,
+                            std::uint32_t tagd_uid) {
+    RetireTarget target{.name = generation_dir_name(generation),
+                        .header = std::nullopt,
+                        .why_not = {}};
+    const Fd directory = open_directory_at(base_fd, target.name);
     struct stat info {};
     const Fd file =
         directory.valid()
@@ -377,15 +399,14 @@ void retire(int base_fd, std::uint64_t generation, std::uint32_t tagd_uid,
     if (!file.valid() || ::fstat(file.get(), &info) != 0 ||
         !S_ISREG(info.st_mode) || info.st_uid != tagd_uid || info.st_size < 0 ||
         static_cast<std::uint64_t>(info.st_size) < needed) {
-        notes.push_back(name +
-                        " could not be set to RETIRING: no usable header");
-        return;
+        target.why_not = "no usable header";
+        return target;
     }
-    const Result<MappedRegion> memory =
+    Result<MappedRegion> memory =
         MappedRegion::map(file.get(), needed, MapAccess::READ_WRITE);
     if (!memory.ok()) {
-        notes.push_back(name + " could not be set to RETIRING: cannot map");
-        return;
+        target.why_not = "cannot map";
+        return target;
     }
     auto& region = shared_at<RegionHeader>(memory.value().bytes(), 0);
     if (load_shared(region.ready, std::memory_order_acquire) != 1U ||
@@ -393,11 +414,26 @@ void retire(int base_fd, std::uint64_t generation, std::uint32_t tagd_uid,
         region.layout_version != LAYOUT_VERSION ||
         region.kind != to_raw(RegionKind::HEADER) ||
         region.generation != generation) {
-        notes.push_back(name + " could not be set to RETIRING: another layout");
+        target.why_not = "another layout";
+        return target;
+    }
+    target.header = std::move(memory).value();
+    return target;
+}
+
+// Sets the generation of `target`, which `current` no longer points to, to
+// RETIRING. Best effort: a header that cannot be used is left alone and
+// `notes` says so. Called after the switch: it cannot fail.
+void retire(RetireTarget& target, std::vector<std::string>& notes) noexcept {
+    if (!target.header.has_value()) {
+        add_note(notes, [&] {
+            return target.name +
+                   " could not be set to RETIRING: " + target.why_not;
+        });
         return;
     }
-    HeaderView::set_retiring(memory.value().bytes());
-    notes.push_back(name + " is set to RETIRING");
+    HeaderView::set_retiring(target.header->bytes());
+    add_note(notes, [&] { return target.name + " is set to RETIRING"; });
 }
 
 // Points `current` at the generation directory `target`: a symbolic link
@@ -554,7 +590,15 @@ Result<OpenGeneration> create_generation(int base_fd, std::uint64_t generation,
             to_raw(GenerationState::RUNNING), std::memory_order_release);
         return switch_now ? switch_current(base_fd, name, detail) : Status{};
     };
-    if (const Status built = build(); !built.ok()) {
+    Status built;
+    try {
+        built = build();
+    } catch (const std::bad_alloc&) {
+        // Before the switch: nothing of it may stay (#331, D-262).
+        built = Status(StatusCode::RESOURCE_EXHAUSTED,
+                       "out of memory while building the generation");
+    }
+    if (!built.ok()) {
         open.header.reset();
         open.directory.reset();
         static_cast<void>(remove_generation(base_fd, name));
@@ -664,6 +708,13 @@ public:
     // of the new generation stays.
     [[nodiscard]] Result<std::unique_ptr<Impl>> change(const TagSet& tag_set,
                                                        std::string& detail);
+
+    // The rest of `change` once `current` names the new generation, `next`:
+    // the old one set RETIRING, the retain keeper handed to `next`. Nothing
+    // here may fail (D-228, D-262).
+    void finish_change(Impl& next, std::uint64_t generation,
+                       const std::string& name,
+                       const ConfigHash& hash) noexcept;
 
     // Leaves this generation after a change: `proc.tagd` stops being
     // RUNNING, so that its owner counts as gone (section 11.3, step 3).
@@ -951,6 +1002,7 @@ Status GenerationHost::Impl::open_generation(
     reused_ = open.has_value();
     if (open.has_value()) {
         open_ = std::move(*open);
+        describe(tag_set, resolved, open_.header.bytes());
         return {};
     }
 
@@ -976,15 +1028,26 @@ Status GenerationHost::Impl::open_generation(
     if (!room.ok()) {
         return room;
     }
+    // Described, and the header to retire mapped, before anything is
+    // created: the offsets of the process entries do not depend on the
+    // generation number. Running out of memory here leaves nothing new on
+    // disk; after the switch below nothing may fail (#331, D-262).
+    const std::uint64_t generation = highest.value() + 1;
+    open_.generation = generation;
+    describe(tag_set, resolved, image.value().bytes);
+    std::optional<RetireTarget> old;
+    if (current.has_value()) {
+        old = prepare_retire(base_.get(), *current, tagd_uid_);
+    }
     Result<OpenGeneration> created =
-        create_generation(base_.get(), highest.value() + 1, tag_set, resolved,
-                          tagd_uid_, detail, /*switch_now=*/true);
+        create_generation(base_.get(), generation, tag_set, resolved, tagd_uid_,
+                          detail, /*switch_now=*/true);
     if (!created.ok()) {
         return created.status();
     }
     open_ = std::move(created).value();
-    if (current.has_value()) {
-        retire(base_.get(), *current, tagd_uid_, notes_);
+    if (old.has_value()) {
+        retire(*old, notes_);
     }
     return {};
 }
@@ -1262,7 +1325,6 @@ Result<std::unique_ptr<GenerationHost::Impl>> GenerationHost::Impl::start(
         !opened.ok()) {
         return opened;
     }
-    impl->describe(tag_set, resolved.value(), impl->open_.header.bytes());
     if (impl->reused_) {
         // A file under the name `proc.tagd` that another user created would
         // stop the attach below; scada-tagd is the one that removes it.
@@ -1361,38 +1423,64 @@ Result<std::unique_ptr<GenerationHost::Impl>> GenerationHost::Impl::change(
     }
     next->open_ = std::move(created).value();
     // Every step that can fail comes before the switch of `current`, the
-    // point of no return; until it, this generation is untouched.
-    Status prepared = next->attach_own_region(detail);
-    if (prepared.ok()) {
-        prepared = next->attach_own_owner(detail);
-    }
-    if (prepared.ok()) {
-        prepared = switch_current(base_.get(), name, detail);
+    // point of no return; until it, this generation is untouched. Running
+    // out of memory here removes it as any other failure does (#331).
+    Status prepared;
+    try {
+        prepared = next->attach_own_region(detail);
+        if (prepared.ok()) {
+            prepared = next->attach_own_owner(detail);
+        }
+        if (prepared.ok()) {
+            prepared = switch_current(base_.get(), name, detail);
+        }
+    } catch (const std::bad_alloc&) {
+        prepared = Status(StatusCode::RESOURCE_EXHAUSTED,
+                          "out of memory while preparing the generation");
     }
     if (!prepared.ok()) {
         next.reset();  // unmaps and releases what it attached
         static_cast<void>(remove_generation(base_.get(), name));
         return prepared;
     }
+    finish_change(*next, generation, name, hash.value());
+    return next;
+}
 
+void GenerationHost::Impl::finish_change(Impl& next, std::uint64_t generation,
+                                         const std::string& name,
+                                         const ConfigHash& hash) noexcept {
     // RETIRING through this host's own mapping of the old header: nothing
-    // after the switch may fail (decision D-228).
+    // after the switch may fail (decisions D-228, D-262). A note that
+    // cannot be had for want of memory is dropped; the retained values of
+    // a generation that cannot be watched for want of memory are reported
+    // as a fault of the file system is, and the change stands.
     const std::uint64_t old = open_.generation;
     HeaderView::set_retiring(open_.header.bytes());
-    next->notes_.push_back(generation_dir_name(old) + " is set to RETIRING");
-    next->keeper_ = std::move(keeper_);
-    next->keeper_->set_config_hash(hash.value());
-    if (const Status watched = next->keeper_->watch_current(
-            next->open_.directory.get(), generation, detail);
-        !watched.ok()) {
-        // The new header was just built; this is a fault of the file
-        // system, reported, and the change stands.
-        next->notes_.push_back("the retained values of " + name +
-                               " are not watched: " + detail);
+    add_note(next.notes_,
+             [&] { return generation_dir_name(old) + " is set to RETIRING"; });
+    next.keeper_ = std::move(keeper_);
+    next.keeper_->set_config_hash(hash);
+    const auto not_watched = [&](std::string_view why) {
+        add_note(next.notes_, [&] {
+            return "the retained values of " + name +
+                   " are not watched: " + std::string(why);
+        });
+    };
+    try {
+        std::string detail;
+        if (const Status watched = next.keeper_->watch_current(
+                next.open_.directory.get(), generation, detail);
+            !watched.ok()) {
+            // The new header was just built; this is a fault of the file
+            // system, reported, and the change stands.
+            not_watched(detail);
+        }
+        next.keeper_->watch_retired(base_.get(), old, monotonic_ns());
+        next.keeper_->load();
+    } catch (const std::bad_alloc&) {
+        not_watched("out of memory");
     }
-    next->keeper_->watch_retired(base_.get(), old, monotonic_ns());
-    next->keeper_->load();
-    return next;
 }
 
 Status GenerationHost::Impl::watch_generations(std::string& detail) {
@@ -1418,7 +1506,9 @@ Status GenerationHost::Impl::watch_generations(std::string& detail) {
         if (state.has_value() && state != GenerationState::RETIRING) {
             // Left RUNNING by a scada-tagd that stopped between switching
             // `current` and retiring it.
-            retire(base_.get(), *generation, tagd_uid_, notes_);
+            RetireTarget target =
+                prepare_retire(base_.get(), *generation, tagd_uid_);
+            retire(target, notes_);
         }
     }
     keeper_->load();
@@ -1685,6 +1775,21 @@ std::optional<bool> GenerationHost::Impl::is_down(
     return load_shared(down_flag(*peer), std::memory_order_acquire) != 0U;
 }
 
+namespace {
+
+// RESOURCE_EXHAUSTED for an allocation that failed inside `start` or
+// `change`, with `detail` saying so if that can still be had.
+Status out_of_memory(std::string& detail) noexcept {
+    try {
+        detail = "out of memory";
+    } catch (const std::bad_alloc&) {
+        detail.clear();
+    }
+    return {StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
+}
+
+}  // namespace
+
 GenerationHost::GenerationHost(std::unique_ptr<Impl> impl) noexcept
     : impl_(std::move(impl)) {}
 
@@ -1693,7 +1798,15 @@ GenerationHost::GenerationHost(GenerationHost&&) noexcept = default;
 GenerationHost& GenerationHost::operator=(GenerationHost&&) noexcept = default;
 
 Status GenerationHost::change(const TagSet& tag_set, std::string& detail) {
-    Result<std::unique_ptr<Impl>> next = impl_->change(tag_set, detail);
+    Result<std::unique_ptr<Impl>> next =
+        Status(StatusCode::RESOURCE_EXHAUSTED, "out of memory");
+    try {
+        next = impl_->change(tag_set, detail);
+    } catch (const std::bad_alloc&) {
+        // Before anything of the new generation was created, or while it
+        // was being made and removed again: this host is unchanged.
+        next = out_of_memory(detail);
+    }
     if (!next.ok()) {
         return next.status();
     }
@@ -1717,7 +1830,15 @@ Result<GenerationHost> GenerationHost::start(const TagSet& tag_set,
                                              HostStartFailure& failure) {
     failure = HostStartFailure::NONE;
     Result<std::unique_ptr<Impl>> impl =
-        Impl::start(tag_set, options, detail, failure);
+        Status(StatusCode::RESOURCE_EXHAUSTED, "out of memory");
+    try {
+        impl = Impl::start(tag_set, options, detail, failure);
+    } catch (const std::bad_alloc&) {
+        // No exception leaves the library (coding standard, section 7). A
+        // generation already switched to is whole: the next start reuses
+        // it (D-262).
+        impl = out_of_memory(detail);
+    }
     if (!impl.ok()) {
         if (failure == HostStartFailure::NONE) {
             failure = HostStartFailure::OTHER;

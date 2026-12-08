@@ -122,3 +122,14 @@ scada_target_defaults(scada-tag-test-crosser)
 add_executable(scada-tag-test-retainer retainer/retainer_main.cpp)
 target_link_libraries(scada-tag-test-retainer PRIVATE scada::tag)
 scada_target_defaults(scada-tag-test-retainer)
+
+# GenerationHost::start and change without memory (#331, D-262): a program
+# whose allocator fails at the Nth allocation on demand. Not in the
+# sanitizer builds, whose runtime replaces the allocator itself.
+if(NOT SCADA_SANITIZER)
+  scada_add_test(scada-tag-host-alloc-test KIND unit
+    SOURCES host_alloc_fault_test.cpp
+    DEPENDS scada::tag)
+  target_include_directories(scada-tag-host-alloc-test
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+endif()

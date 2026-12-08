@@ -368,8 +368,11 @@ public:
     // INVALID_ARGUMENT and the other codes of `validate` for a tag set that
     // is not valid or has no such process; NOT_FOUND or PERMISSION_DENIED
     // for the base directory; ALREADY_EXISTS if another instance runs;
-    // RESOURCE_EXHAUSTED if the file system has no room; IO_ERROR
-    // otherwise. On an error `detail` says what failed.
+    // RESOURCE_EXHAUSTED if the file system has no room or memory runs
+    // out; IO_ERROR otherwise. On an error `detail` says what failed. No
+    // exception leaves it. Out of memory before `current` is switched,
+    // nothing new stays; after it, a whole generation stays that the next
+    // start reuses (decision D-262).
     [[nodiscard]] static Result<GenerationHost> start(
         const TagSet& tag_set, const HostOptions& options, std::string& detail);
     // The same, and on an error `failure` says whether the retain directory
@@ -402,9 +405,10 @@ public:
     // INVALID_ARGUMENT and the other codes of `validate` for a tag set that
     // is not valid or has no process `tagd` with this host's uid;
     // RESOURCE_EXHAUSTED if the file system has no room, or memory runs out
-    // while the new generation is described; OUT_OF_RANGE if no
-    // generation number is left; IO_ERROR otherwise. `detail` says what
-    // failed.
+    // before the switch; OUT_OF_RANGE if no generation number is left;
+    // IO_ERROR otherwise. `detail` says what failed. No exception leaves
+    // it, and nothing after the switch fails: a note that cannot be had
+    // for want of memory is dropped (decision D-262).
     [[nodiscard]] Status change(const TagSet& tag_set, std::string& detail);
 
     // The number of the generation.

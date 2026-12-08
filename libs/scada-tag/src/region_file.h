@@ -247,8 +247,10 @@ void remove_stale_temporaries(int dir_fd, std::string_view name,
 
 // Removes the generation directory `name` of the base directory open as
 // `base_fd` with what is in it. Best effort (section 3.3): false if
-// something stays.
-[[nodiscard]] bool remove_generation(int base_fd, const std::string& name);
+// something stays. It allocates nothing through operator new, so that it
+// can clean up after a generation whose build ran out of memory (D-262).
+[[nodiscard]] bool remove_generation(int base_fd,
+                                     const std::string& name) noexcept;
 
 }  // namespace scada::tag
 
