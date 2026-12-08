@@ -181,6 +181,18 @@ TEST_F(ScanWorkerTest, AScanLongerThanThePeriodIsAnOverrun) {
     EXPECT_GT(worker.overruns(), 0U);
 }
 
+// A period of 0 or less would make the loop spin: refused at start, and
+// the loop on the calling thread returns before any scan.
+TEST_F(ScanWorkerTest, APeriodOfZeroOrLessIsRefused) {
+    for (const std::int64_t period : {std::int64_t{0}, std::int64_t{-1}}) {
+        ScanWorker worker(engine(), period, 0);
+        EXPECT_EQ(worker.start().code(), StatusCode::INVALID_ARGUMENT);
+        worker.run();
+        EXPECT_EQ(worker.progress(), 0U);
+    }
+    EXPECT_EQ(tags().writes(), 0U);
+}
+
 TEST_F(ScanWorkerTest, AStartedWorkerCannotBeStartedAgain) {
     ScanWorker worker(engine(), MILLISECOND_NS, 0);
     ASSERT_TRUE(worker.start().ok());

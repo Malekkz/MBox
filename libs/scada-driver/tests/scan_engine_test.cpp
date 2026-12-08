@@ -148,6 +148,49 @@ TEST_F(ScanEngineTest, AnInputNotConfirmedWithinMaxAgeGoesStale) {
     EXPECT_TRUE(tags().has_flag(1, 0, tag::QualityFlag::STALE));
 }
 
+// A backend that leaves an input out of an OK read must not hold its last
+// value GOOD: the input is COMM_FAIL for that scan, and counted (D-252).
+TEST_F(ScanEngineTest, AnInputAnOkReadLeftOutIsCommFail) {
+    engine().scan();
+    ASSERT_EQ(tags().point(1, 0).quality, tag::Quality::GOOD);
+    // Index 2 within the channel: d2's `sensor`.
+    lines().omitted_point = 2;
+    engine().scan();
+    EXPECT_EQ(tags().point(1, 0).quality, tag::Quality::BAD);
+    EXPECT_TRUE(tags().has_flag(1, 0, tag::QualityFlag::COMM_FAIL));
+    EXPECT_EQ(tags().point(0, 0).quality, tag::Quality::GOOD);
+    EXPECT_EQ(tags().point(0, 1).writes, 0);
+    EXPECT_EQ(engine().counts(0).missing_samples, 1U);
+    EXPECT_EQ(engine().counts(0).read_failures, 0U);
+    lines().omitted_point.reset();
+    engine().scan();
+    EXPECT_EQ(tags().point(1, 0).quality, tag::Quality::GOOD);
+    EXPECT_EQ(engine().counts(0).missing_samples, 1U);
+}
+
+// A sample naming an output's point, or past the channel's points, is
+// stray: counted, never written.
+TEST_F(ScanEngineTest, ASampleNamingAnOutputOrNoPointIsStray) {
+    // Index 1 is d1's output `lamp`; index 9 names no point.
+    lines().extra_samples = {1, 9};
+    engine().scan();
+    EXPECT_EQ(tags().point(0, 1).writes, 0);
+    EXPECT_EQ(engine().counts(0).stray_samples, 2U);
+    EXPECT_EQ(tags().point(0, 0).writes, 1);
+    EXPECT_EQ(tags().point(1, 0).writes, 1);
+}
+
+// The buffer holds one sample per point of the largest channel (3 here):
+// a sample beyond it is dropped by the sink and counted stray.
+TEST_F(ScanEngineTest, SamplesBeyondTheBufferAreCountedStray) {
+    // Two inputs' own samples, then two more: one fits, one is dropped.
+    lines().extra_samples = {1, 1};
+    engine().scan();
+    EXPECT_EQ(engine().counts(0).stray_samples, 2U);
+    EXPECT_EQ(tags().point(0, 1).writes, 0);
+    EXPECT_EQ(engine().counts(0).missing_samples, 0U);
+}
+
 TEST_F(ScanEngineTest, ACallOverOneMillisecondIsCountedSlow) {
     engine().scan();
     EXPECT_EQ(engine().counts(0).slow_calls, 0U);

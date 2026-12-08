@@ -42,7 +42,12 @@ struct ScanCounts {
     std::uint64_t reads = 0;          // read_inputs calls
     std::uint64_t read_failures = 0;  // of them FAILED
     std::uint64_t slow_calls = 0;     // HAL calls above SLOW_HAL_CALL_NS
-    std::uint64_t stray_samples = 0;  // samples naming no input point
+    // Samples naming no input point (out of range, or an output's point),
+    // and samples beyond the buffer, which the sink dropped.
+    std::uint64_t stray_samples = 0;
+    // Input points an OK read left out, each written COMM_FAIL for that
+    // scan: a backend bug must not hold a value GOOD.
+    std::uint64_t missing_samples = 0;
 };
 
 class ScanEngine {
@@ -71,8 +76,10 @@ public:
         const Clock& clock) noexcept;
 
     // One scan of every channel, on the scan thread: read_inputs, each
-    // sample processed and written, a FAILED read written COMM_FAIL to
-    // every input point of the channel, then the staleness check.
+    // sample processed and written, a read other than OK (FAILED, or an
+    // ABSENT that 13.5 allows from open_channel only) written COMM_FAIL to
+    // every input point of the channel, an input an OK read left out
+    // written COMM_FAIL, then the staleness check.
     // Allocates nothing; the only system calls are the HAL's and the
     // clock's.
     SCADA_RT void scan() noexcept;
@@ -96,12 +103,17 @@ private:
         std::atomic<std::uint64_t> read_failures{0};
         std::atomic<std::uint64_t> slow_calls{0};
         std::atomic<std::uint64_t> stray_samples{0};
+        std::atomic<std::uint64_t> missing_samples{0};
     };
 
     struct Channel {
         ScanChannel served{};
         std::vector<PointRef> points;  // by index within the channel
         std::vector<PointState> states;
+        // The scan that last delivered each point's sample, so that an
+        // input an OK read left out is found without clearing per scan.
+        std::vector<std::uint64_t> delivered_in;
+        std::uint64_t scans = 0;
         Counters* counters = nullptr;
     };
 
@@ -109,8 +121,11 @@ private:
     SCADA_RT void deliver(Channel& channel,
                           std::span<const DeliveredSample> samples,
                           const SampleTimes& times) noexcept;
-    SCADA_RT void fail_inputs(Channel& channel,
-                              const SampleTimes& times) noexcept;
+    // Writes COMM_FAIL to every input point, or with `only_missing` to
+    // those the scan's OK read left out; returns how many it wrote.
+    SCADA_RT std::uint64_t fail_inputs(Channel& channel,
+                                       const SampleTimes& times,
+                                       bool only_missing) noexcept;
     SCADA_RT void check_staleness(Channel& channel,
                                   std::int64_t now_mono_ns) noexcept;
     SCADA_RT void write(Channel& channel, std::uint32_t index) noexcept;

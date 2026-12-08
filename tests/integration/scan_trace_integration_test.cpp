@@ -25,9 +25,12 @@ constexpr std::chrono::seconds PROBE_LIMIT{60};
 
 // The calls 13.3 allows the scan thread with a backend that reaches no
 // device (the test HAL, as the simulator backend): the sleep to the next
-// period, and the clock where the vDSO does not serve it (TD 13.1).
+// period, and the clock where the vDSO does not serve it (TD 13.1). A
+// sleep interrupted under the tracer, as on a loaded runner, is resumed by
+// the kernel as restart_syscall: the same clock_nanosleep, not a new call.
 const std::set<long>& allowed_calls() {
-    static const std::set<long> ALLOWED{SYS_clock_nanosleep, SYS_clock_gettime};
+    static const std::set<long> ALLOWED{SYS_clock_nanosleep, SYS_clock_gettime,
+                                        SYS_restart_syscall};
     return ALLOWED;
 }
 

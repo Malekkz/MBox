@@ -6577,12 +6577,13 @@ Decision:
   - `scan()` is `SCADA_RT`. Per channel:
     - `read_inputs`;
     - each sample through `process_sample` to `write_point`, inside one delivery;
-    - a FAILED read writes COMM_FAIL to every input of the channel;
+    - a FAILED read writes COMM_FAIL to every input of the channel. So does an ABSENT from `read_inputs`: 13.5 allows ABSENT from `open_channel` only, and the safe reading of a backend that answers it anyway is that nothing was read (the SCADA review of PR 320, N2);
+    - an input an OK read left out is written COMM_FAIL for that scan, and counted. Otherwise a backend bug would leave the point untouched, and without `max_age` it would stay GOOD (the SCADA review of PR 320, N1);
     - `check_stale` on every input.
 
-    A sample naming no input point is counted, not written. A local output's point is never read (13.2).
+    A sample naming no input point is stray: one naming an output's point or an index past the channel's points, and one the sample buffer had no room for. Stray samples are counted, never written. A local output's point is never read (13.2).
   - A local point has no companions (CS annex B), so `process_sample` gets none.
-  - **Counts per channel:** reads, read failures, slow calls (above 1 ms, 13.1) and stray samples. They are atomics written by the scan thread and readable by any thread, so #107's main thread can publish them as diagnostics.
+  - **Counts per channel:** reads, read failures, slow calls (above 1 ms, 13.1), stray samples and missing samples (inputs an OK read left out). They are atomics written by the scan thread and readable by any thread, so #107's main thread can publish them as diagnostics.
   - Moving a channel to a helper (13.1) waits for #107's helper threads.
 - **`detail::ScanWorker` (`src/scan_worker.h`).**
   - One thread with the protocol workers' stack size (256 KiB, more under the sanitizers).
@@ -6594,7 +6595,7 @@ Decision:
     A scan longer than its period is an overrun: the next cycle starts at once, and missed periods are not caught up.
   - **Stop:** a flag read once per cycle, so the loop makes no call outside 13.3 (no `ppoll`) and ends within one period. The destructor stops and joins.
   - `run()` runs the loop on the calling thread, for the probe of test 29.
-  - The period is a constructor argument (the fastest control task period, #107).
+  - The period is a constructor argument (the fastest control task period, #107). A period of 0 or less would make the loop spin: `start()` refuses it with INVALID_ARGUMENT, and `run()` returns before any scan.
   - No order eventfd: orders are 287-b2's.
 - **`try_realtime(priority)` (`scada/driver/realtime_thread.h`).**
   - It puts the calling thread under SCHED_FIFO and never fails hard.
@@ -6611,6 +6612,6 @@ Consequences:
   - `ScanWorkerTest.*`: scans each period until stopped; an overrun; no second start; the loop on the calling thread; a SCHED_FIFO request applied or refused with EPERM, the scan going on either way; the outcome logged once at start.
   - `TryRealtime.*`: a priority out of range refused without asking.
 - **Conformance test 3, scan half** (`scada-driver-scan-alloc-test`, not in sanitizer builds). 10,000 cycles of the loop on a thread of its own count 0 allocations of `operator new`, `malloc`, `calloc`, `realloc` and `mmap`. The cycles include a failed read every 7th cycle, 100 failed in a row past a 10 ms `max_age`, inputs changing, and the stop from inside the loop. Mutant: a vector reserved in `scan()` counts 10,000.
-- **Conformance test 29, first part** (`scada-driver-scan-trace-integration-test`, native builds without a sanitizer). A probe runs 300 cycles of 1 ms on its main thread, with read errors. The only system calls between the markers are `clock_nanosleep` and `clock_gettime`. Mutant: a `getppid` in `scan()` is reported.
+- **Conformance test 29, first part** (`scada-driver-scan-trace-integration-test`, native builds without a sanitizer). A probe runs 300 cycles of 1 ms on its main thread, with read errors. The only system calls between the markers are `clock_nanosleep` and `clock_gettime`, and `restart_syscall`: the kernel resuming the same `clock_nanosleep` after the tracer interrupted it, not a new call, so that a loaded runner does not fail the test (the systems review of PR 320). Mutant: a `getppid` in `scan()` is reported.
 - **What test 29 does not cover yet:** the writes come with 287-b2; a generation change and `scada_tag_notify` on the scan thread with #107 (the lead notes it there); the hardware backends with #107.
 - The shared `RecordingTags` of the driver tests records a BOOL value as 0 or 1.

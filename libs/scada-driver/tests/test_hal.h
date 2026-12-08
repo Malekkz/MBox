@@ -20,7 +20,9 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
+#include <vector>
 
 namespace scada::driver::test {
 
@@ -37,9 +39,16 @@ struct TestLines {
         std::uint32_t safe_writes = 0;  // set_safe_state that set it
     };
     std::array<Line, TEST_HAL_LINES> lines{};
-    bool absent = false;                // open_channel answers ABSENT
-    bool failing_open = false;          // open_channel answers FAILED
-    std::uint32_t failing_reads = 0;    // the next N read_inputs fail
+    bool absent = false;              // open_channel answers ABSENT
+    bool failing_open = false;        // open_channel answers FAILED
+    std::uint32_t failing_reads = 0;  // the next N read_inputs fail
+    // read_inputs leaves out the sample of the point with this index
+    // within the channel, as a backend with a bug would.
+    std::optional<std::uint32_t> omitted_point;
+    // read_inputs adds one VALUE sample naming each of these indexes after
+    // its own, as a backend with a bug would (an output's point, an index
+    // out of range, more samples than the channel has points).
+    std::vector<std::uint32_t> extra_samples;
     std::uint32_t refusing_writes = 0;  // the next N writes are REFUSED
     std::uint32_t unknown_writes = 0;   // the next N writes are UNKNOWN
     bool unusable = false;  // every write is NOT_WRITTEN until cleared

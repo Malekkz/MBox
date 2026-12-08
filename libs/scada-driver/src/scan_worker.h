@@ -46,13 +46,15 @@ public:
 
     // Starts the scan thread with a 256 KiB stack (13.1). The calling
     // thread must have blocked the stop signals: the new thread inherits
-    // its mask (DI 2.4). UNAVAILABLE if the thread cannot be had, or if it
-    // was started before.
+    // its mask (DI 2.4). INVALID_ARGUMENT for a period of 0 or less, which
+    // would make the loop spin; UNAVAILABLE if the thread cannot be had,
+    // or if it was started before.
     [[nodiscard]] Status start() noexcept;
 
     // The cycle loop on the calling thread until a stop: for a probe that
     // traces one thread's system calls (conformance test 29). start()
-    // runs it on its own thread.
+    // runs it on its own thread. With a period of 0 or less it returns at
+    // once, before any scan.
     void run() noexcept;
 
     // Any thread. The loop ends at its next cycle boundary.

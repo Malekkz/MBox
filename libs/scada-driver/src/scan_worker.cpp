@@ -57,6 +57,10 @@ ScanWorker::~ScanWorker() {
 }
 
 Status ScanWorker::start() noexcept {
+    if (period_ns_ <= 0) {
+        return {StatusCode::INVALID_ARGUMENT,
+                "the scan period must be above 0"};
+    }
     if (started_) {
         return {StatusCode::UNAVAILABLE, "the scan thread was started"};
     }
@@ -84,6 +88,9 @@ Status ScanWorker::start() noexcept {
 }
 
 void ScanWorker::run() noexcept {
+    if (period_ns_ <= 0) {
+        return;
+    }
     // Outside the cycle: the scheduling is asked for once, and a refusal
     // leaves the normal scheduler (13.1's fallback mode).
     if (priority_ > 0) {
