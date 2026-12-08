@@ -67,7 +67,9 @@ constexpr std::uint32_t known_file_flags(std::uint32_t version) noexcept {
                ? RETAIN_FLAG_FINAL
                : RETAIN_FLAG_FINAL | RETAIN_FLAG_CLOCK_SYNCED;
 }
-constexpr std::string_view BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id";
+// A NUL-terminated literal: read_boot_id opens it without making a string,
+// as it may allocate nothing (#331, D-262).
+constexpr const char* BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id";
 constexpr std::size_t BOOT_ID_TEXT = 36;  // 32 hexadecimal digits, 4 dashes
 constexpr unsigned HEX_BASE = 16;
 constexpr unsigned HEX_LETTER = 10;
@@ -691,8 +693,8 @@ std::optional<std::uint8_t> hex_digit(char digit) noexcept {
 // writes it as 36 characters: 32 lower-case hexadecimal digits and 4 dashes.
 BootId read_boot_id() noexcept {
     BootId boot{};
-    const Fd file = open_at(AT_FDCWD, std::string(BOOT_ID_PATH),
-                            O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    const Fd file =
+        open_at(AT_FDCWD, BOOT_ID_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (!file.valid()) {
         return {};
     }
