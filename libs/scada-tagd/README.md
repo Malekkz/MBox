@@ -228,8 +228,9 @@ journalctl MESSAGE_ID=31aad0d613b645d39a83e7978c4531ec -o verbose
 
 `regions refused` (WARNING, D-271) is logged at a check that finds more
 regions of other processes it cannot map than the check before (tag database
-3.3): NOW, and GENERATION, KIND (`SCADA_REGION_*`), INDEX and ERRNO of one of
-them. The regions are the `proc` regions the liveness check probes, the queue
+3.3): NOW, and GENERATION, KIND (`SCADA_REGION_*`), INDEX, ERRNO, REGION (the
+file name, such as `proc.io`) and PROCESS (the process that writes it) of
+one of them. The regions are the `proc` regions the liveness check probes, the queue
 regions it watches and the `tags` regions the retain keeper reads, in the
 current and the retired generations; each counts once. The same count is the
 tag `sys.proc.tagd.regions_refused`, written at the first check and when it

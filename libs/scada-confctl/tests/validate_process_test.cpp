@@ -538,6 +538,33 @@ TEST_F(CommitProcess, AGenerationChangedDuringTheQuestionCommitsNothing) {
     EXPECT_TRUE(versions().empty());
 }
 
+// After an update that generates other tags from the same tree (#308,
+// D-271), the active tree is still not committed again by hand: the
+// refusal compares `config_id`, which covers the tree's bytes alone (CS
+// 13), never the tag set a build makes from it. Version 1's stored tag set
+// is changed here as an older build would have left it.
+TEST_F(CommitProcess, TheActiveTreeIsNotCommittedAgainAfterAnUpdate) {
+    const conf::Files files = tree_checked_as("accept", "accept");
+    ASSERT_EQ(stage_and_commit(files, true, "ana"), EXIT_INCOMPLETE) << said();
+    int changed = 0;
+    for (const char* name : {"tag-set.json", "tag-set-names.json"}) {
+        const fs::path stored = store() / "versions" / "1" / name;
+        if (fs::exists(stored)) {
+            std::ofstream(stored, std::ios::app) << " ";
+            ++changed;
+        }
+    }
+    ASSERT_GT(changed, 0) << "no stored tag set in version 1";
+    ASSERT_EQ(stage_and_commit(files, true, "ana: after the update"),
+              EXIT_FAILED)
+        << said();
+    EXPECT_NE(said().find("nothing to commit: the staged tree is the active "
+                          "one"),
+              std::string::npos)
+        << said();
+    EXPECT_EQ(versions(), std::vector<std::string>{"1"});
+}
+
 // A manual commit of the active tree is refused before anything moves
 // (D-210), and the version after it gets the next number and its parent.
 TEST_F(CommitProcess, TheActiveTreeIsNotCommittedAgain) {

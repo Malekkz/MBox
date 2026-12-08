@@ -135,6 +135,9 @@ TEST_F(RegionsRefused, ARefusedProcRegionIsDownAndCounted) {
     EXPECT_EQ(refused.regions_refused.example.kind, SCADA_REGION_PROC);
     EXPECT_EQ(refused.regions_refused.example.error, EMFILE);
     EXPECT_EQ(refused.regions_refused.example.generation, host().generation());
+    // Named, for the operator: the first refused process by index, `io`.
+    EXPECT_EQ(refused.regions_refused.example.name, "proc.io");
+    EXPECT_EQ(refused.regions_refused.example.process, "io");
     EXPECT_EQ(read_tag().value, 2U);
 
     // With descriptors again the regions are mapped: up, nothing refused.

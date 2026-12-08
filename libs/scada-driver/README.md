@@ -226,7 +226,11 @@ processes it could not map at their latest look, read at every heartbeat
 and written when it changes (D-271). When it rose since the previous look,
 at most once a second, the main thread logs WARNING `regions refused` with
 MESSAGE_ID `driver-regions-refused`, NOW, COUNT (refused looks since the
-attach) and the KIND, INDEX and ERRNO of the latest refusal. A region that
+attach), the KIND, INDEX and ERRNO of the latest refusal, and its REGION and
+PROCESS where the driver can name them: an owner's region by the owner's
+name and process (`scada_owner_info`), a queue the driver opened by the
+queue's name. A `proc` region, or a queue the driver did not open, keeps
+its number alone, with REGION and PROCESS empty (#357). A region that
 stays refused is looked at again once a second and adds to COUNT, not to
 the records.
 

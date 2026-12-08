@@ -321,6 +321,11 @@ struct RegionRefusal {
     std::uint8_t kind = 0;    // SCADA_REGION_* of scada_tag.h
     std::uint16_t index = 0;  // process index, queue id or owner index
     int error = 0;            // the errno of the refusal
+    // Its file name in the generation directory and the process that
+    // writes it, from the header: for the operator, who must know which
+    // process reads as down (review of PR 355). Empty if unknown.
+    std::string name;
+    std::string process;
 };
 
 // The regions of other processes scada-tagd could not map at their latest

@@ -171,6 +171,8 @@ TEST_F(RegionsRefusedAsUser, ARefusedQueueIsCountedLoggedAndClearsAgain) {
     const std::uint32_t refused = handle("sys.proc.drv-test.regions_refused");
     EXPECT_TRUE(eventually(refused, at_least_one)) << driver.err();
     EXPECT_TRUE(logs(driver, R"(MESSAGE_ID="driver-regions-refused")"));
+    // Named: the driver opened that queue by its name.
+    EXPECT_TRUE(logs(driver, R"(REGION="cmd.test.cmd")")) << driver.err();
 
     // Readable by the group again: mapped at the next look, about a second
     // later (TD 8.4), and nothing is refused.

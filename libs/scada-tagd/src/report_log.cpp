@@ -301,6 +301,8 @@ void log_regions_refused(scada::Logger& logger,
                 {"KIND", std::to_string(example.kind)},
                 {"INDEX", std::to_string(example.index)},
                 {"ERRNO", std::to_string(example.error)},
+                {"REGION", example.name},
+                {"PROCESS", example.process},
                 {"MESSAGE_ID", MESSAGE_ID_REGIONS_REFUSED}});
 }
 

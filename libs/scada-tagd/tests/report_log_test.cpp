@@ -659,7 +659,9 @@ TEST_F(ReportLog, MoreRefusedRegionsAreOneWarningWithItsMessageId) {
     refused.example = {.generation = GENERATION,
                        .kind = SCADA_REGION_PROC,
                        .index = 3,
-                       .error = EMFILE};
+                       .error = EMFILE,
+                       .name = "proc.io",
+                       .process = "io"};
     scada::tagd::log_regions_refused(logger(), refused);
     EXPECT_TRUE(delivered().empty());
     refused.rose = true;
@@ -673,6 +675,8 @@ TEST_F(ReportLog, MoreRefusedRegionsAreOneWarningWithItsMessageId) {
     EXPECT_TRUE(has(records[0], "KIND=5"));
     EXPECT_TRUE(has(records[0], "INDEX=3"));
     EXPECT_TRUE(has(records[0], "ERRNO=" + std::to_string(EMFILE)));
+    EXPECT_TRUE(has(records[0], "REGION=proc.io"));
+    EXPECT_TRUE(has(records[0], "PROCESS=io"));
     EXPECT_TRUE(has(records[0], "MESSAGE_ID=e3a42dfe0ca849f693b22534e2a7115e"));
 }
 

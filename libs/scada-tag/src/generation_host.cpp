@@ -1716,7 +1716,9 @@ void GenerationHost::Impl::note_regions_refused(CheckReport& report) {
             procs.push_back({.generation = open_.generation,
                              .kind = SCADA_REGION_PROC,
                              .index = peer.region.process_index,
-                             .error = error});
+                             .error = error,
+                             .name = proc_region_name(peer.region.process),
+                             .process = peer.region.process});
         }
     }
     RegionRefusal latest_tags;
@@ -1743,7 +1745,10 @@ void GenerationHost::Impl::note_regions_refused(CheckReport& report) {
                     .generation = open_.generation,
                     .kind = SCADA_REGION_QUEUE,
                     .index = static_cast<std::uint16_t>(queue.queue_id),
-                    .error = queue.refused_errno};
+                    .error = queue.refused_errno,
+                    .name = queue.name,
+                    .process =
+                        peers_.at(queue.producer_process).region.process};
             }
             ++refused.now;
         }

@@ -2291,10 +2291,44 @@ void Driver::Impl::log_map_refusals() noexcept {
     if (!rose) {
         return;
     }
+    // The region by name where this process can tell it (the lead's
+    // ruling on PR 355): an owner's regions through scada_owner_info, a
+    // queue this driver opened by its name. A `proc` region, or a queue it
+    // did not open, keeps its number alone; REGION and PROCESS are then
+    // empty.
+    std::string region;
+    std::string process;
+    switch (map_status_.last_kind) {
+        case SCADA_REGION_TAGS:
+        case SCADA_REGION_STRINGS:
+        case SCADA_REGION_CHANGES: {
+            scada_owner_info_t owner{};
+            if (scada_owner_info(ctx_, map_status_.last_index, &owner) ==
+                SCADA_OK) {
+                const std::span<const char> name(owner.name);
+                region.assign(name.begin(), std::ranges::find(name, '\0'));
+                // An owner is named `<process>` or `<process>.<writer>`.
+                process = region.substr(0, region.find('.'));
+            }
+            break;
+        }
+        case SCADA_REGION_QUEUE:
+            if (command_ != nullptr) {
+                if (const std::string* name =
+                        command_->queue_name(map_status_.last_index)) {
+                    region = *name;
+                }
+            }
+            break;
+        default:
+            break;
+    }
     log(LogLevel::WARNING, "regions refused",
         {{"MESSAGE_ID", "driver-regions-refused"},
          {"NOW", std::to_string(map_status_.refused_now)},
          {"COUNT", std::to_string(map_status_.refused)},
+         {"REGION", region},
+         {"PROCESS", process},
          {"KIND", std::to_string(map_status_.last_kind)},
          {"INDEX", std::to_string(map_status_.last_index)},
          {"ERRNO", std::to_string(map_status_.last_errno)}});
