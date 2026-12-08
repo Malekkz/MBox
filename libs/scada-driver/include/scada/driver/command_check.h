@@ -359,6 +359,16 @@ inline constexpr std::int64_t DOUBLE_CLOSED = 2;
     const CompiledPoint& point, const CompiledOutput& output,
     const TagValue& value) noexcept;
 
+// What the target's tag shows after an OK write of a request of `value` on
+// `output` (8.10; the command thread's Q5): the value the device holds for
+// a setpoint (8.4, the converted value's `written`), the requested value
+// otherwise. Nothing when a setpoint's value cannot be converted. The
+// fail-safe data uses it so that a safe write and an order of the same
+// value show the same (D-272).
+[[nodiscard]] std::optional<TagValue> shown_value(
+    const CompiledPoint& point, const CompiledOutput& output,
+    const TagValue& value) noexcept;
+
 // The list of `output` that `list` names is not empty.
 [[nodiscard]] bool has_list(const CompiledOutput& output,
                             OrderList list) noexcept;

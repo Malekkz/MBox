@@ -230,6 +230,13 @@ struct OutputFailSafe {
     std::optional<OrderChoice> safe{};
     std::optional<OrderChoice> release{};
     // NOLINTEND(readability-redundant-member-init)
+    // What the target's tag shows after an OK write of `safe` or `release`
+    // (8.10; DI 13.5, 0.16): the value an order of the same value would
+    // show (`shown_value`), or for a `{ raw }` pattern the value a read of
+    // that pattern gives (the SCADA review of the 287-c2 plan; D-272).
+    // Meaningful only when the order is set.
+    TagValue safe_shown{};
+    TagValue release_shown{};
     std::int64_t refresh_ns = 0;
     // A local output's `at_start`, compiled by its HAL's
     // `describe_channels` (13.5; D-251).

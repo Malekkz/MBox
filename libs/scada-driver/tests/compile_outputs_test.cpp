@@ -6,9 +6,11 @@
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
 #include "scada/conf/expanded_config.h"
+#include "scada/driver/command_check.h"
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/tag_value.h"
+#include "scada/driver/write_conversion.h"
 #include "scada/tag/types.h"
 #include "test_protocol.h"
 
@@ -672,6 +674,60 @@ TEST(CompileOutputs, TheSafeAndReleaseOrders) {
     EXPECT_EQ(fourth.safe.value_or(OrderChoice{}).pattern, 0xFFFFU);
     EXPECT_EQ(fourth.safe.value_or(OrderChoice{}).list, OrderList::VALUE);
     EXPECT_EQ(fourth.release.value_or(OrderChoice{}).pattern, 7U);
+}
+
+// The same tag value: type and every number field.
+void expect_same(const TagValue& got, const TagValue& want) {
+    EXPECT_EQ(got.type, want.type);
+    EXPECT_EQ(got.b, want.b);
+    EXPECT_EQ(got.i, want.i);
+    EXPECT_EQ(got.u, want.u);
+    EXPECT_DOUBLE_EQ(got.f, want.f);
+}
+
+// What each safe and release write shows in the target's tag on OK (D-272):
+// a double's requested state; a setpoint's value as an order of the same
+// value carries it (check 4's to_raw_value `written`: 12.3 held as 123 at a
+// division by 10); a `{ raw }` pattern as reading it back gives it (-1 in an
+// int16 divided by 10, and 0xFFFF in a uint16, an unscaled INT64 tag).
+TEST(CompileOutputs, TheValuesTheSafeAndReleaseWritesShow) {
+    const Compiled compiled = compile_yaml(with_outputs(
+        "  - { name: a, area: a, safe_state: on, kind: double, target: d1.cb, "
+        "no_feedback: true }\n"
+        "  - { name: c, area: a, safe_state: { value: 12.3 }, kind: setpoint, "
+        "target: d1.speed, no_feedback: true, limits: { release: { raw: -1 } "
+        "} }\n"
+        "  - { name: d, area: a, safe_state: { raw: 0xFFFF }, kind: setpoint, "
+        "target: d1.level, no_feedback: true, limits: { release: { value: 7 "
+        "} } }\n",
+        std::string(POINTS) + ENCODED +
+            "          - { name: level, access: rw, storage: volatile, "
+            "address: { table: holding, register: 16, type: uint16 } }\n"));
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    const CompiledDevice& device = device_of(compiled);
+    ASSERT_EQ(device.outputs.size(), 3U);
+    expect_same(device.outputs[0].fail_safe.safe_shown,
+                int64_value(DOUBLE_CLOSED));
+
+    const CompiledOutput& speed = device.outputs[1];
+    const CompiledPoint& speed_point = device.points.at(speed.point);
+    const std::optional<WriteValue> order =
+        to_raw_value(write_rules(speed_point, speed), float64_value(12.3));
+    ASSERT_TRUE(order.has_value());
+    expect_same(speed.fail_safe.safe_shown, order->written);
+    const std::optional<TagValue> shown =
+        shown_value(speed_point, speed, float64_value(12.3));
+    ASSERT_TRUE(shown.has_value());
+    expect_same(speed.fail_safe.safe_shown, *shown);
+    EXPECT_EQ(speed.fail_safe.release_shown.type, tag::TagType::FLOAT64);
+    EXPECT_DOUBLE_EQ(speed.fail_safe.release_shown.f, -0.1);
+
+    const CompiledOutput& level = device.outputs[2];
+    expect_same(level.fail_safe.safe_shown, int64_value(0xFFFF));
+    const std::optional<TagValue> seven =
+        shown_value(device.points.at(level.point), level, int64_value(7));
+    ASSERT_TRUE(seven.has_value());
+    expect_same(level.fail_safe.release_shown, *seven);
 }
 
 // An action whose order cannot be sent is refused (CF-643): `safe` with an

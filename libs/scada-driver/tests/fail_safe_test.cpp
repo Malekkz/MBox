@@ -294,6 +294,30 @@ TEST(FailSafeEnds, ARequestInTheSameCycleComesFirst) {
     EXPECT_TRUE(normal.step(3 * SECOND_NS, input(ControlRead::DOWN)));
 }
 
+TEST(FailSafeEnds, AnOrderNotAnsweredOkTakesTheSupersedingBack) {
+    Rig rig;
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.order_accepted(0, 3 * SECOND_NS);
+    EXPECT_FALSE(rig.step(3 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.state(), FailSafeState::NONE);
+    // The order's write failed: control lost starts again (`after` 0).
+    rig.table.order_answered(0, false);
+    EXPECT_TRUE(rig.step(3 * SECOND_NS + 1, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+}
+
+TEST(FailSafeEnds, AnOrderAnsweredOkKeepsTheSuperseding) {
+    Rig rig;
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.order_accepted(0, 3 * SECOND_NS);
+    rig.table.order_answered(0, true);
+    EXPECT_FALSE(rig.step(3 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_FALSE(rig.step(100 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.state(), FailSafeState::NONE);
+}
+
 // --- States and repeats -----------------------------------------------------
 
 TEST(FailSafeRepeats, OkAppliesAndIsNotRepeated) {
@@ -564,6 +588,24 @@ std::int64_t send_refused(Rig& rig, std::int64_t now) {
     EXPECT_TRUE(rig.step(now, input(ControlRead::DOWN))) << now;
     rig.table.result(0, now, HalWriteResult::REFUSED);
     return now + RETRY_NS;
+}
+
+TEST(FailSafeActions, OrdersAreRefusedUnderAStopOrGenerationThatWrites) {
+    Rig rig;
+    seen_up(rig);
+    EXPECT_FALSE(rig.table.refuses_orders(0));
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_FALSE(rig.table.refuses_orders(0));  // control lost: superseded
+    rig.table.generation_limit(3 * SECOND_NS);
+    EXPECT_TRUE(rig.table.refuses_orders(0));
+    rig.table.shutdown(4 * SECOND_NS);
+    EXPECT_TRUE(rig.table.refuses_orders(0));
+    // A stop that holds writes nothing, so nothing is protected.
+    CompiledOutput output = make_output();
+    output.fail_safe.on_shutdown = FailSafeAction::HOLD;
+    Rig holding(output);
+    holding.table.shutdown(SECOND_NS);
+    EXPECT_FALSE(holding.table.refuses_orders(0));
 }
 
 TEST(FailSafeActions, ANewConditionStartsWithNoRefusalCounted) {

@@ -202,6 +202,23 @@ public:
     // the same cycle, so the request supersedes the fail-safe write.
     SCADA_RT void order_accepted(std::uint32_t row, std::int64_t now) noexcept;
 
+    // The write of the order `order_accepted` named was answered: anything
+    // but OK takes the superseding back, so that control lost can start
+    // again (the SCADA review of the 287-c2 plan; D-253, D-272).
+    SCADA_RT void order_answered(std::uint32_t row, bool ok) noexcept;
+
+    // True while `row`'s condition is the stop or the generation limit
+    // with an action that writes: an order of its output is then refused
+    // with nothing sent, so that it cannot undo the safe state (the SCADA
+    // review of the 287-c2 plan; D-272).
+    [[nodiscard]] bool refuses_orders(std::uint32_t row) const noexcept;
+
+    // The output of `row`, as given to the constructor.
+    [[nodiscard]] const CompiledOutput& output(
+        std::uint32_t row) const noexcept {
+        return *rows_[row].output;
+    }
+
     [[nodiscard]] FailSafeState state(std::uint32_t row) const noexcept;
     [[nodiscard]] FailSafeCondition condition(std::uint32_t row) const noexcept;
 

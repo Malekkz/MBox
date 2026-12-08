@@ -293,6 +293,19 @@ void FailSafeTable::order_accepted(std::uint32_t row_index,
     }
 }
 
+void FailSafeTable::order_answered(std::uint32_t row_index, bool ok) noexcept {
+    if (!ok) {
+        rows_[row_index].superseded = false;
+    }
+}
+
+bool FailSafeTable::refuses_orders(std::uint32_t row_index) const noexcept {
+    const Row& row = rows_[row_index];
+    return (row.condition == FailSafeCondition::SHUTDOWN ||
+            row.condition == FailSafeCondition::GENERATION) &&
+           action_of(*row.output, row.condition) != nullptr;
+}
+
 FailSafeState FailSafeTable::state(std::uint32_t row) const noexcept {
     return rows_[row].state;
 }

@@ -681,6 +681,20 @@ std::optional<OrderChoice> fixed_order(const CompiledPoint& point,
     return choice;
 }
 
+std::optional<TagValue> shown_value(const CompiledPoint& point,
+                                    const CompiledOutput& output,
+                                    const TagValue& value) noexcept {
+    if (output.kind != OutputKind::SETPOINT) {
+        return value;
+    }
+    const std::optional<WriteValue> raw =
+        to_raw_value(write_rules(point, output), value);
+    if (!raw) {
+        return std::nullopt;
+    }
+    return raw->written;
+}
+
 WriteRules write_rules(const CompiledPoint& point,
                        const CompiledOutput& output) noexcept {
     return WriteRules{
