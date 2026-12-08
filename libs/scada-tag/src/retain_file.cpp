@@ -693,9 +693,8 @@ std::optional<std::uint8_t> hex_digit(char digit) noexcept {
 // writes it as 36 characters: 32 lower-case hexadecimal digits and 4 dashes.
 BootId read_boot_id() noexcept {
     BootId boot{};
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
-    const Fd file(
-        ::openat(AT_FDCWD, BOOT_ID_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    const Fd file =
+        open_at(AT_FDCWD, BOOT_ID_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (!file.valid()) {
         return {};
     }

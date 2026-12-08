@@ -84,10 +84,14 @@ bool header_matches(const RegionHeader& header,
 
 }  // namespace
 
+Fd open_at(int dir_fd, const char* name, int flags, mode_t mode) noexcept {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
+    return Fd(::openat(dir_fd, name, flags, mode));
+}
+
 Fd open_at(int dir_fd, const std::string& name, int flags,
            mode_t mode) noexcept {
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
-    return Fd(::openat(dir_fd, name.c_str(), flags, mode));
+    return open_at(dir_fd, name.c_str(), flags, mode);
 }
 
 std::string errno_text(int error) {
