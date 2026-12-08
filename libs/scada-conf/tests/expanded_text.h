@@ -96,6 +96,21 @@ inline std::vector<std::string> points_of(const ExpandedTree& tree,
     return lines;
 }
 
+// The number of points of the expanded tree: what `points_of` lists,
+// without making a line of each (#342).
+inline std::size_t count_points(const ExpandedTree& tree) {
+    const Document& document = tree.document;
+    std::size_t count = 0;
+    const NodeId channels = child(document, document.root(), "channels");
+    for (const NodeId channel : document.items(channels)) {
+        for (const NodeId device :
+             document.items(child(document, channel, "devices"))) {
+            count += document.items(child(document, device, "points")).size();
+        }
+    }
+    return count;
+}
+
 }  // namespace scada::conf
 
 #endif  // SCADA_CONF_TESTS_EXPANDED_TEXT_H

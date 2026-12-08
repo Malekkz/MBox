@@ -262,14 +262,40 @@ void claim(Owners& owners, const Use& use, std::size_t index, bool token) {
 void meet(
     std::vector<Use>& uses, bool token,
     const std::function<void(const Use&, const Use&, std::uint64_t)>& found) {
-    std::vector<std::size_t> order(uses.size());
-    for (std::size_t i = 0; i < order.size(); ++i) {
-        order[i] = i;
+    // The uses by unit, table and first register, and by their own order
+    // among equals: the order of a stable sort, from keys copied out so
+    // that a comparison does not reach back into `uses` (#342, D-267).
+    struct SortKey {
+        std::uint32_t unit;
+        Table table;
+        std::uint64_t first;
+        std::size_t index;
+    };
+    std::vector<SortKey> keys;
+    keys.reserve(uses.size());
+    for (std::size_t i = 0; i < uses.size(); ++i) {
+        keys.push_back({.unit = uses[i].unit,
+                        .table = uses[i].table,
+                        .first = uses[i].first,
+                        .index = i});
     }
-    std::ranges::stable_sort(order, [&uses](std::size_t lhs, std::size_t rhs) {
-        return std::tie(uses[lhs].unit, uses[lhs].table, uses[lhs].first) <
-               std::tie(uses[rhs].unit, uses[rhs].table, uses[rhs].first);
+    std::ranges::sort(keys, [](const SortKey& lhs, const SortKey& rhs) {
+        if (lhs.unit != rhs.unit) {
+            return lhs.unit < rhs.unit;
+        }
+        if (lhs.table != rhs.table) {
+            return lhs.table < rhs.table;
+        }
+        if (lhs.first != rhs.first) {
+            return lhs.first < rhs.first;
+        }
+        return lhs.index < rhs.index;
     });
+    std::vector<std::size_t> order;
+    order.reserve(keys.size());
+    for (const SortKey& key : keys) {
+        order.push_back(key.index);
+    }
     Owners owners;
     std::set<std::pair<std::uint32_t, std::uint32_t>> told;
     // The unit and table being swept; `owners` is theirs.
