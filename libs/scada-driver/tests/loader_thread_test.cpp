@@ -20,6 +20,8 @@
 #include <thread>
 #include <utility>
 
+#include <unistd.h>
+
 namespace scada::driver::detail {
 namespace {
 
@@ -107,6 +109,41 @@ TEST(LoaderThread, OneLoadAtATimeAndNothingBeforeItEnds) {
     EXPECT_NE(take_within(loader).loaded.reason, NOT_ENDED);
     EXPECT_FALSE(loader.busy());
     EXPECT_FALSE(loader.take().has_value());
+}
+
+// One load through `loader` that ends damaged; the kernel's id of the
+// thread it ran on, or nothing if it did not run or end so.
+std::optional<pid_t> thread_of_a_load(LoaderThread& loader,
+                                      const test::TestProtocol& protocol) {
+    pid_t thread = 0;
+    const Status begun =
+        loader.begin(LoadRequest{.store_dir = "/nonexistent/store",
+                                 .process = "drv-test",
+                                 .config_hash = std::string(64, '1'),
+                                 .zone_dir = "/zones",
+                                 .protocol = &protocol,
+                                 .hold = [&thread] { thread = ::gettid(); },
+                                 .fault = {}});
+    if (!begun.ok() ||
+        take_within(loader).loaded.outcome != LoadOutcome::DAMAGED ||
+        loader.busy() || !loader.joined()) {
+        return std::nullopt;
+    }
+    return thread;
+}
+
+// Every load runs on the one loader thread, made at the first (#329,
+// D-263): a thread of its own per load could be given another malloc arena
+// each time. The kernel's thread id tells threads apart; a joined thread's
+// std::thread::id can be given to the next one made (#324).
+TEST(LoaderThread, EveryLoadRunsOnTheSameThread) {
+    const test::TestProtocol protocol;
+    LoaderThread loader;
+    const std::optional<pid_t> first = thread_of_a_load(loader, protocol);
+    ASSERT_TRUE(first.has_value());
+    EXPECT_NE(first, std::optional<pid_t>(::gettid()));
+    EXPECT_EQ(thread_of_a_load(loader, protocol), first);
+    EXPECT_EQ(thread_of_a_load(loader, protocol), first);
 }
 
 }  // namespace

@@ -1827,9 +1827,12 @@ std::int64_t large_allocations_of(std::string_view err) {
 // channel at a port where nothing listens.
 std::optional<scada::test::ChildProcess> start_change_driver(
     const std::vector<std::string>& extra = {},
-    const char* command_variable = "SCADA_DRV_TEST_COMMAND") {
+    const char* command_variable = "SCADA_DRV_TEST_COMMAND",
+    const std::vector<std::string>& environment = {}) {
     std::vector<std::string> command{"env", "-u", "NOTIFY_SOCKET", "-u",
                                      "WATCHDOG_USEC"};
+    // NAME=value settings of the driver's environment, as `env` takes them.
+    command.insert(command.end(), environment.begin(), environment.end());
     const std::vector<std::string> drv = scada::test::tagd::command_from(
         command_variable,
         {"--base-dir", change_base_dir(), "--retain-dir",
@@ -2128,8 +2131,10 @@ std::string config_id_of(std::size_t number) {
 
 // The driver's start on generation 1 of the tree `make` gives, then
 // `changes` generation changes, the tag set alternating between the first
-// and the second (A, B, A, ...); the figures after each change.
-ChangesFigures run_changes(std::string (*make)(), std::size_t changes) {
+// and the second (A, B, A, ...); the figures after each change. The driver
+// runs with `environment` (NAME=value) added to its own.
+ChangesFigures run_changes(std::string (*make)(), std::size_t changes,
+                           const std::vector<std::string>& environment = {}) {
     namespace fs = std::filesystem;
     ChangesFigures figures;
     // A store of its own: an earlier test's damaged version 3 (a directory
@@ -2154,7 +2159,7 @@ ChangesFigures run_changes(std::string (*make)(), std::size_t changes) {
         return figures;
     }
     std::optional<scada::test::ChildProcess> driver =
-        start_change_driver({}, "SCADA_DRV_TEST_COUNTED_COMMAND");
+        start_change_driver({}, "SCADA_DRV_TEST_COUNTED_COMMAND", environment);
     if (!driver.has_value()) {
         scada::test::tagd::stop(*tagd);
         figures.failure = "the driver did not start";
@@ -2374,6 +2379,28 @@ TEST(GenerationChangeMemory, TheStringChannelsTreeToItselfAddsNoMemory) {
     EXPECT_LE(figures.hwm_kib, START_PEAK_LIMIT_KIB);
     EXPECT_GT(figures.fixed_hwm_kib, 0);
     EXPECT_LE(figures.fixed_hwm_kib, figures.hwm_kib + FIXED_HWM_MARGIN_KIB);
+    EXPECT_EQ(figures.large_allocations, 0);
+}
+
+// #329 (D-263): the setting the drivers are deployed with, one malloc arena
+// (deploy/systemd/scada-drv-.service.d/environment.conf), held change to
+// change as D-261 holds the converting tree: five changes of the tree of
+// five STRING channels, whose workers run on threads of their own, every
+// later change against the first in VmPeak, VmHWM and the heap. Not
+// against the start: with one arena the heap grows by 60 to 112 KiB at the
+// first change on the worst and strings trees (D-263).
+TEST(GenerationChangeMemory,
+     FiveChangesOfTheStringChannelsTreeWithOneArenaAddNothingAfterTheFirst) {
+    constexpr std::size_t CHANGES = 5;
+    const ChangesFigures figures =
+        run_changes(string_channels_file, CHANGES, {"MALLOC_ARENA_MAX=1"});
+    ASSERT_EQ(figures.failure, "");
+    report_changes(figures, "the string channels tree, one arena");
+    ASSERT_EQ(figures.peak_kib.size(), CHANGES);
+    EXPECT_GT(figures.peak_kib[0], 0);
+    EXPECT_GT(figures.hwm_kib[0], 0);
+    EXPECT_TRUE(later_changes_add_nothing(figures));
+    // No large container went back to the heap (D-240).
     EXPECT_EQ(figures.large_allocations, 0);
 }
 

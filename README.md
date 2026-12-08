@@ -156,7 +156,7 @@ else:
 | `release build and test (ARM64)` | The same, built and run natively | ARM64 |
 | `perf (x86-64)` | `perf`: build and the performance gate | x86-64 |
 | `perf (ARM64)` | The same, built and run natively | ARM64 |
-| `check` | Passes only if `check (format, banned, rt)` and every `check (tidy K of 4)` passed and the four shares together linted every selected translation unit exactly once; prints the totals | x86-64 |
+| `check` | Passes only if `check (format, banned, rt)` and every `check (tidy K of 6)` passed and the six shares together linted every selected translation unit exactly once; prints the totals and each share's seconds against its predicted ones | x86-64 |
 | `sanitizers (asan-ubsan)` | Build and tests of the `asan-ubsan` preset | x86-64 |
 | `sanitizers (tsan)` | Build and tests of the `tsan` preset | x86-64 |
 | `fuzz` | Every fuzz target for 60 s | x86-64 |
@@ -170,11 +170,12 @@ the table.
 The `check` target runs in five further jobs, which `check` sums up
 (decision D-68). `check (format, banned, rt)` runs the formatter, the
 banned-function and the `SCADA_RT` checks on every file, once, and the
-self-tests of the lint selection and of the split. `check (tidy 1 of 4)` to
-`check (tidy 4 of 4)` each configure the `dev` build, work out the same
+self-tests of the lint selection and of the split. `check (tidy 1 of 6)` to
+`check (tidy 6 of 6)` each configure the `dev` build, work out the same
 selection of translation units (on a pull request only the units it could
-have affected, see "Checking"), and lint their share of it: a round-robin
-over the list sorted by path. A selection of fewer than 40 units is not
+have affected, see "Checking"), and lint their share of it, split by the
+measured cost of each unit, longest first, from `tools/check/tidy_costs.json`
+(decision D-264). A selection of fewer than 40 units is not
 split; share 1 lints all of it. Each share prints its number and its units,
 and keeps a record of them for `check`, which fails if a share failed, timed
 out, was cancelled or skipped, if a record is missing, or if a unit was
@@ -218,7 +219,12 @@ tolerance catches a regression of a multiple, not of 10 %.
   on 10 fresh runners per architecture as well as the measurement jobs. Started by hand
   with `arena_diagnostic`, it runs only `scripts/measure-arenas.sh` with 10 runs per
   arena setting on x86-64 and ARM64, as the artifacts `arenas-<arch>`; that job cannot
-  fail the run (decision D-263). The weekly run costs
+  fail the run (decision D-263). The drivers' deployed setting,
+  `MALLOC_ARENA_MAX=1` from `scada-drv-.service.d/environment.conf`, has one
+  `perf` gate, five generation changes held change to change; the other
+  `perf` gates run the drivers with the default arenas. The drop-in is a
+  prefix drop-in, which needs systemd 246 or newer on the target: older
+  versions ignore it without a message. The weekly run costs
   Actions minutes; to stop it, delete its `schedule` or disable the
   workflow on the Actions page.
 - `release build and test (ARM64)` also checks, in `ctest --preset release`, that the

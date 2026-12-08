@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Self-test of the split of the clang-tidy lint across jobs (D-68).
+"""Self-test of the split of the clang-tidy lint across jobs (D-68, D-264).
 
-Tests lint_shares.split and lint_shares.verify on made-up lists, and the
+Tests lint_shares.split, verify and the cost file on made-up lists, and the
 split of the translation units of the source tree, found as the check target
-finds them.
+finds them, under the cost file of the tree.
 
 Usage: shares_test.py --source-dir DIR [--exclude DIR ...]
 """
@@ -32,9 +32,13 @@ def names(count):
     return [f"libs/demo/src/unit{index:03}.cpp" for index in range(count)]
 
 
+# No cost file: every unit costs the same.
+EQUAL = {}
+
+
 class Split(unittest.TestCase):
     def assert_complete(self, units, shares, split_from):
-        parts = lint_shares.split(units, shares, split_from)
+        parts = lint_shares.split(units, shares, split_from, EQUAL)
         self.assertEqual(len(parts), shares)
         joined = [unit for part in parts for unit in part]
         # Every unit once: no unit lost, none twice.
@@ -62,7 +66,8 @@ class Split(unittest.TestCase):
         self.assertEqual([len(part) for part in parts], [1, 1, 0, 0])
 
     def test_no_units(self):
-        self.assertEqual(lint_shares.split([], 4, 1), ((), (), (), ()))
+        self.assertEqual(lint_shares.split([], 4, 1, EQUAL),
+                         ((), (), (), ()))
 
     def test_small_set_is_not_split(self):
         parts = self.assert_complete(names(39), 4, 40)
@@ -72,20 +77,60 @@ class Split(unittest.TestCase):
 
     def test_deterministic_whatever_the_order(self):
         units = names(45)
-        expected = lint_shares.split(units, 4)
-        self.assertEqual(lint_shares.split(list(reversed(units)), 4),
-                         expected)
-        self.assertEqual(lint_shares.split(units[7:] + units[:7], 4),
-                         expected)
+        costs = {unit: float(index % 7) for index, unit in enumerate(units)}
+        expected = lint_shares.split(units, 4, costs=costs)
+        self.assertEqual(lint_shares.split(list(reversed(units)), 4,
+                                           costs=costs), expected)
+        self.assertEqual(lint_shares.split(units[7:] + units[:7], 4,
+                                           costs=costs), expected)
 
-    def test_round_robin_balances_the_count(self):
-        parts = lint_shares.split(names(165), 4)
+    def test_equal_costs_deal_the_units_in_turn(self):
+        parts = lint_shares.split(names(165), 4, costs=EQUAL)
         self.assertEqual([len(part) for part in parts], [42, 41, 41, 41])
         self.assertEqual(parts[0][:2], (names(165)[0], names(165)[4]))
 
+    def test_costs_balance_the_shares(self):
+        # Every 4th unit is heavy: the old round-robin put them all in
+        # share 1, which then cost about four times the others.
+        units = names(80)
+        costs = {unit: (20.0 if index % 4 == 0 else 1.0)
+                 for index, unit in enumerate(units)}
+        parts = lint_shares.split(units, 4, costs=costs)
+        loads = [lint_shares.predicted(part, costs) for part in parts]
+        self.assertEqual(sorted(joined for part in parts for joined in part),
+                         sorted(units))
+        self.assertLessEqual(max(loads) - min(loads), max(costs.values()))
+        self.assertEqual(loads, [115.0, 115.0, 115.0, 115.0])
+
+    def test_a_unit_without_a_cost_costs_the_median(self):
+        costs = {"a.cpp": 1.0, "b.cpp": 3.0, "c.cpp": 10.0}
+        self.assertEqual(lint_shares.predicted(["new.cpp"], costs), 3.0)
+        self.assertEqual(lint_shares.predicted(["a.cpp", "new.cpp"], costs),
+                         4.0)
+        self.assertEqual(lint_shares.predicted(["new.cpp"], EQUAL), 1.0)
+
+    def test_cost_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "costs.json"
+            self.assertEqual(lint_shares.read_costs(path), {})
+            path.write_text(json.dumps({"format": 1,
+                                        "units": {"a.cpp": 2.5}}),
+                            encoding="utf-8")
+            self.assertEqual(lint_shares.read_costs(path), {"a.cpp": 2.5})
+            for bad in ({"format": 2, "units": {}}, {"format": 1},
+                        {"format": 1, "units": {"a.cpp": -1}},
+                        {"format": 1, "units": {"a.cpp": "x"}}):
+                with self.subTest(bad=bad):
+                    path.write_text(json.dumps(bad), encoding="utf-8")
+                    with self.assertRaises(lint_shares.ShareError):
+                        lint_shares.read_costs(path)
+            path.write_text("not json", encoding="utf-8")
+            with self.assertRaises(lint_shares.ShareError):
+                lint_shares.read_costs(path)
+
     def test_duplicate_unit_is_an_error(self):
         with self.assertRaises(lint_shares.ShareError):
-            lint_shares.split(names(3) + names(1), 2, 1)
+            lint_shares.split(names(3) + names(1), 2, 1, EQUAL)
 
     def test_parse_share(self):
         self.assertEqual(lint_shares.parse_share("2/4"), (2, 4))
@@ -130,35 +175,63 @@ class BuildUnits(unittest.TestCase):
                         lint_shares.split(list(reversed(self.units)),
                                           shares, split_from), parts)
 
-    def test_shares_of_the_build_differ_by_one_unit_at_most(self):
+    def test_the_cost_file_is_valid(self):
+        costs = lint_shares.read_costs()
+        self.assertGreater(len(costs), 0, "no tools/check/tidy_costs.json")
+
+    def test_shares_of_the_build_differ_by_one_unit_at_most_in_cost(self):
+        # Longest first, each to the least: the predicted costs of two
+        # shares differ by no more than the costliest unit.
         if len(self.units) < lint_shares.SPLIT_FROM:
             self.skipTest("the build has fewer units than SPLIT_FROM")
-        sizes = [len(part) for part in lint_shares.split(self.units, 4)]
-        self.assertLessEqual(max(sizes) - min(sizes), 1)
+        costs = lint_shares.read_costs()
+        cost = lint_shares.cost_of(costs)
+        loads = [lint_shares.predicted(part, costs)
+                 for part in lint_shares.split(self.units, 4, costs=costs)]
+        self.assertLessEqual(max(loads) - min(loads),
+                             max(cost(unit) for unit in self.units))
 
 
-def records_of(units, shares, split_from=1, mode="everything"):
-    parts = lint_shares.split(units, shares, split_from)
-    return [lint_shares.make_record(number, shares, split_from, mode,
-                                    "no base revision given", units,
-                                    parts[number - 1], clean=True)
+def records_of(units, shares, split_from=1, mode="everything",
+               took=1.0):
+    parts = lint_shares.split(units, shares, split_from, EQUAL)
+    return [lint_shares.make_record(
+                number, shares, split_from, mode, "no base revision given",
+                units, parts[number - 1], clean=True,
+                seconds={unit: took for unit in parts[number - 1]},
+                predicted_seconds=lint_shares.predicted(parts[number - 1],
+                                                        EQUAL))
             for number in range(1, shares + 1)]
 
 
 class Verify(unittest.TestCase):
     def assert_fails(self, records, text):
         with self.assertRaises(lint_shares.ShareError) as caught:
-            lint_shares.verify(records)
+            lint_shares.verify(records, EQUAL)
         self.assertIn(text, str(caught.exception))
 
     def test_complete_records_pass_and_give_the_totals(self):
-        lines = lint_shares.verify(records_of(names(10), 4))
+        lines = lint_shares.verify(records_of(names(10), 4), EQUAL)
         self.assertIn("10 translation units in 4 shares: 3 + 3 + 2 + 2 = "
                       "10, each linted exactly once", lines[1])
+        self.assertIn("share 1: 3 units, 3 s of clang-tidy, predicted 3 s, "
+                      "1.00 of predicted", lines[2])
+        self.assertFalse(any("stale" in line for line in lines))
+
+    def test_a_share_far_from_its_prediction_says_the_costs_are_stale(self):
+        records = records_of(names(40), 4)
+        records[2]["seconds"] = {unit: 2.0 for unit in records[2]["linted"]}
+        lines = lint_shares.verify(records, EQUAL)
+        self.assertTrue(any("the cost file is stale: share(s) 3" in line
+                            for line in lines), lines)
+
+    def test_a_uniformly_slower_runner_is_not_stale(self):
+        lines = lint_shares.verify(records_of(names(40), 4, took=3.0), EQUAL)
+        self.assertFalse(any("stale" in line for line in lines), lines)
 
     def test_small_set_in_share_one(self):
         lines = lint_shares.verify(records_of(names(3), 4, split_from=40,
-                                              mode="changed files"))
+                                              mode="changed files"), EQUAL)
         self.assertIn("3 + 0 + 0 + 0 = 3", lines[1])
 
     def test_no_records(self):
@@ -219,6 +292,24 @@ class Verify(unittest.TestCase):
                 [sys.executable, str(VERIFY), "verify"],
                 capture_output=True, text=True, check=False)
             self.assertEqual(result.returncode, 1)
+
+    def test_costs_from_the_records_of_a_full_lint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = []
+            for record in records_of(names(10), 2, took=2.5):
+                path = pathlib.Path(directory) / f"{record['share']}.json"
+                path.write_text(json.dumps(record), encoding="utf-8")
+                paths.append(str(path))
+            costs = pathlib.Path(directory) / "costs.json"
+            # A unit the full lint no longer selects is left out.
+            costs.write_text(json.dumps({"format": 1, "units": {
+                "gone.cpp": 9.0, names(10)[0]: 1.0}}), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(VERIFY), "costs", str(costs)] + paths,
+                capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(lint_shares.read_costs(costs),
+                             {unit: 2.5 for unit in names(10)})
 
 
 def main():
