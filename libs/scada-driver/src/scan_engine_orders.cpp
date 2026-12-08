@@ -17,6 +17,7 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/write_outcome.h"

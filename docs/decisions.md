@@ -6727,7 +6727,7 @@ Tests:
   - two orders of one line in two cycles, in order;
   - one wake per cycle that posted, none otherwise;
   - EAGAIN with a counter filled in advance, the outcome still seen.
-- **Conformance test 3** (`ScanAllocation.TenThousandCyclesWithAFullOrderQueueAllocateNothing`): 10,000 cycles with the link kept full allocate nothing, the command side's admits and outcome reads included.
+- **Conformance test 3** (`FullOrderQueue.TenThousandCyclesAllocateNothing`): 10,000 cycles with the link kept full allocate nothing, the command side's admits and outcome reads included.
 - **Conformance test 29** (`ScanTrace.OrdersMakeOneReadAndAtMostOneWakePerCycle`, `ScanTrace.ACycleThatPostsNoOutcomeMakesNoWrite`). The tracer now records each call's first argument as a descriptor. With orders on every cycle: one `read` per cycle, of the order eventfd only; at most one `write` per cycle, of the command thread's eventfd only; 300 orders written in 300 cycles. With a link and no order: no `write` at all.
 - **Mutants**, each killed by the tests:
   - a wake at every answer;

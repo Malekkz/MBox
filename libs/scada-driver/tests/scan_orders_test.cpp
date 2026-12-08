@@ -17,7 +17,6 @@
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/tag_value.h"
-#include "scada/driver/transport.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
 #include "sim_transport.h"
@@ -25,6 +24,7 @@
 
 #include <gtest/gtest.h>
 #include <sys/eventfd.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <array>
@@ -74,6 +74,13 @@ std::string tree() {
            "target: d1.lamp, no_feedback: true }\n"
            "  - { name: valve_cmd, area: a, safe_state: off, kind: single, "
            "target: d1.valve, no_feedback: true }\n";
+}
+
+// REJECTED COMM_FAIL, nothing sent: NOT_WRITTEN's answer (13.5).
+void expect_not_written(const detail::Outcome& outcome) {
+    EXPECT_EQ(outcome.status, SCADA_RESULT_REJECTED);
+    EXPECT_EQ(outcome.reason, static_cast<std::uint16_t>(Reason::COMM_FAIL));
+    EXPECT_FALSE(outcome.sent);
 }
 
 class Host final : public ScanOrderHost {
@@ -197,10 +204,10 @@ private:
 };
 
 TEST_F(ScanOrdersTest, AnOkWriteSetsTheLineAndAnswersOk) {
-    Order on = order(LAMP, OrderList::ON);
-    admit(on);
+    Order lamp_on = order(LAMP, OrderList::ON);
+    admit(lamp_on);
     const detail::Outcome outcome = one_outcome();
-    EXPECT_EQ(outcome.ticket, on.ticket);
+    EXPECT_EQ(outcome.ticket, lamp_on.ticket);
     EXPECT_EQ(outcome.status, SCADA_RESULT_OK);
     EXPECT_TRUE(outcome.sent);
     EXPECT_GT(outcome.sent_ns, 0);
@@ -235,8 +242,8 @@ TEST_F(ScanOrdersTest, EachHalResultAnswersAsTheContractSays) {
     for (const Case& each : cases) {
         lines().unusable = false;
         each.arrange(lines());
-        Order on = order(LAMP, OrderList::ON);
-        admit(on);
+        Order lamp_on = order(LAMP, OrderList::ON);
+        admit(lamp_on);
         const detail::Outcome outcome = one_outcome();
         EXPECT_EQ(outcome.status, each.status);
         EXPECT_EQ(outcome.reason, static_cast<std::uint16_t>(each.reason));
@@ -255,10 +262,7 @@ TEST_F(ScanOrdersTest, AFailedWriteOutputsAnswersEveryOrderNotWritten) {
     const std::vector<detail::Outcome> taken = outcomes();
     ASSERT_EQ(taken.size(), 2U);
     for (const detail::Outcome& outcome : taken) {
-        EXPECT_EQ(outcome.status, SCADA_RESULT_REJECTED);
-        EXPECT_EQ(outcome.reason,
-                  static_cast<std::uint16_t>(Reason::COMM_FAIL));
-        EXPECT_FALSE(outcome.sent);
+        expect_not_written(outcome);
     }
     EXPECT_EQ(lines().write_calls, 1U);
     EXPECT_EQ(engine().counts(0).write_failures, 1U);
@@ -267,8 +271,8 @@ TEST_F(ScanOrdersTest, AFailedWriteOutputsAnswersEveryOrderNotWritten) {
 
 // 8.10: written, not confirmed.
 TEST_F(ScanOrdersTest, AWriteOnlyTargetOnOkIsUncertainWithLocalTime) {
-    Order on = order(VALVE, OrderList::ON);
-    admit(on);
+    Order valve_on = order(VALVE, OrderList::ON);
+    admit(valve_on);
     ASSERT_EQ(one_outcome().status, SCADA_RESULT_OK);
     const RecordingTags::Written valve = tags().point(0, VALVE);
     EXPECT_EQ(valve.writes, 1);
@@ -279,8 +283,8 @@ TEST_F(ScanOrdersTest, AWriteOnlyTargetOnOkIsUncertainWithLocalTime) {
 
 // 13.2 (0.16): the level is not known; the tag keeps its last value.
 TEST_F(ScanOrdersTest, AnUnknownWriteIsBadCommFailKeepingTheLastValue) {
-    Order on = order(VALVE, OrderList::ON);
-    admit(on);
+    Order valve_on = order(VALVE, OrderList::ON);
+    admit(valve_on);
     ASSERT_EQ(one_outcome().status, SCADA_RESULT_OK);
     lines().unknown_writes = 1;
     Order off = order(VALVE, OrderList::OFF);
@@ -296,8 +300,8 @@ TEST_F(ScanOrdersTest, AnUnknownWriteIsBadCommFailKeepingTheLastValue) {
 TEST_F(ScanOrdersTest, AChannelNotOpenRefusesWithoutAHalCall) {
     build(nullptr);
     EXPECT_EQ(link().device(0).state(), DeviceStatus::CONNECTING);
-    Order on = order(LAMP, OrderList::ON);
-    admit(on);
+    Order lamp_on = order(LAMP, OrderList::ON);
+    admit(lamp_on);
     const detail::Outcome outcome = one_outcome();
     EXPECT_EQ(outcome.status, SCADA_RESULT_REJECTED);
     EXPECT_EQ(outcome.reason, static_cast<std::uint16_t>(Reason::COMM_FAIL));
@@ -365,9 +369,9 @@ TEST_F(ScanOrdersTest, AnAutoOrderUnderLocalControlIsNotAuthorised) {
 
 // The stop's claim wins: nothing written, nothing posted by the scan.
 TEST_F(ScanOrdersTest, AnOrderTheStopClaimedFirstIsNeitherWrittenNorAnswered) {
-    Order on = order(LAMP, OrderList::ON);
-    admit(on);
-    ASSERT_TRUE(link().stop_claim(on.cell, on.sequence));
+    Order lamp_on = order(LAMP, OrderList::ON);
+    admit(lamp_on);
+    ASSERT_TRUE(link().stop_claim(lamp_on.cell, lamp_on.sequence));
     engine().scan();
     EXPECT_TRUE(outcomes().empty());
     EXPECT_EQ(lines().write_calls, 0U);
@@ -377,12 +381,12 @@ TEST_F(ScanOrdersTest, AnOrderTheStopClaimedFirstIsNeitherWrittenNorAnswered) {
 // At most one write per line in a call: the later order is written the
 // next cycle, in the order taken.
 TEST_F(ScanOrdersTest, TwoOrdersOfOneLineAreWrittenInTwoCyclesInOrder) {
-    Order on = order(LAMP, OrderList::ON);
+    Order lamp_on = order(LAMP, OrderList::ON);
     Order off = order(LAMP, OrderList::OFF);
-    admit(on);
+    admit(lamp_on);
     admit(off);
     const detail::Outcome first = one_outcome();
-    EXPECT_EQ(first.ticket, on.ticket);
+    EXPECT_EQ(first.ticket, lamp_on.ticket);
     EXPECT_TRUE(lines().lines[5].level);
     const detail::Outcome second = one_outcome();
     EXPECT_EQ(second.ticket, off.ticket);
@@ -416,8 +420,8 @@ TEST_F(ScanOrdersTest, AFullWakeCounterIsAWakeAndTheOutcomeIsSeen) {
     const std::uint64_t nearly_full = 0xFFFF'FFFF'FFFF'FFFEU;
     ASSERT_EQ(::write(wake_fd(), &nearly_full, sizeof(nearly_full)),
               static_cast<ssize_t>(sizeof(nearly_full)));
-    Order on = order(LAMP, OrderList::ON);
-    admit(on);
+    Order lamp_on = order(LAMP, OrderList::ON);
+    admit(lamp_on);
     engine().scan();
     EXPECT_EQ(engine().wake_errors(), 0U);
     EXPECT_EQ(wakes(), nearly_full);  // readable, and the write was refused

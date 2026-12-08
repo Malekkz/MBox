@@ -325,37 +325,62 @@ private:
     std::uint64_t answered_ = 0;
 };
 
-TEST(ScanAllocation, TenThousandCyclesWithAFullOrderQueueAllocateNothing) {
-    TestLines lines;
-    const TestHal hal(lines);
-    HalCompiled compiled = compile_with(hal, scanned_tree());
-    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
-    std::unique_ptr<HalChannelState> state;
-    ASSERT_EQ(hal.open_channel(compiled.config.channels.at(0), state),
-              HalStatus::OK);
-    const Fd wake(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
-    OrderLink link(4, compiled.config.channels.at(0).devices.size());
-    ASSERT_TRUE(link.open(wake.get()).ok());
-    ReadClock clock;
-    NullTags tags;
-    const std::array<ScanChannel, 1> channels{
-        ScanChannel{.compiled = &compiled.config.channels.at(0),
-                    .state = state.get(),
-                    .tags = &tags,
-                    .link = &link}};
-    auto made = ScanEngine::create(hal, channels, clock);
-    ASSERT_TRUE(made.ok());
-    const std::unique_ptr<ScanEngine> engine = std::move(made).value();
-    ScanWorker worker(*engine, 1, 0);
+// An operator order of the lamp, output 0 of d1, that never expires.
+Order lamp_order() {
     Order order{};
     order.device = 0;
     order.output = 0;
     order.epoch = detail::SCAN_DEVICE_EPOCH;
     order.request.source = SCADA_SOURCE_OPERATOR;
     order.request.expiry_mono_ns = std::numeric_limits<std::int64_t>::max();
+    return order;
+}
+
+// The channel open on the test HAL, with an order link of 4 to the
+// command thread's eventfd.
+class FullOrderQueue : public ::testing::Test {
+protected:
+    void SetUp() override {
+        HalCompiled compiled = compile_with(hal_, scanned_tree());
+        ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+        config_ = std::move(compiled.config);
+        ASSERT_EQ(hal_.open_channel(config_.channels.at(0), state_),
+                  HalStatus::OK);
+        link_ = std::make_unique<OrderLink>(
+            4, config_.channels.at(0).devices.size());
+        ASSERT_TRUE(link_->open(wake_.get()).ok());
+    }
+
+    [[nodiscard]] TestLines& lines() { return lines_; }
+    [[nodiscard]] const TestHal& hal() const { return hal_; }
+    [[nodiscard]] OrderLink& link() { return *link_; }
+    [[nodiscard]] ScanChannel channel(TagSink& tags) {
+        return ScanChannel{.compiled = &config_.channels.at(0),
+                           .state = state_.get(),
+                           .tags = &tags,
+                           .link = link_.get()};
+    }
+
+private:
+    TestLines lines_;
+    TestHal hal_{lines_};
+    CompiledConfig config_;
+    std::unique_ptr<HalChannelState> state_;
+    Fd wake_{::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)};
+    std::unique_ptr<OrderLink> link_;
+};
+
+TEST_F(FullOrderQueue, TenThousandCyclesAllocateNothing) {
+    ReadClock clock;
+    NullTags tags;
+    const std::array<ScanChannel, 1> channels{channel(tags)};
+    auto made = ScanEngine::create(hal(), channels, clock);
+    ASSERT_TRUE(made.ok());
+    const std::unique_ptr<ScanEngine> engine = std::move(made).value();
+    ScanWorker worker(*engine, 1, 0);
     // Set before the count: assigning a std::function may allocate.
-    lines.before_read =
-        OrderFeeder(link, order, ReadPattern(lines, clock, worker));
+    lines().before_read =
+        OrderFeeder(link(), lamp_order(), ReadPattern(lines(), clock, worker));
     const std::uint64_t counted =
         allocations_on_a_thread([&worker] { worker.run(); });
     EXPECT_EQ(counted, 0U);

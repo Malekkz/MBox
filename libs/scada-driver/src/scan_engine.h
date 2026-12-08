@@ -182,14 +182,14 @@ private:
 
     SCADA_RT void scan_channel(Channel& channel) noexcept;
     // scan_engine_orders.cpp. Each returns whether it posted an outcome.
-    SCADA_RT bool take_orders(Channel& channel) noexcept;
+    SCADA_RT static bool take_orders(Channel& channel) noexcept;
     SCADA_RT bool write_orders(Channel& channel) noexcept;
     // The refusal of order `order`, nothing sent: claimed, then ended with
     // `answer`; nothing when the stop claimed it first. True when posted.
-    SCADA_RT bool refuse(Channel& channel, const Order& order,
-                         const Answer& answer) noexcept;
+    SCADA_RT static bool refuse(Channel& channel, const Order& order,
+                                const Answer& answer) noexcept;
     // The answer of an order whose first byte may not leave now, or none.
-    SCADA_RT [[nodiscard]] std::optional<Answer> check_order(
+    SCADA_RT [[nodiscard]] static std::optional<Answer> check_order(
         Channel& channel, const Order& order, std::int64_t now_ns) noexcept;
     // The tag of an order's target after its write (8.10; 13.2, 0.16).
     SCADA_RT void settle_target(Channel& channel, const Order& order,

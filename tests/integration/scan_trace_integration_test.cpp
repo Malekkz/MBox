@@ -14,13 +14,15 @@
 #include <sys/syscall.h>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
-#include <optional>
 #include <set>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace {
@@ -74,13 +76,18 @@ scada::test::TraceResult trace_probe(const std::string& argument) {
     return scada::test::trace_marked_syscalls(command, PROBE_LIMIT);
 }
 
-// The number after `key=` in the probe's line, or none.
-std::optional<long> field(const std::string& out, const std::string& key) {
-    const std::size_t at = out.find(key + "=");
-    if (at == std::string::npos) {
-        return std::nullopt;
+// The number after `key=` in the probe's line, or -1 when there is none.
+long field(const std::string& out, const std::string& key) {
+    const std::size_t found = out.find(key + "=");
+    if (found == std::string::npos) {
+        return -1;
     }
-    return std::strtol(out.c_str() + at + key.size() + 1, nullptr, 10);
+    const std::string_view rest =
+        std::string_view(out).substr(found + key.size() + 1);
+    long value = -1;
+    const auto parsed =
+        std::from_chars(rest.data(), rest.data() + rest.size(), value);
+    return parsed.ec == std::errc{} ? value : -1;
 }
 
 // What the order calls of a traced run held, cycle by cycle: a cycle
@@ -138,17 +145,18 @@ TEST(ScanTrace, OrdersMakeOneReadAndAtMostOneWakePerCycle) {
     ASSERT_TRUE(result.traced);
     ASSERT_EQ(result.exit_code, 0) << result.out;
     ASSERT_EQ(result.marked_parts, 1) << result.out;
-    const std::optional<long> answered = field(result.out, "answered");
-    const std::optional<long> written = field(result.out, "written");
-    const std::optional<long> order_fd = field(result.out, "order_fd");
-    const std::optional<long> command_fd = field(result.out, "command_fd");
-    ASSERT_TRUE(answered && written && order_fd && command_fd) << result.out;
+    const long answered = field(result.out, "answered");
+    const long written = field(result.out, "written");
+    const long order_fd = field(result.out, "order_fd");
+    const long command_fd = field(result.out, "command_fd");
+    ASSERT_GE(order_fd, 0) << result.out;
+    ASSERT_GE(command_fd, 0) << result.out;
     // Orders reached write_outputs: one line, so at most one per cycle.
-    EXPECT_GT(*written, 0) << result.out;
-    EXPECT_LE(*written, 300) << result.out;
-    EXPECT_GE(*answered, *written) << result.out;
-    const OrderCalls calls = order_calls(result, static_cast<int>(*order_fd),
-                                         static_cast<int>(*command_fd));
+    EXPECT_GT(written, 0) << result.out;
+    EXPECT_LE(written, 300) << result.out;
+    EXPECT_GE(answered, written) << result.out;
+    const OrderCalls calls = order_calls(result, static_cast<int>(order_fd),
+                                         static_cast<int>(command_fd));
     EXPECT_TRUE(calls.strays.empty())
         << "calls outside 13.3, by number(descriptor): " << calls.strays;
     EXPECT_EQ(calls.reads, 300U);  // one per cycle
@@ -162,11 +170,12 @@ TEST(ScanTrace, ACycleThatPostsNoOutcomeMakesNoWrite) {
     const scada::test::TraceResult result = trace_probe("--orders-idle");
     ASSERT_TRUE(result.traced);
     ASSERT_EQ(result.exit_code, 0) << result.out;
-    const std::optional<long> order_fd = field(result.out, "order_fd");
-    const std::optional<long> command_fd = field(result.out, "command_fd");
-    ASSERT_TRUE(order_fd && command_fd) << result.out;
-    const OrderCalls calls = order_calls(result, static_cast<int>(*order_fd),
-                                         static_cast<int>(*command_fd));
+    const long order_fd = field(result.out, "order_fd");
+    const long command_fd = field(result.out, "command_fd");
+    ASSERT_GE(order_fd, 0) << result.out;
+    ASSERT_GE(command_fd, 0) << result.out;
+    const OrderCalls calls = order_calls(result, static_cast<int>(order_fd),
+                                         static_cast<int>(command_fd));
     EXPECT_TRUE(calls.strays.empty())
         << "calls outside 13.3, by number(descriptor): " << calls.strays;
     EXPECT_EQ(calls.reads, 300U);

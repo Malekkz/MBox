@@ -207,7 +207,6 @@ TEST(ScanEngineCreate, AChannelWithoutItsSinkIsRefused) {
     HalCompiled compiled = compile_with(hal, two_devices());
     ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
     const StepClock clock;
-    RecordingTags tags;
     const std::array<ScanChannel, 1> channels{
         ScanChannel{.compiled = &compiled.config.channels.at(0),
                     .state = nullptr,
