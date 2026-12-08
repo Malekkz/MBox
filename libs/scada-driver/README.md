@@ -17,7 +17,8 @@ The library is built in slices. These are the first two:
 | The frame protocol interface and the capabilities | `scada/driver/protocol.h` | 2.2, 2.3, 2.8 |
 | The HAL interface of local I/O, for `scada-io` (D-251; the fail-safe of local outputs follows in #287) | `scada/driver/hal.h` | 13.5 |
 | The SCHED_FIFO request of the scan thread, which never fails hard (D-252); the scan engine and thread themselves are internal (`src/scan_engine.h`, `src/scan_worker.h`) | `scada/driver/realtime_thread.h` | 2.5, 13.1 |
-| The fail-safe state machine of local outputs: control lost, grace, repeats, precedence, journal (D-253); internal until the scan cycle carries it out (287-c2) | `src/fail_safe.h` | 8.13.2 to 8.13.4 |
+| The fail-safe state machine of local outputs: control lost, grace, repeats, precedence, journal (D-253); carried out by the scan cycle, its stop, generation limit and journal for the main thread (D-272), all internal | `src/fail_safe.h`, `src/scan_engine.h`, `src/scan_engine_fail_safe.cpp` | 8.13.2 to 8.13.4, 13.5 |
+| The write budget of fail-safe writes, shared by the scan and command threads without a lock (D-272) | `src/fail_safe_budget.h` | 8.9, 8.13.4 |
 | The run-time objects of an exchange: connection state, attempt, sample sink | `scada/driver/exchange.h` | 2.2, 3.1 |
 | The compiled channel, device, point and poll group | `scada/driver/compiled.h` | 3.1, 6.1, 6.4, 6.5 |
 | Block planning of reads | `scada/driver/plan.h` | 6.3, 6.5, 6.6, 5.5 |
