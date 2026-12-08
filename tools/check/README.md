@@ -83,30 +83,56 @@ cmake --preset dev -DSCADA_CHECK_ONLY=tidy -DSCADA_CHECK_TIDY_SHARE=2/4 \
 ```
 
 which is `scada_check.py --only tidy --tidy-share 2/4 --tidy-record
-record-2.json`. The share works out the selection as above, sorts it by the
-path relative to the source directory, and lints every fourth unit from the
-second on (`lint_shares.py`). A selection of fewer than 40 units
+record-2.json`. The share works out the selection as above and splits it by
+the measured cost of each unit (`lint_shares.py`, decision D-264):
+- the cost of a unit is the seconds clang-tidy took on it, from
+  `tools/check/tidy_costs.json`; a unit not in the file costs the median of
+  the file;
+- the units go longest first, each to the share with the least cost so far,
+  ties to the lower share, and units of one cost in the order of their path
+  relative to the source directory. All shares work out the same split.
+
+A selection of fewer than 40 units
 (`SPLIT_FROM`, `--tidy-split-from`) is not split: share 1 lints all of it,
-the others lint nothing. The output names the share and its units:
+the others lint nothing. The output names the share, its predicted cost and
+its units:
 
 ```
-check: tidy: everything (no base revision given): 165 of 165 translation units
-check: tidy: share 2 of 4 (round-robin over the sorted list): 41 of 165 selected translation units
+check: tidy: everything (no base revision given): 551 of 551 translation units
+check: tidy: share 2 of 6 (by measured cost, longest first): 92 of 551 selected translation units, predicted 2702 s of clang-tidy
 check: tidy: share 2: libs/scada-common/src/clock.cpp
 ```
 
 A share runs no other check: `--tidy-share` with `format`, `banned` or `rt`
 is refused, so that those run once, in their own job, on every file.
 
-The record holds the selection, the share and the units it linted, and
+The record holds the selection, the share and the units it linted, the
+seconds clang-tidy took on each and the share's predicted seconds, and
 whether it found anything. `lint_shares.py verify <records>` passes only if
 there is a clean record for every share 1 to N, all of the same selection,
 and each share linted exactly its part, so that every selected unit was
 linted once:
 
 ```
-check: tidy: 165 translation units in 4 shares: 42 + 41 + 41 + 41 = 165, each linted exactly once, no findings
+check: tidy: 551 translation units in 6 shares: 91 + 92 + 92 + 92 + 92 + 92 = 551, each linted exactly once, no findings
+check: tidy: share 1: 91 units, 1460 s of clang-tidy, predicted 2702 s, 0.54 of predicted
 ```
+
+It then gives each share's seconds of clang-tidy against the seconds the
+cost file predicted. A share whose ratio differs from the whole lint's by
+more than half (`STALE_FRACTION`) adds a line saying that the cost file may
+be stale. The runners differ in speed by up to 1.65 times, so refresh the
+file only when such a line repeats over two or three full lints, or after
+large units are added or split (decision D-264):
+
+```
+python3 tools/check/lint_shares.py costs tools/check/tidy_costs.json <the records of a full lint>
+```
+
+The records of every share are kept for 7 days as the artifacts
+`tidy-share-<K>` of the pipeline run; a full lint is one on a pull request
+that changes a build file, `.clang-tidy` or `tools/check`, or on a push to
+`main`.
 
 Without these options, the `check` target is one run of all checks, and
 clang-tidy lints all of its units.
