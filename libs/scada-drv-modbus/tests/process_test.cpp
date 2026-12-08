@@ -78,7 +78,9 @@ TEST(Process, AMalformedCommandLineIsRefused) {
           {"--store", "s", "--endpoint", "c1"},
           {"--store", "s", "--tagd-uid", "-1"},
           {"--store", "s", "--tagd-uid", "4294967296"},
-          {"--store", "s", "--tagd-uid", "12x"}}) {
+          {"--store", "s", "--tagd-uid", "12x"},
+          {"--store", "--help"},
+          {"--store", "s", "--base-dir", "--retain-dir", "r"}}) {
         const Parsed one = parsed(words);
         EXPECT_FALSE(one.options.has_value()) << one.err;
         EXPECT_NE(one.err.find("usage:"), std::string::npos);

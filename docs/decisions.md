@@ -6696,11 +6696,13 @@ Context: slice e-1 adds the process `drv-modbus` (CS 12.2) and its unit. The fra
 
 Decision:
 - **Library and executable.** `scada/drv_modbus/process.h` holds the process name, the command line and the transport factory. `make_transport` gives a `TcpTransport` for a `tcp` channel and nothing for another: an RTU channel is never run (D-244), so it never asks. `services/scada-drv-modbus/src/main.cpp` only wires them into the Driver: the check mode first (CS 13.1), the stop signals blocked before any thread, then the options, the logger, the Driver and its run.
-- **Command line.** `--store DIR` (required), `--base-dir`, `--retain-dir`, `--tagd-uid` (0 to 4,294,967,295; for tests), `--check ...`, `--help`. No test hooks: scada-drv-test keeps those. An unknown argument is a usage error, exit 2.
+- **Command line.** `--store DIR` (required), `--base-dir`, `--retain-dir`, `--tagd-uid` (0 to 4,294,967,295; for tests), `--check ...`, `--help`. No test hooks: scada-drv-test keeps those. An unknown argument is a usage error, exit 2, and so is a missing value: a value that starts with `--` is taken for the next option, so `--store --help` lacks its directory (the C++ review of PR 338).
 - **Unit.** `scada_install_service` with `--store /var/lib/scada/conf` and `WatchdogSec=10`, as scada-tagd. Drop-ins:
   - No ordering on scada-tagd and no dependency on it, as for every service (D-227): the driver's attach waits for a generation by itself (`AttachVerdict::WAIT`), and a restart of scada-tagd must not restart it. #311 (person review) proposes `After=scada-tagd.service` alone for every service, for the order at shutdown; this unit takes it with the others then. The layout test checks that the unit sets none of `After=`, `Wants=`, `Requires=`, `Requisite=`, `BindsTo=` or `PartOf=` on scada-tagd.
   - `restart.conf`: `RestartSec=5s`, `StartLimitIntervalSec=600`, `StartLimitBurst=5`. Reference 14.4: a back-off, then the process stays failed while the rest runs. The figures are scada-conf-observe's.
-  - `stop.conf`: `TimeoutStopSec=15s`, `KillMode=mixed`. The stop budget is 2 s while no Modbus write runs (DI 10; logged as STOP_BUDGET_MS). Slice f adds the write lists' time, and the timeout must be checked against the new budget then.
+    - **The back-off is a fixed 5 s.** Reference 14.4's "with backoff" is read as a fixed delay between restarts, bounded by the start limit. systemd's `RestartSteps=` and `RestartMaxDelaySec=` would make the delay grow; they are the later option, for #311's table of service limits (the reviews of PR 338).
+    - **No alarm yet when the start limit stops the unit.** When `StartLimitBurst` ends the restarts the unit stays failed, and nothing raises the system alarm of that yet: no process watches the units' states in phase 2. The lead recorded it on #311.
+  - `stop.conf`: `TimeoutStopSec=15s`, `KillMode=mixed`. The stop budget is 2 s while no Modbus write runs (DI 10; logged as STOP_BUDGET_MS). **Slice f adds the write deadline to the stop budget, and `TimeoutStopSec` must be checked against the new budget then.**
   - `memory.conf`: `MemoryMax=768M`. Measured with scada-drv-modbus on the memory gate's trees (perf build, x86-64; the gate's harness run once against this executable, its channel given a `host`):
 
     | Tree | VmHWM |
@@ -6822,3 +6824,38 @@ Change to change catches these leaks. Against the start it cannot, because the s
 Consequences:
 - `run_changes` starts and ends with an empty change store. An earlier test's damaged version 3 (a directory where the expanded file goes) would refuse its version 3. Its versions 5 and 6 would outlive it into a later test's store.
 - With a mutant that keeps 2 MiB mapped at each detach, the test fails at changes 2 to 5: VmPeak 278,072, 280,120, 282,168, 284,216 and 286,264 KiB.
+
+## D-263: A driver's malloc arenas at a generation change (#329)
+Date: 2026-12-08
+Phase / issue: 2, #329; follows D-213, D-240 and D-261
+Status: measuring. The ARM64 figures come from the `arena-diagnostic` job; a later pull request records the decision on them.
+
+Context: on a driver of 5 channels, `GenerationChangeMemory.TheStringChannelsTreeToItselfAddsNoMemory` showed:
+- VmPeak of about 920 MB;
+- a rise of the fixed version's VmHWM up to 29,408 KiB, against `FIXED_HWM_MARGIN_KIB` = 32,768 KiB (#329).
+
+Measured on x86-64 at `421be74`, perf build, 5 runs per setting:
+
+| | Default arenas | `MALLOC_ARENA_MAX=1` |
+|---|---|---|
+| VmPeak (start = change) | 916,680 or 934,376 KiB | 621,596–621,616 KiB |
+| VmHWM after the change | 553,004–582,464 KiB | 543,440–543,588 KiB |
+| Fixed version's VmHWM rise | 0–24,084 KiB | 0–48 KiB |
+| 64 MiB arenas | 3–5 | 0 |
+| Threads | 8 | 8 |
+| Change time | 2.1–2.8 s | 2.1–2.6 s |
+
+The size and the spread come from the C library's per-thread arenas. Each load runs on a thread of its own (`LoaderThread::begin`), which can be given another arena, and the pages an earlier compile freed in its arena stay resident.
+
+Decision, for now:
+- The workflow `measurements` gets a job by hand, `arena-diagnostic` (input `arena_diagnostic`). On x86-64 and ARM64 it runs `scripts/measure-arenas.sh` with 10 runs of that test per setting: the default arenas and `MALLOC_ARENA_MAX=1`.
+- Per run the script prints VmPeak after the start and after the change, VmHWM after the change, the fixed version's VmHWM and its rise, the test's verdict, and the most arenas and threads the driver had.
+- An arena is counted as a 64 MiB window at a 64 MiB boundary that is all anonymous mappings: the C library's read-write and no-access parts, together 65,536 KiB.
+- The job only measures:
+  - `continue-on-error`, and the script exits 0 whatever the figures and verdicts;
+  - a dispatch with the input runs only this job;
+  - the schedule is unchanged, and no gate changes.
+
+Reason: the remedy the lead and the systems review ruled for, `MALLOC_ARENA_MAX=1` for the drivers and one loader thread across loads, is taken only if ARM64 behaves as x86-64 does.
+
+Consequences: a dispatch costs about 2 × 30 minutes of runner time. The output is kept for 90 days as `arenas-<arch>`.

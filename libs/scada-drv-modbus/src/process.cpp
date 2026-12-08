@@ -78,8 +78,11 @@ std::optional<ProcessOptions> parse_options(std::span<const char* const> argv,
             arg != "--tagd-uid") {
             return refused("unknown argument " + std::string(arg));
         }
+        // A value that starts with "--" is the next option, not a value:
+        // `--store --help` lacks its directory (the C++ review of PR 338).
         if (index + 1 >= argv.size() || argv[index + 1] == nullptr ||
-            std::string_view(argv[index + 1]).empty()) {
+            std::string_view(argv[index + 1]).empty() ||
+            std::string_view(argv[index + 1]).starts_with("--")) {
             return refused(std::string(arg) + " needs a value");
         }
         const std::string_view value = argv[++index];
