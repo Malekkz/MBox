@@ -6787,3 +6787,38 @@ Change to change catches these leaks. Against the start it cannot, because the s
 Consequences:
 - `run_changes` starts and ends with an empty change store. An earlier test's damaged version 3 (a directory where the expanded file goes) would refuse its version 3. Its versions 5 and 6 would outlive it into a later test's store.
 - With a mutant that keeps 2 MiB mapped at each detach, the test fails at changes 2 to 5: VmPeak 278,072, 280,120, 282,168, 284,216 and 286,264 KiB.
+
+## D-263: A driver's malloc arenas at a generation change (#329)
+Date: 2026-12-08
+Phase / issue: 2, #329; follows D-213, D-240 and D-261
+Status: measuring. The ARM64 figures come from the `arena-diagnostic` job; a later pull request records the decision on them.
+
+Context: on a driver of 5 channels, `GenerationChangeMemory.TheStringChannelsTreeToItselfAddsNoMemory` showed:
+- VmPeak of about 920 MB;
+- a rise of the fixed version's VmHWM up to 29,408 KiB, against `FIXED_HWM_MARGIN_KIB` = 32,768 KiB (#329).
+
+Measured on x86-64 at `421be74`, perf build, 5 runs per setting:
+
+| | Default arenas | `MALLOC_ARENA_MAX=1` |
+|---|---|---|
+| VmPeak (start = change) | 916,680 or 934,376 KiB | 621,596–621,616 KiB |
+| VmHWM after the change | 553,004–582,464 KiB | 543,440–543,588 KiB |
+| Fixed version's VmHWM rise | 0–24,084 KiB | 0–48 KiB |
+| 64 MiB arenas | 3–5 | 0 |
+| Threads | 8 | 8 |
+| Change time | 2.1–2.8 s | 2.1–2.6 s |
+
+The size and the spread come from the C library's per-thread arenas. Each load runs on a thread of its own (`LoaderThread::begin`), which can be given another arena, and the pages an earlier compile freed in its arena stay resident.
+
+Decision, for now:
+- The workflow `measurements` gets a job by hand, `arena-diagnostic` (input `arena_diagnostic`). On x86-64 and ARM64 it runs `scripts/measure-arenas.sh` with 10 runs of that test per setting: the default arenas and `MALLOC_ARENA_MAX=1`.
+- Per run the script prints VmPeak after the start and after the change, VmHWM after the change, the fixed version's VmHWM and its rise, the test's verdict, and the most arenas and threads the driver had.
+- An arena is counted as a 64 MiB window at a 64 MiB boundary that is all anonymous mappings: the C library's read-write and no-access parts, together 65,536 KiB.
+- The job only measures:
+  - `continue-on-error`, and the script exits 0 whatever the figures and verdicts;
+  - a dispatch with the input runs only this job;
+  - the schedule is unchanged, and no gate changes.
+
+Reason: the remedy the lead and the systems review ruled for, `MALLOC_ARENA_MAX=1` for the drivers and one loader thread across loads, is taken only if ARM64 behaves as x86-64 does.
+
+Consequences: a dispatch costs about 2 × 30 minutes of runner time. The output is kept for 90 days as `arenas-<arch>`.

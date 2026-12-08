@@ -13,6 +13,12 @@
 #   the tolerance of the gate is judged. The `measurements` jobs run in the
 #   same dispatch too: one dispatch with `latency_spread` gives both.
 #
+# - `arena-diagnostic`: by hand only, when asked (issue #329, decision
+#   D-263): the malloc arenas of a 5-channel driver at a generation change,
+#   with the default arenas and with MALLOC_ARENA_MAX=1, on x86-64 and ARM64
+#   (scripts/measure-arenas.sh). A dispatch with `arena_diagnostic` runs
+#   only this job. It measures; it cannot fail the run.
+#
 # The weekly run costs the owner Actions minutes (about 2 jobs of 40
 # minutes). To switch it off, delete the `schedule` lines below, or disable
 # the workflow "measurements" on the Actions page of the repository.
@@ -34,6 +40,10 @@ on:
         type: choice
         options: ["10", "5"]
         default: "10"
+      arena_diagnostic:
+        description: "Only the malloc-arena diagnostic of #329 (10 runs per arena setting)"
+        type: boolean
+        default: false
   schedule:
     # Mondays 03:17 UTC.
     - cron: "17 3 * * 1"
@@ -44,6 +54,8 @@ permissions:
 jobs:
   measurements:
     name: measurements (${{ matrix.arch }}, ${{ matrix.pause }})
+    # A scheduled run has no inputs, so it always runs.
+    if: ${{ !inputs.arena_diagnostic }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 100
     strategy:
@@ -134,7 +146,9 @@ jobs:
 
   latency-spread:
     name: latency spread (${{ matrix.arch }}, run ${{ matrix.run }})
-    if: github.event_name == 'workflow_dispatch' && inputs.latency_spread
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.latency_spread &&
+      !inputs.arena_diagnostic
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     strategy:
@@ -182,3 +196,57 @@ jobs:
           path: latency.txt
           if-no-files-found: error
           retention-days: 30
+
+  arena-diagnostic:
+    name: arena diagnostic (${{ matrix.arch }})
+    if: github.event_name == 'workflow_dispatch' && inputs.arena_diagnostic
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    # A measurement, not a check: nothing here fails the run.
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86-64
+            runner: ubuntu-24.04
+            machine: x86_64
+          - arch: ARM64
+            runner: ubuntu-24.04-arm
+            machine: aarch64
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build-machine
+      - name: Check the architecture
+        run: test "$(uname -m)" = "${{ matrix.machine }}"
+      - name: Describe the machine
+        shell: bash
+        run: |
+          {
+            echo "commit=${GITHUB_SHA}"
+            uname -a
+            nproc
+            getconf PAGESIZE
+            ldd --version | head -n 1
+            free -m
+          } | tee machine.txt
+      - name: Build (perf)
+        run: |
+          cmake --preset perf
+          cmake --build --preset perf --target \
+            scada-driver-compile-memory-perf-test scada-tagd scada-drv-test \
+            scada-drv-test-counted
+      - name: Arenas at a generation change (issue #329)
+        shell: bash
+        run: scripts/measure-arenas.sh build/perf 10 | tee arenas.txt
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: arenas-${{ matrix.arch }}
+          path: |
+            machine.txt
+            arenas.txt
+          if-no-files-found: warn
+          retention-days: 90
