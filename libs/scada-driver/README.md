@@ -15,7 +15,8 @@ The library is built in slices. These are the first two:
 | Device local time to UTC, from the unit's zone files | `scada/driver/zone_table.h` | 5.8; CS 4.6 (decision D-130) |
 | Engineering value to raw value for a write; raw patterns | `scada/driver/write_conversion.h` | 8.4; CS 7.2 |
 | The frame protocol interface and the capabilities | `scada/driver/protocol.h` | 2.2, 2.3, 2.8 |
-| The HAL interface of local I/O, for `scada-io` (D-251; the scan thread and the fail-safe of local outputs follow in #287) | `scada/driver/hal.h` | 13.5 |
+| The HAL interface of local I/O, for `scada-io` (D-251; the fail-safe of local outputs follows in #287) | `scada/driver/hal.h` | 13.5 |
+| The SCHED_FIFO request of the scan thread, which never fails hard (D-252); the scan engine and thread themselves are internal (`src/scan_engine.h`, `src/scan_worker.h`) | `scada/driver/realtime_thread.h` | 2.5, 13.1 |
 | The run-time objects of an exchange: connection state, attempt, sample sink | `scada/driver/exchange.h` | 2.2, 3.1 |
 | The compiled channel, device, point and poll group | `scada/driver/compiled.h` | 3.1, 6.1, 6.4, 6.5 |
 | Block planning of reads | `scada/driver/plan.h` | 6.3, 6.5, 6.6, 5.5 |
@@ -464,6 +465,15 @@ longest group's period without a restart. When each rule is wrong:
   outcome), and the time of the sample. It fills a result the caller keeps
   (the point's tag and its bit tags). It allocates nothing, takes no lock
   and reads no clock (`SCADA_RT`).
+- A protocol that converts text (not a view of its frame) writes it into
+  the sink's decode text buffer (`SampleSink::text_buffer`, `text_used`;
+  DI 2.2), one per channel, sized when the engine is built from the
+  devices' decoded-text bounds above their frame; it is empty otherwise.
+  Right after `decode`, each STRING sample's bytes must lie in the frame
+  or the buffer's used part, else the sample is BAD with OUT_OF_RANGE
+  (5.1). A chain of companions copies its held answers' text into the
+  device's chain text room, so a held string keeps its own text (5.5,
+  #302; D-255).
 - `check_stale` adds STALE once to a point that no read confirmed within
   its `max_age`, and turns a held value (`keep_last`, DEVICE_INVALID) BAD
   after `max_age`.

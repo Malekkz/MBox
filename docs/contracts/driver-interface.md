@@ -227,6 +227,34 @@ public:
 - An answer that `frame_state` calls `STALE` is discarded and counted
   (annex A); the request keeps waiting until its deadline.
 
+**Decode text buffer.** A protocol that turns the bytes of an answer into
+text that is not a view of the frame (another encoding converted to UTF-8,
+bytes shown as hex, bytes reordered) writes that text into the sink's text
+buffer and points the STRING sample at it.
+
+- `text_buffer()` returns the free rest of the buffer.
+- `text_used(n)` marks the first n bytes of that rest used.
+- A protocol calls `text_buffer()` again for each sample. Text already
+  written is never moved or overwritten within the answer.
+- `clear()`, before each answer, resets the used count only. It never
+  zeroes the buffer.
+- A `text_used(n)` past the free part is a protocol fault. The framework
+  clamps it, counts it, makes the sample DEVICE_INVALID, BAD with
+  OUT_OF_RANGE, and never reads past the buffer.
+
+The framework owns the buffer, one per channel, beside the sample sink. Its
+size is the largest decoded-text bound (2.8) of the channel's devices that
+is above that device's `max_frame_bytes`. A channel whose devices all keep
+the default bound (`max_frame_bytes`) has an empty buffer. The buffer is
+allocated when the channel's engine is built, at the start and in a
+reload's room, never in a worker's step. Its content is valid until the
+samples of the answer are processed (5.1, 5.5), as the frame is.
+
+The buffer is for text conversions only. A protocol that decrypts or
+decompresses (phase 3 and later) keeps scratch for the whole payload in its
+own device state, sized at `configure` from its capabilities (2.8) within
+`max_frame_bytes`, so that `decode` still allocates nothing.
+
 **Ruled by the product owner on 2026-11-23 (X-10).** Reference 6.1 shows a
 `ProtocolDriver` with `connect`, `disconnect`, `poll(Device&, PollGroup&,
 Samples&)`, `on_unsolicited`, `write` and `read_now`, in which the protocol
@@ -656,6 +684,14 @@ order (CS owns the keys):
 The bounds of the sink are set at configure from the plan: a delivery never
 grows a container.
 
+**Where a STRING sample's bytes may point.** A STRING sample's bytes lie
+inside the frame of its answer or inside the used part of the channel's
+text buffer (2.2). Before processing, the framework checks each STRING
+VALUE sample's span against both, with `std::less` on the bounds, so no
+comparison of unrelated pointers is undefined. A sample outside both (a
+protocol pointing into its own or freed memory) is DEVICE_INVALID, BAD with
+OUT_OF_RANGE, and counted in `sys.dev.<device>.invalid`.
+
 The bytes of the STRING VALUE samples of one answer, summed, with an empty
 string counting as one byte, are at most the device's decoded-text bound.
 A device declares the bound in its capabilities at `configure` (2.8). It
@@ -667,6 +703,14 @@ with OUT_OF_RANGE (5.2) and counted (`sys.dev.<device>.invalid`). The device's
 other samples are written as usual, and the answer does not count as
 BROKEN. The count is the device's own; its log record is written once per
 device (11.3), outside the real-time step (D-238).
+
+The text of an answer's STRING VALUE samples counts toward its own device's
+decoded-text bound by the rule above, an empty string counting as one byte,
+whether its bytes are in the frame or in the buffer. Each device is held to
+its own bound by this running sum, although the buffer is sized to the
+channel's largest. The sample that would pass the bound, and every later
+STRING VALUE sample of that answer, is DEVICE_INVALID, BAD with
+OUT_OF_RANGE. The answer is not BROKEN.
 
 Golden vectors (conformance test 5) fix this arithmetic: raw bytes plus a
 binding give value bits, quality and flags, bit-identical on both
@@ -766,6 +810,16 @@ As step 1 of 5.1, with the keys and actions of CS 4.7 (`invalid_values`,
   whether it sets COMM_FAIL (CS 4.9). The health point is in the same poll
   group as the points it governs (CF-612); a health point that is itself
   BAD makes them BAD (CS 4.9).
+
+**Text in a chain.** The engine holds a chain's samples across several
+answers. The frame and the text buffer are valid for one answer only, so at
+the end of each answer of a chain, before the next request, the framework
+copies the bytes of that answer's held STRING samples into the device's
+chain text room and points them there. The room holds the device's
+decoded-text bound once per request of its longest chain. It is allocated
+with the engine and never in a step. A held STRING sample that does not fit
+the room makes the chain overflow, which publishes none of it (P9, counted
+in `chain_overflows`).
 
 Phase 2.
 
@@ -2925,7 +2979,7 @@ match, so these are no longer differences from the reference in force.
 | 0.10 | 2026-12-06 | The writer rule for the pair `config_id` and `config_state` (10, #289), with configuration schemas 0.19 (13.5): a `config_id` that changes goes through 0 (0, the state, then the new id); a state alone for the `config_id` already written is written alone; at start `config_id` 0 is written before any state; a failed write ends the change, and the next change starts again from the 0. Approved by the product owner on 2026-12-06 (#289). **Migration:** none (the code already implements it: `libscada-driver` in PR 290, the reader in PR 288). |
 | 0.11 | 2026-12-06 | The committee's ruling on the string-sample bound (#293, PR 295; the owner delegated the decision, contract change included; D-238): 5.1 bounds the decoded text of one answer's STRING VALUE samples by the device's decoded-text bound, `max_decoded_text_bytes` of 2.8, which defaults to `max_frame_bytes` and is at most 1 MiB (a larger one is refused when the channel starts, or at a live reload); the sample past the bound and every later STRING VALUE sample of the answer are written BAD (OUT_OF_RANGE) and counted in `sys.dev.<device>.invalid`, the other samples as usual, and the answer is not BROKEN; 11.3 lists the record. Migration: a protocol that produces more decoded text per answer than its frame holds must declare a decoded-text bound. Existing protocols (Modbus, the test protocol) declare nothing and are unaffected. |
 | 0.12 | 2026-12-07 | Issue #299 (D-250), approved by the product owner on 2026-12-07 (#299): an allocation failure in a protocol's `configure` or `plan` is returned as RESOURCE_EXHAUSTED, never thrown, and the framework treats it as out of memory, not as a refusal of the file: retried after the back-off at the start (10), and at a reload the reload is refused while the running configuration stays (12) (2.2). The framework's `plan_blocks` is `noexcept` and returns RESOURCE_EXHAUSTED with an empty plan. **Migration:** a protocol's `configure` and `plan` return RESOURCE_EXHAUSTED on allocation failure and never throw; a `plan` built on `plan_blocks` passes its status through; no signature change. A protocol that already catches at its call site, as 2.2 required, changes nothing; one that let `std::bad_alloc` reach its `noexcept` function terminated the process and now must catch. `plan_blocks` is `noexcept` and returns RESOURCE_EXHAUSTED. The test protocol and `libscada-driver` follow in the same change; the Modbus drivers (#105, #106) are written to it. |
-| 0.13 | 2026-12-07 | Approved by the product owner on 2026-12-07 (#105; the committee's recommendation on the added lines). 11.3: the record `channel not run` (D-244), for a channel a protocol declares not runnable in `configure` (`CompiledChannel::not_run`); its points are written as a disabled channel's, `state` 0, and commands to its outputs are refused CONFIG_MISMATCH. 12: a channel enabled or disabled goes through the detach and reattach, not live, as the framework has done since D-222 (the owner's (b)); the table said live. A device stays live. **Migration:** none; no deployed configuration has a channel a protocol cannot run, and the reload behaviour of 12 is the framework's since D-222. The decode text buffer of 0.13 follows with #302's slice. |
+| 0.13 | 2026-12-07 | Approved by the product owner on 2026-12-07 (#105; the committee's recommendation on the added lines). 11.3: the record `channel not run` (D-244), for a channel a protocol declares not runnable in `configure` (`CompiledChannel::not_run`); its points are written as a disabled channel's, `state` 0, and commands to its outputs are refused CONFIG_MISMATCH. 12: a channel enabled or disabled goes through the detach and reattach, not live, as the framework has done since D-222 (the owner's (b)); the table said live. A device stays live. **Migration:** none; no deployed configuration has a channel a protocol cannot run, and the reload behaviour of 12 is the framework's since D-222. 2.2, 5.1, 5.5 (#302's slice, D-255): STRING samples may view a per-channel decode text buffer (2.2), sized from the devices' decoded-text bounds above `max_frame_bytes`; each STRING sample's bytes are checked to lie in the frame or the buffer's used part (5.1); the running sum holds each device to its own bound wherever its text lies (5.1); a chain's STRING samples are copied at the end of each answer into the device's chain text room (5.5), which also ends a hazard of frame views in chains (#302). **Migration:** a protocol that decodes text which is not a view of its frame declares a decoded-text bound above `max_frame_bytes` and writes the text into `SampleSink::text_buffer()`, marking it with `text_used`. Protocols whose text is a view of the frame (the test protocol; Modbus `ascii` and `utf8` with `byte_order: big`) declare nothing and are unaffected; their buffer is empty. |
 | 0.14 | 2026-12-07 | Issue #287 (D-251), approved by the product owner on 2026-12-07 (#287; the committee's recommendation on the added lines). 13.5 gives the HAL interface of `libscada-driver` as C++, as 2.2 does for a frame protocol: `describe_channels`, `read_inputs`, `write_outputs` and `set_safe_state`, plus the lifecycle calls `open_channel` and `close_channel` (19, difference 17; 13.1 amended); `HalChannelState` as a base class that `open_channel` creates and the framework owns and hands over; write results OK, REFUSED, NOT_WRITTEN and UNKNOWN, and their mapping to order results and fail-safe states; a point named by its index within the channel; where the compiled `io` data lives, with the framework's refusal of an output left without `at_start` (CF-642); the cycle order (`set_safe_state` before `write_outputs`; a line with a fail-safe write due is left out of `write_outputs`); a channel that cannot be opened; stop, reload and the stop step through the same calls; the HAL calls as the scan cycle's only system calls (non-blocking, on descriptors `open_channel` opened); the time bound per backend, with slow buses on a helper with a deadline; `at_start` in the line request itself; ABSENT (ENOENT, ENODEV; retried at the channel's maximum back-off outside the cycle, logged once per change) and FAILED (every other error; retried at the channel's back-off); the cycle not touching a channel until its open has succeeded, the state handed over by one release store read with acquire; devices found by a stable identity; crash safety resting on the hardware (13.4). **Migration:** none for frame protocols. `scada-io`'s backends (#107) implement 13.5. CS annex B is to name, per binding, the level of a line no process drives. |
 | 0.4 | 2026-11-23 | Third pass of the committee on 0.3. The fail-safe state machine (8.13.1 to 8.13.5): the definition of control lost with its grace (`control_attach_grace`), what ends a condition (a mode change, an accepted request, control back), states and `<output>.failsafe`, a writer restart, which checks of 8.2 a fail-safe write passes, repeats with back-off, refusals and budgets (`failsafe_max_refusals`), the journal; removed outputs and slow writers at a generation change (O-18); tests 37 and 38 row by row. The run of consecutive timeouts as one determinate rule (7.3); a reconnect within `connect_timeout`; `TCP_USER_TIMEOUT` from the loss rule; a broken frame on `tcp` closes; a wrong unit id on `rtu_over_tcp` is dropped. `DecodeResult` with read-side kinds; the transaction id in a per-attempt record; run-time objects in the object table. Check 8 refuses a device before its identity check. Inverse scaling cites CS 7.2. Rulings R-18, O-18 to O-20; consequences of R-11, R-16, R-17. Tests 40 to 43. Migration: none |
 | 0.3 | 2026-11-23 | Delta check of 0.2 by the committee. Consecutive timeouts close a connection only when they span every live unit; a close the driver makes itself keeps tags and states; `rtu_over_tcp` read timeouts do not close; a side-effect read timeout closes (7.3, R-15). Two-stage timeout with a margin of 3.5 characters or 20 ms (7.1). Transaction ids per connection; `EncodeResult`, `FrameState`, `DecodeResult` defined; IEC 104 and DNP3 stated as room (2.2). Outcome-queue admission rule (2.4). Stall rule: waits capped, connect counted (2.6). Run-time state kept across a reload (3.2, 12). Non-finite values BAD with OUT_OF_RANGE; `keep_last` UNCERTAIN and STALE then BAD; health point as CS (5). Command kinds with target types and safe actions; master-timed pulses refused (8.3, O-16). Exact integer conversion (8.4). Local-panel input for `local_blocks_auto` (8.2, R-16). Fail-safe actions repeated until confirmed, `<output>.failsafe`; warning for remote switching outputs left at `hold` (8.13, R-11, O-12). `READ_NOW` as a probe on a demoted device (8.14, R-12). Apply as CS 13; a driver without a channel idles (10). A logger thread writes the journal (11.3). Local I/O: helper channels by bus, AO reserved, `hold` keeps direction, the stop step's scope and what it promises (13). Tests 35 to 39; the #108 composition is CS's. One ruling id across both contracts (18). Migration: none; no code depends on 0.2 |

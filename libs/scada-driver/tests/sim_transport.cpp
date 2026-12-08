@@ -4,11 +4,13 @@
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/transport.h"
+#include "scada/tag/types.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -175,8 +177,14 @@ SCADA_RT void RecordingTags::write_point(
     Written& written = points_[{device, point}];
     written.quality = sample.tag.quality;
     written.flags = sample.tag.flags;
-    written.value = sample.tag.value.i;
+    // A BOOL is recorded as 0 or 1, every other type as its integer.
+    written.value = sample.tag.value.type == tag::TagType::BOOL
+                        ? static_cast<std::int64_t>(sample.tag.value.b)
+                        : sample.tag.value.i;
     written.time_ns = sample.tag.source_time_ns;
+    const std::string_view text = sample.tag.value.text;
+    written.text_size = std::min(text.size(), written.text_bytes.size());
+    std::copy_n(text.begin(), written.text_size, written.text_bytes.begin());
     ++written.writes;
     history_.push_back(
         Logged{.device = device, .point = point, .written = written});
