@@ -349,6 +349,10 @@ SCADA_RT HalStatus
 TestHal::set_safe_state(const CompiledChannel& channel, HalChannelState& state,
                         std::span<const HalWrite> writes,
                         std::span<HalWriteResult> results) const noexcept {
+    if (lines_->failing_safe > 0) {
+        --lines_->failing_safe;
+        return HalStatus::FAILED;  // the results are left as they were
+    }
     return write(channel, state, writes, results, true);
 }
 

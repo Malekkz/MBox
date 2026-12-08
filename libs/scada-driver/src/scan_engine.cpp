@@ -211,7 +211,13 @@ SCADA_RT void ScanEngine::scan_channel(Channel& channel) noexcept {
                             .receive_mono_ns = clock_->monotonic_ns()};
     channel.counters->reads.fetch_add(1, std::memory_order_relaxed);
     // An OK read after a failed call is the device's return (D-253, "for
-    // c2"); a failed one makes it unusable for the fail-safe writes.
+    // c2"): a PENDING row is sent at once. A failed one makes it unusable
+    // for the fail-safe writes.
+    if (status == HalStatus::OK && !channel.hal_ok) {
+        for (const std::uint32_t row : channel.rows) {
+            table_->device_returned(row);
+        }
+    }
     channel.hal_ok = status == HalStatus::OK;
     if (times.receive_mono_ns - before > SLOW_HAL_CALL_NS) {
         channel.counters->slow_calls.fetch_add(1, std::memory_order_relaxed);
