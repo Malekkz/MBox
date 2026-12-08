@@ -359,7 +359,7 @@ StartRecord held_record(const CompiledDevice& device,
     if (output.held.empty()) {
         message += " under the interim rule R-22 until fail-safe actions exist";
     } else {
-        message += ": " + std::string(output.held);
+        message += ": " + std::string(output.held.text());
         if (!actions.empty()) {
             message += "; its " + actions + " cannot be carried out";
         }
@@ -373,7 +373,7 @@ StartRecord held_record(const CompiledDevice& device,
                                   {"RULE", std::move(rules)},
                                   {"ACTION", std::move(actions)}}};
     if (!output.held.empty()) {
-        record.fields.emplace_back("REASON", std::string(output.held));
+        record.fields.emplace_back("REASON", std::string(output.held.text()));
     }
     return record;
 }
@@ -389,9 +389,9 @@ StartRecord loss_record(const CompiledOutput& output) {
         .message =
             "output " + output.name + ": on_control_loss " + action +
             " after " + after +
-            (output.held.empty()
-                 ? std::string(" is not acted on until phase 6")
-                 : " cannot be carried out: " + std::string(output.held)),
+            (output.held.empty() ? std::string(" is not acted on until phase 6")
+                                 : " cannot be carried out: " +
+                                       std::string(output.held.text())),
         .fields = {{"MESSAGE_ID", "driver-control-loss-not-acted"},
                    {"OUTPUT", output.name},
                    {"ACTION", action},
@@ -412,7 +412,7 @@ StartRecord late_record(const CompiledOutput& output) {
                                       "change until phase 5")
                         : ": its safe write at a late generation change "
                           "cannot be carried out: " +
-                              std::string(output.held)),
+                              std::string(output.held.text())),
         .fields = {{"MESSAGE_ID", "driver-late-change-not-acted"},
                    {"OUTPUT", output.name}}};
 }
@@ -483,10 +483,10 @@ std::vector<StartRecord> removed_output_records(
             const bool holds = output.on_shutdown == FailSafeAction::HOLD;
             std::string why;
             if (!holds) {
-                why =
-                    output.held.empty()
-                        ? std::string(" is not acted on until phase 5")
-                        : " cannot be carried out: " + std::string(output.held);
+                why = output.held.empty()
+                          ? std::string(" is not acted on until phase 5")
+                          : " cannot be carried out: " +
+                                std::string(output.held.text());
             }
             std::string message = "output " + output.name;
             message += " was removed: on_shutdown ";
@@ -523,7 +523,7 @@ std::vector<StartRecord> late_change_records(
                            (output.held.empty()
                                 ? std::string()
                                 : "; its safe write cannot be carried out: " +
-                                      std::string(output.held)),
+                                      std::string(output.held.text())),
                 .fields = {
                     {"MESSAGE_ID", "driver-generation-change-late-output"},
                     {"OUTPUT", output.name}}};

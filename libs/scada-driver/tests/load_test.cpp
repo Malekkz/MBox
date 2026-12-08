@@ -1000,7 +1000,7 @@ TEST(ChangeRecords, ALateChangeNamesTheHoldOutputsLeftHeld) {
 // protocol's reason; with a fail-safe action that is not `hold` or a
 // refresh, the record says it cannot be carried out, and so do the control
 // loss and late-change records of a held output.
-constexpr std::string_view HELD_REASON = "writes are not in this build";
+constexpr HeldReason HELD_REASON = "writes are not in this build";
 
 CompiledOutput held_output(const std::string& name, OutputFailSafe fail_safe) {
     CompiledOutput output = output_with(name, fail_safe);
@@ -1022,8 +1022,8 @@ TEST(StartLog, AnOutputItsProtocolHoldsIsListedWithItsReason) {
     EXPECT_EQ(field(records[1], "TARGET"), "d1.p");
     EXPECT_EQ(field(records[1], "RULE"), "protocol");
     EXPECT_EQ(field(records[1], "ACTION"), "");
-    EXPECT_EQ(field(records[1], "REASON"), HELD_REASON);
-    EXPECT_NE(records[1].message.find(HELD_REASON), std::string::npos);
+    EXPECT_EQ(field(records[1], "REASON"), HELD_REASON.text());
+    EXPECT_NE(records[1].message.find(HELD_REASON.text()), std::string::npos);
     EXPECT_NE(records[1].message.find("the device is not asked"),
               std::string::npos);
     EXPECT_EQ(records[1].message.find("cannot be carried out"),
@@ -1031,7 +1031,7 @@ TEST(StartLog, AnOutputItsProtocolHoldsIsListedWithItsReason) {
     EXPECT_EQ(field(records[2], "OUTPUT"), "o2");
     EXPECT_EQ(field(records[2], "RULE"), "protocol,on_shutdown,refresh");
     EXPECT_EQ(field(records[2], "ACTION"), "on_shutdown: safe, refresh: 10s");
-    EXPECT_EQ(field(records[2], "REASON"), HELD_REASON);
+    EXPECT_EQ(field(records[2], "REASON"), HELD_REASON.text());
     EXPECT_NE(records[2].message.find(
                   "its on_shutdown: safe, refresh: 10s cannot be carried out"),
               std::string::npos);
@@ -1051,11 +1051,11 @@ TEST(StartLog, AHeldOutputsControlLossAndLateChangeCannotBeCarriedOut) {
     EXPECT_EQ(field(records[1], "MESSAGE_ID"), "driver-output-held");
     EXPECT_EQ(field(records[2], "MESSAGE_ID"), "driver-control-loss-not-acted");
     EXPECT_NE(records[2].message.find("cannot be carried out: " +
-                                      std::string(HELD_REASON)),
+                                      std::string(HELD_REASON.text())),
               std::string::npos);
     EXPECT_EQ(field(records[3], "MESSAGE_ID"), "driver-late-change-not-acted");
     EXPECT_NE(records[3].message.find("cannot be carried out: " +
-                                      std::string(HELD_REASON)),
+                                      std::string(HELD_REASON.text())),
               std::string::npos);
 }
 
@@ -1074,7 +1074,7 @@ TEST(ChangeRecords, AHeldOutputsFailSafeWriteCannotBeCarriedOut) {
         removed_output_records(old, config_of({output_with("late", HOLDS)}));
     ASSERT_EQ(removed.size(), 2U);
     EXPECT_NE(removed[0].message.find("cannot be carried out: " +
-                                      std::string(HELD_REASON)),
+                                      std::string(HELD_REASON.text())),
               std::string::npos);
     EXPECT_NE(removed[1].message.find("not acted on until phase 5"),
               std::string::npos);
@@ -1083,7 +1083,7 @@ TEST(ChangeRecords, AHeldOutputsFailSafeWriteCannotBeCarriedOut) {
     ASSERT_EQ(left.size(), 2U);
     EXPECT_EQ(field(left[1], "OUTPUT"), "late");
     EXPECT_NE(left[1].message.find("cannot be carried out: " +
-                                   std::string(HELD_REASON)),
+                                   std::string(HELD_REASON.text())),
               std::string::npos);
 }
 

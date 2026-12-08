@@ -273,7 +273,7 @@ struct OutputShutdown {
     bool late_safe = false;
     // CompiledOutput::held: the protocol cannot write the output, so no
     // fail-safe write of it can be carried out (D-258).
-    std::string_view held;
+    HeldReason held;
 };
 
 // Every output of `config`, in the order of its channels and devices.

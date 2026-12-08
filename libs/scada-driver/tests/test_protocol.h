@@ -98,7 +98,7 @@ struct TestPoint final : ProtocolData {
 
 // The reason `TestProtocol(…, held_from)` gives an output it holds
 // (D-258): fixed text, as CompiledOutput::held asks.
-inline constexpr std::string_view HELD_REASON =
+inline constexpr HeldReason HELD_REASON =
     "writes from this register on are not in this build";
 
 // Test hooks of #299 (D-250): `configure` or `plan` of the device whose

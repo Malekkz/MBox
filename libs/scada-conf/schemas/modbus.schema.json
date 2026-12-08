@@ -79,7 +79,7 @@
         },
         "length": { "description": "In bytes; required for string and bytes", "type": "integer", "x-scada-type": "integer", "minimum": 1, "maximum": 256 },
         "encoding": { "description": "Default ascii", "type": "string", "enum": ["ascii", "utf8", "latin1"] },
-        "padding": { "type": "string", "enum": ["nul", "space"] },
+        "padding": { "description": "For string: the byte stripped from the end of the text; default nul", "type": "string", "enum": ["nul", "space"] },
         "count": { "description": "Registers of a mod10k value; required for mod10k", "type": "integer", "x-scada-type": "integer", "minimum": 2, "maximum": 4 },
         "width": { "description": "Bits of an epoch value; required for epoch", "type": "integer", "x-scada-type": "integer", "enum": ["32", "64"] },
         "resolution": { "description": "The step of an epoch value; required for epoch", "type": "string", "x-scada-type": "resolution" },

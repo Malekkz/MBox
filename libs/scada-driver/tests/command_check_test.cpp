@@ -20,7 +20,6 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -742,7 +741,7 @@ struct R22Outcomes {
 
 // `held`: the protocol's reason (CompiledOutput::held; DI 0.15, D-258).
 R22Outcomes r22_outcomes(const OutputFailSafe& fail_safe,
-                         std::string_view held = {}) {
+                         HeldReason held = {}) {
     Rig rig;
     rig.breaker_cmd.fail_safe = fail_safe;
     rig.setpoint.fail_safe = fail_safe;
