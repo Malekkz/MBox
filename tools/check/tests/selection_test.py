@@ -353,8 +353,9 @@ class TidyBase(GitProject):
 class TidyShare(GitProject):
     """scada_check.py --tidy-share: the lint split across jobs (D-68).
 
-    Sorted, the units are four, one, three, two; in two shares split by
-    round-robin, share 1 lints four.cpp and three.cpp, share 2 one.cpp and
+    Sorted, the units are four, one, three, two. None is in the cost file,
+    so each costs its median and they are dealt in turn (D-264): in two
+    shares, share 1 lints four.cpp and three.cpp, share 2 one.cpp and
     two.cpp."""
 
     def run_shares(self, shares, *arguments):
@@ -379,8 +380,8 @@ class TidyShare(GitProject):
         for result in results:
             self.assertEqual(result.returncode, EXIT_CLEAN,
                              result.stdout + result.stderr)
-        self.assertIn("check: tidy: share 1 of 2 (round-robin over the "
-                      "sorted list): 2 of 4 selected translation units",
+        self.assertIn("check: tidy: share 1 of 2 (by measured cost, "
+                      "longest first): 2 of 4 selected translation units",
                       results[0].stdout)
         self.assertIn("share 1: libs/demo/src/four.cpp", results[0].stdout)
         self.assertIn("share 1: libs/demo/src/three.cpp", results[0].stdout)
