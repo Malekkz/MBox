@@ -91,10 +91,16 @@ struct DeliveredSample {
 // allocates. A sample beyond the capacity is counted, not stored (a
 // protocol that delivers more samples than its request has points is at
 // fault).
+//
+// Beside it, the channel's decode text buffer (2.2): a protocol that turns
+// an answer's bytes into text that is not a view of the frame writes the
+// text there and points the STRING sample at it. The buffer is empty on a
+// channel whose devices all keep the default decoded-text bound.
 class SampleSink {
 public:
-    explicit SampleSink(std::span<DeliveredSample> storage) noexcept
-        : storage_(storage) {}
+    explicit SampleSink(std::span<DeliveredSample> storage,
+                        std::span<std::byte> text = {}) noexcept
+        : storage_(storage), text_(text) {}
 
     // Adds one sample; false when the sink is full (counted in `dropped`).
     SCADA_RT bool add(std::uint32_t point, const RawSample& sample) noexcept {
@@ -107,14 +113,39 @@ public:
         return true;
     }
 
+    // The free rest of the text buffer (2.2). Called again for each sample:
+    // text already written is never moved or overwritten within the answer.
+    SCADA_RT [[nodiscard]] std::span<std::byte> text_buffer() noexcept {
+        return text_.subspan(text_used_);
+    }
+
+    // Marks the first `bytes` of text_buffer() used. More than its free
+    // part is a protocol fault: clamped to the free part and counted
+    // (`text_faults`), so the framework never reads past the buffer; the
+    // text from the first fault on is not trusted (`text_fault_at`).
+    SCADA_RT void text_used(std::size_t bytes) noexcept {
+        const std::size_t free = text_.size() - text_used_;
+        if (bytes > free) {
+            if (text_faults_ == 0) {
+                fault_at_ = text_used_;
+            }
+            ++text_faults_;
+            bytes = free;
+        }
+        text_used_ += bytes;
+    }
+
     // The device dropped events, or the protocol's buffer overflowed (5.7).
     SCADA_RT void events_lost() noexcept { events_lost_ = true; }
 
-    // Empties the sink for the next answer.
+    // Empties the sink for the next answer. The text buffer's used count is
+    // reset; its bytes are not zeroed (2.2).
     SCADA_RT void clear() noexcept {
         size_ = 0;
         dropped_ = 0;
         events_lost_ = false;
+        text_used_ = 0;
+        text_faults_ = 0;
     }
 
     // The samples delivered since the last clear, in order.
@@ -124,9 +155,27 @@ public:
 
     [[nodiscard]] std::size_t dropped() const noexcept { return dropped_; }
     [[nodiscard]] bool lost_events() const noexcept { return events_lost_; }
+    // The used part of the text buffer: where a STRING sample's bytes may
+    // point besides its frame (5.1).
+    [[nodiscard]] std::span<const std::byte> used_text() const noexcept {
+        return text_.first(text_used_);
+    }
+    // The `text_used` calls past the free part since the last clear, and
+    // where in the buffer the first of them began: a STRING sample whose
+    // text starts there or later is DEVICE_INVALID (2.2).
+    [[nodiscard]] std::size_t text_faults() const noexcept {
+        return text_faults_;
+    }
+    [[nodiscard]] std::size_t text_fault_at() const noexcept {
+        return fault_at_;
+    }
 
 private:
     std::span<DeliveredSample> storage_;
+    std::span<std::byte> text_;
+    std::size_t text_used_ = 0;
+    std::size_t text_faults_ = 0;
+    std::size_t fault_at_ = 0;
     std::size_t size_ = 0;
     std::size_t dropped_ = 0;
     bool events_lost_ = false;

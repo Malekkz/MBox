@@ -464,6 +464,15 @@ longest group's period without a restart. When each rule is wrong:
   outcome), and the time of the sample. It fills a result the caller keeps
   (the point's tag and its bit tags). It allocates nothing, takes no lock
   and reads no clock (`SCADA_RT`).
+- A protocol that converts text (not a view of its frame) writes it into
+  the sink's decode text buffer (`SampleSink::text_buffer`, `text_used`;
+  DI 2.2), one per channel, sized when the engine is built from the
+  devices' decoded-text bounds above their frame; it is empty otherwise.
+  Right after `decode`, each STRING sample's bytes must lie in the frame
+  or the buffer's used part, else the sample is BAD with OUT_OF_RANGE
+  (5.1). A chain of companions copies its held answers' text into the
+  device's chain text room, so a held string keeps its own text (5.5,
+  #302; D-255).
 - `check_stale` adds STALE once to a point that no read confirmed within
   its `max_age`, and turns a held value (`keep_last`, DEVICE_INVALID) BAD
   after `max_age`.
