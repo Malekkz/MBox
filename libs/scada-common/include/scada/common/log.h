@@ -207,8 +207,10 @@ public:
     // thread, which then becomes the producer, and a push from any third
     // thread ends the process again. Call it only when the producer has
     // ended or will never push again, with a happens-before from its last
-    // push to the next producer's first, such as a join of its thread; a
-    // queue that has had no producer is unchanged. For a queue kept across
+    // push to the next producer's first: for example the join of its
+    // thread, then this call, then the start of the next producer's thread
+    // or a release store that thread acquires before it pushes. A queue
+    // that has had no producer is unchanged. For a queue kept across
     // threads that end and start again, as a driver's across a generation
     // change (decision D-260). Lock-free, no system call; not for a
     // real-time function.

@@ -1739,9 +1739,11 @@ Status Driver::Impl::make_links() noexcept {
         if (command_queue_) {
             // Kept from the attach before, whose command thread was joined
             // in `release` (`command_.reset()`: CommandThread::stop joins)
-            // after its last push, the flush at the end of its run: the
-            // queue passes to this command thread (#324, D-260). A queue
-            // just made has had no producer, and is unchanged.
+            // after its last push, the flush at the end of its run. This
+            // command thread is made later, in `start_commands`, and its
+            // creation orders this call before its first push: the queue
+            // passes to it (#324, D-260). A queue just made has had no
+            // producer, and is unchanged.
             command_queue_->hand_over();
             command_->set_log(command_queue_);
         }
@@ -2301,7 +2303,10 @@ Status Driver::Impl::make_log_queues() noexcept {
                 // joined in `release` (`all_joined`, `join_if_returned`)
                 // before this attach began; its last push, the flush at
                 // the end of `Worker::serve`, came before the join. The
-                // queue passes to the new worker's thread (#324, D-260).
+                // new worker's thread already runs, but pushes only after
+                // `Worker::begin`'s start signal, given after this call:
+                // the join, then the start signal. The queue passes to it
+                // (#324, D-260).
                 own->hand_over();
             }
             worker->set_log(own);

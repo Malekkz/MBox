@@ -132,7 +132,7 @@ constexpr std::string_view USAGE =
     "           [--fail-plan-allocation UNIT]\n"
     "           [--offer-with-strings-pending] [--pin-small-block-at-attach]\n"
     "           [--gate-offers PATH] [--gate-release PATH]\n"
-    "           [--fault-loads PATH] [--fault-starts PATH]\n"
+    "           [--fault-loads PATH] [--fault-starts PATH] [--park-at-starts]\n"
     "           [--reload-fallback-bytes N]\n"
     "           (--endpoint CHANNEL (tcp HOST PORT | serial PATH BAUD))...\n"
     "         | [--source S]...\n"
@@ -201,6 +201,9 @@ constexpr std::string_view USAGE =
     "PATH holds a count above 0, and takes one from the count.\n"
     "--fault-starts does the same to the start of a loaded configuration,\n"
     "which then fails.\n"
+    "--park-at-starts starts, at each start of a loaded configuration, a\n"
+    "few threads that do nothing until the run ends, so that the command\n"
+    "thread started next cannot reuse the id of the thread that ended last.\n"
     "--reload-fallback-bytes sets the memory bound of a live reload (both\n"
     "expanded files together; default RELOAD_FALLBACK_BYTES): at or above\n"
     "it a reload goes through the detach and reattach.\n"
@@ -361,6 +364,7 @@ public:
             !options_.gate_takes.empty() || !options_.gate_offers.empty() ||
             !options_.gate_release.empty() || options_.unreadable_loads != 0 ||
             !options_.fault_loads.empty() || !options_.fault_starts.empty() ||
+            options_.park_at_starts ||
             options_.settings.reload_fallback_bytes != RELOAD_FALLBACK_BYTES ||
             !options_.settings.zone_dir.empty() || options_.unwritable_shapes ||
             options_.not_run_rtu || options_.fail_configure_unit.has_value() ||
@@ -372,6 +376,7 @@ public:
                      "--hold-written, --gate-takes, --gate-offers, "
                      "--gate-release, "
                      "--unreadable-loads, --fault-loads, --fault-starts, "
+                     "--park-at-starts, "
                      "--reload-fallback-bytes, "
                      "--zone-dir, --unwritable-shapes, --not-run-rtu, "
                      "--fail-configure-allocation, --fail-plan-allocation, "
@@ -459,6 +464,10 @@ private:
         if (arg == "--fault-starts") {
             options_.fault_starts = next();
             return !options_.fault_starts.empty();
+        }
+        if (arg == "--park-at-starts") {
+            options_.park_at_starts = true;
+            return true;
         }
         if (arg == "--reload-fallback-bytes") {
             return take(options_.settings.reload_fallback_bytes,

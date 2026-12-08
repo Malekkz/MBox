@@ -566,9 +566,12 @@ TEST_F(StoreStart, AGenerationChangeOfTwoChannelsRunsTheNewGeneration) {
     EXPECT_TRUE(eventually(
         handle("sys.proc.drv-test.config_id"),
         [](const scada_value& value) { return value.value == ID_B_TAG; }));
+    // c1 still works: after the reattach its point is BAD with NOT_INIT
+    // until the new generation's first poll (conformance test 30), so
+    // GOOD here is a read of the new generation.
     EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
         return good_with(value, SIM_VALUE);
-    }));
+    })) << driver().err();
     EXPECT_FALSE(has(driver().err(), "a second thread pushed"));
     EXPECT_TRUE(stops_cleanly());
 }
@@ -2179,6 +2182,18 @@ protected:
                                              << line << ": " << driver().err();
     }
 
+    // A SELECT of `requester` answered OK, then the driver's `times`th log
+    // of a selection of out1 ended by its timeout (#324).
+    ::testing::AssertionResult selection_times_out(Requester& requester,
+                                                   std::size_t times) {
+        if (!selected(requester).has_value()) {
+            return ::testing::AssertionFailure() << "no selection";
+        }
+        return logs_times(R"(MESSAGE_ID="driver-selection-ended" )"
+                          R"(OUTPUT="out1" REASON="timeout")",
+                          times);
+    }
+
     // The `write` lines of the simulator: the writes that reached d1.
     std::size_t writes() { return count_of(sim().out(), "write "); }
 
@@ -3096,6 +3111,32 @@ TEST_F(GenerationChange, ASelectionOfTheOldGenerationCannotBeOperated) {
     observe();
     ASSERT_TRUE(device_runs());
     EXPECT_TRUE(not_selected(*again, *selection));
+    EXPECT_TRUE(stops_cleanly());
+    EXPECT_EQ(writes(), 0U) << sim().out();
+}
+
+// #324: the command thread's log queue, kept across the change (D-213),
+// passes to the new command thread (D-260). A selection's end is logged by
+// the command thread, before the change and after it; --park-at-starts
+// keeps the old command thread's id taken at the start, so that the new
+// command thread is certainly another thread. Without the hand-over its
+// first push ended the process.
+TEST_F(GenerationChange, TheNewCommandThreadLogsASelectionsEnd) {
+    const std::string yaml = output_yaml(", sbo: true, select_timeout: 1s");
+    const std::unique_ptr<Requester> requester =
+        run_first(yaml, {"--park-at-starts"});
+    ASSERT_NE(requester, nullptr) << "no requester or driver";
+    // The old command thread's push.
+    ASSERT_TRUE(selection_times_out(*requester, 1));
+    change_to(2, yaml, {"cmd"});
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-generation-changed")"));
+    const std::unique_ptr<Requester> again = attach_requester();
+    ASSERT_NE(again, nullptr) << "no requester in the new generation";
+    observe();
+    ASSERT_TRUE(device_runs());
+    // The new command thread's push.
+    EXPECT_TRUE(selection_times_out(*again, 2));
+    EXPECT_FALSE(has(driver().err(), "a second thread pushed"));
     EXPECT_TRUE(stops_cleanly());
     EXPECT_EQ(writes(), 0U) << sim().out();
 }
