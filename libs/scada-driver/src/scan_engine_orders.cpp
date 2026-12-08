@@ -1,0 +1,332 @@
+// The orders of local outputs on the scan thread (driver interface contract
+// 8.8, 13.2, 13.3, 13.5; #287, D-265). Review by a person: this is command
+// handling.
+//
+// Each cycle, per channel, before read_inputs: the orders queued are taken
+// with one read of the order eventfd, then checked again right before
+// write_outputs (the device's state and epoch, the expiry, check 6 for an
+// AUTO order), claimed, and written in one write_outputs call; two orders of
+// one line in a cycle are written in two cycles, in the order they were
+// taken. Every order claimed is answered: a refusal, or its HAL result.
+// "No audit, no action" stays with the command thread, which journals each
+// request before it queues the order (2.4): nothing here bypasses it.
+
+#include "scada/common/realtime.h"
+#include "scada/driver/channel_engine.h"
+#include "scada/driver/command_check.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/failure.h"
+#include "scada/driver/hal.h"
+#include "scada/driver/protocol.h"
+#include "scada/driver/raw_value.h"
+#include "scada/driver/sample_processing.h"
+#include "scada/driver/write_outcome.h"
+#include "scada/tag/scada_tag.h"
+#include "scada/tag/types.h"
+
+#include "command_link.h"
+#include "scan_engine.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <iterator>
+#include <optional>
+
+namespace scada::driver::detail {
+
+namespace {
+
+// The order's result of one HalWrite (13.5), and whether a first byte of it
+// may have left: everything but NOT_WRITTEN uses up the write's rate
+// reservation, NOT_WRITTEN releases it (8.9; the committee on 287-b2).
+struct WriteAnswer {
+    Answer answer{};
+    bool sent = false;
+};
+
+SCADA_RT WriteAnswer answer_of(HalWriteResult result) noexcept {
+    switch (result) {
+        case HalWriteResult::OK:
+            return {.answer = Answer{.status = SCADA_RESULT_OK}, .sent = true};
+        case HalWriteResult::REFUSED:
+            return {.answer = Answer{.status = SCADA_RESULT_DEVICE_ERROR,
+                                     .reason = Reason::DEVICE_FAULT},
+                    .sent = true};
+        case HalWriteResult::UNKNOWN:
+            return {.answer = Answer{.status = SCADA_RESULT_TIMEOUT,
+                                     .reason = Reason::NO_RESPONSE},
+                    .sent = true};
+        case HalWriteResult::NOT_WRITTEN:
+            break;
+    }
+    // NOT_WRITTEN, and any value no backend may give: nothing was written.
+    return {.answer = Answer{.status = SCADA_RESULT_REJECTED,
+                             .reason = Reason::COMM_FAIL},
+            .sent = false};
+}
+
+// The output an order names, or null when the configuration has none.
+SCADA_RT const CompiledOutput* output_of(const CompiledChannel& channel,
+                                         const Order& order) noexcept {
+    if (order.device >= channel.devices.size()) {
+        return nullptr;
+    }
+    const CompiledDevice& device = channel.devices[order.device];
+    if (order.output >= device.outputs.size()) {
+        return nullptr;
+    }
+    const CompiledOutput& output = device.outputs[order.output];
+    return output.point < device.points.size() ? &output : nullptr;
+}
+
+SCADA_RT const WriteList& list_of(const CompiledOutput& output,
+                                  OrderList list) noexcept {
+    switch (list) {
+        case OrderList::ON:
+            return output.on;
+        case OrderList::OFF:
+            return output.off;
+        case OrderList::VALUE:
+            break;
+    }
+    return output.value;
+}
+
+// The raw value an order writes: its own for a VALUE step, the step's
+// pattern for a FIXED one (an `on` or `off` encoding; 8.4).
+SCADA_RT RawValue raw_of(const Order& order, const WriteStep& step) noexcept {
+    if (step.carries == WriteStep::Carries::FIXED) {
+        return RawValue{.kind = RawKind::UNSIGNED,
+                        .width = step.width,
+                        .pattern = step.pattern};
+    }
+    return RawValue{.kind = order.value.kind,
+                    .width = order.value.width,
+                    .pattern = order.value.pattern,
+                    .number_i = order.value.number_i,
+                    .number_u = order.value.number_u,
+                    .number_f = order.value.number_f};
+}
+
+}  // namespace
+
+SCADA_RT bool ScanEngine::take_orders(Channel& channel) noexcept {
+    OrderLink* link = channel.served.link;
+    if (link == nullptr) {
+        return false;
+    }
+    // One read of the order eventfd per channel and cycle (13.3): an order
+    // queued after it wakes the next cycle's read.
+    link->clear_order_wake();
+    bool posted = false;
+    Order order{};
+    while (link->next_order(order)) {
+        if (order.output == NO_OUTPUT) {
+            // A READ_NOW (8.14): a local input is read every cycle anyway.
+            posted |= link->refuse(order, Reason::NOT_SUPPORTED);
+            continue;
+        }
+        // An order of another generation or configuration ends with
+        // nothing sent (D-218); 0 is of the running configuration.
+        if (order.generation != channel.served.generation ||
+            (order.config_epoch != 0 &&
+             order.config_epoch != channel.served.config_epoch)) {
+            posted |=
+                link->refuse(order, SCADA_RESULT_ABORTED, Reason::NOT_STARTED);
+            continue;
+        }
+        // 2.4: the command thread admits no more than the link holds; a
+        // full table is its rule broken, answered BUSY.
+        if (channel.pending.size() >= channel.pending.capacity() ||
+            !channel.held.hold(order)) {
+            posted |= link->refuse(order, Reason::BUSY);
+            continue;
+        }
+        channel.pending.push_back(order);
+    }
+    return posted;
+}
+
+SCADA_RT bool ScanEngine::refuse(Channel& channel, const Order& order,
+                                 const Answer& answer) noexcept {
+    OrderLink& link = *channel.served.link;
+    if (!channel.held.claim(link, order.ticket)) {
+        return false;  // the stop took it, and answered it
+    }
+    return channel.held.end(link,
+                            OrderEnd{.ticket = order.ticket, .answer = answer});
+}
+
+SCADA_RT std::optional<Answer> ScanEngine::check_order(
+    Channel& channel, const Order& order, std::int64_t now_ns) noexcept {
+    const CompiledChannel& compiled = *channel.served.compiled;
+    const CompiledOutput* output = output_of(compiled, order);
+    if (output == nullptr || list_of(*output, order.list).size != 1) {
+        // A local output's list is one write of its target line (13.5).
+        return Answer{.status = SCADA_RESULT_REJECTED,
+                      .reason = Reason::NOT_SUPPORTED};
+    }
+    if (!compiled.devices[order.device].enabled) {
+        return Answer{.status = SCADA_RESULT_REJECTED,
+                      .reason = Reason::CONFIG_MISMATCH};  // 8.8
+    }
+    if (channel.served.state == nullptr) {
+        // Its open failed: no HAL call (13.5; the committee on 287-b2).
+        return Answer{.status = SCADA_RESULT_REJECTED,
+                      .reason = Reason::COMM_FAIL};
+    }
+    if (now_ns >= order.request.expiry_mono_ns) {
+        return judge_step(0, 1, StepEnd::EXPIRED, DecodeResult{}).answer;
+    }
+    if (const auto refused = refuse_at_execution(
+            DeviceStatus::RUNNING, order.epoch != SCAN_DEVICE_EPOCH)) {
+        return refused;
+    }
+    // Check 6 again, right before the write (8.2 check 11, R-21): local
+    // control taken while it was queued wins, and nothing is written.
+    if (order.request.source == SCADA_SOURCE_AUTO &&
+        (channel.served.host == nullptr ||
+         !channel.served.host->auto_allowed(order.device, order.output))) {
+        return Answer{.status = SCADA_RESULT_NOT_AUTHORISED,
+                      .reason = Reason::LOCAL_AUTHORITY};
+    }
+    return std::nullopt;
+}
+
+SCADA_RT bool ScanEngine::write_orders(Channel& channel) noexcept {
+    if (channel.served.link == nullptr || channel.pending.empty()) {
+        return false;
+    }
+    OrderLink& link = *channel.served.link;
+    const CompiledChannel& compiled = *channel.served.compiled;
+    bool posted = false;
+    channel.writes.clear();
+    channel.batch.clear();
+    const std::int64_t now = clock_->monotonic_ns();
+    std::size_t index = 0;
+    while (index < channel.pending.size()) {
+        const Order& order = channel.pending[index];
+        const auto erase = [&channel, index] {
+            channel.pending.erase(channel.pending.begin() +
+                                  static_cast<std::ptrdiff_t>(index));
+        };
+        const CompiledOutput* output = output_of(compiled, order);
+        if (output != nullptr) {
+            const std::uint32_t line =
+                channel.first_point[order.device] + output->point;
+            // At most one write per line in a call (13.5): a later order
+            // of the line waits for the next cycle, so each line is
+            // written in the order its orders were taken.
+            if (std::any_of(channel.writes.begin(), channel.writes.end(),
+                            [line](const HalWrite& write) {
+                                return write.point == line;
+                            })) {
+                ++index;
+                continue;
+            }
+        }
+        if (const auto refused = check_order(channel, order, now)) {
+            posted |= refuse(channel, order, *refused);
+            erase();
+            continue;
+        }
+        // The claim at its first byte: the stop that took it first answered
+        // it, and nothing of it is written.
+        if (!channel.held.claim(link, order.ticket)) {
+            erase();
+            continue;
+        }
+        const WriteList& list = list_of(*output, order.list);
+        channel.writes.push_back(
+            HalWrite{.point = channel.first_point[order.device] + output->point,
+                     .value = raw_of(order, list.steps.front())});
+        channel.batch.push_back(index);
+        ++index;
+    }
+    if (channel.writes.empty()) {
+        return posted;
+    }
+    // Within the reserved capacity: no allocation.
+    channel.results.resize(channel.writes.size());
+    const std::int64_t first_sent = clock_->monotonic_ns();
+    const HalStatus status = hal_->write_outputs(
+        compiled, *channel.served.state, channel.writes, channel.results);
+    const std::int64_t last_sent = clock_->monotonic_ns();
+    channel.counters->orders_written.fetch_add(channel.writes.size(),
+                                               std::memory_order_relaxed);
+    if (last_sent - first_sent > SLOW_HAL_CALL_NS) {
+        channel.counters->slow_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (status != HalStatus::OK) {
+        // The channel was not usable: nothing of the call was written.
+        channel.counters->write_failures.fetch_add(1,
+                                                   std::memory_order_relaxed);
+        std::fill(channel.results.begin(), channel.results.end(),
+                  HalWriteResult::NOT_WRITTEN);
+    }
+    TagSink& tags = *channel.served.tags;
+    tags.delivery_begins();
+    for (std::size_t write = 0; write < channel.batch.size(); ++write) {
+        const Order& order = channel.pending[channel.batch[write]];
+        const HalWriteResult result = channel.results[write];
+        settle_target(channel, order, result);
+        const WriteAnswer answered = answer_of(result);
+        // Posted after the write, never before (the committee on 287-b2).
+        posted |= channel.held.end(
+            link, OrderEnd{.ticket = order.ticket,
+                           .answer = answered.answer,
+                           .first_sent_ns = answered.sent ? first_sent : 0,
+                           .last_sent_ns = answered.sent ? last_sent : 0,
+                           .sent = answered.sent});
+    }
+    tags.delivery_ends();
+    // The batch's indexes rise: erased from the last, the others stay.
+    for (auto it = channel.batch.rbegin(); it != channel.batch.rend(); ++it) {
+        channel.pending.erase(channel.pending.begin() +
+                              static_cast<std::ptrdiff_t>(*it));
+    }
+    return posted;
+}
+
+SCADA_RT void ScanEngine::settle_target(Channel& channel, const Order& order,
+                                        HalWriteResult result) noexcept {
+    const CompiledOutput& output = *output_of(*channel.served.compiled, order);
+    const CompiledPoint& point =
+        channel.served.compiled->devices[order.device].points[output.point];
+    if (!point.rules.has_tag) {
+        return;
+    }
+    const std::uint32_t index =
+        channel.first_point[order.device] + output.point;
+    PointState& state = channel.states[index];
+    if (result == HalWriteResult::OK) {
+        // Written, not confirmed (8.10), for every local target, rw or wo:
+        // a local output is never read back (13.2), so an OK is the only
+        // news of its level, and it settles an earlier UNKNOWN. UNCERTAIN
+        // with LOCAL_TIME, never GOOD; the source time is the time of the
+        // OK (the SCADA review of PR 332).
+        state.value = order.value.written;
+        state.quality = tag::Quality::UNCERTAIN;
+        state.flags = SCADA_FLAG_LOCAL_TIME;
+    } else if (result == HalWriteResult::UNKNOWN) {
+        // The line's level is not known until a later write settles it: a
+        // local output is never read back (13.2, 0.16). BAD with COMM_FAIL,
+        // the last value kept.
+        state.quality = tag::Quality::BAD;
+        state.flags = SCADA_FLAG_COMM_FAIL;
+    } else {
+        return;
+    }
+    state.source_time_ns = clock_->realtime_ns();
+    processed_ = ProcessedSample{
+        .write_tag = true,
+        .tag = TagWrite{.value = state.value,
+                        .quality = state.quality,
+                        .flags = state.flags,
+                        .source_time_ns = state.source_time_ns}};
+    write(channel, index);
+}
+
+}  // namespace scada::driver::detail

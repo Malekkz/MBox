@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -188,9 +189,33 @@ bool OrderLink::take_order(Order& out) noexcept {
     return orders_.pop(out);
 }
 
+SCADA_RT void OrderLink::clear_order_wake() noexcept {
+    clear(order_fd_.get());
+}
+
+SCADA_RT bool OrderLink::next_order(Order& out) noexcept {
+    return orders_.pop(out);
+}
+
+SCADA_RT int OrderLink::wake_command() noexcept {
+    const int descriptor = outcome_fd_.get();
+    if (descriptor < 0) {
+        return 0;
+    }
+    const std::uint64_t one = 1;
+    if (::write(descriptor, &one, sizeof(one)) >= 0) {
+        return 0;
+    }
+    const int error = errno;
+    // A full counter: the eventfd is readable already (DI 13.3, 0.16).
+    return error == EAGAIN ? 0 : error;
+}
+
 bool OrderLink::answer(const Outcome& outcome) noexcept {
     const bool posted = outcomes_.push(outcome);
-    raise(outcome_fd_.get());
+    if (!deferred_wake_) {
+        raise(outcome_fd_.get());
+    }
     return posted;
 }
 

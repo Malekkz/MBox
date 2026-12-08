@@ -95,6 +95,7 @@ void record_syscall_stop(pid_t pid, bool& inside, TraceResult& result) {
     } else if (inside) {
         // In range: a system call number is small.
         result.syscalls.push_back(static_cast<long>(entry.nr));
+        result.first_descriptors.push_back(descriptor);
     }
 }
 

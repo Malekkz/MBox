@@ -199,17 +199,18 @@ TEST_F(ScanEngineTest, ACallOverOneMillisecondIsCountedSlow) {
     EXPECT_EQ(engine().counts(0).slow_calls, 1U);
 }
 
-TEST(ScanEngineCreate, AChannelWithoutItsStateIsRefused) {
+// A null state is a channel whose open failed (D-265); a channel without
+// its sink cannot be served.
+TEST(ScanEngineCreate, AChannelWithoutItsSinkIsRefused) {
     TestLines lines;
     const TestHal hal(lines);
     HalCompiled compiled = compile_with(hal, two_devices());
     ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
     const StepClock clock;
-    RecordingTags tags;
     const std::array<ScanChannel, 1> channels{
         ScanChannel{.compiled = &compiled.config.channels.at(0),
                     .state = nullptr,
-                    .tags = &tags}};
+                    .tags = nullptr}};
     const auto made = ScanEngine::create(hal, channels, clock);
     EXPECT_EQ(made.status().code(), StatusCode::INVALID_ARGUMENT);
 }

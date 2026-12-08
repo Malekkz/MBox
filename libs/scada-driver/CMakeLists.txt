@@ -35,6 +35,7 @@ scada_add_library(scada-driver
     src/sample_processing.cpp
     src/realtime_thread.cpp
     src/scan_engine.cpp
+  src/scan_engine_orders.cpp
     src/scan_worker.cpp
     src/scheduler.cpp
     src/serial_transport.cpp

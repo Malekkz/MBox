@@ -6992,6 +6992,87 @@ Consequences:
   - `costs`;
   - and, on the tree's own units and cost file, shares within the costliest unit of each other.
 
+## D-265: The orders of local outputs on the scan thread (#287, slice b2; DI 0.16)
+
+Date: 2026-12-08
+Phase / issue: 2, #287 (slice 287-b2, on 287-b)
+Status: plan and committee conditions approved by the lead; option (a) and its contract text approved by the product owner on 2026-12-08 (#287). Review by a person: command handling.
+
+Context: 287-b gave the scan engine and the scan thread, with no orders. DI 13.2 says requests reach the scan thread as orders (2.4), and 13.5 gives the cycle and the mapping of each HAL write result to an order's result. Posting an outcome wakes the command thread with a `write` to its eventfd, a call that 13.3 did not list for the scan thread.
+
+Decision:
+- **The wake (DI 13.3, 0.16).**
+  - `OrderLink::set_deferred_wake`, set once by `ScanEngine::create` before the scan thread runs: while it is set, `answer` (and so `refuse` and `HeldOrders::end`) posts the outcome without raising the eventfd.
+  - After every channel of a cycle, if any outcome was posted, the scan thread makes one `write` of 8 bytes to the command thread's eventfd (`OrderLink::wake_command`), after the last outcome is stored; none in a cycle that posted nothing.
+  - EAGAIN (the counter is full, so the eventfd is readable already) counts as a wake and is not retried. Any other error is counted in `ScanEngine::wake_errors`, a relaxed counter, and never logged.
+  - The order eventfd is read once per channel per cycle (`clear_order_wake`), then the ring is emptied (`next_order`). The protocol worker's `take_order` is unchanged.
+  - Two phrases of DI 0.16's 13.3 rows are committee conditions, adopted under the product owner's ruling to go with the committee's recommendation: "after the last outcome is stored" (the `write` row) and "one per channel per cycle" (the `read` row).
+  - **For 287-d:** once a link defers its wake (`set_deferred_wake`), code that posts an outcome outside the scan cycle (the stop, the hand-over) must call `wake_command` itself. Nothing else raises the command thread's eventfd for that link.
+- **Taking an order.**
+  - A READ_NOW is refused REJECTED `NOT_SUPPORTED`: a local input is read every cycle.
+  - An order of another `generation`, or of another `config_epoch` (0 is the running one), is ended ABORTED `NOT_STARTED` (as D-218).
+  - An order that finds the claim table or the pending list full is refused BUSY. It cannot happen while the command thread keeps check 10, because both are sized to the link's capacity (`max_pending_writes`).
+- **Right before `write_outputs`**, in the order taken, each order is checked again:
+  1. its output exists and its list is one write, else `NOT_SUPPORTED`;
+  2. its device is enabled, else `CONFIG_MISMATCH`;
+  3. its channel is open, else REJECTED `COMM_FAIL`, with no HAL call;
+  4. its expiry (check 11), the answer of `judge_step` for EXPIRED;
+  5. its device's epoch, through `refuse_at_execution`;
+  6. for an AUTO order, check 6 through `ScanOrderHost::auto_allowed` (R-21, as PR 286); no host fails it closed, NOT_AUTHORISED `LOCAL_AUTHORITY`.
+
+  It is then claimed (`HeldOrders::claim`). An order the stop claimed first is dropped: nothing is written, and the stop has answered it.
+- **One line, two orders.** At most one write per line in a call (13.5). A later order of a line already in the call waits for the next cycle and is checked again then, so each line is written strictly in the order its orders were taken. The orders waiting stay within `max_pending_writes`.
+- **The write.** One `write_outputs` per channel per cycle, from buffers reserved at create. A VALUE step carries the order's raw value; a FIXED step carries the step's pattern.
+- **The results (13.5).**
+
+  | HAL result | Order result | `sent` |
+  |---|---|---|
+  | OK | OK | yes |
+  | REFUSED | DEVICE_ERROR `DEVICE_FAULT` | yes |
+  | UNKNOWN | TIMEOUT `NO_RESPONSE` | yes |
+  | NOT_WRITTEN | REJECTED `COMM_FAIL` | no |
+
+  - A `write_outputs` call that returns FAILED answers every order in it NOT_WRITTEN.
+  - The rate reservation follows `sent`: OK, REFUSED and UNKNOWN use it up, NOT_WRITTEN releases it (the command thread's `commit` and `release`).
+  - The times of the call are the first and last send.
+  - Each outcome is posted after the call, never before.
+- **The target's tag.**
+  - On OK, every local target, `rw` or `wo`, is UNCERTAIN with LOCAL_TIME and the written value (8.10), not GOOD: no local output is read back (13.2), so an OK is the only news of its level, and it settles an earlier UNKNOWN (the SCADA review of PR 332).
+  - On UNKNOWN, the target is BAD with COMM_FAIL, keeping its last value (`PointState::value`) until a later write settles it (13.2, 0.16).
+- **Device state.**
+  - Each device of a channel whose open succeeded is published RUNNING with the epoch `SCAN_DEVICE_EPOCH` (1), which never moves while the engine lives: a local device has no restart.
+  - A channel whose open failed (a null state in `ScanChannel`) is published CONNECTING, is not read, and refuses its orders as above.
+  - The hand-over of an opened state to the scan thread, its retry and the tags of a channel not open are 287-d's.
+- **Every order claimed is answered**, by a refusal or by its HAL result; none is dropped once claimed. 287-d (stop, reload, hand-over) must keep this rule. R-22 stays in force: the command thread refuses an output whose fail-safe is not compiled, before any order reaches the scan thread.
+- **Audit.** "No audit, no action" stays with the command thread, which journals each request before it queues the order (2.4). The scan thread has no way around it.
+- **Not in b2:** `set_safe_state` and the rule that an accepted order ends the fail-safe condition first (8.13.2), which are 287-c's; `at_start`, stop and the hand-over, which are 287-d's.
+
+Tests:
+- `ScanOrdersTest.*` (15, through a real `OrderLink` and the test HAL):
+  - each HAL result's answer and `sent`;
+  - a FAILED `write_outputs`;
+  - the `wo` target on OK, and the UNKNOWN tag keeping its value;
+  - a channel not open, with no HAL call;
+  - expiry, epoch, generation, `config_epoch` and READ_NOW refused, nothing sent;
+  - AUTO under local control;
+  - the stop's claim first;
+  - two orders of one line in two cycles, in order;
+  - one wake per cycle that posted, none otherwise;
+  - EAGAIN with a counter filled in advance, the outcome still seen;
+  - an OK after an UNKNOWN settling the target, and an OK on a `rw` target UNCERTAIN with LOCAL_TIME;
+  - two links that both posted in a cycle making one wake (`TwoLinksThatPostedMakeOneWake`): the bound across links is shown by this unit test, not by the trace, which runs one channel.
+- **Conformance test 3** (`FullOrderQueue.TenThousandCyclesAllocateNothing`): 10,000 cycles with the link kept full allocate nothing, the command side's admits and outcome reads included.
+- **Conformance test 29** (`ScanTrace.OrdersMakeOneReadAndAtMostOneWakePerCycle`, `ScanTrace.AWakeThatMeetsAFullCounterIsNotRetried`, `ScanTrace.ACycleThatPostsNoOutcomeMakesNoWrite`). The tracer now records each call's first argument as a descriptor. With orders on every cycle: one `read` per cycle, of the order eventfd only; at most one `write` per cycle, of the command thread's eventfd only; 300 orders written in 300 cycles. With the command thread's eventfd counter full and never read, every wake meets EAGAIN and is not retried: still at most one `write` per cycle. With a link and no order: no `write` at all. The probe's command thread reads the last cycle's outcomes after the stop, so that every order written is counted answered under load (the systems review of PR 332).
+- **Mutants**, each killed by the tests:
+  - a wake at every answer;
+  - NOT_WRITTEN counted as sent;
+  - no deferral of a second order of a line;
+  - an allocation in `write_orders`;
+  - no check 6;
+  - UNKNOWN not marking the tag;
+  - a wake without an outcome;
+  - a retry of the wake after EAGAIN, killed by `AWakeThatMeetsAFullCounterIsNotRetried` (the C++ review of PR 332).
+
 ## D-267: The point-limit test under ThreadSanitizer (#342)
 Date: 2026-12-08
 Phase / issue: 2, #342; follows D-128 (#192)
