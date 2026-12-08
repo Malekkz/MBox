@@ -228,6 +228,23 @@ protected:
         driver_.emplace(std::move(*driver));
         return true;
     }
+    // The simulator, then scada-drv-test --store with channel c1 at its
+    // port and c2 at `c2_port` on this host; false if either did not start.
+    bool launch_two(std::uint16_t c2_port) {
+        std::optional<ChildProcess> sim = sim_with_value({});
+        if (!sim.has_value()) {
+            return false;
+        }
+        sim_.emplace(std::move(*sim));
+        std::optional<ChildProcess> driver = start_from_store(
+            *sim_,
+            {"--endpoint", "c2", "tcp", "127.0.0.1", std::to_string(c2_port)});
+        if (!driver.has_value()) {
+            return false;
+        }
+        driver_.emplace(std::move(*driver));
+        return true;
+    }
     // scada-drv-test --store with channel c1 at `port` on this host, and
     // no simulator; false if it did not start.
     bool launch_at(std::uint16_t port, std::vector<std::string> extra = {}) {
@@ -496,6 +513,67 @@ TEST_F(StoreStart, AStopDuringAHeldLoadEndsTheDriver) {
     // The process has ended: its standard error is complete.
     EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="driver-load-abandoned")"));
     EXPECT_EQ(count_of(sim().out(), "request "), 0U);
+}
+
+// #324: a generation change of a running driver with two channels. The
+// reattach starts both workers again on new threads, and each worker's log
+// queue, kept across the change (D-213), passes to its new thread (D-260).
+// c2's connects are refused, so that its worker pushes into its queue both
+// before the change and after it: without the hand-over that push ended
+// the process. (A worker that never pushed left its queue without a
+// producer, and no change of thread was seen.)
+TEST_F(StoreStart, AGenerationChangeOfTwoChannelsRunsTheNewGeneration) {
+    const std::string two_channels =
+        one_device(ONE_POINT) +
+        "  - protocol: modbus\n"
+        "    file: drivers/modbus/c1.yaml\n"
+        "    channel: { name: c2, type: tcp }\n"
+        "    devices:\n"
+        "      - name: d2\n"
+        "        unit_id: 1\n"
+        "        points:\n"
+        "          - { name: q, address: { table: holding, register: 1, "
+        "type: uint16 } }\n";
+    constexpr std::string_view C2_REFUSED =
+        R"(MESSAGE_ID="driver-connection-refused" CHANNEL="c2")";
+    constexpr std::string_view REATTACH = R"(MESSAGE_ID="driver-reattach")";
+    start_tagd(
+        {{.name = "c1", .tags = {"d1.p"}}, {.name = "c2", .tags = {"d2.q"}}});
+    add_version(1, ID_A, generation_hash(), two_channels);
+    set_active(1);
+    const LocalPort refused(false);
+    ASSERT_TRUE(launch_two(refused.port()));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    ASSERT_TRUE(logs(driver(), C2_REFUSED));  // c2's worker has pushed
+    // A new generation, of another tag set, while both workers run.
+    const std::vector<ChannelTags> changed{
+        {.name = "c1", .tags = {"d1.p"}},
+        {.name = "c2", .tags = {"d2.q", "d2.extra"}}};
+    restart_tagd(&changed);
+    add_version(2, ID_B, generation_hash(), two_channels);
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-generation-changed")"));
+    // The new c2 worker pushes too, and the driver goes on.
+    EXPECT_TRUE(driver().wait_for_error(
+        [&](std::string_view err) {
+            const std::size_t reattach = err.find(REATTACH);
+            return reattach != std::string_view::npos &&
+                   err.find(C2_REFUSED, reattach) != std::string_view::npos;
+        },
+        WAIT_LIMIT))
+        << driver().err();
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_id"),
+        [](const scada_value& value) { return value.value == ID_B_TAG; }));
+    // c1 still works: after the reattach its point is BAD with NOT_INIT
+    // until the new generation's first poll (conformance test 30), so
+    // GOOD here is a read of the new generation.
+    EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
+        return good_with(value, SIM_VALUE);
+    })) << driver().err();
+    EXPECT_FALSE(has(driver().err(), "a second thread pushed"));
+    EXPECT_TRUE(stops_cleanly());
 }
 
 // The review of PR 254, item 1: `config_id` and `config_state` 1 are
@@ -2104,6 +2182,18 @@ protected:
                                              << line << ": " << driver().err();
     }
 
+    // A SELECT of `requester` answered OK, then the driver's `times`th log
+    // of a selection of out1 ended by its timeout (#324).
+    ::testing::AssertionResult selection_times_out(Requester& requester,
+                                                   std::size_t times) {
+        if (!selected(requester).has_value()) {
+            return ::testing::AssertionFailure() << "no selection";
+        }
+        return logs_times(R"(MESSAGE_ID="driver-selection-ended" )"
+                          R"(OUTPUT="out1" REASON="timeout")",
+                          times);
+    }
+
     // The `write` lines of the simulator: the writes that reached d1.
     std::size_t writes() { return count_of(sim().out(), "write "); }
 
@@ -3021,6 +3111,32 @@ TEST_F(GenerationChange, ASelectionOfTheOldGenerationCannotBeOperated) {
     observe();
     ASSERT_TRUE(device_runs());
     EXPECT_TRUE(not_selected(*again, *selection));
+    EXPECT_TRUE(stops_cleanly());
+    EXPECT_EQ(writes(), 0U) << sim().out();
+}
+
+// #324: the command thread's log queue, kept across the change (D-213),
+// passes to the new command thread (D-260). A selection's end is logged by
+// the command thread, before the change and after it; --park-at-starts
+// keeps the old command thread's id taken at the start, so that the new
+// command thread is certainly another thread. Without the hand-over its
+// first push ended the process.
+TEST_F(GenerationChange, TheNewCommandThreadLogsASelectionsEnd) {
+    const std::string yaml = output_yaml(", sbo: true, select_timeout: 1s");
+    const std::unique_ptr<Requester> requester =
+        run_first(yaml, {"--park-at-starts"});
+    ASSERT_NE(requester, nullptr) << "no requester or driver";
+    // The old command thread's push.
+    ASSERT_TRUE(selection_times_out(*requester, 1));
+    change_to(2, yaml, {"cmd"});
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-generation-changed")"));
+    const std::unique_ptr<Requester> again = attach_requester();
+    ASSERT_NE(again, nullptr) << "no requester in the new generation";
+    observe();
+    ASSERT_TRUE(device_runs());
+    // The new command thread's push.
+    EXPECT_TRUE(selection_times_out(*again, 2));
+    EXPECT_FALSE(has(driver().err(), "a second thread pushed"));
     EXPECT_TRUE(stops_cleanly());
     EXPECT_EQ(writes(), 0U) << sim().out();
 }
