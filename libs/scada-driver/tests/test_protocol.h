@@ -75,9 +75,14 @@ enum class TextForm : std::uint8_t {
     FRAME,   // the units' bytes, a view of the frame
     LATIN1,  // `encoding: latin1`: converted to UTF-8 in the text buffer
     // Faults, set in code only: LATIN1 with a `text_used` past the free
-    // part, and a sample pointing into the protocol's own memory.
+    // part; a sample pointing into the protocol's own memory; a view that
+    // starts in the frame and runs 2 bytes past its end (into the engine's
+    // receive buffer); LATIN1 whose sample runs 2 bytes past the used part
+    // of the text buffer.
     PAST_FREE,
     OUTSIDE,
+    PAST_FRAME,
+    PAST_USED,
 };
 
 // The binding of a point: the units it reads.
