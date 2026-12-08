@@ -404,6 +404,21 @@ private:
 
 // One device: its unit, its points in the order of the file, then one
 // point per identity check that reads an address (D-147).
+// Holds every output of `device` whose target's first register is at
+// least `first` (D-258).
+void hold_outputs_from(std::uint32_t first, CompiledDevice& device) {
+    for (CompiledOutput& output : device.outputs) {
+        const auto* bound =
+            output.point < device.points.size()
+                ? dynamic_cast<const TestPoint*>(
+                      device.points[output.point].protocol.get())
+                : nullptr;
+        if (bound != nullptr && bound->first >= first) {
+            output.held = HELD_REASON;
+        }
+    }
+}
+
 void bind_device(Binder& binder, NodeId device_node, CompiledDevice& device) {
     binder.device(device_node, device);
     std::size_t point_index = 0;
@@ -489,6 +504,9 @@ Status TestProtocol::configure_throwing(const DriverConfig& config,
             }
             CompiledDevice& device = channel.devices[device_index++];
             bind_device(binder, device_node, device);
+            if (held_from_) {
+                hold_outputs_from(*held_from_, device);
+            }
             if (faults_.configure_unit == device.unit) {
                 allocate_what_no_system_grants();
             }

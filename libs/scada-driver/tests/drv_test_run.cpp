@@ -165,7 +165,7 @@ int scada::driver::test::drv_test_run(int argc, char** argv,
                       driver::test::AllocationFaults{
                           .configure_unit = options->fail_configure_unit,
                           .plan_unit = options->fail_plan_unit},
-                      options->not_run_rtu);
+                      options->not_run_rtu, options->held_from);
         set_holds(*options);
         const auto& named = options->named_endpoints;
         auto transports = [&named](const driver::CompiledChannel& channel,

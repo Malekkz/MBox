@@ -96,6 +96,11 @@ struct TestPoint final : ProtocolData {
     TextForm text = TextForm::FRAME;  // for a STRING point
 };
 
+// The reason `TestProtocol(…, held_from)` gives an output it holds
+// (D-258): fixed text, as CompiledOutput::held asks.
+inline constexpr std::string_view HELD_REASON =
+    "writes from this register on are not in this build";
+
 // Test hooks of #299 (D-250): `configure` or `plan` of the device whose
 // unit is given makes an allocation no system grants, so that a real
 // std::bad_alloc meets the protocol's own catch.
@@ -118,11 +123,18 @@ public:
     // `not_run_rtu`: `configure` declares every `rtu` and `rtu_over_tcp`
     // channel not runnable, as a build without RTU framing does
     // (`scada-drv-test --not-run-rtu`; D-244).
+    // `held_from`: `configure` holds every output whose target's first
+    // register is at least this one (CompiledOutput::held, DI 8.2 check 3,
+    // 0.15), as a build that cannot write part of a device yet does
+    // (`scada-drv-test --held-from REGISTER`; D-258). The target's register
+    // is one of the output's digested keys (D-214).
     explicit TestProtocol(bool unwritable_shapes, AllocationFaults faults = {},
-                          bool not_run_rtu = false) noexcept
+                          bool not_run_rtu = false,
+                          std::optional<std::uint32_t> held_from = {}) noexcept
         : unwritable_shapes_(unwritable_shapes),
           faults_(faults),
-          not_run_rtu_(not_run_rtu) {}
+          not_run_rtu_(not_run_rtu),
+          held_from_(held_from) {}
     // Binds the Modbus addresses of a subset of Annex A
     // (`test_protocol_configure.cpp`), for the compile step's tests; most
     // tests build their configuration in code instead. An allocation
@@ -168,6 +180,7 @@ private:
     bool unwritable_shapes_ = false;
     AllocationFaults faults_;
     bool not_run_rtu_ = false;
+    std::optional<std::uint32_t> held_from_;
 };
 
 }  // namespace scada::driver::test

@@ -28,6 +28,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace scada::driver {
@@ -288,6 +289,13 @@ struct CompiledOutput {
     std::string panel_input{};
     bool panel_active = true;
     OutputFailSafe fail_safe{};
+    // Why this build's protocol cannot write the output yet, set by its
+    // `configure` (DI 8.2 check 3, 0.15; D-258); empty: it can. Fixed text
+    // of the protocol, which outlives every compiled configuration, never
+    // text the compile allocates. It follows from the protocol and the
+    // output's digested keys alone (D-214), so a reload that keeps the
+    // output keeps it exactly while it still applies.
+    std::string_view held{};
     // The output's own keys, its fail-safe actions, its target's keys and
     // the enumerations it may read (D-214), and its area authority.
     RowDigest digest{};

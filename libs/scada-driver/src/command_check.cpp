@@ -513,13 +513,14 @@ CheckOutcome check_write(const scada_write_request& request,
                          std::int64_t now_ns,
                          const SelectionVerdict& verdict) noexcept {
     const CompiledOutput& output = *target.output;
-    // 3: the operation against the kind and control model, then R-22: no
-    // write and no selection on an output whose fail-safe or refresh is
-    // not carried out yet; CANCEL follows its own rules.
+    // 3: the operation against the kind and control model, then R-22 and
+    // the protocol's hold: no write and no selection on an output whose
+    // fail-safe or refresh is not carried out yet, or that its protocol
+    // cannot write yet; CANCEL follows its own rules.
     if (!allowed_operation(request, output)) {
         return answer(rejected(Reason::WRONG_CONTROL_MODEL));
     }
-    if (request.operation != SCADA_OP_CANCEL && commands_held_by_r22(output)) {
+    if (request.operation != SCADA_OP_CANCEL && commands_held(output)) {
         return answer(rejected(Reason::NOT_SUPPORTED));
     }
     // 4: the value (a CANCEL carries none).

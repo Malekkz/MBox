@@ -127,6 +127,7 @@ constexpr std::string_view USAGE =
     "           [--hold-written FIFO] [--gate-takes PATH]\n"
     "           [--unreadable-loads N] [--zone-dir DIR]\n"
     "           [--unwritable-shapes] [--not-run-rtu]\n"
+    "           [--held-from REGISTER]\n"
     "           [--reload-ignore-offers]\n"
     "           [--fail-configure-allocation UNIT]\n"
     "           [--fail-plan-allocation UNIT]\n"
@@ -183,6 +184,9 @@ constexpr std::string_view USAGE =
     "makes the protocol report no point's raw shape writable.\n"
     "--not-run-rtu makes the protocol declare every rtu and rtu_over_tcp\n"
     "channel not runnable: it runs as a disabled one, with a record.\n"
+    "--held-from makes the protocol hold every output whose target's first\n"
+    "register is at least REGISTER: commands to it are refused\n"
+    "NOT_SUPPORTED, with a record.\n"
     "--fail-configure-allocation and --fail-plan-allocation make the\n"
     "protocol's configure or plan of the device of unit UNIT ask for a\n"
     "block no system grants: the load ends out of memory and is retried.\n"
@@ -363,7 +367,8 @@ public:
             !options_.fault_loads.empty() || !options_.fault_starts.empty() ||
             options_.settings.reload_fallback_bytes != RELOAD_FALLBACK_BYTES ||
             !options_.settings.zone_dir.empty() || options_.unwritable_shapes ||
-            options_.not_run_rtu || options_.fail_configure_unit.has_value() ||
+            options_.not_run_rtu || options_.held_from.has_value() ||
+            options_.fail_configure_unit.has_value() ||
             options_.fail_plan_unit.has_value() ||
             options_.settings.offer_with_strings_pending ||
             options_.settings.pin_small_block_at_attach) {
@@ -374,6 +379,7 @@ public:
                      "--unreadable-loads, --fault-loads, --fault-starts, "
                      "--reload-fallback-bytes, "
                      "--zone-dir, --unwritable-shapes, --not-run-rtu, "
+                     "--held-from, "
                      "--fail-configure-allocation, --fail-plan-allocation, "
                      "--offer-with-strings-pending and "
                      "--pin-small-block-at-attach only with --store\n"
@@ -494,6 +500,14 @@ private:
             (arg == "--fail-plan-allocation" ? options_.fail_plan_unit
                                              : options_.fail_configure_unit) =
                 unit;
+            return true;
+        }
+        if (arg == "--held-from") {
+            std::uint32_t first = 0;
+            if (!take(first, std::numeric_limits<std::uint32_t>::max())) {
+                return false;
+            }
+            options_.held_from = first;
             return true;
         }
         return std::nullopt;

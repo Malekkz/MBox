@@ -2437,13 +2437,21 @@ protected:
     }
 
     // Version `number` of `yaml` under the running tag set, made active;
-    // true once the driver logged it applied.
+    // true once the driver logged it applied: one `driver-reload-applied`
+    // more than before, so that a second reload waits for its own.
     ::testing::AssertionResult reload_to(std::size_t number,
                                          const std::string& yaml) {
+        constexpr std::string_view RELOAD_APPLIED =
+            R"(MESSAGE_ID="driver-reload-applied")";
+        const std::size_t before = count_of(driver().err(), RELOAD_APPLIED);
         add_version(number, number == 2 ? ID_B : id_of(number),
                     generation_hash(), yaml, {"cmd"});
         set_active(number);
-        if (!logs(driver(), R"(MESSAGE_ID="driver-reload-applied")")) {
+        if (!driver().wait_for_error(
+                [&](std::string_view err) {
+                    return count_of(err, RELOAD_APPLIED) > before;
+                },
+                WAIT_LIMIT)) {
             return ::testing::AssertionFailure() << driver().err();
         }
         return ::testing::AssertionSuccess();
@@ -2506,6 +2514,97 @@ TEST_F(LiveReloadCommands, AnEndedOutputsSelectionCannotBeOperated) {
                    SCADA_RESULT_REJECTED, NOT_SELECTED));
     EXPECT_TRUE(stops_cleanly());
     EXPECT_EQ(writes(), 0U) << sim().out();
+}
+
+// --- An output its protocol cannot write yet (DI 8.2 check 3, 0.15;
+// D-258). Review by a person: command handling. scada-drv-test
+// --held-from 2 holds every output whose target starts at register 2 or
+// later: out1 on d1.level (register 2).
+
+// The reason NOTHING_TO_CANCEL of a result (DI 9.4: the reason in the upper
+// 16 bits).
+constexpr std::int32_t NOTHING_TO_CANCEL = 2 << 16;
+
+// output_yaml() with d1.level on register `level`, out1 on it.
+std::string output_yaml_at(std::uint32_t level) {
+    const std::string points =
+        "          - { name: p, address: { table: holding, register: 1, "
+        "type: uint16 } }\n"
+        "          - { name: level, access: rw, storage: volatile, address: "
+        "{ table: holding, register: " +
+        std::to_string(level) + ", type: uint16 } }\n";
+    return one_device(points) +
+           "outputs:\n"
+           "  - { name: out1, area: a, safe_state: { value: 0 }, kind: "
+           "setpoint, target: d1.level, no_feedback: true, sbo: true }\n";
+}
+
+// The SELECT, an OPERATE and the DIRECT are refused REJECTED
+// NOT_SUPPORTED with nothing sent; CANCEL follows its own rules (no
+// selection: OK NOTHING_TO_CANCEL); READ_NOW is carried out; the start log
+// names the output with the protocol's reason.
+TEST_F(LiveReloadCommands,
+       AnOutputItsProtocolHoldsRefusesEveryWriteButNotReadNow) {
+    std::unique_ptr<Requester> requester =
+        run_first(output_yaml_at(2), {"--held-from", "2"});
+    ASSERT_NE(requester, nullptr);
+    EXPECT_TRUE(has(driver().err(),
+                    R"(MESSAGE_ID="driver-output-held" OUTPUT="out1" )"
+                    R"(TARGET="d1.level" RULE="protocol")"))
+        << driver().err();
+    EXPECT_TRUE(
+        has(driver().err(),
+            R"(REASON="writes from this register on are not in this build")"));
+    const std::uint32_t level = requester->handle("d1.level");
+    scada_write_request request = direct(level, SELECTED_VALUE);
+    request.operation = SCADA_OP_SELECT;
+    EXPECT_TRUE(rejected_not_supported(post_and_answer(*requester, request)));
+    request.operation = SCADA_OP_OPERATE;
+    request.select_request_id = 1;
+    EXPECT_TRUE(rejected_not_supported(post_and_answer(*requester, request)));
+    request.operation = SCADA_OP_DIRECT;
+    request.select_request_id = 0;
+    request.source = SCADA_SOURCE_AUTO;
+    request.user_id = 0;
+    EXPECT_TRUE(rejected_not_supported(post_and_answer(*requester, request)));
+    // CANCEL and READ_NOW carry no value.
+    request = direct(level, 0);
+    request.value_type = 0;
+    request.operation = SCADA_OP_CANCEL;
+    request.select_request_id = 1;
+    EXPECT_TRUE(is(post_and_answer(*requester, request), SCADA_RESULT_OK,
+                   NOTHING_TO_CANCEL));
+    request.operation = SCADA_OP_READ_NOW;
+    request.select_request_id = 0;
+    EXPECT_TRUE(is(post_and_answer(*requester, request), SCADA_RESULT_OK, 0));
+    EXPECT_TRUE(stops_cleanly());
+    EXPECT_EQ(writes(), 0U) << sim().out();
+}
+
+// The hold follows the output's keys across live reloads: out1 is held on
+// register 2, takes a SELECT and its OPERATE once moved to register 0 (and
+// is written once), and is held again back on register 2, with nothing
+// more written.
+TEST_F(LiveReloadCommands, AReloadKeepsTheProtocolsHoldOnlyWhileItApplies) {
+    std::unique_ptr<Requester> requester =
+        run_first(output_yaml_at(2), {"--held-from", "2"});
+    ASSERT_NE(requester, nullptr);
+    scada_write_request select =
+        direct(requester->handle("d1.level"), SELECTED_VALUE);
+    select.operation = SCADA_OP_SELECT;
+    EXPECT_TRUE(rejected_not_supported(post_and_answer(*requester, select)));
+    // The point's register is on the device's reset row: d1 starts again,
+    // and check 8 takes writes once it runs.
+    ASSERT_TRUE(reload_to(2, output_yaml_at(0)));
+    ASSERT_TRUE(device_runs());
+    const std::optional<std::uint64_t> selection = selected(*requester);
+    ASSERT_TRUE(selection.has_value()) << driver().err();
+    EXPECT_TRUE(is(operate(*requester, selection.value()), SCADA_RESULT_OK, 0));
+    EXPECT_TRUE(prints(sim(), "write "));
+    ASSERT_TRUE(reload_to(3, output_yaml_at(2)));
+    EXPECT_TRUE(rejected_not_supported(post_and_answer(*requester, select)));
+    EXPECT_TRUE(stops_cleanly());
+    EXPECT_EQ(writes(), 1U) << sim().out();
 }
 
 // A channel key on the reconnect row (here `max_pending_writes`) closes
