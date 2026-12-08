@@ -7,8 +7,12 @@
 # (after byte order, word order and parts). Each protocol and its simulator
 # (#105, #106) add the bytes half to a copy of a line with two fields that
 # the framework's test ignores: `bytes=<hex>` (the bytes on the wire) and
-# `binding=<text>` (the point's protocol address). Every example is
-# invented.
+# `binding=<text>` (the point's protocol address). A protocol may add two
+# more that the framework's test also ignores: `point_keys=<text>` (keys of
+# the point besides its address) and `raw_pattern=<width>:<0xhex>` (the
+# raw value's width and pattern, where they differ from those `raw=`
+# writes: a number assembled from digits, steps or date fields). Every
+# example is invented.
 #
 # One item per line; `#` starts a comment. Fields are separated by spaces.
 #
@@ -87,6 +91,7 @@ rules half_gain tag=float64 gain=0.5
 rules offset_plus1 tag=float64 offset=1
 rules offset_minus1 tag=float64 offset=-1
 rules uint_offset_neg tag=uint64 offset_i=-1
+rules dp_places tag=int64 double_point=0:0,1:1,2:2,3:3
 
 # --- Samples: markers on the pattern (step 1) -------------------------------
 
@@ -124,6 +129,21 @@ sample states raw=signed:16:2 -> value=int64:2 quality=UNCERTAIN flags=OUT_OF_RA
 sample states raw=float32:0x403FFDF4 -> value=int64:3 quality=GOOD flags=LOCAL_TIME
 sample flag_inverted raw=bool:1 -> value=bool:0 quality=GOOD flags=LOCAL_TIME
 
+# --- Raw values of the protocols' address shapes (#105) ---------------------
+# The framework's half of the Modbus lines below: integers of 32 and 64
+# bits, a number of base-10,000 digits, times from a count of steps and
+# from date fields, and a double point's code.
+sample plain_int raw=signed:32:-123456789 -> value=int64:-123456789 quality=GOOD flags=LOCAL_TIME
+sample plain_int raw=signed:64:-1234567890123 -> value=int64:-1234567890123 quality=GOOD flags=LOCAL_TIME
+sample plain_int raw=unsigned:32:305419896 -> value=int64:305419896 quality=GOOD flags=LOCAL_TIME
+sample plain_int raw=unsigned:32:12345678 -> value=int64:12345678 quality=GOOD flags=LOCAL_TIME
+sample plain_int raw=unsigned:48:1234567890 -> value=int64:1234567890 quality=GOOD flags=LOCAL_TIME
+sample event_time raw=time:1700000000000000000 -> value=int64:1700000000000000000 quality=GOOD flags=LOCAL_TIME
+sample event_time raw=time:1700000000123000000 -> value=int64:1700000000123000000 quality=GOOD flags=LOCAL_TIME
+sample event_time raw=time:1700000000123456700 -> value=int64:1700000000123456700 quality=GOOD flags=LOCAL_TIME
+sample event_time raw=time:1700000000456000000 -> value=int64:1700000000456000000 quality=GOOD flags=LOCAL_TIME
+sample dp_places raw=unsigned:2:2 -> value=int64:2 quality=GOOD flags=LOCAL_TIME
+sample dp_places raw=unsigned:2:3 -> value=int64:3 quality=BAD flags=LOCAL_TIME
 # --- Writes (8.4) -----------------------------------------------------------
 
 write setpoint_kw raw_type=signed:16 value=float64:0x4029000000000000 -> raw=0x007D written=float64:0x4029000000000000
@@ -215,3 +235,24 @@ sample uint_exact raw=unsigned:64:9007199254740993 bytes=0020000000000001 bindin
 sample ranged raw=unsigned:16:4001 bytes=0FA1 binding={table:holding,register:7} -> value=int64:4001 quality=UNCERTAIN flags=OUT_OF_RANGE,LOCAL_TIME
 sample flag_inverted raw=bool:1 bytes=01 binding={table:coil,register:4} -> value=bool:0 quality=GOOD flags=LOCAL_TIME
 sample event_time raw=time:1700000000123456789 bytes=17979CFE3D85CD15 binding={table:input,register:0,type:epoch,width:64,resolution:1ns} -> value=int64:1700000000123456789 quality=GOOD flags=LOCAL_TIME
+# Integers of two and four registers in both word orders.
+sample plain_int raw=signed:32:-123456789 bytes=F8A432EB binding={table:holding,register:0,type:int32} -> value=int64:-123456789 quality=GOOD flags=LOCAL_TIME
+sample plain_int raw=signed:32:-123456789 bytes=32EBF8A4 binding={table:holding,register:0,type:int32,word_order:little} -> value=int64:-123456789 quality=GOOD flags=LOCAL_TIME
+sample plain_int raw=signed:64:-1234567890123 bytes=FFFFFEE08E04FB35 binding={table:input,register:0,type:int64} -> value=int64:-1234567890123 quality=GOOD flags=LOCAL_TIME
+sample plain_int raw=signed:64:-1234567890123 bytes=FB358E04FEE0FFFF binding={table:input,register:0,type:int64,word_order:little} -> value=int64:-1234567890123 quality=GOOD flags=LOCAL_TIME
+# `parts`, most significant first: register 1 holds the high word.
+sample plain_int raw=unsigned:32:305419896 bytes=56781234 binding={table:holding,parts:[{register:1},{register:0}],type:uint32} -> value=int64:305419896 quality=GOOD flags=LOCAL_TIME
+# `mod10k`: 1234, 5678 is 12,345,678; 12, 3456, 7890 in little word order
+# is 1,234,567,890. The pattern is the registers, most significant first.
+sample plain_int raw=unsigned:32:12345678 raw_pattern=32:0x04D2162E bytes=04D2162E binding={table:holding,register:0,type:mod10k,count:2} -> value=int64:12345678 quality=GOOD flags=LOCAL_TIME
+sample plain_int raw=unsigned:48:1234567890 raw_pattern=48:0x000C0D801ED2 bytes=1ED20D80000C binding={table:input,register:0,type:mod10k,count:3,word_order:little} -> value=int64:1234567890 quality=GOOD flags=LOCAL_TIME
+# `epoch` in steps of 1 s, 1 ms and 100 ns: the pattern is the count.
+sample event_time raw=time:1700000000000000000 raw_pattern=32:0x6553F100 bytes=6553F100 binding={table:input,register:0,type:epoch,width:32,resolution:1s} -> value=int64:1700000000000000000 quality=GOOD flags=LOCAL_TIME
+sample event_time raw=time:1700000000123000000 raw_pattern=64:0x0000018BCFE5687B bytes=0000018BCFE5687B binding={table:input,register:0,type:epoch,width:64,resolution:1ms} -> value=int64:1700000000123000000 quality=GOOD flags=LOCAL_TIME
+sample event_time raw=time:1700000000123456700 raw_pattern=64:0x003C6568F1415687 bytes=003C6568F1415687 binding={table:input,register:0,type:epoch,width:64,resolution:100ns} -> value=int64:1700000000123456700 quality=GOOD flags=LOCAL_TIME
+# `datetime` 2023-11-14 22:13:20.456: the pattern is the first four fields.
+sample event_time raw=time:1700000000456000000 raw_pattern=64:0x07E7000B000E0016 bytes=07E7000B000E0016000D001401C8 binding={table:holding,register:0,type:datetime,fields:[year,month,day,hour,minute,second,ms]} -> value=int64:1700000000456000000 quality=GOOD flags=LOCAL_TIME
+# A double point of two coils (on, then off) and of three discrete inputs
+# with the fault set: on × 2 + off, 3 with the fault (BAD, a faulty state).
+sample dp_places raw=unsigned:2:2 bytes=01 binding={on:{table:coil,register:0},off:{table:coil,register:1}} point_keys={kind:double_point} -> value=int64:2 quality=GOOD flags=LOCAL_TIME
+sample dp_places raw=unsigned:2:3 bytes=07 binding={on:{table:discrete,register:0},off:{table:discrete,register:1},fault:{table:discrete,register:2}} point_keys={kind:double_point} -> value=int64:3 quality=BAD flags=LOCAL_TIME

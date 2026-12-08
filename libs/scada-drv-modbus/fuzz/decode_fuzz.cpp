@@ -16,9 +16,11 @@
 #include "scada/driver/point_rules.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
+#include "scada/driver/sample_processing.h"
 #include "scada/drv_modbus/binding.h"
 #include "scada/drv_modbus/frame.h"
 #include "scada/drv_modbus/protocol.h"
+#include "scada/tag/types.h"
 
 #include <algorithm>
 #include <array>
@@ -156,6 +158,38 @@ driver::Request request_of(const driver::CompiledDevice& device, Table table,
     return request;
 }
 
+// 10^(4 × count), the bound of a `mod10k` value of `count` registers.
+std::uint64_t mod10k_bound(std::uint16_t count) {
+    constexpr std::uint64_t BASE = 10'000;
+    std::uint64_t bound = 1;
+    for (std::uint16_t part = 0; part < count; ++part) {
+        bound *= BASE;
+    }
+    return bound;
+}
+
+// One delivered sample of `point`: a DEVICE_INVALID one is BAD with
+// OUT_OF_RANGE (DI 5.2); a VALUE one has the point's kind and width, and
+// a `mod10k` one is below 10^(4 × count) (the C++ review of PR 319).
+void check_sample(const driver::CompiledPoint& point,
+                  const driver::RawSample& sample) {
+    if (sample.outcome == driver::Outcome::DEVICE_INVALID) {
+        require(sample.mark.quality == scada::tag::Quality::BAD);
+        require(sample.mark.flags ==
+                scada::tag::to_raw(scada::tag::QualityFlag::OUT_OF_RANGE));
+        return;
+    }
+    require(sample.outcome == driver::Outcome::VALUE);
+    require(sample.raw.kind == point.rules.raw_kind);
+    require(sample.raw.width == point.rules.raw_width);
+    const auto* binding =
+        dynamic_cast<const ModbusPoint*>(point.protocol.get());
+    require(binding != nullptr);
+    if (binding->type == RawType::MOD10K) {
+        require(sample.raw.number_u < mod10k_bound(binding->count));
+    }
+}
+
 void check(const driver::CompiledDevice& device, const driver::Request& request,
            std::span<const std::byte> received, std::uint32_t skip) {
     const modbus::ModbusProtocol protocol;
@@ -189,14 +223,7 @@ void check(const driver::CompiledDevice& device, const driver::Request& request,
     for (const driver::DeliveredSample& sample : sink.samples()) {
         require(std::find(request.points.begin(), request.points.end(),
                           sample.point) != request.points.end());
-        const driver::PointRules& rules = device.points.at(sample.point).rules;
-        if (sample.sample.outcome == driver::Outcome::DEVICE_INVALID) {
-            continue;
-        }
-        require(sample.sample.outcome == driver::Outcome::VALUE);
-        require(sample.sample.raw.width >= 1 &&
-                sample.sample.raw.width <= driver::RAW_MAX_WIDTH);
-        require(sample.sample.raw.kind == rules.raw_kind);
+        check_sample(device.points.at(sample.point), sample.sample);
     }
 }
 

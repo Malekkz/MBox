@@ -202,6 +202,26 @@ void expect_same(const RawValue& got, const RawValue& want, int line) {
     EXPECT_EQ(fields_of(got), fields_of(want)) << "line " << line;
 }
 
+// `raw_pattern=<width>:<0xhex>`: the width and pattern of a raw value
+// whose pattern is not its number (mod10k, epoch, datetime), put on
+// `want`; false when it does not parse.
+bool take_pattern(std::string_view text, RawValue& want) {
+    const std::size_t colon = text.find(':');
+    if (colon == std::string_view::npos) {
+        return false;
+    }
+    const std::optional<unsigned> width =
+        number<unsigned>(text.substr(0, colon));
+    const std::optional<std::uint64_t> pattern =
+        number<std::uint64_t>(text.substr(colon + 1), HEX);
+    if (!width || !pattern || *width == 0 || *width > driver::RAW_MAX_WIDTH) {
+        return false;
+    }
+    want.width = static_cast<std::uint8_t>(*width);
+    want.pattern = *pattern;
+    return true;
+}
+
 // The value of field `key=` of `line`, or empty.
 std::string field(const std::string& line, std::string_view key) {
     std::istringstream words(line);
@@ -215,6 +235,26 @@ std::string field(const std::string& line, std::string_view key) {
     return {};
 }
 
+// The raw value of `line`: its `raw=`, with the width and pattern of its
+// `raw_pattern=` when it has one; nothing when either does not parse.
+std::optional<RawValue> want_of(const std::string& line) {
+    std::optional<RawValue> want = raw_of(field(line, "raw"));
+    const std::string pattern = field(line, "raw_pattern");
+    if (want && !pattern.empty() && !take_pattern(pattern, *want)) {
+        return std::nullopt;
+    }
+    return want;
+}
+
+// A device whose point 0 has `line`'s `point_keys=` and `binding=`.
+std::string yaml_of(const std::string& line) {
+    const std::string keys = field(line, "point_keys");
+    return one_device("        - { name: p, " +
+                      (keys.empty() ? std::string() : address_of(keys) + ", ") +
+                      "address: { " + address_of(field(line, "binding")) +
+                      " } }\n");
+}
+
 TEST(Golden, TheBytesOfEveryModbusVectorDecodeToItsRawValue) {
     std::ifstream input(SCADA_DRIVER_VECTORS);
     ASSERT_TRUE(input.good()) << SCADA_DRIVER_VECTORS;
@@ -226,14 +266,12 @@ TEST(Golden, TheBytesOfEveryModbusVectorDecodeToItsRawValue) {
         if (!line.starts_with("sample ") || field(line, "binding").empty()) {
             continue;
         }
-        const std::optional<RawValue> want = raw_of(field(line, "raw"));
+        const std::optional<RawValue> want = want_of(line);
         const std::optional<std::vector<std::byte>> data =
             bytes_of(field(line, "bytes"));
         ASSERT_TRUE(want.has_value() && data.has_value())
             << "line " << number_of_line << " does not parse";
-        const std::string yaml =
-            one_device("        - { name: p, address: { " +
-                       address_of(field(line, "binding")) + " } }\n");
+        const std::string yaml = yaml_of(line);
         const std::optional<RawValue> got =
             decoded(yaml, data.value_or(std::vector<std::byte>{}));
         ASSERT_TRUE(got.has_value()) << "line " << number_of_line;
@@ -242,8 +280,9 @@ TEST(Golden, TheBytesOfEveryModbusVectorDecodeToItsRawValue) {
         ++checked;
     }
     // Conformance test 5 asks for one vector with `word_order: little`; the
-    // file has ten Modbus vectors.
-    EXPECT_GE(checked, 10);
+    // file has 23 Modbus vectors, one or more of every shape decoded today
+    // (the C++ review of PR 319).
+    EXPECT_GE(checked, 23);
 }
 
 }  // namespace
