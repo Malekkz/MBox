@@ -2265,13 +2265,46 @@ TEST(GenerationChangeMemory, TheConvertingTreeToTheConvertingTreeAddsNoMemory) {
     EXPECT_EQ(figures.large_allocations, 0);
 }
 
+// Every change after the first against the first: VmPeak and the heap see
+// a leak that maps memory or moves the brk; VmHWM sees one inside a
+// thread's malloc arena, whose address space is reserved up front (the
+// systems review of PR 335). VmHWM's tolerance is four times the drift
+// measured over four changes without a leak (224 KiB). D-261.
+::testing::AssertionResult later_changes_add_nothing(
+    const ChangesFigures& figures) {
+    constexpr std::int64_t HWM_DRIFT_KIB = 1024;
+    ::testing::AssertionResult result = ::testing::AssertionSuccess();
+    bool failed = false;
+    for (std::size_t change = 1; change < figures.peak_kib.size(); ++change) {
+        const bool peak = figures.peak_kib[change] <= figures.peak_kib[0];
+        const bool hwm =
+            figures.hwm_kib[change] <= figures.hwm_kib[0] + HWM_DRIFT_KIB;
+        const bool heap = figures.heap_kib[change] == figures.heap_kib[0];
+        if (!peak || !hwm || !heap) {
+            if (!failed) {
+                result = ::testing::AssertionFailure();
+                failed = true;
+            }
+            result << "change " << change + 1 << ": VmPeak "
+                   << figures.peak_kib[change] << " KiB (change 1 "
+                   << figures.peak_kib[0] << "), VmHWM "
+                   << figures.hwm_kib[change] << " KiB (change 1 "
+                   << figures.hwm_kib[0] << " + " << HWM_DRIFT_KIB << "), heap "
+                   << figures.heap_kib[change] << " KiB (change 1 "
+                   << figures.heap_kib[0] << ")\n";
+        }
+    }
+    return result;
+}
+
 // #325 (D-261): five changes of one channel of the converting tree, the
 // tag set alternating. The start's peak is its compile's, reached before the
 // worker's log queue is made (kept for the process's life, D-213), so the
 // first change's VmPeak is above the start's by that queue's ring and a
 // one-time growth of the heap. This tree's test above therefore holds no
 // VmPeak against the start; this one holds every later change against the
-// first, which a leak at each change would fail.
+// first in VmPeak, VmHWM and the heap, which a leak at each change would
+// fail.
 TEST(GenerationChangeMemory,
      FiveChangesOfTheConvertingTreeAddNothingAfterTheFirst) {
     constexpr std::size_t CHANGES = 5;
@@ -2281,10 +2314,8 @@ TEST(GenerationChangeMemory,
     report_changes(figures, "the converting tree");
     ASSERT_EQ(figures.peak_kib.size(), CHANGES);
     EXPECT_GT(figures.peak_kib[0], 0);
-    for (std::size_t change = 1; change < CHANGES; ++change) {
-        EXPECT_LE(figures.peak_kib[change], figures.peak_kib[0])
-            << "change " << change + 1;
-    }
+    EXPECT_GT(figures.hwm_kib[0], 0);
+    EXPECT_TRUE(later_changes_add_nothing(figures));
     // No large container went back to the heap (D-240).
     EXPECT_EQ(figures.large_allocations, 0);
 }

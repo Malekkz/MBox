@@ -6733,10 +6733,22 @@ Cause, measured on `main` at `67fba85` in the perf build. VmSize was sampled fro
 The growth is one-time. Five changes in one run, the tag set alternating (A, B, A, B, A), give the same VmPeak (276,024 KiB) and the same heap (404 KiB) after each, in two runs. VmHWM stays within 16 KiB of the first change.
 
 Decision:
-- The converting tree's generation change is held change to change: VmPeak after each of changes 2 to 5 is at most VmPeak after change 1, with no large allocation (D-240). The test is `GenerationChangeMemory.FiveChangesOfTheConvertingTreeAddNothingAfterTheFirst`, built on the harness `run_changes`.
+- The converting tree's generation change is held change to change. After each of changes 2 to 5, against change 1:
+  - VmPeak is at most change 1's;
+  - VmHWM is at most change 1's plus 1 MiB;
+  - the heap (brk) is equal to change 1's;
+  - there is no large allocation (D-240).
+  The test is `GenerationChangeMemory.FiveChangesOfTheConvertingTreeAddNothingAfterTheFirst`, built on the harness `run_changes`.
 - The check against the start stays as it is wherever it holds. No margin, limit or baseline of any test changes, and the converting tree's existing test is unchanged.
 
-Reason: a leak at each change would make every change's VmPeak higher than the one before. Change to change catches that; against the start it cannot, because the start's peak comes before memory the driver keeps for its whole life. Moving the start's baseline to include that memory was rejected: it would raise the figure a check compares against. Making the log queues before the first compile is not possible, since the channels are known only after the load.
+Reason: each figure catches a different kind of leak at each change.
+- A leak that maps new memory raises VmPeak.
+- A leak that moves the brk grows the heap.
+- A leak inside a thread's malloc arena moves neither, since glibc reserves an arena's 64 MiB of address space up front, but it raises VmHWM as the leaked pages are touched.
+
+VmHWM is given 1 MiB over change 1. Without a leak it drifted at most 224 KiB over four changes. The systems review's mutant (512 blocks of 1 KiB leaked at each start of `Worker::serve`) left VmPeak and the heap unchanged and raised VmHWM by about 520 KiB per change, 2,152 KiB over four.
+
+Change to change catches these leaks. Against the start it cannot, because the start's peak comes before memory the driver keeps for its whole life. Moving the start's baseline to include that memory was rejected: it would raise the figure a check compares against. Making the log queues before the first compile is not possible, since the channels are known only after the load.
 
 Consequences:
 - `run_changes` starts and ends with an empty change store. An earlier test's damaged version 3 (a directory where the expanded file goes) would refuse its version 3. Its versions 5 and 6 would outlive it into a later test's store.
