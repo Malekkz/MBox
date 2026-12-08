@@ -218,7 +218,9 @@ tolerance catches a regression of a multiple, not of 10 %.
   on 10 fresh runners per architecture as well as the measurement jobs. Started by hand
   with `arena_diagnostic`, it runs only `scripts/measure-arenas.sh` with 10 runs per
   arena setting on x86-64 and ARM64, as the artifacts `arenas-<arch>`; that job cannot
-  fail the run (decision D-263). The weekly run costs
+  fail the run (decision D-263). It is the one measure of the drivers' deployed
+  setting, `MALLOC_ARENA_MAX=1` from `scada-drv-.service.d/environment.conf`: the
+  `perf` gates run the drivers with the default arenas. The weekly run costs
   Actions minutes; to stop it, delete its `schedule` or disable the
   workflow on the Actions page.
 - `release build and test (ARM64)` also checks, in `ctest --preset release`, that the

@@ -8,7 +8,9 @@
 #include "scada/driver/load.h"
 
 #include <atomic>
+#include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -17,30 +19,55 @@
 namespace scada::driver::detail {
 
 Status LoaderThread::begin(LoadRequest request) noexcept {
-    if (thread_.joinable()) {
+    if (busy_) {
         return {StatusCode::FAILED_PRECONDITION, "a load is running"};
     }
-    request_ = std::move(request);
-    result_ = LoadResult{};
-    done_.store(false, std::memory_order_relaxed);
-    try {
-        thread_ = std::jthread([this] { run(); });
-    } catch (const std::system_error&) {
-        return {StatusCode::UNAVAILABLE, "cannot start the loader thread"};
+    if (!thread_.joinable()) {
+        try {
+            thread_ = std::jthread(
+                [this](const std::stop_token& stop) { serve(stop); });
+        } catch (const std::system_error&) {
+            return {StatusCode::UNAVAILABLE, "cannot start the loader thread"};
+        }
     }
+    {
+        // The thread is idle: it reads `request_` and `result_` only after
+        // it takes `asked_` under this lock.
+        const std::scoped_lock lock(mutex_);
+        request_ = std::move(request);
+        result_ = LoadResult{};
+        done_.store(false, std::memory_order_relaxed);
+        asked_ = true;
+    }
+    busy_ = true;
+    asked_changed_.notify_one();
     return {};
 }
 
 std::optional<LoadResult> LoaderThread::take() noexcept {
-    if (!thread_.joinable() || !done_.load(std::memory_order_acquire)) {
+    if (!busy_ || !done_.load(std::memory_order_acquire)) {
         return std::nullopt;
     }
-    thread_.join();  // bounded: the thread has stored `done_` and returns
+    busy_ = false;
     // The held file is the driver's to keep or release: the loader's copy
     // must not keep it open once the load is taken (the committee on PR
     // 277; a removed version's file stayed open).
     request_.held.reset();
     return std::move(result_);
+}
+
+void LoaderThread::serve(const std::stop_token& stop) noexcept {
+    for (;;) {
+        {
+            std::unique_lock lock(mutex_);
+            // Returns false only when stopped with nothing asked.
+            if (!asked_changed_.wait(lock, stop, [this] { return asked_; })) {
+                return;
+            }
+            asked_ = false;
+        }
+        run();
+    }
 }
 
 void LoaderThread::run() noexcept {
