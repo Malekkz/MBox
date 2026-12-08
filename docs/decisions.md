@@ -6838,6 +6838,10 @@ Decision:
   - The retain keeper hands an owner's file to the writer before it marks the owner written. A check that stops there leaves the owner due, and a later check writes it. Before, the owner was marked written first, and its values were not written again until one changed.
   - Reading the boot id for a retain stamp allocates nothing; before, a `noexcept` function made a string there.
 - **The counts** of retain watches that failed, and of those that could not be kept for a retry, are in `CheckReport` (`retain_watch_failures`, `retain_watch_failures_lost`).
+- **`flush_retained`, the clean stop's write, makes the pending watches first.** A stop before the first check after such a change then writes the new generation's values too.
+- **Two retries have no test that fails without them:**
+  - Dropping the new generation from the keeper when its watch fails (`forget_current`). Every write path makes the pending watches before it writes (`check`, `flush_retained`), so a retired generation is never written as current, and no file of the new generation can exist before that. The drop only keeps a failed watch from leaving the old generation as current.
+  - Loading after a retried watch. With one owner the keeper already holds every value, and the whole scada-tag suite passes with no load at a change at all. The case where it matters, a tag that moves to another owner at a live change, loses the value whatever the memory (#344). Its test waits on that fix.
 - **`remove_generation` allocates nothing through operator new.** It reads the names straight from the directory stream, so the cleanup works when memory is gone. The C library's directory stream still takes memory from `malloc`. If that fails, the directory stays, and the next start sweeps it, as it does any half-built generation (section 3.3).
 - **`remove_stale_temporaries`**, which is `noexcept`, leaves the files when it has no memory for the directory list.
 
@@ -6857,7 +6861,9 @@ Each sweep must also meet failures on both sides of the switch. `HostAllocRetain
 - the FINAL file must hold the last value;
 - a value the process then writes in the new generation must reach its file.
 
-The same is swept with a second change before any check, so that pending retries pass to the next host. A further sweep fails an allocation inside `check`: nothing may leave it, and the value must still reach the disk. Without the separate handling it fails: a fault inside the watch of the new generation skipped the retired one, which was never finished. The test runs in every build but the fuzz one. Under AddressSanitizer, `alloc_dealloc_mismatch` is off for it alone, because its operator new takes from malloc. Without this change all four tests fail. The first allocation already escapes as `std::bad_alloc`, and with the fix only in `generation_host.cpp` the process ends in `remove_stale_temporaries`.
+The same is swept with a second change before any check, so that pending retries pass to the next host. Further sweeps:
+- a clean stop before any check after the change must write the value the process wrote in the new generation;
+- a fault inside `check`: nothing may leave it, and the value must still reach the disk. Without the separate handling it fails: a fault inside the watch of the new generation skipped the retired one, which was never finished. The test runs in every build but the fuzz one. Under AddressSanitizer, `alloc_dealloc_mismatch` is off for it alone, because its operator new takes from malloc. Without this change all four tests fail. The first allocation already escapes as `std::bad_alloc`, and with the fix only in `generation_host.cpp` the process ends in `remove_stale_temporaries`.
 
 Reason: the lead's ruling on #331 was to catch at the boundary or not allocate, and to remove whatever is partly created. Catching only at the boundary was not enough. A failure after the switch would have left `change` reporting an error for a generation that `current` already names, so the steps after the switch were made not to fail.
 

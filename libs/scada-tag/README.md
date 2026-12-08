@@ -774,8 +774,9 @@ ctest --preset perf -R scada-tag-wake-perf-test
   RETAIN tag, once and with a second change before any check, and checks
   that the retired generation still gets its owner's FINAL file with the
   last value and is removed, and that a value written in the new generation
-  reaches its file. It also fails an allocation inside `check`, which then
-  reports `out_of_memory` and throws nothing.
+  reaches its file, also through the flush of a stop before any check. It
+  also fails an allocation inside `check`, which then reports
+  `out_of_memory` and throws nothing.
 - `Sha256.*` checks the hash against the test vectors of the standard.
 - `TagSetValidate.*` covers every rule in "Tag-set rules", each at its limit.
   `TagSetHash.*` checks the hash against a value computed separately from

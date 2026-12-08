@@ -483,7 +483,8 @@ public:
     [[nodiscard]] CheckReport check(std::int64_t now_mono_ns);
 
     // Writes the retain file of every owner whose values changed since its
-    // last write, now (section 12: on clean shutdown).
+    // last write, now (section 12: on clean shutdown). The retain watches a
+    // change could not make for want of memory are made first (D-262).
     [[nodiscard]] CheckReport flush_retained();
 
     // The retain files are written by a thread of scada-tagd's own, so that

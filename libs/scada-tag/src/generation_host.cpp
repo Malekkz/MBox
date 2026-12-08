@@ -1675,7 +1675,17 @@ CheckReport GenerationHost::Impl::check(std::int64_t now_mono_ns) {
 
 CheckReport GenerationHost::Impl::flush_retained() {
     CheckReport report;
+    // A stop before the first check after a change: the watches that the
+    // change could not make are made first, so that the new generation's
+    // values are written too (D-262). Still out of memory, what is
+    // watched is written.
+    try {
+        retry_watches();
+    } catch (const std::bad_alloc&) {
+        report.out_of_memory = true;
+    }
     keeper_->flush(report);
+    note_watch_failures(report);
     return report;
 }
 

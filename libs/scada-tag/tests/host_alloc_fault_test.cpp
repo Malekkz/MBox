@@ -383,13 +383,16 @@ protected:
         return set;
     }
 
-    [[nodiscard]] Attached attached() const {
+    // `wait_ns`: the longest wait for FINAL retain files; 0, the library's.
+    [[nodiscard]] Attached attached(std::string_view process = "io",
+                                    std::int64_t wait_ns = 0) const {
         std::string detail;
         Result<Attached> result =
-            Attachment::attach("io",
+            Attachment::attach(process,
                                {.base_dir = base().string(),
                                 .retain_dir = retain_.string(),
-                                .tagd_uid = uid()},
+                                .tagd_uid = uid(),
+                                .retain_final_wait_ns = wait_ns},
                                detail);
         return result.ok() ? std::move(result).value() : nullptr;
     }
@@ -439,14 +442,14 @@ protected:
         return ::testing::AssertionSuccess();
     }
 
-    // `io`'s retain file holds `value`.
+    // The retain file of `owner` holds `value`.
     [[nodiscard]] ::testing::AssertionResult file_value_is(
-        std::uint64_t value) const {
+        std::uint64_t value, std::string_view owner = "io") const {
         const scada::Fd directory =
             scada::tag::testing::open_directory(retain_);
         std::string detail;
         const Result<RetainFile> file = read_retain_file(
-            directory.get(), retain_file_name("io"), uid(), detail);
+            directory.get(), retain_file_name(owner), uid(), detail);
         if (!file.ok()) {
             return broken("no retain file: " + detail);
         }
@@ -482,6 +485,8 @@ protected:
     [[nodiscard]] ::testing::AssertionResult after_change(
         Attached feeder, std::int64_t now, std::uint64_t current);
     [[nodiscard]] Round check_round(long passing, bool forever);
+    [[nodiscard]] Round flush_round(long passing, bool forever);
+    void sweep_flush(bool forever);
     void sweep(bool forever, bool twice);
     void sweep_check(bool forever);
 
@@ -638,6 +643,68 @@ TEST_F(HostAllocRetain, ARetryPassesToTheHostOfASecondChange) {
 
 TEST_F(HostAllocRetain, ARetryPassesOnAfterMemoryRanOut) {
     sweep(/*forever=*/true, /*twice=*/true);
+}
+
+// One change with the fault after `passing` allocations; then `io`
+// attaches to generation 2 and writes, and scada-tagd stops cleanly before
+// any check: the stop's flush must write that value, a watch the change
+// could not make being made first.
+Round HostAllocRetain::flush_round(long passing, bool forever) {
+    clear();
+    start_host(retained_set());
+    Attached feeder = attached();
+    if (feeder == nullptr || !write_mode(*feeder, MODE_BEFORE)) {
+        return {.reached = true, .verdict = broken("no io")};
+    }
+    round(scada::monotonic_ns());
+    feeder.reset();
+    const TagSet changed = changed_set();
+    std::string detail;
+    Status status;
+    arm(passing, forever);
+    try {
+        status = host().change(changed, detail);
+    } catch (...) {
+        static_cast<void>(disarm());
+        return {.reached = true, .verdict = broken("an exception left change")};
+    }
+    Round done{.reached = disarm(), .before_switch = !status.ok()};
+    if (status.ok()) {
+        // No check runs, so no FINAL file comes: a short wait for it.
+        constexpr std::int64_t NO_FINAL_WAIT_NS = 1'000'000;
+        const Attached again = attached("io", NO_FINAL_WAIT_NS);
+        if (again == nullptr || !write_mode(*again, MODE_NEW)) {
+            done.verdict = broken("no write in generation 2");
+        } else {
+            static_cast<void>(host().flush_retained());
+            done.verdict = file_value_is(MODE_NEW);
+        }
+    }
+    drop_host();
+    return done;
+}
+
+void HostAllocRetain::sweep_flush(bool forever) {
+    int after = 0;
+    for (long passing = 0; passing < MAX_ALLOCATIONS; ++passing) {
+        const Round done = flush_round(passing, forever);
+        ASSERT_TRUE(done.verdict)
+            << "fault after " << passing << " allocations";
+        if (!done.reached) {
+            EXPECT_GT(after, 0) << "no fault after the switch";
+            return;
+        }
+        after += done.before_switch ? 0 : 1;
+    }
+    FAIL() << "more than " << MAX_ALLOCATIONS << " allocations";
+}
+
+TEST_F(HostAllocRetain, AStopBeforeTheFirstCheckWritesTheNewGeneration) {
+    sweep_flush(/*forever=*/false);
+}
+
+TEST_F(HostAllocRetain, AStopAfterMemoryRanOutWritesTheNewGeneration) {
+    sweep_flush(/*forever=*/true);
 }
 
 TEST_F(HostAllocRetain, ACheckOutOfMemoryReportsItAndThrowsNothing) {
