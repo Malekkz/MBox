@@ -2573,6 +2573,30 @@ protected:
         named.select_request_id = selection;
         return post_and_answer(requester, named);
     }
+
+    // A SELECT of d1.level is refused REJECTED NOT_SUPPORTED (D-258).
+    static ::testing::AssertionResult select_refused(Requester& requester) {
+        scada_write_request select =
+            direct(requester.handle("d1.level"), SELECTED_VALUE);
+        select.operation = SCADA_OP_SELECT;
+        return rejected_not_supported(post_and_answer(requester, select));
+    }
+
+    // A SELECT of d1.level answered OK, its OPERATE answered OK, and the
+    // simulator saw a write.
+    ::testing::AssertionResult selects_and_operates(Requester& requester) {
+        const std::optional<std::uint64_t> selection = selected(requester);
+        if (!selection.has_value()) {
+            return ::testing::AssertionFailure()
+                   << "no selection: " << driver().err();
+        }
+        if (const ::testing::AssertionResult done =
+                is(operate(requester, *selection), SCADA_RESULT_OK, 0);
+            !done) {
+            return done;
+        }
+        return prints(sim(), "write ");
+    }
 };
 
 // A selection on an output the reload leaves alone is kept: its OPERATE
@@ -2679,20 +2703,14 @@ TEST_F(LiveReloadCommands, AReloadKeepsTheProtocolsHoldOnlyWhileItApplies) {
     std::unique_ptr<Requester> requester =
         run_first(output_yaml_at(2), {"--held-from", "2"});
     ASSERT_NE(requester, nullptr);
-    scada_write_request select =
-        direct(requester->handle("d1.level"), SELECTED_VALUE);
-    select.operation = SCADA_OP_SELECT;
-    EXPECT_TRUE(rejected_not_supported(post_and_answer(*requester, select)));
+    EXPECT_TRUE(select_refused(*requester));
     // The point's register is on the device's reset row: d1 starts again,
     // and check 8 takes writes once it runs.
     ASSERT_TRUE(reload_to(2, output_yaml_at(0)));
     ASSERT_TRUE(device_runs());
-    const std::optional<std::uint64_t> selection = selected(*requester);
-    ASSERT_TRUE(selection.has_value()) << driver().err();
-    EXPECT_TRUE(is(operate(*requester, selection.value()), SCADA_RESULT_OK, 0));
-    EXPECT_TRUE(prints(sim(), "write "));
+    EXPECT_TRUE(selects_and_operates(*requester));
     ASSERT_TRUE(reload_to(3, output_yaml_at(2)));
-    EXPECT_TRUE(rejected_not_supported(post_and_answer(*requester, select)));
+    EXPECT_TRUE(select_refused(*requester));
     EXPECT_TRUE(stops_cleanly());
     EXPECT_EQ(writes(), 1U) << sim().out();
 }

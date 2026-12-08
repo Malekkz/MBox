@@ -436,6 +436,16 @@ private:
         return true;
     }
 
+    // `--held-from REGISTER` (D-258): whether REGISTER is valid.
+    bool held_from() {
+        std::uint32_t first = 0;
+        if (!take(first, std::numeric_limits<std::uint32_t>::max())) {
+            return false;
+        }
+        options_.held_from = first;
+        return true;
+    }
+
     // An option of the store mode (8a-3b; D-213): whether it was valid, or
     // nothing if `arg` is none of them.
     std::optional<bool> store_option(std::string_view arg) {
@@ -512,12 +522,7 @@ private:
             return true;
         }
         if (arg == "--held-from") {
-            std::uint32_t first = 0;
-            if (!take(first, std::numeric_limits<std::uint32_t>::max())) {
-                return false;
-            }
-            options_.held_from = first;
-            return true;
+            return held_from();
         }
         return std::nullopt;
     }

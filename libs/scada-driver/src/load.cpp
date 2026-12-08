@@ -488,10 +488,13 @@ std::vector<StartRecord> removed_output_records(
                         ? std::string(" is not acted on until phase 5")
                         : " cannot be carried out: " + std::string(output.held);
             }
+            std::string message = "output " + output.name;
+            message += " was removed: on_shutdown ";
+            message += action;
+            message += why;
             return StartRecord{
                 .level = holds ? LogLevel::NOTICE : LogLevel::WARNING,
-                .message = "output " + output.name +
-                           " was removed: on_shutdown " + action + why,
+                .message = std::move(message),
                 .fields = {{"MESSAGE_ID", "driver-output-removed"},
                            {"OUTPUT", output.name},
                            {"ON_SHUTDOWN", action}}};
