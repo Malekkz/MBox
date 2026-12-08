@@ -699,12 +699,20 @@ private:
 
     // The position of `node` relative to its parent's file and instance.
     // Appends the decimal of `value` to `out`.
+    // Digit by digit from the end: the same text as std::to_chars, and in
+    // the unoptimised builds a fraction of its cost, once per position of
+    // every node (#342, D-267).
     static void append_decimal(std::string& out, std::uint32_t value) {
+        constexpr std::uint32_t BASE = 10;
         std::array<char, DECIMAL_DIGITS> digits{};
-        const auto [end, error] =
-            std::to_chars(digits.data(), digits.data() + digits.size(), value);
-        static_cast<void>(error);  // ten digits always fit a uint32_t
-        out.append(digits.data(), end);
+        std::size_t first = digits.size();
+        do {
+            --first;  // ten digits always fit a uint32_t
+            digits.at(first) = static_cast<char>('0' + (value % BASE));
+            value /= BASE;
+        } while (value != 0);
+        out.append(
+            std::string_view(digits.data(), digits.size()).substr(first));
     }
 
     // Appends the position of `node` to `out`, its file and instance when
