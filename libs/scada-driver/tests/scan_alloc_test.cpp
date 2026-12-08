@@ -11,8 +11,10 @@
 
 #include "scan_worker.h"
 
+#include "command_link.h"
 #include "compile_fixture.h"
 #include "hal_fixture.h"
+#include "scada/common/fd.h"
 #include "scada/common/large_allocator.h"
 #include "scada/common/realtime.h"
 #include "scada/driver/channel_engine.h"
@@ -21,10 +23,12 @@
 #include "scada/driver/hal.h"
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/transport.h"
+#include "scada/tag/scada_tag.h"
 #include "scan_engine.h"
 #include "test_hal.h"
 
 #include <gtest/gtest.h>
+#include <sys/eventfd.h>
 #include <sys/types.h>
 
 #include <array>
@@ -32,6 +36,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <new>
 #include <string>
@@ -130,6 +135,8 @@ void operator delete[](void* memory, std::size_t /*size*/) noexcept {
 namespace scada::driver::test {
 namespace {
 
+using detail::Order;
+using detail::OrderLink;
 using detail::ScanChannel;
 using detail::ScanEngine;
 using detail::ScanWorker;
@@ -283,6 +290,78 @@ TEST(ScanAllocation, TenThousandCyclesWithTheirErrorsAllocateNothing) {
     EXPECT_EQ(counted, 0U);
     EXPECT_EQ(worker.progress(), CYCLES);
     EXPECT_GT(engine->counts(0).read_failures, 1'000U);
+}
+
+// The command thread's part, inside the counted thread: before each read
+// it reads the outcomes posted and fills the link again to its capacity
+// with orders of the lamp, so that every cycle runs with a full queue
+// (conformance test 3; D-265). Admitting and reading allocate nothing.
+class OrderFeeder {
+public:
+    OrderFeeder(OrderLink& link, const Order& order, ReadPattern pattern)
+        : link_(&link), order_(order), pattern_(pattern) {}
+
+    void operator()() noexcept {
+        pattern_();
+        detail::Outcome outcome{};
+        while (link_->take_outcome(outcome)) {
+            ++answered_;
+        }
+        while (link_->in_flight() < link_->capacity()) {
+            Order next = order_;
+            next.ticket = ++tickets_;
+            next.list = (tickets_ % 2) == 0 ? OrderList::OFF : OrderList::ON;
+            if (!link_->admit(next)) {
+                break;
+            }
+        }
+    }
+
+private:
+    OrderLink* link_;
+    Order order_;
+    ReadPattern pattern_;
+    std::uint64_t tickets_ = 0;
+    std::uint64_t answered_ = 0;
+};
+
+TEST(ScanAllocation, TenThousandCyclesWithAFullOrderQueueAllocateNothing) {
+    TestLines lines;
+    const TestHal hal(lines);
+    HalCompiled compiled = compile_with(hal, scanned_tree());
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    std::unique_ptr<HalChannelState> state;
+    ASSERT_EQ(hal.open_channel(compiled.config.channels.at(0), state),
+              HalStatus::OK);
+    const Fd wake(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+    OrderLink link(4, compiled.config.channels.at(0).devices.size());
+    ASSERT_TRUE(link.open(wake.get()).ok());
+    ReadClock clock;
+    NullTags tags;
+    const std::array<ScanChannel, 1> channels{
+        ScanChannel{.compiled = &compiled.config.channels.at(0),
+                    .state = state.get(),
+                    .tags = &tags,
+                    .link = &link}};
+    auto made = ScanEngine::create(hal, channels, clock);
+    ASSERT_TRUE(made.ok());
+    const std::unique_ptr<ScanEngine> engine = std::move(made).value();
+    ScanWorker worker(*engine, 1, 0);
+    Order order{};
+    order.device = 0;
+    order.output = 0;
+    order.epoch = detail::SCAN_DEVICE_EPOCH;
+    order.request.source = SCADA_SOURCE_OPERATOR;
+    order.request.expiry_mono_ns = std::numeric_limits<std::int64_t>::max();
+    // Set before the count: assigning a std::function may allocate.
+    lines.before_read =
+        OrderFeeder(link, order, ReadPattern(lines, clock, worker));
+    const std::uint64_t counted =
+        allocations_on_a_thread([&worker] { worker.run(); });
+    EXPECT_EQ(counted, 0U);
+    EXPECT_EQ(worker.progress(), CYCLES);
+    // One line: one order written per cycle, every cycle but the first.
+    EXPECT_GE(engine->counts(0).orders_written, CYCLES - 1);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

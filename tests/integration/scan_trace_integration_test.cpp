@@ -1,20 +1,24 @@
 // Conformance test 29 of the driver interface contract, its first part
-// (2.5, 13.3; #287, D-252): the scan thread of local I/O, over polls and
-// HAL read errors on the test HAL, makes only the system calls of 13.3.
-// The probe runs the scan loop on its main thread, which the tracer
-// follows. The writes join with slice 287-b2; a generation change and
-// scada_tag_notify on the scan thread with #107. Native builds without a
-// sanitizer only.
+// (2.5, 13.3, 0.16; #287, D-252, D-265): the scan thread of local I/O, over
+// polls, HAL read errors and orders on the test HAL, makes only the system
+// calls of 13.3: with orders, one read of the order eventfd per cycle, and
+// at most one write per cycle, of the command thread's eventfd only, none
+// in a cycle that posted no outcome. The probe runs the scan loop on its
+// main thread, which the tracer follows. A generation change and
+// scada_tag_notify on the scan thread come with #107. Native builds
+// without a sanitizer only.
 
 #include "scada/test/syscall_trace.h"
 
 #include <gtest/gtest.h>
 #include <sys/syscall.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -55,13 +59,64 @@ Sorted sort_calls(const std::vector<long>& calls) {
     return sorted;
 }
 
-TEST(ScanTrace, PollsAndReadErrorsMakeOnlyTheCallsOf13_3) {
+// The probe traced with `argument` (empty: none).
+scada::test::TraceResult trace_probe(const std::string& argument) {
     // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
     const char* const probe = std::getenv("SCADA_SCAN_TRACE_PROBE");
-    ASSERT_NE(probe, nullptr) << "SCADA_SCAN_TRACE_PROBE is not set";
-    const std::vector<std::string> command{probe};
-    const scada::test::TraceResult result =
-        scada::test::trace_marked_syscalls(command, PROBE_LIMIT);
+    if (probe == nullptr) {
+        ADD_FAILURE() << "SCADA_SCAN_TRACE_PROBE is not set";
+        return {};
+    }
+    std::vector<std::string> command{probe};
+    if (!argument.empty()) {
+        command.push_back(argument);
+    }
+    return scada::test::trace_marked_syscalls(command, PROBE_LIMIT);
+}
+
+// The number after `key=` in the probe's line, or none.
+std::optional<long> field(const std::string& out, const std::string& key) {
+    const std::size_t at = out.find(key + "=");
+    if (at == std::string::npos) {
+        return std::nullopt;
+    }
+    return std::strtol(out.c_str() + at + key.size() + 1, nullptr, 10);
+}
+
+// What the order calls of a traced run held, cycle by cycle: a cycle
+// begins at each read of the order eventfd, the scan thread's first call
+// of a cycle with a link (13.3).
+struct OrderCalls {
+    std::size_t reads = 0;            // of the order eventfd
+    std::size_t writes = 0;           // of the command thread's eventfd
+    std::size_t most_in_a_cycle = 0;  // writes between two reads
+    std::string strays;               // calls outside 13.3, by number
+};
+
+OrderCalls order_calls(const scada::test::TraceResult& result, int order_fd,
+                       int command_fd) {
+    OrderCalls calls;
+    std::size_t in_cycle = 0;
+    for (std::size_t index = 0; index < result.syscalls.size(); ++index) {
+        const long call = result.syscalls[index];
+        const int descriptor = result.first_descriptors.at(index);
+        if (call == SYS_read && descriptor == order_fd) {
+            ++calls.reads;
+            in_cycle = 0;
+        } else if (call == SYS_write && descriptor == command_fd) {
+            ++calls.writes;
+            ++in_cycle;
+            calls.most_in_a_cycle = std::max(calls.most_in_a_cycle, in_cycle);
+        } else if (!allowed_calls().contains(call)) {
+            calls.strays +=
+                std::to_string(call) + "(" + std::to_string(descriptor) + ") ";
+        }
+    }
+    return calls;
+}
+
+TEST(ScanTrace, PollsAndReadErrorsMakeOnlyTheCallsOf13_3) {
+    const scada::test::TraceResult result = trace_probe("");
     ASSERT_TRUE(result.traced);
     ASSERT_EQ(result.exit_code, 0) << result.out;
     ASSERT_EQ(result.marked_parts, 1) << result.out;
@@ -74,6 +129,48 @@ TEST(ScanTrace, PollsAndReadErrorsMakeOnlyTheCallsOf13_3) {
     EXPECT_GT(sorted.sleeps, 0U);
     // Reported, indicative only: the tracer slows each call.
     (void)std::fputs(("probe: " + result.out).c_str(), stdout);
+}
+
+// Orders on every cycle: one read of the order eventfd per cycle, and at
+// most one write per cycle, of the command thread's eventfd only.
+TEST(ScanTrace, OrdersMakeOneReadAndAtMostOneWakePerCycle) {
+    const scada::test::TraceResult result = trace_probe("--orders");
+    ASSERT_TRUE(result.traced);
+    ASSERT_EQ(result.exit_code, 0) << result.out;
+    ASSERT_EQ(result.marked_parts, 1) << result.out;
+    const std::optional<long> answered = field(result.out, "answered");
+    const std::optional<long> written = field(result.out, "written");
+    const std::optional<long> order_fd = field(result.out, "order_fd");
+    const std::optional<long> command_fd = field(result.out, "command_fd");
+    ASSERT_TRUE(answered && written && order_fd && command_fd) << result.out;
+    // Orders reached write_outputs: one line, so at most one per cycle.
+    EXPECT_GT(*written, 0) << result.out;
+    EXPECT_LE(*written, 300) << result.out;
+    EXPECT_GE(*answered, *written) << result.out;
+    const OrderCalls calls = order_calls(result, static_cast<int>(*order_fd),
+                                         static_cast<int>(*command_fd));
+    EXPECT_TRUE(calls.strays.empty())
+        << "calls outside 13.3, by number(descriptor): " << calls.strays;
+    EXPECT_EQ(calls.reads, 300U);  // one per cycle
+    EXPECT_GT(calls.writes, 0U);
+    EXPECT_LE(calls.most_in_a_cycle, 1U);
+    (void)std::fputs(("probe: " + result.out).c_str(), stdout);
+}
+
+// A link but no order: the read of each cycle, and no write at all.
+TEST(ScanTrace, ACycleThatPostsNoOutcomeMakesNoWrite) {
+    const scada::test::TraceResult result = trace_probe("--orders-idle");
+    ASSERT_TRUE(result.traced);
+    ASSERT_EQ(result.exit_code, 0) << result.out;
+    const std::optional<long> order_fd = field(result.out, "order_fd");
+    const std::optional<long> command_fd = field(result.out, "command_fd");
+    ASSERT_TRUE(order_fd && command_fd) << result.out;
+    const OrderCalls calls = order_calls(result, static_cast<int>(*order_fd),
+                                         static_cast<int>(*command_fd));
+    EXPECT_TRUE(calls.strays.empty())
+        << "calls outside 13.3, by number(descriptor): " << calls.strays;
+    EXPECT_EQ(calls.reads, 300U);
+    EXPECT_EQ(calls.writes, 0U);
 }
 
 }  // namespace

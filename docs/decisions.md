@@ -6660,3 +6660,80 @@ Decision (`libscada-driver`: `exchange.h`, `channel_engine.h`, `channel_engine.c
 - The test protocol gains `encoding: latin1` for a string (CS A.3): the text is converted to UTF-8 in the buffer, and a device with such a string declares a bound of twice its frame. Two fault forms are set in code only (`TextForm::PAST_FREE`, `TextForm::OUTSIDE`).
 
 Consequences: unit tests `SampleSinkText.*`, `EngineTextBuffer.*` (the converted text written from the buffer; an empty buffer with the default bounds; a use past the free part; a sample outside the frame and the buffer; two devices of different bounds on one channel) and `EngineChainText.*`. `EngineChainText.AStringPointInAChainKeepsItsOwnText` fails on the code before this change: the held point read "wxyz", the later answer's text, for "abcd". The start gate gains the converting tree (`CompileMemory.TheConvertingStringChannelsTreeFitsTheStartBudget`). It is the all-STRING tree of `latin1` strings, each taking its quality from its device's last register `h`. A companion after the strings and out of reach of their requests makes each device one chain, its strings held, so each channel has a buffer and each device a room as long as its chain. `Compile.ConvertingStringsWithAFarCompanionAreChainedWithABound` checks that shape: a chained request holds a STRING point, and the device declares a bound above its frame. (A health rule or a coil companion does not hold the strings: the companion's request comes first.) `ReloadMemory.TheConvertingTreeJustUnderTheBoundReloadsLiveWithinTheBudget` measures their reload-time doubles in the worst live case, two converting files whose sum is just under the 56 MiB bound (the systems review of PR 322). `GenerationChangeMemory.TheConvertingTreeToTheConvertingTreeAddsNoMemory` runs the zero-allocation guard (D-240) on one channel of that tree: a generation change of a tree of several channels aborts the driver today (#324). Measured locally on x86-64: a resident peak of 294 MiB at the start, and 286 MiB after the live reload at the bound, against the budget of 660 MiB. The other review tests: `EngineChainText.TheRoomIsEmptiedAfterEachChain` (3,000 chains, none an overflow; it fails if the room is not emptied when a chain ends) and `EngineTextBuffer.ATextRunningPastTheFrameOrTheUsedPartIsBad` (it fails without the span's size check). Modbus joins the gate from slice e (105e) and declares its bound with the strings slice.
+
+## D-265: The orders of local outputs on the scan thread (#287, slice b2; DI 0.16)
+
+Date: 2026-12-08
+Phase / issue: 2, #287 (slice 287-b2, on 287-b)
+Status: plan and committee conditions approved by the lead; option (a) and its contract text approved by the product owner on 2026-12-08 (#287). Review by a person: command handling.
+
+Context: 287-b gave the scan engine and the scan thread, with no orders. DI 13.2 says requests reach the scan thread as orders (2.4), and 13.5 gives the cycle and the mapping of each HAL write result to an order's result. Posting an outcome wakes the command thread with a `write` to its eventfd, a call that 13.3 did not list for the scan thread.
+
+Decision:
+- **The wake (DI 13.3, 0.16).**
+  - `OrderLink::set_deferred_wake`, set once by `ScanEngine::create` before the scan thread runs: while it is set, `answer` (and so `refuse` and `HeldOrders::end`) posts the outcome without raising the eventfd.
+  - After every channel of a cycle, if any outcome was posted, the scan thread makes one `write` of 8 bytes to the command thread's eventfd (`OrderLink::wake_command`), after the last outcome is stored; none in a cycle that posted nothing.
+  - EAGAIN (the counter is full, so the eventfd is readable already) counts as a wake and is not retried. Any other error is counted in `ScanEngine::wake_errors`, a relaxed counter, and never logged.
+  - The order eventfd is read once per channel per cycle (`clear_order_wake`), then the ring is emptied (`next_order`). The protocol worker's `take_order` is unchanged.
+- **Taking an order.**
+  - A READ_NOW is refused REJECTED `NOT_SUPPORTED`: a local input is read every cycle.
+  - An order of another `generation`, or of another `config_epoch` (0 is the running one), is ended ABORTED `NOT_STARTED` (as D-218).
+  - An order that finds the claim table or the pending list full is refused BUSY. It cannot happen while the command thread keeps check 10, because both are sized to the link's capacity (`max_pending_writes`).
+- **Right before `write_outputs`**, in the order taken, each order is checked again:
+  1. its output exists and its list is one write, else `NOT_SUPPORTED`;
+  2. its device is enabled, else `CONFIG_MISMATCH`;
+  3. its channel is open, else REJECTED `COMM_FAIL`, with no HAL call;
+  4. its expiry (check 11), the answer of `judge_step` for EXPIRED;
+  5. its device's epoch, through `refuse_at_execution`;
+  6. for an AUTO order, check 6 through `ScanOrderHost::auto_allowed` (R-21, as PR 286); no host fails it closed, NOT_AUTHORISED `LOCAL_AUTHORITY`.
+
+  It is then claimed (`HeldOrders::claim`). An order the stop claimed first is dropped: nothing is written, and the stop has answered it.
+- **One line, two orders.** At most one write per line in a call (13.5). A later order of a line already in the call waits for the next cycle and is checked again then, so each line is written strictly in the order its orders were taken. The orders waiting stay within `max_pending_writes`.
+- **The write.** One `write_outputs` per channel per cycle, from buffers reserved at create. A VALUE step carries the order's raw value; a FIXED step carries the step's pattern.
+- **The results (13.5).**
+
+  | HAL result | Order result | `sent` |
+  |---|---|---|
+  | OK | OK | yes |
+  | REFUSED | DEVICE_ERROR `DEVICE_FAULT` | yes |
+  | UNKNOWN | TIMEOUT `NO_RESPONSE` | yes |
+  | NOT_WRITTEN | REJECTED `COMM_FAIL` | no |
+
+  - A `write_outputs` call that returns FAILED answers every order in it NOT_WRITTEN.
+  - The rate reservation follows `sent`: OK, REFUSED and UNKNOWN use it up, NOT_WRITTEN releases it (the command thread's `commit` and `release`).
+  - The times of the call are the first and last send.
+  - Each outcome is posted after the call, never before.
+- **The target's tag.**
+  - On OK, a `wo` target is UNCERTAIN with LOCAL_TIME and the written value (8.10), not GOOD.
+  - On UNKNOWN, the target is BAD with COMM_FAIL, keeping its last value (`PointState::value`) until a later write settles it (13.2, 0.16).
+  - A `rw` local target is not written on OK.
+- **Device state.**
+  - Each device of a channel whose open succeeded is published RUNNING with the epoch `SCAN_DEVICE_EPOCH` (1), which never moves while the engine lives: a local device has no restart.
+  - A channel whose open failed (a null state in `ScanChannel`) is published CONNECTING, is not read, and refuses its orders as above.
+  - The hand-over of an opened state to the scan thread, its retry and the tags of a channel not open are 287-d's.
+- **Every order claimed is answered**, by a refusal or by its HAL result; none is dropped once claimed. 287-d (stop, reload, hand-over) must keep this rule. R-22 stays in force: the command thread refuses an output whose fail-safe is not compiled, before any order reaches the scan thread.
+- **Audit.** "No audit, no action" stays with the command thread, which journals each request before it queues the order (2.4). The scan thread has no way around it.
+- **Not in b2:** `set_safe_state` and the rule that an accepted order ends the fail-safe condition first (8.13.2), which are 287-c's; `at_start`, stop and the hand-over, which are 287-d's.
+
+Tests:
+- `ScanOrdersTest.*` (12, through a real `OrderLink` and the test HAL):
+  - each HAL result's answer and `sent`;
+  - a FAILED `write_outputs`;
+  - the `wo` target on OK, and the UNKNOWN tag keeping its value;
+  - a channel not open, with no HAL call;
+  - expiry, epoch, generation, `config_epoch` and READ_NOW refused, nothing sent;
+  - AUTO under local control;
+  - the stop's claim first;
+  - two orders of one line in two cycles, in order;
+  - one wake per cycle that posted, none otherwise;
+  - EAGAIN with a counter filled in advance, the outcome still seen.
+- **Conformance test 3** (`ScanAllocation.TenThousandCyclesWithAFullOrderQueueAllocateNothing`): 10,000 cycles with the link kept full allocate nothing, the command side's admits and outcome reads included.
+- **Conformance test 29** (`ScanTrace.OrdersMakeOneReadAndAtMostOneWakePerCycle`, `ScanTrace.ACycleThatPostsNoOutcomeMakesNoWrite`). The tracer now records each call's first argument as a descriptor. With orders on every cycle: one `read` per cycle, of the order eventfd only; at most one `write` per cycle, of the command thread's eventfd only; 300 orders written in 300 cycles. With a link and no order: no `write` at all.
+- **Mutants**, each killed by the tests:
+  - a wake at every answer;
+  - NOT_WRITTEN counted as sent;
+  - no deferral of a second order of a line;
+  - an allocation in `write_orders`;
+  - no check 6;
+  - UNKNOWN not marking the tag;
+  - a wake without an outcome.
