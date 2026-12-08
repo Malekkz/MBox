@@ -175,10 +175,10 @@ for the config commands, a caller that is not root).
 | 3 | `incomplete`: committed and active, not applied by every running service within 30 s. Also a commit whose apply could not be observed (`--json` outcome `unobserved`, with the version and the reason): the next config command observes it |
 
 A commit that keeps the tag set is a reload: the running services, and
-`scada-tagd`, report it at once, and it ends with 0. In this build a commit
-that changes the tag set ends with 3: it takes effect when `scada-tagd` next
-starts, since `scada-tagd` does not yet change the generation while it runs
-(slice 102g-2; D-227).
+`scada-tagd`, report it at once. A commit that changes the tag set is a
+generation change: `scada-tagd` builds the new generation while it runs and
+the services move to it (D-228). If `scada-tagd` refuses the tag set, it
+keeps the running generation, `active` goes back and the commit ends with 1.
 
 ## Structure
 

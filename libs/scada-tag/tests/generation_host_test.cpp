@@ -11,6 +11,7 @@
 #include "shared_memory.h"
 #include "temp_database.h"
 
+#include "scada/common/clock.h"
 #include "scada/common/fd.h"
 #include "scada/common/mapped_region.h"
 #include "scada/common/result.h"
@@ -25,6 +26,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -91,6 +93,39 @@ protected:
         set.tags = {
             {.name = "plant.level", .owner = "io"},
             {.name = "plant.label", .owner = "io", .type = TagType::STRING}};
+        return set;
+    }
+
+    // `set` with more queues than the file system has room for.
+    [[nodiscard]] static TagSet too_big(TagSet set) {
+        for (int i = 0; i < HUGE_QUEUES; ++i) {
+            set.queues.push_back({.name = "events.big" + std::to_string(i),
+                                  .producer = "io",
+                                  .consumer = "web",
+                                  .capacity = MAX_QUEUE_CAPACITY});
+        }
+        return set;
+    }
+
+    // Whether `host` still runs generation 1, alone and current, after a
+    // failed change (decision D-228).
+    [[nodiscard]] ::testing::AssertionResult unchanged(
+        const GenerationHost& host) const {
+        if (host.generation() != 1U || current_target() != "gen-1" ||
+            names_in(base()) != std::vector<std::string>{"current", "gen-1"} ||
+            state_of(map_header(1)) != to_raw(GenerationState::RUNNING)) {
+            return ::testing::AssertionFailure()
+                   << "generation " << host.generation() << ", current "
+                   << current_target();
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // Decision D-228: the tag set of a change while the host runs; it adds
+    // a tag, so the header differs.
+    [[nodiscard]] static TagSet changed_tag_set() {
+        TagSet set = tag_set();
+        set.tags.push_back({.name = "plant.flow", .owner = "io"});
         return set;
     }
 
@@ -1107,6 +1142,120 @@ TEST_F(Host, ReuseSweepsBeforeItAttachesItsOwnRegion) {
     ASSERT_NE(host, nullptr);
     EXPECT_TRUE(host->reused());
     EXPECT_FALSE(std::filesystem::exists(generation_dir(1) / "proc.web"));
+}
+
+// Section 11.3, step 1, on a running host: the next generation becomes
+// `current` with `proc.tagd` RUNNING in it, the old one is RETIRING, and
+// the host now acts on the new one. Once the old one's last process is
+// gone, `check` removes it, which shows that the host released its own
+// `proc.tagd` there.
+TEST_F(Host, AChangeWhileRunningSwitchesCurrentAndRetiresTheOld) {
+    const std::unique_ptr<GenerationHost> host = started();
+    ASSERT_NE(host, nullptr);
+    OwnProcRegion peer = attach_io(1);
+    ASSERT_TRUE(peer.valid());
+    std::string change_detail;
+    ASSERT_TRUE(host->change(changed_tag_set(), change_detail).ok())
+        << change_detail;
+    EXPECT_EQ(host->generation(), 2U);
+    EXPECT_EQ(current_target(), "gen-2");
+    EXPECT_EQ(state_of(map_header(1)), to_raw(GenerationState::RETIRING));
+    EXPECT_EQ(state_of(map_header(2)), to_raw(GenerationState::RUNNING));
+    EXPECT_NE(std::ranges::find(host->notes(), "gen-1 is set to RETIRING"),
+              host->notes().end());
+    EXPECT_TRUE(std::filesystem::exists(generation_dir(2) / "proc.tagd"));
+    // The process of gen-1 holds it while it is attached.
+    static_cast<void>(host->check(scada::monotonic_ns()));
+    EXPECT_TRUE(std::filesystem::exists(generation_dir(1)));
+    peer = OwnProcRegion();
+    static_cast<void>(host->check(scada::monotonic_ns()));
+    EXPECT_EQ(names_in(base()), (std::vector<std::string>{"current", "gen-2"}));
+    // The host of gen-2 checks gen-2: `io` has not attached there.
+    EXPECT_EQ(host->is_down("io"), std::optional<bool>(true));
+}
+
+// After a change, scada-tagd's own process in the old generation is
+// STOPPING, so that its owner counts as gone there (section 11.3, step 3),
+// its process in the new one is RUNNING, and the host gives the new tag
+// set's check interval.
+TEST_F(Host, AChangeLeavesTheOldProcessStoppingAndTakesTheNewInterval) {
+    constexpr std::uint32_t NEW_CHECK_MS = 100;
+    const std::unique_ptr<GenerationHost> host = started();
+    ASSERT_NE(host, nullptr);
+    const Fd old_file = open_file(generation_dir(1) / "proc.tagd");
+    const Result<MappedRegion> old_memory = MappedRegion::map(
+        old_file.get(), proc_region_size(1), MapAccess::READ_ONLY);
+    ASSERT_TRUE(old_memory.ok());
+    const ProcHeader& old_proc =
+        shared_at<ProcHeader>(old_memory.value().bytes(), sizeof(RegionHeader));
+    ASSERT_EQ(old_proc.state, to_raw(ProcessState::RUNNING));
+    TagSet changed = changed_tag_set();
+    changed.heartbeat_check_ms = NEW_CHECK_MS;
+    std::string change_detail;
+    ASSERT_TRUE(host->change(changed, change_detail).ok()) << change_detail;
+    EXPECT_EQ(old_proc.state, to_raw(ProcessState::STOPPING));
+    const Fd new_file = open_file(generation_dir(2) / "proc.tagd");
+    const Result<MappedRegion> new_memory = MappedRegion::map(
+        new_file.get(), proc_region_size(1), MapAccess::READ_ONLY);
+    ASSERT_TRUE(new_memory.ok());
+    EXPECT_EQ(
+        shared_at<ProcHeader>(new_memory.value().bytes(), sizeof(RegionHeader))
+            .state,
+        to_raw(ProcessState::RUNNING));
+    EXPECT_EQ(host->heartbeat_check_ms(), NEW_CHECK_MS);
+}
+
+// A tag set the change refuses leaves the running generation as it was:
+// another user for `tagd`, or no room for the new generation.
+TEST_F(Host, AChangeToATagSetOfAnotherUserLeavesTheGenerationAsItWas) {
+    const std::unique_ptr<GenerationHost> host = started();
+    ASSERT_NE(host, nullptr);
+    TagSet other_user = changed_tag_set();
+    other_user.processes.front().uid = other_uid();
+    std::string change_detail;
+    EXPECT_EQ(host->change(other_user, change_detail).code(),
+              StatusCode::INVALID_ARGUMENT);
+    EXPECT_NE(change_detail.find("uid"), std::string::npos) << change_detail;
+    EXPECT_TRUE(unchanged(*host));
+}
+
+TEST_F(Host, AChangeThatDoesNotFitLeavesTheGenerationAsItWas) {
+    const std::unique_ptr<GenerationHost> host = started();
+    ASSERT_NE(host, nullptr);
+    std::string change_detail;
+    EXPECT_EQ(host->change(too_big(changed_tag_set()), change_detail).code(),
+              StatusCode::RESOURCE_EXHAUSTED);
+    EXPECT_TRUE(unchanged(*host));
+}
+
+// A failure at the last step before the switch (the link `current` cannot
+// be made) removes the new generation, keeps the old one current and
+// running with this host on it, and a later change succeeds (the lead's
+// ruling on D-228: a fault of the unit while running keeps the generation).
+TEST_F(Host, AChangeThatFailsMidwayLeavesNothingOfTheNewGeneration) {
+    const std::unique_ptr<GenerationHost> host = started();
+    ASSERT_NE(host, nullptr);
+    const std::filesystem::path blocker =
+        base() / temporary_name("current", ::getpid());
+    std::filesystem::create_directory(blocker);
+    std::string change_detail;
+    EXPECT_EQ(host->change(changed_tag_set(), change_detail).code(),
+              StatusCode::IO_ERROR);
+    EXPECT_NE(change_detail.find("current"), std::string::npos)
+        << change_detail;
+    EXPECT_EQ(host->generation(), 1U);
+    EXPECT_EQ(current_target(), "gen-1");
+    EXPECT_FALSE(std::filesystem::exists(generation_dir(2)));
+    EXPECT_EQ(state_of(map_header(1)), to_raw(GenerationState::RUNNING));
+    // Still the host of gen-1, with its own process up.
+    static_cast<void>(host->check(scada::monotonic_ns()));
+    EXPECT_EQ(host->is_down("tagd"), std::optional<bool>(false));
+
+    std::filesystem::remove(blocker);
+    ASSERT_TRUE(host->change(changed_tag_set(), change_detail).ok())
+        << change_detail;
+    EXPECT_EQ(host->generation(), 2U);
+    EXPECT_EQ(current_target(), "gen-2");
 }
 
 }  // namespace

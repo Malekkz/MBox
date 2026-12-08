@@ -42,8 +42,8 @@ enum class ActiveChange : std::uint8_t {
     // expanded file, 12.2), so R1 and R2 are one report: the version's
     // `config_id` with `config_state` 1.
     RELOAD,
-    // Another `config_hash`: a generation change (G2). Not built in this
-    // slice (D-227): logged, and it takes effect at the next start.
+    // Another `config_hash`: a generation change (G2), built while
+    // scada-tagd runs, or refused with the old generation kept (D-228).
     GENERATION_CHANGE,
     // `meta.json`'s `config_id` is not a digest: nothing is written.
     BAD_CONFIG_ID,

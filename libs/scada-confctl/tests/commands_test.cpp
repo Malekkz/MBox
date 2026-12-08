@@ -353,34 +353,11 @@ TEST_F(Commands, AnIncompleteEarlierApplyIsToldPlainly) {
                                  .version = {},
                                  .limit = {}},
                    context(), out, err));
-    EXPECT_NE(err.str().find("active as version 1; the running services do "
-                             "not apply it now; it takes effect when "
-                             "scada-tagd next starts"),
-              std::string::npos)
-        << err.str();
-    EXPECT_EQ(apply_state(store()), confstore::ApplyState::INCOMPLETE);
-}
-
-// A reload left unreported is not waiting for scada-tagd's next start: the
-// running services apply a reload as they see `active` (D-227).
-TEST_F(Commands, AnIncompleteReloadDoesNotWaitForTheNextStart) {
-    commit_left_started(store(), context().owner, confstore::ApplyKind::RELOAD);
-    std::ostringstream out;
-    std::ostringstream err;
-    static_cast<void>(
-        run_config(ConfigRequest{.command = ConfigCommand::VALIDATE,
-                                 .source = {},
-                                 .json = false,
-                                 .confirm = false,
-                                 .comment = {},
-                                 .version = {},
-                                 .limit = {}},
-                   context(), out, err));
     EXPECT_NE(err.str().find("active as version 1; not every running service "
                              "reported it applied within 30 s"),
               std::string::npos)
         << err.str();
-    EXPECT_EQ(err.str().find("next starts"), std::string::npos) << err.str();
+    EXPECT_EQ(apply_state(store()), confstore::ApplyState::INCOMPLETE);
 }
 
 // A Ctrl-C during that observation records `incomplete` at once and stops
@@ -515,7 +492,7 @@ TEST(LockTimes, TheHelpTextSaysThem) {
           "--json needs --confirm and --comment",
           "3 committed and active but not applied by every running service",
           "A commit that keeps the tag set is a reload",
-          "a commit that changes the\ntag set ends with 3",
+          "A commit that changes the tag set is a\ngeneration change",
           "each output it removes, with its",
           "(SIGHUP) before the commit commits",
           "Ctrl-Z at a question stops the command",
