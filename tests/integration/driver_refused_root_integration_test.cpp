@@ -134,6 +134,22 @@ protected:
         return passed;
     }
 
+    // The refusal in the tag, and in the record with the queue's name: the
+    // driver opened that queue by its name.
+    ::testing::AssertionResult counted_and_named(std::uint32_t refused,
+                                                 ChildProcess& driver) {
+        if (!eventually(refused, at_least_one)) {
+            return ::testing::AssertionFailure()
+                   << "regions_refused stayed 0: " << driver.err();
+        }
+        if (!logs(driver, R"(MESSAGE_ID="driver-regions-refused")") ||
+            !logs(driver, R"(REGION="cmd.test.cmd")")) {
+            return ::testing::AssertionFailure()
+                   << "no named record: " << driver.err();
+        }
+        return ::testing::AssertionSuccess();
+    }
+
     static bool at_least_one(const scada_value& value) {
         return value.quality == SCADA_QUALITY_GOOD && value.value >= 1;
     }
@@ -207,10 +223,7 @@ TEST_F(RegionsRefusedAsUser, ARefusedQueueIsCountedLoggedAndClearsAgain) {
     ChildProcess& driver = running->driver;
     observe();
     const std::uint32_t refused = handle("sys.proc.drv-test.regions_refused");
-    EXPECT_TRUE(eventually(refused, at_least_one)) << driver.err();
-    EXPECT_TRUE(logs(driver, R"(MESSAGE_ID="driver-regions-refused")"));
-    // Named: the driver opened that queue by its name.
-    EXPECT_TRUE(logs(driver, R"(REGION="cmd.test.cmd")")) << driver.err();
+    EXPECT_TRUE(counted_and_named(refused, driver));
     // The refusal stays over several looks of the driver's log, once a
     // second: 60 heartbeats of 50 ms. It is logged once, on the rise only.
     ASSERT_TRUE(heartbeats_pass(SEVERAL_LOG_PERIODS_OF_BEATS));
