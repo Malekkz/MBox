@@ -193,7 +193,10 @@ TEST(Strings, ALengthTakesTheRegistersItFills) {
         point("b", "table: input, register: 0, type: bytes, length: 4") +
         point("l",
               "table: holding, register: 20, type: string, length: 2, "
-              "encoding: latin1")));
+              "encoding: latin1") +
+        point("p",
+              "table: holding, register: 30, type: string, length: 2, "
+              "padding: space")));
     const driver::CompiledDevice* device = first_device(compiled);
     ASSERT_NE(device, nullptr);
     EXPECT_EQ(point_of(*device, 0).count, 3);
@@ -205,6 +208,8 @@ TEST(Strings, ALengthTakesTheRegistersItFills) {
     EXPECT_EQ(point_of(*device, 1).type, RawType::BYTES);
     EXPECT_EQ(point_of(*device, 1).count, 2);
     EXPECT_EQ(point_of(*device, 2).encoding, Encoding::LATIN1);
+    EXPECT_EQ(point_of(*device, 0).padding, Padding::NONE);
+    EXPECT_EQ(point_of(*device, 3).padding, Padding::SPACE);
 }
 
 TEST(Strings, TheirKeysAreChecked) {
@@ -218,6 +223,9 @@ TEST(Strings, TheirKeysAreChecked) {
           "ascii",
           "table: holding, register: 0, type: uint16, length: 2",
           "table: holding, register: 0, type: uint16, encoding: ascii",
+          "table: holding, register: 0, type: string, length: 2, padding: tab",
+          "table: holding, register: 0, type: bytes, length: 2, padding: nul",
+          "table: holding, register: 0, type: uint16, padding: space",
           "table: coil, register: 0, length: 2",
           "table: holding, register: 0, type: string, length: 2, bit: 1",
           "table: holding, parts: [ { register: 1 } ], type: string, length: "

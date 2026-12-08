@@ -426,15 +426,16 @@ SCADA_RT std::span<const std::byte> string_bytes(
     return std::span<const std::byte>(room).first(point.length);
 }
 
-// A string's text: up to its first NUL, trailing spaces stripped (CS A.2:
-// the padding; D-256).
-SCADA_RT std::span<const std::byte> unpadded(
-    std::span<const std::byte> bytes) noexcept {
-    std::size_t end = 0;
-    while (end < bytes.size() && bytes[end] != NUL) {
-        ++end;
+// A string's text: its `padding`, NUL or space, stripped from its end;
+// nothing stripped without one (CS A.2; D-256).
+SCADA_RT std::span<const std::byte> unpadded(std::span<const std::byte> bytes,
+                                             Padding padding) noexcept {
+    if (padding == Padding::NONE) {
+        return bytes;
     }
-    while (end > 0 && bytes[end - 1] == SPACE) {
+    const std::byte pad = padding == Padding::NUL ? NUL : SPACE;
+    std::size_t end = bytes.size();
+    while (end > 0 && bytes[end - 1] == pad) {
         --end;
     }
     return bytes.first(end);
@@ -499,7 +500,8 @@ SCADA_RT driver::RawSample string_value(std::span<const std::byte> data,
     if (point.type == RawType::BYTES) {
         text = as_hex(bytes, out);
     } else {
-        const std::span<const std::byte> unpadded_text = unpadded(bytes);
+        const std::span<const std::byte> unpadded_text =
+            unpadded(bytes, point.padding);
         if (point.encoding == Encoding::ASCII &&
             std::ranges::any_of(unpadded_text, [](std::byte each) {
                 return (each & ASCII_HIGH) != std::byte{0};

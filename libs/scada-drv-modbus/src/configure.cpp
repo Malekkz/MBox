@@ -92,6 +92,12 @@ constexpr std::array<TypeInfo, 11> TYPES{{
     {"float64", RawType::FLOAT64, RawKind::FLOAT, 64, 4},
 }};
 
+// A `string`'s `padding` (CS A.2).
+constexpr std::array<Named, 2> PADDINGS{{
+    {"nul", static_cast<std::uint8_t>(Padding::NUL)},
+    {"space", static_cast<std::uint8_t>(Padding::SPACE)},
+}};
+
 // A `string`'s `encoding` (CS A.2).
 constexpr std::array<Named, 3> ENCODINGS{{
     {"ascii", static_cast<std::uint8_t>(Encoding::ASCII)},
@@ -648,7 +654,7 @@ private:
     void bind_bit_table(NodeId address, CompiledPoint& point,
                         ModbusPoint& binding) {
         for (const std::string_view key :
-             {"bit", "field", "byte", "length", "encoding"}) {
+             {"bit", "field", "byte", "length", "encoding", "padding"}) {
             if (const std::optional<NodeId> node =
                     binder_->child(address, key)) {
                 binder_->not_allowed(*node, key);
@@ -732,7 +738,7 @@ private:
         for (const Owned& owned :
              {Owned{"count", "mod10k"}, Owned{"width", "epoch"},
               Owned{"resolution", "epoch"}, Owned{"fields", "datetime"},
-              Owned{"encoding", "string"}}) {
+              Owned{"encoding", "string"}, Owned{"padding", "string"}}) {
             if (const std::optional<NodeId> node =
                     binder_->child(address, owned.key);
                 node && type != owned.type) {
@@ -773,7 +779,8 @@ private:
         return bind_datetime(address, point, binding);
     }
 
-    // `string` (in `encoding`, `ascii` by default) or `bytes`, of `length`
+    // `string` (in `encoding`, `ascii` by default, its `padding` stripped)
+    // or `bytes`, of `length`
     // 1 to 256 bytes in as many registers as they fill, in `byte_order`
     // and `word_order` (CS A.2; D-256). A raw STRING; its width says
     // nothing.
@@ -795,6 +802,14 @@ private:
         if (!encoding) {
             return false;
         }
+        constexpr auto NONE = static_cast<std::uint8_t>(Padding::NONE);
+        const std::optional<std::uint8_t> padding =
+            bytes ? std::optional(NONE)
+                  : binder_->word(address, "padding", PADDINGS, NONE);
+        if (!padding) {
+            return false;
+        }
+        binding.padding = static_cast<Padding>(*padding);
         binding.type = bytes ? RawType::BYTES : RawType::STRING;
         binding.length = static_cast<std::uint16_t>(*length);
         binding.count = static_cast<std::uint16_t>((*length + 1) / 2);

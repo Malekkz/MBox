@@ -93,13 +93,17 @@ enum class RawType : std::uint8_t {
     MOD10K,
     EPOCH,
     DATETIME,
-    STRING,  // `string`: text in `encoding`, padding stripped (D-256)
+    STRING,  // `string`: text in `encoding`, its `padding` stripped (D-256)
     BYTES,   // `bytes`: every byte shown as hex, as text (D-256)
 };
 
 // A `string`'s encoding (CS A.2): `ascii` and `utf8` as they stand,
 // `latin1` converted to UTF-8.
 enum class Encoding : std::uint8_t { ASCII = 1, UTF8, LATIN1 };
+
+// A `string`'s `padding` (CS A.2): the byte stripped from the end of its
+// text; NONE when the address gives none (D-256).
+enum class Padding : std::uint8_t { NONE = 0, NUL, SPACE };
 
 // The most bytes of a `string` or `bytes` value (CS A.2 `length`).
 inline constexpr std::uint16_t MAX_STRING_BYTES = 256;
@@ -171,6 +175,7 @@ struct ModbusPoint final : driver::ProtocolData {
     // registers, and a string's encoding.
     std::uint16_t length = 0;
     Encoding encoding = Encoding::ASCII;
+    Padding padding = Padding::NONE;
     // `write.function` (CS A.5): 5, 6, 15 or 16; 0 for `auto`.
     std::uint8_t write_function = 0;
 };

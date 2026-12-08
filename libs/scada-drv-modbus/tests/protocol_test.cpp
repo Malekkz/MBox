@@ -618,22 +618,36 @@ StringSample string_sample(std::string_view address,
     return out;
 }
 
-// `ascii`, the default: a view of the frame, ended by its first NUL.
-TEST(DecodeString, AsciiIsAViewOfTheFrameUpToItsPadding) {
-    const StringSample sample =
-        string_sample("table: holding, register: 0, type: string, length: 8",
-                      {'P', 'u', 'm', 'p', ' ', '1', 0, 'x'});
+// `ascii`, the default: a view of the frame; `padding: nul` strips the
+// NULs at its end.
+TEST(DecodeString, AsciiIsAViewOfTheFrameWithoutItsNulPadding) {
+    const StringSample sample = string_sample(
+        "table: holding, register: 0, type: string, length: 8, padding: nul",
+        {'P', 'u', 'm', 'p', ' ', '1', 0, 0});
     EXPECT_EQ(sample.outcome, driver::Outcome::VALUE);
     EXPECT_EQ(sample.text, "Pump 1");
     EXPECT_TRUE(sample.views_frame);
 }
 
-// Trailing spaces are padding too; leading ones are text.
-TEST(DecodeString, TrailingSpacesAreStripped) {
-    const StringSample sample =
-        string_sample("table: holding, register: 0, type: string, length: 6",
-                      {' ', 'A', 'B', ' ', ' ', ' '});
+// `padding: space` strips the spaces at the end only; `padding: nul` keeps
+// them.
+TEST(DecodeString, OnlyTheConfiguredPaddingIsStripped) {
+    StringSample sample = string_sample(
+        "table: holding, register: 0, type: string, length: 6, padding: space",
+        {' ', 'A', 'B', ' ', ' ', ' '});
     EXPECT_EQ(sample.text, " AB");
+    sample = string_sample(
+        "table: holding, register: 0, type: string, length: 4, padding: nul",
+        {'a', ' ', 0, 0});
+    EXPECT_EQ(sample.text, "a ");
+}
+
+// Without `padding`, the text is every byte the device holds.
+TEST(DecodeString, WithoutPaddingNothingIsStripped) {
+    const StringSample sample =
+        string_sample("table: holding, register: 0, type: string, length: 4",
+                      {'a', 'b', ' ', 0});
+    EXPECT_EQ(sample.text, std::string("ab \0", 4));
 }
 
 // An odd length: the last register's low byte is not part of the value.
@@ -655,7 +669,7 @@ TEST(DecodeString, AsciiAboveOneHundredTwentySevenIsInvalid) {
 TEST(DecodeString, Utf8IsAViewAsItStands) {
     const StringSample sample = string_sample(
         "table: holding, register: 0, type: string, length: 4, encoding: "
-        "utf8",
+        "utf8, padding: nul",
         {'a', 0xC3, 0xA9, 0});
     EXPECT_EQ(sample.outcome, driver::Outcome::VALUE);
     EXPECT_EQ(sample.text, "a\xC3\xA9");

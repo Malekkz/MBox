@@ -130,6 +130,7 @@ driver::CompiledDevice registers() {
     ModbusPoint& ascii =
         add(device, HOLDING, 32, 2, RawType::STRING, RawKind::STRING, 0);
     ascii.length = 4;
+    ascii.padding = modbus::Padding::NUL;
     ModbusPoint& latin1 =
         add(device, HOLDING, 34, 2, RawType::STRING, RawKind::STRING, 0);
     latin1.length = 3;
