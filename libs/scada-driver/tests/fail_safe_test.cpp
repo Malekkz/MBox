@@ -355,34 +355,66 @@ TEST(FailSafeRepeats, AnUnknownCountsAsARefusal) {
     EXPECT_EQ(rig.state(), FailSafeState::FAILED);
 }
 
-TEST(FailSafeRepeats, NotWrittenWaitsForTheDeviceNotTheTimer) {
+TEST(FailSafeRepeats, NotWrittenOnAUsableChannelRepeatsAfterTheRetry) {
+    Rig rig;
+    seen_up(rig);
+    std::int64_t now = 2 * SECOND_NS;
+    ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN)));
+    // Neither every cycle nor never (the SCADA ruling on PR 349), and not
+    // doubled: each repeat comes `failsafe_retry` after the last.
+    for (int i = 0; i < 3; ++i) {
+        rig.table.result(0, now, HalWriteResult::NOT_WRITTEN);
+        EXPECT_FALSE(rig.step(now + 1, input(ControlRead::DOWN))) << i;
+        EXPECT_FALSE(rig.step(now + RETRY_NS - 1, input(ControlRead::DOWN)))
+            << i;
+        now += RETRY_NS;
+        ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN))) << i;
+    }
+}
+
+TEST(FailSafeRepeats, NotWrittenAfterATimeoutRepeatsAfterTheRetryNotDoubled) {
+    Rig rig;
+    seen_up(rig);
+    std::int64_t now = 2 * SECOND_NS;
+    ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN)));
+    rig.table.result(0, now, HalWriteResult::UNKNOWN);  // next in 10 s
+    now += 2 * RETRY_NS;
+    ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN)));
+    rig.table.result(0, now, HalWriteResult::NOT_WRITTEN);
+    EXPECT_FALSE(rig.step(now + RETRY_NS - 1, input(ControlRead::DOWN)));
+    EXPECT_TRUE(rig.step(now + RETRY_NS, input(ControlRead::DOWN)));
+}
+
+TEST(FailSafeRepeats, ARealReturnAfterNotWrittenSendsAtOnce) {
     Rig rig;
     seen_up(rig);
     const auto unusable = input(ControlRead::DOWN, auto_mode(), false);
     ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
     rig.table.result(0, 2 * SECOND_NS, HalWriteResult::NOT_WRITTEN);
-    // Not on the timer while the device stays away...
-    EXPECT_FALSE(rig.step(200 * SECOND_NS, unusable));
-    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
-    // ...and at once when it reads usable again.
-    EXPECT_TRUE(rig.step(200 * SECOND_NS + 1, input(ControlRead::DOWN)));
+    // Away and back within the retry: sent at the return.
+    EXPECT_FALSE(rig.step(3 * SECOND_NS, unusable));
+    EXPECT_TRUE(rig.step(3 * SECOND_NS + 1, input(ControlRead::DOWN)));
+    // And device_returned() within the retry does the same.
+    rig.table.result(0, 3 * SECOND_NS + 1, HalWriteResult::NOT_WRITTEN);
+    EXPECT_FALSE(rig.step(4 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.device_returned(0);
+    EXPECT_TRUE(rig.step(4 * SECOND_NS + 1, input(ControlRead::DOWN)));
 }
 
-TEST(FailSafeRepeats, NotWrittenOnAChannelThatStaysUsableIsSentAgain) {
-    Rig rig;
+TEST(FailSafeRepeats, NotWrittenNeverFails) {
+    Rig rig;  // max_refusals 3
     seen_up(rig);
-    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
-    rig.table.result(0, 2 * SECOND_NS, HalWriteResult::NOT_WRITTEN);
-    // The next usable read counts as the device's return (the SCADA review
-    // of PR 349); no refusal is counted.
-    ASSERT_TRUE(rig.step(2 * SECOND_NS + 1, input(ControlRead::DOWN)));
-    for (int i = 0; i < 5; ++i) {
-        rig.table.result(0, 3 * SECOND_NS, HalWriteResult::NOT_WRITTEN);
-        ASSERT_TRUE(rig.step(3 * SECOND_NS + i, input(ControlRead::DOWN))) << i;
+    std::int64_t now = 2 * SECOND_NS;
+    for (int i = 0; i < 10; ++i) {
+        ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN))) << i;
+        rig.table.result(0, now, HalWriteResult::NOT_WRITTEN);
+        ASSERT_EQ(rig.state(), FailSafeState::PENDING) << i;
+        now += RETRY_NS;
     }
+    // Nor does it count toward a later refusal's FAILED.
+    ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN)));
+    rig.table.result(0, now, HalWriteResult::REFUSED);
     EXPECT_EQ(rig.state(), FailSafeState::PENDING);
-    rig.table.result(0, 4 * SECOND_NS, HalWriteResult::OK);
-    EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
 }
 
 TEST(FailSafeRepeats, NoWriteToADeviceNotUsableAndOneAtOnceWhenItReturns) {

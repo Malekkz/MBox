@@ -171,9 +171,9 @@ public:
                            const FailSafeInput& input) noexcept;
 
     // True, with `out` filled, if a write of `row` is to be sent now: the
-    // row is PENDING, its device read usable at the last `evaluate` and no
-    // NOT_WRITTEN came since, its output is written by its protocol (no
-    // `held` reason), and its repeat time has come. The caller sends it,
+    // row is PENDING, its device read usable at the last `evaluate`, its
+    // output is written by its protocol (no `held` reason), and its repeat
+    // time has come. The caller sends it,
     // then reports `result`. Journals the first write of the condition.
     SCADA_RT [[nodiscard]] bool due(std::uint32_t row, std::int64_t now,
                                     FailSafeWrite& out) noexcept;
@@ -182,8 +182,8 @@ public:
     // APPLIED; REFUSED and UNKNOWN each count a refusal, FAILED at
     // `max_refusals`, else a repeat after the interval, which UNKNOWN (a
     // timeout) doubles up to FAILSAFE_MAX_INTERVAL_NS; NOT_WRITTEN stays
-    // PENDING, counts no refusal and marks the device not usable, so that
-    // the next `evaluate` that reads it usable sends again. Ignored unless
+    // PENDING, counts no refusal and is sent again after `failsafe_retry`,
+    // not doubled, or at once when the device returns. Ignored unless
     // PENDING.
     SCADA_RT void result(std::uint32_t row, std::int64_t now,
                          HalWriteResult result) noexcept;
@@ -223,7 +223,7 @@ private:
         bool seen_up = false;        // rule 3: control read UP since attach
         bool superseded = false;     // a request was accepted while 1, 2 hold
         bool lost_armed = false;     // rules 1 and 2 hold after the grace
-        bool device_usable = false;  // last evaluate; NOT_WRITTEN clears
+        bool device_usable = false;  // at the last evaluate
         bool first_written = false;
         std::uint8_t refusals = 0;
         std::int64_t lost_since_ns = 0;  // when lost_armed became true

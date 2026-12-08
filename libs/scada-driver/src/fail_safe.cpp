@@ -241,10 +241,12 @@ void FailSafeTable::result(std::uint32_t row_index, std::int64_t now,
             set_state(row_index, row, FailSafeState::APPLIED, now);
             return;
         case HalWriteResult::NOT_WRITTEN:
-            // The device was not usable after all: the next usable read of
-            // it counts as its return and sends again (the SCADA review of
-            // PR 349), so a channel that stays usable is not left unwritten.
-            row.device_usable = false;
+            // Nothing was written: no refusal, never FAILED (13.5, 8.13.3).
+            // Sent again after `failsafe_retry`, not doubled (only a timeout
+            // doubles), or at once on a real return of the device (8.13.4;
+            // the SCADA ruling on PR 349).
+            row.next_send_ns =
+                now + std::max<std::int64_t>(row.output->fail_safe.retry_ns, 1);
             return;
         case HalWriteResult::UNKNOWN:
             row.interval_ns =

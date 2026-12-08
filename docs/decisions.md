@@ -6708,7 +6708,7 @@ Decision:
 - **Results** (13.5).
   - OK moves to APPLIED, with no repeat.
   - REFUSED and UNKNOWN each count a refusal, and FAILED follows at `failsafe_max_refusals`. Below it, UNKNOWN stays PENDING and is repeated, with the interval doubled up to 60 s; REFUSED is repeated after the interval.
-  - NOT_WRITTEN stays PENDING, counts no refusal and is repeated when the device returns, not on the timer. It also marks the device not usable, so the next `evaluate` that reads it usable counts as its return and sends again (the SCADA review of PR 349). Otherwise a channel that stays usable would never be written again.
+  - NOT_WRITTEN stays PENDING and counts no refusal, so it never reaches FAILED (13.5, 8.13.3). It is repeated after `failsafe_retry`, not doubled (only a timeout doubles), or at once on a real return of the device: an unusable-to-usable change at `evaluate`, or `device_returned` (8.13.4; the SCADA ruling on PR 349, which replaced its own earlier "on the device's return only").
   - A spent write limit makes the row FAILED.
 - **The device.**
   - Nothing is sent while the device is not usable.
@@ -6726,6 +6726,7 @@ Decision:
 
 Not in c1, for c2:
 - calling the table from the scan thread only (see "One thread");
+- a NOT_WRITTEN while the channel reads usable means the HAL and the channel's state disagree: log it once when that starts and once when it stops (the SCADA ruling on PR 349);
 - the cycle order: orders and their checks, `order_accepted`, `evaluate`, `due`, `set_safe_state`, then `write_outputs` without the lines that have a fail-safe write due;
 - the 0.16 tag rules for OK and UNKNOWN apply to fail-safe writes too;
 - `<output>.failsafe`;
@@ -6741,7 +6742,7 @@ Consequences:
   - no `after`;
   - no doubling, or no cap on it;
   - UNKNOWN not counted as a refusal;
-  - NOT_WRITTEN on the timer, or NOT_WRITTEN never sent again on a channel that stays usable;
+  - NOT_WRITTEN sent every cycle, never sent again, doubled, or counted as a refusal;
   - a superseding request lost or never cleared;
   - a held output written;
   - a full ring that holds back the write;
