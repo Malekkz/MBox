@@ -6680,6 +6680,7 @@ Decision:
 - **One condition per row, by precedence.** SHUTDOWN, then GENERATION, then CONTROL_LOST. The action is the condition's: `on_shutdown`; safe for the generation limit (`on_generation_change` `safe`, and G6 for `hold`); `on_control_loss`.
   - A `hold` action leaves the row NONE. A higher condition with `hold` (a stop with `on_shutdown: hold`) therefore ends a lower condition's write.
   - A new condition starts afresh: its write goes at the next boundary, at `failsafe_retry`, with no refusal counted.
+  - **The generation change follows DI 8.13.2:** GENERATION starts only when the writer's own measure passes the limit (`generation_limit`). The configuration contract says `on_generation_change: safe` acts during the restart, before the limit. The lead recorded that disagreement on #136 for an owner ruling; c1 does not act before the limit.
 - **Rule 1** is check 5's AUTO judgement, `mode_reads_auto` (ruling O-2), shared by both.
   - A mode tag that cannot be read is not AUTO. If `scada-cmd`'s region is refused, control lost therefore does not start for those outputs. This is a known consequence of the owner's ruling on #308, which records it.
 - **Rule 2** (`judge_control`).
@@ -6705,7 +6706,7 @@ Decision:
 - **Results** (13.5).
   - OK moves to APPLIED, with no repeat.
   - REFUSED and UNKNOWN each count a refusal, and FAILED follows at `failsafe_max_refusals`. Below it, UNKNOWN stays PENDING and is repeated, with the interval doubled up to 60 s; REFUSED is repeated after the interval.
-  - NOT_WRITTEN stays PENDING and is repeated when the device returns, not on the timer.
+  - NOT_WRITTEN stays PENDING, counts no refusal and is repeated when the device returns, not on the timer. It also marks the device not usable, so the next `evaluate` that reads it usable counts as its return and sends again (the SCADA review of PR 349). Otherwise a channel that stays usable would never be written again.
   - A spent write limit makes the row FAILED.
 - **The device.**
   - Nothing is sent while the device is not usable.
@@ -6713,6 +6714,8 @@ Decision:
   - A channel never opened stays PENDING and never reaches FAILED: no write was tried, so nothing was refused.
   - For c2: the next good `read_inputs` after a failed call counts as a return.
 - **A held output** (W1, `held`, D-258) gets a row and a state, but never a write. It shows PENDING while a condition holds, as a channel that is not open does.
+  - **To fix later (the SCADA review of PR 349):** PENDING (2) says the writer is still trying, which is not true of a held output. This is harmless for local outputs, which `scada-io` does not hold. It must be fixed before the table serves outputs that a protocol holds (Modbus, #105).
+- **One thread.** Every call but `take_record` and `unjournalled` comes from the scan thread alone, `attach`, `shutdown` and `generation_limit` included: each may journal, and the journal ring has a single producer. c2 must keep this.
 - **Reattach** (`attach`): every row goes to NONE with no write, and the grace starts again (8.13.3).
 - **The journal** (8.13.3, 8.13.5).
   - A bounded ring of fixed records: each change of state, and the first write of each condition, with its condition and rule 2's read.
@@ -6720,6 +6723,7 @@ Decision:
   - Posting the records is 287-d's or #107's.
 
 Not in c1, for c2:
+- calling the table from the scan thread only (see "One thread");
 - the cycle order: orders and their checks, `order_accepted`, `evaluate`, `due`, `set_safe_state`, then `write_outputs` without the lines that have a fail-safe write due;
 - the 0.16 tag rules for OK and UNKNOWN apply to fail-safe writes too;
 - `<output>.failsafe`;
@@ -6730,16 +6734,16 @@ Consequences:
 - **Mutants.** Each of these makes at least one test fail:
   - a stale up;
   - NOT_KNOWN as up;
-  - each break of precedence;
+  - each break of precedence, the stop and the generation limit swapped included;
   - no grace, or a grace that ignores the first UP;
   - no `after`;
   - no doubling, or no cap on it;
   - UNKNOWN not counted as a refusal;
-  - NOT_WRITTEN on the timer;
+  - NOT_WRITTEN on the timer, or NOT_WRITTEN never sent again on a channel that stays usable;
   - a superseding request lost or never cleared;
   - a held output written;
   - a full ring that holds back the write;
-  - a new condition that keeps the old interval;
+  - a new condition that keeps the old interval, or its refusals;
   - no device-return edge, or a write to a device that is not usable;
   - a spent limit not FAILED;
   - a reattach that keeps a state;

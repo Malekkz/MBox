@@ -358,12 +358,31 @@ TEST(FailSafeRepeats, AnUnknownCountsAsARefusal) {
 TEST(FailSafeRepeats, NotWrittenWaitsForTheDeviceNotTheTimer) {
     Rig rig;
     seen_up(rig);
+    const auto unusable = input(ControlRead::DOWN, auto_mode(), false);
     ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
     rig.table.result(0, 2 * SECOND_NS, HalWriteResult::NOT_WRITTEN);
-    EXPECT_FALSE(rig.step(200 * SECOND_NS, input(ControlRead::DOWN)));
+    // Not on the timer while the device stays away...
+    EXPECT_FALSE(rig.step(200 * SECOND_NS, unusable));
     EXPECT_EQ(rig.state(), FailSafeState::PENDING);
-    rig.table.device_returned(0);
-    EXPECT_TRUE(rig.step(200 * SECOND_NS, input(ControlRead::DOWN)));
+    // ...and at once when it reads usable again.
+    EXPECT_TRUE(rig.step(200 * SECOND_NS + 1, input(ControlRead::DOWN)));
+}
+
+TEST(FailSafeRepeats, NotWrittenOnAChannelThatStaysUsableIsSentAgain) {
+    Rig rig;
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.result(0, 2 * SECOND_NS, HalWriteResult::NOT_WRITTEN);
+    // The next usable read counts as the device's return (the SCADA review
+    // of PR 349); no refusal is counted.
+    ASSERT_TRUE(rig.step(2 * SECOND_NS + 1, input(ControlRead::DOWN)));
+    for (int i = 0; i < 5; ++i) {
+        rig.table.result(0, 3 * SECOND_NS, HalWriteResult::NOT_WRITTEN);
+        ASSERT_TRUE(rig.step(3 * SECOND_NS + i, input(ControlRead::DOWN))) << i;
+    }
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+    rig.table.result(0, 4 * SECOND_NS, HalWriteResult::OK);
+    EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
 }
 
 TEST(FailSafeRepeats, NoWriteToADeviceNotUsableAndOneAtOnceWhenItReturns) {
@@ -477,6 +496,57 @@ TEST(FailSafeActions, TheGenerationLimitSendsAHoldOutputSafe) {
     EXPECT_EQ(rig.table.condition(0), FailSafeCondition::SHUTDOWN);
     rig.table.generation_limit(5 * SECOND_NS);
     EXPECT_EQ(rig.table.condition(0), FailSafeCondition::SHUTDOWN);
+}
+
+TEST(FailSafeActions, TheStopComesBeforeTheGenerationLimit) {
+    CompiledOutput output = make_output();
+    output.fail_safe.on_shutdown = FailSafeAction::RELEASE;
+    Rig rig(output);
+    seen_up(rig);
+    rig.table.generation_limit(2 * SECOND_NS);
+    rig.table.shutdown(3 * SECOND_NS);
+    ASSERT_TRUE(rig.step(3 * SECOND_NS, input(ControlRead::UP)));
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::SHUTDOWN);
+    EXPECT_EQ(rig.write.choice.pattern, RELEASE_PATTERN);
+    rig.table.result(0, 3 * SECOND_NS, HalWriteResult::OK);
+    ASSERT_FALSE(rig.step(4 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::SHUTDOWN);
+    EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
+}
+
+TEST(FailSafeActions, AHoldAtShutdownWinsOverTheGenerationLimit) {
+    CompiledOutput output = make_output();
+    output.fail_safe.on_shutdown = FailSafeAction::HOLD;
+    Rig rig(output);
+    seen_up(rig);
+    rig.table.shutdown(2 * SECOND_NS);
+    rig.table.generation_limit(3 * SECOND_NS);
+    EXPECT_FALSE(rig.step(3 * SECOND_NS, input(ControlRead::UP)));
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::SHUTDOWN);
+    EXPECT_EQ(rig.state(), FailSafeState::NONE);
+    EXPECT_FALSE(rig.step(100 * SECOND_NS, input(ControlRead::DOWN)));
+}
+
+// A write that `rig` sends at `now`, refused; the time of its repeat.
+std::int64_t send_refused(Rig& rig, std::int64_t now) {
+    EXPECT_TRUE(rig.step(now, input(ControlRead::DOWN))) << now;
+    rig.table.result(0, now, HalWriteResult::REFUSED);
+    return now + RETRY_NS;
+}
+
+TEST(FailSafeActions, ANewConditionStartsWithNoRefusalCounted) {
+    Rig rig;  // max_refusals 3
+    seen_up(rig);
+    std::int64_t now = send_refused(rig, 2 * SECOND_NS);
+    now = send_refused(rig, now);
+    ASSERT_EQ(rig.state(), FailSafeState::PENDING);
+    rig.table.shutdown(now);
+    now = send_refused(rig, now);
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+    now = send_refused(rig, now);
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+    send_refused(rig, now);
+    EXPECT_EQ(rig.state(), FailSafeState::FAILED);
 }
 
 TEST(FailSafeActions, ANewConditionStartsWithTheRetryInterval) {

@@ -101,7 +101,6 @@ void FailSafeTable::attach(std::int64_t now) noexcept {
         row.seen_up = false;
         row.superseded = false;
         row.lost_armed = false;
-        row.wait_device = false;
         row.first_written = false;
         row.condition = FailSafeCondition::NONE;
         set_state(static_cast<std::uint32_t>(i), row, FailSafeState::NONE, now);
@@ -199,7 +198,6 @@ void FailSafeTable::enter(std::uint32_t index, Row& row,
     row.refusals = 0;
     row.interval_ns = std::max<std::int64_t>(row.output->fail_safe.retry_ns, 1);
     row.next_send_ns = SEND_NOW_NS;
-    row.wait_device = false;
     row.first_written = false;
     set_state(index, row, FailSafeState::PENDING, now);
 }
@@ -208,8 +206,7 @@ bool FailSafeTable::due(std::uint32_t row_index, std::int64_t now,
                         FailSafeWrite& out) noexcept {
     Row& row = rows_[row_index];
     if (row.state != FailSafeState::PENDING || !row.device_usable ||
-        row.wait_device || !row.output->held.empty() ||
-        now < row.next_send_ns) {
+        !row.output->held.empty() || now < row.next_send_ns) {
         return false;
     }
     const OrderChoice* choice = action_of(*row.output, row.condition);
@@ -244,7 +241,10 @@ void FailSafeTable::result(std::uint32_t row_index, std::int64_t now,
             set_state(row_index, row, FailSafeState::APPLIED, now);
             return;
         case HalWriteResult::NOT_WRITTEN:
-            row.wait_device = true;
+            // The device was not usable after all: the next usable read of
+            // it counts as its return and sends again (the SCADA review of
+            // PR 349), so a channel that stays usable is not left unwritten.
+            row.device_usable = false;
             return;
         case HalWriteResult::UNKNOWN:
             row.interval_ns =
@@ -266,7 +266,6 @@ void FailSafeTable::result(std::uint32_t row_index, std::int64_t now,
 void FailSafeTable::device_returned(std::uint32_t row_index) noexcept {
     Row& row = rows_[row_index];
     if (row.state == FailSafeState::PENDING) {
-        row.wait_device = false;
         row.next_send_ns = SEND_NOW_NS;
     }
 }
