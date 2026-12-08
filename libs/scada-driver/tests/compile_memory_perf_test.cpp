@@ -555,12 +555,24 @@ std::string converting_channels_file() {
     return file_of(root, "", "");
 }
 
-// A quarter of it, which reloads live: the running and the new
-// configuration each hold their buffers and rooms at once.
-std::string converting_channels_quarter() {
-    constexpr std::size_t QUARTER = 4;
-    Root root =
-        string_channels_root(converting_channels_count() / QUARTER, true);
+// One channel of the converting tree, as many strings as one device holds:
+// a buffer and a chain text room of the largest a device has.
+std::string converting_one_channel_file() {
+    Root root = string_channels_root(
+        std::min(converting_channels_count(), POINTS_PER_DEVICE - 1), true);
+    return file_of(root, "", "");
+}
+
+// The converting tree at about `BYTES` bytes: as many of its points as fit
+// them.
+template <std::uint64_t BYTES>
+std::string converting_sized() {
+    const std::size_t all = converting_channels_count();
+    const std::size_t whole = string_channels_root(all, true).text().size();
+    const auto points = static_cast<std::size_t>(
+        static_cast<double>(all) * static_cast<double>(BYTES - ROOM) /
+        static_cast<double>(whole));
+    Root root = string_channels_root(std::min(points, all), true);
     return file_of(root, "", "");
 }
 
@@ -2085,6 +2097,22 @@ TEST(GenerationChangeMemory, TheWorstTreeToTheWorstTreeAddsNoMemory) {
     EXPECT_EQ(figures.large_allocations, 0);
 }
 
+// The same change on one channel of the converting tree (DI 2.2, 5.5): its
+// text buffer and chain text room are large containers too, mapped, never
+// heap blocks of LARGE_BLOCK_BYTES or more (D-240; the systems review of
+// PR 322). One channel: a generation change of a tree of several channels
+// aborts the driver today (#324), the case that issue's fix tests.
+TEST(GenerationChangeMemory, TheConvertingTreeToTheConvertingTreeAddsNoMemory) {
+    const ChangeFigures figures = run_change(converting_one_channel_file);
+    ASSERT_EQ(figures.failure, "");
+    report_change(figures, "the converting tree");
+    EXPECT_FALSE(figures.reused);
+    EXPECT_GT(figures.hwm_kib, 0);
+    EXPECT_LE(figures.hwm_kib, START_PEAK_LIMIT_KIB);
+    // No large container went back to the heap (D-240).
+    EXPECT_EQ(figures.large_allocations, 0);
+}
+
 // The same change with one small heap block kept alive from each attach
 // (#294, D-240): a long-lived small block where the attach falls, as the
 // layouts that failed PR 286 and PR 288 had. The large containers are
@@ -2429,13 +2457,18 @@ TEST(ReloadMemory, TheWorstShapeJustUnderTheBoundReloadsLiveWithinTheBudget) {
 }
 
 // A live reload of the converting tree holds the buffers and rooms of both
-// configurations at once, within the start's budget (DI 2.2, 5.5).
-TEST(ReloadMemory, TheConvertingTreeReloadsLiveWithinTheBudget) {
+// configurations at once, within the start's budget (DI 2.2, 5.5): two
+// files whose sum is just under the bound, the worst live case (the
+// systems review of PR 322).
+TEST(ReloadMemory,
+     TheConvertingTreeJustUnderTheBoundReloadsLiveWithinTheBudget) {
     const ReloadFigures figures =
-        run_reload(converting_channels_quarter, NO_BOUND);
+        run_reload(converting_sized<UNDER_THE_BOUND>, RELOAD_FALLBACK_BYTES);
     ASSERT_EQ(figures.failure, "");
-    report_reload("converting_quarter", figures);
+    report_reload("converting_at_bound", figures);
     EXPECT_FALSE(figures.fallback);
+    EXPECT_LT(static_cast<std::uint64_t>(2 * figures.file_bytes),
+              RELOAD_FALLBACK_BYTES);
     EXPECT_GT(figures.hwm_kib, 0);
     EXPECT_LE(figures.hwm_kib, START_PEAK_LIMIT_KIB);
 }

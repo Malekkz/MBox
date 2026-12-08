@@ -165,8 +165,16 @@ SCADA_RT RawSample string_sample(const TestPoint& binding, Outcome outcome,
             return RawSample{.outcome = outcome, .raw = raw_string(bytes)};
         case TextForm::OUTSIDE:
             return RawSample{.outcome = outcome, .raw = raw_string(OWN_TEXT)};
+        case TextForm::PAST_FRAME:
+            // The frame is a view of the engine's receive buffer, larger
+            // than one short answer: the 2 bytes after it are memory, but
+            // no part of the answer.
+            return RawSample{.outcome = outcome,
+                             .raw = raw_string(std::span<const std::byte>(
+                                 bytes.data(), bytes.size() + 2))};
         case TextForm::LATIN1:
         case TextForm::PAST_FREE:
+        case TextForm::PAST_USED:
             break;
     }
     const std::span<std::byte> room = out.text_buffer();
@@ -179,9 +187,11 @@ SCADA_RT RawSample string_sample(const TestPoint& binding, Outcome outcome,
     }
     out.text_used(binding.text == TextForm::PAST_FREE ? room.size() + 1
                                                       : *length);
+    const std::size_t viewed =
+        binding.text == TextForm::PAST_USED ? *length + 2 : *length;
     return RawSample{
         .outcome = outcome,
-        .raw = raw_string(std::span<const std::byte>(room).first(*length))};
+        .raw = raw_string(std::span<const std::byte>(room).first(viewed))};
 }
 
 }  // namespace

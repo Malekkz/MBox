@@ -3458,6 +3458,23 @@ TEST(EngineTextBuffer, ASampleOutsideTheFrameAndTheBufferIsBad) {
     EXPECT_EQ(rig.engine.device_counts(0).text_faults, 0U);
 }
 
+// A text that starts in its frame, or in the buffer's used part, but runs
+// past its end is outside both: BAD with OUT_OF_RANGE, never read (5.1;
+// the C++ review of PR 322).
+TEST(EngineTextBuffer, ATextRunningPastTheFrameOrTheUsedPartIsBad) {
+    for (const TextForm form : {TextForm::PAST_FRAME, TextForm::PAST_USED}) {
+        Rig rig(latin1_channel({form}), 1);
+        set_latin1(rig.bus, 1);
+        rig.run_until(3 * LATENCY);
+        EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::BAD)
+            << static_cast<int>(form);
+        EXPECT_TRUE(rig.tags.has_flag(0, 0, Flag::OUT_OF_RANGE))
+            << static_cast<int>(form);
+        EXPECT_GE(rig.engine.device_counts(0).invalid, 1U)
+            << static_cast<int>(form);
+    }
+}
+
 // The buffer is the largest bound above its device's frame, and each
 // device is held to its own bound: d1's bound of 4 bytes (below its frame)
 // does not size the buffer and refuses its 6 bytes of text; d2, of twice
@@ -3548,6 +3565,19 @@ TEST(EngineChainText, ConvertedTextInAChainKeepsItsOwnText) {
               "A\xC3\xA9"
               "cd");
     EXPECT_EQ(rig.tags.text(0, 1), "wxyz");
+}
+
+// The room is emptied when a chain is published: 3,000 chains of "abcd"
+// in a room of 268 bytes, which would fill after 67 if it were not, are
+// all published, none an overflow (the C++ review of PR 322).
+TEST(EngineChainText, TheRoomIsEmptiedAfterEachChain) {
+    constexpr int CHAINS = 3'000;
+    Rig rig(chained_strings(), 1);
+    set_chained_strings(rig.bus);
+    rig.run_until((CHAINS + 1) * FAST_PERIOD);
+    EXPECT_GE(rig.tags.point(0, 0).writes, CHAINS);
+    EXPECT_EQ(rig.engine.counts().chain_overflows, 0U);
+    EXPECT_EQ(rig.tags.text(0, 0), "abcd");
 }
 
 // A held string that does not fit the room makes the chain overflow: none
