@@ -48,6 +48,7 @@ jobs:
         env:
           TEXT_ONLY: ${{ github.event.action == 'edited' && github.event.changes.base == null }}
         run: |
+          echo "#354 demonstration: events fails on purpose"; exit 1
           if [ "${TEXT_ONLY}" = true ]; then
             echo "run=false" >> "${GITHUB_OUTPUT}"
             echo "prefix=(not run) " >> "${GITHUB_OUTPUT}"
