@@ -11,20 +11,26 @@
 
 #include "scan_worker.h"
 
+#include "command_link.h"
 #include "compile_fixture.h"
+#include "fail_safe.h"
 #include "hal_fixture.h"
+#include "scada/common/fd.h"
 #include "scada/common/large_allocator.h"
 #include "scada/common/realtime.h"
 #include "scada/driver/channel_engine.h"
+#include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/transport.h"
+#include "scada/tag/scada_tag.h"
 #include "scan_engine.h"
 #include "test_hal.h"
 
 #include <gtest/gtest.h>
+#include <sys/eventfd.h>
 #include <sys/types.h>
 
 #include <array>
@@ -32,6 +38,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <new>
 #include <string>
@@ -130,6 +137,8 @@ void operator delete[](void* memory, std::size_t /*size*/) noexcept {
 namespace scada::driver::test {
 namespace {
 
+using detail::Order;
+using detail::OrderLink;
 using detail::ScanChannel;
 using detail::ScanEngine;
 using detail::ScanWorker;
@@ -283,6 +292,179 @@ TEST(ScanAllocation, TenThousandCyclesWithTheirErrorsAllocateNothing) {
     EXPECT_EQ(counted, 0U);
     EXPECT_EQ(worker.progress(), CYCLES);
     EXPECT_GT(engine->counts(0).read_failures, 1'000U);
+}
+
+// The command thread's part, inside the counted thread: before each read
+// it reads the outcomes posted and fills the link again to its capacity
+// with orders of the lamp, so that every cycle runs with a full queue
+// (conformance test 3; D-265). Admitting and reading allocate nothing.
+class OrderFeeder {
+public:
+    OrderFeeder(OrderLink& link, const Order& order, ReadPattern pattern)
+        : link_(&link), order_(order), pattern_(pattern) {}
+
+    void operator()() noexcept {
+        pattern_();
+        detail::Outcome outcome{};
+        while (link_->take_outcome(outcome)) {
+            ++answered_;
+        }
+        while (link_->in_flight() < link_->capacity()) {
+            Order next = order_;
+            next.ticket = ++tickets_;
+            next.list = (tickets_ % 2) == 0 ? OrderList::OFF : OrderList::ON;
+            if (!link_->admit(next)) {
+                break;
+            }
+        }
+    }
+
+private:
+    OrderLink* link_;
+    Order order_;
+    ReadPattern pattern_;
+    std::uint64_t tickets_ = 0;
+    std::uint64_t answered_ = 0;
+};
+
+// An operator order of the lamp, output 0 of d1, that never expires.
+Order lamp_order() {
+    Order order{};
+    order.device = 0;
+    order.output = 0;
+    order.epoch = detail::SCAN_DEVICE_EPOCH;
+    order.request.source = SCADA_SOURCE_OPERATOR;
+    order.request.expiry_mono_ns = std::numeric_limits<std::int64_t>::max();
+    return order;
+}
+
+// The channel open on the test HAL, with an order link of 4 to the
+// command thread's eventfd.
+class FullOrderQueue : public ::testing::Test {
+protected:
+    void SetUp() override {
+        HalCompiled compiled = compile_with(hal_, scanned_tree());
+        ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+        config_ = std::move(compiled.config);
+        ASSERT_EQ(hal_.open_channel(config_.channels.at(0), state_),
+                  HalStatus::OK);
+        link_ = std::make_unique<OrderLink>(
+            4, config_.channels.at(0).devices.size());
+        ASSERT_TRUE(link_->open(wake_.get()).ok());
+    }
+
+    [[nodiscard]] TestLines& lines() { return lines_; }
+    [[nodiscard]] const TestHal& hal() const { return hal_; }
+    [[nodiscard]] OrderLink& link() { return *link_; }
+    [[nodiscard]] ScanChannel channel(TagSink& tags) {
+        return ScanChannel{.compiled = &config_.channels.at(0),
+                           .state = state_.get(),
+                           .tags = &tags,
+                           .link = link_.get()};
+    }
+
+private:
+    TestLines lines_;
+    TestHal hal_{lines_};
+    CompiledConfig config_;
+    std::unique_ptr<HalChannelState> state_;
+    Fd wake_{::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)};
+    std::unique_ptr<OrderLink> link_;
+};
+
+TEST_F(FullOrderQueue, TenThousandCyclesAllocateNothing) {
+    ReadClock clock;
+    NullTags tags;
+    const std::array<ScanChannel, 1> channels{channel(tags)};
+    auto made = ScanEngine::create(hal(), channels, clock);
+    ASSERT_TRUE(made.ok());
+    const std::unique_ptr<ScanEngine> engine = std::move(made).value();
+    ScanWorker worker(*engine, 1, 0);
+    // Set before the count: assigning a std::function may allocate.
+    lines().before_read =
+        OrderFeeder(link(), lamp_order(), ReadPattern(lines(), clock, worker));
+    const std::uint64_t counted =
+        allocations_on_a_thread([&worker] { worker.run(); });
+    EXPECT_EQ(counted, 0U);
+    EXPECT_EQ(worker.progress(), CYCLES);
+    // One line: one order written per cycle, every cycle but the first.
+    EXPECT_GE(engine->counts(0).orders_written, CYCLES - 1);
+}
+
+// One cycle of the fail-safe allocation test below: every row is
+// evaluated, offered its write and answered by turns with each HAL result;
+// a request, a spent limit, a drain of the journal, a generation limit and
+// a reattach come now and then.
+void fail_safe_cycle(detail::FailSafeTable& table,
+                     const detail::RefusalHandover& handover,
+                     const TagReading& mode, std::uint64_t cycle) {
+    constexpr std::array<HalWriteResult, 4> RESULTS{
+        HalWriteResult::REFUSED, HalWriteResult::UNKNOWN,
+        HalWriteResult::NOT_WRITTEN, HalWriteResult::OK};
+    const auto now = static_cast<std::int64_t>(cycle) * MILLISECOND_NS;
+    scada_proc_status_t status{};
+    status.down = (cycle / 50) % 3 == 0 ? 0 : 1;
+    const detail::FailSafeInput input{
+        .mode = mode,
+        .control = detail::judge_control(SCADA_OK, status,
+                                         handover.refused_fresh(now, 1)),
+        .device_usable = cycle % 97 != 0};
+    for (std::uint32_t row = 0; row < table.rows(); ++row) {
+        if (cycle % 211 == row) {
+            table.order_accepted(row, now);
+        }
+        table.evaluate(row, now, input);
+        detail::FailSafeWrite write{};
+        if (table.due(row, now, write)) {
+            table.result(row, now, RESULTS.at((cycle + row) % RESULTS.size()));
+        }
+        if (cycle % 389 == row) {
+            table.limit_spent(row, now);
+        }
+    }
+    if (cycle % 3 == 0) {
+        detail::FailSafeRecord record{};
+        while (table.take_record(record)) {
+        }
+    }
+    if (cycle % 2'503 == 2'000) {
+        table.generation_limit(now);
+    }
+    if (cycle % 2'503 == 2'100) {
+        table.attach(now);
+    }
+}
+
+// The fail-safe table on the scan thread (8.13; #287 slice 287-c, D-253):
+// 10,000 cycles of control coming and going, writes refused, timed out,
+// not written and applied, a spent limit, a superseding request, the
+// journal full and drained, a generation limit, a reattach and the stop.
+TEST(ScanAllocation, TenThousandFailSafeStepsAllocateNothing) {
+    CompiledOutput output;
+    output.fail_safe.on_shutdown = FailSafeAction::SAFE;
+    output.fail_safe.on_control_loss = FailSafeAction::SAFE;
+    output.fail_safe.on_generation_change = FailSafeAction::HOLD;
+    output.fail_safe.retry_ns = MILLISECOND_NS;
+    output.fail_safe.max_refusals = 3;
+    output.fail_safe.safe = OrderChoice{.list = OrderList::VALUE};
+    std::array<const CompiledOutput*, 4> outputs{&output, &output, &output,
+                                                 &output};
+    detail::FailSafeTable table(outputs, 5 * MILLISECOND_NS, 0, 8);
+    detail::RefusalHandover handover;
+    handover.publish(1, true);
+    TagReading mode{};
+    mode.code = SCADA_OK;
+    mode.value.type = SCADA_TYPE_INT64;
+    mode.value.quality = SCADA_QUALITY_GOOD;
+    mode.value.value = static_cast<std::uint64_t>(OutputMode::AUTO);
+    const std::uint64_t counted = allocations_on_a_thread([&] {
+        for (std::uint64_t cycle = 0; cycle < CYCLES; ++cycle) {
+            fail_safe_cycle(table, handover, mode, cycle);
+        }
+        table.shutdown(static_cast<std::int64_t>(CYCLES) * MILLISECOND_NS);
+    });
+    EXPECT_EQ(counted, 0U);
+    EXPECT_GT(table.unjournalled(), 0U);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

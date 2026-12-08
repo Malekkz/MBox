@@ -56,6 +56,15 @@ struct ProcessOptions {
 [[nodiscard]] std::unique_ptr<driver::Transport> make_transport(
     const driver::CompiledChannel& channel, const driver::Clock& clock);
 
+// The process `drv-modbus` (D-257): the check mode if `argv` asks for it
+// (CS 13.1), else the options, the logger and the framework's Driver in
+// store mode, run until it ends; the exit status. `before_run`, if given,
+// is called right before the Driver runs: a test build's hook (D-240).
+// Blocks the stop signals before any thread starts. Ends the process with
+// std::_Exit when a thread cannot be joined (coding standard 7).
+[[nodiscard]] int run_process(std::span<const char* const> argv,
+                              void (*before_run)() = nullptr);
+
 }  // namespace scada::drv_modbus
 
 #endif  // SCADA_DRV_MODBUS_PROCESS_H

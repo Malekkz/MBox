@@ -1,0 +1,330 @@
+// The fail-safe state machine of local outputs (driver interface contract
+// 8.13.2 to 8.13.4; #287 slice 287-c; D-253). Review by a person:
+// fail-safe output behaviour. A fail-safe write is taken without waiting
+// for an audit record (8.13.5): the journal ring is best-effort, and a
+// full ring is counted, never waited on.
+
+#include "fail_safe.h"
+
+#include "scada/common/realtime.h"
+#include "scada/driver/command_check.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/hal.h"
+#include "scada/tag/scada_tag.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <span>
+
+namespace scada::driver::detail {
+
+namespace {
+
+// The order a condition's action sends for `output`, or null for `hold`
+// (nothing is written). A generation change past its limit sends every
+// output safe, `hold` ones included (CS 13.5, G6; D-253).
+const OrderChoice* action_of(const CompiledOutput& output,
+                             FailSafeCondition condition) noexcept {
+    const OutputFailSafe& fail_safe = output.fail_safe;
+    FailSafeAction action = FailSafeAction::HOLD;
+    switch (condition) {
+        case FailSafeCondition::SHUTDOWN:
+            action = fail_safe.on_shutdown;
+            break;
+        case FailSafeCondition::GENERATION:
+            action = FailSafeAction::SAFE;
+            break;
+        case FailSafeCondition::CONTROL_LOST:
+            action = fail_safe.on_control_loss;
+            break;
+        case FailSafeCondition::NONE:
+            break;
+    }
+    if (action == FailSafeAction::SAFE && fail_safe.safe.has_value()) {
+        return &*fail_safe.safe;
+    }
+    if (action == FailSafeAction::RELEASE && fail_safe.release.has_value()) {
+        return &*fail_safe.release;
+    }
+    return nullptr;
+}
+
+constexpr std::int64_t SEND_NOW_NS = std::numeric_limits<std::int64_t>::min();
+
+}  // namespace
+
+void RefusalHandover::publish(std::int64_t mono_ns, bool refused) noexcept {
+    const auto stamp =
+        static_cast<std::uint64_t>(std::max<std::int64_t>(mono_ns, 1));
+    word_.store((stamp << 1U) | (refused ? 1U : 0U), std::memory_order_release);
+}
+
+bool RefusalHandover::refused_fresh(std::int64_t now,
+                                    std::int64_t max_age_ns) const noexcept {
+    const std::uint64_t word = word_.load(std::memory_order_acquire);
+    if ((word & 1U) == 0) {
+        return false;
+    }
+    const auto stamp = static_cast<std::int64_t>(word >> 1U);
+    return now - stamp <= max_age_ns;
+}
+
+ControlRead judge_control(int code, const scada_proc_status_t& status,
+                          bool refused_fresh) noexcept {
+    if (code == SCADA_OK && status.down == 0) {
+        return ControlRead::UP;
+    }
+    return refused_fresh ? ControlRead::NOT_KNOWN : ControlRead::DOWN;
+}
+
+FailSafeTable::FailSafeTable(std::span<const CompiledOutput* const> outputs,
+                             std::int64_t grace_ns, std::int64_t attach_ns,
+                             std::size_t journal_capacity)
+    : rows_(outputs.size()),
+      grace_ns_(grace_ns),
+      attach_ns_(attach_ns),
+      journal_(journal_capacity) {
+    for (std::size_t i = 0; i < outputs.size(); ++i) {
+        rows_[i].output = outputs[i];
+    }
+}
+
+void FailSafeTable::attach(std::int64_t now) noexcept {
+    attach_ns_ = now;
+    shutdown_ = false;
+    generation_ = false;
+    for (std::size_t i = 0; i < rows_.size(); ++i) {
+        Row& row = rows_[i];
+        row.seen_up = false;
+        row.superseded = false;
+        row.lost_armed = false;
+        row.first_written = false;
+        row.condition = FailSafeCondition::NONE;
+        set_state(static_cast<std::uint32_t>(i), row, FailSafeState::NONE, now);
+    }
+}
+
+void FailSafeTable::shutdown(std::int64_t now) noexcept {
+    shutdown_ = true;
+    for (std::size_t i = 0; i < rows_.size(); ++i) {
+        Row& row = rows_[i];
+        if (row.condition != FailSafeCondition::SHUTDOWN) {
+            enter(static_cast<std::uint32_t>(i), row,
+                  FailSafeCondition::SHUTDOWN, now);
+        }
+    }
+}
+
+void FailSafeTable::generation_limit(std::int64_t now) noexcept {
+    generation_ = true;
+    for (std::size_t i = 0; i < rows_.size(); ++i) {
+        Row& row = rows_[i];
+        if (row.condition < FailSafeCondition::GENERATION) {
+            enter(static_cast<std::uint32_t>(i), row,
+                  FailSafeCondition::GENERATION, now);
+        }
+    }
+}
+
+bool FailSafeTable::control_lost(Row& row, std::int64_t now,
+                                 const FailSafeInput& input) const noexcept {
+    if (input.control == ControlRead::UP) {
+        row.seen_up = true;
+    }
+    const bool down =
+        input.control == ControlRead::DOWN ||
+        (input.control == ControlRead::NOT_KNOWN && NOT_KNOWN_IS_DOWN);
+    if (!down || !mode_reads_auto(input.mode)) {
+        // Rule 1 or 2 no longer holds: control lost ends, and a request
+        // that superseded it stops counting.
+        row.superseded = false;
+        row.lost_armed = false;
+        return false;
+    }
+    if (row.superseded) {
+        return false;
+    }
+    // Rule 3: the grace ends at the first UP after the attach, or after
+    // `grace_ns`, whichever comes first.
+    if (!row.seen_up && now - attach_ns_ < grace_ns_) {
+        return false;
+    }
+    if (!row.lost_armed) {
+        row.lost_armed = true;
+        row.lost_since_ns = now;
+    }
+    // Rule 4.
+    return now - row.lost_since_ns >=
+           row.output->fail_safe.control_loss_after_ns;
+}
+
+void FailSafeTable::evaluate(std::uint32_t row_index, std::int64_t now,
+                             const FailSafeInput& input) noexcept {
+    Row& row = rows_[row_index];
+    if (input.device_usable && !row.device_usable) {
+        device_returned(row_index);
+    }
+    row.device_usable = input.device_usable;
+    const bool lost = control_lost(row, now, input);
+    FailSafeCondition condition = FailSafeCondition::NONE;
+    if (shutdown_) {
+        condition = FailSafeCondition::SHUTDOWN;
+    } else if (generation_) {
+        condition = FailSafeCondition::GENERATION;
+    } else if (lost) {
+        condition = FailSafeCondition::CONTROL_LOST;
+    }
+    if (condition != row.condition) {
+        row.control = input.control;
+        enter(row_index, row, condition, now);
+    }
+}
+
+void FailSafeTable::enter(std::uint32_t index, Row& row,
+                          FailSafeCondition condition,
+                          std::int64_t now) noexcept {
+    row.condition = condition;
+    if (action_of(*row.output, condition) == nullptr) {
+        // No condition, or its action is `hold`: any pending write is
+        // dropped at once and nothing is written (8.13.3).
+        set_state(index, row, FailSafeState::NONE, now);
+        return;
+    }
+    // A new condition starts afresh: its first write goes at the next
+    // boundary, with the configured interval and no refusal counted.
+    row.refusals = 0;
+    row.interval_ns = std::max<std::int64_t>(row.output->fail_safe.retry_ns, 1);
+    row.next_send_ns = SEND_NOW_NS;
+    row.first_written = false;
+    set_state(index, row, FailSafeState::PENDING, now);
+}
+
+bool FailSafeTable::due(std::uint32_t row_index, std::int64_t now,
+                        FailSafeWrite& out) noexcept {
+    Row& row = rows_[row_index];
+    if (row.state != FailSafeState::PENDING || !row.device_usable ||
+        !row.output->held.empty() || now < row.next_send_ns) {
+        return false;
+    }
+    const OrderChoice* choice = action_of(*row.output, row.condition);
+    if (choice == nullptr) {
+        return false;
+    }
+    out = FailSafeWrite{.row = row_index, .choice = *choice};
+    // A caller that reports no result does not get the write again before
+    // the interval.
+    row.next_send_ns = now + row.interval_ns;
+    if (!row.first_written) {
+        row.first_written = true;
+        journal(FailSafeRecord{.mono_ns = now,
+                               .row = row_index,
+                               .event = FailSafeEvent::FIRST_WRITE,
+                               .from = row.state,
+                               .to = row.state,
+                               .condition = row.condition,
+                               .control = row.control});
+    }
+    return true;
+}
+
+void FailSafeTable::result(std::uint32_t row_index, std::int64_t now,
+                           HalWriteResult result) noexcept {
+    Row& row = rows_[row_index];
+    if (row.state != FailSafeState::PENDING) {
+        return;
+    }
+    switch (result) {
+        case HalWriteResult::OK:
+            set_state(row_index, row, FailSafeState::APPLIED, now);
+            return;
+        case HalWriteResult::NOT_WRITTEN:
+            // Nothing was written: no refusal, never FAILED (13.5, 8.13.3).
+            // Sent again after `failsafe_retry`, not doubled (only a timeout
+            // doubles), or at once on a real return of the device (8.13.4;
+            // the SCADA ruling on PR 349).
+            row.next_send_ns =
+                now + std::max<std::int64_t>(row.output->fail_safe.retry_ns, 1);
+            return;
+        case HalWriteResult::UNKNOWN:
+            row.interval_ns =
+                std::min(row.interval_ns * 2, FAILSAFE_MAX_INTERVAL_NS);
+            break;
+        case HalWriteResult::REFUSED:
+            break;
+    }
+    ++row.refusals;
+    const std::uint8_t most =
+        std::max<std::uint8_t>(row.output->fail_safe.max_refusals, 1);
+    if (row.refusals >= most) {
+        set_state(row_index, row, FailSafeState::FAILED, now);
+        return;
+    }
+    row.next_send_ns = now + row.interval_ns;
+}
+
+void FailSafeTable::device_returned(std::uint32_t row_index) noexcept {
+    Row& row = rows_[row_index];
+    if (row.state == FailSafeState::PENDING) {
+        row.next_send_ns = SEND_NOW_NS;
+    }
+}
+
+void FailSafeTable::limit_spent(std::uint32_t row_index,
+                                std::int64_t now) noexcept {
+    Row& row = rows_[row_index];
+    if (row.state == FailSafeState::PENDING) {
+        set_state(row_index, row, FailSafeState::FAILED, now);
+    }
+}
+
+void FailSafeTable::order_accepted(std::uint32_t row_index,
+                                   std::int64_t now) noexcept {
+    Row& row = rows_[row_index];
+    // Kept until rule 1 or 2 stops holding (the next `evaluate` clears it
+    // if neither holds now), so that a request accepted in the cycle in
+    // which control is first lost is written and the fail-safe write is not.
+    row.superseded = true;
+    row.lost_armed = false;
+    if (row.condition == FailSafeCondition::CONTROL_LOST) {
+        enter(row_index, row, FailSafeCondition::NONE, now);
+    }
+}
+
+FailSafeState FailSafeTable::state(std::uint32_t row) const noexcept {
+    return rows_[row].state;
+}
+
+FailSafeCondition FailSafeTable::condition(std::uint32_t row) const noexcept {
+    return rows_[row].condition;
+}
+
+bool FailSafeTable::take_record(FailSafeRecord& out) noexcept {
+    return journal_.pop(out);
+}
+
+void FailSafeTable::set_state(std::uint32_t index, Row& row, FailSafeState next,
+                              std::int64_t now) noexcept {
+    if (row.state == next) {
+        return;
+    }
+    const FailSafeState from = row.state;
+    row.state = next;
+    journal(FailSafeRecord{.mono_ns = now,
+                           .row = index,
+                           .event = FailSafeEvent::STATE,
+                           .from = from,
+                           .to = next,
+                           .condition = row.condition,
+                           .control = row.control});
+}
+
+void FailSafeTable::journal(const FailSafeRecord& record) noexcept {
+    if (!journal_.push(record)) {
+        unjournalled_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+}  // namespace scada::driver::detail

@@ -223,6 +223,7 @@ D-27 records the choices the contract left open.
 | Old generation | Its state is set to RETIRING |
 | `proc.tagd` | Created or reused, locked, RUNNING, first heartbeat |
 | Owner `tagd` | Its `tags`, `changes` (and `strings`, if any) regions created or reused as any process attaches its owners, by the same steps (`attach_owner_regions`, the one attach path of an owner; D-232, D-240); a reused `tags` region repaired. A tag set without the owner starts as before (D-232) |
+| Out of memory | No exception leaves `start`, `change` or `check`; `start` and `change` give RESOURCE_EXHAUSTED, `check` a report with `out_of_memory`. Before the switch of `current` the new generation is removed; after it nothing fails, and a `start` leaves a whole generation that the next start reuses (D-262) |
 
 `GenerationHost::set_config(config_id, state)` writes scada-tagd's own
 report, `sys.proc.tagd.config_id` and `sys.proc.tagd.config_state`
@@ -741,6 +742,7 @@ scada_tag_detach(ctx);
 ```
 ctest --preset dev -R scada-tag-unit-test
 ctest --preset dev -R scada-tag-limits-test
+ctest --preset dev -R scada-tag-host-alloc-test
 ctest --preset dev -R scada-tagd-integration-test
 ctest --preset dev -R scada-tag-access-integration-test
 ctest --preset dev -R scada-tag-rt-integration-test
@@ -764,6 +766,17 @@ ctest --preset perf -R scada-tag-wake-perf-test
   for atomic access.
 - `Handle.*`, `NameHash.*` and `Types.*` cover handles, the name hash and the
   enumerations, including values that must be rejected.
+- `HostAllocFault.*` (`scada-tag-host-alloc-test`, every build but the
+  fuzz one) fails the Nth allocation of `GenerationHost::start` and
+  `change` for every N, once or from then on, and checks that no exception
+  leaves them and that the base directory stays consistent (D-262).
+  `HostAllocRetain.*` does the same to a change while a process writes a
+  RETAIN tag, once and with a second change before any check, and checks
+  that the retired generation still gets its owner's FINAL file with the
+  last value and is removed, and that a value written in the new generation
+  reaches its file, also through the flush of a stop before any check. It
+  also fails an allocation inside `check`, which then reports
+  `out_of_memory` and throws nothing.
 - `Sha256.*` checks the hash against the test vectors of the standard.
 - `TagSetValidate.*` covers every rule in "Tag-set rules", each at its limit.
   `TagSetHash.*` checks the hash against a value computed separately from
