@@ -19,6 +19,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <span>
 #include <string>
@@ -43,8 +44,12 @@ std::string point(std::string_view name, std::string_view address) {
 // sent and the samples delivered.
 class Exchange {
 public:
-    explicit Exchange(const driver::CompiledDevice& device)
-        : device_(&device) {}
+    // `text_bytes`: the size of the channel's text buffer, at most twice
+    // the frame.
+    explicit Exchange(const driver::CompiledDevice& device,
+                      std::size_t text_bytes = 2 * MAX_TCP_FRAME_BYTES)
+        : device_(&device),
+          sink_{storage_, std::span(text_).first(text_bytes)} {}
 
     driver::EncodeResult send(const Request& request) {
         request_ = request;
@@ -120,7 +125,10 @@ private:
     std::array<std::byte, MAX_TCP_FRAME_BYTES> tx_bytes_{};
     driver::TxBuffer tx_{.bytes = tx_bytes_};
     std::array<driver::DeliveredSample, 32> storage_{};
-    driver::SampleSink sink_{storage_};
+    // The channel's decode text buffer (DI 2.2), as large as a device that
+    // converts text declares.
+    std::array<std::byte, 2 * MAX_TCP_FRAME_BYTES> text_{};
+    driver::SampleSink sink_;
 };
 
 // The planned request of the device that reads `point`.
@@ -569,6 +577,212 @@ TEST(Decode, ADatetimeAndADayThatDoesNotExist) {
     sample = first_sample(*device, {0x00, 23, 0x00, 2, 0x00, 29, 0x00, 13, 0x00,
                                     45, 0x00, 30, 0x00, 0x00});
     EXPECT_EQ(sample.outcome, driver::Outcome::DEVICE_INVALID);
+}
+
+// --- string and bytes (CS A.2; D-256) --------------------------------------
+
+// The outcome and text of point 0 of `address`'s device for answer data
+// `data`, taken while the frame and the text buffer hold it.
+struct StringSample {
+    driver::Outcome outcome = driver::Outcome::COMM_FAIL;
+    std::string text;
+    bool views_frame = false;  // the text lies in the answer's frame
+};
+
+StringSample string_sample(std::string_view address,
+                           std::initializer_list<unsigned> data,
+                           std::size_t text_bytes = 2 * MAX_TCP_FRAME_BYTES) {
+    const Compiled compiled = compile_ok(one_device(point("s", address)));
+    const driver::CompiledDevice* device = first_device(compiled);
+    if (device == nullptr) {
+        ADD_FAILURE() << "no device";
+        return {};
+    }
+    Exchange exchange(*device, text_bytes);
+    if (exchange.send(request_of(*device, 0)).kind !=
+        driver::EncodeResult::Kind::OK) {
+        ADD_FAILURE() << "not encoded";
+        return {};
+    }
+    const std::vector<std::byte> frame = exchange.answer(data);
+    if (exchange.decode(frame).kind != DecodeResult::Kind::SAMPLES ||
+        exchange.samples().empty()) {
+        ADD_FAILURE() << "no samples";
+        return {};
+    }
+    const driver::RawSample& sample = exchange.samples().front().sample;
+    StringSample out;
+    out.outcome = sample.outcome;
+    for (const std::byte each : sample.raw.bytes) {
+        out.text.push_back(static_cast<char>(each));
+    }
+    const std::less<> before;
+    out.views_frame = !sample.raw.bytes.empty() &&
+                      !before(sample.raw.bytes.data(), frame.data()) &&
+                      !before(&frame.back(), sample.raw.bytes.data());
+    return out;
+}
+
+// `ascii`, the default: a view of the frame; `padding: nul` strips the
+// NULs at its end.
+TEST(DecodeString, AsciiIsAViewOfTheFrameWithoutItsNulPadding) {
+    const StringSample sample = string_sample(
+        "table: holding, register: 0, type: string, length: 8, padding: nul",
+        {'P', 'u', 'm', 'p', ' ', '1', 0, 0});
+    EXPECT_EQ(sample.outcome, driver::Outcome::VALUE);
+    EXPECT_EQ(sample.text, "Pump 1");
+    EXPECT_TRUE(sample.views_frame);
+}
+
+// `padding: space` strips the spaces at the end only; `padding: nul` keeps
+// them.
+TEST(DecodeString, OnlyTheConfiguredPaddingIsStripped) {
+    StringSample sample = string_sample(
+        "table: holding, register: 0, type: string, length: 6, padding: space",
+        {' ', 'A', 'B', ' ', ' ', ' '});
+    EXPECT_EQ(sample.text, " AB");
+    sample = string_sample(
+        "table: holding, register: 0, type: string, length: 4, padding: nul",
+        {'a', ' ', 0, 0});
+    EXPECT_EQ(sample.text, "a ");
+}
+
+// Without `padding`, the NULs at the end are stripped, as with `padding:
+// nul`, and nothing else (CS A.2 as of 0.20).
+TEST(DecodeString, WithoutPaddingTheNulsAtTheEndAreStripped) {
+    const StringSample sample =
+        string_sample("table: holding, register: 0, type: string, length: 6",
+                      {'a', 0, 'b', ' ', 0, 0});
+    EXPECT_EQ(sample.outcome, driver::Outcome::VALUE);
+    EXPECT_EQ(sample.text, std::string("a\0b ", 4));
+    EXPECT_TRUE(sample.views_frame);
+}
+
+// An odd length: the last register's low byte is not part of the value.
+TEST(DecodeString, AnOddLengthEndsInTheHighByte) {
+    const StringSample sample =
+        string_sample("table: holding, register: 0, type: string, length: 3",
+                      {'a', 'b', 'c', 'd'});
+    EXPECT_EQ(sample.text, "abc");
+}
+
+// A byte above 127 is no ASCII: BAD with OUT_OF_RANGE.
+TEST(DecodeString, AsciiAboveOneHundredTwentySevenIsInvalid) {
+    const StringSample sample = string_sample(
+        "table: holding, register: 0, type: string, length: 2", {'a', 0xE9});
+    EXPECT_EQ(sample.outcome, driver::Outcome::DEVICE_INVALID);
+}
+
+// `utf8` is a view as it stands; the framework checks it is UTF-8.
+TEST(DecodeString, Utf8IsAViewAsItStands) {
+    const StringSample sample = string_sample(
+        "table: holding, register: 0, type: string, length: 4, encoding: "
+        "utf8, padding: nul",
+        {'a', 0xC3, 0xA9, 0});
+    EXPECT_EQ(sample.outcome, driver::Outcome::VALUE);
+    EXPECT_EQ(sample.text, "a\xC3\xA9");
+    EXPECT_TRUE(sample.views_frame);
+}
+
+// `latin1` is converted to UTF-8 in the text buffer (DI 2.2).
+TEST(DecodeString, Latin1IsConvertedInTheTextBuffer) {
+    const StringSample sample = string_sample(
+        "table: holding, register: 0, type: string, length: 4, encoding: "
+        "latin1",
+        {'A', 0xE9, 'b', 0xFC});
+    EXPECT_EQ(sample.outcome, driver::Outcome::VALUE);
+    EXPECT_EQ(sample.text,
+              "A\xC3\xA9"
+              "b\xC3\xBC");
+    EXPECT_FALSE(sample.views_frame);
+}
+
+// `byte_order: little` swaps each register's bytes; `word_order: little`
+// takes the registers last first. The text is then no view of the frame.
+TEST(DecodeString, EachOrderIsApplied) {
+    StringSample sample = string_sample(
+        "table: holding, register: 0, type: string, length: 4, byte_order: "
+        "little",
+        {'b', 'a', 'd', 'c'});
+    EXPECT_EQ(sample.text, "abcd");
+    EXPECT_FALSE(sample.views_frame);
+    sample = string_sample(
+        "table: holding, register: 0, type: string, length: 4, word_order: "
+        "little",
+        {'c', 'd', 'a', 'b'});
+    EXPECT_EQ(sample.text, "abcd");
+}
+
+// `bytes`: every byte as two lower-case hex digits, padding kept.
+TEST(DecodeString, BytesAreShownAsHex) {
+    const StringSample sample =
+        string_sample("table: input, register: 0, type: bytes, length: 3",
+                      {0x00, 0xAB, 0x20, 0x7F});
+    EXPECT_EQ(sample.outcome, driver::Outcome::VALUE);
+    EXPECT_EQ(sample.text, "00ab20");
+}
+
+// Converted text that does not fit the text buffer is DEVICE_INVALID, BAD
+// with OUT_OF_RANGE; text that just fits is a value (DI 2.2). `latin1`
+// "AébÜ" takes 6 bytes: room for 4, one a byte, is not enough.
+TEST(DecodeString, Latin1PastTheTextBufferIsInvalid) {
+    constexpr std::string_view LATIN1 =
+        "table: holding, register: 0, type: string, length: 4, encoding: "
+        "latin1";
+    constexpr std::size_t CONVERTED = 6;
+    for (const std::size_t room :
+         {std::size_t{0}, std::size_t{4}, CONVERTED - 1}) {
+        EXPECT_EQ(string_sample(LATIN1, {'A', 0xE9, 'b', 0xDC}, room).outcome,
+                  driver::Outcome::DEVICE_INVALID)
+            << room;
+    }
+    const StringSample fits =
+        string_sample(LATIN1, {'A', 0xE9, 'b', 0xDC}, CONVERTED);
+    EXPECT_EQ(fits.outcome, driver::Outcome::VALUE);
+    EXPECT_EQ(fits.text,
+              "A\xC3\xA9"
+              "b\xC3\x9C");
+}
+
+// `bytes` of 3 bytes takes 6 hex digits: less room is DEVICE_INVALID.
+TEST(DecodeString, HexPastTheTextBufferIsInvalid) {
+    constexpr std::string_view BYTES =
+        "table: input, register: 0, type: bytes, length: 3";
+    constexpr std::size_t CONVERTED = 6;
+    for (const std::size_t room :
+         {std::size_t{0}, std::size_t{3}, CONVERTED - 1}) {
+        EXPECT_EQ(string_sample(BYTES, {0x00, 0xAB, 0x20, 0x7F}, room).outcome,
+                  driver::Outcome::DEVICE_INVALID)
+            << room;
+    }
+    const StringSample fits =
+        string_sample(BYTES, {0x00, 0xAB, 0x20, 0x7F}, CONVERTED);
+    EXPECT_EQ(fits.outcome, driver::Outcome::VALUE);
+    EXPECT_EQ(fits.text, "00ab20");
+}
+
+// A device with text that is no view of its frame declares twice its frame
+// as its decoded-text bound, so its channel has a text buffer (DI 2.2); a
+// device of plain strings keeps the default.
+TEST(DecodeString, ConvertingDevicesDeclareTwiceTheFrame) {
+    const ModbusProtocol protocol;
+    const auto bound = [&protocol](std::string_view address) {
+        const Compiled compiled = compile_ok(one_device(point("s", address)));
+        const driver::CompiledDevice* device = first_device(compiled);
+        return device == nullptr
+                   ? std::size_t{0}
+                   : protocol.device_caps(*device).max_decoded_text_bytes;
+    };
+    EXPECT_EQ(bound("table: holding, register: 0, type: string, length: 4"),
+              0U);
+    EXPECT_EQ(bound("table: holding, register: 0, type: string, length: 4, "
+                    "encoding: latin1"),
+              2 * MAX_TCP_FRAME_BYTES);
+    EXPECT_EQ(bound("table: holding, register: 0, type: bytes, length: 4"),
+              2 * MAX_TCP_FRAME_BYTES);
+    EXPECT_EQ(bound("table: holding, register: 0, type: string, length: 4, "
+                    "byte_order: little"),
+              2 * MAX_TCP_FRAME_BYTES);
 }
 
 TEST(Decode, ADoublePointOfTwoBitsAndOneOfThreeInputs) {

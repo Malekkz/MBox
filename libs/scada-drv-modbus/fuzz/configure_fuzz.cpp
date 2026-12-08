@@ -70,6 +70,14 @@ void check_binding(const modbus::ModbusPoint& point) {
         require(point.field_count >= 1 &&
                 point.field_count <= modbus::MAX_DATE_FIELDS &&
                 point.count == point.field_count);
+    } else if (point.type == modbus::RawType::STRING ||
+               point.type == modbus::RawType::BYTES) {
+        // `length` bytes in the registers they fill, no bit, field or
+        // parts (D-256): decode reads exactly `count` registers.
+        require(point.length >= 1 && point.length <= modbus::MAX_STRING_BYTES &&
+                point.count == (point.length + 1) / 2 && point.parts == 0 &&
+                point.bit == modbus::NO_BIT &&
+                point.field_lo == modbus::NO_BIT);
     } else {
         require(point.count >= 1 && point.count <= MAX_VALUE_REGISTERS);
     }
@@ -96,7 +104,8 @@ void check_device(const driver::CompiledDevice& device) {
         require(point.protocol != nullptr);
         check_binding(
             driver::protocol_data<modbus::ModbusPoint>(*point.protocol));
-        if (point.access != driver::Access::WO) {
+        if (point.access != driver::Access::WO &&
+            point.rules.raw_kind != driver::RawKind::STRING) {
             require(point.rules.raw_width >= 1 &&
                     point.rules.raw_width <= driver::RAW_MAX_WIDTH);
         }

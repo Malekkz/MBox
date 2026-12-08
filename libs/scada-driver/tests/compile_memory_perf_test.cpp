@@ -2151,6 +2151,25 @@ TEST(GenerationChangeMemory, TheStringsTreeToTheStringsTreeAddsNoMemory) {
     EXPECT_EQ(figures.large_allocations, 0);
 }
 
+// The same change on the all-STRING tree in channels of one device each:
+// more than one channel, so the reattach starts a worker per channel on
+// threads that differ from the detached ones, and each worker's log queue,
+// kept across the change, passes to its new thread (#324, D-260). Without
+// the hand-over the driver ended at the first push of the second worker.
+TEST(GenerationChangeMemory, TheStringChannelsTreeToItselfAddsNoMemory) {
+    const ChangeFigures figures = run_change(string_channels_file);
+    ASSERT_EQ(figures.failure, "");
+    report_change(figures, "the string channels tree");
+    EXPECT_FALSE(figures.reused);
+    EXPECT_GT(figures.start_peak_kib, 0);
+    EXPECT_LE(figures.peak_kib, figures.start_peak_kib);
+    EXPECT_GT(figures.hwm_kib, 0);
+    EXPECT_LE(figures.hwm_kib, START_PEAK_LIMIT_KIB);
+    EXPECT_GT(figures.fixed_hwm_kib, 0);
+    EXPECT_LE(figures.fixed_hwm_kib, figures.hwm_kib + FIXED_HWM_MARGIN_KIB);
+    EXPECT_EQ(figures.large_allocations, 0);
+}
+
 // --- The reload's memory (the owner's (a); D-223) ---------------------------
 // A live reload holds the running configuration and the new one at once;
 // past a bound on the two expanded files together it goes through the

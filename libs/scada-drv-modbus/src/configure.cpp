@@ -92,8 +92,18 @@ constexpr std::array<TypeInfo, 11> TYPES{{
     {"float64", RawType::FLOAT64, RawKind::FLOAT, 64, 4},
 }};
 
-// The raw types bound in a later slice (D-242): refused here by name.
-constexpr std::array<std::string_view, 2> LATER_TYPES{"string", "bytes"};
+// A `string`'s `padding` (CS A.2).
+constexpr std::array<Named, 2> PADDINGS{{
+    {"nul", static_cast<std::uint8_t>(Padding::NUL)},
+    {"space", static_cast<std::uint8_t>(Padding::SPACE)},
+}};
+
+// A `string`'s `encoding` (CS A.2).
+constexpr std::array<Named, 3> ENCODINGS{{
+    {"ascii", static_cast<std::uint8_t>(Encoding::ASCII)},
+    {"utf8", static_cast<std::uint8_t>(Encoding::UTF8)},
+    {"latin1", static_cast<std::uint8_t>(Encoding::LATIN1)},
+}};
 
 // The extra register types of CS A.2, each with keys of its own.
 struct TimeType {
@@ -448,9 +458,6 @@ public:
 private:
     void bind_address(NodeId address, CompiledPoint& point,
                       ModbusPoint& binding) {
-        if (!bound_here(address)) {
-            return;
-        }
         const std::optional<std::int64_t> unit =
             binder_->integer(address, "unit_id", 0, MAX_UNIT_ID,
                              std::int64_t{view_.binding->unit_id});
@@ -530,24 +537,6 @@ private:
         return order.has_value();
     }
 
-    // False, with a refusal, for an address with keys this driver does not
-    // bind yet: a string's (D-242). An address's own `device_time` is the
-    // framework's to compile (D-245): the protocol leaves it alone.
-    bool bound_here(NodeId address) {
-        constexpr std::array<std::string_view, 2> LATER{"length", "encoding"};
-        // The first such key is refused, and the search stops there.
-        return std::ranges::all_of(LATER, [this,
-                                           address](std::string_view key) {
-            const std::optional<NodeId> later = binder_->child(address, key);
-            if (later) {
-                binder_->refuse(
-                    CF_VALUE, *later,
-                    std::string(key) + " is not bound by this driver yet");
-            }
-            return !later;
-        });
-    }
-
     // `byte_order` and `word_order` (CS A.2), big by default.
     void read_orders(NodeId address, ModbusPoint& binding) {
         constexpr auto BIG = static_cast<std::uint8_t>(Order::BIG);
@@ -566,7 +555,9 @@ private:
                 ? document.items(node)
                 : std::span<const NodeId>{};
         if (items.size() != binding.count || items.size() > MAX_PARTS ||
-            binding.type == RawType::DATETIME || binding.byte != Byte::NONE) {
+            binding.type == RawType::DATETIME ||
+            binding.type == RawType::STRING || binding.type == RawType::BYTES ||
+            binding.byte != Byte::NONE) {
             binder_->not_allowed(node, "parts");
             return false;
         }
@@ -672,7 +663,8 @@ private:
 
     void bind_bit_table(NodeId address, CompiledPoint& point,
                         ModbusPoint& binding) {
-        for (const std::string_view key : {"bit", "field", "byte"}) {
+        for (const std::string_view key :
+             {"bit", "field", "byte", "length", "encoding", "padding"}) {
             if (const std::optional<NodeId> node =
                     binder_->child(address, key)) {
                 binder_->not_allowed(*node, key);
@@ -696,17 +688,11 @@ private:
         if (type_node) {
             name = binder_->scalar(*type_node);
         }
-        if (std::find(LATER_TYPES.begin(), LATER_TYPES.end(), name) !=
-            LATER_TYPES.end()) {
-            binder_->refuse(CF_VALUE, *type_node,
-                            "type " + std::string(name) +
-                                " is not bound by this driver yet");
-            return false;
-        }
         if (!keys_of_type(address, name)) {
             return false;
         }
-        if (name == "mod10k" || name == "epoch" || name == "datetime") {
+        if (name == "mod10k" || name == "epoch" || name == "datetime" ||
+            name == "string" || name == "bytes") {
             return bind_numbered_type(address, name, point, binding);
         }
         const auto* info = std::find_if(
@@ -761,7 +747,8 @@ private:
         bool fits = true;
         for (const Owned& owned :
              {Owned{"count", "mod10k"}, Owned{"width", "epoch"},
-              Owned{"resolution", "epoch"}, Owned{"fields", "datetime"}}) {
+              Owned{"resolution", "epoch"}, Owned{"fields", "datetime"},
+              Owned{"encoding", "string"}, Owned{"padding", "string"}}) {
             if (const std::optional<NodeId> node =
                     binder_->child(address, owned.key);
                 node && type != owned.type) {
@@ -769,11 +756,18 @@ private:
                 fits = false;
             }
         }
+        // `length` belongs to `string` and `bytes`.
+        if (const std::optional<NodeId> node =
+                binder_->child(address, "length");
+            node && type != "string" && type != "bytes") {
+            binder_->not_allowed(*node, "length");
+            fits = false;
+        }
         return fits;
     }
 
-    // `mod10k`, `epoch` and `datetime` (CS A.2): no bit, field or byte of
-    // them.
+    // `mod10k`, `epoch`, `datetime`, `string` and `bytes` (CS A.2): no
+    // bit, field or byte of them.
     bool bind_numbered_type(NodeId address, std::string_view name,
                             CompiledPoint& point, ModbusPoint& binding) {
         for (const std::string_view key : {"bit", "field", "byte"}) {
@@ -789,7 +783,52 @@ private:
         if (name == "epoch") {
             return bind_epoch(address, point, binding);
         }
+        if (name == "string" || name == "bytes") {
+            return bind_string(address, name == "bytes", point, binding);
+        }
         return bind_datetime(address, point, binding);
+    }
+
+    // `string` (in `encoding`, `ascii` by default, its `padding` stripped)
+    // or `bytes`, of `length`
+    // 1 to 256 bytes in as many registers as they fill, in `byte_order`
+    // and `word_order` (CS A.2; D-256). A raw STRING; its width says
+    // nothing.
+    bool bind_string(NodeId address, bool bytes, CompiledPoint& point,
+                     ModbusPoint& binding) {
+        if (!binder_->child(address, "length")) {
+            binder_->missing(address, "length");
+            return false;
+        }
+        const std::optional<std::int64_t> length = binder_->integer(
+            address, "length", 1, MAX_STRING_BYTES, std::nullopt);
+        if (!length) {
+            return false;
+        }
+        constexpr auto ASCII = static_cast<std::uint8_t>(Encoding::ASCII);
+        const std::optional<std::uint8_t> encoding =
+            bytes ? std::optional(ASCII)
+                  : binder_->word(address, "encoding", ENCODINGS, ASCII);
+        if (!encoding) {
+            return false;
+        }
+        // Without `padding`, a string's NULs at its end are stripped (CS
+        // A.2 as of 0.20); a `bytes` value takes no `padding`.
+        constexpr auto NUL = static_cast<std::uint8_t>(Padding::NUL);
+        const std::optional<std::uint8_t> padding =
+            bytes ? std::optional(NUL)
+                  : binder_->word(address, "padding", PADDINGS, NUL);
+        if (!padding) {
+            return false;
+        }
+        binding.padding = static_cast<Padding>(*padding);
+        binding.type = bytes ? RawType::BYTES : RawType::STRING;
+        binding.length = static_cast<std::uint16_t>(*length);
+        binding.count = static_cast<std::uint16_t>((*length + 1) / 2);
+        binding.encoding = static_cast<Encoding>(*encoding);
+        point.rules.raw_kind = RawKind::STRING;
+        point.rules.raw_width = 0;
+        return true;
     }
 
     // `mod10k` with `count` registers of 0 to 9,999 each.

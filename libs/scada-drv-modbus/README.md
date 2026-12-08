@@ -14,13 +14,18 @@ The library is built in slices. These are the first two:
 | The frame protocol: `configure`, the caps, `plan`, and the read path over TCP (`encode`, `frame_state`, `decode`) | `scada/drv_modbus/protocol.h` | DI 2.2, annex A; CS A.6 (D-242) |
 | The process: its name, command line and transports, for the executable `services/scada-drv-modbus` | `scada/drv_modbus/process.h` | DI 10, CS 12.2 (D-257) |
 
-`configure` binds every address shape of CS A.2 but strings (refused by
-name, D-242), and compiles the write lists of CS A.5 as data. An
-address's own `device_time` is the framework's to compile (D-245). Not yet: strings; the writes on the wire
-(slice f; until then `encode` refuses every write); RTU framing (#106):
-an `rtu` or `rtu_over_tcp` channel is bound, then not run: the compile
-disables it and the driver logs `driver-channel-not-run` with the reason
-at each start (D-244, D-257).
+`configure` binds every address shape of CS A.2, and compiles the write
+lists of CS A.5 as data. An address's own `device_time` is the
+framework's to compile (D-245). A `string` has its `padding` (`nul` or
+`space`) stripped from its end, NULs without the key (CS 0.20); `ascii` and `utf8`
+text is a view of the
+frame, and `latin1`, `bytes` (lower-case hex) and a string in another
+order are written into the decode text buffer, for which the device
+declares twice its frame (DI 2.2; D-256). Not yet: the writes on the
+wire (slice f; until then `encode` refuses every write); RTU framing
+(#106): an `rtu` or `rtu_over_tcp` channel is bound, then not run: the
+compile disables it and the driver logs `driver-channel-not-run` with the
+reason at each start (D-244, D-257).
 
 The code is written in-house; it uses no third-party Modbus library.
 

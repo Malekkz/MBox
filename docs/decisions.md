@@ -6325,7 +6325,7 @@ Decision (`libs/scada-drv-modbus`: `binding.h`, `src/configure.cpp`, `src/protoc
   - CF-651 for a read function the device lacks, with the one substitution of A.1: function 3 reads the input table where `input_as_holding` is true and the device lacks 4. CF-650 for a value or an `atomic` range wider than one request of its table.
   - CF-653 for an identity check's address in a `side_effect` or `exclusive` range. The framework compiles `identify` only after `configure`, so the identity points are taken by position: those after the file's points (D-147). A keep-alive request is chosen outside those ranges by the planner, so it never meets CF-653.
   - `point_caps` reports a point's raw shape writable only for a whole coil or holding value without `bit`, `field` or `byte` (8.4, D-181).
-- **Not bound yet** (after slice b-2): `string` and `bytes` (with `length` and `encoding`), refused with CF-641 naming the key, a stopgap the lead accepted (refusing is better than misreading text). It ends with the strings slice of this library, after the decode buffer of DI 0.13 lands (option A of the lead's ruling on #105), and #105 does not close while it remains. An address's own `device_time` was refused the same way until the framework compiled it (PR 312, D-245); since then the protocol binds the address around it, and the rule the framework merges over the device's reaches the point.
+- **Not bound yet** (after slice b-2): `string` and `bytes` (with `length` and `encoding`), refused with CF-641 naming the key, a stopgap the lead accepted (refusing is better than misreading text). It ended with the strings slice (D-256), after the decode buffer of DI 0.13 (D-255). An address's own `device_time` was refused the same way until the framework compiled it (PR 312, D-245); since then the protocol binds the address around it, and the rule the framework merges over the device's reaches the point.
 - **Plan.** `plan` is `plan_blocks` with a cluster per point and its companions, as the test protocol plans, and each table as a space. A request lists a point once, even when the point is planned as several spans (slice b-2's `parts`). `plan_blocks`' status is returned unchanged, and an allocation failure in `configure` or `plan` is RESOURCE_EXHAUSTED, never a throw (#299, D-250). The plan's per-point tables (the clusters and the plan points) are `LargeVector` (D-240): on a device of 65,536 points they would otherwise take and free about 3 MiB of heap, the drift D-240 removed (the systems review of PR 306).
 - **Read path.** `encode` builds a read of the table's function (or 3 for 4, above) for the request's unit id. It records the function in the attempt for `frame_state` and `decode`, and takes the transaction id as D-241 says. `decode` maps the exception codes as annex A's table says (01 and 03 ABSENT, 02 SPLIT, 04 and every code the table does not name DEVICE_INVALID, 06 BUSY, 0A UNREACHABLE, 0B TARGET_SILENT). Every exception result carries the code itself in `raw`, so that 04 stays apart from the codes the table does not name after decode (the SCADA review of PR 306). The REFUSING state and the counters by code are #309's. A normal answer gives a VALUE sample of each point of the request, after byte order, word order, bit, field and byte. A write request and the serial framings are REFUSED by `encode` and BROKEN in `frame_state` and `decode`: writes are slice f's (held for the owner's ruling on fail-safe writes), RTU framing is #106's.
 
@@ -6585,6 +6585,65 @@ Consequences:
 - The allocation, the read of a retain file and the read of the boot_id call the operating system directly and have no seam. A real storm of signals cannot be produced deterministically, so they are covered by the helper's tests, and each site is a one-line call of it.
 - `PREFAULT_ATTEMPTS` (D-248) keeps its own template in `peer_regions.h`; it has the same number and shape.
 
+## D-252: The scan of local I/O: engine, scan thread, SCHED_FIFO request, conformance tests 3 and 29 (#287, slice b)
+
+Date: 2026-12-07
+Phase / issue: 2, #287 (slice 287-b, on 287-a)
+Status: plan approved by the lead. Order execution is slice 287-b2, its own pull request with review by a person, because it is command handling. Wiring into a running `scada-io` is #107.
+
+Context: DI 13.1, 13.3 and 13.5 (0.14, proposed) give the scan cycle, its system calls and the HAL. 287-a gave the interface, the compile with a HAL and the test HAL. Nothing ran a scan.
+
+Decision:
+- **`detail::ScanEngine` (`src/scan_engine.h`).**
+  - `create` is outside the cycle and allocates. Per channel it holds:
+    - a point state per point, reset at the clock's time (9.1);
+    - each point's (device, point) by its index within the channel (13.5);
+    - whether the point is an input: no output targets it.
+
+    There is one sample buffer, sized for the channel with the most points.
+  - Each channel has its compiled form, the state `open_channel` gave it, and its own `TagSink`, as a protocol channel has.
+  - `scan()` is `SCADA_RT`. Per channel:
+    - `read_inputs`;
+    - each sample through `process_sample` to `write_point`, inside one delivery;
+    - a FAILED read writes COMM_FAIL to every input of the channel. So does an ABSENT from `read_inputs`: 13.5 allows ABSENT from `open_channel` only, and the safe reading of a backend that answers it anyway is that nothing was read (the SCADA review of PR 320, N2);
+    - an input an OK read left out is written COMM_FAIL for that scan, and counted. Otherwise a backend bug would leave the point untouched, and without `max_age` it would stay GOOD (the SCADA review of PR 320, N1);
+    - `check_stale` on every input.
+
+    A sample naming no input point is stray: one naming an output's point or an index past the channel's points, and one the sample buffer had no room for. Stray samples are counted, never written. A local output's point is never read (13.2).
+  - A local point has no companions (CS annex B), so `process_sample` gets none.
+  - **Counts per channel:** reads, read failures, slow calls (above 1 ms, 13.1), stray samples and missing samples (inputs an OK read left out). They are atomics written by the scan thread and readable by any thread, so #107's main thread can publish them as diagnostics.
+  - Moving a channel to a helper (13.1) waits for #107's helper threads.
+- **`detail::ScanWorker` (`src/scan_worker.h`).**
+  - One thread with the protocol workers' stack size (256 KiB, more under the sanitizers).
+  - The cycle:
+    1. one `scan()`;
+    2. the progress counter (2.6);
+    3. `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME)` to the next period.
+
+    A scan longer than its period is an overrun: the next cycle starts at once, and missed periods are not caught up.
+  - **Stop:** a flag read once per cycle, so the loop makes no call outside 13.3 (no `ppoll`) and ends within one period. The destructor stops and joins.
+  - `run()` runs the loop on the calling thread, for the probe of test 29.
+  - The period is a constructor argument (the fastest control task period, #107). A period of 0 or less would make the loop spin: `start()` refuses it with INVALID_ARGUMENT, and `run()` returns before any scan.
+  - No order eventfd: orders are 287-b2's.
+- **`try_realtime(priority)` (`scada/driver/realtime_thread.h`).**
+  - It puts the calling thread under SCHED_FIFO and never fails hard.
+  - A priority outside 1 to 99 is EINVAL without a call. A refusal leaves the scheduler as it was and returns the errno.
+  - The scan thread asks for it once at its start, outside the cycle, with `realtime.io_priority` (0: not asked).
+  - It pushes one log record to its queue: MESSAGE_ID `io-scan-realtime` with `RT_PRIORITY` and `APPLIED`, plus `ERRNO` (`EPERM`, `EINVAL` or `other`) when refused, at WARNING. That way an operator sees the fallback mode of 13.1, where slow calls are counted and never acted on. The 13.1 rule reads the same outcome (`ScanWorker::realtime()`).
+  - `mlockall` is the process's, in #107's main.
+  - The record joins DI 11.3's list of records with #107, which logs it.
+
+Consequences:
+- Unit tests:
+  - `ScanEngineTest.*`: each input to its own device and point across two devices; the output not read; one delivery per scan; a failed read giving COMM_FAIL on every input and the next good read clearing it; inputs going stale past `max_age`; a call over 1 ms counted slow.
+  - `ScanEngineCreate.*`: a channel without its state refused; the counts of an unknown channel zero.
+  - `ScanWorkerTest.*`: scans each period until stopped; an overrun; no second start; the loop on the calling thread; a SCHED_FIFO request applied or refused with EPERM, the scan going on either way; the outcome logged once at start.
+  - `TryRealtime.*`: a priority out of range refused without asking.
+- **Conformance test 3, scan half** (`scada-driver-scan-alloc-test`, not in sanitizer builds). 10,000 cycles of the loop on a thread of its own count 0 allocations of `operator new`, `malloc`, `calloc`, `realloc` and `mmap`. The cycles include a failed read every 7th cycle, 100 failed in a row past a 10 ms `max_age`, inputs changing, and the stop from inside the loop. Mutant: a vector reserved in `scan()` counts 10,000.
+- **Conformance test 29, first part** (`scada-driver-scan-trace-integration-test`, native builds without a sanitizer). A probe runs 300 cycles of 1 ms on its main thread, with read errors. The only system calls between the markers are `clock_nanosleep` and `clock_gettime`, and `restart_syscall`: the kernel resuming the same `clock_nanosleep` after the tracer interrupted it, not a new call, so that a loaded runner does not fail the test (the systems review of PR 320). Mutant: a `getppid` in `scan()` is reported.
+- **What test 29 does not cover yet:** the writes come with 287-b2; a generation change and `scada_tag_notify` on the scan thread with #107 (the lead notes it there); the hardware backends with #107.
+- The shared `RecordingTags` of the driver tests records a BOOL value as 0 or 1.
+
 ## D-255: The decode text buffer and the chain text room (#302, DI 0.13)
 
 Date: 2026-12-07
@@ -6603,6 +6662,29 @@ Decision (`libscada-driver`: `exchange.h`, `channel_engine.h`, `channel_engine.c
 - The test protocol gains `encoding: latin1` for a string (CS A.3): the text is converted to UTF-8 in the buffer, and a device with such a string declares a bound of twice its frame. Two fault forms are set in code only (`TextForm::PAST_FREE`, `TextForm::OUTSIDE`).
 
 Consequences: unit tests `SampleSinkText.*`, `EngineTextBuffer.*` (the converted text written from the buffer; an empty buffer with the default bounds; a use past the free part; a sample outside the frame and the buffer; two devices of different bounds on one channel) and `EngineChainText.*`. `EngineChainText.AStringPointInAChainKeepsItsOwnText` fails on the code before this change: the held point read "wxyz", the later answer's text, for "abcd". The start gate gains the converting tree (`CompileMemory.TheConvertingStringChannelsTreeFitsTheStartBudget`). It is the all-STRING tree of `latin1` strings, each taking its quality from its device's last register `h`. A companion after the strings and out of reach of their requests makes each device one chain, its strings held, so each channel has a buffer and each device a room as long as its chain. `Compile.ConvertingStringsWithAFarCompanionAreChainedWithABound` checks that shape: a chained request holds a STRING point, and the device declares a bound above its frame. (A health rule or a coil companion does not hold the strings: the companion's request comes first.) `ReloadMemory.TheConvertingTreeJustUnderTheBoundReloadsLiveWithinTheBudget` measures their reload-time doubles in the worst live case, two converting files whose sum is just under the 56 MiB bound (the systems review of PR 322). `GenerationChangeMemory.TheConvertingTreeToTheConvertingTreeAddsNoMemory` runs the zero-allocation guard (D-240) on one channel of that tree: a generation change of a tree of several channels aborts the driver today (#324). Measured locally on x86-64: a resident peak of 294 MiB at the start, and 286 MiB after the live reload at the bound, against the budget of 660 MiB. The other review tests: `EngineChainText.TheRoomIsEmptiedAfterEachChain` (3,000 chains, none an overflow; it fails if the room is not emptied when a chain ends) and `EngineTextBuffer.ATextRunningPastTheFrameOrTheUsedPartIsBad` (it fails without the span's size check). Modbus joins the gate from slice e (105e) and declares its bound with the strings slice.
+
+## D-256: Modbus `string` and `bytes` (#105, the strings slice)
+
+Date: 2026-12-08
+Phase / issue: 2, #105 (the strings slice, after DI 0.13's decode text buffer, D-255)
+Status: open choices of CS A.2 for `string` and `bytes`, made under CLAUDE.md's rule for what the documents leave open; the default `padding` is CS 0.20, approved by the product owner on 2026-12-08 (#105).
+
+Context: CS A.2 gives `type: string` with `length` (1 to 256 bytes) and `encoding` (`ascii`, `utf8`, `latin1`, default `ascii`), says "`padding` (`nul`, `space`) is stripped", and gives `bytes` as "`string` without decoding, shown as hex". The Modbus schema (`modbus.schema.json`) has `padding` as an address key of `nul` or `space`, with no default. CS does not say what an absent `padding` strips, how an odd length is read, what the orders do to text, what a byte that is not ASCII gives, or how hex is written. Since slice b-2, both types had been refused with CF-641 (D-242).
+
+Decision (`libscada-drv-modbus`: `binding.h`, `configure.cpp`, `protocol.cpp`, `writes.cpp`):
+- **Binding:** `length` bytes in `(length + 1) / 2` registers from `register`. With an odd length, the last register's low byte (after `byte_order`) is not part of the value. A raw STRING; its raw width says nothing and is 0.
+  - Refused: `encoding` and `padding` with `bytes` or any other type, `length` with any type but these two, `bit`, `field`, `byte` and `parts` with them, and `length`, `encoding` or `padding` on a coil or input (CF-641; CF-642 for a missing `length`).
+  - A string is one value (CS A.4): one that no request of the device can read is CF-650, as `max_registers` (at most 125) makes a string of 251 bytes or more.
+- **Orders:** `byte_order: little` swaps each register's two bytes. `word_order: little` takes the registers last first, as for any value of several registers (CS A.2: register order within a multi-register value); it is applied, never ignored.
+- **Padding:** `padding: nul` strips the NUL bytes at the end of a string's text, and `padding: space` the spaces there; bytes before them, of either kind, are text. Without `padding`, the NULs at the end are stripped, as with `padding: nul` (CS 0.20, the owner's ruling on the SCADA review of PR 328: a tag that keeps trailing NULs shows them on an HMI and fails string comparisons). `padding` belongs to `string` (CF-641 elsewhere); `bytes` keeps every byte.
+- **`ascii`:** a byte above 127 in the text gives DEVICE_INVALID, BAD with OUT_OF_RANGE (DI 5.2): ASCII has no such byte, and reading it as UTF-8 could make a valid character of an invalid byte.
+- **`utf8`:** passed as it stands; the framework writes text that is not UTF-8 BAD with OUT_OF_RANGE, and cuts one past 250 bytes with OVERFLOW (5.4, TD 14).
+- **`latin1`:** converted to UTF-8, one or two bytes a byte.
+- **`bytes`:** every byte as two lower-case hex digits, no separator.
+- **Where the text lies (DI 2.2):** `ascii` and `utf8` in the protocol's order are a view of the frame. Anything else (`latin1`, `bytes`, a string in another order) is written into the decode text buffer. A device with such a point declares a decoded-text bound of twice its frame (`2 * MAX_TCP_FRAME_BYTES`, 520 bytes): one answer's data, 250 bytes at most, gives at most 500 bytes of hex or UTF-8. Text the buffer cannot hold gives DEVICE_INVALID with OUT_OF_RANGE.
+- **Writes:** a `string` or `bytes` target is refused with CF-652, as the other values of a raw type that has no plain write (D-242). No write of text is planned for phase 2.
+
+Consequences: unit tests `Strings.*` (binding, the keys refused, CF-650), `DecodeString.*` (`ascii` as a view without its NUL padding, only the configured padding stripped, NULs stripped without `padding`, `latin1` and hex text past a small text buffer DEVICE_INVALID and text that just fits a value (`Latin1PastTheTextBufferIsInvalid`, `HexPastTheTextBufferIsInvalid`: each fails with its buffer-full check removed, ignoring a character's width or the hex doubling, or off by one; the C++ review of PR 328), an odd length, `ascii` above 127, `utf8` as a view, `latin1` in the buffer, each order, `bytes` as hex, the declared bound), and a string case of `Writes.AValueOfSeveralPlacesOrOfATimeTypeIsCF652`. `configure_fuzz`'s bounds take the strings, with a seed `strings-shapes` that reaches them (without the new bound it aborts). `decode_fuzz`'s register device gains a string of each form, with a text buffer in its sink and a seed `registers-strings`.
 
 ## D-257: The Modbus driver's executable and unit (#105, slice e-1)
 
@@ -6635,3 +6717,34 @@ Decision:
 - **Not in this slice.** Commands to Modbus outputs before slice f: the refusal at check 3 waits for the lead's ruling (W1). Until then `encode` refuses every write (D-242). The memory gate's committed run against scada-drv-modbus comes with slice e-2, once the strings slice is merged, so that it covers the STRING trees too. A process test that changes the generation of a tree of several channels waits for #324's fix.
 
 Consequences: unit tests `Process.*` (the name, the options, the usage errors, `--help` without a store, a transport only for `tcp`); process test `ModbusProcess.ATcpChannelRunsAndAnRtuChannelIsNotRun`: scada-tagd, scada-modbus-sim and scada-drv-modbus on a store with a `tcp` and an `rtu_over_tcp` channel. The `tcp` point reads the simulator's value GOOD. The RTU channel's point is BAD with NOT_INIT, its `state`, `connects` and `refused_connects` 0, and its record names `#106`. `config_id` and `config_state` 1 are written, READY is sent, and SIGTERM ends it with exit 0. The `install-layout` test checks the unit's `ExecStart` and each drop-in's lines.
+
+## D-260: A driver's log queues pass to the new threads at a generation change (#324)
+Date: 2026-12-08
+Phase / issue: 2, #324; follows D-213 (item 2 of the review of PR 254)
+Status: accepted for review (the lead's approval of the #324 plan)
+
+Context: a `LogQueue` takes one producer. The first thread that pushes binds it, and a push from any other thread ends the process ("a second thread pushed into a log queue"). D-213 keeps each worker's queue (by channel name) and the command thread's queue across a detach and reattach, because the logger keeps every queue it makes. The reattach starts new threads. When a worker pushed before the change and its successor pushes after it, the second push came from a new thread, and the driver ended. One channel survived only because glibc's cache of joined thread stacks usually gives the new thread the old thread's id. With two channels or more, the ids are handed out in another order. On `main`, any driver with more than one channel whose workers log, for example on a refused connect, ended at a live configuration change.
+
+Decision:
+- `LogQueue::hand_over()` frees the queue's producer: the next thread that pushes becomes its producer, and a push from any third thread ends the process again. A queue that has had no producer is unchanged. It is lock-free and makes no system call. It is not for real-time code.
+- The caller guarantees one producer at a time: the old producer's last push happens before the new producer's first. The driver calls `hand_over` only after it has joined the old thread, and before the new thread can push. The ordering is the join, then the start signal:
+  - A worker queue, in `make_log_queues` for a kept queue (`driver.cpp`, the `else` branch with `own->hand_over()`, 2310). The old worker was joined in `Driver::Impl::release` (`driver.cpp` 3748): its loop `while (!all_joined())` (3751) calls `Worker::join_if_returned` for every started worker (`all_joined`, 2240), which calls `pthread_join` (`worker.cpp` 342). The worker's last push is `flush_events` (`worker.cpp` 493), at the end of `Worker::serve` (398), called from the thread's run (663) before it returns. The new worker's thread already runs when `hand_over` is called, but it pushes nothing before the start signal. `Worker::begin` (`driver.cpp` 1680) stores `begun_` with release (`worker.cpp` 160) after `hand_over`, and the thread acquires it in `await_begin` (384) before it serves.
+  - The command thread's queue, before `command_->set_log` (`driver.cpp` 1747). The old command thread was joined in `release` by `command_.reset()` (`driver.cpp` 3767): `~CommandThread` calls `stop` (`command_thread.cpp` 100), which joins (214). Its last push is `selection_log_->flush()` (272), at the end of its run. The new command thread is created after `hand_over`, by `command_->start()` in `start_commands` (`driver.cpp` 1831), and the creation of a thread orders what came before it.
+- If `release` cannot join every worker within the stop budget, it fails and the driver ends with STALLED (`driver.cpp` 3890). It never reattaches, so `hand_over` is never reached with a live old producer.
+- Nothing pushes into these queues after the join: `EventLog` and `SelectionLogger` push nothing from their destructors, and the reload's `EventLog`, made on the main thread, pushes nothing when it is made.
+
+Reason: the check of one producer stays as it is for every other queue and every other time. Alternatives rejected:
+- Make new queues at every attach: the logger keeps every queue it made, so the logger would grow with every change (D-213 item 2).
+- Keep the threads alive across a change: a much larger change to the generation change sequence.
+
+No contract change: driver interface 11.3 says nothing about threads or queues.
+
+Consequences:
+- Tests:
+  - `scada-common-unit-test`, `Queued.AQueueHandedOverPassesToTheNextThread` and `Queued.AHandOverOfAQueueWithoutAProducerChangesNothing`. Live parked threads make sure the thread ids differ.
+  - The death tests `QueuedDeathTest.WithoutAHandOverASecondThreadEndsTheProcess` and `QueuedDeathTest.AfterAHandOverAThirdThreadEndsTheProcess`. The second shows the check is armed again after a hand-over.
+  - `scada-driver-process-integration-test`, `StoreStart.AGenerationChangeOfTwoChannelsRunsTheNewGeneration`, takes about 0.5 s. c2's connects are refused, so its worker pushes before the change and after it.
+  - The performance test `GenerationChangeMemory.TheStringChannelsTreeToItselfAddsNoMemory` runs the change with 5 channels.
+  - `scada-driver-process-integration-test`, `GenerationChange.TheNewCommandThreadLogsASelectionsEnd`, covers the command thread's queue. A selection times out before the change and after it, and the command thread logs each end. One new thread usually gets the id of the thread joined last, so the test runs `scada-drv-test --park-at-starts`: at each start of a loaded configuration, before the command thread is made, it starts four threads that do nothing until the run ends. They take the freed stacks, so the new command thread gets another id. Without the option, the test passed with `command_queue_->hand_over()` removed (5 of 5 runs). With it, the test fails without that call (10 of 10).
+  - Without the driver's two `hand_over` calls, the two-channel and 5-channel tests end with "a second thread pushed into a log queue": the integration test failed 10 of 10 runs and the performance test 3 of 3.
+- A worker that never pushed left its queue without a producer, so a change saw no change of thread. A driver whose devices all answered survived on `main` for that reason.
