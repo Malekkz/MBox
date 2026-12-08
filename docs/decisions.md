@@ -6664,6 +6664,89 @@ Consequences:
 - **What test 29 does not cover yet:** the writes come with 287-b2; a generation change and `scada_tag_notify` on the scan thread with #107 (the lead notes it there); the hardware backends with #107.
 - The shared `RecordingTags` of the driver tests records a BOOL value as 0 or 1.
 
+## D-253: The fail-safe state machine of local outputs (#287, slice c)
+Date: 2026-12-08
+Phase / issue: 2, #287 (slice 287-c1); follows D-91, D-251 and D-252; #308
+Status: accepted by the SCADA review of the 287-c plan; the owner's ruling on #308 (2026-12-08, comment 7522489381) approved "down". Review by a person: fail-safe output behaviour.
+
+Context: DI 8.13.2 to 8.13.4 define control lost, the states of `<output>.failsafe` and the fail-safe writes with their repeats. The lead split 287-c in two:
+- c1 is this record: the state machine, with an injected clock and unit tests;
+- c2 wires it into the scan cycle after #332 (orders on the scan thread).
+
+Decision:
+- **The table** (`src/fail_safe.{h,cpp}`, `FailSafeTable`).
+  - It has one row per local output whose kind has a safe action. The default `on_shutdown` is `safe`, and G6 sends `hold` outputs safe, so control-loss actions other than `hold` are not the only ones that need a row.
+  - It is built outside the cycle and stepped on the scan thread. Every step is `SCADA_RT`: no allocation, no lock, no system call. Time comes in as `now`.
+- **One condition per row, by precedence.** SHUTDOWN, then GENERATION, then CONTROL_LOST. The action is the condition's: `on_shutdown`; safe for the generation limit (`on_generation_change` `safe`, and G6 for `hold`); `on_control_loss`.
+  - A `hold` action leaves the row NONE. A higher condition with `hold` (a stop with `on_shutdown: hold`) therefore ends a lower condition's write.
+  - A new condition starts afresh: its write goes at the next boundary, at `failsafe_retry`, with no refusal counted.
+- **Rule 1** is check 5's AUTO judgement, `mode_reads_auto` (ruling O-2), shared by both.
+  - A mode tag that cannot be read is not AUTO. If `scada-cmd`'s region is refused, control lost therefore does not start for those outputs. This is a known consequence of the owner's ruling on #308, which records it.
+- **Rule 2** (`judge_control`).
+  - UP comes only from a `scada_proc_status` call (real-time safe, on the scan thread) that returned `SCADA_OK` with `down` 0. A stale "up" cannot arise.
+  - Otherwise the read is NOT_KNOWN when a refusal hand-over is fresh, else DOWN.
+- **NOT_KNOWN counts as DOWN** (`NOT_KNOWN_IS_DOWN`), as the owner ruled on #308 (2026-12-08): a region the reader cannot map counts as down for check 5 and rules 1 and 2. No rule changed.
+  - A refused region reads as missing (TD 3.3), a missing region is down (TD 10.1), and rule 2 judges by 10.1. A missed loss of control is worse than a spurious safe action (reference 6.5).
+  - The refusal stays visible through `scada_tag_map_status` and through the journal record, whose `control` is NOT_KNOWN.
+  - Publishing the refusal state as a system tag, and logging it, is #308's own work, not this slice's.
+- **The refusal hand-over** (`RefusalHandover`).
+  - `scada_tag_map_status` is not real-time. The thread that calls it (#107) publishes `refused_now > 0` with the time of the look, in one word, release then acquire.
+  - The scan thread trusts it for `REFUSAL_MAX_AGE_NS` = 2 s: two looks at a missing region, which the library makes at most once a second.
+  - A hand-over that is older, or was never made, is no refusal, so the process reads DOWN.
+- **Rule 3, the grace.**
+  - "Seen up once" is kept per row, so outputs whose auto request tags have different owners each wait for their own.
+  - Control lost cannot start before that first UP, or before `control_attach_grace` has passed since the attach.
+- **Rule 4.** `after` counts from when rules 1 and 2 first held together after the grace. An UP or a mode other than AUTO in between starts it again.
+- **Superseding.**
+  - A request that passed checks 2 to 10 (`order_accepted`, before `evaluate` in the cycle) ends control lost with no write.
+  - It stops control lost from starting again until rule 1 or 2 has stopped holding. Otherwise the next cycle would undo the request.
+  - This holds in the cycle in which control is first lost too: the request is written, the fail-safe write is not (13.5's cycle).
+  - It ends only control lost. A stop and a generation change go on.
+- **Results** (13.5).
+  - OK moves to APPLIED, with no repeat.
+  - REFUSED and UNKNOWN each count a refusal, and FAILED follows at `failsafe_max_refusals`. Below it, UNKNOWN stays PENDING and is repeated, with the interval doubled up to 60 s; REFUSED is repeated after the interval.
+  - NOT_WRITTEN stays PENDING and is repeated when the device returns, not on the timer.
+  - A spent write limit makes the row FAILED.
+- **The device.**
+  - Nothing is sent while the device is not usable.
+  - Its return, an input edge or `device_returned`, sends at once.
+  - A channel never opened stays PENDING and never reaches FAILED: no write was tried, so nothing was refused.
+  - For c2: the next good `read_inputs` after a failed call counts as a return.
+- **A held output** (W1, `held`, D-258) gets a row and a state, but never a write. It shows PENDING while a condition holds, as a channel that is not open does.
+- **Reattach** (`attach`): every row goes to NONE with no write, and the grace starts again (8.13.3).
+- **The journal** (8.13.3, 8.13.5).
+  - A bounded ring of fixed records: each change of state, and the first write of each condition, with its condition and rule 2's read.
+  - A full ring counts `unjournalled` (`safe_unjournalled`) and never holds back or drops a write.
+  - Posting the records is 287-d's or #107's.
+
+Not in c1, for c2:
+- the cycle order: orders and their checks, `order_accepted`, `evaluate`, `due`, `set_safe_state`, then `write_outputs` without the lines that have a fail-safe write due;
+- the 0.16 tag rules for OK and UNKNOWN apply to fail-safe writes too;
+- `<output>.failsafe`;
+- conformance 37's framework rows.
+
+Consequences:
+- **Tests.** `FailSafe*` cover each transition and rule, the hand-over's age, NOT_KNOWN, precedence, the held output, the full ring and a channel never opened. `ScanAllocation.TenThousandFailSafeStepsAllocateNothing` covers allocation.
+- **Mutants.** Each of these makes at least one test fail:
+  - a stale up;
+  - NOT_KNOWN as up;
+  - each break of precedence;
+  - no grace, or a grace that ignores the first UP;
+  - no `after`;
+  - no doubling, or no cap on it;
+  - UNKNOWN not counted as a refusal;
+  - NOT_WRITTEN on the timer;
+  - a superseding request lost or never cleared;
+  - a held output written;
+  - a full ring that holds back the write;
+  - a new condition that keeps the old interval;
+  - no device-return edge, or a write to a device that is not usable;
+  - a spent limit not FAILED;
+  - a reattach that keeps a state;
+  - a generation limit that keeps `hold`;
+  - a first write journalled at every repeat;
+  - the mode ignored.
+
 ## D-255: The decode text buffer and the chain text room (#302, DI 0.13)
 
 Date: 2026-12-07

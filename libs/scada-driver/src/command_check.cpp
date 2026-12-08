@@ -255,6 +255,25 @@ bool allowed_operation(const scada_write_request& request,
     }
 }
 
+}  // namespace
+
+bool mode_reads_auto(const TagReading& mode) noexcept {
+    if (mode.code != SCADA_OK || mode.value.type != SCADA_TYPE_INT64) {
+        return false;
+    }
+    const auto stored = std::bit_cast<std::int64_t>(mode.value.value);
+    const std::uint16_t flags = value_flags(mode.value.quality_flags);
+    const bool good = mode.value.quality == SCADA_QUALITY_GOOD && flags == 0;
+    // While `scada-cmd` is down its stored mode cannot change: BAD with
+    // OWNER_DOWN as the only flag and a stored AUTO is AUTO.
+    const bool owner_down = mode.value.quality == SCADA_QUALITY_BAD &&
+                            flags == SCADA_FLAG_OWNER_DOWN;
+    return (good || owner_down) &&
+           stored == static_cast<std::int64_t>(OutputMode::AUTO);
+}
+
+namespace {
+
 // Check 5 (D-92; ruling O-2): the mode tag read at the check. Any read that
 // is not SCADA_OK, a value that is not 1, 2 or 3, NOT_INIT, or any other
 // flag fails it for every source (fail closed). LOCAL_TIME is no flag of
@@ -273,14 +292,8 @@ bool mode_allows(std::uint8_t source, const TagReading& mode) noexcept {
         case SCADA_SOURCE_REMOTE:
             return good &&
                    stored == static_cast<std::int64_t>(OutputMode::REMOTE);
-        case SCADA_SOURCE_AUTO: {
-            // While `scada-cmd` is down its stored mode cannot change: BAD
-            // with OWNER_DOWN as the only flag and a stored AUTO is AUTO.
-            const bool owner_down = mode.value.quality == SCADA_QUALITY_BAD &&
-                                    flags == SCADA_FLAG_OWNER_DOWN;
-            return (good || owner_down) &&
-                   stored == static_cast<std::int64_t>(OutputMode::AUTO);
-        }
+        case SCADA_SOURCE_AUTO:
+            return mode_reads_auto(mode);
         default:
             return false;
     }
