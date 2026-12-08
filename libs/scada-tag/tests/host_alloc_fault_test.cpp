@@ -8,19 +8,29 @@
 // (a passing shortage) or that one and every later one (memory gone). The
 // tests sweep N from 0 until a call completes without reaching it. Other
 // threads are not counted: the calls under test run on the caller's
-// thread. Not registered in the sanitizer builds, whose runtime replaces
-// the allocator itself.
+// thread. In every build but the fuzz one; under AddressSanitizer with
+// alloc_dealloc_mismatch off for this test (CMakeLists.txt).
 
 #include "scada/tag/generation_host.h"
 
+#include "attach_fixture.h"
+#include "attachment.h"
 #include "region_file.h"
+#include "retain_file.h"
 #include "temp_database.h"
 
+#include "scada/common/clock.h"
+#include "scada/common/fd.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/tag/scada_tag.h"
 #include "scada/tag/tag_set.h"
+#include "scada/tag/types.h"
 
 #include <gtest/gtest.h>
+
+#include <sys/stat.h>
+#include <sys/types.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -30,6 +40,7 @@
 #include <new>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -315,6 +326,184 @@ TEST_F(HostAllocFault, ChangeSurvivesOneFailedAllocation) {
 
 TEST_F(HostAllocFault, ChangeSurvivesMemoryRunningOut) {
     sweep(Call::CHANGE, /*forever=*/true);
+}
+
+// --- Retained values across a change that runs out of memory ------------
+
+constexpr mode_t RETAIN_DIR_MODE = 02750;
+constexpr std::int64_t CHECK_NS = 250'000'000;
+// Checks after the change: enough for the FINAL file and the removal that
+// follows it, with the watches tried again at the first.
+constexpr int ROUNDS = 6;
+constexpr std::uint64_t MODE_BEFORE = 2;
+constexpr std::uint64_t MODE_AFTER = 3;
+
+using Attached = std::unique_ptr<Attachment>;
+
+// `io` writes a RETAIN tag in generation 1; a change makes generation 2,
+// with the fault after N allocations; then `io` writes again in
+// generation 1, now retired, and leaves it. Whatever the change could not
+// do for want of memory, the checks after it must still write `io`'s FINAL
+// file with the last value and remove generation 1 (#331, review of PR 343;
+// tag database contract 11.3, step 3).
+class HostAllocRetain : public scada::tag::testing::AttachFixture {
+protected:
+    void SetUp() override {
+        AttachFixture::SetUp();
+        retain_ = root() / "retain";
+        ASSERT_EQ(
+            ::mkdir(retain_.c_str(), scada::tag::testing::PRIVATE_DIR_MODE), 0);
+        ASSERT_EQ(::chmod(retain_.c_str(), RETAIN_DIR_MODE), 0);
+        use_retain_dir(retain_.string());
+    }
+
+    [[nodiscard]] static TagSet retained_set() {
+        TagSet set = tag_set();
+        set.tags = {{.name = "plant.mode",
+                     .owner = "io",
+                     .type = TagType::INT64,
+                     .retain = true}};
+        return set;
+    }
+
+    [[nodiscard]] static TagSet changed_set() {
+        TagSet set = retained_set();
+        set.tags.push_back(
+            {.name = "plant.extra", .owner = "io", .type = TagType::BOOL});
+        return set;
+    }
+
+    [[nodiscard]] Attached attached() const {
+        std::string detail;
+        Result<Attached> result =
+            Attachment::attach("io",
+                               {.base_dir = base().string(),
+                                .retain_dir = retain_.string(),
+                                .tagd_uid = uid()},
+                               detail);
+        return result.ok() ? std::move(result).value() : nullptr;
+    }
+
+    [[nodiscard]] static bool write_mode(Attachment& feeder,
+                                         std::uint64_t value) {
+        std::uint32_t handle = SCADA_INVALID_HANDLE;
+        if (feeder.resolve("plant.mode", handle) != SCADA_OK) {
+            return false;
+        }
+        scada_value written{};
+        written.type = SCADA_TYPE_INT64;
+        written.quality = SCADA_QUALITY_GOOD;
+        written.value = value;
+        written.source_time_ns = static_cast<std::int64_t>(value) + 1;
+        return feeder.write(handle, written) == SCADA_OK;
+    }
+
+    // A check, and the writes it started.
+    void round(std::int64_t now) {
+        static_cast<void>(host().check(now));
+        static_cast<void>(host().wait_retained_written());
+    }
+
+    // `io`'s retain file: FINAL, from generation 1, holding `value`.
+    [[nodiscard]] ::testing::AssertionResult final_file_holds(
+        std::uint64_t value) const {
+        const scada::Fd directory =
+            scada::tag::testing::open_directory(retain_);
+        std::string detail;
+        const Result<RetainFile> file = read_retain_file(
+            directory.get(), retain_file_name("io"), uid(), detail);
+        if (!file.ok()) {
+            return broken("no retain file: " + detail);
+        }
+        const RetainedValue* mode = find_retained(file.value(), "plant.mode");
+        if (!file.value().final || file.value().source.generation != 1U ||
+            mode == nullptr || mode->value != value) {
+            return broken("the retain file is not generation 1's FINAL one");
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    void clear() const {
+        std::error_code ignored;
+        for (const std::filesystem::path& directory : {base(), retain_}) {
+            for (const auto& entry :
+                 std::filesystem::directory_iterator(directory, ignored)) {
+                std::filesystem::remove_all(entry.path(), ignored);
+            }
+        }
+    }
+
+    [[nodiscard]] Round change_round(long passing, bool forever);
+    void sweep(bool forever);
+
+private:
+    std::filesystem::path retain_;
+};
+
+Round HostAllocRetain::change_round(long passing, bool forever) {
+    clear();
+    start_host(retained_set());
+    Attached feeder = attached();
+    if (feeder == nullptr || !write_mode(*feeder, MODE_BEFORE)) {
+        return {.reached = true, .verdict = broken("no io")};
+    }
+    std::int64_t now = scada::monotonic_ns();
+    round(now);
+    const TagSet changed = changed_set();
+    std::string detail;
+    Status status;
+    arm(passing, forever);
+    try {
+        status = host().change(changed, detail);
+    } catch (...) {
+        static_cast<void>(disarm());
+        return {.reached = true, .verdict = broken("an exception left change")};
+    }
+    Round done{.reached = disarm(), .before_switch = !status.ok()};
+    if (!status.ok()) {
+        // Before the switch: covered by HostAllocFault.
+        drop_host();
+        return done;
+    }
+    // Changed after the last write: only the FINAL file can have it.
+    if (!write_mode(*feeder, MODE_AFTER)) {
+        return {.reached = true, .verdict = broken("no write")};
+    }
+    feeder.reset();  // leaves generation 1
+    for (int i = 0; i < ROUNDS; ++i) {
+        now += CHECK_NS;
+        round(now);
+    }
+    if (std::filesystem::exists(generation_dir(1))) {
+        done.verdict = broken("generation 1 was not removed");
+    } else {
+        done.verdict = final_file_holds(MODE_AFTER);
+    }
+    drop_host();
+    return done;
+}
+
+void HostAllocRetain::sweep(bool forever) {
+    int after = 0;
+    for (long passing = 0; passing < MAX_ALLOCATIONS; ++passing) {
+        const Round done = change_round(passing, forever);
+        ASSERT_TRUE(done.verdict)
+            << "fault after " << passing << " allocations";
+        if (!done.reached) {
+            EXPECT_GT(after, 0) << "no fault after the switch";
+            return;
+        }
+        after += done.before_switch ? 0 : 1;
+    }
+    FAIL() << "more than " << MAX_ALLOCATIONS << " allocations";
+}
+
+TEST_F(HostAllocRetain, ARetiredGenerationIsFinishedAfterOneFailedAllocation) {
+    sweep(/*forever=*/false);
+}
+
+TEST_F(HostAllocRetain, ARetiredGenerationIsFinishedAfterMemoryRanOut) {
+    sweep(/*forever=*/true);
 }
 
 }  // namespace

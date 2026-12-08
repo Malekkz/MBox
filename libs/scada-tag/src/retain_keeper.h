@@ -223,6 +223,11 @@ public:
                                                  std::uint64_t generation,
                                                  std::int64_t now_mono_ns);
 
+    // Stops watching the current generation: called when a new current
+    // generation could not be watched, so that the one before it, now
+    // retired, is not also watched as current (#331, D-262).
+    void forget_current() noexcept { current_.reset(); }
+
     // Loads the values on file for every owner watched (section 12), so
     // that a file is written only when a value differs from it, and marks
     // for writing an owner that has a value but no file, or whose file

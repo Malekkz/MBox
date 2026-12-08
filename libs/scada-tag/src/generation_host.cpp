@@ -716,6 +716,16 @@ public:
                        const std::string& name,
                        const ConfigHash& hash) noexcept;
 
+    // Keeps the watch of the retired generation `generation` to try again
+    // at the next check; counts it.
+    void keep_retired_watch(std::uint64_t generation,
+                            std::int64_t now) noexcept;
+
+    // Makes the retain watches a change could not make for want of memory
+    // (#331, D-262). It may run out of memory again: each is cleared only
+    // once made, so the next check tries it again.
+    void retry_watches();
+
     // Leaves this generation after a change: `proc.tagd` stops being
     // RUNNING, so that its owner counts as gone (section 11.3, step 3).
     void leave() noexcept { proc_.set_state(ProcessState::STOPPING); }
@@ -854,6 +864,22 @@ private:
     // Entries that could not be removed and were reported.
     std::set<std::string, std::less<>> stuck_;
     std::unique_ptr<RetainKeeper> keeper_;
+    // Retain watches that a generation change could not make for want of
+    // memory, tried again at each check (#331, D-262). Fixed size, so
+    // that recording one allocates nothing.
+    struct RetiredWatch {
+        std::uint64_t generation = 0;
+        std::int64_t retired_mono_ns = 0;
+        bool pending = false;
+    };
+    static constexpr std::size_t RETIRED_WATCH_SLOTS = 4;
+    bool rewatch_current_ = false;
+    bool reload_ = false;
+    std::array<RetiredWatch, RETIRED_WATCH_SLOTS> rewatch_retired_{};
+    // Watches that failed for want of memory since start, and those whose
+    // retry could not be kept (every slot taken): counted, never allocated.
+    std::uint64_t watch_failures_ = 0;
+    std::uint64_t watch_failures_lost_ = 0;
     // What `start` did to retained values, reported by the first check.
     CheckReport start_report_;
     // The file system calls and clocks of the retain writer; borrowed.
@@ -1461,12 +1487,19 @@ void GenerationHost::Impl::finish_change(Impl& next, std::uint64_t generation,
              [&] { return generation_dir_name(old) + " is set to RETIRING"; });
     next.keeper_ = std::move(keeper_);
     next.keeper_->set_config_hash(hash);
+    // Retries this host had not made yet pass to the next one.
+    next.rewatch_retired_ = rewatch_retired_;
+    next.reload_ = reload_;
+    next.watch_failures_ = watch_failures_;
+    next.watch_failures_lost_ = watch_failures_lost_;
     const auto not_watched = [&](std::string_view why) {
         add_note(next.notes_, [&] {
             return "the retained values of " + name +
                    " are not watched: " + std::string(why);
         });
     };
+    // Each step on its own: one that runs out of memory does not skip the
+    // others, and is tried again at the next check.
     try {
         std::string detail;
         if (const Status watched = next.keeper_->watch_current(
@@ -1476,10 +1509,67 @@ void GenerationHost::Impl::finish_change(Impl& next, std::uint64_t generation,
             // system, reported, and the change stands.
             not_watched(detail);
         }
-        next.keeper_->watch_retired(base_.get(), old, monotonic_ns());
+    } catch (const std::bad_alloc&) {
+        next.keeper_->forget_current();
+        next.rewatch_current_ = true;
+        ++next.watch_failures_;
+        not_watched("out of memory");
+    }
+    const std::int64_t now = monotonic_ns();
+    try {
+        next.keeper_->watch_retired(base_.get(), old, now);
+    } catch (const std::bad_alloc&) {
+        next.keep_retired_watch(old, now);
+    }
+    try {
         next.keeper_->load();
     } catch (const std::bad_alloc&) {
-        not_watched("out of memory");
+        next.reload_ = true;
+        ++next.watch_failures_;
+    }
+}
+
+void GenerationHost::Impl::keep_retired_watch(std::uint64_t generation,
+                                              std::int64_t now) noexcept {
+    ++watch_failures_;
+    for (RetiredWatch& slot : rewatch_retired_) {
+        if (!slot.pending) {
+            slot = {.generation = generation,
+                    .retired_mono_ns = now,
+                    .pending = true};
+            return;
+        }
+    }
+    // Every slot taken: start finishes and removes this generation.
+    ++watch_failures_lost_;
+}
+
+void GenerationHost::Impl::retry_watches() {
+    if (rewatch_current_) {
+        std::string detail;
+        if (const Status watched = keeper_->watch_current(
+                open_.directory.get(), open_.generation, detail);
+            !watched.ok()) {
+            add_note(notes_, [&] {
+                return "the retained values of " +
+                       generation_dir_name(open_.generation) +
+                       " are not watched: " + detail;
+            });
+        }
+        rewatch_current_ = false;
+        reload_ = true;
+    }
+    for (RetiredWatch& slot : rewatch_retired_) {
+        if (slot.pending) {
+            keeper_->watch_retired(base_.get(), slot.generation,
+                                   slot.retired_mono_ns);
+            slot.pending = false;
+            reload_ = true;
+        }
+    }
+    if (reload_) {
+        keeper_->load();
+        reload_ = false;
     }
 }
 
@@ -1557,6 +1647,7 @@ CheckReport GenerationHost::Impl::check(std::int64_t now_mono_ns) {
         judge_queue(queue, report);
     }
     sweep(report);
+    retry_watches();
     keeper_->check(base_.get(), now_mono_ns, report, sample, alive);
     if (!start_report_.retain_written.empty() ||
         !start_report_.retain_problems.empty()) {

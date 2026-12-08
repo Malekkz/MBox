@@ -766,10 +766,13 @@ ctest --preset perf -R scada-tag-wake-perf-test
   for atomic access.
 - `Handle.*`, `NameHash.*` and `Types.*` cover handles, the name hash and the
   enumerations, including values that must be rejected.
-- `HostAllocFault.*` (`scada-tag-host-alloc-test`, not in the sanitizer
-  builds) fails the Nth allocation of `GenerationHost::start` and `change`
-  for every N, once or from then on, and checks that no exception leaves
-  them and that the base directory stays consistent (D-262).
+- `HostAllocFault.*` (`scada-tag-host-alloc-test`, every build but the
+  fuzz one) fails the Nth allocation of `GenerationHost::start` and
+  `change` for every N, once or from then on, and checks that no exception
+  leaves them and that the base directory stays consistent (D-262).
+  `HostAllocRetain.*` does the same to a change while a process writes a
+  RETAIN tag, and checks that the retired generation still gets its owner's
+  FINAL file with the last value and is removed.
 - `Sha256.*` checks the hash against the test vectors of the standard.
 - `TagSetValidate.*` covers every rule in "Tag-set rules", each at its limit.
   `TagSetHash.*` checks the hash against a value computed separately from

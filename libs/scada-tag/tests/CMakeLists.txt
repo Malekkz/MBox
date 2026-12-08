@@ -124,12 +124,22 @@ target_link_libraries(scada-tag-test-retainer PRIVATE scada::tag)
 scada_target_defaults(scada-tag-test-retainer)
 
 # GenerationHost::start and change without memory (#331, D-262): a program
-# whose allocator fails at the Nth allocation on demand. Not in the
-# sanitizer builds, whose runtime replaces the allocator itself.
-if(NOT SCADA_SANITIZER)
+# whose operator new fails at the Nth allocation on demand. Not the fuzz
+# build. In every other one, the sanitizer builds included (the review of
+# PR 343): the replaced operator new and delete take their blocks from
+# malloc and free, which the sanitizer runtimes still intercept.
+if(NOT SCADA_SANITIZER STREQUAL "fuzz")
   scada_add_test(scada-tag-host-alloc-test KIND unit
     SOURCES host_alloc_fault_test.cpp
     DEPENDS scada::tag)
   target_include_directories(scada-tag-host-alloc-test
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+  if(SCADA_SANITIZER STREQUAL "address-undefined")
+    # The block a replaced operator new takes from malloc is given back
+    # by the replaced operator delete with free: a pair AddressSanitizer
+    # reports as alloc-dealloc-mismatch, as it cannot see the replacement.
+    # Off for this test only; the later value of the variable wins.
+    set_property(TEST scada-tag-host-alloc-test APPEND PROPERTY ENVIRONMENT
+      "ASAN_OPTIONS=detect_leaks=1:detect_stack_use_after_return=1:alloc_dealloc_mismatch=0")
+  endif()
 endif()
