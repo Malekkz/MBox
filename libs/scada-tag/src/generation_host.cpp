@@ -721,6 +721,13 @@ public:
     void keep_retired_watch(std::uint64_t generation,
                             std::int64_t now) noexcept;
 
+    // The counts of retain watches that failed for want of memory, into
+    // `report` (D-262).
+    void note_watch_failures(CheckReport& report) const noexcept {
+        report.retain_watch_failures = watch_failures_;
+        report.retain_watch_failures_lost = watch_failures_lost_;
+    }
+
     // Makes the retain watches a change could not make for want of memory
     // (#331, D-262). It may run out of memory again: each is cleared only
     // once made, so the next check tries it again.
@@ -1631,9 +1638,12 @@ CheckReport GenerationHost::Impl::check(std::int64_t now_mono_ns) {
         const bool changed =
             (load_shared(flag, std::memory_order_relaxed) != 0U) != down;
         if (changed) {
-            store_shared(flag, down ? 1U : 0U, std::memory_order_release);
+            // Reported before the flag moves: a report that runs out of
+            // memory leaves the flag as it was, so that the next check
+            // finds the change again (D-262).
             report.changes.push_back(
                 ProcessChange{peer.region.process, reason});
+            store_shared(flag, down ? 1U : 0U, std::memory_order_release);
         }
         if (!peer.self) {
             note_starts(peer, !down, changed && !down, report);
@@ -1659,6 +1669,7 @@ CheckReport GenerationHost::Impl::check(std::int64_t now_mono_ns) {
                                       start_report_.retain_problems.end());
         start_report_ = {};
     }
+    note_watch_failures(report);
     return report;
 }
 
@@ -1968,7 +1979,16 @@ void GenerationHost::heartbeat(std::int64_t now_mono_ns) noexcept {
 }
 
 CheckReport GenerationHost::check(std::int64_t now_mono_ns) {
-    return impl_->check(now_mono_ns);
+    try {
+        return impl_->check(now_mono_ns);
+    } catch (const std::bad_alloc&) {
+        // No exception leaves the library (#331, D-262). What the check
+        // did is not reported; what it left undone, the next one does.
+        CheckReport report;
+        report.out_of_memory = true;
+        impl_->note_watch_failures(report);
+        return report;
+    }
 }
 
 std::optional<bool> GenerationHost::is_down(

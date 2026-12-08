@@ -338,6 +338,15 @@ struct CheckReport {
     // `changes`; this is their one trace (issue #60). Empty at every later
     // check and in a reused generation.
     std::vector<std::string> not_attached;
+    // True if the check ran out of memory and stopped (decision D-262):
+    // nothing else in this report is complete. A process whose `down`
+    // flag it did not get to change is found by the next check.
+    bool out_of_memory = false;
+    // Retain watches that a generation change could not make for want of
+    // memory since start, each tried again at every check until made, and
+    // those that could not even be kept for that (decision D-262).
+    std::uint64_t retain_watch_failures = 0;
+    std::uint64_t retain_watch_failures_lost = 0;
 };
 
 // One running generation, as scada-tagd holds it. Move-only. Destroying it
@@ -468,6 +477,9 @@ public:
     // marked FINAL; once every owner is done and no `proc` region is
     // locked, removes the generation. After RETIRED_GENERATION_TIMEOUT_MS
     // it does both whatever the processes do.
+    //
+    // No exception leaves it: out of memory, the report has only
+    // `out_of_memory` and the retain watch counts set (decision D-262).
     [[nodiscard]] CheckReport check(std::int64_t now_mono_ns);
 
     // Writes the retain file of every owner whose values changed since its

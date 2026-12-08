@@ -449,8 +449,12 @@ private:
     // older generation).
     [[nodiscard]] bool current_has_region(const std::string& name);
 
-    // Hands the file of `name` to the writer.
+    // Hands the file of `name` to the writer. Out of memory it throws with
+    // the owner's state unchanged, still due for writing (D-262).
     void submit(const std::string& name, std::int64_t now_mono_ns);
+    // The owner's state once its file is handed over.
+    static void mark_submitted(OwnerState& state,
+                               std::int64_t now_mono_ns) noexcept;
     // Applies what the writer did.
     void collect(std::int64_t now_mono_ns, CheckReport& report);
     // A file the writer wrote: the state of its owner, and the report.

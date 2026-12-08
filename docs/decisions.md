@@ -6826,13 +6826,18 @@ Decision:
   - watching the retired one;
   - loading the values on file.
 
-  A step that fails for want of memory is kept in fixed fields of the host, which allocate nothing: a flag for the first and the third, and four slots for retired generations. It is counted, and tried again at the start of each `check` until it succeeds. The count is not logged yet: a log record for it would be a new record of the tag database contract, which waits on the product owner (the review of PR 343, item 2). Until then the note of the change says so, when it can be had. A new generation that cannot be watched is first dropped from the keeper, so that the retired one is not also watched as current.
+  A step that fails for want of memory is kept in fixed fields of the host, which allocate nothing: a flag for the first and the third, and four slots for retired generations. It is counted, and tried again at the start of each `check` until it succeeds. The counts are not logged yet: a log record for them would be a new record of the tag database contract, which waits on the product owner (the review of PR 343, item 2). Until then the note of the change says so, when it can be had. A new generation that cannot be watched is first dropped from the keeper, so that the retired one is not also watched as current.
 - **The loss window that remains.** It runs from the change until the first `check` whose retry succeeds, normally one check period, or longer while memory stays short.
   - Values a process writes in the new generation in that window are on disk only once the watch is made. A power loss inside the window loses them, as a power loss before the first retain write of a generation always does.
   - A retired generation whose watch is still pending is not finished or removed until the watch is made, so its processes' last values reach the FINAL file late, not never.
   - If all four slots are taken, a further retired generation is counted and left for the next start, which finishes and removes it (`finish_now`). Its values written after the last retain write are lost on a power loss before that start.
 - **A `start` that fails after its switch** leaves a whole generation that `current` names. The next start reuses it.
 - **The public `start` and `change` catch `std::bad_alloc`** as the last line, so no exception leaves the library.
+- **`check` too** (the review of PR 343). Out of memory it returns a report with only `out_of_memory` and the retain watch counts set. What it left undone, the next check does:
+  - A process's `down` flag moves only after its change is in the report. A check that stops there leaves the flag, and the next check finds the change again.
+  - The retain keeper hands an owner's file to the writer before it marks the owner written. A check that stops there leaves the owner due, and a later check writes it. Before, the owner was marked written first, and its values were not written again until one changed.
+  - Reading the boot id for a retain stamp allocates nothing; before, a `noexcept` function made a string there.
+- **The counts** of retain watches that failed, and of those that could not be kept for a retry, are in `CheckReport` (`retain_watch_failures`, `retain_watch_failures_lost`).
 - **`remove_generation` allocates nothing through operator new.** It reads the names straight from the directory stream, so the cleanup works when memory is gone. The C library's directory stream still takes memory from `malloc`. If that fails, the directory stays, and the next start sweeps it, as it does any half-built generation (section 3.3).
 - **`remove_stale_temporaries`**, which is `noexcept`, leaves the files when it has no memory for the directory list.
 
@@ -6847,7 +6852,12 @@ At every N it checks:
 - a failed `change` leaves `current` at `gen-1` and nothing of `gen-2`;
 - after the fault, the next `start` or `change`, with memory, succeeds.
 
-Each sweep must also meet failures on both sides of the switch. `HostAllocRetain.*` sweeps a change while a process writes a RETAIN tag, then writes again in the retired generation and leaves it. After the checks that follow, the retired generation must be removed and the FINAL file must hold the last value. Without the separate handling it fails: a fault inside the watch of the new generation skipped the retired one, which was never finished. The test runs in every build but the fuzz one. Under AddressSanitizer, `alloc_dealloc_mismatch` is off for it alone, because its operator new takes from malloc. Without this change all four tests fail. The first allocation already escapes as `std::bad_alloc`, and with the fix only in `generation_host.cpp` the process ends in `remove_stale_temporaries`.
+Each sweep must also meet failures on both sides of the switch. `HostAllocRetain.*` sweeps a change while a process writes a RETAIN tag, then writes again in the retired generation and leaves it. After the checks that follow:
+- the retired generation must be removed;
+- the FINAL file must hold the last value;
+- a value the process then writes in the new generation must reach its file.
+
+The same is swept with a second change before any check, so that pending retries pass to the next host. A further sweep fails an allocation inside `check`: nothing may leave it, and the value must still reach the disk. Without the separate handling it fails: a fault inside the watch of the new generation skipped the retired one, which was never finished. The test runs in every build but the fuzz one. Under AddressSanitizer, `alloc_dealloc_mismatch` is off for it alone, because its operator new takes from malloc. Without this change all four tests fail. The first allocation already escapes as `std::bad_alloc`, and with the fix only in `generation_host.cpp` the process ends in `remove_stale_temporaries`.
 
 Reason: the lead's ruling on #331 was to catch at the boundary or not allocate, and to remove whatever is partly created. Catching only at the boundary was not enough. A failure after the switch would have left `change` reporting an error for a generation that `current` already names, so the steps after the switch were made not to fail.
 

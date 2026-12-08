@@ -337,6 +337,7 @@ constexpr std::int64_t CHECK_NS = 250'000'000;
 constexpr int ROUNDS = 6;
 constexpr std::uint64_t MODE_BEFORE = 2;
 constexpr std::uint64_t MODE_AFTER = 3;
+constexpr std::uint64_t MODE_NEW = 4;
 
 using Attached = std::unique_ptr<Attachment>;
 
@@ -362,7 +363,8 @@ protected:
         set.tags = {{.name = "plant.mode",
                      .owner = "io",
                      .type = TagType::INT64,
-                     .retain = true}};
+                     .retain = true,
+                     .retain_now = true}};
         return set;
     }
 
@@ -370,6 +372,14 @@ protected:
         TagSet set = retained_set();
         set.tags.push_back(
             {.name = "plant.extra", .owner = "io", .type = TagType::BOOL});
+        return set;
+    }
+
+    // A second change: one tag more again.
+    [[nodiscard]] static TagSet changed_again_set() {
+        TagSet set = changed_set();
+        set.tags.push_back(
+            {.name = "plant.other", .owner = "io", .type = TagType::BOOL});
         return set;
     }
 
@@ -404,8 +414,33 @@ protected:
         static_cast<void>(host().wait_retained_written());
     }
 
-    // `io`'s retain file: FINAL, from generation 1, holding `value`.
-    [[nodiscard]] ::testing::AssertionResult final_file_holds(
+    // `io`'s retain file: from `generation`, FINAL or not, holding `value`.
+    [[nodiscard]] ::testing::AssertionResult file_holds(
+        std::uint64_t generation, bool final, std::uint64_t value) const {
+        const scada::Fd directory =
+            scada::tag::testing::open_directory(retain_);
+        std::string detail;
+        const Result<RetainFile> file = read_retain_file(
+            directory.get(), retain_file_name("io"), uid(), detail);
+        if (!file.ok()) {
+            return broken("no retain file: " + detail);
+        }
+        const RetainedValue* mode = find_retained(file.value(), "plant.mode");
+        if (file.value().final != final ||
+            file.value().source.generation != generation || mode == nullptr ||
+            mode->value != value) {
+            return broken("the retain file is from generation " +
+                          std::to_string(file.value().source.generation) +
+                          (file.value().final ? ", FINAL" : "") +
+                          ", plant.mode " +
+                          (mode == nullptr ? std::string("none")
+                                           : std::to_string(mode->value)));
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // `io`'s retain file holds `value`.
+    [[nodiscard]] ::testing::AssertionResult file_value_is(
         std::uint64_t value) const {
         const scada::Fd directory =
             scada::tag::testing::open_directory(retain_);
@@ -416,11 +451,21 @@ protected:
             return broken("no retain file: " + detail);
         }
         const RetainedValue* mode = find_retained(file.value(), "plant.mode");
-        if (!file.value().final || file.value().source.generation != 1U ||
-            mode == nullptr || mode->value != value) {
-            return broken("the retain file is not generation 1's FINAL one");
+        if (mode == nullptr || mode->value != value) {
+            return broken("plant.mode on file is " +
+                          (mode == nullptr ? std::string("none")
+                                           : std::to_string(mode->value)));
         }
         return ::testing::AssertionSuccess();
+    }
+
+    // Checks `ROUNDS` times from `now` on; the time after the last.
+    std::int64_t rounds(std::int64_t now) {
+        for (int i = 0; i < ROUNDS; ++i) {
+            now += CHECK_NS;
+            round(now);
+        }
+        return now;
     }
 
     void clear() const {
@@ -433,21 +478,28 @@ protected:
         }
     }
 
-    [[nodiscard]] Round change_round(long passing, bool forever);
-    void sweep(bool forever);
+    [[nodiscard]] Round change_round(long passing, bool forever, bool twice);
+    [[nodiscard]] ::testing::AssertionResult after_change(
+        Attached feeder, std::int64_t now, std::uint64_t current);
+    [[nodiscard]] Round check_round(long passing, bool forever);
+    void sweep(bool forever, bool twice);
+    void sweep_check(bool forever);
 
 private:
     std::filesystem::path retain_;
 };
 
-Round HostAllocRetain::change_round(long passing, bool forever) {
+// One change with the fault after `passing` allocations, and with `twice`
+// a second one, without a fault, before any check: what the first left
+// to retry passes to the host of the second.
+Round HostAllocRetain::change_round(long passing, bool forever, bool twice) {
     clear();
     start_host(retained_set());
     Attached feeder = attached();
     if (feeder == nullptr || !write_mode(*feeder, MODE_BEFORE)) {
         return {.reached = true, .verdict = broken("no io")};
     }
-    std::int64_t now = scada::monotonic_ns();
+    const std::int64_t now = scada::monotonic_ns();
     round(now);
     const TagSet changed = changed_set();
     std::string detail;
@@ -465,28 +517,87 @@ Round HostAllocRetain::change_round(long passing, bool forever) {
         drop_host();
         return done;
     }
-    // Changed after the last write: only the FINAL file can have it.
-    if (!write_mode(*feeder, MODE_AFTER)) {
-        return {.reached = true, .verdict = broken("no write")};
+    if (twice && !host().change(changed_again_set(), detail).ok()) {
+        done.verdict = broken("the second change failed: " + detail);
+        drop_host();
+        return done;
     }
-    feeder.reset();  // leaves generation 1
-    for (int i = 0; i < ROUNDS; ++i) {
-        now += CHECK_NS;
-        round(now);
-    }
-    if (std::filesystem::exists(generation_dir(1))) {
-        done.verdict = broken("generation 1 was not removed");
-    } else {
-        done.verdict = final_file_holds(MODE_AFTER);
-    }
+    done.verdict = after_change(std::move(feeder), now, twice ? 3U : 2U);
     drop_host();
     return done;
 }
 
-void HostAllocRetain::sweep(bool forever) {
+// After the change to `current`: `io` writes again in generation 1 and
+// leaves it. Generation 1 (and 2, if retired too) must be removed, `io`'s
+// file must be generation 1's FINAL one with the last value; then `io`
+// attaches to `current` and writes, and that must reach its file.
+::testing::AssertionResult HostAllocRetain::after_change(
+    Attached feeder, std::int64_t now, std::uint64_t current) {
+    // Changed after the last write: only the FINAL file can have it.
+    if (!write_mode(*feeder, MODE_AFTER)) {
+        return broken("no write in generation 1");
+    }
+    feeder.reset();  // leaves generation 1
+    now = rounds(now);
+    for (std::uint64_t retired = 1; retired < current; ++retired) {
+        if (std::filesystem::exists(generation_dir(retired))) {
+            return broken("generation " + std::to_string(retired) +
+                          " was not removed");
+        }
+    }
+    // FINAL with the last value, from generation 1 or, after two changes,
+    // from generation 2, which `io` never attached and which is finished
+    // with the values carried: whichever of the retired ones finished last.
+    ::testing::AssertionResult final = file_holds(1U, true, MODE_AFTER);
+    for (std::uint64_t retired = 2; !final && retired < current; ++retired) {
+        final = file_holds(retired, true, MODE_AFTER);
+    }
+    if (!final) {
+        return final;
+    }
+    // The new generation's values reach the disk: its watch was made.
+    const Attached again = attached();
+    if (again == nullptr || !write_mode(*again, MODE_NEW)) {
+        return broken("no write in the new generation");
+    }
+    static_cast<void>(rounds(now));
+    // The value only: a FINAL file stays marked FINAL, with its source,
+    // when later values are written (RetainKeeper's design, D-45).
+    return file_value_is(MODE_NEW);
+}
+
+// One check with the fault after `passing` allocations, while `io` runs:
+// no exception leaves it, and the checks after it, with memory, still
+// write `io`'s value.
+Round HostAllocRetain::check_round(long passing, bool forever) {
+    clear();
+    start_host(retained_set());
+    const Attached feeder = attached();
+    if (feeder == nullptr || !write_mode(*feeder, MODE_BEFORE)) {
+        return {.reached = true, .verdict = broken("no io")};
+    }
+    const std::int64_t now = scada::monotonic_ns();
+    CheckReport report;
+    arm(passing, forever);
+    try {
+        report = host().check(now);
+    } catch (...) {
+        static_cast<void>(disarm());
+        return {.reached = true, .verdict = broken("an exception left check")};
+    }
+    Round done{.reached = disarm()};
+    done.before_switch = report.out_of_memory;
+    static_cast<void>(host().wait_retained_written());
+    static_cast<void>(rounds(now));
+    done.verdict = file_holds(1U, false, MODE_BEFORE);
+    drop_host();
+    return done;
+}
+
+void HostAllocRetain::sweep(bool forever, bool twice) {
     int after = 0;
     for (long passing = 0; passing < MAX_ALLOCATIONS; ++passing) {
-        const Round done = change_round(passing, forever);
+        const Round done = change_round(passing, forever, twice);
         ASSERT_TRUE(done.verdict)
             << "fault after " << passing << " allocations";
         if (!done.reached) {
@@ -498,12 +609,43 @@ void HostAllocRetain::sweep(bool forever) {
     FAIL() << "more than " << MAX_ALLOCATIONS << " allocations";
 }
 
+void HostAllocRetain::sweep_check(bool forever) {
+    int refused = 0;
+    for (long passing = 0; passing < MAX_ALLOCATIONS; ++passing) {
+        const Round done = check_round(passing, forever);
+        ASSERT_TRUE(done.verdict)
+            << "fault after " << passing << " allocations";
+        if (!done.reached) {
+            EXPECT_GT(refused, 0) << "no check reported out_of_memory";
+            return;
+        }
+        refused += done.before_switch ? 1 : 0;
+    }
+    FAIL() << "more than " << MAX_ALLOCATIONS << " allocations";
+}
+
 TEST_F(HostAllocRetain, ARetiredGenerationIsFinishedAfterOneFailedAllocation) {
-    sweep(/*forever=*/false);
+    sweep(/*forever=*/false, /*twice=*/false);
 }
 
 TEST_F(HostAllocRetain, ARetiredGenerationIsFinishedAfterMemoryRanOut) {
-    sweep(/*forever=*/true);
+    sweep(/*forever=*/true, /*twice=*/false);
+}
+
+TEST_F(HostAllocRetain, ARetryPassesToTheHostOfASecondChange) {
+    sweep(/*forever=*/false, /*twice=*/true);
+}
+
+TEST_F(HostAllocRetain, ARetryPassesOnAfterMemoryRanOut) {
+    sweep(/*forever=*/true, /*twice=*/true);
+}
+
+TEST_F(HostAllocRetain, ACheckOutOfMemoryReportsItAndThrowsNothing) {
+    sweep_check(/*forever=*/false);
+}
+
+TEST_F(HostAllocRetain, ACheckAfterMemoryRanOutThrowsNothing) {
+    sweep_check(/*forever=*/true);
 }
 
 }  // namespace
