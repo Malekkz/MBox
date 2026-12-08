@@ -26,10 +26,13 @@
 // stores the grant's expiry before it releases GRANTED; the scan thread
 // reads it after it acquires GRANTED and posts it with the use, so the
 // command thread commits or releases the reservation it made whatever it
-// granted since. A slot has at most one use not yet taken: a new grant
+// granted since. A slot has at most two uses not yet taken: a new grant
 // needs a new WANTED, which the scan thread sets only after it posted the
-// last use, and the command thread takes every use before it grants; so a
-// ring of one record per slot never fills.
+// last use; the command thread takes every use it sees before it grants,
+// but the use of grant k can be posted after that look and before grant
+// k+1 is made, so the uses of k and k+1 can both wait. The look before
+// grant k+2 comes after grant k+1, so it takes the use of k. A ring of two
+// records per slot never fills (D-272).
 
 #include "scada/common/realtime.h"
 #include "scada/driver/compiled.h"
@@ -137,8 +140,8 @@ private:
         std::atomic<std::uint8_t> state{0};
         std::atomic<std::int64_t> expiry_ns{0};
     };
-    // Moves `slot` from `from` to `to`; false when it was not `from`.
-    bool move(std::uint32_t slot, BudgetSlot from, BudgetSlot to) noexcept;
+    // Moves `slot` from `from` to `next`; false when it was not `from`.
+    bool move(std::uint32_t slot, BudgetSlot from, BudgetSlot next) noexcept;
 
     std::span<const CompiledChannel> channels_;
     std::vector<Place> places_;

@@ -1,5 +1,8 @@
 #include "scan_engine.h"
 
+#include "fail_safe.h"
+#include "fail_safe_budget.h"
+
 #include "scada/common/realtime.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
@@ -39,6 +42,66 @@ bool targeted(const CompiledDevice& device, std::uint32_t point) {
 
 }  // namespace
 
+Status ScanEngine::add_fail_safe_rows(
+    Channel& channel, std::uint32_t channel_index, std::uint32_t device,
+    FailSafeBudgets* budgets, std::vector<const CompiledOutput*>& row_outputs) {
+    const CompiledDevice& each = channel.served.compiled->devices[device];
+    for (std::uint32_t output = 0; output < each.outputs.size(); ++output) {
+        const CompiledOutput& out = each.outputs[output];
+        if (out.point >= each.points.size() ||
+            (!out.fail_safe.safe && !out.fail_safe.release)) {
+            channel.row_of.push_back(NO_FAIL_SAFE_ROW);
+            continue;
+        }
+        const auto row = static_cast<std::uint32_t>(row_outputs.size());
+        channel.row_of.push_back(row);
+        channel.rows.push_back(row);
+        row_outputs.push_back(&out);
+        places_.push_back(FailSafePlace{
+            .channel = channel_index, .device = device, .output = output});
+        // A row whose target is limited needs its budget, built for these
+        // channels (D-272).
+        const WriteLimits& limits = each.points[out.point].write_limits;
+        std::uint32_t slot = NO_BUDGET;
+        if (limits.min_interval_ns > 0 || limits.max_per_day > 0) {
+            if (budgets == nullptr ||
+                channel_index >= budgets->channels().size() ||
+                &budgets->channels()[channel_index] !=
+                    channel.served.compiled) {
+                return Status{StatusCode::INVALID_ARGUMENT,
+                              "a fail-safe output with write limits has no "
+                              "budget"};
+            }
+            slot = budgets->slot_of(channel_index, device, output);
+        }
+        slot_of_row_.push_back(slot);
+    }
+    return Status{};
+}
+
+void ScanEngine::prepare_link(Channel& channel) {
+    const ScanChannel& served = channel.served;
+    const std::size_t capacity = served.link->capacity();
+    channel.pending.reserve(capacity);
+    channel.held.reserve(capacity);
+    channel.writes.reserve(capacity);
+    channel.results.reserve(capacity);
+    channel.batch.reserve(capacity);
+    channel.dropped.reserve(2 * capacity);
+    // The scan thread raises the command thread's eventfd itself, once per
+    // cycle (13.3, 0.16).
+    served.link->set_deferred_wake(true);
+    // Only a channel whose open succeeded runs (D-265).
+    const DeviceStatus state = served.state != nullptr
+                                   ? DeviceStatus::RUNNING
+                                   : DeviceStatus::CONNECTING;
+    const std::size_t devices =
+        std::min(served.compiled->devices.size(), served.link->devices());
+    for (std::size_t device = 0; device < devices; ++device) {
+        served.link->device(device).publish(state, SCAN_DEVICE_EPOCH);
+    }
+}
+
 Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
     const Hal& hal, std::span<const ScanChannel> channels, const Clock& clock,
     const FailSafeSettings& fail_safe) noexcept {
@@ -70,41 +133,11 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
                     static_cast<std::uint32_t>(channel.points.size()));
                 channel.first_output.push_back(
                     static_cast<std::uint32_t>(channel.row_of.size()));
-                for (std::uint32_t output = 0; output < each.outputs.size();
-                     ++output) {
-                    const CompiledOutput& out = each.outputs[output];
-                    if (out.point >= each.points.size() ||
-                        (!out.fail_safe.safe && !out.fail_safe.release)) {
-                        channel.row_of.push_back(NO_FAIL_SAFE_ROW);
-                        continue;
-                    }
-                    const auto row =
-                        static_cast<std::uint32_t>(row_outputs.size());
-                    channel.row_of.push_back(row);
-                    channel.rows.push_back(row);
-                    row_outputs.push_back(&out);
-                    engine->places_.push_back(
-                        FailSafePlace{.channel = channel_index,
-                                      .device = device,
-                                      .output = output});
-                    // A row whose target is limited needs its budget,
-                    // built for these channels (D-272).
-                    const WriteLimits& limits =
-                        each.points[out.point].write_limits;
-                    std::uint32_t slot = NO_BUDGET;
-                    if (limits.min_interval_ns > 0 || limits.max_per_day > 0) {
-                        FailSafeBudgets* budgets = fail_safe.budgets;
-                        if (budgets == nullptr ||
-                            channel_index >= budgets->channels().size() ||
-                            &budgets->channels()[channel_index] !=
-                                served.compiled) {
-                            return Status{StatusCode::INVALID_ARGUMENT,
-                                          "a fail-safe output with write "
-                                          "limits has no budget"};
-                        }
-                        slot = budgets->slot_of(channel_index, device, output);
-                    }
-                    engine->slot_of_row_.push_back(slot);
+                const Status rows =
+                    engine->add_fail_safe_rows(channel, channel_index, device,
+                                               fail_safe.budgets, row_outputs);
+                if (!rows.ok()) {
+                    return rows;
                 }
                 for (std::uint32_t point = 0; point < each.points.size();
                      ++point) {
@@ -126,26 +159,7 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
             channel.safe_shown.reserve(channel.rows.size());
             channel.safe_expiry.reserve(channel.rows.size());
             if (served.link != nullptr) {
-                const std::size_t capacity = served.link->capacity();
-                channel.pending.reserve(capacity);
-                channel.held.reserve(capacity);
-                channel.writes.reserve(capacity);
-                channel.results.reserve(capacity);
-                channel.batch.reserve(capacity);
-                channel.dropped.reserve(2 * capacity);
-                // The scan thread raises the command thread's eventfd
-                // itself, once per cycle (13.3, 0.16).
-                served.link->set_deferred_wake(true);
-                // Only a channel whose open succeeded runs (D-265).
-                const DeviceStatus state = served.state != nullptr
-                                               ? DeviceStatus::RUNNING
-                                               : DeviceStatus::CONNECTING;
-                const std::size_t devices =
-                    std::min(compiled.devices.size(), served.link->devices());
-                for (std::size_t device = 0; device < devices; ++device) {
-                    served.link->device(device).publish(state,
-                                                        SCAN_DEVICE_EPOCH);
-                }
+                prepare_link(channel);
             }
         }
         engine->samples_.resize(largest);

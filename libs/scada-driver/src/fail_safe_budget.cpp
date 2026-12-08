@@ -44,8 +44,8 @@ std::size_t slot_count(std::span<const CompiledChannel> channels) noexcept {
 FailSafeBudgets::FailSafeBudgets(std::span<const CompiledChannel> channels)
     : channels_(channels),
       slots_(slot_count(channels)),
-      // One use per slot at most is not yet taken (see the header).
-      uses_(slot_count(channels)) {
+      // Two uses per slot at most are not yet taken (see the header).
+      uses_(2 * slot_count(channels)) {
     std::size_t count = 0;
     first_.resize(channels.size());
     for (std::uint32_t channel = 0; channel < channels.size(); ++channel) {
@@ -87,10 +87,10 @@ std::uint32_t FailSafeBudgets::slot_of(std::uint32_t channel,
 }
 
 bool FailSafeBudgets::move(std::uint32_t slot, BudgetSlot from,
-                           BudgetSlot to) noexcept {
+                           BudgetSlot next) noexcept {
     auto expected = static_cast<std::uint8_t>(from);
     return slots_[slot].state.compare_exchange_strong(
-        expected, static_cast<std::uint8_t>(to), std::memory_order_acq_rel,
+        expected, static_cast<std::uint8_t>(next), std::memory_order_acq_rel,
         std::memory_order_acquire);
 }
 

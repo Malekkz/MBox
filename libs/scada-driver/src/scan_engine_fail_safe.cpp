@@ -20,6 +20,7 @@
 
 #include "command_link.h"
 #include "fail_safe.h"
+#include "fail_safe_budget.h"
 #include "scan_engine.h"
 
 #include <algorithm>
@@ -80,7 +81,7 @@ SCADA_RT void ScanEngine::take_fail_safe_requests(std::int64_t now) noexcept {
 
 SCADA_RT std::uint32_t ScanEngine::row_of(const Channel& channel,
                                           std::uint32_t device,
-                                          std::uint32_t output) const noexcept {
+                                          std::uint32_t output) noexcept {
     if (device >= channel.first_output.size()) {
         return NO_FAIL_SAFE_ROW;
     }
@@ -92,8 +93,8 @@ SCADA_RT std::uint32_t ScanEngine::row_of(const Channel& channel,
     return index < end ? channel.row_of[index] : NO_FAIL_SAFE_ROW;
 }
 
-SCADA_RT bool ScanEngine::line_has_safe_write(
-    const Channel& channel, std::uint32_t line) const noexcept {
+SCADA_RT bool ScanEngine::line_has_safe_write(const Channel& channel,
+                                              std::uint32_t line) noexcept {
     return std::any_of(
         channel.safe_writes.begin(), channel.safe_writes.end(),
         [line](const HalWrite& write) { return write.point == line; });

@@ -714,10 +714,12 @@ TEST(CompileOutputs, TheValuesTheSafeAndReleaseWritesShow) {
     const std::optional<WriteValue> order =
         to_raw_value(write_rules(speed_point, speed), float64_value(12.3));
     ASSERT_TRUE(order.has_value());
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): asserted above
     expect_same(speed.fail_safe.safe_shown, order->written);
     const std::optional<TagValue> shown =
         shown_value(speed_point, speed, float64_value(12.3));
     ASSERT_TRUE(shown.has_value());
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): asserted above
     expect_same(speed.fail_safe.safe_shown, *shown);
     EXPECT_EQ(speed.fail_safe.release_shown.type, tag::TagType::FLOAT64);
     EXPECT_DOUBLE_EQ(speed.fail_safe.release_shown.f, -0.1);
@@ -727,6 +729,7 @@ TEST(CompileOutputs, TheValuesTheSafeAndReleaseWritesShow) {
     const std::optional<TagValue> seven =
         shown_value(device.points.at(level.point), level, int64_value(7));
     ASSERT_TRUE(seven.has_value());
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): asserted above
     expect_same(level.fail_safe.release_shown, *seven);
 }
 

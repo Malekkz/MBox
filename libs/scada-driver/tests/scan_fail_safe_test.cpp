@@ -31,6 +31,7 @@
 
 #include <array>
 #include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -198,6 +199,7 @@ protected:
         return tags_.fail_safe(0, 0);
     }
 
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming): the parts the tests drive, named as in the other scan fixtures
     TestLines lines_;
     TestHal hal_{lines_};
     CompiledConfig config_;
@@ -210,6 +212,7 @@ protected:
     std::unique_ptr<ScanEngine> engine_;
     detail::FailSafeBudgets* budgets_ = nullptr;
     std::uint64_t tickets_ = 0;
+    // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
 
     [[nodiscard]] ScanEngine& engine() { return *engine_; }
     [[nodiscard]] CompiledConfig& config() { return config_; }
@@ -225,7 +228,7 @@ protected:
 
 // --- Control lost ----------------------------------------------------------
 
-TEST_F(ScanFailSafeTest, ControlLostWritesTheSafeStateAndSettlesTheTarget) {
+TEST_F(ScanFailSafeTest, ControlLostWritesTheSafeState) {
     lines_.lines[LAMP_LINE].level = true;
     seen_up();
     EXPECT_EQ(failsafe(), 0);  // written at the first cycle, NONE
@@ -238,16 +241,24 @@ TEST_F(ScanFailSafeTest, ControlLostWritesTheSafeStateAndSettlesTheTarget) {
     EXPECT_EQ(failsafe(), 1);  // APPLIED
     EXPECT_EQ(engine().fail_safe_state(0), FailSafeState::APPLIED);
     EXPECT_EQ(engine().counts(0).safe_writes, 1U);
+    // Not repeated once APPLIED.
+    clock_.advance(100 * SECOND_NS);
+    engine().scan();
+    EXPECT_EQ(safe_writes(), 1U);
+}
+
+TEST_F(ScanFailSafeTest, TheSafeWriteSettlesTheTarget) {
+    lines_.lines[LAMP_LINE].level = true;
+    seen_up();
+    host_.set(true, ControlRead::DOWN);
+    clock_.advance(1);
+    engine().scan();
     // A rw target is settled on OK as an order's is (0.16): UNCERTAIN with
     // LOCAL_TIME, the value of the safe state.
     const RecordingTags::Written lamp = tags_.point(0, LAMP);
     EXPECT_EQ(lamp.quality, tag::Quality::UNCERTAIN);
     EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::LOCAL_TIME));
     EXPECT_EQ(lamp.value, 0);
-    // Not repeated once APPLIED.
-    clock_.advance(100 * SECOND_NS);
-    engine().scan();
-    EXPECT_EQ(safe_writes(), 1U);
     for (const auto& written : tags_.fail_safe_writes()) {
         EXPECT_TRUE(written.in_delivery);
     }
@@ -488,8 +499,10 @@ protected:
         slot_ = budgets_store_->slot_of(0, 0, 0);
         ASSERT_NE(slot_, detail::NO_BUDGET);
     }
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming): as above
     std::optional<detail::FailSafeBudgets> budgets_store_;
     std::uint32_t slot_ = detail::NO_BUDGET;
+    // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
 };
 
 TEST_F(ScanBudgetTest, ALimitedOutputWithoutABudgetIsRefused) {

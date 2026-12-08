@@ -1,6 +1,7 @@
 #include "command_core.h"
 
 #include "command_link.h"
+#include "fail_safe_budget.h"
 #include "scada/driver/carry_types.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"

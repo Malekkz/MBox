@@ -686,12 +686,12 @@ CompiledConfig& with_safe(CompiledConfig& config) {
 
 // The scan thread's side of a slot: asks, and once granted sends.
 struct ScanSide {
-    detail::FailSafeBudgets& budgets;
-    std::uint32_t slot;
+    detail::FailSafeBudgets* budgets = nullptr;
+    std::uint32_t slot = 0;
     std::int64_t expiry = 0;
     detail::BudgetTake take() {
         bool asked = false;
-        return budgets.take(slot, expiry, asked);
+        return budgets->take(slot, expiry, asked);
     }
 };
 
@@ -704,7 +704,7 @@ TEST(FailSafeBudgetServe, AFailSafeWriteIsCountedLikeAnyWrite) {
     Rig rig(WriteLimits{.max_per_day = 1}, true);
     detail::FailSafeBudgets budgets(with_safe(rig.old_config).channels);
     rig.old_core.attach_fail_safe_budgets(&budgets);
-    ScanSide scan{budgets, pump_slot(budgets, rig.old_config)};
+    ScanSide scan{&budgets, pump_slot(budgets, rig.old_config)};
     ASSERT_EQ(scan.take(), detail::BudgetTake::WAIT);
     EXPECT_FALSE(rig.old_core.serve_fail_safe(NOW));
     ASSERT_EQ(scan.take(), detail::BudgetTake::SEND);
@@ -721,7 +721,7 @@ TEST(FailSafeBudgetServe, AGrantHoldsItsWriteUntilItIsGivenBack) {
     Rig rig(WriteLimits{.max_per_day = 1}, true);
     detail::FailSafeBudgets budgets(with_safe(rig.old_config).channels);
     rig.old_core.attach_fail_safe_budgets(&budgets);
-    ScanSide scan{budgets, pump_slot(budgets, rig.old_config)};
+    ScanSide scan{&budgets, pump_slot(budgets, rig.old_config)};
     (void)scan.take();
     (void)rig.old_core.serve_fail_safe(NOW);
     ASSERT_EQ(budgets.state(scan.slot), detail::BudgetSlot::GRANTED);
@@ -740,7 +740,7 @@ TEST(FailSafeBudgetServe, NotWrittenGivesTheReservationBack) {
     Rig rig(WriteLimits{.max_per_day = 1}, true);
     detail::FailSafeBudgets budgets(with_safe(rig.old_config).channels);
     rig.old_core.attach_fail_safe_budgets(&budgets);
-    ScanSide scan{budgets, pump_slot(budgets, rig.old_config)};
+    ScanSide scan{&budgets, pump_slot(budgets, rig.old_config)};
     (void)scan.take();
     (void)rig.old_core.serve_fail_safe(NOW);
     ASSERT_EQ(scan.take(), detail::BudgetTake::SEND);
@@ -761,7 +761,7 @@ TEST(FailSafeBudgetServe, ASpentDayIsSpent) {
     ASSERT_TRUE(rig.take(order, true));
     ASSERT_TRUE(rig.answer(order, true, SCADA_RESULT_OK));
     rig.old_core.collect(NOW, WALL);
-    ScanSide scan{budgets, pump_slot(budgets, rig.old_config)};
+    ScanSide scan{&budgets, pump_slot(budgets, rig.old_config)};
     (void)scan.take();
     EXPECT_FALSE(rig.old_core.serve_fail_safe(NOW));
     EXPECT_EQ(budgets.state(scan.slot), detail::BudgetSlot::SPENT);
@@ -778,7 +778,7 @@ TEST(FailSafeBudgetServe, AMinimumIntervalKeepsTheSlotWanted) {
     ASSERT_TRUE(rig.take(order, true));
     ASSERT_TRUE(rig.answer(order, true, SCADA_RESULT_OK));
     rig.old_core.collect(NOW, WALL);
-    ScanSide scan{budgets, pump_slot(budgets, rig.old_config)};
+    ScanSide scan{&budgets, pump_slot(budgets, rig.old_config)};
     (void)scan.take();
     // Not spent, only early: still asked for, and looked at again.
     EXPECT_TRUE(rig.old_core.serve_fail_safe(NOW + SECOND));
@@ -791,7 +791,7 @@ TEST(FailSafeBudgetCarry, AHeldGrantFollowsItsOutputAcrossAReload) {
     Rig rig(WriteLimits{.max_per_day = 1}, true);
     detail::FailSafeBudgets budgets(with_safe(rig.old_config).channels);
     rig.old_core.attach_fail_safe_budgets(&budgets);
-    ScanSide scan{budgets, pump_slot(budgets, rig.old_config)};
+    ScanSide scan{&budgets, pump_slot(budgets, rig.old_config)};
     (void)scan.take();
     (void)rig.old_core.serve_fail_safe(NOW);
     const std::int64_t expiry = budgets.expiry(scan.slot);
@@ -804,6 +804,7 @@ TEST(FailSafeBudgetCarry, AHeldGrantFollowsItsOutputAcrossAReload) {
     CompiledConfig next = Rig::direct(make_config(true, {.max_per_day = 1}));
     CommandCore& core = rig.reload(std::move(with_safe(next)));
     ASSERT_TRUE(fresh.has_value());
+    // NOLINTBEGIN(bugprone-unchecked-optional-access): asserted above
     const std::uint32_t moved = pump_slot(*fresh, rig.new_config);
     EXPECT_EQ(fresh->state(moved), detail::BudgetSlot::GRANTED);
     EXPECT_EQ(fresh->expiry(moved), expiry);
@@ -811,9 +812,10 @@ TEST(FailSafeBudgetCarry, AHeldGrantFollowsItsOutputAcrossAReload) {
     core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 13.0, 6), NOW, WALL);
     EXPECT_EQ(rig.last().protocol_error, code_of(Reason::RATE_LIMITED));
     // Sent on the new side, it is counted once.
-    ScanSide next_scan{*fresh, moved};
+    ScanSide next_scan{&*fresh, moved};
     ASSERT_EQ(next_scan.take(), detail::BudgetTake::SEND);
     fresh->used(moved, true, NOW, next_scan.expiry);
+    // NOLINTEND(bugprone-unchecked-optional-access)
     (void)core.serve_fail_safe(NOW);
     core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 14.0, 7), NOW, WALL);
     EXPECT_EQ(rig.last().protocol_error, code_of(Reason::RATE_LIMITED));
@@ -823,7 +825,7 @@ TEST(FailSafeBudgetCarry, AUseNotYetTakenIsCountedAcrossAReload) {
     Rig rig(WriteLimits{.max_per_day = 1}, true);
     detail::FailSafeBudgets budgets(with_safe(rig.old_config).channels);
     rig.old_core.attach_fail_safe_budgets(&budgets);
-    ScanSide scan{budgets, pump_slot(budgets, rig.old_config)};
+    ScanSide scan{&budgets, pump_slot(budgets, rig.old_config)};
     (void)scan.take();
     (void)rig.old_core.serve_fail_safe(NOW);
     ASSERT_EQ(scan.take(), detail::BudgetTake::SEND);
@@ -838,7 +840,7 @@ TEST(FailSafeBudgetCarry, AGrantWithNoSlotAfterAReloadIsReleased) {
     Rig rig(WriteLimits{.max_per_day = 1}, true);
     detail::FailSafeBudgets budgets(with_safe(rig.old_config).channels);
     rig.old_core.attach_fail_safe_budgets(&budgets);
-    ScanSide scan{budgets, pump_slot(budgets, rig.old_config)};
+    ScanSide scan{&budgets, pump_slot(budgets, rig.old_config)};
     (void)scan.take();
     (void)rig.old_core.serve_fail_safe(NOW);
     ASSERT_EQ(budgets.state(scan.slot), detail::BudgetSlot::GRANTED);

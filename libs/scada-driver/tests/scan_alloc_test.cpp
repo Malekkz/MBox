@@ -494,6 +494,59 @@ private:
     std::uint64_t reads_ = 0;
 };
 
+// The faults of the fail-safe allocation test, by turns.
+void vary_lines(TestLines& lines, std::uint64_t cycle) noexcept {
+    switch (cycle % 11) {
+        case 3:
+            lines.refusing_writes = 1;
+            break;
+        case 5:
+            lines.unknown_writes = 1;
+            break;
+        case 7:
+            lines.failing_safe = 1;
+            break;
+        default:
+            break;
+    }
+    lines.unusable = cycle % 13 == 0;
+}
+
+// The command thread's side, as serve_fail_safe would do it, and the
+// journal's reader.
+void serve_and_drain(detail::FailSafeBudgets& budgets, ScanEngine& engine,
+                     std::int64_t& expiry) noexcept {
+    detail::BudgetUse use{};
+    while (budgets.take_use(use)) {
+    }
+    if (budgets.state(0) == detail::BudgetSlot::WANTED) {
+        (void)budgets.grant(0, expiry++);
+    }
+    detail::FailSafeRecord record{};
+    while (engine.take_fail_safe_record(record)) {
+    }
+}
+
+// The cycles of the fail-safe allocation test: a generation limit at
+// 6,000 and the stop at 9,000.
+void run_fail_safe_cycles(ReadClock& clock, TestLines& lines,
+                          ScanEngine& engine,
+                          detail::FailSafeBudgets& budgets) noexcept {
+    std::int64_t expiry = 1;
+    for (std::uint64_t cycle = 0; cycle < CYCLES; ++cycle) {
+        clock.tick();
+        vary_lines(lines, cycle);
+        if (cycle == 6'000) {
+            engine.request_generation_limit();
+        }
+        if (cycle == 9'000) {
+            engine.request_fail_safe_shutdown();
+        }
+        engine.scan();
+        serve_and_drain(budgets, engine, expiry);
+    }
+}
+
 // The fail-safe part of the scan cycle (D-272): 10,000 cycles of a limited
 // output whose controller comes and goes, its writes granted, refused,
 // timed out, not written and failed by turns, a generation limit and the
@@ -531,43 +584,8 @@ TEST(ScanAllocation, TenThousandFailSafeCyclesAllocateNothing) {
         detail::FailSafeSettings{.grace_ns = 0, .budgets = &budgets});
     ASSERT_TRUE(made.ok());
     const std::unique_ptr<ScanEngine> engine = std::move(made).value();
-    const std::uint64_t counted = allocations_on_a_thread([&] {
-        std::int64_t expiry = 1;
-        for (std::uint64_t cycle = 0; cycle < CYCLES; ++cycle) {
-            clock.tick();
-            switch (cycle % 11) {
-                case 3:
-                    lines.refusing_writes = 1;
-                    break;
-                case 5:
-                    lines.unknown_writes = 1;
-                    break;
-                case 7:
-                    lines.failing_safe = 1;
-                    break;
-                default:
-                    break;
-            }
-            lines.unusable = cycle % 13 == 0;
-            if (cycle == 6'000) {
-                engine->request_generation_limit();
-            }
-            if (cycle == 9'000) {
-                engine->request_fail_safe_shutdown();
-            }
-            engine->scan();
-            // The command thread's side, as serve_fail_safe would do it.
-            detail::BudgetUse use{};
-            while (budgets.take_use(use)) {
-            }
-            if (budgets.state(0) == detail::BudgetSlot::WANTED) {
-                (void)budgets.grant(0, expiry++);
-            }
-            detail::FailSafeRecord record{};
-            while (engine->take_fail_safe_record(record)) {
-            }
-        }
-    });
+    const std::uint64_t counted = allocations_on_a_thread(
+        [&] { run_fail_safe_cycles(clock, lines, *engine, budgets); });
     EXPECT_EQ(counted, 0U);
     EXPECT_GT(engine->counts(0).safe_writes, 100U);
 }

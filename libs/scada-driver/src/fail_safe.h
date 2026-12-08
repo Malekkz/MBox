@@ -227,7 +227,7 @@ public:
     // The write of the order `order_accepted` named was answered: anything
     // but OK takes the superseding back, so that control lost can start
     // again (the SCADA review of the 287-c2 plan; D-253, D-272).
-    SCADA_RT void order_answered(std::uint32_t row, bool ok) noexcept;
+    SCADA_RT void order_answered(std::uint32_t row, bool answered_ok) noexcept;
 
     // True while `row`'s condition is the stop or the generation limit
     // with an action that writes: an order of its output is then refused

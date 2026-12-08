@@ -20,6 +20,7 @@
 #include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/sample_processing.h"
+#include "scada/driver/tag_value.h"
 #include "scada/driver/write_outcome.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
@@ -32,7 +33,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <iterator>
 #include <optional>
 
 namespace scada::driver::detail {
@@ -251,13 +251,9 @@ SCADA_RT bool ScanEngine::pick_orders(Channel& channel,
     return posted;
 }
 
-SCADA_RT bool ScanEngine::write_orders(Channel& channel) noexcept {
-    if (channel.served.link == nullptr || channel.batch.empty()) {
-        return false;
-    }
+SCADA_RT void ScanEngine::batch_writes(Channel& channel) noexcept {
     OrderLink& link = *channel.served.link;
     const CompiledChannel& compiled = *channel.served.compiled;
-    bool posted = false;
     channel.writes.clear();
     channel.dropped.clear();
     std::size_t kept = 0;
@@ -291,12 +287,50 @@ SCADA_RT bool ScanEngine::write_orders(Channel& channel) noexcept {
         channel.batch[kept++] = index;
     }
     channel.batch.resize(kept);
+}
+
+SCADA_RT bool ScanEngine::answer_writes(Channel& channel, HalStatus status,
+                                        std::int64_t first_sent,
+                                        std::int64_t last_sent) noexcept {
+    OrderLink& link = *channel.served.link;
+    bool posted = false;
+    TagSink& tags = *channel.served.tags;
+    tags.delivery_begins();
+    for (std::size_t write = 0; write < channel.batch.size(); ++write) {
+        const Order& order = channel.pending[channel.batch[write]];
+        const HalWriteResult result = channel.results[write];
+        settle_target(channel, order, result);
+        note_result(channel, status, result);
+        const std::uint32_t row = row_of(channel, order.device, order.output);
+        if (row != NO_FAIL_SAFE_ROW) {
+            table_->order_answered(row, result == HalWriteResult::OK);
+        }
+        const WriteAnswer answered = answer_of(result);
+        // Posted after the write, never before (the committee on 287-b2).
+        posted |= channel.held.end(
+            link, OrderEnd{.ticket = order.ticket,
+                           .answer = answered.answer,
+                           .first_sent_ns = answered.sent ? first_sent : 0,
+                           .last_sent_ns = answered.sent ? last_sent : 0,
+                           .sent = answered.sent});
+    }
+    tags.delivery_ends();
+    return posted;
+}
+
+SCADA_RT bool ScanEngine::write_orders(Channel& channel) noexcept {
+    if (channel.served.link == nullptr || channel.batch.empty()) {
+        return false;
+    }
+    batch_writes(channel);
+    bool posted = false;
     if (!channel.writes.empty()) {
         // Within the reserved capacity: no allocation.
         channel.results.resize(channel.writes.size());
         const std::int64_t first_sent = clock_->monotonic_ns();
-        const HalStatus status = hal_->write_outputs(
-            compiled, *channel.served.state, channel.writes, channel.results);
+        const HalStatus status =
+            hal_->write_outputs(*channel.served.compiled, *channel.served.state,
+                                channel.writes, channel.results);
         const std::int64_t last_sent = clock_->monotonic_ns();
         channel.counters->orders_written.fetch_add(channel.writes.size(),
                                                    std::memory_order_relaxed);
@@ -312,29 +346,7 @@ SCADA_RT bool ScanEngine::write_orders(Channel& channel) noexcept {
             std::fill(channel.results.begin(), channel.results.end(),
                       HalWriteResult::NOT_WRITTEN);
         }
-        TagSink& tags = *channel.served.tags;
-        tags.delivery_begins();
-        for (std::size_t write = 0; write < channel.batch.size(); ++write) {
-            const Order& order = channel.pending[channel.batch[write]];
-            const HalWriteResult result = channel.results[write];
-            settle_target(channel, order, result);
-            note_result(channel, status, result);
-            const std::uint32_t row =
-                row_of(channel, order.device, order.output);
-            if (row != NO_FAIL_SAFE_ROW) {
-                table_->order_answered(row, result == HalWriteResult::OK);
-            }
-            const WriteAnswer answered = answer_of(result);
-            // Posted after the write, never before (the committee on
-            // 287-b2).
-            posted |= channel.held.end(
-                link, OrderEnd{.ticket = order.ticket,
-                               .answer = answered.answer,
-                               .first_sent_ns = answered.sent ? first_sent : 0,
-                               .last_sent_ns = answered.sent ? last_sent : 0,
-                               .sent = answered.sent});
-        }
-        tags.delivery_ends();
+        posted = answer_writes(channel, status, first_sent, last_sent);
     }
     // The written orders and the ones the stop took leave the queue, the
     // highest index first so the others stay where they are.

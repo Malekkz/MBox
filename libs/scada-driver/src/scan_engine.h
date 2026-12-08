@@ -94,6 +94,9 @@ struct ScanChannel {
 // restart, so its epoch never moves while the engine lives (D-265).
 inline constexpr std::uint64_t SCAN_DEVICE_EPOCH = 1;
 
+// The fail-safe journal's default capacity in records (D-272).
+inline constexpr std::size_t FAIL_SAFE_JOURNAL_CAPACITY = 64;
+
 // The fail-safe table's settings (8.13; D-272): `control_attach_grace`
 // (8.13.2 rule 3) and the records its journal ring holds.
 // `budgets` holds the write budget of every row whose target has
@@ -102,7 +105,7 @@ inline constexpr std::uint64_t SCAN_DEVICE_EPOCH = 1;
 // such a target and no budget is refused at create().
 struct FailSafeSettings {
     std::int64_t grace_ns = 0;
-    std::size_t journal_capacity = 64;
+    std::size_t journal_capacity = FAIL_SAFE_JOURNAL_CAPACITY;
     FailSafeBudgets* budgets = nullptr;
 };
 
@@ -299,21 +302,33 @@ private:
     // scan_engine_fail_safe.cpp. The requests of the stop and the
     // generation limit; the cycle's fail-safe part; the target's tag and
     // `<output>.failsafe` after it.
+    // create()'s parts: a device's fail-safe rows and budgets, and the
+    // order link's buffers and first device states. May throw bad_alloc.
+    Status add_fail_safe_rows(Channel& channel, std::uint32_t channel_index,
+                              std::uint32_t device, FailSafeBudgets* budgets,
+                              std::vector<const CompiledOutput*>& row_outputs);
+    static void prepare_link(Channel& channel);
     SCADA_RT void take_fail_safe_requests(std::int64_t now) noexcept;
     SCADA_RT bool fail_safe_cycle(Channel& channel, std::int64_t now) noexcept;
     SCADA_RT void send_safe_writes(Channel& channel, std::int64_t now) noexcept;
     SCADA_RT void publish_fail_safe_states(Channel& channel) noexcept;
-    SCADA_RT [[nodiscard]] std::uint32_t row_of(
+    SCADA_RT [[nodiscard]] static std::uint32_t row_of(
         const Channel& channel, std::uint32_t device,
-        std::uint32_t output) const noexcept;
-    SCADA_RT [[nodiscard]] bool line_has_safe_write(
-        const Channel& channel, std::uint32_t line) const noexcept;
+        std::uint32_t output) noexcept;
+    SCADA_RT [[nodiscard]] static bool line_has_safe_write(
+        const Channel& channel, std::uint32_t line) noexcept;
     // scan_engine_orders.cpp. Each returns whether it posted an outcome.
     // pick_orders checks the orders and keeps those to be written this
     // cycle in `batch`, unclaimed; write_orders claims and writes them.
     SCADA_RT static bool take_orders(Channel& channel) noexcept;
     SCADA_RT bool pick_orders(Channel& channel, std::int64_t now) noexcept;
     SCADA_RT bool write_orders(Channel& channel) noexcept;
+    // write_orders' parts: claim the batch into `writes`, and settle and
+    // answer each written order.
+    SCADA_RT void batch_writes(Channel& channel) noexcept;
+    SCADA_RT bool answer_writes(Channel& channel, HalStatus status,
+                                std::int64_t first_sent,
+                                std::int64_t last_sent) noexcept;
     // The refusal of order `order`, nothing sent: claimed, then ended with
     // `answer`; nothing when the stop claimed it first. True when posted.
     SCADA_RT static bool refuse(Channel& channel, const Order& order,

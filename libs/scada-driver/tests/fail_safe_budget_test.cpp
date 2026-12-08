@@ -138,47 +138,92 @@ TEST(FailSafeBudget, ACarriedGrantIsTakenOnTheNewSide) {
     EXPECT_EQ(expiry, 4242);
 }
 
-// The scan thread asks, sends and gives back; the command thread grants
-// and takes the uses: every grant is used or given back exactly once, with
-// its own expiry, and no use is lost. Under ThreadSanitizer, any race of
-// the slot word or the ring shows.
-TEST(FailSafeBudget, TheTwoThreadsAtOnce) {
+// The use of grant 1 is posted after the command thread's look and before
+// it grants 2; the use of grant 2 follows: both wait in the ring at once,
+// and neither is lost.
+TEST(FailSafeBudget, TwoUsesCanWaitAtOnce) {
     const std::vector<CompiledChannel> made = channels();
     FailSafeBudgets budgets(made);
-    constexpr int ROUNDS = 20'000;
-    std::atomic<bool> done{false};
-    std::int64_t granted = 0;  // command thread only
-    std::int64_t taken_sent = 0;
-    std::int64_t taken_unsent = 0;
-    std::int64_t expiry_sum = 0;  // of the uses taken
-    std::int64_t grant_sum = 0;   // of the grants made
-    std::thread command([&] {
-        std::int64_t next = 1;
-        while (!done.load(std::memory_order_acquire) ||
-               budgets.state(0) == BudgetSlot::GRANTED) {
-            BudgetUse use{};
-            while (budgets.take_use(use)) {
-                (use.sent ? taken_sent : taken_unsent) += 1;
-                expiry_sum += use.expiry_ns;
-            }
-            if (budgets.state(0) == BudgetSlot::WANTED &&
-                budgets.grant(0, next)) {
-                ++granted;
-                grant_sum += next;
-                ++next;
-            }
-            if (done.load(std::memory_order_acquire)) {
-                break;
-            }
-        }
+    std::int64_t expiry = 0;
+    bool asked = false;
+    ASSERT_EQ(budgets.take(0, expiry, asked), BudgetTake::WAIT);
+    BudgetUse use{};
+    ASSERT_FALSE(budgets.take_use(use));  // the look before grant 1
+    ASSERT_TRUE(budgets.grant(0, 1));
+    ASSERT_FALSE(budgets.take_use(use));  // the look before grant 2
+    ASSERT_EQ(budgets.take(0, expiry, asked), BudgetTake::SEND);
+    budgets.used(0, true, 10, expiry);
+    ASSERT_EQ(budgets.take(0, expiry, asked), BudgetTake::WAIT);
+    ASSERT_TRUE(budgets.grant(0, 2));
+    ASSERT_EQ(budgets.take(0, expiry, asked), BudgetTake::SEND);
+    budgets.used(0, true, 20, expiry);
+    ASSERT_TRUE(budgets.take_use(use));
+    EXPECT_EQ(use.expiry_ns, 1);
+    ASSERT_TRUE(budgets.take_use(use));
+    EXPECT_EQ(use.expiry_ns, 2);
+    EXPECT_FALSE(budgets.take_use(use));
+}
+
+// The command thread's side of the two-thread test: grants each WANTED
+// with the next expiry and counts the uses it takes.
+class CommandSide {
+public:
+    explicit CommandSide(FailSafeBudgets& budgets) noexcept
+        : budgets_(&budgets) {}
+
+    void drain() noexcept {
         BudgetUse use{};
-        while (budgets.take_use(use)) {
-            (use.sent ? taken_sent : taken_unsent) += 1;
-            expiry_sum += use.expiry_ns;
+        while (budgets_->take_use(use)) {
+            (use.sent ? taken_sent_ : taken_unsent_) += 1;
+            expiry_sum_ += use.expiry_ns;
         }
-    });
+    }
+
+    void grant() noexcept {
+        if (budgets_->state(0) == BudgetSlot::WANTED &&
+            budgets_->grant(0, next_)) {
+            ++granted_;
+            grant_sum_ += next_;
+            ++next_;
+        }
+    }
+
+    void run(const std::atomic<bool>& done) noexcept {
+        while (!done.load(std::memory_order_acquire)) {
+            drain();
+            grant();
+        }
+        drain();
+    }
+
+    [[nodiscard]] std::int64_t granted() const noexcept { return granted_; }
+    [[nodiscard]] std::int64_t taken_sent() const noexcept {
+        return taken_sent_;
+    }
+    [[nodiscard]] std::int64_t taken_unsent() const noexcept {
+        return taken_unsent_;
+    }
+    [[nodiscard]] std::int64_t expiry_sum() const noexcept {
+        return expiry_sum_;
+    }
+    [[nodiscard]] std::int64_t grant_sum() const noexcept { return grant_sum_; }
+
+private:
+    FailSafeBudgets* budgets_;
+    std::int64_t next_ = 1;
+    std::int64_t granted_ = 0;
+    std::int64_t taken_sent_ = 0;
+    std::int64_t taken_unsent_ = 0;
+    std::int64_t expiry_sum_ = 0;  // of the uses taken
+    std::int64_t grant_sum_ = 0;   // of the grants made
+};
+
+// The scan thread's side: asks and sends each round, and gives back every
+// seventh round, for at least `rounds` rounds and until `least` were sent,
+// however late the command thread starts. Returns the number sent.
+int run_scan_side(FailSafeBudgets& budgets, int rounds, int least) noexcept {
     int sent = 0;
-    for (int round = 0; round < ROUNDS; ++round) {
+    for (std::int64_t round = 0; round < rounds || sent < least; ++round) {
         std::int64_t expiry = 0;
         bool asked = false;
         if (budgets.take(0, expiry, asked) == BudgetTake::SEND) {
@@ -189,6 +234,22 @@ TEST(FailSafeBudget, TheTwoThreadsAtOnce) {
             budgets.give_back(0);
         }
     }
+    return sent;
+}
+
+// The scan thread asks, sends and gives back; the command thread grants
+// and takes the uses: every grant is used or given back exactly once, with
+// its own expiry, and no use is lost. Under ThreadSanitizer, any race of
+// the slot word or the ring shows.
+TEST(FailSafeBudget, TheTwoThreadsAtOnce) {
+    const std::vector<CompiledChannel> made = channels();
+    FailSafeBudgets budgets(made);
+    constexpr int ROUNDS = 20'000;
+    std::atomic<bool> done{false};
+    CommandSide side(budgets);
+    std::thread command([&side, &done] { side.run(done); });
+    constexpr int LEAST_SENT = 1'000;
+    const int sent = run_scan_side(budgets, ROUNDS, LEAST_SENT);
     done.store(true, std::memory_order_release);
     command.join();
     // What is still GRANTED after the end was granted but not used.
@@ -196,10 +257,11 @@ TEST(FailSafeBudget, TheTwoThreadsAtOnce) {
     if (budgets.state(0) == BudgetSlot::GRANTED) {
         left = budgets.expiry(0);
     }
-    EXPECT_EQ(taken_sent, sent);
-    EXPECT_EQ(granted, taken_sent + taken_unsent + (left != 0 ? 1 : 0));
-    EXPECT_EQ(grant_sum, expiry_sum + left);
-    EXPECT_GT(sent, 0);
+    EXPECT_EQ(side.taken_sent(), sent);
+    EXPECT_EQ(side.granted(),
+              side.taken_sent() + side.taken_unsent() + (left != 0 ? 1 : 0));
+    EXPECT_EQ(side.grant_sum(), side.expiry_sum() + left);
+    EXPECT_GE(sent, LEAST_SENT);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

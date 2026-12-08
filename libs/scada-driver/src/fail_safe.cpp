@@ -310,8 +310,9 @@ void FailSafeTable::order_accepted(std::uint32_t row_index,
     }
 }
 
-void FailSafeTable::order_answered(std::uint32_t row_index, bool ok) noexcept {
-    if (!ok) {
+void FailSafeTable::order_answered(std::uint32_t row_index,
+                                   bool answered_ok) noexcept {
+    if (!answered_ok) {
         rows_[row_index].superseded = false;
     }
 }

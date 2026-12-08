@@ -244,12 +244,13 @@ public:
     // The last `<output>.failsafe` written for the output; -1 for none.
     [[nodiscard]] std::int64_t fail_safe(std::uint32_t device,
                                          std::uint32_t output) const {
-        for (auto it = fail_safe_.rbegin(); it != fail_safe_.rend(); ++it) {
-            if (it->device == device && it->output == output) {
-                return it->state;
+        std::int64_t last = -1;
+        for (const FailSafeWritten& written : fail_safe_) {
+            if (written.device == device && written.output == output) {
+                last = written.state;
             }
         }
-        return -1;
+        return last;
     }
     SCADA_RT void delivery_begins() noexcept override {
         nested_ = nested_ || delivering_;
