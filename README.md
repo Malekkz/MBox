@@ -36,6 +36,7 @@ liveness (`scada-tagd`), and the simulator writer (`scada-sim`).
 | `scripts/create-issues.sh` | Creates those issues on GitHub. |
 | `scripts/measure-seqlock.sh` | Measures the read retry window and the rate of `SCADA_E_BUSY` on this machine (decision D-31). |
 | `scripts/run-ctest-test.sh` | Runs one CTest test directly, without its time limit, for the 10-minute runs (decision D-57). |
+| `scripts/measure-arenas.sh` | Measures a 5-channel driver's malloc arenas, VmPeak and VmHWM at a generation change, with the default arenas and with `MALLOC_ARENA_MAX=1` (decision D-263). |
 | `docs/reports/` | Phase reports: the figures a phase is accepted on. |
 
 ## Building
@@ -214,7 +215,10 @@ tolerance catches a regression of a multiple, not of 10 %.
   and 26 and the ring-gap test for 600 s each, the huge-page reads as root,
   and every `perf` test, and keeps the output for 90 days as the artifacts
   `measurements-<arch>-<pause>` (decisions D-31, D-57, D-64). Started by hand with `latency_spread`, it runs conformance test 27
-  on 10 fresh runners per architecture as well as the measurement jobs. The weekly run costs
+  on 10 fresh runners per architecture as well as the measurement jobs. Started by hand
+  with `arena_diagnostic`, it runs only `scripts/measure-arenas.sh` with 10 runs per
+  arena setting on x86-64 and ARM64, as the artifacts `arenas-<arch>`; that job cannot
+  fail the run (decision D-263). The weekly run costs
   Actions minutes; to stop it, delete its `schedule` or disable the
   workflow on the Actions page.
 - `release build and test (ARM64)` also checks, in `ctest --preset release`, that the
