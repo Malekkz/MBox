@@ -6748,3 +6748,42 @@ Consequences:
   - `scada-driver-process-integration-test`, `GenerationChange.TheNewCommandThreadLogsASelectionsEnd`, covers the command thread's queue. A selection times out before the change and after it, and the command thread logs each end. One new thread usually gets the id of the thread joined last, so the test runs `scada-drv-test --park-at-starts`: at each start of a loaded configuration, before the command thread is made, it starts four threads that do nothing until the run ends. They take the freed stacks, so the new command thread gets another id. Without the option, the test passed with `command_queue_->hand_over()` removed (5 of 5 runs). With it, the test fails without that call (10 of 10).
   - Without the driver's two `hand_over` calls, the two-channel and 5-channel tests end with "a second thread pushed into a log queue": the integration test failed 10 of 10 runs and the performance test 3 of 3.
 - A worker that never pushed left its queue without a producer, so a change saw no change of thread. A driver whose devices all answered survived on `main` for that reason.
+
+## D-261: The converting tree's generation change is held change to change, not against the start (#325)
+Date: 2026-12-08
+Phase / issue: 2, #325; follows D-213, D-240 and D-255
+Status: accepted for review (the lead's ruling on the #325 measurement)
+
+Context: the generation-change tests of `compile_memory_perf_test.cpp` hold `peak_kib <= start_peak_kib`: VmPeak after a change no higher than after the start. On one channel of the converting tree (`converting_one_channel_file`, 65,535 STRING points with `quality_from`), VmPeak rises from 274,428 KiB after the start to 276,024 KiB after the change, +1,596 KiB, in every run. `TheConvertingTreeToTheConvertingTreeAddsNoMemory` (PR 322) therefore left that check out.
+
+Cause, measured on `main` at `67fba85` in the perf build. VmSize was sampled from the test every 200 µs, with `/proc/<pid>/maps` saved at each phase's maximum, and a local probe in `LargeAllocator` logged every mapping of 1 MiB or more:
+- The start's VmPeak is reached in its first compile, on the loader thread.
+- Only after that compile does the main thread map the worker's log queue ring (`LargeVector<scada::log_internal::Slot>`, 1,472 KiB). The logger keeps it for the life of the process (D-213), and it is unmapped only at exit.
+- The change's compile has the same transient as the start's, but with the ring mapped. All other mappings at the two peaks are equal: the arenas, the thread stacks, and the compiled points (22,392 KiB, which the change splits as 12,808 + 9,584).
+- The heap (brk) grows once, by 124 KiB (280 → 404 KiB).
+- 1,472 + 124 = 1,596 KiB.
+- On the worst tree and the strings tree, the start's peak comes after the ring is mapped (0.45 s and 0.52 s after, one probed run each), when the worker's engine is built. So the ring is in both peaks, and VmPeak after the change equals the start's (721,092 and 714,396 KiB). On the converting tree the start's peak comes 0.15 s before the ring is mapped.
+
+The growth is one-time. Five changes in one run, the tag set alternating (A, B, A, B, A), give the same VmPeak (276,024 KiB) and the same heap (404 KiB) after each, in two runs. VmHWM stays within 16 KiB of the first change.
+
+Decision:
+- The converting tree's generation change is held change to change. After each of changes 2 to 5, against change 1:
+  - VmPeak is at most change 1's;
+  - VmHWM is at most change 1's plus 1 MiB;
+  - the heap (brk) is equal to change 1's;
+  - there is no large allocation (D-240).
+  The test is `GenerationChangeMemory.FiveChangesOfTheConvertingTreeAddNothingAfterTheFirst`, built on the harness `run_changes`.
+- The check against the start stays as it is wherever it holds. No margin, limit or baseline of any test changes, and the converting tree's existing test is unchanged.
+
+Reason: each figure catches a different kind of leak at each change.
+- A leak that maps new memory raises VmPeak.
+- A leak that moves the brk grows the heap.
+- A leak inside a thread's malloc arena moves neither, since glibc reserves an arena's 64 MiB of address space up front, but it raises VmHWM as the leaked pages are touched.
+
+VmHWM is given 1 MiB over change 1. Without a leak it drifted at most 224 KiB over four changes. The systems review's mutant (512 blocks of 1 KiB leaked at each start of `Worker::serve`) left VmPeak and the heap unchanged and raised VmHWM by about 520 KiB per change, 2,152 KiB over four.
+
+Change to change catches these leaks. Against the start it cannot, because the start's peak comes before memory the driver keeps for its whole life. Moving the start's baseline to include that memory was rejected: it would raise the figure a check compares against. Making the log queues before the first compile is not possible, since the channels are known only after the load.
+
+Consequences:
+- `run_changes` starts and ends with an empty change store. An earlier test's damaged version 3 (a directory where the expanded file goes) would refuse its version 3. Its versions 5 and 6 would outlive it into a later test's store.
+- With a mutant that keeps 2 MiB mapped at each detach, the test fails at changes 2 to 5: VmPeak 278,072, 280,120, 282,168, 284,216 and 286,264 KiB.
