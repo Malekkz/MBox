@@ -73,7 +73,9 @@ struct RunHooks {
 // - from the main loop it follows `active` (an inotify watch and a look
 //   every 5 s): a version with the generation's `config_hash` is reported
 //   at once with its `config_id` and `config_state` 1; another tag set is
-//   logged and takes effect at the next start;
+//   a generation change, built while it runs; a tag set it refuses, or a
+//   change that fails, keeps the old generation and is reported with
+//   `config_state` 2 (D-228);
 // - at every liveness check it writes its own heartbeat, sets and clears
 //   the `down` flag of every process, removes entries that do not belong in
 //   the generation directory and logs every change; the first check of a
