@@ -653,9 +653,10 @@ TEST_F(ReportLog, AnUnusableRetainDirectoryHasItsMessageId) {
 // D-271: one warning when more regions are refused than at the previous
 // check, none while the count stays or falls.
 TEST_F(ReportLog, MoreRefusedRegionsAreOneWarningWithItsMessageId) {
+    constexpr std::uint64_t GENERATION = 7;
     scada::tag::RegionsRefused refused;
     refused.now = 2;
-    refused.example = {.generation = 7,
+    refused.example = {.generation = GENERATION,
                        .kind = SCADA_REGION_PROC,
                        .index = 3,
                        .error = EMFILE};

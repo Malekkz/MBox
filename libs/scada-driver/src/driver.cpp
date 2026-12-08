@@ -1052,7 +1052,7 @@ private:
     // scada_tag_map_status at the last publish_counts, and its
     // `refused_now` when last looked at by log_map_refusals (D-271).
     scada_map_status map_status_{};
-    std::uint32_t logged_refused_now_ = 0;
+    std::uint64_t logged_refused_now_ = 0;  // 64 bits: no padding
     std::string detail_;  // what failed, with names, for the log
 };
 
