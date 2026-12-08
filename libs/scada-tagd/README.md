@@ -208,6 +208,7 @@ the text:
 | `alive file unsaved at exit` | `fcf967a2b58d48e0a0b13081e9dc43a8` |
 | `queue file created anew; audit records may be lost`, `queue file created anew; records may be lost` | `330f9ce1bb0547c098562d406ce2f774` |
 | `queue write_seq fell; ids may repeat` | `d673f795274a49d1882153ae03003b15` |
+| `regions refused` | `e3a42dfe0ca849f693b22534e2a7115e` |
 
 ```
 journalctl MESSAGE_ID=31aad0d613b645d39a83e7978c4531ec -o verbose
@@ -224,6 +225,16 @@ journalctl MESSAGE_ID=31aad0d613b645d39a83e7978c4531ec -o verbose
   sets no `LogRateLimit*`) and drops beyond it while the sender sees success.
   The 10 s limit of `heartbeat late` keeps `scada-tagd` below it;
   `LATE_BEATS_TOTAL` lets a reader see records that were lost.
+
+`regions refused` (WARNING, D-271) is logged at a check that finds more
+regions of other processes it cannot map than the check before (tag database
+3.3): NOW, and GENERATION, KIND (`SCADA_REGION_*`), INDEX and ERRNO of one of
+them. The regions are the `proc` regions the liveness check probes, the queue
+regions it watches and the `tags` regions the retain keeper reads, in the
+current and the retired generations; each counts once. The same count is the
+tag `sys.proc.tagd.regions_refused`, written at the first check and when it
+changes. A refused `proc` region counts as missing: its process stays or goes
+down, as for an absent region.
 
 A new generation starts with every other process down. The first check logs
 `process not attached` for each process that has no region yet. Each process

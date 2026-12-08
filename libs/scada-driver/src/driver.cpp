@@ -876,6 +876,9 @@ private:
     // Logs the refused writes of the process's own tags if their count
     // changed since it was last logged (review M4).
     void log_process_refused() noexcept;
+    // The regions of other processes this one could not map (TD 2.2;
+    // D-271): logged when `refused_now` rose.
+    void log_map_refusals() noexcept;
     // At the stop, once every worker returned: `config_state` LOADING
     // again (review M3), and the refused writes of the stop logged.
     void process_stopped() noexcept;
@@ -1046,6 +1049,10 @@ private:
     std::shared_ptr<LogQueue> main_queue_;
     std::uint64_t logged_process_refused_ = 0;  // the main thread's tags
     std::int64_t next_refused_log_ns_ = 0;
+    // scada_tag_map_status at the last publish_counts, and its
+    // `refused_now` when last looked at by log_map_refusals (D-271).
+    scada_map_status map_status_{};
+    std::uint32_t logged_refused_now_ = 0;
     std::string detail_;  // what failed, with names, for the log
 };
 
@@ -1687,11 +1694,18 @@ void Driver::Impl::publish_counts() noexcept {
         return;
     }
     const bool logs = process_tags_->log_dropped(log_dropped());
+    // The regions this process cannot map, which read as a process that is
+    // down (TD 3.3, 2.2; D-271). Not real-time: the main thread, once a
+    // heartbeat period.
+    bool regions = false;
+    if (scada_tag_map_status(ctx_, &map_status_) == SCADA_OK) {
+        regions = process_tags_->regions_refused(map_status_.refused_now);
+    }
     const bool answers = process_tags_->answers_dropped(
         answers_base_ + (command_ ? command_->answers_dropped() : 0));
     const bool stale = process_tags_->stale_outcomes(
         stale_base_ + (command_ ? command_->stale_outcomes() : 0));
-    if (logs || answers || stale) {
+    if (logs || answers || stale || regions) {
         // A refused notify only delays the readers to their next wake.
         (void)scada_tag_notify(ctx_);
     }
@@ -2265,6 +2279,25 @@ void Driver::Impl::log_refused(std::int64_t now) noexcept {
         }
     }
     log_process_refused();
+    log_map_refusals();
+}
+
+void Driver::Impl::log_map_refusals() noexcept {
+    // Logged when more regions are refused than at the previous look, not
+    // at every refused look: a region that stays refused is looked at again
+    // once a second and counts in `refused` each time (TD 3.3).
+    const bool rose = map_status_.refused_now > logged_refused_now_;
+    logged_refused_now_ = map_status_.refused_now;
+    if (!rose) {
+        return;
+    }
+    log(LogLevel::WARNING, "regions refused",
+        {{"MESSAGE_ID", "driver-regions-refused"},
+         {"NOW", std::to_string(map_status_.refused_now)},
+         {"COUNT", std::to_string(map_status_.refused)},
+         {"KIND", std::to_string(map_status_.last_kind)},
+         {"INDEX", std::to_string(map_status_.last_index)},
+         {"ERRNO", std::to_string(map_status_.last_errno)}});
 }
 
 Status Driver::Impl::make_log_queues() noexcept {

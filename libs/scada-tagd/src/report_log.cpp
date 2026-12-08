@@ -286,6 +286,24 @@ void log_retain_directory_unusable(scada::Logger& logger,
                 {"MESSAGE_ID", MESSAGE_ID_RETAIN_DIRECTORY_UNUSABLE}});
 }
 
+// A region read as missing because it could not be mapped makes its
+// process read as down to scada-tagd's readers (3.3); one record when the
+// count rose, not at every check.
+void log_regions_refused(scada::Logger& logger,
+                         const scada::tag::RegionsRefused& refused) {
+    if (!refused.rose) {
+        return;
+    }
+    const scada::tag::RegionRefusal& example = refused.example;
+    logger.log(LogLevel::WARNING, "regions refused",
+               {{"NOW", std::to_string(refused.now)},
+                {"GENERATION", std::to_string(example.generation)},
+                {"KIND", std::to_string(example.kind)},
+                {"INDEX", std::to_string(example.index)},
+                {"ERRNO", std::to_string(example.error)},
+                {"MESSAGE_ID", MESSAGE_ID_REGIONS_REFUSED}});
+}
+
 void log_report(scada::Logger& logger, const scada::tag::CheckReport& report,
                 LateLog& late_log, std::int64_t now_mono_ns) {
     // One record each, not one list: a field holds at most
@@ -308,6 +326,7 @@ void log_report(scada::Logger& logger, const scada::tag::CheckReport& report,
         }
     }
     log_restarts(logger, report.restarts);
+    log_regions_refused(logger, report.regions_refused);
     log_late(logger, late_log.admit(report.late, now_mono_ns));
     for (const QueueChange& queue : report.queues) {
         // A broken queue refuses every post and delivers nothing until the

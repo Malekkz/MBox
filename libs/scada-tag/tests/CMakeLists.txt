@@ -20,6 +20,7 @@ scada_add_test(scada-tag-unit-test KIND unit
     proc_region_test.cpp
     queue_test.cpp
     region_file_test.cpp
+    regions_refused_test.cpp
     retain_file_test.cpp
     retain_keeper_test.cpp
     retain_power_loss_test.cpp

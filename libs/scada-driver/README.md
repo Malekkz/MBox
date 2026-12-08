@@ -219,6 +219,16 @@ drain's, not the records' times. The main thread's queue holds 1024
 records; a worker's, two per device of its channel and at least 64, unless
 `DriverSettings::worker_log_queue` sets it (below 64 for tests only).
 
+The main thread writes `sys.proc.<process>.regions_refused`, the
+`refused_now` of `scada_tag_map_status` (TD 2.2): the regions of other
+processes it could not map at their latest look, read at every heartbeat
+and written when it changes (D-271). When it rose since the previous look,
+at most once a second, the main thread logs WARNING `regions refused` with
+MESSAGE_ID `driver-regions-refused`, NOW, COUNT (refused looks since the
+attach) and the KIND, INDEX and ERRNO of the latest refusal. A region that
+stays refused is looked at again once a second and adds to COUNT, not to
+the records.
+
 `log_dropped` counts dropped records, not lost events: after a burst it can
 be above zero while every COUNT still arrived. Compare the records' COUNTs
 with `restarts` before concluding that events were lost. A mismatch record

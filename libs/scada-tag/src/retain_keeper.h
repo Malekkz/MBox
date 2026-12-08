@@ -282,6 +282,15 @@ public:
     // The retired generations still watched, in ascending order.
     [[nodiscard]] std::vector<std::uint64_t> retired() const;
 
+    // The regions of other processes the watches could not map at their
+    // latest look (contract 3.3; D-271): each `proc` region whose probe was
+    // refused is appended to `procs`; the count of the `tags` regions whose
+    // latest look was refused (`PeerRegions::refusals`) is returned, and
+    // the latest refusal of a watch with such a region is in `latest_tags`.
+    // Not real-time; it can wait behind a look of the same watch.
+    std::uint64_t refusals(std::vector<RegionRefusal>& procs,
+                           RegionRefusal& latest_tags);
+
 private:
     struct RetainedTag {
         std::string name;

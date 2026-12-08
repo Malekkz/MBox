@@ -7114,3 +7114,28 @@ Every diagnostic is unchanged:
 Reason: the lead's ruling on #342, which was to take the speed-ups that help production first and measure each. They do not reach the 30 s target: tsan time falls more slowly than the instruction count, and what is left is spread over every stage. The split that reaches it is the second part.
 
 Consequences: `count_points` (tests, `expanded_text.h`) counts the points of an expanded tree; `point_limit_count` uses it.
+
+## D-271: Each process publishes its refused regions as a system tag (#308)
+
+Context: the product owner ruled on 2026-12-08 ([#308](https://github.com/Malekkz/MBox/issues/308#issuecomment-7522489381)) that a region a reader cannot map (a resource limit, EACCES, and so on) counts as down: tag database 3.3 makes it read as missing, and 10.1 makes a missing region down. The ruling asks for visibility in the same pull request as the code, with the contract bump it needs: each process publishes its refusal state (`refused_now`, TD 2.2) as a system tag, and logs when it rises. The lead ruled on the name, the type, the cadence, the logging and the scope (tagd's option 1, all in this pull request).
+
+Decision:
+- **The tag.** `sys.proc.<process>.regions_refused`, UINT64, owner `<process>`, not retained (CS 0.21, 12.5). It is generated for every process of CS 12.2 and, as the 8th process signal of DI 0.17, 11.1, for every driver process. The value is the number of regions of other processes whose latest look was refused, each once. No cumulative tag: the count of refused looks grows once a second for a region that stays refused, and only the log carries it.
+- **A driver.** The main thread reads `scada_tag_map_status` at every heartbeat (`publish_counts`) and writes `refused_now` when it changed. In its 1 s log pass it logs WARNING `regions refused`, MESSAGE_ID `driver-regions-refused`, when `refused_now` rose since its previous look, with NOW, COUNT (`refused`), and KIND, INDEX and ERRNO of the latest refusal. It does not log on every new refused look, which would be once a second for one region that stays refused.
+- **scada-tagd.** `GenerationHost::check` counts four sources and writes `sys.proc.tagd.regions_refused` at the first check and when it changes:
+  - the `proc` probes of its liveness check;
+  - the queue regions it watches (`follow_region`);
+  - the keeper's `tags` regions (`PeerRegions::refusals().refused_now`);
+  - the keeper's `proc` probes, in the current and the retired generations.
+
+  `proc` regions are counted once each by generation and process index. Today only the keeper's probes of retired generations run, so no region is probed twice. The deduplication is defensive and no test reaches it. `CheckReport::regions_refused` carries the count, whether it rose, and one refused region. libscada-tagd logs WARNING `regions refused` with MESSAGE_ID `e3a42dfe0ca849f693b22534e2a7115e` when it rose (README of libscada-tagd).
+- **The errno classification is reused, not copied.** `ProcProbe::observe` and `follow_region` pass `open_region`'s `os_error`, the classification `PeerRegions` uses for `open` and `mmap` (EMFILE, ENFILE, EACCES, ENOMEM; ENOMEM, EAGAIN, EACCES). They do not pre-fault, so `prefault_refusal` does not apply.
+- **The down flag is unchanged.** A refused `proc` region still makes `observe` return REGION_MISSING; `refused_errno()` only tells it apart. Test: `RegionsRefused.ARefusedProcRegionIsDownAndCounted` checks that processes whose regions are refused stay down with no change, count 2 in the report and the tag, and come up with the count back at 0 once the regions can be mapped.
+- **Not counted:** the keeper's one-time read of a queue's `write_seq` when it removes a retired generation (`queue_pair`). Its refusal already shows as an unknown count in `records left unconsumed`.
+
+Reason: the owner's ruling. A refusal reads as down, so a process that cannot map a region must say so, or a resource limit looks like a dead peer. Both tags are written on change only, as the other counters of 11.1 are, so a steady state adds no change entries.
+
+Consequences:
+- Every tag set gains one tag per process, so every `config_hash` changes. A driver refuses a tag set without its tag (D-146), so a unit upgraded to this version commits its active configuration again before its drivers start (migration notes of CS 0.21 and DI 0.17).
+- `tests/integration/driver_fixture.h` lists the 8th process signal.
+- The corpus and the tag-set tests of scada-conf count the new tags.

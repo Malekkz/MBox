@@ -10,6 +10,7 @@
 #include "scada/common/result.h"
 #include "scada/tag/generation_host.h"
 #include "scada/tag/liveness.h"
+#include "scada/tag/scada_tag.h"
 
 #include <gtest/gtest.h>
 
@@ -20,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -648,6 +650,31 @@ TEST_F(ReportLog, AnUnusableRetainDirectoryHasItsMessageId) {
     EXPECT_TRUE(has(records[0], "MESSAGE_ID=8df1e064b8464d59ad5fa42e9a3070e4"));
 }
 
+// D-271: one warning when more regions are refused than at the previous
+// check, none while the count stays or falls.
+TEST_F(ReportLog, MoreRefusedRegionsAreOneWarningWithItsMessageId) {
+    scada::tag::RegionsRefused refused;
+    refused.now = 2;
+    refused.example = {.generation = 7,
+                       .kind = SCADA_REGION_PROC,
+                       .index = 3,
+                       .error = EMFILE};
+    scada::tagd::log_regions_refused(logger(), refused);
+    EXPECT_TRUE(delivered().empty());
+    refused.rose = true;
+    scada::tagd::log_regions_refused(logger(), refused);
+    const std::vector<std::string> records = delivered();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_TRUE(has(records[0], "MESSAGE=regions refused"));
+    EXPECT_TRUE(has(records[0], "PRIORITY=4"));
+    EXPECT_TRUE(has(records[0], "NOW=2"));
+    EXPECT_TRUE(has(records[0], "GENERATION=7"));
+    EXPECT_TRUE(has(records[0], "KIND=5"));
+    EXPECT_TRUE(has(records[0], "INDEX=3"));
+    EXPECT_TRUE(has(records[0], "ERRNO=" + std::to_string(EMFILE)));
+    EXPECT_TRUE(has(records[0], "MESSAGE_ID=e3a42dfe0ca849f693b22534e2a7115e"));
+}
+
 // The IDs are all different (D-47: a new meaning takes a new ID).
 TEST(ReportLogIds, EveryMessageIdIsDistinct) {
     using namespace scada::tagd;
@@ -669,7 +696,8 @@ TEST(ReportLogIds, EveryMessageIdIsDistinct) {
                                          MESSAGE_ID_MOVED_VALUES_INCOMPLETE,
                                          MESSAGE_ID_RETAIN_NOW_LATE,
                                          MESSAGE_ID_ALIVE_WRITE_FAILED,
-                                         MESSAGE_ID_CLOCK_NOT_SYNCHRONISED};
+                                         MESSAGE_ID_CLOCK_NOT_SYNCHRONISED,
+                                         MESSAGE_ID_REGIONS_REFUSED};
     std::ranges::sort(ids);
     EXPECT_EQ(std::ranges::adjacent_find(ids), ids.end());
 }

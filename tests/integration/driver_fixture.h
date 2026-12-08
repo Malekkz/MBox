@@ -115,7 +115,7 @@ inline constexpr std::array<SystemTag, 5> CHANNEL_SYSTEM_TAGS{{
     {.signal = "secured", .type = "bool"},
     {.signal = "requests_per_s", .type = "float64"},
 }};
-inline constexpr std::array<SystemTag, 7> PROCESS_SYSTEM_TAGS{{
+inline constexpr std::array<SystemTag, 8> PROCESS_SYSTEM_TAGS{{
     {.signal = "realtime", .type = "bool"},
     {.signal = "config_id", .type = "uint64"},
     {.signal = "config_state", .type = "int64"},
@@ -123,6 +123,7 @@ inline constexpr std::array<SystemTag, 7> PROCESS_SYSTEM_TAGS{{
     {.signal = "answers_dropped", .type = "uint64"},
     {.signal = "safe_unjournalled", .type = "uint64"},
     {.signal = "log_dropped", .type = "uint64"},
+    {.signal = "regions_refused", .type = "uint64"},
 }};
 // scada-drv-test's poll groups; "idle" polls every 60 s (D-236).
 inline constexpr std::array<std::string_view, 4> POLL_GROUPS{"fast", "normal",

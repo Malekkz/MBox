@@ -3,6 +3,7 @@
 
 #include "proc_region.h"
 
+#include "descriptors_used_up.h"
 #include "layout.h"
 #include "region_file.h"
 #include "shared_memory.h"
@@ -23,6 +24,7 @@
 
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -312,6 +314,29 @@ TEST_F(ProcRegion, ProbeAppliesTheLivenessRulesInOrder) {
     region.value().set_state(ProcessState::STOPPING);
     EXPECT_EQ(observe(probe, START_NS + TIMEOUT_NS + 1),
               DownReason::NOT_RUNNING);
+}
+
+// A region whose mapping is refused (section 3.3) is missing, as one that
+// is absent, and the probe tells why; once it can be mapped it is judged
+// again, and nothing is refused (D-271).
+TEST_F(ProcRegion, ARefusedRegionIsMissingAndTheProbeSaysWhy) {
+    ProcProbe probe;
+    // An absent region is missing too, and not refused.
+    EXPECT_EQ(observe(probe, START_NS), DownReason::REGION_MISSING);
+    EXPECT_EQ(probe.refused_errno(), 0);
+
+    Result<OwnProcRegion> region = attach();
+    ASSERT_TRUE(region.ok());
+    region.value().set_state(ProcessState::RUNNING);
+    region.value().heartbeat(START_NS);
+    {
+        const scada::tag::testing::DescriptorsUsedUp used_up;
+        ASSERT_TRUE(used_up.used_up());
+        EXPECT_EQ(observe(probe, START_NS), DownReason::REGION_MISSING);
+        EXPECT_EQ(probe.refused_errno(), EMFILE);
+    }
+    EXPECT_EQ(observe(probe, START_NS), DownReason::NONE);
+    EXPECT_EQ(probe.refused_errno(), 0);
 }
 
 // #118: a reader that read its clock and was then delayed longer than the
