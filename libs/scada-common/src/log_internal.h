@@ -188,6 +188,13 @@ public:
                none == self;
     }
 
+    // No thread owns the queue any more; the next one to push becomes its
+    // owner. The caller orders the old owner's last push before the new
+    // owner's first (a join), so relaxed suffices.
+    void release() noexcept {
+        owner_.store(std::thread::id{}, std::memory_order_relaxed);
+    }
+
 private:
     static_assert(std::atomic<std::thread::id>::is_always_lock_free);
     std::atomic<std::thread::id> owner_;  // none until the first push

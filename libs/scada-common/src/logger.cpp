@@ -167,6 +167,9 @@ public:
         return now - reported_.exchange(now, std::memory_order_relaxed);
     }
 
+    // See LogQueue::hand_over.
+    void hand_over() noexcept { producer_.release(); }
+
 private:
     // One producer only (PR 182 S4): a push from a second thread is a
     // programmer's error that would corrupt the ring, so it ends the
@@ -211,6 +214,10 @@ bool LogQueue::full() const noexcept {
 
 std::uint64_t LogQueue::dropped() const noexcept {
     return impl_->dropped();
+}
+
+void LogQueue::hand_over() noexcept {
+    impl_->hand_over();
 }
 
 std::size_t LogQueue::capacity() const noexcept {

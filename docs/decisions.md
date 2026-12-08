@@ -6582,3 +6582,33 @@ Consequences:
   - The storm tests fail with an unbounded helper: the loop reaches the 100th call and succeeds.
 - The allocation, the read of a retain file and the read of the boot_id call the operating system directly and have no seam. A real storm of signals cannot be produced deterministically, so they are covered by the helper's tests, and each site is a one-line call of it.
 - `PREFAULT_ATTEMPTS` (D-248) keeps its own template in `peer_regions.h`; it has the same number and shape.
+
+## D-260: A driver's log queues pass to the new threads at a generation change (#324)
+Date: 2026-12-08
+Phase / issue: 2, #324; follows D-213 (item 2 of the review of PR 254)
+Status: accepted for review (the lead's approval of the #324 plan)
+
+Context: a `LogQueue` takes one producer. The first thread that pushes binds it, and a push from any other thread ends the process ("a second thread pushed into a log queue"). D-213 keeps each worker's queue (by channel name) and the command thread's queue across a detach and reattach, because the logger keeps every queue it makes. The reattach starts new threads. When a worker pushed before the change and its successor pushes after it, the second push came from a new thread, and the driver ended. One channel survived only because glibc's cache of joined thread stacks usually gives the new thread the old thread's id. With two channels or more, the ids are handed out in another order. On `main`, any driver with more than one channel whose workers log, for example on a refused connect, ended at a live configuration change.
+
+Decision:
+- `LogQueue::hand_over()` frees the queue's producer: the next thread that pushes becomes its producer, and a push from any third thread ends the process again. A queue that has had no producer is unchanged. It is lock-free and makes no system call. It is not for real-time code.
+- The caller guarantees one producer at a time: the old producer's last push happens before the new producer's first. The driver calls `hand_over` only after it has joined the old thread:
+  - A worker queue, in `make_log_queues` for a kept queue (`driver.cpp`, the `else` branch with `own->hand_over()`, 2305). The old worker was joined in `Driver::Impl::release` (`driver.cpp` 3743): its loop `while (!all_joined())` (3746) calls `Worker::join_if_returned` for every started worker (`all_joined`, 2238), which calls `pthread_join` (`worker.cpp` 342). The worker's last push is `flush_events` (`worker.cpp` 493), at the end of `Worker::serve` (398), called from the thread's run (663) before it returns.
+  - The command thread's queue, before `command_->set_log` (`driver.cpp` 1745). The old command thread was joined in `release` by `command_.reset()` (`driver.cpp` 3762): `~CommandThread` calls `stop` (`command_thread.cpp` 100), which joins (214). Its last push is `selection_log_->flush()` (272), at the end of its run.
+- If `release` cannot join every worker within the stop budget, it fails and the driver ends with STALLED (`driver.cpp` 3885). It never reattaches, so `hand_over` is never reached with a live old producer.
+- Nothing pushes into these queues after the join: `EventLog` and `SelectionLogger` push nothing from their destructors, and the reload's `EventLog`, made on the main thread, pushes nothing when it is made.
+
+Reason: the check of one producer stays as it is for every other queue and every other time. Alternatives rejected:
+- Make new queues at every attach: the logger keeps every queue it made, so the logger would grow with every change (D-213 item 2).
+- Keep the threads alive across a change: a much larger change to the generation change sequence.
+
+No contract change: driver interface 11.3 says nothing about threads or queues.
+
+Consequences:
+- Tests:
+  - `scada-common-unit-test`, `Queued.AQueueHandedOverPassesToTheNextThread` and `Queued.AHandOverOfAQueueWithoutAProducerChangesNothing`. Live parked threads make sure the thread ids differ.
+  - The death tests `QueuedDeathTest.WithoutAHandOverASecondThreadEndsTheProcess` and `QueuedDeathTest.AfterAHandOverAThirdThreadEndsTheProcess`. The second shows the check is armed again after a hand-over.
+  - `scada-driver-process-integration-test`, `StoreStart.AGenerationChangeOfTwoChannelsRunsTheNewGeneration`, takes about 0.5 s. c2's connects are refused, so its worker pushes before the change and after it.
+  - The performance test `GenerationChangeMemory.TheStringChannelsTreeToItselfAddsNoMemory` runs the change with 5 channels.
+  - Without the driver's two `hand_over` calls, both driver tests end with "a second thread pushed into a log queue": the integration test failed 10 of 10 runs and the performance test 3 of 3.
+- A worker that never pushed left its queue without a producer, so a change saw no change of thread. A driver whose devices all answered survived on `main` for that reason.
