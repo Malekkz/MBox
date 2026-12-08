@@ -310,6 +310,44 @@ if(EXISTS "${STAGE}/${UNITDIR}/scada-drv-.service.d/environment.conf")
   endif()
 endif()
 
+# The drop-in reaches each driver's unit (D-263's last step, slice e-2b of
+# #105): by systemd's rule for unit names with dashes (systemd.unit(5),
+# systemd 246 and newer), unit `a-b-c.service` also reads the drop-ins of
+# `a-.service.d/` and `a-b-.service.d/`. Every installed unit
+# `scada-drv-<protocol>.service` has `scada-drv-.service.d/` among those
+# prefixes and so takes environment.conf, and there is at least one: the
+# check would pass on no driver at all otherwise.
+set(driver_units 0)
+foreach(unit IN LISTS UNITS)
+  if(NOT unit MATCHES "^scada-drv-[^/]+\\.service$")
+    continue()
+  endif()
+  math(EXPR driver_units "${driver_units} + 1")
+  string(REGEX REPLACE "\\.service$" "" stem "${unit}")
+  string(REPLACE "-" ";" parts "${stem}")
+  set(prefix "")
+  set(reaches FALSE)
+  list(LENGTH parts count)
+  math(EXPR last "${count} - 2")
+  if(last GREATER_EQUAL 0)
+    foreach(index RANGE ${last})
+      list(GET parts ${index} part)
+      string(APPEND prefix "${part}-")
+      if(prefix STREQUAL "scada-drv-" AND
+         EXISTS "${STAGE}/${UNITDIR}/${prefix}.service.d/environment.conf")
+        set(reaches TRUE)
+      endif()
+    endforeach()
+  endif()
+  if(NOT reaches)
+    message(SEND_ERROR
+      "${unit} does not take scada-drv-.service.d/environment.conf (D-263)")
+  endif()
+endforeach()
+if(driver_units EQUAL 0)
+  message(SEND_ERROR "no unit scada-drv-<protocol>.service is installed")
+endif()
+
 # scada-tagd needs no capability beyond its own user and the scada group
 # (issue P1-04).
 if(EXISTS "${STAGE}/${UNITDIR}/scada-tagd.service")
