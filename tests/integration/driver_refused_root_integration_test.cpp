@@ -10,6 +10,7 @@
 
 #include "driver_fixture.h"
 #include "requester.h"
+#include "tagd_fixture.h"
 
 #include "scada/tag/scada_tag.h"
 
@@ -25,6 +26,7 @@
 #include <optional>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -48,23 +50,9 @@ protected:
                "root: sudo ctest --preset root";
         DriverProcess::SetUp();
         ASSERT_FALSE(HasFailure());
-        const std::filesystem::path top = base().parent_path();
-        ASSERT_EQ(::chmod(top.c_str(), TRAVERSABLE), 0);
-        // scada-tagd (root here) keeps its directories; the driver reaches
-        // them through their group.
-        ASSERT_EQ(::chown(base().c_str(), 0, DB_GID), 0);
-        const std::string retain =
-            scada::test::tagd::retain_dir_for(base().string());
-        ASSERT_EQ(::chown(retain.c_str(), 0, DB_GID), 0);
-        const std::filesystem::path bin = top / "bin";
-        ASSERT_EQ(::mkdir(bin.c_str(), RUNNABLE), 0);
-        const std::optional<std::vector<std::string>> as_user =
-            copies_in(bin, command_from("SCADA_TEST_AS_USER_COMMAND", {}));
-        const std::optional<std::vector<std::string>> driver =
-            copies_in(bin, command_from("SCADA_DRV_TEST_COMMAND", {}));
-        ASSERT_TRUE(as_user.has_value() && driver.has_value())
-            << "cannot copy the executables to " << bin;
-        run_driver_as(DRIVER_UID, DB_GID, *as_user, *driver);
+        ASSERT_TRUE(share_with_driver()) << "cannot prepare " << base();
+        ASSERT_TRUE(copy_commands(base().parent_path() / "bin"))
+            << "cannot copy the executables";
     }
 
     // The file of the queue `name` in generation 1.
@@ -73,7 +61,79 @@ protected:
         return base() / "gen-1" / name;
     }
 
+    struct Running {
+        std::unique_ptr<Requester> requester;
+        std::filesystem::path queue;  // the request queue, made 0600
+        ChildProcess sim;
+        ChildProcess driver;
+    };
+
+    // The requester attached, its request queue readable by its owner
+    // alone, and the driver started as its user, consuming that queue.
+    std::optional<Running> run_with_refused_queue() {
+        with_requester({.sources = {"cmd"}});
+        start_tagd({{.name = "line1", .tags = {"d1.v"}}});
+        std::unique_ptr<Requester> requester =
+            Requester::attach(base().string(), {"cmd"});
+        const std::filesystem::path queue = queue_file("cmd.test.cmd");
+        if (requester == nullptr || ::chmod(queue.c_str(), OWNER_ONLY) != 0) {
+            return std::nullopt;
+        }
+        std::optional<ChildProcess> sim =
+            start_sim({"--set", "1", "0", "0", "5"});
+        if (!sim.has_value()) {
+            return std::nullopt;
+        }
+        std::optional<ChildProcess> driver = start_driver(
+            joined(std::vector<std::string>{"--source", "cmd"},
+                   tcp_channel("line1", port_of(*sim)), device("d1", 1, "0")));
+        if (!driver.has_value()) {
+            return std::nullopt;
+        }
+        return Running{.requester = std::move(requester),
+                       .queue = queue,
+                       .sim = std::move(*sim),
+                       .driver = std::move(*driver)};
+    }
+
+    static bool at_least_one(const scada_value& value) {
+        return value.quality == SCADA_QUALITY_GOOD && value.value >= 1;
+    }
+    static bool none(const scada_value& value) {
+        return value.quality == SCADA_QUALITY_GOOD && value.value == 0;
+    }
+
 private:
+    // The test's directory traversable, and the base and retain
+    // directories in the database's group: scada-tagd (root here) keeps
+    // them, and the driver reaches them through their group.
+    [[nodiscard]] bool share_with_driver() const {
+        const std::filesystem::path top = base().parent_path();
+        const std::string retain =
+            scada::test::tagd::retain_dir_for(base().string());
+        return ::chmod(top.c_str(), TRAVERSABLE) == 0 &&
+               ::chown(base().c_str(), 0, DB_GID) == 0 &&
+               ::chown(retain.c_str(), 0, DB_GID) == 0;
+    }
+
+    // Copies scada-test-as-user and scada-drv-test to `bin`, which the
+    // driver's user can reach, and runs the driver through them.
+    [[nodiscard]] bool copy_commands(const std::filesystem::path& bin) {
+        if (::mkdir(bin.c_str(), RUNNABLE) != 0) {
+            return false;
+        }
+        std::optional<std::vector<std::string>> as_user =
+            copies_in(bin, command_from("SCADA_TEST_AS_USER_COMMAND", {}));
+        std::optional<std::vector<std::string>> driver =
+            copies_in(bin, command_from("SCADA_DRV_TEST_COMMAND", {}));
+        if (!as_user.has_value() || !driver.has_value()) {
+            return false;
+        }
+        run_driver_as(DRIVER_UID, DB_GID, std::move(*as_user),
+                      std::move(*driver));
+        return true;
+    }
+
     // `command` with each element that is an absolute path to a regular
     // file replaced by a copy in `bin`, mode 0755, which the driver's user
     // can run; nothing if a copy fails.
@@ -102,34 +162,21 @@ private:
 // The owner's ruling on #308 (D-271): the refusal is seen in the tag and
 // the log, and goes once the region can be mapped.
 TEST_F(RegionsRefusedAsUser, ARefusedQueueIsCountedLoggedAndClearsAgain) {
-    with_requester({.sources = {"cmd"}});
-    start_tagd({{.name = "line1", .tags = {"d1.v"}}});
-    const std::unique_ptr<Requester> requester =
-        Requester::attach(base().string(), {"cmd"});
-    ASSERT_NE(requester, nullptr);
-    // The request queue, the requester's: readable by its owner alone.
-    const std::filesystem::path queue = queue_file("cmd.test.cmd");
-    ASSERT_EQ(::chmod(queue.c_str(), OWNER_ONLY), 0) << queue;
-    std::optional<ChildProcess> sim = start_sim({"--set", "1", "0", "0", "5"});
-    ASSERT_TRUE(sim.has_value());
-    std::optional<ChildProcess> driver = start_driver(
-        joined(std::vector<std::string>{"--source", "cmd"},
-               tcp_channel("line1", port_of(*sim)), device("d1", 1, "0")));
-    ASSERT_TRUE(driver.has_value());
+    std::optional<Running> running = run_with_refused_queue();
+    if (!running.has_value()) {
+        FAIL() << "no simulator, requester or driver";
+    }
+    ChildProcess& driver = running->driver;
     observe();
     const std::uint32_t refused = handle("sys.proc.drv-test.regions_refused");
-    EXPECT_TRUE(eventually(refused, [](const scada_value& value) {
-        return value.quality == SCADA_QUALITY_GOOD && value.value >= 1;
-    })) << driver->err();
-    EXPECT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-regions-refused")"));
+    EXPECT_TRUE(eventually(refused, at_least_one)) << driver.err();
+    EXPECT_TRUE(logs(driver, R"(MESSAGE_ID="driver-regions-refused")"));
 
     // Readable by the group again: mapped at the next look, about a second
     // later (TD 8.4), and nothing is refused.
-    ASSERT_EQ(::chmod(queue.c_str(), REGION_MODE), 0);
-    EXPECT_TRUE(eventually(refused, [](const scada_value& value) {
-        return value.quality == SCADA_QUALITY_GOOD && value.value == 0;
-    })) << driver->err();
-    EXPECT_TRUE(stops_cleanly(*driver));
+    ASSERT_EQ(::chmod(running->queue.c_str(), REGION_MODE), 0);
+    EXPECT_TRUE(eventually(refused, none)) << driver.err();
+    EXPECT_TRUE(stops_cleanly(driver));
 }
 
 }  // namespace
