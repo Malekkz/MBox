@@ -26,7 +26,24 @@ namespace scada::conf {
 // file, so that a test reaches them; the writer's name, fixed so that a
 // file can be pinned; and whether the configurations themselves are kept
 // beside their texts, for the round trip of conformance test 21.
+// Tests only (#342, D-267): parts of the chain left out, so that the test
+// of a limit can run under a sanitizer in parts that together cover the
+// whole chain. This header is not installed, and no caller in the library
+// or a service sets them: every one passes the default.
+struct TestSkips {
+    // Stage 5's checkers that only add diagnostics, in two groups: the
+    // merged points; and the tag, point, Modbus, channel, output and task
+    // rules. The tag collection, the run-time expressions and the tag
+    // references always run, as stage 6 needs what they find.
+    bool merged_points = false;
+    bool stage5_rules = false;
+    // Stages 6 and 7.
+    bool stages_6_and_7 = false;
+};
+
 struct StageSevenHooks {
+    // Tests only, see TestSkips.
+    TestSkips test_skips;
     ExpandedFileLimits limits;
     std::string writer = std::string(EXPANDED_WRITER);
     std::vector<ExpandedConfig>* keep = nullptr;

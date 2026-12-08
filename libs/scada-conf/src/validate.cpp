@@ -368,10 +368,13 @@ Status check_expanded(const ExpandedTree& expanded,
                       const SchemaSet& stage5_schemas, const Users& users,
                       const StageSixHooks& hooks, const StageSevenHooks& stage7,
                       Diagnostics& stage5, Validation& validation) {
-    const Status merged =
-        check_merged_points(expanded, checked, stage5, stage5_schemas);
-    if (!merged.ok()) {
-        return merged;
+    const TestSkips& skips = stage7.test_skips;
+    if (!skips.merged_points) {
+        const Status merged =
+            check_merged_points(expanded, checked, stage5, stage5_schemas);
+        if (!merged.ok()) {
+            return merged;
+        }
     }
     // The tags of the expanded tree and the references to them
     // (D-116, slice 7a of #100).
@@ -389,18 +392,23 @@ Status check_expanded(const ExpandedTree& expanded,
                                &validation.run_time, &task_inputs);
     check_tag_references(tags, expanded, checked, stage5,
                          expand_limits.applies_to_pattern_work);
-    check_tag_rules(tags, expanded, checked, stage5);
-    check_point_rules(expanded, checked, stage5,
-                      expand_limits.health_pattern_work);
-    check_modbus_rules(expanded, stage5);
-    // The channels against the limits and each other (D-123,
-    // slice 7d-3 of #100).
-    check_channel_rules(expanded, checked, stage5);
-    // Areas, outputs and their safe states (D-124, slice 7e-1
-    // of #100).
-    check_output_rules(tags, expanded, checked, stage5);
-    // The control tasks (D-125, slice 7e-2 of #100).
-    check_task_rules(tags, expanded, checked, task_inputs, stage5);
+    if (!skips.stage5_rules) {
+        check_tag_rules(tags, expanded, checked, stage5);
+        check_point_rules(expanded, checked, stage5,
+                          expand_limits.health_pattern_work);
+        check_modbus_rules(expanded, stage5);
+        // The channels against the limits and each other (D-123,
+        // slice 7d-3 of #100).
+        check_channel_rules(expanded, checked, stage5);
+        // Areas, outputs and their safe states (D-124, slice 7e-1
+        // of #100).
+        check_output_rules(tags, expanded, checked, stage5);
+        // The control tasks (D-125, slice 7e-2 of #100).
+        check_task_rules(tags, expanded, checked, task_inputs, stage5);
+    }
+    if (skips.stages_6_and_7) {
+        return {};
+    }
     // Stage 6: the tag set (#101), on the tags stage 5 checked.
     if (stage5.error_count() == 0 && tags.complete()) {
         const Status stage6 =
