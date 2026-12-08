@@ -44,8 +44,12 @@ std::string point(std::string_view name, std::string_view address) {
 // sent and the samples delivered.
 class Exchange {
 public:
-    explicit Exchange(const driver::CompiledDevice& device)
-        : device_(&device) {}
+    // `text_bytes`: the size of the channel's text buffer, at most twice
+    // the frame.
+    explicit Exchange(const driver::CompiledDevice& device,
+                      std::size_t text_bytes = 2 * MAX_TCP_FRAME_BYTES)
+        : device_(&device),
+          sink_{storage_, std::span(text_).first(text_bytes)} {}
 
     driver::EncodeResult send(const Request& request) {
         request_ = request;
@@ -124,7 +128,7 @@ private:
     // The channel's decode text buffer (DI 2.2), as large as a device that
     // converts text declares.
     std::array<std::byte, 2 * MAX_TCP_FRAME_BYTES> text_{};
-    driver::SampleSink sink_{storage_, text_};
+    driver::SampleSink sink_;
 };
 
 // The planned request of the device that reads `point`.
@@ -586,14 +590,15 @@ struct StringSample {
 };
 
 StringSample string_sample(std::string_view address,
-                           std::initializer_list<unsigned> data) {
+                           std::initializer_list<unsigned> data,
+                           std::size_t text_bytes = 2 * MAX_TCP_FRAME_BYTES) {
     const Compiled compiled = compile_ok(one_device(point("s", address)));
     const driver::CompiledDevice* device = first_device(compiled);
     if (device == nullptr) {
         ADD_FAILURE() << "no device";
         return {};
     }
-    Exchange exchange(*device);
+    Exchange exchange(*device, text_bytes);
     if (exchange.send(request_of(*device, 0)).kind !=
         driver::EncodeResult::Kind::OK) {
         ADD_FAILURE() << "not encoded";
@@ -642,12 +647,15 @@ TEST(DecodeString, OnlyTheConfiguredPaddingIsStripped) {
     EXPECT_EQ(sample.text, "a ");
 }
 
-// Without `padding`, the text is every byte the device holds.
-TEST(DecodeString, WithoutPaddingNothingIsStripped) {
+// Without `padding`, the NULs at the end are stripped, as with `padding:
+// nul`, and nothing else (CS A.2 as of 0.20).
+TEST(DecodeString, WithoutPaddingTheNulsAtTheEndAreStripped) {
     const StringSample sample =
-        string_sample("table: holding, register: 0, type: string, length: 4",
-                      {'a', 'b', ' ', 0});
-    EXPECT_EQ(sample.text, std::string("ab \0", 4));
+        string_sample("table: holding, register: 0, type: string, length: 6",
+                      {'a', 0, 'b', ' ', 0, 0});
+    EXPECT_EQ(sample.outcome, driver::Outcome::VALUE);
+    EXPECT_EQ(sample.text, std::string("a\0b ", 4));
+    EXPECT_TRUE(sample.views_frame);
 }
 
 // An odd length: the last register's low byte is not part of the value.
@@ -712,6 +720,45 @@ TEST(DecodeString, BytesAreShownAsHex) {
                       {0x00, 0xAB, 0x20, 0x7F});
     EXPECT_EQ(sample.outcome, driver::Outcome::VALUE);
     EXPECT_EQ(sample.text, "00ab20");
+}
+
+// Converted text that does not fit the text buffer is DEVICE_INVALID, BAD
+// with OUT_OF_RANGE; text that just fits is a value (DI 2.2). `latin1`
+// "AébÜ" takes 6 bytes: room for 4, one a byte, is not enough.
+TEST(DecodeString, Latin1PastTheTextBufferIsInvalid) {
+    constexpr std::string_view LATIN1 =
+        "table: holding, register: 0, type: string, length: 4, encoding: "
+        "latin1";
+    constexpr std::size_t CONVERTED = 6;
+    for (const std::size_t room :
+         {std::size_t{0}, std::size_t{4}, CONVERTED - 1}) {
+        EXPECT_EQ(string_sample(LATIN1, {'A', 0xE9, 'b', 0xDC}, room).outcome,
+                  driver::Outcome::DEVICE_INVALID)
+            << room;
+    }
+    const StringSample fits =
+        string_sample(LATIN1, {'A', 0xE9, 'b', 0xDC}, CONVERTED);
+    EXPECT_EQ(fits.outcome, driver::Outcome::VALUE);
+    EXPECT_EQ(fits.text,
+              "A\xC3\xA9"
+              "b\xC3\x9C");
+}
+
+// `bytes` of 3 bytes takes 6 hex digits: less room is DEVICE_INVALID.
+TEST(DecodeString, HexPastTheTextBufferIsInvalid) {
+    constexpr std::string_view BYTES =
+        "table: input, register: 0, type: bytes, length: 3";
+    constexpr std::size_t CONVERTED = 6;
+    for (const std::size_t room :
+         {std::size_t{0}, std::size_t{3}, CONVERTED - 1}) {
+        EXPECT_EQ(string_sample(BYTES, {0x00, 0xAB, 0x20, 0x7F}, room).outcome,
+                  driver::Outcome::DEVICE_INVALID)
+            << room;
+    }
+    const StringSample fits =
+        string_sample(BYTES, {0x00, 0xAB, 0x20, 0x7F}, CONVERTED);
+    EXPECT_EQ(fits.outcome, driver::Outcome::VALUE);
+    EXPECT_EQ(fits.text, "00ab20");
 }
 
 // A device with text that is no view of its frame declares twice its frame

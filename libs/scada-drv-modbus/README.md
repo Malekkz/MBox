@@ -16,7 +16,7 @@ The library is built in slices. These are the first two:
 `configure` binds every address shape of CS A.2, and compiles the write
 lists of CS A.5 as data. An address's own `device_time` is the
 framework's to compile (D-245). A `string` has its `padding` (`nul` or
-`space`) stripped from its end, nothing without one; `ascii` and `utf8`
+`space`) stripped from its end, NULs without the key (CS 0.20); `ascii` and `utf8`
 text is a view of the
 frame, and `latin1`, `bytes` (lower-case hex) and a string in another
 order are written into the decode text buffer, for which the device

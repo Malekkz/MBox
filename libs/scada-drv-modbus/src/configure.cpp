@@ -802,10 +802,12 @@ private:
         if (!encoding) {
             return false;
         }
-        constexpr auto NONE = static_cast<std::uint8_t>(Padding::NONE);
+        // Without `padding`, a string's NULs at its end are stripped (CS
+        // A.2 as of 0.20); a `bytes` value takes no `padding`.
+        constexpr auto NUL = static_cast<std::uint8_t>(Padding::NUL);
         const std::optional<std::uint8_t> padding =
-            bytes ? std::optional(NONE)
-                  : binder_->word(address, "padding", PADDINGS, NONE);
+            bytes ? std::optional(NUL)
+                  : binder_->word(address, "padding", PADDINGS, NUL);
         if (!padding) {
             return false;
         }

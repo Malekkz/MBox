@@ -426,13 +426,10 @@ SCADA_RT std::span<const std::byte> string_bytes(
     return std::span<const std::byte>(room).first(point.length);
 }
 
-// A string's text: its `padding`, NUL or space, stripped from its end;
-// nothing stripped without one (CS A.2; D-256).
+// A string's text: its `padding`, NUL (also without the key) or space,
+// stripped from its end (CS A.2; D-256).
 SCADA_RT std::span<const std::byte> unpadded(std::span<const std::byte> bytes,
                                              Padding padding) noexcept {
-    if (padding == Padding::NONE) {
-        return bytes;
-    }
     const std::byte pad = padding == Padding::NUL ? NUL : SPACE;
     std::size_t end = bytes.size();
     while (end > 0 && bytes[end - 1] == pad) {

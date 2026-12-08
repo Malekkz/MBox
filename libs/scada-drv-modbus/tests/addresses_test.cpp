@@ -208,7 +208,7 @@ TEST(Strings, ALengthTakesTheRegistersItFills) {
     EXPECT_EQ(point_of(*device, 1).type, RawType::BYTES);
     EXPECT_EQ(point_of(*device, 1).count, 2);
     EXPECT_EQ(point_of(*device, 2).encoding, Encoding::LATIN1);
-    EXPECT_EQ(point_of(*device, 0).padding, Padding::NONE);
+    EXPECT_EQ(point_of(*device, 0).padding, Padding::NUL);
     EXPECT_EQ(point_of(*device, 3).padding, Padding::SPACE);
 }
 
