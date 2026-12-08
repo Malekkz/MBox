@@ -2075,6 +2075,158 @@ void report_change(const ChangeFigures& figures,
               << figures.fixed_hwm_kib << " KiB\n";
 }
 
+// --- Repeated generation changes (#325, D-261) ------------------------------
+// The start's VmPeak is reached in its first compile, before the worker's log
+// queue is made (kept for the process's life, D-213), so that a change's
+// peak, its compile's with that queue mapped, is higher by the queue's ring.
+// That is once only: these runs compare every later change with the first.
+
+// The figures after each of several changes; `failure` says which step
+// failed, empty when none did.
+struct ChangesFigures {
+    std::string failure;
+    std::int64_t start_peak_kib = -1;
+    // Per change, in order: VmPeak, VmHWM and the size of the heap (brk).
+    std::vector<std::int64_t> peak_kib;
+    std::vector<std::int64_t> hwm_kib;
+    std::vector<std::int64_t> heap_kib;
+    std::int64_t large_allocations = -1;
+};
+
+// The size of the process's heap (its brk area) in KiB; 0 without one.
+std::int64_t heap_kib_of(int pid) {
+    std::ifstream maps("/proc/" + std::to_string(pid) + "/maps");
+    std::string line;
+    while (std::getline(maps, line)) {
+        if (line.ends_with("[heap]")) {
+            const std::size_t dash = line.find('-');
+            const std::size_t space = line.find(' ');
+            if (dash == std::string::npos || space == std::string::npos) {
+                return -1;
+            }
+            constexpr int HEX = 16;
+            const std::uint64_t first =
+                std::stoull(line.substr(0, dash), nullptr, HEX);
+            const std::uint64_t last = std::stoull(
+                line.substr(dash + 1, space - dash - 1), nullptr, HEX);
+            constexpr std::uint64_t KIB = 1024;
+            return static_cast<std::int64_t>((last - first) / KIB);
+        }
+    }
+    return 0;
+}
+
+// A `config_id` of its own for each version, so that no change reuses the
+// configuration kept from the one before (D-213).
+std::string config_id_of(std::size_t number) {
+    constexpr std::size_t ID_DIGITS = 64;
+    constexpr std::string_view DIGITS = "0123456789abcdef";
+    // Not a braced list: that would be a string of two characters.
+    std::string config_id(ID_DIGITS, DIGITS[number % DIGITS.size()]);
+    return config_id;
+}
+
+// The driver's start on generation 1 of the tree `make` gives, then
+// `changes` generation changes, the tag set alternating between the first
+// and the second (A, B, A, ...); the figures after each change.
+ChangesFigures run_changes(std::string (*make)(), std::size_t changes) {
+    namespace fs = std::filesystem;
+    ChangesFigures figures;
+    // A store of its own: an earlier test's damaged version 3 (a directory
+    // where the expanded file goes) would refuse this run's version 3.
+    std::error_code error;
+    fs::remove_all(change_store(), error);
+    if (prepare_generation(1, Run::DRIVER_TAGS, config_id_of(1),
+                           figures.failure, make)
+            .empty()) {
+        return figures;
+    }
+    fs::create_directories(change_base_dir(), error);
+    constexpr mode_t BASE_DIR_MODE = 02750;
+    if (error || ::chmod(change_base_dir().c_str(), BASE_DIR_MODE) != 0) {
+        figures.failure = "no base directory";
+        return figures;
+    }
+    std::optional<scada::test::tagd::RunningTagd> tagd =
+        scada::test::tagd::ready_tagd(change_tag_set_path(), change_base_dir());
+    if (!tagd.has_value()) {
+        figures.failure = "scada-tagd did not start";
+        return figures;
+    }
+    std::optional<scada::test::ChildProcess> driver =
+        start_change_driver({}, "SCADA_DRV_TEST_COUNTED_COMMAND");
+    if (!driver.has_value()) {
+        scada::test::tagd::stop(*tagd);
+        figures.failure = "the driver did not start";
+        return figures;
+    }
+    const auto failed = [&](std::string failure) {
+        figures.failure = std::move(failure);
+    };
+    if (!driver_logs(*driver, R"(MESSAGE_ID="driver-running")")) {
+        failed("no start: " + driver->err());
+    } else {
+        figures.start_peak_kib = status_kib_of(driver->pid(), "VmPeak");
+    }
+    for (std::size_t change = 1; figures.failure.empty() && change <= changes;
+         ++change) {
+        const confstore::VersionNumber number = change + 1;
+        const Run run =
+            change % 2 == 1 ? Run::DRIVER_TAGS_MORE : Run::DRIVER_TAGS;
+        std::string failure;
+        if (prepare_generation(number, run, config_id_of(number), failure, make)
+                .empty()) {
+            failed(failure);
+            break;
+        }
+        restart_change_tagd(tagd);
+        if (!tagd.has_value()) {
+            failed("scada-tagd did not start again");
+            break;
+        }
+        if (!driver_logs_times(
+                *driver, R"(MESSAGE_ID="driver-generation-changed")", change)) {
+            failed("no change " + std::to_string(change) + ": " +
+                   driver->err());
+            break;
+        }
+        figures.peak_kib.push_back(status_kib_of(driver->pid(), "VmPeak"));
+        figures.hwm_kib.push_back(status_kib_of(driver->pid(), "VmHWM"));
+        figures.heap_kib.push_back(heap_kib_of(driver->pid()));
+    }
+    (void)driver->send_signal(SIGTERM);
+    (void)driver->wait_for_ending(CHANGE_WAIT);
+    if (tagd.has_value()) {
+        scada::test::tagd::stop(*tagd);
+    }
+    figures.large_allocations = large_allocations_of(driver->err());
+    fs::remove_all(change_base_dir(), error);
+    // Versions past the fourth would outlive this run and be the active
+    // one's neighbours in a later test's store: none is left.
+    fs::remove_all(change_store(), error);
+    return figures;
+}
+
+void report_changes(const ChangesFigures& figures, std::string_view tree) {
+    std::cout << "generation changes of " << tree << ": VmPeak after the start "
+              << figures.start_peak_kib << " KiB\n";
+    for (std::size_t index = 0; index < figures.peak_kib.size(); ++index) {
+        const std::string number = std::to_string(index + 1);
+        ::testing::Test::RecordProperty(
+            "change_" + number + "_vm_peak_kib",
+            std::to_string(figures.peak_kib[index]));
+        ::testing::Test::RecordProperty("change_" + number + "_vm_hwm_kib",
+                                        std::to_string(figures.hwm_kib[index]));
+        ::testing::Test::RecordProperty(
+            "change_" + number + "_heap_kib",
+            std::to_string(figures.heap_kib[index]));
+        std::cout << "  change " << number << ": VmPeak "
+                  << figures.peak_kib[index] << " KiB, VmHWM "
+                  << figures.hwm_kib[index] << " KiB, heap "
+                  << figures.heap_kib[index] << " KiB\n";
+    }
+}
+
 TEST(GenerationChangeMemory, TheWorstTreeToTheWorstTreeAddsNoMemory) {
     const ChangeFigures figures = run_change();
     ASSERT_EQ(figures.failure, "");
@@ -2109,6 +2261,30 @@ TEST(GenerationChangeMemory, TheConvertingTreeToTheConvertingTreeAddsNoMemory) {
     EXPECT_FALSE(figures.reused);
     EXPECT_GT(figures.hwm_kib, 0);
     EXPECT_LE(figures.hwm_kib, START_PEAK_LIMIT_KIB);
+    // No large container went back to the heap (D-240).
+    EXPECT_EQ(figures.large_allocations, 0);
+}
+
+// #325 (D-261): five changes of one channel of the converting tree, the
+// tag set alternating. The start's peak is its compile's, reached before the
+// worker's log queue is made (kept for the process's life, D-213), so the
+// first change's VmPeak is above the start's by that queue's ring and a
+// one-time growth of the heap. This tree's test above therefore holds no
+// VmPeak against the start; this one holds every later change against the
+// first, which a leak at each change would fail.
+TEST(GenerationChangeMemory,
+     FiveChangesOfTheConvertingTreeAddNothingAfterTheFirst) {
+    constexpr std::size_t CHANGES = 5;
+    const ChangesFigures figures =
+        run_changes(converting_one_channel_file, CHANGES);
+    ASSERT_EQ(figures.failure, "");
+    report_changes(figures, "the converting tree");
+    ASSERT_EQ(figures.peak_kib.size(), CHANGES);
+    EXPECT_GT(figures.peak_kib[0], 0);
+    for (std::size_t change = 1; change < CHANGES; ++change) {
+        EXPECT_LE(figures.peak_kib[change], figures.peak_kib[0])
+            << "change " << change + 1;
+    }
     // No large container went back to the heap (D-240).
     EXPECT_EQ(figures.large_allocations, 0);
 }
