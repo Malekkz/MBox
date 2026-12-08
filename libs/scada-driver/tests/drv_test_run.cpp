@@ -18,17 +18,22 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -57,6 +62,40 @@ std::optional<int> check_mode(int argc, char** argv) {
     const driver::test::TestProtocol protocol;
     return driver::run_check(arguments, protocol, &test_protocol_process);
 }
+
+// Threads that do nothing until they are stopped: each holds the stack,
+// and so the thread id, that the next thread made would otherwise reuse
+// (#324). They are stopped and joined when the holder goes, with the
+// driver's settings at the end of the run.
+class ParkedThreads {
+public:
+    // Starts PER_PARK more, so that they take the stacks of the threads
+    // joined last; fewer if no more can be made.
+    void park() noexcept {
+        try {
+            for (std::size_t made = 0; made < PER_PARK; ++made) {
+                threads_.emplace_back([this](const std::stop_token& stop) {
+                    std::unique_lock lock(mutex_);
+                    woken_.wait(lock, stop, [] { return false; });
+                });
+            }
+        } catch (const std::exception& error) {
+            // No more threads: a test that needs them fails on its own.
+            std::cerr << "scada-drv-test: a thread not parked: " << error.what()
+                      << "\n";
+        }
+    }
+
+private:
+    // The loader, the command thread and a worker or two are joined just
+    // before a start; a few more than that.
+    static constexpr std::size_t PER_PARK = 4;
+
+    std::mutex mutex_;
+    std::condition_variable_any woken_;
+    // Last: stopped and joined before the mutex and the condition go.
+    std::vector<std::jthread> threads_;
+};
 
 // The loader's holds the options ask for, each on its FIFO.
 void set_holds(scada::driver::test::DrvTestOptions& options) {
@@ -89,6 +128,14 @@ void set_holds(scada::driver::test::DrvTestOptions& options) {
     if (!options.fault_starts.empty()) {
         options.settings.start_fault = [path = options.fault_starts] {
             return driver::test::take_fault(path);
+        };
+    }
+    if (options.park_at_starts) {
+        options.settings.start_fault = [fault = options.settings.start_fault,
+                                        parked =
+                                            std::make_shared<ParkedThreads>()] {
+            parked->park();
+            return fault && fault();
         };
     }
     if (!options.gate_takes.empty()) {

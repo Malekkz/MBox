@@ -83,6 +83,11 @@ struct DrvTestOptions {
     // `--fault-starts PATH`: as --fault-loads, for the start of a loaded
     // configuration (D-223).
     std::string fault_starts;
+    // `--park-at-starts`: each start of a loaded configuration first starts
+    // a few threads that do nothing until the run ends. They hold the
+    // stacks, and so the thread ids, of the threads that ended last, so
+    // that the command thread started next has another id (#324, D-260).
+    bool park_at_starts = false;
     // `--unwritable-shapes`: the protocol reports no point's raw shape
     // writable (TestProtocol(bool)).
     bool unwritable_shapes = false;
